@@ -79,7 +79,24 @@ for (const pureFile of ["schema.ts", "canonical.ts", "diff.ts"]) {
   }
 }
 
-// 4. Zero hardcoded client/tenant brand names inside packages/* or apps/* or crates/* source/SQL/manifests.
+// 4. packages/sdk/src must stay 100% browser-pure (zero Node builtins, zero DB/config/host imports).
+for (const file of walkFiles(join(ROOT, "packages/sdk/src"), [".ts", ".tsx"])) {
+  const rel = relative(ROOT, file).split("\\").join("/");
+  const src = readFileSync(file, "utf8");
+  for (const spec of extractImportSpecifiers(src)) {
+    if (
+      spec.startsWith("node:") ||
+      spec === "pg" ||
+      spec === "@archwayai/convert-db" ||
+      spec === "@archwayai/convert-config" ||
+      spec === "@archwayai/convert-host"
+    ) {
+      violations.push(`${rel}: browser SDK may not import "${spec}"`);
+    }
+  }
+}
+
+// 5. Zero hardcoded client/tenant brand names inside packages/* or apps/* or crates/* source/SQL/manifests.
 const FORBIDDEN_CLIENT_BRAND_RE = /\bmagic[\s_-]?story\b|maginestudios|rebuy\s*widget\s*294992/i;
 for (const rootDir of ["packages", "apps", "crates"]) {
   const base = join(ROOT, rootDir);
