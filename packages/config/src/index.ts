@@ -1,0 +1,51 @@
+export {
+  canonicalizeProfile,
+  computeProfileDigest,
+  serializeCanonicalProfile,
+} from "./canonical.ts";
+export {
+  planProfileDiff,
+  type ConfigDomain,
+  type ProfileChange,
+  type ProfileDiffPlan,
+  type ProfileDiffSummary,
+} from "./diff.ts";
+export {
+  BlockSchema,
+  ConditionSchema,
+  ConvertProfileSchema,
+  ExperimentSchema,
+  generateConvertProfileJsonSchema,
+  HostBindingSchema,
+  LandingPageSchema,
+  LineAttributeSchema,
+  parseConvertProfile,
+  RuleActionSchema,
+  RuleSchema,
+  RulesetSchema,
+  scanForSecretsOrPii,
+  SCHEMA_VERSION,
+  SurveySchema,
+  type ConvertProfile,
+  type HostBinding,
+  type ParseProfileResult,
+  type ProfileBlock,
+  type ProfileExperiment,
+  type ProfileLandingPage,
+  type ProfileRuleset,
+  type ProfileSurvey,
+} from "./schema.ts";
+export {
+  applyProfile,
+  ConfigConflictError,
+  ConfigValidationError,
+  exportProfile,
+  planProfile,
+  TenantNotFoundError,
+  type ApplyProfileOptions,
+  type ApplyProfileResult,
+  type ExportProfileResult,
+  type PlanProfileResult,
+  type ServiceTxOptions,
+} from "./service.ts";
+export { runCli, type CliIo } from "./cli.ts";

@@ -1,0 +1,33 @@
+export { evaluateRuleset, MAX_AST_DEPTH, validateRulesetAst } from "./evaluator.ts";
+export {
+  assignExperimentBucket,
+  computeBucket,
+  computeExposureHash,
+  validateExperimentVariants,
+} from "./bucketing.ts";
+export type {
+  BucketAssignment,
+  BucketAssignmentInput,
+  CartContext,
+  CartLine,
+  CatalogCandidate,
+  Condition,
+  CopurchaseEdge,
+  CustomerContext,
+  EvaluationContext,
+  EvaluationResult,
+  ExperimentDefinition,
+  ExperimentStatus,
+  ExperimentVariant,
+  LineAttribute,
+  LineAttributeScope,
+  RankedCandidate,
+  Rule,
+  RuleAction,
+  Ruleset,
+  SetOperator,
+  StringOperator,
+  UtmContext,
+  UtmParamKey,
+  VariantUpgradeMapping,
+} from "./types.ts";

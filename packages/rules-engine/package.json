@@ -1,0 +1,45 @@
+{
+  "name": "@archwayai/convert-rules-engine",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "author": "Archway AI",
+  "description": "Deterministic JSON AST merchandising rules evaluator and HMAC-SHA256 A/B bucketer for Archway Convert",
+  "type": "module",
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./evaluator": {
+      "types": "./dist/evaluator.d.ts",
+      "import": "./dist/evaluator.js"
+    },
+    "./bucketing": {
+      "types": "./dist/bucketing.d.ts",
+      "import": "./dist/bucketing.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "import": "./dist/types.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "5.9.3",
+    "vitest": "5.0.5"
+  }
+}

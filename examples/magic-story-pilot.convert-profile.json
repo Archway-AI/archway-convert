@@ -1,0 +1,371 @@
+{
+  "blocks": [
+    {
+      "blockType": "smart_cart_addon",
+      "ctaLabel": "Add gift wrap",
+      "customAttributes": [
+        {
+          "key": "_gift_wrap",
+          "value": "true"
+        }
+      ],
+      "defaultEnabled": false,
+      "description": "Custom keepsake gift box and ribbon wrapping for personalized books.",
+      "displayOrder": 1,
+      "enabled": true,
+      "heading": "Add Keepsake Gift Wrapping",
+      "key": "blk_cart_gift_wrap_addon",
+      "rulesetKey": "rs_cart_gift_wrap",
+      "slot": "cart_drawer_addons",
+      "surface": "cart",
+      "variantId": "gid://shopify/ProductVariant/1000000001"
+    },
+    {
+      "blockType": "smart_cart_cross_sell",
+      "ctaLabel": "Add",
+      "displayOrder": 1,
+      "enabled": true,
+      "heading": "Frequently Paired With Your Story",
+      "key": "blk_cart_cross_sell",
+      "maxItems": 3,
+      "rulesetKey": "rs_thank_you_monetize",
+      "sellingPlanGroupKey": "monthly_story_club",
+      "showSubscriptionToggle": true,
+      "slot": "cart_drawer_footer",
+      "surface": "cart"
+    },
+    {
+      "blockType": "smart_cart_progress_bar",
+      "currencyCode": "USD",
+      "displayOrder": 1,
+      "enabled": true,
+      "key": "blk_cart_free_shipping_bar",
+      "slot": "cart_drawer_top",
+      "surface": "cart",
+      "tiers": [
+        {
+          "completedLabel": "Free US Shipping unlocked",
+          "label": "Free US Shipping",
+          "rewardType": "free_shipping",
+          "thresholdCents": 5000
+        },
+        {
+          "completedLabel": "10% Bundle Savings unlocked",
+          "discountPercent": 10,
+          "label": "10% Off 2+ Books",
+          "rewardType": "percent_discount",
+          "thresholdCents": 8500
+        },
+        {
+          "completedLabel": "Free Keepsake Bookmark unlocked",
+          "giftVariantId": "gid://shopify/ProductVariant/1000000009",
+          "label": "Free Keepsake Bookmark",
+          "rewardType": "free_gift",
+          "thresholdCents": 12000
+        }
+      ]
+    },
+    {
+      "blockType": "upsell_offer",
+      "ctaLabel": "Upgrade",
+      "displayOrder": 1,
+      "enabled": true,
+      "heading": "Upgrade to Collector Hardcover?",
+      "key": "blk_checkout_hardcover_upgrade",
+      "maxItems": 1,
+      "rulesetKey": "rs_checkout_hardcover_upgrade",
+      "slot": "after_order_summary",
+      "surface": "checkout"
+    },
+    {
+      "blockType": "control_holdout",
+      "displayOrder": 1,
+      "enabled": true,
+      "experimentKey": "exp_thank_you_monetize_v1",
+      "key": "blk_thank_you_monetize_holdout",
+      "label": "Thank-You Monetize Holdout (Rebuy 294992 Parity Control)",
+      "slot": "thank_you_after_details",
+      "surface": "thank_you"
+    },
+    {
+      "blockType": "upsell_offer",
+      "ctaLabel": "Add to order",
+      "displayOrder": 1,
+      "enabled": true,
+      "experimentKey": "exp_thank_you_monetize_v1",
+      "heading": "Add Another Personalized Adventure (20% Off)",
+      "key": "blk_thank_you_monetize_upsell",
+      "maxItems": 3,
+      "rulesetKey": "rs_thank_you_monetize",
+      "slot": "thank_you_after_details",
+      "surface": "thank_you"
+    },
+    {
+      "blockType": "survey_card",
+      "displayOrder": 2,
+      "enabled": true,
+      "key": "blk_thank_you_attribution_survey",
+      "slot": "thank_you_after_details",
+      "surface": "thank_you",
+      "surveyKey": "srv_post_purchase_attribution"
+    }
+  ],
+  "experiments": [
+    {
+      "key": "exp_thank_you_monetize_v1",
+      "name": "Thank-You Monetize Upsell vs Holdout",
+      "slot": "thank_you_after_details",
+      "status": "running",
+      "surface": "thank_you",
+      "variants": [
+        {
+          "blockKey": "blk_thank_you_monetize_holdout",
+          "isHoldout": true,
+          "variantKey": "control",
+          "weight": 20
+        },
+        {
+          "blockKey": "blk_thank_you_monetize_upsell",
+          "isHoldout": false,
+          "variantKey": "monetize_upsell",
+          "weight": 80
+        }
+      ]
+    }
+  ],
+  "host": {
+    "adapter": "shopify",
+    "apiVersion": "2026-10",
+    "checkoutBlockProviderId": "archway_convert_checkout_provider",
+    "deployment": "shopify",
+    "scopes": [
+      "read_orders",
+      "read_products",
+      "write_orders"
+    ],
+    "secretSlotRef": "doppler:client-pilot-example/dev:SHOPIFY_ADMIN_TOKEN",
+    "shopDomain": "pilot-storybook-example.myshopify.com",
+    "shopId": "100000001",
+    "webhookSecretSlotRef": "doppler:client-pilot-example/dev:SHOPIFY_WEBHOOK_HMAC"
+  },
+  "landingPages": [
+    {
+      "cmsDocumentRef": "cms://documents/personalized-storybook-gift-guide",
+      "enabled": true,
+      "key": "lp_personalized_storybook_gift",
+      "mdxBlocksRef": "mdx://bundles/storybook-gift-hero-v1",
+      "offerBindings": [
+        {
+          "badge": "Most Gifted",
+          "slotKey": "hero_primary_offer",
+          "variantId": "gid://shopify/ProductVariant/1000000003"
+        },
+        {
+          "badge": "Best Value",
+          "sellingPlanId": "gid://shopify/SellingPlan/5000001",
+          "slotKey": "bundle_secondary_offer",
+          "variantId": "gid://shopify/ProductVariant/1000000004"
+        }
+      ],
+      "rulesetKey": "rs_thank_you_monetize",
+      "slug": "personalized-storybook-gifts",
+      "targeting": {
+        "countries": [
+          "CA",
+          "US"
+        ],
+        "utmSources": [
+          "meta",
+          "tiktok"
+        ]
+      },
+      "title": "Personalized Storybook Gift Collection"
+    }
+  ],
+  "rulesets": [
+    {
+      "enabled": true,
+      "id": "rs_cart_gift_wrap",
+      "maxResults": 1,
+      "name": "Gift Wrap Add-On (Exclude Once Added)",
+      "rules": [
+        {
+          "action": {
+            "badge": "Gift Ready",
+            "customAttributes": [
+              {
+                "key": "_gift_wrap",
+                "value": "true"
+              }
+            ],
+            "excludeInCart": true,
+            "type": "static_variants",
+            "variantIds": [
+              "gid://shopify/ProductVariant/1000000001"
+            ]
+          },
+          "conditions": [
+            {
+              "min": 1,
+              "mode": "distinct_lines",
+              "type": "cart_line_count"
+            },
+            {
+              "key": "_gift_wrap",
+              "operator": "equals",
+              "scope": "no_line",
+              "type": "line_attribute",
+              "value": "true"
+            }
+          ],
+          "id": "r_offer_gift_wrap_when_absent",
+          "match": "all",
+          "priority": 10,
+          "stopOnMatch": true
+        }
+      ],
+      "version": 1
+    },
+    {
+      "enabled": true,
+      "id": "rs_checkout_hardcover_upgrade",
+      "maxResults": 1,
+      "name": "Softcover to Hardcover Checkout Upgrade",
+      "rules": [
+        {
+          "action": {
+            "excludeInCart": true,
+            "type": "variant_upgrade",
+            "upgrades": [
+              {
+                "fromProductTag": "softcover",
+                "fromVariantId": "gid://shopify/ProductVariant/1000000002",
+                "label": "Upgrade to Collector Hardcover",
+                "priceDeltaCents": 1000,
+                "toVariantId": "gid://shopify/ProductVariant/1000000003"
+              }
+            ]
+          },
+          "conditions": [
+            {
+              "operator": "any",
+              "tags": [
+                "softcover"
+              ],
+              "type": "cart_contains_tag"
+            }
+          ],
+          "id": "r_upgrade_softcover_book",
+          "match": "all",
+          "priority": 10,
+          "stopOnMatch": true
+        }
+      ],
+      "version": 1
+    },
+    {
+      "enabled": true,
+      "fallbackAction": {
+        "badge": "Top Pick",
+        "discountPercent": 20,
+        "excludeInCart": true,
+        "type": "static_variants",
+        "variantIds": [
+          "gid://shopify/ProductVariant/1000000004",
+          "gid://shopify/ProductVariant/1000000005"
+        ]
+      },
+      "id": "rs_thank_you_monetize",
+      "maxResults": 3,
+      "name": "Thank-You Monetize Cross-Sell (Replaces Rebuy Widget 294992)",
+      "rules": [
+        {
+          "action": {
+            "badge": "Frequently Bought Together",
+            "excludeInCart": true,
+            "limit": 3,
+            "minConfidence": 0.2,
+            "source": "cart_products",
+            "type": "copurchase"
+          },
+          "conditions": [
+            {
+              "key": "Character",
+              "operator": "exists",
+              "scope": "any_line",
+              "type": "line_attribute"
+            },
+            {
+              "minCents": 2500,
+              "type": "cart_subtotal"
+            }
+          ],
+          "id": "r_personalized_copurchase",
+          "match": "all",
+          "priority": 10
+        },
+        {
+          "action": {
+            "badge": "Bestseller",
+            "collectionId": "col_personalized_bestsellers",
+            "excludeInCart": true,
+            "limit": 3,
+            "sortBy": "bestselling",
+            "type": "collection_filter"
+          },
+          "conditions": [
+            {
+              "min": 1,
+              "type": "cart_line_count"
+            }
+          ],
+          "id": "r_bestsellers_backfill",
+          "match": "all",
+          "priority": 20
+        }
+      ],
+      "version": 1
+    }
+  ],
+  "schemaVersion": "1.0.0",
+  "surveys": [
+    {
+      "allowOther": true,
+      "enabled": true,
+      "key": "srv_post_purchase_attribution",
+      "metafieldKey": "attribution_source",
+      "metafieldNamespace": "archway_convert",
+      "options": [
+        {
+          "key": "instagram",
+          "label": "Instagram"
+        },
+        {
+          "key": "facebook",
+          "label": "Facebook"
+        },
+        {
+          "key": "tiktok",
+          "label": "TikTok"
+        },
+        {
+          "key": "google_search",
+          "label": "Google Search"
+        },
+        {
+          "key": "friend_family",
+          "label": "Friend or Family"
+        },
+        {
+          "key": "podcast",
+          "label": "Podcast"
+        }
+      ],
+      "otherLabel": "Other",
+      "prompt": "How did you hear about us?",
+      "randomizeOptions": true,
+      "skipReturningCustomers": true,
+      "slot": "thank_you_after_details"
+    }
+  ]
+}
