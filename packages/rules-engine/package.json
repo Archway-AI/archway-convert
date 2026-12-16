@@ -30,12 +30,14 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "wasm"
   ],
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build:wasm": "../../crates/convert-kernel/build-wasm.sh"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

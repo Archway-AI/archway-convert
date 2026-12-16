@@ -31,3 +31,26 @@ export type {
   UtmParamKey,
   VariantUpgradeMapping,
 } from "./types.ts";
+export type {
+  DiscountFilter,
+  DiscountInput,
+  DiscountResult,
+  DiscountRule,
+  DiscountTier,
+  DiscountGift,
+  DiscountReason,
+  LiftArm,
+  LiftInput,
+  ArmMetrics,
+  TreatmentMetrics,
+  LiftResult,
+} from "./types.ts";
+export {
+  loadConvertKernelWasm,
+  evaluateRulesetWasm,
+  evaluateDiscountsWasm,
+  assignExperimentBucketWasm,
+  computeExperimentLiftWasm,
+  type ConvertKernel,
+  type KernelMode,
+} from "./wasm-loader.ts";

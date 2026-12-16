@@ -52,6 +52,7 @@ for (const file of walkFiles(join(ROOT, "packages/rules-engine/src"), [".ts"])) 
   for (const spec of extractImportSpecifiers(src)) {
     if (spec.startsWith(".")) continue;
     if (rel === "packages/rules-engine/src/bucketing.ts" && spec === "node:crypto") continue;
+    if (rel === "packages/rules-engine/src/node-wasm.ts" && spec === "node:fs") continue;
     violations.push(`${rel}: forbidden import "${spec}" (rules-engine must stay pure)`);
   }
 }
@@ -86,7 +87,8 @@ for (const rootDir of ["packages", "apps", "crates"]) {
   for (const pkg of readdirSync(base)) {
     const pkgRoot = join(base, pkg);
     if (!statSync(pkgRoot).isDirectory()) continue;
-    for (const sub of ["src", "migrations"]) {
+    const dirs = rootDir === "crates" ? ["src", "migrations", "examples"] : ["src", "migrations"];
+    for (const sub of dirs) {
       for (const file of walkFiles(join(pkgRoot, sub), [".ts", ".tsx", ".rs", ".sql"])) {
         const rel = relative(ROOT, file).split("\\").join("/");
         const src = readFileSync(file, "utf8");
@@ -95,10 +97,12 @@ for (const rootDir of ["packages", "apps", "crates"]) {
         }
       }
     }
-    const pkgJson = join(pkgRoot, "package.json");
-    if (existsSync(pkgJson)) {
-      const rel = relative(ROOT, pkgJson).split("\\").join("/");
-      if (FORBIDDEN_CLIENT_BRAND_RE.test(readFileSync(pkgJson, "utf8"))) {
+    const manifests = rootDir === "crates" ? ["Cargo.toml", "package.json"] : ["package.json"];
+    for (const name of manifests) {
+      const manifest = join(pkgRoot, name);
+      if (!existsSync(manifest)) continue;
+      const rel = relative(ROOT, manifest).split("\\").join("/");
+      if (FORBIDDEN_CLIENT_BRAND_RE.test(readFileSync(manifest, "utf8"))) {
         violations.push(`${rel}: hardcoded client reference detected in package manifest`);
       }
     }

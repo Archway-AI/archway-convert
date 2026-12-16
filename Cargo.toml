@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/convert-kernel"]
+resolver = "3"
+
+[profile.release]
+opt-level = "z"
+codegen-units = 1
+lto = true
+strip = true
+panic = "abort"

@@ -277,3 +277,118 @@ export type BucketAssignment =
       readonly status: ExperimentStatus;
       readonly reason: "experiment_not_running" | "winner_not_found";
     };
+
+export type DiscountTier = { readonly thresholdCents: number } & (
+  | { readonly percentOff: number; readonly fixedCentsOff?: never | undefined }
+  | { readonly fixedCentsOff: number; readonly percentOff?: never | undefined }
+);
+
+export interface DiscountGift {
+  readonly variantId: string;
+  readonly quantity: number;
+  readonly customAttributes?: readonly LineAttribute[] | undefined;
+}
+
+export interface DiscountFilter {
+  readonly requiredTag?: string | undefined;
+  readonly requiredCollectionId?: string | undefined;
+  readonly productIds?: readonly string[] | undefined;
+}
+
+/** BXGY reserves separate buy and reward units. Bundle units must match both filters. */
+interface OfferOptions {
+  readonly buyFilter?: DiscountFilter | undefined;
+  readonly getFilter?: DiscountFilter | undefined;
+  readonly maxUsesPerOrder?: number | undefined;
+}
+
+/** Filters select qualifying lines. Gift units never count toward their own threshold. */
+export type DiscountRule = {
+  readonly currencyCode: string;
+  readonly requiredTag?: string | undefined;
+  readonly requiredCollectionId?: string | undefined;
+  readonly excludedTag?: string | undefined;
+} & (
+  | { readonly type: "tiered_spend"; readonly tiers: readonly DiscountTier[] }
+  | (OfferOptions & {
+      readonly type: "bxgy";
+      readonly buyQuantity: number;
+      readonly getQuantity: number;
+      readonly percentOff: number;
+    })
+  | (OfferOptions & {
+      readonly type: "bundle";
+      readonly quantity: number;
+      readonly fixedPriceCents: number;
+    })
+  | { readonly type: "free_gwp"; readonly thresholdCents: number; readonly gift: DiscountGift }
+);
+
+export interface DiscountInput {
+  readonly cart: Pick<CartContext, "currencyCode" | "lines">;
+  readonly discount: DiscountRule;
+}
+
+export type DiscountReason =
+  | "currency_mismatch"
+  | "threshold_not_met"
+  | "excluded_by_tag"
+  | "required_tag_missing"
+  | "required_collection_missing"
+  | "no_savings";
+
+export interface DiscountResult {
+  readonly totalDiscountCents: number;
+  readonly allocations: readonly { readonly lineId: string; readonly discountCents: number }[];
+  readonly autoAddGifts: readonly (DiscountGift & {
+    readonly customAttributes: readonly LineAttribute[];
+  })[];
+  readonly reason?: DiscountReason | undefined;
+}
+
+export interface LiftArm {
+  readonly variantKey: string;
+  readonly exposures: number;
+  readonly orders: number;
+  /** Orders with an accepted offer. Cannot exceed orders. */
+  readonly accepts: number;
+  readonly revenueCents: number;
+  readonly weight?: number | undefined;
+  readonly sumSquaredRevenueCents?: number | undefined;
+  readonly orderTotalsCents?: readonly number[] | undefined;
+}
+export interface LiftInput {
+  /** Sample ratio mismatch significance threshold. Defaults to 0.001. */
+  readonly srmAlpha?: number | undefined;
+  readonly control: LiftArm;
+  readonly treatments: readonly LiftArm[];
+}
+export interface ArmMetrics {
+  readonly variantKey: string;
+  readonly checkoutCompletionRate: number;
+  readonly attachRate: number;
+  readonly aovCents: number;
+  readonly rpsCents: number;
+  readonly conversionRateCI95: readonly [number, number];
+}
+export interface TreatmentMetrics extends ArmMetrics {
+  readonly conversionLiftAbs: number;
+  readonly conversionLiftRel: number | null;
+  readonly aovLiftCents: number;
+  readonly rpsLiftCents: number;
+  /** Welch comparisons are null when the arms lack sufficient variance data. */
+  readonly aovLiftPValue: number | null;
+  readonly aovLiftCI95Cents: readonly [number, number] | null;
+  readonly rpsLiftPValue: number | null;
+  readonly rpsLiftCI95Cents: readonly [number, number] | null;
+  readonly zScore: number;
+  readonly pValue: number;
+  readonly conversionLiftCI95: readonly [number, number];
+  readonly isStatisticallySignificant: boolean;
+}
+export interface LiftResult {
+  readonly control: ArmMetrics;
+  readonly treatments: readonly TreatmentMetrics[];
+  readonly srmDetected: boolean;
+  readonly srmPValue: number | null;
+}

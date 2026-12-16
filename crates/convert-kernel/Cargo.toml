@@ -1,0 +1,25 @@
+[package]
+name = "convert-kernel"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["rules", "discounts", "experiments"]
+rules = ["dep:libm"]
+discounts = []
+experiments = ["dep:hmac", "dep:sha2", "dep:libm"]
+
+[[example]]
+name = "latency"
+required-features = ["rules"]
+
+[dependencies]
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+libm = { version = "0.2", optional = true }

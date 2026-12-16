@@ -13,6 +13,26 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  rust-wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+      - run: cargo fmt --all --check
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --target wasm32-unknown-unknown --release --locked -- -D warnings
+      - run: |
+          cargo build -p convert-kernel --locked --release --target wasm32-unknown-unknown --no-default-features --features discounts
+          test "$(wc -c < target/wasm32-unknown-unknown/release/convert_kernel.wasm)" -lt 262144
+      - run: crates/convert-kernel/build-wasm.sh
+      - run: git diff --exit-code -- packages/rules-engine/wasm/convert_kernel.wasm
+
   verify:
     name: Verify (Node 24 + PG 18)
     runs-on: ubuntu-latest

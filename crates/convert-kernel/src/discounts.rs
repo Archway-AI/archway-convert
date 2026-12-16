@@ -1,0 +1,851 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Deserialize)]
+struct Request {
+    cart: Cart,
+    discount: Rule,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Cart {
+    currency_code: String,
+    lines: Vec<Line>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Line {
+    line_id: String,
+    product_id: Option<String>,
+    variant_id: String,
+    #[serde(default)]
+    collection_ids: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    unit_price_cents: i64,
+    quantity: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Rule {
+    currency_code: String,
+    required_tag: Option<String>,
+    excluded_tag: Option<String>,
+    required_collection_id: Option<String>,
+    #[serde(flatten)]
+    offer: Offer,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LineFilter {
+    required_tag: Option<String>,
+    required_collection_id: Option<String>,
+    product_ids: Option<Vec<String>>,
+}
+
+impl LineFilter {
+    fn matches(&self, line: &Line) -> bool {
+        self.required_tag
+            .as_ref()
+            .is_none_or(|tag| line.tags.contains(tag))
+            && self
+                .required_collection_id
+                .as_ref()
+                .is_none_or(|id| line.collection_ids.contains(id))
+            && self
+                .product_ids
+                .as_ref()
+                .is_none_or(|ids| line.product_id.as_ref().is_some_and(|id| ids.contains(id)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum Offer {
+    FreeGwp {
+        threshold_cents: i64,
+        gift: Gift,
+    },
+    Bxgy {
+        buy_quantity: i64,
+        get_quantity: i64,
+        percent_off: i64,
+        #[serde(default)]
+        buy_filter: LineFilter,
+        #[serde(default)]
+        get_filter: LineFilter,
+        max_uses_per_order: Option<i64>,
+    },
+    Bundle {
+        quantity: i64,
+        fixed_price_cents: i64,
+        #[serde(default)]
+        buy_filter: LineFilter,
+        #[serde(default)]
+        get_filter: LineFilter,
+        max_uses_per_order: Option<i64>,
+    },
+    TieredSpend {
+        tiers: Vec<Tier>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+enum Tier {
+    Percent {
+        threshold_cents: i64,
+        percent_off: i64,
+    },
+    Fixed {
+        threshold_cents: i64,
+        fixed_cents_off: i64,
+    },
+}
+
+impl Tier {
+    fn threshold(&self) -> i64 {
+        match self {
+            Self::Percent {
+                threshold_cents, ..
+            }
+            | Self::Fixed {
+                threshold_cents, ..
+            } => *threshold_cents,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Gift {
+    variant_id: String,
+    quantity: i64,
+    #[serde(default)]
+    custom_attributes: Vec<Attribute>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Attribute {
+    key: String,
+    value: String,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Outcome {
+    total_discount_cents: i64,
+    allocations: Vec<Allocation>,
+    auto_add_gifts: Vec<Gift>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Allocation {
+    line_id: String,
+    discount_cents: i64,
+}
+
+impl Outcome {
+    fn declined(reason: &'static str) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::default()
+        }
+    }
+}
+
+fn percentage(amount: i64, percent: i64) -> i64 {
+    ((i128::from(amount) * i128::from(percent) + 50) / 100) as i64
+}
+
+// Largest remainders get the spare pennies. Line IDs break ties independently of cart order.
+fn allocate(lines: &[Line], subtotal: i64, discount: i64) -> Outcome {
+    allocate_amounts(
+        lines
+            .iter()
+            .map(|line| (line.line_id.as_str(), line.quantity * line.unit_price_cents)),
+        subtotal,
+        discount,
+    )
+}
+
+fn allocate_amounts<'a>(
+    amounts: impl Iterator<Item = (&'a str, i64)>,
+    subtotal: i64,
+    discount: i64,
+) -> Outcome {
+    if discount == 0 {
+        return Outcome::declined("no_savings");
+    }
+    let mut remaining = discount;
+    let mut shares = Vec::new();
+    for (id, amount) in amounts {
+        let numerator = i128::from(amount) * i128::from(discount);
+        let cents = (numerator / i128::from(subtotal)) as i64;
+        remaining -= cents;
+        shares.push((
+            std::cmp::Reverse(numerator % i128::from(subtotal)),
+            id,
+            cents,
+        ));
+    }
+    shares.sort_unstable();
+    for (_, _, cents) in shares.iter_mut().take(remaining as usize) {
+        *cents += 1;
+    }
+    shares.sort_unstable_by_key(|(_, id, _)| *id);
+    let allocations = shares
+        .into_iter()
+        .filter(|(_, _, c)| *c > 0)
+        .map(|(_, id, discount_cents)| Allocation {
+            line_id: id.to_owned(),
+            discount_cents,
+        })
+        .collect();
+    Outcome {
+        total_discount_cents: discount,
+        allocations,
+        ..Outcome::default()
+    }
+}
+
+fn validate_lines(lines: &[Line]) -> Result<i64, &'static str> {
+    lines.iter().try_fold(0i64, |sum, line| {
+        if line.line_id.trim().is_empty()
+            || line.variant_id.trim().is_empty()
+            || line.quantity < 0
+            || line.unit_price_cents < 0
+        {
+            return Err("invalid_line");
+        }
+        sum.checked_add(
+            line.quantity
+                .checked_mul(line.unit_price_cents)
+                .ok_or("overflow")?,
+        )
+        .ok_or("overflow")
+    })
+}
+
+// Validation bounds the full cart. Eligibility and unit selection only remove units.
+fn subtotal(lines: &[Line]) -> i64 {
+    lines
+        .iter()
+        .map(|line| line.quantity * line.unit_price_cents)
+        .sum()
+}
+
+fn select_cheapest(lines: &mut [Line], mut quantity: i64) {
+    lines.sort_by_key(|line| line.unit_price_cents);
+    for line in lines {
+        line.quantity = line.quantity.min(quantity);
+        quantity -= line.quantity;
+    }
+}
+
+fn bundle(lines: &mut [Line], quantity: i64, price: i64, mut uses: i64) -> Outcome {
+    lines.sort_by_key(|line| std::cmp::Reverse(line.unit_price_cents));
+    let mut outcome = Outcome::default();
+    let mut group = Vec::new();
+    let mut needed = quantity;
+    let mut amount = 0;
+    'cart: for line in lines {
+        while line.quantity > 0 && uses > 0 {
+            // Batch complete groups within a line, even for billion-unit quantities.
+            let repeats = if needed == quantity {
+                (line.quantity / quantity).min(uses).max(1)
+            } else {
+                1
+            };
+            let take = line.quantity.min(needed);
+            let cents = line.unit_price_cents * take;
+            group.push((line.line_id.as_str(), cents));
+            line.quantity -= take * repeats;
+            amount += cents;
+            needed -= take;
+            if needed > 0 {
+                continue;
+            }
+            if amount <= price {
+                // Descending prices rule out savings in all remaining groups.
+                if outcome.total_discount_cents == 0 {
+                    return Outcome::declined("no_savings");
+                }
+                break 'cart;
+            }
+            let mut savings = allocate_amounts(group.drain(..), amount, amount - price);
+            outcome.total_discount_cents += savings.total_discount_cents * repeats;
+            for allocation in &mut savings.allocations {
+                allocation.discount_cents *= repeats;
+            }
+            outcome.allocations.extend(savings.allocations);
+            uses -= repeats;
+            needed = quantity;
+            amount = 0;
+        }
+    }
+    if outcome.total_discount_cents == 0 {
+        return Outcome::declined("threshold_not_met");
+    }
+    outcome
+        .allocations
+        .sort_unstable_by(|a, b| a.line_id.cmp(&b.line_id));
+    outcome.allocations.dedup_by(|a, b| {
+        if a.line_id != b.line_id {
+            return false;
+        }
+        b.discount_cents += a.discount_cents;
+        true
+    });
+    outcome
+}
+
+impl Offer {
+    fn validate(&mut self) -> Result<(), &'static str> {
+        match self {
+            Self::FreeGwp {
+                gift,
+                threshold_cents,
+            } => {
+                if gift.quantity <= 0 || gift.variant_id.trim().is_empty() || *threshold_cents < 0 {
+                    return Err("invalid_gift");
+                }
+            }
+            Self::Bxgy {
+                buy_quantity,
+                get_quantity,
+                percent_off,
+                max_uses_per_order,
+                ..
+            } => {
+                if max_uses_per_order.is_some_and(|cap| cap < 0)
+                    || *buy_quantity <= 0
+                    || *get_quantity <= 0
+                    || !(0..=100).contains(percent_off)
+                {
+                    return Err("invalid_bxgy");
+                }
+            }
+            Self::Bundle {
+                quantity,
+                fixed_price_cents,
+                max_uses_per_order,
+                ..
+            } => {
+                if max_uses_per_order.is_some_and(|cap| cap < 0)
+                    || *quantity <= 0
+                    || *fixed_price_cents < 0
+                {
+                    return Err("invalid_bundle");
+                }
+            }
+            Self::TieredSpend { tiers } => {
+                tiers.sort_unstable_by_key(Tier::threshold);
+                if tiers.is_empty()
+                    || tiers
+                        .windows(2)
+                        .any(|w| w[0].threshold() == w[1].threshold())
+                    || tiers.iter().any(|tier| {
+                        tier.threshold() < 0
+                            || match tier {
+                                Tier::Percent { percent_off, .. } => {
+                                    !(0..=100).contains(percent_off)
+                                }
+                                Tier::Fixed {
+                                    fixed_cents_off, ..
+                                } => *fixed_cents_off < 0,
+                            }
+                    })
+                {
+                    return Err("invalid_tiers");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static str> {
+    let mut lines = cart.lines;
+    discount.offer.validate()?;
+    validate_lines(&lines)?;
+    if crate::blank(&cart.currency_code) || crate::blank(&discount.currency_code) {
+        return Err("invalid_currency");
+    }
+    if !cart
+        .currency_code
+        .eq_ignore_ascii_case(&discount.currency_code)
+    {
+        return Ok(Outcome::declined("currency_mismatch"));
+    }
+    lines.sort_unstable_by(|a, b| a.line_id.cmp(&b.line_id));
+    if lines
+        .windows(2)
+        .any(|pair| pair[0].line_id == pair[1].line_id)
+    {
+        return Err("duplicate_line_id");
+    }
+    lines.retain(|line| line.quantity > 0);
+    if let Some(tag) = discount.excluded_tag
+        && !lines.is_empty()
+    {
+        lines.retain(|line| !line.tags.contains(&tag));
+        if lines.is_empty() {
+            return Ok(Outcome::declined("excluded_by_tag"));
+        }
+    }
+    let mut gifts = Vec::new();
+    if let Offer::FreeGwp { gift, .. } = &discount.offer {
+        gifts = lines
+            .extract_if(.., |line| line.variant_id == gift.variant_id)
+            .collect();
+    }
+    if let Some(tag) = discount.required_tag {
+        lines.retain(|line| line.tags.contains(&tag));
+        if lines.is_empty() {
+            return Ok(Outcome::declined("required_tag_missing"));
+        }
+    }
+    if let Some(collection) = discount.required_collection_id {
+        lines.retain(|line| line.collection_ids.contains(&collection));
+        if lines.is_empty() {
+            return Ok(Outcome::declined("required_collection_missing"));
+        }
+    }
+    lines.iter().try_fold(0i64, |sum, line| {
+        sum.checked_add(line.quantity).ok_or("overflow")
+    })?;
+    match discount.offer {
+        Offer::FreeGwp {
+            threshold_cents,
+            mut gift,
+        } => {
+            if lines.is_empty() || subtotal(&lines) < threshold_cents {
+                return Ok(Outcome::declined("threshold_not_met"));
+            }
+            select_cheapest(&mut gifts, gift.quantity);
+            let mut outcome = Outcome::default();
+            for line in gifts {
+                gift.quantity -= line.quantity;
+                let discount_cents = line.quantity * line.unit_price_cents;
+                if discount_cents > 0 {
+                    outcome.total_discount_cents += discount_cents;
+                    outcome.allocations.push(Allocation {
+                        line_id: line.line_id,
+                        discount_cents,
+                    });
+                }
+            }
+            if gift.quantity > 0 {
+                outcome.auto_add_gifts.push(gift);
+            } else if outcome.total_discount_cents == 0 {
+                return Ok(Outcome::declined("no_savings"));
+            }
+            outcome
+                .allocations
+                .sort_unstable_by(|a, b| a.line_id.cmp(&b.line_id));
+            Ok(outcome)
+        }
+        Offer::Bxgy {
+            buy_quantity,
+            get_quantity,
+            percent_off,
+            buy_filter,
+            get_filter,
+            max_uses_per_order,
+        } => {
+            let mut buys = 0;
+            let mut gets = 0;
+            let mut shared = 0;
+            lines.retain(|line| {
+                let buy = buy_filter.matches(line);
+                let get = get_filter.matches(line);
+                if buy {
+                    buys += line.quantity;
+                }
+                if get {
+                    gets += line.quantity;
+                }
+                if buy && get {
+                    shared += line.quantity;
+                }
+                get
+            });
+            let available = buys - shared + gets;
+            let groups = (available / buy_quantity.checked_add(get_quantity).ok_or("overflow")?)
+                .min(buys / buy_quantity)
+                .min(gets / get_quantity)
+                .min(max_uses_per_order.unwrap_or(i64::MAX));
+            if groups == 0 {
+                return Ok(Outcome::declined("threshold_not_met"));
+            }
+            // Use buy-only units first, then reserve the most expensive shared units.
+            let mut spare_buys = buys - groups * buy_quantity;
+            lines.sort_by_key(|line| line.unit_price_cents);
+            let mut remaining = groups * get_quantity;
+            for line in &mut lines {
+                line.quantity = line.quantity.min(remaining);
+                if buy_filter.matches(line) {
+                    line.quantity = line.quantity.min(spare_buys);
+                    spare_buys -= line.quantity;
+                }
+                remaining -= line.quantity;
+            }
+            let amount = subtotal(&lines);
+            Ok(allocate(&lines, amount, percentage(amount, percent_off)))
+        }
+        Offer::Bundle {
+            quantity,
+            fixed_price_cents,
+            buy_filter,
+            get_filter,
+            max_uses_per_order,
+        } => {
+            lines.retain(|line| buy_filter.matches(line) && get_filter.matches(line));
+            Ok(bundle(
+                &mut lines,
+                quantity,
+                fixed_price_cents,
+                max_uses_per_order.unwrap_or(i64::MAX),
+            ))
+        }
+        Offer::TieredSpend { tiers } => {
+            let subtotal = subtotal(&lines);
+            let total = match tiers.into_iter().rfind(|tier| tier.threshold() <= subtotal) {
+                Some(Tier::Percent { percent_off, .. }) => percentage(subtotal, percent_off),
+                Some(Tier::Fixed {
+                    fixed_cents_off, ..
+                }) => fixed_cents_off.min(subtotal),
+                None => return Ok(Outcome::declined("threshold_not_met")),
+            };
+            Ok(allocate(&lines, subtotal, total))
+        }
+    }
+}
+
+pub fn evaluate_discounts<'de>(
+    input: impl serde::Deserializer<'de, Error = serde_json::Error>,
+) -> Result<Value, String> {
+    let request =
+        Request::deserialize(input).map_err(|e| crate::input_error(e, "invalid_discount_input"))?;
+    serde_json::to_value(evaluate(request)?).map_err(|_| "invalid_discount_result".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn line(id: &str, price: i64, quantity: i64) -> Value {
+        json!({"lineId": id, "variantId": id, "unitPriceCents": price, "quantity": quantity})
+    }
+
+    fn apply(lines: Vec<Value>, mut discount: Value) -> Result<Value, String> {
+        discount["currencyCode"] = json!("USD");
+        evaluate_discounts(
+            json!({"cart":{"currencyCode":"USD","lines":lines}, "discount":discount}),
+        )
+    }
+
+    #[test]
+    fn highest_tier_and_largest_remainder_with_stable_line_ties() {
+        let discount = json!({"type":"tiered_spend", "tiers":[
+            {"thresholdCents":12000,"fixedCentsOff":2},
+            {"thresholdCents":7500,"percentOff":10}
+        ]});
+        let mut lines = vec![line("c", 4001, 1), line("b", 4000, 1), line("a", 4000, 1)];
+        let result = apply(lines.clone(), discount.clone()).unwrap();
+        assert_eq!(
+            result,
+            json!({"totalDiscountCents":2,"allocations":[
+                {"lineId":"a","discountCents":1},{"lineId":"c","discountCents":1}
+            ],"autoAddGifts":[]})
+        );
+        lines.reverse();
+        assert_eq!(apply(lines, discount.clone()).unwrap(), result);
+        assert_eq!(
+            apply(vec![line("a", 7505, 1)], discount.clone()).unwrap()["totalDiscountCents"],
+            751
+        );
+        assert_eq!(
+            apply(vec![line("a", 7499, 1)], discount).unwrap()["reason"],
+            "threshold_not_met"
+        );
+    }
+
+    #[test]
+    fn repeat_bxgy_on_cheapest_eligible_units_only() {
+        let rule = json!({"type":"bxgy","buyQuantity":2,"getQuantity":1,"percentOff":50,"requiredTag":"book"});
+        let mut a = line("a", 401, 5);
+        let mut b = line("b", 300, 1);
+        a["tags"] = json!(["book"]);
+        b["tags"] = json!(["book"]);
+        let out = apply(vec![a, b, line("c", 100, 3)], rule).unwrap();
+        assert_eq!(out["totalDiscountCents"], 351);
+        assert_eq!(
+            out["allocations"],
+            json!([{"lineId":"a","discountCents":201},{"lineId":"b","discountCents":150}])
+        );
+    }
+
+    #[test]
+    fn bundle_uses_only_complete_groups_without_expanding_quantities() {
+        let rule = json!({"type":"bundle","quantity":2,"fixedPriceCents":500});
+        let out = apply(vec![line("c", 301, 4), line("d", 400, 1)], rule.clone()).unwrap();
+        assert_eq!(
+            out["allocations"],
+            json!([{"lineId":"c","discountCents":188},{"lineId":"d","discountCents":115}])
+        );
+        let out = apply(vec![line("d", 400, 10_000_000_000)], rule).unwrap();
+        assert_eq!(out["totalDiscountCents"], 1_500_000_000_000i64);
+    }
+
+    #[test]
+    fn only_profitable_bundles_receive_savings() {
+        let rule = json!({"type":"bundle","quantity":2,"fixedPriceCents":4000});
+        for cheap in 0..=2 {
+            let out = apply(
+                vec![line("a", 1000, cheap), line("b", 5000, 2)],
+                rule.clone(),
+            )
+            .unwrap();
+            assert_eq!(out["totalDiscountCents"], 6000);
+            assert_eq!(
+                out["allocations"],
+                json!([{"lineId":"b","discountCents":6000}])
+            );
+        }
+        let out = apply(vec![line("a", 1000, 2), line("b", 5000, 1)], rule.clone()).unwrap();
+        assert_eq!(out["totalDiscountCents"], 2000);
+        assert_eq!(
+            out["allocations"],
+            json!([{"lineId":"a","discountCents":333},{"lineId":"b","discountCents":1667}])
+        );
+        let out = apply(vec![line("a", 2000, 2)], rule).unwrap();
+        assert_eq!(out["reason"], "no_savings");
+    }
+
+    #[test]
+    fn each_bundle_rounds_independently_then_merges_shared_lines() {
+        let rule = json!({"type":"bundle","quantity":2,"fixedPriceCents":4000});
+        let lines = vec![
+            line("a", 5000, 1),
+            line("b", 3000, 2),
+            line("c", 1100, 1),
+            line("d", 1000, 2),
+        ];
+        let out = apply(lines, rule).unwrap();
+        assert_eq!(out["totalDiscountCents"], 4100);
+        assert_eq!(
+            out["allocations"],
+            json!([
+                {"lineId":"a","discountCents":2500},
+                {"lineId":"b","discountCents":1573},
+                {"lineId":"c","discountCents":27}
+            ])
+        );
+    }
+
+    #[test]
+    fn bundle_filters_and_cap_limit_the_participating_units() {
+        let rule = json!({"type":"bundle","quantity":2,"fixedPriceCents":100,"maxUsesPerOrder":1,
+            "buyFilter":{"requiredTag":"book"},"getFilter":{"productIds":["p"]}});
+        let mut a = line("a", 200, 6);
+        a["tags"] = json!(["book"]);
+        a["productId"] = json!("p");
+        let mut b = line("b", 500, 2);
+        b["tags"] = json!(["book"]);
+        let mut c = line("c", 600, 2);
+        c["productId"] = json!("p");
+        let out = apply(vec![a, b, c], rule).unwrap();
+        assert_eq!(
+            out["allocations"],
+            json!([{"lineId":"a","discountCents":300}])
+        );
+    }
+
+    #[test]
+    fn bxgy_reserves_buy_units_and_discounts_cheapest_feasible_gets() {
+        let mut rule = json!({"type":"bxgy","buyQuantity":1,"getQuantity":1,"percentOff":100,
+           "buyFilter":{"requiredTag":"book"},"getFilter":{"requiredCollectionId":"sale"}});
+        let mut both = line("both", 10, 2);
+        both["tags"] = json!(["book"]);
+        both["collectionIds"] = json!(["sale"]);
+        let mut get = line("get", 50, 2);
+        get["collectionIds"] = json!(["sale"]);
+        let cart = vec![both, get, line("other", 1, 5)];
+        let out = apply(cart.clone(), rule.clone()).unwrap();
+        assert_eq!(
+            out["allocations"],
+            json!([{"lineId":"get","discountCents":100}])
+        );
+        rule["maxUsesPerOrder"] = json!(1);
+        let out = apply(cart.clone(), rule.clone()).unwrap();
+        assert_eq!(
+            out["allocations"],
+            json!([{"lineId":"both","discountCents":10}])
+        );
+        rule["maxUsesPerOrder"] = json!(-1);
+        assert!(apply(cart, rule).is_err());
+    }
+
+    #[test]
+    fn currencies_must_be_non_blank_and_ignore_ascii_case() {
+        for (currency, code) in [("USD", "usd"), (" ", " "), ("USD", ""), ("", "USD")] {
+            let result = evaluate_discounts(
+                json!({"cart":{"currencyCode":currency,"lines":[line("a",200,2)]},
+                "discount":{"type":"bundle","quantity":2,"fixedPriceCents":100,"currencyCode":code}}),
+            );
+            if code == "usd" {
+                assert_eq!(result.unwrap()["totalDiscountCents"], 300);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn gifts_require_a_purchase_and_respect_exclusions_and_line_order() {
+        let rule = json!({"type":"free_gwp","thresholdCents":0,"excludedTag":"skip","gift":{"variantId":"gift","quantity":2}});
+        let empty = apply(vec![], rule.clone()).unwrap();
+        assert_eq!(empty["reason"], "threshold_not_met");
+        assert_eq!(empty["autoAddGifts"], json!([]));
+        let paid = line("paid", 1, 1);
+        let free = apply(vec![paid.clone(), line("gift", 0, 2)], rule.clone()).unwrap();
+        assert_eq!(free["reason"], "no_savings");
+        assert_eq!(free["autoAddGifts"], json!([]));
+        let mut a = line("a", 20, 1);
+        a["variantId"] = json!("gift");
+        let mut skipped = line("z", 1, 1);
+        skipped["variantId"] = json!("gift");
+        skipped["tags"] = json!(["skip"]);
+        let out = apply(vec![paid, a, skipped, line("gift", 10, 1)], rule).unwrap();
+        assert_eq!(
+            out["allocations"],
+            json!([{"lineId":"a","discountCents":20},{"lineId":"gift","discountCents":10}])
+        );
+    }
+
+    #[test]
+    fn currency_tag_and_collection_filtering() {
+        let mut discount = json!({"type":"bundle","quantity":2,"fixedPriceCents":80,"excludedTag":"clearance","requiredCollectionId":"spring"});
+        let mut a = line("a", 100, 2);
+        assert_eq!(
+            apply(vec![a.clone()], discount.clone()).unwrap()["reason"],
+            "required_collection_missing"
+        );
+        let empty = apply(
+            vec![],
+            json!({"type":"bundle","quantity":2,"fixedPriceCents":80,"excludedTag":"clearance"}),
+        )
+        .unwrap();
+        assert_eq!(empty["reason"], "threshold_not_met");
+        a["collectionIds"] = json!(["spring"]);
+        a["tags"] = json!(["clearance"]);
+        assert_eq!(
+            apply(vec![a], discount.clone()).unwrap()["reason"],
+            "excluded_by_tag"
+        );
+        discount["currencyCode"] = json!("EUR");
+        let out = evaluate_discounts(
+            json!({"cart":{"currencyCode":"USD","lines":[]},"discount":discount}),
+        )
+        .unwrap();
+        assert_eq!(out["reason"], "currency_mismatch");
+    }
+
+    #[test]
+    fn gift_never_funds_itself_and_only_missing_units_are_requested() {
+        let rule = json!({"type":"free_gwp","thresholdCents":300,"requiredTag":"book",
+            "gift":{"variantId":"gift","quantity":2,"customAttributes":[{"key":"gift","value":"yes"}]}});
+        let mut a = line("a", 299, 1);
+        a["tags"] = json!(["book"]);
+        let mut gift = line("gift", 200, 1);
+        gift["tags"] = json!(["book"]);
+        assert_eq!(
+            apply(vec![a.clone(), gift.clone()], rule.clone()).unwrap()["reason"],
+            "threshold_not_met"
+        );
+        a["quantity"] = json!(2);
+        let absent = apply(vec![a.clone()], rule.clone()).unwrap();
+        assert_eq!(absent["autoAddGifts"], json!([rule["gift"]]));
+        assert_eq!(absent["totalDiscountCents"], 0);
+        gift["tags"] = json!([]);
+        let partial = apply(vec![a.clone(), gift.clone()], rule.clone()).unwrap();
+        assert_eq!(partial["autoAddGifts"][0]["quantity"], 1);
+        assert_eq!(
+            partial["allocations"],
+            json!([{"lineId":"gift","discountCents":200}])
+        );
+        gift["quantity"] = json!(3);
+        let done = apply(vec![gift, a], rule).unwrap();
+        assert_eq!(done["autoAddGifts"], json!([]));
+        assert_eq!(done["totalDiscountCents"], 400);
+    }
+
+    #[test]
+    fn invalid_money_quantities_and_ambiguous_rules_fail_closed() {
+        let rule = json!({"type":"bundle","quantity":2,"fixedPriceCents":1});
+        for bad in [
+            line("a", -1, 1),
+            line("a", 1, -1),
+            line("a", i64::MAX, 2),
+            line("", 1, 1),
+        ] {
+            assert!(apply(vec![bad], rule.clone()).is_err());
+        }
+        let a = line("a", 1, 1);
+        assert!(apply(vec![a.clone(), a.clone()], rule).is_err());
+        for bad in [
+            json!({"type":"bundle","quantity":0,"fixedPriceCents":1}),
+            json!({"type":"bundle","quantity":-1,"fixedPriceCents":1,"requiredTag":"missing"}),
+            json!({"type":"bxgy","buyQuantity":1,"getQuantity":1,"percentOff":110}),
+            json!({"type":"free_gwp","thresholdCents":0,"gift":{"variantId":"b","quantity":-1}}),
+            json!({"type":"tiered_spend","tiers":[{"thresholdCents":0,"fixedCentsOff":1,"percentOff":1}]}),
+        ] {
+            assert!(apply(vec![a.clone()], bad).is_err());
+        }
+    }
+
+    #[test]
+    fn every_cent_reconciles_and_each_line_is_capped() {
+        for a in 0..13 {
+            for b in 0..13 {
+                for percent in [0, 1, 15, 50, 75, 99, 100] {
+                    let discount = json!({"type":"tiered_spend","tiers":[{"thresholdCents":0,"percentOff":percent}]});
+                    let out = apply(vec![line("a", a, 1), line("b", b, 2)], discount).unwrap();
+                    let mut sum = 0;
+                    for allocation in out["allocations"].as_array().unwrap() {
+                        let amount = allocation["discountCents"].as_i64().unwrap();
+                        assert!(
+                            amount > 0
+                                && amount
+                                    <= if allocation["lineId"] == "a" {
+                                        a
+                                    } else {
+                                        2 * b
+                                    }
+                        );
+                        sum += amount;
+                    }
+                    assert_eq!(out["totalDiscountCents"], sum);
+                    assert_eq!(
+                        sum,
+                        ((a + 2 * b) as f64 * percent as f64 / 100.0).round() as i64
+                    );
+                }
+            }
+        }
+    }
+}
