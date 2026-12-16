@@ -177,4 +177,16 @@ describe("convert-profile.json schema, canonicalization & diff", () => {
       "surveys:srv_hdyhau:update",
     ]);
   });
+
+  it("rejects landing pages referencing an experiment on a non-landing-page surface", () => {
+    const invalid = makeSampleProfile();
+    invalid.landingPages[0]!.experimentKey = invalid.experiments[0]!.key;
+    const result = parseConvertProfile(invalid);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.some((e) => e.includes('non-landing-page surface "thank_you"'))).toBe(
+        true,
+      );
+    }
+  });
 });

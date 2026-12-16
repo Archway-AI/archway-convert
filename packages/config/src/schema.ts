@@ -950,12 +950,21 @@ export const ConvertProfileSchema = z
           message: `landing page "${page.key}" references unknown ruleset "${page.rulesetKey}"`,
         });
       }
-      if (page.experimentKey !== undefined && !experimentKeys.has(page.experimentKey)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["landingPages", i, "experimentKey"],
-          message: `landing page "${page.key}" references unknown experiment "${page.experimentKey}"`,
-        });
+      if (page.experimentKey !== undefined) {
+        const exp = profile.experiments.find((e) => e.key === page.experimentKey);
+        if (exp === undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["landingPages", i, "experimentKey"],
+            message: `landing page "${page.key}" references unknown experiment "${page.experimentKey}"`,
+          });
+        } else if (exp.surface !== "landing_page") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["landingPages", i, "experimentKey"],
+            message: `landing page "${page.key}" references experiment "${page.experimentKey}" on non-landing-page surface "${exp.surface}"`,
+          });
+        }
       }
     }
   });

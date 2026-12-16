@@ -1,0 +1,266 @@
+import type { LineAttribute } from "@archwayai/convert-rules-engine";
+import { z } from "zod";
+
+export interface OfferBinding {
+  readonly slotKey: string;
+  readonly variantId: string;
+  readonly sellingPlanId?: string | undefined;
+  readonly badge?: string | undefined;
+  readonly customAttributes?: readonly LineAttribute[] | undefined;
+}
+
+const money = z.object({ amount: z.string(), currencyCode: z.string().regex(/^[A-Z]{3}$/) });
+const prices = z.object({ price: money, compareAtPrice: money.nullish() });
+const variantSchema = prices.extend({
+  id: z.string().min(1),
+  title: z.string(),
+  availableForSale: z.boolean(),
+  image: z.object({ url: z.string(), altText: z.string().nullable() }).nullish(),
+  product: z.object({
+    id: z.string(),
+    handle: z.string(),
+    title: z.string(),
+    tags: z.array(z.string()),
+    requiresSellingPlan: z.boolean().optional(),
+  }),
+  sellingPlanAllocations: z
+    .object({
+      pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }).optional(),
+      nodes: z.array(
+        z.object({ sellingPlan: z.object({ id: z.string() }), priceAdjustments: z.array(prices) }),
+      ),
+    })
+    .optional(),
+});
+export type StorefrontVariant = z.infer<typeof variantSchema>;
+
+export interface HydratedOffer extends OfferBinding {
+  readonly title: string;
+  readonly availableForSale: true;
+  readonly priceCents: number;
+  readonly compareAtPriceCents: number | null;
+  readonly currencyCode: string;
+  readonly product: StorefrontVariant["product"];
+  readonly image: NonNullable<StorefrontVariant["image"]> | null;
+}
+
+export interface StorefrontOfferResolver {
+  resolve(
+    bindings: readonly OfferBinding[],
+    signal?: AbortSignal | undefined,
+  ): Promise<HydratedOffer[]>;
+}
+
+const digitsByCurrency = new Map<string, number>();
+
+function currencyDigits(currency: string): number {
+  const cached = digitsByCurrency.get(currency);
+  if (cached !== undefined) return cached;
+  const digits = new Intl.NumberFormat("en", {
+    style: "currency",
+    currency,
+  }).resolvedOptions().maximumFractionDigits;
+  if (digits === undefined) throw new RangeError("Missing currency precision");
+  digitsByCurrency.set(currency, digits);
+  return digits;
+}
+
+function minorUnits(amount: string, digits: number): number {
+  const [whole = "", fraction = ""] = amount.split(".");
+  if (!/^\d+(?:\.\d+)?$/.test(amount) || /[1-9]/.test(fraction.slice(digits)))
+    throw new RangeError("Invalid Storefront minor units");
+  const value = Number(whole + fraction.slice(0, digits).padEnd(digits, "0"));
+  if (!Number.isSafeInteger(value))
+    throw new RangeError("Storefront price exceeds safe integer range");
+  return value;
+}
+
+function hydrate(
+  bindings: readonly OfferBinding[],
+  variants: readonly StorefrontVariant[],
+): HydratedOffer[] {
+  const byId = new Map(variants.map((v) => [v.id, v]));
+  const offers: HydratedOffer[] = [];
+  for (const binding of bindings) {
+    const variant = byId.get(binding.variantId);
+    if (!variant?.availableForSale) continue;
+    if (!binding.sellingPlanId && variant.product.requiresSellingPlan) continue;
+    const selected = binding.sellingPlanId
+      ? variant.sellingPlanAllocations?.nodes.find(
+          (a) => a.sellingPlan.id === binding.sellingPlanId,
+        )?.priceAdjustments[0]
+      : variant;
+    if (!selected) continue;
+    const { price, compareAtPrice } = selected;
+    const { currencyCode } = price;
+    if (compareAtPrice && compareAtPrice.currencyCode !== currencyCode)
+      throw new RangeError("Inconsistent Storefront currencies");
+    const digits = currencyDigits(currencyCode);
+    offers.push({
+      ...binding,
+      title: variant.title,
+      availableForSale: true,
+      product: variant.product,
+      image: variant.image ?? null,
+      currencyCode,
+      priceCents: minorUnits(price.amount, digits),
+      compareAtPriceCents: compareAtPrice ? minorUnits(compareAtPrice.amount, digits) : null,
+    });
+  }
+  return offers;
+}
+
+export function createMemoryStorefrontResolver(
+  variants: readonly StorefrontVariant[],
+): StorefrontOfferResolver {
+  return {
+    async resolve(bindings, signal) {
+      signal?.throwIfAborted();
+      return hydrate(bindings, z.array(variantSchema).parse(variants));
+    },
+  };
+}
+
+const query = `query LandingPageOffers($variantIds: [ID!]!, $after: String, $includeSellingPlans: Boolean!) {
+ nodes(ids: $variantIds) {
+  __typename
+  ... on ProductVariant {
+   id title availableForSale
+   price { amount currencyCode }
+   compareAtPrice { amount currencyCode }
+   image { url altText }
+   product { id handle title tags requiresSellingPlan }
+   sellingPlanAllocations(first: 50, after: $after) @include(if: $includeSellingPlans) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+     sellingPlan { id }
+     priceAdjustments {
+      price { amount currencyCode }
+      compareAtPrice { amount currencyCode }
+     }
+    }
+   }
+  }
+ }
+}`;
+
+const envelopeSchema = z.object({
+  errors: z.array(z.object({ message: z.string() })).optional(),
+  data: z.unknown().optional(),
+});
+const dataSchema = z.object({
+  nodes: z.array(
+    z
+      .looseObject({ __typename: z.unknown().optional(), availableForSale: z.unknown().optional() })
+      .nullable(),
+  ),
+});
+
+export class StorefrontGraphqlError extends Error {
+  override name = "StorefrontGraphqlError";
+}
+
+export interface StorefrontResolverOptions {
+  origin: string;
+  headers?: Readonly<Record<string, string>> | undefined;
+  fetch?: typeof fetch | undefined;
+  timeoutMs?: number | undefined;
+  maxSellingPlanPages?: number | undefined;
+}
+
+export function createStorefrontResolver(
+  options: StorefrontResolverOptions,
+): StorefrontOfferResolver {
+  const { timeoutMs = 5_000, maxSellingPlanPages = 10 } = options;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
+    throw new RangeError("Expected finite positive timeoutMs");
+  if (!Number.isInteger(maxSellingPlanPages) || maxSellingPlanPages <= 0)
+    throw new RangeError("Expected positive integer maxSellingPlanPages");
+  const endpoint = new URL("/api/2026-10/graphql.json", options.origin);
+  const request = options.fetch ?? fetch;
+  const headers = new Headers(options.headers);
+  headers.set("Content-Type", "application/json");
+
+  async function fetchVariants(
+    variantIds: string[],
+    includeSellingPlans: boolean,
+    signal?: AbortSignal,
+    after?: string,
+  ) {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const response = await request(endpoint, {
+      method: "POST",
+      headers,
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      body: JSON.stringify({ query, variables: { variantIds, after, includeSellingPlans } }),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Storefront HTTP ${response.status}`);
+    }
+    const { errors, data } = envelopeSchema.parse(await response.json());
+    if (errors?.length)
+      throw new StorefrontGraphqlError(
+        `Storefront GraphQL errors: ${errors.map((e) => e.message).join("; ")}`,
+      );
+    return dataSchema.parse(data).nodes.map((node) => {
+      if (node?.["__typename"] !== "ProductVariant" || node.availableForSale === false) return null;
+      return variantSchema.parse(node);
+    });
+  }
+
+  async function loadPlans(
+    variant: StorefrontVariant,
+    plans: ReadonlySet<string>,
+    signal?: AbortSignal,
+  ): Promise<StorefrontVariant | null> {
+    let page = variant.sellingPlanAllocations;
+    if (!page?.pageInfo?.hasNextPage) return variant;
+    const pending = new Set(plans);
+    const nodes: typeof page.nodes = [];
+    const seen = new Set<string>();
+    while (true) {
+      nodes.push(...page.nodes);
+      for (const node of page.nodes) pending.delete(node.sellingPlan.id);
+      if (!pending.size || !page.pageInfo?.hasNextPage) break;
+      if (seen.size + 1 >= maxSellingPlanPages) throw new Error("Selling plan page limit exceeded");
+      const cursor = page.pageInfo.endCursor;
+      if (!cursor || seen.has(cursor)) throw new Error("Invalid selling plan cursor");
+      seen.add(cursor);
+      const [next] = await fetchVariants([variant.id], true, signal, cursor);
+      if (next === null) return null;
+      if (next?.id !== variant.id || !next.sellingPlanAllocations?.pageInfo)
+        throw new Error("Inconsistent selling plan page");
+      page = next.sellingPlanAllocations;
+    }
+    return { ...variant, sellingPlanAllocations: { nodes, pageInfo: page.pageInfo } };
+  }
+
+  return {
+    async resolve(bindings, signal) {
+      const plansById = new Map<string, Set<string>>();
+      for (const { variantId, sellingPlanId } of bindings) {
+        const plans = plansById.get(variantId) ?? new Set<string>();
+        if (sellingPlanId) plans.add(sellingPlanId);
+        plansById.set(variantId, plans);
+      }
+      const ids = [...plansById.keys()];
+      const variants: StorefrontVariant[] = [];
+      for (let i = 0; i < ids.length; i += 250) {
+        const batch = ids.slice(i, i + 250);
+        const nodes = await fetchVariants(
+          batch,
+          batch.some((id) => plansById.get(id)?.size),
+          signal,
+        );
+        for (const variant of nodes) {
+          if (!variant) continue;
+          const plans = plansById.get(variant.id);
+          const resolved = plans?.size ? await loadPlans(variant, plans, signal) : variant;
+          if (resolved) variants.push(resolved);
+        }
+      }
+      return hydrate(bindings, variants);
+    },
+  };
+}
