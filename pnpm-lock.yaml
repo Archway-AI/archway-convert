@@ -24,6 +24,46 @@ importers:
         specifier: 5.0.5
         version: 5.0.5(@types/node@24.19.2)(vite@8.4.4(@types/node@24.19.2))
 
+  apps/api:
+    dependencies:
+      '@archwayai/convert-config':
+        specifier: workspace:^
+        version: link:../../packages/config
+      '@archwayai/convert-db':
+        specifier: workspace:^
+        version: link:../../packages/db
+      '@archwayai/convert-host':
+        specifier: workspace:^
+        version: link:../../packages/host
+      '@archwayai/convert-rules-engine':
+        specifier: workspace:^
+        version: link:../../packages/rules-engine
+      '@hono/node-server':
+        specifier: 2.1.13
+        version: 2.1.13(hono@5.0.3)
+      hono:
+        specifier: 5.0.3
+        version: 5.0.3
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+      zod:
+        specifier: 4.6.6
+        version: 4.6.6
+    devDependencies:
+      '@types/node':
+        specifier: 24.19.2
+        version: 24.19.2
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 5.0.5
+        version: 5.0.5(@types/node@24.19.2)(vite@8.4.4(@types/node@24.19.2))
+
   packages/config:
     dependencies:
       '@archwayai/convert-db':
@@ -71,6 +111,43 @@ importers:
         specifier: 5.0.5
         version: 5.0.5(@types/node@24.19.2)(vite@8.4.4(@types/node@24.19.2))
 
+  packages/host:
+    dependencies:
+      '@archwayai/convert-config':
+        specifier: workspace:^
+        version: link:../config
+      '@archwayai/convert-db':
+        specifier: workspace:^
+        version: link:../db
+      '@archwayai/convert-rules-engine':
+        specifier: workspace:^
+        version: link:../rules-engine
+      '@archwayai/host-kit':
+        specifier: 0.1.0
+        version: 0.1.0
+      '@archwayai/workflow-kit':
+        specifier: 0.1.0
+        version: 0.1.0
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+      zod:
+        specifier: 4.6.6
+        version: 4.6.6
+    devDependencies:
+      '@types/node':
+        specifier: 24.19.2
+        version: 24.19.2
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 5.0.5
+        version: 5.0.5(@types/node@24.19.2)(vite@8.4.4(@types/node@24.19.2))
+
   packages/rules-engine:
     devDependencies:
       '@types/node':
@@ -84,6 +161,20 @@ importers:
         version: 5.0.5(@types/node@24.19.2)(vite@8.4.4(@types/node@24.19.2))
 
 packages:
+
+  '@archwayai/host-kit@0.1.0':
+    resolution: {integrity: sha512-FrcNcP2eCdbi3f8V2pd7MricB4K2jfZJn/y7Tj7KPjzC8+SpOEibj/0hZORiBqN20adQ8+f8Ib38j2U6uyiFhQ==}
+    engines: {node: '>=24.11.0'}
+
+  '@archwayai/workflow-kit@0.1.0':
+    resolution: {integrity: sha512-M42SvRI7wMx2x1+KATXHCGN8DZvRclAhDEr62CNfne7W4W/LaQAlfCB3CmRb3ZW+EtcZmLr9d0RXWDTQ0d91tQ==}
+    engines: {node: '>=24.11.0'}
+
+  '@hono/node-server@2.1.13':
+    resolution: {integrity: sha512-/GunSCimhJKMmv3jREzs5qk1DlWxjETtyxlqsQBSEsG7LUUeVpD2VEwrDsCqU4jdedRodnhJpOHW/64iugnQiw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      hono: ^4 || ^5.0.0-0
 
   '@jridgewell/resolve-uri@3.1.3':
     resolution: {integrity: sha512-lhTtjtoEArWBjismtfS761S9Hlyn+nIZqOZVYoZ1Xn82PMNMVnk+jj/NhC4fAXGTs7ydONcJiR5vyQBTMDu27g==}
@@ -324,6 +415,19 @@ packages:
   '@rolldown/pluginutils@1.1.2':
     resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
 
+  '@shopify/admin-api-client@2.0.1':
+    resolution: {integrity: sha512-s9Ysgq5we9QI5XYFkOxLX2Sj6F1I/S+f/PDC7WolaELzDhyjvFgR5d68JQDpgrGc8a8uvwzS/OuiXvybUU6sXw==}
+
+  '@shopify/graphql-client@2.0.1':
+    resolution: {integrity: sha512-rMWnql45haEQdVnz62azY6yKt67W2jNgyuYLb6cJc6GuQzEp3LNgIUuQRuroGrF0rklt/ZxqPWS2g013ci3lWQ==}
+
+  '@shopify/shopify-api@15.1.4':
+    resolution: {integrity: sha512-fAxD6KX5FnjjxtBx3NswNCtl3Sk4DjweNVUb014ShYkCYcEuJX7XSd4MEXz0iObrec8zSWFsvMuTlyV0EZmbww==}
+    engines: {node: '>=22.0.0'}
+
+  '@shopify/storefront-api-client@2.0.1':
+    resolution: {integrity: sha512-GsEb5L3y8ffqWHr7LPyrs8tFtfZJPlyC1kS3YClGQXX1eWS3HqWysvMwnEiXbYwCA0pUkthvAcqLZj/xXx3wCQ==}
+
   '@types/chai@5.2.3':
     resolution: {integrity: sha512-Mw558oeA9fFbv65/y4mHtXDs9bPnFMZAL/jxdPFUpOHHIXX91mcgEHbS5Lahr+pwZFR8A7GQleRWeI6cGFC2UA==}
 
@@ -361,6 +465,9 @@ packages:
     resolution: {integrity: sha512-XWAtwJ6OHO+tj0EKCs0Y2UamnyOxseZWltU4x2U2wh8g4AigdjwvtUjvLP2tqkA/avxHEtzxNaqGq/YGNwckKg==}
     engines: {node: '>=18'}
 
+  compare-versions@6.1.1:
+    resolution: {integrity: sha512-4hm4VPpIecmlg59CHXnRDnqGplJFrbLG4aFEl5vl6cK1u76ws3LLvX7ikFnTDl5vo39sjWD6AaDPYodJp/NNHg==}
+
   detect-libc@2.1.2:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
@@ -388,6 +495,17 @@ packages:
     resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
     os: [darwin]
+
+  hono@5.0.3:
+    resolution: {integrity: sha512-2xMH6gh8+aX9cAOtx+IflNZIwEHP5tvs7ENACWW07kyAIAdSqKl3XkfcTvZLfIgmAuPvhOSVcCW6toMOMpHANw==}
+    engines: {node: '>=22.12.0'}
+
+  isbot@5.2.6:
+    resolution: {integrity: sha512-o2QvNgpEkbUBUiFaQ0rJyFV4ZArNNFalAFqbK0fKMLAs4icBnDYZQGpwF1jg4IkwlTE6DVcFSJBg9SnXS4fNWw==}
+    engines: {node: '>=18'}
+
+  jose@5.10.0:
+    resolution: {integrity: sha512-s+3Al/p9g32Iq+oqXxkW//7jk2Vig6FF1CFqzVXoTUXt2qz89YWbL+OwS17NFYEvxC35n0FKeGO2LGYSxeM2Gg==}
 
   lightningcss-android-arm64@1.33.0:
     resolution: {integrity: sha512-gEpRTalKdosp4Bb8qWtc2iOgE5SeIHlpS1up9bFq2wAyYhl1UdTObYiHe98zEM9SQvSoqQZ1IQD0JNpg3Ml5pg==}
@@ -462,6 +580,9 @@ packages:
   lightningcss@1.33.0:
     resolution: {integrity: sha512-WkUDrojuJs0xkgGf2udWxa3yGBRxPtxUkB79i6aCZLRgc7PM8fZe9TosfPDcvEpQZbuFASnHYmRLBLUbmLOIIA==}
     engines: {node: '>= 12.0.0'}
+
+  lossless-json@4.3.4:
+    resolution: {integrity: sha512-zfmBtt+IgL7aiem9qNhAmW8/kZOVzA0Y219UNj/FN7p21hQ4ZOghT4y9FzxQAm/64e4wi4jR7lBXUXy2IrjaMA==}
 
   magic-string@1.5.0:
     resolution: {integrity: sha512-BwC5l3uC6a3G0/UsDKnicfm5ZMaXbvHxwxqMuAlJ4mhdEMgkYA/+1MhKTXEbhFYfbXfiaBUHHnf0Ye0r7mTXaw==}
@@ -588,6 +709,9 @@ packages:
     resolution: {integrity: sha512-wXR/dYpcqKmfWpEdZjiKJOwCNFndD0DMnrW/cYjVGttEkBfVgcLFHoNrlj47mjOVic9yyNu65alsgF4NQyTa2g==}
     engines: {node: '>=12.0.0'}
 
+  tslib@2.9.1:
+    resolution: {integrity: sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==}
+
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
     engines: {node: '>=14.17'}
@@ -693,6 +817,18 @@ packages:
     resolution: {integrity: sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA==}
 
 snapshots:
+
+  '@archwayai/host-kit@0.1.0':
+    dependencies:
+      '@shopify/shopify-api': 15.1.4
+
+  '@archwayai/workflow-kit@0.1.0':
+    dependencies:
+      '@archwayai/host-kit': 0.1.0
+
+  '@hono/node-server@2.1.13(hono@5.0.3)':
+    dependencies:
+      hono: 5.0.3
 
   '@jridgewell/resolve-uri@3.1.3': {}
 
@@ -814,6 +950,27 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.2': {}
 
+  '@shopify/admin-api-client@2.0.1':
+    dependencies:
+      '@shopify/graphql-client': 2.0.1
+
+  '@shopify/graphql-client@2.0.1': {}
+
+  '@shopify/shopify-api@15.1.4':
+    dependencies:
+      '@shopify/admin-api-client': 2.0.1
+      '@shopify/graphql-client': 2.0.1
+      '@shopify/storefront-api-client': 2.0.1
+      compare-versions: 6.1.1
+      isbot: 5.2.6
+      jose: 5.10.0
+      lossless-json: 4.3.4
+      tslib: 2.9.1
+
+  '@shopify/storefront-api-client@2.0.1':
+    dependencies:
+      '@shopify/graphql-client': 2.0.1
+
   '@types/chai@5.2.3':
     dependencies:
       '@types/deep-eql': 4.0.2
@@ -848,6 +1005,8 @@ snapshots:
 
   chai@6.3.0: {}
 
+  compare-versions@6.1.1: {}
+
   detect-libc@2.1.2: {}
 
   es-module-lexer@2.3.2: {}
@@ -864,6 +1023,12 @@ snapshots:
 
   fsevents@2.3.3:
     optional: true
+
+  hono@5.0.3: {}
+
+  isbot@5.2.6: {}
+
+  jose@5.10.0: {}
 
   lightningcss-android-arm64@1.33.0:
     optional: true
@@ -913,6 +1078,8 @@ snapshots:
       lightningcss-linux-x64-musl: 1.33.0
       lightningcss-win32-arm64-msvc: 1.33.0
       lightningcss-win32-x64-msvc: 1.33.0
+
+  lossless-json@4.3.4: {}
 
   magic-string@1.5.0:
     dependencies:
@@ -1040,6 +1207,8 @@ snapshots:
     dependencies:
       fdir: 6.5.0(picomatch@4.0.7)
       picomatch: 4.0.7
+
+  tslib@2.9.1: {}
 
   typescript@5.9.3: {}
 

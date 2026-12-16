@@ -1,0 +1,45 @@
+{
+  "name": "@archwayai/convert-api",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "author": "Archway AI",
+  "description": "Thin Hono HTTP API for Archway Convert checkout blocks, surveys, and config-as-code",
+  "type": "module",
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@archwayai/convert-config": "workspace:^",
+    "@archwayai/convert-db": "workspace:^",
+    "@archwayai/convert-host": "workspace:^",
+    "@archwayai/convert-rules-engine": "workspace:^",
+    "@hono/node-server": "2.1.13",
+    "hono": "5.0.3",
+    "pg": "8.23.1",
+    "zod": "4.6.6"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/pg": "8.23.1",
+    "typescript": "5.9.3",
+    "vitest": "5.0.5"
+  }
+}

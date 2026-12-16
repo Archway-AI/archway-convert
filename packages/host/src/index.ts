@@ -1,0 +1,66 @@
+export {
+  CONVERT_EVENT_NAMES,
+  CONVERT_SOURCE_APP,
+  createConvertEvent,
+  type ArchwayEventV1,
+  type ConvertEventName,
+  type CreateConvertEventInput,
+  type EventProperties,
+  type EventPropertyValue,
+} from "./events.ts";
+export { hashCartToken } from "./hashing.ts";
+export {
+  createHostKitPort,
+  HostPortError,
+  type AdminGraphql,
+  type CatalogVariant,
+  type ConvertHostPort,
+  type HostFailureReason,
+  type HostKitPortDeps,
+  type MetafieldType,
+  type MetafieldWriteOutcome,
+  type OrderMetafieldWrite,
+  type OrderOwnership,
+  type TenantGrant,
+} from "./host-port.ts";
+export { normalizeOrderId } from "./order-id.ts";
+export {
+  applyOrderToCopurchase,
+  distinctOrderItems,
+  lockTenantCopurchase,
+  rebuildCopurchaseMatrix,
+  refreshCopurchaseMetrics,
+  type ProductVariantRef,
+} from "./copurchase.ts";
+export { recordExposure, type ExposureRecord } from "./exposures.ts";
+export { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift, type LiftKey } from "./lift.ts";
+export {
+  CHECKOUT_EXPERIMENTS_ATTRIBUTE,
+  consumeOrderCreated,
+  createOrdersCreateTopicHandler,
+  OrderOwnershipUnavailableError,
+  OrderPayloadError,
+  parseOrderWebhook,
+  UnknownConvertTenantError,
+  type OrderConsumeResult,
+  type OrderCreated,
+  type OrderLine,
+  type OrdersConsumerDeps,
+  type OrdersCreateTopicDeps,
+} from "./orders-consumer.ts";
+export {
+  CONVERT_WORKFLOW_NAMES,
+  ensureWorkflowSchema,
+  registerConvertWorkflows,
+  startExportSurveyResponses,
+  startRebuildCopurchaseMatrix,
+  startRollupExperimentLiftDaily,
+  type ConvertWorkflowDeps,
+  type ExportSurveyResponsesInput,
+  type RebuildCopurchaseMatrixInput,
+  type RollupExperimentLiftDailyInput,
+  type SurveyExportRow,
+  type SurveyExportSink,
+} from "./workflows.ts";
+// The host-kit secret wrapper, so callers configure this package without importing host-kit themselves.
+export { Secret } from "@archwayai/host-kit";

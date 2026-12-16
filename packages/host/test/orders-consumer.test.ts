@@ -1,0 +1,789 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { withTenantTransaction } from "@archwayai/convert-db";
+import { computeExposureHash } from "@archwayai/convert-rules-engine";
+import { createWebhookReceiver, Secret } from "@archwayai/host-kit";
+import { createFakeWorld } from "@archwayai/host-kit/testing";
+import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
+import {
+  consumeOrderCreated,
+  createOrdersCreateTopicHandler,
+  hashCartToken,
+  OrderPayloadError,
+  parseOrderWebhook,
+  recordExposure,
+  type OrderCreated,
+} from "../src/index.ts";
+import { createInMemoryHostPort } from "../src/testing.ts";
+import { provisionPilotTenant } from "./support/pg.ts";
+
+const SUBJECT_KEY = new Secret("subject-hash-key-for-tests-0123456789");
+const EXPERIMENT = "exp_thank_you_monetize_v1";
+const P = (n: string): string => `gid://shopify/Product/${n}`;
+const V = (n: string): string => `gid://shopify/ProductVariant/${n}`;
+const NOW = new Date();
+const TODAY = NOW.toISOString().slice(0, 10);
+
+function order(partial: Partial<OrderCreated> & Pick<OrderCreated, "orderId">): OrderCreated {
+  return {
+    cartToken: undefined,
+    subtotalCents: 5000,
+    currencyCode: "USD",
+    orderedAt: NOW,
+    lines: [],
+    checkoutExperiments: {},
+    ...partial,
+  };
+}
+
+interface EdgeRow {
+  source_product_id: string;
+  target_product_id: string;
+  target_variant_id: string;
+  cooccurrence_count: number;
+  support: number;
+  confidence: number;
+  lift: number;
+}
+
+async function readEdges(db: TestDb, tenantId: string): Promise<EdgeRow[]> {
+  return withTenantTransaction(db.pool, tenantId, async (client) => {
+    const res = await client.query<EdgeRow>(
+      `select source_product_id, target_product_id, target_variant_id, cooccurrence_count,
+              support, confidence, lift
+       from convert.copurchase_edges
+       order by source_product_id, target_variant_id`,
+    );
+    return res.rows;
+  });
+}
+
+async function exposeCart(
+  db: TestDb,
+  tenantId: string,
+  cartToken: string,
+  variantKey: string,
+  isHoldout: boolean,
+): Promise<void> {
+  await withTenantTransaction(db.pool, tenantId, async (client) => {
+    await recordExposure(client, tenantId, {
+      experimentKey: EXPERIMENT,
+      experimentId: null,
+      variantKey,
+      isHoldout,
+      exposureHash: computeExposureHash(SUBJECT_KEY.reveal(), tenantId, EXPERIMENT, cartToken),
+      cartTokenHash: hashCartToken(SUBJECT_KEY, tenantId, cartToken),
+      orderId: null,
+      surface: "thank_you",
+      slot: "thank_you_after_details",
+      currencyCode: "USD",
+      subtotalCents: 4000,
+    });
+  });
+}
+
+describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
+  let db: TestDb;
+  let tenantA: string;
+  let tenantB: string;
+  const hostPort = createInMemoryHostPort();
+  const deps = (): Parameters<typeof consumeOrderCreated>[0] => ({
+    pool: db.pool,
+    hostPort,
+    subjectHashKey: SUBJECT_KEY,
+  });
+
+  beforeAll(async () => {
+    db = await createTestDb();
+    tenantA = (await provisionPilotTenant(db.pool, "1001")).tenantId;
+    tenantB = (await provisionPilotTenant(db.pool, "1002")).tenantId;
+  });
+
+  afterAll(async () => {
+    await db.drop();
+  });
+
+  it("builds the co-purchase graph with exact support, confidence, and lift", async () => {
+    const r1 = await consumeOrderCreated(
+      deps(),
+      tenantA,
+      order({
+        orderId: "gid://shopify/Order/1",
+        lines: [
+          { productId: P("A"), variantId: V("a"), quantity: 2 },
+          { productId: P("B"), variantId: V("b"), quantity: 1 },
+          { productId: P("A"), variantId: V("a"), quantity: 1 },
+        ],
+      }),
+    );
+    expect(r1.status).toBe("processed");
+    await consumeOrderCreated(
+      deps(),
+      tenantA,
+      order({
+        orderId: "gid://shopify/Order/2",
+        lines: [
+          { productId: P("A"), variantId: V("a"), quantity: 1 },
+          { productId: P("B"), variantId: V("b2"), quantity: 1 },
+          { productId: P("C"), variantId: V("c"), quantity: 1 },
+        ],
+      }),
+    );
+    await consumeOrderCreated(
+      deps(),
+      tenantA,
+      order({
+        orderId: "gid://shopify/Order/3",
+        lines: [{ productId: P("A"), variantId: V("a"), quantity: 1 }],
+      }),
+    );
+
+    const edges = await readEdges(db, tenantA);
+    const byKey = new Map(edges.map((e) => [`${e.source_product_id}>${e.target_variant_id}`, e]));
+    expect(edges).toHaveLength(7);
+    expect(byKey.get(`${P("B")}>${V("a")}`)).toMatchObject({
+      target_product_id: P("A"),
+      cooccurrence_count: 2,
+      support: 2 / 3,
+      confidence: 1,
+      lift: 1,
+    });
+    // Lift divides by the orders holding the target VARIANT: V(b) and V(b2) each appear in 1 of 3 orders.
+    expect(byKey.get(`${P("A")}>${V("b")}`)).toMatchObject({
+      cooccurrence_count: 1,
+      confidence: 1 / 3,
+      lift: 1,
+    });
+    expect(byKey.get(`${P("C")}>${V("b2")}`)).toMatchObject({
+      cooccurrence_count: 1,
+      support: 1 / 3,
+      confidence: 1,
+      lift: 3,
+    });
+    expect(byKey.has(`${P("A")}>${V("a")}`)).toBe(false);
+
+    await withTenantTransaction(db.pool, tenantA, async (client) => {
+      const counts = await client.query<{ variant_id: string; order_count: string }>(
+        "select variant_id, order_count::text from convert.copurchase_variant_counts order by variant_id",
+      );
+      expect(counts.rows).toEqual([
+        { variant_id: V("a"), order_count: "3" },
+        { variant_id: V("b"), order_count: "1" },
+        { variant_id: V("b2"), order_count: "1" },
+        { variant_id: V("c"), order_count: "1" },
+      ]);
+    });
+  });
+
+  it("treats a duplicate webhook delivery as a no-op", async () => {
+    const before = await readEdges(db, tenantA);
+    const again = await consumeOrderCreated(
+      deps(),
+      tenantA,
+      order({
+        orderId: "gid://shopify/Order/2",
+        lines: [
+          { productId: P("A"), variantId: V("a"), quantity: 1 },
+          { productId: P("C"), variantId: V("c"), quantity: 1 },
+        ],
+      }),
+    );
+    expect(again).toEqual({ status: "duplicate" });
+    expect(await readEdges(db, tenantA)).toEqual(before);
+  });
+
+  it("keeps each tenant's graph and receipts invisible to the other tenant", async () => {
+    expect(await readEdges(db, tenantB)).toEqual([]);
+    const sameOrderInB = await consumeOrderCreated(
+      deps(),
+      tenantB,
+      order({
+        orderId: "gid://shopify/Order/1",
+        lines: [
+          { productId: P("X"), variantId: V("x"), quantity: 1 },
+          { productId: P("Y"), variantId: V("y"), quantity: 1 },
+        ],
+      }),
+    );
+    expect(sameOrderInB.status).toBe("processed");
+    const edgesB = await readEdges(db, tenantB);
+    expect(edgesB.map((e) => e.source_product_id).toSorted()).toEqual([P("X"), P("Y")]);
+    expect((await readEdges(db, tenantA)).some((e) => e.source_product_id === P("X"))).toBe(false);
+
+    await withTenantTransaction(db.pool, tenantB, async (client) => {
+      const receipts = await client.query<{ order_id: string }>(
+        "select order_id from convert.order_receipts",
+      );
+      expect(receipts.rows).toEqual([{ order_id: "gid://shopify/Order/1" }]);
+      const counts = await client.query("select 1 from convert.copurchase_product_counts");
+      expect(counts.rows).toHaveLength(2);
+    });
+  });
+
+  it("attributes server-recorded exposures, rejects untruthful claims, and rolls up lift once", async () => {
+    await exposeCart(db, tenantA, "cart-treated-1", "monetize_upsell", false);
+    await exposeCart(db, tenantA, "cart-treated-2", "monetize_upsell", false);
+    await exposeCart(db, tenantA, "cart-holdout-1", "control", true);
+    await exposeCart(db, tenantA, "cart-holdout-2", "control", true);
+    await exposeCart(db, tenantA, "cart-liar", "control", true);
+
+    const treated = await consumeOrderCreated(
+      deps(),
+      tenantA,
+      order({
+        orderId: "gid://shopify/Order/100",
+        cartToken: "cart-treated-1",
+        subtotalCents: 9000,
+        checkoutExperiments: { [EXPERIMENT]: "monetize_upsell" },
+        lines: [{ productId: P("A"), variantId: V("a"), quantity: 1 }],
+      }),
+    );
+    expect(treated).toMatchObject({ status: "processed", attributed: 1, rejectedClaims: 0 });
+
+    const holdout = await consumeOrderCreated(
+      deps(),
+      tenantA,
+      order({
+        orderId: "gid://shopify/Order/101",
+        cartToken: "cart-holdout-1",
+        subtotalCents: 4000,
+        checkoutExperiments: { [EXPERIMENT]: "control" },
+        lines: [{ productId: P("B"), variantId: V("b"), quantity: 1 }],
+      }),
+    );
+    expect(holdout).toMatchObject({ attributed: 1, rejectedClaims: 0 });
+
+    // The client claims treatment, but the server bucketed this cart into the holdout.
+    const liar = await consumeOrderCreated(
+      deps(),
+      tenantA,
+      order({
+        orderId: "gid://shopify/Order/102",
+        cartToken: "cart-liar",
+        subtotalCents: 100000,
+        checkoutExperiments: { [EXPERIMENT]: "monetize_upsell", exp_unknown: "x" },
+        lines: [{ productId: P("B"), variantId: V("b"), quantity: 1 }],
+      }),
+    );
+    expect(liar).toMatchObject({ attributed: 0, rejectedClaims: 2 });
+
+    // Replay of the treated order must not double count.
+    expect(
+      await consumeOrderCreated(
+        deps(),
+        tenantA,
+        order({
+          orderId: "gid://shopify/Order/100",
+          cartToken: "cart-treated-1",
+          subtotalCents: 9000,
+          checkoutExperiments: { [EXPERIMENT]: "monetize_upsell" },
+        }),
+      ),
+    ).toEqual({ status: "duplicate" });
+
+    await withTenantTransaction(db.pool, tenantA, async (client) => {
+      const exposures = await client.query<{
+        variant_key: string;
+        order_id: string | null;
+        attributed_revenue_cents: string | null;
+        converted: boolean;
+      }>(
+        `select variant_key, order_id, attributed_revenue_cents::text, converted_at is not null as converted
+         from convert.experiment_exposures order by exposed_at, exposure_id`,
+      );
+      const converted = exposures.rows.filter((r) => r.converted);
+      expect(converted).toEqual([
+        {
+          variant_key: "monetize_upsell",
+          order_id: "gid://shopify/Order/100",
+          attributed_revenue_cents: "9000",
+          converted: true,
+        },
+        {
+          variant_key: "control",
+          order_id: "gid://shopify/Order/101",
+          attributed_revenue_cents: "4000",
+          converted: true,
+        },
+      ]);
+
+      const rollups = await client.query<{
+        variant_key: string;
+        surface: string;
+        impressions: string;
+        orders_count: string;
+        attributed_revenue_cents: string;
+        incremental_revenue_cents: string;
+      }>(
+        `select variant_key, surface, impressions::text, orders_count::text,
+                attributed_revenue_cents::text, incremental_revenue_cents::text
+         from convert.events_rollup_daily
+         where experiment_key = $1 and rollup_date = $2
+         order by variant_key`,
+        [EXPERIMENT, TODAY],
+      );
+      // Holdout revenue per impression = 4000 / 3; treatment incremental = 9000 - 2 * 4000 / 3.
+      expect(rollups.rows).toEqual([
+        {
+          variant_key: "control",
+          surface: "thank_you",
+          impressions: "3",
+          orders_count: "1",
+          attributed_revenue_cents: "4000",
+          incremental_revenue_cents: "0",
+        },
+        {
+          variant_key: "monetize_upsell",
+          surface: "thank_you",
+          impressions: "2",
+          orders_count: "1",
+          attributed_revenue_cents: "9000",
+          incremental_revenue_cents: String(Math.round(9000 - (2 * 4000) / 3)),
+        },
+      ]);
+    });
+
+    const attributedEvents = hostPort.events.filter(
+      (e) => e.eventName === "checkout_experiment_attributed",
+    );
+    expect(attributedEvents.map((e) => e.properties)).toEqual([
+      {
+        experimentKey: EXPERIMENT,
+        variantKey: "monetize_upsell",
+        holdout: false,
+        orderId: "gid://shopify/Order/100",
+        attributedRevenueCents: 9000,
+        currencyCode: "USD",
+      },
+      {
+        experimentKey: EXPERIMENT,
+        variantKey: "control",
+        holdout: true,
+        orderId: "gid://shopify/Order/101",
+        attributedRevenueCents: 4000,
+        currencyCode: "USD",
+      },
+    ]);
+    expect(JSON.stringify(hostPort.events)).not.toContain("cart-treated-1");
+  });
+
+  it("applies concurrent deliveries for one tenant without deadlocks or lost counts", async () => {
+    const tenantC = (await provisionPilotTenant(db.pool, "1003")).tenantId;
+    const products = ["K", "L", "M", "N"];
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        consumeOrderCreated(
+          deps(),
+          tenantC,
+          order({
+            orderId: `gid://shopify/Order/c${i}`,
+            lines: [products[i % 4]!, products[(i + 1) % 4]!, products[(i + 2) % 4]!].map((p) => ({
+              productId: P(p),
+              variantId: V(p.toLowerCase()),
+              quantity: 1,
+            })),
+          }),
+        ),
+      ),
+    );
+    expect(results.every((r) => r.status === "processed")).toBe(true);
+    await withTenantTransaction(db.pool, tenantC, async (client) => {
+      const counts = await client.query<{ product_id: string; order_count: number }>(
+        "select product_id, order_count::int as order_count from convert.copurchase_product_counts order by product_id",
+      );
+      expect(counts.rows.map((r) => r.order_count)).toEqual([9, 9, 9, 9]);
+      const total = await client.query<{ total: string }>(
+        "select sum(cooccurrence_count)::text as total from convert.copurchase_edges",
+      );
+      // Each order of three distinct products adds 3 x 2 ordered pairs.
+      expect(total.rows[0]?.total).toBe(String(12 * 6));
+      const support = await client.query<{ bad: string }>(
+        `select count(*)::text as bad from convert.copurchase_edges
+         where abs(support - cooccurrence_count / 12.0) > 1e-9`,
+      );
+      expect(support.rows[0]?.bad).toBe("0");
+    });
+  });
+
+  it("attributes a holdout order without note_attributes through its cart token hash", async () => {
+    const tenantD = (await provisionPilotTenant(db.pool, "1004")).tenantId;
+    await exposeCart(db, tenantD, "cart-express-holdout", "control", true);
+    const result = await consumeOrderCreated(
+      deps(),
+      tenantD,
+      order({
+        orderId: "gid://shopify/Order/400",
+        cartToken: "cart-express-holdout",
+        subtotalCents: 2500,
+        lines: [{ productId: P("A"), variantId: V("a"), quantity: 1 }],
+      }),
+    );
+    expect(result).toMatchObject({ status: "processed", attributed: 1, rejectedClaims: 0 });
+    await withTenantTransaction(db.pool, tenantD, async (client) => {
+      const rollup = await client.query<{ variant_key: string; orders_count: string }>(
+        `select variant_key, orders_count::text from convert.events_rollup_daily
+         where experiment_key = $1`,
+        [EXPERIMENT],
+      );
+      expect(rollup.rows).toEqual([{ variant_key: "control", orders_count: "1" }]);
+    });
+  });
+
+  it("books a conversion on its exposure's UTC cohort date and survives the experiment's deletion", async () => {
+    const tenantE = (await provisionPilotTenant(db.pool, "1005")).tenantId;
+    await exposeCart(db, tenantE, "cart-midnight", "monetize_upsell", false);
+    // Move the exposure and its impression to 23:59:59 UTC yesterday, as if rendered just before midnight.
+    const yesterday = new Date(Date.UTC(NOW.getUTCFullYear(), NOW.getUTCMonth(), NOW.getUTCDate()));
+    yesterday.setUTCSeconds(-1);
+    const cohort = yesterday.toISOString().slice(0, 10);
+    await withTenantTransaction(db.pool, tenantE, async (client) => {
+      await client.query("update convert.experiment_exposures set exposed_at = $1", [yesterday]);
+      await client.query("update convert.events_rollup_daily set rollup_date = $1", [cohort]);
+      await client.query("delete from convert.experiments where key = $1", [EXPERIMENT]);
+    });
+
+    const result = await consumeOrderCreated(
+      deps(),
+      tenantE,
+      order({
+        orderId: "gid://shopify/Order/500",
+        cartToken: "cart-midnight",
+        subtotalCents: 7000,
+        checkoutExperiments: { [EXPERIMENT]: "monetize_upsell" },
+        lines: [{ productId: P("A"), variantId: V("a"), quantity: 1 }],
+      }),
+    );
+    expect(result).toMatchObject({ attributed: 1, rejectedClaims: 0 });
+    await withTenantTransaction(db.pool, tenantE, async (client) => {
+      const rollup = await client.query<{
+        rollup_date: string;
+        surface: string;
+        impressions: string;
+        orders_count: string;
+      }>(
+        `select to_char(rollup_date, 'YYYY-MM-DD') as rollup_date, surface, impressions::text,
+                orders_count::text
+         from convert.events_rollup_daily where experiment_key = $1`,
+        [EXPERIMENT],
+      );
+      expect(rollup.rows).toEqual([
+        { rollup_date: cohort, surface: "thank_you", impressions: "1", orders_count: "1" },
+      ]);
+    });
+  });
+
+  it("keeps a processed delivery processed when analytics delivery fails", async () => {
+    const tenantF = (await provisionPilotTenant(db.pool, "1006")).tenantId;
+    await exposeCart(db, tenantF, "cart-analytics-down", "monetize_upsell", false);
+    hostPort.failAnalytics(true);
+    try {
+      const result = await consumeOrderCreated(
+        deps(),
+        tenantF,
+        order({
+          orderId: "gid://shopify/Order/600",
+          cartToken: "cart-analytics-down",
+          lines: [{ productId: P("A"), variantId: V("a"), quantity: 1 }],
+        }),
+      );
+      expect(result).toMatchObject({ status: "processed", attributed: 1 });
+    } finally {
+      hostPort.failAnalytics(false);
+    }
+  });
+
+  it("never stores raw cart tokens", async () => {
+    const res = await db.pool.query<{ hits: string }>(
+      `select count(*)::text as hits from (
+         select row_to_json(e)::text as j from convert.experiment_exposures e
+         union all select row_to_json(r)::text from convert.order_receipts r
+       ) rows where j like '%cart-treated%' or j like '%cart-holdout%'`,
+    );
+    expect(res.rows[0]?.hits).toBe("0");
+  });
+});
+
+describe("parseOrderWebhook", () => {
+  it("normalizes a Shopify/Commerce orders/create body into GIDs and integer cents", () => {
+    const parsed = parseOrderWebhook(
+      JSON.stringify({
+        id: 820982911946154500,
+        admin_graphql_api_id: "gid://shopify/Order/820982911946154508",
+        cart_token: "tok_123",
+        subtotal_price: "59.98",
+        currency: "USD",
+        created_at: "2026-12-16T10:00:00-05:00",
+        email: "buyer@example.com",
+        line_items: [
+          { product_id: 632910392, variant_id: 808950810, quantity: 2 },
+          { product_id: null, variant_id: null, quantity: 1 },
+        ],
+        note_attributes: [
+          { name: "gift_message", value: "Happy birthday" },
+          { name: "checkout_experiments", value: '{"exp_a":"treatment"}' },
+        ],
+      }),
+    );
+    expect(parsed).toEqual({
+      orderId: "gid://shopify/Order/820982911946154508",
+      cartToken: "tok_123",
+      subtotalCents: 5998,
+      currencyCode: "USD",
+      orderedAt: new Date("2026-12-16T15:00:00.000Z"),
+      lines: [
+        {
+          productId: "gid://shopify/Product/632910392",
+          variantId: "gid://shopify/ProductVariant/808950810",
+          quantity: 2,
+        },
+      ],
+      checkoutExperiments: { exp_a: "treatment" },
+    });
+    expect(JSON.stringify(parsed)).not.toContain("buyer@example.com");
+  });
+
+  it("tolerates non-string note attributes, zero-quantity lines, numeric ids, and 3-decimal subtotals", () => {
+    const parsed = parseOrderWebhook(
+      JSON.stringify({
+        id: 7001,
+        subtotal_price: "10.005",
+        currency: "KWD",
+        created_at: "2026-12-16T10:00:00Z",
+        line_items: [
+          { product_id: 1, variant_id: 11, quantity: 0 },
+          { product_id: 2, variant_id: 22, quantity: 1 },
+        ],
+        note_attributes: [
+          { name: "gift", value: { nested: true } },
+          { name: "count", value: 3 },
+          { name: "empty" },
+          { name: "checkout_experiments", value: '{"exp_a":"treatment"}' },
+        ],
+      }),
+    );
+    expect(parsed).toMatchObject({
+      orderId: "gid://shopify/Order/7001",
+      subtotalCents: 1001,
+      lines: [
+        {
+          productId: "gid://shopify/Product/2",
+          variantId: "gid://shopify/ProductVariant/22",
+          quantity: 1,
+        },
+      ],
+      checkoutExperiments: { exp_a: "treatment" },
+    });
+    const numericAttribute = parseOrderWebhook(
+      JSON.stringify({
+        id: 1,
+        subtotal_price: "1.00",
+        currency: "USD",
+        created_at: "2026-12-16T10:00:00Z",
+        line_items: [],
+        note_attributes: [{ name: "checkout_experiments", value: 42 }],
+      }),
+    );
+    expect(numericAttribute.checkoutExperiments).toEqual({});
+  });
+
+  it("refuses subtotals that are not safe integer cents and order ids that are not canonical", () => {
+    const base = {
+      admin_graphql_api_id: "gid://shopify/Order/5",
+      currency: "USD",
+      created_at: "2026-12-16T10:00:00Z",
+      line_items: [],
+    };
+    for (const subtotal_price of ["999999999999999.99", "1.2345", "-1.00", "1e3"]) {
+      expect(
+        () => parseOrderWebhook(JSON.stringify({ ...base, subtotal_price })),
+        subtotal_price,
+      ).toThrow(OrderPayloadError);
+    }
+    expect(() =>
+      parseOrderWebhook(
+        JSON.stringify({
+          ...base,
+          subtotal_price: "1.00",
+          admin_graphql_api_id: "gid://shopify/Product/5",
+        }),
+      ),
+    ).toThrow(OrderPayloadError);
+    expect(() =>
+      parseOrderWebhook(
+        JSON.stringify({
+          ...base,
+          subtotal_price: "1.00",
+          line_items: [{ product_id: 1, variant_id: 2, quantity: -1 }],
+        }),
+      ),
+    ).toThrow(OrderPayloadError);
+  });
+
+  it("rejects malformed bodies and ignores malformed experiment attributes", () => {
+    expect(() => parseOrderWebhook("not json")).toThrow(OrderPayloadError);
+    expect(() => parseOrderWebhook(JSON.stringify({ id: 1 }))).toThrow(OrderPayloadError);
+    const parsed = parseOrderWebhook(
+      JSON.stringify({
+        admin_graphql_api_id: "gid://shopify/Order/5",
+        subtotal_price: "1.00",
+        currency: "usd",
+        created_at: "2026-12-16T10:00:00Z",
+        line_items: [],
+        note_attributes: [{ name: "checkout_experiments", value: "{broken" }],
+      }),
+    );
+    expect(parsed.checkoutExperiments).toEqual({});
+    expect(parsed.currencyCode).toBe("USD");
+    expect(parsed.cartToken).toBeUndefined();
+  });
+});
+
+describe("orders/create through the host-kit webhook receiver", () => {
+  let db: TestDb;
+
+  beforeAll(async () => {
+    db = await createTestDb();
+  });
+
+  afterAll(async () => {
+    await db.drop();
+  });
+
+  it.each(["shopify", "commerce"] as const)(
+    "processes a signed %s delivery once and re-reads header-only orders before trusting them",
+    async (kind) => {
+      const world = createFakeWorld(kind);
+      const installed = await world.installShop(0);
+      const tenant = await provisionPilotTenant(db.pool, kind === "shopify" ? "2001" : "2002");
+      const hostPort = createInMemoryHostPort({ foreignOrderIds: ["gid://shopify/Order/666"] });
+      const receiver = createWebhookReceiver({
+        ...world.webhooks,
+        topics: {
+          "orders/create": createOrdersCreateTopicHandler({
+            pool: db.pool,
+            hostPort,
+            subjectHashKey: SUBJECT_KEY,
+            resolveTenantId: async (key) =>
+              JSON.stringify(key) === JSON.stringify(installed.tenant)
+                ? tenant.tenantId
+                : undefined,
+          }),
+        },
+      });
+      const body = {
+        admin_graphql_api_id: "gid://shopify/Order/555",
+        subtotal_price: "20.00",
+        currency: "USD",
+        created_at: "2026-12-16T10:00:00Z",
+        line_items: [
+          { product_id: 1, variant_id: 11, quantity: 1 },
+          { product_id: 2, variant_id: 22, quantity: 1 },
+        ],
+      };
+      const signed = world.fake.sign(installed.shop, "orders/create", body);
+      expect(
+        (await receiver.receive({ rawBody: signed.body, headers: signed.headers })).outcome,
+      ).toBe("processed");
+      const foreign = world.fake.sign(installed.shop, "orders/create", {
+        ...body,
+        admin_graphql_api_id: "gid://shopify/Order/666",
+      });
+      expect(
+        (await receiver.receive({ rawBody: foreign.body, headers: foreign.headers })).status,
+      ).toBe(200);
+
+      await withTenantTransaction(db.pool, tenant.tenantId, async (client) => {
+        const receipts = await client.query<{ order_id: string }>(
+          "select order_id from convert.order_receipts order by order_id",
+        );
+        // Commerce signatures prove the shop; Shopify's header-only proof requires the re-read.
+        expect(receipts.rows.map((r) => r.order_id)).toEqual(
+          kind === "commerce"
+            ? ["gid://shopify/Order/555", "gid://shopify/Order/666"]
+            : ["gid://shopify/Order/555"],
+        );
+      });
+    },
+  );
+
+  it.each([
+    ["503", "unavailable"],
+    ["429", "unavailable"],
+  ] as const)(
+    "answers 500 so Shopify retries when the ownership re-read fails transiently (%s)",
+    async (_label, ownership) => {
+      const world = createFakeWorld("shopify");
+      const installed = await world.installShop(0);
+      const tenant = await provisionPilotTenant(db.pool, `30${_label}`);
+      const hostPort = createInMemoryHostPort();
+      const receiver = createWebhookReceiver({
+        ...world.webhooks,
+        topics: {
+          "orders/create": createOrdersCreateTopicHandler({
+            pool: db.pool,
+            hostPort,
+            subjectHashKey: SUBJECT_KEY,
+            resolveTenantId: async () => tenant.tenantId,
+          }),
+        },
+      });
+      const signed = world.fake.sign(installed.shop, "orders/create", {
+        admin_graphql_api_id: "gid://shopify/Order/777",
+        subtotal_price: "20.00",
+        currency: "USD",
+        created_at: "2026-12-16T10:00:00Z",
+        line_items: [{ product_id: 1, variant_id: 11, quantity: 1 }],
+      });
+      const readReceipts = (): Promise<string[]> =>
+        withTenantTransaction(db.pool, tenant.tenantId, async (client) => {
+          const res = await client.query<{ order_id: string }>(
+            "select order_id from convert.order_receipts",
+          );
+          return res.rows.map((r) => r.order_id);
+        });
+
+      hostPort.setOrderOwnership(ownership);
+      const failed = await receiver.receive({ rawBody: signed.body, headers: signed.headers });
+      expect(failed).toMatchObject({ status: 500, outcome: "handler_failed" });
+      expect(await readReceipts()).toEqual([]);
+
+      // Shopify's retry of the same delivery succeeds once the host answers again.
+      hostPort.setOrderOwnership(undefined);
+      const retried = await receiver.receive({ rawBody: signed.body, headers: signed.headers });
+      expect(retried).toMatchObject({ status: 200, outcome: "processed" });
+      expect(await readReceipts()).toEqual(["gid://shopify/Order/777"]);
+    },
+  );
+
+  it("drops a header-only delivery with 200 when the host says the order is not the tenant's", async () => {
+    const world = createFakeWorld("shopify");
+    const installed = await world.installShop(0);
+    const tenant = await provisionPilotTenant(db.pool, "3404");
+    const hostPort = createInMemoryHostPort();
+    hostPort.setOrderOwnership("not_found");
+    const receiver = createWebhookReceiver({
+      ...world.webhooks,
+      topics: {
+        "orders/create": createOrdersCreateTopicHandler({
+          pool: db.pool,
+          hostPort,
+          subjectHashKey: SUBJECT_KEY,
+          resolveTenantId: async () => tenant.tenantId,
+        }),
+      },
+    });
+    const signed = world.fake.sign(installed.shop, "orders/create", {
+      admin_graphql_api_id: "gid://shopify/Order/888",
+      subtotal_price: "20.00",
+      currency: "USD",
+      created_at: "2026-12-16T10:00:00Z",
+      line_items: [{ product_id: 1, variant_id: 11, quantity: 1 }],
+    });
+    expect(await receiver.receive({ rawBody: signed.body, headers: signed.headers })).toMatchObject(
+      { status: 200, outcome: "processed" },
+    );
+    await withTenantTransaction(db.pool, tenant.tenantId, async (client) => {
+      const res = await client.query("select 1 from convert.order_receipts");
+      expect(res.rows).toEqual([]);
+    });
+  });
+});

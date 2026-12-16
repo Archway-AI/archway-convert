@@ -101,6 +101,29 @@ async function seedTenantData(db: TestDb, label: string, shopId: string): Promis
     );
 
     await client.query(
+      `insert into convert.order_receipts
+        (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+       values ($1, $2, $3::jsonb, 5999, 'USD', now())`,
+      [
+        tenantId,
+        `order_${label}_1`,
+        JSON.stringify([{ productId: `prod_a_${label}`, variantId: `var_a_${label}` }]),
+      ],
+    );
+
+    await client.query(
+      `insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
+       values ($1, $2, 1)`,
+      [tenantId, `prod_a_${label}`],
+    );
+
+    await client.query(
+      `insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
+       values ($1, $2, 1)`,
+      [tenantId, `var_b_${label}`],
+    );
+
+    await client.query(
       `insert into convert.config_audit_log
         (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
        values ($1, 0, 1, $2, 'test-suite', '{"added":1,"updated":0,"removed":0}'::jsonb)`,
@@ -124,7 +147,29 @@ const TENANT_TABLES = [
   "survey_responses",
   "copurchase_edges",
   "config_audit_log",
+  "order_receipts",
+  "copurchase_product_counts",
+  "copurchase_variant_counts",
 ] as const;
+
+/** The C2 tables, each probed with a cross-tenant INSERT that FORCE RLS must refuse. */
+const C2_CROSS_TENANT_INSERTS: ReadonlyArray<readonly [string, string]> = [
+  [
+    "order_receipts",
+    `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+     values ($1, 'forged_order', '[]'::jsonb, 1, 'USD', now())`,
+  ],
+  [
+    "copurchase_product_counts",
+    `insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
+     values ($1, 'forged_product', 1)`,
+  ],
+  [
+    "copurchase_variant_counts",
+    `insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
+     values ($1, 'forged_variant', 1)`,
+  ],
+];
 
 describe("PG18 FORCE ROW LEVEL SECURITY tenant isolation", () => {
   let db: TestDb;
@@ -170,7 +215,7 @@ describe("PG18 FORCE ROW LEVEL SECURITY tenant isolation", () => {
     }
   });
 
-  it("isolates reads across all 12 convert.* tables between Tenant A and Tenant B", async () => {
+  it("isolates reads across every tenant-scoped convert.* table between Tenant A and Tenant B", async () => {
     await withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
       for (const table of TENANT_TABLES) {
         const res = await client.query<{ tenant_id: string }>(
@@ -337,5 +382,92 @@ describe("PG18 FORCE ROW LEVEL SECURITY tenant isolation", () => {
         switchRole: false,
       }),
     ).rejects.toThrow(/SUPERUSER or BYPASSRLS/i);
+  });
+
+  it("refuses cross-tenant writes to every C2 table and keeps the other tenant's counts untouched", async () => {
+    for (const [table, sql] of C2_CROSS_TENANT_INSERTS) {
+      await withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
+        let insertErr: unknown;
+        try {
+          await client.query(sql, [tenantB.tenantId]);
+        } catch (error) {
+          insertErr = error;
+        }
+        expect(isPgError(insertErr, "42501"), `${table} must refuse a cross-tenant insert`).toBe(
+          true,
+        );
+      });
+    }
+
+    await withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
+      for (const table of ["copurchase_product_counts", "copurchase_variant_counts"]) {
+        const updated = await client.query(
+          `update convert.${table} set order_count = 999 where tenant_id = $1`,
+          [tenantB.tenantId],
+        );
+        expect(updated.rowCount, table).toBe(0);
+        const deleted = await client.query(`delete from convert.${table} where tenant_id = $1`, [
+          tenantB.tenantId,
+        ]);
+        expect(deleted.rowCount, table).toBe(0);
+      }
+    });
+
+    await withTenantTransaction(db.pool, tenantB.tenantId, async (client) => {
+      const counts = await client.query<{ product: string; variant: string }>(
+        `select (select order_count::text from convert.copurchase_product_counts) as product,
+                (select order_count::text from convert.copurchase_variant_counts) as variant`,
+      );
+      expect(counts.rows).toEqual([{ product: "1", variant: "1" }]);
+    });
+  });
+
+  it("enforces append-only order_receipts for convert_app with 42501 on UPDATE and DELETE", async () => {
+    for (const sql of [
+      `update convert.order_receipts set subtotal_cents = 0`,
+      `delete from convert.order_receipts`,
+    ]) {
+      await withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
+        let err: unknown;
+        try {
+          await client.query(sql);
+        } catch (error) {
+          err = error;
+        }
+        expect(isPgError(err, "42501"), sql).toBe(true);
+      });
+    }
+
+    await withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
+      const res = await client.query<{ subtotal_cents: string }>(
+        "select subtotal_cents::text from convert.order_receipts",
+      );
+      expect(res.rows).toEqual([{ subtotal_cents: "5999" }]);
+    });
+  });
+
+  it("constrains the survey metafield status and indexes unconverted cart exposures", async () => {
+    await withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
+      const row = await client.query<{ metafield_status: string; approval_request_id: null }>(
+        "select metafield_status, approval_request_id from convert.survey_responses",
+      );
+      expect(row.rows).toEqual([{ metafield_status: "pending", approval_request_id: null }]);
+
+      let checkErr: unknown;
+      try {
+        await client.query("update convert.survey_responses set metafield_status = 'lost'");
+      } catch (error) {
+        checkErr = error;
+      }
+      expect(isPgError(checkErr, "23514")).toBe(true);
+    });
+
+    const index = await db.pool.query<{ indexdef: string }>(
+      `select indexdef from pg_indexes
+       where schemaname = 'convert' and indexname = 'idx_convert_exposures_unconverted_cart'`,
+    );
+    expect(index.rows[0]?.indexdef).toMatch(
+      /\(tenant_id, experiment_key, cart_token_hash\) WHERE \(\(converted_at IS NULL\) AND \(cart_token_hash IS NOT NULL\)\)/,
+    );
   });
 });
