@@ -1,15 +1,5 @@
-// Flash-sale burst load test for the Convert API. Zero external dependencies.
-//
 //   node scripts/load-test.mjs [--requests 300] [--concurrency 25] [--assert-p99-ms 100] [--json]
 //   node scripts/load-test.mjs --url http://127.0.0.1:8787 --tenant-id <uuid>   (external server)
-//
-// Local mode boots serveApi(createApp(...)) in-process on a throwaway PostgreSQL 18 server (TEST_DATABASE_URL,
-// local PG18 binaries via PG_BIN, or a Homebrew/apt install), applies every migration, provisions one synthetic
-// tenant with the example profile, and tears everything down. Needs `pnpm --filter "@archwayai/convert-api..." build`.
-//
-// External mode (--url) sends the same bursts to a running server. Credentials come from the environment only:
-//   LOAD_TEST_PROVIDER_SECRET        signs commerce-render requests
-//   LOAD_TEST_STOREFRONT_TOKEN       full Authorization header value for /v1/offers and /v1/promos
 import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
@@ -59,9 +49,7 @@ function findPgBin() {
   try {
     const found = execFileSync("which", ["postgres"], { encoding: "utf8" }).trim();
     if (found) candidates.push(dirname(realpathSync(found)));
-  } catch {
-    // postgres is not on PATH; the fixed candidates above still apply.
-  }
+  } catch {}
   return candidates.find(
     (dir) => existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl")),
   );
@@ -128,7 +116,6 @@ async function startPostgres() {
 const variantGid = (n) => `gid://shopify/ProductVariant/${1_000_000_000 + n}`;
 const productGid = (n) => `gid://shopify/Product/${2_000_000_000 + n}`;
 
-/** Boots the in-process app on a throwaway database. Returns the target and a teardown function. */
 async function bootLocal() {
   const pgMod = await import(
     pathToFileURL(join(ROOT, "apps/api/node_modules/pg/lib/index.js")).href
@@ -170,7 +157,6 @@ async function bootLocal() {
     dbUrl.pathname = `/${dbName}`;
     pool = new pg.Pool({ connectionString: dbUrl.toString(), max: 16 });
     await db.migrate(pool);
-    // Per-run random secrets: nothing sensitive is committed or reused between runs.
     const providerSecret = randomBytes(32).toString("hex");
     const subjectKey = randomBytes(32).toString("hex");
     const tenant = await db.provisionTenant(pool, {
@@ -214,7 +200,6 @@ async function bootLocal() {
     });
 
     const app = api.createApp({
-      // One localhost client would otherwise trip the per-IP storefront buckets; this measures API/PG throughput.
       rateLimits: false,
       pool,
       hostPort: hostTesting.createInMemoryHostPort({
@@ -268,7 +253,6 @@ function bootExternal() {
   return { origin, tenantId, providerSecret, storefrontAuthorization, teardown: async () => {} };
 }
 
-/** Builds one request for the named route. Signed commerce requests get a fresh timestamp each call. */
 function buildRequest(target, route, index) {
   const json = { "content-type": "application/json" };
   if (route === "offers") {

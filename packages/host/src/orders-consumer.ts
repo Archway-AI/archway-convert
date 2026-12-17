@@ -48,7 +48,6 @@ export const CHECKOUT_EXPERIMENTS_ATTRIBUTE = "checkout_experiments";
 
 const numericId = z.union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)]);
 
-// A line id is a numeric Shopify REST id or an already-formatted `gid://shopify|archway/<Kind>/<id>`.
 const LINE_GID_RE =
   /^gid:\/\/(shopify|archway)\/(Product|ProductVariant)\/([0-9A-Za-z][0-9A-Za-z_-]{0,63})$/;
 const lineId = z.union([numericId, z.string().regex(LINE_GID_RE)]);
@@ -56,7 +55,6 @@ const lineId = z.union([numericId, z.string().regex(LINE_GID_RE)]);
 const POSITIVE_NUMERIC_RE = /^[1-9]\d{0,19}$/;
 const OPAQUE_ID_RE = /^[0-9A-Za-z][0-9A-Za-z_-]{0,63}$/;
 
-/** Shopify line GIDs are strictly positive numeric; Archway ones may also be a non-all-digit opaque id. */
 function isValidLineGidSuffix(namespace: string, suffix: string): boolean {
   if (/^\d+$/.test(suffix)) return POSITIVE_NUMERIC_RE.test(suffix);
   return namespace === "archway" && OPAQUE_ID_RE.test(suffix);
@@ -150,7 +148,6 @@ export function parseOrderWebhook(
     return text;
   };
   const lines = body.line_items.flatMap((line) => {
-    // Validate every present id before dropping zero-quantity or incomplete lines.
     const productId =
       line.product_id === null || line.product_id === undefined
         ? undefined
@@ -175,7 +172,6 @@ export function parseOrderWebhook(
   };
 }
 
-/** The standalone route snapshots the binding before checking order ownership with the host. */
 type ActiveInstall =
   | TenantKey
   | {
@@ -449,7 +445,6 @@ export function createOrdersCreateTopicHandler(deps: OrdersCreateTopicDeps): Top
       throw new UnknownConvertTenantError();
     }
     const activeInstall = deps.requireActiveInstall ? event.claimed.tenant : undefined;
-    // Check before remote ownership lookup and again under lock with the receipt write.
     if (activeInstall) {
       await withTenantTransaction(deps.pool, tenantId, (client) =>
         requireActiveInstall(client, tenantId, activeInstall),

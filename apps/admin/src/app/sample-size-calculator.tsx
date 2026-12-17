@@ -2,7 +2,6 @@
 
 import { useId, useState } from "react";
 
-// fdlibm erfc, as used by the kernel's libm crate, so results match it exactly.
 const ERX = 8.45062911510467529297e-1;
 const PP = [
   1.28379167095512558561e-1, -3.2504210724700149937e-1, -2.84817495755985104766e-2,
@@ -42,9 +41,7 @@ const SB = [
   -2.24409524465858183362e1,
 ];
 
-/** Horner evaluation of c[0] + s*(c[1] + s*(...)), in fdlibm's operation order. */
 const poly = (c: readonly number[], s: number) => c.reduceRight((acc, k) => k + s * acc, 0);
-/** 1 + s*(c[0] + s*(c[1] + ...)), the fdlibm denominator form. */
 const denom = (c: readonly number[], s: number) => 1 + s * poly(c, s);
 
 const bits = new DataView(new ArrayBuffer(8));
@@ -86,7 +83,6 @@ export function erfc(x: number): number {
   return negative ? 2 : 0;
 }
 
-/** Solves P(Z > z) = tail by bisection, exactly as the kernel does. */
 function normalCritical(tail: number) {
   let [low, high] = [-40, 40];
   for (let i = 0; i < 64; i++) {
@@ -98,9 +94,7 @@ function normalCritical(tail: number) {
 }
 
 export interface SampleSizeInput {
-  /** Baseline conversion rate as a fraction, e.g. 0.04. */
   readonly baselineRate: number;
-  /** Minimum detectable lift relative to the baseline, e.g. 0.15. */
   readonly mdeRelative: number;
   readonly alpha: number;
   readonly power: number;
@@ -120,10 +114,6 @@ export type SampleSizeResult =
 const fail = (message: string) => ({ ok: false, message }) as const;
 const parse = (value: string) => (value.trim() === "" ? Number.NaN : Number(value));
 
-/**
- * Equal-split two-sided pooled z-test sample size. Mirrors `compute_sample_size`
- * in crates/convert-kernel/src/experiments.rs with unit arm weights.
- */
 export function computeSampleSize({
   baselineRate: p,
   mdeRelative,

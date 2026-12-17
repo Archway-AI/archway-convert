@@ -29,7 +29,6 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
     pool: deps.pool,
     hostPort: deps.hostPort,
     async surveyExportSink(input) {
-      // Workflow-kit persists step errors. A sink exception may contain response data.
       try {
         return await deps.surveyExportSink(input);
       } catch {
@@ -48,18 +47,14 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
       try {
         if (await tick()) continue;
       } catch {
-        // Retry transient database failures without logging driver or payload details.
         console.error(JSON.stringify({ service: "convert-worker", error: "poll_failed" }));
       }
-      await sleep(pollMs, undefined, { signal }).catch(() => {
-        // Shutdown interrupts the idle delay only, never the runner's lease renewal.
-      });
+      await sleep(pollMs, undefined, { signal }).catch(() => {});
     }
   }
 
   async function launch(): Promise<void> {
     await ensureWorkflowSchema(deps.pool);
-    // Recover crashed workers even when all claim slots are continuously busy.
     tasks.push(
       poll(async () => {
         await runner.reclaimExpiredLeases();

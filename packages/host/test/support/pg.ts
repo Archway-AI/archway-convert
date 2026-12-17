@@ -4,7 +4,7 @@ import { provisionTenant, type TenantRecord } from "@archwayai/convert-db";
 import type pg from "pg";
 
 export const PILOT_PROFILE_PATH = new URL(
-  "../../../../examples/magic-story-pilot.convert-profile.json",
+  "../../../../examples/merchant-pilot.convert-profile.json",
   import.meta.url,
 );
 

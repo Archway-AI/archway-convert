@@ -156,6 +156,42 @@ for (const rootDir of ["packages", "apps", "extensions", "crates"]) {
   }
 }
 
+const SKIP_DIRS = new Set(["node_modules", "dist", ".next", "target", ".git"]);
+
+function* walkDocs(dir, markdownOnly) {
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir)) {
+    if (SKIP_DIRS.has(name)) continue;
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) {
+      yield* walkDocs(full, markdownOnly);
+    } else if (!markdownOnly || name.endsWith(".md")) {
+      yield full;
+    }
+  }
+}
+
+const docTargets = new Set(["README.md"]);
+for (const [dir, markdownOnly] of [
+  ["docs", true],
+  ["examples", false],
+  ["packages", true],
+  ["extensions", true],
+]) {
+  for (const file of walkDocs(join(ROOT, dir), markdownOnly)) {
+    docTargets.add(relative(ROOT, file).split("\\").join("/"));
+  }
+}
+for (const rel of docTargets) {
+  if (
+    FORBIDDEN_CLIENT_BRAND_RE.test(rel) ||
+    FORBIDDEN_CLIENT_BRAND_RE.test(rel.replace(/[_./-]+/g, " ")) ||
+    FORBIDDEN_CLIENT_BRAND_RE.test(readFileSync(join(ROOT, rel), "utf8"))
+  ) {
+    violations.push(`${rel}: hardcoded client reference detected in OSS docs/examples`);
+  }
+}
+
 if (violations.length > 0) {
   for (const v of violations) {
     console.error(`BOUNDARY VIOLATION: ${v}`);

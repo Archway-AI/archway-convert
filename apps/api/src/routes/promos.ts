@@ -175,8 +175,6 @@ const NO_STORE = { "cache-control": "private, no-store" } as const;
 
 export function promosRoutes(options: ApiDeps & SnapshotDeps) {
   const deps = withSnapshotCache(options);
-  // Only static public definitions are reusable. Weak keys tie their lifetime
-  // to the workspace and leave experiment assignment on the request path.
   const staticPromos = new WeakMap<object, StorefrontPromo | null>();
   const app = new Hono();
   app.post("/", async (c) => {

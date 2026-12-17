@@ -12,7 +12,7 @@ import {
 const profile = ConvertProfileSchema.parse(
   JSON.parse(
     readFileSync(
-      new URL("../../../examples/magic-story-pilot.convert-profile.json", import.meta.url),
+      new URL("../../../examples/merchant-pilot.convert-profile.json", import.meta.url),
       "utf8",
     ),
   ),

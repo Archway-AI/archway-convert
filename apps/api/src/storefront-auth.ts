@@ -4,13 +4,6 @@ import type { Secret } from "@archwayai/convert-host";
 import type { ApiDeps } from "./app.ts";
 import { isStrongSecret, MIN_SECRET_BYTES } from "./signature.ts";
 
-/**
- * Signed storefront session tokens: `v1.<base64url(canonical JSON claims)>.<hex HMAC-SHA256>`.
- *
- * The server mints a short-lived token bound to one tenant; browser storefronts send it as
- * `Authorization: Bearer <token>` or `X-Archway-Storefront-Token: <token>`. Verification is stateless
- * (no database hit) and the signing key never reaches a client bundle.
- */
 export const STOREFRONT_TOKEN_HEADER = "x-archway-storefront-token";
 export const MAX_STOREFRONT_TOKEN_TTL_SECONDS = 86_400;
 export const DEFAULT_STOREFRONT_TOKEN_TTL_SECONDS = 3_600;
@@ -62,7 +55,6 @@ function isEpochSeconds(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** Fixed key order makes the serialization canonical, so verification can demand byte equality. */
 function canonicalClaims(claims: StorefrontSessionClaims): string {
   return JSON.stringify({
     tenantId: claims.tenantId,
@@ -180,7 +172,6 @@ export function verifyStorefrontSessionToken(
   if (!claims) return { ok: false, reason: "malformed" };
   const nowSeconds = Math.floor(now.getTime() / 1000);
   if (!Number.isFinite(nowSeconds)) return { ok: false, reason: "expired" };
-  // A token minted in the future or already past its expiry is outside its validity window.
   if (claims.iat > nowSeconds + STOREFRONT_TOKEN_CLOCK_SKEW_SECONDS || claims.exp <= nowSeconds) {
     return { ok: false, reason: "expired" };
   }
@@ -196,7 +187,6 @@ export interface SignedStorefrontSessionResolverOptions {
 
 type StorefrontSessionResolver = NonNullable<ApiDeps["resolveStorefrontSession"]>;
 
-/** Extracts the one token a request presents, or `null` when it presents none or two that disagree. */
 function presentedToken(request: Request): string | null {
   const authorization = request.headers.get("authorization");
   const bearer =

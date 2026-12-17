@@ -324,7 +324,6 @@ export async function loadReport<P extends keyof Reports>(
   path: P,
   authorization: string | null,
 ): Promise<ReadResult<Reports[P]>> {
-  // With OIDC enabled (or misconfigured) there is no preview: every failure stays an error.
   if (consoleOidcMode() === "off" && !process.env.CONVERT_API_URL) return { source: "preview" };
   const { status, body } = await read(path, authorization);
   if (status === 200) {

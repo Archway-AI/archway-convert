@@ -22,8 +22,6 @@ export type HttpsRequestFn = (
   callback: (res: IncomingMessage) => void,
 ) => ClientRequest;
 
-// --- address classification -------------------------------------------------------------------------------
-
 function parseIPv4(text: string): number | null {
   const parts = text.split(".");
   if (parts.length !== 4) {
@@ -113,7 +111,6 @@ function inV6Prefix(value: bigint, base: bigint, bits: number): boolean {
 }
 
 const IPV6_GLOBAL_UNICAST = v6("2000::");
-// Non-global sub-ranges carved out of 2000::/3.
 const IPV6_NON_GLOBAL: readonly (readonly [bigint, number])[] = [
   [v6("2001::"), 32],
   [v6("2001:2::"), 48],
@@ -146,8 +143,6 @@ export function isBlockedAddress(address: string): boolean {
   }
   return true;
 }
-
-// --- DNS pinning ------------------------------------------------------------------------------------------
 
 /**
  * A `lookup` that can only ever answer with the pre-verified addresses. `callback` runs on a later tick, so a
@@ -188,8 +183,6 @@ const defaultResolver: HostResolver = async (hostname) => {
       : [],
   );
 };
-
-// --- client -----------------------------------------------------------------------------------------------
 
 export function resolveDeadlineMs(requested: number | undefined): number {
   if (requested === undefined || !Number.isFinite(requested) || requested <= 0) {
@@ -373,7 +366,6 @@ export function createPinnedSinkClient(options: PinnedSinkClientOptions): Pinned
           },
           (res) => {
             const status = res.statusCode ?? 0;
-            // Never buffer an upstream body and never keep the socket.
             res.destroy();
             if (status >= 200 && status < 300) {
               settle({ ok: true, sink, status });
