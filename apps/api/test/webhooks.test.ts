@@ -35,6 +35,10 @@ const EXPERIMENT = "exp_thank_you_closed_loop_v1";
 const THANK_YOU = "thank_you_after_details";
 const SHOP_ALPHA = "shop-alpha.myshopify.com";
 const SHOP_BETA = "shop-beta.myshopify.com";
+const SHOP_COMMERCE_AUTH = "shop-commerce-auth.myshopify.com";
+const SHOP_SHOPIFY = "shop-gamma.myshopify.com";
+const SHOP_MISSING = "shop-missing.myshopify.com";
+const MISSING_TENANT_ID = "00000000-0000-4000-8000-000000009999";
 const SECRET_ALPHA = new Secret("commerce-webhook-secret-alpha-0123456789");
 const SECRET_BETA = new Secret("commerce-webhook-secret-beta-0123456789");
 const SHOPIFY_SECRET = new Secret("shopify-shared-app-secret-0123456789");
@@ -57,12 +61,14 @@ function bucketOf(tenantId: string, cartToken: string): string {
   return res.variantKey;
 }
 
-function findCart(tenantId: string, variantKey: string, prefix: string): string {
-  for (let i = 0; i < 1000; i++) {
+function findCarts(tenantId: string, variantKey: string, count: number, prefix: string): string[] {
+  const found: string[] = [];
+  for (let i = 0; i < 2000 && found.length < count; i++) {
     const token = `${prefix}_${variantKey}_${i}`;
-    if (bucketOf(tenantId, token) === variantKey) return token;
+    if (bucketOf(tenantId, token) === variantKey) found.push(token);
   }
-  throw new Error(`no cart lands in ${variantKey}`);
+  if (found.length < count) throw new Error(`no ${count} carts land in ${variantKey}`);
+  return found;
 }
 
 function orderPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -86,6 +92,9 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
   let h: Harness;
   let tenantA: string;
   let tenantB: string;
+  let tenantCommerceAuth: string;
+  let tenantShopify: string;
+  let app: ReturnType<typeof createApp>;
   let server: RunningServer;
   let baseUrl: string;
 
@@ -93,20 +102,39 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
     h = await createHarness();
     tenantA = await h.provisionTenant("webhooks-alpha", false);
     tenantB = await h.provisionTenant("webhooks-beta", false);
+    tenantCommerceAuth = await h.provisionTenant("webhooks-commerce-auth", false);
+    tenantShopify = await h.provisionTenant("webhooks-shopify", false);
 
-    for (const tenantId of [tenantA, tenantB]) {
+    const configs = [
+      { tenantId: tenantA, adapter: "commerce" as const, shopId: "101", shopDomain: SHOP_ALPHA },
+      { tenantId: tenantB, adapter: "commerce" as const, shopId: "102", shopDomain: SHOP_BETA },
+      {
+        tenantId: tenantCommerceAuth,
+        adapter: "commerce" as const,
+        shopId: "103",
+        shopDomain: SHOP_COMMERCE_AUTH,
+      },
+      {
+        tenantId: tenantShopify,
+        adapter: "shopify" as const,
+        shopId: "104",
+        shopDomain: SHOP_SHOPIFY,
+      },
+    ];
+
+    for (const cfg of configs) {
       await applyProfile(
         h.db.pool,
-        tenantId,
+        cfg.tenantId,
         {
           schemaVersion: "1.0.0",
           host: {
-            adapter: "commerce",
-            deployment: "commerce.example.com",
-            shopId: tenantId === tenantA ? "101" : "102",
-            shopDomain: tenantId === tenantA ? SHOP_ALPHA : SHOP_BETA,
+            adapter: cfg.adapter,
+            deployment: cfg.adapter === "shopify" ? "shopify" : "commerce.example.com",
+            shopId: cfg.shopId,
+            shopDomain: cfg.shopDomain,
             apiVersion: "2026-10",
-            scopes: ["read_orders", "read_products"],
+            scopes: ["read_orders", "read_customers", "read_products"],
             secretSlotRef: "doppler:convert/test:TOKEN",
             webhookSecretSlotRef: "doppler:convert/test:WEBHOOK_SECRET",
             checkoutBlockProviderId: "archway_convert",
@@ -175,7 +203,7 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
       );
     }
 
-    const app = createApp({
+    app = createApp({
       pool: h.db.pool,
       hostPort: h.hostPort,
       providerSecret: PROVIDER_SECRET,
@@ -188,9 +216,13 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
         if (clientId === "client-beta" && orgId === tenantB) {
           return { tenantId: tenantB, secret: SECRET_BETA };
         }
+        if (clientId === "client-commerce-auth" && orgId === tenantCommerceAuth) {
+          return { tenantId: tenantCommerceAuth, secret: SECRET_ALPHA };
+        }
         return null;
       },
       webhooks: {
+        // Deliberately map both hosts for shops in tests so handler-level host enforcement is verified.
         resolveCommerceWebhookTenant: ({ shopDomain }) => {
           if (shopDomain === SHOP_ALPHA) {
             return { tenantId: tenantA, secret: SECRET_ALPHA, proof: "signature" };
@@ -198,12 +230,24 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
           if (shopDomain === SHOP_BETA) {
             return { tenantId: tenantB, secret: SECRET_BETA, proof: "signature" };
           }
+          if (shopDomain === SHOP_COMMERCE_AUTH) {
+            return { tenantId: tenantCommerceAuth, secret: SECRET_ALPHA, proof: "signature" };
+          }
+          if (shopDomain === SHOP_SHOPIFY) {
+            return { tenantId: tenantShopify, secret: SECRET_ALPHA, proof: "signature" };
+          }
+          if (shopDomain === SHOP_MISSING) {
+            return { tenantId: MISSING_TENANT_ID, secret: SECRET_ALPHA, proof: "signature" };
+          }
           return null;
         },
         resolveShopifyWebhookTenant: ({ shopDomain }) => {
-          if (shopDomain === SHOP_ALPHA) {
+          if (shopDomain === SHOP_SHOPIFY) {
             // Even if a caller passes proof: "signature", Shopify must enforce header_only.
-            return { tenantId: tenantA, secret: SHOPIFY_SECRET, proof: "signature" };
+            return { tenantId: tenantShopify, secret: SHOPIFY_SECRET, proof: "signature" };
+          }
+          if (shopDomain === SHOP_COMMERCE_AUTH) {
+            return { tenantId: tenantCommerceAuth, secret: SHOPIFY_SECRET, proof: "header_only" };
           }
           return null;
         },
@@ -218,14 +262,15 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
     await h?.db.drop();
   });
 
-  it("closes the loop from commerce-render -> POST /v1/webhooks/commerce -> /v1/analytics/overview and deduplicates retries", async () => {
-    const treatmentCart = findCart(tenantA, "treatment", "pub_closed_loop");
-    const controlCart = findCart(tenantA, "control", "pub_closed_loop");
+  it("closes the loop from commerce-render -> POST /v1/webhooks/commerce -> /v1/analytics/overview, deduplicates retries, and counts two distinct orders", async () => {
+    const [treatmentCart1, treatmentCart2] = findCarts(tenantA, "treatment", 2, "pub_closed_loop");
+    const [controlCart] = findCarts(tenantA, "control", 1, "pub_closed_loop");
 
-    // 1. Render Commerce checkout block for treatment + control carts (records server exposures).
+    // 1. Render Commerce checkout block for two treatment carts + one control cart.
     for (const [cartToken, expectedType] of [
-      [treatmentCart, "upsell_offer"],
-      [controlCart, "control_holdout"],
+      [treatmentCart1!, "upsell_offer"],
+      [treatmentCart2!, "upsell_offer"],
+      [controlCart!, "control_holdout"],
     ] as const) {
       const renderBody = JSON.stringify({
         orgId: tenantA,
@@ -253,12 +298,12 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
       expect(((await renderRes.json()) as { type: string }).type).toBe(expectedType);
     }
 
-    // 2. Deliver signed Commerce orders/create webhook matching the treatment cart token.
+    // 2. Deliver signed Commerce orders/create webhook matching the first treatment cart token.
     const rawWebhook = JSON.stringify(
       orderPayload({
         id: 91001,
         admin_graphql_api_id: "gid://shopify/Order/91001",
-        cart_token: treatmentCart,
+        cart_token: treatmentCart1!,
         subtotal_price: "64.50",
       }),
     );
@@ -284,7 +329,7 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
       rejectedClaims: 0,
     });
 
-    // 3. Replaying the exact same order delivery is a clean duplicate no-op.
+    // 3. Replaying the same order (both exact GID and bare numeric ID) is a clean duplicate no-op.
     const replay = await fetch(`${baseUrl}/v1/webhooks/commerce`, {
       method: "POST",
       headers: webhookHeaders,
@@ -293,7 +338,56 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
     expect(replay.status).toBe(200);
     expect(await replay.json()).toEqual({ outcome: "duplicate" });
 
-    // 4. Live analytics overview now reflects the attributed conversion & revenue lift.
+    const numericOnlyOrder1 = orderPayload({
+      id: 91001,
+      cart_token: treatmentCart1!,
+      subtotal_price: "64.50",
+    });
+    delete numericOnlyOrder1["admin_graphql_api_id"];
+    const rawNumeric1 = JSON.stringify(numericOnlyOrder1);
+    const numericReplay = await fetch(`${baseUrl}/v1/webhooks/commerce`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [SHOPIFY_TOPIC_HEADER]: "orders/create",
+        [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_ALPHA,
+        [SHOPIFY_WEBHOOK_ID_HEADER]: "wh-delivery-91001-numeric",
+        [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SECRET_ALPHA, rawNumeric1),
+      },
+      body: rawNumeric1,
+    });
+    expect(numericReplay.status).toBe(200);
+    expect(await numericReplay.json()).toEqual({ outcome: "duplicate" });
+
+    // 4. Control: a distinct second order on treatmentCart2 must also count.
+    const rawOrder2 = JSON.stringify(
+      orderPayload({
+        id: 91002,
+        admin_graphql_api_id: "gid://shopify/Order/91002",
+        cart_token: treatmentCart2!,
+        subtotal_price: "38.00",
+      }),
+    );
+    const second = await fetch(`${baseUrl}/v1/webhooks/commerce`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [SHOPIFY_TOPIC_HEADER]: "orders/create",
+        [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_ALPHA,
+        [SHOPIFY_WEBHOOK_ID_HEADER]: "wh-delivery-91002",
+        [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SECRET_ALPHA, rawOrder2),
+      },
+      body: rawOrder2,
+    });
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual({
+      outcome: "processed",
+      edgesUpdated: 2,
+      attributed: 1,
+      rejectedClaims: 0,
+    });
+
+    // 5. Live analytics overview + rollup reflect both distinct orders and zero double-counting.
     const overviewRes = await fetch(
       `${baseUrl}/v1/analytics/overview?tenantId=${tenantA}&days=30`,
       { headers: { authorization: `Bearer ${ADMIN_TOKEN.reveal()}` } },
@@ -313,11 +407,11 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
     expect(exp).toBeDefined();
     expect(exp?.controlExposures).toBe(1);
     expect(exp?.controlConversions).toBe(0);
-    expect(exp?.treatmentExposures).toBe(1);
-    expect(exp?.treatmentConversions).toBe(1);
-    expect(overview.incrementalRevenueCents).toBe(6450);
+    expect(exp?.treatmentExposures).toBe(2);
+    expect(exp?.treatmentConversions).toBe(2);
+    expect(overview.incrementalRevenueCents).toBe(10250);
 
-    // 5. Co-purchase graph updated for tenantA only; tenantB stays completely isolated.
+    // 6. Co-purchase graph updated for tenantA only; tenantB stays completely isolated.
     const edgesA = await withTenantTransaction(h.db.pool, tenantA, (c) =>
       c.query<{ count: string }>("select count(*)::text as count from convert.copurchase_edges"),
     );
@@ -335,6 +429,135 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
       experiments: { treatmentConversions: number }[];
     };
     expect(bodyB.experiments[0]?.treatmentConversions).toBe(0);
+  });
+
+  it("enforces the workspace authoritative host (ignores wrong-host orders without locking out authoritative feed) and handles missing tenants", async () => {
+    const [treatCart] = findCarts(tenantCommerceAuth, "treatment", 1, "auth_host");
+    const [ctrlCart] = findCarts(tenantCommerceAuth, "control", 1, "auth_host");
+
+    for (const cartToken of [treatCart!, ctrlCart!]) {
+      const renderBody = JSON.stringify({
+        orgId: tenantCommerceAuth,
+        clientId: "client-commerce-auth",
+        slot: THANK_YOU,
+        cartToken,
+        cartLines: [{ productId: P(1), variantId: V(1), quantity: 1 }],
+        subtotal: "25.00",
+        countryCode: "US",
+        currencyCode: "USD",
+      });
+      const ts = nowSeconds();
+      const res = await fetch(`${baseUrl}/v1/checkout-blocks/commerce-render`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [CLIENT_ID_HEADER]: "client-commerce-auth",
+          [ORG_ID_HEADER]: tenantCommerceAuth,
+          [TIMESTAMP_HEADER]: ts,
+          [SIGNATURE_HEADER]: signPayload(SECRET_ALPHA, renderBody, ts),
+        },
+        body: renderBody,
+      });
+      expect(res.status).toBe(200);
+    }
+
+    // 1. Non-authoritative Shopify delivery arrives first on commerce-configured tenant with $10.00.
+    //    Set ownership check to "unavailable" to prove wrong-host exits before outbound Admin API I/O.
+    const wrongHostRaw = JSON.stringify(
+      orderPayload({
+        id: 94001,
+        admin_graphql_api_id: "gid://shopify/Order/94001",
+        cart_token: treatCart!,
+        subtotal_price: "10.00",
+      }),
+    );
+    h.hostPort.setOrderOwnership("unavailable");
+    try {
+      const ignored = await fetch(`${baseUrl}/v1/webhooks/shopify`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [SHOPIFY_TOPIC_HEADER]: "orders/create",
+          [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_COMMERCE_AUTH,
+          [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SHOPIFY_SECRET, wrongHostRaw),
+        },
+        body: wrongHostRaw,
+      });
+      expect(ignored.status).toBe(200);
+      expect(await ignored.json()).toEqual({ outcome: "ignored_wrong_host" });
+    } finally {
+      h.hostPort.setOrderOwnership(undefined);
+    }
+
+    // 2. Authoritative Commerce delivery arrives second with $55.00 and succeeds cleanly.
+    const authRaw = JSON.stringify(
+      orderPayload({
+        id: 94001,
+        admin_graphql_api_id: "gid://shopify/Order/94001",
+        cart_token: treatCart!,
+        subtotal_price: "55.00",
+      }),
+    );
+    const authRes = await fetch(`${baseUrl}/v1/webhooks/commerce`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [SHOPIFY_TOPIC_HEADER]: "orders/create",
+        [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_COMMERCE_AUTH,
+        [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SECRET_ALPHA, authRaw),
+      },
+      body: authRaw,
+    });
+    expect(authRes.status).toBe(200);
+    expect(await authRes.json()).toEqual({
+      outcome: "processed",
+      edgesUpdated: 2,
+      attributed: 1,
+      rejectedClaims: 0,
+    });
+
+    const overviewRes = await fetch(
+      `${baseUrl}/v1/analytics/overview?tenantId=${tenantCommerceAuth}&days=30`,
+      { headers: { authorization: `Bearer ${ADMIN_TOKEN.reveal()}` } },
+    );
+    expect(overviewRes.status).toBe(200);
+    const overview = (await overviewRes.json()) as {
+      incrementalRevenueCents: number;
+      experiments: { treatmentConversions: number }[];
+    };
+    expect(overview.experiments[0]?.treatmentConversions).toBe(1);
+    expect(overview.incrementalRevenueCents).toBe(5500);
+
+    // 3. Mirror check: non-authoritative Commerce delivery on shopify-configured tenant is ignored.
+    const shopifyOnlyRaw = JSON.stringify(
+      orderPayload({ id: 94501, admin_graphql_api_id: "gid://shopify/Order/94501" }),
+    );
+    const wrongCommerce = await fetch(`${baseUrl}/v1/webhooks/commerce`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [SHOPIFY_TOPIC_HEADER]: "orders/create",
+        [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_SHOPIFY,
+        [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SECRET_ALPHA, shopifyOnlyRaw),
+      },
+      body: shopifyOnlyRaw,
+    });
+    expect(wrongCommerce.status).toBe(200);
+    expect(await wrongCommerce.json()).toEqual({ outcome: "ignored_wrong_host" });
+
+    // 4. Signed delivery for a valid UUID with no tenant row answers 200 unknown_tenant (no 500 FK error).
+    const missingRes = await fetch(`${baseUrl}/v1/webhooks/commerce`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [SHOPIFY_TOPIC_HEADER]: "orders/create",
+        [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_MISSING,
+        [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SECRET_ALPHA, shopifyOnlyRaw),
+      },
+      body: shopifyOnlyRaw,
+    });
+    expect(missingRes.status).toBe(200);
+    expect(await missingRes.json()).toEqual({ outcome: "unknown_tenant" });
   });
 
   it("enforces fail-closed auth, header validation, body limit, unhandled topics, and malformed bodies", async () => {
@@ -437,12 +660,11 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
     expect(malformedOrder.status).toBe(200);
     expect(await malformedOrder.json()).toEqual({ outcome: "ignored_malformed" });
 
-    // Oversized body > 1 MiB -> 413.
+    // Oversized body > 1 MiB -> 413 (via app.request to avoid HTTP/1.1 early-413 TCP write EPIPE race).
     const huge = "x".repeat(MAX_WEBHOOK_BODY_BYTES + 16);
-    const tooLarge = await fetch(`${baseUrl}/v1/webhooks/commerce`, {
+    const tooLarge = await app.request("/v1/webhooks/commerce", {
       method: "POST",
       headers: {
-        connection: "close",
         "content-type": "application/json",
         [SHOPIFY_TOPIC_HEADER]: "orders/create",
         [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_ALPHA,
@@ -451,7 +673,6 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
       body: huge,
     });
     expect(tooLarge.status).toBe(413);
-    await tooLarge.body?.cancel();
   });
 
   it("always enforces hostPort.confirmOrderOwnership on /v1/webhooks/shopify (drops foreign, retries unavailable)", async () => {
@@ -465,7 +686,7 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
         headers: {
           "content-type": "application/json",
           [SHOPIFY_TOPIC_HEADER]: "orders/create",
-          [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_ALPHA,
+          [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_SHOPIFY,
           [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SHOPIFY_SECRET, rawForeign),
         },
         body: rawForeign,
@@ -482,7 +703,7 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
     const retryHeaders = {
       "content-type": "application/json",
       [SHOPIFY_TOPIC_HEADER]: "orders/create",
-      [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_ALPHA,
+      [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_SHOPIFY,
       [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SHOPIFY_SECRET, rawRetry),
     };
 
@@ -507,7 +728,7 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
     expect(retried.status).toBe(200);
     expect(await retried.json()).toMatchObject({ outcome: "processed" });
 
-    const receipts = await withTenantTransaction(h.db.pool, tenantA, (c) =>
+    const receipts = await withTenantTransaction(h.db.pool, tenantShopify, (c) =>
       c.query<{ order_id: string }>(
         "select order_id from convert.order_receipts where order_id in ('gid://shopify/Order/93001', 'gid://shopify/Order/93002') order by order_id",
       ),
@@ -540,7 +761,7 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
       }),
     ).toThrow(/not both/i);
 
-    const app = createApp({
+    const receiverApp = createApp({
       pool: h.db.pool,
       hostPort: h.hostPort,
       providerSecret: PROVIDER_SECRET,
@@ -551,7 +772,7 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
         shopifyReceiver: fakeReceiver,
       },
     });
-    const res = await app.request("/v1/webhooks/commerce", {
+    const res = await receiverApp.request("/v1/webhooks/commerce", {
       method: "POST",
       headers: { [SHOPIFY_TOPIC_HEADER]: "orders/create" },
       body: '{"id":1}',
