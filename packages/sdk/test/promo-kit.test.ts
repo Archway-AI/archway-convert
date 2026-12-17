@@ -514,3 +514,160 @@ describe("lead delivery", () => {
     expect(aborted).toBe(true);
   });
 });
+
+describe("hardened security, normalization, privacy and state resilience", () => {
+  it("normalizes checkout paths against query, hash, case, dot-segments, percent-encoding and trailing slashes", () => {
+    for (const pathname of [
+      "/checkout?foo=1",
+      "/checkout#payment",
+      "/Checkout",
+      "/Checkouts/123",
+      "/%63heckout",
+      "/checkout%2faddress",
+      "/./checkout",
+      "/shop/../checkout",
+    ]) {
+      expect(evaluatePromoOverlay(overlay, { ...visit, context: { pathname } }).eligible).toBe(
+        false,
+      );
+    }
+    expect(
+      evaluatePromoOverlay(
+        { ...overlay, targeting: { suppressOnPaths: ["/checkout/"] } },
+        { ...visit, context: { pathname: "/checkout" } },
+      ).eligible,
+    ).toBe(false);
+    // Rejects backslash and encoded slash/backslash parser differentials fail-closed
+    for (const pathname of ["/checkout\\address", "/%2fcheckout", "/checkout%5caddress", "/%ZZ"]) {
+      expect(() => evaluatePromoOverlay(overlay, { ...visit, context: { pathname } })).toThrow();
+    }
+    // Preserves normal %20 encoded spaces in benign paths
+    expect(
+      evaluatePromoOverlay(overlay, { ...visit, context: { pathname: "/shop/my%20item" } })
+        .eligible,
+    ).toBe(true);
+  });
+
+  it("blocks bidi/ZWSP/line-separator smuggling and parser-differential URLs", async () => {
+    for (const badText of ["\u200b", "Hi\u202e!", "Line\u2028break", "\ufeff"]) {
+      expect(() => evaluateSmartBar({ ...bar, messages: [badText] }, { context })).toThrow();
+      expect(() => evaluatePromoOverlay({ ...overlay, heading: badText }, visit)).toThrow();
+    }
+    for (const badUrl of [
+      "/./%2fexample.org",
+      "/%2f/example.org",
+      "/%5cexample.org",
+      "/ok%00",
+      "https://.",
+      "https://..",
+      "/shop\u202e",
+    ]) {
+      expect(() => evaluateSmartBar({ ...bar, ctaHref: badUrl }, { context })).toThrow();
+      expect(resolveTrustBadges([{ id: "x", label: "X", iconUrl: badUrl }])).toEqual([]);
+    }
+    // Allows benign https:// inside relative URL query strings
+    expect(
+      evaluateSmartBar({ ...bar, ctaHref: "/share?u=https://example.org" }, { context }).visible,
+    ).toBe(true);
+  });
+
+  it("blocks prototype-pollution keys and survives partially corrupt storage", () => {
+    for (const protoKey of ["__proto__", "constructor", "prototype"]) {
+      expect(() => evaluatePromoOverlay({ ...overlay, key: protoKey }, visit)).toThrow();
+    }
+    const raw =
+      '{"impressions":{"__proto__":9,"ok":2},"lastDismissedAtMs":null,"convertedKeys":"bad"}';
+    const loaded = readOverlayState({ getItem: () => raw });
+    expect(loaded).toEqual({ impressions: { ok: 2 }, lastDismissedAtMs: {}, convertedKeys: [] });
+    expect(Object.hasOwn(loaded.impressions, "__proto__")).toBe(false);
+  });
+
+  it("handles zero cooldown with clock skew, currency mismatches, unreplaced placeholders, duplicate badges and lead edge cases", async () => {
+    // Cooldown disabled (0h) must not fail on clock skew
+    expect(
+      evaluatePromoOverlay(overlay, {
+        ...visit,
+        nowMs: 100,
+        state: { impressions: {}, lastDismissedAtMs: { welcome: 500 }, convertedKeys: [] },
+      }).eligible,
+    ).toBe(true);
+
+    // SmartBar currency mismatch and missing cart with {remaining}
+    const usdBar = { ...bar, currencyCode: "USD", freeShippingThresholdCents: 1000 };
+    const jpyCart = { currencyCode: "JPY", subtotalCents: 5000, lines: [] };
+    expect(evaluateSmartBar(usdBar, { context, cart: jpyCart, activeIndex: 1 })).toMatchObject({
+      visible: false,
+      reason: "currency_mismatch",
+      remainingCents: undefined,
+    });
+    expect(evaluateSmartBar(usdBar, { context, activeIndex: 1 })).toMatchObject({
+      visible: false,
+      reason: "suppressed",
+    });
+
+    // Duplicate TrustBadge IDs deduplicated
+    expect(
+      resolveTrustBadges([
+        { id: "safe", label: "First" },
+        { id: " safe ", label: "Duplicate" },
+      ]),
+    ).toEqual([{ id: "safe", label: "First" }]);
+
+    // submitLeadCapture: nullish input, invalid overlayKey, untrusted pagePath, trimmed delivery, cancel OK body
+    expect(await submitLeadCapture(capture, null as unknown as LeadCaptureInput)).toEqual({
+      ok: false,
+      error: "consent_required",
+    });
+    expect(
+      (
+        await submitLeadCapture(capture, {
+          ...lead,
+          overlayKey: "bad@key.com",
+          onLeadCaptured: vi.fn(),
+        })
+      ).ok,
+    ).toBe(false);
+    expect(
+      (
+        await submitLeadCapture(capture, {
+          ...lead,
+          pagePath: " //evil.com",
+          onLeadCaptured: vi.fn(),
+        })
+      ).ok,
+    ).toBe(false);
+    expect(
+      (
+        await submitLeadCapture(
+          { ...capture, channels: ["email", "email"] },
+          { ...lead, onLeadCaptured: vi.fn() },
+        )
+      ).ok,
+    ).toBe(false);
+
+    const okCancel = vi.fn().mockResolvedValue(undefined);
+    const send = vi.fn().mockResolvedValue({ ok: true, body: { cancel: okCancel } });
+    vi.stubGlobal("fetch", send);
+    const trimmedResult = await submitLeadCapture(
+      { ...capture, consentText: "  Agree  " },
+      {
+        ...lead,
+        tenantId: "  t1  ",
+        overlayKey: " welcome ",
+        pagePath: " /shop ",
+        utm: { " source ": " mail " },
+        endpointUrl: "/leads",
+      },
+    );
+    expect(trimmedResult.ok).toBe(true);
+    expect(okCancel).toHaveBeenCalledOnce();
+    const sent = JSON.parse(send.mock.calls[0]?.[1].body);
+    expect(sent).toMatchObject({
+      tenantId: "t1",
+      overlayKey: "welcome",
+      consentText: "Agree",
+      pagePath: "/shop",
+      utm: { source: "mail" },
+    });
+  });
+});

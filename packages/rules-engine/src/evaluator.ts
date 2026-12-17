@@ -16,6 +16,11 @@ import type {
 export const MAX_AST_DEPTH = 6;
 const DEFAULT_MAX_RESULTS = 12;
 
+const MAX_COPY_SCALARS = 200;
+const UNSAFE_COPY_CHAR = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
+const LINE_SCOPES = new Set<string>(["any_line", "all_lines", "no_line"]);
+const INVENTORY_SCOPES = new Set<string>(["any_matching", "all_matching"]);
+
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -186,6 +191,13 @@ function validateConditions(
         if (cond.type === "inventory_level" && cond.variantIds?.length === 0) {
           errors.push(`${condPath}: variantIds must be non-empty`);
         }
+        if (
+          cond.type === "inventory_level" &&
+          cond.scope !== undefined &&
+          !INVENTORY_SCOPES.has(cond.scope)
+        ) {
+          errors.push(`${condPath}: invalid scope "${String(cond.scope)}"`);
+        }
         break;
       case "cart_line_count":
       case "customer_order_count":
@@ -208,6 +220,13 @@ function validateConditions(
       case "utm_param":
       case "product_metafield":
         if (cond.type === "product_metafield") validateMetafield(cond, condPath, errors);
+        if (
+          (cond.type === "product_metafield" || cond.type === "line_attribute") &&
+          cond.scope !== undefined &&
+          !LINE_SCOPES.has(cond.scope)
+        ) {
+          errors.push(`${condPath}: invalid scope "${String(cond.scope)}"`);
+        }
         validateStringCondition(cond.operator, cond.value, cond.values, condPath, errors);
         break;
       case "group":
@@ -314,11 +333,16 @@ interface IndexedContext {
   readonly totalQuantity: number;
   readonly upperCountryCode: string | undefined;
   readonly upperCurrencyCode: string;
+  readonly copyTokenCache: Map<string, string | null>;
 }
 
 function validateInventory(items: readonly (CartLine | CatalogCandidate)[], path: string): void {
   for (const [i, item] of items.entries()) {
-    if (item.inventoryQuantity !== undefined && !isNonNegSafeInt(item.inventoryQuantity)) {
+    if (
+      item.inventoryQuantity !== undefined &&
+      item.inventoryQuantity !== null &&
+      !isNonNegSafeInt(item.inventoryQuantity)
+    ) {
       throw new Error(`${path}[${i}]: inventoryQuantity must be a non-negative safe integer`);
     }
   }
@@ -379,6 +403,7 @@ function buildIndexedContext(context: EvaluationContext): IndexedContext {
     totalQuantity,
     upperCountryCode: context.countryCode?.toUpperCase(),
     upperCurrencyCode: context.cart.currencyCode.toUpperCase(),
+    copyTokenCache: new Map<string, string | null>(),
   };
 }
 
@@ -492,6 +517,7 @@ function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number):
         const qty = item?.inventoryQuantity;
         return (
           qty !== undefined &&
+          qty !== null &&
           (cond.min === undefined || qty >= cond.min) &&
           (cond.max === undefined || qty <= cond.max)
         );
@@ -529,6 +555,8 @@ function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number):
           return lines.length > 0 && lines.every(predicate);
         case "no_line":
           return lines.every((line) => !predicate(line));
+        default:
+          return false;
       }
     }
     case "customer_tag":
@@ -569,48 +597,83 @@ function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number):
   }
 }
 
-function sanitizeCopy(value: string): string {
-  return value.replace(/[<>\p{Cc}\p{Cf}\u2028\u2029]/gu, "");
+function sanitizeCachedValue(raw: string): string | null {
+  const out: string[] = [];
+  let nonBlank = false;
+  for (const char of raw) {
+    if (UNSAFE_COPY_CHAR.test(char)) continue;
+    if (!nonBlank && char.trim().length > 0) {
+      nonBlank = true;
+    }
+    if (out.length < MAX_COPY_SCALARS) {
+      out.push(char);
+    } else if (nonBlank) {
+      break;
+    }
+  }
+  return nonBlank ? out.join("") : null;
 }
 
-function resolveToken(token: string, idx: IndexedContext): string {
+function getCachedTokenValue(cacheKey: string, raw: string, idx: IndexedContext): string | null {
+  const cached = idx.copyTokenCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const sanitized = sanitizeCachedValue(raw);
+  idx.copyTokenCache.set(cacheKey, sanitized);
+  return sanitized;
+}
+
+function appendSanitized(segment: string, out: string[]): void {
+  for (const char of segment) {
+    if (out.length >= MAX_COPY_SCALARS) break;
+    if (!UNSAFE_COPY_CHAR.test(char)) {
+      out.push(char);
+    }
+  }
+}
+
+function appendResolvedToken(token: string, idx: IndexedContext, out: string[]): void {
   const body = token.slice(2, -2);
   const bar = body.indexOf("|");
   const name = (bar === -1 ? body : body.slice(0, bar)).trim();
   const fallback = bar === -1 ? "" : body.slice(bar + 1).trim();
-  let value: string | undefined;
+  let resolved: string | null = null;
   if (name === "cart.currency") {
-    value = idx.raw.cart.currencyCode;
+    resolved = getCachedTokenValue("cart.currency", idx.raw.cart.currencyCode, idx);
   } else if (name === "cart.item_count") {
-    value = String(idx.totalQuantity);
+    resolved = String(idx.totalQuantity);
   } else {
     const key = /^metadata\.([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63})$/.exec(name)?.[1];
-    if (!key) return sanitizeCopy(token);
+    if (!key) {
+      appendSanitized(token, out);
+      return;
+    }
     const metadata = idx.raw.metadata;
-    if (metadata && Object.hasOwn(metadata, key)) value = metadata[key];
+    if (metadata && Object.hasOwn(metadata, key)) {
+      resolved = getCachedTokenValue(`metadata:${key}`, metadata[key] ?? "", idx);
+    }
   }
-  const cleaned = sanitizeCopy(value ?? "");
-  return cleaned.trim() ? cleaned : sanitizeCopy(fallback);
+  if (resolved !== null) {
+    for (const char of resolved) {
+      if (out.length >= MAX_COPY_SCALARS) break;
+      out.push(char);
+    }
+  } else {
+    appendSanitized(fallback, out);
+  }
 }
 
-// Scan only the original template. Stop at the scalar limit even for repeated large values.
+// Scan only the original template. Memoize sanitized values per key so repeated
+// blank/large tokens stay linear in O(|template| + sum(|unique values|)).
 function resolveTemplate(template: string, idx: IndexedContext): string {
   let offset = 0;
   const out: string[] = [];
-  const append = (segment: string) => {
-    for (const char of segment) {
-      out.push(char);
-      if (out.length === 200) break;
-    }
-  };
-  while (offset < template.length && out.length < 200) {
+  while (offset < template.length && out.length < MAX_COPY_SCALARS) {
     const open = template.indexOf("{{", offset);
     const close = open === -1 ? -1 : template.indexOf("}}", open + 2);
-    const literal = sanitizeCopy(template.slice(offset, close === -1 ? template.length : open));
-    append(literal);
-    if (close === -1 || out.length === 200) break;
+    appendSanitized(template.slice(offset, close === -1 ? template.length : open), out);
+    if (close === -1 || out.length >= MAX_COPY_SCALARS) break;
     offset = close + 2;
-    append(resolveToken(template.slice(open, offset), idx));
+    appendResolvedToken(template.slice(open, offset), idx, out);
   }
   return out.join("");
 }
@@ -621,17 +684,21 @@ function resolveCopy(
 ): CopyOverride | undefined {
   if (!copy) return undefined;
   const resolved: Partial<Record<keyof CopyOverride, string>> = {};
+  let hasFields = false;
   for (const key of ["heading", "subheading", "ctaLabel", "badge"] as const) {
     const template = copy[key];
     if (template === undefined) continue;
     const value = resolveTemplate(template, idx);
-    if (value.trim()) resolved[key] = value;
+    if (value.trim()) {
+      resolved[key] = value;
+      hasFields = true;
+    }
   }
-  return resolved;
+  return hasFields ? resolved : undefined;
 }
 
 function copyFields(copy: CopyOverride | undefined) {
-  return copy && Object.keys(copy).length ? { copyOverride: copy } : {};
+  return copy ? { copyOverride: copy } : {};
 }
 
 function highestValueLine(lines: readonly CartLine[]): CartLine | undefined {
@@ -649,12 +716,44 @@ function highestValueLine(lines: readonly CartLine[]): CartLine | undefined {
   return topLine;
 }
 
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+      } else {
+        return true;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnsupportedJsonValue(value: unknown, depth: number): boolean {
+  if (depth > 128) return true;
+  if (typeof value === "number") return !Number.isFinite(value);
+  if (typeof value === "string") return hasLoneSurrogate(value);
+  if (Array.isArray(value)) {
+    return value.some((entry) => hasUnsupportedJsonValue(entry, depth + 1));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.entries(value).some(
+      ([k, v]) => hasLoneSurrogate(k) || hasUnsupportedJsonValue(v, depth + 1),
+    );
+  }
+  return false;
+}
+
 function parseReferences(raw: string): string[] {
   const value = raw.trim();
   if (!value.startsWith("[")) return value ? [value] : [];
   try {
     const parsed: unknown = JSON.parse(value);
-    if (Array.isArray(parsed)) {
+    if (Array.isArray(parsed) && !hasUnsupportedJsonValue(parsed, 1)) {
       return parsed.flatMap((entry: unknown) =>
         typeof entry === "string" && entry.trim() ? [entry.trim()] : [],
       );
@@ -996,26 +1095,32 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
 
   let usedFallback = false;
   if (candidates.length === 0 && ruleset.fallbackAction) {
-    const fallbackProduced = executeAction(
-      ruleset.fallbackAction,
-      "__fallback__",
-      idx,
-      seenVariants,
-      ruleset.fallbackAction.type === "no_products"
-        ? undefined
-        : resolveCopy(ruleset.fallbackAction.copyOverride, idx),
-    );
-    for (const candidate of fallbackProduced) {
-      if (candidates.length >= maxResults) {
-        break;
+    if (ruleset.fallbackAction.type === "no_products") {
+      firstCopy = undefined;
+    } else {
+      const fallbackCopy = resolveCopy(ruleset.fallbackAction.copyOverride, idx);
+      const fallbackProduced = executeAction(
+        ruleset.fallbackAction,
+        "__fallback__",
+        idx,
+        seenVariants,
+        fallbackCopy,
+      );
+      for (const candidate of fallbackProduced) {
+        if (candidates.length >= maxResults) {
+          break;
+        }
+        if (seenVariants.has(candidate.variantId)) {
+          continue;
+        }
+        seenVariants.add(candidate.variantId);
+        candidates.push(candidate);
       }
-      if (seenVariants.has(candidate.variantId)) {
-        continue;
+      usedFallback = candidates.length > 0;
+      if (usedFallback) {
+        firstCopy ??= fallbackCopy;
       }
-      seenVariants.add(candidate.variantId);
-      candidates.push(candidate);
     }
-    usedFallback = candidates.length > 0;
   }
 
   return {

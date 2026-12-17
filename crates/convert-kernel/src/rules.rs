@@ -444,10 +444,22 @@ fn code_matches(operator: &str, code: Option<&str>, codes: &[String]) -> bool {
     present == (operator == "in")
 }
 
-fn match_scope<T>(items: &[T], scope: Option<&str>, predicate: impl Fn(&T) -> bool) -> bool {
+fn match_line_scope<T>(items: &[T], scope: Option<&str>, predicate: impl Fn(&T) -> bool) -> bool {
     match scope {
-        Some("all_lines" | "all_matching") => !items.is_empty() && items.iter().all(predicate),
+        None | Some("any_line") => items.iter().any(predicate),
+        Some("all_lines") => !items.is_empty() && items.iter().all(predicate),
         Some("no_line") => !items.iter().any(predicate),
+        Some(_) => false,
+    }
+}
+
+fn match_inventory_scope<T>(
+    items: &[T],
+    scope: Option<&str>,
+    predicate: impl Fn(&T) -> bool,
+) -> bool {
+    match scope {
+        Some("all_matching") => !items.is_empty() && items.iter().all(predicate),
         _ => items.iter().any(predicate),
     }
 }
@@ -556,14 +568,14 @@ impl Condition {
                             .map(|a| &a.value),
                     )
                 };
-                match_scope(lines, scope.as_deref(), predicate)
+                match_line_scope(lines, scope.as_deref(), predicate)
             }
             Self::ProductMetafield {
                 namespace,
                 key,
                 scope,
                 test,
-            } => match_scope(lines, scope.as_deref(), |line| {
+            } => match_line_scope(lines, scope.as_deref(), |line| {
                 test.matches(
                     line.metafields
                         .iter()
@@ -579,7 +591,7 @@ impl Condition {
             } => {
                 let matches = |qty: Option<f64>| qty.is_some_and(|n| in_range(n, *min, *max));
                 if let Some(ids) = variant_ids {
-                    match_scope(ids, scope.as_deref(), |id| {
+                    match_inventory_scope(ids, scope.as_deref(), |id| {
                         // An existing catalog entry with unknown inventory takes precedence.
                         if let Some(item) = ctx.catalog.iter().find(|item| &item.variant_id == id) {
                             matches(item.inventory_quantity)
@@ -593,7 +605,7 @@ impl Condition {
                         }
                     })
                 } else {
-                    match_scope(lines, scope.as_deref(), |line| {
+                    match_inventory_scope(lines, scope.as_deref(), |line| {
                         matches(line.inventory_quantity)
                     })
                 }
@@ -770,60 +782,128 @@ fn valid_metadata_key(key: &str) -> bool {
         })
 }
 
-fn resolve_token<'a>(literal: &'a str, context: &'a Context, count: &'a str) -> &'a str {
+const MAX_COPY_SCALARS: usize = 200;
+
+struct CopyCache<'a> {
+    currency: Option<Option<String>>,
+    metadata: HashMap<&'a str, Option<String>>,
+    item_count: String,
+}
+
+impl<'a> CopyCache<'a> {
+    fn new(total_quantity: f64) -> Self {
+        Self {
+            currency: None,
+            metadata: HashMap::new(),
+            item_count: total_quantity.to_string(),
+        }
+    }
+
+    fn sanitize_cached(raw: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut count = 0usize;
+        let mut non_blank = false;
+        for c in raw.chars().filter(safe_copy_char) {
+            if !non_blank && !c.is_whitespace() {
+                non_blank = true;
+            }
+            if count < MAX_COPY_SCALARS {
+                out.push(c);
+                count += 1;
+            } else if non_blank {
+                break;
+            }
+        }
+        non_blank.then_some(out)
+    }
+
+    fn currency(&mut self, raw: &str) -> Option<&str> {
+        self.currency
+            .get_or_insert_with(|| Self::sanitize_cached(raw))
+            .as_deref()
+    }
+
+    fn metadata(&mut self, context: &'a Context, key: &str) -> Option<&str> {
+        let (stored_key, raw) = context.metadata.get_key_value(key)?;
+        self.metadata
+            .entry(stored_key.as_str())
+            .or_insert_with(|| Self::sanitize_cached(raw))
+            .as_deref()
+    }
+}
+
+fn append_sanitized(out: &mut String, remaining: &mut usize, value: &str) -> bool {
+    for c in value.chars().filter(safe_copy_char).take(*remaining) {
+        out.push(c);
+        *remaining -= 1;
+    }
+    *remaining > 0
+}
+
+fn append_pre_sanitized(out: &mut String, remaining: &mut usize, value: &str) -> bool {
+    for c in value.chars().take(*remaining) {
+        out.push(c);
+        *remaining -= 1;
+    }
+    *remaining > 0
+}
+
+fn append_resolved_token<'a>(
+    out: &mut String,
+    remaining: &mut usize,
+    literal: &str,
+    context: &'a Context,
+    cache: &mut CopyCache<'a>,
+) -> bool {
     let token = &literal[2..literal.len() - 2];
     let (name, fallback) = token.split_once('|').unwrap_or((token, ""));
-    let value = match trim_js(name) {
-        "cart.currency" => context.cart.currency_code.as_str(),
-        "cart.item_count" => count,
+    match trim_js(name) {
+        "cart.currency" => {
+            if let Some(val) = cache.currency(&context.cart.currency_code) {
+                append_pre_sanitized(out, remaining, val)
+            } else {
+                append_sanitized(out, remaining, trim_js(fallback))
+            }
+        }
+        "cart.item_count" => append_pre_sanitized(out, remaining, &cache.item_count),
         name => {
             let Some(key) = name
                 .strip_prefix("metadata.")
                 .filter(|key| valid_metadata_key(key))
             else {
-                return literal;
+                return append_sanitized(out, remaining, literal);
             };
-            context.metadata.get(key).map_or("", String::as_str)
+            if let Some(val) = cache.metadata(context, key) {
+                append_pre_sanitized(out, remaining, val)
+            } else {
+                append_sanitized(out, remaining, trim_js(fallback))
+            }
         }
-    };
-    if value
-        .chars()
-        .filter(safe_copy_char)
-        .any(|c| !c.is_whitespace())
-    {
-        value
-    } else {
-        trim_js(fallback)
     }
 }
 
-fn interpolate(mut text: &str, context: &Context, count: &str) -> String {
+fn interpolate<'a>(mut text: &str, context: &'a Context, cache: &mut CopyCache<'a>) -> String {
     let mut out = String::new();
-    let mut remaining = 200;
-    let mut append = |value: &str| {
-        for c in value.chars().filter(safe_copy_char).take(remaining) {
-            out.push(c);
-            remaining -= 1;
-        }
-        remaining > 0
-    };
-    // Only scan the original template. Substitutions never become tokens.
+    let mut remaining = MAX_COPY_SCALARS;
+    // Only scan the original template. Substitutions never become tokens,
+    // and sanitized values are memoized per key to stay O(|template| + sum(|unique values|)).
     while let Some((prefix, after_open)) = text.split_once("{{")
         && let Some((_, rest)) = after_open.split_once("}}")
     {
         let literal = &text[prefix.len()..text.len() - rest.len()];
-        if !append(prefix) || !append(resolve_token(literal, context, count)) {
+        if !append_sanitized(&mut out, &mut remaining, prefix)
+            || !append_resolved_token(&mut out, &mut remaining, literal, context, cache)
+        {
             return out;
         }
         text = rest;
     }
-    append(text);
+    append_sanitized(&mut out, &mut remaining, text);
     out
 }
 
 impl CopyOverride {
-    fn resolve(&self, index: &IndexedContext<'_>) -> Value {
-        let count = index.total_quantity.to_string();
+    fn resolve<'a>(&self, index: &IndexedContext<'a>, cache: &mut CopyCache<'a>) -> Option<Value> {
         let mut copy = serde_json::Map::new();
         for (name, template) in [
             ("heading", &self.heading),
@@ -832,13 +912,13 @@ impl CopyOverride {
             ("badge", &self.badge),
         ] {
             if let Some(template) = template {
-                let resolved = interpolate(template, index.context, &count);
+                let resolved = interpolate(template, index.context, cache);
                 if !blank(&resolved) {
                     copy.insert(name.into(), Value::String(resolved));
                 }
             }
         }
-        Value::Object(copy)
+        (!copy.is_empty()).then_some(Value::Object(copy))
     }
 }
 
@@ -962,18 +1042,20 @@ impl<'a> Results<'a> {
         &mut self,
         action: &'a Action,
         source: &str,
-        index: &IndexedContext<'_>,
+        index: &IndexedContext<'a>,
+        cache: &mut CopyCache<'a>,
     ) -> Option<Value> {
         let start = self.candidates.len();
         self.execute_offer(action, source);
         if matches!(action.kind, Offer::NoProducts) {
             return None;
         }
-        let copy = action.copy_override.as_ref()?.resolve(index);
-        if copy.as_object().is_some_and(|fields| !fields.is_empty()) {
-            for candidate in &mut self.candidates[start..] {
-                candidate["copyOverride"] = copy.clone();
-            }
+        let copy = action
+            .copy_override
+            .as_ref()
+            .and_then(|c| c.resolve(index, cache))?;
+        for candidate in &mut self.candidates[start..] {
+            candidate["copyOverride"] = copy.clone();
         }
         Some(copy)
     }
@@ -1187,7 +1269,7 @@ fn validate_conditions(
                 variant_ids,
                 min,
                 max,
-                ..
+                scope,
             } => {
                 if invalid_non_neg_int(*min) {
                     errors.push(format!("{at}: min must be a non-negative safe integer"));
@@ -1206,6 +1288,11 @@ fn validate_conditions(
                 }
                 if variant_ids.as_ref().is_some_and(Vec::is_empty) {
                     errors.push(format!("{at}: variantIds must be non-empty"));
+                }
+                if let Some(s) = scope.as_deref()
+                    && !matches!(s, "any_matching" | "all_matching")
+                {
+                    errors.push(format!("{at}: invalid scope \"{s}\""));
                 }
             }
             Condition::Group { conditions, .. } => {
@@ -1299,15 +1386,24 @@ fn validate_conditions(
             Condition::CartAttribute { test, .. }
             | Condition::ProductMetafield { test, .. }
             | Condition::LineAttribute { test, .. }
-            | Condition::UtmParam { test, .. } => match test.operator.as_str() {
-                op @ ("equals" | "not_equals" | "contains") if test.value.is_none() => {
-                    errors.push(format!("{at}: operator \"{op}\" requires \"value\""))
+            | Condition::UtmParam { test, .. } => {
+                if let Condition::ProductMetafield { scope, .. }
+                | Condition::LineAttribute { scope, .. } = c
+                    && let Some(s) = scope.as_deref()
+                    && !matches!(s, "any_line" | "all_lines" | "no_line")
+                {
+                    errors.push(format!("{at}: invalid scope \"{s}\""));
                 }
-                "in" if test.values.is_empty() => errors.push(format!(
-                    "{at}: operator \"in\" requires a non-empty \"values\" array"
-                )),
-                _ => {}
-            },
+                match test.operator.as_str() {
+                    op @ ("equals" | "not_equals" | "contains") if test.value.is_none() => {
+                        errors.push(format!("{at}: operator \"{op}\" requires \"value\""))
+                    }
+                    "in" if test.values.is_empty() => errors.push(format!(
+                        "{at}: operator \"in\" requires a non-empty \"values\" array"
+                    )),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -1464,6 +1560,7 @@ pub fn evaluate_ruleset<'de>(
     let mut copy_override = None;
     if ruleset.enabled {
         let index = IndexedContext::new(&context);
+        let mut copy_cache = CopyCache::new(index.total_quantity);
         ruleset
             .rules
             .sort_by(|a, b| cmp_f64(a.priority, b.priority));
@@ -1481,7 +1578,7 @@ pub fn evaluate_ruleset<'de>(
                 continue;
             }
             matched.push(&rule.id);
-            let copy = results.execute(&rule.action, &rule.id, &index);
+            let copy = results.execute(&rule.action, &rule.id, &index, &mut copy_cache);
             if suppress || copy_override.is_none() {
                 copy_override = copy;
             }
@@ -1494,15 +1591,21 @@ pub fn evaluate_ruleset<'de>(
             && results.candidates.is_empty()
             && let Some(action) = &ruleset.fallback_action
         {
-            results.execute(action, "__fallback__", &index);
-            fallback = !results.candidates.is_empty();
+            if matches!(action.kind, Offer::NoProducts) {
+                copy_override = None;
+            } else {
+                let fallback_copy =
+                    results.execute(action, "__fallback__", &index, &mut copy_cache);
+                fallback = !results.candidates.is_empty();
+                if fallback && copy_override.is_none() {
+                    copy_override = fallback_copy;
+                }
+            }
         }
     }
     let mut result = json!({"rulesetId":ruleset.id,"candidates":results.candidates,"usedFallback":fallback,
         "matchedRuleIds":matched,"evaluationTimeMs":0});
-    if let Some(copy) = copy_override
-        && copy.as_object().is_some_and(|fields| !fields.is_empty())
-    {
+    if let Some(copy) = copy_override {
         result["copyOverride"] = copy;
     }
     Ok(result)

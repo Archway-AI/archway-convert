@@ -870,3 +870,117 @@ it("matches validation messages for metafields, inventory bounds, limits and qua
     }
   }
 });
+
+it("handles repeated blank large copy tokens in linear time across both backends", () => {
+  const repeated = "{{metadata.blank}}".repeat(2000) + "ok";
+  const ruleset = withConditions([], { ...offer, copyOverride: { heading: repeated } });
+  for (const blankVal of ["\u200b".repeat(20_000), " ".repeat(20_000), "a".repeat(20_000)]) {
+    const start = performance.now();
+    const result = checkRules(ruleset, { ...context, metadata: { blank: blankVal } });
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(500);
+    if (blankVal.startsWith("a")) {
+      expect(result.copyOverride).toStrictEqual({ heading: "a".repeat(200) });
+    } else {
+      expect(result.copyOverride).toStrictEqual({ heading: "ok" });
+    }
+  }
+});
+
+it("rejects invalid and cross-domain condition scopes identically in TS and WASM", () => {
+  const badScopes = withConditions([
+    {
+      type: "product_metafield",
+      ...field,
+      operator: "exists",
+      scope: "all_matching" as unknown as "any_line",
+    },
+    {
+      type: "line_attribute",
+      key: "hero",
+      operator: "exists",
+      scope: "unknown_scope" as unknown as "any_line",
+    },
+    {
+      type: "inventory_level",
+      min: 1,
+      scope: "no_line" as unknown as "any_matching",
+    },
+  ]);
+  expect(validateRulesetAst(badScopes)).toEqual([
+    'rules[0].conditions[0]: invalid scope "all_matching"',
+    'rules[0].conditions[1]: invalid scope "unknown_scope"',
+    'rules[0].conditions[2]: invalid scope "no_line"',
+  ]);
+  checkError((kernel) => evaluateRulesetWasm(kernel, badScopes, context));
+});
+
+it("ignores all-blank rule copyOverride, propagates fallback copyOverride, and clears on fallback no_products", () => {
+  const blankCopy = { heading: "{{metadata.missing}}", badge: "<>" };
+  const second = { heading: "Second" };
+  const fallbackCopy = { heading: "Fallback" };
+
+  // Rule 1 resolves to empty copy -> Rule 2's valid copy becomes top-level copyOverride
+  const blankThenValid: Ruleset = {
+    ...withConditions([], { ...offer, variantIds: ["v"], copyOverride: blankCopy }),
+    rules: [
+      {
+        id: "r1",
+        match: "all",
+        conditions: [],
+        action: { ...offer, variantIds: ["v"], copyOverride: blankCopy },
+      },
+      {
+        id: "r2",
+        match: "all",
+        conditions: [],
+        action: { ...offer, copyOverride: second },
+      },
+    ],
+  };
+  const rBlankThenValid = checkRules(blankThenValid, context);
+  expect(rBlankThenValid.copyOverride).toStrictEqual(second);
+  expect(rBlankThenValid.candidates[0]?.copyOverride).toStrictEqual(second);
+
+  // Empty rules + fallbackAction with copyOverride populates top-level copyOverride
+  const onlyFallback = checkRules(
+    { ...withConditions([]), rules: [], fallbackAction: { ...offer, copyOverride: fallbackCopy } },
+    context,
+  );
+  expect(onlyFallback.usedFallback).toBe(true);
+  expect(onlyFallback.copyOverride).toStrictEqual(fallbackCopy);
+  expect(onlyFallback.candidates[0]?.copyOverride).toStrictEqual(fallbackCopy);
+
+  // Rule 1 matched with copyOverride + 0 candidates, then fallbackAction: no_products clears copyOverride
+  const suppressedFallback = checkRules(
+    {
+      ...withConditions([], { ...offer, variantIds: ["v"], copyOverride: second }),
+      fallbackAction: { type: "no_products" },
+    },
+    context,
+  );
+  expect(suppressedFallback.usedFallback).toBe(false);
+  expect(suppressedFallback.candidates).toEqual([]);
+  expect(suppressedFallback).not.toHaveProperty("copyOverride");
+});
+
+it("matches TS and WASM on null inventoryQuantity and unsupported metafield JSON arrays", () => {
+  const invRuleset = withConditions([{ type: "inventory_level", min: 0 }]);
+  expect(
+    checkRules(invRuleset, {
+      cart: { ...context.cart, lines: [{ ...line, inventoryQuantity: null }] },
+      catalog: [{ ...item, inventoryQuantity: null }],
+    }).matchedRuleIds,
+  ).toEqual([]);
+
+  const weirdRefs = ['[1e500, "x"]', '["\\uD800", "x"]', `${"[".repeat(140)}${"]".repeat(140)}`];
+  for (const raw of weirdRefs) {
+    const res = checkRules(withConditions([], references), {
+      cart: {
+        ...context.cart,
+        lines: [{ ...line, metafields: [{ ...field, value: raw }] }],
+      },
+    });
+    expect(res.candidates).toEqual([]);
+  }
+});

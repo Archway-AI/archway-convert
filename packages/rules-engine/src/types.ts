@@ -12,7 +12,7 @@ export interface ProductMetafield {
 
 export interface CartLine {
   readonly metafields?: readonly ProductMetafield[] | undefined;
-  readonly inventoryQuantity?: number | undefined;
+  readonly inventoryQuantity?: number | null | undefined;
   readonly lineId: string;
   readonly productId: string;
   readonly variantId: string;
@@ -51,7 +51,7 @@ export type UtmParamKey = keyof UtmContext;
 
 export interface CatalogCandidate {
   readonly metafields?: readonly ProductMetafield[] | undefined;
-  readonly inventoryQuantity?: number | undefined;
+  readonly inventoryQuantity?: number | null | undefined;
   readonly productId: string;
   readonly variantId: string;
   readonly priceCents: number;

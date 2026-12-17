@@ -21,7 +21,7 @@ import {
 type BarProps = {
   config: SmartBarConfig;
   input: SmartBarInput;
-  onDismiss?: (key: string) => void;
+  onDismiss?: ((key: string) => void) | undefined;
 };
 
 export function AnnouncementBar(props: BarProps | { children: ReactNode }) {
@@ -59,9 +59,11 @@ function SmartBar({ config, input, onDismiss }: BarProps) {
 }
 
 export function TrustBadgeStrip({ items }: { items: readonly TrustBadge[] }) {
+  const badges = resolveTrustBadges(items);
+  if (badges.length === 0) return null;
   return (
     <ul role="list">
-      {resolveTrustBadges(items).map(({ id, label, sublabel, iconKey, iconUrl, ariaLabel }) => (
+      {badges.map(({ id, label, sublabel, iconKey, iconUrl, ariaLabel }) => (
         <li key={id} aria-label={ariaLabel}>
           {iconUrl ? (
             <img src={iconUrl} alt="" />
@@ -109,7 +111,11 @@ export function PromoCountdownBar({
   const timer = useCountdown(nowMs, (time) => evaluatePromoCountdown(config, time));
   if (!timer.visible) return null;
   return (
-    <div role="timer" aria-live="polite">
+    <div
+      role="timer"
+      aria-live={timer.expired ? "polite" : "off"}
+      aria-label={timer.message ? undefined : "Offer countdown"}
+    >
       {timer.message}
       {!timer.expired && <> {timer.formatted}</>}
     </div>
@@ -122,7 +128,7 @@ type OverlayProps = {
   input: PromoOverlayInput;
   open: boolean;
   onDismiss: () => void;
-  bridge?: Bridge;
+  bridge?: Bridge | undefined;
 };
 
 /** The caller owns trigger timing and visitor state. Recheck eligibility before displaying. */
@@ -146,6 +152,7 @@ export function PromoOverlay(props: OverlayProps) {
 function OfferDialog(props: OverlayProps) {
   const { config, onDismiss } = props;
   const ref = useRef<HTMLDialogElement>(null);
+  const escapeHandled = useRef(false);
   const title = useId();
   useEffect(() => {
     const dialog = ref.current;
@@ -172,14 +179,20 @@ function OfferDialog(props: OverlayProps) {
   return (
     <dialog
       ref={ref}
+      style={{ padding: 0 }}
       aria-labelledby={title}
       onCancel={(event) => {
         event.preventDefault();
+        if (escapeHandled.current) return;
         onDismiss();
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
           event.preventDefault();
+          escapeHandled.current = true;
+          queueMicrotask(() => {
+            escapeHandled.current = false;
+          });
           onDismiss();
         }
       }}
@@ -217,10 +230,17 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
   const [consent, setConsent] = useState(false);
   const [submission, setSubmission] = useState<Submission>({ phase: "idle" });
   const busy = useRef(false);
+  const statusRef = useRef<HTMLParagraphElement>(null);
+  const channelName = useId();
+  useEffect(() => {
+    if (submission.phase === "success") statusRef.current?.focus();
+  }, [submission.phase]);
   if (submission.phase === "success")
     return (
-      <div role="status">
-        Thank you!
+      <div>
+        <p ref={statusRef} tabIndex={-1} role="status">
+          Thank you!
+        </p>
         {submission.result.incentive && <Coupon incentive={submission.result.incentive} />}
       </div>
     );
@@ -242,7 +262,10 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
         busy.current = true;
         setSubmission({ phase: "pending" });
         const result = await submitLeadCapture(lead, {
-          ...bridge,
+          tenantId: bridge.tenantId,
+          ...(bridge.onLeadCaptured !== undefined && { onLeadCaptured: bridge.onLeadCaptured }),
+          ...(bridge.endpointUrl !== undefined && { endpointUrl: bridge.endpointUrl }),
+          ...(bridge.timeoutMs !== undefined && { timeoutMs: bridge.timeoutMs }),
           overlayKey: config.key,
           channel,
           ...(email ? { email: contact } : { phone: contact }),
@@ -263,7 +286,7 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
             <label key={option}>
               <input
                 type="radio"
-                name="channel"
+                name={channelName}
                 checked={channel === option}
                 onChange={() => {
                   setChannel(option);

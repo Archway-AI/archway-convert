@@ -219,3 +219,28 @@ it("suppresses checkout and falls back to a focused dialog when modal methods th
   act(() => root.render(<PromoOverlay {...overlay} config={config} open={false} />));
   expect(container.querySelector("dialog")).toBeNull();
 });
+
+it("keeps ticking countdown quiet for screen readers, omits empty TrustBadgeStrip, and avoids nested status roles", async () => {
+  act(() =>
+    root.render(
+      <PromoCountdownBar
+        config={{ mode: "evergreen", durationSeconds: 60, startedAtMs: 0 }}
+        nowMs={0}
+      />,
+    ),
+  );
+  const timer = container.querySelector('[role="timer"]')!;
+  expect(timer.getAttribute("aria-live")).toBe("off");
+  expect(timer.getAttribute("aria-label")).toBe("Offer countdown");
+
+  act(() => root.render(<TrustBadgeStrip items={[{ id: "bad", label: "X", iconUrl: "//x" }]} />));
+  expect(container.querySelector("ul")).toBeNull();
+
+  const captured = vi.fn(async () => {});
+  renderOverlay(captured);
+  container.querySelector<HTMLInputElement>("input[type=email]")!.value = "a@example.org";
+  act(() => consent().click());
+  await act(async () => submit().click());
+  expect(container.querySelector('[role="status"] [role="status"]')).toBeNull();
+  expect(document.activeElement).toBe(container.querySelector('p[role="status"]'));
+});
