@@ -172,30 +172,47 @@ async function overviewData(client: DbClient, { tenantId, days }: WindowQuery) {
   } = await client.query<{
     surveyImpressions: number;
     surveyResponses: number;
-    currencyCode: string;
   }>(
     `select (select count(*)::int from convert.survey_impressions where tenant_id=$1 and impressed_at>=now()-make_interval(days=>$2)) as "surveyImpressions",
-     (select count(*)::int from convert.survey_responses where tenant_id=$1 and submitted_at>=now()-make_interval(days=>$2)) as "surveyResponses",
-     coalesce((select currency_code from convert.experiment_exposures where tenant_id=$1 and exposed_at>=now()-make_interval(days=>$2)
-     and currency_code is not null group by currency_code order by count(*) desc,currency_code limit 1),'USD') as "currencyCode"`,
+     (select count(*)::int from convert.survey_responses where tenant_id=$1 and submitted_at>=now()-make_interval(days=>$2)) as "surveyResponses"`,
     [tenantId, days],
   );
   const { rows: experiments } = await client.query<Experiment>(
     `select key,name,surface,status,variants_json,guardrails_json from convert.experiments where tenant_id=$1 order by key`,
     [tenantId],
   );
-  // Keep conversion & SRM across all exposures; restrict monetary moments to one currency
-  // and flag mixed-currency arms so foreign-currency orders never dilute AOV silently.
-  const { rows: counts } = await client.query<Counts>(
-    `select experiment_key,variant_key,count(*)::int as exposures,count(converted_at)::int as orders,
-     coalesce(sum(attributed_revenue_cents) filter(where converted_at is not null and (currency_code=$3 or currency_code is null)),0)::float8 as revenue,
-     coalesce(sum(attributed_revenue_cents::numeric * attributed_revenue_cents) filter(where converted_at is not null and (currency_code=$3 or currency_code is null)),0)::float8 as squares,
-     coalesce(bool_or(currency_code is not null and currency_code<>$3) filter(where converted_at is not null),false) as mixed_currency
-     from convert.experiment_exposures where tenant_id=$1 and exposed_at>=now()-make_interval(days=>$2)
-     group by experiment_key,variant_key`,
-    [tenantId, days, totals!.currencyCode],
+  // Scan the exposure window once. Choose the reporting currency from the
+  // small per-arm summaries, keeping all orders for conversion and SRM.
+  const { rows: counts } = await client.query<Counts & { currencyCode: string }>(
+    `with arms as materialized (
+       select experiment_key, variant_key, currency_code,
+              count(*) as exposures, count(converted_at) as orders,
+              sum(attributed_revenue_cents) filter (where converted_at is not null) as revenue,
+              sum(attributed_revenue_cents::numeric * attributed_revenue_cents)
+                filter (where converted_at is not null) as squares
+       from convert.experiment_exposures
+       where tenant_id = $1 and exposed_at >= now() - make_interval(days => $2)
+       group by experiment_key, variant_key, currency_code
+     ), reporting as (
+       select coalesce((
+         select currency_code from arms where currency_code is not null
+         group by currency_code order by sum(exposures) desc, currency_code limit 1
+       ), 'USD') as code
+     )
+     select experiment_key, variant_key, code as "currencyCode",
+            sum(exposures)::int as exposures, sum(orders)::int as orders,
+            coalesce(sum(revenue) filter (where currency_code = code or currency_code is null), 0)::float8 as revenue,
+            coalesce(sum(squares) filter (where currency_code = code or currency_code is null), 0)::float8 as squares,
+            bool_or(orders > 0 and currency_code is not null and currency_code <> code) as mixed_currency
+     from arms cross join reporting
+     group by experiment_key, variant_key, code`,
+    [tenantId, days],
   );
-  return { experiments, counts, totals: totals! };
+  return {
+    experiments,
+    counts,
+    totals: { ...totals!, currencyCode: counts[0]?.currencyCode ?? "USD" },
+  };
 }
 
 function overview(

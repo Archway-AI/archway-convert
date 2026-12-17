@@ -1,3 +1,4 @@
+import { activeWorkspace, withSnapshotCache, type SnapshotDeps } from "../cache.ts";
 import {
   PromoPlacementSchema,
   scanForSecretsOrPii,
@@ -65,24 +66,11 @@ export type StorefrontPromo =
       readonly config: StorefrontPromoOverlayConfig;
     };
 
-interface PromoRow {
-  readonly key: string;
-  readonly kind: "promo_bar" | "promo_overlay";
-  readonly enabled: boolean;
-  readonly config_json: Record<string, unknown>;
-}
-
 interface ExperimentRow {
   readonly key: string;
   readonly status: ProfileExperiment["status"];
   readonly variants_json: ProfileExperiment["variants"];
   readonly winner_variant_key: string | null;
-}
-
-interface SnapshotQueryRow {
-  readonly active: boolean;
-  readonly promos: PromoRow[];
-  readonly experiments: ExperimentRow[];
 }
 
 function resolvePromoExperiment(
@@ -185,7 +173,11 @@ export function projectPromoPlacement(
 
 const NO_STORE = { "cache-control": "private, no-store" } as const;
 
-export function promosRoutes(deps: ApiDeps) {
+export function promosRoutes(options: ApiDeps & SnapshotDeps) {
+  const deps = withSnapshotCache(options);
+  // Only static public definitions are reusable. Weak keys tie their lifetime
+  // to the workspace and leave experiment assignment on the request path.
+  const staticPromos = new WeakMap<object, StorefrontPromo | null>();
   const app = new Hono();
   app.post("/", async (c) => {
     // Fail closed unless an explicit storefront session resolver authenticates the caller.
@@ -210,50 +202,20 @@ export function promosRoutes(deps: ApiDeps) {
     const snapshot = await withTenantTransaction(
       deps.pool,
       tenantId,
-      async (client) => {
-        const res = await client.query<SnapshotQueryRow>(
-          `with tenant_state as (
-             select (status = 'active') as active
-             from convert.tenants
-             where tenant_id = $1
-           ),
-           active_promos as (
-             select p.key, p.kind, p.enabled, p.config_json
-             from convert.promo_placements p
-             where (select coalesce(bool_or(active), false) from tenant_state)
-               and p.tenant_id = $1
-               and p.enabled
-               and ($2::text is null or p.kind = $2)
-             order by p.key asc
-           ),
-           exp_keys as (
-             select distinct config_json->>'experimentKey' as key
-             from active_promos
-             where config_json ? 'experimentKey'
-           ),
-           exps as (
-             select key, status, variants_json, winner_variant_key
-             from convert.experiments
-             where tenant_id = $1 and key in (select key from exp_keys)
-           )
-           select
-             (select coalesce(bool_or(active), false) from tenant_state) as active,
-             coalesce((select jsonb_agg(to_jsonb(active_promos) order by key asc) from active_promos), '[]'::jsonb) as promos,
-             coalesce((select jsonb_agg(to_jsonb(exps)) from exps), '[]'::jsonb) as experiments`,
-          [tenantId, kind ?? null],
-        );
-        return res.rows[0] ?? null;
-      },
+      (client) => activeWorkspace(client, tenantId, deps.snapshotCache),
       { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
     );
 
-    if (!snapshot || !snapshot.active) {
+    if (!snapshot) {
       return c.json({ promos: [] }, 200, NO_STORE);
     }
 
     const experiments = new Map(snapshot.experiments.map((row) => [row.key, row]));
     const tenantSecret = deps.subjectHashKey.reveal();
     const promos = snapshot.promos.flatMap((row) => {
+      if (kind && row.kind !== kind) return [];
+      const cached = staticPromos.get(row);
+      if (cached !== undefined) return cached ? [cached] : [];
       const merged = {
         ...row.config_json,
         key: row.key,
@@ -266,6 +228,7 @@ export function promosRoutes(deps: ApiDeps) {
         tenantSecret,
         experiments,
       });
+      if (!("experimentKey" in row.config_json)) staticPromos.set(row, projected);
       return projected ? [projected] : [];
     });
 

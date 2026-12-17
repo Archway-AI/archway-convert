@@ -1,5 +1,13 @@
+import {
+  activeWorkspace,
+  liveEdges,
+  withSnapshotCache,
+  type ExperimentRow,
+  type SurveyDefinition,
+  type SnapshotDeps,
+} from "../cache.ts";
 import { createHash } from "node:crypto";
-import type { ProfileBlock, ProfileExperiment, ProfileSurvey } from "@archwayai/convert-config";
+import type { ProfileBlock } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import {
   createConvertEvent,
@@ -45,7 +53,7 @@ import { parseJsonBody } from "../json.ts";
 import { recordImpressionsBatch } from "./surveys.ts";
 import type { CommerceSignedEnv, SignedEnv } from "../signature.ts";
 
-export interface RenderDeps {
+export interface RenderDeps extends SnapshotDeps {
   readonly now?: (() => Date) | undefined;
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
@@ -58,8 +66,6 @@ type UpsellBlock = Extract<ProfileBlock, { blockType: "upsell_offer" }>;
 type SurveyCardBlock = Extract<ProfileBlock, { blockType: "survey_card" }>;
 type Assigned = Extract<BucketAssignment, { assigned: true }>;
 
-/** Surfaces whose UI extensions accept only declarative CHECKOUTBLOCKS1 blocks. */
-const CHECKOUT_SURFACES = ["checkout", "thank_you", "order_status"];
 /** Candidates per upsell block whose availability is checked before the block is cut to its offer limit. */
 const CANDIDATE_POOL_SIZE = 12;
 
@@ -100,26 +106,7 @@ export class RenderLatch {
   }
 }
 
-interface ExperimentRow {
-  readonly experiment_id: string;
-  readonly key: string;
-  readonly surface: string;
-  readonly status: ProfileExperiment["status"];
-  readonly variants_json: ProfileExperiment["variants"];
-  readonly winner_variant_key: string | null;
-}
-
-interface SurveyRow {
-  readonly key: string;
-  readonly prompt: string;
-  readonly question_type: ProfileSurvey["questionType"];
-  readonly max_selections: number | null;
-  readonly options_json: ReadonlyArray<{ key: string; label: string }>;
-  readonly randomize_options: boolean;
-  readonly allow_other: boolean;
-  readonly other_label: string | null;
-  readonly skip_returning_customers: boolean;
-  readonly exclude_order_tags: string[];
+interface SurveyRow extends SurveyDefinition {
   readonly answered: boolean;
 }
 
@@ -200,24 +187,7 @@ type InternalRenderRequest = Omit<RenderRequest, "countryCode"> & {
   readonly countryCode?: string | undefined;
 };
 
-interface SnapshotQueryRow {
-  readonly active: boolean;
-  readonly blocks: ProfileBlock[];
-  readonly experiments: ExperimentRow[];
-  readonly rulesets: Array<{ readonly key: string; readonly definition_json: Ruleset }>;
-  readonly edges: Array<{
-    readonly source_product_id: string;
-    readonly target_product_id: string;
-    readonly target_variant_id: string;
-    readonly cooccurrence_count: number;
-    readonly support: number;
-    readonly confidence: number;
-    readonly lift: number;
-  }>;
-  readonly surveys: SurveyRow[];
-}
-
-/** Phase 1: one single-CTE read-only transaction. Returns null for a tenant that is not active. */
+/** Phase 1: read active definitions and request-specific state in one PG snapshot. */
 async function loadSnapshot(
   deps: RenderDeps,
   req: InternalRenderRequest,
@@ -229,107 +199,41 @@ async function loadSnapshot(
     deps.pool,
     req.tenantId,
     async (client) => {
-      const res = await client.query<SnapshotQueryRow>(
-        `with tenant_state as (
-           select (status = 'active') as active
-           from convert.tenants
-           where tenant_id = $1
-         ),
-         slot_blocks as (
-           select b.config_json, b.display_order, b.key
-           from convert.blocks b
-           where (select coalesce(bool_or(active), false) from tenant_state)
-             and b.tenant_id = $1
-             and b.enabled
-             and b.slot = $2
-             and b.surface = any($3::text[])
-           order by b.display_order asc, b.key asc
-         ),
-         exp_keys as (
-           select distinct config_json->>'experimentKey' as key
-           from slot_blocks
-           where config_json->>'blockType' in ('upsell_offer', 'control_holdout')
-             and config_json ? 'experimentKey'
-         ),
-         rs_keys as (
-           select distinct config_json->>'rulesetKey' as key
-           from slot_blocks
-           where config_json->>'blockType' = 'upsell_offer'
-             and config_json ? 'rulesetKey'
-         ),
-         srv_keys as (
-           select distinct config_json->>'surveyKey' as key
-           from slot_blocks
-           where config_json->>'blockType' = 'survey_card'
-             and config_json ? 'surveyKey'
-         ),
-         exps as (
-           select experiment_id::text, key, surface, status, variants_json, winner_variant_key
-           from convert.experiments
-           where tenant_id = $1 and key in (select key from exp_keys)
-         ),
-         rsets as (
-           select key, definition_json
-           from convert.rulesets
-           where tenant_id = $1 and enabled and key in (select key from rs_keys)
-         ),
-         edges as (
-           select source_product_id, target_product_id, target_variant_id,
-                  cooccurrence_count, support, confidence, lift
-           from convert.copurchase_edges
-           where tenant_id = $1
-             and exists (select 1 from rs_keys)
-             and cardinality($4::text[]) > 0
-             and source_product_id = any($4::text[])
-           order by confidence desc, cooccurrence_count desc, target_variant_id asc
-           limit 200
-         ),
-         srvs as (
-           select q.key, q.prompt, q.question_type, q.max_selections, q.options_json, q.randomize_options, q.allow_other,
-                  q.other_label, q.skip_returning_customers, q.exclude_order_tags,
-                  ($5::text is not null and exists (
-                    select 1 from convert.survey_responses r
-                    where r.tenant_id = q.tenant_id and r.survey_key = q.key and r.order_id = $5
-                  )) as answered
-           from convert.survey_questions q
-           where q.tenant_id = $1 and q.enabled and q.key in (select key from srv_keys)
-             and (cardinality(q.target_product_ids) = 0 or q.target_product_ids && $4::text[])
-             and (cardinality(q.target_countries) = 0 or $6::text = any(q.target_countries))
-         )
-         select
-           (select coalesce(bool_or(active), false) from tenant_state) as active,
-           coalesce((select jsonb_agg(config_json order by display_order asc, key asc) from slot_blocks), '[]'::jsonb) as blocks,
-           coalesce((select jsonb_agg(to_jsonb(exps)) from exps), '[]'::jsonb) as experiments,
-           coalesce((select jsonb_agg(to_jsonb(rsets)) from rsets), '[]'::jsonb) as rulesets,
-           coalesce((select jsonb_agg(to_jsonb(edges) order by confidence desc, cooccurrence_count desc, target_variant_id asc) from edges), '[]'::jsonb) as edges,
-           coalesce((select jsonb_agg(to_jsonb(srvs)) from srvs), '[]'::jsonb) as surveys`,
-        [
-          req.tenantId,
-          req.slot,
-          CHECKOUT_SURFACES,
-          productIds,
-          req.orderId ?? null,
-          req.countryCode ?? null,
-        ],
+      const workspace = await activeWorkspace(client, req.tenantId, deps.snapshotCache);
+      if (!workspace) return null;
+      const blocks = workspace.blocksBySlot[req.slot] ?? [];
+      const experimentKeys = new Set(blocks.map(experimentKeyOf));
+      const rulesets = new Map<string, Ruleset>();
+      const surveyKeys = new Set<string>();
+      for (const block of blocks) {
+        if (block.blockType === "survey_card") surveyKeys.add(block.surveyKey);
+        if (block.blockType === "upsell_offer" && block.rulesetKey) {
+          const definition = workspace.rulesetsByKey[block.rulesetKey];
+          if (definition) rulesets.set(block.rulesetKey, definition);
+        }
+      }
+      const definitions = workspace.surveys.filter(
+        (q) =>
+          surveyKeys.has(q.key) &&
+          (!q.target_product_ids.length ||
+            q.target_product_ids.some((id) => productIds.includes(id))) &&
+          (!q.target_countries.length ||
+            (req.countryCode && q.target_countries.includes(req.countryCode))),
       );
-      const row = res.rows[0];
-      if (!row || !row.active) {
-        return null;
+      const answered = new Set<string>();
+      if (req.orderId && definitions.length) {
+        const { rows } = await client.query<{ survey_key: string }>(
+          "select survey_key from convert.survey_responses where tenant_id=$1 and order_id=$2 and survey_key=any($3::text[])",
+          [req.tenantId, req.orderId, definitions.map((q) => q.key)],
+        );
+        for (const row of rows) answered.add(row.survey_key);
       }
       return {
-        blocks: row.blocks,
-        experiments: row.experiments,
-        rulesets: new Map(row.rulesets.map((r) => [r.key, r.definition_json])),
-        edges: row.edges.map((edge) => ({
-          sourceProductId: edge.source_product_id,
-          targetProductId: edge.target_product_id,
-          targetVariantId: edge.target_variant_id,
-          cooccurrenceCount: edge.cooccurrence_count,
-          support: edge.support,
-          confidence: edge.confidence,
-          lift: edge.lift,
-        })),
-        surveys: new Map(row.surveys.map((s) => [s.key, s])),
+        blocks,
+        experiments: workspace.experiments.filter((e) => experimentKeys.has(e.key)),
+        rulesets,
+        edges: await liveEdges(client, req.tenantId, productIds, [...rulesets.values()]),
+        surveys: new Map(definitions.map((q) => [q.key, { ...q, answered: answered.has(q.key) }])),
       };
     },
     { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs },
@@ -839,7 +743,8 @@ async function renderCheckoutBlocksInternal(
   return { ...respond(req, rendered.blocks, false), commerceEncoded: rendered.commerceEncoded };
 }
 
-export function checkoutBlocksRoutes(deps: RenderDeps): Hono<SignedEnv> {
+export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
+  const deps = withSnapshotCache(options);
   const app = new Hono<SignedEnv>();
   app.post("/render", async (c) => {
     const body = parseJsonBody(c.var.rawBody);
@@ -1064,7 +969,8 @@ export function selectCommerceContentBlock(
 }
 
 /** Thin CHECKOUTBLOCKS1B provider route for Archway Commerce (`POST /v1/checkout-blocks/commerce-render`). */
-export function commerceCheckoutBlocksRoutes(deps: RenderDeps): Hono<CommerceSignedEnv> {
+export function commerceCheckoutBlocksRoutes(options: RenderDeps): Hono<CommerceSignedEnv> {
+  const deps = withSnapshotCache(options);
   const app = new Hono<CommerceSignedEnv>();
   app.post("/", async (c) => {
     const body = parseJsonBody(c.var.rawBody);
