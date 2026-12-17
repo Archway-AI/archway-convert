@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { withTenantTransaction } from "@archwayai/convert-db";
 import {
   consumeOrderCreated,
   OrderPayloadError,
@@ -156,6 +157,34 @@ async function handleHostWebhook(
   const topic = rawTopic.toLowerCase();
   if (topic !== "orders/create") {
     return { status: 200, body: { outcome: "unhandled_topic" } };
+  }
+
+  // Enforce the workspace's single authoritative host before parsing or outbound ownership checks.
+  const authority = await withTenantTransaction(
+    deps.pool,
+    tenantId,
+    async (client) => {
+      const res = await client.query<{ host: WebhookHost; connection_allows: boolean }>(
+        `select t.host,
+                coalesce(
+                  (select bool_or(hc.host = $2 and hc.status = 'active')
+                   from convert.host_connections hc
+                   where hc.tenant_id = t.tenant_id),
+                  true
+                ) as connection_allows
+         from convert.tenants t
+         where t.tenant_id = $1`,
+        [tenantId, host],
+      );
+      return res.rows[0] ?? null;
+    },
+    { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
+  );
+  if (authority === null) {
+    return { status: 200, body: { outcome: "unknown_tenant" } };
+  }
+  if (authority.host !== host || !authority.connection_allows) {
+    return { status: 200, body: { outcome: "ignored_wrong_host" } };
   }
 
   let order: OrderCreated;
