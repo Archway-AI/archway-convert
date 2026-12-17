@@ -1,11 +1,16 @@
 ALTER TABLE convert.survey_questions
   ADD COLUMN incentive_json JSONB CHECK (incentive_json IS NULL OR jsonb_typeof(incentive_json) = 'object');
 
--- A retry needs a fresh lease without changing the original submission time.
-ALTER TABLE convert.survey_responses ADD COLUMN metafield_claimed_at TIMESTAMPTZ;
+-- A retry needs a fresh lease without changing the original submission time, and attempt
+-- tracking prevents permanently failing rows from starving newer recoverable rows.
+ALTER TABLE convert.survey_responses
+  ADD COLUMN metafield_claimed_at TIMESTAMPTZ,
+  ADD COLUMN metafield_attempts INTEGER NOT NULL DEFAULT 0 CHECK (metafield_attempts >= 0),
+  ADD CONSTRAINT chk_survey_responses_claimed_only_when_pending
+    CHECK (metafield_claimed_at IS NULL OR metafield_status = 'pending');
 
 CREATE INDEX IF NOT EXISTS idx_convert_survey_responses_backfill
-  ON convert.survey_responses (tenant_id, metafield_status, submitted_at)
+  ON convert.survey_responses (tenant_id, metafield_status, metafield_attempts, submitted_at)
   WHERE metafield_status IN ('failed', 'pending');
 
 CREATE TABLE convert.promo_placements (

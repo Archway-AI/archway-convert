@@ -35,16 +35,21 @@ const ExportInputSchema = z
   .object({ tenantId: TenantIdSchema, surveyKey: KeySchema, exportId: KeySchema })
   .strict();
 
+const ZonedIsoSchema = z.iso
+  .datetime({ offset: true })
+  .refine((v) => !v.startsWith("0000"), "ISO year must be >= 0001");
+
 export const BackfillSurveyMetafieldsInputSchema = z
   .strictObject({
     tenantId: TenantIdSchema,
     runKey: KeySchema,
     surveyKey: KeySchema.optional(),
-    sinceIso: z.iso.datetime({ offset: true }).optional(),
-    untilIso: z.iso.datetime({ offset: true }).optional(),
+    sinceIso: ZonedIsoSchema.optional(),
+    untilIso: ZonedIsoSchema.optional(),
     limit: z.int().min(1).max(500).default(100),
     dryRun: z.boolean().default(false),
     stalePendingMinutes: z.int().min(1).max(1440).default(15),
+    maxAttempts: z.int().min(1).max(20).default(5),
   })
   .refine(
     ({ sinceIso, untilIso }) =>
@@ -150,8 +155,10 @@ async function writeSurveyMetafield(
 
 const ELIGIBLE_SURVEY_RESPONSES = `
   from convert.survey_responses r
+  join convert.tenants t on t.tenant_id = r.tenant_id and t.status = 'active'
   join convert.survey_questions q on q.tenant_id = r.tenant_id and q.key = r.survey_key
   where r.tenant_id = $1
+    and r.metafield_attempts < $6
     and (r.metafield_status = 'failed' or (
       r.metafield_status = 'pending'
       and r.submitted_at <= now() - make_interval(mins => $2)
@@ -161,6 +168,42 @@ const ELIGIBLE_SURVEY_RESPONSES = `
     and ($3::text is null or r.survey_key = $3)
     and ($4::timestamptz is null or r.submitted_at >= $4)
     and ($5::timestamptz is null or r.submitted_at <= $5)`;
+
+async function recordBackfillOutcomeWithRetry(
+  pool: pg.Pool,
+  tenantId: string,
+  responseId: string,
+  claimedAt: string,
+  outcome: MetafieldWriteOutcome,
+): Promise<number | null> {
+  const maxRetries = 3;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      const saved = await withTenantTransaction(pool, tenantId, (client) =>
+        client.query(
+          `update convert.survey_responses
+           set metafield_status = $4, approval_request_id = $5, metafield_claimed_at = null,
+               metafield_written_at = case when $4 = 'written' then now() else metafield_written_at end
+           where tenant_id = $1 and response_id = $2
+             and metafield_status = 'pending' and metafield_claimed_at = $3`,
+          [
+            tenantId,
+            responseId,
+            claimedAt,
+            outcome.status,
+            outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null,
+          ],
+        ),
+      );
+      return saved.rowCount ?? 0;
+    } catch {
+      if (attempt < maxRetries) {
+        await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
+      }
+    }
+  }
+  return null;
+}
 
 async function backfillSurveyMetafields(
   { pool, hostPort }: ConvertWorkflowDeps,
@@ -172,16 +215,17 @@ async function backfillSurveyMetafields(
     limit,
     dryRun,
     stalePendingMinutes,
+    maxAttempts,
   }: z.output<typeof BackfillSurveyMetafieldsInputSchema>,
 ): Promise<BackfillSurveyMetafieldsResult> {
-  const filters = [tenantId, stalePendingMinutes, surveyKey, sinceIso, untilIso];
+  const filters = [tenantId, stalePendingMinutes, surveyKey, sinceIso, untilIso, maxAttempts];
   const candidates = await withTenantTransaction(
     pool,
     tenantId,
     (client) =>
       client.query<{ response_id: string }>(
         `select r.response_id ${ELIGIBLE_SURVEY_RESPONSES}
-       order by r.submitted_at asc, r.order_id asc, r.response_id asc limit $6`,
+       order by r.metafield_attempts asc, r.submitted_at asc, r.order_id asc, r.response_id asc limit $7`,
         [...filters, limit],
       ),
     { readOnly: true },
@@ -205,10 +249,12 @@ async function backfillSurveyMetafields(
         `with candidate as (
            select r.response_id, q.metafield_namespace, q.metafield_key
            ${ELIGIBLE_SURVEY_RESPONSES}
-             and r.response_id = $6 for update of r skip locked
+             and r.response_id = $7 for update of r skip locked
          )
          update convert.survey_responses r
-         set metafield_status = 'pending', metafield_claimed_at = now()
+         set metafield_status = 'pending',
+             metafield_claimed_at = now(),
+             metafield_attempts = r.metafield_attempts + 1
          from candidate c where r.tenant_id = $1 and r.response_id = c.response_id
          returning r.order_id, r.selected_option_key, c.metafield_namespace, c.metafield_key,
                    r.metafield_claimed_at::text as claimed_at`,
@@ -222,23 +268,14 @@ async function backfillSurveyMetafields(
     }
     counts.claimed++;
     const outcome = await writeSurveyMetafield(hostPort, tenantId, claim);
-    const saved = await withTenantTransaction(pool, tenantId, (client) =>
-      client.query(
-        `update convert.survey_responses
-         set metafield_status = $4, approval_request_id = $5, metafield_claimed_at = null,
-             metafield_written_at = case when $4 = 'written' then now() else null end
-         where tenant_id = $1 and response_id = $2
-           and metafield_status = 'pending' and metafield_claimed_at = $3`,
-        [
-          tenantId,
-          id,
-          claim.claimed_at,
-          outcome.status,
-          outcome.status === "pending_approval" ? outcome.requestId : null,
-        ],
-      ),
+    const savedRows = await recordBackfillOutcomeWithRetry(
+      pool,
+      tenantId,
+      id,
+      claim.claimed_at,
+      outcome,
     );
-    if (!saved.rowCount) counts.skipped++;
+    if (!savedRows) counts.skipped++;
     else counts[outcome.status === "pending_approval" ? "pendingApproval" : outcome.status]++;
   }
   return counts;

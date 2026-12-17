@@ -882,6 +882,7 @@ export async function promoteExperimentWinner(
   if (options.expectedVersion === undefined && options.expectedDigest === undefined) {
     throw new ConfigValidationError(["Promotion requires expectedVersion or expectedDigest"]);
   }
+  const kernel = await loadConvertKernelWasm(undefined, "wasm");
   return withTenantTransaction(
     pool,
     tenantId,
@@ -890,7 +891,7 @@ export async function promoteExperimentWinner(
       checkPreconditions(tenant, digest, options);
       const experiment = profile.experiments.find((e) => e.key === experimentKey);
       if (!experiment) throw new ExperimentNotFoundError();
-      const result = { tenantId, experimentKey, winnerVariantKey };
+      const result = { tenantId: tenant.tenant_id, experimentKey, winnerVariantKey };
       if (experiment.status === "concluded") {
         if (experiment.winnerVariantKey !== winnerVariantKey)
           throw new ConfigConflictError({
@@ -904,8 +905,12 @@ export async function promoteExperimentWinner(
       }
       if (experiment.status !== "running" && experiment.status !== "paused")
         throw new ConfigValidationError(["Only running or paused experiments can be promoted"]);
-      const kernel = await loadConvertKernelWasm(undefined, "wasm");
-      const plan = await promotionPlan(client, kernel, tenantId, experimentKey);
+      const winnerVariant = experiment.variants.find((v) => v.variantKey === winnerVariantKey);
+      if (!winnerVariant || winnerVariant.weight <= 0 || winnerVariant.isHoldout)
+        throw new ConfigValidationError([
+          "winnerVariantKey must identify a non-holdout active treatment variant",
+        ]);
+      const plan = await promotionPlan(client, kernel, tenant.tenant_id, experimentKey);
       if (!plan) throw new ExperimentNotFoundError();
       const treatment = plan.treatments.find((t) => t.treatmentVariantKey === winnerVariantKey);
       if (!treatment)

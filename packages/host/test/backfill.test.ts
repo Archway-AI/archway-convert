@@ -268,6 +268,7 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
       { stalePendingMinutes: 0 },
       { stalePendingMinutes: 1441 },
       { sinceIso: "2020-01-01T12:00:00" },
+      { sinceIso: "0000-01-01T00:00:00Z" },
       { sinceIso: "2020-01-02T00:00:00Z", untilIso: "2020-01-01T00:00:00Z" },
       { runKey: "bad key" },
       { extra: true },
@@ -282,5 +283,34 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
       status: "failed",
       errorMessage: expect.stringContaining("hostPort"),
     });
+  });
+
+  it("skips paused tenants and bounds poison-pill retries via maxAttempts", async () => {
+    await seed("101", "failed", { answer: "123-45-6789" });
+    await seed("102", "failed");
+    await db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
+      tenantId,
+    ]);
+    expect(await run({ runKey: "paused" })).toMatchObject({ scanned: 0, claimed: 0, written: 0 });
+    expect(write).not.toHaveBeenCalled();
+
+    await db.pool.query("update convert.tenants set status = 'active' where tenant_id = $1", [
+      tenantId,
+    ]);
+    // Poison pill fails on attempt 1 with limit=1, then recoverable row 102 runs ahead on next run!
+    expect(await run({ runKey: "pill1", limit: 1, maxAttempts: 1 })).toMatchObject({
+      scanned: 1,
+      claimed: 1,
+      failed: 1,
+      written: 0,
+    });
+    expect(await run({ runKey: "pill2", limit: 1, maxAttempts: 1 })).toMatchObject({
+      scanned: 1,
+      claimed: 1,
+      failed: 0,
+      written: 1,
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[0]).toMatchObject({ orderId: "102" });
   });
 });

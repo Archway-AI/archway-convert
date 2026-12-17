@@ -516,9 +516,18 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
     }
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        "update convert.survey_questions set incentive_json=$2 where tenant_id=$1",
+        "update convert.survey_questions set incentive_json=$2, enabled=false where tenant_id=$1",
         [tenantId, incentive],
       );
+    });
+    const disabledRes = await submit(answer);
+    expect(disabledRes.status).toBe(200);
+    expect(await disabledRes.json()).not.toHaveProperty("incentive");
+
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query("update convert.survey_questions set enabled=true where tenant_id=$1", [
+        tenantId,
+      ]);
       await client.query("update convert.tenants set status='paused' where tenant_id=$1", [
         tenantId,
       ]);

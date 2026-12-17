@@ -270,6 +270,58 @@ describe("POST /v1/checkout-blocks/commerce-render (CHECKOUTBLOCKS1B wire parity
       variantIds: [V(4)],
       ctaLabel: "Add in USD",
     });
+
+    // Overlong dynamic copyOverride (>100 heading / >40 ctaLabel) falls back to base block copy on Commerce
+    await applyProfile(
+      h.db.pool,
+      id,
+      {
+        schemaVersion: "1.0.0",
+        host: { adapter: "shopify", deployment: "shopify" },
+        rulesets: [
+          {
+            id: "picks",
+            name: "Picks",
+            rules: [
+              {
+                id: "all",
+                match: "all",
+                conditions: [],
+                action: {
+                  type: "static_variants",
+                  variantIds: [V(4)],
+                  copyOverride: { heading: "H".repeat(120), ctaLabel: "C".repeat(55) },
+                },
+              },
+            ],
+          },
+        ],
+        blocks: [
+          {
+            key: "special",
+            surface: "thank_you",
+            slot: THANK_YOU,
+            blockType: "upsell_offer",
+            rulesetKey: "picks",
+            heading: "Base Heading",
+            ctaLabel: "Base CTA",
+          },
+        ],
+      },
+      { actor: "test", expectedVersion: 1 },
+    );
+    const fallbackCommerce = await postCommerce(
+      h.app,
+      { ...common, ...headers, cartLines: [line], subtotal: "5.00" },
+      headers,
+    );
+    expect(fallbackCommerce.status).toBe(200);
+    expect(await fallbackCommerce.json()).toEqual({
+      type: "upsell_offer",
+      heading: "Base Heading",
+      variantIds: [V(4)],
+      ctaLabel: "Base CTA",
+    });
   });
 
   it("returns a single control_holdout object for holdout bucketed carts", async () => {

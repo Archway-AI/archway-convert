@@ -79,7 +79,9 @@ export function describeCondition(condition: Condition): string {
     case "product_metafield":
       return `${(condition.scope ?? "any_line").replace("_", " ")} with metafield ${condition.namespace}.${condition.key} ${operand(condition.operator, condition.value, condition.values)}`;
     case "inventory_level": {
-      const target = condition.variantIds?.join(", ") ?? "cart variants";
+      const target = condition.variantIds?.length
+        ? condition.variantIds.join(", ")
+        : "cart variants";
       const scope = condition.scope === "all_matching" ? "all" : "any";
       return `${range("inventory", condition.min, condition.max)} for ${scope} of ${target}`;
     }

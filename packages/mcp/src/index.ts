@@ -165,6 +165,19 @@ const key = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
 const cartValue = z.string().min(1).max(256);
 const ids = (max: number) => z.array(cartValue).max(max);
 const ratio = z.number().min(0).max(1);
+const MAX_MCP_PAYLOAD_BYTES = 512 * 1024;
+const UNSAFE_PLAIN_TEXT_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
+const safePlainText = (max: number) =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    .refine((v) => v.trim().length > 0 && !UNSAFE_PLAIN_TEXT_RE.test(v));
+
+const mcpProductSignalFields = {
+  ...ProductSignalFields,
+  metafields: ProductSignalFields.metafields.unwrap().max(20).optional(),
+};
 const context = {
   metadata: EvaluationMetadataSchema.optional(),
   cart: z.strictObject({
@@ -173,7 +186,7 @@ const context = {
     lines: z
       .array(
         z.strictObject({
-          ...ProductSignalFields,
+          ...mcpProductSignalFields,
           lineId: cartValue,
           productId: cartValue,
           variantId: cartValue,
@@ -214,7 +227,7 @@ const context = {
       z.strictObject({
         productId: cartValue,
         variantId: cartValue,
-        ...ProductSignalFields,
+        ...mcpProductSignalFields,
         priceCents: z.int().nonnegative(),
         collectionIds: ids(100),
         available: z.boolean(),
@@ -298,9 +311,9 @@ const draftBundle = z
     tenantId: uuid,
     blockKey: key,
     surface: z.enum(["cart", "checkout", "post_purchase"]),
-    slot: z.string().min(1).max(128),
-    heading: z.string().min(1).max(140),
-    ctaLabel: z.string().min(1).max(40).optional(),
+    slot: key,
+    heading: safePlainText(120),
+    ctaLabel: safePlainText(40).optional(),
     bundleType: z.enum(["quantity_break", "lines_merge", "line_expand"]),
     quantityBreakTiers: QuantityBreakTiers.min(1).optional(),
     cartTransformBundle: CartTransformBundle.optional(),
@@ -312,7 +325,13 @@ const draftBundle = z
     bundleType === "quantity_break"
       ? quantityBreakTiers !== undefined && cartTransformBundle === undefined
       : !quantityBreakTiers && cartTransformBundle?.type === bundleType,
-  );
+  )
+  .refine(({ surface, variantIds, rulesetKey }) => {
+    if (surface === "checkout" && variantIds && variantIds.length > 3) return false;
+    if ((surface === "cart" || surface === "checkout") && !rulesetKey && !variantIds?.length)
+      return false;
+    return true;
+  });
 
 function bundleProfile(
   profile: ConvertProfile,
@@ -330,7 +349,38 @@ function bundleProfile(
     cartTransformBundle,
     attributeBinding,
   } = input;
-  const base = { key: blockKey, surface, slot };
+  const targetBlockType =
+    surface === "cart"
+      ? "smart_cart_cross_sell"
+      : surface === "checkout"
+        ? "upsell_offer"
+        : "post_purchase_funnel";
+  const existing = profile.blocks.find((b) => b.key === blockKey);
+  if (existing && (existing.surface !== surface || existing.blockType !== targetBlockType)) {
+    throw new ToolError(
+      409,
+      "Cannot overwrite existing block with a different surface or blockType",
+    );
+  }
+  const base = {
+    key: blockKey,
+    surface,
+    slot,
+    ...(existing ? { displayOrder: existing.displayOrder, enabled: existing.enabled } : {}),
+  };
+  const existingBindings =
+    existing &&
+    (existing.blockType === "upsell_offer" || existing.blockType === "smart_cart_cross_sell")
+      ? {
+          ...(existing.flowBindings ? { flowBindings: existing.flowBindings } : {}),
+          ...(existing.blockType === "upsell_offer" && existing.customAttributes
+            ? { customAttributes: existing.customAttributes }
+            : {}),
+          ...(existing.blockType === "upsell_offer" && existing.experimentKey
+            ? { experimentKey: existing.experimentKey }
+            : {}),
+        }
+      : {};
   const offer = {
     heading,
     ...(attributeBinding && { attributeBinding }),
@@ -344,8 +394,10 @@ function bundleProfile(
       // Cart cross-sells source variants from rulesets, never inline IDs.
       let source = rulesetKey;
       if (variantIds) {
-        source = "bundle_" + blockKey;
-        if (rulesetKey || rulesets.some((r) => r.id === source)) throw invalid();
+        const generatedId = `bundle_${blockKey}`;
+        if (generatedId.length > 128 || rulesetKey || rulesets.some((r) => r.id === generatedId))
+          throw invalid();
+        source = generatedId;
         rulesets = [
           ...rulesets,
           parse(RulesetSchema, {
@@ -358,6 +410,7 @@ function bundleProfile(
       }
       block = {
         ...base,
+        ...existingBindings,
         blockType: "smart_cart_cross_sell",
         ...offer,
         ctaLabel,
@@ -366,7 +419,15 @@ function bundleProfile(
       break;
     }
     case "checkout":
-      block = { ...base, blockType: "upsell_offer", ...offer, ctaLabel, rulesetKey, variantIds };
+      block = {
+        ...base,
+        ...existingBindings,
+        blockType: "upsell_offer",
+        ...offer,
+        ctaLabel,
+        rulesetKey,
+        variantIds,
+      };
       break;
     case "post_purchase": {
       if (variantIds && variantIds.length > 1) throw invalid();
@@ -498,20 +559,42 @@ export function createConvertMcpServer({
         const active = experiment.variants.filter((v) => v.weight > 0);
         const control = active.find((v) => v.isHoldout) ?? active[0];
         if (!control || active.length < 2) throw invalid();
-        const sample = await sampleSize(
+        if ((options.controlWeight === undefined) !== (options.treatmentWeight === undefined))
+          throw invalid();
+        const minTreatmentWeight = Math.min(
+          ...active.filter((v) => v !== control).map((v) => v.weight),
+        );
+        const controlWeight = options.controlWeight ?? control.weight;
+        const treatmentWeight = options.treatmentWeight ?? minTreatmentWeight;
+        const rawSample = await sampleSize(
           parse(SampleSizeSchema, {
             tenantId,
             ...options,
-            controlWeight: options.controlWeight ?? control.weight,
-            treatmentWeight:
-              options.treatmentWeight ??
-              Math.min(...active.filter((v) => v !== control).map((v) => v.weight)),
+            controlWeight,
+            treatmentWeight,
           }),
         );
+        let sample = rawSample;
+        if (active.length > 2 && options.controlWeight === undefined) {
+          const totalWeight = active.reduce((sum, v) => sum + v.weight, 0);
+          const totalExposures = Math.ceil(
+            Math.max(
+              (rawSample.controlExposures * totalWeight) / control.weight,
+              (rawSample.treatmentExposures * totalWeight) / minTreatmentWeight,
+            ),
+          );
+          sample = {
+            ...rawSample,
+            totalExposures,
+            ...(options.dailyTraffic !== undefined
+              ? { estimatedDays: Math.ceil(totalExposures / options.dailyTraffic) }
+              : {}),
+          };
+        }
         const current = await exportProfile(pool, tenantId, tx);
         const { experiments } = current.profile;
         if (experiments.some((e) => e.key === experimentKey && e.status !== "draft"))
-          throw invalid();
+          throw new ToolError(409, "Cannot overwrite a non-draft experiment");
         const draft = validProfile({
           ...current.profile,
           experiments: [...experiments.filter((e) => e.key !== experimentKey), experiment],
@@ -601,6 +684,7 @@ export function createConvertMcpServer({
   async function execute(name: string, raw: unknown) {
     try {
       if (!Object.hasOwn(registry, name)) throw invalid();
+      if (raw !== undefined && JSON.stringify(raw).length > MAX_MCP_PAYLOAD_BYTES) throw invalid();
       const args = parse(tenant, raw);
       if (!allowed.has(args.tenantId)) throw new ToolError(403, "Tenant access denied");
       if (scanForSecretsOrPii(args).length) throw invalid();

@@ -94,19 +94,30 @@ it("drafts PCI-compatible bundle blocks and validates bundle type without applyi
     title: "Set",
     components: [{ variantId: "child", quantity: 2 }],
   };
+  // Overwriting a thank_you block with a different surface fails closed with 409
+  expect(
+    await rpc("convert_draft_bundle", {
+      ...common,
+      blockKey: "blk_ty_upsell",
+      surface: "checkout",
+      variantIds: ["parent"],
+      bundleType: "lines_merge",
+      cartTransformBundle: merge,
+    }),
+  ).toMatchObject({ error: { data: { status: 409 } } });
   const checkout = await server.callTool("convert_draft_bundle", {
     ...common,
-    blockKey: "blk_ty_upsell",
+    blockKey: "blk_checkout_bundle",
     surface: "checkout",
     variantIds: ["parent"],
     bundleType: "lines_merge",
     cartTransformBundle: merge,
   });
-  expect(checkout.draftProfile.blocks.filter((b) => b.key === "blk_ty_upsell")).toMatchObject([
-    { blockType: "upsell_offer", variantIds: ["parent"], cartTransformBundles: [merge] },
-  ]);
+  expect(checkout.draftProfile.blocks.filter((b) => b.key === "blk_checkout_bundle")).toMatchObject(
+    [{ blockType: "upsell_offer", variantIds: ["parent"], cartTransformBundles: [merge] }],
+  );
   expect(checkout.plan.changes).toContainEqual(
-    expect.objectContaining({ action: "update", key: "blk_ty_upsell" }),
+    expect.objectContaining({ action: "add", key: "blk_checkout_bundle" }),
   );
 
   const expand = {
@@ -127,6 +138,14 @@ it("drafts PCI-compatible bundle blocks and validates bundle type without applyi
   for (const bad of [
     { quantityBreakTiers: undefined },
     { quantityBreakTiers: [] },
+    { quantityBreakTiers: [{ minQuantity: 1, percentOff: 10 }] },
+    { quantityBreakTiers: [{ minQuantity: 2, percentOff: 0 }] },
+    {
+      quantityBreakTiers: [
+        { minQuantity: 4, percentOff: 15 },
+        { minQuantity: 2, percentOff: 10 },
+      ],
+    },
     { cartTransformBundle: merge },
     { bundleType: "line_expand", quantityBreakTiers: undefined, cartTransformBundle: merge },
     { surface: "thank_you" },
@@ -190,8 +209,24 @@ it("sizes draft experiments from active arm weights with optional overrides and 
     sampleSize: { ...sampleSize, controlWeight: 50, treatmentWeight: 50 },
   });
   expect(override.sampleSize).toEqual(draft.sampleSize);
+  // Multi-arm (3-arm 20/40/40) scales totalExposures & estimatedDays across all arms
+  const threeArm = await server.callTool("convert_draft_experiment", {
+    ...args,
+    variants: [
+      { variantKey: "control", weight: 20, isHoldout: true },
+      { variantKey: "treat_a", weight: 40 },
+      { variantKey: "treat_b", weight: 40 },
+    ],
+  });
+  expect(threeArm.sampleSize.totalExposures).toBeGreaterThan(
+    threeArm.sampleSize.controlExposures + threeArm.sampleSize.treatmentExposures,
+  );
+  expect(threeArm.sampleSize.estimatedDays).toBe(
+    Math.ceil(threeArm.sampleSize.totalExposures / sampleSize.dailyTraffic),
+  );
   for (const bad of [
     { sampleSize: { ...sampleSize, mdeAbsolute: 0.1 } },
+    { sampleSize: { ...sampleSize, controlWeight: 0.5 } },
     { variants: [{ variantKey: "one", weight: 100 }] },
     { name: "private@example.test" },
     { status: "running" },

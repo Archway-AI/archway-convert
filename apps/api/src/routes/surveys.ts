@@ -110,6 +110,8 @@ function publicIncentive(value: unknown): ProfileSurvey["incentive"] {
 }
 
 interface StoredResponse {
+  readonly question_enabled: boolean | null;
+  readonly same_survey: boolean;
   readonly incentive_json: unknown;
   readonly follow_up_json: FollowUp[] | null;
   readonly follow_up_option_key: string | null;
@@ -198,6 +200,8 @@ async function lockStoredResponse(
     `select r.selected_option_key, r.selected_option_keys, r.metafield_status, r.approval_request_id,
             r.follow_up_option_key, r.follow_up_text, r.follow_up_submitted_at,
             r.follow_up_metafield_status, r.follow_up_approval_request_id,
+            q.enabled as question_enabled,
+            (r.survey_id is not null and q.survey_id is not null and r.survey_id = q.survey_id) as same_survey,
             q.incentive_json, q.follow_up_json, q.metafield_namespace, q.metafield_key
      from convert.survey_responses r
      left join convert.survey_questions q on q.tenant_id = r.tenant_id and q.key = r.survey_key
@@ -214,8 +218,10 @@ async function resubmission(
   req: SurveySubmitRequest,
   stored: StoredResponse,
 ): Promise<Claim> {
+  const activeSameSurvey = stored.question_enabled === true && stored.same_survey === true;
+  const incentive = activeSameSurvey ? publicIncentive(stored.incentive_json) : undefined;
   const followUp =
-    stored.follow_up_submitted_at === null
+    activeSameSurvey && stored.follow_up_submitted_at === null
       ? matchingFollowUp(
           stored.follow_up_json,
           stored.selected_option_key,
@@ -229,7 +235,7 @@ async function resubmission(
   ) {
     return {
       kind: "settled",
-      incentive: publicIncentive(stored.incentive_json),
+      incentive,
       followUp,
       metafield: stored.metafield_status,
       approvalRequestId: stored.approval_request_id,
@@ -244,7 +250,7 @@ async function resubmission(
   return {
     kind: "write",
     claimedAt: retry.rows[0]!.claimed_at,
-    incentive: publicIncentive(stored.incentive_json),
+    incentive,
     alreadySubmitted: true,
     followUp,
     target: {
@@ -326,13 +332,14 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     if (key === undefined) return { kind: "invalid_option" };
 
     const otherText = sanitizeOtherText(req.freeText ?? req.otherText);
-    const inserted = await client.query(
+    const inserted = await client.query<{ claimed_at: string }>(
       `insert into convert.survey_responses
-         (tenant_id, survey_id, survey_key, order_id, selected_option_key, other_text, metafield_status,
+         (tenant_id, survey_id, survey_key, order_id, selected_option_key, other_text, metafield_status, metafield_claimed_at,
           selected_option_keys, nps_score, date_answer, response_position, submit_delta_ms,
           attributed_revenue_cents, currency_code, utm_source, utm_campaign, coupon_code)
-       values ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-       on conflict (tenant_id, survey_key, order_id) do nothing`,
+       values ($1, $2, $3, $4, $5, $6, 'pending', now(), $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       on conflict (tenant_id, survey_key, order_id) do nothing
+       returning metafield_claimed_at::text as claimed_at`,
       [
         req.tenantId,
         survey.survey_id,
@@ -362,7 +369,7 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     }
     return {
       kind: "write",
-      claimedAt: null,
+      claimedAt: inserted.rows[0]!.claimed_at,
       incentive: publicIncentive(survey.incentive_json),
       alreadySubmitted: false,
       followUp: matchingFollowUp(

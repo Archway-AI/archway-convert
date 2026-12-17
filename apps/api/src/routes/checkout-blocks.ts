@@ -14,7 +14,6 @@ import {
   evaluateRuleset,
   type BucketAssignment,
   type CopurchaseEdge,
-  type CopyOverride,
   type EvaluationContext,
   type RankedCandidate,
   type Ruleset,
@@ -142,7 +141,6 @@ interface UpsellPlan {
   readonly block: UpsellBlock;
   readonly tag: ExperimentTag | undefined;
   readonly pool: readonly BoundCandidate[];
-  readonly copyOverride: CopyOverride | undefined;
 }
 
 type Planned = { readonly kind: "ready"; readonly block: CheckoutBlock } | UpsellPlan;
@@ -371,15 +369,12 @@ function candidatePool(
   context: EvaluationContext,
   inCart: ReadonlySet<string>,
   triggerLineId: string | undefined,
-): Pick<UpsellPlan, "pool" | "copyOverride"> {
-  let copyOverride: CopyOverride | undefined;
+): BoundCandidate[] {
   let ranked: readonly RankedCandidate[];
   const ruleset =
     block.rulesetKey === undefined ? undefined : snapshot.rulesets.get(block.rulesetKey);
   if (block.rulesetKey !== undefined) {
-    const evaluation = ruleset && evaluateRuleset(ruleset, context);
-    ranked = evaluation?.candidates ?? [];
-    copyOverride = evaluation?.copyOverride;
+    ranked = ruleset ? evaluateRuleset(ruleset, context).candidates : [];
   } else {
     ranked = (block.variantIds ?? []).map((variantId, i) => ({
       variantId,
@@ -405,7 +400,7 @@ function candidatePool(
     pool.push({ ...candidate, ...resolved, attributeBinding: resolved.attributeBinding });
     if (pool.length === CANDIDATE_POOL_SIZE) break;
   }
-  return { pool, copyOverride };
+  return pool;
 }
 
 const ascii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -483,7 +478,7 @@ function plan(
           kind: "upsell",
           block,
           tag: view.tag,
-          ...candidatePool(block, snapshot, context, inCart, req.triggerLineId),
+          pool: candidatePool(block, snapshot, context, inCart, req.triggerLineId),
         });
         break;
       case "survey_card": {
@@ -594,14 +589,15 @@ function upsellBlock(
   if (offers.length === 0) {
     return null;
   }
+  const effectiveCopy = offers.find((offer) => offer.copyOverride)?.copyOverride;
   return {
     type: "upsell_offer",
     blockKey: block.key,
-    heading: upsell.copyOverride?.heading ?? block.heading,
-    ctaLabel: upsell.copyOverride?.ctaLabel ?? block.ctaLabel,
-    ...(upsell.copyOverride ? { copyOverride: upsell.copyOverride } : {}),
-    ...(upsell.copyOverride?.subheading ? { subheading: upsell.copyOverride.subheading } : {}),
-    ...(upsell.copyOverride?.badge ? { badge: upsell.copyOverride.badge } : {}),
+    heading: effectiveCopy?.heading ?? block.heading,
+    ctaLabel: effectiveCopy?.ctaLabel ?? block.ctaLabel,
+    ...(effectiveCopy ? { copyOverride: effectiveCopy } : {}),
+    ...(effectiveCopy?.subheading ? { subheading: effectiveCopy.subheading } : {}),
+    ...(effectiveCopy?.badge ? { badge: effectiveCopy.badge } : {}),
     offers,
     ...(block.flowBindings && { flowBindings: block.flowBindings }),
     ...(upsell.tag ? { experiment: upsell.tag } : {}),
@@ -707,7 +703,8 @@ async function renderPhases(
   });
 
   if (commerceMode) {
-    const match = selectCommerceRenderMatch(allBlocks, req.slot);
+    const baseBlocks = new Map(snapshot.blocks.map((b) => [b.key, b]));
+    const match = selectCommerceRenderMatch(allBlocks, req.slot, baseBlocks);
     if (match === null) {
       // No deliverable Commerce block (or >16 KiB): skip exposure/impression writes so 204 leaves no phantom state.
       return { blocks: [], newExposures: new Set(), commerceEncoded: undefined };
@@ -962,13 +959,21 @@ interface CommerceRenderMatch {
 function selectCommerceRenderMatch(
   blocks: readonly CheckoutBlock[],
   slot: string,
+  baseBlocks?: ReadonlyMap<string, ProfileBlock>,
 ): CommerceRenderMatch | null {
   for (const block of blocks) {
     let content: CommerceContentBlock | undefined;
     if (block.type === "upsell_offer") {
       if (slot === "order_status_after_details") continue;
-      const heading = toCommercePlain(block.heading, 100);
-      const ctaLabel = toCommercePlain(block.ctaLabel, 40);
+      const base = baseBlocks?.get(block.blockKey);
+      const baseUpsell = base?.blockType === "upsell_offer" ? base : undefined;
+      // Fall back to base block copy if a dynamic copyOverride exceeds Commerce's 100/40 char limits.
+      const heading =
+        toCommercePlain(block.heading, 100) ??
+        (baseUpsell ? toCommercePlain(baseUpsell.heading, 100) : undefined);
+      const ctaLabel =
+        toCommercePlain(block.ctaLabel, 40) ??
+        (baseUpsell ? toCommercePlain(baseUpsell.ctaLabel, 40) : undefined);
       if (!heading || !ctaLabel) continue;
       // If the block belongs to an experiment, require Commerce-valid experiment metadata so attribution never splits.
       let experiment: CommerceExperimentMetadata | undefined;

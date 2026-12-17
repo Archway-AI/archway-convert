@@ -9,6 +9,7 @@ import {
 export const SCHEMA_VERSION = "1.0.0" as const;
 
 const KEY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+const OVERLAY_KEY_RE = /^[a-z_][a-z0-9_.-]{0,127}$/;
 const PAGE_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SHOP_ID_RE = /^[0-9]{1,20}$/;
 const CLIENT_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -65,12 +66,26 @@ const CentsRange = {
   maxCents: z.int().nonnegative().optional(),
 };
 const InstantSchema = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
-const MetafieldName = LineAttributeSchema.shape.key.refine((v) => v.trim().length > 0);
+const MetafieldName = LineAttributeSchema.shape.key.refine(
+  (v) => v.trim().length > 0 && !BINDING_KEY_UNSAFE_RE.test(v) && !FORBIDDEN_KEY_PATTERN.test(v),
+  "Metafield namespace/key must be nonblank safe text without secret-bearing names",
+);
 const MetafieldFields = { namespace: MetafieldName, key: MetafieldName };
 export const ProductMetafieldSchema = z.strictObject({
   ...MetafieldFields,
-  value: z.string().max(4096),
-  type: z.string().min(1).max(128).optional(),
+  value: z
+    .string()
+    .max(4096)
+    .refine(
+      (v) => !CONTROL_CHARS_RE.test(v) && scanForSecretsOrPii(v).length === 0,
+      "Metafield values cannot contain control characters, secrets, or PII",
+    ),
+  type: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine((v) => !BINDING_KEY_UNSAFE_RE.test(v), "Metafield type must be safe text")
+    .optional(),
 });
 export const ProductSignalFields = {
   metafields: z.array(ProductMetafieldSchema).max(50).optional(),
@@ -114,11 +129,15 @@ const LeafConditionSchema = z.discriminatedUnion("type", [
   z
     .strictObject({
       type: z.literal("inventory_level"),
-      variantIds: z.array(z.string().min(1)).optional(),
+      variantIds: z.array(z.string().min(1)).min(1).max(200).optional(),
       min: z.int().nonnegative().optional(),
       max: z.int().nonnegative().optional(),
       scope: z.enum(["any_matching", "all_matching"]).optional(),
     })
+    .refine(
+      ({ min, max }) => min !== undefined || max !== undefined,
+      "inventory_level requires min or max",
+    )
     .refine(
       ({ min, max }) => min === undefined || max === undefined || min <= max,
       "min must not exceed max",
@@ -358,7 +377,15 @@ function safeText(max: number) {
       "Expected nonblank plain text",
     );
 }
-const CopyField = safeText(200).optional();
+const CopyField = z
+  .string()
+  .min(1)
+  .max(400)
+  .refine(
+    (v) => v.trim().length > 0 && !BINDING_KEY_UNSAFE_RE.test(v) && [...v].length <= 200,
+    "Expected nonblank plain text of at most 200 Unicode characters",
+  )
+  .optional();
 export const CopyOverrideSchema = z.strictObject({
   heading: CopyField,
   subheading: CopyField,
@@ -571,8 +598,11 @@ const ProgressBarTierSchema = z
 
 // Match the rules engine's quantity tiers and the function bridge's bundle inputs.
 const Quantity = z.int().min(1).max(2000);
+const BreakMinQuantity = z.int().min(2).max(2000);
 const Cents = z.int().nonnegative();
+const PositiveCents = z.int().min(1);
 const Percent = z.int().min(0).max(100);
+const PositivePercent = z.int().min(1).max(100);
 const BundleId = z
   .string()
   .min(1)
@@ -581,14 +611,18 @@ const BundleId = z
 export const QuantityBreakTiers = z
   .array(
     z.union([
-      z.strictObject({ minQuantity: Quantity, percentOff: Percent }),
-      z.strictObject({ minQuantity: Quantity, fixedCentsOff: Cents }),
-      z.strictObject({ minQuantity: Quantity, fixedUnitPriceCents: Cents }),
+      z.strictObject({ minQuantity: BreakMinQuantity, percentOff: PositivePercent }),
+      z.strictObject({ minQuantity: BreakMinQuantity, fixedCentsOff: PositiveCents }),
+      z.strictObject({ minQuantity: BreakMinQuantity, fixedUnitPriceCents: Cents }),
     ]),
   )
   .refine(
     (tiers) => new Set(tiers.map((t) => t.minQuantity)).size === tiers.length,
     "Duplicate quantity break threshold",
+  )
+  .refine(
+    (tiers) => tiers.every((tier, i) => i === 0 || tiers[i - 1]!.minQuantity < tier.minQuantity),
+    "Quantity break tiers must be in strictly ascending minQuantity order",
   );
 
 export const CartTransformBundle = z.discriminatedUnion("type", [
@@ -641,6 +675,7 @@ export const CartTransformBundle = z.discriminatedUnion("type", [
         ]),
       )
       .min(1)
+      .max(150)
       .refine((parts) => {
         const total = parts.reduce(
           (sum, part) => sum + ("weightBps" in part ? part.weightBps : 0),
@@ -787,16 +822,14 @@ const FollowUpQuestionSchema = z
 export const SurveyIncentiveSchema = z.strictObject({
   couponCode: z
     .string()
-    .refine((v) => !CONTROL_CHARS_RE.test(v))
-    .trim()
     .min(1)
-    .max(64),
-  label: z
-    .string()
-    .min(1)
-    .max(160)
-    .refine((v) => !CONTROL_CHARS_RE.test(v))
-    .optional(),
+    .max(64)
+    .refine(
+      (v) => v.trim().length > 0 && !BINDING_KEY_UNSAFE_RE.test(v),
+      "Coupon code must be nonblank safe text",
+    )
+    .transform((v) => v.trim()),
+  label: safeText(160).optional(),
   autoApply: z.boolean().optional(),
 });
 
@@ -804,30 +837,28 @@ const PromoHref = z
   .string()
   .max(2048)
   .refine((v) => {
-    if (/[\s\\\p{Cc}\p{Cf}]|%(?:0[\da-f]|1[\da-f]|7f|5c)/iu.test(v)) return false;
+    if (/[<>"'\s\\\p{Cc}\p{Cf}]|%(?:0[\da-f]|1[\da-f]|7f|5c)/iu.test(v)) return false;
+    try {
+      const decodedAll = decodeURIComponent(v);
+      if (CONTROL_CHARS_RE.test(decodedAll) || /\\/.test(decodedAll)) return false;
+    } catch {
+      return false;
+    }
     if (v.startsWith("/")) {
       const path = v.split(/[?#]/, 1)[0]!;
-      try {
-        return (
-          !path.includes("//") &&
-          !/%2f/i.test(path) &&
-          !CONTROL_CHARS_RE.test(decodeURIComponent(path))
-        );
-      } catch {
-        return false;
-      }
+      return !path.includes("//") && !/%2f/i.test(path);
     }
     if (!/^https:\/\/[^/@?#]+(?:[/?#]|$)/i.test(v) || !URL.canParse(v)) return false;
     const url = new URL(v);
     return !url.username && !url.password && !/^\.+$/.test(url.hostname);
   }, "Expected a safe relative path or HTTPS URL");
 const Paths = z
-  .array(PromoHref.refine((v) => v.startsWith("/")))
+  .array(PromoHref.refine((v) => v.startsWith("/") && !/[?#]/.test(v)))
   .max(100)
   .optional();
 const TargetingFields = {
-  countries: z.array(z.string().regex(ISO_COUNTRY_RE)).optional(),
-  devices: z.array(safeText(32)).optional(),
+  countries: z.array(z.string().regex(ISO_COUNTRY_RE)).max(250).optional(),
+  devices: z.array(safeText(32)).max(20).optional(),
   utm: boundedRecord(safeText(256)).optional(),
   suppressOnPaths: Paths,
 };
@@ -865,8 +896,8 @@ export const PromoPlacementSchema = z.discriminatedUnion("kind", [
     currencyCode: z.string().regex(ISO_CURRENCY_RE).optional(),
     locale: safeText(64).optional(),
     dismissible: z.boolean().optional(),
-    excludedVariantIds: z.array(safeText(256)).optional(),
-    excludedTags: z.array(safeText(256)).optional(),
+    excludedVariantIds: z.array(safeText(256)).max(200).optional(),
+    excludedTags: z.array(safeText(256)).max(200).optional(),
     countdown: z
       .discriminatedUnion("mode", [
         z.strictObject({
@@ -885,12 +916,13 @@ export const PromoPlacementSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     ...PromoFields,
+    key: z.string().regex(OVERLAY_KEY_RE),
     kind: z.literal("promo_overlay"),
     targeting: z.strictObject({ ...TargetingFields, includePathPrefixes: Paths }).optional(),
     heading: safeText(200),
     body: safeText(2000).optional(),
     badge: CopyField,
-    triggers: z.array(PromoTrigger).min(1),
+    triggers: z.array(PromoTrigger).min(1).max(10),
     frequency: z
       .strictObject({
         cooldownHours: z.number().nonnegative().optional(),
@@ -1210,11 +1242,11 @@ export function scanForSecretsOrPii(value: unknown, path = "$"): string[] {
 
   if (value !== null && typeof value === "object") {
     const record = value as Record<string, unknown>;
-    // Also inspect key/value LineAttribute-like objects so `{ key: "api_secret", value: "..." }` cannot bypass checks.
+    // Also inspect key/value attribute & metafield objects so `{ key: "api_secret", value: "..." }`
+    // or `{ namespace: "custom", key: "api_secret", value: "..." }` cannot bypass checks.
     if (
       typeof record["key"] === "string" &&
       "value" in record &&
-      Object.keys(record).length === 2 &&
       FORBIDDEN_KEY_PATTERN.test(record["key"]) &&
       !ALLOWED_SECRET_REF_KEYS.has(record["key"])
     ) {
