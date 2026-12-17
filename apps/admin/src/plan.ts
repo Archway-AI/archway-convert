@@ -5,7 +5,8 @@ import {
   type ConvertProfile,
 } from "@archwayai/convert-config";
 import { sample } from "./sample";
-import { gatewayAuthorization, readJsonBodyWithLimit, trustedEndpoint, UUID } from "./http";
+import { allowedTenantIds, defaultTenantId, sessionFrom, type AdminCredentials } from "./auth";
+import { readJsonBodyWithLimit, trustedEndpoint } from "./http";
 
 export function review(profile: unknown, baseline: ConvertProfile = sample) {
   return planProfileDiff(baseline, profile);
@@ -25,30 +26,49 @@ export function hasLiveConfigSource() {
   );
 }
 
-/** The configured apps/api tenant and write endpoint, or null so every write path fails closed. */
-export function configApi() {
+/** Resolves `tenantId` (default: the configured default tenant) only if it is allowlisted. */
+function allowedTenant(tenantId: string | null | undefined) {
+  const tenant = (tenantId === undefined ? defaultTenantId() : tenantId)?.toLowerCase();
+  return tenant && allowedTenantIds().includes(tenant) ? tenant : null;
+}
+
+/** Whether the server has an apply endpoint and a valid tenant allowlist (the write path can be live). */
+export function configApplyConfigured() {
+  return applyEndpoint() !== null && allowedTenantIds().length > 0;
+}
+
+/** The apps/api write endpoint bound to an allowlisted tenant, or null so every write path fails closed. */
+export function configApi(tenantId?: string | null) {
   const apply = applyEndpoint();
-  const tenantId = process.env.CONVERT_TENANT_ID;
-  if (!apply || !tenantId || !UUID.test(tenantId)) return null;
+  const tenant = allowedTenant(tenantId);
+  if (!apply || !tenant) return null;
   const exportUrl = trustedEndpoint(
     process.env.CONVERT_CONFIG_EXPORT_URL || apply.replace(/\/apply$/, "/export"),
   );
-  return { apply, export: exportUrl, tenantId: tenantId.toLowerCase() };
+  return { apply, export: exportUrl, tenantId: tenant };
 }
 
-/** The configured read endpoint for GET /v1/config/export, derived from explicit export, apply, or API base URL. */
-export function configExportApi() {
-  const tenantId = process.env.CONVERT_TENANT_ID;
-  if (!tenantId || !UUID.test(tenantId)) return null;
+function exportEndpoint() {
   const apply = applyEndpoint();
   const apiBase = trustedEndpoint(process.env.CONVERT_API_URL);
-  const exportUrl = trustedEndpoint(
+  return trustedEndpoint(
     process.env.CONVERT_CONFIG_EXPORT_URL ||
       apply?.replace(/\/apply$/, "/export") ||
       (apiBase ? apiBase.replace(/\/$/, "") + "/v1/config/export" : undefined),
   );
-  if (!exportUrl) return null;
-  return { export: exportUrl, tenantId: tenantId.toLowerCase(), applyEnabled: apply !== null };
+}
+
+/** Whether a live GET /v1/config/export source and a valid tenant allowlist are configured. */
+export function configExportConfigured() {
+  return exportEndpoint() !== null && allowedTenantIds().length > 0;
+}
+
+/** The configured read endpoint for GET /v1/config/export, derived from explicit export, apply, or API base URL. */
+export function configExportApi(tenantId?: string | null) {
+  const tenant = allowedTenant(tenantId);
+  const exportUrl = exportEndpoint();
+  if (!tenant || !exportUrl) return null;
+  return { export: exportUrl, tenantId: tenant, applyEnabled: applyEndpoint() !== null };
 }
 
 export type ConfigBaseline = {
@@ -69,13 +89,22 @@ const preview = (notice?: string): ConfigBaseline => ({
   ...(notice ? { notice } : {}),
 });
 
-/** The tenant's current profile from GET /v1/config/export, or the sample in preview. */
-export async function loadConfigBaseline(authorization: string | null): Promise<ConfigBaseline> {
-  const api = configExportApi();
-  if (!api) return preview();
-  const token = authorization && gatewayAuthorization(new Headers({ authorization }));
-  if (!token)
-    return preview("Sign in through the Archway Console gateway to load the live profile.");
+/**
+ * The tenant's current profile from GET /v1/config/export, or the sample in preview. Accepts a server
+ * page's bare credential or the full request headers (tenant selection and gateway attestation).
+ */
+export async function loadConfigBaseline(credentials: AdminCredentials): Promise<ConfigBaseline> {
+  if (!configExportConfigured()) return preview();
+  const session = sessionFrom(credentials);
+  if (!session.ok)
+    return preview(
+      session.status === 401
+        ? "Sign in through the Archway Console gateway to load the live profile."
+        : "The live profile is unavailable. Showing the sample profile.",
+    );
+  const api = configExportApi(session.context.tenantId);
+  if (!api) return preview("The live profile is unavailable. Showing the sample profile.");
+  const token = session.context.authorization;
   try {
     const response = await fetch(`${api.export}?tenantId=${api.tenantId}`, {
       method: "GET",
@@ -126,7 +155,7 @@ export type WorkspaceProfileResult =
 
 /** Loads the live tenant profile for workspace views, failing closed when live config is configured but unavailable. */
 export async function loadWorkspaceProfile(
-  authorization: string | null,
+  authorization: AdminCredentials,
 ): Promise<WorkspaceProfileResult> {
   if (!hasLiveConfigSource()) return { source: "preview", profile: sample };
   const baseline = await loadConfigBaseline(authorization);

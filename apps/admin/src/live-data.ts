@@ -1,10 +1,5 @@
-import {
-  crossOrigin,
-  gatewayAuthorization,
-  readJsonBodyWithLimit,
-  trustedEndpoint,
-  UUID,
-} from "./http";
+import { sessionFrom, type AdminCredentials } from "./auth";
+import { crossOrigin, readJsonBodyWithLimit, trustedEndpoint } from "./http";
 
 interface Report {
   tenantId: string;
@@ -177,17 +172,17 @@ function sanitizeReport<P extends keyof Reports>(path: P, raw: unknown): Reports
 
 async function read<P extends keyof Reports>(
   path: P,
-  authorization: string | null,
+  credentials: AdminCredentials,
   request?: Request,
 ): Promise<{ status: number; body: unknown }> {
   const base = trustedEndpoint(process.env.CONVERT_API_URL);
-  const tenantId = process.env.CONVERT_TENANT_ID?.toLowerCase();
-  if (!base || !tenantId || !UUID.test(tenantId)) return failure(503, "api_unconfigured");
-  if (!authorization) return failure(401, "unauthorized");
-  if (request && crossOrigin(request)) return failure(403, "cross_origin");
+  if (!base) return failure(503, "api_unconfigured");
   const query = request && new URL(request.url).searchParams;
-  if (query?.has("tenantId") && query.get("tenantId")?.toLowerCase() !== tenantId)
-    return failure(403, "tenant_mismatch");
+  const session = sessionFrom(credentials, { requestedTenantId: query?.get("tenantId") ?? null });
+  if (!session.ok && session.status !== 403) return failure(session.status, session.error);
+  if (request && crossOrigin(request)) return failure(403, "cross_origin");
+  if (!session.ok) return failure(session.status, session.error);
+  const { authorization, tenantId } = session.context;
   const days = query?.get("days") ?? "30";
   if (!/^[1-9]\d{0,2}$/.test(days) || Number(days) > 365) return failure(400, "invalid_days");
   const url = new URL(base.replace(/\/$/, "") + "/v1/" + path);
@@ -225,7 +220,7 @@ async function read<P extends keyof Reports>(
 }
 
 export async function proxyRead(path: keyof Reports, request: Request) {
-  const { body, status } = await read(path, gatewayAuthorization(request.headers), request);
+  const { body, status } = await read(path, request.headers, request);
   return Response.json(body, { status, headers: { "cache-control": "private, no-store" } });
 }
 
@@ -307,9 +302,10 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
     ),
 };
 
+/** Accepts a server page's bare credential or the full request headers (tenant selection and attestation). */
 export async function loadReport<P extends keyof Reports>(
   path: P,
-  authorization: string | null,
+  authorization: AdminCredentials,
 ): Promise<ReadResult<Reports[P]>> {
   if (!process.env.CONVERT_API_URL) return { source: "preview" };
   const { status, body } = await read(path, authorization);

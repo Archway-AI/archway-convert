@@ -1,10 +1,5 @@
-import {
-  crossOrigin,
-  gatewayAuthorization,
-  readJsonBodyWithLimit,
-  trustedEndpoint,
-  UUID,
-} from "../../../../http";
+import { resolveAdminSession } from "../../../../auth";
+import { crossOrigin, readJsonBodyWithLimit, trustedEndpoint } from "../../../../http";
 
 const NO_STORE = { "cache-control": "private, no-store" } as const;
 const MAX_PROMOTE_BODY_BYTES = 4096;
@@ -15,11 +10,12 @@ const slug = (value: unknown): value is string =>
 
 export async function POST(request: Request) {
   const base = trustedEndpoint(process.env.CONVERT_API_URL);
-  const tenantId = process.env.CONVERT_TENANT_ID?.toLowerCase();
-  if (!base || !tenantId || !UUID.test(tenantId)) return fail(503, "api_unconfigured");
-  const authorization = gatewayAuthorization(request.headers);
-  if (!authorization) return fail(401, "unauthorized");
+  if (!base) return fail(503, "api_unconfigured");
+  const session = resolveAdminSession(request.headers);
+  if (!session.ok && session.status !== 403) return fail(session.status, session.error);
   if (crossOrigin(request)) return fail(403, "cross_origin");
+  if (!session.ok) return fail(session.status, session.error);
+  const { authorization, tenantId } = session.context;
   const body = await readJsonBodyWithLimit(request, MAX_PROMOTE_BODY_BYTES);
   if (!body.ok) return body.response;
   const draft = body.value;

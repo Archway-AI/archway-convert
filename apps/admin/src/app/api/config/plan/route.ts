@@ -1,13 +1,25 @@
+import { resolveAdminSession } from "../../../../auth";
 import { gatewayAuthorization, readJsonBodyWithLimit } from "../../../../http";
-import { configExportApi, loadConfigBaseline, review } from "../../../../plan";
+import { configExportConfigured, loadConfigBaseline, review } from "../../../../plan";
+
+const sessionErrors = {
+  401: "Sign in to review changes.",
+  403: "You do not have permission to view this tenant.",
+  503: "Configuration API is unavailable.",
+} as const;
 
 export async function POST(request: Request) {
   const body = await readJsonBodyWithLimit(request);
   if (!body.ok) return body.response;
-  const authorization = gatewayAuthorization(request.headers);
-  const baseline = await loadConfigBaseline(authorization);
-  if (configExportApi() && authorization && baseline.source !== "live") {
-    return Response.json({ error: "Configuration API is unavailable." }, { status: 502 });
+  // Unconfigured preview, or a signed-out visitor, plans against the sample profile.
+  let baseline = await loadConfigBaseline(null);
+  if (configExportConfigured() && gatewayAuthorization(request.headers)) {
+    const session = resolveAdminSession(request.headers);
+    if (!session.ok)
+      return Response.json({ error: sessionErrors[session.status] }, { status: session.status });
+    baseline = await loadConfigBaseline(request.headers);
+    if (baseline.source !== "live")
+      return Response.json({ error: "Configuration API is unavailable." }, { status: 502 });
   }
   const plan = review(body.value, baseline.profile);
   if (plan.valid) return Response.json(plan);

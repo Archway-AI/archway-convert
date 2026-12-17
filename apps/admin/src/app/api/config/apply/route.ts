@@ -1,6 +1,7 @@
 import { canonicalizeProfile, parseConvertProfile } from "@archwayai/convert-config";
-import { crossOrigin, gatewayAuthorization, readJsonBodyWithLimit } from "../../../../http";
-import { configApi, DIGEST } from "../../../../plan";
+import { resolveAdminSession } from "../../../../auth";
+import { crossOrigin, readJsonBodyWithLimit } from "../../../../http";
+import { configApi, configApplyConfigured, DIGEST } from "../../../../plan";
 
 const fail = (status: number, error: string) => Response.json({ error }, { status });
 
@@ -61,12 +62,22 @@ function parseResult(data: unknown) {
   };
 }
 
+const sessionErrors = {
+  401: "Sign in to apply changes.",
+  403: "You do not have permission to modify this tenant.",
+  503: "Apply is unavailable.",
+} as const;
+
 export async function POST(request: Request) {
-  const api = configApi();
-  if (!api) return fail(503, "Apply is unavailable.");
-  const authorization = gatewayAuthorization(request.headers);
-  if (!authorization) return fail(401, "Sign in to apply changes.");
+  if (!configApplyConfigured()) return fail(503, sessionErrors[503]);
+  const session = resolveAdminSession(request.headers);
+  if (!session.ok && session.status !== 403)
+    return fail(session.status, sessionErrors[session.status]);
   if (crossOrigin(request)) return fail(403, "Cross-origin request rejected.");
+  if (!session.ok) return fail(session.status, sessionErrors[session.status]);
+  const { authorization, tenantId } = session.context;
+  const api = configApi(tenantId);
+  if (!api) return fail(503, sessionErrors[503]);
   const body = await readJsonBodyWithLimit(request);
   if (!body.ok) return body.response;
   const draft = parseDraft(body.value);
