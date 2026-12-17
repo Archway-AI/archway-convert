@@ -298,9 +298,19 @@ describe("guided builders", () => {
     });
   });
 
-  it("builds experiments whose holdout and treatment weights sum to 100", () => {
-    const next = accepted(
+  it("builds experiments whose holdout and treatment weights sum to 100 and binds running checkout blocks", () => {
+    // Unbound running checkout experiment fails closed so it cannot go live with zero exposures.
+    expect(
       buildExperiment(profile, { ...experimentDefaults, status: "running", treatmentWeight: "30" }),
+    ).toMatchObject({ ok: false });
+
+    const next = accepted(
+      buildExperiment(profile, {
+        ...experimentDefaults,
+        status: "running",
+        treatmentWeight: "30",
+        blockKey: "pair",
+      }),
     );
     expect(next["experiments"]).toContainEqual(
       expect.objectContaining({
@@ -308,8 +318,14 @@ describe("guided builders", () => {
         status: "running",
         variants: [
           { variantKey: "control_holdout", weight: 70, isHoldout: true },
-          { variantKey: "treatment", weight: 30 },
+          { variantKey: "treatment", weight: 30, blockKey: "pair" },
         ],
+      }),
+    );
+    expect(next["blocks"]).toContainEqual(
+      expect.objectContaining({
+        key: "pair",
+        experimentKey: "new-experiment",
       }),
     );
     expect(
@@ -390,11 +406,21 @@ describe("cart sandbox catalog", () => {
   };
   const catalog = collectCatalogItems([sample.rulesets, sample.blocks, sample.landingPages]);
 
-  it("collects workspace variants without the default mug", () => {
+  it("collects workspace variants including upgrades, line-expand components, and exclusions without the default mug", () => {
     expect(catalog.map((item) => item.variantId)).toEqual(
       expect.arrayContaining(["linen-towel", "coaster-set", "gift-wrap", "teapot"]),
     );
     expect(catalog.map((item) => item.variantId)).not.toContain("stoneware-mug");
+    const extra = collectCatalogItems([
+      {
+        upgrades: [{ fromVariantId: "std-cup", toVariantId: "pro-cup" }],
+        components: [{ merchandiseId: "saucer-1" }],
+        excludedVariantIds: ["gift-card-1"],
+      },
+    ]);
+    expect(extra.map((item) => item.variantId)).toEqual(
+      expect.arrayContaining(["std-cup", "pro-cup", "saucer-1", "gift-card-1"]),
+    );
   });
 
   it("keeps the default mug behaviour", () => {
@@ -423,5 +449,37 @@ describe("cart sandbox catalog", () => {
     expect(shown()).toContain("Enter a variant ID without spaces.");
     enter("Custom variant ID", "teapot");
     expect(outputs()[2]).toMatch(/tea-towel/);
+
+    // Clearing the editable unit price then switching back to the fixed-price mug restores validity.
+    enter("Unit price", "");
+    expect(shown()).toContain("Enter a unit price");
+    enter("Cart item", "stoneware-mug");
+    expect(shown()).toContain("Subtotal $50.00");
+    expect(outputs()[0]).toMatch(/linen-towel/);
+  });
+
+  it("supports simulating a distinct product ID alongside a variant ID", () => {
+    const combinedRule: Ruleset = {
+      id: "product-and-variant",
+      name: "Tea service check",
+      version: 1,
+      enabled: true,
+      rules: [
+        {
+          id: "both",
+          match: "all",
+          conditions: [
+            { type: "cart_contains_product", operator: "any", productIds: ["tea-service"] },
+            { type: "cart_contains_variant", operator: "any", variantIds: ["teapot"] },
+          ],
+          action: { type: "static_variants", variantIds: ["tea-strainer"] },
+        },
+      ],
+    };
+    mount(<Sandbox rulesets={[combinedRule]} catalogItems={catalog} />);
+    enter("Cart item", "teapot");
+    expect(outputs()[0]).toMatch(/No match/);
+    enter("Product ID", "tea-service");
+    expect(outputs()[0]).toMatch(/tea-strainer/);
   });
 });

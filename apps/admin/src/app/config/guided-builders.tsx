@@ -369,6 +369,8 @@ export interface ExperimentForm {
   readonly slot: string;
   readonly status: "draft" | "running";
   readonly treatmentWeight: string;
+  /** Optional enabled upsell block key at this surface/slot to bind the experiment to. */
+  readonly blockKey?: string;
 }
 
 export const experimentDefaults: ExperimentForm = {
@@ -378,7 +380,22 @@ export const experimentDefaults: ExperimentForm = {
   slot: "after_items",
   status: "draft",
   treatmentWeight: "50",
+  blockKey: "",
 };
+
+function checkoutBindableBlocks(profile: Json, surface: string, slot: string): readonly string[] {
+  if (surface !== "checkout") return [];
+  return entries(profile, "blocks").flatMap((block) =>
+    isObject(block) &&
+    block["surface"] === surface &&
+    block["slot"] === slot &&
+    block["enabled"] !== false &&
+    block["blockType"] === "upsell_offer" &&
+    typeof block["key"] === "string"
+      ? [block["key"]]
+      : [],
+  );
+}
 
 export function buildExperiment(profile: Json, form: ExperimentForm): Built {
   if (!KEY_RE.test(form.key))
@@ -389,9 +406,49 @@ export function buildExperiment(profile: Json, form: ExperimentForm): Built {
   if (failed(slot)) return slot;
   const weight = wholeNumber(form.treatmentWeight, "the treatment weight", 1, 99);
   if (failed(weight)) return weight;
+
+  const targetBlockKey = form.blockKey?.trim() || "";
+  const blocks = entries(profile, "blocks");
+  let nextBlocks = blocks;
+  let hasBoundCheckoutBlock =
+    form.surface !== "checkout" ||
+    blocks.some(
+      (b) =>
+        isObject(b) &&
+        b["surface"] === "checkout" &&
+        b["slot"] === slot &&
+        b["enabled"] !== false &&
+        b["experimentKey"] === form.key,
+    );
+
+  if (targetBlockKey) {
+    const idx = blocks.findIndex(
+      (b) =>
+        isObject(b) &&
+        b["key"] === targetBlockKey &&
+        b["surface"] === form.surface &&
+        b["slot"] === slot &&
+        b["enabled"] !== false &&
+        b["blockType"] === "upsell_offer",
+    );
+    const targetBlock = blocks[idx];
+    if (idx === -1 || !isObject(targetBlock)) {
+      return fail(`Select an enabled upsell block on ${form.surface}/${slot}.`);
+    }
+    nextBlocks = blocks.with(idx, { ...targetBlock, experimentKey: form.key });
+    hasBoundCheckoutBlock = true;
+  }
+
+  if (form.surface === "checkout" && form.status === "running" && !hasBoundCheckoutBlock) {
+    return fail(
+      "Running checkout experiments must bind an enabled checkout upsell block at this slot, or save as Draft first.",
+    );
+  }
+
+  const nextProfile = nextBlocks === blocks ? profile : { ...profile, blocks: nextBlocks };
   return {
     ok: true,
-    profile: upsert(profile, "experiments", {
+    profile: upsert(nextProfile, "experiments", {
       key: form.key,
       name,
       surface: form.surface,
@@ -399,7 +456,11 @@ export function buildExperiment(profile: Json, form: ExperimentForm): Built {
       status: form.status,
       variants: [
         { variantKey: "control_holdout", weight: 100 - weight, isHoldout: true },
-        { variantKey: "treatment", weight },
+        {
+          variantKey: "treatment",
+          weight,
+          ...(targetBlockKey ? { blockKey: targetBlockKey } : {}),
+        },
       ],
     }),
   };
@@ -754,7 +815,11 @@ function OfferBuilder({ profile, disabled, onCommit }: BuilderProps) {
 
 function ExperimentBuilder({ profile, disabled, onCommit }: BuilderProps) {
   const [form, set] = useForm(experimentDefaults);
-  const built = profile && buildExperiment(profile, form);
+  const bindable = profile ? checkoutBindableBlocks(profile, form.surface, form.slot.trim()) : [];
+  const effectiveBlockKey = form.blockKey && bindable.includes(form.blockKey) ? form.blockKey : "";
+  const effectiveForm =
+    effectiveBlockKey === (form.blockKey ?? "") ? form : { ...form, blockKey: effectiveBlockKey };
+  const built = profile && buildExperiment(profile, effectiveForm);
   const weight = Number(form.treatmentWeight);
   const holdout = Number.isInteger(weight) && weight >= 1 && weight <= 99 ? 100 - weight : null;
   return (
@@ -764,6 +829,14 @@ function ExperimentBuilder({ profile, disabled, onCommit }: BuilderProps) {
         <Text label="Name" value={form.name} onChange={set("name")} />
         <Choice label="Surface" value={form.surface} options={surfaces} onChange={set("surface")} />
         <Text label="Slot" value={form.slot} onChange={set("slot")} />
+        {form.surface === "checkout" && (
+          <Choice
+            label="Target checkout block"
+            value={effectiveBlockKey}
+            options={[["", "None (draft only)"], ...bindable.map((k) => [k, k] as const)]}
+            onChange={set("blockKey")}
+          />
+        )}
         <Choice
           label="Status"
           value={form.status}

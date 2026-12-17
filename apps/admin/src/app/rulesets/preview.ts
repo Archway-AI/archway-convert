@@ -22,6 +22,10 @@ const variantKeys = new Set([
   "parentVariantId",
   "giftVariantId",
   "requiredVariantIds",
+  "fromVariantId",
+  "toVariantId",
+  "merchandiseId",
+  "excludedVariantIds",
 ]);
 const productKeys = new Set(["productId", "productIds", "requiredProductIds"]);
 
@@ -30,22 +34,33 @@ const productKeys = new Set(["productId", "productIds", "requiredProductIds"]);
  * can simulate carts holding real workspace items. Variants come first, then products.
  */
 export function collectCatalogItems(sections: readonly unknown[]): CatalogPreviewItem[] {
-  const variants = new Set<string>();
+  const variants = new Map<string, string>();
   const products = new Set<string>();
   const visit = (node: unknown, key?: string): void => {
     if (typeof node === "string") {
-      if (key && variantKeys.has(key)) variants.add(node);
-      else if (key && productKeys.has(key)) products.add(node);
+      if (key && variantKeys.has(key)) {
+        if (!variants.has(node)) variants.set(node, node);
+      } else if (key && productKeys.has(key)) {
+        products.add(node);
+      }
     } else if (Array.isArray(node)) {
       for (const child of node) visit(child, key);
     } else if (node && typeof node === "object") {
-      for (const [childKey, child] of Object.entries(node)) visit(child, childKey);
+      const rec = node as Record<string, unknown>;
+      if (typeof rec.variantId === "string" && typeof rec.productId === "string") {
+        variants.set(rec.variantId, rec.productId);
+      }
+      for (const [childKey, child] of Object.entries(rec)) visit(child, childKey);
     }
   };
   visit(sections);
   variants.delete(mugItem.variantId);
   return [
-    ...[...variants].map((id) => ({ variantId: id, productId: id, label: `Variant ${id}` })),
+    ...[...variants.entries()].map(([variantId, productId]) => ({
+      variantId,
+      productId,
+      label: `Variant ${variantId}`,
+    })),
     ...[...products]
       .filter((id) => !variants.has(id))
       .map((id) => ({ variantId: id, productId: id, label: `Product ${id}` })),

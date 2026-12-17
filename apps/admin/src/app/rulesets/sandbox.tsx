@@ -27,22 +27,29 @@ export default function Sandbox({
   const [country, setCountry] = useState("US");
   const [choice, setChoice] = useState(mugItem.variantId);
   const [customId, setCustomId] = useState("");
+  const [productOverride, setProductOverride] = useState("");
   const [price, setPrice] = useState((mugPriceCents / 100).toFixed(2));
   const isMug = choice === mugItem.variantId;
   const custom = choice === CUSTOM;
-  const item: CatalogPreviewItem | undefined = isMug
+  const trimmedProduct = productOverride.trim();
+  const productValid = isMug || trimmedProduct === "" || VARIANT_ID_RE.test(trimmedProduct);
+  const selected = isMug
     ? mugItem
     : custom
       ? VARIANT_ID_RE.test(customId)
         ? { variantId: customId, productId: customId, label: "Variant " + customId }
         : undefined
       : catalogItems.find((candidate) => candidate.variantId === choice);
+  const item: CatalogPreviewItem | undefined =
+    selected && !isMug && trimmedProduct !== "" && productValid
+      ? { ...selected, productId: trimmedProduct }
+      : selected;
   const unitPriceCents = isMug ? mugPriceCents : Math.round(Number(price) * 100);
   const quantity = Number(input);
   const priceValid =
-    price.trim() !== "" && Number.isSafeInteger(unitPriceCents) && unitPriceCents >= 0;
+    isMug || (price.trim() !== "" && Number.isSafeInteger(unitPriceCents) && unitPriceCents >= 0);
   const quantityValid = Number.isInteger(quantity) && quantity >= 1 && quantity <= 99;
-  const valid = quantityValid && priceValid && item !== undefined;
+  const valid = quantityValid && priceValid && productValid && item !== undefined;
   return (
     <>
       <section className="panel">
@@ -79,17 +86,28 @@ export default function Sandbox({
             </label>
           )}
           {!isMug && (
-            <label>
-              Unit price (USD)
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                required
-                value={price}
-                onChange={(event) => setPrice(event.target.value)}
-              />
-            </label>
+            <>
+              <label>
+                Product ID (optional)
+                <input
+                  spellCheck={false}
+                  placeholder={selected?.productId ?? "Same as variant ID"}
+                  value={productOverride}
+                  onChange={(event) => setProductOverride(event.target.value)}
+                />
+              </label>
+              <label>
+                Unit price (USD)
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  required
+                  value={price}
+                  onChange={(event) => setPrice(event.target.value)}
+                />
+              </label>
+            </>
           )}
           <label>
             Quantity
@@ -117,7 +135,9 @@ export default function Sandbox({
               ? "Enter a whole quantity from 1 to 99."
               : !priceValid
                 ? "Enter a unit price of $0.00 or more."
-                : "Enter a variant ID without spaces."}
+                : !productValid
+                  ? "Enter a product ID without spaces."
+                  : "Enter a variant ID without spaces."}
         </p>
       </section>
       <div className="columns">
