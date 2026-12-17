@@ -4064,6 +4064,11 @@
                   "maxLength": 500
                 }
               },
+              "completedMessage": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
               "freeShippingThresholdCents": {
                 "type": "integer",
                 "minimum": 0,

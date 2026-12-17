@@ -670,4 +670,53 @@ describe("hardened security, normalization, privacy and state resilience", () =>
       utm: { source: "mail" },
     });
   });
+
+  it("renders completedMessage once free shipping unlocks instead of substituting $0.00", () => {
+    const config = {
+      key: "ship_bar",
+      enabled: true,
+      messages: ["Add {remaining} for free shipping"],
+      completedMessage: "Free shipping unlocked!",
+      freeShippingThresholdCents: 6500,
+      currencyCode: "USD",
+      locale: "en-US",
+    };
+    const barContext = { pathname: "/cart" };
+    const partial = evaluateSmartBar(config, {
+      context: barContext,
+      cart: {
+        currencyCode: "USD",
+        subtotalCents: 3500,
+        lines: [
+          { lineId: "l1", productId: "p1", variantId: "v1", quantity: 1, unitPriceCents: 3500 },
+        ],
+      },
+    });
+    expect(partial).toMatchObject({
+      visible: true,
+      unlocked: false,
+      remainingCents: 3000,
+      message: "Add $30.00 for free shipping",
+    });
+    const unlocked = evaluateSmartBar(config, {
+      context: barContext,
+      cart: {
+        currencyCode: "USD",
+        subtotalCents: 6500,
+        lines: [
+          { lineId: "l1", productId: "p1", variantId: "v1", quantity: 1, unitPriceCents: 6500 },
+        ],
+      },
+    });
+    expect(unlocked).toMatchObject({
+      visible: true,
+      unlocked: true,
+      remainingCents: 0,
+      progressPercent: 100,
+      message: "Free shipping unlocked!",
+    });
+    expect(() =>
+      evaluateSmartBar({ ...config, completedMessage: "  " }, { context: barContext }),
+    ).toThrow(RangeError);
+  });
 });

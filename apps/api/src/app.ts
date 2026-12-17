@@ -8,6 +8,7 @@ import { configRoutes, experimentRoutes } from "./routes/config.ts";
 import { analyticsRoutes } from "./routes/analytics.ts";
 import { offersRoutes } from "./routes/offers.ts";
 import { postPurchaseRoutes } from "./routes/post-purchase.ts";
+import { promosRoutes } from "./routes/promos.ts";
 import { surveyRoutes } from "./routes/surveys.ts";
 import {
   commerceSignedRequests,
@@ -149,6 +150,8 @@ export function createApp(deps: ApiDeps): Hono {
   app.route("/v1/checkout-blocks", checkoutBlocksRoutes(deps));
   app.use("/v1/offers", limit);
   app.route("/v1/offers", offersRoutes(deps));
+  app.use("/v1/promos", limit);
+  app.route("/v1/promos", promosRoutes(deps));
   app.use("/v1/post-purchase/*", limit, signed);
   app.route("/v1/post-purchase", postPurchaseRoutes(deps));
   app.use("/v1/analytics/*", adminSession(deps.resolveAdminSession), limit);

@@ -31,6 +31,7 @@ interface Promotion {
 }
 export interface SmartBarConfig extends Promotion, ProgressBarExclusions {
   messages: readonly string[];
+  completedMessage?: string | undefined;
   freeShippingThresholdCents?: number | undefined;
   currencyCode?: string | undefined;
   locale?: string | undefined;
@@ -233,42 +234,47 @@ export function evaluateSmartBar(
   { context, cart, dismissedKeys, activeIndex = 0 }: SmartBarInput,
 ) {
   const {
-    messages: msgs,
-    freeShippingThresholdCents: goal,
+    messages: m,
+    completedMessage: d,
+    freeShippingThresholdCents: g,
     targeting: t,
     ctaLabel,
     ctaHref,
     dismissible = false,
     experiment,
-    currencyCode: cur,
+    currencyCode: c,
     locale,
-    excludedVariantIds,
-    excludedTags,
+    excludedVariantIds: ev,
+    excludedTags: et,
   } = config;
-  ok(isArray(msgs) && msgs.length);
-  msgs.forEach(clean);
-  let message = msgs[int(activeIndex) % msgs.length]!;
+  ok(isArray(m) && m.length);
+  m.forEach(clean);
+  let message = m[int(activeIndex) % m.length]!;
   let visible =
     targeted(config, context, t, t?.pathPrefixes) && !dismissedKeys?.includes(config.key);
   let reason: string | undefined = visible ? undefined : "suppressed";
   let remainingCents, unlocked, progressPercent;
-  if (goal !== undefined) int(goal);
-  if (cur !== undefined) ok(/^[a-z]{3}$/i.test(cur));
-  copy(locale);
-  for (const a of [excludedVariantIds, excludedTags]) a?.forEach(clean);
-  if (goal !== undefined && cart && cur && cur.toUpperCase() !== cart.currencyCode.toUpperCase()) {
+  if (g !== undefined) int(g);
+  if (c !== undefined) ok(/^[a-z]{3}$/i.test(c));
+  copy(locale, d);
+  ev?.forEach(clean);
+  et?.forEach(clean);
+  if (g !== undefined && cart && c && c.toUpperCase() !== cart.currencyCode.toUpperCase()) {
     visible = false;
     reason = "currency_mismatch";
-  } else if (goal !== undefined && cart) {
+  } else if (g !== undefined && cart) {
     int(cart.subtotalCents);
     const total = computeEligibleSubtotalCents(cart.lines, config);
-    remainingCents = Math.max(0, goal - total);
+    remainingCents = Math.max(0, g - total);
     unlocked = !remainingCents;
-    progressPercent = unlocked ? 100 : Number((BigInt(total) * 100n) / BigInt(goal));
-    message = message.replaceAll(
-      "{remaining}",
-      formatMoneyCents(remainingCents, cur ?? cart.currencyCode, locale ?? "en-US"),
-    );
+    progressPercent = unlocked ? 100 : Number((BigInt(total) * 100n) / BigInt(g));
+    message =
+      unlocked && d !== undefined
+        ? d.trim()
+        : message.replaceAll(
+            "{remaining}",
+            formatMoneyCents(remainingCents, c ?? cart.currencyCode, locale ?? "en-US"),
+          );
   } else if (message.includes("{remaining}")) {
     visible = false;
     reason = "suppressed";
@@ -431,6 +437,11 @@ export function evaluatePromoOverlay(config: PromoOverlayConfig, input: PromoOve
   };
 }
 
+function on(el: EventTarget, name: string, fn: EventListener, opts?: AddEventListenerOptions) {
+  el.addEventListener(name, fn, opts);
+  return () => el.removeEventListener(name, fn);
+}
+
 export function createOverlayTriggerController(
   config: PromoOverlayConfig,
   { onTrigger }: { onTrigger: (trigger: OverlayTrigger) => void },
@@ -453,21 +464,25 @@ export function createOverlayTriggerController(
       const id = win.setTimeout(fire, t.minSeconds * 1000);
       detach = () => win.clearTimeout(id);
     } else if (t.type === "scroll_percent") {
-      const onScroll = () => {
-        const h = (doc.documentElement?.scrollHeight ?? 0) - win.innerHeight;
-        if (h > 0 && win.scrollY * 100 >= h * t.minPercent) fire();
-      };
-      win.addEventListener("scroll", onScroll, { passive: true });
-      detach = () => win.removeEventListener("scroll", onScroll);
+      detach = on(
+        win,
+        "scroll",
+        () => {
+          const h = (doc.documentElement?.scrollHeight ?? 0) - win.innerHeight;
+          if (h > 0 && win.scrollY * 100 >= h * t.minPercent) fire();
+        },
+        { passive: true },
+      );
     } else if (t.type === "exit_intent") {
-      const onExit = (e: MouseEvent) => {
-        if (e.clientY <= 0 && !e.relatedTarget) fire();
+      const onExit: EventListener = (e) => {
+        const m = e as MouseEvent;
+        if (m.clientY <= 0 && !m.relatedTarget) fire();
       };
-      doc.addEventListener("mouseleave", onExit);
-      doc.addEventListener("mouseout", onExit);
+      const a = on(doc, "mouseleave", onExit),
+        b = on(doc, "mouseout", onExit);
       detach = () => {
-        doc.removeEventListener("mouseleave", onExit);
-        doc.removeEventListener("mouseout", onExit);
+        a();
+        b();
       };
     }
     if (detach) off.push(detach);
@@ -496,7 +511,7 @@ function snapshot(s?: unknown): OverlayVisitorState {
     convertedKeys: isArray(o.convertedKeys) ? o.convertedKeys.filter(validKey) : [],
   };
 }
-export function readOverlayState(storage?: Pick<Storage, "getItem">, key = "promo") {
+export function readOverlayState(storage?: { getItem(k: string): string | null }, key = "promo") {
   try {
     ok(validKey(key));
     return snapshot(JSON.parse((storage ?? window.localStorage).getItem(key) ?? "{}"));
@@ -505,7 +520,7 @@ export function readOverlayState(storage?: Pick<Storage, "getItem">, key = "prom
   }
 }
 export function writeOverlayState(
-  storage: Pick<Storage, "setItem"> | undefined,
+  storage: { setItem(k: string, v: string): void } | undefined,
   state: OverlayVisitorState,
   key = "promo",
 ) {

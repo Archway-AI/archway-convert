@@ -420,5 +420,25 @@ describe("storewide placements and survey incentives", () => {
     expect(SurveyIncentiveSchema.parse({ couponCode: " SAVE " }).couponCode).toBe("SAVE");
     for (const couponCode of [" ", "\nSAVE", "x".repeat(65)])
       expect(SurveyIncentiveSchema.safeParse({ couponCode }).success).toBe(false);
+
+    const withCompleted = makeSampleProfile();
+    withCompleted.promoPlacements = [
+      {
+        key: "bar_ship",
+        kind: "promo_bar",
+        enabled: true,
+        messages: ["Add {remaining} for free shipping"],
+        completedMessage: "Free shipping unlocked!",
+        freeShippingThresholdCents: 6500,
+        currencyCode: "USD",
+      },
+    ];
+    expect(parseConvertProfile(withCompleted).ok).toBe(true);
+
+    const piiCompleted = structuredClone(withCompleted);
+    if (piiCompleted.promoPlacements?.[0]?.kind === "promo_bar") {
+      piiCompleted.promoPlacements[0].completedMessage = "Email buyer@example.com for shipping";
+    }
+    expect(parseConvertProfile(piiCompleted).ok).toBe(false);
   });
 });
