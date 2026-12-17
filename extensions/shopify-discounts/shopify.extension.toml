@@ -16,3 +16,8 @@ target = "cart.delivery-options.discounts.generate.run"
 input_query = "src/cart_delivery_options_discounts_generate_run.graphql"
 input_variables = { namespace = "$app:convert", key = "function-configuration" }
 export = "cartDeliveryOptionsDiscountsGenerateRun"
+
+# Isolated kernel build only. See docs/shopify-plus-deploy.md before deployment.
+[extensions.build]
+command = "cargo build --locked -p convert-kernel --release --target wasm32-unknown-unknown --target-dir target --no-default-features --features discounts"
+path = "target/wasm32-unknown-unknown/release/convert_kernel.wasm"

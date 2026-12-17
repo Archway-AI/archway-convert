@@ -10,16 +10,15 @@ target = "purchase.checkout.block.render"
 module = "./src/checkout.ts"
 
 [[extensions.targeting]]
-target = "purchase.checkout.thank-you.block.render"
+target = "purchase.thank-you.block.render"
 module = "./src/thank-you.ts"
 
 [[extensions.targeting]]
-target = "purchase.order-status.block.render"
+target = "customer-account.order-status.block.render"
 module = "./src/order-status.ts"
 
 [extensions.capabilities]
 network_access = true
-api_access = true
 
 [extensions.settings]
 [[extensions.settings.fields]]

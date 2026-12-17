@@ -10,3 +10,8 @@ target = "cart.transform.run"
 input_query = "src/cart_transform_run.graphql"
 input_variables = { namespace = "$app:convert", key = "cart-transform-configuration" }
 export = "runCartTransform"
+
+# Isolated kernel build only. See docs/shopify-plus-deploy.md before deployment.
+[extensions.build]
+command = "cargo build --locked -p convert-kernel --release --target wasm32-unknown-unknown --target-dir target --no-default-features --features cart-transform"
+path = "target/wasm32-unknown-unknown/release/convert_kernel.wasm"
