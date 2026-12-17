@@ -88,20 +88,23 @@ export const SHOP_REDACT_TABLES = [
   "host_connections",
 ] as const;
 
+const MATCH_TENANT = `select status from convert.tenants
+   where tenant_id = $1 and tenant_key = $2 and host = $3 and deployment = $4
+     and ($5::text is null or shop_id is null or shop_id = $5)
+     and ($6::text is null or client_id is null or client_id = $6)`;
+
 async function lockTenantBinding(
   client: DbClient,
   tenantId: string,
   key: TenantKey,
-): Promise<void> {
-  const tenant = await client.query(
-    `select 1 from convert.tenants
-     where tenant_id = $1 and tenant_key = $2 and host = $3 and deployment = $4
-       and ($5::text is null or shop_id is null or shop_id = $5)
-       and ($6::text is null or client_id is null or client_id = $6)
-     for update`,
+): Promise<string> {
+  const tenant = await client.query<{ status: string }>(
+    `${MATCH_TENANT} for update`,
     tenantBinding(tenantId, key),
   );
-  if (!tenant.rowCount) throw new Error("Tenant binding changed");
+  const row = tenant.rows[0];
+  if (!row) throw new Error("Tenant binding changed");
+  return row.status;
 }
 
 function tenantBinding(tenantId: string, key: TenantKey) {
@@ -113,6 +116,28 @@ function tenantBinding(tenantId: string, key: TenantKey) {
     key.kind === "shop" ? key.shopId : null,
     key.kind === "stopgap" ? key.clientId : null,
   ];
+}
+
+async function lifecycleTenantId(
+  deps: ConvertWebhookBridgeDeps,
+  key: TenantKey,
+): Promise<string | undefined> {
+  if (key.host !== deps.host.id || key.deployment !== deps.host.deployment) {
+    throw new Error("Tenant binding changed");
+  }
+  const resolved = await deps.resolveTenantId(key);
+  if (resolved !== undefined) return resolved;
+  // The host can uninstall after OAuth commits but before onInstalled publishes the binding.
+  const candidate = oauthTenantId(key);
+  return withTenantTransaction(
+    deps.pool,
+    candidate,
+    async (client) => {
+      const match = await client.query(MATCH_TENANT, tenantBinding(candidate, key));
+      return match.rowCount ? candidate : undefined;
+    },
+    { readOnly: true },
+  );
 }
 
 async function markUninstalled(client: DbClient, tenantId: string): Promise<void> {
@@ -161,7 +186,7 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
   const onShopLifecycle = async (event: ShopLifecycleEvent): Promise<void> => {
     const report = (outcome: ShopLifecycleOutcome): Promise<void> | undefined =>
       deps.onShopLifecycleHandled?.(event, outcome);
-    const tenantId = await deps.resolveTenantId(event.tenant);
+    const tenantId = await lifecycleTenantId(deps, event.tenant);
     if (tenantId === undefined) {
       await report({ kind: "skipped_unknown_tenant" });
       return;
@@ -181,9 +206,6 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
       }
     }
     const retainedTables = await withTenantTransaction(deps.pool, tenantId, async (client) => {
-      if (event.tenant.host !== deps.host.id || event.tenant.deployment !== deps.host.deployment) {
-        throw new Error("Tenant binding changed");
-      }
       await lockTenantBinding(client, tenantId, event.tenant);
       const held = await deps.custody.get({ tenant: event.tenant, app: CONVERT_APP });
       if (held?.grantId !== event.grantId) throw new Error("Grant changed during lifecycle check");
@@ -278,7 +300,7 @@ const failure = (status: number, error: string): Response =>
   withCookies(Response.json({ error }, { status }), []);
 
 /** UUIDv8 for a new, host-verified tenant. Retry uses the same RLS scope even if indexing failed. */
-function newInstallId(key: TenantKey): string {
+function oauthTenantId(key: TenantKey): string {
   const bytes = createHash("sha256")
     .update("archway-convert:oauth-tenant:v1\0")
     .update(tenantKeyToString(key))
@@ -287,6 +309,23 @@ function newInstallId(key: TenantKey): string {
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   const hex = bytes.toString("hex", 0, 16);
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** An ordinary uninstall keeps its disconnected binding. Redaction removes it. */
+async function requireReinstallAllowed(
+  client: DbClient,
+  tenantId: string,
+  key: TenantKey,
+): Promise<void> {
+  const pending = await client.query(
+    `select 1 from convert.order_receipts
+     where tenant_id = $1 and not exists (
+       select 1 from convert.host_connections
+       where tenant_id = $1 and host = $2 and deployment = $3 and status = 'disconnected'
+     ) limit 1`,
+    [tenantId, key.host, key.deployment],
+  );
+  if (pending.rowCount) throw new Error("Shop redaction incomplete");
 }
 
 async function activateTenant(
@@ -334,7 +373,7 @@ function installCustody(
         throw new Error("Install tenant mismatch");
       }
       const resolved = await deps.resolveTenantId(key);
-      const tenantId = resolved ?? newInstallId(key);
+      const tenantId = resolved ?? oauthTenantId(key);
       // Host-kit retains a re-consent with insufficient scopes but refuses the install.
       const activate = scopesSatisfy(record.scopes, host.scopes);
       const missed = new Error("Grant changed during install");
@@ -350,7 +389,8 @@ function installCustody(
               tenantBinding(tenantId, key),
             );
           }
-          await lockTenantBinding(client, tenantId, key);
+          const status = await lockTenantBinding(client, tenantId, key);
+          if (status === "uninstalled") await requireReinstallAllowed(client, tenantId, key);
           if (activate) await activateTenant(client, tenantId, record, deps.apiVersion);
           stored = await custody.put(grant, record, expect);
           if (!stored) throw missed;

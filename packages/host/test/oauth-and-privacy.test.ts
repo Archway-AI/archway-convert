@@ -9,7 +9,6 @@ import {
   uninstallApp,
   type InstallGrant,
   type ShopDomain,
-  type TenantKey,
   type WebhookReceiver,
 } from "@archwayai/host-kit";
 import {
@@ -70,8 +69,9 @@ function oauthHandler(
     priorState: () => Promise.resolve("absent"),
     resolveTenantId: (key) => Promise.resolve(tenantIds.get(tenantKeyToString(key))),
     onInstalled: ({ tenantId, grant }) => {
-      tenantIds.set(tenantKeyToString(grant.tenant), tenantId);
+      // The host can identify the shop even if Convert fails to index the installed tenant.
       grants.set(grant.shop, grant);
+      tenantIds.set(tenantKeyToString(grant.tenant), tenantId);
       return Promise.resolve();
     },
   });
@@ -108,7 +108,6 @@ function harness(
 ): Harness {
   const { handlePrivacy = true } = options;
   const tenantIds = new Map<string, string>();
-  const shops = new Map<ShopDomain, TenantKey>();
   const dataRequests: ConvertDataRequestRecord[] = [];
   const redacts: string[] = [];
   const outcomes: ShopLifecycleOutcome[] = [];
@@ -118,7 +117,7 @@ function harness(
   const receiver = createConvertWebhookBridge({
     pool: db.pool,
     host: world.host,
-    tenants: ({ shop }) => Promise.resolve(shops.get(shop)),
+    tenants: ({ shop }) => Promise.resolve(grants.get(shop)?.tenant),
     deliveries: createMemoryDeliveryLog(),
     replays: createMemoryReplayLedger(),
     custody: world.custody,
@@ -161,7 +160,6 @@ function harness(
       const grant = grants.get(world.shop(index));
       const tenantId = grant && tenantIds.get(tenantKeyToString(grant.tenant));
       if (!grant || !tenantId) throw new Error("install did not register a tenant");
-      shops.set(grant.shop, grant.tenant);
       if (withProfile) {
         const profile = loadPilotProfile();
         profile.host = {
@@ -279,6 +277,58 @@ describe("Convert host-kit webhook bridge", () => {
     },
   );
 
+  it("applies a signed uninstall after the tenant index failed to persist", async () => {
+    const h = harness(db, createFakeWorld("shopify"));
+    const index = vi.spyOn(h.tenantIds, "set").mockImplementationOnce(() => {
+      throw new Error("index unavailable");
+    });
+    await expect(h.install(0, false)).rejects.toThrow("index unavailable");
+    const tenantId = index.mock.calls[0]![1];
+    expect(h.tenantIds.size).toBe(0);
+    expect((await tenantState(db, tenantId)).status).toBe("active");
+    await h.uninstall(0);
+    const shop = h.world.shop(0);
+    const body = { id: 1, name: "shop", domain: shop, myshopify_domain: shop };
+    expect((await deliver(h, shop, "app/uninstalled", body)).status).toBe(200);
+    expect(h.outcomes).toEqual([{ kind: "applied" }]);
+    expect(await tenantState(db, tenantId)).toMatchObject({
+      status: "uninstalled",
+      connections: [{ status: "disconnected" }],
+    });
+  });
+
+  it.each(["disconnect", "receipt-free redact"] as const)(
+    "reactivates the original tenant after a %s",
+    async (scenario) => {
+      let approval: RedactionApproval | undefined;
+      const h = harness(db, createFakeWorld("shopify"), {
+        shopRedactionApproval: async () => approval,
+      });
+      const { grant, tenantId } = await h.install(0, false);
+      const shop = grant.shop;
+      if (scenario === "disconnect") {
+        expect((await deliver(h, shop, "orders/create", ORDER(575))).status).toBe(200);
+        expect((await counts(db, tenantId))["order_receipts"]).toBe(1);
+        await h.uninstall(0);
+        const body = { id: 1, name: "shop", domain: shop, myshopify_domain: shop };
+        expect((await deliver(h, shop, "app/uninstalled", body)).status).toBe(200);
+      } else {
+        const held = await h.world.custody.get({ tenant: grant.tenant, app: CONVERT_APP });
+        approval = { tenantId, grantId: held!.grantId };
+        await h.uninstall(0);
+        const body = shopRedactPayload({
+          shopId: String(h.world.fake.shops[0]!.shopId),
+          shopDomain: shop,
+        });
+        expect((await deliver(h, shop, "shop/redact", body)).status).toBe(200);
+        expect((await tenantState(db, tenantId)).connections).toHaveLength(0);
+      }
+      expect((await tenantState(db, tenantId)).status).toBe("uninstalled");
+      expect((await h.install(0, false)).tenantId).toBe(tenantId);
+      expect((await tenantState(db, tenantId)).status).toBe("active");
+    },
+  );
+
   it.each(["shopify", "commerce"] as const)(
     "app/uninstalled marks the tenant and connection uninstalled, idempotently (%s)",
     async (kind) => {
@@ -369,6 +419,11 @@ describe("Convert host-kit webhook bridge", () => {
         }),
       );
       expect(redact).toMatchObject({ status: 500, outcome: "handler_failed" });
+
+      const retry = await runInstall(oauthHandler(db, h.world, h.tenantIds), h.world, 0);
+      expect(retry.status).toBe(502);
+      const after = await h.world.custody.get({ tenant: a.grant.tenant, app: CONVERT_APP });
+      expect(after?.grantId).toBe(token.grantId);
 
       // A rebuild enqueued before the purge may start after it, with receipts still present.
       await runner.runUntilIdle("test-worker");
