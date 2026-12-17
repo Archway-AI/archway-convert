@@ -11,6 +11,7 @@ import Dashboard from "../src/app/page";
 import Blocks from "../src/app/blocks/page";
 import Rulesets from "../src/app/rulesets/page";
 import Landing from "../src/app/landing-pages/page";
+import Promos from "../src/app/promos/page";
 import Shell from "../src/app/shell";
 import Surveys from "../src/app/surveys/page";
 import { SurveyPanels } from "../src/app/surveys/survey-panels";
@@ -107,6 +108,7 @@ beforeEach(() => {
   pathnameMock.mockReturnValue("/");
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   fetchMock.mockReset();
@@ -408,6 +410,11 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
   expect(landingHtml).toContain("Version 4");
   expect(landingHtml).not.toMatch(/Preview data|studio\/tableware|The studio collection/);
 
+  const promosHtml = render(await Promos());
+  expect(promosHtml).toContain("Version 4");
+  expect(promosHtml).toContain("No promos configured");
+  expect(promosHtml).not.toMatch(/Preview data|studio-weekend-shipping/);
+
   // Read-only live export loads live profile with applyEnabled=false when CONVERT_CONFIG_APPLY_URL is unset.
   const baseline = await loadConfigBaseline("Bearer " + token);
   expect(baseline).toMatchObject({ source: "live", version: 4, applyEnabled: false });
@@ -426,7 +433,15 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
 });
 
 it("shows Live workspace in the top bar across configured routes and keeps variant keys single-line on desktop", async () => {
-  for (const route of ["/", "/rulesets", "/blocks", "/surveys", "/landing-pages", "/config"]) {
+  for (const route of [
+    "/",
+    "/rulesets",
+    "/blocks",
+    "/promos",
+    "/surveys",
+    "/landing-pages",
+    "/config",
+  ]) {
     pathnameMock.mockReturnValue(route);
     const liveHtml = render(
       <Shell reportingConfigured workspaceConfigured>
@@ -434,6 +449,7 @@ it("shows Live workspace in the top bar across configured routes and keeps varia
       </Shell>,
     );
     expect(liveHtml, route).toContain("Live workspace");
+    if (route === "/promos") expect(liveHtml).toContain('href="/promos"');
     expect(liveHtml, route).not.toContain("Sample workspace");
 
     const previewHtml = render(
@@ -467,7 +483,89 @@ it("keeps sample fallback when no live API or config export URL is configured", 
   vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
   vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
   expect(sample.blocks.length).toBeGreaterThan(0);
-  for (const Page of [Blocks, Rulesets, Landing]) {
+  for (const Page of [Blocks, Rulesets, Landing, Promos]) {
     expect(render(await Page())).toContain("Preview data");
   }
+});
+
+it("keeps placement, countdown and experiment states separate on a live export", async () => {
+  const now = Date.parse("2026-12-01T00:00:00Z");
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const profile = {
+    ...sample,
+    experiments: sample.experiments.map((item) => ({ ...item, status: "paused" as const })),
+    promoPlacements: [
+      ...[now + 1, now, now - 1000, undefined].map((startedAtMs, i) => ({
+        kind: "promo_bar" as const,
+        key: `shipping-${i}`,
+        enabled: true,
+        messages: ["Shipping offer"],
+        countdown: { mode: "evergreen" as const, durationSeconds: 1, startedAtMs },
+      })),
+      {
+        kind: "promo_overlay" as const,
+        key: "collection-reminder",
+        enabled: true,
+        heading: "Collection reminder",
+        triggers: [{ type: "exit_intent" as const }],
+        experimentKey: "studio-edit",
+        leadCapture: {
+          channels: ["email" as const],
+          consentRequired: true as const,
+          consentText: "Send collection updates",
+          campaignsWebhookSlotRef: "slot:synthetic",
+        },
+      },
+    ],
+  };
+  fetchMock.mockResolvedValueOnce(
+    Response.json({ tenantId, version: 8, digest: computeProfileDigest(profile), profile }),
+  );
+  const html = render(await Promos());
+  expect(html).toContain("Version 8");
+  expect(html).not.toMatch(/Preview data|slot:synthetic|Send collection updates|gateway-user/);
+  const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  expect(text).toContain("Overlay Enabled collection-reminder");
+  expect(text).toContain("Triggers · Exit intent Experiment · studio-edit · paused");
+  expect(text.match(/Experiment · /g)).toHaveLength(1);
+  for (const [i, state] of ["Scheduled", "Active", "Ended", "start time unavailable"].entries()) {
+    expect(text).toContain(`shipping-${i} Messages · 1 Countdown · Evergreen, 1 s (${state})`);
+  }
+});
+
+it("never substitutes preview promos for an unavailable live workspace", async () => {
+  headerMock.mockResolvedValueOnce(new Headers());
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  for (const page of [await Promos(), await Promos()]) {
+    const html = render(page);
+    expect(html).toContain('role="alert"');
+    expect(html).not.toMatch(/Preview data|studio-weekend-shipping|No promos configured/);
+  }
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+it("shows each cart value trigger bound in cents, including zero", async () => {
+  const profile = {
+    ...sample,
+    promoPlacements: [
+      {
+        kind: "promo_overlay" as const,
+        key: "cart-reminder",
+        enabled: true,
+        heading: "Cart reminder",
+        triggers: [
+          { type: "cart_value" as const, minCents: 0 },
+          { type: "cart_value" as const, maxCents: 0 },
+          { type: "cart_value" as const, minCents: 1, maxCents: 750 },
+        ],
+      },
+    ],
+  };
+  fetchMock.mockResolvedValueOnce(
+    Response.json({ tenantId, version: 9, digest: computeProfileDigest(profile), profile }),
+  );
+  const html = render(await Promos());
+  expect(html).toContain(
+    "Cart value at least 0 cents, Cart value at most 0 cents, Cart value at least 1 cent and at most 750 cents",
+  );
 });

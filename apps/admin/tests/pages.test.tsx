@@ -2,6 +2,7 @@ import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import Dashboard from "../src/app/page";
 import Blocks from "../src/app/blocks/page";
+import Promos from "../src/app/promos/page";
 import Surveys from "../src/app/surveys/page";
 import { SurveyPanels } from "../src/app/surveys/survey-panels";
 import Landing from "../src/app/landing-pages/page";
@@ -18,7 +19,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-const pages = { Dashboard, Blocks, Surveys, Landing, Rulesets };
+const pages = { Dashboard, Blocks, Promos, Surveys, Landing, Rulesets };
 const text = (html: string) => html.replace(/<[^>]+>/g, "");
 
 it("compares each active experiment with a holdout", async () => {
@@ -114,4 +115,20 @@ it("spaces every interpunct", async () => {
     expect(text(html), name).not.toMatch(/\S·|·\S/);
     expect(html.replaceAll('<span class="sep"> · </span>', ""), name).not.toContain("·");
   }
+});
+
+it("shows the fixed countdown ending at its deadline without disabling the bar", async () => {
+  const deadline = Date.parse("2027-01-11T00:00:00Z");
+  using clock = vi.spyOn(Date, "now").mockReturnValue(deadline - 1);
+  const preview = render(await Promos())
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ");
+  expect(preview).toContain("Smart Bar Enabled studio-weekend-shipping");
+  expect(preview).toContain("Countdown · Fixed (Active)");
+  expect(preview).toContain("Experiment · studio-edit · running");
+  expect(preview).toContain("Overlay Disabled tableware-restock");
+  clock.mockReturnValue(deadline);
+  const ended = text(render(await Promos()));
+  expect(ended).toContain("Countdown · Fixed (Ended)");
+  expect(ended).toContain("Enabled");
 });

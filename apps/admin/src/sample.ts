@@ -134,6 +134,22 @@ const profile = parseConvertProfile({
       variants,
     },
   ],
+  promoPlacements: [
+    {
+      kind: "promo_bar",
+      key: "studio-weekend-shipping",
+      messages: ["Free shipping on the studio collection", "Explore the weekend edit"],
+      experimentKey: "studio-edit",
+      countdown: { mode: "fixed", endsAtIso: "2027-01-11T00:00:00Z" },
+    },
+    {
+      kind: "promo_overlay",
+      key: "tableware-restock",
+      heading: "Get the next restock announcement",
+      triggers: [{ type: "scroll_percent", minPercent: 60 }],
+      enabled: false,
+    },
+  ],
   surveys: [
     {
       key: "discovery",
