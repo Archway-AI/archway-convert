@@ -4,7 +4,12 @@ import type {
   RankedCandidate,
   Ruleset,
 } from "@archwayai/convert-rules-engine/types";
-import type { CartLineInput } from "./cart.js";
+import {
+  resolveOfferAction,
+  type AttributeBinding,
+  type OfferActionOptions,
+} from "./context-binding.js";
+import type { Cart, CartLineInput } from "./cart.js";
 
 export interface CatalogMetadata {
   readonly title?: string | undefined;
@@ -14,17 +19,22 @@ export interface CatalogMetadata {
 }
 
 export interface CrossSellOffer extends RankedCandidate {
+  readonly productId?: string | undefined;
+  readonly attributeBinding?: AttributeBinding | undefined;
   readonly metadata?: CatalogMetadata | undefined;
 }
 
 export type CrossSellInput<Local = { context: EvaluationContext }> = (
   | ({ readonly ruleset: Ruleset; readonly candidates?: undefined } & Local)
   | {
-      readonly candidates: readonly RankedCandidate[];
+      readonly candidates: readonly CrossSellOffer[];
       readonly ruleset?: undefined;
       readonly context?: undefined;
     }
 ) & {
+  readonly cart?: Pick<Cart, "lines"> | undefined;
+  readonly actionOptions?: OfferActionOptions | undefined;
+  readonly attributeBindings?: Readonly<Record<string, AttributeBinding>> | undefined;
   readonly excludeVariantIds?: readonly string[] | undefined;
   readonly excludeInCart?: boolean | undefined;
   readonly maxItems?: number | undefined;
@@ -35,10 +45,11 @@ export function resolveCrossSellOffers(input: CrossSellInput): CrossSellOffer[] 
   const candidates = input.candidates ?? evaluateRuleset(input.ruleset, input.context).candidates;
   const limit = input.maxItems ?? candidates.length;
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("Invalid maxItems");
+  const cart = input.context?.cart ?? input.cart;
   const cartVariantIds =
-    input.excludeInCart === false || input.context === undefined
+    input.excludeInCart === false || cart === undefined
       ? []
-      : input.context.cart.lines.map((line) => line.variantId);
+      : cart.lines.filter((line) => line.quantity > 0).map((line) => line.variantId);
   const seen = new Set([...(input.excludeVariantIds ?? []), ...cartVariantIds]);
   const offers: CrossSellOffer[] = [];
   for (const candidate of candidates) {
@@ -49,24 +60,41 @@ export function resolveCrossSellOffers(input: CrossSellInput): CrossSellOffer[] 
       input.catalogMetadata && Object.hasOwn(input.catalogMetadata, candidate.variantId)
         ? input.catalogMetadata[candidate.variantId]
         : undefined;
-    offers.push(metadata ? { ...candidate, metadata } : candidate);
+    const binding =
+      input.attributeBindings && Object.hasOwn(input.attributeBindings, candidate.variantId)
+        ? input.attributeBindings[candidate.variantId]
+        : undefined;
+    const offer: CrossSellOffer = {
+      ...candidate,
+      ...(metadata && { metadata }),
+      ...(binding && { attributeBinding: binding }),
+    };
+    if (
+      cart &&
+      resolveOfferAction(offer, cart, { ...input.actionOptions, excludeInCart: false }).kind ===
+        "hidden"
+    )
+      continue;
+    offers.push(offer);
   }
   return offers;
 }
 
 export function buildCrossSellLine(
-  offer: RankedCandidate,
+  offer: CrossSellOffer,
   quantity = 1,
   sellingPlanId?: string,
+  cart: Pick<Cart, "lines"> = { lines: [] },
+  options: OfferActionOptions = {},
 ): CartLineInput {
   if (sellingPlanId !== undefined && !sellingPlanId.trim())
     throw new RangeError("Invalid sellingPlanId");
-  if (!Number.isSafeInteger(quantity) || quantity < 1)
-    throw new RangeError("Quantity must be a positive integer");
+  const action = resolveOfferAction(offer, cart, { ...options, quantity });
+  if (action.kind !== "direct_add") throw new RangeError("Offer cannot be added directly");
   return {
     merchandiseId: offer.variantId,
     quantity,
-    attributes: offer.customAttributes,
+    attributes: action.attributes,
     ...(sellingPlanId !== undefined ? { sellingPlanId } : {}),
   };
 }

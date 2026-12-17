@@ -1,7 +1,7 @@
 import type { CartLine, CartLineInput } from "./cart.js";
 
-export type ProgressBarTier = {
-  readonly thresholdCents: number;
+type ProgressReward = {
+  readonly discountCode?: string | undefined;
   readonly label?: string | undefined;
   readonly completedLabel?: string | undefined;
 } & (
@@ -17,10 +17,24 @@ export interface ProgressBarExclusions {
   readonly giftMarkerAttributeKey?: string | undefined;
 }
 
-export interface ProgressBarConfig extends ProgressBarExclusions {
+export type ProgressBarTier = ProgressReward & {
+  readonly thresholdCents: number;
+  readonly thresholdQuantity?: never;
+};
+export type QuantityProgressBarTier = ProgressReward & {
+  readonly thresholdQuantity: number;
+  readonly thresholdCents?: never;
+};
+type Tier = ProgressBarTier | QuantityProgressBarTier;
+export type ProgressBarVariant = "rail" | "stepper" | "segments" | "ring";
+
+export type ProgressBarConfig = ProgressBarExclusions & {
   readonly currencyCode?: string | undefined;
-  readonly tiers: readonly ProgressBarTier[];
-}
+  readonly variant?: ProgressBarVariant | undefined;
+} & (
+    | { readonly mode?: "spend" | undefined; readonly tiers: readonly ProgressBarTier[] }
+    | { readonly mode: "quantity"; readonly tiers: readonly QuantityProgressBarTier[] }
+  );
 
 const defaultGiftMarker = "_archway_convert_gift";
 
@@ -46,6 +60,8 @@ function cartSubtotals(
   const variants = new Set(excludedVariantIds);
   const tags = new Set(excludedTags);
   let total = 0;
+  let totalQuantity = 0;
+  let excludedQuantity = 0;
   let excludedSubtotalCents = 0;
   for (const line of cartLines) {
     const { quantity, unitPriceCents } = line;
@@ -55,6 +71,9 @@ function cartSubtotals(
       throw new RangeError("Expected nonnegative integer unitPriceCents");
     const amount = quantity * unitPriceCents;
     total += amount;
+    totalQuantity += quantity;
+    if (!Number.isSafeInteger(totalQuantity))
+      throw new RangeError("Cart quantity exceeds safe integer range");
     // With nonnegative amounts a safe total also bounds each product and subset.
     if (!Number.isSafeInteger(total))
       throw new RangeError("Cart subtotal exceeds safe integer range");
@@ -62,15 +81,22 @@ function cartSubtotals(
       variants.has(line.variantId) ||
       line.tags?.some((tag) => tags.has(tag)) ||
       isManagedGift(line, markerKey)
-    )
+    ) {
       excludedSubtotalCents += amount;
+      excludedQuantity += quantity;
+    }
   }
-  return { eligibleSubtotalCents: total - excludedSubtotalCents, excludedSubtotalCents };
+  return {
+    eligibleQuantity: totalQuantity - excludedQuantity,
+    excludedQuantity,
+    eligibleSubtotalCents: total - excludedSubtotalCents,
+    excludedSubtotalCents,
+  };
 }
 
 export function computeEligibleSubtotalCents(
   cartLines: readonly CartLine[],
-  config: ProgressBarExclusions & { readonly tiers?: readonly ProgressBarTier[] | undefined } = {},
+  config: ProgressBarExclusions & { readonly tiers?: readonly Tier[] | undefined } = {},
 ): number {
   return cartSubtotals(cartLines, config).eligibleSubtotalCents;
 }
@@ -79,10 +105,14 @@ export function computeProgressBarStateFromCart(
   config: ProgressBarConfig,
   cartLines: readonly CartLine[],
   cartCurrencyCode?: string,
-): ProgressBarState & { eligibleSubtotalCents: number; excludedSubtotalCents: number } {
+): ProgressBarState & ReturnType<typeof cartSubtotals> {
   const totals = cartSubtotals(cartLines, config);
   return {
-    ...computeProgressBarState(config, totals.eligibleSubtotalCents, cartCurrencyCode),
+    ...computeProgressBarState(
+      config,
+      config.mode === "quantity" ? totals.eligibleQuantity : totals.eligibleSubtotalCents,
+      cartCurrencyCode,
+    ),
     ...totals,
   };
 }
@@ -132,26 +162,39 @@ export function planFreeGiftMutations(
 }
 
 export interface ProgressBarState {
-  tiers: ProgressBarTier[];
+  mode: "spend" | "quantity";
+  variant: ProgressBarVariant;
+  unlockedCodes: string[];
+  remainingQuantity: number;
+  tiers: Tier[];
   currencyMismatch: boolean;
-  unlockedTiers: ProgressBarTier[];
-  nextTier: ProgressBarTier | null;
+  unlockedTiers: Tier[];
+  nextTier: Tier | null;
   remainingCents: number;
   overallProgressPercent: number;
   isComplete: boolean;
   unlockedFreeGiftVariantIds: string[];
 }
 
+function threshold(tier: Tier): number {
+  return tier.thresholdQuantity ?? tier.thresholdCents;
+}
+
+/** Progress is the eligible item count in quantity mode, otherwise spend in minor units. */
 export function computeProgressBarState(
   config: ProgressBarConfig,
-  subtotalCents: number,
+  progress: number,
   cartCurrencyCode?: string | undefined,
 ): ProgressBarState {
-  if (!Number.isSafeInteger(subtotalCents)) throw new RangeError("Expected integer subtotalCents");
+  const { mode = "spend", variant = "rail" } = config;
+  if (!Number.isSafeInteger(progress)) throw new RangeError("Expected integer progress");
   for (const tier of config.tiers) {
-    const { thresholdCents } = tier;
-    if (!Number.isSafeInteger(thresholdCents) || thresholdCents <= 0)
-      throw new RangeError("Expected positive integer thresholdCents");
+    const target = threshold(tier);
+    const isQuantity = tier.thresholdQuantity !== undefined;
+    if (isQuantity !== (mode === "quantity") || !Number.isSafeInteger(target) || target <= 0)
+      throw new RangeError("Expected positive integer threshold for " + mode);
+    if (tier.discountCode !== undefined && !tier.discountCode.trim())
+      throw new RangeError("Expected a nonempty discountCode");
     if (tier.rewardType === "free_gift" && !tier.giftVariantId.trim())
       throw new RangeError("Expected a nonempty giftVariantId");
     if (
@@ -167,35 +210,32 @@ export function computeProgressBarState(
     )
       throw new RangeError("Expected positive integer discountCents");
   }
-  const subtotal = Math.max(0, subtotalCents);
-  const tiers = config.tiers.toSorted((a, b) => a.thresholdCents - b.thresholdCents);
-  if (
+  const value = Math.max(0, progress);
+  const tiers = config.tiers.toSorted((a, b) => threshold(a) - threshold(b));
+  const currencyMismatch = Boolean(
     config.currencyCode &&
     cartCurrencyCode &&
-    config.currencyCode.toUpperCase() !== cartCurrencyCode.toUpperCase()
-  ) {
-    return {
-      tiers,
-      currencyMismatch: true,
-      unlockedTiers: [],
-      nextTier: null,
-      remainingCents: 0,
-      overallProgressPercent: 0,
-      isComplete: false,
-      unlockedFreeGiftVariantIds: [],
-    };
-  }
-  const goal = tiers.at(-1)?.thresholdCents;
-  const unlockedTiers = tiers.filter((tier) => tier.thresholdCents <= subtotal);
-  const nextTier = tiers[unlockedTiers.length] ?? null;
+    config.currencyCode.toUpperCase() !== cartCurrencyCode.toUpperCase(),
+  );
+  const last = tiers.at(-1);
+  const unlockedTiers = currencyMismatch ? [] : tiers.filter((tier) => threshold(tier) <= value);
+  const nextTier = currencyMismatch ? null : (tiers[unlockedTiers.length] ?? null);
+  const remaining = nextTier ? threshold(nextTier) - value : 0;
   return {
+    mode,
+    variant,
     tiers,
-    currencyMismatch: false,
+    currencyMismatch,
     unlockedTiers,
     nextTier,
-    remainingCents: nextTier ? nextTier.thresholdCents - subtotal : 0,
-    overallProgressPercent: goal ? Math.min(100, (100 * subtotal) / goal) : 0,
-    isComplete: tiers.length > 0 && !nextTier,
+    remainingCents: mode === "spend" ? remaining : 0,
+    remainingQuantity: mode === "quantity" ? remaining : 0,
+    overallProgressPercent:
+      !currencyMismatch && last ? Math.min(100, (100 * value) / threshold(last)) : 0,
+    isComplete: !currencyMismatch && tiers.length > 0 && !nextTier,
+    unlockedCodes: [
+      ...new Set(unlockedTiers.flatMap((tier) => (tier.discountCode ? [tier.discountCode] : []))),
+    ],
     unlockedFreeGiftVariantIds: [
       ...new Set(
         unlockedTiers.flatMap((tier) =>
@@ -210,5 +250,5 @@ export function formatMoneyCents(cents: number, currencyCode: string, locale?: s
   if (!Number.isSafeInteger(cents)) throw new RangeError("Expected integer cents");
   const formatter = new Intl.NumberFormat(locale, { style: "currency", currency: currencyCode });
   const digits = formatter.resolvedOptions().maximumFractionDigits ?? 2;
-  return formatter.format(cents === 0 ? 0 : cents / 10 ** digits);
+  return formatter.format(`${cents}e-${digits}` as `${number}`);
 }

@@ -1,3 +1,4 @@
+import { applyBasisPoints, percentSaved } from "./money.js";
 import type { CartLine, CartLineUpdateInput } from "./cart.js";
 
 type SubscriptionLine = Pick<
@@ -41,7 +42,7 @@ function recurringPrice(plan: SellingPlan, base: number) {
   if (!Number.isFinite(percent) || percent < 0 || percent > 100)
     throw new RangeError("Expected a discount from 0 to 100");
   const basisPoints = Math.round(percent * 100);
-  return Math.round((base * (10000 - basisPoints)) / 10000);
+  return applyBasisPoints(base, 10000 - basisPoints);
 }
 
 export function resolveSubscriptionOption(
@@ -61,7 +62,7 @@ export function resolveSubscriptionOption(
         name: plan.name,
         recurringPriceCents,
         savingsCents,
-        savingsPercent: base === 0 ? 0 : Math.round((savingsCents * 10000) / base) / 100,
+        savingsPercent: percentSaved(savingsCents, base),
       };
     });
   return { isSubscribed: activeSellingPlanId !== null, activeSellingPlanId, options };
