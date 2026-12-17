@@ -36,6 +36,9 @@ jobs:
       - run: |
           cargo build -p convert-kernel --locked --release --target wasm32-unknown-unknown --no-default-features --features discounts
           test "$(wc -c < target/wasm32-unknown-unknown/release/convert_kernel.wasm)" -lt 262144
+      - run: |
+          cargo build -p convert-kernel --locked --release --target wasm32-unknown-unknown --no-default-features --features cart-transform
+          test "$(wc -c < target/wasm32-unknown-unknown/release/convert_kernel.wasm)" -lt 262144
       - run: crates/convert-kernel/build-wasm.sh
       - run: node crates/convert-kernel/wasm-manifest.mjs --check
       - run: pnpm install --frozen-lockfile --ignore-scripts --filter @archwayai/convert-rules-engine...

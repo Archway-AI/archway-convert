@@ -103,7 +103,13 @@ function inheritAttributes(
   for (const line of cart.lines) {
     const values = new Map(defaults);
     for (const { key, value } of line.attributes ?? []) {
-      if (allowed.has(key) && !values.has(key) && value.trim() && !/[<>\p{Cc}]/u.test(value))
+      if (
+        allowed.has(key) &&
+        !values.has(key) &&
+        value.trim() &&
+        value.length <= 512 &&
+        !/[<>\p{Cc}\p{Cf}\u2028\u2029]/u.test(value)
+      )
         values.set(key, value);
     }
     if (values.size > fixed.length && required.every((key) => values.get(key)?.trim()))
@@ -159,7 +165,8 @@ export function resolveShoppablePage({
       }
       if (binding.missingPolicy === "error")
         throw new Error(`Missing offer attributes: ${missing.join(", ")}`);
-      if (binding.missingPolicy !== "configure") continue;
+      if (binding.missingPolicy !== "configure" && binding.missingPolicy !== "launch_configurator")
+        continue;
     }
     const flow =
       resolveLandingPageFlowBinding(page.flowBindings ?? [], offer.slotKey, variant?.variantKey) ??

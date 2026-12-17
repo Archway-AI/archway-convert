@@ -3,10 +3,24 @@ query CartTransformRun($tags: [String!]! = [], $attributeKey: String! = "bundle"
     lines {
       id
       quantity
-      attributes: attribute(key: $attributeKey) { key value }
+      sellingPlanAllocation {
+        sellingPlan {
+          id
+        }
+      }
+      attributes: attribute(key: $attributeKey) {
+        key
+        value
+      }
       cost {
-        amountPerQuantity { amount currencyCode }
-        totalAmount { amount currencyCode }
+        amountPerQuantity {
+          amount
+          currencyCode
+        }
+        totalAmount {
+          amount
+          currencyCode
+        }
       }
       merchandise {
         __typename
@@ -14,13 +28,18 @@ query CartTransformRun($tags: [String!]! = [], $attributeKey: String! = "bundle"
           id
           product {
             id
-            hasTags(tags: $tags) { tag hasTag }
+            hasTags(tags: $tags) {
+              tag
+              hasTag
+            }
           }
         }
       }
     }
   }
   cartTransform {
-    metafield(namespace: "$app:convert", key: "cart-transform-configuration") { jsonValue }
+    metafield(namespace: "$app:convert", key: "cart-transform-configuration") {
+      jsonValue
+    }
   }
 }

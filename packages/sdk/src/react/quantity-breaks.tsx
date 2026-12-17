@@ -104,7 +104,7 @@ export function QuantityBreakSelector({
       ))}
       {state.action.kind === "direct_add" && (
         <>
-          {state.sellingPlanId && (
+          {state.sellingPlanId?.trim() && (
             <label>
               <input
                 type="checkbox"
@@ -119,13 +119,16 @@ export function QuantityBreakSelector({
               <input
                 type="checkbox"
                 checked={state.checked.includes(addon.variantId)}
-                onChange={(event) =>
-                  state.setChecked(
-                    event.currentTarget.checked
-                      ? [...state.checked, addon.variantId]
-                      : state.checked.filter((id) => id !== addon.variantId),
-                  )
-                }
+                onChange={(event) => {
+                  const isChecked = event.currentTarget.checked;
+                  state.setChecked((prev) =>
+                    isChecked
+                      ? prev.includes(addon.variantId)
+                        ? prev
+                        : [...prev, addon.variantId]
+                      : prev.filter((id) => id !== addon.variantId),
+                  );
+                }}
               />
               {addon.label} · {addon.quantity ?? 1} × {money(addon.unitPriceCents)}
             </label>
@@ -159,14 +162,15 @@ export function BundleBuilder({
 }) {
   const { cart, onCartLinesAdd } = useConvertContext();
   const [counts, setCounts] = useState(new Map<string, number>());
-  const choices = items.map((item) => {
-    const key = JSON.stringify([item.slotKey, item.variantId]);
+  const choices = items.map((item, index) => {
+    const key = `${index}:${JSON.stringify([item.slotKey, item.variantId])}`;
     return { key, item, quantity: counts.get(key) ?? 0 };
   });
   const state = evaluateBundleBuilder(
     config,
     choices.flatMap(({ item, quantity }) => (quantity ? [{ ...item, quantity }] : [])),
   );
+  const maxItemQty = Math.max(1000, state.requiredCount);
   const { add, pending, error } = useSubmission(
     () => state.readyToAdd && onCartLinesAdd(state.cartLinesToAdd),
   );
@@ -180,11 +184,12 @@ export function BundleBuilder({
           <input
             type="number"
             min={0}
+            max={maxItemQty}
             step={1}
             value={quantity}
             onChange={(event) => {
               const value = Number(event.currentTarget.value);
-              if (Number.isSafeInteger(value) && value >= 0)
+              if (Number.isSafeInteger(value) && value >= 0 && value <= maxItemQty)
                 setCounts((previous) => new Map(previous).set(key, value));
             }}
           />

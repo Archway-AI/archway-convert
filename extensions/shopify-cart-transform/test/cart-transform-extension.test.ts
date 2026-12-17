@@ -112,3 +112,42 @@ it("fails closed on invalid manifests, missing tags or invalid money", () => {
   ])
     expect(runCartTransform(raw)).toEqual({ operations: [] });
 });
+
+it("excludes sellingPlanAllocation lines from transform targeting and ignores CustomProduct lines", () => {
+  const manifest = compile([
+    {
+      type: "lines_merge",
+      parentVariantId: "parent",
+      title: "Pair",
+      discountPercent: 10,
+      components: [{ variantId: "sub", quantity: 1 }],
+    },
+    {
+      type: "line_update",
+      variantId: "protection",
+      pricing: { percentOfEligibleSubtotalBps: 500 },
+    },
+  ]);
+  const subLine = {
+    ...line("sub", "20.00"),
+    sellingPlanAllocation: { sellingPlan: { id: "gid://shopify/SellingPlan/1" } },
+  };
+  const customLine = {
+    id: "custom-1",
+    quantity: 1,
+    cost: {
+      amountPerQuantity: { amount: "10.00", currencyCode: "USD" },
+      totalAmount: { amount: "10.00", currencyCode: "USD" },
+    },
+    merchandise: { __typename: "CustomProduct" },
+  };
+  const result = runCartTransform({
+    cart: { lines: [subLine, customLine, line("protection", "5.00")] },
+    cartTransform: { metafield: { jsonValue: manifest } },
+  });
+  // subLine must not be merged because it has a selling plan, while protection still updates
+  // to 5% of $20.00 = $1.00 (CustomProduct ignored without killing protection).
+  expect(result).toEqual({
+    operations: [{ lineUpdate: { cartLineId: "protection", price: price("1.00") } }],
+  });
+});

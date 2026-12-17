@@ -588,4 +588,15 @@ it("reports the same new AST validation errors in either backend", () => {
   );
   expect(validateRulesetAst(ruleset)).toHaveLength(6);
   checkError((kernel) => evaluateRulesetWasm(kernel, ruleset, context));
+
+  const badNumeric = withConditions(
+    [
+      { type: "customer_total_spent", minCents: -1 },
+      { type: "scoped_cart_subtotal", minCents: 10.5 },
+      { type: "scoped_cart_quantity", max: -2 },
+    ],
+    { type: "collection_filter", collectionId: "c", minPriceCents: -5 },
+  );
+  expect(validateRulesetAst(badNumeric)).toHaveLength(4);
+  checkError((kernel) => evaluateRulesetWasm(kernel, badNumeric, context));
 });

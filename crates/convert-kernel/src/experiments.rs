@@ -633,6 +633,7 @@ pub fn compute_sample_size<'de>(
         && q < 1.
         && 0. < alpha
         && alpha < power
+        && 0.5 < power
         && power < 1.
         && control > 0.
         && treatment > 0.
@@ -646,8 +647,11 @@ pub fn compute_sample_size<'de>(
     let pooled = p + delta * (ratio / (1. + ratio));
     let null_sd = (pooled * (1. - pooled) * (1. + 1. / ratio)).sqrt();
     let alt_sd = (p * (1. - p) + q * (1. - q) / ratio).sqrt();
-    let n =
-        ((normal_critical(alpha / 2.) * null_sd - normal_critical(power) * alt_sd) / delta).powi(2);
+    let numerator = normal_critical(alpha / 2.) * null_sd - normal_critical(power) * alt_sd;
+    if !numerator.is_finite() || numerator <= 0. {
+        return Err("Invalid sample size parameters".into());
+    }
+    let n = (numerator / delta).powi(2);
     let m = n * ratio;
     if !(n > 0. && m > 0. && n.ceil() + m.ceil() <= 9_007_199_254_740_991.) {
         return Err("Sample size exceeds safe integer range".into());
@@ -798,6 +802,8 @@ mod lift_tests {
             json!({"baselineRate":0.1,"mdeRelative":0.2,"mdeAbsolute":0.02}),
             json!({"baselineRate":0.1,"mdeRelative":0.2,"dailyTraffic":0}),
             json!({"baselineRate":0.9,"mdeRelative":0.2}),
+            json!({"baselineRate":0.01,"mdeAbsolute":0.49,"alpha":0.05,"power":0.5}),
+            json!({"baselineRate":0.01,"mdeAbsolute":0.49,"alpha":0.05,"power":0.15,"controlWeight":10,"treatmentWeight":1}),
         ] {
             assert!(compute_sample_size(input).is_err());
         }

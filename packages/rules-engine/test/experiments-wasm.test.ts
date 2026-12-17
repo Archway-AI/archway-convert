@@ -81,6 +81,8 @@ it("plans a weighted two-sided experiment with an equivalent relative or absolut
   ).toBeGreaterThan(result.totalExposures);
   for (const invalid of [
     { power: 1 },
+    { power: 0.5 },
+    { power: 0.15 },
     { alpha: 0 },
     { dailyTraffic: 0 },
     { dailyTraffic: 0.1 },

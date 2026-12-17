@@ -30,22 +30,31 @@ export function CountdownTimer({
   nowMs: number;
   label?: string;
 }) {
-  const [clock, setClock] = useState({ base: nowMs, elapsed: 0 });
-  const state = evaluateCountdownTimer(config, nowMs + (clock.base === nowMs ? clock.elapsed : 0));
+  const [clock, setClock] = useState({ base: nowMs, elapsed: 0, tick: 0 });
+  const elapsed = clock.base === nowMs ? clock.elapsed : 0;
+  const state = evaluateCountdownTimer(config, nowMs + elapsed);
   const anchor = useRef(0);
   useEffect(() => {
     anchor.current = performance.now();
+    setClock((prev) =>
+      prev.base === nowMs && prev.elapsed === 0
+        ? prev
+        : { base: nowMs, elapsed: 0, tick: prev.tick + 1 },
+    );
   }, [nowMs]);
   useEffect(() => {
     if (state.expired) return;
-    const id = setTimeout(
-      () => {
-        setClock({ base: nowMs, elapsed: Math.floor(performance.now() - anchor.current) });
-      },
-      state.remainingMs % 1000 || 1000,
-    );
+    const delay = state.remainingMs % 1000 || 1000;
+    const id = setTimeout(() => {
+      const measured = Math.floor(performance.now() - anchor.current);
+      setClock((prev) => ({
+        base: nowMs,
+        elapsed: Math.max(prev.base === nowMs ? prev.elapsed : 0, measured),
+        tick: prev.tick + 1,
+      }));
+    }, delay);
     return () => clearTimeout(id);
-  }, [nowMs, state.expired, state.remainingMs]);
+  }, [nowMs, state.expired, state.remainingMs, clock.tick]);
   if (state.hidden) return null;
   return (
     <span role="timer" aria-label={label}>
@@ -78,8 +87,8 @@ export function TrustSignals({
 }) {
   return (
     <ul aria-label={listLabel}>
-      {signals.map(({ iconKey, label, sublabel }) => (
-        <li key={iconKey + label}>
+      {signals.map(({ iconKey, label, sublabel }, index) => (
+        <li key={`${index}:${iconKey}:${label}`}>
           <span aria-hidden="true" data-icon={iconKey}>
             {renderIcon?.(iconKey)}
           </span>
@@ -176,7 +185,9 @@ export function GiftOptionsPanel({
           value={message}
           maxLength={messageState.maxLength}
           onChange={(event) => onMessageChange(event.currentTarget.value)}
-          onBlur={() => onMessageChange(messageState.value)}
+          onBlur={() => {
+            if (messageState.value !== message) onMessageChange(messageState.value);
+          }}
           aria-invalid={!messageState.valid}
           aria-describedby={messageId}
         />
@@ -224,8 +235,10 @@ export function SmartCartDrawer({
   useEffect(() => {
     const dialog = ref.current;
     if (!open || !dialog) return;
-    dialog.showModal();
-    return () => dialog.close();
+    if (!dialog.open) dialog.showModal();
+    return () => {
+      if (dialog.open) dialog.close();
+    };
   }, [open]);
   return (
     <dialog

@@ -725,6 +725,7 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
                 };
                 reason = "no_savings";
                 let reward = tier.reward(true)?;
+                let saved_remaining = remaining;
                 // Qualification uses the whole bucket. A fixed reward consumes one use,
                 // while percentage and target prices consume one use per discounted unit.
                 if matches!(reward, Reward::Fixed(_)) {
@@ -744,6 +745,10 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
                     }
                 }
                 let savings = reward.allocate(bucket);
+                if savings.total_discount_cents == 0 {
+                    remaining = saved_remaining;
+                    continue;
+                }
                 out.total_discount_cents += savings.total_discount_cents;
                 out.allocations.extend(savings.allocations);
             }

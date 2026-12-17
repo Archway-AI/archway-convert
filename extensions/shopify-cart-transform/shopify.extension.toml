@@ -8,8 +8,5 @@ type = "function"
 [[extensions.targeting]]
 target = "cart.transform.run"
 input_query = "src/cart_transform_run.graphql"
+input_variables = { namespace = "$app:convert", key = "cart-transform-configuration" }
 export = "runCartTransform"
-
-[extensions.input.variables]
-namespace = "$app:convert"
-key = "cart-transform-configuration"

@@ -43,6 +43,7 @@ const expand = z.strictObject({
   components: z
     .array(component)
     .nonempty()
+    .max(150)
     .refine((cs) => {
       const sum = cs.reduce((n, c) => n + ("weightBps" in c ? c.weightBps : 0), 0);
       return sum === 0 || sum === 10000;
@@ -133,6 +134,7 @@ const cartSchema = z.object({
         totalCents: cents.optional(),
         tags: ids.optional(),
         attributes: z.array(attribute).readonly().optional(),
+        hasSellingPlan: z.boolean().optional(),
       }),
     )
     .readonly(),
@@ -152,7 +154,8 @@ const output = z.strictObject({
           cartLineId: id,
           expandedCartItems: z
             .array(z.strictObject({ merchandiseId: id, quantity, price }))
-            .nonempty(),
+            .nonempty()
+            .max(150),
         }),
       }),
       z.strictObject({

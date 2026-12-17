@@ -1,4 +1,5 @@
 import type {
+  AttributeBinding,
   CartLine,
   Condition,
   EvaluationContext,
@@ -15,6 +16,24 @@ const DEFAULT_MAX_RESULTS = 12;
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isNonNegSafeInt(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function cloneAttributeBinding(binding: AttributeBinding): AttributeBinding {
+  return {
+    mode: binding.mode,
+    ...(binding.requiredKeys !== undefined ? { requiredKeys: [...binding.requiredKeys] } : {}),
+    ...(binding.optionalKeys !== undefined ? { optionalKeys: [...binding.optionalKeys] } : {}),
+    ...(binding.sourceStrategy !== undefined ? { sourceStrategy: binding.sourceStrategy } : {}),
+    ...(binding.configuratorFlowKey !== undefined
+      ? { configuratorFlowKey: binding.configuratorFlowKey }
+      : {}),
+    ...(binding.presetKey !== undefined ? { presetKey: binding.presetKey } : {}),
+    ...(binding.missingPolicy !== undefined ? { missingPolicy: binding.missingPolicy } : {}),
+  };
 }
 
 function validateStringCondition(
@@ -44,13 +63,20 @@ function validateAction(action: RuleAction, path: string, errors: string[]): voi
       break;
     case "collection_filter":
     case "copurchase":
-      if (
-        action.type === "collection_filter" &&
-        action.minPriceCents !== undefined &&
-        action.maxPriceCents !== undefined &&
-        action.minPriceCents > action.maxPriceCents
-      ) {
-        errors.push(`${path}: minPriceCents cannot exceed maxPriceCents`);
+      if (action.type === "collection_filter") {
+        if (action.minPriceCents !== undefined && !isNonNegSafeInt(action.minPriceCents)) {
+          errors.push(`${path}: minPriceCents must be a non-negative safe integer`);
+        }
+        if (action.maxPriceCents !== undefined && !isNonNegSafeInt(action.maxPriceCents)) {
+          errors.push(`${path}: maxPriceCents must be a non-negative safe integer`);
+        }
+        if (
+          action.minPriceCents !== undefined &&
+          action.maxPriceCents !== undefined &&
+          action.minPriceCents > action.maxPriceCents
+        ) {
+          errors.push(`${path}: minPriceCents cannot exceed maxPriceCents`);
+        }
       }
       if (action.limit !== undefined && (!Number.isInteger(action.limit) || action.limit < 1)) {
         errors.push(`${path}: limit must be a positive integer`);
@@ -89,6 +115,25 @@ function validateConditions(
     switch (cond.type) {
       case "customer_total_spent":
       case "scoped_cart_subtotal":
+        if (cond.minCents !== undefined && !isNonNegSafeInt(cond.minCents)) {
+          errors.push(`${condPath}: minCents must be a non-negative safe integer`);
+        }
+        if (cond.maxCents !== undefined && !isNonNegSafeInt(cond.maxCents)) {
+          errors.push(`${condPath}: maxCents must be a non-negative safe integer`);
+        }
+        if (cond.minCents === undefined && cond.maxCents === undefined) {
+          errors.push(`${condPath}: ${cond.type} requires minCents and/or maxCents`);
+        }
+        if (
+          cond.minCents !== undefined &&
+          cond.maxCents !== undefined &&
+          cond.minCents > cond.maxCents
+        ) {
+          errors.push(
+            `${condPath}: minCents (${cond.minCents}) cannot exceed maxCents (${cond.maxCents})`,
+          );
+        }
+        break;
       case "cart_subtotal":
         if (cond.minCents === undefined && cond.maxCents === undefined) {
           errors.push(`${condPath}: ${cond.type} requires minCents and/or maxCents`);
@@ -104,6 +149,19 @@ function validateConditions(
         }
         break;
       case "scoped_cart_quantity":
+        if (cond.min !== undefined && !isNonNegSafeInt(cond.min)) {
+          errors.push(`${condPath}: min must be a non-negative safe integer`);
+        }
+        if (cond.max !== undefined && !isNonNegSafeInt(cond.max)) {
+          errors.push(`${condPath}: max must be a non-negative safe integer`);
+        }
+        if (cond.min === undefined && cond.max === undefined) {
+          errors.push(`${condPath}: ${cond.type} requires min and/or max`);
+        }
+        if (cond.min !== undefined && cond.max !== undefined && cond.min > cond.max) {
+          errors.push(`${condPath}: min (${cond.min}) cannot exceed max (${cond.max})`);
+        }
+        break;
       case "cart_line_count":
       case "customer_order_count":
         if (cond.min === undefined && cond.max === undefined) {
@@ -240,6 +298,9 @@ function buildIndexedContext(context: EvaluationContext): IndexedContext {
   let totalQuantity = 0;
 
   for (const line of context.cart.lines) {
+    if (!isNonNegSafeInt(line.quantity) || !isNonNegSafeInt(line.unitPriceCents)) {
+      throw new Error("Invalid cart line numeric field");
+    }
     productIds.add(line.productId);
     variantIds.add(line.variantId);
     totalQuantity += line.quantity;
@@ -258,6 +319,17 @@ function buildIndexedContext(context: EvaluationContext): IndexedContext {
     }
   }
 
+  if (
+    context.customer?.totalSpentCents !== undefined &&
+    !isNonNegSafeInt(context.customer.totalSpentCents)
+  ) {
+    throw new Error("Invalid customer.totalSpentCents");
+  }
+  for (const item of context.catalog ?? []) {
+    if (!isNonNegSafeInt(item.priceCents)) {
+      throw new Error("Invalid catalog item priceCents");
+    }
+  }
   const customerTags = new Set<string>(context.customer?.tags ?? []);
 
   return {
@@ -337,7 +409,9 @@ function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number):
       const found = applied.some((code) =>
         cond.codes?.some((candidate) => asciiLower(candidate) === asciiLower(code)),
       );
-      return cond.operator === "in" ? found : !found;
+      if (cond.operator === "in") return found;
+      if (cond.operator === "not_in") return !found;
+      return false;
     }
     case "scoped_cart_quantity":
     case "scoped_cart_subtotal": {
@@ -442,7 +516,9 @@ function executeAction(
 ): RankedCandidate[] {
   if (action.type === "no_products") return [];
   const binding =
-    action.attributeBinding === undefined ? {} : { attributeBinding: action.attributeBinding };
+    action.attributeBinding === undefined
+      ? {}
+      : { attributeBinding: cloneAttributeBinding(action.attributeBinding) };
   const excludeInCart = action.excludeInCart ?? true;
   const customAttributes = action.customAttributes ? [...action.customAttributes] : [];
 

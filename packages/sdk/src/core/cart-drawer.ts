@@ -76,7 +76,8 @@ export function resolveCartLineDisplay(
 export function previewDiscountCode(value: string, unlockedCodes: readonly string[]) {
   const code = value.trim();
   const unlocked =
-    code.length > 0 && unlockedCodes.some((entry) => entry.toUpperCase() === code.toUpperCase());
+    code.length > 0 &&
+    unlockedCodes.some((entry) => entry.trim().toUpperCase() === code.toUpperCase());
   return { code, unlocked };
 }
 
@@ -85,7 +86,7 @@ export interface WelcomeBackConfig {
   savedCartItems: number;
 }
 export function shouldShowWelcomeBack({ isReturningVisitor, savedCartItems }: WelcomeBackConfig) {
-  return isReturningVisitor && savedCartItems > 0;
+  return isReturningVisitor && Number.isInteger(savedCartItems) && savedCartItems > 0;
 }
 
 export interface TrustSignal {

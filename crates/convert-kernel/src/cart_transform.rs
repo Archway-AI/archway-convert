@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const MAX: u64 = 9_007_199_254_740_991;
+const MAX_EXPANDED_ITEMS: usize = 150;
 const INVALID: &str = "invalid_cart_transform";
 
 #[derive(Deserialize)]
@@ -29,6 +30,8 @@ struct Line {
     tags: Vec<String>,
     #[serde(default)]
     attributes: Vec<Attribute>,
+    #[serde(default)]
+    has_selling_plan: bool,
 }
 #[derive(Deserialize)]
 struct Attribute {
@@ -196,6 +199,9 @@ fn expand(components: &[Component], line: &Line, digits: usize) -> Result<Value,
             }
         }
     }
+    if items.len() > MAX_EXPANDED_ITEMS {
+        return Err("too_many_expanded_items".into());
+    }
     Ok(json!({"lineExpand":{"cartLineId":line.line_id,"expandedCartItems":items}}))
 }
 
@@ -228,12 +234,14 @@ fn attributes(lines: &[Line], taken: &[u32]) -> Vec<Value> {
 
 fn take(
     lines: &[Line],
+    order: &[usize],
     available: &[u32],
     taken: &mut [u32],
     mut needed: u32,
     matches: impl Fn(&Line) -> bool,
 ) -> bool {
-    for (i, l) in lines.iter().enumerate() {
+    for &i in order {
+        let l = &lines[i];
         if matches(l) {
             let count = needed.min(available[i] - taken[i]);
             taken[i] += count;
@@ -279,7 +287,20 @@ fn evaluate(
     {
         return Err(INVALID.into());
     }
-    let mut available: Vec<_> = lines.iter().map(|l| l.quantity).collect();
+    // Subscription lines cannot be targeted by Shopify Cart Transform operations,
+    // though they remain part of the cart when computing protection subtotals.
+    let mut available: Vec<_> = lines
+        .iter()
+        .map(|l| if l.has_selling_plan { 0 } else { l.quantity })
+        .collect();
+    // Prefer higher-priced eligible lines first (deterministic tie-break by line_id ASC)
+    // so fixed-price bundles maximize shopper savings and never falsely fail on cheaper items.
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let price_a = lines[a].total() / u64::from(lines[a].quantity);
+        let price_b = lines[b].total() / u64::from(lines[b].quantity);
+        price_b.cmp(&price_a).then_with(|| a.cmp(&b))
+    });
     let mut operations = Vec::new();
     for rule in rules {
         match rule {
@@ -325,6 +346,7 @@ fn evaluate(
                     .sum::<u64>();
                 if blank(&parent_variant_id)
                     || components.is_empty()
+                    || components.len() > MAX_EXPANDED_ITEMS
                     || !matches!(weights, 0 | 10000)
                     || components.iter().any(|c| {
                         blank(&c.merchandise_id)
@@ -338,6 +360,12 @@ fn evaluate(
                 }
                 for (i, l) in lines.iter().enumerate() {
                     if l.variant_id == parent_variant_id && available[i] == l.quantity {
+                        if !l.total().is_multiple_of(u64::from(l.quantity)) {
+                            // An externally discounted parent line whose total is not evenly
+                            // divisible across parent units cannot be expanded losslessly; skip
+                            // this line rather than aborting unrelated cart transforms.
+                            continue;
+                        }
                         operations.push(expand(&components, l, digits)?);
                         available[i] = 0;
                     }
@@ -374,7 +402,7 @@ fn evaluate(
                 for _ in 0..max_bundles_per_order.unwrap_or(u32::MAX) {
                     let mut taken = vec![0; lines.len()];
                     let complete = if let Some(m) = &mix_and_match {
-                        take(&lines, &available, &mut taken, m.quantity, |l| {
+                        take(&lines, &order, &available, &mut taken, m.quantity, |l| {
                             l.product_id
                                 .as_ref()
                                 .is_some_and(|p| m.product_ids.contains(p))
@@ -382,16 +410,13 @@ fn evaluate(
                         })
                     } else {
                         components.iter().flatten().all(|p| {
-                            take(&lines, &available, &mut taken, p.quantity, |l| {
+                            take(&lines, &order, &available, &mut taken, p.quantity, |l| {
                                 l.variant_id == p.variant_id
                             })
                         })
                     };
                     if !complete {
                         break;
-                    }
-                    if operations.len() >= 2000 {
-                        return Err("too_many_operations".into());
                     }
                     let mut total = 0u64;
                     let mut parts = Vec::new();
@@ -402,22 +427,39 @@ fn evaluate(
                         if n > 2000 {
                             return Err(INVALID.into());
                         }
-                        available[i] -= n;
-                        total = total.saturating_add(lines[i].unit_price_cents * u64::from(n));
+                        let cost = if n == lines[i].quantity {
+                            lines[i].total()
+                        } else {
+                            lines[i].unit_price_cents.saturating_mul(u64::from(n))
+                        };
+                        total = total.saturating_add(cost);
                         parts.push(json!({"cartLineId":lines[i].line_id,"quantity":n}));
                     }
                     if total > MAX {
                         return Err(INVALID.into());
                     }
-                    let mut merge = json!({"parentVariantId":parent_variant_id,"title":title,"cartLines":parts,"attributes":attributes(&lines,&taken)});
                     let pct = if let Some(target) = fixed_bundle_price_cents {
+                        // Skip unprofitable fixed-price bundles instead of aborting unrelated
+                        // rules; because candidates are chosen highest-price-first, no remaining
+                        // combination for this rule can exceed target either.
                         if target > total {
-                            return Err("bundle_price_above_subtotal".into());
+                            break;
                         }
                         (target < total).then(|| decrease(total, target))
                     } else {
                         discount_percent.map(|p| p.to_string())
                     };
+                    if operations.len() >= 2000 {
+                        return Err("too_many_operations".into());
+                    }
+                    // Shopify executes at most one linesMerge per cartLineId and discards later
+                    // operations referencing the same cartLineId; retire every touched line now.
+                    for (i, &n) in taken.iter().enumerate() {
+                        if n > 0 {
+                            available[i] = 0;
+                        }
+                    }
+                    let mut merge = json!({"parentVariantId":parent_variant_id,"title":title,"cartLines":parts,"attributes":attributes(&lines,&taken)});
                     if let Some(value) = pct {
                         merge["price"] = json!({"percentageDecrease":{"value":value}})
                     }
@@ -443,26 +485,72 @@ mod tests {
         evaluate_cart_transform(&mut serde_json::Deserializer::from_str(&input.to_string()))
     }
     #[test]
-    fn incomplete_groups_do_not_claim_inventory() {
-        let lines = json!([{"lineId":"l","variantId":"v","quantity":5,"unitPriceCents":150}]);
+    fn incomplete_groups_do_not_claim_inventory_and_each_line_merges_at_most_once() {
+        let lines = json!([
+            {"lineId":"l1","variantId":"v","quantity":5,"unitPriceCents":150},
+            {"lineId":"l2","variantId":"v","quantity":2,"unitPriceCents":150}
+        ]);
         let rules = json!([
             {"type":"lines_merge","title":"Incomplete","parentVariantId":"p","components":[{"variantId":"v","quantity":1},{"variantId":"w","quantity":1}]},
             {"type":"lines_merge","title":"Pair","parentVariantId":"p","components":[{"variantId":"v","quantity":2}],"fixedBundlePriceCents":200},
+            {"type":"lines_merge","title":"Leftover","parentVariantId":"p","components":[{"variantId":"v","quantity":1}],"discountPercent":10},
             {"type":"line_update","variantId":"v","pricing":{"percentOfEligibleSubtotalBps":100}}
         ]);
         let result = run(lines, rules).unwrap();
         let operations = result["operations"].as_array().unwrap();
+        // l1 and l2 each participate in at most one linesMerge; l1's leftover units cannot be
+        // targeted by a second linesMerge (Shopify would silently discard the second op).
         assert_eq!(operations.len(), 2);
+        assert_eq!(
+            operations[0]["linesMerge"]["cartLines"],
+            json!([{"cartLineId":"l1","quantity":2}])
+        );
+        assert_eq!(
+            operations[1]["linesMerge"]["cartLines"],
+            json!([{"cartLineId":"l2","quantity":2}])
+        );
         for op in operations {
-            assert_eq!(
-                op["linesMerge"]["cartLines"],
-                json!([{"cartLineId":"l","quantity":2}])
-            );
             assert_eq!(
                 op["linesMerge"]["price"]["percentageDecrease"]["value"],
                 "33.333333333333333"
             );
         }
+    }
+    #[test]
+    fn skips_unprofitable_merges_indivisible_expands_and_subscription_lines() {
+        let lines = json!([
+            {"lineId":"sub","variantId":"shirt","quantity":2,"unitPriceCents":3000,"tags":["shirt"],"hasSellingPlan":true},
+            {"lineId":"cheap","variantId":"shirt","quantity":2,"unitPriceCents":1000,"tags":["shirt"]},
+            {"lineId":"parent","variantId":"bundle","quantity":3,"unitPriceCents":333,"totalCents":1000},
+            {"lineId":"protect","variantId":"protect","quantity":1,"unitPriceCents":500}
+        ]);
+        let rules = json!([
+            {"type":"lines_merge","title":"2 for 30","parentVariantId":"p","mixAndMatch":{"tags":["shirt"],"quantity":2},"fixedBundlePriceCents":3000},
+            {"type":"line_expand","parentVariantId":"bundle","components":[{"merchandiseId":"a","quantity":1,"weightBps":10000}]},
+            {"type":"line_update","variantId":"protect","pricing":{"percentOfEligibleSubtotalBps":250}}
+        ]);
+        let result = run(lines, rules).unwrap();
+        let operations = result["operations"].as_array().unwrap();
+        assert_eq!(operations.len(), 1);
+        // Eligible subtotal includes sub (6000) + cheap (2000) + parent (1000) = 9000 -> 2.5% = 225.
+        assert_eq!(
+            operations[0],
+            json!({"lineUpdate":{"cartLineId":"protect","price":{"adjustment":{"fixedPricePerUnit":{"amount":"2.25"}}}}})
+        );
+    }
+    #[test]
+    fn enforces_shopify_150_expanded_item_cap() {
+        let components: Vec<Value> = (0..100)
+            .map(|i| json!({"merchandiseId":format!("m{i}"),"quantity":2,"weightBps":100}))
+            .collect();
+        let lines = json!([{"lineId":"p","variantId":"p","quantity":1,"unitPriceCents":101}]);
+        assert!(
+            run(
+                lines,
+                json!([{"type":"line_expand","parentVariantId":"p","components":components}])
+            )
+            .is_err()
+        );
     }
     #[test]
     fn expansion_conserves_minor_units_including_zero() {

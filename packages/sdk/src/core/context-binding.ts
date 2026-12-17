@@ -1,4 +1,4 @@
-import type { Cart, LineAttribute } from "./cart.js";
+import type { Cart, CartLine, LineAttribute } from "./cart.js";
 
 export type CartAttribute = LineAttribute;
 export interface ExperimentTag {
@@ -84,6 +84,12 @@ export type OfferAction =
   | { kind: "launch_configurator"; intent: ConfiguratorLaunchIntent }
   | { kind: "hidden"; reason: "missing_required_attributes" | "already_in_cart" };
 
+function lineAttributes(line: CartLine): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const attr of line.attributes ?? []) map.set(attr.key, attr.value);
+  return map;
+}
+
 export function resolveOfferAction(
   offer: BoundOffer,
   cart: Pick<Cart, "lines">,
@@ -143,6 +149,7 @@ export function resolveOfferAction(
       active.find((line) => line.lineId === options.triggerLineId)?.lineId,
     );
   }
+  if (binding.mode !== "inherit_from_cart") return missing;
   merge(binding.staticAttributes);
   const {
     requiredKeys,
@@ -152,18 +159,20 @@ export function resolveOfferAction(
     keyRemap,
     sourceStrategy,
   } = binding;
-  const candidates = active.filter(
-    (line) =>
-      (sourceStrategy !== "trigger_line" || line.lineId === options.triggerLineId) &&
-      (sourceStrategy !== "primary_line" ||
-        line.lineId === (options.primaryLineId ?? active[0]?.lineId)) &&
-      (!sourceProductIds || sourceProductIds.includes(line.productId)) &&
-      (!sourceTags || line.tags?.some((tag) => sourceTags.includes(tag))),
-  );
-  const complete = candidates.find((line) =>
-    requiredKeys.every((key) =>
-      line.attributes?.some((attr) => attr.key === key && attr.value.trim()),
-    ),
+  // Fail closed when requiredKeys is empty or contains blank keys so personalized SKUs never add naked.
+  if (requiredKeys.length === 0 || requiredKeys.some((key) => !key.trim())) return missing;
+  const candidates = active
+    .filter(
+      (line) =>
+        (sourceStrategy !== "trigger_line" || line.lineId === options.triggerLineId) &&
+        (sourceStrategy !== "primary_line" ||
+          line.lineId === (options.primaryLineId ?? active[0]?.lineId)) &&
+        (!sourceProductIds || sourceProductIds.includes(line.productId)) &&
+        (!sourceTags || line.tags?.some((tag) => sourceTags.includes(tag))),
+    )
+    .map((line) => ({ line, attrs: lineAttributes(line) }));
+  const complete = candidates.find(({ attrs }) =>
+    requiredKeys.every((key) => Boolean(attrs.get(key)?.trim())),
   );
   if (!complete) {
     if (
@@ -176,8 +185,8 @@ export function resolveOfferAction(
   const source = complete ?? candidates[0];
   const targets = new Set<string>();
   for (const key of new Set([...requiredKeys, ...optionalKeys])) {
-    const value = source?.attributes?.find((attr) => attr.key === key && attr.value.trim())?.value;
-    if (!value) continue;
+    const value = source?.attrs.get(key);
+    if (!value?.trim()) continue;
     const target = keyRemap && Object.hasOwn(keyRemap, key) ? keyRemap[key] : key;
     if (!target?.trim() || targets.has(target)) return missing;
     targets.add(target);
@@ -185,5 +194,5 @@ export function resolveOfferAction(
   }
   return complete
     ? direct()
-    : launch(binding.configuratorFlowKey, binding.presetKey, source?.lineId);
+    : launch(binding.configuratorFlowKey, binding.presetKey, source?.line.lineId);
 }

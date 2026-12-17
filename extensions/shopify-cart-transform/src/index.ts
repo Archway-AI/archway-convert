@@ -16,12 +16,13 @@ interface Attribute {
 interface InputLine {
   id: string;
   quantity: number;
+  sellingPlanAllocation?: { sellingPlan?: { id: string } | null } | null;
   cost: { amountPerQuantity: Money; totalAmount: Money };
   attributes?: Attribute | Attribute[] | null;
   merchandise: {
     __typename: string;
-    id: string;
-    product: { id: string; hasTags?: { tag: string; hasTag: boolean }[] };
+    id?: string;
+    product?: { id: string; hasTags?: { tag: string; hasTag: boolean }[] };
   };
 }
 interface Input {
@@ -47,25 +48,32 @@ function decode({ cart, cartTransform }: Input) {
   const manifest = parseCartTransformManifest(cartTransform.metafield.jsonValue);
   const currencyCode = cart.lines[0]?.cost.amountPerQuantity.currencyCode;
   if (!currencyCode) throw new Error("No cart currency");
-  const lines = cart.lines.map(({ id, quantity, cost, merchandise, attributes }) => {
-    // oxlint-disable-next-line no-underscore-dangle -- GraphQL discriminator
-    if (merchandise.__typename !== "ProductVariant" || !merchandise.product.id)
-      throw new Error("Invalid merchandise");
-    const matches = new Map((merchandise.product.hasTags ?? []).map((t) => [t.tag, t.hasTag]));
-    if (manifest.tags.some((tag) => typeof matches.get(tag) !== "boolean"))
-      throw new Error("Missing tag data");
-    const attrs = Array.isArray(attributes) ? attributes : attributes ? [attributes] : [];
-    return {
-      lineId: id,
-      quantity,
-      variantId: merchandise.id,
-      productId: merchandise.product.id,
-      tags: manifest.tags.filter((t) => matches.get(t)),
-      attributes: attrs.flatMap(({ key, value }) => (value === null ? [] : [{ key, value }])),
-      unitPriceCents: minorUnits(cost.amountPerQuantity, currencyCode),
-      totalCents: minorUnits(cost.totalAmount, currencyCode),
-    };
-  });
+  const lines = cart.lines.flatMap(
+    ({ id, quantity, sellingPlanAllocation, cost, merchandise, attributes }) => {
+      // oxlint-disable-next-line no-underscore-dangle -- GraphQL discriminator
+      const kind = merchandise.__typename;
+      if (kind === "CustomProduct") return [];
+      if (kind !== "ProductVariant" || !merchandise.id || !merchandise.product?.id)
+        throw new Error("Invalid merchandise");
+      const matches = new Map((merchandise.product.hasTags ?? []).map((t) => [t.tag, t.hasTag]));
+      if (manifest.tags.some((tag) => typeof matches.get(tag) !== "boolean"))
+        throw new Error("Missing tag data");
+      const attrs = Array.isArray(attributes) ? attributes : attributes ? [attributes] : [];
+      return [
+        {
+          lineId: id,
+          quantity,
+          variantId: merchandise.id,
+          productId: merchandise.product.id,
+          tags: manifest.tags.filter((t) => matches.get(t)),
+          attributes: attrs.flatMap(({ key, value }) => (value === null ? [] : [{ key, value }])),
+          unitPriceCents: minorUnits(cost.amountPerQuantity, currencyCode),
+          totalCents: minorUnits(cost.totalAmount, currencyCode),
+          hasSellingPlan: Boolean(sellingPlanAllocation),
+        },
+      ];
+    },
+  );
   return { manifest, cart: { currencyCode, lines } };
 }
 

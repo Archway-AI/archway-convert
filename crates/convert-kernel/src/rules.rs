@@ -268,20 +268,20 @@ enum Condition {
         codes: Vec<String>,
     },
     CustomerTotalSpent {
-        min_cents: Option<u64>,
-        max_cents: Option<u64>,
+        min_cents: Option<f64>,
+        max_cents: Option<f64>,
     },
     ScopedCartSubtotal {
         #[serde(flatten)]
         scope: LineScope,
-        min_cents: Option<u64>,
-        max_cents: Option<u64>,
+        min_cents: Option<f64>,
+        max_cents: Option<f64>,
     },
     ScopedCartQuantity {
         #[serde(flatten)]
         scope: LineScope,
-        min: Option<u64>,
-        max: Option<u64>,
+        min: Option<f64>,
+        max: Option<f64>,
     },
     CartContainsProduct {
         operator: SetOp,
@@ -456,10 +456,9 @@ impl Condition {
             Self::CustomerTotalSpent {
                 min_cents,
                 max_cents,
-            } => ctx
-                .customer
-                .total_spent_cents
-                .is_some_and(|n| in_range(n, *min_cents, *max_cents)),
+            } => ctx.customer.total_spent_cents.is_some_and(|n| {
+                in_range(n, min_cents.map(|v| v as u64), max_cents.map(|v| v as u64))
+            }),
             Self::ScopedCartSubtotal {
                 scope,
                 min_cents: min,
@@ -479,7 +478,7 @@ impl Condition {
                         }
                     })
                     .fold(0u128, u128::saturating_add);
-                in_range(total, min.map(u128::from), max.map(u128::from))
+                in_range(total, min.map(|v| v as u128), max.map(|v| v as u128))
             }
             Self::CartContainsProduct {
                 operator,
@@ -578,8 +577,8 @@ enum Offer {
     },
     CollectionFilter {
         collection_id: String,
-        min_price_cents: Option<u64>,
-        max_price_cents: Option<u64>,
+        min_price_cents: Option<f64>,
+        max_price_cents: Option<f64>,
         sort_by: Option<String>,
         limit: Option<f64>,
         #[serde(default)]
@@ -779,7 +778,11 @@ impl<'a> Results<'a> {
                     .iter()
                     .filter(|item| {
                         (*include_unavailable || item.available)
-                            && in_range(item.price_cents, *min_price_cents, *max_price_cents)
+                            && in_range(
+                                item.price_cents,
+                                min_price_cents.map(|v| v as u64),
+                                max_price_cents.map(|v| v as u64),
+                            )
                             && item.collection_ids.contains(collection_id)
                             && self.eligible(&item.variant_id, action)
                     })
@@ -882,15 +885,23 @@ fn validate_conditions(
                     r#"{at}: operator "{operator}" requires a non-empty "codes" array"#
                 ))
             }
-            Condition::ScopedCartQuantity { min, max, .. } => match (min, max) {
-                (None, None) => errors.push(format!(
-                    "{at}: scoped_cart_quantity requires min and/or max"
-                )),
-                (Some(lo), Some(hi)) if lo > hi => {
-                    errors.push(format!("{at}: min ({lo}) cannot exceed max ({hi})"))
+            Condition::ScopedCartQuantity { min, max, .. } => {
+                if invalid_non_neg_int(*min) {
+                    errors.push(format!("{at}: min must be a non-negative safe integer"));
                 }
-                _ => {}
-            },
+                if invalid_non_neg_int(*max) {
+                    errors.push(format!("{at}: max must be a non-negative safe integer"));
+                }
+                match (min, max) {
+                    (None, None) => errors.push(format!(
+                        "{at}: scoped_cart_quantity requires min and/or max"
+                    )),
+                    (Some(lo), Some(hi)) if lo > hi => {
+                        errors.push(format!("{at}: min ({lo}) cannot exceed max ({hi})"))
+                    }
+                    _ => {}
+                }
+            }
             Condition::CustomerTotalSpent {
                 min_cents,
                 max_cents,
@@ -899,20 +910,32 @@ fn validate_conditions(
                 min_cents,
                 max_cents,
                 ..
-            } => match (min_cents, max_cents) {
-                (None, None) => {
-                    let kind = if matches!(c, Condition::CustomerTotalSpent { .. }) {
-                        "customer_total_spent"
-                    } else {
-                        "scoped_cart_subtotal"
-                    };
-                    errors.push(format!("{at}: {kind} requires minCents and/or maxCents"))
+            } => {
+                if invalid_non_neg_int(*min_cents) {
+                    errors.push(format!(
+                        "{at}: minCents must be a non-negative safe integer"
+                    ));
                 }
-                (Some(lo), Some(hi)) if lo > hi => errors.push(format!(
-                    "{at}: minCents ({lo}) cannot exceed maxCents ({hi})"
-                )),
-                _ => {}
-            },
+                if invalid_non_neg_int(*max_cents) {
+                    errors.push(format!(
+                        "{at}: maxCents must be a non-negative safe integer"
+                    ));
+                }
+                match (min_cents, max_cents) {
+                    (None, None) => {
+                        let kind = if matches!(c, Condition::CustomerTotalSpent { .. }) {
+                            "customer_total_spent"
+                        } else {
+                            "scoped_cart_subtotal"
+                        };
+                        errors.push(format!("{at}: {kind} requires minCents and/or maxCents"))
+                    }
+                    (Some(lo), Some(hi)) if lo > hi => errors.push(format!(
+                        "{at}: minCents ({lo}) cannot exceed maxCents ({hi})"
+                    )),
+                    _ => {}
+                }
+            }
             Condition::CartSubtotal {
                 min_cents,
                 max_cents,
@@ -960,16 +983,35 @@ fn invalid_limit(limit: Option<f64>) -> bool {
     limit.is_some_and(|n| n < 1.0 || n.fract() != 0.0)
 }
 
+fn invalid_non_neg_int(value: Option<f64>) -> bool {
+    value.is_some_and(|n| {
+        !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > 9_007_199_254_740_991.0
+    })
+}
+
 impl Offer {
     fn validate(&self, path: &str, errors: &mut Vec<String>) {
         if let Self::CollectionFilter {
-            min_price_cents: Some(lo),
-            max_price_cents: Some(hi),
+            min_price_cents,
+            max_price_cents,
             ..
         } = self
-            && lo > hi
         {
-            errors.push(format!("{path}: minPriceCents cannot exceed maxPriceCents"));
+            if invalid_non_neg_int(*min_price_cents) {
+                errors.push(format!(
+                    "{path}: minPriceCents must be a non-negative safe integer"
+                ));
+            }
+            if invalid_non_neg_int(*max_price_cents) {
+                errors.push(format!(
+                    "{path}: maxPriceCents must be a non-negative safe integer"
+                ));
+            }
+            if let (Some(lo), Some(hi)) = (min_price_cents, max_price_cents)
+                && lo > hi
+            {
+                errors.push(format!("{path}: minPriceCents cannot exceed maxPriceCents"));
+            }
         }
         match self {
             Self::StaticVariants { variant_ids, .. } if variant_ids.is_empty() => errors.push(

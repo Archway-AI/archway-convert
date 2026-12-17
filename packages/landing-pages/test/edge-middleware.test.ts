@@ -188,9 +188,57 @@ test("invalid weights, cookie directives and external paths fail during setup", 
   for (const overrides of [
     { cookieDomain: "example.org; Secure" },
     { tenantId: "a\0b" },
+    { allowQaPin: true, qaPreviewSecret: "qa-secret-123" },
     { routes: [{ ...route, variants: [variants[0]!] }] },
+    {
+      routes: [{ ...route, rewritePathname: "/both" }],
+    } as unknown as Partial<EdgeMiddlewareOptions>,
     { routes: [{ pathname: "/shop", pageKey: "ad", rewritePathname: "//example.org" }] },
+    { routes: [{ pathname: "/shop", pageKey: "ad", rewritePathname: "/a/%2e%2e/b" }] },
   ]) {
     expect(() => createConvertEdgeMiddleware({ ...options, ...overrides })).toThrow();
   }
+});
+
+test("device detection handles Mobile Android in linear time, countryHeader overrides default, and verifyExposureHandoff rejects blank subject", async () => {
+  const decide = createConvertEdgeMiddleware({
+    ...options,
+    countryHeader: "cf-ipcountry",
+    routes: [
+      {
+        pathname: "/promo",
+        pageKey: "promo",
+        rewritePathname: "/promo-ca-mobile",
+        targeting: { countries: ["CA"], devices: ["mobile"] },
+      },
+    ],
+  });
+  const ua = `Mozilla/5.0 (Mobile; ${"Android ".repeat(500)}Pixel)`;
+  const res = await decide(
+    new Request("https://example.org/promo", {
+      headers: {
+        "user-agent": ua,
+        "x-vercel-ip-country": "US",
+        "cf-ipcountry": "CA",
+      },
+    }),
+  );
+  expect(res.action).toBe("rewrite");
+  if (res.action === "rewrite") {
+    expect(res.rewritePathname).toBe("/promo-ca-mobile");
+  }
+  expect(
+    await verifyExposureHandoff("   ", {
+      tenantSecret: options.tenantSecret,
+      tenantId: options.tenantId,
+      subjectToken: "   ",
+    }),
+  ).toBeNull();
+  expect(
+    await verifyExposureHandoff("1~a~0~1~sig", {
+      tenantSecret: options.tenantSecret,
+      tenantId: options.tenantId,
+      subjectToken: "bad\0token",
+    }),
+  ).toBeNull();
 });

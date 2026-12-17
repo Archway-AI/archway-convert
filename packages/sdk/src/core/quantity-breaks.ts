@@ -128,14 +128,17 @@ export function evaluateQuantityBreaks(config: QuantityBreakConfig, input: Quant
       ...(input.sellingPlanId !== undefined && { sellingPlanId: identifier(input.sellingPlanId) }),
     });
   }
+  if (config.sellingPlanId !== undefined) identifier(config.sellingPlanId);
   const checked = new Set(action.kind === "direct_add" ? input.checkedAddonVariantIds : []);
   let addonTotalCents = 0;
   for (const addon of config.addons ?? []) {
-    if (!checked.delete(identifier(addon.variantId))) continue;
+    const addonVariantId = identifier(addon.variantId);
     const count = integer(addon.quantity ?? 1, 1);
-    addonTotalCents += integer(addon.unitPriceCents) * count;
+    const price = integer(addon.unitPriceCents);
+    if (!checked.delete(addonVariantId)) continue;
+    addonTotalCents += price * count;
     cartLinesToAdd.push({
-      merchandiseId: addon.variantId,
+      merchandiseId: addonVariantId,
       quantity: count,
       attributes: addon.attributes ?? [],
     });
@@ -185,7 +188,10 @@ export function evaluateBundleBuilder(
   const bundleKey = identifier(config.bundleKey);
   const tiers = config.tiers
     ? orderedTiers(config.tiers)
-    : [{ minQuantity: integer(config.requiredCount, 1), reward: config.reward }];
+    : (() => {
+        if (config.reward) discountedPrice(0, config.reward);
+        return [{ minQuantity: integer(config.requiredCount, 1), reward: config.reward }];
+      })();
   const largest = tiers.at(-1);
   if (!largest) throw new RangeError("Expected at least one bundle size");
   let count = 0;

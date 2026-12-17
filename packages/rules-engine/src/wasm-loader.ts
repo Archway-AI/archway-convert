@@ -259,6 +259,9 @@ export function computeSampleSizeWasm(
 ): SampleSizeResult {
   return kernel[call]("compute_sample_size_json", input);
 }
-export function evaluateCartTransformWasm(kernel: ConvertKernel, input: unknown): unknown {
+export function evaluateCartTransformWasm(
+  kernel: ConvertKernel,
+  input: { readonly cart: object; readonly rules: readonly object[] },
+): { readonly operations: readonly unknown[] } {
   return kernel[call]("eval_cart_transform_json", input);
 }

@@ -5,7 +5,7 @@ import { z } from "zod";
 const key = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
 const privateField =
   /(?:secret|passw(?:or)?d|token|api[-_]?key|authorization|signature|email|phone)\s*[:=]/i;
-const contactNumber = /(?:^|[^\d])(?:\d[ ().-]?){9,18}\d(?:$|[^\d])/;
+const contactNumber = /(?:^|[^\d])(?:\d[ ().-]{0,2}){9,18}\d(?:$|[^\d])/;
 const copy = z
   .string()
   .trim()
@@ -17,17 +17,22 @@ const cents = z.int().nonnegative();
 const shared = { key, heading: copy };
 
 function publicUrl(value: string): boolean {
-  if (!/^(?:https:\/\/[^/]|\/(?!\/))/i.test(value) || /[\s\\<>\p{Cc}\p{Cf}]/u.test(value))
+  if (
+    !/^(?:https:\/\/[^/]|\/(?!\/))/i.test(value) ||
+    /[\s\\<>\p{Cc}\p{Cf}\u2028\u2029]/u.test(value)
+  )
     return false;
   try {
     const url = new URL(value, "https://example.invalid");
     const decoded = decodeURIComponent(value);
+    const decodedUrl = new URL(decoded, "https://example.invalid");
     return (
       !url.username &&
       !url.password &&
-      !/[<>\\\p{Cc}\p{Cf}]/u.test(decoded) &&
+      !/[<>\\\p{Cc}\p{Cf}\u2028\u2029]/u.test(decoded) &&
       !decoded.startsWith("//") &&
       !url.pathname.startsWith("//") &&
+      !decodedUrl.pathname.startsWith("//") &&
       !privateField.test(decoded) &&
       scanForSecretsOrPii(decoded).length === 0
     );

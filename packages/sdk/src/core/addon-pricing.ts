@@ -34,13 +34,17 @@ export function resolveAddonPriceCents(
   });
   if (pricingMode === "subtotal_tiers") {
     if (!tiers?.length) throw new RangeError("Expected subtotal tiers");
+    const seenThresholds = new Set<number>();
     let price = priceCents;
     let best = -1;
     for (const tier of tiers) {
-      nonnegative(tier.minSubtotalCents, "minSubtotalCents");
+      const minSubtotal = nonnegative(tier.minSubtotalCents, "minSubtotalCents");
+      if (seenThresholds.has(minSubtotal))
+        throw new RangeError("Duplicate subtotal tier threshold");
+      seenThresholds.add(minSubtotal);
       nonnegative(tier.priceCents, "priceCents");
-      if (tier.minSubtotalCents <= subtotal && tier.minSubtotalCents > best) {
-        best = tier.minSubtotalCents;
+      if (minSubtotal <= subtotal && minSubtotal > best) {
+        best = minSubtotal;
         price = tier.priceCents;
       }
     }

@@ -5,7 +5,7 @@ const attributeKeys = z
   .array(
     z
       .string()
-      .regex(/^[^<>\p{Cc}]{1,128}$/u)
+      .regex(/^[^<>\p{Cc}\p{Cf}\u2028\u2029]{1,128}$/u)
       .refine((key) => !!key.trim()),
   )
   .readonly();
@@ -15,9 +15,12 @@ export const AttributeBindingSchema = z
     mode: z.enum(["static", "inherit_from_cart", "requires_configuration"]),
     requiredKeys: attributeKeys.optional(),
     optionalKeys: attributeKeys.optional(),
+    sourceStrategy: z.enum(["trigger_line", "primary_line", "any_matching_line"]).optional(),
     configuratorFlowKey: flowKey.optional(),
     presetKey: flowKey.optional(),
-    missingPolicy: z.enum(["hide", "configure", "error"]).optional(),
+    missingPolicy: z
+      .enum(["hide", "launch_configurator", "fallback_static", "configure", "error"])
+      .optional(),
   })
   .readonly();
 

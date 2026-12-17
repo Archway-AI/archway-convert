@@ -70,6 +70,7 @@ test.each([
   "https://user@example.org/",
   "/shop?token=test",
   "/contact/person%40example.org",
+  "/./%2fexample.org",
   "/<script>",
 ])("rejects unsafe links and image sources %s", (href) => {
   expect(() => createOfferStripBlock({ ...strip, href })).toThrow();
@@ -88,6 +89,7 @@ test("rejects ambiguous tiers, invalid MDX keys, markup and private properties",
     "<img>",
     "person@example.org",
     "555-555-0100",
+    "(555) 555-0100",
     "password=example",
     "Bearer " + "a".repeat(32),
   ]) {

@@ -1,28 +1,37 @@
 export interface EdgeTargeting {
-  utm?: Readonly<Record<string, readonly string[]>>;
-  countries?: readonly string[];
-  devices?: readonly ("mobile" | "tablet" | "desktop")[];
-  referrerHosts?: readonly string[];
+  utm?: Readonly<Record<string, readonly string[]>> | undefined;
+  countries?: readonly string[] | undefined;
+  devices?: readonly ("mobile" | "tablet" | "desktop")[] | undefined;
+  referrerHosts?: readonly string[] | undefined;
 }
 
 export interface EdgeVariant {
   variantKey: string;
   weight: number;
   rewritePathname: string;
-  isHoldout?: boolean;
+  isHoldout?: boolean | undefined;
 }
 
 interface Experiment {
   experimentKey: string;
   canonicalVariantKey: string;
   variants: readonly EdgeVariant[];
+  rewritePathname?: never;
 }
 
 export type EdgeRoute = {
   pathname: string;
   pageKey: string;
-  targeting?: EdgeTargeting;
-} & (Experiment | { rewritePathname: string });
+  targeting?: EdgeTargeting | undefined;
+} & (
+  | Experiment
+  | {
+      rewritePathname: string;
+      experimentKey?: never;
+      canonicalVariantKey?: never;
+      variants?: never;
+    }
+);
 
 export interface EdgeExposure {
   experimentKey: string;
@@ -32,35 +41,39 @@ export interface EdgeExposure {
   issuedAt: number;
 }
 
-interface Tenant {
+export interface EdgeTenantIdentity {
   tenantSecret: string;
   tenantId: string;
 }
 
-export interface EdgeMiddlewareOptions extends Tenant {
+export interface EdgeMiddlewareOptions extends EdgeTenantIdentity {
   routes: readonly EdgeRoute[];
-  cookieName?: string;
-  cookieDomain?: string;
-  maxAgeSeconds?: number;
-  allowQaPin?: boolean;
-  qaPreviewSecret?: string;
-  timeoutMs?: number;
-  fetchRemoteDecision?: (
-    request: Request,
-    signal: AbortSignal,
-    route: EdgeRoute,
-    subjectToken: string,
-  ) => Promise<{ variantKey: string } | null>;
-  onExposure?: (exposure: EdgeExposure) => void;
+  cookieName?: string | undefined;
+  cookieDomain?: string | undefined;
+  maxAgeSeconds?: number | undefined;
+  allowQaPin?: boolean | undefined;
+  qaPreviewSecret?: string | undefined;
+  /** Pin trusted platform geo header to prevent cross-platform header spoofing (e.g. `"cf-ipcountry"`). */
+  countryHeader?: string | undefined;
+  timeoutMs?: number | undefined;
+  fetchRemoteDecision?:
+    | ((
+        request: Request,
+        signal: AbortSignal,
+        route: EdgeRoute,
+        subjectToken: string,
+      ) => Promise<{ variantKey: string } | null>)
+    | undefined;
+  onExposure?: ((exposure: EdgeExposure) => void) | undefined;
 }
 
 interface DecisionFields {
   responseHeaders: Headers;
   qaPinned: boolean;
   failOpen: boolean;
-  bucket?: number;
-  variantKey?: string;
-  signedExposureHandoff?: string;
+  bucket?: number | undefined;
+  variantKey?: string | undefined;
+  signedExposureHandoff?: string | undefined;
 }
 export type EdgeDecision = DecisionFields &
   ({ action: "pass" } | { action: "rewrite"; rewritePathname: string });
@@ -72,18 +85,23 @@ function validateField(value: string) {
   if (!value.trim() || value.includes("\0")) throw new Error("Invalid HMAC field");
 }
 
-function hmac(secret: string, fields: string[]): Promise<ArrayBuffer>;
-function hmac(secret: string, fields: string[], signature: string): Promise<boolean>;
-async function hmac(secret: string, fields: string[], signature?: string) {
+type HmacKey = Awaited<ReturnType<typeof crypto.subtle.importKey>>;
+
+async function importHmacKey(secret: string): Promise<HmacKey> {
   validateField(secret);
-  fields.forEach(validateField);
-  const key = await crypto.subtle.importKey(
+  return crypto.subtle.importKey(
     "raw",
     encoder.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"],
   );
+}
+
+function hmacWithKey(key: HmacKey, fields: string[]): Promise<ArrayBuffer>;
+function hmacWithKey(key: HmacKey, fields: string[], signature: string): Promise<boolean>;
+async function hmacWithKey(key: HmacKey, fields: string[], signature?: string) {
+  fields.forEach(validateField);
   const message = encoder.encode(fields.join("\0"));
   if (signature !== undefined) {
     if (!/^[a-f0-9]{64}$/.test(signature)) return false;
@@ -91,6 +109,13 @@ async function hmac(secret: string, fields: string[], signature?: string) {
     return crypto.subtle.verify("HMAC", key, bytes, message);
   }
   return crypto.subtle.sign("HMAC", key, message);
+}
+
+function hmac(secret: string, fields: string[]): Promise<ArrayBuffer>;
+function hmac(secret: string, fields: string[], signature: string): Promise<boolean>;
+async function hmac(secret: string, fields: string[], signature?: string) {
+  const key = await importHmacKey(secret);
+  return signature !== undefined ? hmacWithKey(key, fields, signature) : hmacWithKey(key, fields);
 }
 
 function hex(bytes: ArrayBuffer) {
@@ -107,8 +132,12 @@ function exposureFrame(tenantId: string, subjectToken: string, payload: string) 
 
 export async function verifyExposureHandoff(
   token: string,
-  identity: Tenant & { subjectToken: string },
+  identity: EdgeTenantIdentity & { subjectToken: string },
 ): Promise<EdgeExposure | null> {
+  validateField(identity.tenantSecret);
+  validateField(identity.tenantId);
+  // Untrusted cookie/subject values return null instead of throwing an uncaught 500.
+  if (!identity.subjectToken.trim() || identity.subjectToken.includes("\0")) return null;
   const [experimentKey, variantKey, flag, time, signature, ...rest] = token.split("~");
   if (
     !experimentKey ||
@@ -135,12 +164,14 @@ export async function verifyExposureHandoff(
   return { experimentKey, variantKey, isHoldout: flag === "1", issuedAt: Number(time) };
 }
 
-function matches(target: EdgeTargeting, url: URL, headers: Headers) {
+function matches(target: EdgeTargeting, url: URL, headers: Headers, countryHeader?: string) {
   for (const [name, allowed] of Object.entries(target.utm ?? {})) {
     const value = url.searchParams.get("utm_" + name);
     if (allowed.length && (!value || !allowed.includes(value))) return false;
   }
-  const country = headers.get("x-vercel-ip-country") ?? headers.get("cf-ipcountry");
+  const country = countryHeader
+    ? headers.get(countryHeader)?.trim()
+    : headers.get("x-vercel-ip-country")?.trim() || headers.get("cf-ipcountry")?.trim();
   if (
     target.countries?.length &&
     !target.countries.some((code) => code.toUpperCase() === country?.toUpperCase())
@@ -149,11 +180,13 @@ function matches(target: EdgeTargeting, url: URL, headers: Headers) {
   if (target.devices?.length) {
     const ua = headers.get("user-agent");
     if (!ua) return false;
-    const device = /ipad|tablet|android(?!.*mobile)/i.test(ua)
-      ? "tablet"
-      : /mobile|iphone/i.test(ua)
-        ? "mobile"
-        : "desktop";
+    // Linear O(N), order-independent device classification (no ReDoS lookahead).
+    const device =
+      /ipad|tablet/i.test(ua) || (/android/i.test(ua) && !/mobile/i.test(ua))
+        ? "tablet"
+        : /mobile|iphone/i.test(ua)
+          ? "mobile"
+          : "desktop";
     if (!target.devices.includes(device)) return false;
   }
   if (target.referrerHosts?.length) {
@@ -173,7 +206,21 @@ function validatePath(path: string) {
   if (
     !/^\/(?!\/)/.test(path) ||
     /[?#\\\s]/.test(path) ||
+    path.includes("//") ||
     new URL(path, "https://example.org").pathname !== path
+  )
+    throw new Error("Expected a normalized absolute pathname");
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    throw new Error("Expected a normalized absolute pathname");
+  }
+  if (
+    decoded.includes("//") ||
+    decoded.includes("\\") ||
+    /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(decoded) ||
+    decoded.split("/").some((segment) => segment === "." || segment === "..")
   )
     throw new Error("Expected a normalized absolute pathname");
 }
@@ -181,7 +228,11 @@ function validatePath(path: string) {
 function validateRoute(route: EdgeRoute) {
   validatePath(route.pathname);
   if (!keyPattern.test(route.pageKey)) throw new Error("Invalid page key");
-  if ("rewritePathname" in route) return validatePath(route.rewritePathname);
+  const hasRewrite = "rewritePathname" in route && route.rewritePathname !== undefined;
+  const hasVariants = "variants" in route && route.variants !== undefined;
+  if (hasRewrite && hasVariants)
+    throw new Error("Edge route cannot define both rewritePathname and experiment variants");
+  if (hasRewrite) return validatePath(route.rewritePathname);
   const keys = new Set<string>();
   let total = 0;
   for (const variant of route.variants) {
@@ -234,25 +285,28 @@ async function remoteDecision(
 }
 
 async function previewVariant(
-  { allowQaPin, qaPreviewSecret, tenantId }: EdgeMiddlewareOptions,
+  cfg: { allowQaPin: boolean; getQaKey: (() => Promise<HmacKey>) | undefined; tenantId: string },
   { experimentKey, variants }: Experiment,
   url: URL,
 ) {
   const pin = url.searchParams.get("experiment");
   if (!pin) return undefined;
   const variant = variants.find((v) => pin === experimentKey + ":" + v.variantKey);
-  if (!variant || allowQaPin === true) return variant;
+  if (!variant || cfg.allowQaPin) return variant;
   const signature = url.searchParams.get("qaSignature");
-  if (!signature || !qaPreviewSecret) return undefined;
-  return (await hmac(qaPreviewSecret, ["qa", tenantId, pin], signature)) ? variant : undefined;
+  if (!signature || !cfg.getQaKey) return undefined;
+  return (await hmacWithKey(await cfg.getQaKey(), ["qa", cfg.tenantId, pin], signature))
+    ? variant
+    : undefined;
 }
 
 async function assignLocal(
-  { tenantSecret, tenantId }: Tenant,
+  tenantKey: HmacKey,
+  tenantId: string,
   { experimentKey, variants }: Experiment,
   subject: string,
 ) {
-  const digest = await hmac(tenantSecret, ["bucket", tenantId, experimentKey, subject]);
+  const digest = await hmacWithKey(tenantKey, ["bucket", tenantId, experimentKey, subject]);
   const bucket = Number(new DataView(digest).getBigUint64(0, false) % 100n);
   let cursor = 0;
   for (const variant of variants) {
@@ -269,12 +323,19 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
     cookieName = "__ac_vid",
     cookieDomain,
     maxAgeSeconds,
+    allowQaPin = false,
     qaPreviewSecret,
+    countryHeader,
     timeoutMs = 800,
+    fetchRemoteDecision,
+    onExposure,
   } = options;
   validateField(tenantId);
   validateField(tenantSecret);
   if (qaPreviewSecret !== undefined) validateField(qaPreviewSecret);
+  if (allowQaPin && qaPreviewSecret !== undefined) {
+    throw new Error("Cannot combine unsigned allowQaPin with qaPreviewSecret");
+  }
   if (
     !keyPattern.test(cookieName) ||
     (cookieDomain !== undefined && !/^\.?[a-z0-9-]+(?:\.[a-z0-9-]+)*$/i.test(cookieDomain)) ||
@@ -282,10 +343,16 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
   )
     throw new Error("Invalid visitor cookie configuration");
   if (Number.isNaN(timeoutMs)) throw new Error("Invalid decision timeout");
-  const nonCanonicalPaths = new Set<string>();
-  for (const route of options.routes) {
+  // Snapshot validated routes so post-init mutation of options cannot bypass validation or desync secrets.
+  const routes: readonly EdgeRoute[] = options.routes.map((route) => {
     validateRoute(route);
-    if ("variants" in route) {
+    return "variants" in route && route.variants !== undefined
+      ? { ...route, variants: route.variants.map((v) => ({ ...v })) }
+      : { ...route };
+  });
+  const nonCanonicalPaths = new Set<string>();
+  for (const route of routes) {
+    if ("variants" in route && route.variants !== undefined) {
       for (const variant of route.variants) {
         if (variant.variantKey !== route.canonicalVariantKey)
           nonCanonicalPaths.add(variant.rewritePathname);
@@ -293,30 +360,47 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
     }
   }
   const timeout = Math.max(1, Math.min(800, timeoutMs));
+  // Lazily cache imported Web Crypto HMAC keys across edge requests.
+  let tenantKeyPromise: Promise<HmacKey> | undefined;
+  const getTenantKey = () => (tenantKeyPromise ??= importHmacKey(tenantSecret));
+  let qaKeyPromise: Promise<HmacKey> | undefined;
+  const getQaKey =
+    qaPreviewSecret !== undefined
+      ? () => (qaKeyPromise ??= importHmacKey(qaPreviewSecret))
+      : undefined;
+  const varyHeader = countryHeader
+    ? `Cookie, ${countryHeader}, User-Agent, Referer`
+    : "Cookie, X-Vercel-IP-Country, CF-IPCountry, User-Agent, Referer";
+
   return async (request: Request): Promise<EdgeDecision> => {
     if (request.method !== "GET" && request.method !== "HEAD") return pass();
     const url = new URL(request.url);
-    const route = options.routes.find(
+    const route = routes.find(
       (candidate) =>
         candidate.pathname === url.pathname &&
-        matches(candidate.targeting ?? {}, url, request.headers),
+        matches(candidate.targeting ?? {}, url, request.headers, countryHeader),
     );
     if (!route || request.method === "HEAD") {
       const decision = pass();
-      if (!route && nonCanonicalPaths.has(url.pathname))
-        decision.responseHeaders.set("x-robots-tag", "noindex");
+      if (!route) {
+        const trimmedPath =
+          url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
+        if (nonCanonicalPaths.has(url.pathname) || nonCanonicalPaths.has(trimmedPath))
+          decision.responseHeaders.set("x-robots-tag", "noindex");
+      }
       return decision;
     }
     const responseHeaders = new Headers({
       "x-convert-page-key": route.pageKey,
       "cache-control": "private, no-store",
-      vary: "Cookie, X-Vercel-IP-Country, CF-IPCountry, User-Agent, Referer",
+      vary: varyHeader,
     });
     const base = { action: "rewrite", responseHeaders, qaPinned: false, failOpen: false } as const;
-    if ("rewritePathname" in route) return { ...base, rewritePathname: route.rewritePathname };
+    if ("rewritePathname" in route && route.rewritePathname !== undefined)
+      return { ...base, rewritePathname: route.rewritePathname };
 
     const { experimentKey, variants } = route;
-    const preview = await previewVariant(options, route, url);
+    const preview = await previewVariant({ allowQaPin, getQaKey, tenantId }, route, url);
     const qaPinned = preview !== undefined;
     const prefix = cookieName + "=";
     const existing = request.headers
@@ -328,15 +412,9 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
     const subject = existing && /^[\w.-]{1,256}$/.test(existing) ? existing : crypto.randomUUID();
     let selected = preview;
     let bucket: number | undefined;
-    if (!selected && options.fetchRemoteDecision) {
+    if (!selected && fetchRemoteDecision) {
       try {
-        const remote = await remoteDecision(
-          options.fetchRemoteDecision,
-          timeout,
-          request,
-          route,
-          subject,
-        );
+        const remote = await remoteDecision(fetchRemoteDecision, timeout, request, route, subject);
         if (remote !== null) {
           selected = variants.find((v) => v.variantKey === remote.variantKey);
           if (!selected) return pass(true);
@@ -345,8 +423,9 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
         return pass(true);
       }
     }
+    const tenantKey = await getTenantKey();
     if (!selected) {
-      const local = await assignLocal(options, route, subject);
+      const local = await assignLocal(tenantKey, tenantId, route, subject);
       selected = local.variant;
       bucket = local.bucket;
     }
@@ -376,9 +455,13 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
     const issuedAt = Math.floor(Date.now() / 1000);
     const payload = [experimentKey, variantKey, Number(isHoldout), issuedAt].join("~");
     const signedExposureHandoff =
-      payload + "~" + hex(await hmac(tenantSecret, exposureFrame(tenantId, subject, payload)));
+      payload + "~" + hex(await hmacWithKey(tenantKey, exposureFrame(tenantId, subject, payload)));
     responseHeaders.set("x-convert-exposure", signedExposureHandoff);
-    options.onExposure?.({ experimentKey, variantKey, isHoldout, issuedAt });
+    try {
+      onExposure?.({ experimentKey, variantKey, isHoldout, issuedAt });
+    } catch {
+      // Telemetry callbacks must never fail an edge render.
+    }
     return { ...decision, signedExposureHandoff };
   };
 }

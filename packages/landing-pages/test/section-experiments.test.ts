@@ -27,7 +27,7 @@ it("uses the author's copy for absent, empty or stripped inputs", () => {
   expect(
     interpolateMessageMatch(
       "{{utm.campaign| Gifts }} {{utm.term|for you}} {{geo.country|worldwide}}",
-      { utm: { utm_term: "   ", utm_campaign: "<>\u0000" } },
+      { utm: { utm_term: " \u200B\u202E  ", utm_campaign: "<>\u0000\u2028" } },
     ),
   ).toBe("Gifts for you worldwide");
 });

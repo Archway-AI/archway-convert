@@ -98,7 +98,7 @@ function useMutation<T>(key: string) {
   async function run(
     target: T,
     mutate: (callbacks: ConvertContextValue) => unknown,
-    event: TelemetryEvent,
+    event: TelemetryEvent | (() => TelemetryEvent | undefined),
   ) {
     if (busy.current.has(key)) return false;
     busy.current.add(key);
@@ -109,7 +109,8 @@ function useMutation<T>(key: string) {
         return false;
       }
       const { telemetry } = latest.current;
-      if (telemetry) createTelemetryEmitter({ onEvent: telemetry })(event);
+      const resolvedEvent = typeof event === "function" ? event() : event;
+      if (telemetry && resolvedEvent) createTelemetryEmitter({ onEvent: telemetry })(resolvedEvent);
       update();
       return true;
     } catch (reason) {
@@ -169,27 +170,32 @@ function launchConfigurator(context: ConvertContextValue, intent: ConfiguratorLa
 }
 
 function useOfferMutation(key: string) {
-  const { cart } = useConvertContext();
   const { run, pending, ...status } = useMutation<string>(key);
   function execute(
     offer: BoundOffer & { sourceRuleId?: string },
     options: OfferActionOptions,
     sellingPlanId?: string,
   ) {
-    const action = resolveOfferAction(offer, cart, options);
-    if (action.kind === "hidden") return Promise.resolve(false);
-    if (action.kind === "launch_configurator")
-      return run(
-        offer.variantId,
-        (context) => launchConfigurator(context, action.intent),
-        buildConfiguratorStartedEvent(action.intent),
-      );
+    let emittedEvent: TelemetryEvent | undefined;
     return run(
       offer.variantId,
-      ({ onCartLinesAdd }) => {
+      (context) => {
+        const action = resolveOfferAction(offer, context.cart, options);
+        if (action.kind === "hidden") return false;
+        if (action.kind === "launch_configurator") {
+          emittedEvent = buildConfiguratorStartedEvent(action.intent);
+          return launchConfigurator(context, action.intent);
+        }
         if (sellingPlanId !== undefined && !sellingPlanId.trim())
           throw new RangeError("Invalid sellingPlanId");
-        return onCartLinesAdd([
+        emittedEvent = {
+          event: "cart_cross_sell_added",
+          variantId: offer.variantId,
+          quantity: action.quantity,
+          sourceRuleId: offer.sourceRuleId,
+          sellingPlanId,
+        };
+        return context.onCartLinesAdd([
           {
             merchandiseId: action.variantId,
             quantity: action.quantity,
@@ -198,13 +204,7 @@ function useOfferMutation(key: string) {
           },
         ]);
       },
-      {
-        event: "cart_cross_sell_added",
-        variantId: offer.variantId,
-        quantity: action.quantity,
-        sourceRuleId: offer.sourceRuleId,
-        sellingPlanId,
-      },
+      () => emittedEvent,
     );
   }
   return { ...status, execute, pendingVariantId: pending };
@@ -250,28 +250,31 @@ export function useCartAddon(
   const state = resolveAddonAvailability(config, lines, allAddonVariantIds);
   const { run, pending, ...status } = useMutation<boolean>(config.variantId);
   function toggle() {
-    if (!state.enabled && !state.eligible) return Promise.resolve(false);
-    const mutation = buildAddonToggleMutation(config, lines, allAddonVariantIds);
-    if (mutation.action === "hidden") return Promise.resolve(false);
-    if (mutation.action === "launch_configurator")
-      return run(
-        false,
-        (context) => launchConfigurator(context, mutation.intent),
-        buildConfiguratorStartedEvent(mutation.intent),
-      );
-    const target = mutation.action === "add";
+    let emittedEvent: TelemetryEvent | undefined;
     return run(
-      target,
-      ({ onCartLinesAdd, onCartLinesRemove }) =>
-        mutation.action === "add"
-          ? onCartLinesAdd([mutation.line])
-          : onCartLinesRemove(mutation.lineIds),
-      {
-        event: "cart_addon_toggled",
-        variantId: config.variantId,
-        enabled: target,
-        ...(mutation.action === "remove" ? { lineIds: mutation.lineIds } : {}),
+      !state.enabled,
+      (context) => {
+        const currentLines = cartLines ?? context.cart.lines;
+        const currentState = resolveAddonAvailability(config, currentLines, allAddonVariantIds);
+        if (!currentState.enabled && !currentState.eligible) return false;
+        const mutation = buildAddonToggleMutation(config, currentLines, allAddonVariantIds);
+        if (mutation.action === "hidden") return false;
+        if (mutation.action === "launch_configurator") {
+          emittedEvent = buildConfiguratorStartedEvent(mutation.intent);
+          return launchConfigurator(context, mutation.intent);
+        }
+        const target = mutation.action === "add";
+        emittedEvent = {
+          event: "cart_addon_toggled",
+          variantId: config.variantId,
+          enabled: target,
+          ...(mutation.action === "remove" ? { lineIds: mutation.lineIds } : {}),
+        };
+        return mutation.action === "add"
+          ? context.onCartLinesAdd([mutation.line])
+          : context.onCartLinesRemove(mutation.lineIds);
       },
+      () => emittedEvent,
     );
   }
   return { ...status, ...state, enabled: pending ?? state.enabled, toggle };

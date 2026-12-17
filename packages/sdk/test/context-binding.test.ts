@@ -251,3 +251,20 @@ it("checks fallback values after duplicate keys have been merged", () => {
     ),
   ).toEqual(missing);
 });
+
+it("fails closed on blank requiredKeys and clears earlier values on trailing blank line attributes", () => {
+  expect(
+    resolveOfferAction(
+      {
+        ...offer,
+        attributeBinding: { mode: "inherit_from_cart", requiredKeys: [] },
+      },
+      cart,
+    ),
+  ).toEqual(missing);
+  const clearedLine = {
+    ...complete,
+    attributes: [{ key: "design", value: "d1" }, { key: "design", value: "   " }, style],
+  };
+  expect(resolveOfferAction(offer, { lines: [clearedLine] })).toEqual(missing);
+});

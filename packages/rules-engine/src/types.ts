@@ -208,9 +208,11 @@ export interface AttributeBinding {
   readonly mode: "static" | "inherit_from_cart" | "requires_configuration";
   readonly requiredKeys?: readonly string[] | undefined;
   readonly optionalKeys?: readonly string[] | undefined;
+  readonly sourceStrategy?: "trigger_line" | "primary_line" | "any_matching_line" | undefined;
   readonly configuratorFlowKey?: string | undefined;
   readonly presetKey?: string | undefined;
-  readonly missingPolicy?: string | undefined;
+  readonly missingPolicy?:
+    "hide" | "launch_configurator" | "fallback_static" | "configure" | "error" | undefined;
 }
 
 export type RuleAction = { readonly attributeBinding?: AttributeBinding | undefined } & (

@@ -1,5 +1,6 @@
 import { evaluateRuleset } from "@archwayai/convert-rules-engine/evaluator";
 import type {
+  AttributeBinding as RuleAttributeBinding,
   EvaluationContext,
   RankedCandidate,
   Ruleset,
@@ -18,16 +19,63 @@ export interface CatalogMetadata {
   readonly url?: string | undefined;
 }
 
-export interface CrossSellOffer extends RankedCandidate {
+export interface CrossSellOffer extends Omit<RankedCandidate, "attributeBinding"> {
   readonly productId?: string | undefined;
   readonly attributeBinding?: AttributeBinding | undefined;
   readonly metadata?: CatalogMetadata | undefined;
 }
 
+function isSdkAttributeBinding(
+  value: AttributeBinding | RuleAttributeBinding,
+): value is AttributeBinding {
+  if (value.mode === "static") return "attributes" in value && Array.isArray(value.attributes);
+  if (value.mode === "inherit_from_cart") {
+    return (
+      Array.isArray(value.requiredKeys) &&
+      value.missingPolicy !== "configure" &&
+      value.missingPolicy !== "error"
+    );
+  }
+  return typeof value.configuratorFlowKey === "string";
+}
+
+function adaptAttributeBinding(
+  binding: AttributeBinding | RuleAttributeBinding | undefined,
+): AttributeBinding | undefined {
+  if (!binding) return undefined;
+  if (isSdkAttributeBinding(binding)) return binding;
+  if (binding.mode === "static") return { mode: "static", attributes: [] };
+  if (binding.mode === "requires_configuration") {
+    if (!binding.configuratorFlowKey) return undefined;
+    return {
+      mode: "requires_configuration",
+      configuratorFlowKey: binding.configuratorFlowKey,
+      ...(binding.presetKey !== undefined ? { presetKey: binding.presetKey } : {}),
+    };
+  }
+  const missingPolicy =
+    binding.missingPolicy === "configure"
+      ? "launch_configurator"
+      : binding.missingPolicy === "error"
+        ? "hide"
+        : binding.missingPolicy;
+  return {
+    mode: "inherit_from_cart",
+    requiredKeys: binding.requiredKeys ?? [],
+    ...(binding.optionalKeys !== undefined ? { optionalKeys: binding.optionalKeys } : {}),
+    ...(binding.sourceStrategy !== undefined ? { sourceStrategy: binding.sourceStrategy } : {}),
+    ...(missingPolicy !== undefined ? { missingPolicy } : {}),
+    ...(binding.configuratorFlowKey !== undefined
+      ? { configuratorFlowKey: binding.configuratorFlowKey }
+      : {}),
+    ...(binding.presetKey !== undefined ? { presetKey: binding.presetKey } : {}),
+  };
+}
+
 export type CrossSellInput<Local = { context: EvaluationContext }> = (
   | ({ readonly ruleset: Ruleset; readonly candidates?: undefined } & Local)
   | {
-      readonly candidates: readonly CrossSellOffer[];
+      readonly candidates: readonly (CrossSellOffer | RankedCandidate)[];
       readonly ruleset?: undefined;
       readonly context?: undefined;
     }
@@ -63,9 +111,10 @@ export function resolveCrossSellOffers(input: CrossSellInput): CrossSellOffer[] 
     const binding =
       input.attributeBindings && Object.hasOwn(input.attributeBindings, candidate.variantId)
         ? input.attributeBindings[candidate.variantId]
-        : undefined;
+        : adaptAttributeBinding(candidate.attributeBinding);
+    const { attributeBinding: _rawBinding, ...restCandidate } = candidate;
     const offer: CrossSellOffer = {
-      ...candidate,
+      ...restCandidate,
       ...(metadata && { metadata }),
       ...(binding && { attributeBinding: binding }),
     };

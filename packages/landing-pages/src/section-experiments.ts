@@ -3,7 +3,7 @@ import type { BucketAssignment, EvaluationContext } from "@archwayai/convert-rul
 export type MessageMatchContext = Pick<EvaluationContext, "utm" | "countryCode">;
 
 function plainText(text: string): string {
-  return text.replace(/[<>\p{Cc}]/gu, "");
+  return text.replace(/[<>\p{Cc}\p{Cf}\u2028\u2029]/gu, "");
 }
 
 /** Render as a text node. Never compile the result as MDX or use it as a URL. */
@@ -24,8 +24,8 @@ export function interpolateMessageMatch(template: string, context: MessageMatchC
 export interface SectionVariantBinding {
   readonly cmsBlockRef: string;
   /** Plain-text copy and scalar presentation options for the named CMS block. */
-  readonly propsOverrides?: Readonly<Record<string, string | boolean | number>>;
-  readonly hidden?: boolean;
+  readonly propsOverrides?: Readonly<Record<string, string | boolean | number>> | undefined;
+  readonly hidden?: boolean | undefined;
 }
 
 export interface SectionExperimentPage {

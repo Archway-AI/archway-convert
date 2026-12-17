@@ -283,6 +283,7 @@ function quantityBreak(lines: Line[], offer: QuantityBreakOffer): Outcome {
     const tier = offer.tiers.findLast((t) => int(t.minQuantity) <= quantity);
     if (!tier) continue;
     reason = "no_savings";
+    const savedRemaining = remaining;
     if (tier.fixedCentsOff !== undefined) {
       if (subtotal(bucket) === 0n) continue;
       if (remaining !== undefined) remaining--;
@@ -305,6 +306,10 @@ function quantityBreak(lines: Line[], offer: QuantityBreakOffer): Outcome {
     else if (tier.fixedCentsOff !== undefined && int(tier.fixedCentsOff) < amount)
       discount = int(tier.fixedCentsOff);
     const savings = allocate(bucket, amount, discount);
+    if (savings.total === 0n) {
+      remaining = savedRemaining;
+      continue;
+    }
     outcome.total += savings.total;
     outcome.allocations.push(...savings.allocations);
   }
@@ -322,9 +327,22 @@ function validateOffer(offer: KernelOffer) {
       if (negative(offer.maxUsesPerOrder) || !offer.tiers.length) throw new Error("invalid_tiers");
       let previous = 1;
       for (const tier of offer.tiers) {
+        const rewardCount = [tier.percentOff, tier.fixedCentsOff, tier.fixedUnitPriceCents].filter(
+          (v) => v !== undefined,
+        ).length;
+        const allowedKeys = new Set([
+          "minQuantity",
+          "percentOff",
+          "fixedCentsOff",
+          "fixedUnitPriceCents",
+        ]);
+        const hasUnknownKey = Object.entries(tier).some(
+          ([k, v]) => v !== undefined && !allowedKeys.has(k),
+        );
         if (
           int(tier.minQuantity) <= BigInt(previous) ||
-          Object.keys(tier).length !== 2 ||
+          rewardCount !== 1 ||
+          hasUnknownKey ||
           !(tier.percentOff !== undefined
             ? int(tier.percentOff) >= 1n && tier.percentOff <= 100
             : tier.fixedCentsOff !== undefined
