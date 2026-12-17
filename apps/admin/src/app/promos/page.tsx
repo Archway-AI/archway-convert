@@ -1,7 +1,6 @@
 import type { ConvertProfile } from "@archwayai/convert-config";
 import { Badge, Card } from "@archwayai/ui/ui";
 import { headers } from "next/headers";
-import { gatewayAuthorization } from "../../http";
 import { hasLiveConfigSource, loadWorkspaceProfile } from "../../plan";
 import { ReportError } from "../../report-error";
 import { Sep } from "../../sep";
@@ -50,8 +49,8 @@ function countdownSummary(timer: Countdown, now: number) {
 }
 
 export default async function Promos() {
-  const authorization = hasLiveConfigSource() ? gatewayAuthorization(await headers()) : null;
-  const workspace = await loadWorkspaceProfile(authorization);
+  const credentials = hasLiveConfigSource() ? await headers() : null;
+  const workspace = await loadWorkspaceProfile(credentials);
   if (workspace.source === "error") return <ReportError title="Promos" />;
   const { promoPlacements = [], experiments } = workspace.profile;
   const now = Date.now();

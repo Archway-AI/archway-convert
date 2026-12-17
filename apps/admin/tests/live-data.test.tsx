@@ -11,9 +11,11 @@ import Dashboard from "../src/app/page";
 import Blocks from "../src/app/blocks/page";
 import Rulesets from "../src/app/rulesets/page";
 import Landing from "../src/app/landing-pages/page";
+import ConfigPage from "../src/app/config/page";
 import Promos from "../src/app/promos/page";
 import Shell from "../src/app/shell";
 import Surveys from "../src/app/surveys/page";
+import { signAdminGatewayHeaders } from "../src/auth";
 import { SurveyPanels } from "../src/app/surveys/survey-panels";
 import { GET as overview } from "../src/app/api/analytics/overview/route";
 import { GET as summary } from "../src/app/api/surveys/summary/route";
@@ -568,4 +570,74 @@ it("shows each cart value trigger bound in cents, including zero", async () => {
   expect(html).toContain(
     "Cart value at least 0 cents, Cart value at most 0 cents, Cart value at least 1 cent and at most 750 cents",
   );
+});
+
+it("passes tenant selection and gateway attestation headers from every admin server page", async () => {
+  const tenantB = "7f8e9d0c-1b2a-4c3d-8e5f-6a7b8c9d0e1f";
+  const gatewaySecret = "a".repeat(32);
+  vi.stubEnv("CONVERT_TENANT_IDS", `${tenantId},${tenantB}`);
+  vi.stubEnv("CONVERT_ADMIN_GATEWAY_SECRET", gatewaySecret);
+  vi.stubEnv("CONVERT_CONFIG_APPLY_URL", `${base}/v1/config/apply`);
+  const signed = signAdminGatewayHeaders({
+    secret: gatewaySecret,
+    tenantId: tenantB,
+    orgId: "org_1",
+    actorId: "user_1",
+    role: "admin",
+  });
+  // Simulate Next.js ReadonlyHeaders adapter (not instanceof Headers).
+  const adapter = {
+    get(name: string) {
+      const lower = name.toLowerCase();
+      if (lower === "authorization") return `Bearer ${token}`;
+      return signed[lower] ?? null;
+    },
+  };
+  headerMock.mockResolvedValue(adapter as unknown as Headers);
+
+  const exportPayload = {
+    tenantId: tenantB,
+    version: 4,
+    digest: computeProfileDigest(sample),
+    profile: sample,
+  };
+  fetchMock
+    .mockResolvedValueOnce(
+      Response.json({
+        tenantId: tenantB,
+        days: 30,
+        currencyCode: "USD",
+        activeExperimentsCount: 1,
+        incrementalRevenueCents: 1000,
+        surveyImpressions: 10,
+        surveyResponses: 5,
+        surveyResponseRate: 0.5,
+        experiments: [experiment],
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        tenantId: tenantB,
+        days: 30,
+        surveys: [],
+      }),
+    )
+    .mockResolvedValueOnce(Response.json(exportPayload))
+    .mockResolvedValueOnce(Response.json(exportPayload))
+    .mockResolvedValueOnce(Response.json(exportPayload))
+    .mockResolvedValueOnce(Response.json(exportPayload))
+    .mockResolvedValueOnce(Response.json(exportPayload));
+
+  expect(render(await Dashboard())).not.toContain('role="alert"');
+  expect(render(await Surveys())).toContain("No surveys for this workspace.");
+  expect(render(await ConfigPage())).toContain("Version 4");
+  expect(render(await Blocks())).toContain("Version 4");
+  expect(render(await Rulesets())).toContain("Version 4");
+  expect(render(await Landing())).toContain("Version 4");
+  expect(render(await Promos())).toContain("Version 4");
+
+  expect(fetchMock).toHaveBeenCalledTimes(7);
+  for (const [url] of fetchMock.mock.calls) {
+    expect(String(url)).toContain(`tenantId=${tenantB}`);
+  }
 });

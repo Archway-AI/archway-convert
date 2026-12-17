@@ -8,7 +8,6 @@ import {
 } from "lucide-react";
 import { headers } from "next/headers";
 import Link from "next/link";
-import { gatewayAuthorization } from "../http";
 import { loadReport } from "../live-data";
 import { ReportError } from "../report-error";
 import { sample } from "../sample";
@@ -55,8 +54,8 @@ function previewRows() {
 }
 
 export default async function Dashboard() {
-  const authorization = process.env.CONVERT_API_URL ? gatewayAuthorization(await headers()) : null;
-  const report = await loadReport("analytics/overview", authorization);
+  const credentials = process.env.CONVERT_API_URL ? await headers() : null;
+  const report = await loadReport("analytics/overview", credentials);
   if (report.source === "error") return <ReportError title="Overview" />;
   const live = report.source === "live" ? report.data : null;
   const rows = live

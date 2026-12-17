@@ -54,7 +54,7 @@ export function crossOrigin(request: Request) {
 }
 
 /** The user-scoped token the gateway attached, if it is exactly one bearer credential. */
-export function gatewayAuthorization(headers: Headers) {
+export function gatewayAuthorization(headers: Pick<Headers, "get">) {
   const value = headers.get("authorization");
   return value && /^Bearer \S+$/.test(value) ? value : null;
 }

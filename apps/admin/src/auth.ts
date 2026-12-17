@@ -68,8 +68,10 @@ export function defaultTenantId(env: NodeJS.ProcessEnv = process.env): string | 
 
 type Metadata = { orgId?: string; actorId?: string; role?: string };
 
+type HeaderReader = Pick<Headers, "get">;
+
 /** Absent or empty headers are omitted; anything else must be a short, printable, safe identifier. */
-function metadata(headers: Headers): Metadata | null {
+function metadata(headers: HeaderReader): Metadata | null {
   const out: Metadata = {};
   const fields = [
     ["orgId", "x-archway-org-id", IDENTIFIER],
@@ -98,7 +100,7 @@ function hmac(secret: string, payload: string) {
 }
 
 function verifySignature(
-  headers: Headers,
+  headers: HeaderReader,
   secret: string,
   tenantId: string,
   meta: Metadata,
@@ -119,7 +121,7 @@ function verifySignature(
  * and, when CONVERT_ADMIN_GATEWAY_SECRET is set, a fresh HMAC attestation over tenant and identity.
  */
 export function resolveAdminSession(
-  headers: Headers,
+  headers: HeaderReader,
   options: AdminSessionOptions = {},
 ): AdminSessionResult {
   const env = options.env ?? process.env;
@@ -194,11 +196,13 @@ export function signAdminGatewayHeaders(input: GatewaySigningInput): Record<stri
   };
 }
 
-/** Accepts a server page's bare credential or a full request's headers. */
-export type AdminCredentials = string | null | Headers;
+/** Accepts a server page's incoming headers (including Next ReadonlyHeaders) or a bare credential. */
+export type AdminCredentials = string | null | HeaderReader;
 
 export function sessionFrom(credentials: AdminCredentials, options: AdminSessionOptions = {}) {
-  if (credentials instanceof Headers) return resolveAdminSession(credentials, options);
+  if (typeof credentials === "object" && credentials !== null) {
+    return resolveAdminSession(credentials, options);
+  }
   let headers: Headers;
   try {
     headers = new Headers(credentials ? { authorization: credentials } : {});

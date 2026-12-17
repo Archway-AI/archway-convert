@@ -1,6 +1,5 @@
 import { Badge } from "@archwayai/ui/ui";
 import { headers } from "next/headers";
-import { gatewayAuthorization } from "../../http";
 import { hasLiveConfigSource, loadWorkspaceProfile } from "../../plan";
 import { ReportError } from "../../report-error";
 import Sandbox from "./sandbox";
@@ -8,8 +7,8 @@ import Sandbox from "./sandbox";
 export const dynamic = "force-dynamic";
 
 export default async function Rulesets() {
-  const authorization = hasLiveConfigSource() ? gatewayAuthorization(await headers()) : null;
-  const workspace = await loadWorkspaceProfile(authorization);
+  const credentials = hasLiveConfigSource() ? await headers() : null;
+  const workspace = await loadWorkspaceProfile(credentials);
   if (workspace.source === "error") return <ReportError title="Rulesets" />;
 
   return (
