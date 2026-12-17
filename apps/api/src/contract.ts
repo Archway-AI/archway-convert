@@ -268,6 +268,7 @@ export const CheckoutBlockSchema = z.discriminatedUnion("type", [
       questionType: z
         .enum(["single_choice", "multi_response", "nps", "date", "open_ended"])
         .optional(),
+      maxSelections: z.number().int().min(1).max(20).optional(),
       options: z.array(z.object({ key: z.string(), label: z.string() }).strict()),
       allowOther: z.boolean(),
       otherLabel: z.string().optional(),

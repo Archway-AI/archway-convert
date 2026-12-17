@@ -2,14 +2,23 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup as render } from "react-dom/server";
 
 const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
+const pathnameMock = vi.hoisted(() => vi.fn<() => string>(() => "/"));
 vi.mock("next/headers", () => ({ headers: headerMock }));
+vi.mock("next/navigation", () => ({ usePathname: pathnameMock }));
 
+import { computeProfileDigest } from "@archwayai/convert-config";
 import Dashboard from "../src/app/page";
+import Blocks from "../src/app/blocks/page";
+import Rulesets from "../src/app/rulesets/page";
+import Landing from "../src/app/landing-pages/page";
+import Shell from "../src/app/shell";
 import Surveys from "../src/app/surveys/page";
 import { SurveyPanels } from "../src/app/surveys/survey-panels";
 import { GET as overview } from "../src/app/api/analytics/overview/route";
 import { GET as summary } from "../src/app/api/surveys/summary/route";
 import type { LiveOverviewResponse, LiveSurveysSummaryResponse } from "../src/live-data";
+import { loadConfigBaseline } from "../src/plan";
+import { sample } from "../src/sample";
 
 const tenantId = "2addbd77-1599-4bd3-953b-24a2e136b818";
 const token = "gateway-user-credential";
@@ -90,9 +99,12 @@ const request = (query = "", headers: Record<string, string> | null = authed()) 
   new Request("https://admin.example.org/api" + query, headers ? { headers } : undefined);
 beforeEach(() => {
   vi.stubEnv("CONVERT_API_URL", base + "/");
+  vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
+  vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
   vi.stubEnv("CONVERT_TENANT_ID", tenantId);
   vi.stubGlobal("fetch", fetchMock);
   headerMock.mockResolvedValue(new Headers({ authorization: "Bearer " + token }));
+  pathnameMock.mockReturnValue("/");
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -295,4 +307,167 @@ it("pins the tenant and disallows browser overrides, oversized and cross-origin 
       body: JSON.stringify({ tenantId, ...draft }),
     }),
   );
+});
+
+it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/export and fails closed on errors", async () => {
+  const liveProfile = {
+    schemaVersion: "1.0.0" as const,
+    host: {
+      adapter: "shopify" as const,
+      deployment: "shopify" as const,
+      apiVersion: "2026-10",
+      shopDomain: "live-merchant.example.com",
+      scopes: ["read_products"],
+    },
+    rulesets: [
+      {
+        id: "rs_live_upsell",
+        name: "Live Upsell Rule",
+        version: 1,
+        enabled: true,
+        rules: [
+          {
+            id: "r_live_min",
+            priority: 1,
+            match: "all" as const,
+            conditions: [{ type: "cart_subtotal" as const, minCents: 2000 }],
+            action: { type: "static_variants" as const, variantIds: ["live-variant-99"] },
+          },
+        ],
+      },
+    ],
+    blocks: [
+      {
+        key: "blk_live_upsell",
+        surface: "thank_you" as const,
+        slot: "thank_you_after_details",
+        blockType: "upsell_offer" as const,
+        displayOrder: 1,
+        enabled: true,
+        heading: "Live Thank-You Upsell",
+        ctaLabel: "Add now",
+        maxItems: 2,
+        rulesetKey: "rs_live_upsell",
+      },
+      {
+        key: "blk_live_bar",
+        surface: "cart" as const,
+        slot: "cart_drawer_top",
+        blockType: "smart_cart_progress_bar" as const,
+        displayOrder: 1,
+        enabled: true,
+        currencyCode: "USD",
+        tiers: [
+          {
+            thresholdCents: 5000,
+            rewardType: "free_shipping" as const,
+            label: "Free shipping",
+            completedLabel: "Unlocked",
+          },
+        ],
+      },
+    ],
+    surveys: [],
+    experiments: [],
+    landingPages: [
+      {
+        key: "lp_live_campaign",
+        slug: "live-campaign",
+        title: "Live Holiday Landing",
+        cmsDocumentRef: "cms://documents/live-holiday",
+        enabled: true,
+        offerBindings: [{ slotKey: "hero", variantId: "live-variant-99" }],
+        targeting: { countries: ["US"] },
+      },
+    ],
+  };
+  const liveExport = {
+    tenantId,
+    version: 4,
+    digest: computeProfileDigest(liveProfile),
+    profile: liveProfile,
+  };
+  vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", "https://export.example.org/v1/config/export");
+  fetchMock.mockImplementation(async () => Response.json(liveExport));
+
+  const blocksHtml = render(await Blocks());
+  expect(blocksHtml).toContain("Live Thank-You Upsell");
+  expect(blocksHtml).toContain("1 tier");
+  expect(blocksHtml).toContain("Version 4");
+  expect(blocksHtml).not.toMatch(/Preview data|Stoneware mug|after_items/);
+
+  const rulesetsHtml = render(await Rulesets());
+  expect(rulesetsHtml).toContain("Live Upsell Rule");
+  expect(rulesetsHtml).toContain("live-variant-99");
+  expect(rulesetsHtml).toContain("Version 4");
+  expect(rulesetsHtml).not.toMatch(/Preview data|Tableware pairings|linen-towel/);
+
+  const landingHtml = render(await Landing());
+  expect(landingHtml).toContain("Live Holiday Landing");
+  expect(landingHtml).toContain("live-merchant.example.com/live-campaign");
+  expect(landingHtml).toContain("Version 4");
+  expect(landingHtml).not.toMatch(/Preview data|studio\/tableware|The studio collection/);
+
+  // Read-only live export loads live profile with applyEnabled=false when CONVERT_CONFIG_APPLY_URL is unset.
+  const baseline = await loadConfigBaseline("Bearer " + token);
+  expect(baseline).toMatchObject({ source: "live", version: 4, applyEnabled: false });
+
+  // Fail closed when configured but unauthenticated or upstream fails.
+  headerMock.mockResolvedValueOnce(new Headers());
+  expect(render(await Blocks())).toContain('role="alert"');
+  fetchMock.mockResolvedValueOnce(Response.json({ error: "unavailable" }, { status: 503 }));
+  const errHtml = render(await Rulesets());
+  expect(errHtml).toContain('role="alert"');
+  expect(errHtml).not.toMatch(/Stoneware mug|Tableware pairings|Preview data/);
+
+  // Also ensure tenant mismatch in export payload fails closed.
+  fetchMock.mockResolvedValueOnce(Response.json({ ...liveExport, tenantId: "different-tenant" }));
+  expect(render(await Landing())).toContain('role="alert"');
+});
+
+it("shows Live workspace in the top bar across configured routes and keeps variant keys single-line on desktop", async () => {
+  for (const route of ["/", "/rulesets", "/blocks", "/surveys", "/landing-pages", "/config"]) {
+    pathnameMock.mockReturnValue(route);
+    const liveHtml = render(
+      <Shell reportingConfigured workspaceConfigured>
+        <div />
+      </Shell>,
+    );
+    expect(liveHtml, route).toContain("Live workspace");
+    expect(liveHtml, route).not.toContain("Sample workspace");
+
+    const previewHtml = render(
+      <Shell reportingConfigured={false} workspaceConfigured={false}>
+        <div />
+      </Shell>,
+    );
+    expect(previewHtml, route).toContain("Sample workspace");
+  }
+
+  fetchMock.mockResolvedValueOnce(
+    Response.json({
+      ...report,
+      experiments: [
+        {
+          ...experiment,
+          controlVariantKey: "library_copy",
+          treatmentVariantKey: "adventure_copy",
+        },
+      ],
+    }),
+  );
+  const overviewHtml = render(await Dashboard());
+  expect(overviewHtml).toContain('class="variant-cell"');
+  expect(overviewHtml).toContain('<code class="variant-key">adventure_copy</code>');
+  expect(overviewHtml).toContain('<code class="variant-key">library_copy</code>');
+});
+
+it("keeps sample fallback when no live API or config export URL is configured", async () => {
+  vi.stubEnv("CONVERT_API_URL", undefined);
+  vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
+  vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
+  expect(sample.blocks.length).toBeGreaterThan(0);
+  for (const Page of [Blocks, Rulesets, Landing]) {
+    expect(render(await Page())).toContain("Preview data");
+  }
 });

@@ -50,6 +50,7 @@ export default function Sandbox({ rulesets }: { rulesets: readonly Ruleset[] }) 
         </p>
       </section>
       <div className="columns">
+        {rulesets.length === 0 && <p className="muted">No rulesets for this workspace.</p>}
         {rulesets.map((ruleset) => {
           const offer = valid ? previewCart(ruleset, quantity, country).candidates[0] : undefined;
           return (

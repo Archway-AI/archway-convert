@@ -37,13 +37,16 @@ function ShellLink({ href, className, children, "aria-current": current }: Archw
 }
 export default function Shell({
   children,
-  configured,
+  reportingConfigured,
+  workspaceConfigured,
 }: {
   children: ReactNode;
-  configured: boolean;
+  reportingConfigured: boolean;
+  workspaceConfigured: boolean;
 }) {
   const pathname = usePathname();
-  const reporting = configured && (pathname === "/" || pathname === "/surveys");
+  const isReportingRoute = pathname === "/" || pathname === "/surveys";
+  const live = isReportingRoute ? reportingConfigured : workspaceConfigured;
   return (
     <ArchwayAppShell
       surface="app"
@@ -55,7 +58,7 @@ export default function Shell({
       topBar={
         <span className="row">
           <Store size={17} />
-          {reporting ? "Reporting" : "Sample workspace"}
+          {live ? "Live workspace" : "Sample workspace"}
         </span>
       }
     >

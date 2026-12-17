@@ -7,6 +7,7 @@ import type {
   RenderRequest,
   Surface,
   SurveyAnswer,
+  SurveyIncentive,
 } from "./contract.ts";
 
 export type CartChange =
@@ -21,8 +22,45 @@ type SurveyCard = Extract<CheckoutBlock, { type: "survey_card" }>;
 export type BlockView =
   | Exclude<CheckoutBlock, { type: "control_holdout" }>
   | { type: "clarification"; blockKey: string; surveyKey: string; followUp: FollowUp }
+  | { type: "incentive"; blockKey: string; surveyKey: string; incentive: SurveyIncentive }
   | { type: "pending"; blockKey: string };
 export type CheckoutView = { kind: "empty" } | { kind: "blocks"; blocks: readonly BlockView[] };
+
+const UNSAFE_TEXT_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+function parseIncentive(raw: unknown): SurveyIncentive | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== "couponCode" && key !== "label" && key !== "autoApply") return undefined;
+  }
+  const { couponCode, label, autoApply } = record;
+  if (
+    typeof couponCode !== "string" ||
+    couponCode.length > 64 ||
+    couponCode.trim().length === 0 ||
+    UNSAFE_TEXT_RE.test(couponCode)
+  ) {
+    return undefined;
+  }
+  if (
+    label !== undefined &&
+    (typeof label !== "string" ||
+      label.length > 160 ||
+      label.trim().length === 0 ||
+      UNSAFE_TEXT_RE.test(label))
+  ) {
+    return undefined;
+  }
+  if (autoApply !== undefined && typeof autoApply !== "boolean") {
+    return undefined;
+  }
+  return {
+    couponCode: couponCode.trim(),
+    ...(label !== undefined ? { label: label.trim() } : {}),
+    ...(autoApply !== undefined ? { autoApply } : {}),
+  };
+}
 
 // One client per checkout session. Remounts share impressions without retaining old sessions.
 const impressions = new WeakMap<CheckoutClient, Set<string>>();
@@ -41,6 +79,7 @@ export async function mountCheckoutBlocks(surface: Surface, options: MountOption
   const { client, request, applyCartLinesChange } = options;
   const { tenantId, slot, orderId, cartToken } = request;
   const blocks = new Map<string, BlockView>();
+  const earnedIncentives = new Map<string, SurveyIncentive>();
   function mountSurvey(block: SurveyCard) {
     if (!orderId || surface === "checkout") return;
     blocks.set(block.blockKey, block);
@@ -103,6 +142,7 @@ export async function mountCheckoutBlocks(surface: Surface, options: MountOption
     },
     close(blockKey: string) {
       blocks.delete(blockKey);
+      earnedIncentives.delete(blockKey);
     },
     async accept(blockKey: string, variantId: string) {
       const block = blocks.get(blockKey);
@@ -148,20 +188,34 @@ export async function mountCheckoutBlocks(surface: Surface, options: MountOption
       await run(blockKey, async () => {
         const response = await client.submitSurvey({ ...answer, tenantId, surveyKey, orderId });
         if (
-          response.status === "recorded" &&
-          response.surveyKey === surveyKey &&
-          orderKey(response.orderId) === orderKey(orderId) &&
-          response.followUp
+          response.status !== "recorded" ||
+          response.surveyKey !== surveyKey ||
+          orderKey(response.orderId) !== orderKey(orderId)
         ) {
+          return;
+        }
+        const incentive = parseIncentive(response.incentive);
+        if (response.followUp) {
+          if (incentive && blocks.get(blockKey)?.type === "pending") {
+            earnedIncentives.set(blockKey, incentive);
+          }
           return { type: "clarification", blockKey, surveyKey, followUp: response.followUp };
+        }
+        if (incentive) {
+          return { type: "incentive", blockKey, surveyKey, incentive };
         }
       });
     },
     async clarify(blockKey: string, answer: Clarification) {
       const block = blocks.get(blockKey);
       if (block?.type !== "clarification" || !orderId) return;
+      const incentive = earnedIncentives.get(blockKey);
+      earnedIncentives.delete(blockKey);
       await run(blockKey, async () => {
         await client.clarifySurvey({ ...answer, tenantId, surveyKey: block.surveyKey, orderId });
+        if (incentive) {
+          return { type: "incentive", blockKey, surveyKey: block.surveyKey, incentive };
+        }
       });
     },
   };

@@ -1,12 +1,31 @@
-import { sample } from "../../sample";
+import { Badge } from "@archwayai/ui/ui";
+import { headers } from "next/headers";
+import { gatewayAuthorization } from "../../http";
+import { hasLiveConfigSource, loadWorkspaceProfile } from "../../plan";
+import { ReportError } from "../../report-error";
 import Sandbox from "./sandbox";
 
-export default function Rulesets() {
+export const dynamic = "force-dynamic";
+
+export default async function Rulesets() {
+  const authorization = hasLiveConfigSource() ? gatewayAuthorization(await headers()) : null;
+  const workspace = await loadWorkspaceProfile(authorization);
+  if (workspace.source === "error") return <ReportError title="Rulesets" />;
+
   return (
     <>
-      <h1>Rulesets</h1>
+      <div className="between">
+        <h1>Rulesets</h1>
+        <div className="row">
+          {workspace.source === "preview" ? (
+            <Badge>Preview data</Badge>
+          ) : (
+            <Badge>Version {workspace.version}</Badge>
+          )}
+        </div>
+      </div>
       <p className="muted">Rules run in priority order. The first eligible offer wins.</p>
-      <Sandbox rulesets={sample.rulesets} />
+      <Sandbox rulesets={workspace.profile.rulesets} />
     </>
   );
 }

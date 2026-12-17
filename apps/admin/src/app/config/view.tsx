@@ -8,7 +8,9 @@ export function ConfigView({ baseline }: { baseline: ConfigBaseline }) {
       <h1>Configuration</h1>
       <p>
         {baseline.source === "live"
-          ? `Edit the live profile at version ${baseline.version} and review changes before applying.`
+          ? baseline.applyEnabled
+            ? `Edit the live profile at version ${baseline.version} and review changes before applying.`
+            : `Review the live profile at version ${baseline.version}. Apply is disabled in this environment.`
           : "Edit the sample profile and review changes. Apply stays off in preview."}{" "}
         Use references for secrets and omit personal data.
       </p>

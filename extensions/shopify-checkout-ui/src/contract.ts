@@ -55,6 +55,12 @@ export interface SurveyOption {
   key: string;
   label: string;
 }
+export type SurveyQuestionType = "single_choice" | "multi_response" | "nps" | "open_ended" | "date";
+export interface SurveyIncentive {
+  couponCode: string;
+  label?: string;
+  autoApply?: boolean;
+}
 export type CheckoutBlock =
   | { type: "control_holdout"; blockKey: string; experiment: ExperimentTag }
   | {
@@ -77,6 +83,8 @@ export type CheckoutBlock =
       blockKey: string;
       surveyKey: string;
       prompt: string;
+      questionType?: SurveyQuestionType;
+      maxSelections?: number;
       options: SurveyOption[];
       allowOther: boolean;
       otherLabel?: string;
@@ -106,10 +114,12 @@ export interface ImpressionRequest extends SurveyKey {
   surface: Exclude<Surface, "checkout">;
   slot: string;
 }
-export interface SurveyAnswer {
-  selectedOptionKey: string;
-  otherText?: string;
-}
+export type SurveyAnswer =
+  | { selectedOptionKey: string; otherText?: string }
+  | { selectedOptionKeys: string[]; otherText?: string }
+  | { npsScore: number }
+  | { freeText: string }
+  | { dateAnswer: string };
 export type Clarification =
   | { selectedOptionKey: string; freeText?: string }
   | { selectedOptionKey?: string; freeText: string };
@@ -125,4 +135,5 @@ export interface SurveyResponse extends Pick<SurveyKey, "orderId" | "surveyKey">
   status: "recorded";
   metafield: "pending" | "pending_approval" | "written" | "failed";
   followUp?: FollowUp;
+  incentive?: SurveyIncentive;
 }

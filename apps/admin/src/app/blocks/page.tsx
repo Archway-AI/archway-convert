@@ -1,7 +1,13 @@
 import { Badge, Card } from "@archwayai/ui/ui";
+import { headers } from "next/headers";
 import Link from "next/link";
-import { sample } from "../../sample";
+import { gatewayAuthorization } from "../../http";
+import { hasLiveConfigSource, loadWorkspaceProfile } from "../../plan";
+import { ReportError } from "../../report-error";
 import { Sep } from "../../sep";
+
+export const dynamic = "force-dynamic";
+
 const surfaces = {
   checkout: "Checkout",
   thank_you: "Thank you",
@@ -9,27 +15,43 @@ const surfaces = {
   cart: "Smart Cart",
   post_purchase: "Post-purchase",
 };
-export default function Blocks() {
+
+export default async function Blocks() {
+  const authorization = hasLiveConfigSource() ? gatewayAuthorization(await headers()) : null;
+  const workspace = await loadWorkspaceProfile(authorization);
+  if (workspace.source === "error") return <ReportError title="Blocks" />;
+  const { profile } = workspace;
+
   return (
     <>
-      <h1>Blocks</h1>
+      <div className="between">
+        <h1>Blocks</h1>
+        <div className="row">
+          {workspace.source === "preview" ? (
+            <Badge>Preview data</Badge>
+          ) : (
+            <Badge>Version {workspace.version}</Badge>
+          )}
+        </div>
+      </div>
       <p className="muted">Offer and content slots by surface</p>
       <div className="columns">
-        {Object.entries(surfaces).map(([key, label]) => (
-          <Card className="panel" key={key}>
-            <div className="between">
-              <h2>{label}</h2>
-              {["checkout", "thank_you", "order_status"].includes(key) && (
-                <Badge tone="accent">
-                  PCI-safe
-                  <Sep />
-                  Declarative
-                </Badge>
-              )}
-            </div>
-            {sample.blocks
-              .filter((b) => b.surface === key)
-              .map((b) => (
+        {Object.entries(surfaces).map(([key, label]) => {
+          const surfaceBlocks = profile.blocks.filter((b) => b.surface === key);
+          return (
+            <Card className="panel" key={key}>
+              <div className="between">
+                <h2>{label}</h2>
+                {["checkout", "thank_you", "order_status"].includes(key) && (
+                  <Badge tone="accent">
+                    PCI-safe
+                    <Sep />
+                    Declarative
+                  </Badge>
+                )}
+              </div>
+              {surfaceBlocks.length === 0 && <p className="muted">No blocks configured.</p>}
+              {surfaceBlocks.map((b) => (
                 <div className="entry" key={b.key}>
                   <div className="between">
                     <code>{b.blockType}</code>
@@ -46,8 +68,12 @@ export default function Blocks() {
                     b.title
                   ) : "steps" in b ? (
                     b.steps[0]?.heading
+                  ) : "tiers" in b ? (
+                    `${b.tiers.length} ${b.tiers.length === 1 ? "tier" : "tiers"}`
                   ) : "surveyKey" in b ? (
                     <Link href="/surveys">Attribution survey</Link>
+                  ) : "label" in b && b.label ? (
+                    b.label
                   ) : (
                     "No offer"
                   )}
@@ -62,8 +88,9 @@ export default function Blocks() {
                   )}
                 </div>
               ))}
-          </Card>
-        ))}
+            </Card>
+          );
+        })}
       </div>
     </>
   );

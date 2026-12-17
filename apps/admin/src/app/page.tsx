@@ -191,9 +191,9 @@ export default async function Dashboard() {
                         ["Treatment", treatment.variantKey, result.treatmentRate],
                       ] as const
                     ).map(([label, variantKey, rate]) => (
-                      <td key={label} data-label={label}>
+                      <td key={label} data-label={label} className="variant-cell">
                         <span className="rate">{rate.toFixed(1)}%</span>
-                        <code>{variantKey}</code>
+                        <code className="variant-key">{variantKey}</code>
                       </td>
                     ))}
                     <td data-label="Lift">{points(result.lift)}</td>
