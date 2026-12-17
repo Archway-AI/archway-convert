@@ -6,6 +6,7 @@ import {
   createPinnedHttpsSender,
   defaultPinnedDispatch,
   isBlockedAddress,
+  PinnedDispatchError,
   PROMO_LEAD_CONTRACT,
   PromoLeadCaptureRequestSchema,
   promoLeadsRoutes,
@@ -271,6 +272,22 @@ describe("PromoLeadCaptureRequestSchema", () => {
   });
 });
 
+async function sendWithFirstFailure(failure: () => Error, request: PinnedHttpsRequest) {
+  const tried: string[] = [];
+  const send = createPinnedHttpsSender({
+    resolveHost: async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "93.184.216.35", family: 4 },
+    ],
+    dispatch: async (req) => {
+      tried.push(req.address);
+      if (req.address === "93.184.216.34") throw failure();
+      return { status: 204 };
+    },
+  });
+  return { result: await send(request), tried };
+}
+
 describe("SSRF-guarded pinned HTTPS sender", () => {
   const request: PinnedHttpsRequest = { url: WEBHOOK_URL, headers: {}, body: "{}" };
   const privateIps = [
@@ -413,7 +430,7 @@ describe("SSRF-guarded pinned HTTPS sender", () => {
       ],
       dispatch: async (req) => {
         tried.push(req.address);
-        if (req.family === 6) throw new Error("network_error");
+        if (req.family === 6) throw new PinnedDispatchError("network_error", true);
         return { status: 204 };
       },
     });
@@ -461,6 +478,104 @@ describe("SSRF-guarded pinned HTTPS sender", () => {
     } finally {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("falls through a real pre-connect failure to the second address and reaches the real target with SNI", async () => {
+    const hellos: Buffer[] = [];
+    const sockets = new Set<Socket>();
+    const server: Server = createServer((socket) => {
+      sockets.add(socket);
+      socket.once("data", (chunk) => {
+        hellos.push(chunk);
+        socket.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("no port");
+    const tried: string[] = [];
+    try {
+      const send = createPinnedHttpsSender({
+        resolveHost: async () => [
+          { address: "93.184.216.34", family: 6 },
+          { address: "93.184.216.35", family: 4 },
+        ],
+        // Public addresses are rewritten to loopback for the real transport; #1 has a mismatched family so
+        // it fails strictly before any TCP connection exists.
+        dispatch: (req) => {
+          tried.push(req.address);
+          return defaultPinnedDispatch({
+            ...req,
+            url: new URL(`https://leads.unresolvable.invalid:${address.port}/hook`),
+            address: "127.0.0.1",
+          });
+        },
+        timeoutMs: 3_000,
+      });
+      // Second address connects, then the server drops the TLS handshake: a post-connect failure.
+      expect(await send(request)).toEqual({ ok: false, reason: "network_error" });
+      expect(tried).toEqual(["93.184.216.34", "93.184.216.35"]);
+      expect(hellos).toHaveLength(1);
+      expect(hellos[0]!.includes(Buffer.from("leads.unresolvable.invalid"))).toBe(true);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("never retries the next address after a real post-connect failure", async () => {
+    let connections = 0;
+    const sockets = new Set<Socket>();
+    const server: Server = createServer((socket) => {
+      connections++;
+      sockets.add(socket);
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("no port");
+    const tried: string[] = [];
+    try {
+      const send = createPinnedHttpsSender({
+        resolveHost: async () => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "93.184.216.35", family: 4 },
+        ],
+        dispatch: (req) => {
+          tried.push(req.address);
+          return defaultPinnedDispatch({
+            ...req,
+            url: new URL(`https://leads.unresolvable.invalid:${address.port}/hook`),
+            address: "127.0.0.1",
+          });
+        },
+        timeoutMs: 3_000,
+      });
+      expect(await send(request)).toEqual({ ok: false, reason: "network_error" });
+      expect(tried).toEqual(["93.184.216.34"]);
+      expect(connections).toBe(1);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("only retries PinnedDispatchError failures flagged retryable", async () => {
+    expect(
+      await sendWithFirstFailure(() => new PinnedDispatchError("network_error", true), request),
+    ).toEqual({
+      result: { ok: true, status: 204 },
+      tried: ["93.184.216.34", "93.184.216.35"],
+    });
+    for (const failure of [
+      () => new PinnedDispatchError("network_error", false),
+      () => new Error("network_error"),
+    ]) {
+      expect(await sendWithFirstFailure(failure, request)).toEqual({
+        result: { ok: false, reason: "network_error" },
+        tried: ["93.184.216.34"],
+      });
     }
   });
 

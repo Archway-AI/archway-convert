@@ -233,12 +233,26 @@ const defaultResolveHost: HostResolver = async (hostname) => {
 
 class DeadlineExceeded extends Error {}
 
+/**
+ * Transport failure from the pinned dispatcher. `retryable` is true ONLY when the failure happened strictly
+ * before the TCP connection was established, so no request bytes can have reached the target.
+ */
+export class PinnedDispatchError extends Error {
+  readonly retryable: boolean;
+  constructor(message: string, retryable: boolean) {
+    super(message);
+    this.name = "PinnedDispatchError";
+    this.retryable = retryable;
+  }
+}
+
 /** Real transport: `node:https` with the socket pinned to `address` while SNI and `Host` stay on the URL host. */
 export const defaultPinnedDispatch: PinnedDispatch = (request) =>
   new Promise((resolve, reject) => {
     const host = bareHostname(request.url);
     const sniHost = host.replace(/\.+$/, "");
     let timedOut = false;
+    let connected = false;
     // Defer via process.nextTick so synchronous connect(2) failures (e.g. ENETUNREACH on IPv4-only
     // containers) never throw out of tls.connect before req.on("error") is attached.
     const pinnedLookup: LookupFunction = (_hostname, options, callback) => {
@@ -269,6 +283,19 @@ export const defaultPinnedDispatch: PinnedDispatch = (request) =>
         "content-length": String(Buffer.byteLength(request.body, "utf8")),
       },
     });
+    req.on("socket", (socket) => {
+      // `connecting` is still false before tls.connect starts dialing (the pinned lookup is deferred), so
+      // only a socket that is neither pending nor connecting counts as already connected.
+      if (!socket.connecting && !socket.pending) {
+        connected = true;
+        return;
+      }
+      for (const event of ["connect", "secureConnect"] as const) {
+        socket.once(event, () => {
+          connected = true;
+        });
+      }
+    });
     req.on("response", (res) => {
       const status = res.statusCode ?? 0;
       // The body is never read: redirects are not followed and nothing upstream is echoed.
@@ -289,7 +316,7 @@ export const defaultPinnedDispatch: PinnedDispatch = (request) =>
         reject(new DeadlineExceeded("timeout"));
         return;
       }
-      reject(new Error("network_error"));
+      reject(new PinnedDispatchError("network_error", !connected));
     });
     req.end(request.body);
   });
@@ -366,7 +393,12 @@ export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}):
           ) {
             return { ok: false, reason: "timeout" };
           }
-          // Try the next pre-verified public address (e.g. IPv4 fallback when IPv6 is unreachable).
+          // Only a failure strictly before TCP connect may fall through to the next pre-verified public
+          // address (e.g. IPv4 fallback when IPv6 is unreachable). After connect the POST may have been
+          // delivered, so never retry it.
+          if (!(error instanceof PinnedDispatchError && error.retryable)) {
+            return { ok: false, reason: "network_error" };
+          }
         }
       }
       return { ok: false, reason: "network_error" };

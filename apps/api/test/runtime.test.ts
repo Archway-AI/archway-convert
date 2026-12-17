@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { signShopifyWebhook, signStorefrontSessionToken } from "../src/index.ts";
+import { createSignedStorefrontSessionResolver } from "../src/storefront-auth.ts";
 import { provisionTenant } from "@archwayai/convert-db";
 import { Secret, startRebuildCopurchaseMatrix } from "@archwayai/convert-host";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -107,6 +108,66 @@ describe("standalone runtime configuration", () => {
     expect(() =>
       parseRuntimeEnv({ ...required, CONVERT_ADMIN_TOKENS_JSON: "malformed-canary" }),
     ).toThrow(/^Invalid CONVERT_ADMIN_TOKENS_JSON$/);
+  });
+
+  describe("CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON", () => {
+    const active = "active-storefront-secret-0123456789-abcdef";
+    const previous = "previous-storefront-secret-0123456789-abc";
+    const parsePrevious = (value: string, withActive = true) =>
+      parseRuntimeEnv({
+        ...env,
+        ...(withActive ? { CONVERT_STOREFRONT_SESSION_SECRET: active } : {}),
+        CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON: value,
+      });
+    const invalid = /^Invalid CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON$/;
+
+    it("parses a valid array of strong secrets and defaults to none", () => {
+      const config = parsePrevious(JSON.stringify([previous]));
+      expect(config.storefrontSessionPreviousSecrets).toHaveLength(1);
+      expect(config.storefrontSessionPreviousSecrets?.[0]).toBeInstanceOf(Secret);
+      expect(parseRuntimeEnv(env).storefrontSessionPreviousSecrets).toBeUndefined();
+    });
+
+    it("rejects malformed JSON, non-arrays, non-string elements and short secrets without echoing input", () => {
+      for (const value of [
+        "{not-json-canary",
+        JSON.stringify({ secrets: [previous] }),
+        JSON.stringify(previous),
+        JSON.stringify([]),
+        JSON.stringify([previous, 42]),
+        JSON.stringify([null]),
+        JSON.stringify(["short-canary-12"]),
+        JSON.stringify([previous, "x".repeat(15)]),
+      ]) {
+        const parse = () => parsePrevious(value);
+        expect(parse, value).toThrow(invalid);
+        expect(parse).not.toThrow(/canary/);
+      }
+    });
+
+    it("requires the active storefront session secret", () => {
+      expect(() => parsePrevious(JSON.stringify([previous]), false)).toThrow(
+        /requires CONVERT_STOREFRONT_SESSION_SECRET/,
+      );
+    });
+
+    it("accepts tokens signed by the active and previous secrets and rejects unknown ones", () => {
+      const config = parsePrevious(JSON.stringify([previous]));
+      const resolve = createSignedStorefrontSessionResolver({
+        secret: config.storefrontSessionSecret!,
+        previousSecrets: config.storefrontSessionPreviousSecrets,
+      });
+      const tenantId = randomUUID();
+      const request = (secretValue: string) =>
+        new Request("https://convert.test/v1/promos/leads", {
+          headers: {
+            authorization: `Bearer ${signStorefrontSessionToken(new Secret(secretValue), { tenantId })}`,
+          },
+        });
+      expect(resolve(request(active))).toEqual({ tenantId });
+      expect(resolve(request(previous))).toEqual({ tenantId });
+      expect(resolve(request("unknown-storefront-secret-0123456789-xyz"))).toBeNull();
+    });
   });
 
   it.each([
