@@ -69,7 +69,11 @@ export function offersRoutes(deps: ApiDeps) {
       { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
     );
     if (!snapshot) return c.json({ error: "ruleset_not_found" }, 404);
-    const { candidates: ranked, matchedRuleIds } = evaluateRuleset(snapshot.ruleset, {
+    const {
+      candidates: ranked,
+      matchedRuleIds,
+      copyOverride,
+    } = evaluateRuleset(snapshot.ruleset, {
       ...context,
       nowIso: (deps.now?.() ?? new Date()).toISOString(),
       copurchaseEdges: snapshot.edges,
@@ -84,7 +88,12 @@ export function offersRoutes(deps: ApiDeps) {
       );
       return resolved ? [{ ...candidate, ...resolved }] : [];
     });
-    return c.json({ rulesetId, candidates, matchedRuleIds });
+    return c.json({
+      rulesetId,
+      candidates,
+      matchedRuleIds,
+      ...(copyOverride ? { copyOverride } : {}),
+    });
   });
   return app;
 }

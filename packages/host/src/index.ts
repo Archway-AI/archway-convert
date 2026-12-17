@@ -50,12 +50,16 @@ export {
   type OrdersCreateTopicDeps,
 } from "./orders-consumer.ts";
 export {
+  BackfillSurveyMetafieldsInputSchema,
   CONVERT_WORKFLOW_NAMES,
   ensureWorkflowSchema,
   registerConvertWorkflows,
+  startBackfillSurveyOrderMetafields,
   startExportSurveyResponses,
   startRebuildCopurchaseMatrix,
   startRollupExperimentLiftDaily,
+  type BackfillSurveyMetafieldsInput,
+  type BackfillSurveyMetafieldsResult,
   type ConvertWorkflowDeps,
   type ExportSurveyResponsesInput,
   type RebuildCopurchaseMatrixInput,

@@ -1,4 +1,10 @@
-import { AttributeBindingSchema, FlowBindingsSchema } from "@archwayai/convert-config";
+import {
+  AttributeBindingSchema,
+  CopyOverrideSchema,
+  FlowBindingsSchema,
+  EvaluationMetadataSchema,
+  ProductSignalFields,
+} from "@archwayai/convert-config";
 import { isValidUuid } from "@archwayai/convert-db";
 import { normalizeOrderId } from "@archwayai/convert-host";
 import { z } from "zod";
@@ -36,6 +42,7 @@ const LineAttributeSchema = z
 
 const CartLineSchema = z
   .object({
+    ...ProductSignalFields,
     lineId: IdSchema,
     productId: IdSchema,
     variantId: IdSchema,
@@ -52,6 +59,7 @@ export const RenderRequestSchema = z
   .object({
     tenantId: TenantIdSchema,
     slot: SlotSchema,
+    metadata: EvaluationMetadataSchema.optional(),
     cartToken: IdSchema,
     clientId: IdSchema.optional(),
     orderId: OrderIdSchema.optional(),
@@ -217,6 +225,7 @@ export const UpsellOfferSchema = z
     priceCents: z.number().int().min(0).optional(),
     currencyCode: z.string().optional(),
     badge: z.string().optional(),
+    copyOverride: CopyOverrideSchema.optional(),
     discountPercent: z.number().min(0).max(100).optional(),
     upgradeFromVariantId: z.string().optional(),
     priceDeltaCents: z.number().int().optional(),
@@ -232,6 +241,9 @@ export const CheckoutBlockSchema = z.discriminatedUnion("type", [
       type: z.literal("upsell_offer"),
       blockKey: z.string(),
       heading: z.string(),
+      subheading: z.string().optional(),
+      badge: z.string().optional(),
+      copyOverride: CopyOverrideSchema.optional(),
       ctaLabel: z.string(),
       flowBindings: FlowBindingsSchema.optional(),
       offers: z.array(UpsellOfferSchema).min(1).max(MAX_UPSELL_OFFERS),
@@ -389,6 +401,7 @@ export const EvaluationContextSchema = z.strictObject({
   appliedDiscountCodes: RenderRequestSchema.shape.appliedDiscountCodes,
   customer: RenderRequestSchema.shape.customer,
   countryCode: RenderRequestSchema.shape.countryCode.optional(),
+  metadata: RenderRequestSchema.shape.metadata,
   utm: RenderRequestSchema.shape.utm,
   catalog: z
     .array(
@@ -398,6 +411,7 @@ export const EvaluationContextSchema = z.strictObject({
         priceCents: z.int().nonnegative(),
         collectionIds: z.array(IdSchema).max(100),
         available: z.boolean(),
+        ...ProductSignalFields,
         bestsellerRank: z.int().nonnegative().optional(),
         manualOrder: z.int().nonnegative().optional(),
       }),

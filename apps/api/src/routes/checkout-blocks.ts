@@ -14,6 +14,7 @@ import {
   evaluateRuleset,
   type BucketAssignment,
   type CopurchaseEdge,
+  type CopyOverride,
   type EvaluationContext,
   type RankedCandidate,
   type Ruleset,
@@ -141,6 +142,7 @@ interface UpsellPlan {
   readonly block: UpsellBlock;
   readonly tag: ExperimentTag | undefined;
   readonly pool: readonly BoundCandidate[];
+  readonly copyOverride: CopyOverride | undefined;
 }
 
 type Planned = { readonly kind: "ready"; readonly block: CheckoutBlock } | UpsellPlan;
@@ -369,12 +371,15 @@ function candidatePool(
   context: EvaluationContext,
   inCart: ReadonlySet<string>,
   triggerLineId: string | undefined,
-): BoundCandidate[] {
+): Pick<UpsellPlan, "pool" | "copyOverride"> {
+  let copyOverride: CopyOverride | undefined;
   let ranked: readonly RankedCandidate[];
   const ruleset =
     block.rulesetKey === undefined ? undefined : snapshot.rulesets.get(block.rulesetKey);
   if (block.rulesetKey !== undefined) {
-    ranked = ruleset ? evaluateRuleset(ruleset, context).candidates : [];
+    const evaluation = ruleset && evaluateRuleset(ruleset, context);
+    ranked = evaluation?.candidates ?? [];
+    copyOverride = evaluation?.copyOverride;
   } else {
     ranked = (block.variantIds ?? []).map((variantId, i) => ({
       variantId,
@@ -400,7 +405,7 @@ function candidatePool(
     pool.push({ ...candidate, ...resolved, attributeBinding: resolved.attributeBinding });
     if (pool.length === CANDIDATE_POOL_SIZE) break;
   }
-  return pool;
+  return { pool, copyOverride };
 }
 
 const ascii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -450,6 +455,7 @@ function plan(
 ): Planned[] {
   const context: EvaluationContext = {
     nowIso,
+    metadata: req.metadata,
     cartAttributes: req.cartAttributes,
     appliedDiscountCodes: req.appliedDiscountCodes,
     cart: {
@@ -477,7 +483,7 @@ function plan(
           kind: "upsell",
           block,
           tag: view.tag,
-          pool: candidatePool(block, snapshot, context, inCart, req.triggerLineId),
+          ...candidatePool(block, snapshot, context, inCart, req.triggerLineId),
         });
         break;
       case "survey_card": {
@@ -567,6 +573,7 @@ function upsellBlock(
               currencyCode: variant.currencyCode,
             }
           : {}),
+        ...(candidate.copyOverride ? { copyOverride: candidate.copyOverride } : {}),
         ...(candidate.badge !== undefined ? { badge: candidate.badge } : {}),
         ...(candidate.discountPercent !== undefined
           ? { discountPercent: candidate.discountPercent }
@@ -590,8 +597,11 @@ function upsellBlock(
   return {
     type: "upsell_offer",
     blockKey: block.key,
-    heading: block.heading,
-    ctaLabel: block.ctaLabel,
+    heading: upsell.copyOverride?.heading ?? block.heading,
+    ctaLabel: upsell.copyOverride?.ctaLabel ?? block.ctaLabel,
+    ...(upsell.copyOverride ? { copyOverride: upsell.copyOverride } : {}),
+    ...(upsell.copyOverride?.subheading ? { subheading: upsell.copyOverride.subheading } : {}),
+    ...(upsell.copyOverride?.badge ? { badge: upsell.copyOverride.badge } : {}),
     offers,
     ...(block.flowBindings && { flowBindings: block.flowBindings }),
     ...(upsell.tag ? { experiment: upsell.tag } : {}),

@@ -1,3 +1,4 @@
+import { scanForSecretsOrPii } from "@archwayai/convert-config";
 import { isValidUuid, withTenantTransaction } from "@archwayai/convert-db";
 import {
   WORKFLOW_KIT_MIGRATION_SQL,
@@ -9,11 +10,13 @@ import {
 import type pg from "pg";
 import { z } from "zod";
 import { rebuildCopurchaseMatrix } from "./copurchase.ts";
+import type { ConvertHostPort, MetafieldWriteOutcome } from "./host-port.ts";
 import { refreshExperimentLift } from "./lift.ts";
 
 export const CONVERT_WORKFLOW_NAMES = {
   rebuildCopurchaseMatrix: "rebuild_copurchase_matrix",
   rollupExperimentLiftDaily: "rollup_experiment_lift_daily",
+  backfillSurveyOrderMetafields: "backfill_survey_order_metafields",
   exportSurveyResponses: "export_survey_responses",
 } as const;
 
@@ -31,6 +34,34 @@ const LiftInputSchema = z.object({ tenantId: TenantIdSchema, rollupDate: IsoDate
 const ExportInputSchema = z
   .object({ tenantId: TenantIdSchema, surveyKey: KeySchema, exportId: KeySchema })
   .strict();
+
+export const BackfillSurveyMetafieldsInputSchema = z
+  .strictObject({
+    tenantId: TenantIdSchema,
+    runKey: KeySchema,
+    surveyKey: KeySchema.optional(),
+    sinceIso: z.iso.datetime({ offset: true }).optional(),
+    untilIso: z.iso.datetime({ offset: true }).optional(),
+    limit: z.int().min(1).max(500).default(100),
+    dryRun: z.boolean().default(false),
+    stalePendingMinutes: z.int().min(1).max(1440).default(15),
+  })
+  .refine(
+    ({ sinceIso, untilIso }) =>
+      !sinceIso || !untilIso || Date.parse(sinceIso) <= Date.parse(untilIso),
+    { path: ["untilIso"], message: "untilIso must not precede sinceIso" },
+  );
+
+export type BackfillSurveyMetafieldsInput = z.input<typeof BackfillSurveyMetafieldsInputSchema>;
+export interface BackfillSurveyMetafieldsResult {
+  readonly dryRun: boolean;
+  readonly scanned: number;
+  readonly claimed: number;
+  readonly written: number;
+  readonly pendingApproval: number;
+  readonly failed: number;
+  readonly skipped: number;
+}
 
 export type RebuildCopurchaseMatrixInput = z.infer<typeof RebuildInputSchema>;
 export type RollupExperimentLiftDailyInput = z.infer<typeof LiftInputSchema>;
@@ -54,6 +85,7 @@ export type SurveyExportSink = (input: {
 
 export interface ConvertWorkflowDeps {
   readonly pool: pg.Pool;
+  readonly hostPort?: ConvertHostPort | undefined;
   readonly surveyExportSink: SurveyExportSink;
 }
 
@@ -83,6 +115,133 @@ function parseTenantInput<T extends { readonly tenantId: string }>(
     throw new Error("Invalid workflow input: tenantId does not match the run's workspace");
   }
   return parsed;
+}
+
+interface SurveyClaim {
+  order_id: string;
+  metafield_namespace: string;
+  metafield_key: string;
+  selected_option_key: string;
+  claimed_at: string;
+}
+
+async function writeSurveyMetafield(
+  host: ConvertHostPort,
+  tenantId: string,
+  claim: SurveyClaim,
+): Promise<MetafieldWriteOutcome> {
+  const value = claim.selected_option_key;
+  if (!KeySchema.safeParse(value).success || scanForSecretsOrPii(value).length > 0) {
+    return { status: "failed", reason: "refused" };
+  }
+  try {
+    return await host.writeOrderMetafield({
+      tenantId,
+      orderId: claim.order_id,
+      namespace: claim.metafield_namespace,
+      key: claim.metafield_key,
+      value,
+      type: "single_line_text_field",
+    });
+  } catch {
+    return { status: "failed", reason: "network_error" };
+  }
+}
+
+const ELIGIBLE_SURVEY_RESPONSES = `
+  from convert.survey_responses r
+  join convert.survey_questions q on q.tenant_id = r.tenant_id and q.key = r.survey_key
+  where r.tenant_id = $1
+    and (r.metafield_status = 'failed' or (
+      r.metafield_status = 'pending'
+      and r.submitted_at <= now() - make_interval(mins => $2)
+      and (r.metafield_claimed_at is null or r.metafield_claimed_at <= now() - make_interval(mins => $2))
+    ))
+    and q.metafield_namespace is not null and q.metafield_key is not null
+    and ($3::text is null or r.survey_key = $3)
+    and ($4::timestamptz is null or r.submitted_at >= $4)
+    and ($5::timestamptz is null or r.submitted_at <= $5)`;
+
+async function backfillSurveyMetafields(
+  { pool, hostPort }: ConvertWorkflowDeps,
+  {
+    tenantId,
+    surveyKey,
+    sinceIso,
+    untilIso,
+    limit,
+    dryRun,
+    stalePendingMinutes,
+  }: z.output<typeof BackfillSurveyMetafieldsInputSchema>,
+): Promise<BackfillSurveyMetafieldsResult> {
+  const filters = [tenantId, stalePendingMinutes, surveyKey, sinceIso, untilIso];
+  const candidates = await withTenantTransaction(
+    pool,
+    tenantId,
+    (client) =>
+      client.query<{ response_id: string }>(
+        `select r.response_id ${ELIGIBLE_SURVEY_RESPONSES}
+       order by r.submitted_at asc, r.order_id asc, r.response_id asc limit $6`,
+        [...filters, limit],
+      ),
+    { readOnly: true },
+  );
+  const counts = {
+    dryRun,
+    scanned: candidates.rows.length,
+    claimed: 0,
+    written: 0,
+    pendingApproval: 0,
+    failed: 0,
+    skipped: 0,
+  };
+  if (dryRun) return counts;
+  if (!hostPort) throw new Error("Live survey metafield backfill requires hostPort");
+
+  for (const { response_id: id } of candidates.rows) {
+    // Take one lease at a time so waiting on another host call cannot age this claim.
+    const claim = await withTenantTransaction(pool, tenantId, async (client) => {
+      const result = await client.query<SurveyClaim>(
+        `with candidate as (
+           select r.response_id, q.metafield_namespace, q.metafield_key
+           ${ELIGIBLE_SURVEY_RESPONSES}
+             and r.response_id = $6 for update of r skip locked
+         )
+         update convert.survey_responses r
+         set metafield_status = 'pending', metafield_claimed_at = now()
+         from candidate c where r.tenant_id = $1 and r.response_id = c.response_id
+         returning r.order_id, r.selected_option_key, c.metafield_namespace, c.metafield_key,
+                   r.metafield_claimed_at::text as claimed_at`,
+        [...filters, id],
+      );
+      return result.rows[0];
+    });
+    if (!claim) {
+      counts.skipped++;
+      continue;
+    }
+    counts.claimed++;
+    const outcome = await writeSurveyMetafield(hostPort, tenantId, claim);
+    const saved = await withTenantTransaction(pool, tenantId, (client) =>
+      client.query(
+        `update convert.survey_responses
+         set metafield_status = $4, approval_request_id = $5, metafield_claimed_at = null,
+             metafield_written_at = case when $4 = 'written' then now() else null end
+         where tenant_id = $1 and response_id = $2
+           and metafield_status = 'pending' and metafield_claimed_at = $3`,
+        [
+          tenantId,
+          id,
+          claim.claimed_at,
+          outcome.status,
+          outcome.status === "pending_approval" ? outcome.requestId : null,
+        ],
+      ),
+    );
+    if (!saved.rowCount) counts.skipped++;
+    else counts[outcome.status === "pending_approval" ? "pendingApproval" : outcome.status]++;
+  }
+  return counts;
 }
 
 export function registerConvertWorkflows(
@@ -120,6 +279,11 @@ export function registerConvertWorkflows(
       }),
     );
     return { experimentDays };
+  });
+
+  runner.register(CONVERT_WORKFLOW_NAMES.backfillSurveyOrderMetafields, async (raw, ctx) => {
+    const input = parseTenantInput(BackfillSurveyMetafieldsInputSchema, raw, ctx);
+    return ctx.step("backfill", () => backfillSurveyMetafields(deps, input), { sideEffect: true });
   });
 
   runner.register(CONVERT_WORKFLOW_NAMES.exportSurveyResponses, async (raw, ctx) => {
@@ -197,6 +361,19 @@ export async function startExportSurveyResponses(
     workspaceId: parsed.tenantId,
     workflowName: CONVERT_WORKFLOW_NAMES.exportSurveyResponses,
     idempotencyKey: `${CONVERT_WORKFLOW_NAMES.exportSurveyResponses}:${parsed.exportId}`,
+    input: parsed,
+  });
+}
+
+export async function startBackfillSurveyOrderMetafields(
+  port: WorkflowPort,
+  input: BackfillSurveyMetafieldsInput,
+): Promise<StartWorkflowResult> {
+  const parsed = parseInput(BackfillSurveyMetafieldsInputSchema, input);
+  return port.start({
+    workspaceId: parsed.tenantId,
+    workflowName: CONVERT_WORKFLOW_NAMES.backfillSurveyOrderMetafields,
+    idempotencyKey: `${CONVERT_WORKFLOW_NAMES.backfillSurveyOrderMetafields}:${parsed.runKey}`,
     input: parsed,
   });
 }

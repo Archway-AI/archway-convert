@@ -1,9 +1,12 @@
+import { loadConvertKernelWasm } from "@archwayai/convert-rules-engine";
+import { promotionPlan } from "./experiment-planning.ts";
 import type pg from "pg";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import { canonicalizeProfile, computeProfileDigest } from "./canonical.ts";
 import { planProfileDiff, type ProfileDiffPlan } from "./diff.ts";
 import {
   parseConvertProfile,
+  PromoPlacementSchema,
   scanForSecretsOrPii,
   SCHEMA_VERSION,
   type ConvertProfile,
@@ -189,10 +192,18 @@ export async function readCurrentStateInTx(
      order by surface asc, slot asc, display_order asc, key asc`,
     [tenantId],
   );
+  type Promo = NonNullable<ConvertProfile["promoPlacements"]>[number];
+  const promos = await client.query<
+    Pick<Promo, "key" | "kind" | "enabled"> & { config_json: Promo }
+  >(
+    "select key,kind,enabled,config_json from convert.promo_placements where tenant_id=$1 order by key",
+    [tenantId],
+  );
   const surveysRes = await client.query<{
     key: string;
     slot: "thank_you_after_details" | "order_status_after_details";
     prompt: string;
+    incentive_json: ProfileSurvey["incentive"] | null;
     question_type: NonNullable<ProfileSurvey["questionType"]>;
     target_product_ids: string[];
     target_countries: string[];
@@ -208,7 +219,7 @@ export async function readCurrentStateInTx(
     metafield_key: string;
     enabled: boolean;
   }>(
-    `select key, slot, prompt, question_type, target_product_ids, target_countries, max_selections,
+    `select key, slot, prompt, incentive_json, question_type, target_product_ids, target_countries, max_selections,
             options_json, follow_up_json, exclude_order_tags, randomize_options, allow_other, other_label,
             skip_returning_customers, metafield_namespace, metafield_key, enabled
      from convert.survey_questions
@@ -281,6 +292,7 @@ export async function readCurrentStateInTx(
     key: row.key,
     slot: row.slot,
     prompt: row.prompt,
+    ...(row.incentive_json ? { incentive: row.incentive_json } : {}),
     questionType: row.question_type,
     targetProductIds: row.target_product_ids,
     targetCountries: row.target_countries,
@@ -329,6 +341,12 @@ export async function readCurrentStateInTx(
     rulesets,
     blocks,
     surveys,
+    promoPlacements: promos.rows.map(({ config_json, ...columns }) =>
+      PromoPlacementSchema.parse({
+        ...config_json,
+        ...columns,
+      }),
+    ),
     experiments,
     landingPages,
   });
@@ -483,6 +501,21 @@ async function reconcileTenantProfileInTx(
     );
   }
 
+  const promos = profile.promoPlacements ?? [];
+  await client.query(
+    "delete from convert.promo_placements where tenant_id=$1 and not (key=any($2::text[]))",
+    [tenantId, promos.map((p) => p.key)],
+  );
+  for (const promo of promos) {
+    await client.query(
+      `insert into convert.promo_placements (tenant_id,key,kind,enabled,config_json)
+      values ($1,$2,$3,$4,$5::jsonb)
+      on conflict (tenant_id,key) do update set kind=excluded.kind,enabled=excluded.enabled,
+      config_json=excluded.config_json,updated_at=now()`,
+      [tenantId, promo.key, promo.kind, promo.enabled, JSON.stringify(promo)],
+    );
+  }
+
   // 4. Surveys (historical survey_responses survive via ON DELETE SET NULL (survey_id))
   const surveyKeys = profile.surveys.map((s) => s.key);
   await client.query(
@@ -494,12 +527,12 @@ async function reconcileTenantProfileInTx(
       `insert into convert.survey_questions
         (tenant_id, key, slot, prompt, options_json, randomize_options, allow_other, other_label,
          skip_returning_customers, metafield_namespace, metafield_key, enabled, follow_up_json, exclude_order_tags,
-         question_type, target_product_ids, target_countries, max_selections)
+         question_type, target_product_ids, target_countries, max_selections,incentive_json)
        values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::text[],
-               $15, $16::text[], $17::text[], $18)
+               $15, $16::text[], $17::text[], $18,$19::jsonb)
        on conflict (tenant_id, key) do update set
          slot = excluded.slot,
-         prompt = excluded.prompt,
+         prompt = excluded.prompt,incentive_json=excluded.incentive_json,
          question_type = excluded.question_type,
          target_product_ids = excluded.target_product_ids,
          target_countries = excluded.target_countries,
@@ -534,6 +567,7 @@ async function reconcileTenantProfileInTx(
         survey.targetProductIds ?? [],
         survey.targetCountries ?? [],
         survey.maxSelections ?? null,
+        survey.incentive ? JSON.stringify(survey.incentive) : null,
       ],
     );
   }
@@ -645,15 +679,7 @@ export async function applyProfile(
     throw new ConfigValidationError(parsed.errors);
   }
 
-  const actor = options.actor.trim();
-  if (!actor || actor.length > 128) {
-    throw new ConfigValidationError(["actor must be a non-empty string of at most 128 characters"]);
-  }
-  const actorSecurityIssues = scanForSecretsOrPii(actor, "$.actor");
-  if (actorSecurityIssues.length > 0) {
-    throw new ConfigValidationError(actorSecurityIssues);
-  }
-
+  const actor = validateActor(options.actor);
   const dryRun = options.dryRun ?? false;
   if (
     !dryRun &&
@@ -679,29 +705,7 @@ export async function applyProfile(
         digest: currentDigest,
       } = await readCurrentStateInTx(client, tenantId, !dryRun);
 
-      if (
-        options.expectedVersion !== undefined &&
-        tenant.config_version !== options.expectedVersion
-      ) {
-        throw new ConfigConflictError({
-          message: `Optimistic concurrency conflict: expected version ${options.expectedVersion}, found ${tenant.config_version}`,
-          expectedVersion: options.expectedVersion,
-          actualVersion: tenant.config_version,
-          expectedDigest: options.expectedDigest,
-          actualDigest: currentDigest,
-        });
-      }
-
-      if (options.expectedDigest !== undefined && currentDigest !== options.expectedDigest) {
-        throw new ConfigConflictError({
-          message: `Optimistic concurrency conflict: expected digest ${options.expectedDigest}, found ${currentDigest}`,
-          expectedVersion: options.expectedVersion,
-          actualVersion: tenant.config_version,
-          expectedDigest: options.expectedDigest,
-          actualDigest: currentDigest,
-        });
-      }
-
+      checkPreconditions(tenant, currentDigest, options);
       const plan = planProfileDiff(currentProfile, canonicalDesired);
 
       if (dryRun) {
@@ -728,44 +732,14 @@ export async function applyProfile(
         };
       }
 
-      await reconcileTenantProfileInTx(client, tenantId, canonicalDesired);
-
-      const nextVersion = tenant.config_version + 1;
-      await client.query(
-        `update convert.tenants
-         set host = $2,
-             deployment = $3,
-             shop_id = $4,
-             client_id = $5,
-             config_version = $6,
-             config_digest = $7,
-             updated_at = now()
-         where tenant_id = $1`,
-        [
-          tenantId,
-          canonicalDesired.host.adapter,
-          canonicalDesired.host.deployment,
-          canonicalDesired.host.shopId ?? null,
-          canonicalDesired.host.clientId ?? null,
-          nextVersion,
-          desiredDigest,
-        ],
+      const nextVersion = await commitProfile(
+        client,
+        tenant,
+        canonicalDesired,
+        desiredDigest,
+        actor,
+        plan,
       );
-
-      await client.query(
-        `insert into convert.config_audit_log
-          (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
-         values ($1, $2, $3, $4, $5, $6::jsonb)`,
-        [
-          tenantId,
-          tenant.config_version,
-          nextVersion,
-          desiredDigest,
-          actor,
-          JSON.stringify(plan.summary),
-        ],
-      );
-
       return {
         tenantId: tenant.tenant_id,
         applied: true,
@@ -780,5 +754,176 @@ export async function applyProfile(
       ...(dryRun ? { isolationLevel: "repeatable read" as const, readOnly: true } : {}),
       ...(options.switchRole === undefined ? {} : { switchRole: options.switchRole }),
     },
+  );
+}
+
+function validateActor(raw: string) {
+  const actor = typeof raw === "string" ? raw.trim() : "";
+  if (!actor || actor.length > 128) {
+    throw new ConfigValidationError(["actor must be a non-empty string of at most 128 characters"]);
+  }
+  const actorSecurityIssues = scanForSecretsOrPii(actor, "$.actor");
+  if (actorSecurityIssues.length > 0) {
+    throw new ConfigValidationError(actorSecurityIssues);
+  }
+
+  return actor;
+}
+
+type Preconditions = Pick<ApplyProfileOptions, "expectedVersion" | "expectedDigest">;
+function checkPreconditions(tenant: TenantRow, currentDigest: string, options: Preconditions) {
+  if (options.expectedVersion !== undefined && tenant.config_version !== options.expectedVersion) {
+    throw new ConfigConflictError({
+      message: `Optimistic concurrency conflict: expected version ${options.expectedVersion}, found ${tenant.config_version}`,
+      expectedVersion: options.expectedVersion,
+      actualVersion: tenant.config_version,
+      expectedDigest: options.expectedDigest,
+      actualDigest: currentDigest,
+    });
+  }
+
+  if (options.expectedDigest !== undefined && currentDigest !== options.expectedDigest) {
+    throw new ConfigConflictError({
+      message: `Optimistic concurrency conflict: expected digest ${options.expectedDigest}, found ${currentDigest}`,
+      expectedVersion: options.expectedVersion,
+      actualVersion: tenant.config_version,
+      expectedDigest: options.expectedDigest,
+      actualDigest: currentDigest,
+    });
+  }
+}
+
+async function commitProfile(
+  client: DbClient,
+  tenant: TenantRow,
+  canonicalDesired: ConvertProfile,
+  desiredDigest: string,
+  actor: string,
+  plan: ProfileDiffPlan,
+) {
+  const tenantId = tenant.tenant_id;
+  await reconcileTenantProfileInTx(client, tenantId, canonicalDesired);
+
+  const nextVersion = tenant.config_version + 1;
+  await client.query(
+    `update convert.tenants
+         set host = $2,
+             deployment = $3,
+             shop_id = $4,
+             client_id = $5,
+             config_version = $6,
+             config_digest = $7,
+             updated_at = now()
+         where tenant_id = $1`,
+    [
+      tenantId,
+      canonicalDesired.host.adapter,
+      canonicalDesired.host.deployment,
+      canonicalDesired.host.shopId ?? null,
+      canonicalDesired.host.clientId ?? null,
+      nextVersion,
+      desiredDigest,
+    ],
+  );
+
+  await client.query(
+    `insert into convert.config_audit_log
+          (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
+         values ($1, $2, $3, $4, $5, $6::jsonb)`,
+    [
+      tenantId,
+      tenant.config_version,
+      nextVersion,
+      desiredDigest,
+      actor,
+      JSON.stringify(plan.summary),
+    ],
+  );
+
+  return nextVersion;
+}
+
+export interface PromoteExperimentWinnerOptions extends Preconditions, ServiceTxOptions {
+  readonly actor: string;
+  readonly experimentKey: string;
+  readonly winnerVariantKey: string;
+}
+
+export class ExperimentNotFoundError extends Error {
+  constructor() {
+    super("Experiment not found");
+    this.name = "ExperimentNotFoundError";
+  }
+}
+
+type Treatment = NonNullable<Awaited<ReturnType<typeof promotionPlan>>>["treatments"][number];
+export class PromotionGuardrailError extends Error {
+  readonly guardrailReasons: readonly string[];
+  readonly srmWarning: boolean;
+  readonly srmPValue: number | null;
+  readonly bayesianWinProbability: number;
+  constructor(treatment: Treatment) {
+    super("Experiment promotion guardrails not met");
+    this.name = "PromotionGuardrailError";
+    this.guardrailReasons = treatment.guardrailReasons;
+    this.srmWarning = treatment.srmWarning;
+    this.srmPValue = treatment.srmPValue;
+    this.bayesianWinProbability = treatment.bayesianWinProbability;
+  }
+}
+
+export async function promoteExperimentWinner(
+  pool: pg.Pool,
+  tenantId: string,
+  options: PromoteExperimentWinnerOptions,
+) {
+  const actor = validateActor(options.actor);
+  const { experimentKey, winnerVariantKey } = options;
+  if (options.expectedVersion === undefined && options.expectedDigest === undefined) {
+    throw new ConfigValidationError(["Promotion requires expectedVersion or expectedDigest"]);
+  }
+  return withTenantTransaction(
+    pool,
+    tenantId,
+    async (client) => {
+      const { tenant, profile, digest } = await readCurrentStateInTx(client, tenantId, true);
+      checkPreconditions(tenant, digest, options);
+      const experiment = profile.experiments.find((e) => e.key === experimentKey);
+      if (!experiment) throw new ExperimentNotFoundError();
+      const result = { tenantId, experimentKey, winnerVariantKey };
+      if (experiment.status === "concluded") {
+        if (experiment.winnerVariantKey !== winnerVariantKey)
+          throw new ConfigConflictError({
+            message: "Experiment already concluded with a different winner",
+            actualVersion: tenant.config_version,
+            actualDigest: digest,
+            expectedDigest: options.expectedDigest,
+            expectedVersion: options.expectedVersion,
+          });
+        return { ...result, promoted: false, noOp: true, version: tenant.config_version, digest };
+      }
+      if (experiment.status !== "running" && experiment.status !== "paused")
+        throw new ConfigValidationError(["Only running or paused experiments can be promoted"]);
+      const kernel = await loadConvertKernelWasm(undefined, "wasm");
+      const plan = await promotionPlan(client, kernel, tenantId, experimentKey);
+      if (!plan) throw new ExperimentNotFoundError();
+      const treatment = plan.treatments.find((t) => t.treatmentVariantKey === winnerVariantKey);
+      if (!treatment)
+        throw new ConfigValidationError(["winnerVariantKey must identify a treatment"]);
+      if (!treatment.guardrailsPassed || treatment.srmWarning)
+        throw new PromotionGuardrailError(treatment);
+      const desired = canonicalizeProfile({
+        ...profile,
+        experiments: profile.experiments.map((e) =>
+          e === experiment ? { ...e, status: "concluded", winnerVariantKey } : e,
+        ),
+      });
+      const diff = planProfileDiff(profile, desired);
+      if (!diff.valid) throw new ConfigValidationError(diff.validationErrors);
+      const nextDigest = computeProfileDigest(desired);
+      const version = await commitProfile(client, tenant, desired, nextDigest, actor, diff);
+      return { ...result, promoted: true, noOp: false, version, digest: nextDigest };
+    },
+    options.switchRole === undefined ? {} : { switchRole: options.switchRole },
   );
 }

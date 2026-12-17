@@ -1,4 +1,8 @@
-import { scanForSecretsOrPii, type ProfileSurvey } from "@archwayai/convert-config";
+import {
+  scanForSecretsOrPii,
+  SurveyIncentiveSchema,
+  type ProfileSurvey,
+} from "@archwayai/convert-config";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import {
   createConvertEvent,
@@ -96,11 +100,17 @@ export async function recordImpressionsBatch(
 
 /**
  * Metafield delivery state of one stored answer. `pending` is claimed by an in-flight write; `pending_approval` waits
- * on a Commerce approver. Neither is ever re-sent: only `failed` retries.
+ * on a Commerce approver. Resubmission retries only `failed`. The backfill can recover stale `pending` claims.
  */
 type MetafieldStatus = "pending" | "pending_approval" | "written" | "failed";
 
+function publicIncentive(value: unknown): ProfileSurvey["incentive"] {
+  const parsed = SurveyIncentiveSchema.safeParse(value);
+  return parsed.success && scanForSecretsOrPii(parsed.data).length === 0 ? parsed.data : undefined;
+}
+
 interface StoredResponse {
+  readonly incentive_json: unknown;
   readonly follow_up_json: FollowUp[] | null;
   readonly follow_up_option_key: string | null;
   readonly follow_up_text: string | null;
@@ -127,13 +137,16 @@ type Claim =
   | { readonly kind: "invalid_option" }
   | {
       readonly kind: "settled";
+      readonly incentive: ProfileSurvey["incentive"];
       readonly followUp?: FollowUp | undefined;
       readonly metafield: MetafieldStatus;
       readonly approvalRequestId: string | null;
     }
   | {
       readonly kind: "write";
+      readonly incentive: ProfileSurvey["incentive"];
       readonly followUp?: FollowUp | undefined;
+      readonly claimedAt: string | null;
       readonly alreadySubmitted: boolean;
       readonly target: MetafieldTarget;
       /** Set only on the first answer for the order: the one that emits `survey_submitted`. */
@@ -185,7 +198,7 @@ async function lockStoredResponse(
     `select r.selected_option_key, r.selected_option_keys, r.metafield_status, r.approval_request_id,
             r.follow_up_option_key, r.follow_up_text, r.follow_up_submitted_at,
             r.follow_up_metafield_status, r.follow_up_approval_request_id,
-            q.follow_up_json, q.metafield_namespace, q.metafield_key
+            q.incentive_json, q.follow_up_json, q.metafield_namespace, q.metafield_key
      from convert.survey_responses r
      left join convert.survey_questions q on q.tenant_id = r.tenant_id and q.key = r.survey_key
      where r.tenant_id = $1 and r.survey_key = $2 and r.order_id = $3
@@ -216,18 +229,22 @@ async function resubmission(
   ) {
     return {
       kind: "settled",
+      incentive: publicIncentive(stored.incentive_json),
       followUp,
       metafield: stored.metafield_status,
       approvalRequestId: stored.approval_request_id,
     };
   }
-  await client.query(
-    `update convert.survey_responses set metafield_status = 'pending'
-     where tenant_id = $1 and survey_key = $2 and order_id = $3`,
+  const retry = await client.query<{ claimed_at: string }>(
+    `update convert.survey_responses set metafield_status = 'pending', metafield_claimed_at = now()
+     where tenant_id = $1 and survey_key = $2 and order_id = $3
+     returning metafield_claimed_at::text as claimed_at`,
     [req.tenantId, req.surveyKey, req.orderId],
   );
   return {
     kind: "write",
+    claimedAt: retry.rows[0]!.claimed_at,
+    incentive: publicIncentive(stored.incentive_json),
     alreadySubmitted: true,
     followUp,
     target: {
@@ -239,6 +256,7 @@ async function resubmission(
 }
 
 interface SurveyQuestion {
+  incentive_json: unknown;
   survey_id: string;
   question_type: NonNullable<ProfileSurvey["questionType"]>;
   max_selections: number | null;
@@ -296,7 +314,7 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     }
 
     const surveyRes = await client.query<SurveyQuestion>(
-      `select survey_id::text, question_type, max_selections, follow_up_json, options_json, allow_other, metafield_namespace, metafield_key
+      `select survey_id::text, incentive_json, question_type, max_selections, follow_up_json, options_json, allow_other, metafield_namespace, metafield_key
        from convert.survey_questions where tenant_id = $1 and key = $2 and enabled`,
       [req.tenantId, req.surveyKey],
     );
@@ -344,6 +362,8 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     }
     return {
       kind: "write",
+      claimedAt: null,
+      incentive: publicIncentive(survey.incentive_json),
       alreadySubmitted: false,
       followUp: matchingFollowUp(
         survey.follow_up_json,
@@ -364,20 +384,24 @@ async function recordOutcome(
   deps: SurveyDeps,
   req: SurveySubmitRequest,
   outcome: MetafieldWriteOutcome,
+  claimedAt: string | null,
 ): Promise<void> {
   await withTenantTransaction(deps.pool, req.tenantId, async (client) => {
     await client.query(
       `update convert.survey_responses set
          metafield_status = $4,
+         metafield_claimed_at = null,
          approval_request_id = $5,
          metafield_written_at = case when $4 = 'written' then now() else metafield_written_at end
-       where tenant_id = $1 and survey_key = $2 and order_id = $3 and metafield_status = 'pending'`,
+       where tenant_id = $1 and survey_key = $2 and order_id = $3 and metafield_status = 'pending'
+         and metafield_claimed_at is not distinct from $6::timestamptz`,
       [
         req.tenantId,
         req.surveyKey,
         req.orderId,
         outcome.status,
         outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null,
+        claimedAt,
       ],
     );
   });
@@ -611,6 +635,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
             alreadySubmitted: true,
             metafield: claim.metafield,
             followUp: publicQuestion(claim.followUp),
+            ...(claim.incentive ? { incentive: claim.incentive } : {}),
             ...(claim.approvalRequestId !== null
               ? { approvalRequestId: claim.approvalRequestId }
               : {}),
@@ -622,7 +647,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     }
 
     const outcome = await writeMetafield(deps, req, claim.target);
-    await recordOutcome(deps, req, outcome).catch(() => undefined);
+    await recordOutcome(deps, req, outcome, claim.claimedAt).catch(() => undefined);
 
     if (claim.otherProvided !== undefined) {
       emitSubmitted(deps, req, claim.target.value, claim.otherProvided);
@@ -633,6 +658,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
         alreadySubmitted: claim.alreadySubmitted,
         metafield: outcome.status,
         followUp: publicQuestion(claim.followUp),
+        ...(claim.incentive ? { incentive: claim.incentive } : {}),
         ...(outcome.status === "pending_approval" && outcome.requestId !== undefined
           ? { approvalRequestId: outcome.requestId }
           : {}),

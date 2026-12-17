@@ -142,6 +142,169 @@
                       "properties": {
                         "type": {
                           "type": "string",
+                          "const": "metafield_references"
+                        },
+                        "namespace": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "referenceType": {
+                          "type": "string",
+                          "enum": [
+                            "variant",
+                            "product"
+                          ]
+                        },
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "cart_lines",
+                            "highest_value_item"
+                          ]
+                        },
+                        "limit": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 24
+                        },
+                        "excludeInCart": {
+                          "type": "boolean"
+                        },
+                        "includeUnavailable": {
+                          "type": "boolean"
+                        },
+                        "customAttributes": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "key": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              },
+                              "value": {
+                                "type": "string",
+                                "maxLength": 512
+                              }
+                            },
+                            "required": [
+                              "key",
+                              "value"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "attributeBinding": {
+                          "type": "object",
+                          "properties": {
+                            "mode": {
+                              "type": "string",
+                              "enum": [
+                                "static",
+                                "inherit_from_cart",
+                                "requires_configuration"
+                              ]
+                            },
+                            "requiredKeys": {
+                              "maxItems": 128,
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              }
+                            },
+                            "optionalKeys": {
+                              "maxItems": 128,
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              }
+                            },
+                            "sourceStrategy": {
+                              "type": "string",
+                              "enum": [
+                                "trigger_line",
+                                "primary_line",
+                                "any_matching_line"
+                              ]
+                            },
+                            "missingPolicy": {
+                              "type": "string",
+                              "enum": [
+                                "hide",
+                                "launch_configurator",
+                                "fallback_static",
+                                "configure",
+                                "error"
+                              ]
+                            },
+                            "configuratorFlowKey": {
+                              "type": "string",
+                              "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$"
+                            },
+                            "presetKey": {
+                              "type": "string",
+                              "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$"
+                            }
+                          },
+                          "required": [
+                            "mode"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "copyOverride": {
+                          "type": "object",
+                          "properties": {
+                            "heading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "subheading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "ctaLabel": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "badge": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            }
+                          },
+                          "additionalProperties": false
+                        },
+                        "badge": {
+                          "type": "string",
+                          "maxLength": 60
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "namespace",
+                        "key"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
                           "const": "no_products"
                         },
                         "attributeBinding": {
@@ -217,6 +380,32 @@
                         "type": {
                           "type": "string",
                           "const": "static_variants"
+                        },
+                        "copyOverride": {
+                          "type": "object",
+                          "properties": {
+                            "heading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "subheading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "ctaLabel": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "badge": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            }
+                          },
+                          "additionalProperties": false
                         },
                         "attributeBinding": {
                           "type": "object",
@@ -334,6 +523,32 @@
                         "type": {
                           "type": "string",
                           "const": "collection_filter"
+                        },
+                        "copyOverride": {
+                          "type": "object",
+                          "properties": {
+                            "heading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "subheading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "ctaLabel": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "badge": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            }
+                          },
+                          "additionalProperties": false
                         },
                         "attributeBinding": {
                           "type": "object",
@@ -470,6 +685,32 @@
                           "type": "string",
                           "const": "copurchase"
                         },
+                        "copyOverride": {
+                          "type": "object",
+                          "properties": {
+                            "heading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "subheading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "ctaLabel": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "badge": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            }
+                          },
+                          "additionalProperties": false
+                        },
                         "attributeBinding": {
                           "type": "object",
                           "properties": {
@@ -594,6 +835,32 @@
                         "type": {
                           "type": "string",
                           "const": "variant_upgrade"
+                        },
+                        "copyOverride": {
+                          "type": "object",
+                          "properties": {
+                            "heading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "subheading": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "ctaLabel": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            },
+                            "badge": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 200
+                            }
+                          },
+                          "additionalProperties": false
                         },
                         "attributeBinding": {
                           "type": "object",
@@ -744,6 +1011,169 @@
                 "properties": {
                   "type": {
                     "type": "string",
+                    "const": "metafield_references"
+                  },
+                  "namespace": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "referenceType": {
+                    "type": "string",
+                    "enum": [
+                      "variant",
+                      "product"
+                    ]
+                  },
+                  "source": {
+                    "type": "string",
+                    "enum": [
+                      "cart_lines",
+                      "highest_value_item"
+                    ]
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 24
+                  },
+                  "excludeInCart": {
+                    "type": "boolean"
+                  },
+                  "includeUnavailable": {
+                    "type": "boolean"
+                  },
+                  "customAttributes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "key": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "value": {
+                          "type": "string",
+                          "maxLength": 512
+                        }
+                      },
+                      "required": [
+                        "key",
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "attributeBinding": {
+                    "type": "object",
+                    "properties": {
+                      "mode": {
+                        "type": "string",
+                        "enum": [
+                          "static",
+                          "inherit_from_cart",
+                          "requires_configuration"
+                        ]
+                      },
+                      "requiredKeys": {
+                        "maxItems": 128,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        }
+                      },
+                      "optionalKeys": {
+                        "maxItems": 128,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        }
+                      },
+                      "sourceStrategy": {
+                        "type": "string",
+                        "enum": [
+                          "trigger_line",
+                          "primary_line",
+                          "any_matching_line"
+                        ]
+                      },
+                      "missingPolicy": {
+                        "type": "string",
+                        "enum": [
+                          "hide",
+                          "launch_configurator",
+                          "fallback_static",
+                          "configure",
+                          "error"
+                        ]
+                      },
+                      "configuratorFlowKey": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$"
+                      },
+                      "presetKey": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$"
+                      }
+                    },
+                    "required": [
+                      "mode"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "copyOverride": {
+                    "type": "object",
+                    "properties": {
+                      "heading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "subheading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "ctaLabel": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "badge": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "badge": {
+                    "type": "string",
+                    "maxLength": 60
+                  }
+                },
+                "required": [
+                  "type",
+                  "namespace",
+                  "key"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
                     "const": "no_products"
                   },
                   "attributeBinding": {
@@ -819,6 +1249,32 @@
                   "type": {
                     "type": "string",
                     "const": "static_variants"
+                  },
+                  "copyOverride": {
+                    "type": "object",
+                    "properties": {
+                      "heading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "subheading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "ctaLabel": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "badge": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      }
+                    },
+                    "additionalProperties": false
                   },
                   "attributeBinding": {
                     "type": "object",
@@ -936,6 +1392,32 @@
                   "type": {
                     "type": "string",
                     "const": "collection_filter"
+                  },
+                  "copyOverride": {
+                    "type": "object",
+                    "properties": {
+                      "heading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "subheading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "ctaLabel": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "badge": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      }
+                    },
+                    "additionalProperties": false
                   },
                   "attributeBinding": {
                     "type": "object",
@@ -1072,6 +1554,32 @@
                     "type": "string",
                     "const": "copurchase"
                   },
+                  "copyOverride": {
+                    "type": "object",
+                    "properties": {
+                      "heading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "subheading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "ctaLabel": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "badge": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      }
+                    },
+                    "additionalProperties": false
+                  },
                   "attributeBinding": {
                     "type": "object",
                     "properties": {
@@ -1196,6 +1704,32 @@
                   "type": {
                     "type": "string",
                     "const": "variant_upgrade"
+                  },
+                  "copyOverride": {
+                    "type": "object",
+                    "properties": {
+                      "heading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "subheading": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "ctaLabel": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "badge": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      }
+                    },
+                    "additionalProperties": false
                   },
                   "attributeBinding": {
                     "type": "object",
@@ -3433,12 +3967,519 @@
         ]
       }
     },
+    "promoPlacements": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,127}$"
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "experimentKey": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,127}$"
+              },
+              "ctaLabel": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "ctaHref": {
+                "type": "string",
+                "maxLength": 2048
+              },
+              "kind": {
+                "type": "string",
+                "const": "promo_bar"
+              },
+              "targeting": {
+                "type": "object",
+                "properties": {
+                  "countries": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Z]{2}$"
+                    }
+                  },
+                  "devices": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 32
+                    }
+                  },
+                  "utm": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$"
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "suppressOnPaths": {
+                    "maxItems": 100,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 2048
+                    }
+                  },
+                  "pathPrefixes": {
+                    "maxItems": 100,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 2048
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
+              "messages": {
+                "minItems": 1,
+                "maxItems": 20,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                }
+              },
+              "freeShippingThresholdCents": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "currencyCode": {
+                "type": "string",
+                "pattern": "^[A-Z]{3}$"
+              },
+              "locale": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "dismissible": {
+                "type": "boolean"
+              },
+              "excludedVariantIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "excludedTags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "countdown": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "message": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "onExpire": {
+                        "type": "string",
+                        "enum": [
+                          "hide",
+                          "show_expired_message"
+                        ]
+                      },
+                      "expiredMessage": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "mode": {
+                        "type": "string",
+                        "const": "fixed"
+                      },
+                      "endsAtIso": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                      }
+                    },
+                    "required": [
+                      "mode",
+                      "endsAtIso"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "message": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "onExpire": {
+                        "type": "string",
+                        "enum": [
+                          "hide",
+                          "show_expired_message"
+                        ]
+                      },
+                      "expiredMessage": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "mode": {
+                        "type": "string",
+                        "const": "evergreen"
+                      },
+                      "durationSeconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 604800
+                      },
+                      "startedAtMs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "mode",
+                      "durationSeconds"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "required": [
+              "key",
+              "kind",
+              "messages"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,127}$"
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "experimentKey": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,127}$"
+              },
+              "ctaLabel": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "ctaHref": {
+                "type": "string",
+                "maxLength": 2048
+              },
+              "kind": {
+                "type": "string",
+                "const": "promo_overlay"
+              },
+              "targeting": {
+                "type": "object",
+                "properties": {
+                  "countries": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Z]{2}$"
+                    }
+                  },
+                  "devices": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 32
+                    }
+                  },
+                  "utm": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$"
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "suppressOnPaths": {
+                    "maxItems": 100,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 2048
+                    }
+                  },
+                  "includePathPrefixes": {
+                    "maxItems": 100,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 2048
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
+              "heading": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "body": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "badge": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "triggers": {
+                "minItems": 1,
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "exit_intent"
+                        }
+                      },
+                      "required": [
+                        "type"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "scroll_percent"
+                        },
+                        "minPercent": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 100
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "minPercent"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "dwell_seconds"
+                        },
+                        "minSeconds": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 3600
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "minSeconds"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "const": "cart_value"
+                        },
+                        "minCents": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "maxCents": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        }
+                      },
+                      "required": [
+                        "type"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              },
+              "frequency": {
+                "type": "object",
+                "properties": {
+                  "cooldownHours": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "maxImpressions": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "suppressAfterConversion": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "leadCapture": {
+                "type": "object",
+                "properties": {
+                  "channels": {
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "email",
+                        "sms"
+                      ]
+                    }
+                  },
+                  "consentRequired": {
+                    "type": "boolean",
+                    "const": true
+                  },
+                  "consentText": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000
+                  },
+                  "submitLabel": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "privacyPolicyHref": {
+                    "type": "string",
+                    "maxLength": 2048
+                  },
+                  "campaignsWebhookSlotRef": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": "^(?:doppler|vault|kms|aws-sm|gcp-sm|env|slot):[A-Za-z0-9._:/-]+$"
+                  }
+                },
+                "required": [
+                  "channels",
+                  "consentRequired",
+                  "consentText"
+                ],
+                "additionalProperties": false
+              },
+              "incentive": {
+                "type": "object",
+                "properties": {
+                  "couponCode": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160
+                  },
+                  "autoApply": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "couponCode"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "key",
+              "kind",
+              "heading",
+              "triggers"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
     "surveys": {
       "default": [],
       "type": "array",
       "items": {
         "type": "object",
         "properties": {
+          "incentive": {
+            "type": "object",
+            "properties": {
+              "couponCode": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160
+              },
+              "autoApply": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "couponCode"
+            ],
+            "additionalProperties": false
+          },
           "key": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,127}$"
@@ -4090,6 +5131,97 @@
       "anyOf": [
         {
           "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "const": "product_metafield"
+                },
+                "namespace": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "operator": {
+                  "type": "string",
+                  "enum": [
+                    "exists",
+                    "not_exists",
+                    "equals",
+                    "not_equals",
+                    "contains",
+                    "in"
+                  ]
+                },
+                "value": {
+                  "type": "string"
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "scope": {
+                  "type": "string",
+                  "enum": [
+                    "any_line",
+                    "all_lines",
+                    "no_line"
+                  ]
+                }
+              },
+              "required": [
+                "type",
+                "namespace",
+                "key",
+                "operator"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "const": "inventory_level"
+                },
+                "variantIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "min": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "max": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "scope": {
+                  "type": "string",
+                  "enum": [
+                    "any_matching",
+                    "all_matching"
+                  ]
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
             {
               "type": "object",
               "properties": {

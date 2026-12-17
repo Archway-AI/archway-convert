@@ -1,3 +1,4 @@
+import { applyProfile } from "@archwayai/convert-config";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { createHarness, readSigned, type Harness } from "./support/harness.ts";
@@ -442,6 +443,89 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
         tenantB,
       ]);
     }
+  });
+  it("reveals safe incentives only on persisted answers, including repeat submissions", async () => {
+    const tenantId = await h.provisionTenant("5090", false);
+    const incentive = { couponCode: "THANKS", label: "Your reward", autoApply: true };
+    const slot = "thank_you_after_details";
+    await applyProfile(
+      h.db.pool,
+      tenantId,
+      {
+        schemaVersion: "1.0.0",
+        host: { adapter: "shopify", deployment: "shopify" },
+        surveys: [
+          {
+            key: SURVEY,
+            prompt: "Helpful?",
+            options: [
+              { key: "yes", label: "Yes" },
+              { key: "no", label: "No" },
+            ],
+            incentive,
+          },
+        ],
+        blocks: [
+          { key: "card", surface: "thank_you", slot, blockType: "survey_card", surveyKey: SURVEY },
+        ],
+      },
+      { actor: "test", expectedVersion: 0 },
+    );
+    const answer = { tenantId, orderId: "7290", selectedOptionKey: "yes" };
+    const render = await h.signedPost("/v1/checkout-blocks/render", {
+      tenantId,
+      slot,
+      orderId: answer.orderId,
+      cartToken: "incentive",
+      cartLines: [],
+      subtotalCents: 0,
+      countryCode: "US",
+      currencyCode: "USD",
+    });
+    const card = await render.json();
+    expect(card).toMatchObject({ blocks: [{ type: "survey_card", surveyKey: SURVEY }] });
+    expect(JSON.stringify(card)).not.toContain(incentive.couponCode);
+    expect(JSON.stringify(card)).not.toContain('"incentive"');
+    for (const [body, status] of [
+      [{ ...answer, selectedOptionKey: "unknown" }, 400],
+      [{ ...answer, surveyKey: "unknown" }, 404],
+    ] as const) {
+      const invalid = await submit(body);
+      expect(invalid.status).toBe(status);
+      expect(await invalid.json()).not.toHaveProperty("incentive");
+    }
+    for (const alreadySubmitted of [false, true]) {
+      const res = await submit(answer);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ alreadySubmitted, incentive });
+    }
+    for (const invalid of [
+      { ...incentive, label: "unsafe\nlabel" },
+      { ...incentive, extra: true },
+      { ...incentive, couponCode: "user@example.com" },
+    ]) {
+      await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+        await client.query(
+          "update convert.survey_questions set incentive_json=$2 where tenant_id=$1",
+          [tenantId, invalid],
+        );
+      });
+      const res = await submit(answer);
+      expect(res.status).toBe(200);
+      expect(await res.json()).not.toHaveProperty("incentive");
+    }
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query(
+        "update convert.survey_questions set incentive_json=$2 where tenant_id=$1",
+        [tenantId, incentive],
+      );
+      await client.query("update convert.tenants set status='paused' where tenant_id=$1", [
+        tenantId,
+      ]);
+    });
+    const paused = await submit(answer);
+    expect(paused.status).toBe(403);
+    expect(await paused.json()).not.toHaveProperty("incentive");
   });
 });
 

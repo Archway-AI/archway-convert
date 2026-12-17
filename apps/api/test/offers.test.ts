@@ -125,3 +125,123 @@ it("fails closed with 401 when no resolveStorefrontSession resolver is configure
     await unconfigured.db.drop();
   }
 });
+
+it("matches cart metafields and catalog inventory, resolving metadata at both levels", async () => {
+  const definition = {
+    id: "targeted",
+    name: "Targeted",
+    version: 1,
+    enabled: true,
+    rules: [
+      {
+        id: "match",
+        match: "all",
+        conditions: [
+          {
+            type: "product_metafield",
+            namespace: "details",
+            key: "color",
+            operator: "equals",
+            value: "blue",
+          },
+          { type: "inventory_level", variantIds: ["offer"], min: 2 },
+        ],
+        action: {
+          type: "static_variants",
+          variantIds: ["offer"],
+          copyOverride: { heading: "For {{metadata.category}}", badge: "{{cart.currency}}" },
+        },
+      },
+    ],
+  };
+  await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+    await client.query(
+      "insert into convert.rulesets(tenant_id,key,name,definition_json,enabled) values ($1,'targeted','Targeted',$2,true)",
+      [tenantId, definition],
+    );
+  });
+  const headers = { authorization: "Bearer storefront:" + tenantId };
+  const request = (color: string, inventoryQuantity: number | null) => {
+    const metafields = [
+      { namespace: "details", key: "color", value: color, type: "single_line_text_field" },
+    ];
+    return post(headers, {
+      rulesetId: "targeted",
+      context: {
+        cart: {
+          ...context.cart,
+          lines: [{ ...context.cart.lines[0], metafields, inventoryQuantity: 1 }],
+        },
+        catalog: [
+          {
+            productId: "accessory",
+            variantId: "offer",
+            priceCents: 200,
+            collectionIds: [],
+            available: true,
+            inventoryQuantity,
+            metafields,
+          },
+        ],
+        metadata: { category: "travel" },
+      },
+    });
+  };
+  const copyOverride = { heading: "For travel", badge: "USD" };
+  expect(await (await request("blue", 2)).json()).toMatchObject({
+    matchedRuleIds: ["match"],
+    copyOverride,
+    candidates: [{ variantId: "offer", copyOverride }],
+  });
+  for (const response of [
+    await request("red", 2),
+    await request("blue", 1),
+    await request("blue", null),
+  ]) {
+    expect(await response.json()).toEqual({
+      rulesetId: "targeted",
+      matchedRuleIds: [],
+      candidates: [],
+    });
+  }
+});
+
+it("rejects unbounded product signals and unsafe metadata on both evaluation routes", async () => {
+  const headers = { authorization: "Bearer storefront:" + tenantId };
+  const invalid = [
+    { metadata: { ["__proto__"]: "bad" } },
+    { metadata: { constructor: "bad" } },
+    { metadata: { prototype: "bad" } },
+    { metadata: { bad: "buyer@example.com" } },
+    { metadata: { api_secret: "unsafe" } },
+    { metadata: { "invalid key": "bad" } },
+    { metadata: { large: "x".repeat(257) } },
+    { metadata: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [i, "x"])) },
+    {
+      line: {
+        metafields: Array.from({ length: 51 }, () => ({
+          namespace: "details",
+          key: "color",
+          value: "red",
+        })),
+      },
+    },
+    { line: { inventoryQuantity: -1 } },
+  ];
+  for (const { metadata, line } of invalid) {
+    const lines = [{ ...context.cart.lines[0], ...line }];
+    const cart = { ...context.cart, lines };
+    expect((await post(headers, { ...body, context: { cart, metadata } })).status).toBe(400);
+    const render = await h.signedPost("/v1/checkout-blocks/render", {
+      tenantId,
+      slot: "checkout",
+      cartToken: "test",
+      cartLines: lines,
+      subtotalCents: 100,
+      countryCode: "US",
+      currencyCode: "USD",
+      metadata,
+    });
+    expect(render.status).toBe(400);
+  }
+});

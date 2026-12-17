@@ -65,7 +65,64 @@ const CentsRange = {
   maxCents: z.int().nonnegative().optional(),
 };
 const InstantSchema = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
+const MetafieldName = LineAttributeSchema.shape.key.refine((v) => v.trim().length > 0);
+const MetafieldFields = { namespace: MetafieldName, key: MetafieldName };
+export const ProductMetafieldSchema = z.strictObject({
+  ...MetafieldFields,
+  value: z.string().max(4096),
+  type: z.string().min(1).max(128).optional(),
+});
+export const ProductSignalFields = {
+  metafields: z.array(ProductMetafieldSchema).max(50).optional(),
+  inventoryQuantity: z.int().nonnegative().nullable().optional(),
+};
+
+// Check raw keys first because z.record drops __proto__ during parsing.
+function boundedRecord(value: z.ZodString) {
+  return z.preprocess(
+    (raw, ctx) => {
+      if (raw && typeof raw === "object") {
+        const keys = Object.keys(raw);
+        if (
+          keys.length > 50 ||
+          keys.some((k) => k === "prototype" || Object.hasOwn(Object.prototype, k))
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            message: "Expected at most 50 entries without prototype keys",
+          });
+        }
+      }
+      return raw;
+    },
+    z.record(z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/), value),
+  );
+}
+export const EvaluationMetadataSchema = boundedRecord(z.string().max(256)).refine(
+  (value) => scanForSecretsOrPii(value).length === 0,
+);
+
 const LeafConditionSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("product_metafield"),
+    ...MetafieldFields,
+    operator: StringOperatorSchema,
+    value: z.string().optional(),
+    values: z.array(z.string()).optional(),
+    scope: LineAttributeScopeSchema.optional(),
+  }),
+  z
+    .strictObject({
+      type: z.literal("inventory_level"),
+      variantIds: z.array(z.string().min(1)).optional(),
+      min: z.int().nonnegative().optional(),
+      max: z.int().nonnegative().optional(),
+      scope: z.enum(["any_matching", "all_matching"]).optional(),
+    })
+    .refine(
+      ({ min, max }) => min === undefined || max === undefined || min <= max,
+      "min must not exceed max",
+    ),
   z
     .strictObject({
       type: z.literal("date_window"),
@@ -291,7 +348,37 @@ const BindingFields = {
   flowBindings: FlowBindingsSchema.optional(),
 };
 
+function safeText(max: number) {
+  return z
+    .string()
+    .min(1)
+    .max(max)
+    .refine(
+      (v) => v.trim().length > 0 && !BINDING_KEY_UNSAFE_RE.test(v),
+      "Expected nonblank plain text",
+    );
+}
+const CopyField = safeText(200).optional();
+export const CopyOverrideSchema = z.strictObject({
+  heading: CopyField,
+  subheading: CopyField,
+  ctaLabel: CopyField,
+  badge: CopyField,
+});
 export const RuleActionSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("metafield_references"),
+    ...MetafieldFields,
+    referenceType: z.enum(["variant", "product"]).optional(),
+    source: z.enum(["cart_lines", "highest_value_item"]).optional(),
+    limit: z.int().min(1).max(24).optional(),
+    excludeInCart: z.boolean().optional(),
+    includeUnavailable: z.boolean().optional(),
+    customAttributes: z.array(LineAttributeSchema).optional(),
+    attributeBinding: AttributeBindingSchema.optional(),
+    copyOverride: CopyOverrideSchema.optional(),
+    badge: z.string().max(60).optional(),
+  }),
   z.strictObject({
     type: z.literal("no_products"),
     attributeBinding: AttributeBindingSchema.optional(),
@@ -299,6 +386,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("static_variants"),
+      copyOverride: CopyOverrideSchema.optional(),
       attributeBinding: AttributeBindingSchema.optional(),
       variantIds: z.array(z.string().min(1)).min(1),
       excludeInCart: z.boolean().optional(),
@@ -310,6 +398,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("collection_filter"),
+      copyOverride: CopyOverrideSchema.optional(),
       attributeBinding: AttributeBindingSchema.optional(),
       collectionId: z.string().min(1),
       minPriceCents: z.int().nonnegative().optional(),
@@ -325,6 +414,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("copurchase"),
+      copyOverride: CopyOverrideSchema.optional(),
       attributeBinding: AttributeBindingSchema.optional(),
       source: z.enum(["cart_products", "highest_value_item"]).optional(),
       minConfidence: z.number().min(0).max(1).optional(),
@@ -338,6 +428,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("variant_upgrade"),
+      copyOverride: CopyOverrideSchema.optional(),
       attributeBinding: AttributeBindingSchema.optional(),
       upgrades: z
         .array(
@@ -487,7 +578,7 @@ const BundleId = z
   .min(1)
   .max(256)
   .refine((id) => id.trim() === id);
-const QuantityBreakTiers = z
+export const QuantityBreakTiers = z
   .array(
     z.union([
       z.strictObject({ minQuantity: Quantity, percentOff: Percent }),
@@ -500,7 +591,7 @@ const QuantityBreakTiers = z
     "Duplicate quantity break threshold",
   );
 
-const CartTransformBundle = z.discriminatedUnion("type", [
+export const CartTransformBundle = z.discriminatedUnion("type", [
   z
     .strictObject({
       type: z.literal("lines_merge"),
@@ -693,8 +784,141 @@ const FollowUpQuestionSchema = z
   })
   .strict();
 
+export const SurveyIncentiveSchema = z.strictObject({
+  couponCode: z
+    .string()
+    .refine((v) => !CONTROL_CHARS_RE.test(v))
+    .trim()
+    .min(1)
+    .max(64),
+  label: z
+    .string()
+    .min(1)
+    .max(160)
+    .refine((v) => !CONTROL_CHARS_RE.test(v))
+    .optional(),
+  autoApply: z.boolean().optional(),
+});
+
+const PromoHref = z
+  .string()
+  .max(2048)
+  .refine((v) => {
+    if (/[\s\\\p{Cc}\p{Cf}]|%(?:0[\da-f]|1[\da-f]|7f|5c)/iu.test(v)) return false;
+    if (v.startsWith("/")) {
+      const path = v.split(/[?#]/, 1)[0]!;
+      try {
+        return (
+          !path.includes("//") &&
+          !/%2f/i.test(path) &&
+          !CONTROL_CHARS_RE.test(decodeURIComponent(path))
+        );
+      } catch {
+        return false;
+      }
+    }
+    if (!/^https:\/\/[^/@?#]+(?:[/?#]|$)/i.test(v) || !URL.canParse(v)) return false;
+    const url = new URL(v);
+    return !url.username && !url.password && !/^\.+$/.test(url.hostname);
+  }, "Expected a safe relative path or HTTPS URL");
+const Paths = z
+  .array(PromoHref.refine((v) => v.startsWith("/")))
+  .max(100)
+  .optional();
+const TargetingFields = {
+  countries: z.array(z.string().regex(ISO_COUNTRY_RE)).optional(),
+  devices: z.array(safeText(32)).optional(),
+  utm: boundedRecord(safeText(256)).optional(),
+  suppressOnPaths: Paths,
+};
+const PromoFields = {
+  key: z.string().regex(KEY_SLUG_RE),
+  enabled: z.boolean().default(true),
+  experimentKey: z.string().regex(KEY_SLUG_RE).optional(),
+  ctaLabel: CopyField,
+  ctaHref: PromoHref.optional(),
+};
+const CountdownFields = {
+  message: CopyField,
+  onExpire: z.enum(["hide", "show_expired_message"]).optional(),
+  expiredMessage: CopyField,
+};
+const PromoTrigger = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("exit_intent") }),
+  z.strictObject({ type: z.literal("scroll_percent"), minPercent: z.int().min(1).max(100) }),
+  z.strictObject({ type: z.literal("dwell_seconds"), minSeconds: z.int().min(0).max(3600) }),
+  z
+    .strictObject({ type: z.literal("cart_value"), ...CentsRange })
+    .refine(({ minCents, maxCents }) =>
+      minCents === undefined
+        ? maxCents !== undefined
+        : maxCents === undefined || minCents <= maxCents,
+    ),
+]);
+export const PromoPlacementSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    ...PromoFields,
+    kind: z.literal("promo_bar"),
+    targeting: z.strictObject({ ...TargetingFields, pathPrefixes: Paths }).optional(),
+    messages: z.array(safeText(500)).min(1).max(20),
+    freeShippingThresholdCents: z.int().nonnegative().optional(),
+    currencyCode: z.string().regex(ISO_CURRENCY_RE).optional(),
+    locale: safeText(64).optional(),
+    dismissible: z.boolean().optional(),
+    excludedVariantIds: z.array(safeText(256)).optional(),
+    excludedTags: z.array(safeText(256)).optional(),
+    countdown: z
+      .discriminatedUnion("mode", [
+        z.strictObject({
+          ...CountdownFields,
+          mode: z.literal("fixed"),
+          endsAtIso: z.iso.datetime({ offset: true }),
+        }),
+        z.strictObject({
+          ...CountdownFields,
+          mode: z.literal("evergreen"),
+          durationSeconds: z.int().min(1).max(604800),
+          startedAtMs: z.int().nonnegative().optional(),
+        }),
+      ])
+      .optional(),
+  }),
+  z.strictObject({
+    ...PromoFields,
+    kind: z.literal("promo_overlay"),
+    targeting: z.strictObject({ ...TargetingFields, includePathPrefixes: Paths }).optional(),
+    heading: safeText(200),
+    body: safeText(2000).optional(),
+    badge: CopyField,
+    triggers: z.array(PromoTrigger).min(1),
+    frequency: z
+      .strictObject({
+        cooldownHours: z.number().nonnegative().optional(),
+        maxImpressions: z.int().positive().optional(),
+        suppressAfterConversion: z.boolean().optional(),
+      })
+      .optional(),
+    leadCapture: z
+      .strictObject({
+        channels: z
+          .array(z.enum(["email", "sms"]))
+          .min(1)
+          .max(2)
+          .refine((v) => new Set(v).size === v.length),
+        consentRequired: z.literal(true),
+        consentText: safeText(2000),
+        submitLabel: CopyField,
+        privacyPolicyHref: PromoHref.optional(),
+        campaignsWebhookSlotRef: z.string().max(256).regex(SECRET_SLOT_REF_RE).optional(),
+      })
+      .optional(),
+    incentive: SurveyIncentiveSchema.optional(),
+  }),
+]);
+
 export const SurveySchema = z
   .object({
+    incentive: SurveyIncentiveSchema.optional(),
     key: z.string().regex(KEY_SLUG_RE),
     slot: z
       .enum(["thank_you_after_details", "order_status_after_details"])
@@ -923,6 +1147,7 @@ export const LandingPageSchema = z
 
 // Secret & PII recursive scanner — guarantees convert-profile.json is always Git/PR safe.
 const ALLOWED_SECRET_REF_KEYS = new Set([
+  "campaignsWebhookSlotRef",
   "secretSlotRef",
   "webhookSecretSlotRef",
   "secretKeyRef",
@@ -1064,6 +1289,7 @@ export const ConvertProfileSchema = z
     host: HostBindingSchema,
     rulesets: z.array(RulesetSchema).default([]),
     blocks: z.array(BlockSchema).default([]),
+    promoPlacements: z.array(PromoPlacementSchema).optional(),
     surveys: z.array(SurveySchema).default([]),
     experiments: z.array(ExperimentSchema).default([]),
     landingPages: z.array(LandingPageSchema).default([]),
@@ -1127,6 +1353,23 @@ export const ConvertProfileSchema = z
       }
       experimentKeys.add(key);
     }
+
+    const promoKeys = new Set<string>();
+    profile.promoPlacements?.forEach(({ key, experimentKey }, i) => {
+      if (promoKeys.has(key))
+        ctx.addIssue({
+          code: "custom",
+          path: ["promoPlacements", i, "key"],
+          message: "duplicate promo placement key",
+        });
+      promoKeys.add(key);
+      if (experimentKey !== undefined && !experimentKeys.has(experimentKey))
+        ctx.addIssue({
+          code: "custom",
+          path: ["promoPlacements", i, "experimentKey"],
+          message: "unknown experiment",
+        });
+    });
 
     const pageKeys = new Set<string>();
     const pageSlugs = new Set<string>();

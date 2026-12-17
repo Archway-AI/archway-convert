@@ -12,6 +12,14 @@ export {
 } from "./diff.ts";
 export {
   AttributeBindingSchema,
+  QuantityBreakTiers,
+  CartTransformBundle,
+  CopyOverrideSchema,
+  EvaluationMetadataSchema,
+  ProductMetafieldSchema,
+  ProductSignalFields,
+  PromoPlacementSchema,
+  SurveyIncentiveSchema,
   FlowBindingsSchema,
   GuardrailsSchema,
   BlockSchema,
@@ -41,6 +49,10 @@ export {
 export {
   readCurrentStateInTx,
   applyProfile,
+  promoteExperimentWinner,
+  type PromoteExperimentWinnerOptions,
+  ExperimentNotFoundError,
+  PromotionGuardrailError,
   ConfigConflictError,
   ConfigValidationError,
   exportProfile,
