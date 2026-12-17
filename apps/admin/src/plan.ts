@@ -5,55 +5,13 @@ import {
   type ConvertProfile,
 } from "@archwayai/convert-config";
 import { sample } from "./sample";
-import { gatewayAuthorization } from "./http";
+import { gatewayAuthorization, trustedEndpoint, UUID } from "./http";
 
 export function review(profile: unknown, baseline: ConvertProfile = sample) {
   return planProfileDiff(baseline, profile);
 }
 
 export const DIGEST = /^[a-f0-9]{64}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function ipv4Private([a, b]: number[]) {
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b! >= 16 && b! <= 31) ||
-    (a === 192 && b === 168)
-  );
-}
-
-/** Defense in depth against SSRF: reject loopback, link-local, metadata and private literals. */
-function privateHost(hostname: string) {
-  const normalized = hostname.replace(/\.+$/, "");
-  if (normalized === "localhost" || normalized.endsWith(".localhost")) return true;
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(normalized))
-    return ipv4Private(normalized.split(".").map(Number));
-  if (!normalized.startsWith("[")) return false;
-  const ip = normalized.slice(1, -1);
-  const mapped = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (mapped) {
-    const [high, low] = [parseInt(mapped[1]!, 16), parseInt(mapped[2]!, 16)];
-    return ipv4Private([high >> 8, high & 255, low >> 8, low & 255]);
-  }
-  return ip === "::" || ip === "::1" || /^fe[89ab]/.test(ip) || /^f[cd]/.test(ip);
-}
-
-function trustedEndpoint(value: string | undefined) {
-  if (!value || !URL.canParse(value)) return null;
-  const url = new URL(value);
-  const trusted =
-    url.protocol === "https:" &&
-    !url.username &&
-    !url.password &&
-    !url.search &&
-    !url.hash &&
-    !privateHost(url.hostname);
-  return trusted ? url.href : null;
-}
-
 export function applyEndpoint() {
   return trustedEndpoint(process.env.CONVERT_CONFIG_APPLY_URL);
 }

@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import Dashboard from "../src/app/page";
 import Blocks from "../src/app/blocks/page";
@@ -9,11 +9,18 @@ import { LandingPage } from "../src/app/landing-pages/landing-page";
 import Rulesets from "../src/app/rulesets/page";
 import { sample } from "../src/sample";
 
+beforeEach(() => {
+  vi.stubEnv("CONVERT_API_URL", undefined);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 const pages = { Dashboard, Blocks, Surveys, Landing, Rulesets };
 const text = (html: string) => html.replace(/<[^>]+>/g, "");
 
-it("compares each active experiment with a holdout", () => {
-  const html = render(<Dashboard />);
+it("compares each active experiment with a holdout", async () => {
+  const html = render(await Dashboard());
   expect(html.match(/control_holdout/g)).toHaveLength(3);
   expect(html).toContain("SRM warning");
   expect(html).toContain("64.0%");
@@ -23,14 +30,14 @@ it("compares each active experiment with a holdout", () => {
   expect(html.match(/data-kpi=""/g)).toHaveLength(5);
 });
 
-it("derives the SRM callout from the experiments that tripped it", () => {
-  const html = render(<Dashboard />);
+it("derives the SRM callout from the experiments that tripped it", async () => {
+  const html = render(await Dashboard());
   expect(text(html)).toContain("Sample ratio mismatch (SRM) in Studio collection.");
   expect(text(html)).not.toMatch(/SRM\) in [^.]*(Checkout pairings|Smart Cart)/);
 });
 
-it("reports AOV honestly until revenue variance syncs", () => {
-  expect(text(render(<Dashboard />))).not.toContain("+6.2%");
+it("reports AOV honestly until revenue variance syncs", async () => {
+  expect(text(render(await Dashboard()))).not.toContain("+6.2%");
 });
 
 it("marks declarative slots and covers the purchase journey", () => {
@@ -48,8 +55,8 @@ it("marks declarative slots and covers the purchase journey", () => {
   expect(html).toMatch(/<span>Slot<\/span>\s*<code>after_items<\/code>/);
 });
 
-it("shows only aggregated attribution and its destination", () => {
-  const html = render(<Surveys />);
+it("shows only aggregated attribution and its destination", async () => {
+  const html = render(await Surveys());
   for (const label of ["archway_convert.attribution_source", "Other", "Search", "42%"])
     expect(html).toContain(label);
 });
@@ -99,9 +106,9 @@ it("tones ruleset status like blocks and surveys", () => {
   expect(html).toMatch(/data-tone="neutral"[^>]*>Disabled</);
 });
 
-it("spaces every interpunct", () => {
+it("spaces every interpunct", async () => {
   for (const [name, Page] of Object.entries(pages)) {
-    const html = render(<Page />);
+    const html = render(await Page());
     expect(text(html), name).not.toMatch(/\S·|·\S/);
     expect(html.replaceAll('<span class="sep"> · </span>', ""), name).not.toContain("·");
   }

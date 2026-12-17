@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ArchwayAppShell, type ArchwayShellLinkProps } from "@archwayai/ui/shell";
-import { Badge } from "@archwayai/ui/ui";
+
 import {
   ChartSpline,
   LayoutDashboard,
@@ -35,7 +35,15 @@ function ShellLink({ href, className, children, "aria-current": current }: Archw
     </Link>
   );
 }
-export default function Shell({ children }: { children: ReactNode }) {
+export default function Shell({
+  children,
+  configured,
+}: {
+  children: ReactNode;
+  configured: boolean;
+}) {
+  const pathname = usePathname();
+  const reporting = configured && (pathname === "/" || pathname === "/surveys");
   return (
     <ArchwayAppShell
       surface="app"
@@ -43,15 +51,12 @@ export default function Shell({ children }: { children: ReactNode }) {
       productName="Archway Convert"
       productMark={<ChartSpline className="mark" size={33} />}
       nav={nav}
-      activeId={usePathname()}
+      activeId={pathname}
       topBar={
-        <>
-          <span className="row">
-            <Store size={17} />
-            Fieldwork Goods
-          </span>
-          <Badge tone="accent">Sample workspace</Badge>
-        </>
+        <span className="row">
+          <Store size={17} />
+          {reporting ? "Reporting" : "Sample workspace"}
+        </span>
       }
     >
       {children}

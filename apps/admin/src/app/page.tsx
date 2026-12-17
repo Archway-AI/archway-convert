@@ -7,6 +7,8 @@ import {
   Banknote,
 } from "lucide-react";
 import Link from "next/link";
+import { loadReport } from "../live-data";
+import { ReportError } from "../report-error";
 import { sample } from "../sample";
 import { ciBar, compare, formatP, Metric, SrmCallout } from "../overview";
 import { Sep } from "../sep";
@@ -27,42 +29,100 @@ const telemetry: Record<string, readonly [readonly [number, number], readonly [n
   ],
 };
 const points = (value: number) => (value > 0 ? "+" : "") + value.toFixed(1);
-const tones = { Significant: "ok", "SRM warning": "warn", Inconclusive: "neutral" } as const;
 
-export default function Dashboard() {
-  const rows = sample.experiments
+export const dynamic = "force-dynamic";
+function previewRows() {
+  return sample.experiments
     .filter((e) => e.status === "running" && telemetry[e.key])
     .map((e) => {
       const control = e.variants.find((v) => v.isHoldout)!;
       const treatment = e.variants.find((v) => !v.isHoldout)!;
       const [a, b] = telemetry[e.key]!;
       const result = compare(a, b, [control.weight, treatment.weight]);
-      return { experiment: e, control, treatment, result };
+      return {
+        experiment: e,
+        control,
+        treatment,
+        result,
+        srmWarning: result.status === "SRM warning",
+        aovLiftCents: null,
+      };
     });
-  const checkout = rows.find((row) => row.experiment.key === "checkout-pair")?.result;
+}
+
+export default async function Dashboard() {
+  const report = await loadReport("analytics/overview");
+  if (report.source === "error") return <ReportError title="Overview" />;
+  const live = report.source === "live" ? report.data : null;
+  const rows = live
+    ? live.experiments.map((e) => ({
+        experiment: { key: e.experimentKey, name: e.name, surface: e.surface, status: e.status },
+        control: { variantKey: e.controlVariantKey },
+        treatment: { variantKey: e.treatmentVariantKey },
+        srmWarning: e.srmWarning,
+        aovLiftCents: e.aovLiftCents,
+        result: {
+          controlRate: e.controlRatePct,
+          treatmentRate: e.treatmentRatePct,
+          lift: e.liftPp,
+          low: e.ciLowPp,
+          high: e.ciHighPp,
+          pValue: e.pValue,
+          status: e.statusLabel,
+        },
+      }))
+    : previewRows();
+  const running = rows.filter(
+    (r) => r.experiment.surface === "checkout" && r.experiment.status === "running",
+  );
+  const checkout = running.find((r) => r.aovLiftCents !== null) ?? running[0];
+  const currency = live?.currencyCode ?? "USD";
+  const money = (cents: number, signed = false) =>
+    new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency,
+      signDisplay: signed ? "exceptZero" : "auto",
+    }).format(cents / 100);
+  const aov = checkout?.aovLiftCents;
   const metrics = [
-    ["Active experiments", String(rows.length), FlaskConical, undefined],
+    [
+      "Active experiments",
+      String(live?.activeExperimentsCount ?? rows.length),
+      FlaskConical,
+      undefined,
+    ],
     [
       "Checkout completion lift",
-      checkout ? points(checkout.lift) + " pp" : null,
+      checkout ? points(checkout.result.lift) + " pp" : null,
       ShoppingBag,
       undefined,
     ],
-    ["AOV lift", null, ChartNoAxesCombined, undefined],
-    ["Incremental revenue", "$12,480", Banknote, undefined],
-    ["Survey response rate", null, MessageSquareText, { href: "/surveys", label: "View surveys" }],
+    ["AOV lift", aov == null ? null : money(aov, true), ChartNoAxesCombined, undefined],
+    [
+      "Incremental revenue",
+      live ? money(live.incrementalRevenueCents) : "$12,480",
+      Banknote,
+      undefined,
+    ],
+    [
+      "Survey response rate",
+      live && live.surveyImpressions > 0 && live.surveyResponseRate !== null
+        ? (live.surveyResponseRate * 100).toFixed(1) + "%"
+        : null,
+      MessageSquareText,
+      { href: "/surveys", label: "View surveys" },
+    ],
   ] as const;
   return (
     <>
       <div className="between">
         <h1>Overview</h1>
-        <Badge>Last 30 days</Badge>
+        <div className="row">
+          {!live && <Badge>Preview data</Badge>}
+          <Badge>Last {live?.days ?? 30} days</Badge>
+        </div>
       </div>
-      <p className="muted">
-        Fieldwork Goods
-        <Sep />
-        Experiment performance in USD
-      </p>
+      <p className="muted">Experiment performance in {currency}</p>
       <div className="metrics">
         {metrics.map(([label, value, Icon, emptyAction]) => (
           <Card key={label}>
@@ -74,7 +134,7 @@ export default function Dashboard() {
       </div>
       <Card className="panel experiments">
         <div className="between">
-          <h2>Active experiments</h2>
+          <h2>{live ? "Experiments" : "Active experiments"}</h2>
           <Link href="/rulesets">Inspect offers →</Link>
         </div>
         <p className="muted">
@@ -101,11 +161,21 @@ export default function Dashboard() {
             </tr>
           </thead>
           <tbody>
-            {rows.map(({ experiment, control, treatment, result }) => {
+            {!rows.length && (
+              <tr>
+                <td colSpan={7}>No experiments to compare for this period.</td>
+              </tr>
+            )}
+            {rows.map(({ experiment, control, treatment, result, srmWarning, aovLiftCents }) => {
               const bar = ciBar(result.low, result.lift, result.high);
               return (
-                <tr key={experiment.key}>
-                  <th scope="row">{experiment.name}</th>
+                <tr key={JSON.stringify([experiment.key, treatment.variantKey])}>
+                  <th scope="row">
+                    {experiment.name}
+                    {aovLiftCents !== null && (
+                      <div className="muted">AOV lift {money(aovLiftCents, true)}</div>
+                    )}
+                  </th>
                   {(
                     [
                       ["Control", control.variantKey, result.controlRate],
@@ -129,7 +199,13 @@ export default function Dashboard() {
                   </td>
                   <td data-label="p-value">{formatP(result.pValue)}</td>
                   <td data-label="Result">
-                    <Badge tone={tones[result.status]}>{result.status}</Badge>
+                    <Badge
+                      tone={
+                        srmWarning ? "warn" : result.status === "Significant" ? "ok" : "neutral"
+                      }
+                    >
+                      {result.status}
+                    </Badge>
                   </td>
                 </tr>
               );
@@ -137,14 +213,20 @@ export default function Dashboard() {
           </tbody>
         </table>
         <SrmCallout
-          names={rows
-            .filter((row) => row.result.status === "SRM warning")
-            .map((row) => row.experiment.name)}
+          names={[
+            ...new Set(rows.filter((row) => row.srmWarning).map((row) => row.experiment.name)),
+          ]}
         />
       </Card>
       <p className="muted">
-        Lift is measured in percentage points (pp). AOV lift needs per-order revenue variance for a
-        Welch t-test, and survey response rate needs impressions. Both show — until they sync.
+        {checkout && (
+          <>
+            Checkout completion and average order value (AOV) lift refer to{" "}
+            {checkout.experiment.name} ({checkout.treatment.variantKey}).{" "}
+          </>
+        )}
+        Completion lift is measured in percentage points (pp). The Welch t-test for AOV needs order
+        revenue variance. Survey response rate needs impressions.
       </p>
     </>
   );
