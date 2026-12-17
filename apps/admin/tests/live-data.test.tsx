@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup as render } from "react-dom/server";
+
+const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
+vi.mock("next/headers", () => ({ headers: headerMock }));
+
 import Dashboard from "../src/app/page";
 import Surveys from "../src/app/surveys/page";
+import { SurveyPanels } from "../src/app/surveys/survey-panels";
 import { GET as overview } from "../src/app/api/analytics/overview/route";
 import { GET as summary } from "../src/app/api/surveys/summary/route";
 import type { LiveOverviewResponse, LiveSurveysSummaryResponse } from "../src/live-data";
 
 const tenantId = "2addbd77-1599-4bd3-953b-24a2e136b818";
-const token = "server-only-credential";
+const token = "gateway-user-credential";
 const base = "https://reports.example.org/service";
 const fetchMock = vi.fn<typeof fetch>();
 const experiment = {
@@ -65,18 +70,23 @@ const surveys: LiveSurveysSummaryResponse = {
     },
   ],
 };
-const request = (query = "", headers?: Record<string, string>) =>
-  new Request("https://admin.example.org/api" + query, { ...(headers && { headers }) });
+const authed = (extra?: Record<string, string>) => ({
+  authorization: "Bearer " + token,
+  ...extra,
+});
+const request = (query = "", headers: Record<string, string> | null = authed()) =>
+  new Request("https://admin.example.org/api" + query, headers ? { headers } : undefined);
 beforeEach(() => {
   vi.stubEnv("CONVERT_API_URL", base + "/");
   vi.stubEnv("CONVERT_TENANT_ID", tenantId);
-  vi.stubEnv("CONVERT_API_ADMIN_TOKEN", token);
   vi.stubGlobal("fetch", fetchMock);
+  headerMock.mockResolvedValue(new Headers({ authorization: "Bearer " + token }));
 });
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   fetchMock.mockReset();
+  headerMock.mockReset();
 });
 it("renders observed lift, currency, rates and traffic warnings", async () => {
   fetchMock.mockResolvedValue(Response.json(report));
@@ -92,14 +102,14 @@ it("renders observed lift, currency, rates and traffic warnings", async () => {
     "variant",
   ])
     expect(html).toContain(value);
-  expect(html).not.toMatch(/Preview data|Studio collection|server-only/);
+  expect(html).not.toMatch(/Preview data|Studio collection|gateway-user/);
 });
 it("distinguishes zero lift from unavailable AOV or missing survey denominator", async () => {
   fetchMock.mockResolvedValue(
     Response.json({
       ...report,
       surveyImpressions: 0,
-      surveyResponseRate: 0,
+      surveyResponseRate: null,
       experiments: [{ ...experiment, liftPp: 0, aovLiftCents: null }],
     }),
   );
@@ -107,11 +117,12 @@ it("distinguishes zero lift from unavailable AOV or missing survey denominator",
   expect(html).toContain("0.0 pp");
   expect(html.match(/>—</g)).toHaveLength(2);
 });
-it("renders live survey totals, shares and per-option clarification counts", async () => {
+it("renders live survey totals, shares, window days, and per-option clarification counts", async () => {
   fetchMock.mockResolvedValue(Response.json(surveys));
   const html = render(await Surveys());
   for (const value of [
     "Where did you find us?",
+    "Last 30 days",
     "Impressions</dt><dd>40",
     "Responses</dt><dd>9",
     "22.5%",
@@ -123,9 +134,12 @@ it("renders live survey totals, shares and per-option clarification counts", asy
   ])
     expect(html).toContain(value);
   expect(html).not.toMatch(/Preview data|Metafield target/);
+  expect(render(<SurveyPanels summary={surveys.surveys[0]!} days={14} />)).toContain(
+    "Last 14 days",
+  );
 });
 it.each([Dashboard, Surveys])(
-  "shows a connection error for configured outages and malformed reports",
+  "shows a connection error for configured outages, missing auth, and malformed reports",
   async (Page) => {
     fetchMock
       .mockRejectedValueOnce(new Error(token))
@@ -134,8 +148,11 @@ it.each([Dashboard, Surveys])(
     for (let i = 0; i < 3; i++) {
       const html = render(await Page());
       expect(html).toContain('role="alert"');
-      expect(html).not.toMatch(/Preview data|Studio collection|Metafield target|server-only/);
+      expect(html).not.toMatch(/Preview data|Studio collection|Metafield target|gateway-user/);
     }
+    headerMock.mockResolvedValueOnce(new Headers());
+    const unauthHtml = render(await Page());
+    expect(unauthHtml).toContain('role="alert"');
   },
 );
 it("uses preview only without the API URL", async () => {
@@ -147,31 +164,34 @@ it("uses preview only without the API URL", async () => {
   expect(fetchMock).not.toHaveBeenCalled();
 });
 it.each([
-  [overview, "analytics/overview"],
-  [summary, "surveys/summary"],
-] as const)("forwards only server credentials and approved parameters", async (get, path) => {
-  const body = { tenantId, days: 7 };
-  fetchMock.mockResolvedValue(Response.json(body));
-  const response = await get(
-    request("?days=7&url=https://wrong.invalid", { authorization: "Bearer incoming" }),
-  );
-  expect(await response.json()).toEqual(body);
-  expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
-  expect(fetchMock).toHaveBeenCalledWith(
-    base + "/v1/" + path + "?tenantId=" + tenantId + "&days=7",
-    expect.objectContaining({
-      method: "GET",
-      redirect: "error",
-      cache: "no-store",
-
-      headers: { authorization: "Bearer " + token, accept: "application/json" },
-    }),
-  );
-});
+  [overview, "analytics/overview", { ...report, days: 7 }],
+  [summary, "surveys/summary", { ...surveys, days: 7 }],
+] as const)(
+  "forwards only gateway bearer auth and approved parameters while stripping extra fields",
+  async (get, path, payload) => {
+    fetchMock.mockResolvedValue(Response.json({ ...payload, extraUntrusted: "strip-me" }));
+    const response = await get(request("?days=7&url=https://wrong.invalid"));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(payload);
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+    expect(fetchMock).toHaveBeenCalledWith(
+      base + "/v1/" + path + "?tenantId=" + tenantId + "&days=7",
+      expect.objectContaining({
+        method: "GET",
+        redirect: "error",
+        cache: "no-store",
+        headers: { authorization: "Bearer " + token, accept: "application/json" },
+      }),
+    );
+  },
+);
 it.each([
   "http://example.org",
   "https://localhost",
+  "https://100.64.0.1",
   "https://[::ffff:127.0.0.1]",
+  "https://[::127.0.0.1]",
+  "https://[64:ff9b::169.254.169.254]",
   "https://169.254.169.254",
   "https://user@example.org",
   "https://example.org/?override",
@@ -181,24 +201,26 @@ it.each([
   expect(render(await Dashboard())).toContain('role="alert"');
   expect(fetchMock).not.toHaveBeenCalled();
 });
-it("rejects invalid scope, origin, window or absent credentials before fetching", async () => {
+it("rejects unauthenticated callers, invalid scope, cross-origin, or invalid window before fetching", async () => {
+  expect((await overview(request("", null))).status).toBe(401);
+  expect((await summary(request("", null))).status).toBe(401);
   expect((await overview(request("?tenantId=another"))).status).toBe(403);
-  expect((await summary(request("", { origin: "https://wrong.invalid" }))).status).toBe(403);
+  expect((await summary(request("", authed({ origin: "https://wrong.invalid" })))).status).toBe(
+    403,
+  );
   expect((await summary(request("?days=366"))).status).toBe(400);
-  vi.stubEnv("CONVERT_API_ADMIN_TOKEN", undefined);
-  expect((await overview(request())).status).toBe(503);
-  expect(render(await Surveys())).toContain('role="alert"');
   expect(fetchMock).not.toHaveBeenCalled();
 });
-it("preserves API errors and suppresses echoed credentials and mismatched reports", async () => {
+it("maps upstream errors to safe fixed codes and rejects malformed or mismatched reports", async () => {
   fetchMock
-    .mockResolvedValueOnce(Response.json({ error: "forbidden" }, { status: 403 }))
+    .mockResolvedValueOnce(Response.json({ error: "secret details " + token }, { status: 403 }))
     .mockResolvedValueOnce(Response.json({ error: token }, { status: 500 }))
-    .mockResolvedValueOnce(Response.json({ ...report, tenantId: "different" }));
-  const response = await overview(request());
-  expect(response.status).toBe(403);
-  expect(await response.json()).toEqual({ error: "forbidden" });
-  for (let i = 0; i < 2; i++) {
+    .mockResolvedValueOnce(Response.json({ ...report, tenantId: "different" }))
+    .mockResolvedValueOnce(Response.json({ tenantId, days: 30 }));
+  const forbidden = await overview(request());
+  expect(forbidden.status).toBe(403);
+  expect(await forbidden.json()).toEqual({ error: "forbidden" });
+  for (let i = 0; i < 3; i++) {
     const error = await overview(request());
     expect(error.status).toBe(502);
     expect(await error.text()).not.toContain(token);

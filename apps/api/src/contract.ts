@@ -85,6 +85,117 @@ export const RenderRequestSchema = z
 
 export type RenderRequest = z.output<typeof RenderRequestSchema>;
 
+// Bounded to 16 integer digits (safely covers MAX_SAFE_INTEGER) and up to 4 decimals (ISO 4217 max).
+const DECIMAL_MONEY_RE = /^\d{1,16}(?:\.\d{1,4})?$/;
+export const COMMERCE_MAX_CUSTOM_ATTRIBUTES = 5;
+export const COMMERCE_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+export const COMMERCE_VARIANT_ID_RE = /^(?:gid:\/\/shopify\/ProductVariant\/)?([1-9]\d{0,18})$/;
+
+// Cached ISO-4217 / Commerce minor-unit exponents (avoids per-request Intl.NumberFormat allocation).
+// Overrides align with Archway Commerce's `storedExponent()` where Intl differs (e.g., MGA = 2).
+const CURRENCY_EXPONENT_CACHE = new Map<string, number>([
+  ["USD", 2],
+  ["CAD", 2],
+  ["EUR", 2],
+  ["GBP", 2],
+  ["AUD", 2],
+  ["NZD", 2],
+  ["JPY", 0],
+  ["KRW", 0],
+  ["VND", 0],
+  ["CLP", 0],
+  ["ISK", 0],
+  ["MGA", 2],
+  ["MRU", 2],
+]);
+const SUPPORTED_CURRENCIES = new Set(Intl.supportedValuesOf("currency"));
+
+function currencyMinorDigits(currencyCode: string): number | undefined {
+  const cached = CURRENCY_EXPONENT_CACHE.get(currencyCode);
+  if (cached !== undefined) return cached;
+  if (!/^[A-Z]{3}$/.test(currencyCode) || !SUPPORTED_CURRENCIES.has(currencyCode)) {
+    return undefined;
+  }
+  const digits =
+    new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: currencyCode,
+    }).resolvedOptions().maximumFractionDigits ?? 2;
+  CURRENCY_EXPONENT_CACHE.set(currencyCode, digits);
+  return digits;
+}
+
+/** Exact decimal-string to integer minor-unit conversion without floating-point drift. */
+export function parseDecimalMoneyToMinorUnits(
+  raw: string,
+  currencyCode: string,
+): number | undefined {
+  if (!DECIMAL_MONEY_RE.test(raw)) return undefined;
+  const digits = currencyMinorDigits(currencyCode);
+  if (digits === undefined) return undefined;
+  const [whole = "0", frac = ""] = raw.split(".");
+  // Commerce's decimal() emits trailing `.0` for zero-decimal currencies (e.g. "3500.0" for JPY).
+  // Allow trailing zeros beyond `digits`, but reject any non-zero fractional precision past `digits`.
+  if (frac.length > digits && !/^0*$/.test(frac.slice(digits))) return undefined;
+  const keptFrac = digits === 0 ? "" : frac.slice(0, digits).padEnd(digits, "0");
+  const minor =
+    BigInt(whole) * 10n ** BigInt(digits) + BigInt(keptFrac.length === 0 ? "0" : keptFrac);
+  if (minor > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+  return Number(minor);
+}
+
+export const CommerceCartLineSchema = z
+  .object({
+    productId: IdSchema,
+    variantId: IdSchema,
+    quantity: z.number().int().min(1).max(10_000),
+  })
+  .strict();
+
+export const CommerceRenderRequestSchema = z
+  .object({
+    orgId: TenantIdSchema,
+    clientId: IdSchema,
+    slot: SlotSchema,
+    cartToken: IdSchema,
+    cartLines: z.array(CommerceCartLineSchema).max(250),
+    subtotal: z.string().regex(DECIMAL_MONEY_RE),
+    countryCode: z
+      .string()
+      .regex(/^[A-Z]{2}$/)
+      .nullable()
+      .optional(),
+    currencyCode: z.string().regex(/^[A-Z]{3}$/),
+  })
+  .strict();
+
+export type CommerceRenderRequest = z.output<typeof CommerceRenderRequestSchema>;
+
+export interface CommerceExperimentMetadata {
+  readonly experimentId: string;
+  readonly variantKey: string;
+}
+
+export type CommerceContentBlock =
+  | {
+      readonly type: "upsell_offer";
+      readonly heading: string;
+      readonly variantIds: readonly string[];
+      readonly ctaLabel: string;
+      readonly customAttributes?: ReadonlyArray<{ readonly key: string; readonly value: string }>;
+      readonly experiment?: CommerceExperimentMetadata;
+    }
+  | {
+      readonly type: "callout_banner";
+      readonly tone: "info" | "success" | "warning" | "neutral";
+      readonly title: string;
+      readonly body: string;
+    }
+  | {
+      readonly type: "control_holdout";
+      readonly experiment?: CommerceExperimentMetadata;
+    };
+
 export const ExperimentTagSchema = z
   .object({
     experimentId: z.string().min(1),
@@ -163,6 +274,20 @@ export type UpsellOffer = z.infer<typeof UpsellOfferSchema>;
 export type CheckoutBlock = z.infer<typeof CheckoutBlockSchema>;
 export type CheckoutBlocksResponse = z.infer<typeof CheckoutBlocksResponseSchema>;
 
+export const CheckoutBlockEventSchema = z
+  .object({
+    tenantId: TenantIdSchema,
+    cartToken: IdSchema,
+    slot: SlotSchema,
+    surface: z.enum(["checkout", "thank_you", "order_status"]),
+    blockKey: KeySchema,
+    event: z.enum(["accept", "view", "dismiss"]),
+    variantId: IdSchema.optional(),
+  })
+  .strict();
+
+export type CheckoutBlockEventRequest = z.output<typeof CheckoutBlockEventSchema>;
+
 export const SurveySubmitSchema = z
   .object({
     tenantId: TenantIdSchema,
@@ -201,6 +326,7 @@ export const EvaluationContextSchema = z.strictObject({
         manualOrder: z.int().nonnegative().optional(),
       }),
     )
+    .max(200)
     .optional(),
   copurchaseEdges: z
     .array(
@@ -214,5 +340,6 @@ export const EvaluationContextSchema = z.strictObject({
         lift: z.number().nonnegative(),
       }),
     )
+    .max(200)
     .optional(),
 });

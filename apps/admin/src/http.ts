@@ -7,7 +7,7 @@ type Body = { ok: true; value: unknown } | { ok: false; response: Response };
 
 /** Reads at most `limit` bytes, so neither a declared nor a chunked body can exhaust memory. */
 export async function readJsonBodyWithLimit(
-  request: Request,
+  request: Request | Response,
   limit = MAX_CONFIG_BODY_BYTES,
 ): Promise<Body> {
   const declared = Number(request.headers.get("content-length") ?? 0);
@@ -65,6 +65,7 @@ function ipv4Private([a, b]: number[]) {
   return (
     a === 0 ||
     a === 10 ||
+    (a === 100 && b! >= 64 && b! <= 127) ||
     a === 127 ||
     (a === 169 && b === 254) ||
     (a === 172 && b! >= 16 && b! <= 31) ||
@@ -72,20 +73,30 @@ function ipv4Private([a, b]: number[]) {
   );
 }
 
-/** Defense in depth against SSRF: reject loopback, link-local, metadata and private literals. */
+/** Defense in depth against SSRF: reject loopback, link-local, metadata, CGNAT, and private literals. */
 function privateHost(hostname: string) {
-  const normalized = hostname.replace(/\.+$/, "");
+  const normalized = hostname.replace(/\.+$/, "").toLowerCase();
   if (normalized === "localhost" || normalized.endsWith(".localhost")) return true;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(normalized))
     return ipv4Private(normalized.split(".").map(Number));
   if (!normalized.startsWith("[")) return false;
   const ip = normalized.slice(1, -1);
-  const mapped = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  // Reject dotted IPv4-embedded IPv6 forms (e.g. [::127.0.0.1], [::ffff:0:127.0.0.1], [64:ff9b::169.254.169.254]).
+  const embeddedV4 = ip.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (embeddedV4 && ipv4Private(embeddedV4[1]!.split(".").map(Number))) return true;
+  // URL parser canonicalizes IPv4-mapped/NAT64 IPv6 literals to two trailing 16-bit hex groups.
+  const mapped = ip.match(/^(?:::ffff(?::0)?|::|64:ff9b::):?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
   if (mapped) {
     const [high, low] = [parseInt(mapped[1]!, 16), parseInt(mapped[2]!, 16)];
-    return ipv4Private([high >> 8, high & 255, low >> 8, low & 255]);
+    if (ipv4Private([high >> 8, high & 255, low >> 8, low & 255])) return true;
   }
-  return ip === "::" || ip === "::1" || /^fe[89ab]/.test(ip) || /^f[cd]/.test(ip);
+  return (
+    ip === "::" ||
+    ip === "::1" ||
+    ip.startsWith("64:ff9b:") ||
+    /^fe[89ab]/.test(ip) ||
+    /^f[cd]/.test(ip)
+  );
 }
 
 export function trustedEndpoint(value: string | undefined) {

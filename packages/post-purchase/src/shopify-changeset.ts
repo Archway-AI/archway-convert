@@ -9,8 +9,13 @@ function encode(data: object): string {
   return Buffer.from(JSON.stringify(data)).toString("base64url");
 }
 
+const MIN_SECRET_BYTES = 16;
+const DEFAULT_CLOCK_SKEW_SECONDS = 60;
+
 function signature(input: string, secret: string) {
-  if (!secret.trim()) throw new ShopifyTokenError("Missing app secret");
+  if (!secret.trim() || Buffer.byteLength(secret, "utf8") < MIN_SECRET_BYTES) {
+    throw new ShopifyTokenError("Invalid app secret");
+  }
   return createHmac("sha256", secret).update(input).digest();
 }
 
@@ -48,10 +53,12 @@ export function verifyShopifyPostPurchaseToken(
     expectedReferenceId,
     nowMs = Date.now(),
     maxAgeSeconds = 300,
+    clockSkewSeconds = DEFAULT_CLOCK_SKEW_SECONDS,
   }: {
     expectedReferenceId?: string;
     nowMs?: number;
     maxAgeSeconds?: number;
+    clockSkewSeconds?: number;
   } = {},
 ) {
   const parts = token.split(".");
@@ -69,12 +76,16 @@ export function verifyShopifyPostPurchaseToken(
     typeof iat !== "number" ||
     !Number.isSafeInteger(iat) ||
     iat < 0 ||
-    iat > now ||
+    !Number.isSafeInteger(clockSkewSeconds) ||
+    clockSkewSeconds < 0 ||
+    iat > now + clockSkewSeconds ||
     !Number.isSafeInteger(maxAgeSeconds) ||
     maxAgeSeconds < 0 ||
     now - iat > maxAgeSeconds ||
-    (exp !== undefined && (typeof exp !== "number" || !Number.isSafeInteger(exp) || now >= exp)) ||
-    (nbf !== undefined && (typeof nbf !== "number" || !Number.isSafeInteger(nbf) || now < nbf))
+    (exp !== undefined &&
+      (typeof exp !== "number" || !Number.isSafeInteger(exp) || now >= exp + clockSkewSeconds)) ||
+    (nbf !== undefined &&
+      (typeof nbf !== "number" || !Number.isSafeInteger(nbf) || now + clockSkewSeconds < nbf))
   )
     throw new ShopifyTokenError("Invalid token lifetime");
   if (

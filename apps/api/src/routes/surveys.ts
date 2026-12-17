@@ -66,6 +66,34 @@ export async function recordImpression(client: DbClient, req: z.output<typeof Im
   return result.rows[0].recorded ? "recorded" : "already_recorded";
 }
 
+export async function recordImpressionsBatch(
+  client: DbClient,
+  tenantId: string,
+  orderId: string,
+  items: ReadonlyArray<{
+    readonly surveyKey: string;
+    readonly slot: string;
+    readonly surface: "thank_you" | "order_status";
+  }>,
+): Promise<void> {
+  if (items.length === 0) return;
+  await client.query(
+    `insert into convert.survey_impressions (tenant_id, survey_id, survey_key, order_id, surface, slot)
+     select q.tenant_id, q.survey_id, q.key, $2, x.surface, x.slot
+     from unnest($3::text[], $4::text[], $5::text[]) as x(survey_key, surface, slot)
+     join convert.survey_questions q
+       on q.tenant_id = $1 and q.key = x.survey_key and q.enabled
+     on conflict (tenant_id, survey_key, order_id) do nothing`,
+    [
+      tenantId,
+      orderId,
+      items.map((item) => item.surveyKey),
+      items.map((item) => item.surface),
+      items.map((item) => item.slot),
+    ],
+  );
+}
+
 /**
  * Metafield delivery state of one stored answer. `pending` is claimed by an in-flight write; `pending_approval` waits
  * on a Commerce approver. Neither is ever re-sent: only `failed` retries.
@@ -74,8 +102,11 @@ type MetafieldStatus = "pending" | "pending_approval" | "written" | "failed";
 
 interface StoredResponse {
   readonly follow_up_json: FollowUp[] | null;
+  readonly follow_up_option_key: string | null;
+  readonly follow_up_text: string | null;
   readonly follow_up_submitted_at: Date | null;
   readonly follow_up_metafield_status: MetafieldStatus | "skipped" | null;
+  readonly follow_up_approval_request_id: string | null;
   readonly metafield_namespace: string | null;
   readonly metafield_key: string | null;
   readonly selected_option_key: string;
@@ -133,7 +164,8 @@ async function lockStoredResponse(
 ): Promise<StoredResponse | undefined> {
   const res = await client.query<StoredResponse>(
     `select r.selected_option_key, r.metafield_status, r.approval_request_id,
-            r.follow_up_submitted_at, r.follow_up_metafield_status,
+            r.follow_up_option_key, r.follow_up_text, r.follow_up_submitted_at,
+            r.follow_up_metafield_status, r.follow_up_approval_request_id,
             q.follow_up_json, q.metafield_namespace, q.metafield_key
      from convert.survey_responses r
      left join convert.survey_questions q on q.tenant_id = r.tenant_id and q.key = r.survey_key
@@ -301,8 +333,18 @@ function emitSubmitted(deps: SurveyDeps, req: SurveySubmitRequest, otherProvided
 
 type ClarificationClaim =
   | { kind: "tenant_inactive" | "no_parent_response" | "invalid_option" }
-  | { kind: "already_recorded"; metafield: MetafieldStatus | "skipped" }
-  | { kind: "recorded"; target: MetafieldTarget | null };
+  | {
+      kind: "already_recorded";
+      metafield: MetafieldStatus | "skipped";
+      approvalRequestId: string | null;
+    }
+  | { kind: "recorded" | "retry"; target: MetafieldTarget | null };
+
+function singleLineMetafieldValue(raw: string | null): string | null {
+  if (raw === null) return null;
+  const collapsed = raw.replace(/[\r\n]+/g, " ").trim();
+  return collapsed.length > 0 ? collapsed : null;
+}
 
 async function claimClarification(
   deps: SurveyDeps,
@@ -312,15 +354,37 @@ async function claimClarification(
     if (!(await isActive(client, req.tenantId))) return { kind: "tenant_inactive" };
     const stored = await lockStoredResponse(client, req);
     if (!stored) return { kind: "no_parent_response" };
-    if (stored.follow_up_submitted_at !== null) {
-      return {
-        kind: "already_recorded",
-        metafield: stored.follow_up_metafield_status ?? "skipped",
-      };
-    }
     const question = stored.follow_up_json?.find(
       (q) => q.parentOptionKey === stored.selected_option_key,
     );
+    if (stored.follow_up_submitted_at !== null) {
+      if (
+        stored.follow_up_metafield_status === "failed" &&
+        question?.metafieldKey &&
+        question.metafieldKey !== stored.metafield_key &&
+        stored.metafield_namespace
+      ) {
+        const value = singleLineMetafieldValue(
+          stored.follow_up_option_key ?? stored.follow_up_text,
+        );
+        if (value) {
+          await client.query(
+            `update convert.survey_responses set follow_up_metafield_status = 'pending'
+             where tenant_id = $1 and survey_key = $2 and order_id = $3`,
+            [req.tenantId, req.surveyKey, req.orderId],
+          );
+          return {
+            kind: "retry",
+            target: { namespace: stored.metafield_namespace, key: question.metafieldKey, value },
+          };
+        }
+      }
+      return {
+        kind: "already_recorded",
+        metafield: stored.follow_up_metafield_status ?? "skipped",
+        approvalRequestId: stored.follow_up_approval_request_id,
+      };
+    }
     if (
       !question ||
       (req.freeText !== undefined && question.allowFreeText === false) ||
@@ -330,9 +394,12 @@ async function claimClarification(
       return { kind: "invalid_option" };
     }
     const text = sanitizeOtherText(req.freeText);
-    const value = req.selectedOptionKey ?? text;
+    const value = singleLineMetafieldValue(req.selectedOptionKey ?? text);
     const target =
-      question.metafieldKey && stored.metafield_namespace && value
+      question.metafieldKey &&
+      question.metafieldKey !== stored.metafield_key &&
+      stored.metafield_namespace &&
+      value
         ? { namespace: stored.metafield_namespace, key: question.metafieldKey, value }
         : null;
     await client.query(
@@ -394,19 +461,43 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
       case "invalid_option":
         return c.json({ error: claim.kind }, 400);
       case "already_recorded":
-        return c.json({ status: claim.kind, orderId, surveyKey, metafield: claim.metafield }, 200);
-      case "recorded": {
-        if (!claim.target)
-          return c.json({ status: claim.kind, orderId, surveyKey, metafield: "skipped" }, 200);
+        return c.json(
+          {
+            status: claim.kind,
+            orderId,
+            surveyKey,
+            metafield: claim.metafield,
+            ...(claim.approvalRequestId !== null
+              ? { approvalRequestId: claim.approvalRequestId }
+              : {}),
+          },
+          200,
+        );
+      case "recorded":
+      case "retry": {
+        const status = claim.kind === "retry" ? "already_recorded" : "recorded";
+        if (!claim.target) return c.json({ status, orderId, surveyKey, metafield: "skipped" }, 200);
         const outcome = await writeMetafield(deps, req, claim.target);
+        const approvalRequestId =
+          outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null;
         await withTenantTransaction(deps.pool, tenantId, async (client) => {
           await client.query(
-            `update convert.survey_responses set follow_up_metafield_status=$4
+            `update convert.survey_responses
+             set follow_up_metafield_status=$4, follow_up_approval_request_id=$5
              where tenant_id=$1 and survey_key=$2 and order_id=$3 and follow_up_metafield_status='pending'`,
-            [tenantId, surveyKey, orderId, outcome.status],
+            [tenantId, surveyKey, orderId, outcome.status, approvalRequestId],
           );
         }).catch(() => undefined);
-        return c.json({ status: claim.kind, orderId, surveyKey, metafield: outcome.status }, 200);
+        return c.json(
+          {
+            status,
+            orderId,
+            surveyKey,
+            metafield: outcome.status,
+            ...(approvalRequestId !== null ? { approvalRequestId } : {}),
+          },
+          200,
+        );
       }
     }
   });

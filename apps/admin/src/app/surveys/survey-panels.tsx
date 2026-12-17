@@ -21,8 +21,9 @@ function previewChannels({ survey, counts }: Preview) {
   }));
 }
 
-export function SurveyPanels(props: Preview | { summary: Summary }) {
+export function SurveyPanels(props: Preview | { summary: Summary; days?: number }) {
   const summary = "summary" in props ? props.summary : null;
+  const days = "summary" in props ? (props.days ?? 30) : 30;
   const survey = "summary" in props ? props.summary : props.survey;
   const channels = "summary" in props ? props.summary.options : previewChannels(props);
   const total = summary?.responses ?? channels.reduce((sum, c) => sum + c.count, 0);
@@ -81,7 +82,7 @@ export function SurveyPanels(props: Preview | { summary: Summary }) {
         <p className="muted">
           {total} responses
           <Sep />
-          Last 30 days
+          Last {days} days
         </p>
         {channels.map(({ key, label, count: n, sharePct, clarificationsCount }) => (
           <div className="channel" key={key}>

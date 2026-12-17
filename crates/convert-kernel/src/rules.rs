@@ -223,12 +223,66 @@ fn in_range(n: f64, min: Option<f64>, max: Option<f64>) -> bool {
 
 struct IndexedContext<'a> {
     context: &'a Context,
-    country: Option<String>,
-    currency: String,
+    product_ids: HashSet<&'a str>,
+    variant_ids: HashSet<&'a str>,
+    collection_ids: HashSet<&'a str>,
+    line_tags: HashSet<&'a str>,
+    skus: HashSet<&'a str>,
+    customer_tags: HashSet<&'a str>,
+    total_quantity: f64,
+    country: Option<&'a str>,
+    currency: &'a str,
+}
+
+impl<'a> IndexedContext<'a> {
+    fn new(context: &'a Context) -> Self {
+        let lines = &context.cart.lines;
+        let mut product_ids = HashSet::with_capacity(lines.len());
+        let mut variant_ids = HashSet::with_capacity(lines.len());
+        let mut collection_ids = HashSet::new();
+        let mut line_tags = HashSet::new();
+        let mut skus = HashSet::new();
+        let mut total_quantity = 0.0;
+        for line in lines {
+            product_ids.insert(line.product_id.as_str());
+            variant_ids.insert(line.variant_id.as_str());
+            total_quantity += line.quantity;
+            if let Some(sku) = line.sku.as_deref().filter(|s| !s.is_empty()) {
+                skus.insert(sku);
+            }
+            for col in &line.collection_ids {
+                collection_ids.insert(col.as_str());
+            }
+            for tag in &line.tags {
+                line_tags.insert(tag.as_str());
+            }
+        }
+        let customer_tags = context.customer.tags.iter().map(String::as_str).collect();
+        Self {
+            context,
+            product_ids,
+            variant_ids,
+            collection_ids,
+            line_tags,
+            skus,
+            customer_tags,
+            total_quantity,
+            country: context.country_code.as_deref().filter(|s| !s.is_empty()),
+            currency: context.cart.currency_code.as_str(),
+        }
+    }
+}
+
+fn code_eq(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_uppercase() == b.to_uppercase()
+    }
 }
 
 fn code_matches(operator: &str, code: Option<&str>, codes: &[String]) -> bool {
-    let present = code.is_some_and(|s| codes.iter().any(|c| c.to_uppercase() == s));
+    let present = code.is_some_and(|s| codes.iter().any(|c| code_eq(c, s)));
     present == (operator == "in")
 }
 
@@ -240,30 +294,30 @@ impl Condition {
             Self::CartContainsProduct {
                 operator,
                 product_ids,
-            } => operator.matches(product_ids, |id| lines.iter().any(|l| &l.product_id == id)),
+            } => operator.matches(product_ids, |id| index.product_ids.contains(id.as_str())),
             Self::CartContainsVariant {
                 operator,
                 variant_ids,
-            } => operator.matches(variant_ids, |id| lines.iter().any(|l| &l.variant_id == id)),
+            } => operator.matches(variant_ids, |id| index.variant_ids.contains(id.as_str())),
             Self::CartContainsCollection {
                 operator,
                 collection_ids,
             } => operator.matches(collection_ids, |id| {
-                lines.iter().any(|l| l.collection_ids.contains(id))
+                index.collection_ids.contains(id.as_str())
             }),
             Self::CartContainsTag { operator, tags } => {
-                operator.matches(tags, |tag| lines.iter().any(|l| l.tags.contains(tag)))
+                operator.matches(tags, |tag| index.line_tags.contains(tag.as_str()))
             }
-            Self::CartContainsSku { operator, skus } => operator.matches(skus, |sku| {
-                !sku.is_empty() && lines.iter().any(|l| l.sku.as_ref() == Some(sku))
-            }),
+            Self::CartContainsSku { operator, skus } => {
+                operator.matches(skus, |sku| index.skus.contains(sku.as_str()))
+            }
             Self::CartSubtotal {
                 min_cents,
                 max_cents,
             } => in_range(ctx.cart.subtotal_cents, *min_cents, *max_cents),
             Self::CartLineCount { min, max, mode } => {
                 let n = if mode.as_deref() == Some("total_quantity") {
-                    lines.iter().map(|l| l.quantity).sum()
+                    index.total_quantity
                 } else {
                     lines.len() as f64
                 };
@@ -285,7 +339,7 @@ impl Condition {
                 }
             }
             Self::CustomerTag { operator, tags } => {
-                operator.matches(tags, |tag| ctx.customer.tags.contains(tag))
+                operator.matches(tags, |tag| index.customer_tags.contains(tag.as_str()))
             }
             Self::CustomerSubscriber { is_subscriber } => {
                 *is_subscriber == ctx.customer.is_subscriber
@@ -294,11 +348,11 @@ impl Condition {
             Self::CountryCode {
                 operator,
                 countries,
-            } => code_matches(operator, index.country.as_deref(), countries),
+            } => code_matches(operator, index.country, countries),
             Self::CurrencyCode {
                 operator,
                 currencies,
-            } => code_matches(operator, Some(&index.currency), currencies),
+            } => code_matches(operator, Some(index.currency), currencies),
             Self::UtmParam { param, test } => test.matches(ctx.utm.get(param)),
             Self::Group {
                 r#match,
@@ -766,15 +820,7 @@ pub fn evaluate_ruleset<'de>(
     };
     let mut fallback = false;
     if ruleset.enabled {
-        let index = IndexedContext {
-            context: &context,
-            country: context
-                .country_code
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(str::to_uppercase),
-            currency: context.cart.currency_code.to_uppercase(),
-        };
+        let index = IndexedContext::new(&context);
         ruleset
             .rules
             .sort_by(|a, b| cmp_f64(a.priority, b.priority));

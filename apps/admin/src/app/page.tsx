@@ -6,7 +6,9 @@ import {
   MessageSquareText,
   Banknote,
 } from "lucide-react";
+import { headers } from "next/headers";
 import Link from "next/link";
+import { gatewayAuthorization } from "../http";
 import { loadReport } from "../live-data";
 import { ReportError } from "../report-error";
 import { sample } from "../sample";
@@ -51,7 +53,8 @@ function previewRows() {
 }
 
 export default async function Dashboard() {
-  const report = await loadReport("analytics/overview");
+  const authorization = process.env.CONVERT_API_URL ? gatewayAuthorization(await headers()) : null;
+  const report = await loadReport("analytics/overview", authorization);
   if (report.source === "error") return <ReportError title="Overview" />;
   const live = report.source === "live" ? report.data : null;
   const rows = live
@@ -60,6 +63,7 @@ export default async function Dashboard() {
         control: { variantKey: e.controlVariantKey },
         treatment: { variantKey: e.treatmentVariantKey },
         srmWarning: e.srmWarning,
+        hasSample: e.controlExposures > 0 && e.treatmentExposures > 0,
         aovLiftCents: e.aovLiftCents,
         result: {
           controlRate: e.controlRatePct,
@@ -71,7 +75,7 @@ export default async function Dashboard() {
           status: e.statusLabel,
         },
       }))
-    : previewRows();
+    : previewRows().map((r) => ({ ...r, hasSample: true }));
   const running = rows.filter(
     (r) => r.experiment.surface === "checkout" && r.experiment.status === "running",
   );
@@ -93,7 +97,7 @@ export default async function Dashboard() {
     ],
     [
       "Checkout completion lift",
-      checkout ? points(checkout.result.lift) + " pp" : null,
+      checkout && checkout.hasSample ? points(checkout.result.lift) + " pp" : null,
       ShoppingBag,
       undefined,
     ],

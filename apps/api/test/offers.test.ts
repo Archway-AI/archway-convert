@@ -34,7 +34,13 @@ function post(headers: Record<string, string>, payload: unknown = body, server =
   });
 }
 beforeAll(async () => {
-  h = await createHarness();
+  h = await createHarness({
+    resolveStorefrontSession: (req) => {
+      const auth = req.headers.get("authorization");
+      if (!auth?.startsWith("Bearer storefront:")) return null;
+      return { tenantId: auth.slice("Bearer storefront:".length) };
+    },
+  });
   tenantId = await h.provisionTenant("active", false);
   paused = await h.provisionTenant("paused", false);
   for (const id of [tenantId, paused]) {
@@ -70,7 +76,10 @@ afterAll(async () => h.db.drop());
 
 it("evaluates the SDK body against only the active tenant's live edges", async () => {
   for (const header of ["x-tenant-id", "X-Archway-Tenant-Id"]) {
-    const res = await post({ [header]: tenantId });
+    const res = await post({
+      authorization: "Bearer storefront:" + tenantId,
+      [header]: tenantId,
+    });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       rulesetId: "related",
@@ -86,14 +95,18 @@ it("hides inactive, unknown and disabled rulesets behind one response", async ()
     [tenantId, "disabled"],
     [tenantId, "missing"],
   ] as const) {
-    const res = await post({ "x-tenant-id": id }, { ...body, rulesetId: key });
+    const res = await post(
+      { authorization: "Bearer storefront:" + id, "x-tenant-id": id },
+      { ...body, rulesetId: key },
+    );
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "ruleset_not_found" });
   }
 });
-it("rejects conflicting tenants, unbounded bodies and unexpected nested fields", async () => {
-  const headers = { "x-tenant-id": tenantId };
+it("rejects unauthenticated requests, conflicting tenants, unbounded bodies and unexpected nested fields", async () => {
+  const headers = { authorization: "Bearer storefront:" + tenantId, "x-tenant-id": tenantId };
   expect((await post({})).status).toBe(401);
+  expect((await post({ "x-tenant-id": tenantId })).status).toBe(401);
   expect((await post({ ...headers, "x-archway-tenant-id": paused })).status).toBe(403);
   expect((await post(headers, "x".repeat(MAX_SIGNED_BODY_BYTES))).status).toBe(413);
   for (const invalid of [
@@ -104,39 +117,11 @@ it("rejects conflicting tenants, unbounded bodies and unexpected nested fields",
     expect((await post(headers, invalid)).status).toBe(400);
   }
 });
-it("never falls back to header authentication when a session resolver is configured", async () => {
-  let scopedTenant = tenantId;
-  const scoped = await createHarness({
-    resolveStorefrontSession: (req) =>
-      req.headers.has("authorization") ? { tenantId: scopedTenant } : null,
-  });
+it("fails closed with 401 when no resolveStorefrontSession resolver is configured", async () => {
+  const unconfigured = await createHarness();
   try {
-    expect((await post({ "x-tenant-id": tenantId }, body, scoped)).status).toBe(401);
-    expect(
-      (await post({ "x-tenant-id": paused, authorization: "present" }, body, scoped)).status,
-    ).toBe(403);
-    scopedTenant = await scoped.provisionTenant("session", false);
-    await withTenantTransaction(scoped.db.pool, scopedTenant, async (client) => {
-      await client.query(
-        `insert into convert.rulesets(tenant_id,key,name,definition_json)
-        values ($1,'related','Related',$2)`,
-        [
-          scopedTenant,
-          {
-            id: "related",
-            name: "Related",
-            enabled: true,
-            version: 1,
-            rules: [],
-            fallbackAction: { type: "static_variants", variantIds: ["session"] },
-          },
-        ],
-      );
-    });
-    const res = await post({ authorization: "present" }, body, scoped);
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ candidates: [{ variantId: "session" }] });
+    expect((await post({ "x-tenant-id": tenantId }, body, unconfigured)).status).toBe(401);
   } finally {
-    await scoped.db.drop();
+    await unconfigured.db.drop();
   }
 });

@@ -34,4 +34,11 @@ ALTER TABLE convert.survey_responses
   ADD COLUMN IF NOT EXISTS follow_up_submitted_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS follow_up_metafield_status TEXT
     CHECK (follow_up_metafield_status IS NULL OR follow_up_metafield_status IN
-      ('pending', 'pending_approval', 'written', 'failed', 'skipped'));
+      ('pending', 'pending_approval', 'written', 'failed', 'skipped')),
+  ADD COLUMN IF NOT EXISTS follow_up_approval_request_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_convert_exposures_tenant_exposed
+  ON convert.experiment_exposures (tenant_id, exposed_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_convert_copurchase_target_variant
+  ON convert.copurchase_edges (tenant_id, target_variant_id);

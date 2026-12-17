@@ -412,10 +412,20 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
     }
     lines.retain(|line| line.quantity > 0);
     let shipping = matches!(discount.offer, Offer::FreeShipping { .. });
+    let mut gift_excluded_by_tag = false;
     if !lines.is_empty() {
         let legacy_only =
             discount.excluded_tags.is_empty() && discount.excluded_variant_ids.is_empty();
         discount.excluded_tags.extend(discount.excluded_tag);
+        if let Offer::FreeGwp { gift, .. } = &discount.offer {
+            gift_excluded_by_tag = lines.iter().any(|line| {
+                line.variant_id == gift.variant_id
+                    && line
+                        .tags
+                        .iter()
+                        .any(|tag| discount.excluded_tags.contains(tag))
+            });
+        }
         lines.retain(|line| {
             !discount.excluded_variant_ids.contains(&line.variant_id)
                 && !line
@@ -439,6 +449,9 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
         gifts = lines
             .extract_if(.., |line| line.variant_id == gift.variant_id)
             .collect();
+        if gift_excluded_by_tag && gifts.is_empty() {
+            return Ok(Outcome::declined("no_eligible_lines"));
+        }
     }
     if let Some(tag) = discount.required_tag {
         lines.retain(|line| line.tags.contains(&tag));

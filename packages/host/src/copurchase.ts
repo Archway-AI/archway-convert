@@ -6,8 +6,7 @@ export interface ProductVariantRef {
 }
 
 /**
- * Serializes co-purchase writers of one tenant until the transaction ends. Every order refreshes every edge of the
- * tenant, so two concurrent writers that each upserted different edges would otherwise deadlock.
+ * Exclusive tenant co-purchase lock for order ingestion, rebuilds, and metric refreshes.
  */
 export async function lockTenantCopurchase(client: DbClient, tenantId: string): Promise<void> {
   await client.query(
@@ -31,62 +30,139 @@ export function distinctOrderItems(lines: readonly ProductVariantRef[]): Product
   return out;
 }
 
+const byAscii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
 /**
- * Adds one order to the product and variant counts and to every (source product -> target variant) edge of distinct
- * products.
+ * Adds one order to product counts, variant counts, and every (source product -> target variant) edge of
+ * distinct products in one batched PostgreSQL CTE with canonical sorted key order (deadlock-free under concurrency).
  */
 export async function applyOrderToCopurchase(
   client: DbClient,
   tenantId: string,
   items: readonly ProductVariantRef[],
 ): Promise<number> {
-  const products = [...new Set(items.map((item) => item.productId))];
+  const products = [...new Set(items.map((item) => item.productId))].toSorted(byAscii);
   if (products.length === 0) {
     return 0;
   }
-  await client.query(
-    `insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
-     select $1, product_id, 1 from unnest($2::text[]) as product_id
-     on conflict (tenant_id, product_id) do update set
-       order_count = convert.copurchase_product_counts.order_count + 1,
-       updated_at = now()`,
-    [tenantId, products],
-  );
-  await client.query(
-    `insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
-     select $1, variant_id, 1 from unnest($2::text[]) as variant_id
-     on conflict (tenant_id, variant_id) do update set
-       order_count = convert.copurchase_variant_counts.order_count + 1,
-       updated_at = now()`,
-    [tenantId, [...new Set(items.map((item) => item.variantId))]],
-  );
+  const variants = [...new Set(items.map((item) => item.variantId))].toSorted(byAscii);
 
-  const sources: string[] = [];
-  const targetProducts: string[] = [];
-  const targetVariants: string[] = [];
+  const pairs: Array<{ source: string; targetProduct: string; targetVariant: string }> = [];
   for (const source of products) {
     for (const target of items) {
       if (target.productId !== source) {
-        sources.push(source);
-        targetProducts.push(target.productId);
-        targetVariants.push(target.variantId);
+        pairs.push({
+          source,
+          targetProduct: target.productId,
+          targetVariant: target.variantId,
+        });
       }
     }
   }
-  if (sources.length === 0) {
+  pairs.sort((a, b) => byAscii(a.source, b.source) || byAscii(a.targetVariant, b.targetVariant));
+
+  if (pairs.length === 0) {
+    await client.query(
+      `with pc as (
+         insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
+         select $1, product_id, 1 from unnest($2::text[]) as product_id
+         on conflict (tenant_id, product_id) do update set
+           order_count = convert.copurchase_product_counts.order_count + 1,
+           updated_at = now()
+       )
+       insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
+       select $1, variant_id, 1 from unnest($3::text[]) as variant_id
+       on conflict (tenant_id, variant_id) do update set
+         order_count = convert.copurchase_variant_counts.order_count + 1,
+         updated_at = now()`,
+      [tenantId, products, variants],
+    );
     return 0;
   }
-  const res = await client.query(
-    `insert into convert.copurchase_edges
-       (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
-     select $1, s, tp, tv, 1 from unnest($2::text[], $3::text[], $4::text[]) as e(s, tp, tv)
-     on conflict (tenant_id, source_product_id, target_variant_id) do update set
-       target_product_id = excluded.target_product_id,
-       cooccurrence_count = convert.copurchase_edges.cooccurrence_count + 1,
-       updated_at = now()`,
-    [tenantId, sources, targetProducts, targetVariants],
+
+  const res = await client.query<{ edges_updated: number }>(
+    `with pc as (
+       insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
+       select $1, product_id, 1 from unnest($2::text[]) as product_id
+       on conflict (tenant_id, product_id) do update set
+         order_count = convert.copurchase_product_counts.order_count + 1,
+         updated_at = now()
+     ), vc as (
+       insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
+       select $1, variant_id, 1 from unnest($3::text[]) as variant_id
+       on conflict (tenant_id, variant_id) do update set
+         order_count = convert.copurchase_variant_counts.order_count + 1,
+         updated_at = now()
+     ), ed as (
+       insert into convert.copurchase_edges
+         (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
+       select $1, s, tp, tv, 1 from unnest($4::text[], $5::text[], $6::text[]) as e(s, tp, tv)
+       on conflict (tenant_id, source_product_id, target_variant_id) do update set
+         target_product_id = excluded.target_product_id,
+         cooccurrence_count = convert.copurchase_edges.cooccurrence_count + 1,
+         updated_at = now()
+       returning 1
+     )
+     select count(*)::int as edges_updated from ed`,
+    [
+      tenantId,
+      products,
+      variants,
+      pairs.map((p) => p.source),
+      pairs.map((p) => p.targetProduct),
+      pairs.map((p) => p.targetVariant),
+    ],
   );
-  return res.rowCount ?? 0;
+  return res.rows[0]?.edges_updated ?? 0;
+}
+
+/**
+ * Targeted O(touched edges) metric refresh for a single order:
+ * - Always updates `confidence`, `support`, and `lift` for every edge touching this order's products/variants
+ *   (so `confidence = n(s,t)/n(s)`, which ranks all checkout/cart queries, is 100% exact on every order).
+ * - For small catalogs (`N <= 100`) or at every >=1% order-volume milestone (`N % max(100, floor(N/100)) == 0`),
+ *   runs a full refresh of untouched edges' `support` and `lift` so global metrics stay exact at small N and
+ *   within <1% drift at large N without O(E) MVCC bloat on every webhook.
+ */
+export async function refreshCopurchaseMetricsForOrder(
+  client: DbClient,
+  tenantId: string,
+  items: readonly ProductVariantRef[],
+): Promise<void> {
+  const totalRes = await client.query<{ n: number }>(
+    "select count(*)::int as n from convert.order_receipts where tenant_id = $1",
+    [tenantId],
+  );
+  const totalOrders = totalRes.rows[0]?.n ?? 0;
+  if (totalOrders <= 0) {
+    return;
+  }
+  const fullRefreshInterval = Math.max(100, Math.floor(totalOrders / 100));
+  if (totalOrders <= 100 || totalOrders % fullRefreshInterval === 0) {
+    await refreshCopurchaseMetrics(client, tenantId);
+    return;
+  }
+
+  const products = [...new Set(items.map((item) => item.productId))].toSorted(byAscii);
+  const variants = [...new Set(items.map((item) => item.variantId))].toSorted(byAscii);
+  if (products.length === 0 && variants.length === 0) {
+    return;
+  }
+
+  await client.query(
+    `update convert.copurchase_edges e set
+       support = least(1, e.cooccurrence_count / $2::float8),
+       confidence = least(1, e.cooccurrence_count::float8 / sc.order_count),
+       lift = (e.cooccurrence_count::double precision * $2::float8)
+              / (sc.order_count::double precision * vc.order_count),
+       updated_at = now()
+     from convert.copurchase_product_counts sc, convert.copurchase_variant_counts vc
+     where e.tenant_id = $1
+       and (e.source_product_id = any($3::text[]) or e.target_variant_id = any($4::text[]))
+       and sc.tenant_id = $1 and sc.product_id = e.source_product_id and sc.order_count > 0
+       and vc.tenant_id = $1 and vc.variant_id = e.target_variant_id and vc.order_count > 0`,
+    [tenantId, totalOrders, products, variants],
+  );
 }
 
 /**

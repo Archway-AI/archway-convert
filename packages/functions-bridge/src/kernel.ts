@@ -349,7 +349,13 @@ function evaluate({ cart, discount }: KernelDiscountInput): Outcome {
     throw new Error("duplicate_line_id");
   lines = lines.filter((l) => l.quantity > 0n);
   const { requiredTag, requiredCollectionId } = discount;
+  let giftExcludedByTag = false;
   if (lines.length) {
+    if (discount.type === "free_gwp") {
+      giftExcludedByTag = lines.some(
+        (l) => l.variantId === discount.gift.variantId && isExcluded(l, discount),
+      );
+    }
     lines = lines.filter((l) => !isExcluded(l, discount));
     if (!lines.length)
       return declined(
@@ -366,6 +372,7 @@ function evaluate({ cart, discount }: KernelDiscountInput): Outcome {
       return declined("no_eligible_lines");
     gifts = lines.filter((l) => l.variantId === discount.gift.variantId);
     lines = lines.filter((l) => l.variantId !== discount.gift.variantId);
+    if (giftExcludedByTag && !gifts.length) return declined("no_eligible_lines");
   }
   if (requiredTag !== undefined) {
     lines = lines.filter((l) => l.tags.includes(requiredTag));

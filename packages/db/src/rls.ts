@@ -27,8 +27,12 @@ export interface TenantTransactionOptions {
   readonly switchRole?: boolean | undefined;
   readonly isolationLevel?: "read committed" | "repeatable read" | undefined;
   readonly readOnly?: boolean | undefined;
+  /** Optional transaction-local PostgreSQL `statement_timeout` (ms), applied with tenant config in one round-trip. */
+  readonly statementTimeoutMs?: number | undefined;
   readonly beforeCommit?: (() => void | Promise<void>) | undefined;
 }
+
+const verifiedNonSuperuserClients = new WeakSet<pg.PoolClient>();
 
 /**
  * Executes `fn` inside a single transaction scoped to `tenantId` using transaction-local
@@ -46,27 +50,46 @@ export async function withTenantTransaction<T>(
     options.isolationLevel === "repeatable read" ? "isolation level repeatable read" : "";
   const accessMode = options.readOnly ? "read only" : "";
   const beginSql = ["begin", isolation, accessMode].filter(Boolean).join(" ");
+  let timeoutStr: string | undefined;
+  if (options.statementTimeoutMs !== undefined) {
+    const ms = Math.ceil(options.statementTimeoutMs);
+    if (!Number.isSafeInteger(ms) || ms < 1) {
+      throw new RangeError("statementTimeoutMs must be a positive integer");
+    }
+    timeoutStr = String(ms);
+  }
 
   const client = await pool.connect();
   let destroyClient = false;
   try {
-    await client.query(beginSql);
     if (switchRole) {
-      await client.query(`set local role ${CONVERT_APP_ROLE}`);
+      // Combine BEGIN + SET LOCAL ROLE in one Simple Query round-trip.
+      await client.query(`${beginSql}; set local role ${CONVERT_APP_ROLE}`);
     } else {
-      const roleCheck = await client.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
-        "select rolsuper, rolbypassrls from pg_roles where rolname = current_user",
-      );
-      const role = roleCheck.rows[0];
-      if (!role || role.rolsuper || role.rolbypassrls) {
-        throw new Error(
-          "Refusing switchRole=false on a SUPERUSER or BYPASSRLS database connection",
+      await client.query(beginSql);
+      if (!verifiedNonSuperuserClients.has(client)) {
+        const roleCheck = await client.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+          "select rolsuper, rolbypassrls from pg_roles where rolname = current_user",
         );
+        const role = roleCheck.rows[0];
+        if (!role || role.rolsuper || role.rolbypassrls) {
+          throw new Error(
+            "Refusing switchRole=false on a SUPERUSER or BYPASSRLS database connection",
+          );
+        }
+        verifiedNonSuperuserClients.add(client);
       }
     }
-    await client.query("select set_config('app.current_tenant_id', $1, true)", [
-      normalizedTenantId,
-    ]);
+    if (timeoutStr !== undefined) {
+      await client.query(
+        "select set_config('app.current_tenant_id', $1, true), set_config('statement_timeout', $2, true)",
+        [normalizedTenantId, timeoutStr],
+      );
+    } else {
+      await client.query("select set_config('app.current_tenant_id', $1, true)", [
+        normalizedTenantId,
+      ]);
+    }
     const result = await fn(client);
     await options.beforeCommit?.();
     await client.query("commit");

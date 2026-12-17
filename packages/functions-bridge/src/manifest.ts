@@ -136,10 +136,12 @@ export function compileDiscountRulesToFunctionManifest(
   return { ...payload, digest: createHash("sha256").update(JSON.stringify(payload)).digest("hex") };
 }
 export function parseFunctionManifest(input: unknown): FunctionManifest {
-  const { digest, rules, target } = signed.parse(input);
-  const checked = compileDiscountRulesToFunctionManifest(rules, target);
-  if (digest !== checked.digest) throw new Error("Invalid function manifest digest");
-  return checked;
+  // Single Zod pass (signed already validates every rule, target, and canonical tier ordering).
+  const { digest, version, target, rules } = signed.parse(input);
+  const payload = { version, target, rules };
+  const expected = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  if (digest !== expected) throw new Error("Invalid function manifest digest");
+  return { ...payload, digest };
 }
 
 export function profileDiscountRules(blocks: readonly ProfileBlock[]): DiscountRule[] {

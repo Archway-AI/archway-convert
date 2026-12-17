@@ -28,6 +28,7 @@ describe("Shopify discount reconciliation", () => {
       manifest,
       configDigest: manifest.digest,
       combinesWith: { productDiscounts: true, orderDiscounts: false, shippingDiscounts: false },
+      discountClasses: ["SHIPPING"],
     });
     expect(plan([manifest], [node])).toEqual({
       create: [],
@@ -74,9 +75,45 @@ describe("Shopify discount reconciliation", () => {
   it("rejects ambiguous or untrusted input before returning operations", () => {
     expect(() => plan([manifest, manifest], [])).toThrow("Duplicate discount key");
     expect(() => plan([], [node, node])).toThrow("Duplicate discount node ID");
+    expect(() => plan([], [{ ...node, id: "  " }])).toThrow(RangeError);
+    expect(() => plan([], [{ ...node, key: "" }])).toThrow(RangeError);
     expect(() => plan([compile([shipping], "commerce_wasm")], [node])).toThrow(
       "Invalid Shopify target",
     );
     expect(() => plan([{ ...manifest, digest: "0".repeat(64) }], [node])).toThrow("digest");
+  });
+
+  it("reconciles discountClasses including filtered order tiers downgraded to PRODUCT", () => {
+    const filteredOrder = compile(
+      [
+        {
+          type: "tiered_spend",
+          key: "filtered",
+          currencyCode: "USD",
+          discountClass: "order",
+          excludedTags: ["gift-card"],
+          tiers: [
+            {
+              thresholdCents: 1000,
+              label: "10% off",
+              rewardType: "percent_discount",
+              discountPercent: 10,
+            },
+          ],
+        },
+      ],
+      "shopify_function",
+    );
+    const created = plan([filteredOrder], []).create[0]!;
+    expect(created.discountClasses).toEqual(["PRODUCT"]);
+    const mismatchedNode: ShopifyDiscountNode = {
+      id: "10",
+      key: "filtered",
+      configDigest: filteredOrder.digest,
+      status: "ACTIVE",
+      combinesWith: {},
+      discountClasses: ["ORDER"],
+    };
+    expect(plan([filteredOrder], [mismatchedNode]).update).toEqual([{ ...created, id: "10" }]);
   });
 });

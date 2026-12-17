@@ -1009,17 +1009,21 @@
                 "const": "smart_cart_progress_bar"
               },
               "excludedVariantIds": {
+                "maxItems": 200,
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 256
                 }
               },
               "excludedTags": {
+                "maxItems": 200,
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 128
                 }
               },
               "currencyCode": {
@@ -1207,24 +1211,30 @@
                 "const": "smart_cart_addon"
               },
               "requiredProductIds": {
+                "maxItems": 200,
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 256
                 }
               },
               "requiredVariantIds": {
+                "maxItems": 200,
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 256
                 }
               },
               "requiredTags": {
+                "maxItems": 200,
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 128
                 }
               },
               "autoRemoveOrphan": {

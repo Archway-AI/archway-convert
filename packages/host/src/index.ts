@@ -30,9 +30,10 @@ export {
   lockTenantCopurchase,
   rebuildCopurchaseMatrix,
   refreshCopurchaseMetrics,
+  refreshCopurchaseMetricsForOrder,
   type ProductVariantRef,
 } from "./copurchase.ts";
-export { recordExposure, type ExposureRecord } from "./exposures.ts";
+export { recordExposure, recordExposuresBatch, type ExposureRecord } from "./exposures.ts";
 export { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift, type LiftKey } from "./lift.ts";
 export {
   CHECKOUT_EXPERIMENTS_ATTRIBUTE,

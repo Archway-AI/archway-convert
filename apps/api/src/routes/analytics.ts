@@ -55,19 +55,36 @@ async function surveySummary(client: DbClient, { tenantId, days }: WindowQuery) 
      group by survey_key,selected_option_key`,
     [tenantId, days],
   );
+  const bySurvey = new Map<string, Map<string, { count: number; clarificationsCount: number }>>();
+  for (const row of rows) {
+    let map = bySurvey.get(row.survey_key);
+    if (!map) {
+      map = new Map();
+      bySurvey.set(row.survey_key, map);
+    }
+    map.set(row.key, { count: row.count, clarificationsCount: row.clarificationsCount });
+  }
   return {
     tenantId,
     days,
     surveys: questions.map((q) => {
-      const answers = rows.filter((row) => row.survey_key === q.key);
-      const responses = answers.reduce((n, a) => n + a.count, 0);
-      const clarificationsCount = answers.reduce((n, a) => n + a.clarificationsCount, 0);
+      const answers = bySurvey.get(q.key);
+      let responses = 0;
+      let clarificationsCount = 0;
+      if (answers) {
+        for (const a of answers.values()) {
+          responses += a.count;
+          clarificationsCount += a.clarificationsCount;
+        }
+      }
       const labels = new Map(q.options_json.map((o) => [o.key, o.label]));
       if (q.allow_other && !labels.has("other")) labels.set("other", q.other_label ?? "Other");
       // Retain counts for options removed after submission.
-      for (const a of answers) if (!labels.has(a.key)) labels.set(a.key, a.key);
+      if (answers) {
+        for (const key of answers.keys()) if (!labels.has(key)) labels.set(key, key);
+      }
       const options = Array.from(labels, ([key, label]) => {
-        const answer = answers.find((a) => a.key === key);
+        const answer = answers?.get(key);
         const count = answer?.count ?? 0;
         return {
           key,
@@ -84,7 +101,7 @@ async function surveySummary(client: DbClient, { tenantId, days }: WindowQuery) 
         enabled: q.enabled,
         impressions: q.impressions,
         responses,
-        responseRatePct: 100 * ratio(responses, q.impressions),
+        responseRatePct: q.impressions > 0 ? 100 * ratio(responses, q.impressions) : null,
         clarificationsCount,
         options,
       };
@@ -126,13 +143,12 @@ async function overviewData(client: DbClient, { tenantId, days }: WindowQuery) {
     `select key,name,surface,status,variants_json from convert.experiments where tenant_id=$1 order by key`,
     [tenantId],
   );
-  // Keep monetary comparisons in one currency. The kernel derives Welch variance from the two raw moments.
+  // Keep conversion & SRM across all exposures; restrict monetary moments to one currency.
   const { rows: counts } = await client.query<Counts>(
     `select experiment_key,variant_key,count(*)::int as exposures,count(converted_at)::int as orders,
-     coalesce(sum(attributed_revenue_cents) filter(where converted_at is not null),0)::float8 as revenue,
-     coalesce(sum(attributed_revenue_cents::numeric * attributed_revenue_cents) filter(where converted_at is not null),0)::float8 as squares
+     coalesce(sum(attributed_revenue_cents) filter(where converted_at is not null and (currency_code=$3 or currency_code is null)),0)::float8 as revenue,
+     coalesce(sum(attributed_revenue_cents::numeric * attributed_revenue_cents) filter(where converted_at is not null and (currency_code=$3 or currency_code is null)),0)::float8 as squares
      from convert.experiment_exposures where tenant_id=$1 and exposed_at>=now()-make_interval(days=>$2)
-     and (currency_code=$3 or currency_code is null)
      group by experiment_key,variant_key`,
     [tenantId, days, totals!.currencyCode],
   );
@@ -146,14 +162,14 @@ function overview(
 ) {
   const { surveyImpressions, surveyResponses } = data.totals;
   let incremental = 0;
+  const countsByKey = new Map(data.counts.map((r) => [`${r.experiment_key}\0${r.variant_key}`, r]));
   const experiments = data.experiments.flatMap((e) => {
     const variants = e.variants_json.filter((v) => v.weight > 0);
     const baseline = variants.find((v) => v.isHoldout) ?? variants[0];
     if (!baseline || variants.length < 2) return [];
     const arm = ({ variantKey, weight }: ExperimentVariant): LiftArm => {
-      const row = data.counts.find(
-        (r) => r.experiment_key === e.key && r.variant_key === variantKey,
-      );
+      const row = countsByKey.get(`${e.key}\0${variantKey}`);
+      const squares = row?.squares;
       return {
         variantKey,
         weight,
@@ -161,7 +177,10 @@ function overview(
         orders: row?.orders ?? 0,
         accepts: 0,
         revenueCents: row?.revenue ?? 0,
-        sumSquaredRevenueCents: row?.squares ?? 0,
+        // Guard against > 2^53-1 squared revenue overflow; omitting gracefully yields aovLiftPValue: null.
+        ...(squares !== undefined && Number.isSafeInteger(squares)
+          ? { sumSquaredRevenueCents: squares }
+          : {}),
       };
     };
     const control = arm(baseline);
@@ -200,7 +219,7 @@ function overview(
         srmWarning: result.srmDetected,
         significant,
         statusLabel,
-        aovLiftCents: metrics.aovLiftCents,
+        aovLiftCents: control.orders > 0 && treatment.orders > 0 ? metrics.aovLiftCents : null,
         aovPValue: metrics.aovLiftPValue,
       };
     });
@@ -210,7 +229,7 @@ function overview(
     ...data.totals,
     activeExperimentsCount: data.experiments.filter((e) => e.status === "running").length,
     incrementalRevenueCents: Math.round(incremental),
-    surveyResponseRate: ratio(surveyResponses, surveyImpressions),
+    surveyResponseRate: surveyImpressions > 0 ? ratio(surveyResponses, surveyImpressions) : null,
     experiments,
   };
 }
@@ -242,7 +261,12 @@ export function analyticsRoutes(pool: pg.Pool) {
   app.get(
     "/analytics/overview",
     read(overviewData, async (query, data) => {
-      kernel ??= loadConvertKernelWasm(undefined, "wasm");
+      if (!kernel) {
+        kernel = loadConvertKernelWasm(undefined, "wasm").catch((err) => {
+          kernel = undefined;
+          throw err;
+        });
+      }
       return overview(await kernel, query, data);
     }),
   );

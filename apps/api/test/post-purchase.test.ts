@@ -30,6 +30,13 @@ const funnel = {
       subheading: "Special deal",
       rulesetKey: "items",
       timerSeconds: 60,
+      declineNextStepKey: "downsell",
+    },
+    {
+      stepKey: "downsell",
+      heading: "Smaller companion",
+      rulesetKey: "items",
+      timerSeconds: 60,
     },
   ],
 };
@@ -90,7 +97,9 @@ describe("signed post-purchase API", () => {
       acceptLabel: "Add to order",
       declineLabel: "No thanks",
       timerSeconds: 60,
-      offer: { variantId: V(4), discountPercent: 10, unitPriceCents: 900 },
+      declineNextStepKey: "downsell",
+      // Authoritative host catalog price (2004 cents), NOT caller-injected fake 900 cents!
+      offer: { variantId: V(4), discountPercent: 10, unitPriceCents: 2004 },
     });
     return data.offer;
   }

@@ -10,8 +10,8 @@ export interface PostPurchaseOffer {
 
 export interface Purchase {
   tenantId: string;
-  orderId: string;
-  funnelKey: string;
+  orderId?: string;
+  funnelKey?: string;
   referenceId: string;
 }
 
@@ -132,7 +132,12 @@ async function withinBudget<T>(work: (signal: AbortSignal) => Promise<T>) {
 }
 
 function purchase({ tenantId, orderId, funnelKey, initialPurchase }: InputData): Purchase {
-  return { tenantId, orderId, funnelKey, referenceId: initialPurchase.referenceId };
+  return {
+    tenantId,
+    referenceId: initialPurchase.referenceId,
+    ...(orderId ? { orderId } : {}),
+    ...(funnelKey ? { funnelKey } : {}),
+  };
 }
 
 function active(step: ShowOffer) {
@@ -233,6 +238,10 @@ export function createPostPurchaseController<Preview>(deps: ControllerDependenci
     }
   }
 
+  function isDone() {
+    return state.kind === "done";
+  }
+
   function current() {
     return state.kind !== "done" && state.step.offer.expiresAt > Date.now();
   }
@@ -271,11 +280,16 @@ export function createPostPurchaseController<Preview>(deps: ControllerDependenci
           ),
         );
         if (!current() || typeof token !== "string" || !token.trim()) return finish();
+        // Once committed to applyChangeset, step 1's expiry timer must not interrupt settlement.
+        clearTimeout(expiry);
         const applied = await deps.applyChangeset(token);
         if (applied.status !== "processed" || applied.changesetApplicationsRemaining <= 0)
           return finish();
+      } else {
+        // Step 1 was declined before expiry; cancel step 1's timer before requesting step 2.
+        clearTimeout(expiry);
       }
-      if (!current() || step.depth >= 2) return finish();
+      if (isDone() || step.depth >= 2) return finish();
       const branch = action === "accept" ? "acceptNextStepKey" : "declineNextStepKey";
       const stepKey = step[branch] ?? deps.branches?.[step.offer.stepKey]?.[branch];
       if (!stepKey || stepKey === step.offer.stepKey) return finish();
@@ -291,7 +305,7 @@ export function createPostPurchaseController<Preview>(deps: ControllerDependenci
           signal,
         ),
       );
-      if (!current() || next.decision !== "show" || next.offer.stepKey !== stepKey) return finish();
+      if (isDone() || next.decision !== "show" || next.offer.stepKey !== stepKey) return finish();
       await preview({ ...next, depth: 2 });
     } catch {
       return finish();

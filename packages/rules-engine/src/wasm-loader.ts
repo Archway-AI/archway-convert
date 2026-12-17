@@ -40,11 +40,56 @@ export interface ConvertKernel {
 }
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
+let defaultModulePromise: Promise<WebAssembly.Module> | undefined;
 
-function safeAmount(_key: string, value: unknown) {
-  if (typeof value === "number" && !Number.isSafeInteger(value))
-    throw new RangeError("Discount amounts and quantities must be safe integers");
-  return value;
+function validateKernelNumbers(value: unknown, endpoint: Endpoint, key = "", depth = 0): void {
+  if (depth > 64) return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new RangeError("Kernel numbers must be finite");
+    if (endpoint === "eval_discounts_json" && !Number.isSafeInteger(value)) {
+      throw new RangeError("Discount amounts and quantities must be safe integers");
+    }
+    if (
+      endpoint === "compute_lift_json" &&
+      key !== "weight" &&
+      key !== "srmAlpha" &&
+      !Number.isSafeInteger(value)
+    ) {
+      throw new RangeError("Lift counts and amounts must be safe integers");
+    }
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      validateKernelNumbers(value[i], endpoint, "", depth + 1);
+    }
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  for (const prop of Object.keys(record)) {
+    validateKernelNumbers(record[prop], endpoint, prop, depth + 1);
+  }
+}
+
+function validateDiscountOutputNumbers(value: unknown): void {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new RangeError("Discount amounts and quantities must be safe integers");
+    }
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      validateDiscountOutputNumbers(value[i]);
+    }
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  for (const prop of Object.keys(record)) {
+    validateDiscountOutputNumbers(record[prop]);
+  }
 }
 
 function invoke(
@@ -53,21 +98,9 @@ function invoke(
   input: unknown,
   telemetry: { wasmEntries: number },
 ): unknown {
-  const check = endpoint === "eval_discounts_json" ? safeAmount : undefined;
-  const bytes = encoder.encode(
-    JSON.stringify(input, (key, value: unknown) => {
-      if (typeof value !== "number") return value;
-      if (!Number.isFinite(value)) throw new RangeError("Kernel numbers must be finite");
-      if (
-        endpoint === "compute_lift_json" &&
-        key !== "weight" &&
-        key !== "srmAlpha" &&
-        !Number.isSafeInteger(value)
-      )
-        throw new RangeError("Lift counts and amounts must be safe integers");
-      return check ? check(key, value) : value;
-    }),
-  );
+  // Validate numbers in JS first so JSON.stringify/JSON.parse use V8's fast C++ path without replacer/reviver deopts.
+  validateKernelNumbers(input, endpoint);
+  const bytes = encoder.encode(JSON.stringify(input));
   const ptr = abi.alloc(bytes.length) >>> 0;
   let trapped = false;
   try {
@@ -79,8 +112,10 @@ function invoke(
     try {
       const result: unknown = JSON.parse(
         decoder.decode(new Uint8Array(abi.memory.buffer, start, len)),
-        check,
       );
+      if (endpoint === "eval_discounts_json") {
+        validateDiscountOutputNumbers(result);
+      }
       if (!result || typeof result !== "object") throw new Error("Invalid kernel response");
       if ("error" in result) throw new Error(String(result.error));
       return result;
@@ -96,13 +131,37 @@ function invoke(
   }
 }
 
+async function compileDefaultModule(): Promise<WebAssembly.Module> {
+  if (!defaultModulePromise) {
+    defaultModulePromise = import("./node-wasm.ts")
+      .then((mod) => {
+        const source = mod.readKernelBytes();
+        const buffer =
+          source instanceof Uint8Array && !(source.buffer instanceof ArrayBuffer)
+            ? new Uint8Array(source)
+            : source;
+        return WebAssembly.compile(buffer as BufferSource);
+      })
+      .catch((error) => {
+        defaultModulePromise = undefined;
+        throw error;
+      });
+  }
+  return defaultModulePromise;
+}
+
 async function instantiate(bytes?: Uint8Array | ArrayBuffer) {
-  const source = bytes ?? (await import("./node-wasm.ts")).readKernelBytes();
-  const buffer =
-    source instanceof Uint8Array && !(source.buffer instanceof ArrayBuffer)
-      ? new Uint8Array(source)
-      : source;
-  const { instance } = await WebAssembly.instantiate(buffer as BufferSource);
+  let instance: WebAssembly.Instance;
+  if (bytes === undefined) {
+    const mod = await compileDefaultModule();
+    instance = await WebAssembly.instantiate(mod);
+  } else {
+    const buffer =
+      bytes instanceof Uint8Array && !(bytes.buffer instanceof ArrayBuffer)
+        ? new Uint8Array(bytes)
+        : bytes;
+    ({ instance } = await WebAssembly.instantiate(buffer as BufferSource));
+  }
   const exports = instance.exports;
   if (!(exports.memory instanceof WebAssembly.Memory))
     throw new Error("Invalid kernel export memory");

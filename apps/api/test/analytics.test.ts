@@ -182,3 +182,33 @@ it("flags a weighted sample mismatch and handles a treatment without conversions
     ]),
   });
 });
+
+it("keeps analytics overview 200 when extreme revenue overflows JS safe sum-of-squares", async () => {
+  await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+    await client.query(
+      `insert into convert.experiments(tenant_id,key,name,surface,slot,status,variants_json)
+ values ($1,'whale','Whale','checkout','top','running','[{"variantKey":"a","weight":50,"isHoldout":true},{"variantKey":"b","weight":50}]')`,
+      [tenantId],
+    );
+    await client.query(
+      `insert into convert.experiment_exposures(tenant_id,experiment_key,variant_key,subject_token_hash,slot,currency_code,converted_at,attributed_revenue_cents,exposed_at)
+ values ($1,'whale','a','s1','top','CAD',now(),1000000000,now()),
+        ($1,'whale','a','s2','top','CAD',now(),1000000001,now()),
+        ($1,'whale','b','s3','top','CAD',now(),2000000000,now()),
+        ($1,'whale','b','s4','top','CAD',now(),2000000001,now())`,
+      [tenantId],
+    );
+  });
+  const res = await get("analytics/overview");
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({
+    experiments: expect.arrayContaining([
+      expect.objectContaining({
+        experimentKey: "whale",
+        controlConversions: 2,
+        treatmentConversions: 2,
+        aovPValue: null,
+      }),
+    ]),
+  });
+});

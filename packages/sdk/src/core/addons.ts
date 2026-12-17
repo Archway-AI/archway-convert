@@ -9,13 +9,15 @@ export interface AddonConfig {
   autoRemoveOrphan?: boolean | undefined;
 }
 type Line = Pick<CartLine, "variantId" | "lineId" | "attributes" | "sellingPlanId">;
-export function resolveAddonState(
-  { variantId, customAttributes = [], sellingPlanId }: AddonConfig,
-  cartLines: readonly Line[],
-) {
+function validateAddonConfig({ variantId, sellingPlanId }: AddonConfig) {
   if (!variantId.trim()) throw new RangeError("Expected a nonempty variantId");
   if (sellingPlanId !== undefined && !sellingPlanId.trim())
     throw new RangeError("Expected a nonempty sellingPlanId");
+}
+
+export function resolveAddonState(config: AddonConfig, cartLines: readonly Line[]) {
+  validateAddonConfig(config);
+  const { variantId, customAttributes = [], sellingPlanId } = config;
   const lineIds = cartLines
     .filter(
       (line) =>
@@ -46,16 +48,19 @@ export function buildAddonToggleMutation(config: AddonConfig, cartLines: readonl
 export type AddonState = ReturnType<typeof resolveAddonState>;
 export type AddonToggleMutation = ReturnType<typeof buildAddonToggleMutation>;
 
-/** One regular line must match at least one value in each configured list. */
+/** One regular active line must match at least one value in each configured list. */
 export function isAddonEligible(
-  { variantId, requiredProductIds, requiredVariantIds, requiredTags }: AddonConfig,
+  config: AddonConfig,
   cartLines: readonly CartLine[],
   allAddonVariantIds: readonly string[] = [],
 ): boolean {
+  validateAddonConfig(config);
+  const { variantId, requiredProductIds, requiredVariantIds, requiredTags } = config;
   const addonIds = new Set(allAddonVariantIds);
   addonIds.add(variantId);
   return cartLines.some(
     (line) =>
+      line.quantity > 0 &&
       !addonIds.has(line.variantId) &&
       (!requiredProductIds || requiredProductIds.includes(line.productId)) &&
       (!requiredVariantIds || requiredVariantIds.includes(line.variantId)) &&
@@ -81,6 +86,7 @@ export function planOrphanAddonRemovals(
   addons: readonly AddonConfig[],
   cartLines: readonly CartLine[],
 ) {
+  for (const addon of addons) validateAddonConfig(addon);
   const addonIds = addons.map((addon) => addon.variantId);
   const lineIds = new Set<string>();
   for (const addon of addons) {

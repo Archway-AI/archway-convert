@@ -5,6 +5,7 @@ import {
   runShopifyDeliveryFunction,
   type FunctionManifest,
   type KernelEvaluator,
+  type ShopifyDiscountClass,
   type ShopifyFunctionOutput,
   type ShopifyDeliveryFunctionOutput,
 } from "@archwayai/convert-functions-bridge";
@@ -16,7 +17,7 @@ interface Money {
 interface ShopifyLine {
   id: string;
   quantity: number;
-  cost: { amountPerQuantity: Money };
+  cost: { amountPerQuantity: Money; totalAmount?: Money };
   merchandise: {
     __typename: "ProductVariant";
     id: string;
@@ -29,7 +30,10 @@ interface ShopifyLine {
 }
 export interface ShopifyCartLinesInput {
   cart: { cost: { subtotalAmount: Money }; lines: readonly ShopifyLine[] };
-  discount: { metafield?: { jsonValue: unknown } | null };
+  discount: {
+    discountClasses?: readonly ShopifyDiscountClass[];
+    metafield?: { jsonValue: unknown } | null;
+  };
 }
 export interface ShopifyDeliveryOptionsInput extends ShopifyCartLinesInput {
   cart: ShopifyCartLinesInput["cart"] & { deliveryGroups: readonly { id: string }[] };
@@ -67,7 +71,7 @@ function minorUnits(money: Money, currency: string, digits: number) {
   return amount;
 }
 
-function decode(input: ShopifyCartLinesInput) {
+function decode(input: ShopifyCartLinesInput, mode: "lines" | "delivery") {
   const config = input.discount.metafield?.jsonValue;
   const manifest = parseFunctionManifest(
     config && typeof config === "object" && "manifest" in config ? config.manifest : config,
@@ -76,9 +80,13 @@ function decode(input: ShopifyCartLinesInput) {
   const subtotal = input.cart.cost.subtotalAmount;
   const currencyCode = subtotal.currencyCode;
   const digits = currencyDigits(currencyCode);
+  // Validate cart subtotal format/currency even when combining discounts make it differ from pre-discount sum.
+  minorUnits(subtotal, currencyCode, digits);
+  let computedSubtotalCents = 0;
   const lines = input.cart.lines.map(({ id: lineId, quantity, cost, merchandise }) => {
     // oxlint-disable-next-line no-underscore-dangle -- GraphQL union discriminator
     if (merchandise.__typename !== "ProductVariant") throw new Error("Unsupported merchandise");
+    if (!Number.isSafeInteger(quantity) || quantity < 0) throw new Error("Invalid quantity");
     const product = merchandise.product;
     const tags = new Map((product.hasTags ?? []).map((t) => [t.tag, t.hasTag]));
     const collections = new Map(
@@ -89,19 +97,32 @@ function decode(input: ShopifyCartLinesInput) {
       filters.collectionIds.some((id) => typeof collections.get(id) !== "boolean")
     )
       throw new Error("Missing product filter data");
+    const unitPrice = minorUnits(cost.amountPerQuantity, currencyCode, digits);
+    // Delivery discounts run post-line-discount; use post-discount totalAmount when supplied so $0 GWPs never fund shipping.
+    let lineQuantity = quantity;
+    let unitPriceCents = unitPrice;
+    if (mode === "delivery" && cost.totalAmount !== undefined) {
+      const totalCents = minorUnits(cost.totalAmount, currencyCode, digits);
+      lineQuantity = quantity > 0 ? 1 : 0;
+      unitPriceCents = quantity > 0 ? totalCents : 0;
+    }
+    const lineAmount = lineQuantity * unitPriceCents;
+    computedSubtotalCents += lineAmount;
+    if (!Number.isSafeInteger(computedSubtotalCents)) throw new Error("Amount overflow");
     return {
       lineId,
-      quantity,
+      quantity: lineQuantity,
       variantId: merchandise.id,
       productId: product.id,
       tags: filters.tags.filter((tag) => tags.get(tag)),
       collectionIds: filters.collectionIds.filter((id) => collections.get(id)),
-      unitPriceCents: minorUnits(cost.amountPerQuantity, currencyCode, digits),
+      unitPriceCents,
     };
   });
   return {
     manifest,
-    cart: { currencyCode, subtotalCents: minorUnits(subtotal, currencyCode, digits), lines },
+    discountClasses: input.discount.discountClasses,
+    cart: { currencyCode, subtotalCents: computedSubtotalCents, lines },
   };
 }
 
@@ -110,8 +131,15 @@ export function cartLinesDiscountsGenerateRun(
   kernel?: KernelEvaluator,
 ): ShopifyFunctionOutput {
   try {
-    const { manifest, cart } = decode(input);
-    return runShopifyFunction(manifest, cart, kernel);
+    const { manifest, discountClasses, cart } = decode(input, "lines");
+    const output = runShopifyFunction(manifest, cart, kernel);
+    if (!discountClasses) return output;
+    const allowed = new Set(discountClasses);
+    return {
+      operations: output.operations.filter((op) =>
+        "productDiscountsAdd" in op ? allowed.has("PRODUCT") : allowed.has("ORDER"),
+      ),
+    };
   } catch {
     return { operations: [] };
   }
@@ -121,7 +149,10 @@ export function cartDeliveryOptionsDiscountsGenerateRun(
   kernel?: KernelEvaluator,
 ): ShopifyDeliveryFunctionOutput {
   try {
-    const { manifest, cart } = decode(input);
+    const { manifest, discountClasses, cart } = decode(input, "delivery");
+    if (discountClasses && !discountClasses.includes("SHIPPING")) {
+      return { operations: [] };
+    }
     return runShopifyDeliveryFunction(
       manifest,
       cart,

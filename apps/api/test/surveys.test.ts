@@ -612,4 +612,27 @@ describe("Signed survey impressions and clarifications", () => {
       ).toEqual([{ follow_up_text: null }, { follow_up_text: "local market" }]);
     });
   });
+
+  it("retries failed follow-up metafield writes and collapses multiline free-text values", async () => {
+    await post("submit", "106", { selectedOptionKey: "podcast" });
+    h.hostPort.failMetafieldWrites("http_error");
+    const first = await post("clarify", "106", { freeText: "Morning\r\nCommute\nShow" });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ status: "recorded", metafield: "failed" });
+
+    h.hostPort.failMetafieldWrites(undefined);
+    const retry = await post("clarify", "106", { freeText: "ignored-on-retry" });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ status: "already_recorded", metafield: "written" });
+    expect(
+      h.hostPort.metafieldWrites.filter(
+        (w) => w.orderId === "gid://shopify/Order/106" && w.key === "series",
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        key: "series",
+        value: "Morning Commute Show",
+      }),
+    ]);
+  });
 });

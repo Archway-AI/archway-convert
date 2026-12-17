@@ -129,11 +129,14 @@ function defaultKernel(input: KernelDiscountInput) {
   return wasmDiscount(input);
 }
 const currencies = new Set(Intl.supportedValuesOf("currency"));
+const currencyDigitsCache = new Map<string, number>();
 const byLineId = (a: { lineId: string }, b: { lineId: string }) =>
   a.lineId < b.lineId ? -1 : a.lineId > b.lineId ? 1 : 0;
 
 /** ISO-4217 minor-unit digits. Throws for anything other than a known uppercase code. */
 export function currencyDigits(currencyCode: string): number {
+  const cached = currencyDigitsCache.get(currencyCode);
+  if (cached !== undefined) return cached;
   if (!/^[A-Z]{3}$/.test(currencyCode) || !currencies.has(currencyCode))
     throw new Error("Invalid ISO-4217 currency code");
   const digits = new Intl.NumberFormat("en-US", {
@@ -141,12 +144,16 @@ export function currencyDigits(currencyCode: string): number {
     currency: currencyCode,
   }).resolvedOptions().maximumFractionDigits;
   if (digits === undefined) throw new Error("Unknown currency minor units");
+  currencyDigitsCache.set(currencyCode, digits);
   return digits;
 }
 /** Exact decimal string for an amount in the currency's minor units. */
 export function formatMinorUnits(amount: number, currencyCode: string): string {
   const digits = currencyDigits(currencyCode);
-  const value = BigInt(money.parse(amount));
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 0) {
+    throw new RangeError("Discount amount must be a non-negative safe integer");
+  }
+  const value = BigInt(amount);
   if (!digits) return String(value);
   const scale = 10n ** BigInt(digits);
   return `${value / scale}.${String(value % scale).padStart(digits, "0")}`;
@@ -248,6 +255,35 @@ export function toKernelDiscountInput(
   };
 }
 
+/** Fast allocation consistency check when `defaultKernel` already validated the schema. */
+function normalizeTrustedKernelOutput(result: KernelDiscountOutput): CommerceFunctionOutput {
+  const { totalDiscountCents, allocations, autoAddGifts, freeShippingUnlocked } = result;
+  let sum = 0;
+  const seen = new Set<string>();
+  for (const a of allocations) {
+    if (!Number.isSafeInteger(a.discountCents) || a.discountCents <= 0) {
+      throw new Error("Inconsistent discount allocations");
+    }
+    sum += a.discountCents;
+    if (seen.has(a.lineId)) throw new Error("Inconsistent discount allocations");
+    seen.add(a.lineId);
+  }
+  if (!Number.isSafeInteger(sum) || sum !== totalDiscountCents)
+    throw new Error("Inconsistent discount allocations");
+  return {
+    ...(freeShippingUnlocked === undefined ? {} : { freeShippingUnlocked }),
+    totalDiscountCents,
+    allocations: allocations
+      .map(({ lineId, discountCents }) => ({
+        lineId,
+        discountCents,
+        messages: [] as string[],
+      }))
+      .toSorted(byLineId),
+    autoAddGifts,
+  };
+}
+
 /** Validate a kernel (or WASM) discount result and normalize it to the Commerce contract. */
 export function fromKernelDiscountOutput(output: unknown): CommerceFunctionOutput {
   const { totalDiscountCents, allocations, autoAddGifts, freeShippingUnlocked } =
@@ -314,7 +350,10 @@ function evaluateRules(
     const result = kernel(
       toKernelDiscountInput(rule, { currencyCode: cart.currencyCode, lines: paid }),
     );
-    const output = fromKernelDiscountOutput(result);
+    const output =
+      kernel === defaultKernel
+        ? normalizeTrustedKernelOutput(result)
+        : fromKernelDiscountOutput(result);
     if (rule.type === "free_shipping") {
       if (
         result.freeShippingUnlocked === true &&

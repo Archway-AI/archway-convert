@@ -117,10 +117,18 @@ describe("Shopify discount function JSON", () => {
     });
     expect(delivery(input)).toEqual({ operations: [] });
   });
-  it("uses only eligible spend and targets every delivery group", () => {
+  it("uses only eligible spend, honors post-discount totalAmount on combining delivery discounts, and gates discountClasses", () => {
     expect(delivery(fixture(shipping, "9.99"))).toEqual({ operations: [] });
     expect(lines(fixture(shipping))).toEqual({ operations: [] });
-    expect(delivery(fixture(shipping))).toEqual({
+    const combining = fixture(shipping, "10.00");
+    // Simulate a prior product discount lowering cart.cost.subtotalAmount below sum(amountPerQuantity)
+    // and reducing line-wrap to $0.00 post-discount while standard stays $10.00.
+    combining.cart.cost.subtotalAmount.amount = "20.00";
+    combining.cart.lines[0]!.cost.totalAmount = { amount: "10.00", currencyCode };
+    combining.cart.lines[1]!.cost.totalAmount = { amount: "0.00", currencyCode };
+    combining.cart.lines[2]!.cost.totalAmount = { amount: "10.00", currencyCode };
+    combining.discount.discountClasses = ["SHIPPING"];
+    expect(delivery(combining)).toEqual({
       operations: [
         {
           deliveryDiscountsAdd: {
@@ -136,6 +144,13 @@ describe("Shopify discount function JSON", () => {
         },
       ],
     });
+    // Discount node registered without SHIPPING class must never emit deliveryDiscountsAdd.
+    combining.discount.discountClasses = ["PRODUCT"];
+    expect(delivery(combining)).toEqual({ operations: [] });
+    // Filtered order tier emits productDiscountsAdd, so an ORDER-only registration gates it out.
+    const gated = fixture({ ...tier, ...filters, discountClass: "order" });
+    gated.discount.discountClasses = ["ORDER"];
+    expect(lines(gated)).toEqual({ operations: [] });
   });
   it("fails closed on missing filters, invalid config, unsafe prices or a kernel error", () => {
     const empty = { operations: [] };

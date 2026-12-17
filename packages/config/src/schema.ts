@@ -402,8 +402,8 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_progress_bar"),
-      excludedVariantIds: z.array(z.string().min(1)).optional(),
-      excludedTags: z.array(z.string().min(1)).optional(),
+      excludedVariantIds: z.array(z.string().min(1).max(256)).max(200).optional(),
+      excludedTags: z.array(z.string().min(1).max(128)).max(200).optional(),
       currencyCode: z.string().regex(ISO_CURRENCY_RE),
       tiers: z.array(ProgressBarTierSchema).min(1).max(5),
     })
@@ -423,9 +423,9 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_addon"),
-      requiredProductIds: z.array(z.string().min(1)).optional(),
-      requiredVariantIds: z.array(z.string().min(1)).optional(),
-      requiredTags: z.array(z.string().min(1)).optional(),
+      requiredProductIds: z.array(z.string().min(1).max(256)).max(200).optional(),
+      requiredVariantIds: z.array(z.string().min(1).max(256)).max(200).optional(),
+      requiredTags: z.array(z.string().min(1).max(128)).max(200).optional(),
       autoRemoveOrphan: z.boolean().optional(),
       heading: z.string().min(1).max(120),
       description: z.string().max(240).optional(),
@@ -498,7 +498,8 @@ export const SurveySchema = z
 
     if (survey.allowOther) seenOptions.add("other");
     const seenParents = new Set<string>();
-    survey.followUpQuestions?.forEach(({ parentOptionKey }, i) => {
+    survey.followUpQuestions?.forEach((followUp, i) => {
+      const { parentOptionKey, options, allowFreeText, metafieldKey } = followUp;
       const path = ["followUpQuestions", i, "parentOptionKey"];
       if (!seenOptions.has(parentOptionKey)) {
         ctx.addIssue({
@@ -514,6 +515,35 @@ export const SurveySchema = z
         });
       }
       seenParents.add(parentOptionKey);
+
+      if (metafieldKey !== undefined && metafieldKey === survey.metafieldKey) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["followUpQuestions", i, "metafieldKey"],
+          message: `followUp metafieldKey "${metafieldKey}" must differ from survey metafieldKey`,
+        });
+      }
+      if (!allowFreeText && (!options || options.length === 0)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["followUpQuestions", i, "options"],
+          message: "followUp question requires options when allowFreeText is false",
+        });
+      }
+      if (options) {
+        const seenFollowUpOptions = new Set<string>();
+        for (let j = 0; j < options.length; j++) {
+          const optKey = options[j]!.key;
+          if (seenFollowUpOptions.has(optKey)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["followUpQuestions", i, "options", j, "key"],
+              message: `duplicate followUp option key "${optKey}"`,
+            });
+          }
+          seenFollowUpOptions.add(optKey);
+        }
+      }
     });
   });
 

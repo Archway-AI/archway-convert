@@ -781,6 +781,70 @@ describe("offer selection and experiment lifecycle", () => {
     expect(viewed.some((e) => e.properties["experimentKey"] !== undefined)).toBe(false);
   });
 
+  it("records signed checkout-block view and interaction beacons via POST /v1/checkout-blocks/event", async () => {
+    const before = h.hostPort.events.length;
+    const viewedRes = await h.signedPost("/v1/checkout-blocks/event", {
+      tenantId,
+      cartToken: "cart-beacon-1",
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      event: "view",
+    });
+    expect(viewedRes.status).toBe(200);
+    expect(await viewedRes.json()).toEqual({ status: "recorded" });
+
+    const clickedRes = await h.signedPost("/v1/checkout-blocks/event", {
+      tenantId,
+      cartToken: "cart-beacon-1",
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      event: "accept",
+      variantId: V(4),
+    });
+    expect(clickedRes.status).toBe(200);
+    const emitted = h.hostPort.events.slice(before);
+    expect(emitted.map((e) => e.eventName)).toEqual([
+      "checkout_block_viewed",
+      "checkout_block_interacted",
+    ]);
+    expect(emitted[0]!.properties).toMatchObject({
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      interaction: "view",
+    });
+    expect(emitted[1]!.properties).toMatchObject({
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      interaction: "accept",
+      variantId: V(4),
+    });
+
+    const invalid = await h.signedPost("/v1/checkout-blocks/event", {
+      tenantId,
+      cartToken: "cart-beacon-1",
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      event: "unknown",
+    });
+    expect(invalid.status).toBe(400);
+
+    const piiVariant = await h.signedPost("/v1/checkout-blocks/event", {
+      tenantId,
+      cartToken: "cart-beacon-1",
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      event: "accept",
+      variantId: "buyer@example.com",
+    });
+    expect(piiVariant.status).toBe(400);
+  });
+
   it("returns no blocks for a tenant that is not active", async () => {
     await h.db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
       tenantId,

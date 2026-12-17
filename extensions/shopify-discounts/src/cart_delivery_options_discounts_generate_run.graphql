@@ -17,6 +17,10 @@ query CartDeliveryOptionsDiscountsGenerateRun($tags: [String!]! = [], $collectio
           amount
           currencyCode
         }
+        totalAmount {
+          amount
+          currencyCode
+        }
       }
       merchandise {
         __typename
@@ -38,6 +42,7 @@ query CartDeliveryOptionsDiscountsGenerateRun($tags: [String!]! = [], $collectio
     }
   }
   discount {
+    discountClasses
     metafield(namespace: "$app:convert", key: "function-configuration") {
       jsonValue
     }

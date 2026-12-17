@@ -5,6 +5,8 @@ import "@fontsource-variable/geist-mono";
 import Shell from "./shell";
 import "./admin.css";
 
+export const dynamic = "force-dynamic";
+
 export const metadata = {
   title: "Convert · Archway",
   description: "Experiment and survey reporting",

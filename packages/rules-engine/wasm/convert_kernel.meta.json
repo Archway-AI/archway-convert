@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "toolchain": "1.100.1",
-  "sourceSha256": "437b12cab01b020af2675ddd1f6b42bfda149036eba398f99485ef5a5b9e139b",
-  "wasmSha256": "9d0773fd5db70c3337fbf4662d63962c392084cdd1a4e4d17fb151d19eda35d9",
-  "wasmBytes": 530386
+  "sourceSha256": "8d7cb20d03c91a6004fcc429bd7025e0befbfe66d9a869c7e1837765989b16f5",
+  "wasmSha256": "36c2f7d4509a88b24a2d066231ec00ce756e269266de50cacf9499072d0908c6",
+  "wasmBytes": 531294
 }

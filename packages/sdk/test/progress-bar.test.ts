@@ -248,3 +248,38 @@ it("uses a custom marker exclusively and revokes managed gifts on currency misma
     planFreeGiftMutations({ ...state, currencyMismatch: mismatch.currencyMismatch }, cart, rules),
   ).toEqual([{ action: "remove", lineIds: ["custom"] }]);
 });
+
+it("rejects blank marker keys, blank unlocked gift ids, and invalid or zero-qty managed gifts", () => {
+  expect(() => computeEligibleSubtotalCents([paid], { giftMarkerAttributeKey: "  " })).toThrow(
+    RangeError,
+  );
+  expect(() =>
+    planFreeGiftMutations(
+      { currencyMismatch: false, unlockedFreeGiftVariantIds: ["gift"] },
+      [paid],
+      { giftMarkerAttributeKey: "" },
+    ),
+  ).toThrow(RangeError);
+  expect(() =>
+    planFreeGiftMutations({ currencyMismatch: false, unlockedFreeGiftVariantIds: ["  "] }, [paid]),
+  ).toThrow(RangeError);
+  expect(() =>
+    planFreeGiftMutations({ currencyMismatch: false, unlockedFreeGiftVariantIds: ["gift"] }, [
+      { ...managed, quantity: -1 },
+    ]),
+  ).toThrow(RangeError);
+  expect(
+    planFreeGiftMutations({ currencyMismatch: false, unlockedFreeGiftVariantIds: ["gift"] }, [
+      { ...managed, lineId: "zero", quantity: 0 },
+      { ...managed, lineId: "valid", quantity: 1 },
+    ]),
+  ).toEqual([{ action: "remove", lineIds: ["zero"] }]);
+  expect(
+    planFreeGiftMutations({ currencyMismatch: false, unlockedFreeGiftVariantIds: ["gift"] }, [
+      { ...managed, lineId: "zero", quantity: 0 },
+    ]),
+  ).toEqual([
+    { action: "remove", lineIds: ["zero"] },
+    { action: "add", line: { merchandiseId: "gift", quantity: 1, attributes: [marker] } },
+  ]);
+});

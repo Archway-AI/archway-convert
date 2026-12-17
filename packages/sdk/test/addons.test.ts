@@ -141,3 +141,15 @@ it("requires one regular line matching every configured filter with exact tag ca
   ).toBe(false);
   expect(isAddonEligible(paired, [{ ...item, tags: undefined }])).toBe(false);
 });
+
+it("ignores zero-quantity anchors and validates config across eligibility and orphan helpers", () => {
+  expect(isAddonEligible(config, [{ ...item, quantity: 0 }])).toBe(false);
+  expect(planOrphanAddonRemovals([config], [{ ...item, quantity: 0 }, wrap])).toEqual({
+    action: "remove",
+    lineIds: ["1"],
+  });
+  expect(() => isAddonEligible({ variantId: " " }, [item])).toThrow(RangeError);
+  expect(() =>
+    planOrphanAddonRemovals([{ variantId: " ", autoRemoveOrphan: false }], [item]),
+  ).toThrow(RangeError);
+});

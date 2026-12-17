@@ -1,4 +1,6 @@
 import { Badge } from "@archwayai/ui/ui";
+import { headers } from "next/headers";
+import { gatewayAuthorization } from "../../http";
 import { loadReport } from "../../live-data";
 import { ReportError } from "../../report-error";
 import { sample } from "../../sample";
@@ -10,7 +12,8 @@ const counts = [210, 135, 85, 45, 25];
 
 export const dynamic = "force-dynamic";
 export default async function Surveys() {
-  const report = await loadReport("surveys/summary");
+  const authorization = process.env.CONVERT_API_URL ? gatewayAuthorization(await headers()) : null;
+  const report = await loadReport("surveys/summary", authorization);
   if (report.source === "error") return <ReportError title="Surveys" />;
   if (report.source === "live")
     return (
@@ -21,7 +24,7 @@ export default async function Surveys() {
         </div>
         {report.data.surveys.length === 0 && <p>No surveys for this workspace.</p>}
         {report.data.surveys.map((summary) => (
-          <SurveyPanels key={summary.surveyKey} summary={summary} />
+          <SurveyPanels key={summary.surveyKey} summary={summary} days={report.data.days} />
         ))}
       </>
     );

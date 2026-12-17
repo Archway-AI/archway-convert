@@ -42,11 +42,13 @@ describe("Shopify post-purchase tokens", () => {
   it("verifies the signed purchase, algorithm, age, expiry and reference", () => {
     const token = jwt(payload);
     expect(verify(token)).toEqual(payload);
+    // Tolerates small forward clock skew (up to 60s default) while rejecting excessive skew.
+    expect(verify(jwt({ ...payload, iat: iat + 5 }))).toEqual({ ...payload, iat: iat + 5 });
     for (const invalid of [
       jwt(payload, "none"),
       jwt({ ...payload, iat: iat - 301 }),
-      jwt({ ...payload, iat: iat + 1 }),
-      jwt({ ...payload, exp: iat }),
+      jwt({ ...payload, iat: iat + 61 }),
+      jwt({ ...payload, exp: iat - 60 }),
       jwt({ iat }),
       jwt({}),
       jwt({ ...payload, iat: String(iat) }),
@@ -56,6 +58,9 @@ describe("Shopify post-purchase tokens", () => {
       token + ".extra",
     ])
       expect(() => verify(invalid)).toThrow(ShopifyTokenError);
+    expect(() => verifyShopifyPostPurchaseToken(token, "too-short", { nowMs })).toThrow(
+      ShopifyTokenError,
+    );
     expect(() =>
       verifyShopifyPostPurchaseToken(token, appSecret, { nowMs, expectedReferenceId: "different" }),
     ).toThrow(ShopifyTokenError);

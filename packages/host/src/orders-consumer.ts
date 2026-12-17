@@ -6,7 +6,7 @@ import {
   applyOrderToCopurchase,
   distinctOrderItems,
   lockTenantCopurchase,
-  refreshCopurchaseMetrics,
+  refreshCopurchaseMetricsForOrder,
 } from "./copurchase.ts";
 import { createConvertEvent, type ArchwayEventV1 } from "./events.ts";
 import { hashCartToken } from "./hashing.ts";
@@ -266,8 +266,7 @@ export async function consumeOrderCreated(
     }
 
     const edgesUpdated = await applyOrderToCopurchase(client, tenantId, items);
-    // Every receipt changes the order total N, so every edge's support and lift moves.
-    await refreshCopurchaseMetrics(client, tenantId);
+    await refreshCopurchaseMetricsForOrder(client, tenantId, items);
 
     const { attributed, rejectedClaims } = await attributeExposures(
       client,
@@ -275,27 +274,32 @@ export async function consumeOrderCreated(
       order,
       cartTokenHash,
     );
-    for (const exposure of attributed) {
+    if (attributed.length > 0) {
       await client.query(
         `insert into convert.events_rollup_daily
            (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
             orders_count, attributed_revenue_cents)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9)
+         select $1, x.cohort_date::date, x.surface, x.slot, $6, x.experiment_key, x.variant_key, $7,
+                count(*)::bigint, sum($8::bigint)::bigint
+         from unnest($2::text[], $3::text[], $4::text[], $5::text[], $9::text[])
+           as x(cohort_date, surface, slot, experiment_key, variant_key)
+         group by x.cohort_date, x.surface, x.slot, x.experiment_key, x.variant_key
+         order by x.cohort_date, x.surface, x.slot, x.experiment_key, x.variant_key
          on conflict (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code)
          do update set
-           orders_count = convert.events_rollup_daily.orders_count + 1,
+           orders_count = convert.events_rollup_daily.orders_count + excluded.orders_count,
            attributed_revenue_cents = convert.events_rollup_daily.attributed_revenue_cents + excluded.attributed_revenue_cents,
            updated_at = now()`,
         [
           tenantId,
-          exposure.cohort_date,
-          exposure.surface,
-          exposure.slot,
+          attributed.map((a) => a.cohort_date),
+          attributed.map((a) => a.surface),
+          attributed.map((a) => a.slot),
+          attributed.map((a) => a.experiment_key),
           EXPERIMENT_ROLLUP_BLOCK_KEY,
-          exposure.experiment_key,
-          exposure.variant_key,
           order.currencyCode,
           order.subtotalCents,
+          attributed.map((a) => a.variant_key),
         ],
       );
     }

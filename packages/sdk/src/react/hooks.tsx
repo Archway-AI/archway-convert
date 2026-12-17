@@ -116,15 +116,15 @@ export function useProgressBar(config: ProgressBarConfig, cartLines?: readonly C
   const useProviderSubtotal =
     cartLines === undefined &&
     !config.tiers.some((tier) => tier.rewardType === "free_gift") &&
-    config.excludedVariantIds === undefined &&
-    config.excludedTags === undefined &&
+    !config.excludedVariantIds?.length &&
+    !config.excludedTags?.length &&
     config.giftMarkerAttributeKey === undefined &&
     totals.excludedSubtotalCents === 0 &&
     totals.eligibleSubtotalCents !== cart.subtotalCents;
   const state = useProviderSubtotal
     ? {
         ...computeProgressBarState(config, cart.subtotalCents, cart.currencyCode),
-        eligibleSubtotalCents: cart.subtotalCents,
+        eligibleSubtotalCents: Math.max(0, cart.subtotalCents),
         excludedSubtotalCents: 0,
       }
     : totals;

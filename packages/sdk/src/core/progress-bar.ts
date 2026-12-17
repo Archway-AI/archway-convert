@@ -24,6 +24,11 @@ export interface ProgressBarConfig extends ProgressBarExclusions {
 
 const defaultGiftMarker = "_archway_convert_gift";
 
+function assertGiftMarkerKey(markerKey: string): string {
+  if (!markerKey.trim()) throw new RangeError("Expected a nonempty giftMarkerAttributeKey");
+  return markerKey;
+}
+
 // A paid line can share a gift variant, and a marked gift can outlive its tier.
 function isManagedGift(line: CartLine, markerKey: string) {
   return line.attributes?.some(({ key, value }) => key === markerKey && value === "true");
@@ -37,6 +42,7 @@ function cartSubtotals(
     giftMarkerAttributeKey = defaultGiftMarker,
   }: ProgressBarExclusions,
 ) {
+  const markerKey = assertGiftMarkerKey(giftMarkerAttributeKey);
   const variants = new Set(excludedVariantIds);
   const tags = new Set(excludedTags);
   let total = 0;
@@ -55,7 +61,7 @@ function cartSubtotals(
     if (
       variants.has(line.variantId) ||
       line.tags?.some((tag) => tags.has(tag)) ||
-      isManagedGift(line, giftMarkerAttributeKey)
+      isManagedGift(line, markerKey)
     )
       excludedSubtotalCents += amount;
   }
@@ -93,13 +99,19 @@ export function planFreeGiftMutations(
     giftMarkerAttributeKey = defaultGiftMarker,
   }: { readonly giftMarkerAttributeKey?: string | undefined } = {},
 ): FreeGiftMutation[] {
+  const markerKey = assertGiftMarkerKey(giftMarkerAttributeKey);
+  for (const variantId of state.unlockedFreeGiftVariantIds) {
+    if (!variantId.trim()) throw new RangeError("Expected a nonempty giftVariantId");
+  }
   const missing = new Set(state.currencyMismatch ? [] : state.unlockedFreeGiftVariantIds);
   const mutations: FreeGiftMutation[] = [];
   const lineIds: string[] = [];
   for (const line of cartLines) {
-    if (!isManagedGift(line, giftMarkerAttributeKey)) continue;
-    // Only the first managed line can claim an unlocked variant.
-    if (!missing.delete(line.variantId)) {
+    if (!Number.isSafeInteger(line.quantity) || line.quantity < 0)
+      throw new RangeError("Expected nonnegative integer quantity");
+    if (!isManagedGift(line, markerKey)) continue;
+    // A zero-quantity managed gift line cannot satisfy an unlocked reward; remove it cleanly.
+    if (line.quantity === 0 || !missing.delete(line.variantId)) {
       lineIds.push(line.lineId);
     } else if (line.quantity > 1) {
       mutations.push({ action: "update_quantity", lineId: line.lineId, quantity: 1 });
@@ -112,7 +124,7 @@ export function planFreeGiftMutations(
       line: {
         merchandiseId,
         quantity: 1,
-        attributes: [{ key: giftMarkerAttributeKey, value: "true" }],
+        attributes: [{ key: markerKey, value: "true" }],
       },
     });
   }

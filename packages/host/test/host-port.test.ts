@@ -462,6 +462,78 @@ describe("createHostKitPort (dual-host adapter over @archwayai/host-kit)", () =>
     ]);
   });
 
+  it("caches catalog variants per tenant with singleflight coalescing, TTL expiry, and no error caching", async () => {
+    const { world, grant } = await installedGrant("shopify");
+    let clock = 1_000;
+    let shouldFail = false;
+    const calls: RecordedCall[] = [];
+    const port = createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      catalogCacheTtlMs: 5_000,
+      now: () => clock,
+      admin: async (_h, _s, token, query, variables) => {
+        calls.push({ query, variables, token: token.reveal() });
+        if (shouldFail) return { ok: false, error: { kind: "http", status: 503 } };
+        return {
+          ok: true,
+          value: {
+            data: {
+              shop: { currencyCode: "USD" },
+              nodes: [variantNode(1, "19.99")],
+            },
+          },
+        };
+      },
+    });
+
+    // Concurrent calls for the same tenant+variant coalesce into one GraphQL call.
+    const [a, b] = await Promise.all([
+      port.resolveCatalogVariants({
+        tenantId: TENANT_ID,
+        variantIds: ["gid://shopify/ProductVariant/1"],
+      }),
+      port.resolveCatalogVariants({
+        tenantId: TENANT_ID,
+        variantIds: ["gid://shopify/ProductVariant/1"],
+      }),
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(a).toEqual(b);
+
+    // Subsequent hit within TTL makes zero upstream calls; different tenant is isolated.
+    clock += 2_000;
+    await port.resolveCatalogVariants({
+      tenantId: TENANT_ID,
+      variantIds: ["gid://shopify/ProductVariant/1"],
+    });
+    expect(calls).toHaveLength(1);
+    await port.resolveCatalogVariants({
+      tenantId: randomUUID(),
+      variantIds: ["gid://shopify/ProductVariant/1"],
+    });
+    expect(calls).toHaveLength(2);
+
+    // After TTL expires, failures are NOT cached so recovery succeeds on next call.
+    clock += 4_000;
+    shouldFail = true;
+    await expect(
+      port.resolveCatalogVariants({
+        tenantId: TENANT_ID,
+        variantIds: ["gid://shopify/ProductVariant/1"],
+      }),
+    ).rejects.toEqual(new HostPortError("http_error"));
+    expect(calls).toHaveLength(3);
+    shouldFail = false;
+    const recovered = await port.resolveCatalogVariants({
+      tenantId: TENANT_ID,
+      variantIds: ["gid://shopify/ProductVariant/1"],
+    });
+    expect(calls).toHaveLength(4);
+    expect(recovered).toHaveLength(1);
+  });
+
   it("forwards analytics events to the sink unchanged", async () => {
     const seen: ArchwayEventV1[] = [];
     const port = createHostKitPort({

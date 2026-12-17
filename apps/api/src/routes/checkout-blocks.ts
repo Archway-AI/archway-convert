@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import type { ProfileBlock, ProfileExperiment } from "@archwayai/convert-config";
-import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
+import { withTenantTransaction } from "@archwayai/convert-db";
 import {
   createConvertEvent,
   hashCartToken,
-  recordExposure,
+  recordExposuresBatch,
   type CatalogVariant,
   type ConvertHostPort,
   type Secret,
@@ -23,19 +23,27 @@ import { Hono } from "hono";
 import type pg from "pg";
 import {
   CHECKOUT_BLOCKS_CONTRACT,
+  CheckoutBlockEventSchema,
+  COMMERCE_IDENTIFIER_RE,
+  COMMERCE_MAX_CUSTOM_ATTRIBUTES,
+  COMMERCE_VARIANT_ID_RE,
+  CommerceRenderRequestSchema,
   MAX_RENDER_BUDGET_MS,
   MAX_UPSELL_OFFERS,
+  parseDecimalMoneyToMinorUnits,
   RenderRequestSchema,
   zodIssues,
   type CheckoutBlock,
   type CheckoutBlocksResponse,
+  type CommerceContentBlock,
+  type CommerceExperimentMetadata,
   type ExperimentTag,
   type RenderRequest,
   type UpsellOffer,
 } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
-import { recordImpression } from "./surveys.ts";
-import type { SignedEnv } from "../signature.ts";
+import { recordImpressionsBatch } from "./surveys.ts";
+import type { CommerceSignedEnv, SignedEnv } from "../signature.ts";
 
 export interface RenderDeps {
   readonly pool: pg.Pool;
@@ -177,136 +185,148 @@ function visibility(
   return show && isRunning(state) ? { show, tag: tagOf(assignment) } : { show };
 }
 
-async function boundStatements(client: DbClient, deadlineAt: number): Promise<void> {
+function remainingBudgetMs(deadlineAt: number): number {
   const remaining = Math.ceil(deadlineAt - Date.now());
   if (remaining <= 0) {
     throw new RenderDeadlineError();
   }
-  await client.query("select set_config('statement_timeout', $1, true)", [String(remaining)]);
+  return remaining;
 }
 
-/** Phase 1: one short read-only transaction. Returns null for a tenant that is not active. */
+type InternalRenderRequest = Omit<RenderRequest, "countryCode"> & {
+  readonly countryCode?: string | undefined;
+};
+
+interface SnapshotQueryRow {
+  readonly active: boolean;
+  readonly blocks: ProfileBlock[];
+  readonly experiments: ExperimentRow[];
+  readonly rulesets: Array<{ readonly key: string; readonly definition_json: Ruleset }>;
+  readonly edges: Array<{
+    readonly source_product_id: string;
+    readonly target_product_id: string;
+    readonly target_variant_id: string;
+    readonly cooccurrence_count: number;
+    readonly support: number;
+    readonly confidence: number;
+    readonly lift: number;
+  }>;
+  readonly surveys: SurveyRow[];
+}
+
+/** Phase 1: one single-CTE read-only transaction. Returns null for a tenant that is not active. */
 async function loadSnapshot(
   deps: RenderDeps,
-  req: RenderRequest,
+  req: InternalRenderRequest,
   deadlineAt: number,
 ): Promise<Snapshot | null> {
+  const productIds = [...new Set(req.cartLines.map((line) => line.productId))];
+  const statementTimeoutMs = remainingBudgetMs(deadlineAt);
   return withTenantTransaction(
     deps.pool,
     req.tenantId,
     async (client) => {
-      await boundStatements(client, deadlineAt);
-      const tenant = await client.query<{ status: string }>(
-        "select status from convert.tenants where tenant_id = $1",
-        [req.tenantId],
+      const res = await client.query<SnapshotQueryRow>(
+        `with tenant_state as (
+           select (status = 'active') as active
+           from convert.tenants
+           where tenant_id = $1
+         ),
+         slot_blocks as (
+           select b.config_json, b.display_order, b.key
+           from convert.blocks b
+           where (select coalesce(bool_or(active), false) from tenant_state)
+             and b.tenant_id = $1
+             and b.enabled
+             and b.slot = $2
+             and b.surface = any($3::text[])
+           order by b.display_order asc, b.key asc
+         ),
+         exp_keys as (
+           select distinct config_json->>'experimentKey' as key
+           from slot_blocks
+           where config_json->>'blockType' in ('upsell_offer', 'control_holdout')
+             and config_json ? 'experimentKey'
+         ),
+         rs_keys as (
+           select distinct config_json->>'rulesetKey' as key
+           from slot_blocks
+           where config_json->>'blockType' = 'upsell_offer'
+             and config_json ? 'rulesetKey'
+         ),
+         srv_keys as (
+           select distinct config_json->>'surveyKey' as key
+           from slot_blocks
+           where config_json->>'blockType' = 'survey_card'
+             and config_json ? 'surveyKey'
+         ),
+         exps as (
+           select experiment_id::text, key, surface, status, variants_json, winner_variant_key
+           from convert.experiments
+           where tenant_id = $1 and key in (select key from exp_keys)
+         ),
+         rsets as (
+           select key, definition_json
+           from convert.rulesets
+           where tenant_id = $1 and enabled and key in (select key from rs_keys)
+         ),
+         edges as (
+           select source_product_id, target_product_id, target_variant_id,
+                  cooccurrence_count, support, confidence, lift
+           from convert.copurchase_edges
+           where tenant_id = $1
+             and exists (select 1 from rs_keys)
+             and cardinality($4::text[]) > 0
+             and source_product_id = any($4::text[])
+           order by confidence desc, cooccurrence_count desc, target_variant_id asc
+           limit 200
+         ),
+         srvs as (
+           select q.key, q.prompt, q.options_json, q.randomize_options, q.allow_other,
+                  q.other_label, q.skip_returning_customers, q.exclude_order_tags,
+                  ($5::text is not null and exists (
+                    select 1 from convert.survey_responses r
+                    where r.tenant_id = q.tenant_id and r.survey_key = q.key and r.order_id = $5
+                  )) as answered
+           from convert.survey_questions q
+           where q.tenant_id = $1 and q.enabled and q.key in (select key from srv_keys)
+         )
+         select
+           (select coalesce(bool_or(active), false) from tenant_state) as active,
+           coalesce((select jsonb_agg(config_json order by display_order asc, key asc) from slot_blocks), '[]'::jsonb) as blocks,
+           coalesce((select jsonb_agg(to_jsonb(exps)) from exps), '[]'::jsonb) as experiments,
+           coalesce((select jsonb_agg(to_jsonb(rsets)) from rsets), '[]'::jsonb) as rulesets,
+           coalesce((select jsonb_agg(to_jsonb(edges) order by confidence desc, cooccurrence_count desc, target_variant_id asc) from edges), '[]'::jsonb) as edges,
+           coalesce((select jsonb_agg(to_jsonb(srvs)) from srvs), '[]'::jsonb) as surveys`,
+        [req.tenantId, req.slot, CHECKOUT_SURFACES, productIds, req.orderId ?? null],
       );
-      if (tenant.rows[0]?.status !== "active") {
+      const row = res.rows[0];
+      if (!row || !row.active) {
         return null;
       }
-      const blocksRes = await client.query<{ config_json: ProfileBlock }>(
-        `select config_json from convert.blocks
-         where tenant_id = $1 and enabled and slot = $2 and surface = any($3::text[])
-         order by display_order asc, key asc`,
-        [req.tenantId, req.slot, CHECKOUT_SURFACES],
-      );
-      const blocks = blocksRes.rows.map((row) => row.config_json);
-
-      const experimentKeys = [...new Set(blocks.flatMap((b) => experimentKeyOf(b) ?? []))];
-      const rulesetKeys = [
-        ...new Set(
-          blocks.flatMap((b) =>
-            b.blockType === "upsell_offer" && b.rulesetKey !== undefined ? [b.rulesetKey] : [],
-          ),
-        ),
-      ];
-      const surveyKeys = [
-        ...new Set(blocks.flatMap((b) => (b.blockType === "survey_card" ? [b.surveyKey] : []))),
-      ];
-      const productIds = [...new Set(req.cartLines.map((line) => line.productId))];
-
-      const experiments =
-        experimentKeys.length === 0
-          ? []
-          : (
-              await client.query<ExperimentRow>(
-                `select experiment_id::text, key, surface, status, variants_json, winner_variant_key
-                 from convert.experiments where tenant_id = $1 and key = any($2::text[])`,
-                [req.tenantId, experimentKeys],
-              )
-            ).rows;
-      const rulesets =
-        rulesetKeys.length === 0
-          ? []
-          : (
-              await client.query<{ key: string; definition_json: Ruleset }>(
-                `select key, definition_json from convert.rulesets
-                 where tenant_id = $1 and key = any($2::text[]) and enabled`,
-                [req.tenantId, rulesetKeys],
-              )
-            ).rows;
-      // Co-purchase rules need a cart to start from; an empty cart has no edges to look up.
-      const edges =
-        rulesetKeys.length === 0 || productIds.length === 0
-          ? []
-          : (
-              await client.query<{
-                source_product_id: string;
-                target_product_id: string;
-                target_variant_id: string;
-                cooccurrence_count: number;
-                support: number;
-                confidence: number;
-                lift: number;
-              }>(
-                `select source_product_id, target_product_id, target_variant_id, cooccurrence_count,
-                        support, confidence, lift
-                 from convert.copurchase_edges
-                 where tenant_id = $1 and source_product_id = any($2::text[])
-                 order by confidence desc, cooccurrence_count desc, target_variant_id asc
-                 limit 200`,
-                [req.tenantId, productIds],
-              )
-            ).rows;
-      const surveys =
-        surveyKeys.length === 0
-          ? []
-          : (
-              await client.query<SurveyRow>(
-                `select q.key, q.prompt, q.options_json, q.randomize_options, q.allow_other,
-                        q.other_label, q.skip_returning_customers, q.exclude_order_tags,
-                        ($3::text is not null and exists (
-                          select 1 from convert.survey_responses r
-                          where r.tenant_id = q.tenant_id and r.survey_key = q.key and r.order_id = $3
-                        )) as answered
-                 from convert.survey_questions q
-                 where q.tenant_id = $1 and q.key = any($2::text[]) and q.enabled`,
-                [req.tenantId, surveyKeys, req.orderId ?? null],
-              )
-            ).rows;
-
       return {
-        blocks,
-        experiments,
-        rulesets: new Map(rulesets.map((r) => [r.key, r.definition_json])),
-        edges: edges.map((row) => ({
-          sourceProductId: row.source_product_id,
-          targetProductId: row.target_product_id,
-          targetVariantId: row.target_variant_id,
-          cooccurrenceCount: row.cooccurrence_count,
-          support: row.support,
-          confidence: row.confidence,
-          lift: row.lift,
+        blocks: row.blocks,
+        experiments: row.experiments,
+        rulesets: new Map(row.rulesets.map((r) => [r.key, r.definition_json])),
+        edges: row.edges.map((edge) => ({
+          sourceProductId: edge.source_product_id,
+          targetProductId: edge.target_product_id,
+          targetVariantId: edge.target_variant_id,
+          cooccurrenceCount: edge.cooccurrence_count,
+          support: edge.support,
+          confidence: edge.confidence,
+          lift: edge.lift,
         })),
-        surveys: new Map(surveys.map((s) => [s.key, s])),
+        surveys: new Map(row.surveys.map((s) => [s.key, s])),
       };
     },
-    { readOnly: true, isolationLevel: "repeatable read" },
+    { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs },
   );
 }
 
 function assignExperiments(
   deps: RenderDeps,
-  req: RenderRequest,
+  req: InternalRenderRequest,
   rows: readonly ExperimentRow[],
 ): Map<string, ExperimentState> {
   const states = new Map<string, ExperimentState>();
@@ -376,7 +396,7 @@ const ascii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 function surveyCard(
   block: SurveyCardBlock,
   survey: SurveyRow | undefined,
-  req: RenderRequest,
+  req: InternalRenderRequest,
 ): CheckoutBlock | null {
   if (
     !survey ||
@@ -410,7 +430,7 @@ function surveyCard(
 
 /** Phase 2a (pure): which blocks show, and each upsell block's candidate pool. */
 function plan(
-  req: RenderRequest,
+  req: InternalRenderRequest,
   snapshot: Snapshot,
   experiments: ReadonlyMap<string, ExperimentState>,
 ): Planned[] {
@@ -420,7 +440,7 @@ function plan(
       subtotalCents: req.subtotalCents,
       lines: req.cartLines,
     },
-    countryCode: req.countryCode,
+    ...(req.countryCode !== undefined ? { countryCode: req.countryCode } : {}),
     copurchaseEdges: snapshot.edges,
     ...(req.customer !== undefined ? { customer: req.customer } : {}),
     ...(req.utm !== undefined ? { utm: req.utm } : {}),
@@ -481,7 +501,7 @@ function plan(
  */
 async function resolveCatalog(
   deps: RenderDeps,
-  req: RenderRequest,
+  req: InternalRenderRequest,
   planned: readonly Planned[],
   signal: AbortSignal,
 ): Promise<ReadonlyMap<string, CatalogVariant> | undefined> {
@@ -557,35 +577,45 @@ function upsellBlock(
 }
 
 /**
- * Phase 3: one short write transaction for exposures and survey impressions. Both arms record an exposure whether
+ * Phase 3: one batched write transaction for exposures and survey impressions. Both arms record an exposure whether
  * or not the treatment had offers to show (intent to treat). Returns the experiment keys first exposed now.
  */
 async function recordViews(
   blocks: readonly CheckoutBlock[],
   snapshot: Snapshot,
   deps: RenderDeps,
-  req: RenderRequest,
+  req: InternalRenderRequest,
   experiments: ReadonlyMap<string, ExperimentState>,
   deadlineAt: number,
   latch: RenderLatch,
 ): Promise<ReadonlySet<string>> {
   const running = [...experiments.values()].filter(isRunning);
-  const cards = blocks.filter((block) => block.type === "survey_card");
-  if (running.length === 0 && (!req.orderId || cards.length === 0)) {
+  const impressionItems =
+    req.orderId === undefined
+      ? []
+      : blocks.flatMap((block) => {
+          if (block.type !== "survey_card") return [];
+          const surface = snapshot.blocks.find((b) => b.key === block.blockKey)?.surface;
+          return surface === "thank_you" || surface === "order_status"
+            ? [{ surveyKey: block.surveyKey, slot: req.slot, surface }]
+            : [];
+        });
+  if (running.length === 0 && impressionItems.length === 0) {
     return new Set();
   }
   if (latch.aborted) {
     throw new RenderDeadlineError();
   }
+  const statementTimeoutMs = remainingBudgetMs(deadlineAt);
   const cartTokenHash = hashCartToken(deps.subjectHashKey, req.tenantId, req.cartToken);
   return withTenantTransaction(
     deps.pool,
     req.tenantId,
     async (client) => {
-      await boundStatements(client, deadlineAt);
-      const inserted = new Set<string>();
-      for (const { row, assignment } of running) {
-        const fresh = await recordExposure(client, req.tenantId, {
+      const inserted = await recordExposuresBatch(
+        client,
+        req.tenantId,
+        running.map(({ row, assignment }) => ({
           experimentKey: row.key,
           experimentId: row.experiment_id,
           variantKey: assignment.variantKey,
@@ -597,46 +627,36 @@ async function recordViews(
           slot: req.slot,
           currencyCode: req.currencyCode,
           subtotalCents: req.subtotalCents,
-        });
-        if (fresh) inserted.add(row.key);
-      }
+        })),
+      );
       // Only count cards returned to the buyer. A failed insert must not roll back experiment exposures.
-      if (req.orderId && cards.length > 0) {
-        await client.query("savepoint impressions");
+      if (req.orderId !== undefined && impressionItems.length > 0) {
+        await client.query("savepoint impressions; set local lock_timeout = '20ms'");
         try {
-          await client.query("set local lock_timeout = '20ms'");
-          for (const card of cards) {
-            const surface = snapshot.blocks.find((block) => block.key === card.blockKey)?.surface;
-            if (surface !== "thank_you" && surface !== "order_status") continue;
-            await recordImpression(client, {
-              tenantId: req.tenantId,
-              surveyKey: card.surveyKey,
-              orderId: req.orderId,
-              slot: req.slot,
-              surface,
-            });
-          }
+          await recordImpressionsBatch(client, req.tenantId, req.orderId, impressionItems);
         } catch {
           await client.query("rollback to savepoint impressions");
         }
       }
       return inserted;
     },
-    { beforeCommit: () => latch.beginCommit() },
+    { statementTimeoutMs, beforeCommit: () => latch.beginCommit() },
   );
 }
 
 interface Rendered {
   readonly blocks: CheckoutBlock[];
   readonly newExposures: ReadonlySet<string>;
+  readonly commerceEncoded?: string | undefined;
 }
 
 async function renderPhases(
   deps: RenderDeps,
-  req: RenderRequest,
+  req: InternalRenderRequest,
   deadlineAt: number,
   signal: AbortSignal,
   latch: RenderLatch,
+  commerceMode: boolean,
 ): Promise<Rendered> {
   const snapshot = await loadSnapshot(deps, req, deadlineAt);
   if (latch.aborted) {
@@ -648,13 +668,40 @@ async function renderPhases(
   const experiments = assignExperiments(deps, req, snapshot.experiments);
   const planned = plan(req, snapshot, experiments);
   const catalog = await resolveCatalog(deps, req, planned, signal);
-  const blocks = planned.flatMap((p) => {
+  const allBlocks = planned.flatMap((p) => {
     if (p.kind === "ready") return [p.block];
     const upsell = upsellBlock(p, catalog);
     return upsell ? [upsell] : [];
   });
+
+  if (commerceMode) {
+    const match = selectCommerceRenderMatch(allBlocks, req.slot);
+    if (match === null) {
+      // No deliverable Commerce block (or >16 KiB): skip exposure/impression writes so 204 leaves no phantom state.
+      return { blocks: [], newExposures: new Set(), commerceEncoded: undefined };
+    }
+    const deliveredBlocks = [match.sourceBlock];
+    const deliveredExpId =
+      "experiment" in match.sourceBlock ? match.sourceBlock.experiment?.experimentId : undefined;
+    const deliveredExperiments = new Map<string, ExperimentState>();
+    if (deliveredExpId !== undefined) {
+      const state = experiments.get(deliveredExpId);
+      if (state) deliveredExperiments.set(deliveredExpId, state);
+    }
+    const newExposures = await recordViews(
+      deliveredBlocks,
+      snapshot,
+      deps,
+      req,
+      deliveredExperiments,
+      deadlineAt,
+      latch,
+    );
+    return { blocks: deliveredBlocks, newExposures, commerceEncoded: match.encoded };
+  }
+
   const newExposures = await recordViews(
-    blocks,
+    allBlocks,
     snapshot,
     deps,
     req,
@@ -662,11 +709,11 @@ async function renderPhases(
     deadlineAt,
     latch,
   );
-  return { blocks, newExposures };
+  return { blocks: allBlocks, newExposures };
 }
 
 /** Experiment-tagged views are emitted once per exposure; untagged blocks on every render. */
-function emitViewed(deps: RenderDeps, req: RenderRequest, rendered: Rendered): void {
+function emitViewed(deps: RenderDeps, req: InternalRenderRequest, rendered: Rendered): void {
   for (const block of rendered.blocks) {
     const experiment = "experiment" in block ? block.experiment : undefined;
     if (experiment && !rendered.newExposures.has(experiment.experimentId)) continue;
@@ -698,7 +745,7 @@ function emitViewed(deps: RenderDeps, req: RenderRequest, rendered: Rendered): v
 }
 
 function respond(
-  req: RenderRequest,
+  req: InternalRenderRequest,
   blocks: CheckoutBlock[],
   failOpen: boolean,
 ): CheckoutBlocksResponse {
@@ -719,6 +766,14 @@ export async function renderCheckoutBlocks(
   deps: RenderDeps,
   req: RenderRequest,
 ): Promise<CheckoutBlocksResponse> {
+  return renderCheckoutBlocksInternal(deps, req);
+}
+
+async function renderCheckoutBlocksInternal(
+  deps: RenderDeps,
+  req: InternalRenderRequest,
+  commerceMode = false,
+): Promise<CheckoutBlocksResponse & { readonly commerceEncoded?: string | undefined }> {
   const budgetMs = Math.min(
     Math.max(deps.renderTimeoutMs ?? MAX_RENDER_BUDGET_MS, 1),
     MAX_RENDER_BUDGET_MS,
@@ -733,7 +788,7 @@ export async function renderCheckoutBlocks(
         resolve(null);
       }
     }, budgetMs);
-    renderPhases(deps, req, deadlineAt, controller.signal, latch).then(
+    renderPhases(deps, req, deadlineAt, controller.signal, latch, commerceMode).then(
       (result) => {
         clearTimeout(timer);
         resolve(latch.aborted ? null : result);
@@ -748,7 +803,7 @@ export async function renderCheckoutBlocks(
     return respond(req, [], true);
   }
   emitViewed(deps, req, rendered);
-  return respond(req, rendered.blocks, false);
+  return { ...respond(req, rendered.blocks, false), commerceEncoded: rendered.commerceEncoded };
 }
 
 export function checkoutBlocksRoutes(deps: RenderDeps): Hono<SignedEnv> {
@@ -766,6 +821,247 @@ export function checkoutBlocksRoutes(deps: RenderDeps): Hono<SignedEnv> {
       );
     }
     return c.json(await renderCheckoutBlocks(deps, parsed.data), 200);
+  });
+  app.post("/event", async (c) => {
+    const body = parseJsonBody(c.var.rawBody);
+    const parsed = CheckoutBlockEventSchema.safeParse(body.ok ? body.value : undefined);
+    if (!body.ok || !parsed.success) {
+      return c.json(
+        {
+          error: "invalid_request",
+          issues: body.ok && !parsed.success ? zodIssues(parsed.error) : [],
+        },
+        400,
+      );
+    }
+    const req = parsed.data;
+    // Validate event envelope (including PII/secret checks on variantId) before touching DB or returning 200.
+    let event: ReturnType<typeof createConvertEvent>;
+    try {
+      event = createConvertEvent({
+        eventName: req.event === "view" ? "checkout_block_viewed" : "checkout_block_interacted",
+        tenantId: req.tenantId,
+        properties: {
+          blockKey: req.blockKey,
+          slot: req.slot,
+          surface: req.surface,
+          interaction: req.event,
+          ...(req.variantId !== undefined ? { variantId: req.variantId } : {}),
+        },
+      });
+    } catch {
+      return c.json(
+        { error: "invalid_request", issues: ["variantId: invalid event property"] },
+        400,
+      );
+    }
+    const active = await withTenantTransaction(
+      deps.pool,
+      req.tenantId,
+      async (client) => {
+        const res = await client.query<{ status: string }>(
+          "select status from convert.tenants where tenant_id = $1",
+          [req.tenantId],
+        );
+        return res.rows[0]?.status === "active";
+      },
+      { readOnly: true, statementTimeoutMs: 500 },
+    );
+    if (!active) return c.json({ error: "tenant_inactive" }, 403);
+    deps.hostPort.emitAnalyticsEvent(event).catch(() => undefined);
+    return c.json({ status: "recorded" }, 200);
+  });
+  return app;
+}
+
+const COMMERCE_MAX_RESPONSE_BYTES = 16_384;
+const COMMERCE_MAX_INT64 = 9_223_372_036_854_775_807n;
+
+function hasDisallowedPlainChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= 0x1f ||
+      code === 0x7f ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0x3c ||
+      code === 0x3e
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isCommerceIdentifier(value: string): boolean {
+  return COMMERCE_IDENTIFIER_RE.test(value) && !Object.hasOwn(Object.prototype, value);
+}
+
+function toCommercePlain(value: string, limit: number): string | undefined {
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || hasDisallowedPlainChar(trimmed)) return undefined;
+  if ([...trimmed].length > limit) return undefined;
+  return trimmed;
+}
+
+function toCommerceVariantId(raw: string): string | undefined {
+  const match = COMMERCE_VARIANT_ID_RE.exec(raw);
+  if (!match || BigInt(match[1]!) > COMMERCE_MAX_INT64) return undefined;
+  return `gid://shopify/ProductVariant/${match[1]!}`;
+}
+
+function toCommerceExperiment(
+  tag: ExperimentTag | undefined,
+): CommerceExperimentMetadata | undefined {
+  if (!tag) return undefined;
+  if (!isCommerceIdentifier(tag.experimentId) || !isCommerceIdentifier(tag.variantKey)) {
+    return undefined;
+  }
+  return { experimentId: tag.experimentId, variantKey: tag.variantKey };
+}
+
+function toCommerceAttributes(
+  offers: readonly UpsellOffer[],
+): ReadonlyArray<{ readonly key: string; readonly value: string }> {
+  const byKey = new Map<string, string>();
+  for (const offer of offers) {
+    for (const attr of offer.customAttributes) {
+      if (!isCommerceIdentifier(attr.key)) continue;
+      const value = toCommercePlain(attr.value, 128);
+      if (value === undefined) continue;
+      if (!byKey.has(attr.key) && byKey.size < COMMERCE_MAX_CUSTOM_ATTRIBUTES) {
+        byKey.set(attr.key, value);
+      }
+    }
+  }
+  return [...byKey.entries()].map(([key, value]) => ({ key, value }));
+}
+
+interface CommerceRenderMatch {
+  readonly content: CommerceContentBlock;
+  readonly sourceBlock: CheckoutBlock;
+  readonly encoded: string;
+}
+
+function selectCommerceRenderMatch(
+  blocks: readonly CheckoutBlock[],
+  slot: string,
+): CommerceRenderMatch | null {
+  for (const block of blocks) {
+    let content: CommerceContentBlock | undefined;
+    if (block.type === "upsell_offer") {
+      if (slot === "order_status_after_details") continue;
+      const heading = toCommercePlain(block.heading, 100);
+      const ctaLabel = toCommercePlain(block.ctaLabel, 40);
+      if (!heading || !ctaLabel) continue;
+      // If the block belongs to an experiment, require Commerce-valid experiment metadata so attribution never splits.
+      let experiment: CommerceExperimentMetadata | undefined;
+      if (block.experiment !== undefined) {
+        experiment = toCommerceExperiment(block.experiment);
+        if (!experiment) continue;
+      }
+      const uniqueIds = new Set<string>();
+      const acceptedOffers: UpsellOffer[] = [];
+      for (const offer of block.offers) {
+        const normalized = toCommerceVariantId(offer.variantId);
+        if (!normalized || uniqueIds.has(normalized)) continue;
+        uniqueIds.add(normalized);
+        acceptedOffers.push(offer);
+        if (uniqueIds.size === MAX_UPSELL_OFFERS) break;
+      }
+      if (uniqueIds.size === 0) continue;
+      const customAttributes = toCommerceAttributes(acceptedOffers);
+      content = {
+        type: "upsell_offer",
+        heading,
+        variantIds: [...uniqueIds],
+        ctaLabel,
+        ...(customAttributes.length > 0 ? { customAttributes } : {}),
+        ...(experiment ? { experiment } : {}),
+      };
+    } else if (block.type === "callout_banner") {
+      const title = toCommercePlain(block.title, 100);
+      const body = toCommercePlain(block.body, 280);
+      if (!title || !body) continue;
+      content = { type: "callout_banner", tone: block.tone, title, body };
+    } else if (block.type === "control_holdout") {
+      const experiment = toCommerceExperiment(block.experiment);
+      if (!experiment) continue;
+      content = { type: "control_holdout", experiment };
+    }
+    if (!content) continue;
+    const encoded = JSON.stringify(content);
+    if (Buffer.byteLength(encoded, "utf8") > COMMERCE_MAX_RESPONSE_BYTES) continue;
+    return { content, sourceBlock: block, encoded };
+  }
+  return null;
+}
+
+/**
+ * Maps rendered CHECKOUTBLOCKS1 blocks to Commerce PR #182's single top-level content object with zero placement keys.
+ * Returns null when no compatible block applies (caller returns HTTP 204 so Commerce uses its configured fallback).
+ */
+export function selectCommerceContentBlock(
+  blocks: readonly CheckoutBlock[],
+  slot: string,
+): CommerceContentBlock | null {
+  return selectCommerceRenderMatch(blocks, slot)?.content ?? null;
+}
+
+/** Thin CHECKOUTBLOCKS1B provider route for Archway Commerce (`POST /v1/checkout-blocks/commerce-render`). */
+export function commerceCheckoutBlocksRoutes(deps: RenderDeps): Hono<CommerceSignedEnv> {
+  const app = new Hono<CommerceSignedEnv>();
+  app.post("/", async (c) => {
+    const body = parseJsonBody(c.var.rawBody);
+    const parsed = CommerceRenderRequestSchema.safeParse(body.ok ? body.value : undefined);
+    if (!body.ok || !parsed.success) {
+      return c.json(
+        {
+          error: "invalid_request",
+          issues: body.ok && !parsed.success ? zodIssues(parsed.error) : [],
+        },
+        400,
+      );
+    }
+    const req = parsed.data;
+    if (req.orgId !== c.var.orgId || req.clientId !== c.var.clientId) {
+      return c.json({ error: "tenant_mismatch" }, 403);
+    }
+    if (!c.var.customResolvedTenant && req.orgId !== c.var.tenantId) {
+      return c.json({ error: "tenant_mismatch" }, 403);
+    }
+
+    const subtotalCents = parseDecimalMoneyToMinorUnits(req.subtotal, req.currencyCode);
+    if (subtotalCents === undefined) {
+      return c.json(
+        { error: "invalid_request", issues: ["subtotal: invalid decimal amount"] },
+        400,
+      );
+    }
+
+    const adapted: InternalRenderRequest = {
+      tenantId: c.var.tenantId,
+      slot: req.slot,
+      cartToken: req.cartToken,
+      clientId: req.clientId,
+      cartLines: req.cartLines.map((line, index) => ({
+        lineId: `commerce-line-${index}`,
+        productId: line.productId,
+        variantId: line.variantId,
+        quantity: line.quantity,
+        unitPriceCents: 0,
+      })),
+      subtotalCents,
+      currencyCode: req.currencyCode,
+      ...(req.countryCode ? { countryCode: req.countryCode } : {}),
+    };
+
+    const rendered = await renderCheckoutBlocksInternal(deps, adapted, true);
+    if (rendered.failOpen || rendered.commerceEncoded === undefined) {
+      return c.body(null, 204);
+    }
+    return c.body(rendered.commerceEncoded, 200, { "content-type": "application/json" });
   });
   return app;
 }
