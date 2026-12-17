@@ -6,11 +6,11 @@ handle = "convert-post-purchase"
 type = "checkout_post_purchase"
 
 [[extensions.targeting]]
-target = "purchase.checkout.post-purchase.should-render"
+target = "Checkout::PostPurchase::ShouldRender"
 module = "./src/index.ts"
 export = "handleShouldRender"
 
 [[extensions.targeting]]
-target = "purchase.checkout.post-purchase.render"
+target = "Checkout::PostPurchase::Render"
 module = "./src/index.ts"
 export = "createPostPurchaseController"

@@ -1,0 +1,29 @@
+client_id = ""
+name = "Archway Convert"
+handle = "archway-convert"
+application_url = "https://convert.example.com"
+embedded = true
+
+[build]
+automatically_update_urls_on_dev = false
+include_config_on_deploy = true
+
+[access_scopes]
+scopes = "read_products,read_orders,write_orders,read_discounts,write_discounts,write_cart_transforms"
+
+[auth]
+redirect_urls = ["https://convert.example.com/v1/host/oauth/callback"]
+
+[webhooks]
+api_version = "2026-10"
+
+[[webhooks.subscriptions]]
+compliance_topics = ["customers/data_request", "customers/redact", "shop/redact"]
+uri = "/v1/webhooks/shopify"
+
+[[webhooks.subscriptions]]
+topics = ["app/uninstalled", "orders/create"]
+uri = "/v1/webhooks/shopify"
+
+[pos]
+embedded = false
