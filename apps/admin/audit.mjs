@@ -1,54 +1,130 @@
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 
 const [origin, folder] = process.argv.slice(2);
-assert(process.env.ADMIN_EXCLUDED_BRANDS, "Provide the excluded brand pattern for the audit");
+assert(
+  process.env.ADMIN_EXCLUDED_BRANDS?.trim(),
+  "Provide the excluded brand pattern for the audit",
+);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-const excluded = new RegExp(process.env.ADMIN_EXCLUDED_BRANDS, "i");
+let excluded;
+try {
+  excluded = new RegExp(process.env.ADMIN_EXCLUDED_BRANDS, "i");
+} catch {
+  throw new Error("Invalid ADMIN_EXCLUDED_BRANDS pattern");
+}
 
 // The client bundle must carry no excluded brands, server settings or database code.
 const leaks =
-  /CONVERT_CONFIG_APPLY_URL|CONVERT_TENANT_ID|CONVERT_CONFIG_EXPORT_URL|convert-db|pg-protocol|Bearer [A-Za-z0-9._-]{8,}/;
+  /CONVERT_API_URL|CONVERT_ADMIN_ORIGIN|CONVERT_CONFIG_APPLY_URL|CONVERT_TENANT_ID|CONVERT_CONFIG_EXPORT_URL|convert-db|pg-protocol|Bearer [A-Za-z0-9._-]{8,}/;
 const staticDir = new URL("./dist/static/", import.meta.url);
 for (const file of readdirSync(staticDir, { recursive: true })) {
   if (!/\.(js|css|html|json)$/.test(file)) continue;
   const text = readFileSync(new URL(file, staticDir), "utf8");
-  assert.doesNotMatch(text, excluded, file);
-  assert.doesNotMatch(text, leaks, file);
+  assert(!excluded.test(text), "Excluded brand in " + file);
+  assert(!leaks.test(text), "Server data in " + file);
 }
 console.log("static bundle scan ok");
 
 const sans = /^"Instrument Sans( Variable)?"/;
 const mono = /^"Geist Mono( Variable)?"/;
-const browser = await chromium.launch();
+const viewports = [
+  [1440, 900],
+  [390, 844],
+  [375, 812],
+];
+const routes = Object.entries({
+  "/": "SRM warning",
+  "/rulesets": "linen-towel",
+  "/blocks": "PCI-safe",
+  "/surveys": "archway_convert.attribution_source",
+  "/landing-pages": "studio/tableware",
+  "/config": "convert-profile.json",
+});
+
+let axePath;
+try {
+  axePath = createRequire(import.meta.url).resolve("axe-core");
+} catch (error) {
+  if (error.code !== "MODULE_NOT_FOUND") throw error;
+  console.log("axe-core unavailable, running built-in accessibility checks");
+}
+
+async function checkAccessibility(page) {
+  const main = page.getByRole("main");
+  const nav = page.getByRole("navigation", { name: "Primary" });
+  assert(await main.isVisible(), "Missing main landmark");
+  assert(await main.getByRole("heading", { level: 1, name: /\S/ }).isVisible(), "Missing named h1");
+  assert(await nav.isVisible(), "Missing primary navigation");
+  assert.equal(await nav.getByRole("link", { name: /\S/ }).count(), routes.length);
+  for (const role of ["button", "link", "textbox", "spinbutton", "combobox", "checkbox", "radio"]) {
+    assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
+  }
+  if (axePath) {
+    await page.addScriptTag({ path: axePath });
+    const violations = await page.evaluate(async () =>
+      (await window.axe.run()).violations.map(({ id, nodes }) => [id, nodes.map((n) => n.target)]),
+    );
+    assert.deepEqual(violations, []);
+  }
+}
+
+function horizontalOverflow() {
+  return Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) - innerWidth;
+}
+
+const browser = await chromium.launch({
+  env: { HOME: process.env.HOME, PATH: process.env.PATH },
+});
 const errors = [];
 let passed = 0;
 try {
-  for (const [width, height] of [
-    [1440, 900],
-    [390, 844],
-  ]) {
-    const page = await browser.newPage({ viewport: { width, height } });
-    page.on("pageerror", (e) => errors.push(e.message));
-    page.on("console", (msg) => {
-      if (msg.type() === "error") errors.push(msg.text());
+  for (const [width, height] of viewports) {
+    const context = await browser.newContext({
+      viewport: { width, height },
+      serviceWorkers: "block",
     });
-    for (const [route, content] of Object.entries({
-      "/": "SRM warning",
-      "/rulesets": "linen-towel",
-      "/blocks": "PCI-safe",
-      "/surveys": "archway_convert.attribution_source",
-      "/landing-pages": "studio/tableware",
-      "/config": "convert-profile.json",
-    })) {
+    const page = await context.newPage();
+    const record = (message) => {
+      const detail = width + " " + new URL(page.url()).pathname + " " + message;
+      console.error(detail);
+      errors.push(detail);
+    };
+    page.on("pageerror", (error) => record(error.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") record(msg.text());
+    });
+    await context.route("**/*", async (route) => {
+      if (new URL(route.request().url()).origin !== origin) {
+        record("Blocked non-preview request");
+        return route.abort();
+      }
+      // Playwright only routes the first request in a redirect chain.
+      const response = await route.fetch({ maxRedirects: 0 });
+      if (response.status() >= 300 && response.status() < 400 && response.headers().location) {
+        record("Unexpected preview redirect");
+        return route.abort();
+      }
+      await route.fulfill({ response });
+    });
+    await context.routeWebSocket("**/*", (socket) => {
+      record("Unexpected WebSocket");
+      return socket.close();
+    });
+    for (const [route, content] of routes) {
+      console.log("Checking", width, route);
       const response = await page.goto(origin + route, { waitUntil: "networkidle" });
       assert.equal(response.status(), 200);
       await page.locator('[data-ds-surface="app"] h1').first().waitFor();
       const body = await page.locator("body").innerText();
       assert(body.includes(content), route);
-      assert.doesNotMatch(body, excluded);
+      assert(body.includes("Sample workspace"), "Expected preview workspace");
+      assert(!excluded.test(body), "Excluded brand on " + route);
+      assert.equal(await page.evaluate(() => innerWidth), width);
+      await checkAccessibility(page);
       assert.equal(await page.locator("html").getAttribute("data-ds-surface"), "app");
       if (route === "/") {
         assert.equal(await page.locator(".kpi").count(), 5);
@@ -110,20 +186,20 @@ try {
             loaded: [...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family),
             typography,
             violations: [...new Set(violations)],
-            overflow: document.documentElement.scrollWidth - innerWidth,
           };
         },
         [sans.source, mono.source],
       );
+      report.overflow = await page.evaluate(horizontalOverflow);
       console.log(width, route, JSON.stringify(report));
       if (
         report.violations.length ||
-        report.overflow > 1 ||
+        report.overflow > 0 ||
         !report.loaded.some((f) => f.includes("Instrument Sans")) ||
         !report.loaded.some((f) => f.includes("Geist Mono"))
       )
         errors.push(route + " " + width);
-      else passed++;
+
       await page.screenshot({
         path: join(folder, (route.slice(1) || "overview") + "-" + width + ".png"),
         fullPage: true,
@@ -168,11 +244,18 @@ try {
           .waitFor({ timeout: 5000 });
         assert.match(await page.locator("main").innerText(), /1 updated/);
       }
+      if (route === "/rulesets" || route === "/config") {
+        const overflow = await page.evaluate(horizontalOverflow);
+        assert(overflow <= 0, `${route} overflows by ${overflow}px after interaction at ${width}`);
+      }
+      passed++;
     }
-    await page.close();
+    await context.close();
   }
   assert.deepEqual(errors, []);
-  console.log(`${passed}/12 route checks passed`);
+  const expected = viewports.length * routes.length;
+  assert.equal(passed, expected);
+  console.log(`${passed}/${expected} route checks passed`);
 } finally {
   await browser.close();
 }

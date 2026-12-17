@@ -73,3 +73,51 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm verify
+      - name: Install locked Playwright Chromium
+        working-directory: apps/admin
+        run: pnpm exec playwright install --with-deps chromium --only-shell
+      - name: Audit built admin preview
+        working-directory: apps/admin
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          output=$(mktemp -d "$RUNNER_TEMP/admin-audit.XXXXXXXX")
+          # Reuse the repository's clean-room rule without duplicating or logging its contents.
+          excluded=$(node -e '
+            const source = require("node:fs").readFileSync("../../scripts/check-boundaries.mjs", "utf8");
+            const match = source.match(/^const FORBIDDEN_CLIENT_BRAND_RE = \/(.+)\/i;$/m);
+            if (!match?.[1].trim()) throw new Error("Missing repository brand exclusions");
+            process.stdout.write(match[1]);
+          ')
+          port=3197
+          origin="http://127.0.0.1:$port"
+          # Next also reads dotenv files independently of the process environment.
+          for file in .env .env.local .env.production .env.production.local; do
+            if [[ -f "$file" ]]; then
+              echo "Refusing to load $file in preview" >&2
+              exit 1
+            fi
+          done
+          clean=(env -i PATH="$PATH" HOME="$HOME" NEXT_TELEMETRY_DISABLED=1)
+          "${clean[@]}" node node_modules/next/dist/bin/next start -H 127.0.0.1 -p "$port" >"$output/server.log" 2>&1 &
+          server=$!
+          cleanup() {
+            status=$?
+            kill "$server" 2>/dev/null || true
+            wait "$server" || true
+            if (( status != 0 )); then tail -n 100 "$output/server.log" >&2; fi
+          }
+          trap cleanup EXIT
+          trap 'exit 1' INT TERM
+          for attempt in {1..30}; do
+            kill -0 "$server" || exit 1
+            if grep -q 'Ready in' "$output/server.log" &&
+              "${clean[@]}" curl -fsS --max-time 2 "$origin/" -o /dev/null; then
+              "${clean[@]}" ADMIN_EXCLUDED_BRANDS="$excluded" node audit.mjs "$origin" "$output"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Admin preview readiness timed out" >&2
+          exit 1
