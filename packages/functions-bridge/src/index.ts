@@ -33,3 +33,4 @@ export function runCommerceFunction(
   return formatCommerceFunctionOutput(evaluateDiscounts(manifest, input.cart, kernel));
 }
 export * from "./reconcile.ts";
+export * from "./cart-transform.ts";

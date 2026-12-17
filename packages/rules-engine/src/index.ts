@@ -6,6 +6,7 @@ export {
   validateExperimentVariants,
 } from "./bucketing.ts";
 export type {
+  AttributeBinding,
   BucketAssignment,
   BucketAssignmentInput,
   CartContext,
@@ -32,6 +33,8 @@ export type {
   VariantUpgradeMapping,
 } from "./types.ts";
 export type {
+  QuantityBreakOffer,
+  QuantityBreakTier,
   DiscountFilter,
   DiscountInput,
   DiscountResult,
@@ -44,9 +47,14 @@ export type {
   ArmMetrics,
   TreatmentMetrics,
   LiftResult,
+  TreatmentLiftMetrics,
+  SampleSizeInput,
+  SampleSizeResult,
 } from "./types.ts";
 export {
   loadConvertKernelWasm,
+  evaluateCartTransformWasm,
+  computeSampleSizeWasm,
   evaluateRulesetWasm,
   evaluateDiscountsWasm,
   assignExperimentBucketWasm,

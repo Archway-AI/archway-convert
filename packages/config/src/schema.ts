@@ -16,10 +16,23 @@ const ISO_COUNTRY_RE = /^[A-Z]{2}$/;
 const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
 const SECRET_SLOT_REF_RE = /^(?:doppler|vault|kms|aws-sm|gcp-sm|env|slot):[A-Za-z0-9._:/-]+$/;
 
+const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+const BINDING_KEY_UNSAFE_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
+
 export const LineAttributeSchema = z
   .object({
-    key: z.string().min(1).max(128),
-    value: z.string().max(512),
+    key: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine((v) => !CONTROL_CHARS_RE.test(v), "Attribute keys cannot contain control characters"),
+    value: z
+      .string()
+      .max(512)
+      .refine(
+        (v) => !CONTROL_CHARS_RE.test(v),
+        "Attribute values cannot contain control characters",
+      ),
   })
   .strict();
 
@@ -43,7 +56,46 @@ const UtmParamKeySchema = z.enum([
   "path",
 ]);
 
+const ScopeFields = {
+  requiredTag: z.string().min(1).optional(),
+  requiredCollectionId: z.string().min(1).optional(),
+};
+const CentsRange = {
+  minCents: z.int().nonnegative().optional(),
+  maxCents: z.int().nonnegative().optional(),
+};
+const InstantSchema = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 const LeafConditionSchema = z.discriminatedUnion("type", [
+  z
+    .strictObject({
+      type: z.literal("date_window"),
+      afterIso: InstantSchema.optional(),
+      beforeIso: InstantSchema.optional(),
+    })
+    .refine(({ afterIso, beforeIso }) => {
+      if (!afterIso || !beforeIso) return Boolean(afterIso || beforeIso);
+      return Date.parse(afterIso) < Date.parse(beforeIso);
+    }, "date_window requires at least one bound and an increasing interval"),
+  z.strictObject({
+    type: z.literal("cart_attribute"),
+    key: LineAttributeSchema.shape.key,
+    operator: StringOperatorSchema,
+    value: z.string().optional(),
+    values: z.array(z.string()).optional(),
+  }),
+  z.strictObject({
+    type: z.literal("discount_code"),
+    operator: z.enum(["in", "not_in", "exists", "not_exists"]),
+    codes: z.array(z.string().min(1)).optional(),
+  }),
+  z.strictObject({ type: z.literal("customer_total_spent"), ...CentsRange }),
+  z.strictObject({ type: z.literal("scoped_cart_subtotal"), ...ScopeFields, ...CentsRange }),
+  z.strictObject({
+    type: z.literal("scoped_cart_quantity"),
+    ...ScopeFields,
+    min: z.int().nonnegative().optional(),
+    max: z.int().nonnegative().optional(),
+  }),
   z
     .object({
       type: z.literal("cart_contains_product"),
@@ -82,8 +134,7 @@ const LeafConditionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("cart_subtotal"),
-      minCents: z.number().int().min(0).optional(),
-      maxCents: z.number().int().min(0).optional(),
+      ...CentsRange,
     })
     .strict(),
   z
@@ -162,10 +213,93 @@ export const ConditionSchema: z.ZodType<Condition> = z.lazy(() =>
   ]),
 );
 
+const FlowKey = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/);
+const AttributeKeys = z
+  .array(
+    LineAttributeSchema.shape.key.refine(
+      (key) =>
+        key.trim() !== "" &&
+        !key.startsWith("_") &&
+        !BINDING_KEY_UNSAFE_RE.test(key) &&
+        !FORBIDDEN_KEY_PATTERN.test(key),
+      "Attribute binding keys must be public, nonblank, safe text and cannot reference secrets",
+    ),
+  )
+  .max(128);
+
+export const AttributeBindingSchema = z
+  .strictObject({
+    mode: z.enum(["static", "inherit_from_cart", "requires_configuration"]),
+    requiredKeys: AttributeKeys.optional(),
+    optionalKeys: AttributeKeys.optional(),
+    sourceStrategy: z.enum(["trigger_line", "primary_line", "any_matching_line"]).optional(),
+    missingPolicy: z
+      .enum(["hide", "launch_configurator", "fallback_static", "configure", "error"])
+      .optional(),
+    configuratorFlowKey: FlowKey.optional(),
+    presetKey: FlowKey.optional(),
+  })
+  .superRefine((binding, ctx) => {
+    if (
+      binding.mode === "inherit_from_cart" &&
+      (!binding.requiredKeys || binding.requiredKeys.length === 0)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["requiredKeys"],
+        message: "inherit_from_cart requires at least one requiredKey",
+      });
+    }
+    if (binding.mode === "requires_configuration" && !binding.configuratorFlowKey) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["configuratorFlowKey"],
+        message: "requires_configuration requires configuratorFlowKey",
+      });
+    }
+    if (
+      (binding.missingPolicy === "configure" || binding.missingPolicy === "launch_configurator") &&
+      !binding.configuratorFlowKey
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["configuratorFlowKey"],
+        message: "configure/launch_configurator missingPolicy requires configuratorFlowKey",
+      });
+    }
+  });
+
+export const FlowBindingsSchema = z.record(
+  z
+    .string()
+    .min(1)
+    .max(256)
+    .refine((key) => key !== "__proto__"),
+  z.strictObject({
+    configuratorFlowKey: FlowKey,
+    presetKey: FlowKey.optional(),
+    entryRoute: z
+      .string()
+      .max(512)
+      .regex(/^\/(?!\/)[^\\\s]*$/)
+      .optional(),
+    returnToCart: z.boolean().optional(),
+  }),
+);
+const BindingFields = {
+  attributeBinding: AttributeBindingSchema.optional(),
+  flowBindings: FlowBindingsSchema.optional(),
+};
+
 export const RuleActionSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("no_products"),
+    attributeBinding: AttributeBindingSchema.optional(),
+  }),
   z
     .object({
       type: z.literal("static_variants"),
+      attributeBinding: AttributeBindingSchema.optional(),
       variantIds: z.array(z.string().min(1)).min(1),
       excludeInCart: z.boolean().optional(),
       customAttributes: z.array(LineAttributeSchema).optional(),
@@ -176,7 +310,10 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("collection_filter"),
+      attributeBinding: AttributeBindingSchema.optional(),
       collectionId: z.string().min(1),
+      minPriceCents: z.int().nonnegative().optional(),
+      maxPriceCents: z.int().nonnegative().optional(),
       sortBy: z.enum(["bestselling", "price_asc", "price_desc", "manual"]).optional(),
       limit: z.number().int().min(1).max(24).optional(),
       excludeInCart: z.boolean().optional(),
@@ -188,6 +325,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("copurchase"),
+      attributeBinding: AttributeBindingSchema.optional(),
       source: z.enum(["cart_products", "highest_value_item"]).optional(),
       minConfidence: z.number().min(0).max(1).optional(),
       minSupport: z.number().min(0).max(1).optional(),
@@ -200,6 +338,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("variant_upgrade"),
+      attributeBinding: AttributeBindingSchema.optional(),
       upgrades: z
         .array(
           z
@@ -339,9 +478,97 @@ const ProgressBarTierSchema = z
     }
   });
 
+// Match the rules engine's quantity tiers and the function bridge's bundle inputs.
+const Quantity = z.int().min(1).max(2000);
+const Cents = z.int().nonnegative();
+const Percent = z.int().min(0).max(100);
+const BundleId = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine((id) => id.trim() === id);
+const QuantityBreakTiers = z
+  .array(
+    z.union([
+      z.strictObject({ minQuantity: Quantity, percentOff: Percent }),
+      z.strictObject({ minQuantity: Quantity, fixedCentsOff: Cents }),
+      z.strictObject({ minQuantity: Quantity, fixedUnitPriceCents: Cents }),
+    ]),
+  )
+  .refine(
+    (tiers) => new Set(tiers.map((t) => t.minQuantity)).size === tiers.length,
+    "Duplicate quantity break threshold",
+  );
+
+const CartTransformBundle = z.discriminatedUnion("type", [
+  z
+    .strictObject({
+      type: z.literal("lines_merge"),
+      parentVariantId: BundleId,
+      title: BundleId,
+      components: z
+        .array(z.strictObject({ variantId: BundleId, quantity: Quantity }))
+        .min(1)
+        .optional(),
+      mixAndMatch: z
+        .strictObject({
+          productIds: z.array(BundleId).optional(),
+          tags: z.array(BundleId).optional(),
+          quantity: Quantity,
+        })
+        .refine((m) => m.productIds?.length || m.tags?.length, "Specify products or tags")
+        .optional(),
+      discountPercent: Percent.optional(),
+      fixedBundlePriceCents: Cents.optional(),
+      maxBundlesPerOrder: Quantity.optional(),
+    })
+    .refine(
+      (bundle) => (bundle.components === undefined) !== (bundle.mixAndMatch === undefined),
+      "Specify either components or mixAndMatch",
+    )
+    .refine(
+      (bundle) =>
+        bundle.discountPercent === undefined || bundle.fixedBundlePriceCents === undefined,
+      "Choose at most one bundle discount",
+    ),
+  z.strictObject({
+    type: z.literal("line_expand"),
+    parentVariantId: BundleId,
+    components: z
+      .array(
+        z.union([
+          z.strictObject({
+            merchandiseId: BundleId,
+            quantity: Quantity,
+            weightBps: z.int().min(1).max(10000),
+          }),
+          z.strictObject({
+            merchandiseId: BundleId,
+            quantity: Quantity,
+            fixedUnitPriceCents: Cents,
+          }),
+        ]),
+      )
+      .min(1)
+      .refine((parts) => {
+        const total = parts.reduce(
+          (sum, part) => sum + ("weightBps" in part ? part.weightBps : 0),
+          0,
+        );
+        return total === 0 || total === 10000;
+      }, "Bundle weights must add up to 10000 basis points"),
+  }),
+]);
+const OfferFields = {
+  ...BindingFields,
+  quantityBreakTiers: QuantityBreakTiers.optional(),
+  cartTransformBundles: z.array(CartTransformBundle).optional(),
+};
+
 const PostPurchaseStepSchema = z
   .object({
     stepKey: z.string().regex(KEY_SLUG_RE),
+    ...OfferFields,
     heading: z.string().min(1).max(140),
     subheading: z.string().max(240).optional(),
     rulesetKey: z.string().regex(KEY_SLUG_RE).optional(),
@@ -366,6 +593,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("upsell_offer"),
+      ...OfferFields,
       heading: z.string().min(1).max(120),
       variantIds: z.array(z.string().min(1)).max(3).optional(),
       maxItems: z.number().int().min(1).max(3).default(3),
@@ -412,6 +640,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_cross_sell"),
+      ...OfferFields,
       heading: z.string().min(1).max(120),
       maxItems: z.number().int().min(1).max(6).default(3),
       ctaLabel: z.string().min(1).max(40),
@@ -423,6 +652,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_addon"),
+      ...OfferFields,
       requiredProductIds: z.array(z.string().min(1).max(256)).max(200).optional(),
       requiredVariantIds: z.array(z.string().min(1).max(256)).max(200).optional(),
       requiredTags: z.array(z.string().min(1).max(128)).max(200).optional(),
@@ -470,7 +700,13 @@ export const SurveySchema = z
       .enum(["thank_you_after_details", "order_status_after_details"])
       .default("thank_you_after_details"),
     prompt: z.string().min(1).max(200),
-    options: z.array(SurveyOptionSchema).min(2).max(20),
+    questionType: z
+      .enum(["single_choice", "multi_response", "nps", "open_ended", "date"])
+      .optional(),
+    targetProductIds: z.array(z.string().min(1).max(256)).max(200).optional(),
+    targetCountries: z.array(z.string().regex(ISO_COUNTRY_RE)).max(250).optional(),
+    options: z.array(SurveyOptionSchema).max(20).default([]),
+    maxSelections: z.number().int().min(1).max(20).optional(),
     excludeOrderTags: z.array(z.string().min(1).max(64)).max(50).optional(),
     followUpQuestions: z.array(FollowUpQuestionSchema).max(20).optional(),
     randomizeOptions: z.boolean().default(true),
@@ -483,6 +719,21 @@ export const SurveySchema = z
   })
   .strict()
   .superRefine((survey, ctx) => {
+    const type = survey.questionType ?? "single_choice";
+    if ((type === "single_choice" || type === "multi_response") && survey.options.length < 2) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["options"],
+        message: "Choice surveys require at least two options",
+      });
+    }
+    if (survey.maxSelections !== undefined && type !== "multi_response") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["maxSelections"],
+        message: "maxSelections is only valid for multi_response surveys",
+      });
+    }
     const seenOptions = new Set<string>();
     for (let i = 0; i < survey.options.length; i++) {
       const optKey = survey.options[i]!.key;
@@ -496,7 +747,8 @@ export const SurveySchema = z
       seenOptions.add(optKey);
     }
 
-    if (survey.allowOther) seenOptions.add("other");
+    if ((type === "single_choice" || type === "multi_response") && survey.allowOther)
+      seenOptions.add("other");
     const seenParents = new Set<string>();
     survey.followUpQuestions?.forEach((followUp, i) => {
       const { parentOptionKey, options, allowFreeText, metafieldKey } = followUp;
@@ -545,7 +797,23 @@ export const SurveySchema = z
         }
       }
     });
+  })
+  .meta({
+    // Express the conditional minimum in the generated JSON Schema as well.
+    anyOf: [
+      {
+        required: ["questionType"],
+        properties: { questionType: { enum: ["nps", "open_ended", "date"] } },
+      },
+      { required: ["options"], properties: { options: { type: "array", minItems: 2 } } },
+    ],
   });
+
+export const GuardrailsSchema = z.strictObject({
+  minExposuresPerArm: z.int().nonnegative().optional(),
+  minConversionsPerArm: z.int().nonnegative().optional(),
+  minWinProbability: z.number().min(0).max(1).optional(),
+});
 
 export const ExperimentSchema = z
   .object({
@@ -574,6 +842,7 @@ export const ExperimentSchema = z
       )
       .min(1)
       .max(10),
+    guardrails: GuardrailsSchema.optional(),
     winnerVariantKey: z.string().regex(KEY_SLUG_RE).optional(),
   })
   .strict()
@@ -604,6 +873,7 @@ export const ExperimentSchema = z
 export const LandingPageSchema = z
   .object({
     key: z.string().regex(KEY_SLUG_RE),
+    ...BindingFields,
     slug: z.string().regex(PAGE_SLUG_RE),
     title: z.string().min(1).max(160),
     cmsDocumentRef: z.string().min(1).max(256),
@@ -614,6 +884,7 @@ export const LandingPageSchema = z
       .array(
         z
           .object({
+            ...BindingFields,
             slotKey: z.string().regex(KEY_SLUG_RE),
             variantId: z.string().min(1),
             sellingPlanId: z.string().min(1).optional(),

@@ -10,6 +10,7 @@ import {
   useCartAddon,
   useAddon,
   useCrossSell,
+  useCrossSellOfferAction,
   useSubscriptionUpgrade,
   useProgressBar,
   ProgressBar,
@@ -537,4 +538,101 @@ it("ignores sibling add-ons when displaying the toggle", () => {
     ),
   );
   expect(container.querySelector("button")).toBeNull();
+});
+
+it("routes cross-sells and add-ons through the provider without issuing direct mutations", async () => {
+  const props = { ...callbacks(), onLaunchConfigurator: vi.fn() };
+  const attributeBinding = {
+    mode: "requires_configuration",
+    configuratorFlowKey: "setup",
+    prefillAttributes: [{ key: "note", value: "private" }],
+  } as const;
+  const offer = { ...candidate, attributeBinding };
+  let sell: ReturnType<typeof useCrossSell>;
+  let extra: ReturnType<typeof useCartAddon>;
+  let action: ReturnType<typeof useCrossSellOfferAction>;
+  function Probe() {
+    sell = useCrossSell({ candidates: [offer] });
+    extra = useCartAddon({ ...addon, attributeBinding });
+    action = useCrossSellOfferAction(offer);
+    return action.action.kind;
+  }
+  act(() =>
+    root.render(
+      <ConvertProvider {...props}>
+        <Probe />
+      </ConvertProvider>,
+    ),
+  );
+  expect(container.textContent).toBe("launch_configurator");
+  await act(async () => {
+    await sell.add(sell.offers[0]!, 2);
+    await extra.toggle();
+    await action.execute();
+  });
+  expect(props.onCartLinesAdd).not.toHaveBeenCalled();
+  expect(props.onLaunchConfigurator).toHaveBeenCalledTimes(3);
+  expect(props.onLaunchConfigurator.mock.calls[0]?.[0]).toMatchObject({ quantity: 2 });
+  expect(props.telemetry).toHaveBeenCalledTimes(3);
+  expect(props.telemetry.mock.calls[1]?.[0]).toEqual({
+    event: "configurator_started",
+    variantId: "wrap",
+    configuratorFlowKey: "setup",
+  });
+});
+
+it("guards a raw candidate against bypassing the binding and ignores declined launches", async () => {
+  const props = { ...callbacks(), onLaunchConfigurator: vi.fn(() => false) };
+  let sell: ReturnType<typeof useCrossSell>;
+  function Probe() {
+    sell = useCrossSell({
+      candidates: [candidate],
+      attributeBindings: {
+        extra: { mode: "requires_configuration", configuratorFlowKey: "setup" },
+      },
+    });
+    const progress = useProgressBar({
+      mode: "quantity",
+      tiers: [{ thresholdQuantity: 2, rewardType: "free_shipping" }],
+    });
+    return progress.remainingQuantity;
+  }
+  act(() =>
+    root.render(
+      <ConvertProvider {...props} cart={{ ...cart, subtotalCents: 1000 }}>
+        <Probe />
+      </ConvertProvider>,
+    ),
+  );
+  expect(container.textContent).toBe("1");
+  await act(async () => {
+    expect(await sell.add(candidate)).toBe(false);
+  });
+  expect(props.onLaunchConfigurator).toHaveBeenCalledOnce();
+  expect(props.onCartLinesAdd).not.toHaveBeenCalled();
+  expect(props.telemetry).not.toHaveBeenCalled();
+});
+
+it("respects a configuration requirement supplied when adding an unbound offer", async () => {
+  const props = { ...callbacks(), onLaunchConfigurator: vi.fn() };
+  let sell: ReturnType<typeof useCrossSell>;
+  function Probe() {
+    sell = useCrossSell({ candidates: [candidate] });
+    return null;
+  }
+  act(() =>
+    root.render(
+      <ConvertProvider {...props}>
+        <Probe />
+      </ConvertProvider>,
+    ),
+  );
+  await act(async () => {
+    await sell.add({
+      ...candidate,
+      attributeBinding: { mode: "requires_configuration", configuratorFlowKey: "setup" },
+    });
+  });
+  expect(props.onLaunchConfigurator).toHaveBeenCalledOnce();
+  expect(props.onCartLinesAdd).not.toHaveBeenCalled();
 });

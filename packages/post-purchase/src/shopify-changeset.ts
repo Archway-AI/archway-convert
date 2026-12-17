@@ -133,21 +133,43 @@ export function signShopifyChangesetJwt({
     (offer.discountPercent > 0 && !title.trim())
   )
     throw new ShopifyTokenError("Invalid changeset terms");
+  const binding = offer.attributeBinding;
+  if (binding?.mode === "requires_configuration")
+    throw new ShopifyTokenError("Offer requires configuration");
+  if (binding?.mode === "inherit_from_cart") {
+    const required = binding.requiredKeys ?? [];
+    const values = new Map((offer.customAttributes ?? []).map((a) => [a.key, a.value]));
+    if (required.length === 0 || !required.every((k) => Boolean(values.get(k)?.trim()))) {
+      throw new ShopifyTokenError("Missing required bound attributes");
+    }
+  }
+  const changes = [
+    {
+      type: "add_variant" as const,
+      variantID: parseNumericOrGidVariant(offer.variantId),
+      quantity: 1 as const,
+      ...(offer.discountPercent > 0
+        ? { discount: { value: offer.discountPercent, valueType: "percentage" as const, title } }
+        : {}),
+    },
+    ...(offer.customAttributes?.length
+      ? [
+          {
+            type: "set_metafield" as const,
+            namespace: "archway_convert",
+            key: `post_purchase_attrs_${offer.stepKey}`,
+            value: JSON.stringify(offer.customAttributes),
+            valueType: "json_string" as const,
+          },
+        ]
+      : []),
+  ];
   const changeset = {
     iss: apiKey,
     jti,
     iat: seconds(nowMs),
     sub: referenceId,
-    changes: [
-      {
-        type: "add_variant",
-        variantID: parseNumericOrGidVariant(offer.variantId),
-        quantity: 1,
-        ...(offer.discountPercent > 0
-          ? { discount: { value: offer.discountPercent, valueType: "percentage", title } }
-          : {}),
-      },
-    ],
+    changes,
   } as const;
   const input = encode({ alg: "HS256", typ: "JWT" }) + "." + encode(changeset);
   return { token: input + "." + signature(input, appSecret).toString("base64url"), changeset };

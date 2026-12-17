@@ -47,7 +47,10 @@ export function discountConfiguration(manifest: FunctionManifest) {
     if (rule.enabled === false) continue;
     if (rule.excludedTag) tags.add(rule.excludedTag);
     for (const tag of rule.excludedTags ?? []) tags.add(tag);
-    if (rule.type === "bxgy" || (rule.type === "bundle" && "quantity" in rule)) {
+    if (rule.type === "quantity_break") {
+      if (rule.requiredTag) tags.add(rule.requiredTag);
+      if (rule.requiredCollectionId) collectionIds.add(rule.requiredCollectionId);
+    } else if (rule.type === "bxgy" || (rule.type === "bundle" && "quantity" in rule)) {
       for (const filter of [rule.buyFilter, rule.getFilter]) {
         if (filter?.requiredTag) tags.add(filter.requiredTag);
         if (filter?.requiredCollectionId) collectionIds.add(filter.requiredCollectionId);

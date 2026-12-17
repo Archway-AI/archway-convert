@@ -8,6 +8,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type { ApiDeps } from "../app.ts";
 import { EvaluationContextSchema, KeySchema, TenantIdSchema } from "../contract.ts";
+import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
 
 const OffersRequest = z.strictObject({ rulesetId: KeySchema, context: EvaluationContextSchema });
@@ -68,9 +69,20 @@ export function offersRoutes(deps: ApiDeps) {
       { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
     );
     if (!snapshot) return c.json({ error: "ruleset_not_found" }, 404);
-    const { candidates, matchedRuleIds } = evaluateRuleset(snapshot.ruleset, {
+    const { candidates: ranked, matchedRuleIds } = evaluateRuleset(snapshot.ruleset, {
       ...context,
+      nowIso: (deps.now?.() ?? new Date()).toISOString(),
       copurchaseEdges: snapshot.edges,
+    });
+    const candidates = ranked.flatMap((candidate) => {
+      const resolved = resolveOfferBinding(
+        context.cart.lines,
+        candidate,
+        undefined,
+        snapshot.ruleset,
+        context.triggerLineId,
+      );
+      return resolved ? [{ ...candidate, ...resolved }] : [];
     });
     return c.json({ rulesetId, candidates, matchedRuleIds });
   });

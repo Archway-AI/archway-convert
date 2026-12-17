@@ -64,6 +64,8 @@ function fakeExports() {
     eval_discounts_json: endpoint,
     assign_bucket_json: endpoint,
     compute_lift_json: endpoint,
+    compute_sample_size_json: endpoint,
+    eval_cart_transform_json: endpoint,
   };
 }
 

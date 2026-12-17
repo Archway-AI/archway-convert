@@ -173,4 +173,59 @@ describe("Shopify discount function JSON", () => {
     expect(delivery(input)).toEqual(empty);
     expect(lines(fixture(tier, "10.001"))).toEqual(empty);
   });
+
+  it("includes quantity_break requiredTag and requiredCollectionId in query configuration and evaluates matching lines", () => {
+    const qbRule: DiscountRule = {
+      type: "quantity_break",
+      key: "qb-vip",
+      message: "Buy 2 save 20%",
+      currencyCode,
+      requiredTag: "bulk",
+      requiredCollectionId: "gid://shopify/Collection/7",
+      scope: "per_variant",
+      tiers: [{ minQuantity: 2, percentOff: 20 }],
+    };
+    const manifest = compile([qbRule], "shopify_function");
+    const config = discountConfiguration(manifest);
+    expect(config.tags).toEqual(["bulk"]);
+    expect(config.collectionIds).toEqual(["gid://shopify/Collection/7"]);
+    const out = lines({
+      discount: { metafield: { jsonValue: config } },
+      cart: {
+        cost: { subtotalAmount: { amount: "40.00", currencyCode } },
+        lines: [
+          {
+            id: "line-bulk",
+            quantity: 2,
+            cost: { amountPerQuantity: { amount: "20.00", currencyCode } },
+            merchandise: {
+              __typename: "ProductVariant",
+              id: "v-bulk",
+              product: {
+                id: "p-bulk",
+                hasTags: [{ tag: "bulk", hasTag: true }],
+                inCollections: [{ collectionId: "gid://shopify/Collection/7", isMember: true }],
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(out).toEqual({
+      operations: [
+        {
+          productDiscountsAdd: {
+            selectionStrategy: "ALL",
+            candidates: [
+              {
+                message: "Buy 2 save 20%",
+                targets: [{ cartLine: { id: "line-bulk" } }],
+                value: { fixedAmount: { amount: "8.00", appliesToEachItem: false } },
+              },
+            ],
+          },
+        },
+      ],
+    });
+  });
 });

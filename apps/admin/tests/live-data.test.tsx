@@ -35,6 +35,9 @@ const experiment = {
   pValue: 0.2,
   srmPValue: 0.0001,
   srmWarning: true,
+  bayesianWinProbability: 0.782,
+  guardrailsPassed: false,
+  guardrailReasons: ["srm_detected"],
   significant: false,
   statusLabel: "Sample ratio mismatch",
   aovLiftCents: 325,
@@ -56,6 +59,8 @@ const surveys: LiveSurveysSummaryResponse = {
   days: 30,
   surveys: [
     {
+      questionType: "single_choice",
+      medianSubmitDeltaMs: null,
       surveyKey: "first",
       prompt: "Where did you find us?",
       slot: "top",
@@ -65,7 +70,14 @@ const surveys: LiveSurveysSummaryResponse = {
       responseRatePct: 22.5,
       clarificationsCount: 4,
       options: [
-        { key: "radio", label: "Radio", count: 3, sharePct: 100 / 3, clarificationsCount: 2 },
+        {
+          attributedRevenueCents: 0,
+          key: "radio",
+          label: "Radio",
+          count: 3,
+          sharePct: 100 / 3,
+          clarificationsCount: 2,
+        },
       ],
     },
   ],
@@ -92,6 +104,8 @@ it("renders observed lift, currency, rates and traffic warnings", async () => {
   fetchMock.mockResolvedValue(Response.json(report));
   const html = render(await Dashboard());
   for (const value of [
+    "P(B &gt; A) 78.2%",
+    "Guardrails pending",
     ">7<",
     "+2.5 pp",
     "+€3.25",
@@ -225,4 +239,60 @@ it("maps upstream errors to safe fixed codes and rejects malformed or mismatched
     expect(error.status).toBe(502);
     expect(await error.text()).not.toContain(token);
   }
+});
+it("shows the selected treatment action only when ready and summarizes NPS", async () => {
+  fetchMock.mockResolvedValueOnce(
+    Response.json({
+      ...report,
+      experiments: [
+        { ...experiment, srmWarning: false, guardrailsPassed: true, guardrailReasons: [] },
+      ],
+    }),
+  );
+  expect(render(await Dashboard())).toContain("Promote winner variant for pair");
+  fetchMock.mockResolvedValueOnce(
+    Response.json({
+      ...surveys,
+      surveys: [
+        {
+          ...surveys.surveys[0],
+          questionType: "nps",
+          options: [],
+          nps: { score: 33, promoters: 5, passives: 2, detractors: 2 },
+        },
+      ],
+    }),
+  );
+  const html = render(await Surveys());
+  for (const text of ["NPS Score +33", "Promoters", "Passives", "Detractors"])
+    expect(html).toContain(text);
+});
+
+it("pins the tenant and disallows browser overrides, oversized and cross-origin promotions", async () => {
+  const { POST } = await import("../src/app/api/experiments/promote-winner/route");
+  const draft = { experimentKey: "pair", winnerVariantKey: "variant" };
+  const send = (extra: object = {}, headers: Record<string, string> = {}) =>
+    POST(
+      new Request("https://admin.example.org/api/experiments/promote-winner", {
+        method: "POST",
+        headers: authed(headers),
+        body: JSON.stringify({ ...draft, ...extra }),
+      }),
+    );
+  expect((await send({ force: true })).status).toBe(400);
+  expect((await send({ tenantId })).status).toBe(400);
+  expect((await send({}, { authorization: "" })).status).toBe(401);
+  expect((await send({}, { origin: "https://wrong.invalid" })).status).toBe(403);
+  expect((await send({}, { "content-length": "1048577" })).status).toBe(413);
+  expect(fetchMock).not.toHaveBeenCalled();
+  fetchMock.mockResolvedValueOnce(Response.json({ ...draft, status: "concluded", extra: token }));
+  expect(await (await send()).json()).toEqual({ ...draft, status: "concluded" });
+  expect(fetchMock).toHaveBeenCalledWith(
+    base + "/v1/experiments/promote-winner",
+    expect.objectContaining({
+      method: "POST",
+      redirect: "error",
+      body: JSON.stringify({ tenantId, ...draft }),
+    }),
+  );
 });

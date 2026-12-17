@@ -1,3 +1,4 @@
+import type { ConfiguratorLaunchIntent } from "./context-binding.js";
 interface CheckoutBlockFields {
   blockId: string;
   blockType?: string | undefined;
@@ -11,6 +12,8 @@ interface CheckoutBlockFields {
 }
 
 export type TelemetryEvent =
+  | ReturnType<typeof buildConfiguratorStartedEvent>
+  | ReturnType<typeof buildConfiguratorCompletedEvent>
   | (CheckoutBlockFields & { event: "checkout_block_viewed" })
   | (CheckoutBlockFields & {
       event: "checkout_block_interacted";
@@ -56,4 +59,41 @@ export function createTelemetryEmitter(options: TelemetryOptions = {}): Telemetr
     if (options.dispatchCustomEvent)
       deliver(() => window.dispatchEvent(new CustomEvent("archway:analytics", { detail: event })));
   };
+}
+
+type FunnelInput = Pick<
+  ConfiguratorLaunchIntent,
+  | "configuratorFlowKey"
+  | "variantId"
+  | "presetKey"
+  | "productId"
+  | "sourceLineId"
+  | "experiment"
+  | "bundleKey"
+>;
+function funnelFields(input: FunnelInput) {
+  const {
+    configuratorFlowKey,
+    variantId,
+    presetKey,
+    productId,
+    sourceLineId,
+    bundleKey,
+    experiment,
+  } = input;
+  return {
+    configuratorFlowKey,
+    variantId,
+    ...(presetKey && { presetKey }),
+    ...(productId && { productId }),
+    ...(sourceLineId && { sourceLineId }),
+    ...(bundleKey && { bundleKey }),
+    ...(experiment && { experimentId: experiment.experimentId, variantKey: experiment.variantKey }),
+  };
+}
+export function buildConfiguratorStartedEvent(input: FunnelInput) {
+  return { event: "configurator_started", ...funnelFields(input) } as const;
+}
+export function buildConfiguratorCompletedEvent(input: FunnelInput) {
+  return { event: "configurator_completed", ...funnelFields(input) } as const;
 }

@@ -4,6 +4,7 @@ import {
   evaluateRuleset,
   type EvaluationContext,
   type Ruleset,
+  type RankedCandidate,
 } from "@archwayai/convert-rules-engine";
 import {
   TermsSchema,
@@ -43,6 +44,12 @@ export interface PostPurchaseSession {
   readonly stepHistory?: readonly string[] | undefined;
   readonly acceptedVariantIds?: readonly string[] | undefined;
   readonly stepStartedAt: number;
+  /** The host resolves inherited values before signing. A missing required value suppresses the offer. */
+  readonly resolveBinding?: (
+    step: Step,
+    candidate: RankedCandidate | undefined,
+    ruleset: Ruleset | undefined,
+  ) => Pick<Terms, "customAttributes" | "attributeBinding" | "configuratorFlowKey"> | null;
 }
 
 export interface ChargeRequest {
@@ -54,6 +61,8 @@ export interface ChargeRequest {
   readonly discountPercent: number;
   readonly currencyCode: string;
   readonly expectedChargeCents: number;
+  readonly customAttributes?:
+    readonly { readonly key: string; readonly value: string }[] | undefined;
 }
 export type ChargeOutcome =
   "succeeded" | "declined" | "requires_action" | "pending_approval" | "transient_error";
@@ -173,6 +182,10 @@ function sign(session: OfferScope, terms: Terms) {
         terms.discountPercent,
         terms.currencyCode,
         terms.expiresAt,
+        // Preserve existing unbound signatures and authenticate all new offer fields.
+        ...(terms.attributeBinding || terms.configuratorFlowKey || terms.customAttributes
+          ? [terms.attributeBinding, terms.configuratorFlowKey, terms.customAttributes]
+          : []),
       ]),
     )
     .digest("hex");
@@ -183,6 +196,21 @@ export type RenderResult =
   | { status: "invalid"; redirect: typeof THANKS }
   | { status: "expired"; redirect: typeof THANKS; event: FunnelEvent }
   | { status: "offered"; offer: PostPurchaseOffer; event: FunnelEvent };
+
+function hasDirectAddBinding(offer: {
+  readonly attributeBinding?:
+    { readonly mode: string; readonly requiredKeys?: readonly string[] | undefined } | undefined;
+  readonly customAttributes?:
+    readonly { readonly key: string; readonly value: string }[] | undefined;
+}): boolean {
+  const binding = offer.attributeBinding;
+  if (!binding || binding.mode === "static") return true;
+  if (binding.mode === "requires_configuration") return false;
+  const required = binding.requiredKeys ?? [];
+  if (required.length === 0) return false;
+  const values = new Map((offer.customAttributes ?? []).map((a) => [a.key, a.value]));
+  return required.every((key) => Boolean(values.get(key)?.trim()));
+}
 
 export function renderPostPurchaseOffer(session: PostPurchaseSession, now: number): RenderResult {
   const active = activeStep(session, now);
@@ -211,7 +239,18 @@ export function renderPostPurchaseOffer(session: PostPurchaseSession, now: numbe
   const variantId = candidate?.variantId ?? step.variantId;
   const item = variantId && eligible(variantId);
   if (!item) return complete;
+  const attributeBinding = candidate?.attributeBinding ?? step.attributeBinding;
+  const bound = session.resolveBinding
+    ? session.resolveBinding(step, candidate, ruleset)
+    : attributeBinding
+      ? attributeBinding.mode === "static"
+        ? { attributeBinding }
+        : null
+      : {};
+  if (!bound) return complete;
+  if (!hasDirectAddBinding(bound)) return complete;
   const { data: terms } = TermsSchema.safeParse({
+    ...bound,
     stepKey: step.stepKey,
     variantId: item.variantId,
     unitPriceCents: item.priceCents,
@@ -298,7 +337,8 @@ async function decide(input: DecisionInput, action: "accept" | "decline"): Promi
     offer.stepKey !== active.step.stepKey ||
     offer.currencyCode !== active.currencyCode ||
     offer.expiresAt > stepStartedAt + MAX_TIMER_SECONDS * 1000 ||
-    !authenticOffer(session, offer)
+    !authenticOffer(session, offer) ||
+    !hasDirectAddBinding(offer)
   )
     return { status: "invalid" };
   const { step, depth } = active;
@@ -311,6 +351,7 @@ async function decide(input: DecisionInput, action: "accept" | "decline"): Promi
         offer.discountPercent,
         expectedChargeCents,
         offer.currencyCode,
+        offer.customAttributes ?? [],
       ]),
     )
     .digest("hex");
@@ -372,6 +413,7 @@ async function decide(input: DecisionInput, action: "accept" | "decline"): Promi
         discountPercent: offer.discountPercent,
         currencyCode: offer.currencyCode,
         expectedChargeCents,
+        ...(offer.customAttributes?.length ? { customAttributes: offer.customAttributes } : {}),
       })
       .catch(() => "transient_error" as const);
     return resolve(outcome);

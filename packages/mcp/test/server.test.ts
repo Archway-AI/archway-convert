@@ -13,6 +13,8 @@ const names = [
   "convert_config_plan",
   "convert_config_apply",
   "convert_rules_preview",
+  "convert_sample_size",
+  "convert_promote_winner_plan",
   "convert_survey_summary",
 ];
 function rpc(name: string, args: unknown) {
@@ -426,4 +428,30 @@ it("returns redacted profile validation issues without echoing raw values", asyn
       expectedVersion: 1,
     }),
   ).rejects.toMatchObject({ status: 400, data: { error: "invalid_profile" } });
+});
+
+it("plans a sample and reports guardrails without changing configuration", async () => {
+  expect(
+    await server.callTool("convert_sample_size", {
+      tenantId,
+      baselineRate: 0.1,
+      mdeRelative: 0.2,
+      dailyTraffic: 1000,
+    }),
+  ).toMatchObject({ totalExposures: 7682, estimatedDays: 8 });
+  const baseline = await server.callTool("convert_config_export", { tenantId });
+  await server.callTool("convert_config_apply", {
+    tenantId,
+    profile,
+    expectedVersion: baseline.version,
+  });
+  const before = await server.callTool("convert_config_export", { tenantId });
+  const plan = await server.callTool("convert_promote_winner_plan", {
+    tenantId,
+    experimentKey: "exp_ty_monetize",
+  });
+  expect(plan.treatments).toMatchObject([
+    { bayesianWinProbability: 0.5, srmWarning: false, guardrailsPassed: false },
+  ]);
+  expect(await server.callTool("convert_config_export", { tenantId })).toEqual(before);
 });

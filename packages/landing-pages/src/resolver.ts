@@ -7,7 +7,11 @@ import {
   type EvaluationContext,
 } from "@archwayai/convert-rules-engine";
 import { buildCheckoutAttribution, type AttributionAllowlist } from "./attribution.ts";
-import { bindContent, type ContentDocumentLoader } from "./content-bridge.ts";
+import {
+  resolveShoppablePage,
+  type ContentDocumentLoader,
+  type ShoppableLandingPage,
+} from "./content-bridge.ts";
 import type { StorefrontOfferResolver } from "./storefront.ts";
 import { matchLandingPageTargeting } from "./targeting.ts";
 
@@ -15,7 +19,7 @@ export * from "./content-bridge.ts";
 export { matchLandingPageTargeting } from "./targeting.ts";
 
 export interface LandingPageRequest {
-  profile: ConvertProfile;
+  profile: Omit<ConvertProfile, "landingPages"> & { landingPages: ShoppableLandingPage[] };
   slug: string;
   context: EvaluationContext;
   attributionAllowlist?: AttributionAllowlist | undefined;
@@ -23,7 +27,7 @@ export interface LandingPageRequest {
 }
 
 function assignPageExperiment(
-  profile: ConvertProfile,
+  profile: Pick<ConvertProfile, "experiments" | "blocks">,
   key: string | undefined,
   identity: LandingPageRequest["identity"],
 ): BucketAssignment | undefined {
@@ -110,8 +114,14 @@ export async function resolveLandingPage(
     page,
     assignment,
     attribution,
-    content: bindContent(source, offers),
-    offers,
+    ...resolveShoppablePage({
+      source,
+      offers,
+      page,
+      cart: request.context.cart,
+      assignment,
+      attribution,
+    }),
     crossSells,
   };
 }

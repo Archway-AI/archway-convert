@@ -1,3 +1,4 @@
+import { AttributeBindingSchema, FlowBindingsSchema } from "@archwayai/convert-config";
 import { isValidUuid } from "@archwayai/convert-db";
 import { normalizeOrderId } from "@archwayai/convert-host";
 import { z } from "zod";
@@ -56,6 +57,9 @@ export const RenderRequestSchema = z
     orderId: OrderIdSchema.optional(),
     orderTags: z.array(z.string().min(1).max(255)).max(250).optional(),
     cartLines: z.array(CartLineSchema).max(250),
+    triggerLineId: IdSchema.optional(),
+    cartAttributes: z.array(LineAttributeSchema).max(50).optional(),
+    appliedDiscountCodes: z.array(IdSchema).max(50).optional(),
     subtotalCents: z.number().int().min(0),
     countryCode: z.string().regex(/^[A-Z]{2}$/),
     currencyCode: z.string().regex(/^[A-Z]{3}$/),
@@ -64,6 +68,7 @@ export const RenderRequestSchema = z
       .object({
         tags: z.array(z.string().max(255)).max(250).optional(),
         isSubscriber: z.boolean().optional(),
+        totalSpentCents: z.int().nonnegative().optional(),
         orderCount: z.number().int().min(0).optional(),
       })
       .strict()
@@ -216,6 +221,8 @@ export const UpsellOfferSchema = z
     upgradeFromVariantId: z.string().optional(),
     priceDeltaCents: z.number().int().optional(),
     customAttributes: z.array(LineAttributeSchema),
+    attributeBinding: AttributeBindingSchema.optional(),
+    configuratorFlowKey: AttributeBindingSchema.shape.configuratorFlowKey,
   })
   .strict();
 
@@ -226,6 +233,7 @@ export const CheckoutBlockSchema = z.discriminatedUnion("type", [
       blockKey: z.string(),
       heading: z.string(),
       ctaLabel: z.string(),
+      flowBindings: FlowBindingsSchema.optional(),
       offers: z.array(UpsellOfferSchema).min(1).max(MAX_UPSELL_OFFERS),
       experiment: ExperimentTagSchema.optional(),
     })
@@ -245,11 +253,21 @@ export const CheckoutBlockSchema = z.discriminatedUnion("type", [
       blockKey: z.string(),
       surveyKey: z.string(),
       prompt: z.string(),
-      options: z.array(z.object({ key: z.string(), label: z.string() }).strict()).min(2),
+      questionType: z
+        .enum(["single_choice", "multi_response", "nps", "date", "open_ended"])
+        .optional(),
+      options: z.array(z.object({ key: z.string(), label: z.string() }).strict()),
       allowOther: z.boolean(),
       otherLabel: z.string().optional(),
     })
-    .strict(),
+    .strict()
+    .refine(
+      (card) =>
+        (card.questionType !== undefined &&
+          card.questionType !== "single_choice" &&
+          card.questionType !== "multi_response") ||
+        card.options.length >= 2,
+    ),
   z
     .object({
       type: z.literal("control_holdout"),
@@ -288,15 +306,70 @@ export const CheckoutBlockEventSchema = z
 
 export type CheckoutBlockEventRequest = z.output<typeof CheckoutBlockEventSchema>;
 
-export const SurveySubmitSchema = z
-  .object({
-    tenantId: TenantIdSchema,
-    surveyKey: KeySchema,
-    orderId: OrderIdSchema,
-    selectedOptionKey: KeySchema,
-    otherText: z.string().trim().min(1).max(280).optional(),
-  })
-  .strict();
+// Free text permits normal line breaks/tabs (collapsed before metafield writes) while blocking
+// NUL, ANSI escapes, other C0/C1 controls, invisible format chars (Bidi/ZWSP), and LS/PS.
+const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+const hasUnsafeFreeText = (value: string) => CONTROL_CHARS_RE.test(value.replace(/[\r\n\t]/g, ""));
+
+const SurveyText = z
+  .string()
+  .trim()
+  .min(1)
+  .max(280)
+  .refine((value) => !hasUnsafeFreeText(value))
+  .optional();
+const SurveyAttribution = z
+  .string()
+  .trim()
+  .min(1)
+  .max(255)
+  .refine((value) => !CONTROL_CHARS_RE.test(value))
+  .optional();
+
+export const SurveyOrderSchema = z.strictObject({
+  tenantId: TenantIdSchema,
+  surveyKey: KeySchema,
+  orderId: OrderIdSchema,
+});
+
+export const SurveySubmitSchema = SurveyOrderSchema.extend({
+  selectedOptionKey: KeySchema.optional(),
+  otherText: SurveyText,
+  selectedOptionKeys: z
+    .array(KeySchema)
+    .min(1)
+    .max(21)
+    .refine((keys) => new Set(keys).size === keys.length, "duplicate option")
+    .optional(),
+  npsScore: z.int().min(0).max(10).optional(),
+  freeText: SurveyText,
+  dateAnswer: z.iso
+    .date()
+    .refine((date) => !date.startsWith("0000"))
+    .optional(),
+  responsePosition: z.int32().nonnegative().optional(),
+  submitDeltaMs: z.int32().nonnegative().optional(),
+  orderSubtotalCents: z.int().nonnegative().optional(),
+  currencyCode: RenderRequestSchema.shape.currencyCode.optional(),
+  utmSource: SurveyAttribution,
+  utmCampaign: SurveyAttribution,
+  couponCode: SurveyAttribution,
+})
+  .refine(
+    (req) =>
+      [
+        req.selectedOptionKey,
+        req.selectedOptionKeys,
+        req.npsScore,
+        req.freeText,
+        req.dateAnswer,
+      ].filter((value) => value !== undefined).length === 1,
+    "expected exactly one answer",
+  )
+  .refine(
+    (req) => req.orderSubtotalCents === undefined || req.currencyCode !== undefined,
+    "currencyCode is required when orderSubtotalCents is provided",
+  );
 
 export type SurveySubmitRequest = z.output<typeof SurveySubmitSchema>;
 
@@ -311,6 +384,9 @@ export const EvaluationContextSchema = z.strictObject({
     subtotalCents: RenderRequestSchema.shape.subtotalCents,
     lines: RenderRequestSchema.shape.cartLines,
   }),
+  triggerLineId: RenderRequestSchema.shape.triggerLineId,
+  cartAttributes: RenderRequestSchema.shape.cartAttributes,
+  appliedDiscountCodes: RenderRequestSchema.shape.appliedDiscountCodes,
   customer: RenderRequestSchema.shape.customer,
   countryCode: RenderRequestSchema.shape.countryCode.optional(),
   utm: RenderRequestSchema.shape.utm,

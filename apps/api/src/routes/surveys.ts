@@ -8,7 +8,12 @@ import {
 import { Hono } from "hono";
 import type pg from "pg";
 import { z } from "zod";
-import { SurveySubmitSchema, zodIssues, type SurveySubmitRequest } from "../contract.ts";
+import {
+  SurveyOrderSchema,
+  SurveySubmitSchema,
+  zodIssues,
+  type SurveySubmitRequest,
+} from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
 import type { SignedEnv } from "../signature.ts";
 
@@ -19,18 +24,13 @@ export interface SurveyDeps {
 
 export const OTHER_OPTION_KEY = "other";
 
-const SurveyOrderSchema = SurveySubmitSchema.pick({
-  tenantId: true,
-  surveyKey: true,
-  orderId: true,
-});
 type SurveyOrder = z.output<typeof SurveyOrderSchema>;
 const ImpressionSchema = SurveyOrderSchema.extend({
   surface: z.enum(["thank_you", "order_status"]).default("thank_you"),
   slot: SurveySubmitSchema.shape.surveyKey.default("thank_you_after_details"),
 });
 const ClarifySchema = SurveyOrderSchema.extend({
-  selectedOptionKey: SurveySubmitSchema.shape.selectedOptionKey.optional(),
+  selectedOptionKey: SurveySubmitSchema.shape.selectedOptionKey,
   freeText: SurveySubmitSchema.shape.otherText,
 }).refine((req) => req.selectedOptionKey !== undefined || req.freeText !== undefined);
 type FollowUp = NonNullable<ProfileSurvey["followUpQuestions"]>[number];
@@ -110,6 +110,7 @@ interface StoredResponse {
   readonly metafield_namespace: string | null;
   readonly metafield_key: string | null;
   readonly selected_option_key: string;
+  readonly selected_option_keys: string[];
   readonly metafield_status: MetafieldStatus;
   readonly approval_request_id: string | null;
 }
@@ -152,10 +153,28 @@ function hasPhoneOrCardNumber(text: string): boolean {
   return false;
 }
 
-/** Free text is the customer's own words: keep it unless it carries an email, phone, card number, or secret. */
+const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+const hasUnsafeFreeText = (value: string) => CONTROL_CHARS_RE.test(value.replace(/[\r\n\t]/g, ""));
+
+/** Free text is the customer's own words: keep it unless it carries unsafe controls, an email, phone, card number, or secret. */
 function sanitizeOtherText(text: string | undefined): string | null {
   if (text === undefined) return null;
-  return scanForSecretsOrPii(text).length === 0 && !hasPhoneOrCardNumber(text) ? text : null;
+  return !hasUnsafeFreeText(text) &&
+    scanForSecretsOrPii(text).length === 0 &&
+    !hasPhoneOrCardNumber(text)
+    ? text
+    : null;
+}
+
+function matchingFollowUp(
+  questions: readonly FollowUp[] | null | undefined,
+  selectedKey: string | undefined,
+  selectedKeys: readonly string[] | undefined,
+): FollowUp | undefined {
+  if (!questions?.length) return undefined;
+  const keys = selectedKeys?.length ? selectedKeys : selectedKey ? [selectedKey] : [];
+  if (!keys.length) return undefined;
+  return questions.find((q) => keys.includes(q.parentOptionKey));
 }
 
 async function lockStoredResponse(
@@ -163,7 +182,7 @@ async function lockStoredResponse(
   req: SurveyOrder,
 ): Promise<StoredResponse | undefined> {
   const res = await client.query<StoredResponse>(
-    `select r.selected_option_key, r.metafield_status, r.approval_request_id,
+    `select r.selected_option_key, r.selected_option_keys, r.metafield_status, r.approval_request_id,
             r.follow_up_option_key, r.follow_up_text, r.follow_up_submitted_at,
             r.follow_up_metafield_status, r.follow_up_approval_request_id,
             q.follow_up_json, q.metafield_namespace, q.metafield_key
@@ -184,7 +203,11 @@ async function resubmission(
 ): Promise<Claim> {
   const followUp =
     stored.follow_up_submitted_at === null
-      ? stored.follow_up_json?.find((q) => q.parentOptionKey === stored.selected_option_key)
+      ? matchingFollowUp(
+          stored.follow_up_json,
+          stored.selected_option_key,
+          stored.selected_option_keys,
+        )
       : undefined;
   if (
     stored.metafield_status !== "failed" ||
@@ -215,6 +238,48 @@ async function resubmission(
   };
 }
 
+interface SurveyQuestion {
+  survey_id: string;
+  question_type: NonNullable<ProfileSurvey["questionType"]>;
+  max_selections: number | null;
+  follow_up_json: FollowUp[];
+  options_json: Array<{ key: string }>;
+  allow_other: boolean;
+  metafield_namespace: string;
+  metafield_key: string;
+}
+
+// The legacy required key is also the public event and metafield value, including retries.
+// Keep typed answers in their own columns. Never send free text, dates or attribution data.
+function answerKey(survey: SurveyQuestion, req: SurveySubmitRequest): string | undefined {
+  const keys = req.selectedOptionKeys ?? (req.selectedOptionKey ? [req.selectedOptionKey] : []);
+  const other = survey.allow_other && keys.includes(OTHER_OPTION_KEY);
+  if (req.otherText !== undefined && !other) return undefined;
+  if (
+    keys.some(
+      (key) =>
+        !(other && key === OTHER_OPTION_KEY) &&
+        !survey.options_json.some((option) => option.key === key),
+    )
+  )
+    return undefined;
+  switch (survey.question_type) {
+    case "single_choice":
+      return req.selectedOptionKey;
+    case "multi_response":
+      return req.selectedOptionKeys &&
+        (survey.max_selections === null || req.selectedOptionKeys.length <= survey.max_selections)
+        ? "multi_response"
+        : undefined;
+    case "nps":
+      return req.npsScore !== undefined ? "nps" : undefined;
+    case "open_ended":
+      return req.freeText !== undefined ? "open_ended" : undefined;
+    case "date":
+      return req.dateAnswer !== undefined ? "date" : undefined;
+  }
+}
+
 /**
  * Stores the first answer for an order, or locks the stored one, and claims the metafield write when one is owed.
  * The claim commits before the host call, so a concurrent double submit sees `pending` and never sends twice.
@@ -230,15 +295,8 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
       return resubmission(client, req, stored);
     }
 
-    const surveyRes = await client.query<{
-      survey_id: string;
-      follow_up_json: FollowUp[];
-      options_json: Array<{ key: string }>;
-      allow_other: boolean;
-      metafield_namespace: string;
-      metafield_key: string;
-    }>(
-      `select survey_id::text, follow_up_json, options_json, allow_other, metafield_namespace, metafield_key
+    const surveyRes = await client.query<SurveyQuestion>(
+      `select survey_id::text, question_type, max_selections, follow_up_json, options_json, allow_other, metafield_namespace, metafield_key
        from convert.survey_questions where tenant_id = $1 and key = $2 and enabled`,
       [req.tenantId, req.surveyKey],
     );
@@ -246,25 +304,34 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     if (!survey) {
       return { kind: "survey_not_found" };
     }
-    const listed = survey.options_json.some((option) => option.key === req.selectedOptionKey);
-    const freeText = req.selectedOptionKey === OTHER_OPTION_KEY && survey.allow_other;
-    if (!(listed || freeText) || (!freeText && req.otherText !== undefined)) {
-      return { kind: "invalid_option" };
-    }
+    const key = answerKey(survey, req);
+    if (key === undefined) return { kind: "invalid_option" };
 
-    const otherText = sanitizeOtherText(req.otherText);
+    const otherText = sanitizeOtherText(req.freeText ?? req.otherText);
     const inserted = await client.query(
       `insert into convert.survey_responses
-         (tenant_id, survey_id, survey_key, order_id, selected_option_key, other_text, metafield_status)
-       values ($1, $2, $3, $4, $5, $6, 'pending')
+         (tenant_id, survey_id, survey_key, order_id, selected_option_key, other_text, metafield_status,
+          selected_option_keys, nps_score, date_answer, response_position, submit_delta_ms,
+          attributed_revenue_cents, currency_code, utm_source, utm_campaign, coupon_code)
+       values ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
        on conflict (tenant_id, survey_key, order_id) do nothing`,
       [
         req.tenantId,
         survey.survey_id,
         req.surveyKey,
         req.orderId,
-        req.selectedOptionKey,
+        key,
         otherText,
+        req.selectedOptionKeys ?? [],
+        req.npsScore,
+        req.dateAnswer,
+        req.responsePosition,
+        req.submitDeltaMs,
+        req.orderSubtotalCents,
+        req.currencyCode,
+        sanitizeOtherText(req.utmSource),
+        sanitizeOtherText(req.utmCampaign),
+        sanitizeOtherText(req.couponCode),
       ],
     );
     if (inserted.rowCount !== 1) {
@@ -278,11 +345,15 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     return {
       kind: "write",
       alreadySubmitted: false,
-      followUp: survey.follow_up_json.find((q) => q.parentOptionKey === req.selectedOptionKey),
+      followUp: matchingFollowUp(
+        survey.follow_up_json,
+        req.selectedOptionKey,
+        req.selectedOptionKeys,
+      ),
       target: {
         namespace: survey.metafield_namespace,
         key: survey.metafield_key,
-        value: req.selectedOptionKey,
+        value: key,
       },
       otherProvided: otherText !== null,
     };
@@ -312,7 +383,12 @@ async function recordOutcome(
   });
 }
 
-function emitSubmitted(deps: SurveyDeps, req: SurveySubmitRequest, otherProvided: boolean): void {
+function emitSubmitted(
+  deps: SurveyDeps,
+  req: SurveySubmitRequest,
+  optionKey: string,
+  otherProvided: boolean,
+): void {
   // The answer is committed: an event that fails its own guard, or a sink that fails, never fails the submission.
   try {
     const event = createConvertEvent({
@@ -320,7 +396,7 @@ function emitSubmitted(deps: SurveyDeps, req: SurveySubmitRequest, otherProvided
       tenantId: req.tenantId,
       properties: {
         surveyKey: req.surveyKey,
-        optionKey: req.selectedOptionKey,
+        optionKey,
         orderId: req.orderId,
         otherProvided,
       },
@@ -342,7 +418,10 @@ type ClarificationClaim =
 
 function singleLineMetafieldValue(raw: string | null): string | null {
   if (raw === null) return null;
-  const collapsed = raw.replace(/[\r\n]+/g, " ").trim();
+  const collapsed = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")
+    .trim();
   return collapsed.length > 0 ? collapsed : null;
 }
 
@@ -354,8 +433,10 @@ async function claimClarification(
     if (!(await isActive(client, req.tenantId))) return { kind: "tenant_inactive" };
     const stored = await lockStoredResponse(client, req);
     if (!stored) return { kind: "no_parent_response" };
-    const question = stored.follow_up_json?.find(
-      (q) => q.parentOptionKey === stored.selected_option_key,
+    const question = matchingFollowUp(
+      stored.follow_up_json,
+      stored.selected_option_key,
+      stored.selected_option_keys,
     );
     if (stored.follow_up_submitted_at !== null) {
       if (
@@ -544,7 +625,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     await recordOutcome(deps, req, outcome).catch(() => undefined);
 
     if (claim.otherProvided !== undefined) {
-      emitSubmitted(deps, req, claim.otherProvided);
+      emitSubmitted(deps, req, claim.target.value, claim.otherProvided);
     }
     return c.json(
       {

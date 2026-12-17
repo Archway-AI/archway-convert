@@ -33,6 +33,7 @@ export function SurveyPanels(props: Preview | { summary: Summary; days?: number 
         <Badge tone={survey.enabled ? "ok" : "neutral"}>
           {survey.enabled ? "Enabled" : "Disabled"}
         </Badge>
+        <Badge>{(survey.questionType ?? "single_choice").replaceAll("_", " ")}</Badge>
         <h2 className="prompt">{survey.prompt}</h2>
         {"summary" in props ? (
           <>
@@ -78,7 +79,26 @@ export function SurveyPanels(props: Preview | { summary: Summary; days?: number 
         )}
       </Card>
       <Card className="panel">
-        <h2>Channel breakdown</h2>
+        {summary?.nps ? (
+          <>
+            <h2>
+              NPS Score{" "}
+              {summary.nps.score === null
+                ? "—"
+                : (summary.nps.score > 0 ? "+" : "") + summary.nps.score}
+            </h2>
+            <dl>
+              {(["promoters", "passives", "detractors"] as const).map((k) => (
+                <div className="between channel" key={k}>
+                  <dt>{k.charAt(0).toUpperCase() + k.slice(1)}</dt>
+                  <dd>{summary.nps![k]}</dd>
+                </div>
+              ))}
+            </dl>
+          </>
+        ) : (
+          <h2>{channels.length ? "Channel breakdown" : "Response summary"}</h2>
+        )}
         <p className="muted">
           {total} responses
           <Sep />

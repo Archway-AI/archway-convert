@@ -11,6 +11,9 @@ export {
   type ProfileDiffSummary,
 } from "./diff.ts";
 export {
+  AttributeBindingSchema,
+  FlowBindingsSchema,
+  GuardrailsSchema,
   BlockSchema,
   ConditionSchema,
   ConvertProfileSchema,
@@ -36,6 +39,7 @@ export {
   type ProfileSurvey,
 } from "./schema.ts";
 export {
+  readCurrentStateInTx,
   applyProfile,
   ConfigConflictError,
   ConfigValidationError,
@@ -49,3 +53,9 @@ export {
   type ServiceTxOptions,
 } from "./service.ts";
 export { runCli, type CliIo } from "./cli.ts";
+export {
+  SampleSizeSchema,
+  evaluateExperiment,
+  promotionPlan,
+  type ExperimentDefinition,
+} from "./experiment-planning.ts";

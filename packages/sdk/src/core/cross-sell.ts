@@ -1,10 +1,16 @@
 import { evaluateRuleset } from "@archwayai/convert-rules-engine/evaluator";
 import type {
+  AttributeBinding as RuleAttributeBinding,
   EvaluationContext,
   RankedCandidate,
   Ruleset,
 } from "@archwayai/convert-rules-engine/types";
-import type { CartLineInput } from "./cart.js";
+import {
+  resolveOfferAction,
+  type AttributeBinding,
+  type OfferActionOptions,
+} from "./context-binding.js";
+import type { Cart, CartLineInput } from "./cart.js";
 
 export interface CatalogMetadata {
   readonly title?: string | undefined;
@@ -13,18 +19,70 @@ export interface CatalogMetadata {
   readonly url?: string | undefined;
 }
 
-export interface CrossSellOffer extends RankedCandidate {
+export interface CrossSellOffer extends Omit<RankedCandidate, "attributeBinding"> {
+  readonly productId?: string | undefined;
+  readonly attributeBinding?: AttributeBinding | undefined;
   readonly metadata?: CatalogMetadata | undefined;
+}
+
+function isSdkAttributeBinding(
+  value: AttributeBinding | RuleAttributeBinding,
+): value is AttributeBinding {
+  if (value.mode === "static") return "attributes" in value && Array.isArray(value.attributes);
+  if (value.mode === "inherit_from_cart") {
+    return (
+      Array.isArray(value.requiredKeys) &&
+      value.missingPolicy !== "configure" &&
+      value.missingPolicy !== "error"
+    );
+  }
+  return typeof value.configuratorFlowKey === "string";
+}
+
+function adaptAttributeBinding(
+  binding: AttributeBinding | RuleAttributeBinding | undefined,
+): AttributeBinding | undefined {
+  if (!binding) return undefined;
+  if (isSdkAttributeBinding(binding)) return binding;
+  if (binding.mode === "static") return { mode: "static", attributes: [] };
+  if (binding.mode === "requires_configuration") {
+    if (!binding.configuratorFlowKey) return undefined;
+    return {
+      mode: "requires_configuration",
+      configuratorFlowKey: binding.configuratorFlowKey,
+      ...(binding.presetKey !== undefined ? { presetKey: binding.presetKey } : {}),
+    };
+  }
+  const missingPolicy =
+    binding.missingPolicy === "configure"
+      ? "launch_configurator"
+      : binding.missingPolicy === "error"
+        ? "hide"
+        : binding.missingPolicy;
+  return {
+    mode: "inherit_from_cart",
+    requiredKeys: binding.requiredKeys ?? [],
+    ...(binding.optionalKeys !== undefined ? { optionalKeys: binding.optionalKeys } : {}),
+    ...(binding.sourceStrategy !== undefined ? { sourceStrategy: binding.sourceStrategy } : {}),
+    ...(missingPolicy !== undefined ? { missingPolicy } : {}),
+    ...(binding.configuratorFlowKey !== undefined
+      ? { configuratorFlowKey: binding.configuratorFlowKey }
+      : {}),
+    ...(binding.presetKey !== undefined ? { presetKey: binding.presetKey } : {}),
+  };
 }
 
 export type CrossSellInput<Local = { context: EvaluationContext }> = (
   | ({ readonly ruleset: Ruleset; readonly candidates?: undefined } & Local)
   | {
-      readonly candidates: readonly RankedCandidate[];
+      readonly candidates: readonly (CrossSellOffer | RankedCandidate)[];
       readonly ruleset?: undefined;
       readonly context?: undefined;
     }
 ) & {
+  readonly cart?: Pick<Cart, "lines"> | undefined;
+  readonly actionOptions?: OfferActionOptions | undefined;
+  readonly attributeBindings?: Readonly<Record<string, AttributeBinding>> | undefined;
   readonly excludeVariantIds?: readonly string[] | undefined;
   readonly excludeInCart?: boolean | undefined;
   readonly maxItems?: number | undefined;
@@ -35,10 +93,11 @@ export function resolveCrossSellOffers(input: CrossSellInput): CrossSellOffer[] 
   const candidates = input.candidates ?? evaluateRuleset(input.ruleset, input.context).candidates;
   const limit = input.maxItems ?? candidates.length;
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("Invalid maxItems");
+  const cart = input.context?.cart ?? input.cart;
   const cartVariantIds =
-    input.excludeInCart === false || input.context === undefined
+    input.excludeInCart === false || cart === undefined
       ? []
-      : input.context.cart.lines.map((line) => line.variantId);
+      : cart.lines.filter((line) => line.quantity > 0).map((line) => line.variantId);
   const seen = new Set([...(input.excludeVariantIds ?? []), ...cartVariantIds]);
   const offers: CrossSellOffer[] = [];
   for (const candidate of candidates) {
@@ -49,24 +108,42 @@ export function resolveCrossSellOffers(input: CrossSellInput): CrossSellOffer[] 
       input.catalogMetadata && Object.hasOwn(input.catalogMetadata, candidate.variantId)
         ? input.catalogMetadata[candidate.variantId]
         : undefined;
-    offers.push(metadata ? { ...candidate, metadata } : candidate);
+    const binding =
+      input.attributeBindings && Object.hasOwn(input.attributeBindings, candidate.variantId)
+        ? input.attributeBindings[candidate.variantId]
+        : adaptAttributeBinding(candidate.attributeBinding);
+    const { attributeBinding: _rawBinding, ...restCandidate } = candidate;
+    const offer: CrossSellOffer = {
+      ...restCandidate,
+      ...(metadata && { metadata }),
+      ...(binding && { attributeBinding: binding }),
+    };
+    if (
+      cart &&
+      resolveOfferAction(offer, cart, { ...input.actionOptions, excludeInCart: false }).kind ===
+        "hidden"
+    )
+      continue;
+    offers.push(offer);
   }
   return offers;
 }
 
 export function buildCrossSellLine(
-  offer: RankedCandidate,
+  offer: CrossSellOffer,
   quantity = 1,
   sellingPlanId?: string,
+  cart: Pick<Cart, "lines"> = { lines: [] },
+  options: OfferActionOptions = {},
 ): CartLineInput {
   if (sellingPlanId !== undefined && !sellingPlanId.trim())
     throw new RangeError("Invalid sellingPlanId");
-  if (!Number.isSafeInteger(quantity) || quantity < 1)
-    throw new RangeError("Quantity must be a positive integer");
+  const action = resolveOfferAction(offer, cart, { ...options, quantity });
+  if (action.kind !== "direct_add") throw new RangeError("Offer cannot be added directly");
   return {
     merchandiseId: offer.variantId,
     quantity,
-    attributes: offer.customAttributes,
+    attributes: action.attributes,
     ...(sellingPlanId !== undefined ? { sellingPlanId } : {}),
   };
 }

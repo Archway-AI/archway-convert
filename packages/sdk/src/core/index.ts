@@ -4,3 +4,6 @@ export * from "./cross-sell.js";
 export * from "./progress-bar.js";
 export * from "./subscriptions.js";
 export * from "./telemetry.js";
+export * from "./context-binding.js";
+export * from "./cart-drawer.js";
+export * from "./quantity-breaks.js";

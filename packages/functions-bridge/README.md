@@ -70,3 +70,42 @@ inputs before returning a plan. It splits rules by key, defaults omitted
 `combinesWith` flags to false, and expires removed, disabled or duplicate
 active and scheduled nodes. It performs no remote writes. The caller owns
 application and verification of the plan.
+
+## Quantity breaks
+
+Add a `quantity_break` product rule directly to the compiler input. Each tier
+has a strictly increasing `minQuantity` starting at two or more and one of
+`percentOff`, `fixedCentsOff` or `fixedUnitPriceCents`. Eligibility filters
+run before grouping. The highest qualifying tier applies to each variant by
+default. Use `per_product` to pool variants or `mix_and_match` to pool all
+eligible lines. The order cap applies after qualification, in bucket and line
+ID order. Fixed discounts consume one use per discounted bucket. Percentage
+and target unit prices consume one use per discounted unit.
+
+## Cart transforms
+
+Store the complete result of `compileCartTransformManifest({ currencyCode,
+rules, attributeKey })` in the cart transform's `$app:convert` metafield
+`cart-transform-configuration`. The compiled tags drive the product query.
+The query reads one line attribute by key, defaulting to `bundle`. The digest
+detects payload changes. Authenticate the source separately.
+
+For local evaluation pass `{ manifest, cart }` to `runShopifyCartTransformFunction`.
+Each line supplies `lineId`, `variantId`, `quantity` and `unitPriceCents`.
+Supply `totalCents` for an adjusted line total. Money uses integer minor units
+in the cart currency. Rules claim units in order.
+
+- `lines_merge` reserves a complete set of components or uses `mixAndMatch`
+  with a quantity and matching product IDs or tags. Private, conflicting and
+  malformed attributes are omitted. A fixed target above the component sum
+  is rejected because a percentage decrease cannot increase the price.
+- `line_expand` specifies component quantities per parent unit. Fixed prices
+  are reserved first. Remaining weights must sum to 10,000 basis points.
+  A component can split across two adjacent unit prices to preserve cents.
+  A parent total that cannot be divided evenly across parent units is rejected.
+- `line_update` uses eligible line totals, excluding every target variant line
+  and the configured exclusions. Percentage pricing rounds half up before
+  applying bounds. The highest reached spend tier wins.
+
+The bridge throws on invalid data. The extension catches failures at its
+entry point and returns an empty operations array.

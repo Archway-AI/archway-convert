@@ -18,6 +18,7 @@ import {
 } from "@archwayai/convert-post-purchase";
 import type { ApiDeps } from "../app.ts";
 import { EvaluationContextSchema, KeySchema, OrderIdSchema, TenantIdSchema } from "../contract.ts";
+import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
 import type { SignedEnv } from "../signature.ts";
 
@@ -131,6 +132,9 @@ async function trustedPostPurchaseContext(
 ): Promise<EvaluationContext> {
   const baseContext: EvaluationContext = {
     cart: rawContext.cart,
+    nowIso: (deps.now?.() ?? new Date()).toISOString(),
+    cartAttributes: rawContext.cartAttributes,
+    appliedDiscountCodes: rawContext.appliedDiscountCodes,
     ...(rawContext.customer !== undefined ? { customer: rawContext.customer } : {}),
     ...(rawContext.countryCode !== undefined ? { countryCode: rawContext.countryCode } : {}),
     ...(rawContext.utm !== undefined ? { utm: rawContext.utm } : {}),
@@ -193,6 +197,29 @@ export function postPurchaseRoutes(deps: ApiDeps) {
         ...request,
         ...scope,
         context: trustedContext,
+        resolveBinding: (step, candidate, ruleset) => {
+          if (!candidate?.attributeBinding && !step.attributeBinding) return {};
+          const resolved = resolveOfferBinding(
+            trustedContext.cart.lines,
+            candidate,
+            step,
+            ruleset,
+            request.context.triggerLineId,
+          );
+          if (!resolved) return null;
+          // Post-purchase is 1-click acceptance (cannot launch an external configurator);
+          // suppress offers that still require configuration or are missing requiredKeys.
+          const binding = resolved.attributeBinding;
+          if (binding?.mode === "requires_configuration") return null;
+          if (binding?.mode === "inherit_from_cart") {
+            const required = binding.requiredKeys ?? [];
+            const values = new Map(resolved.customAttributes.map((a) => [a.key, a.value]));
+            if (required.length === 0 || !required.every((k) => Boolean(values.get(k)?.trim()))) {
+              return null;
+            }
+          }
+          return resolved;
+        },
         stepStartedAt: request.stepStartedAt ?? nowMs,
       },
       nowMs,
@@ -205,6 +232,11 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     return c.json({
       decision: "show",
       offer: result.offer,
+      ...(result.offer.attributeBinding && { attributeBinding: result.offer.attributeBinding }),
+      ...(result.offer.configuratorFlowKey && {
+        configuratorFlowKey: result.offer.configuratorFlowKey,
+      }),
+      ...(step.flowBindings && { flowBindings: step.flowBindings }),
       heading: step.heading,
       body: step.subheading ?? "",
       acceptLabel: "Add to order",

@@ -1,7 +1,8 @@
 # @archway/convert-sdk
 
-Import the framework-independent API from `@archway/convert-sdk` or
-`@archway/convert-sdk/core`. Only `@archway/convert-sdk/react` needs React 19.
+Import the framework-independent API from `@archway/convert-sdk/core`.
+The package root exports both core and React controls. The root and
+`@archway/convert-sdk/react` require React 19.
 The SDK uses integer minor units and the rules engine's cart shape. Map Storefront
 line IDs to `lineId`, merchandise IDs to `variantId`, and line attributes to
 `{ key, value }` pairs.
@@ -92,3 +93,72 @@ Pass `createTelemetryEmitter({ onEvent })` as the provider's `telemetry` prop
 to record successful changes. Call the emitter directly for checkout block
 views and interactions. Browser delivery requires opting into
 `pushToDataLayer` or `dispatchCustomEvent`.
+
+## Configured offers
+
+Supply an `attributeBinding` on an offer or add-on, or pass a variant-indexed
+`attributeBindings` map to `useCrossSell`. Use `resolveOfferAction` in a headless cart.
+
+```ts
+import { resolveOfferAction, type Cart } from "@archway/convert-sdk/core";
+
+export function companion(cart: Cart, triggerLineId: string) {
+  return resolveOfferAction(
+    {
+      variantId: "companion",
+      attributeBinding: {
+        mode: "inherit_from_cart",
+        sourceStrategy: "trigger_line",
+        requiredKeys: ["design_id"],
+        optionalKeys: ["finish"],
+        missingPolicy: "launch_configurator",
+        configuratorFlowKey: "choose-design",
+      },
+    },
+    cart,
+    { triggerLineId },
+  );
+}
+```
+
+The default strategy takes the first active matching line with all required
+values. Primary selection uses `primaryLineId` or the first active line. Trigger
+selection requires `triggerLineId`. Only listed keys are copied. Remapped
+inherited values take precedence over static attributes. Missing context hides
+the offer unless a configured fallback is available. An add-on with unresolved
+inheritance cannot safely identify lines for automatic removal.
+
+Handle `direct_add`, `hidden` and `launch_configurator` separately. In React,
+supply `onLaunchConfigurator` to the provider and use
+`useCrossSellOfferAction(offer, options)` for the resolved action and its
+`execute()` callback. Resolve experiment routes with
+`resolveFlowBinding(binding, assignment)`. Holdouts and unknown assignments
+return null. Pass the chosen flow and preset to a `requires_configuration`
+binding and the experiment ID and variant key in `options.experiment`.
+The provider reports successful launches. Emit
+`buildConfiguratorCompletedEvent(intent)` after completion. Use opaque IDs
+and keys. Keep personal data out of identifiers and telemetry.
+
+## Packs, boxes and cart controls
+
+`QuantityBreakSelector` takes `config` and `input` like `evaluateQuantityBreaks`.
+The highest eligible tier applies to each unit. Percent rewards use whole
+percentages and prices round half up once per unit. The config's selling plan
+enables a checkbox. A selected input plan and checked extras go into the same
+direct cart submission. Configurator launches preserve quantity and bundle key
+and submit no cart lines.
+
+`BundleBuilder` takes a config and labeled items. Boxes can be submitted at
+exact configured counts when all slot limits hold. The host supplies a
+`bundleKey` for grouping. The SDK quotes rewards and add-on prices. The
+storefront and checkout must enforce pricing and discounts.
+
+Set progress `mode` to `quantity` with `thresholdQuantity` tiers for item counts.
+Pass the returned `unlockedCodes` to `DiscountCodeInput` for preview.
+Percentage add-ons use integer basis points. Subtotal tiers select the highest
+eligible minimum and fall back to `priceCents` or zero.
+
+Compose a controlled `SmartCartDrawer` with children. Supply an initial
+`nowMs` to `CountdownTimer` on both server and client. Reservations also need
+a stable `startedAtMs`. Supply the store's calendar date as `todayIso` to gift
+validation. Blackout weekdays run from Sunday (0) to Saturday (6).

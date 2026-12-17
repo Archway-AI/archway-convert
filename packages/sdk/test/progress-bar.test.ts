@@ -283,3 +283,90 @@ it("rejects blank marker keys, blank unlocked gift ids, and invalid or zero-qty 
     { action: "add", line: { merchandiseId: "gift", quantity: 1, attributes: [marker] } },
   ]);
 });
+
+it("counts eligible units across lines and reconciles gifts without counting them toward tiers", () => {
+  const rules = {
+    mode: "quantity",
+    variant: "segments",
+    excludedVariantIds: ["wrap"],
+    excludedTags: ["extra"],
+    tiers: [
+      { thresholdQuantity: 4, rewardType: "free_shipping", discountCode: "SHIP" },
+      {
+        thresholdQuantity: 2,
+        rewardType: "free_gift",
+        giftVariantId: "gift",
+        discountCode: "PAIR",
+      },
+      {
+        thresholdQuantity: 2,
+        rewardType: "percent_discount",
+        discountPercent: 5,
+        discountCode: "PAIR",
+      },
+    ],
+  } as const satisfies ProgressBarConfig;
+  const lines = [
+    { ...paid, quantity: 2, unitPriceCents: 0 },
+    { ...paid, lineId: "w", variantId: "wrap" },
+    { ...paid, lineId: "e", tags: ["extra"], quantity: 3 },
+  ];
+  const state = computeProgressBarStateFromCart(rules, lines);
+  expect(state).toMatchObject({
+    mode: "quantity",
+    variant: "segments",
+    eligibleQuantity: 2,
+    excludedQuantity: 4,
+    eligibleSubtotalCents: 0,
+    excludedSubtotalCents: 4000,
+    remainingCents: 0,
+    remainingQuantity: 2,
+    overallProgressPercent: 50,
+    unlockedCodes: ["PAIR"],
+  });
+  expect(planFreeGiftMutations(state, lines)).toEqual([
+    { action: "add", line: { merchandiseId: "gift", quantity: 1, attributes: [marker] } },
+  ]);
+  const after = computeProgressBarStateFromCart(rules, [...lines, managed]);
+  expect(after.remainingQuantity).toBe(2);
+  expect(planFreeGiftMutations(after, [...lines, managed])).toEqual([]);
+  expect(computeProgressBarState(rules, 4).unlockedCodes).toEqual(["PAIR", "SHIP"]);
+  expect(computeProgressBarStateFromCart(rules, [paid, managed])).toMatchObject({
+    unlockedCodes: [],
+    unlockedFreeGiftVariantIds: [],
+  });
+});
+
+it("defaults to a spend rail and clears preview codes when currency mismatches", () => {
+  const rules = { currencyCode: "USD", tiers: [{ ...shipping, discountCode: "SHIP" }] };
+  expect(computeProgressBarState(rules, 1000)).toMatchObject({
+    mode: "spend",
+    variant: "rail",
+    unlockedCodes: ["SHIP"],
+    remainingQuantity: 0,
+  });
+  expect(computeProgressBarState(rules, 1000, "EUR").unlockedCodes).toEqual([]);
+});
+
+it("rejects fractional thresholds and overflowing unit totals even on free items", () => {
+  const free = { ...paid, unitPriceCents: 0 };
+  expect(() =>
+    computeProgressBarStateFromCart({ mode: "quantity", tiers: [] }, [
+      { ...free, quantity: Number.MAX_SAFE_INTEGER },
+      free,
+    ]),
+  ).toThrow(RangeError);
+  expect(() =>
+    computeProgressBarState(
+      {
+        mode: "quantity",
+        tiers: [{ rewardType: "free_shipping", thresholdQuantity: 1.5 }],
+      },
+      1,
+    ),
+  ).toThrow(RangeError);
+});
+
+it("preserves the last minor unit at the safe integer limit", () => {
+  expect(formatMoneyCents(Number.MAX_SAFE_INTEGER, "USD", "en-US")).toBe("$90,071,992,547,409.91");
+});

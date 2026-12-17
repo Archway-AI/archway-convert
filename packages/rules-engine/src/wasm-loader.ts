@@ -10,6 +10,8 @@ import type {
   BucketAssignment,
   LiftInput,
   LiftResult,
+  SampleSizeInput,
+  SampleSizeResult,
 } from "./types.ts";
 
 const endpoints = [
@@ -17,6 +19,8 @@ const endpoints = [
   "eval_discounts_json",
   "assign_bucket_json",
   "compute_lift_json",
+  "compute_sample_size_json",
+  "eval_cart_transform_json",
 ] as const;
 type Endpoint = (typeof endpoints)[number];
 type Abi = Record<Endpoint, (ptr: number, len: number) => bigint> & {
@@ -46,13 +50,19 @@ function validateKernelNumbers(value: unknown, endpoint: Endpoint, key = "", dep
   if (depth > 64) return;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new RangeError("Kernel numbers must be finite");
-    if (endpoint === "eval_discounts_json" && !Number.isSafeInteger(value)) {
-      throw new RangeError("Discount amounts and quantities must be safe integers");
+    if (
+      (endpoint === "eval_discounts_json" ||
+        endpoint === "eval_cart_transform_json" ||
+        (endpoint === "compute_sample_size_json" && key === "dailyTraffic")) &&
+      !Number.isSafeInteger(value)
+    ) {
+      throw new RangeError("Amounts and quantities must be safe integers");
     }
     if (
       endpoint === "compute_lift_json" &&
       key !== "weight" &&
       key !== "srmAlpha" &&
+      key !== "minWinProbability" &&
       !Number.isSafeInteger(value)
     ) {
       throw new RangeError("Lift counts and amounts must be safe integers");
@@ -72,23 +82,23 @@ function validateKernelNumbers(value: unknown, endpoint: Endpoint, key = "", dep
   }
 }
 
-function validateDiscountOutputNumbers(value: unknown): void {
+function validateIntegerOutput(value: unknown): void {
   if (typeof value === "number") {
     if (!Number.isSafeInteger(value)) {
-      throw new RangeError("Discount amounts and quantities must be safe integers");
+      throw new RangeError("Amounts and quantities must be safe integers");
     }
     return;
   }
   if (value === null || typeof value !== "object") return;
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      validateDiscountOutputNumbers(value[i]);
+      validateIntegerOutput(value[i]);
     }
     return;
   }
   const record = value as Record<string, unknown>;
   for (const prop of Object.keys(record)) {
-    validateDiscountOutputNumbers(record[prop]);
+    validateIntegerOutput(record[prop]);
   }
 }
 
@@ -113,8 +123,12 @@ function invoke(
       const result: unknown = JSON.parse(
         decoder.decode(new Uint8Array(abi.memory.buffer, start, len)),
       );
-      if (endpoint === "eval_discounts_json") {
-        validateDiscountOutputNumbers(result);
+      if (
+        endpoint === "eval_discounts_json" ||
+        endpoint === "eval_cart_transform_json" ||
+        endpoint === "compute_sample_size_json"
+      ) {
+        validateIntegerOutput(result);
       }
       if (!result || typeof result !== "object") throw new Error("Invalid kernel response");
       if ("error" in result) throw new Error(String(result.error));
@@ -237,4 +251,17 @@ export function evaluateDiscountsWasm(kernel: ConvertKernel, input: DiscountInpu
 }
 export function computeExperimentLiftWasm(kernel: ConvertKernel, input: LiftInput): LiftResult {
   return kernel[call]("compute_lift_json", input);
+}
+
+export function computeSampleSizeWasm(
+  kernel: ConvertKernel,
+  input: SampleSizeInput,
+): SampleSizeResult {
+  return kernel[call]("compute_sample_size_json", input);
+}
+export function evaluateCartTransformWasm(
+  kernel: ConvertKernel,
+  input: { readonly cart: object; readonly rules: readonly object[] },
+): { readonly operations: readonly unknown[] } {
+  return kernel[call]("eval_cart_transform_json", input);
 }

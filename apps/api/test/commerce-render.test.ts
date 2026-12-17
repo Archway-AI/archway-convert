@@ -60,9 +60,9 @@ function bucketOf(tenantId: string, cartToken: string): string {
   return assignment.variantKey;
 }
 
-function findCart(tenantId: string, variantKey: string): string {
+function findCart(tenantId: string, variantKey: string, suffix = ""): string {
   for (let i = 0; i < 1000; i++) {
-    const token = `pub_commerce_${variantKey}_${i}`;
+    const token = `pub_commerce_${variantKey}_${i}${suffix}`;
     if (bucketOf(tenantId, token) === variantKey) return token;
   }
   throw new Error(`no cart lands in ${variantKey}`);
@@ -517,7 +517,7 @@ describe("POST /v1/checkout-blocks/commerce-render (CHECKOUTBLOCKS1B wire parity
       providerSecret: PROVIDER_SECRET,
       renderTimeoutMs: 80,
     });
-    const cartToken = findCart(tenantId, "monetize_upsell") + "_timeout_unique";
+    const cartToken = findCart(tenantId, "monetize_upsell", "_timeout_unique");
     const beforeCount = await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       const r = await client.query<{ n: string }>(
         "select count(*)::text as n from convert.experiment_exposures",

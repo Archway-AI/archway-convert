@@ -38,6 +38,9 @@ export interface LiveOverviewResponse extends Report {
     pValue: number | null;
     srmPValue: number | null;
     srmWarning: boolean;
+    bayesianWinProbability: number;
+    guardrailsPassed: boolean;
+    guardrailReasons: string[];
     significant: boolean;
     statusLabel: string;
     aovLiftCents: number | null;
@@ -47,6 +50,9 @@ export interface LiveOverviewResponse extends Report {
 
 export interface LiveSurveysSummaryResponse extends Report {
   surveys: {
+    questionType: "single_choice" | "multi_response" | "open_ended" | "date" | "nps";
+    nps?: { score: number | null; promoters: number; passives: number; detractors: number };
+    medianSubmitDeltaMs: number | null;
     surveyKey: string;
     prompt: string;
     slot: string;
@@ -59,6 +65,7 @@ export interface LiveSurveysSummaryResponse extends Report {
       key: string;
       label: string;
       count: number;
+      attributedRevenueCents: number | null;
       sharePct: number;
       clarificationsCount: number;
     }[];
@@ -113,6 +120,9 @@ const sanitizers: { [K in keyof Reports]: (raw: unknown) => Reports[K] | null } 
         pValue: e.pValue,
         srmPValue: e.srmPValue,
         srmWarning: e.srmWarning,
+        bayesianWinProbability: e.bayesianWinProbability,
+        guardrailsPassed: e.guardrailsPassed,
+        guardrailReasons: [...e.guardrailReasons],
         significant: e.significant,
         statusLabel: e.statusLabel,
         aovLiftCents: e.aovLiftCents,
@@ -127,6 +137,18 @@ const sanitizers: { [K in keyof Reports]: (raw: unknown) => Reports[K] | null } 
       tenantId: d.tenantId,
       days: d.days,
       surveys: d.surveys.map((s) => ({
+        questionType: s.questionType,
+        medianSubmitDeltaMs: s.medianSubmitDeltaMs,
+        ...(s.nps
+          ? {
+              nps: {
+                score: s.nps.score,
+                promoters: s.nps.promoters,
+                passives: s.nps.passives,
+                detractors: s.nps.detractors,
+              },
+            }
+          : {}),
         surveyKey: s.surveyKey,
         prompt: s.prompt,
         slot: s.slot,
@@ -139,6 +161,7 @@ const sanitizers: { [K in keyof Reports]: (raw: unknown) => Reports[K] | null } 
           key: o.key,
           label: o.label,
           count: o.count,
+          attributedRevenueCents: o.attributedRevenueCents,
           sharePct: o.sharePct,
           clarificationsCount: o.clarificationsCount,
         })),
@@ -248,6 +271,12 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
         e.expectedWeights.length === 2 &&
         numeric(...e.expectedWeights) &&
         typeof e.srmWarning === "boolean" &&
+        numeric(e.bayesianWinProbability) &&
+        e.bayesianWinProbability >= 0 &&
+        e.bayesianWinProbability <= 1 &&
+        typeof e.guardrailsPassed === "boolean" &&
+        Array.isArray(e.guardrailReasons) &&
+        e.guardrailReasons.every((r) => typeof r === "string" && /^[a-z_]+$/.test(r)) &&
         typeof e.significant === "boolean" &&
         [e.pValue, e.aovLiftCents, e.aovPValue, e.srmPValue].every(nullable),
     ),
@@ -255,13 +284,25 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
     Array.isArray(d.surveys) &&
     d.surveys.every(
       (s) =>
+        ["single_choice", "multi_response", "open_ended", "date", "nps"].includes(s.questionType) &&
+        nullable(s.medianSubmitDeltaMs) &&
+        (s.questionType === "nps"
+          ? !!s.nps &&
+            (s.nps.score === null || (numeric(s.nps.score) && Math.abs(s.nps.score) <= 100)) &&
+            [s.nps.promoters, s.nps.passives, s.nps.detractors].every(
+              (n) => Number.isSafeInteger(n) && n >= 0,
+            )
+          : s.nps === undefined) &&
         strings(s.surveyKey, s.prompt, s.slot) &&
         typeof s.enabled === "boolean" &&
         numeric(s.impressions, s.responses, s.clarificationsCount) &&
         nullable(s.responseRatePct) &&
         Array.isArray(s.options) &&
         s.options.every(
-          (o) => strings(o.key, o.label) && numeric(o.count, o.sharePct, o.clarificationsCount),
+          (o) =>
+            nullable(o.attributedRevenueCents) &&
+            strings(o.key, o.label) &&
+            numeric(o.count, o.sharePct, o.clarificationsCount),
         ),
     ),
 };
