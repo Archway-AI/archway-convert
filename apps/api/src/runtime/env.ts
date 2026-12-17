@@ -2,6 +2,11 @@ import { isValidUuid } from "@archwayai/convert-db";
 import { Secret } from "@archwayai/convert-host";
 import { z } from "zod";
 import { adminTokenMap } from "../admin-auth.ts";
+import {
+  parseLeadTargetUrl,
+  type PromoLeadTargetResolver,
+  type PromoLeadWebhookTarget,
+} from "../routes/promo-leads.ts";
 import { MIN_SECRET_BYTES } from "../signature.ts";
 
 const strongValue = z
@@ -66,6 +71,7 @@ const environment = z.object({
     .refine((value) => URL.canParse(value) && new URL(value).hostname !== ""),
   CONVERT_SUBJECT_HASH_KEY: secret,
   CONVERT_PROVIDER_SECRET: secret,
+  CONVERT_STOREFRONT_SESSION_SECRET: secret.optional(),
   HOST: z.union([z.hostname(), z.ipv4(), z.ipv6()]).default("127.0.0.1"),
   PORT: integer(0, 65535).default(4420),
   PG_POOL_MAX: integer(1, 100).default(10),
@@ -103,6 +109,34 @@ function parseCommerce(env: Record<string, string | undefined>) {
   };
 }
 
+const leadBindings = z
+  .array(
+    z.strictObject({
+      tenantId: uuid,
+      slotRef: z.string().trim().min(1).max(256),
+      url: z.string().refine((url) => parseLeadTargetUrl(url) !== null),
+      secret,
+    }),
+  )
+  .min(1);
+
+function parseLeadTargets(json: string | undefined): PromoLeadTargetResolver | undefined {
+  if (json === undefined) return undefined;
+  const targets = new Map<string, PromoLeadWebhookTarget>();
+  try {
+    for (const { tenantId, slotRef, url, secret: signingKey } of leadBindings.parse(
+      JSON.parse(json),
+    )) {
+      const key = tenantId + ":" + slotRef;
+      if (targets.has(key)) throw new Error("Duplicate lead target");
+      targets.set(key, { url, secret: signingKey });
+    }
+  } catch {
+    throw new Error("Invalid CONVERT_LEAD_TARGETS_JSON");
+  }
+  return ({ tenantId, slotRef }) => targets.get(tenantId + ":" + slotRef) ?? null;
+}
+
 export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   const result = environment.safeParse(env);
   if (!result.success) {
@@ -115,6 +149,8 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     databaseUrl: values.DATABASE_URL,
     subjectHashKey: values.CONVERT_SUBJECT_HASH_KEY,
     providerSecret: values.CONVERT_PROVIDER_SECRET,
+    storefrontSessionSecret: values.CONVERT_STOREFRONT_SESSION_SECRET,
+    resolveLeadWebhookTarget: parseLeadTargets(env.CONVERT_LEAD_TARGETS_JSON),
     resolveAdminSession: parseAdmins(env),
     host: values.HOST,
     port: values.PORT,

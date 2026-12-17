@@ -25,6 +25,15 @@ export {
 } from "./host-port.ts";
 export { normalizeOrderId } from "./order-id.ts";
 export {
+  createConvertWebhookBridge,
+  createConvertOAuthHandler,
+  type ConvertOAuthHandler,
+  type ConvertOAuthHandlerDeps,
+  type ConvertWebhookBridgeDeps,
+  type ConvertDataRequestRecord,
+  type ShopLifecycleOutcome,
+} from "./oauth-and-privacy.ts";
+export {
   applyOrderToCopurchase,
   distinctOrderItems,
   lockTenantCopurchase,

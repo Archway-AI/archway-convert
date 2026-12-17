@@ -2,7 +2,8 @@ import { pathToFileURL } from "node:url";
 import { migrate } from "@archwayai/convert-db";
 import { HostPortError, type ConvertHostPort } from "@archwayai/convert-host";
 import pg from "pg";
-import { createApp } from "../app.ts";
+import { createApp, type ApiDeps } from "../app.ts";
+import { createSignedStorefrontSessionResolver } from "../storefront-auth.ts";
 import { serveApi } from "../server.ts";
 import { parseRuntimeEnv, type RuntimeConfig } from "./env.ts";
 
@@ -61,7 +62,9 @@ export async function withRuntimePool<T>(
 
 export async function bootConvertApiServer(
   env: Record<string, string | undefined>,
-  overrides: { hostPort?: ConvertHostPort } = {},
+  overrides: Partial<
+    Pick<ApiDeps, "hostPort" | "oauthHandler" | "webhooks" | "reconcileFunctions">
+  > = {},
 ) {
   const config = parseRuntimeEnv(env);
   const { commerce } = config;
@@ -70,6 +73,16 @@ export async function bootConvertApiServer(
       pool,
       hostPort: overrides.hostPort ?? unboundHost,
       subjectHashKey: config.subjectHashKey,
+      ...(config.storefrontSessionSecret
+        ? {
+            resolveStorefrontSession: createSignedStorefrontSessionResolver({
+              secret: config.storefrontSessionSecret,
+            }),
+          }
+        : {}),
+      resolveLeadWebhookTarget: config.resolveLeadWebhookTarget,
+      oauthHandler: overrides.oauthHandler,
+      reconcileFunctions: overrides.reconcileFunctions,
       providerSecret: config.providerSecret,
       resolveAdminSession: config.resolveAdminSession,
       renderTimeoutMs: config.renderTimeoutMs,
@@ -79,12 +92,16 @@ export async function bootConvertApiServer(
           clientId === commerce.clientId && orgId?.toLowerCase() === commerce.orgId
             ? { tenantId: commerce.orgId, secret: commerce.clientSecret }
             : null),
-      webhooks: commerce && {
-        resolveCommerceWebhookTenant: ({ shopDomain }) =>
-          shopDomain === commerce.shopDomain
-            ? { tenantId: commerce.orgId, secret: commerce.clientSecret, proof: "signature" }
-            : null,
-      },
+      webhooks:
+        !commerce || overrides.webhooks?.commerceReceiver
+          ? overrides.webhooks
+          : {
+              ...overrides.webhooks,
+              resolveCommerceWebhookTenant: ({ shopDomain }) =>
+                shopDomain === commerce.shopDomain
+                  ? { tenantId: commerce.orgId, secret: commerce.clientSecret, proof: "signature" }
+                  : null,
+            },
     });
     const handle = await serveApi(app, { hostname: config.host, port: config.port });
     return { handle, drain: () => handle.close() };

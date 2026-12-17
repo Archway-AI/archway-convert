@@ -4,7 +4,13 @@ import { bodyLimit } from "hono/body-limit";
 import type pg from "pg";
 import { adminSession, type AdminSessionResolver } from "./admin-auth.ts";
 import { checkoutBlocksRoutes, commerceCheckoutBlocksRoutes } from "./routes/checkout-blocks.ts";
-import { configRoutes, experimentRoutes } from "./routes/config.ts";
+import { configRoutes, experimentRoutes, type ConfigRouteOptions } from "./routes/config.ts";
+import { hostLifecycleRoutes, type HostLifecycleDeps } from "./routes/host-lifecycle.ts";
+import {
+  promoLeadsRoutes,
+  type PinnedHttpsSender,
+  type PromoLeadTargetResolver,
+} from "./routes/promo-leads.ts";
 import { analyticsRoutes } from "./routes/analytics.ts";
 import { offersRoutes } from "./routes/offers.ts";
 import { postPurchaseRoutes } from "./routes/post-purchase.ts";
@@ -21,7 +27,9 @@ import {
   type ProviderSecrets,
 } from "./signature.ts";
 
-export interface ApiDeps {
+export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
+  readonly resolveLeadWebhookTarget?: PromoLeadTargetResolver | undefined;
+  readonly sendLead?: PinnedHttpsSender | undefined;
   readonly shopifyAppSecret?: Secret;
   readonly shopifyApiKey?: string;
   readonly postPurchaseSigningKey?: Secret;
@@ -157,6 +165,7 @@ export function createApp(deps: ApiDeps): Hono {
       : c.json({ status: "unavailable" }, 503),
   );
 
+  app.route("/", hostLifecycleRoutes(deps));
   app.use("/v1/checkout-blocks/commerce-render", limit, commerceSigned);
   app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(deps));
   app.use("/v1/checkout-blocks/render", limit, signed);
@@ -166,6 +175,7 @@ export function createApp(deps: ApiDeps): Hono {
   app.route("/v1/offers", offersRoutes(deps));
   app.use("/v1/promos", limit);
   app.route("/v1/promos", promosRoutes(deps));
+  app.route("/v1/promos", promoLeadsRoutes(deps));
   app.use("/v1/post-purchase/*", limit, signed);
   app.route("/v1/post-purchase", postPurchaseRoutes(deps));
   app.use("/v1/analytics/*", adminSession(deps.resolveAdminSession), limit);
@@ -183,7 +193,7 @@ export function createApp(deps: ApiDeps): Hono {
       onError: (c) => c.json({ error: "payload_too_large" }, 413),
     }),
   );
-  app.route("/v1/config", configRoutes(deps.pool));
+  app.route("/v1/config", configRoutes(deps.pool, deps));
   app.use(
     "/v1/webhooks/*",
     bodyLimit({

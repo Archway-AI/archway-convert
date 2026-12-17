@@ -26,24 +26,14 @@ import { createOrdersCreateTopicHandler } from "./orders-consumer.ts";
 
 export const CONVERT_APP = "convert";
 
-/**
- * What Convert answers to a `customers/data_request`. Convert stores no customer PII: its tables hold hashed tokens,
- * order and product ids, and aggregate answers, so there is nothing to hand over.
- */
-export interface ConvertDataRequestRecord {
-  readonly tenant: TenantKey;
-  readonly customerId: string;
-  readonly dataRequestId: string | undefined;
-  readonly ordersRequested: readonly string[];
-  readonly webhookId: string;
-  readonly receivedAt: Date;
-  readonly piiHeld: false;
-  readonly records: readonly [];
-}
+export type ConvertDataRequestRecord = Extract<
+  Parameters<ErasureHandler>[0],
+  { kind: "customer_data_request" }
+>;
 
 export type ShopLifecycleOutcome =
-  /** The shop's data was changed. For `shop/redact`, `retainedTables` lists tables the runtime role may not purge. */
-  | { readonly kind: "applied"; readonly retainedTables: readonly string[] }
+  | { readonly kind: "applied" }
+  | { readonly kind: "redaction_incomplete"; readonly retainedTables: readonly string[] }
   /** The host still says the token is live: the shop reinstalled, so an old delivery must not undo the install. */
   | { readonly kind: "skipped_install_live" }
   /** No Convert tenant exists for the shop, so there is nothing to change or purge. */
@@ -89,10 +79,6 @@ export const SHOP_REDACT_TABLES = [
   "host_connections",
 ] as const;
 
-/** Append-only for the runtime role (migration 0002), so a purge tries it and reports it if refused. */
-const APPEND_ONLY_TABLE = "order_receipts";
-const INSUFFICIENT_PRIVILEGE = "42501";
-
 async function markUninstalled(client: DbClient, tenantId: string): Promise<void> {
   await client.query(
     "update convert.tenants set status = 'uninstalled', updated_at = now() where tenant_id = $1",
@@ -112,18 +98,12 @@ async function purgeShop(client: DbClient, tenantId: string): Promise<readonly s
   for (const table of SHOP_REDACT_TABLES) {
     await client.query(`delete from convert.${table} where tenant_id = $1`, [tenantId]);
   }
-  const retained: string[] = [];
-  await client.query("savepoint purge_receipts");
-  try {
-    await client.query(`delete from convert.${APPEND_ONLY_TABLE} where tenant_id = $1`, [tenantId]);
-    await client.query("release savepoint purge_receipts");
-  } catch (error) {
-    const code = typeof error === "object" && error !== null && "code" in error ? error.code : "";
-    if (code !== INSUFFICIENT_PRIVILEGE) throw error;
-    await client.query("rollback to savepoint purge_receipts");
-    retained.push(APPEND_ONLY_TABLE);
-  }
-  return retained;
+  // Migration 0002 makes receipts append-only. Never request DELETE or imply these rows were removed.
+  const receipts = await client.query(
+    "select 1 from convert.order_receipts where tenant_id = $1 limit 1",
+    [tenantId],
+  );
+  return receipts.rowCount ? ["order_receipts"] : [];
 }
 
 /**
@@ -133,21 +113,13 @@ async function purgeShop(client: DbClient, tenantId: string): Promise<readonly s
  */
 export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): WebhookReceiver {
   const erase: ErasureHandler = async (request) => {
+    // Order-linked surveys can contain free text. A host integration must resolve the actual records.
     if (request.kind === "customer_data_request") {
-      await deps.onDataRequest?.({
-        tenant: request.tenant,
-        customerId: request.customerId,
-        dataRequestId: request.dataRequestId,
-        ordersRequested: request.ordersRequested,
-        webhookId: request.webhookId,
-        receivedAt: request.receivedAt,
-        piiHeld: false,
-        records: [],
-      });
-      return;
+      if (!deps.onDataRequest) throw new Error("Data request handler unavailable");
+      return deps.onDataRequest(request);
     }
-    // Nothing keyed by customer is stored, so there is nothing to erase.
-    await deps.onCustomerRedact?.(request);
+    if (!deps.onCustomerRedact) throw new Error("Customer redaction handler unavailable");
+    await deps.onCustomerRedact(request);
   };
 
   const onShopLifecycle = async (event: ShopLifecycleEvent): Promise<void> => {
@@ -162,15 +134,26 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
       await report({ kind: "skipped_install_live" });
       return;
     }
-    let retainedTables: readonly string[] = [];
-    await withTenantTransaction(deps.pool, tenantId, async (client) => {
-      if (event.topic === "shop/redact") {
-        retainedTables = await purgeShop(client, tenantId);
-      } else {
-        await markUninstalled(client, tenantId);
-      }
+    if (!event.tokenHeld || event.hostAnswer.status !== "not_live") {
+      throw new Error("Unconfirmed lifecycle event");
+    }
+    const retainedTables = await withTenantTransaction(deps.pool, tenantId, async (client) => {
+      const tenant = await client.query(
+        "select 1 from convert.tenants where tenant_id = $1 and tenant_key = $2 and host = $3 and deployment = $4 for update",
+        [tenantId, tenantKeyToString(event.tenant), deps.host.id, deps.host.deployment],
+      );
+      if (!tenant.rowCount) throw new Error("Tenant binding changed");
+      const held = await deps.custody.get({ tenant: event.tenant, app: CONVERT_APP });
+      if (held?.grantId !== event.grantId) throw new Error("Grant changed during lifecycle check");
+      if (event.topic === "shop/redact") return purgeShop(client, tenantId);
+      await markUninstalled(client, tenantId);
+      return [];
     });
-    await report({ kind: "applied", retainedTables });
+    if (retainedTables.length) {
+      await report({ kind: "redaction_incomplete", retainedTables });
+      throw new Error("Shop redaction incomplete");
+    }
+    await report({ kind: "applied" });
   };
 
   return createWebhookReceiver({
@@ -186,6 +169,7 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
         hostPort: deps.hostPort,
         subjectHashKey: deps.subjectHashKey,
         resolveTenantId: deps.resolveTenantId,
+        requireActiveInstall: true,
       }),
     },
     erase,
@@ -265,10 +249,11 @@ async function activateTenant(deps: ConvertOAuthHandlerDeps, grant: InstallGrant
     tenantId = tenant.tenantId;
   }
   await withTenantTransaction(deps.pool, tenantId, async (client) => {
-    await client.query(
-      "update convert.tenants set status = 'active', updated_at = now() where tenant_id = $1",
-      [tenantId],
+    const tenant = await client.query(
+      "update convert.tenants set status = 'active', updated_at = now() where tenant_id = $1 and tenant_key = $2 and host = $3 and deployment = $4",
+      [tenantId, tenantKeyToString(key), key.host, key.deployment],
     );
+    if (!tenant.rowCount) throw new Error("Install tenant mismatch");
     await client.query(
       `insert into convert.host_connections
          (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)

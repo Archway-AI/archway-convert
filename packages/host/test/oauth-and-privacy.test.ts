@@ -86,7 +86,7 @@ async function runInstall(
   return oauth.callback(browser.request(callbackUrl));
 }
 
-function harness(db: TestDb, world: FakeWorld): Harness {
+function harness(db: TestDb, world: FakeWorld, handlePrivacy = true): Harness {
   const tenantIds = new Map<string, string>();
   const shops = new Map<ShopDomain, TenantKey>();
   const dataRequests: ConvertDataRequestRecord[] = [];
@@ -109,14 +109,18 @@ function harness(db: TestDb, world: FakeWorld): Harness {
       refused.push(event.reason);
       return Promise.resolve();
     },
-    onDataRequest: (record) => {
-      dataRequests.push(record);
-      return Promise.resolve();
-    },
-    onCustomerRedact: (request) => {
-      redacts.push(request.customerId);
-      return Promise.resolve();
-    },
+    onDataRequest: !handlePrivacy
+      ? undefined
+      : (record) => {
+          dataRequests.push(record);
+          return Promise.resolve();
+        },
+    onCustomerRedact: !handlePrivacy
+      ? undefined
+      : (request) => {
+          redacts.push(request.customerId);
+          return Promise.resolve();
+        },
     onShopLifecycleHandled: (_event, outcome) => {
       outcomes.push(outcome);
       return Promise.resolve();
@@ -138,7 +142,16 @@ function harness(db: TestDb, world: FakeWorld): Harness {
       if (!grant || !tenantId) throw new Error("install did not register a tenant");
       shops.set(grant.shop, grant.tenant);
       if (withProfile) {
-        await applyProfile(db.pool, tenantId, loadPilotProfile(), {
+        const profile = loadPilotProfile();
+        profile.host = {
+          adapter: grant.tenant.host,
+          deployment: grant.tenant.deployment,
+          shopDomain: grant.shop,
+          ...(grant.tenant.kind === "shop"
+            ? { shopId: grant.tenant.shopId }
+            : { clientId: grant.tenant.clientId }),
+        };
+        await applyProfile(db.pool, tenantId, profile, {
           expectedVersion: 0,
           actor: "test-operator",
         });
@@ -237,11 +250,10 @@ describe("Convert host-kit webhook bridge", () => {
       expect(h.dataRequests).toHaveLength(1);
       expect(h.dataRequests[0]).toMatchObject({
         customerId: "9001",
-        piiHeld: false,
-        records: [],
+        kind: "customer_data_request",
       });
+      expect(h.dataRequests[0]).not.toHaveProperty("piiHeld");
 
-      // Convert holds no customer data, so both are no-ops on the tenant's rows.
       expect(await counts(db, tenantId)).toEqual(before);
     },
   );
@@ -271,6 +283,9 @@ describe("Convert host-kit webhook bridge", () => {
       // Uninstall alone keeps the shop's configuration for a reinstall.
       expect((await counts(db, tenantId))["blocks"]).toBeGreaterThan(0);
       expect(h.outcomes.every((o) => o.kind === "applied")).toBe(true);
+      const late = await deliver(h, grant.shop, "orders/create", ORDER(678));
+      expect(late).toMatchObject({ status: 500, outcome: "handler_failed" });
+      expect((await counts(db, tenantId))["order_receipts"]).toBe(0);
     },
   );
 
@@ -305,14 +320,17 @@ describe("Convert host-kit webhook bridge", () => {
           shopDomain: a.grant.shop,
         }),
       );
-      expect(redact).toMatchObject({ status: 200, outcome: "processed" });
+      expect(redact).toMatchObject({ status: 500, outcome: "handler_failed" });
 
       const aAfter = await counts(db, a.tenantId);
       for (const table of SHOP_REDACT_TABLES) expect(aAfter[table]).toBe(0);
       expect((await tenantState(db, a.tenantId)).status).toBe("uninstalled");
       // The runtime role cannot delete append-only receipts (migration 0002): they are retained and reported.
       expect(aAfter["order_receipts"]).toBe(1);
-      expect(h.outcomes.at(-1)).toEqual({ kind: "applied", retainedTables: ["order_receipts"] });
+      expect(h.outcomes.at(-1)).toEqual({
+        kind: "redaction_incomplete",
+        retainedTables: ["order_receipts"],
+      });
 
       expect(await counts(db, b.tenantId)).toEqual(bBefore);
       expect((await tenantState(db, b.tenantId)).status).toBe("active");
@@ -327,10 +345,49 @@ describe("Convert host-kit webhook bridge", () => {
           shopDomain: a.grant.shop,
         }),
       );
-      expect(repeat.status).toBe(200);
+      expect(repeat.status).toBe(500);
       expect(await counts(db, b.tenantId)).toEqual(bBefore);
     },
   );
+
+  it("refuses to acknowledge privacy requests without a handler", async () => {
+    const h = harness(db, createFakeWorld("shopify"), false);
+    const { grant } = await h.install(0, false);
+    const shop = { shopId: String(h.world.fake.shops[0]?.shopId), shopDomain: grant.shop };
+    const redact = await deliver(
+      h,
+      grant.shop,
+      "customers/redact",
+      customersRedactPayload(shop, "9001"),
+    );
+    const request = await deliver(
+      h,
+      grant.shop,
+      "customers/data_request",
+      customersDataRequestPayload(shop, "9001"),
+    );
+    expect(redact.status).toBe(500);
+    expect(request.status).toBe(500);
+  });
+
+  it("does not mutate a shop while the host cannot confirm the grant", async () => {
+    const h = harness(db, createFakeWorld("shopify"));
+    const { grant, tenantId } = await h.install(0, true);
+    const before = await counts(db, tenantId);
+    h.world.fake.failAdmin(503);
+    const result = await deliver(
+      h,
+      grant.shop,
+      "shop/redact",
+      shopRedactPayload({
+        shopId: String(h.world.fake.shops[0]?.shopId),
+        shopDomain: grant.shop,
+      }),
+    );
+    expect(result.status).toBe(500);
+    expect(await counts(db, tenantId)).toEqual(before);
+    expect((await tenantState(db, tenantId)).status).toBe("active");
+  });
 
   it("ignores an old lifecycle delivery while the shop's token is still live", async () => {
     const h = harness(db, createFakeWorld("shopify"));

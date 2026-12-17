@@ -30,6 +30,13 @@ For a single Commerce binding, set all four of `COMMERCE_ORG_ID` (the provisione
 
 Standalone processes have no outbound host grant or survey destination. For live host operations, inject an authorized `hostPort` into the boot functions. For exports, inject a `surveyExportSink` into `bootConvertWorker` that returns an opaque reference. Keep live backfills and exports off queues consumed by unconfigured workers, which will fail those jobs.
 
+## Optional integrations
+
+- Set `CONVERT_STOREFRONT_SESSION_SECRET` to a separate random signing key of at least 16 bytes. Issue a short-lived token server-side with `signStorefrontSessionToken`. Pass it as a bearer token or `X-Archway-Storefront-Token` on storefront requests. Without this key, offers, promos and lead capture return 401.
+- Inject `CONVERT_LEAD_TARGETS_JSON` from secret storage as a nonempty array of objects with `tenantId`, `slotRef`, `url` and `secret`. Each tenant and slot pair must be unique. Use the placement’s `campaignsWebhookSlotRef`, an HTTPS endpoint and a separate signing key of at least 16 bytes. A missing mapping returns 503. Confirm delivery upstream before retrying a timeout.
+- Supply an `oauthHandler` to `bootConvertApiServer` to serve `/oauth/start` and `/oauth/callback`. Bind host-specific receivers through `webhooks`. The default has no OAuth handlers. Customer privacy requests require handlers for order-linked records. An unconfirmed uninstall or incomplete shop redaction fails for retry. Append-only order receipts require separate operator resolution.
+- An optional `reconcileFunctions` hook must be tenant-scoped, bounded and idempotent. It must plan only during dry runs and await all host writes for live applies. Convert holds the tenant row lock until completion. A hook failure returns 502 with `function_sync_failed` and rolls back the local apply. Retry with the same expected version and digest. On conflict, re-read current settings first. Host changes may survive a failed transaction. Reconcile the host from its actual state on every attempt. No live function adapter is enabled by default.
+
 ## Rollout and shutdown
 
 1. Start one instance with `CONVERT_RUN_MIGRATIONS=true` and the required DDL privileges before serving traffic. Convert applies pending SQL under an advisory lock. Use the default `false` for subsequent starts.

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { signStorefrontSessionToken } from "../src/index.ts";
 import { provisionTenant } from "@archwayai/convert-db";
 import { Secret, startRebuildCopurchaseMatrix } from "@archwayai/convert-host";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -23,6 +24,10 @@ const env = {
 
 function parseAdmins(entries: unknown[]) {
   return parseRuntimeEnv({ ...required, CONVERT_ADMIN_TOKENS_JSON: JSON.stringify(entries) });
+}
+
+function parseTargets(entries: unknown[]) {
+  return parseRuntimeEnv({ ...env, CONVERT_LEAD_TARGETS_JSON: JSON.stringify(entries) });
 }
 
 describe("standalone runtime configuration", () => {
@@ -65,6 +70,28 @@ describe("standalone runtime configuration", () => {
     expect(() => parseAdmins([first, first])).toThrow();
   });
 
+  it("resolves each lead endpoint only for its tenant and slot, without logging credentials", async () => {
+    const target = {
+      tenantId: randomUUID(),
+      slotRef: "slot:leads",
+      url: "https://campaigns.example/hook",
+      secret: randomUUID(),
+    };
+    const config = parseTargets([target]);
+    expect((await config.resolveLeadWebhookTarget?.(target))?.url).toBe(target.url);
+    expect(
+      await config.resolveLeadWebhookTarget?.({ ...target, tenantId: randomUUID() }),
+    ).toBeNull();
+    expect(
+      await config.resolveLeadWebhookTarget?.({ ...target, slotRef: "slot:other" }),
+    ).toBeNull();
+    expect(JSON.stringify(summarizeRuntimeConfig(config))).not.toContain(target.secret);
+    expect(() => parseTargets([target, target])).toThrow(/^Invalid CONVERT_LEAD_TARGETS_JSON$/);
+    expect(() => parseTargets([{ ...target, url: "https://localhost" }])).toThrow(
+      /^Invalid CONVERT_LEAD_TARGETS_JSON$/,
+    );
+  });
+
   it("rejects missing, blank and weak secrets without quoting inputs", () => {
     for (const key of [
       "CONVERT_SUBJECT_HASH_KEY",
@@ -84,6 +111,8 @@ describe("standalone runtime configuration", () => {
 
   it.each([
     ["DATABASE_URL", "https://localhost/test"],
+    ["CONVERT_STOREFRONT_SESSION_SECRET", "weak-canary"],
+    ["CONVERT_LEAD_TARGETS_JSON", "invalid"],
     ["CONVERT_ADMIN_TENANT_IDS", "invalid"],
     ["CONVERT_ADMIN_TOKENS_JSON", "[]"],
     ["PORT", "65536"],
@@ -137,6 +166,39 @@ describe("standalone services on PostgreSQL 18", () => {
     }
     expect(pool.ended).toBe(true);
     await expect(fetch(base + "/health")).rejects.toThrow();
+  });
+
+  it("boots the authenticated storefront, lead route and OAuth handler together", async () => {
+    const sessionKey = randomUUID();
+    const { server, close } = await bootConvertApiServer(
+      {
+        ...env,
+        DATABASE_URL: db.connectionString,
+        PORT: "0",
+        CONVERT_STOREFRONT_SESSION_SECRET: sessionKey,
+      },
+      {
+        oauthHandler: {
+          start: async () => Response.redirect("https://host.example/authorize"),
+          callback: async () => Response.json({ status: "installed" }),
+        },
+      },
+    );
+    const base = `http://127.0.0.1:${server.port}`;
+    try {
+      const token = signStorefrontSessionToken(new Secret(sessionKey), { tenantId });
+      const post = (path: string, authorization: string) =>
+        fetch(base + path, { method: "POST", headers: { authorization }, body: "{}" });
+      expect((await post("/v1/promos", "Bearer invalid")).status).toBe(401);
+      expect((await post("/v1/promos", "Bearer " + token)).status).toBe(200);
+      expect((await post("/v1/promos/leads", "Bearer " + token)).status).toBe(400);
+      const start = await fetch(base + "/oauth/start", { redirect: "manual" });
+      expect(start.status).toBe(302);
+      expect(start.headers.get("cache-control")).toBe("private, no-store");
+      expect(await (await fetch(base + "/oauth/callback")).json()).toEqual({ status: "installed" });
+    } finally {
+      await close();
+    }
   });
 
   it("initializes workflow tables and processes work before draining the pool", async () => {

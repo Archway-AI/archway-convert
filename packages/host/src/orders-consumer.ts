@@ -1,5 +1,10 @@
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
-import type { Secret, TenantKey, TopicHandler } from "@archwayai/host-kit";
+import {
+  tenantKeyToString,
+  type Secret,
+  type TenantKey,
+  type TopicHandler,
+} from "@archwayai/host-kit";
 import type pg from "pg";
 import { z } from "zod";
 import {
@@ -146,6 +151,7 @@ export interface OrdersConsumerDeps {
   readonly hostPort: ConvertHostPort;
   /** Keys `hashCartToken`; the same key the render API uses when it records exposures. */
   readonly subjectHashKey: Secret;
+  readonly activeInstall?: TenantKey | undefined;
 }
 
 export type OrderConsumeResult =
@@ -246,6 +252,7 @@ export async function consumeOrderCreated(
       : hashCartToken(deps.subjectHashKey, tenantId, order.cartToken);
 
   const outcome = await withTenantTransaction(deps.pool, tenantId, async (client) => {
+    if (deps.activeInstall) await requireActiveInstall(client, tenantId, deps.activeInstall);
     await lockTenantCopurchase(client, tenantId);
     const receipt = await client.query(
       `insert into convert.order_receipts
@@ -371,7 +378,19 @@ export class OrderOwnershipUnavailableError extends Error {
   }
 }
 
+async function requireActiveInstall(client: DbClient, tenantId: string, key: TenantKey) {
+  const active = await client.query(
+    `select 1 from convert.tenants t
+     join convert.host_connections hc using (tenant_id, host, deployment)
+     where t.tenant_id = $1 and t.tenant_key = $2 and t.host = $3 and t.deployment = $4
+       and t.status = 'active' and hc.status = 'active' for share of t, hc`,
+    [tenantId, tenantKeyToString(key), key.host, key.deployment],
+  );
+  if (!active.rowCount) throw new UnknownConvertTenantError();
+}
+
 export interface OrdersCreateTopicDeps extends OrdersConsumerDeps {
+  readonly requireActiveInstall?: boolean;
   readonly resolveTenantId: (key: TenantKey) => Promise<string | undefined>;
 }
 
@@ -385,6 +404,13 @@ export function createOrdersCreateTopicHandler(deps: OrdersCreateTopicDeps): Top
     const tenantId = await deps.resolveTenantId(event.claimed.tenant);
     if (tenantId === undefined) {
       throw new UnknownConvertTenantError();
+    }
+    const activeInstall = deps.requireActiveInstall ? event.claimed.tenant : undefined;
+    // Check before remote ownership lookup and again under lock with the receipt write.
+    if (activeInstall) {
+      await withTenantTransaction(deps.pool, tenantId, (client) =>
+        requireActiveInstall(client, tenantId, activeInstall),
+      );
     }
     let order: OrderCreated;
     try {
@@ -407,6 +433,6 @@ export function createOrdersCreateTopicHandler(deps: OrdersCreateTopicDeps): Top
         throw new OrderOwnershipUnavailableError();
       }
     }
-    await consumeOrderCreated(deps, tenantId, order);
+    await consumeOrderCreated({ ...deps, activeInstall }, tenantId, order);
   };
 }

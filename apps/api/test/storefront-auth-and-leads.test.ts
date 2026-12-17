@@ -1,7 +1,6 @@
 import { createServer, type Server, type Socket } from "node:net";
 import { applyProfile } from "@archwayai/convert-config";
 import { Secret } from "@archwayai/convert-host";
-import { Hono } from "hono";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   createPinnedHttpsSender,
@@ -296,13 +295,40 @@ describe("SSRF-guarded pinned HTTPS sender", () => {
     }
   });
 
-  it("enforces a hard timeout", async () => {
+  it("does not start a delivery when DNS finishes after the deadline", async () => {
+    type DnsResult = { address: string; family: 4 }[];
+    let finishLookup!: (records: DnsResult) => void;
+    const dns = new Promise<DnsResult>((resolve) => {
+      finishLookup = resolve;
+    });
+    let calls = 0;
+    const send = createPinnedHttpsSender({
+      resolveHost: () => dns,
+      dispatch: async () => {
+        calls++;
+        return { status: 204 };
+      },
+      timeoutMs: 10,
+    });
+    expect(await send(request)).toEqual({ ok: false, reason: "timeout" });
+    finishLookup([{ address: "93.184.216.34", family: 4 }]);
+    await dns;
+    expect(calls).toBe(0);
+  });
+
+  it("aborts an in-flight dispatch at the hard timeout", async () => {
+    const signals: AbortSignal[] = [];
     const send = createPinnedHttpsSender({
       resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
-      dispatch: () => new Promise(() => {}),
+      dispatch: ({ signal }) => {
+        signals.push(signal);
+        return new Promise(() => {});
+      },
       timeoutMs: 50,
     });
     expect(await send(request)).toEqual({ ok: false, reason: "timeout" });
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(true);
   });
 
   it("default transport connects to the pinned IP while sending the URL hostname as SNI", async () => {
@@ -327,6 +353,7 @@ describe("SSRF-guarded pinned HTTPS sender", () => {
           headers: { "content-type": "application/json" },
           body: "{}",
           timeoutMs: 2_000,
+          signal: new AbortController().signal,
         }),
       ).rejects.toThrow();
       expect(hello).not.toBeNull();
@@ -371,9 +398,7 @@ describe("storefront session auth + POST /v1/promos/leads on PG18 FORCE RLS", ()
   }
 
   beforeAll(async () => {
-    h = await createHarness({ resolveStorefrontSession: resolver });
-    const leads = promoLeadsRoutes({
-      pool: h.db.pool,
+    h = await createHarness({
       resolveStorefrontSession: resolver,
       resolveLeadWebhookTarget: ({ slotRef }) => targets.get(slotRef) ?? null,
       sendLead: async (req) => {
@@ -381,10 +406,7 @@ describe("storefront session auth + POST /v1/promos/leads on PG18 FORCE RLS", ()
         return nextResult;
       },
     });
-    const outer = new Hono();
-    outer.route("/v1/promos", leads);
-    outer.route("/", h.app);
-    server = await serveApi(outer, { hostname: "127.0.0.1", port: 0 });
+    server = await serveApi(h.app, { hostname: "127.0.0.1", port: 0 });
     origin = `http://127.0.0.1:${server.port}`;
 
     tenantA = await h.provisionTenant("96101", false);

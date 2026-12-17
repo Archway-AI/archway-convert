@@ -173,7 +173,7 @@ async function handleHostWebhook(
                   true
                 ) as connection_allows
          from convert.tenants t
-         where t.tenant_id = $1`,
+         where t.tenant_id = $1 and t.status = 'active'`,
         [tenantId, host],
       );
       return res.rows[0] ?? null;

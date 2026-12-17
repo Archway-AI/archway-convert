@@ -189,6 +189,7 @@ function presentedToken(request: Request): string | null {
   const authorization = request.headers.get("authorization");
   const bearer =
     authorization === null ? undefined : (BEARER_RE.exec(authorization)?.[1] ?? undefined);
+  if (authorization !== null && bearer === undefined) return null;
   const headerRaw = request.headers.get(STOREFRONT_TOKEN_HEADER);
   const header = headerRaw === null ? undefined : headerRaw.trim();
   if (header !== undefined && header.length === 0) return null;

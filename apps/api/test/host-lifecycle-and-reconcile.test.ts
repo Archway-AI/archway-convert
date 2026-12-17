@@ -1,15 +1,13 @@
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { adminSession, type AdminEnv } from "../src/admin-auth.ts";
-import {
-  configRoutes,
-  type ConfigRouteOptions,
-  type ReconcileFunctionsInput,
-} from "../src/routes/config.ts";
+import { createApp } from "../src/app.ts";
+import type { ConfigRouteOptions, ReconcileFunctionsInput } from "../src/routes/config.ts";
 import { hostLifecycleRoutes, type HostOAuthHandler } from "../src/routes/host-lifecycle.ts";
 import {
   ADMIN_TOKEN,
   adminSessions,
+  PROVIDER_SECRET,
+  SUBJECT_KEY,
   createHarness,
   loadPilotProfile,
   type Harness,
@@ -61,7 +59,7 @@ describe("host lifecycle routes", () => {
   });
 });
 
-const apply = (app: Hono<AdminEnv>, body: unknown): Promise<Response> =>
+const apply = (app: Hono, body: unknown): Promise<Response> =>
   Promise.resolve(
     app.request("/v1/config/apply", {
       method: "PUT",
@@ -83,11 +81,15 @@ describe("PUT /v1/config/apply function reconciliation hook", () => {
     await h.db.drop();
   });
 
-  function appWith(options?: ConfigRouteOptions): Hono<AdminEnv> {
-    const app = new Hono<AdminEnv>();
-    app.use("/v1/config/*", adminSession(adminSessions));
-    app.route("/v1/config", configRoutes(h.db.pool, options));
-    return app;
+  function appWith(options?: ConfigRouteOptions) {
+    return createApp({
+      pool: h.db.pool,
+      hostPort: h.hostPort,
+      resolveAdminSession: adminSessions,
+      subjectHashKey: SUBJECT_KEY,
+      providerSecret: PROVIDER_SECRET,
+      ...options,
+    });
   }
 
   it("keeps the response unchanged when no hook is configured", async () => {
@@ -151,6 +153,39 @@ describe("PUT /v1/config/apply function reconciliation hook", () => {
     const repeat = await apply(app, { tenantId, profile: loadPilotProfile(), expectedVersion: 1 });
     expect(repeat.status).toBe(200);
     expect(seen[2]).toMatchObject({ dryRun: false, noOp: true, version: 1 });
+  });
+
+  it("rolls back a failed host sync so retry can use the original version and digest", async () => {
+    const tenantId = await h.provisionTenant("7004", false);
+    let attempts = 0;
+    const app = appWith({
+      reconcileFunctions: async () => {
+        if (++attempts === 1) throw new Error("private-host-error");
+        return { ok: true };
+      },
+    });
+    const exported = await h.app.request("/v1/config/export?tenantId=" + tenantId, {
+      headers: { authorization: `Bearer ${ADMIN_TOKEN.reveal()}` },
+    });
+    const { digest } = (await exported.json()) as { digest: string };
+    const input = {
+      tenantId,
+      profile: loadPilotProfile(),
+      expectedVersion: 0,
+      expectedDigest: digest,
+    };
+    const failed = await apply(app, input);
+    expect(failed.status).toBe(502);
+    expect(await failed.json()).toEqual({ error: "function_sync_failed", applied: false });
+    const retry = await apply(app, input);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({
+      version: 1,
+      applied: true,
+      functionSync: { ok: true },
+    });
+    expect((await apply(app, input)).status).toBe(409);
+    expect(attempts).toBe(2);
   });
 
   it("does not reconcile a refused apply", async () => {

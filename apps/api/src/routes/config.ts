@@ -5,11 +5,9 @@ import {
   readCurrentStateInTx,
   scanForSecretsOrPii,
   applyProfile,
-  canonicalizeProfile,
   ConfigConflictError,
   ConfigValidationError,
   exportProfile,
-  parseConvertProfile,
   planProfile,
   TenantNotFoundError,
   type ConvertProfile,
@@ -91,13 +89,11 @@ export interface ReconcileFunctionsInput {
 }
 
 export interface ConfigRouteOptions {
-  /**
-   * Plans and executes live host function (discount / cart transform) changes for the applied profile. Its result is
-   * returned as `functionSync`. A throw answers 500 after the profile is already applied; apply is idempotent, so the
-   * caller re-applies to retry the reconcile.
-   */
+  /** Honor dry runs and reconcile idempotently. A retry may see partial host changes. */
   readonly reconcileFunctions?: ((input: ReconcileFunctionsInput) => Promise<unknown>) | undefined;
 }
+
+class FunctionSyncError extends Error {}
 
 /** Thin HTTP adapter over convert-config's single governed export/plan/apply path. */
 export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<AdminEnv> {
@@ -133,32 +129,36 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
     if (!body.ok) return body.response;
     const { tenantId, profile, expectedVersion, expectedDigest, force, dryRun } = body.value;
     try {
+      const reconcile = options?.reconcileFunctions;
+      let functionSync: unknown;
       const result = await applyProfile(pool, tenantId, profile, {
+        beforeCommit:
+          reconcile &&
+          (async (pending, canonical) => {
+            try {
+              functionSync = await reconcile({
+                tenantId: pending.tenantId,
+                profile: canonical,
+                version: pending.version,
+                digest: pending.digest,
+                dryRun: pending.dryRun,
+                noOp: pending.noOp,
+              });
+            } catch {
+              throw new FunctionSyncError();
+            }
+          }),
         actor: c.var.admin.actor,
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         ...(expectedDigest !== undefined ? { expectedDigest } : {}),
         ...(force !== undefined ? { force } : {}),
         ...(dryRun !== undefined ? { dryRun } : {}),
       });
-      const reconcile = options?.reconcileFunctions;
-      if (reconcile === undefined) {
-        return c.json(result, 200);
-      }
-      // applyProfile already validated the profile, so this parse cannot fail.
-      const parsed = parseConvertProfile(profile);
-      if (!parsed.ok) {
-        throw new ConfigValidationError(parsed.errors);
-      }
-      const functionSync = await reconcile({
-        tenantId,
-        profile: canonicalizeProfile(parsed.value),
-        version: result.version,
-        digest: result.digest,
-        dryRun: Boolean(dryRun),
-        noOp: result.noOp,
-      });
-      return c.json({ ...result, functionSync }, 200);
+      return c.json(reconcile ? { ...result, functionSync } : result, 200);
     } catch (error) {
+      if (error instanceof FunctionSyncError) {
+        return c.json({ error: "function_sync_failed", applied: false }, 502);
+      }
       return configError(c, error);
     }
   });

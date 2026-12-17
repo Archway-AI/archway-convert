@@ -1,10 +1,7 @@
+import type { ConvertOAuthHandler } from "@archwayai/convert-host";
 import { Hono } from "hono";
 
-/** The structural shape of the host-kit OAuth handler this route delegates to. */
-export interface HostOAuthHandler {
-  readonly start: (request: Request) => Promise<Response>;
-  readonly callback: (request: Request) => Promise<Response>;
-}
+export type HostOAuthHandler = ConvertOAuthHandler;
 
 export interface HostLifecycleDeps {
   /** Unset means OAuth is not configured for this deployment: the routes fail closed with 404. */

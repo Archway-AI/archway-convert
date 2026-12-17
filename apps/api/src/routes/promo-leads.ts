@@ -107,6 +107,7 @@ export interface PinnedDispatchRequest {
   readonly headers: Readonly<Record<string, string>>;
   readonly body: string;
   readonly timeoutMs: number;
+  readonly signal: AbortSignal;
 }
 
 /** Sends one request to a pre-verified address and reports the response status. Rejects on network failure. */
@@ -228,6 +229,7 @@ export const defaultPinnedDispatch: PinnedDispatch = (request) =>
       family: request.family,
       ...(isIP(host) === 0 ? { servername: host } : {}),
       timeout: request.timeoutMs,
+      signal: request.signal,
       headers: {
         ...request.headers,
         host: request.url.host,
@@ -266,10 +268,14 @@ export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}):
   return async (request) => {
     const url = parseLeadTargetUrl(request.url);
     if (!url) return { ok: false, reason: "invalid_url" };
-    const deadline = Date.now() + timeoutMs;
+    const deadline = performance.now() + timeoutMs;
+    const controller = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     const expired = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new DeadlineExceeded()), timeoutMs);
+      timer = setTimeout(() => {
+        reject(new DeadlineExceeded());
+        controller.abort();
+      }, timeoutMs);
     });
     const attempt = async (): Promise<PinnedHttpsResult> => {
       const host = bareHostname(url);
@@ -287,6 +293,8 @@ export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}):
       if (addresses.some((record) => isBlockedAddress(record.address))) {
         return { ok: false, reason: "ssrf_blocked" };
       }
+      const remaining = deadline - performance.now();
+      if (controller.signal.aborted || remaining <= 0) return { ok: false, reason: "timeout" };
       const pinned = addresses[0]!;
       let status: number;
       try {
@@ -296,7 +304,8 @@ export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}):
           family: pinned.family,
           headers: request.headers,
           body: request.body,
-          timeoutMs: Math.max(1, deadline - Date.now()),
+          timeoutMs: Math.ceil(remaining),
+          signal: controller.signal,
         }));
       } catch {
         return { ok: false, reason: "network_error" };
