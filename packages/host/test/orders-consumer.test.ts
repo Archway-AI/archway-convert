@@ -8,6 +8,7 @@ import {
   consumeOrderCreated,
   createOrdersCreateTopicHandler,
   hashCartToken,
+  normalizeOrderId,
   OrderPayloadError,
   parseOrderWebhook,
   recordExposure,
@@ -785,5 +786,160 @@ describe("orders/create through the host-kit webhook receiver", () => {
       const res = await client.query("select 1 from convert.order_receipts");
       expect(res.rows).toEqual([]);
     });
+  });
+});
+
+describe("normalizeOrderId (Shopify wire boundary vs Archway-native)", () => {
+  const UUID = "0192f5a8-7b2e-7c3d-9a41-5e6f7a8b9c0d";
+
+  it("keeps Shopify and Archway GIDs verbatim and namespaces bare numerics", () => {
+    expect(normalizeOrderId("gid://shopify/Order/123")).toBe("gid://shopify/Order/123");
+    expect(normalizeOrderId("gid://archway/Order/123")).toBe("gid://archway/Order/123");
+    expect(normalizeOrderId(`gid://archway/Order/${UUID}`)).toBe(`gid://archway/Order/${UUID}`);
+    expect(normalizeOrderId("123")).toBe("gid://shopify/Order/123");
+    expect(normalizeOrderId("123", "shopify")).toBe("gid://shopify/Order/123");
+    expect(normalizeOrderId("123", "archway")).toBe("gid://archway/Order/123");
+    // An explicit GID is never rewritten by the namespace hint.
+    expect(normalizeOrderId("gid://shopify/Order/5", "archway")).toBe("gid://shopify/Order/5");
+  });
+
+  it("refuses malformed, unsafe, and unknown-namespace ids", () => {
+    for (const raw of [
+      "",
+      "0",
+      "01",
+      "gid://shopify/Order/",
+      "gid://shopify/Order/abc",
+      "gid://shopify/Order/12345678901234567890123",
+      "gid://shopify/Order/" + UUID,
+      "gid://archway/Order/",
+      "gid://archway/Order/../x",
+      "gid://archway/Order/a b",
+      "gid://archway/Order/a\nb",
+      "gid://archway/Order/-abc",
+      "gid://archway/Order/0",
+      "gid://archway/Order/0123",
+      `gid://archway/Order/${"1".repeat(21)}`,
+      `gid://archway/Order/${"a".repeat(65)}`,
+      "gid://other/Order/1",
+      "gid://archway/Product/1",
+      " gid://archway/Order/1",
+      "12 ",
+    ]) {
+      expect(normalizeOrderId(raw), JSON.stringify(raw)).toBeUndefined();
+    }
+  });
+});
+
+describe("parseOrderWebhook namespace derivation", () => {
+  const base = {
+    subtotal_price: "10.00",
+    currency: "USD",
+    created_at: "2026-12-16T10:00:00Z",
+  };
+
+  it("emits zero shopify strings for an Archway-native order", () => {
+    const raw = JSON.stringify({
+      ...base,
+      admin_graphql_api_id: "gid://archway/Order/0192f5a8-7b2e-7c3d-9a41-5e6f7a8b9c0d",
+      line_items: [
+        { product_id: 11, variant_id: 22, quantity: 1 },
+        {
+          product_id: "gid://archway/Product/p-abc",
+          variant_id: "gid://archway/ProductVariant/v-abc",
+          quantity: 2,
+        },
+      ],
+    });
+    const parsed = parseOrderWebhook(raw);
+    expect(parsed.orderId).toBe("gid://archway/Order/0192f5a8-7b2e-7c3d-9a41-5e6f7a8b9c0d");
+    expect(parsed.lines).toEqual([
+      {
+        productId: "gid://archway/Product/11",
+        variantId: "gid://archway/ProductVariant/22",
+        quantity: 1,
+      },
+      {
+        productId: "gid://archway/Product/p-abc",
+        variantId: "gid://archway/ProductVariant/v-abc",
+        quantity: 2,
+      },
+    ]);
+    expect(JSON.stringify(parsed)).not.toContain("shopify");
+  });
+
+  it("leaves Shopify-compat orders unchanged and honors the default namespace for bare ids", () => {
+    const shopify = parseOrderWebhook(
+      JSON.stringify({
+        ...base,
+        admin_graphql_api_id: "gid://shopify/Order/9",
+        line_items: [{ product_id: 1, variant_id: 2, quantity: 1 }],
+      }),
+    );
+    expect(shopify.lines[0]).toEqual({
+      productId: "gid://shopify/Product/1",
+      variantId: "gid://shopify/ProductVariant/2",
+      quantity: 1,
+    });
+    const bare = JSON.stringify({
+      ...base,
+      id: 77,
+      line_items: [{ product_id: 1, variant_id: 2, quantity: 1 }],
+    });
+    expect(parseOrderWebhook(bare).orderId).toBe("gid://shopify/Order/77");
+    const native = parseOrderWebhook(bare, { defaultNamespace: "archway" });
+    expect(native.orderId).toBe("gid://archway/Order/77");
+    expect(native.lines[0]?.variantId).toBe("gid://archway/ProductVariant/2");
+  });
+
+  it("refuses line ids of the wrong kind or format", () => {
+    for (const line of [
+      { product_id: "gid://shopify/ProductVariant/1", variant_id: 2 },
+      { product_id: 1, variant_id: "gid://archway/Product/2" },
+      { product_id: "gid://other/Product/1", variant_id: 2 },
+      { product_id: "gid://archway/Product/../x", variant_id: 2 },
+      { product_id: 1, variant_id: "gid://shopify/ProductVariant/abc" },
+      { product_id: "gid://shopify/Product/p-abc", variant_id: 2 },
+      { product_id: 1, variant_id: "gid://archway/ProductVariant/0" },
+      { product_id: 1, variant_id: "gid://archway/ProductVariant/09" },
+      { product_id: 1, variant_id: `gid://archway/ProductVariant/${"9".repeat(21)}` },
+    ]) {
+      expect(() =>
+        parseOrderWebhook(
+          JSON.stringify({
+            ...base,
+            admin_graphql_api_id: "gid://shopify/Order/9",
+            line_items: [{ ...line, quantity: 1 }],
+          }),
+        ),
+      ).toThrow(OrderPayloadError);
+    }
+  });
+
+  it("validates line gids before dropping zero-quantity or incomplete lines", () => {
+    for (const line of [
+      { product_id: 1, variant_id: "gid://archway/Product/2", quantity: 0 },
+      { product_id: "gid://shopify/ProductVariant/1", variant_id: 2, quantity: 0 },
+      { product_id: null, variant_id: "gid://shopify/ProductVariant/abc", quantity: 1 },
+      { variant_id: 2, product_id: "gid://archway/ProductVariant/1", quantity: 0 },
+    ]) {
+      expect(() =>
+        parseOrderWebhook(
+          JSON.stringify({
+            ...base,
+            admin_graphql_api_id: "gid://shopify/Order/9",
+            line_items: [line],
+          }),
+        ),
+      ).toThrow(OrderPayloadError);
+    }
+    const ok = parseOrderWebhook(
+      JSON.stringify({
+        ...base,
+        admin_graphql_api_id: "gid://shopify/Order/9",
+        line_items: [{ product_id: 1, variant_id: 2, quantity: 0 }],
+      }),
+    );
+    expect(ok.lines).toEqual([]);
   });
 });

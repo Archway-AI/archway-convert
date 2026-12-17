@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { applyProfile } from "@archwayai/convert-config";
 import { provisionTenant } from "@archwayai/convert-db";
-import { Secret } from "@archwayai/convert-host";
+import { Secret, type CatalogVariant } from "@archwayai/convert-host";
 import { createInMemoryHostPort, type InMemoryHostPort } from "@archwayai/convert-host/testing";
 import type { Hono } from "hono";
 import { expect } from "vitest";
@@ -56,17 +56,22 @@ export interface Harness {
   signedPost(path: string, body: unknown, init?: SignedPostInit): Promise<Response>;
 }
 
-export async function createHarness(overrides: Partial<ApiDeps> = {}): Promise<Harness> {
+export async function createHarness(
+  overrides: Partial<ApiDeps> = {},
+  extraCatalog: readonly CatalogVariant[] = [],
+): Promise<Harness> {
   const db = await createTestDb(8);
   const hostPort = createInMemoryHostPort({
-    catalog: [1, 4, 5, 6, 7, 3].map((n) => ({
-      variantId: V(n),
-      productId: P(n),
-      title: `Story ${n}`,
-      priceCents: 2000 + n,
-      currencyCode: "USD",
-      available: n !== 7,
-    })),
+    catalog: [1, 4, 5, 6, 7, 3]
+      .map((n) => ({
+        variantId: V(n),
+        productId: P(n),
+        title: `Story ${n}`,
+        priceCents: 2000 + n,
+        currencyCode: "USD",
+        available: n !== 7,
+      }))
+      .concat(extraCatalog),
   });
   const app = createApp({
     pool: db.pool,

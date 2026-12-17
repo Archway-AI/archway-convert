@@ -843,7 +843,21 @@ function toCommercePlain(value: string, limit: number): string | undefined {
   return trimmed;
 }
 
+const COMMERCE_ARCHWAY_VARIANT_GID_RE =
+  /^gid:\/\/archway\/ProductVariant\/([0-9A-Za-z][0-9A-Za-z_-]{0,63})$/;
+const COMMERCE_NUMERIC_RE = /^[1-9]\d{0,18}$/;
+
 function toCommerceVariantId(raw: string): string | undefined {
+  // Archway-native GIDs are preserved verbatim and never rewritten into the Shopify namespace.
+  const archway = COMMERCE_ARCHWAY_VARIANT_GID_RE.exec(raw);
+  if (archway) {
+    const id = archway[1]!;
+    // Any all-digit suffix must be a positive int64; it never falls through to the opaque branch.
+    if (/^\d+$/.test(id) && !(COMMERCE_NUMERIC_RE.test(id) && BigInt(id) <= COMMERCE_MAX_INT64)) {
+      return undefined;
+    }
+    return raw;
+  }
   const match = COMMERCE_VARIANT_ID_RE.exec(raw);
   if (!match || BigInt(match[1]!) > COMMERCE_MAX_INT64) return undefined;
   return `gid://shopify/ProductVariant/${match[1]!}`;

@@ -324,6 +324,83 @@ describe("POST /v1/checkout-blocks/commerce-render (CHECKOUTBLOCKS1B wire parity
     });
   });
 
+  it("preserves Archway-native UUID variant ids verbatim over signed HTTP with zero shopify rewriting", async () => {
+    const uuid = "0192f5a8-7b2e-7c3d-9a41-5e6f7a8b9c0d";
+    const native = `gid://archway/ProductVariant/${uuid}`;
+    const nativeHarness = await createHarness({}, [
+      {
+        variantId: native,
+        productId: `gid://archway/Product/${uuid}`,
+        title: "Native",
+        priceCents: 1000,
+        currencyCode: "USD",
+        available: true,
+      },
+    ]);
+    try {
+      const id = await nativeHarness.provisionTenant("98220", false);
+      await applyProfile(
+        nativeHarness.db.pool,
+        id,
+        {
+          schemaVersion: "1.0.0",
+          host: { adapter: "shopify", deployment: "shopify" },
+          rulesets: [
+            {
+              id: "picks",
+              name: "Picks",
+              rules: [
+                {
+                  id: "all",
+                  match: "all",
+                  conditions: [],
+                  action: { type: "static_variants", variantIds: [native] },
+                },
+              ],
+            },
+          ],
+          blocks: [
+            {
+              key: "native",
+              surface: "thank_you",
+              slot: THANK_YOU,
+              blockType: "upsell_offer",
+              rulesetKey: "picks",
+              heading: "Native",
+              ctaLabel: "Add",
+            },
+          ],
+        },
+        { actor: "test", expectedVersion: 0 },
+      );
+      const headers = { orgId: id, clientId: "test" };
+      const res = await postCommerce(
+        nativeHarness.app,
+        {
+          slot: THANK_YOU,
+          cartToken: "native_gid",
+          countryCode: "US",
+          currencyCode: "USD",
+          ...headers,
+          cartLines: [{ productId: P(1), variantId: V(1), quantity: 1 }],
+          subtotal: "5.00",
+        },
+        headers,
+      );
+      expect(res.status).toBe(200);
+      const raw = await res.text();
+      expect(JSON.parse(raw)).toEqual({
+        type: "upsell_offer",
+        heading: "Native",
+        variantIds: [native],
+        ctaLabel: "Add",
+      });
+      expect(raw).not.toContain("shopify");
+    } finally {
+      await nativeHarness.db.drop();
+    }
+  });
+
   it("returns a single control_holdout object for holdout bucketed carts", async () => {
     const cartToken = findCart(tenantId, "control");
     const res = await postCommerce(
@@ -519,6 +596,44 @@ describe("POST /v1/checkout-blocks/commerce-render (CHECKOUTBLOCKS1B wire parity
       ctaLabel: "Add",
       customAttributes: [{ key: "source_offer", value: "checkout_v1" }],
       experiment: { experimentId: "exp_bundle", variantKey: "treat_a" },
+    });
+    // Archway-native GIDs are preserved verbatim; Shopify GIDs and bare numerics keep Shopify compat.
+    const uuid = "0192f5a8-7b2e-7c3d-9a41-5e6f7a8b9c0d";
+    const nativeBlock = selectCommerceContentBlock(
+      [
+        {
+          type: "upsell_offer",
+          blockKey: "native",
+          heading: "Native",
+          ctaLabel: "Add",
+          offers: [
+            { variantId: "gid://archway/ProductVariant/0", customAttributes: [] },
+            {
+              variantId: "gid://archway/ProductVariant/09223372036854775808",
+              customAttributes: [],
+            },
+            { variantId: "gid://archway/ProductVariant/9223372036854775808", customAttributes: [] },
+            {
+              variantId: "gid://archway/ProductVariant/10000000000000000000",
+              customAttributes: [],
+            },
+            { variantId: "gid://archway/ProductVariant/../x", customAttributes: [] },
+            { variantId: "gid://archway/Product/1", customAttributes: [] },
+            { variantId: `gid://archway/ProductVariant/${uuid}`, customAttributes: [] },
+            { variantId: "gid://archway/ProductVariant/555", customAttributes: [] },
+            { variantId: "gid://shopify/ProductVariant/777", customAttributes: [] },
+          ],
+        },
+      ],
+      "after_order_summary",
+    );
+    expect(nativeBlock).toMatchObject({
+      type: "upsell_offer",
+      variantIds: [
+        `gid://archway/ProductVariant/${uuid}`,
+        "gid://archway/ProductVariant/555",
+        "gid://shopify/ProductVariant/777",
+      ],
     });
     // order_status_after_details rejects upsell_offer, and >64-char experiment keys skip rather than stripping.
     expect(
