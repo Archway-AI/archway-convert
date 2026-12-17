@@ -2,6 +2,7 @@
 import { Button } from "@archwayai/ui/ui";
 import type { ProfileDiffPlan } from "@archwayai/convert-config";
 import { useEffect, useState } from "react";
+import { GuidedBuilders } from "./guided-builders";
 import { isLocked, submitApply, submitPlan, type EditorState } from "./model";
 import { Sep } from "../../sep";
 
@@ -71,87 +72,92 @@ export default function Editor({
     setState({ status: outcome.ok ? "applied" : "error", message: outcome.message });
   }
 
+  function edit(next: string) {
+    setText(next);
+    setState({ status: "checking", mode: "live" });
+  }
+
   return (
-    <div className="config-grid">
-      <section className="panel">
-        <h2>
-          <label htmlFor="profile">convert-profile.json</label>
-        </h2>
-        <textarea
-          id="profile"
-          rows={19}
-          spellCheck={false}
-          wrap="off"
-          readOnly={locked}
-          value={text}
-          onChange={(event) => {
-            setText(event.target.value);
-            setState({ status: "checking", mode: "live" });
-          }}
-        />
-        <div className="actions">
-          <Button
-            variant="secondary"
-            disabled={locked}
-            onClick={() => setState({ status: "checking", mode: "validate" })}
-          >
-            Validate
-          </Button>
+    <>
+      <div className="config-grid">
+        <section className="panel">
+          <h2>
+            <label htmlFor="profile">convert-profile.json</label>
+          </h2>
+          <textarea
+            id="profile"
+            rows={19}
+            spellCheck={false}
+            wrap="off"
+            readOnly={locked}
+            value={text}
+            onChange={(event) => edit(event.target.value)}
+          />
+          <div className="actions">
+            <Button
+              variant="secondary"
+              disabled={locked}
+              onClick={() => setState({ status: "checking", mode: "validate" })}
+            >
+              Validate
+            </Button>
+            <Button
+              variant="primary"
+              disabled={locked}
+              onClick={() => setState({ status: "checking", mode: "plan" })}
+            >
+              Dry-run plan
+            </Button>
+          </div>
+        </section>
+        <section className="panel">
+          <div className="between">
+            <h2>Change plan</h2>
+            <span className="muted">Version {tracked.version}</span>
+          </div>
+          <p role="status">
+            {state.status === "checking" && "Checking profile…"}
+            {state.status === "valid" &&
+              (state.reviewed
+                ? plan?.hasChanges
+                  ? "Review changes before applying."
+                  : "Valid profile. No changes."
+                : "Valid profile. Run a dry-run plan to review changes.")}
+            {(state.status === "error" || state.status === "applied") && state.message}
+            {state.status === "applying" && "Applying changes…"}
+          </p>
+          {plan && (
+            <>
+              <p>
+                {plan.summary.added} added
+                <Sep />
+                {plan.summary.updated} updated
+                <Sep />
+                {plan.summary.removed} removed
+              </p>
+              {plan.changes.map((change) => (
+                <p key={change.domain + ":" + change.key}>
+                  {change.action} {change.domain} <code>{change.key}</code>{" "}
+                  {change.changedFields?.join(", ")}
+                </p>
+              ))}
+              <h3>Proposed SHA-256</h3>
+              <code className="digest">{plan.desiredDigest}</code>
+            </>
+          )}
+          {!applyEnabled && (
+            <p>Apply is unavailable in preview. Connect the configuration API to enable writes.</p>
+          )}
           <Button
             variant="primary"
-            disabled={locked}
-            onClick={() => setState({ status: "checking", mode: "plan" })}
+            disabled={!applyEnabled || !plan?.hasChanges || locked}
+            onClick={apply}
           >
-            Dry-run plan
+            Apply
           </Button>
-        </div>
-      </section>
-      <section className="panel">
-        <div className="between">
-          <h2>Change plan</h2>
-          <span className="muted">Version {tracked.version}</span>
-        </div>
-        <p role="status">
-          {state.status === "checking" && "Checking profile…"}
-          {state.status === "valid" &&
-            (state.reviewed
-              ? plan?.hasChanges
-                ? "Review changes before applying."
-                : "Valid profile. No changes."
-              : "Valid profile. Run a dry-run plan to review changes.")}
-          {(state.status === "error" || state.status === "applied") && state.message}
-          {state.status === "applying" && "Applying changes…"}
-        </p>
-        {plan && (
-          <>
-            <p>
-              {plan.summary.added} added
-              <Sep />
-              {plan.summary.updated} updated
-              <Sep />
-              {plan.summary.removed} removed
-            </p>
-            {plan.changes.map((change) => (
-              <p key={change.domain + ":" + change.key}>
-                {change.action} {change.domain} <code>{change.key}</code>{" "}
-                {change.changedFields?.join(", ")}
-              </p>
-            ))}
-            <h3>Proposed SHA-256</h3>
-            <code className="digest">{plan.desiredDigest}</code>
-          </>
-        )}
-        {!applyEnabled && (
-          <p>Apply is unavailable in preview. Connect the configuration API to enable writes.</p>
-        )}
-        <Button
-          variant="primary"
-          disabled={!applyEnabled || !plan?.hasChanges || locked}
-          onClick={apply}
-        >
-          Apply
-        </Button>
-      </section>
-    </div>
+        </section>
+      </div>
+      <GuidedBuilders profileText={text} locked={locked} onUpdateProfile={edit} />
+    </>
   );
 }

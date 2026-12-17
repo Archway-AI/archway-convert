@@ -3,6 +3,7 @@ import { headers } from "next/headers";
 import { gatewayAuthorization } from "../../http";
 import { hasLiveConfigSource, loadWorkspaceProfile } from "../../plan";
 import { ReportError } from "../../report-error";
+import { collectCatalogItems } from "./preview";
 import Sandbox from "./sandbox";
 
 export const dynamic = "force-dynamic";
@@ -25,7 +26,14 @@ export default async function Rulesets() {
         </div>
       </div>
       <p className="muted">Rules run in priority order. The first eligible offer wins.</p>
-      <Sandbox rulesets={workspace.profile.rulesets} />
+      <Sandbox
+        rulesets={workspace.profile.rulesets}
+        catalogItems={collectCatalogItems([
+          workspace.profile.rulesets,
+          workspace.profile.blocks,
+          workspace.profile.landingPages,
+        ])}
+      />
     </>
   );
 }
