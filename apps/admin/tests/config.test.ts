@@ -398,7 +398,7 @@ describe("loadConfigBaseline", () => {
     const send = upstream(Response.json(live));
     const baseline = await loadConfigBaseline(auth);
     expect(baseline).toMatchObject({ source: "live", version: 7, digest, applyEnabled: true });
-    expect(baseline.profile).toEqual(sample);
+    expect("profile" in baseline && baseline.profile).toEqual(sample);
     const [url, init] = send.mock.calls[0]!;
     expect(url).toBe(`https://config.example.com/v1/config/export?tenantId=${tenantId}`);
     expect(init).toMatchObject({

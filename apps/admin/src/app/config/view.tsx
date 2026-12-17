@@ -3,6 +3,16 @@ import { review, type ConfigBaseline } from "../../plan";
 import Editor from "./editor";
 
 export function ConfigView({ baseline }: { baseline: ConfigBaseline }) {
+  if (baseline.source === "unavailable") {
+    return (
+      <>
+        <h1>Configuration</h1>
+        <p className="warning" role="status">
+          {baseline.notice}
+        </p>
+      </>
+    );
+  }
   return (
     <>
       <h1>Configuration</h1>

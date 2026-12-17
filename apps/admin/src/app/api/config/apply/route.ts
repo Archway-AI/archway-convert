@@ -1,3 +1,4 @@
+import { authorizeAdminRequest } from "../../../../auth";
 import { canonicalizeProfile, parseConvertProfile } from "@archwayai/convert-config";
 import { crossOrigin, gatewayAuthorization, readJsonBodyWithLimit } from "../../../../http";
 import { configApi, DIGEST } from "../../../../plan";
@@ -12,6 +13,11 @@ const upstreamErrors: Record<number, string> = {
   409: "Configuration changed since this draft was loaded. Refresh and review again.",
   413: "Request body exceeds 1 MiB limit.",
 };
+const deniedMessages = {
+  401: "Sign in to apply changes.",
+  403: "You do not have permission to modify this tenant.",
+  503: "Apply is unavailable.",
+} as const;
 const unavailable = () => fail(502, "Configuration API is unavailable.");
 const allowed = new Set(["profile", "expectedVersion", "expectedDigest", "dryRun"]);
 
@@ -62,12 +68,17 @@ function parseResult(data: unknown) {
 }
 
 export async function POST(request: Request) {
-  const api = configApi();
+  const oidc = await authorizeAdminRequest(request);
+  if (oidc.kind === "denied") return fail(oidc.status, deniedMessages[oidc.status]);
+  const granted = oidc.kind === "granted" ? oidc.principal : null;
+  const api = configApi(granted?.tenantId);
   if (!api) return fail(503, "Apply is unavailable.");
-  const authorization = gatewayAuthorization(request.headers);
+  const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (!authorization) return fail(401, "Sign in to apply changes.");
-  if (crossOrigin(request)) return fail(403, "Cross-origin request rejected.");
-  const body = await readJsonBodyWithLimit(request);
+  if (!granted && crossOrigin(request)) return fail(403, "Cross-origin request rejected.");
+  const body = await readJsonBodyWithLimit(request, undefined, {
+    "cache-control": "private, no-store",
+  });
   if (!body.ok) return body.response;
   const draft = parseDraft(body.value);
   if (!draft) return fail(400, "Supply a valid profile, expected version and SHA-256 digest.");

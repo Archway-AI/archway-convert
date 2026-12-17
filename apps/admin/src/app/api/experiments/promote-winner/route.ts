@@ -1,3 +1,4 @@
+import { authorizeAdminRequest } from "../../../../auth";
 import {
   crossOrigin,
   gatewayAuthorization,
@@ -14,13 +15,18 @@ const slug = (value: unknown): value is string =>
   typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,127}$/.test(value);
 
 export async function POST(request: Request) {
+  const oidc = await authorizeAdminRequest(request);
+  if (oidc.kind === "denied") return fail(oidc.status, oidc.error);
+  const granted = oidc.kind === "granted" ? oidc.principal : null;
   const base = trustedEndpoint(process.env.CONVERT_API_URL);
-  const tenantId = process.env.CONVERT_TENANT_ID?.toLowerCase();
+  const tenantId = granted ? granted.tenantId : process.env.CONVERT_TENANT_ID?.toLowerCase();
   if (!base || !tenantId || !UUID.test(tenantId)) return fail(503, "api_unconfigured");
-  const authorization = gatewayAuthorization(request.headers);
+  const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (!authorization) return fail(401, "unauthorized");
-  if (crossOrigin(request)) return fail(403, "cross_origin");
-  const body = await readJsonBodyWithLimit(request, MAX_PROMOTE_BODY_BYTES);
+  if (!granted && crossOrigin(request)) return fail(403, "cross_origin");
+  const body = await readJsonBodyWithLimit(request, MAX_PROMOTE_BODY_BYTES, {
+    "cache-control": "private, no-store",
+  });
   if (!body.ok) return body.response;
   const draft = body.value;
   // The dashboard cannot override the tenant or force a decision.

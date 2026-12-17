@@ -21,6 +21,7 @@
     "next": "16.4.x",
     "react": "19.3.x",
     "react-dom": "19.3.x",
+    "jose": "5.10.0",
     "lucide-react": "1.93.0"
   },
   "devDependencies": {

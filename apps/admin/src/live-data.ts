@@ -1,3 +1,4 @@
+import { authorizeAdminAuthorization, authorizeAdminRequest, consoleOidcMode } from "./auth";
 import {
   crossOrigin,
   gatewayAuthorization,
@@ -76,7 +77,10 @@ type Reports = {
   "analytics/overview": LiveOverviewResponse;
   "surveys/summary": LiveSurveysSummaryResponse;
 };
-type ReadResult<T> = { source: "preview" } | { source: "error" } | { source: "live"; data: T };
+type ReadResult<T> =
+  | { source: "preview" }
+  | { source: "error"; status?: number; error?: string }
+  | { source: "live"; data: T };
 
 const failure = (status: number, error: string) => ({ status, body: { error } });
 const unavailable = () => failure(502, "api_unavailable");
@@ -180,11 +184,20 @@ async function read<P extends keyof Reports>(
   authorization: string | null,
   request?: Request,
 ): Promise<{ status: number; body: unknown }> {
+  const oidc = await (request
+    ? authorizeAdminRequest(request)
+    : authorizeAdminAuthorization(authorization));
+  if (oidc.kind === "denied") return failure(oidc.status, oidc.error);
   const base = trustedEndpoint(process.env.CONVERT_API_URL);
-  const tenantId = process.env.CONVERT_TENANT_ID?.toLowerCase();
+  const tenantId =
+    oidc.kind === "granted"
+      ? oidc.principal.tenantId
+      : process.env.CONVERT_TENANT_ID?.toLowerCase();
   if (!base || !tenantId || !UUID.test(tenantId)) return failure(503, "api_unconfigured");
+  if (oidc.kind === "granted") authorization = oidc.principal.authorization;
   if (!authorization) return failure(401, "unauthorized");
-  if (request && crossOrigin(request)) return failure(403, "cross_origin");
+  if (oidc.kind === "disabled" && request && crossOrigin(request))
+    return failure(403, "cross_origin");
   const query = request && new URL(request.url).searchParams;
   if (query?.has("tenantId") && query.get("tenantId")?.toLowerCase() !== tenantId)
     return failure(403, "tenant_mismatch");
@@ -311,10 +324,12 @@ export async function loadReport<P extends keyof Reports>(
   path: P,
   authorization: string | null,
 ): Promise<ReadResult<Reports[P]>> {
-  if (!process.env.CONVERT_API_URL) return { source: "preview" };
+  // With OIDC enabled (or misconfigured) there is no preview: every failure stays an error.
+  if (consoleOidcMode() === "off" && !process.env.CONVERT_API_URL) return { source: "preview" };
   const { status, body } = await read(path, authorization);
   if (status === 200) {
     return { source: "live", data: body as Reports[P] };
   }
-  return { source: "error" };
+  const error = (body as { error?: unknown } | null)?.error;
+  return { source: "error", status, ...(typeof error === "string" ? { error } : {}) };
 }

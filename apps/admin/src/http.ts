@@ -1,17 +1,31 @@
 export const MAX_CONFIG_BODY_BYTES = 1024 * 1024;
 
-export const tooLarge = () =>
-  Response.json({ error: "Request body exceeds 1 MiB limit." }, { status: 413 });
+const describeLimit = (limit: number) =>
+  limit % (1024 * 1024) === 0
+    ? `${limit / (1024 * 1024)} MiB`
+    : limit % 1024 === 0
+      ? `${limit / 1024} KiB`
+      : `${limit} bytes`;
+
+export const tooLarge = (limit = MAX_CONFIG_BODY_BYTES, headers?: HeadersInit) =>
+  Response.json(
+    { error: `Request body exceeds ${describeLimit(limit)} limit.` },
+    { status: 413, ...(headers ? { headers } : {}) },
+  );
 
 type Body = { ok: true; value: unknown } | { ok: false; response: Response };
 
-/** Reads at most `limit` bytes, so neither a declared nor a chunked body can exhaust memory. */
+/**
+ * Reads at most `limit` bytes, so neither a declared nor a chunked body can exhaust memory.
+ * `headers` are attached to the 400/413 error responses (for example `cache-control`).
+ */
 export async function readJsonBodyWithLimit(
   request: Request | Response,
   limit = MAX_CONFIG_BODY_BYTES,
+  headers?: HeadersInit,
 ): Promise<Body> {
   const declared = Number(request.headers.get("content-length") ?? 0);
-  if (declared > limit) return { ok: false, response: tooLarge() };
+  if (declared > limit) return { ok: false, response: tooLarge(limit, headers) };
   const chunks: Uint8Array[] = [];
   let size = 0;
   if (request.body) {
@@ -20,7 +34,7 @@ export async function readJsonBodyWithLimit(
       size += read.value.byteLength;
       if (size > limit) {
         await reader.cancel();
-        return { ok: false, response: tooLarge() };
+        return { ok: false, response: tooLarge(limit, headers) };
       }
       chunks.push(read.value);
     }
@@ -28,7 +42,13 @@ export async function readJsonBodyWithLimit(
   try {
     return { ok: true, value: JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))) };
   } catch {
-    return { ok: false, response: Response.json({ error: "Enter valid JSON." }, { status: 400 }) };
+    return {
+      ok: false,
+      response: Response.json(
+        { error: "Enter valid JSON." },
+        { status: 400, ...(headers ? { headers } : {}) },
+      ),
+    };
   }
 }
 
@@ -74,7 +94,7 @@ function ipv4Private([a, b]: number[]) {
 }
 
 /** Defense in depth against SSRF: reject loopback, link-local, metadata, CGNAT, and private literals. */
-function privateHost(hostname: string) {
+export function privateHost(hostname: string) {
   const normalized = hostname.replace(/\.+$/, "").toLowerCase();
   if (normalized === "localhost" || normalized.endsWith(".localhost")) return true;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(normalized))
