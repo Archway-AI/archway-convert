@@ -96,9 +96,28 @@ for (const file of walkFiles(join(ROOT, "packages/sdk/src"), [".ts", ".tsx"])) {
   }
 }
 
-// 5. Zero hardcoded client/tenant brand names inside packages/* or apps/* or crates/* source/SQL/manifests.
+// 5. Shopify UI & Post-Purchase extension sources must remain runtime-pure (zero Node builtins or DB/config imports).
+for (const ext of ["shopify-checkout-ui", "shopify-post-purchase"]) {
+  for (const file of walkFiles(join(ROOT, "extensions", ext, "src"), [".ts", ".tsx"])) {
+    const rel = relative(ROOT, file).split("\\").join("/");
+    const src = readFileSync(file, "utf8");
+    for (const spec of extractImportSpecifiers(src)) {
+      if (
+        spec.startsWith("node:") ||
+        spec === "pg" ||
+        spec === "@archwayai/convert-db" ||
+        spec === "@archwayai/convert-config" ||
+        spec === "@archwayai/convert-host"
+      ) {
+        violations.push(`${rel}: Shopify extension may not import "${spec}"`);
+      }
+    }
+  }
+}
+
+// 6. Zero hardcoded client/tenant brand names inside packages/*, apps/*, extensions/*, or crates/* source/SQL/manifests.
 const FORBIDDEN_CLIENT_BRAND_RE = /\bmagic[\s_-]?story\b|maginestudios|rebuy\s*widget\s*294992/i;
-for (const rootDir of ["packages", "apps", "crates"]) {
+for (const rootDir of ["packages", "apps", "extensions", "crates"]) {
   const base = join(ROOT, rootDir);
   if (!existsSync(base)) continue;
   for (const pkg of readdirSync(base)) {
@@ -106,7 +125,13 @@ for (const rootDir of ["packages", "apps", "crates"]) {
     if (!statSync(pkgRoot).isDirectory()) continue;
     const dirs = rootDir === "crates" ? ["src", "migrations", "examples"] : ["src", "migrations"];
     for (const sub of dirs) {
-      for (const file of walkFiles(join(pkgRoot, sub), [".ts", ".tsx", ".rs", ".sql"])) {
+      for (const file of walkFiles(join(pkgRoot, sub), [
+        ".ts",
+        ".tsx",
+        ".rs",
+        ".sql",
+        ".graphql",
+      ])) {
         const rel = relative(ROOT, file).split("\\").join("/");
         const src = readFileSync(file, "utf8");
         if (FORBIDDEN_CLIENT_BRAND_RE.test(src)) {
@@ -114,7 +139,12 @@ for (const rootDir of ["packages", "apps", "crates"]) {
         }
       }
     }
-    const manifests = rootDir === "crates" ? ["Cargo.toml", "package.json"] : ["package.json"];
+    const manifests =
+      rootDir === "crates"
+        ? ["Cargo.toml", "package.json"]
+        : rootDir === "extensions"
+          ? ["shopify.extension.toml", "package.json"]
+          : ["package.json"];
     for (const name of manifests) {
       const manifest = join(pkgRoot, name);
       if (!existsSync(manifest)) continue;

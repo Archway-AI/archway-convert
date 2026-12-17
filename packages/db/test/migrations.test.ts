@@ -15,6 +15,7 @@ const EXPECTED_TABLES = [
   "landing_pages",
   "order_receipts",
   "rulesets",
+  "survey_impressions",
   "survey_questions",
   "survey_responses",
   "tenants",

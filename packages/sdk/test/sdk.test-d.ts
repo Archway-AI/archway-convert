@@ -6,6 +6,9 @@ import type {
   CartLineUpdateInput,
   ConvertApiClient,
   CrossSellInput,
+  FreeGiftMutation,
+  ProgressBarConfig,
+  ProgressBarExclusions,
   ProgressBarState,
   SubscriptionOption,
   SubscriptionResolution,
@@ -15,7 +18,12 @@ import type {
 import {
   buildAddonToggleMutation,
   buildSubscriptionSwitchMutation,
+  computeEligibleSubtotalCents,
   computeProgressBarState,
+  computeProgressBarStateFromCart,
+  isAddonEligible,
+  planFreeGiftMutations,
+  planOrphanAddonRemovals,
   createConvertApiClient,
   resolveAddonState,
   resolveSubscriptionOption,
@@ -35,6 +43,10 @@ test("accepts explicit undefined and typed checkout attribution", () => {
   expectTypeOf({
     variantId: "v",
     customAttributes: undefined,
+    requiredTags: undefined,
+    requiredProductIds: undefined,
+    requiredVariantIds: undefined,
+    autoRemoveOrphan: undefined,
     sellingPlanId: undefined,
   }).toExtend<AddonConfig>();
   expectTypeOf({
@@ -67,4 +79,30 @@ test("accepts explicit undefined and typed checkout attribution", () => {
   expectTypeOf<Extract<TelemetryEvent, { event: "cart_addon_toggled" }>["lineIds"]>().toEqualTypeOf<
     readonly string[] | undefined
   >();
+});
+
+test("exposes cart progress, gift actions and scoped add-ons", () => {
+  const exclusions = {
+    excludedVariantIds: undefined,
+    excludedTags: undefined,
+    giftMarkerAttributeKey: undefined,
+  } satisfies ProgressBarExclusions;
+  const config = { ...exclusions, tiers: [] } satisfies ProgressBarConfig;
+  expectTypeOf(computeEligibleSubtotalCents([], config)).toEqualTypeOf<number>();
+  const state = computeProgressBarStateFromCart(config, [], undefined);
+  expectTypeOf(state).toExtend<
+    ProgressBarState & {
+      eligibleSubtotalCents: number;
+      excludedSubtotalCents: number;
+    }
+  >();
+  expectTypeOf(planFreeGiftMutations(state, [], exclusions)).toEqualTypeOf<FreeGiftMutation[]>();
+  expectTypeOf<
+    Extract<FreeGiftMutation, { action: "update_quantity" }>["quantity"]
+  >().toEqualTypeOf<1>();
+  expectTypeOf(isAddonEligible).returns.toEqualTypeOf<boolean>();
+  expectTypeOf(planOrphanAddonRemovals).returns.toExtend<null | {
+    action: "remove";
+    lineIds: string[];
+  }>();
 });

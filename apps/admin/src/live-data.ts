@@ -1,0 +1,279 @@
+import {
+  crossOrigin,
+  gatewayAuthorization,
+  readJsonBodyWithLimit,
+  trustedEndpoint,
+  UUID,
+} from "./http";
+
+interface Report {
+  tenantId: string;
+  days: number;
+}
+
+export interface LiveOverviewResponse extends Report {
+  currencyCode: string;
+  activeExperimentsCount: number;
+  incrementalRevenueCents: number;
+  surveyImpressions: number;
+  surveyResponses: number;
+  surveyResponseRate: number | null;
+  experiments: {
+    experimentKey: string;
+    name: string;
+    surface: string;
+    status: string;
+    controlVariantKey: string;
+    treatmentVariantKey: string;
+    controlExposures: number;
+    controlConversions: number;
+    treatmentExposures: number;
+    treatmentConversions: number;
+    expectedWeights: readonly number[];
+    controlRatePct: number;
+    treatmentRatePct: number;
+    liftPp: number;
+    ciLowPp: number;
+    ciHighPp: number;
+    pValue: number | null;
+    srmPValue: number | null;
+    srmWarning: boolean;
+    significant: boolean;
+    statusLabel: string;
+    aovLiftCents: number | null;
+    aovPValue: number | null;
+  }[];
+}
+
+export interface LiveSurveysSummaryResponse extends Report {
+  surveys: {
+    surveyKey: string;
+    prompt: string;
+    slot: string;
+    enabled: boolean;
+    impressions: number;
+    responses: number;
+    responseRatePct: number | null;
+    clarificationsCount: number;
+    options: {
+      key: string;
+      label: string;
+      count: number;
+      sharePct: number;
+      clarificationsCount: number;
+    }[];
+  }[];
+}
+
+type Reports = {
+  "analytics/overview": LiveOverviewResponse;
+  "surveys/summary": LiveSurveysSummaryResponse;
+};
+type ReadResult<T> = { source: "preview" } | { source: "error" } | { source: "live"; data: T };
+
+const failure = (status: number, error: string) => ({ status, body: { error } });
+const unavailable = () => failure(502, "api_unavailable");
+const upstreamErrors: Record<number, string> = {
+  400: "invalid_request",
+  401: "unauthorized",
+  403: "forbidden",
+  404: "not_found",
+};
+
+const sanitizers: { [K in keyof Reports]: (raw: unknown) => Reports[K] | null } = {
+  "analytics/overview"(raw) {
+    const d = raw as LiveOverviewResponse;
+    if (!checks["analytics/overview"](d)) return null;
+    return {
+      tenantId: d.tenantId,
+      days: d.days,
+      currencyCode: d.currencyCode,
+      activeExperimentsCount: d.activeExperimentsCount,
+      incrementalRevenueCents: d.incrementalRevenueCents,
+      surveyImpressions: d.surveyImpressions,
+      surveyResponses: d.surveyResponses,
+      surveyResponseRate: d.surveyResponseRate,
+      experiments: d.experiments.map((e) => ({
+        experimentKey: e.experimentKey,
+        name: e.name,
+        surface: e.surface,
+        status: e.status,
+        controlVariantKey: e.controlVariantKey,
+        treatmentVariantKey: e.treatmentVariantKey,
+        controlExposures: e.controlExposures,
+        controlConversions: e.controlConversions,
+        treatmentExposures: e.treatmentExposures,
+        treatmentConversions: e.treatmentConversions,
+        expectedWeights: [...e.expectedWeights],
+        controlRatePct: e.controlRatePct,
+        treatmentRatePct: e.treatmentRatePct,
+        liftPp: e.liftPp,
+        ciLowPp: e.ciLowPp,
+        ciHighPp: e.ciHighPp,
+        pValue: e.pValue,
+        srmPValue: e.srmPValue,
+        srmWarning: e.srmWarning,
+        significant: e.significant,
+        statusLabel: e.statusLabel,
+        aovLiftCents: e.aovLiftCents,
+        aovPValue: e.aovPValue,
+      })),
+    };
+  },
+  "surveys/summary"(raw) {
+    const d = raw as LiveSurveysSummaryResponse;
+    if (!checks["surveys/summary"](d)) return null;
+    return {
+      tenantId: d.tenantId,
+      days: d.days,
+      surveys: d.surveys.map((s) => ({
+        surveyKey: s.surveyKey,
+        prompt: s.prompt,
+        slot: s.slot,
+        enabled: s.enabled,
+        impressions: s.impressions,
+        responses: s.responses,
+        responseRatePct: s.responseRatePct,
+        clarificationsCount: s.clarificationsCount,
+        options: s.options.map((o) => ({
+          key: o.key,
+          label: o.label,
+          count: o.count,
+          sharePct: o.sharePct,
+          clarificationsCount: o.clarificationsCount,
+        })),
+      })),
+    };
+  },
+};
+
+function sanitizeReport<P extends keyof Reports>(path: P, raw: unknown): Reports[P] | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return sanitizers[path](raw);
+}
+
+async function read<P extends keyof Reports>(
+  path: P,
+  authorization: string | null,
+  request?: Request,
+): Promise<{ status: number; body: unknown }> {
+  const base = trustedEndpoint(process.env.CONVERT_API_URL);
+  const tenantId = process.env.CONVERT_TENANT_ID?.toLowerCase();
+  if (!base || !tenantId || !UUID.test(tenantId)) return failure(503, "api_unconfigured");
+  if (!authorization) return failure(401, "unauthorized");
+  if (request && crossOrigin(request)) return failure(403, "cross_origin");
+  const query = request && new URL(request.url).searchParams;
+  if (query?.has("tenantId") && query.get("tenantId")?.toLowerCase() !== tenantId)
+    return failure(403, "tenant_mismatch");
+  const days = query?.get("days") ?? "30";
+  if (!/^[1-9]\d{0,2}$/.test(days) || Number(days) > 365) return failure(400, "invalid_days");
+  const url = new URL(base.replace(/\/$/, "") + "/v1/" + path);
+  url.search = new URLSearchParams({ tenantId, days }).toString();
+  try {
+    const response = await fetch(url.href, {
+      method: "GET",
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+      headers: { authorization, accept: "application/json" },
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      const error = upstreamErrors[response.status];
+      return error ? failure(response.status, error) : unavailable();
+    }
+    const parsed = await readJsonBodyWithLimit(response);
+    if (!parsed.ok) return unavailable();
+    const body = parsed.value;
+    if (
+      !body ||
+      typeof body !== "object" ||
+      !("tenantId" in body) ||
+      body.tenantId !== tenantId ||
+      !("days" in body) ||
+      body.days !== Number(days)
+    )
+      return unavailable();
+    const clean = sanitizeReport(path, body);
+    return clean ? { status: 200, body: clean } : unavailable();
+  } catch {
+    return unavailable();
+  }
+}
+
+export async function proxyRead(path: keyof Reports, request: Request) {
+  const { body, status } = await read(path, gatewayAuthorization(request.headers), request);
+  return Response.json(body, { status, headers: { "cache-control": "private, no-store" } });
+}
+
+const numeric = (...values: unknown[]) => values.every(Number.isFinite);
+const nullable = (value: unknown) => value === null || Number.isFinite(value);
+const strings = (...values: unknown[]) => values.every((v) => typeof v === "string");
+
+const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
+  "analytics/overview": (d) =>
+    typeof d.currencyCode === "string" &&
+    /^[A-Z]{3}$/.test(d.currencyCode) &&
+    numeric(
+      d.activeExperimentsCount,
+      d.incrementalRevenueCents,
+      d.surveyImpressions,
+      d.surveyResponses,
+    ) &&
+    nullable(d.surveyResponseRate) &&
+    Array.isArray(d.experiments) &&
+    d.experiments.every(
+      (e) =>
+        strings(
+          e.experimentKey,
+          e.name,
+          e.surface,
+          e.status,
+          e.controlVariantKey,
+          e.treatmentVariantKey,
+          e.statusLabel,
+        ) &&
+        numeric(
+          e.controlRatePct,
+          e.treatmentRatePct,
+          e.liftPp,
+          e.ciLowPp,
+          e.ciHighPp,
+          e.controlExposures,
+          e.controlConversions,
+          e.treatmentExposures,
+          e.treatmentConversions,
+        ) &&
+        Array.isArray(e.expectedWeights) &&
+        e.expectedWeights.length === 2 &&
+        numeric(...e.expectedWeights) &&
+        typeof e.srmWarning === "boolean" &&
+        typeof e.significant === "boolean" &&
+        [e.pValue, e.aovLiftCents, e.aovPValue, e.srmPValue].every(nullable),
+    ),
+  "surveys/summary": (d) =>
+    Array.isArray(d.surveys) &&
+    d.surveys.every(
+      (s) =>
+        strings(s.surveyKey, s.prompt, s.slot) &&
+        typeof s.enabled === "boolean" &&
+        numeric(s.impressions, s.responses, s.clarificationsCount) &&
+        nullable(s.responseRatePct) &&
+        Array.isArray(s.options) &&
+        s.options.every(
+          (o) => strings(o.key, o.label) && numeric(o.count, o.sharePct, o.clarificationsCount),
+        ),
+    ),
+};
+
+export async function loadReport<P extends keyof Reports>(
+  path: P,
+  authorization: string | null,
+): Promise<ReadResult<Reports[P]>> {
+  if (!process.env.CONVERT_API_URL) return { source: "preview" };
+  const { status, body } = await read(path, authorization);
+  if (status === 200) {
+    return { source: "live", data: body as Reports[P] };
+  }
+  return { source: "error" };
+}

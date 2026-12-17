@@ -194,6 +194,8 @@ async function readCurrentStateInTx(
     slot: "thank_you_after_details" | "order_status_after_details";
     prompt: string;
     options_json: Array<{ key: string; label: string }>;
+    follow_up_json: NonNullable<ProfileSurvey["followUpQuestions"]>;
+    exclude_order_tags: string[];
     randomize_options: boolean;
     allow_other: boolean;
     other_label: string | null;
@@ -202,7 +204,7 @@ async function readCurrentStateInTx(
     metafield_key: string;
     enabled: boolean;
   }>(
-    `select key, slot, prompt, options_json, randomize_options, allow_other, other_label,
+    `select key, slot, prompt, options_json, follow_up_json, exclude_order_tags, randomize_options, allow_other, other_label,
             skip_returning_customers, metafield_namespace, metafield_key, enabled
      from convert.survey_questions
      where tenant_id = $1
@@ -273,6 +275,8 @@ async function readCurrentStateInTx(
     slot: row.slot,
     prompt: row.prompt,
     options: row.options_json,
+    ...(row.follow_up_json.length ? { followUpQuestions: row.follow_up_json } : {}),
+    ...(row.exclude_order_tags.length ? { excludeOrderTags: row.exclude_order_tags } : {}),
     randomizeOptions: row.randomize_options,
     allowOther: row.allow_other,
     ...(row.other_label !== null ? { otherLabel: row.other_label } : {}),
@@ -475,12 +479,14 @@ async function reconcileTenantProfileInTx(
     await client.query(
       `insert into convert.survey_questions
         (tenant_id, key, slot, prompt, options_json, randomize_options, allow_other, other_label,
-         skip_returning_customers, metafield_namespace, metafield_key, enabled)
-       values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12)
+         skip_returning_customers, metafield_namespace, metafield_key, enabled, follow_up_json, exclude_order_tags)
+       values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::text[])
        on conflict (tenant_id, key) do update set
          slot = excluded.slot,
          prompt = excluded.prompt,
          options_json = excluded.options_json,
+         follow_up_json = excluded.follow_up_json,
+         exclude_order_tags = excluded.exclude_order_tags,
          randomize_options = excluded.randomize_options,
          allow_other = excluded.allow_other,
          other_label = excluded.other_label,
@@ -502,6 +508,8 @@ async function reconcileTenantProfileInTx(
         survey.metafieldNamespace,
         survey.metafieldKey,
         survey.enabled,
+        JSON.stringify(survey.followUpQuestions ?? []),
+        survey.excludeOrderTags ?? [],
       ],
     );
   }

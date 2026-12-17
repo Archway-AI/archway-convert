@@ -15,7 +15,20 @@ const percent = z
   .max(100)
   .refine((value) => /^\d+(\.\d{1,6})?$/.test(String(value)), "At most six decimal places");
 const currency = z.string().regex(/^[A-Z]{3}$/);
-const base = { key: id, message: id, currencyCode: currency };
+const settings = {
+  enabled: z.boolean().optional(),
+  excludedTag: id.optional(),
+  excludedTags: z.array(id).readonly().optional(),
+  excludedVariantIds: z.array(id).readonly().optional(),
+  combinesWith: z
+    .strictObject({
+      orderDiscounts: z.boolean().optional(),
+      productDiscounts: z.boolean().optional(),
+      shippingDiscounts: z.boolean().optional(),
+    })
+    .optional(),
+};
+const base = { key: id, message: id, currencyCode: currency, ...settings };
 const filter = z.strictObject({
   requiredTag: id.optional(),
   requiredCollectionId: id.optional(),
@@ -45,12 +58,20 @@ const rule = z.union([
     type: z.literal("tiered_spend"),
     key: id,
     currencyCode: currency,
+    ...settings,
+    discountClass: z.enum(["product", "order"]).optional(),
     tiers: z
       .array(tier)
       .min(1)
       .refine((ts) => new Set(ts.map((t) => t.thresholdCents)).size === ts.length)
       .transform((ts) => ts.toSorted((a, b) => a.thresholdCents - b.thresholdCents))
       .readonly(),
+  }),
+  z.strictObject({
+    type: z.literal("free_shipping"),
+    ...base,
+    message: id.optional(),
+    thresholdCents: cents,
   }),
   z.strictObject({
     type: z.literal("free_gwp"),
@@ -115,10 +136,12 @@ export function compileDiscountRulesToFunctionManifest(
   return { ...payload, digest: createHash("sha256").update(JSON.stringify(payload)).digest("hex") };
 }
 export function parseFunctionManifest(input: unknown): FunctionManifest {
-  const { digest, rules, target } = signed.parse(input);
-  const checked = compileDiscountRulesToFunctionManifest(rules, target);
-  if (digest !== checked.digest) throw new Error("Invalid function manifest digest");
-  return checked;
+  // Single Zod pass (signed already validates every rule, target, and canonical tier ordering).
+  const { digest, version, target, rules } = signed.parse(input);
+  const payload = { version, target, rules };
+  const expected = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  if (digest !== expected) throw new Error("Invalid function manifest digest");
+  return { ...payload, digest };
 }
 
 export function profileDiscountRules(blocks: readonly ProfileBlock[]): DiscountRule[] {
@@ -130,6 +153,15 @@ export function profileDiscountRules(blocks: readonly ProfileBlock[]): DiscountR
     for (const t of block.tiers) {
       const { thresholdCents, label } = t;
       switch (t.rewardType) {
+        case "free_shipping":
+          rules.push({
+            type: "free_shipping",
+            key: key + ".shipping." + thresholdCents,
+            currencyCode,
+            thresholdCents,
+            message: label,
+          });
+          break;
         case "free_gift":
           rules.push({
             type: "free_gwp",

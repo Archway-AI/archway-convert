@@ -444,3 +444,195 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
     }
   });
 });
+
+describe("Signed survey impressions and clarifications", () => {
+  let h: Harness;
+  let tenantId: string;
+  let second: string;
+  const question = {
+    parentOptionKey: "podcast",
+    prompt: "Which series?",
+    options: [{ key: "weekly", label: "Weekly" }],
+    allowFreeText: true,
+  };
+  beforeAll(async () => {
+    h = await createHarness();
+    tenantId = await h.provisionTenant("5501", true);
+    second = await h.provisionTenant("5502", true);
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query("update convert.survey_questions set follow_up_json=$1 where key=$2", [
+        JSON.stringify([
+          { ...question, metafieldKey: "series" },
+          { parentOptionKey: "other", prompt: "Tell us more", allowFreeText: true },
+          { ...question, parentOptionKey: "instagram", allowFreeText: false },
+        ]),
+        SURVEY,
+      ]);
+    });
+  });
+  afterAll(async () => {
+    await h.db.drop();
+  });
+  const post = (
+    path: "submit" | "impression" | "clarify",
+    orderId: string,
+    extra: Record<string, unknown> = {},
+  ) => h.signedPost(`/v1/surveys/${path}`, { tenantId, surveyKey: SURVEY, orderId, ...extra });
+  it("requires signatures and active tenants on both writes", async () => {
+    await h.db.pool.query("update convert.tenants set status='paused' where tenant_id=$1", [
+      second,
+    ]);
+    try {
+      for (const path of ["impression", "clarify"] as const) {
+        expect((await h.app.request(`/v1/surveys/${path}`, { method: "POST" })).status).toBe(401);
+        expect(
+          (
+            await post(path, "106", {
+              tenantId: second,
+              ...(path === "clarify" ? { freeText: "answer" } : {}),
+            })
+          ).status,
+        ).toBe(403);
+      }
+    } finally {
+      await h.db.pool.query("update convert.tenants set status='active' where tenant_id=$1", [
+        second,
+      ]);
+    }
+  });
+  it("deduplicates impressions by tenant, survey and canonical order across surfaces", async () => {
+    expect((await post("impression", "101", { surface: "checkout" })).status).toBe(400);
+    expect((await post("impression", "101", { surveyKey: "missing" })).status).toBe(404);
+    expect(JSON.parse(await readSigned(await post("impression", "101")))).toEqual({
+      status: "recorded",
+    });
+    expect(
+      await (
+        await post("impression", "gid://shopify/Order/101", {
+          surface: "order_status",
+          slot: "order_status_after_details",
+        })
+      ).json(),
+    ).toEqual({ status: "already_recorded" });
+    expect(await (await post("impression", "101", { tenantId: second })).json()).toEqual({
+      status: "recorded",
+    });
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      expect(
+        (
+          await client.query(
+            "select surface,slot,survey_id is not null as linked from convert.survey_impressions",
+          )
+        ).rows,
+      ).toEqual([{ surface: "thank_you", slot: "thank_you_after_details", linked: true }]);
+    });
+  });
+  it("commits the first answer and exposes only the matching public question", async () => {
+    const orderId = "gid://shopify/Order/102";
+    expect((await post("clarify", "102")).status).toBe(400);
+    const missing = await post("clarify", "102", { freeText: "missing" });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "no_parent_response" });
+    expect(await (await post("submit", "102", { selectedOptionKey: "podcast" })).json()).toEqual({
+      status: "recorded",
+      alreadySubmitted: false,
+      metafield: "written",
+      followUp: question,
+    });
+    expect(h.hostPort.metafieldWrites.at(-1)).toMatchObject({ orderId, value: "podcast" });
+    expect(
+      await (await post("submit", "102", { selectedOptionKey: "other" })).json(),
+    ).toMatchObject({ alreadySubmitted: true, followUp: question });
+    expect((await post("clarify", "102", { tenantId: second, freeText: "unrelated" })).status).toBe(
+      404,
+    );
+    expect((await post("clarify", "102", { selectedOptionKey: "missing" })).status).toBe(400);
+    const clarify = () =>
+      post("clarify", "102", { selectedOptionKey: "weekly", freeText: "  first episode  " });
+    const results = await Promise.all(
+      [clarify(), clarify()].map(
+        async (response) => JSON.parse(await readSigned(await response)) as unknown,
+      ),
+    );
+    expect(results).toContainEqual({
+      status: "recorded",
+      orderId,
+      surveyKey: SURVEY,
+      metafield: "written",
+    });
+    expect(results).toContainEqual(expect.objectContaining({ status: "already_recorded" }));
+    expect(await (await post("clarify", "102", { freeText: "replacement" })).json()).toEqual({
+      status: "already_recorded",
+      orderId,
+      surveyKey: SURVEY,
+      metafield: "written",
+    });
+    expect(h.hostPort.metafieldWrites.filter((w) => w.orderId === orderId)).toMatchObject([
+      { key: "attribution_source", value: "podcast" },
+      { key: "series", value: "weekly" },
+    ]);
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      expect(
+        (
+          await client.query(
+            "select selected_option_key,metafield_status,follow_up_option_key,follow_up_text from convert.survey_responses where order_id=$1",
+            [orderId],
+          )
+        ).rows,
+      ).toEqual([
+        {
+          selected_option_key: "podcast",
+          metafield_status: "written",
+          follow_up_option_key: "weekly",
+          follow_up_text: "first episode",
+        },
+      ]);
+    });
+  });
+  it("checks free text policy and scrubs sensitive answers before persistence or delivery", async () => {
+    await post("submit", "103", { selectedOptionKey: "instagram" });
+    expect((await post("clarify", "103", { freeText: "no" })).status).toBe(400);
+    await post("submit", "104", { selectedOptionKey: "podcast" });
+    const before = h.hostPort.metafieldWrites.length;
+    expect(await (await post("clarify", "104", { freeText: "1".repeat(10) })).json()).toMatchObject(
+      { status: "recorded", metafield: "skipped" },
+    );
+    expect(h.hostPort.metafieldWrites).toHaveLength(before);
+    await post("submit", "105", { selectedOptionKey: "other" });
+    expect(await (await post("clarify", "105", { freeText: "local market" })).json()).toMatchObject(
+      { status: "recorded", metafield: "skipped" },
+    );
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      expect(
+        (
+          await client.query(
+            "select follow_up_text from convert.survey_responses where follow_up_metafield_status='skipped' order by order_id",
+          )
+        ).rows,
+      ).toEqual([{ follow_up_text: null }, { follow_up_text: "local market" }]);
+    });
+  });
+
+  it("retries failed follow-up metafield writes and collapses multiline free-text values", async () => {
+    await post("submit", "106", { selectedOptionKey: "podcast" });
+    h.hostPort.failMetafieldWrites("http_error");
+    const first = await post("clarify", "106", { freeText: "Morning\r\nCommute\nShow" });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ status: "recorded", metafield: "failed" });
+
+    h.hostPort.failMetafieldWrites(undefined);
+    const retry = await post("clarify", "106", { freeText: "ignored-on-retry" });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ status: "already_recorded", metafield: "written" });
+    expect(
+      h.hostPort.metafieldWrites.filter(
+        (w) => w.orderId === "gid://shopify/Order/106" && w.key === "series",
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        key: "series",
+        value: "Morning Commute Show",
+      }),
+    ]);
+  });
+});

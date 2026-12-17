@@ -56,7 +56,14 @@ export function canonicalizeProfile(profile: ConvertProfile): ConvertProfile {
         if (order !== 0) return order;
         return compareCodeUnits(a.key, b.key);
       }),
-    surveys: profile.surveys.toSorted((a, b) => compareCodeUnits(a.key, b.key)),
+    // Database defaults make omitted and empty lists equivalent. Preserve legacy digests.
+    surveys: profile.surveys
+      .map(({ followUpQuestions, excludeOrderTags, ...survey }) => ({
+        ...survey,
+        ...(followUpQuestions?.length ? { followUpQuestions } : {}),
+        ...(excludeOrderTags?.length ? { excludeOrderTags } : {}),
+      }))
+      .toSorted((a, b) => compareCodeUnits(a.key, b.key)),
     experiments: profile.experiments.toSorted((a, b) => compareCodeUnits(a.key, b.key)),
     landingPages: profile.landingPages
       .map((page) => ({

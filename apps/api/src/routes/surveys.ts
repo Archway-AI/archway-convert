@@ -1,4 +1,4 @@
-import { scanForSecretsOrPii } from "@archwayai/convert-config";
+import { scanForSecretsOrPii, type ProfileSurvey } from "@archwayai/convert-config";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import {
   createConvertEvent,
@@ -7,6 +7,7 @@ import {
 } from "@archwayai/convert-host";
 import { Hono } from "hono";
 import type pg from "pg";
+import { z } from "zod";
 import { SurveySubmitSchema, zodIssues, type SurveySubmitRequest } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
 import type { SignedEnv } from "../signature.ts";
@@ -18,6 +19,81 @@ export interface SurveyDeps {
 
 export const OTHER_OPTION_KEY = "other";
 
+const SurveyOrderSchema = SurveySubmitSchema.pick({
+  tenantId: true,
+  surveyKey: true,
+  orderId: true,
+});
+type SurveyOrder = z.output<typeof SurveyOrderSchema>;
+const ImpressionSchema = SurveyOrderSchema.extend({
+  surface: z.enum(["thank_you", "order_status"]).default("thank_you"),
+  slot: SurveySubmitSchema.shape.surveyKey.default("thank_you_after_details"),
+});
+const ClarifySchema = SurveyOrderSchema.extend({
+  selectedOptionKey: SurveySubmitSchema.shape.selectedOptionKey.optional(),
+  freeText: SurveySubmitSchema.shape.otherText,
+}).refine((req) => req.selectedOptionKey !== undefined || req.freeText !== undefined);
+type FollowUp = NonNullable<ProfileSurvey["followUpQuestions"]>[number];
+
+function publicQuestion(question: FollowUp | undefined) {
+  if (!question) return undefined;
+  const { parentOptionKey, prompt, options, allowFreeText = true } = question;
+  return { parentOptionKey, prompt, options, allowFreeText };
+}
+
+async function isActive(client: DbClient, tenantId: string) {
+  const tenant = await client.query<{ status: string }>(
+    "select status from convert.tenants where tenant_id = $1",
+    [tenantId],
+  );
+  return tenant.rows[0]?.status === "active";
+}
+
+export async function recordImpression(client: DbClient, req: z.output<typeof ImpressionSchema>) {
+  const result = await client.query<{ recorded: boolean }>(
+    `with question as (
+      select tenant_id, survey_id, key from convert.survey_questions
+      where tenant_id = $1 and key = $2 and enabled
+    ), inserted as (
+      insert into convert.survey_impressions (tenant_id,survey_id,survey_key,order_id,surface,slot)
+      select tenant_id,survey_id,key,$3,$4,$5 from question
+      on conflict (tenant_id,survey_key,order_id) do nothing returning 1
+    )
+    select exists(select 1 from inserted) as recorded from question`,
+    [req.tenantId, req.surveyKey, req.orderId, req.surface, req.slot],
+  );
+  if (!result.rows[0]) return "survey_not_found";
+  return result.rows[0].recorded ? "recorded" : "already_recorded";
+}
+
+export async function recordImpressionsBatch(
+  client: DbClient,
+  tenantId: string,
+  orderId: string,
+  items: ReadonlyArray<{
+    readonly surveyKey: string;
+    readonly slot: string;
+    readonly surface: "thank_you" | "order_status";
+  }>,
+): Promise<void> {
+  if (items.length === 0) return;
+  await client.query(
+    `insert into convert.survey_impressions (tenant_id, survey_id, survey_key, order_id, surface, slot)
+     select q.tenant_id, q.survey_id, q.key, $2, x.surface, x.slot
+     from unnest($3::text[], $4::text[], $5::text[]) as x(survey_key, surface, slot)
+     join convert.survey_questions q
+       on q.tenant_id = $1 and q.key = x.survey_key and q.enabled
+     on conflict (tenant_id, survey_key, order_id) do nothing`,
+    [
+      tenantId,
+      orderId,
+      items.map((item) => item.surveyKey),
+      items.map((item) => item.surface),
+      items.map((item) => item.slot),
+    ],
+  );
+}
+
 /**
  * Metafield delivery state of one stored answer. `pending` is claimed by an in-flight write; `pending_approval` waits
  * on a Commerce approver. Neither is ever re-sent: only `failed` retries.
@@ -25,6 +101,14 @@ export const OTHER_OPTION_KEY = "other";
 type MetafieldStatus = "pending" | "pending_approval" | "written" | "failed";
 
 interface StoredResponse {
+  readonly follow_up_json: FollowUp[] | null;
+  readonly follow_up_option_key: string | null;
+  readonly follow_up_text: string | null;
+  readonly follow_up_submitted_at: Date | null;
+  readonly follow_up_metafield_status: MetafieldStatus | "skipped" | null;
+  readonly follow_up_approval_request_id: string | null;
+  readonly metafield_namespace: string | null;
+  readonly metafield_key: string | null;
   readonly selected_option_key: string;
   readonly metafield_status: MetafieldStatus;
   readonly approval_request_id: string | null;
@@ -42,11 +126,13 @@ type Claim =
   | { readonly kind: "invalid_option" }
   | {
       readonly kind: "settled";
+      readonly followUp?: FollowUp | undefined;
       readonly metafield: MetafieldStatus;
       readonly approvalRequestId: string | null;
     }
   | {
       readonly kind: "write";
+      readonly followUp?: FollowUp | undefined;
       readonly alreadySubmitted: boolean;
       readonly target: MetafieldTarget;
       /** Set only on the first answer for the order: the one that emits `survey_submitted`. */
@@ -74,12 +160,17 @@ function sanitizeOtherText(text: string | undefined): string | null {
 
 async function lockStoredResponse(
   client: DbClient,
-  req: SurveySubmitRequest,
+  req: SurveyOrder,
 ): Promise<StoredResponse | undefined> {
   const res = await client.query<StoredResponse>(
-    `select selected_option_key, metafield_status, approval_request_id
-     from convert.survey_responses where tenant_id = $1 and survey_key = $2 and order_id = $3
-     for update`,
+    `select r.selected_option_key, r.metafield_status, r.approval_request_id,
+            r.follow_up_option_key, r.follow_up_text, r.follow_up_submitted_at,
+            r.follow_up_metafield_status, r.follow_up_approval_request_id,
+            q.follow_up_json, q.metafield_namespace, q.metafield_key
+     from convert.survey_responses r
+     left join convert.survey_questions q on q.tenant_id = r.tenant_id and q.key = r.survey_key
+     where r.tenant_id = $1 and r.survey_key = $2 and r.order_id = $3
+     for update of r`,
     [req.tenantId, req.surveyKey, req.orderId],
   );
   return res.rows[0];
@@ -91,21 +182,21 @@ async function resubmission(
   req: SurveySubmitRequest,
   stored: StoredResponse,
 ): Promise<Claim> {
-  if (stored.metafield_status !== "failed") {
+  const followUp =
+    stored.follow_up_submitted_at === null
+      ? stored.follow_up_json?.find((q) => q.parentOptionKey === stored.selected_option_key)
+      : undefined;
+  if (
+    stored.metafield_status !== "failed" ||
+    !stored.metafield_namespace ||
+    !stored.metafield_key
+  ) {
     return {
       kind: "settled",
+      followUp,
       metafield: stored.metafield_status,
       approvalRequestId: stored.approval_request_id,
     };
-  }
-  const question = await client.query<{ metafield_namespace: string; metafield_key: string }>(
-    `select metafield_namespace, metafield_key from convert.survey_questions
-     where tenant_id = $1 and key = $2`,
-    [req.tenantId, req.surveyKey],
-  );
-  const target = question.rows[0];
-  if (!target) {
-    return { kind: "settled", metafield: "failed", approvalRequestId: null };
   }
   await client.query(
     `update convert.survey_responses set metafield_status = 'pending'
@@ -115,9 +206,10 @@ async function resubmission(
   return {
     kind: "write",
     alreadySubmitted: true,
+    followUp,
     target: {
-      namespace: target.metafield_namespace,
-      key: target.metafield_key,
+      namespace: stored.metafield_namespace,
+      key: stored.metafield_key,
       value: stored.selected_option_key,
     },
   };
@@ -129,11 +221,7 @@ async function resubmission(
  */
 async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Promise<Claim> {
   return withTenantTransaction(deps.pool, req.tenantId, async (client) => {
-    const tenant = await client.query<{ status: string }>(
-      "select status from convert.tenants where tenant_id = $1",
-      [req.tenantId],
-    );
-    if (tenant.rows[0]?.status !== "active") {
+    if (!(await isActive(client, req.tenantId))) {
       return { kind: "tenant_inactive" };
     }
 
@@ -144,12 +232,13 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
 
     const surveyRes = await client.query<{
       survey_id: string;
+      follow_up_json: FollowUp[];
       options_json: Array<{ key: string }>;
       allow_other: boolean;
       metafield_namespace: string;
       metafield_key: string;
     }>(
-      `select survey_id::text, options_json, allow_other, metafield_namespace, metafield_key
+      `select survey_id::text, follow_up_json, options_json, allow_other, metafield_namespace, metafield_key
        from convert.survey_questions where tenant_id = $1 and key = $2 and enabled`,
       [req.tenantId, req.surveyKey],
     );
@@ -189,6 +278,7 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     return {
       kind: "write",
       alreadySubmitted: false,
+      followUp: survey.follow_up_json.find((q) => q.parentOptionKey === req.selectedOptionKey),
       target: {
         namespace: survey.metafield_namespace,
         key: survey.metafield_key,
@@ -241,8 +331,177 @@ function emitSubmitted(deps: SurveyDeps, req: SurveySubmitRequest, otherProvided
   }
 }
 
+type ClarificationClaim =
+  | { kind: "tenant_inactive" | "no_parent_response" | "invalid_option" }
+  | {
+      kind: "already_recorded";
+      metafield: MetafieldStatus | "skipped";
+      approvalRequestId: string | null;
+    }
+  | { kind: "recorded" | "retry"; target: MetafieldTarget | null };
+
+function singleLineMetafieldValue(raw: string | null): string | null {
+  if (raw === null) return null;
+  const collapsed = raw.replace(/[\r\n]+/g, " ").trim();
+  return collapsed.length > 0 ? collapsed : null;
+}
+
+async function claimClarification(
+  deps: SurveyDeps,
+  req: z.output<typeof ClarifySchema>,
+): Promise<ClarificationClaim> {
+  return withTenantTransaction(deps.pool, req.tenantId, async (client) => {
+    if (!(await isActive(client, req.tenantId))) return { kind: "tenant_inactive" };
+    const stored = await lockStoredResponse(client, req);
+    if (!stored) return { kind: "no_parent_response" };
+    const question = stored.follow_up_json?.find(
+      (q) => q.parentOptionKey === stored.selected_option_key,
+    );
+    if (stored.follow_up_submitted_at !== null) {
+      if (
+        stored.follow_up_metafield_status === "failed" &&
+        question?.metafieldKey &&
+        question.metafieldKey !== stored.metafield_key &&
+        stored.metafield_namespace
+      ) {
+        const value = singleLineMetafieldValue(
+          stored.follow_up_option_key ?? stored.follow_up_text,
+        );
+        if (value) {
+          await client.query(
+            `update convert.survey_responses set follow_up_metafield_status = 'pending'
+             where tenant_id = $1 and survey_key = $2 and order_id = $3`,
+            [req.tenantId, req.surveyKey, req.orderId],
+          );
+          return {
+            kind: "retry",
+            target: { namespace: stored.metafield_namespace, key: question.metafieldKey, value },
+          };
+        }
+      }
+      return {
+        kind: "already_recorded",
+        metafield: stored.follow_up_metafield_status ?? "skipped",
+        approvalRequestId: stored.follow_up_approval_request_id,
+      };
+    }
+    if (
+      !question ||
+      (req.freeText !== undefined && question.allowFreeText === false) ||
+      (req.selectedOptionKey !== undefined &&
+        !question.options?.some((option) => option.key === req.selectedOptionKey))
+    ) {
+      return { kind: "invalid_option" };
+    }
+    const text = sanitizeOtherText(req.freeText);
+    const value = singleLineMetafieldValue(req.selectedOptionKey ?? text);
+    const target =
+      question.metafieldKey &&
+      question.metafieldKey !== stored.metafield_key &&
+      stored.metafield_namespace &&
+      value
+        ? { namespace: stored.metafield_namespace, key: question.metafieldKey, value }
+        : null;
+    await client.query(
+      `update convert.survey_responses set follow_up_option_key=$4,follow_up_text=$5,
+       follow_up_submitted_at=now(), follow_up_metafield_status=$6
+       where tenant_id=$1 and survey_key=$2 and order_id=$3`,
+      [
+        req.tenantId,
+        req.surveyKey,
+        req.orderId,
+        req.selectedOptionKey ?? null,
+        text,
+        target ? "pending" : "skipped",
+      ],
+    );
+    return { kind: "recorded", target };
+  });
+}
+
+async function writeMetafield(deps: SurveyDeps, req: SurveyOrder, target: MetafieldTarget) {
+  return deps.hostPort
+    .writeOrderMetafield({
+      tenantId: req.tenantId,
+      orderId: req.orderId,
+      ...target,
+      type: "single_line_text_field",
+    })
+    .catch((): MetafieldWriteOutcome => ({ status: "failed", reason: "network_error" }));
+}
+
 export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
   const app = new Hono<SignedEnv>();
+  app.post("/impression", async (c) => {
+    const body = parseJsonBody(c.var.rawBody);
+    const parsed = ImpressionSchema.safeParse(body.ok ? body.value : undefined);
+    if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
+    const req = parsed.data;
+    const result = await withTenantTransaction(deps.pool, req.tenantId, async (client) => {
+      if (!(await isActive(client, req.tenantId))) return "tenant_inactive";
+      return recordImpression(client, req);
+    });
+    if (result === "tenant_inactive") return c.json({ error: result }, 403);
+    if (result === "survey_not_found") return c.json({ error: result }, 404);
+    return c.json({ status: result }, 200);
+  });
+
+  app.post("/clarify", async (c) => {
+    const body = parseJsonBody(c.var.rawBody);
+    const parsed = ClarifySchema.safeParse(body.ok ? body.value : undefined);
+    if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
+    const req = parsed.data;
+    const { tenantId, orderId, surveyKey } = req;
+    const claim = await claimClarification(deps, req);
+    switch (claim.kind) {
+      case "tenant_inactive":
+        return c.json({ error: claim.kind }, 403);
+      case "no_parent_response":
+        return c.json({ error: claim.kind }, 404);
+      case "invalid_option":
+        return c.json({ error: claim.kind }, 400);
+      case "already_recorded":
+        return c.json(
+          {
+            status: claim.kind,
+            orderId,
+            surveyKey,
+            metafield: claim.metafield,
+            ...(claim.approvalRequestId !== null
+              ? { approvalRequestId: claim.approvalRequestId }
+              : {}),
+          },
+          200,
+        );
+      case "recorded":
+      case "retry": {
+        const status = claim.kind === "retry" ? "already_recorded" : "recorded";
+        if (!claim.target) return c.json({ status, orderId, surveyKey, metafield: "skipped" }, 200);
+        const outcome = await writeMetafield(deps, req, claim.target);
+        const approvalRequestId =
+          outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null;
+        await withTenantTransaction(deps.pool, tenantId, async (client) => {
+          await client.query(
+            `update convert.survey_responses
+             set follow_up_metafield_status=$4, follow_up_approval_request_id=$5
+             where tenant_id=$1 and survey_key=$2 and order_id=$3 and follow_up_metafield_status='pending'`,
+            [tenantId, surveyKey, orderId, outcome.status, approvalRequestId],
+          );
+        }).catch(() => undefined);
+        return c.json(
+          {
+            status,
+            orderId,
+            surveyKey,
+            metafield: outcome.status,
+            ...(approvalRequestId !== null ? { approvalRequestId } : {}),
+          },
+          200,
+        );
+      }
+    }
+  });
+
   app.post("/submit", async (c) => {
     const body = parseJsonBody(c.var.rawBody);
     const parsed = SurveySubmitSchema.safeParse(body.ok ? body.value : undefined);
@@ -270,6 +529,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
             status: "recorded",
             alreadySubmitted: true,
             metafield: claim.metafield,
+            followUp: publicQuestion(claim.followUp),
             ...(claim.approvalRequestId !== null
               ? { approvalRequestId: claim.approvalRequestId }
               : {}),
@@ -280,16 +540,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
         break;
     }
 
-    const outcome = await deps.hostPort
-      .writeOrderMetafield({
-        tenantId: req.tenantId,
-        orderId: req.orderId,
-        namespace: claim.target.namespace,
-        key: claim.target.key,
-        value: claim.target.value,
-        type: "single_line_text_field",
-      })
-      .catch((): MetafieldWriteOutcome => ({ status: "failed", reason: "network_error" }));
+    const outcome = await writeMetafield(deps, req, claim.target);
     await recordOutcome(deps, req, outcome).catch(() => undefined);
 
     if (claim.otherProvided !== undefined) {
@@ -300,6 +551,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
         status: "recorded",
         alreadySubmitted: claim.alreadySubmitted,
         metafield: outcome.status,
+        followUp: publicQuestion(claim.followUp),
         ...(outcome.status === "pending_approval" && outcome.requestId !== undefined
           ? { approvalRequestId: outcome.requestId }
           : {}),

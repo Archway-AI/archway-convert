@@ -8,6 +8,7 @@ import {
   ConvertProvider,
   useConvertContext,
   useCartAddon,
+  useAddon,
   useCrossSell,
   useSubscriptionUpgrade,
   useProgressBar,
@@ -417,4 +418,123 @@ it("preserves stable context and uses the latest callbacks across renders", asyn
   await act(async () => deferred.resolve());
   expect(next.telemetry).not.toHaveBeenCalled();
   expect(latest.telemetry).toHaveBeenCalledOnce();
+});
+
+it("preserves provider pricing and plans gifts from explicit lines without submitting changes", () => {
+  const props = callbacks();
+  const giftConfig = {
+    giftMarkerAttributeKey: "reward",
+    excludedVariantIds: ["wrap"],
+    tiers: [{ thresholdCents: 500, rewardType: "free_gift", giftVariantId: "gift" }],
+  } as const;
+  const gift = {
+    ...line,
+    lineId: "g",
+    variantId: "gift",
+    attributes: [{ key: "reward", value: "true" }],
+  };
+  const wrap = { ...line, lineId: "w", variantId: "wrap" };
+  function Probe() {
+    const legacy = useProgressBar(config);
+    const progress = useProgressBar(giftConfig, [line, wrap]);
+    const dropped = useProgressBar(giftConfig);
+    expect(legacy.remainingCents).toBe(750);
+    expect(progress).toMatchObject({
+      eligibleSubtotalCents: 500,
+      excludedSubtotalCents: 500,
+      freeGiftMutations: [
+        { action: "add", line: { merchandiseId: "gift", attributes: gift.attributes } },
+      ],
+    });
+    expect(dropped).toMatchObject({
+      eligibleSubtotalCents: 0,
+      freeGiftMutations: [{ action: "remove", lineIds: ["g"] }],
+    });
+    return null;
+  }
+  renderToString(
+    <ConvertProvider {...props} cart={{ ...cart, subtotalCents: 250, lines: [gift, wrap] }}>
+      <Probe />
+    </ConvertProvider>,
+  );
+  expect(props.onCartLinesAdd).not.toHaveBeenCalled();
+  expect(props.onCartLinesRemove).not.toHaveBeenCalled();
+});
+
+it("offers paired add-ons only with their anchor and exposes orphan plans on removal", async () => {
+  const props = callbacks();
+  const paired = { ...addon, requiredProductIds: ["p"] };
+  const wrap = { ...line, lineId: "w", variantId: "wrap", productId: "wrap" };
+  const other = { ...line, productId: "other" };
+  let state: ReturnType<typeof useAddon>;
+  function Probe() {
+    state = useAddon(paired);
+    const onlyAddons = useCartAddon(addon, [wrap, other], ["wrap", "v"]);
+    expect(onlyAddons.eligible).toBe(false);
+    return <AddonToggle config={paired} label="Wrap" />;
+  }
+  function show(lines: typeof cart.lines) {
+    act(() =>
+      root.render(
+        <ConvertProvider {...props} cart={{ ...cart, lines }}>
+          <Probe />
+        </ConvertProvider>,
+      ),
+    );
+  }
+  show([other]);
+  expect(container.querySelector("button")).toBeNull();
+  expect(await state!.toggle()).toBe(false);
+  expect(props.onCartLinesAdd).not.toHaveBeenCalled();
+  show([line]);
+  expect(container.textContent).toBe("Wrap");
+  expect(state!).toMatchObject({ eligible: true, orphanRemoval: null });
+  show([other, wrap]);
+  expect(state!).toMatchObject({
+    eligible: false,
+    orphanRemoval: { action: "remove", lineIds: ["w"] },
+  });
+  expect(props.onCartLinesRemove).not.toHaveBeenCalled();
+});
+
+it("keeps gift thresholds on the same pricing basis before and after a gift arrives", () => {
+  const props = callbacks();
+  const rules = {
+    tiers: [{ thresholdCents: 500, rewardType: "free_gift", giftVariantId: "gift" }],
+  } as const;
+  const gift = {
+    ...line,
+    variantId: "gift",
+    lineId: "g",
+    attributes: [{ key: "_archway_convert_gift", value: "true" }],
+  };
+  function Probe() {
+    return useProgressBar(rules)
+      .freeGiftMutations.map((mutation) => mutation.action)
+      .join();
+  }
+  for (const [lines, expected] of [
+    [[line], "add"],
+    [[line, gift], ""],
+  ] as const) {
+    act(() =>
+      root.render(
+        <ConvertProvider {...props} cart={{ ...cart, lines, subtotalCents: 400 }}>
+          <Probe />
+        </ConvertProvider>,
+      ),
+    );
+    expect(container.textContent).toBe(expected);
+  }
+});
+
+it("ignores sibling add-ons when displaying the toggle", () => {
+  act(() =>
+    root.render(
+      <ConvertProvider {...callbacks()}>
+        <AddonToggle config={addon} label="Wrap" allAddonVariantIds={["v", "wrap"]} />
+      </ConvertProvider>,
+    ),
+  );
+  expect(container.querySelector("button")).toBeNull();
 });

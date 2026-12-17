@@ -1,0 +1,47 @@
+query CartLinesDiscountsGenerateRun($tags: [String!]! = [], $collectionIds: [ID!]! = []) {
+  cart {
+    cost {
+      subtotalAmount {
+        amount
+        currencyCode
+      }
+    }
+    lines {
+      id
+      quantity
+      cost {
+        amountPerQuantity {
+          amount
+          currencyCode
+        }
+        totalAmount {
+          amount
+          currencyCode
+        }
+      }
+      merchandise {
+        __typename
+        ... on ProductVariant {
+          id
+          product {
+            id
+            hasTags(tags: $tags) {
+              tag
+              hasTag
+            }
+            inCollections(ids: $collectionIds) {
+              collectionId
+              isMember
+            }
+          }
+        }
+      }
+    }
+  }
+  discount {
+    discountClasses
+    metafield(namespace: "$app:convert", key: "function-configuration") {
+      jsonValue
+    }
+  }
+}

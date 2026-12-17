@@ -1,0 +1,174 @@
+import type { CheckoutClient } from "./client.ts";
+import type {
+  Attribute,
+  CheckoutBlock,
+  Clarification,
+  FollowUp,
+  RenderRequest,
+  Surface,
+  SurveyAnswer,
+} from "./contract.ts";
+
+export type CartChange =
+  | { type: "addCartLine"; merchandiseId: string; quantity: 1; attributes: Attribute[] }
+  | { type: "updateCartLine"; id: string; merchandiseId: string; attributes: Attribute[] };
+export interface MountOptions {
+  client: CheckoutClient;
+  request: RenderRequest;
+  applyCartLinesChange?: (change: CartChange) => Promise<{ type: "success" | "error" }>;
+}
+type SurveyCard = Extract<CheckoutBlock, { type: "survey_card" }>;
+export type BlockView =
+  | Exclude<CheckoutBlock, { type: "control_holdout" }>
+  | { type: "clarification"; blockKey: string; surveyKey: string; followUp: FollowUp }
+  | { type: "pending"; blockKey: string };
+export type CheckoutView = { kind: "empty" } | { kind: "blocks"; blocks: readonly BlockView[] };
+
+// One client per checkout session. Remounts share impressions without retaining old sessions.
+const impressions = new WeakMap<CheckoutClient, Set<string>>();
+function orderKey(orderId: string) {
+  return orderId.replace(/^gid:\/\/shopify\/Order\//, "");
+}
+async function beacon(send: () => Promise<unknown>) {
+  try {
+    await send();
+  } catch {
+    /* Analytics must never interrupt checkout. */
+  }
+}
+
+export async function mountCheckoutBlocks(surface: Surface, options: MountOptions) {
+  const { client, request, applyCartLinesChange } = options;
+  const { tenantId, slot, orderId, cartToken } = request;
+  const blocks = new Map<string, BlockView>();
+  function mountSurvey(block: SurveyCard) {
+    if (!orderId || surface === "checkout") return;
+    blocks.set(block.blockKey, block);
+    const seen = impressions.get(client) ?? new Set<string>();
+    const { surveyKey } = block;
+    const id = JSON.stringify([tenantId.toLowerCase(), surveyKey, orderKey(orderId)]);
+    if (seen.has(id)) return;
+    seen.add(id);
+    impressions.set(client, seen);
+    void beacon(() =>
+      client.recordSurveyImpression({ tenantId, surveyKey, orderId, surface, slot }),
+    );
+  }
+
+  try {
+    const response = await client.renderBlock(request);
+    if (
+      response.contract === "CHECKOUTBLOCKS1" &&
+      response.tenantId === tenantId.toLowerCase() &&
+      response.slot === slot &&
+      response.failOpen === false
+    ) {
+      for (const block of response.blocks) {
+        switch (block.type) {
+          case "control_holdout":
+            // The render endpoint commits both arms' exposures, including the holdout.
+            break;
+          case "callout_banner":
+            blocks.set(block.blockKey, block);
+            break;
+          case "upsell_offer":
+            if (block.offers.length) blocks.set(block.blockKey, block);
+            break;
+          case "survey_card":
+            mountSurvey(block);
+            break;
+        }
+      }
+    }
+  } catch {
+    blocks.clear();
+  }
+
+  // Replace the actionable state before awaiting I/O to prevent repeat clicks.
+  async function run(blockKey: string, action: () => Promise<BlockView | void>) {
+    const pending = { type: "pending", blockKey } as const;
+    blocks.set(blockKey, pending);
+    try {
+      const next = await action();
+      if (next && blocks.get(blockKey) === pending) blocks.set(blockKey, next);
+    } catch {
+      /* A failed action removes just this block. */
+    } finally {
+      if (blocks.get(blockKey) === pending) blocks.delete(blockKey);
+    }
+  }
+  return {
+    get view(): CheckoutView {
+      return blocks.size ? { kind: "blocks", blocks: [...blocks.values()] } : { kind: "empty" };
+    },
+    close(blockKey: string) {
+      blocks.delete(blockKey);
+    },
+    async accept(blockKey: string, variantId: string) {
+      const block = blocks.get(blockKey);
+      if (block?.type !== "upsell_offer" || !applyCartLinesChange) return;
+      const offer = block.offers.find((item) => item.variantId === variantId);
+      if (!offer) return;
+      await run(blockKey, async () => {
+        const from = offer.upgradeFromVariantId;
+        const original = from
+          ? request.cartLines.find((line) => line.variantId === from)
+          : undefined;
+        if (from && !original) return;
+        // Updating a cart line replaces its attributes. Keep unrelated customizations.
+        const merged = new Map(
+          original?.attributes?.map((attribute) => [attribute.key, attribute]),
+        );
+        for (const attribute of offer.customAttributes) merged.set(attribute.key, attribute);
+        const attributes = [...merged.values()];
+        const result = await applyCartLinesChange(
+          original
+            ? { type: "updateCartLine", id: original.lineId, merchandiseId: variantId, attributes }
+            : { type: "addCartLine", merchandiseId: variantId, quantity: 1, attributes },
+        );
+        if (result.type === "success") {
+          void beacon(() =>
+            client.trackEvent({
+              tenantId,
+              cartToken,
+              slot,
+              surface,
+              blockKey,
+              event: "accept",
+              variantId,
+            }),
+          );
+        }
+      });
+    },
+    async submit(blockKey: string, answer: SurveyAnswer) {
+      const block = blocks.get(blockKey);
+      if (block?.type !== "survey_card" || !orderId) return;
+      const { surveyKey } = block;
+      await run(blockKey, async () => {
+        const response = await client.submitSurvey({ ...answer, tenantId, surveyKey, orderId });
+        if (
+          response.status === "recorded" &&
+          response.surveyKey === surveyKey &&
+          orderKey(response.orderId) === orderKey(orderId) &&
+          response.followUp
+        ) {
+          return { type: "clarification", blockKey, surveyKey, followUp: response.followUp };
+        }
+      });
+    },
+    async clarify(blockKey: string, answer: Clarification) {
+      const block = blocks.get(blockKey);
+      if (block?.type !== "clarification" || !orderId) return;
+      await run(blockKey, async () => {
+        await client.clarifySurvey({ ...answer, tenantId, surveyKey: block.surveyKey, orderId });
+      });
+    },
+  };
+}
+
+export type CheckoutController = Awaited<ReturnType<typeof mountCheckoutBlocks>>;
+export const mountCheckout = (options: MountOptions) => mountCheckoutBlocks("checkout", options);
+export const mountThankYou = (options: MountOptions) => mountCheckoutBlocks("thank_you", options);
+export const mountOrderStatus = (options: MountOptions) =>
+  mountCheckoutBlocks("order_status", options);

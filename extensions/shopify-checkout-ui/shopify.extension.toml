@@ -1,0 +1,38 @@
+api_version = "2026-10"
+
+[[extensions]]
+name = "Convert checkout blocks"
+handle = "convert-checkout-blocks"
+type = "ui_extension"
+
+[[extensions.targeting]]
+target = "purchase.checkout.block.render"
+module = "./src/checkout.ts"
+
+[[extensions.targeting]]
+target = "purchase.checkout.thank-you.block.render"
+module = "./src/thank-you.ts"
+
+[[extensions.targeting]]
+target = "purchase.order-status.block.render"
+module = "./src/order-status.ts"
+
+[extensions.capabilities]
+network_access = true
+api_access = true
+
+[extensions.settings]
+[[extensions.settings.fields]]
+key = "api_base_url"
+type = "single_line_text_field"
+name = "API base URL"
+
+[[extensions.settings.fields]]
+key = "tenant_id"
+type = "single_line_text_field"
+name = "Tenant ID"
+
+[[extensions.settings.fields]]
+key = "slot"
+type = "single_line_text_field"
+name = "Block slot"

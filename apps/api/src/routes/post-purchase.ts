@@ -1,0 +1,255 @@
+import { type ProfileBlock } from "@archwayai/convert-config";
+import { withTenantTransaction } from "@archwayai/convert-db";
+import {
+  evaluateRuleset,
+  type CopurchaseEdge,
+  type EvaluationContext,
+  type Ruleset,
+} from "@archwayai/convert-rules-engine";
+import { Hono } from "hono";
+import { z } from "zod";
+import {
+  OfferSchema,
+  ShopifyTokenError,
+  evaluatePostPurchaseStep,
+  signShopifyChangesetJwt,
+  verifyOffer,
+  verifyShopifyPostPurchaseToken,
+} from "@archwayai/convert-post-purchase";
+import type { ApiDeps } from "../app.ts";
+import { EvaluationContextSchema, KeySchema, OrderIdSchema, TenantIdSchema } from "../contract.ts";
+import { parseJsonBody } from "../json.ts";
+import type { SignedEnv } from "../signature.ts";
+
+const PurchaseSchema = z.strictObject({
+  tenantId: TenantIdSchema,
+  referenceId: z
+    .string()
+    .min(1)
+    .max(256)
+    .regex(/^[^\s\0]+$/),
+  orderId: OrderIdSchema.optional(),
+  funnelKey: KeySchema.optional(),
+});
+type Purchase = z.output<typeof PurchaseSchema>;
+const StepSchema = PurchaseSchema.extend({
+  context: EvaluationContextSchema,
+  paymentSucceeded: z.boolean().default(true),
+  stepStartedAt: z.int().nonnegative().optional(),
+  stepKey: KeySchema.optional(),
+  stepHistory: z.array(KeySchema).max(5).optional(),
+  acceptedVariantIds: z.array(z.string().min(1).max(256)).max(5).optional(),
+});
+const ChangesetSchema = PurchaseSchema.extend({
+  offer: OfferSchema,
+  shopifyToken: z.string().min(1).optional(),
+});
+
+async function loadFunnel(
+  deps: ApiDeps,
+  purchase: Purchase,
+  includeRules: boolean,
+  cartProductIds: readonly string[] = [],
+) {
+  const { tenantId, funnelKey, orderId, referenceId } = purchase;
+  const uniqueProductIds = [...new Set(cartProductIds)];
+  return withTenantTransaction(
+    deps.pool,
+    tenantId,
+    async (client) => {
+      const res = await client.query<{
+        funnel: ProfileBlock | null;
+        rulesets: Ruleset[];
+        edges: CopurchaseEdge[];
+      }>(
+        `with picked as (
+           select b.config_json
+           from convert.blocks b
+           join convert.tenants t using (tenant_id)
+           where tenant_id = $1 and t.status = 'active' and b.enabled and b.surface = 'post_purchase'
+             and b.block_type = 'post_purchase_funnel' and b.slot = 'purchase.checkout.post-purchase.render'
+             and ($2::text is null or b.key = $2)
+           order by b.display_order, b.key
+           limit 1
+         ),
+         rs_keys as (
+           select distinct step->>'rulesetKey' as key
+           from picked, jsonb_array_elements(picked.config_json->'steps') step
+           where $3::boolean and step ? 'rulesetKey' and step->>'rulesetKey' is not null
+         ),
+         rsets as (
+           select definition_json
+           from convert.rulesets
+           where tenant_id = $1 and enabled and key in (select key from rs_keys)
+         ),
+         ed as (
+           select source_product_id as "sourceProductId",
+                  target_product_id as "targetProductId",
+                  target_variant_id as "targetVariantId",
+                  cooccurrence_count as "cooccurrenceCount",
+                  support, confidence, lift
+           from convert.copurchase_edges
+           where tenant_id = $1
+             and exists (select 1 from rs_keys)
+             and cardinality($4::text[]) > 0
+             and source_product_id = any($4::text[])
+           order by confidence desc, cooccurrence_count desc, target_variant_id asc
+           limit 200
+         )
+         select
+           (select config_json from picked limit 1) as funnel,
+           coalesce((select jsonb_agg(definition_json) from rsets), '[]'::jsonb) as rulesets,
+           coalesce((select jsonb_agg(to_jsonb(ed) order by confidence desc, "cooccurrenceCount" desc, "targetVariantId" asc) from ed), '[]'::jsonb) as edges`,
+        [tenantId, funnelKey ?? null, includeRules, uniqueProductIds],
+      );
+      const row = res.rows[0];
+      const funnel = row?.funnel;
+      if (!row || funnel?.blockType !== "post_purchase_funnel") return null;
+      // Bind the Shopify purchase reference as well as the optional host order to the offer HMAC.
+      return {
+        tenantId,
+        orderId: JSON.stringify([referenceId, orderId ?? null]),
+        funnel,
+        rulesets: row.rulesets,
+        edges: row.edges,
+        signingKey: (deps.postPurchaseSigningKey ?? deps.subjectHashKey).reveal(),
+      };
+    },
+    { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
+  );
+}
+
+/** Resolves authoritative host catalog prices & availability; never trusts caller-supplied prices/edges. */
+async function trustedPostPurchaseContext(
+  deps: ApiDeps,
+  tenantId: string,
+  funnel: Extract<ProfileBlock, { blockType: "post_purchase_funnel" }>,
+  rulesets: readonly Ruleset[],
+  edges: readonly CopurchaseEdge[],
+  rawContext: z.output<typeof EvaluationContextSchema>,
+  requestedStepKey?: string,
+): Promise<EvaluationContext> {
+  const baseContext: EvaluationContext = {
+    cart: rawContext.cart,
+    ...(rawContext.customer !== undefined ? { customer: rawContext.customer } : {}),
+    ...(rawContext.countryCode !== undefined ? { countryCode: rawContext.countryCode } : {}),
+    ...(rawContext.utm !== undefined ? { utm: rawContext.utm } : {}),
+    copurchaseEdges: edges,
+  };
+  const stepKey = requestedStepKey ?? funnel.steps[0]?.stepKey;
+  const activeStep = funnel.steps.find((s) => s.stepKey === stepKey);
+  const candidateIds = new Set<string>();
+  if (activeStep?.variantId) candidateIds.add(activeStep.variantId);
+  if (activeStep?.rulesetKey) {
+    const ruleset = rulesets.find((r) => r.id === activeStep.rulesetKey);
+    if (ruleset) {
+      for (const candidate of evaluateRuleset(ruleset, baseContext).candidates.slice(0, 12)) {
+        candidateIds.add(candidate.variantId);
+      }
+    }
+  }
+  const variantIds = [...candidateIds];
+  if (variantIds.length === 0) return { ...baseContext, catalog: [] };
+  const resolved = await deps.hostPort.resolveCatalogVariants({ tenantId, variantIds });
+  return {
+    ...baseContext,
+    catalog: resolved.map((v) => ({
+      productId: v.productId,
+      variantId: v.variantId,
+      priceCents: v.priceCents,
+      collectionIds: [],
+      available: v.available,
+    })),
+  };
+}
+
+export function postPurchaseRoutes(deps: ApiDeps) {
+  const app = new Hono<SignedEnv>();
+  const now = () => deps.now?.().getTime() ?? Date.now();
+  app.post("/offer", async (c) => {
+    const body = parseJsonBody(c.var.rawBody);
+    const parsed = StepSchema.safeParse(body.ok ? body.value : null);
+    if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
+    const request = parsed.data;
+    const scope = await loadFunnel(
+      deps,
+      request,
+      true,
+      request.context.cart.lines.map((line) => line.productId),
+    );
+    if (!scope) return c.json({ decision: "complete", redirectTo: "/orders/thanks" });
+    const nowMs = now();
+    const trustedContext = await trustedPostPurchaseContext(
+      deps,
+      scope.tenantId,
+      scope.funnel,
+      scope.rulesets,
+      scope.edges,
+      request.context,
+      request.stepKey,
+    );
+    const result = evaluatePostPurchaseStep(
+      {
+        ...request,
+        ...scope,
+        context: trustedContext,
+        stepStartedAt: request.stepStartedAt ?? nowMs,
+      },
+      nowMs,
+    );
+    if (result.status !== "offered")
+      return c.json({ decision: "complete", redirectTo: result.redirect });
+    const step = scope.funnel.steps.find(
+      (candidate) => candidate.stepKey === result.offer.stepKey,
+    )!;
+    return c.json({
+      decision: "show",
+      offer: result.offer,
+      heading: step.heading,
+      body: step.subheading ?? "",
+      acceptLabel: "Add to order",
+      declineLabel: "No thanks",
+      timerSeconds: Math.ceil((result.offer.expiresAt - nowMs) / 1000),
+      ...(step.acceptNextStepKey !== undefined
+        ? { acceptNextStepKey: step.acceptNextStepKey }
+        : {}),
+      ...(step.declineNextStepKey !== undefined
+        ? { declineNextStepKey: step.declineNextStepKey }
+        : {}),
+    });
+  });
+  app.post("/sign-changeset", async (c) => {
+    const body = parseJsonBody(c.var.rawBody);
+    const parsed = ChangesetSchema.safeParse(body.ok ? body.value : null);
+    if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
+    const apiKey = deps.shopifyApiKey;
+    const appSecret = deps.shopifyAppSecret?.reveal();
+    if (!apiKey || !appSecret) return c.json({ error: "shopify_not_configured" }, 503);
+    const { referenceId, offer, shopifyToken } = parsed.data;
+    const scope = await loadFunnel(deps, parsed.data, false);
+    const nowMs = now();
+    if (!scope || !verifyOffer(scope, offer, nowMs)) return c.json({ error: "invalid_offer" }, 403);
+    if (shopifyToken !== undefined) {
+      try {
+        verifyShopifyPostPurchaseToken(shopifyToken, appSecret, {
+          expectedReferenceId: referenceId,
+          nowMs,
+        });
+      } catch (error) {
+        if (error instanceof ShopifyTokenError)
+          return c.json({ error: "invalid_shopify_token" }, 401);
+        throw error;
+      }
+    }
+    try {
+      const title = scope.funnel.steps.find((step) => step.stepKey === offer.stepKey)!.heading;
+      return c.json(
+        signShopifyChangesetJwt({ apiKey, appSecret, referenceId, offer, title, nowMs }),
+      );
+    } catch (error) {
+      if (error instanceof ShopifyTokenError) return c.json({ error: "invalid_offer" }, 400);
+      throw error;
+    }
+  });
+  return app;
+}

@@ -1008,6 +1008,24 @@
                 "type": "string",
                 "const": "smart_cart_progress_bar"
               },
+              "excludedVariantIds": {
+                "maxItems": 200,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "excludedTags": {
+                "maxItems": 200,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
               "currencyCode": {
                 "type": "string",
                 "pattern": "^[A-Z]{3}$"
@@ -1191,6 +1209,36 @@
               "blockType": {
                 "type": "string",
                 "const": "smart_cart_addon"
+              },
+              "requiredProductIds": {
+                "maxItems": 200,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "requiredVariantIds": {
+                "maxItems": 200,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "requiredTags": {
+                "maxItems": 200,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "autoRemoveOrphan": {
+                "type": "boolean"
               },
               "heading": {
                 "type": "string",
@@ -1404,6 +1452,70 @@
               "required": [
                 "key",
                 "label"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "excludeOrderTags": {
+            "maxItems": 50,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "followUpQuestions": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "parentOptionKey": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,127}$"
+                },
+                "prompt": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "options": {
+                  "maxItems": 20,
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9][a-z0-9_-]{0,127}$"
+                      },
+                      "label": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 80
+                      }
+                    },
+                    "required": [
+                      "key",
+                      "label"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "allowFreeText": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "metafieldKey": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "parentOptionKey",
+                "prompt"
               ],
               "additionalProperties": false
             }

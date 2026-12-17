@@ -8,23 +8,39 @@ export {
 export { createApp, type ApiDeps } from "./app.ts";
 export {
   CHECKOUT_BLOCKS_CONTRACT,
+  CheckoutBlockEventSchema,
   CheckoutBlockSchema,
   CheckoutBlocksResponseSchema,
+  CommerceCartLineSchema,
+  CommerceRenderRequestSchema,
   MAX_RENDER_BUDGET_MS,
   MAX_UPSELL_OFFERS,
+  parseDecimalMoneyToMinorUnits,
   RenderRequestSchema,
   SurveySubmitSchema,
   type CheckoutBlock,
+  type CheckoutBlockEventRequest,
   type CheckoutBlocksResponse,
+  type CommerceContentBlock,
+  type CommerceExperimentMetadata,
+  type CommerceRenderRequest,
   type ExperimentTag,
   type RenderRequest,
   type SurveySubmitRequest,
   type UpsellOffer,
 } from "./contract.ts";
-export { RenderLatch, renderCheckoutBlocks, type RenderDeps } from "./routes/checkout-blocks.ts";
+export {
+  RenderLatch,
+  renderCheckoutBlocks,
+  selectCommerceContentBlock,
+  type RenderDeps,
+} from "./routes/checkout-blocks.ts";
 export { serveApi, type RunningServer } from "./server.ts";
 export {
+  CLIENT_ID_HEADER,
+  commerceSignedRequests,
   MIN_SECRET_BYTES,
+  ORG_ID_HEADER,
   providerSecretsFromMap,
   signedRequests,
   signPayload,
@@ -32,8 +48,12 @@ export {
   TENANT_HEADER,
   TIMESTAMP_HEADER,
   verifySignature,
+  type CommerceSignedOptions,
+  type CommerceTenantLookup,
+  type CommerceTenantResolver,
   type ProviderSecretResolver,
   type ProviderSecrets,
+  type ResolvedCommerceTenant,
   type SignatureCheck,
   type SignatureFailure,
 } from "./signature.ts";

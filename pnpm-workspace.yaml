@@ -1,6 +1,7 @@
 packages:
   - packages/*
   - apps/*
+  - extensions/*
 
 # No dependency needs an install script, so none may run one.
 onlyBuiltDependencies: []

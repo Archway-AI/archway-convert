@@ -1,0 +1,16 @@
+api_version = "2026-10"
+
+[[extensions]]
+name = "Post-purchase offers"
+handle = "convert-post-purchase"
+type = "checkout_post_purchase"
+
+[[extensions.targeting]]
+target = "purchase.checkout.post-purchase.should-render"
+module = "./src/index.ts"
+export = "handleShouldRender"
+
+[[extensions.targeting]]
+target = "purchase.checkout.post-purchase.render"
+module = "./src/index.ts"
+export = "createPostPurchaseController"

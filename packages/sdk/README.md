@@ -48,6 +48,27 @@ Set `config.currencyCode` on the progress bar to guard against a cart in a
 different currency. A mismatch sets `currencyMismatch` and disables rewards.
 Use `aria-valuetext` to describe the remaining amount in the cart's currency.
 
+Use `useProgressBar(config, cartLines)` to calculate progress from unit prices
+and quantities. The hook uses provider lines by default. Gift tiers, exclusions
+and explicit lines use line pricing, so pass prices that reflect the discounts
+you want to count. Existing bars without those options retain the provider
+subtotal unless a priced gift is excluded. Set `excludedVariantIds` or
+`excludedTags` for exact, case-sensitive exclusions. Only the marker
+`_archway_convert_gift=true` identifies a managed gift. Override its key with
+`giftMarkerAttributeKey`. An unmarked purchase of the same variant still counts.
+
+Apply `freeGiftMutations` through your cart API and refresh the cart before
+replanning. Preserve the marker on additions and use the cart API's quantity
+update for `update_quantity`. Hooks never submit these plans during render.
+
+`useAddon(config, cartLines, allAddonVariantIds)` is also available as
+`useCartAddon`. Pass all add-on variant IDs to the hook or to `AddonToggle`
+so add-ons cannot qualify each other. One regular line must match a value in
+each supplied list of `requiredProductIds`, `requiredVariantIds` and
+`requiredTags`. The hook returns `eligible` and `orphanRemoval`. For a single
+removal across multiple add-ons, apply `planOrphanAddonRemovals(addons, lines)`.
+Set `autoRemoveOrphan: false` to keep an add-on after its anchor leaves.
+
 For subscriptions, supply eligible plans from your subscriptions integration.
 When a line already has a discounted price, supply its undiscounted
 `oneTimePriceCents` for comparison. The toggle picks the first eligible plan

@@ -100,6 +100,12 @@ export interface HostKitPortDeps {
   readonly analytics: (event: ArchwayEventV1) => Promise<void>;
   /** Defaults to host-kit's `adminGraphql`. Injectable so tests never reach a live host. */
   readonly admin?: AdminGraphql | undefined;
+  /** Short-TTL per-variant catalog cache in ms (default 30_000; set 0 to disable). */
+  readonly catalogCacheTtlMs?: number | undefined;
+  /** Maximum cached `(tenantId, variantId)` catalog entries (default 2048). */
+  readonly catalogCacheMaxEntries?: number | undefined;
+  /** Clock override for deterministic TTL testing. */
+  readonly now?: (() => number) | undefined;
 }
 
 const METAFIELDS_SET = `mutation ConvertOrderMetafield($metafields: [MetafieldsSetInput!]!) {
@@ -200,6 +206,38 @@ function parseVariantNode(node: unknown, currencyCode: string): CatalogVariant |
 /** The production port: every host call goes through host-kit's adapter, fetch router, and token custody. */
 export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
   const admin = deps.admin ?? adminGraphql;
+  const catalogTtlMs = Math.max(0, deps.catalogCacheTtlMs ?? 30_000);
+  const catalogMaxEntries = Math.max(1, deps.catalogCacheMaxEntries ?? 2048);
+  const now = deps.now ?? Date.now;
+  // Bounded LRU cache (`Map` insertion order) keyed by `${tenantId}\0${variantId}`; null caches a known-missing variant.
+  const catalogCache = new Map<string, { value: CatalogVariant | null; expiresAt: number }>();
+  const catalogInFlight = new Map<string, Promise<Map<string, CatalogVariant | null>>>();
+
+  function cacheGet(
+    key: string,
+    currentMs: number,
+  ): { hit: true; value: CatalogVariant | null } | { hit: false } {
+    const entry = catalogCache.get(key);
+    if (!entry) return { hit: false };
+    if (entry.expiresAt <= currentMs) {
+      catalogCache.delete(key);
+      return { hit: false };
+    }
+    // Refresh LRU recency.
+    catalogCache.delete(key);
+    catalogCache.set(key, entry);
+    return { hit: true, value: entry.value };
+  }
+
+  function cacheSet(key: string, value: CatalogVariant | null, expiresAt: number): void {
+    if (catalogCache.has(key)) {
+      catalogCache.delete(key);
+    } else if (catalogCache.size >= catalogMaxEntries) {
+      const oldest = catalogCache.keys().next().value;
+      if (oldest !== undefined) catalogCache.delete(oldest);
+    }
+    catalogCache.set(key, { value, expiresAt });
+  }
 
   type Call = Awaited<ReturnType<AdminGraphql>>;
   const call = async (
@@ -217,6 +255,36 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
     }
     return admin(grant.host, grant.shop, token.accessToken, query, variables);
   };
+
+  async function fetchVariantsUncached(
+    tenantId: string,
+    ids: readonly string[],
+  ): Promise<Map<string, CatalogVariant | null>> {
+    const res = await call(tenantId, RESOLVE_VARIANTS, { ids: [...ids] });
+    if (typeof res === "string") {
+      throw new HostPortError(res);
+    }
+    if (!res.ok) {
+      throw new HostPortError(adminFailure(res.error));
+    }
+    const data = asRecord(res.value.data);
+    const currency = asRecord(data?.["shop"])?.["currencyCode"];
+    const nodes = data?.["nodes"];
+    if (typeof currency !== "string" || !Array.isArray(nodes)) {
+      throw new HostPortError("graphql_error");
+    }
+    const resolved = new Map<string, CatalogVariant | null>();
+    for (const id of ids) {
+      resolved.set(id, null);
+    }
+    for (const node of nodes) {
+      const variant = parseVariantNode(node, currency);
+      if (variant) {
+        resolved.set(variant.variantId, variant);
+      }
+    }
+    return resolved;
+  }
 
   return {
     async writeOrderMetafield(input) {
@@ -259,26 +327,67 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
       if (input.signal?.aborted) {
         throw new HostPortError("aborted");
       }
-      const res = await abortable(
-        call(input.tenantId, RESOLVE_VARIANTS, { ids: [...input.variantIds] }),
-        input.signal,
-      );
-      if (typeof res === "string") {
-        throw new HostPortError(res);
+      if (catalogTtlMs === 0) {
+        const fetched = await abortable(
+          fetchVariantsUncached(input.tenantId, input.variantIds),
+          input.signal,
+        );
+        const out: CatalogVariant[] = [];
+        for (const id of input.variantIds) {
+          const variant = fetched.get(id);
+          if (variant) out.push(variant);
+        }
+        return out;
       }
-      if (!res.ok) {
-        throw new HostPortError(adminFailure(res.error));
+
+      const currentMs = now();
+      const found = new Map<string, CatalogVariant | null>();
+      const missing: string[] = [];
+      const seenMissing = new Set<string>();
+      for (const id of input.variantIds) {
+        const cached = cacheGet(`${input.tenantId}\0${id}`, currentMs);
+        if (cached.hit) {
+          found.set(id, cached.value);
+        } else if (!seenMissing.has(id)) {
+          seenMissing.add(id);
+          missing.push(id);
+        }
       }
-      const data = asRecord(res.value.data);
-      const currency = asRecord(data?.["shop"])?.["currencyCode"];
-      const nodes = data?.["nodes"];
-      if (typeof currency !== "string" || !Array.isArray(nodes)) {
-        throw new HostPortError("graphql_error");
+
+      if (missing.length > 0) {
+        const flightKey = `${input.tenantId}\0${[...missing].toSorted().join("\0")}`;
+        let pending = catalogInFlight.get(flightKey);
+        if (!pending) {
+          pending = fetchVariantsUncached(input.tenantId, missing).then((resolved) => {
+            const expiresAt = now() + catalogTtlMs;
+            for (const [id, variant] of resolved) {
+              cacheSet(`${input.tenantId}\0${id}`, variant, expiresAt);
+            }
+            return resolved;
+          });
+          catalogInFlight.set(flightKey, pending);
+          const cleanup = (): void => {
+            if (catalogInFlight.get(flightKey) === pending) {
+              catalogInFlight.delete(flightKey);
+            }
+          };
+          pending.then(cleanup, cleanup);
+        }
+        const fetched = await abortable(pending, input.signal);
+        for (const [id, variant] of fetched) {
+          found.set(id, variant);
+        }
       }
-      return nodes.flatMap((node) => {
-        const variant = parseVariantNode(node, currency);
-        return variant ? [variant] : [];
-      });
+
+      const out: CatalogVariant[] = [];
+      const emitted = new Set<string>();
+      for (const id of input.variantIds) {
+        if (emitted.has(id)) continue;
+        emitted.add(id);
+        const variant = found.get(id);
+        if (variant) out.push(variant);
+      }
+      return out;
     },
 
     async emitAnalyticsEvent(event) {

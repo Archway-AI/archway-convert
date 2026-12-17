@@ -14,7 +14,9 @@ import {
   buildCrossSellLine,
   buildSubscriptionSwitchMutation,
   computeProgressBarState,
-  resolveAddonState,
+  computeProgressBarStateFromCart,
+  planFreeGiftMutations,
+  resolveAddonAvailability,
   resolveCrossSellOffers,
   resolveSubscriptionOption,
   createTelemetryEmitter,
@@ -106,9 +108,27 @@ function useMutation<T>(key: string) {
   const { pending, error = null } = states.get(key) ?? {};
   return { pending, loading: pending !== undefined, error, clearError, run };
 }
-export function useProgressBar(config: ProgressBarConfig) {
+export function useProgressBar(config: ProgressBarConfig, cartLines?: readonly CartLine[]) {
   const { cart } = useConvertContext();
-  return computeProgressBarState(config, cart.subtotalCents, cart.currencyCode);
+  const lines = cartLines ?? cart.lines;
+  const totals = computeProgressBarStateFromCart(config, lines, cart.currencyCode);
+  // Keep gift thresholds on line pricing across adds and removals.
+  const useProviderSubtotal =
+    cartLines === undefined &&
+    !config.tiers.some((tier) => tier.rewardType === "free_gift") &&
+    !config.excludedVariantIds?.length &&
+    !config.excludedTags?.length &&
+    config.giftMarkerAttributeKey === undefined &&
+    totals.excludedSubtotalCents === 0 &&
+    totals.eligibleSubtotalCents !== cart.subtotalCents;
+  const state = useProviderSubtotal
+    ? {
+        ...computeProgressBarState(config, cart.subtotalCents, cart.currencyCode),
+        eligibleSubtotalCents: Math.max(0, cart.subtotalCents),
+        excludedSubtotalCents: 0,
+      }
+    : totals;
+  return { ...state, freeGiftMutations: planFreeGiftMutations(state, lines, config) };
 }
 
 type HookOffers = CrossSellInput<{ context?: Omit<EvaluationContext, "cart"> | undefined }>;
@@ -146,12 +166,18 @@ export function useCrossSell(input: HookOffers) {
   }
   return { ...status, offers, add, pendingVariantId: pending };
 }
-export function useCartAddon(config: AddonConfig) {
+export function useCartAddon(
+  config: AddonConfig,
+  cartLines?: readonly CartLine[],
+  allAddonVariantIds?: readonly string[],
+) {
   const { cart } = useConvertContext();
-  const state = resolveAddonState(config, cart.lines);
+  const lines = cartLines ?? cart.lines;
+  const state = resolveAddonAvailability(config, lines, allAddonVariantIds);
   const { run, pending, ...status } = useMutation<boolean>(config.variantId);
   function toggle() {
-    const mutation = buildAddonToggleMutation(config, cart.lines);
+    if (!state.enabled && !state.eligible) return Promise.resolve(false);
+    const mutation = buildAddonToggleMutation(config, lines);
     const target = mutation.action === "add";
     return run(
       target,
@@ -169,6 +195,8 @@ export function useCartAddon(config: AddonConfig) {
   }
   return { ...status, ...state, enabled: pending ?? state.enabled, toggle };
 }
+export { useCartAddon as useAddon };
+
 export function useSubscriptionUpgrade(line: CartLine, sellingPlans: readonly SellingPlan[]) {
   const state = resolveSubscriptionOption(line, sellingPlans);
   const { run, pending, ...status } = useMutation<string | null>(line.lineId);

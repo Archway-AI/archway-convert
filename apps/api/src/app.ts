@@ -3,18 +3,30 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type pg from "pg";
 import { adminSession, type AdminSessionResolver } from "./admin-auth.ts";
-import { checkoutBlocksRoutes } from "./routes/checkout-blocks.ts";
+import { checkoutBlocksRoutes, commerceCheckoutBlocksRoutes } from "./routes/checkout-blocks.ts";
 import { configRoutes } from "./routes/config.ts";
+import { analyticsRoutes } from "./routes/analytics.ts";
+import { offersRoutes } from "./routes/offers.ts";
+import { postPurchaseRoutes } from "./routes/post-purchase.ts";
 import { surveyRoutes } from "./routes/surveys.ts";
 import {
+  commerceSignedRequests,
   isStrongSecret,
   MIN_SECRET_BYTES,
   signedRequests,
+  type CommerceTenantResolver,
   type ProviderSecretResolver,
   type ProviderSecrets,
 } from "./signature.ts";
 
 export interface ApiDeps {
+  readonly shopifyAppSecret?: Secret;
+  readonly shopifyApiKey?: string;
+  readonly postPurchaseSigningKey?: Secret;
+  /** A configured resolver must authenticate the request and fix its tenant. */
+  readonly resolveStorefrontSession?: (
+    request: Request,
+  ) => Promise<{ tenantId: string } | null> | { tenantId: string } | null;
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
   /**
@@ -24,6 +36,8 @@ export interface ApiDeps {
   readonly providerSecret?: Secret | undefined;
   /** Per-tenant provider keys, selected by the `X-Archway-Tenant-Id` header the body must agree with. */
   readonly resolveProviderSecret?: ProviderSecretResolver | undefined;
+  /** Optional Commerce CHECKOUTBLOCKS1B resolver mapping `X-Archway-Client-Id` / `X-Archway-Org-Id` to tenant + secret. */
+  readonly resolveCommerceTenant?: CommerceTenantResolver | undefined;
   /** Keys experiment bucketing, exposure hashes, and cart token hashes. */
   readonly subjectHashKey: Secret;
   /** Authenticates Config-as-Code admin bearer tokens and binds the audit actor and tenant scope. */
@@ -94,6 +108,12 @@ export function createApp(deps: ApiDeps): Hono {
   if (!isStrongSecret(deps.subjectHashKey)) {
     throw new Error(`subjectHashKey must be at least ${MIN_SECRET_BYTES} bytes`);
   }
+  if (deps.postPurchaseSigningKey && !isStrongSecret(deps.postPurchaseSigningKey)) {
+    throw new Error(`postPurchaseSigningKey must be at least ${MIN_SECRET_BYTES} bytes`);
+  }
+  if (deps.shopifyAppSecret && !isStrongSecret(deps.shopifyAppSecret)) {
+    throw new Error(`shopifyAppSecret must be at least ${MIN_SECRET_BYTES} bytes`);
+  }
   const app = new Hono();
   const limit = bodyLimit({
     maxSize: MAX_SIGNED_BODY_BYTES,
@@ -106,6 +126,15 @@ export function createApp(deps: ApiDeps): Hono {
     now: deps.now,
   });
 
+  const commerceSigned = commerceSignedRequests({
+    secrets: providerSecrets(deps),
+    resolveCommerceTenant: deps.resolveCommerceTenant,
+    // CHECKOUTBLOCKS1B always signs `<timestamp>.<body>`; never weaken replay protection.
+    requireTimestamp: true,
+    toleranceSeconds: deps.timestampToleranceSeconds,
+    now: deps.now,
+  });
+
   app.get("/health", (c) => c.json({ status: "ok" }, 200));
   app.get("/ready", async (c) =>
     (await databaseReady(deps.pool))
@@ -113,9 +142,19 @@ export function createApp(deps: ApiDeps): Hono {
       : c.json({ status: "unavailable" }, 503),
   );
 
-  app.use("/v1/checkout-blocks/*", limit, signed);
+  app.use("/v1/checkout-blocks/commerce-render", limit, commerceSigned);
+  app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(deps));
+  app.use("/v1/checkout-blocks/render", limit, signed);
+  app.use("/v1/checkout-blocks/event", limit, signed);
   app.route("/v1/checkout-blocks", checkoutBlocksRoutes(deps));
-  app.use("/v1/surveys/*", limit, signed);
+  app.use("/v1/offers", limit);
+  app.route("/v1/offers", offersRoutes(deps));
+  app.use("/v1/post-purchase/*", limit, signed);
+  app.route("/v1/post-purchase", postPurchaseRoutes(deps));
+  app.use("/v1/analytics/*", adminSession(deps.resolveAdminSession));
+  app.get("/v1/surveys/summary", adminSession(deps.resolveAdminSession));
+  app.route("/v1", analyticsRoutes(deps.pool));
+  app.post("/v1/surveys/*", limit, signed);
   app.route("/v1/surveys", surveyRoutes(deps));
   app.use(
     "/v1/config/*",

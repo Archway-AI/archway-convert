@@ -90,6 +90,17 @@ describe("ConvertConfigService on PostgreSQL 18 with FORCE RLS", () => {
   it("applies, exports deterministically, round-trips as a no-op, and records audit logs", async () => {
     const profile = makeSampleProfile();
 
+    profile.surveys[0]!.excludeOrderTags = ["renewal"];
+    profile.surveys[0]!.followUpQuestions = [
+      {
+        parentOptionKey: "friend",
+        prompt: "Who recommended us?",
+        options: [{ key: "family", label: "Family" }],
+        allowFreeText: false,
+        metafieldKey: "referral_type",
+      },
+    ];
+
     const first = await applyProfile(db.pool, tenantAId, profile, {
       expectedVersion: 0,
       actor: "ci-deployer",
@@ -101,6 +112,7 @@ describe("ConvertConfigService on PostgreSQL 18 with FORCE RLS", () => {
     const exported = await exportProfile(db.pool, tenantAId);
     expect(exported.version).toBe(1);
     expect(exported.digest).toBe(first.digest);
+    expect(exported.profile.surveys).toEqual(profile.surveys);
 
     const second = await applyProfile(db.pool, tenantAId, exported.profile, {
       expectedVersion: 1,
@@ -157,6 +169,7 @@ describe("ConvertConfigService on PostgreSQL 18 with FORCE RLS", () => {
       actor: "admin-ui",
     });
     expect(v2.version).toBe(2);
+    expect((await exportProfile(db.pool, tenantAId)).profile.surveys).toEqual(twoPages.surveys);
 
     await withTenantTransaction(db.pool, tenantAId, async (client) => {
       const sq = await client.query<{ survey_id: string }>(

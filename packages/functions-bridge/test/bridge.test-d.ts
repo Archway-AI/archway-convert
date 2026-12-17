@@ -5,7 +5,14 @@ import {
   type CommerceFunctionOutput,
   type DiscountRule,
   type Gift,
+  type ProductOperation,
+  type OrderOperation,
   type ShopifyFunctionOutput,
+  type ShopifyDeliveryFunctionOutput,
+  type KernelRule,
+  type ShopifyDiscountSyncPlan,
+  planShopifyDiscountSync,
+  runShopifyDeliveryFunction,
 } from "../src/index.ts";
 it("limits compiler targets and requires a reward", () => {
   expectTypeOf<Parameters<typeof compileDiscountRulesToFunctionManifest>[1]>().toEqualTypeOf<
@@ -22,7 +29,22 @@ it("limits compiler targets and requires a reward", () => {
 it("exports the public output contracts", () => {
   expectTypeOf<CommerceFunctionOutput["allocations"]>().toEqualTypeOf<Allocation[]>();
   expectTypeOf<CommerceFunctionOutput["autoAddGifts"]>().toEqualTypeOf<Gift[]>();
-  expectTypeOf<
-    ShopifyFunctionOutput["operations"][number]["productDiscountsAdd"]["selectionStrategy"]
-  >().toEqualTypeOf<"FIRST" | "ALL">();
+  expectTypeOf<ProductOperation["productDiscountsAdd"]["selectionStrategy"]>().toEqualTypeOf<
+    "FIRST" | "ALL"
+  >();
+});
+it("types delivery and order operations separately", () => {
+  expectTypeOf<ShopifyFunctionOutput["operations"][number]>().toEqualTypeOf<
+    ProductOperation | OrderOperation
+  >();
+  expectTypeOf(runShopifyDeliveryFunction).returns.toEqualTypeOf<ShopifyDeliveryFunctionOutput>();
+  expectTypeOf(planShopifyDiscountSync).returns.toEqualTypeOf<ShopifyDiscountSyncPlan>();
+  expectTypeOf<{
+    type: "free_shipping";
+    thresholdCents: number;
+    currencyCode: string;
+    excludedVariantIds: readonly string[];
+    excludedTags: readonly string[];
+    combinesWith: { productDiscounts: true };
+  }>().toExtend<KernelRule>();
 });

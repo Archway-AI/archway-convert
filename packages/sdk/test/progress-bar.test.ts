@@ -1,7 +1,12 @@
 import { expect, it } from "vitest";
+import type { CartLine } from "../src/core/cart.js";
 import {
+  computeEligibleSubtotalCents,
   computeProgressBarState,
+  computeProgressBarStateFromCart,
   formatMoneyCents,
+  planFreeGiftMutations,
+  type FreeGiftMutation,
   type ProgressBarConfig,
 } from "../src/core/progress-bar.js";
 
@@ -116,4 +121,165 @@ it("rejects invalid reward details even before a tier unlocks", () => {
 
 it("formats negative zero without a minus sign", () => {
   expect(formatMoneyCents(-0, "USD", "en-US")).toBe("$0.00");
+});
+
+const paid: CartLine = {
+  lineId: "paid",
+  variantId: "gift",
+  productId: "product",
+  unitPriceCents: 1000,
+  quantity: 1,
+};
+const marker = { key: "_archway_convert_gift", value: "true" };
+const managed = { ...paid, lineId: "managed", attributes: [marker] };
+
+it("excludes exact tags, variants and marked gifts once while counting paid gift SKUs", () => {
+  const lines = [
+    { ...paid, tags: ["Wrap"], quantity: 2 },
+    { ...paid, lineId: "a", variantId: "protection" },
+    { ...paid, lineId: "b", tags: ["extra", "wrap"] },
+    { ...managed, tags: ["wrap"] },
+    { ...managed, lineId: "old", variantId: "retired" },
+  ];
+  const rules = { ...config, excludedVariantIds: ["protection"], excludedTags: ["wrap"] };
+  expect(computeEligibleSubtotalCents(lines, rules)).toBe(2000);
+  expect(computeProgressBarStateFromCart(rules, lines)).toMatchObject({
+    eligibleSubtotalCents: 2000,
+    excludedSubtotalCents: 4000,
+    nextTier: gift,
+    unlockedFreeGiftVariantIds: [],
+  });
+});
+
+it("validates even excluded amounts, products and sums as safe nonnegative integers", () => {
+  for (const value of [-1, 0.1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    expect(() => computeEligibleSubtotalCents([{ ...managed, quantity: value }])).toThrow(
+      RangeError,
+    );
+    expect(() => computeEligibleSubtotalCents([{ ...paid, unitPriceCents: value }])).toThrow(
+      RangeError,
+    );
+  }
+  const max = { ...paid, unitPriceCents: Number.MAX_SAFE_INTEGER };
+  expect(() => computeEligibleSubtotalCents([{ ...max, quantity: 2 }])).toThrow(RangeError);
+  expect(() => computeEligibleSubtotalCents([max, { ...paid, lineId: "extra" }])).toThrow(
+    RangeError,
+  );
+  expect(computeEligibleSubtotalCents([{ ...max, quantity: 0 }])).toBe(0);
+});
+
+function plan(cart: CartLine[]) {
+  return planFreeGiftMutations(computeProgressBarStateFromCart(config, cart), cart);
+}
+
+function reconcile(lines: CartLine[], expected: FreeGiftMutation[]) {
+  const mutations = plan(lines);
+  expect(mutations).toEqual(expected);
+  for (const mutation of mutations) {
+    switch (mutation.action) {
+      case "add":
+        lines = [
+          ...lines,
+          {
+            ...managed,
+            variantId: mutation.line.merchandiseId,
+            attributes: mutation.line.attributes,
+            quantity: mutation.line.quantity,
+          },
+        ];
+        break;
+      case "remove":
+        lines = lines.filter((line) => !mutation.lineIds.includes(line.lineId));
+        break;
+      case "update_quantity":
+        lines = lines.map((line) =>
+          line.lineId === mutation.lineId ? { ...line, quantity: mutation.quantity } : line,
+        );
+        break;
+    }
+  }
+  expect(plan(lines)).toEqual([]);
+  return lines;
+}
+
+it("converges after adding, clamping, deduplicating and revoking a gift beside the paid SKU", () => {
+  const purchased = { ...paid, quantity: 2 };
+  reconcile([purchased], []);
+  const anchor = { ...paid, lineId: "anchor", variantId: "anchor" };
+  const unlocked = reconcile(
+    [purchased, anchor],
+    [{ action: "add", line: { merchandiseId: "gift", quantity: 1, attributes: [marker] } }],
+  );
+  expect(computeProgressBarStateFromCart(config, unlocked).nextTier).toEqual(fixed);
+  const corrected = reconcile(
+    [
+      ...unlocked.map((line) => (line.lineId === "managed" ? { ...line, quantity: 3 } : line)),
+      { ...managed, lineId: "duplicate" },
+      { ...managed, lineId: "old", variantId: "old" },
+    ],
+    [
+      { action: "update_quantity", lineId: "managed", quantity: 1 },
+      { action: "remove", lineIds: ["duplicate", "old"] },
+    ],
+  );
+  expect(corrected).toEqual(unlocked);
+  expect(
+    reconcile(
+      corrected.filter((line) => line !== anchor),
+      [{ action: "remove", lineIds: ["managed"] }],
+    ),
+  ).toEqual([purchased]);
+});
+
+it("uses a custom marker exclusively and revokes managed gifts on currency mismatch", () => {
+  const custom = { key: "reward", value: "true" };
+  const rules = { ...config, currencyCode: "USD", giftMarkerAttributeKey: custom.key };
+  const lines = [managed, { ...paid, attributes: [{ ...custom, value: "false" }] }];
+  const state = { currencyMismatch: false, unlockedFreeGiftVariantIds: ["gift", "gift"] };
+  expect(planFreeGiftMutations(state, lines, rules)).toEqual([
+    { action: "add", line: { merchandiseId: "gift", quantity: 1, attributes: [custom] } },
+  ]);
+  const cart = [...lines, { ...paid, lineId: "custom", attributes: [custom] }];
+  expect(computeEligibleSubtotalCents(cart, rules)).toBe(2000);
+  expect(planFreeGiftMutations(state, cart, rules)).toEqual([]);
+  const mismatch = computeProgressBarStateFromCart(rules, cart, "CAD");
+  expect(mismatch.currencyMismatch).toBe(true);
+  expect(
+    planFreeGiftMutations({ ...state, currencyMismatch: mismatch.currencyMismatch }, cart, rules),
+  ).toEqual([{ action: "remove", lineIds: ["custom"] }]);
+});
+
+it("rejects blank marker keys, blank unlocked gift ids, and invalid or zero-qty managed gifts", () => {
+  expect(() => computeEligibleSubtotalCents([paid], { giftMarkerAttributeKey: "  " })).toThrow(
+    RangeError,
+  );
+  expect(() =>
+    planFreeGiftMutations(
+      { currencyMismatch: false, unlockedFreeGiftVariantIds: ["gift"] },
+      [paid],
+      { giftMarkerAttributeKey: "" },
+    ),
+  ).toThrow(RangeError);
+  expect(() =>
+    planFreeGiftMutations({ currencyMismatch: false, unlockedFreeGiftVariantIds: ["  "] }, [paid]),
+  ).toThrow(RangeError);
+  expect(() =>
+    planFreeGiftMutations({ currencyMismatch: false, unlockedFreeGiftVariantIds: ["gift"] }, [
+      { ...managed, quantity: -1 },
+    ]),
+  ).toThrow(RangeError);
+  expect(
+    planFreeGiftMutations({ currencyMismatch: false, unlockedFreeGiftVariantIds: ["gift"] }, [
+      { ...managed, lineId: "zero", quantity: 0 },
+      { ...managed, lineId: "valid", quantity: 1 },
+    ]),
+  ).toEqual([{ action: "remove", lineIds: ["zero"] }]);
+  expect(
+    planFreeGiftMutations({ currencyMismatch: false, unlockedFreeGiftVariantIds: ["gift"] }, [
+      { ...managed, lineId: "zero", quantity: 0 },
+    ]),
+  ).toEqual([
+    { action: "remove", lineIds: ["zero"] },
+    { action: "add", line: { merchandiseId: "gift", quantity: 1, attributes: [marker] } },
+  ]);
 });

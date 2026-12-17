@@ -3,15 +3,21 @@ export interface AddonConfig {
   variantId: string;
   customAttributes?: readonly LineAttribute[] | undefined;
   sellingPlanId?: string | undefined;
+  requiredProductIds?: readonly string[] | undefined;
+  requiredVariantIds?: readonly string[] | undefined;
+  requiredTags?: readonly string[] | undefined;
+  autoRemoveOrphan?: boolean | undefined;
 }
 type Line = Pick<CartLine, "variantId" | "lineId" | "attributes" | "sellingPlanId">;
-export function resolveAddonState(
-  { variantId, customAttributes = [], sellingPlanId }: AddonConfig,
-  cartLines: readonly Line[],
-) {
+function validateAddonConfig({ variantId, sellingPlanId }: AddonConfig) {
   if (!variantId.trim()) throw new RangeError("Expected a nonempty variantId");
   if (sellingPlanId !== undefined && !sellingPlanId.trim())
     throw new RangeError("Expected a nonempty sellingPlanId");
+}
+
+export function resolveAddonState(config: AddonConfig, cartLines: readonly Line[]) {
+  validateAddonConfig(config);
+  const { variantId, customAttributes = [], sellingPlanId } = config;
   const lineIds = cartLines
     .filter(
       (line) =>
@@ -41,3 +47,54 @@ export function buildAddonToggleMutation(config: AddonConfig, cartLines: readonl
 
 export type AddonState = ReturnType<typeof resolveAddonState>;
 export type AddonToggleMutation = ReturnType<typeof buildAddonToggleMutation>;
+
+/** One regular active line must match at least one value in each configured list. */
+export function isAddonEligible(
+  config: AddonConfig,
+  cartLines: readonly CartLine[],
+  allAddonVariantIds: readonly string[] = [],
+): boolean {
+  validateAddonConfig(config);
+  const { variantId, requiredProductIds, requiredVariantIds, requiredTags } = config;
+  const addonIds = new Set(allAddonVariantIds);
+  addonIds.add(variantId);
+  return cartLines.some(
+    (line) =>
+      line.quantity > 0 &&
+      !addonIds.has(line.variantId) &&
+      (!requiredProductIds || requiredProductIds.includes(line.productId)) &&
+      (!requiredVariantIds || requiredVariantIds.includes(line.variantId)) &&
+      (!requiredTags || line.tags?.some((tag) => requiredTags.includes(tag))),
+  );
+}
+
+export function resolveAddonAvailability(
+  config: AddonConfig,
+  cartLines: readonly CartLine[],
+  allAddonVariantIds?: readonly string[],
+) {
+  const state = resolveAddonState(config, cartLines);
+  const eligible = isAddonEligible(config, cartLines, allAddonVariantIds);
+  const orphanRemoval =
+    state.enabled && !eligible && config.autoRemoveOrphan !== false
+      ? ({ action: "remove", lineIds: state.lineIds } as const)
+      : null;
+  return { ...state, eligible, orphanRemoval };
+}
+
+export function planOrphanAddonRemovals(
+  addons: readonly AddonConfig[],
+  cartLines: readonly CartLine[],
+) {
+  for (const addon of addons) validateAddonConfig(addon);
+  const addonIds = addons.map((addon) => addon.variantId);
+  const lineIds = new Set<string>();
+  for (const addon of addons) {
+    if (addon.autoRemoveOrphan === false) continue;
+    const { orphanRemoval } = resolveAddonAvailability(addon, cartLines, addonIds);
+    if (orphanRemoval) {
+      for (const id of orphanRemoval.lineIds) lineIds.add(id);
+    }
+  }
+  return lineIds.size ? { action: "remove" as const, lineIds: [...lineIds] } : null;
+}

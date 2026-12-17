@@ -381,6 +381,57 @@ describe("POST /v1/checkout-blocks/render (signed CHECKOUTBLOCKS1, PG18 FORCE RL
     expect(ofType(returning.blocks, "survey_card")).toEqual([]);
   });
 
+  it("counts a rendered survey once and excludes tagged orders from both display and impressions", async () => {
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      await client.query("update convert.survey_questions set exclude_order_tags=ARRAY['renewal']");
+    });
+    const render = async (orderId: string, orderTags: string[]) =>
+      readRender(
+        await h.signedPost(
+          "/v1/checkout-blocks/render",
+          renderBody(tenantA, THANK_YOU, "cart-exclusion", [], { orderId, orderTags }),
+        ),
+      );
+    expect(ofType((await render("9101", ["renewal"])).blocks, "survey_card")).toHaveLength(0);
+    for (let i = 0; i < 2; i++)
+      expect(ofType((await render("9102", ["new"])).blocks, "survey_card")).toHaveLength(1);
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      expect(
+        (
+          await client.query(
+            "select order_id, slot, surface from convert.survey_impressions where order_id in ($1,$2)",
+            ["gid://shopify/Order/9101", "gid://shopify/Order/9102"],
+          )
+        ).rows,
+      ).toEqual([{ order_id: "gid://shopify/Order/9102", slot: THANK_YOU, surface: "thank_you" }]);
+    });
+  });
+
+  it("keeps the card and exposure when an impression cannot acquire its lock", async () => {
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      await client.query("lock table convert.survey_impressions in share mode");
+      const response = await readRender(
+        await h.signedPost(
+          "/v1/checkout-blocks/render",
+          renderBody(tenantA, THANK_YOU, "cart-contention", [], { orderId: "9103" }),
+        ),
+      );
+      expect(response.failOpen).toBe(false);
+      expect(ofType(response.blocks, "survey_card")).toHaveLength(1);
+    });
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      const order = ["gid://shopify/Order/9103"];
+      expect(
+        (await client.query("select 1 from convert.survey_impressions where order_id=$1", order))
+          .rowCount,
+      ).toBe(0);
+      expect(
+        (await client.query("select 1 from convert.experiment_exposures where order_id=$1", order))
+          .rowCount,
+      ).toBe(1);
+    });
+  });
+
   it("rejects unsigned, mis-signed, and tampered requests with 401 before touching data", async () => {
     const body = renderBody(tenantA, THANK_YOU, "cart-401", [personalizedLine(1)]);
     const raw = JSON.stringify(body);
@@ -728,6 +779,70 @@ describe("offer selection and experiment lifecycle", () => {
       .slice(before)
       .filter((e) => e.eventName === "checkout_block_viewed");
     expect(viewed.some((e) => e.properties["experimentKey"] !== undefined)).toBe(false);
+  });
+
+  it("records signed checkout-block view and interaction beacons via POST /v1/checkout-blocks/event", async () => {
+    const before = h.hostPort.events.length;
+    const viewedRes = await h.signedPost("/v1/checkout-blocks/event", {
+      tenantId,
+      cartToken: "cart-beacon-1",
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      event: "view",
+    });
+    expect(viewedRes.status).toBe(200);
+    expect(await viewedRes.json()).toEqual({ status: "recorded" });
+
+    const clickedRes = await h.signedPost("/v1/checkout-blocks/event", {
+      tenantId,
+      cartToken: "cart-beacon-1",
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      event: "accept",
+      variantId: V(4),
+    });
+    expect(clickedRes.status).toBe(200);
+    const emitted = h.hostPort.events.slice(before);
+    expect(emitted.map((e) => e.eventName)).toEqual([
+      "checkout_block_viewed",
+      "checkout_block_interacted",
+    ]);
+    expect(emitted[0]!.properties).toMatchObject({
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      interaction: "view",
+    });
+    expect(emitted[1]!.properties).toMatchObject({
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      interaction: "accept",
+      variantId: V(4),
+    });
+
+    const invalid = await h.signedPost("/v1/checkout-blocks/event", {
+      tenantId,
+      cartToken: "cart-beacon-1",
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      event: "unknown",
+    });
+    expect(invalid.status).toBe(400);
+
+    const piiVariant = await h.signedPost("/v1/checkout-blocks/event", {
+      tenantId,
+      cartToken: "cart-beacon-1",
+      slot: THANK_YOU,
+      surface: "thank_you",
+      blockKey: "blk_thank_you_monetize_upsell",
+      event: "accept",
+      variantId: "buyer@example.com",
+    });
+    expect(piiVariant.status).toBe(400);
   });
 
   it("returns no blocks for a tenant that is not active", async () => {
