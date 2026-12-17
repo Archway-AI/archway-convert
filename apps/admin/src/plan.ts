@@ -4,6 +4,7 @@ import {
   planProfileDiff,
   type ConvertProfile,
 } from "@archwayai/convert-config";
+import { authorizeAdminAuthorization, authorizeAdminRequest, consoleOidcMode } from "./auth";
 import { sample } from "./sample";
 import { gatewayAuthorization, readJsonBodyWithLimit, trustedEndpoint, UUID } from "./http";
 
@@ -18,17 +19,20 @@ export function applyEndpoint() {
 
 /** Whether any live configuration endpoint is configured (even if malformed, so callers fail closed). */
 export function hasLiveConfigSource() {
-  return Boolean(
-    process.env.CONVERT_CONFIG_EXPORT_URL ||
-    process.env.CONVERT_CONFIG_APPLY_URL ||
-    process.env.CONVERT_API_URL,
+  return (
+    consoleOidcMode() !== "off" ||
+    Boolean(
+      process.env.CONVERT_CONFIG_EXPORT_URL ||
+      process.env.CONVERT_CONFIG_APPLY_URL ||
+      process.env.CONVERT_API_URL,
+    )
   );
 }
 
 /** The configured apps/api tenant and write endpoint, or null so every write path fails closed. */
-export function configApi() {
+export function configApi(verifiedTenantId?: string) {
   const apply = applyEndpoint();
-  const tenantId = process.env.CONVERT_TENANT_ID;
+  const tenantId = verifiedTenantId ?? process.env.CONVERT_TENANT_ID;
   if (!apply || !tenantId || !UUID.test(tenantId)) return null;
   const exportUrl = trustedEndpoint(
     process.env.CONVERT_CONFIG_EXPORT_URL || apply.replace(/\/apply$/, "/export"),
@@ -37,8 +41,8 @@ export function configApi() {
 }
 
 /** The configured read endpoint for GET /v1/config/export, derived from explicit export, apply, or API base URL. */
-export function configExportApi() {
-  const tenantId = process.env.CONVERT_TENANT_ID;
+export function configExportApi(verifiedTenantId?: string) {
+  const tenantId = verifiedTenantId ?? process.env.CONVERT_TENANT_ID;
   if (!tenantId || !UUID.test(tenantId)) return null;
   const apply = applyEndpoint();
   const apiBase = trustedEndpoint(process.env.CONVERT_API_URL);
@@ -51,14 +55,27 @@ export function configExportApi() {
   return { export: exportUrl, tenantId: tenantId.toLowerCase(), applyEnabled: apply !== null };
 }
 
-export type ConfigBaseline = {
+type BaselineContent = {
   readonly version: number;
   readonly digest: string;
   readonly profile: ConvertProfile;
-} & (
-  | { readonly source: "live"; readonly applyEnabled: boolean }
-  | { readonly source: "sample"; readonly applyEnabled: false; readonly notice?: string }
-);
+};
+
+export type ConfigBaseline =
+  | (BaselineContent & { readonly source: "live"; readonly applyEnabled: boolean })
+  | (BaselineContent & {
+      readonly source: "sample";
+      readonly applyEnabled: false;
+      readonly notice?: string;
+    })
+  | {
+      /** Console OIDC is enabled but access or the live profile is unavailable: no profile at all. */
+      readonly source: "unavailable";
+      readonly status: 401 | 403 | 502 | 503;
+      readonly error: string;
+      readonly notice: string;
+      readonly applyEnabled: false;
+    };
 
 const preview = (notice?: string): ConfigBaseline => ({
   source: "sample",
@@ -69,11 +86,33 @@ const preview = (notice?: string): ConfigBaseline => ({
   ...(notice ? { notice } : {}),
 });
 
-/** The tenant's current profile from GET /v1/config/export, or the sample in preview. */
-export async function loadConfigBaseline(authorization: string | null): Promise<ConfigBaseline> {
-  const api = configExportApi();
-  if (!api) return preview();
-  const token = authorization && gatewayAuthorization(new Headers({ authorization }));
+const unavailable = (status: 401 | 403 | 502 | 503, error: string): ConfigBaseline => ({
+  source: "unavailable",
+  status,
+  error,
+  notice: "The live profile is unavailable for this session.",
+  applyEnabled: false,
+});
+
+/**
+ * The tenant's current profile from GET /v1/config/export, or the sample in preview.
+ * With Console OIDC enabled the bound tenant comes only from the verified token and the sample
+ * is never returned; pass `request` to apply cross-origin and `?tenantId=` narrowing checks.
+ */
+export async function loadConfigBaseline(
+  authorization: string | null,
+  request?: Request,
+): Promise<ConfigBaseline> {
+  const oidc = await (request
+    ? authorizeAdminRequest(request)
+    : authorizeAdminAuthorization(authorization));
+  if (oidc.kind === "denied") return unavailable(oidc.status, oidc.error);
+  const granted = oidc.kind === "granted" ? oidc.principal : null;
+  const api = configExportApi(granted?.tenantId);
+  if (!api) return granted ? unavailable(503, "api_unconfigured") : preview();
+  const token = granted
+    ? granted.authorization
+    : authorization && gatewayAuthorization(new Headers({ authorization }));
   if (!token)
     return preview("Sign in through the Archway Console gateway to load the live profile.");
   try {
@@ -116,13 +155,14 @@ export async function loadConfigBaseline(authorization: string | null): Promise<
   } catch {
     // Fall through to the read-only preview.
   }
+  if (granted) return unavailable(502, "api_unavailable");
   return preview("The live profile is unavailable. Showing the sample profile.");
 }
 
 export type WorkspaceProfileResult =
   | { readonly source: "preview"; readonly profile: ConvertProfile }
   | { readonly source: "live"; readonly profile: ConvertProfile; readonly version: number }
-  | { readonly source: "error" };
+  | { readonly source: "error"; readonly status?: number; readonly error?: string };
 
 /** Loads the live tenant profile for workspace views, failing closed when live config is configured but unavailable. */
 export async function loadWorkspaceProfile(
@@ -133,5 +173,7 @@ export async function loadWorkspaceProfile(
   if (baseline.source === "live") {
     return { source: "live", profile: baseline.profile, version: baseline.version };
   }
+  if (baseline.source === "unavailable")
+    return { source: "error", status: baseline.status, error: baseline.error };
   return { source: "error" };
 }
