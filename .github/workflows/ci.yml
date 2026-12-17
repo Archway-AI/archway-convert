@@ -73,6 +73,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm verify
+      - run: node scripts/check-shopify-app.mjs
+      - run: node crates/convert-kernel/benchmark.mjs --wasm-only --gate
       - name: Install locked Playwright Chromium
         working-directory: apps/admin
         run: pnpm exec playwright install --with-deps chromium --only-shell

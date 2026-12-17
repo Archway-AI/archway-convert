@@ -103,3 +103,34 @@ export {
   type SignatureCheck,
   type SignatureFailure,
 } from "./signature.ts";
+export {
+  createTenantSnapshotCache,
+  type SnapshotDeps,
+  type TenantSnapshotCache,
+  type TenantSnapshotCacheOptions,
+  type WorkspaceSnapshot,
+} from "./cache.ts";
+export {
+  createRateLimitMiddleware,
+  createStorefrontRateLimitKey,
+  hashRateLimitPart,
+  storefrontRateLimitKey,
+  STOREFRONT_LEADS_LIMIT,
+  STOREFRONT_OFFERS_LIMIT,
+  STOREFRONT_PROMOS_LIMIT,
+  STOREFRONT_SURVEYS_LIMIT,
+  TokenBucketLimiter,
+  type RateLimitDecision,
+  type RateLimitMiddlewareOptions,
+  type StorefrontRateLimitKeyOptions,
+  type TokenBucketConfig,
+} from "./rate-limit.ts";
+export {
+  ConvertTelemetry,
+  createTelemetryMiddleware,
+  sanitizeRouteLabel,
+  type ConvertTelemetryOptions,
+  type FailOpenComponent,
+  type TelemetryMiddlewareOptions,
+  type TelemetrySnapshot,
+} from "./telemetry.ts";

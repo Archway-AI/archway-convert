@@ -1,3 +1,4 @@
+import type { TenantSnapshotCache, WorkspaceSnapshot } from "../cache.ts";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { loadConvertKernelWasm } from "@archwayai/convert-rules-engine";
 import {
@@ -89,11 +90,20 @@ export interface ReconcileFunctionsInput {
 }
 
 export interface ConfigRouteOptions {
+  /** Invalidated for the tenant after a committed live apply or experiment promotion. */
+  readonly snapshotCache?: TenantSnapshotCache<WorkspaceSnapshot> | false | undefined;
   /** Honor dry runs and reconcile idempotently. A retry may see partial host changes. */
   readonly reconcileFunctions?: ((input: ReconcileFunctionsInput) => Promise<unknown>) | undefined;
 }
 
 class FunctionSyncError extends Error {}
+
+function invalidateTenant(
+  cache: TenantSnapshotCache<WorkspaceSnapshot> | false | undefined,
+  tenantId: string,
+): void {
+  if (cache !== undefined && cache !== false) cache.invalidateTenant(tenantId);
+}
 
 /** Thin HTTP adapter over convert-config's single governed export/plan/apply path. */
 export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<AdminEnv> {
@@ -154,6 +164,9 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
         ...(force !== undefined ? { force } : {}),
         ...(dryRun !== undefined ? { dryRun } : {}),
       });
+      if (!result.dryRun && !result.noOp && result.applied) {
+        invalidateTenant(options?.snapshotCache, tenantId);
+      }
       return c.json(reconcile ? { ...result, functionSync } : result, 200);
     } catch (error) {
       if (error instanceof FunctionSyncError) {
@@ -175,7 +188,10 @@ const PromoteSchema = z.strictObject({
   force: z.boolean().default(false),
 });
 
-export function experimentRoutes(pool: pg.Pool) {
+export function experimentRoutes(
+  pool: pg.Pool,
+  options?: Pick<ConfigRouteOptions, "snapshotCache">,
+) {
   const app = new Hono<AdminEnv>();
   app.post("/promote-winner", async (c) => {
     const body = await readBody(c, PromoteSchema);
@@ -191,7 +207,8 @@ export function experimentRoutes(pool: pg.Pool) {
       return forbidden(c);
     const kernel = await loadConvertKernelWasm(undefined, "wasm");
     try {
-      return await withTenantTransaction(pool, tenantId, async (client) => {
+      let promoted = false;
+      const response = await withTenantTransaction(pool, tenantId, async (client) => {
         // Serialize with profile apply before rechecking the treatment against live data.
         const locked = await client.query(
           "select tenant_id from convert.tenants where tenant_id=$1 for update",
@@ -259,8 +276,11 @@ export function experimentRoutes(pool: pg.Pool) {
             }),
           ],
         );
+        promoted = true;
         return c.json({ experimentKey, winnerVariantKey, status: "concluded", version, digest });
       });
+      if (promoted) invalidateTenant(options?.snapshotCache, tenantId);
+      return response;
     } catch (error) {
       return configError(c, error);
     }
