@@ -102,15 +102,14 @@ jobs:
           clean=(env -i PATH="$PATH" HOME="$HOME" NEXT_TELEMETRY_DISABLED=1)
           "${clean[@]}" node node_modules/next/dist/bin/next start -H 127.0.0.1 -p "$port" >"$output/server.log" 2>&1 &
           server=$!
-          cleanup() {
+          trap '
             status=$?
             kill "$server" 2>/dev/null || true
             wait "$server" || true
             if (( status != 0 )); then tail -n 100 "$output/server.log" >&2; fi
-          }
-          trap cleanup EXIT
+          ' EXIT
           trap 'exit 1' INT TERM
-          for attempt in {1..30}; do
+          for ((attempt = 0; attempt < 30; attempt++)); do
             kill -0 "$server" || exit 1
             if grep -q 'Ready in' "$output/server.log" &&
               "${clean[@]}" curl -fsS --max-time 2 "$origin/" -o /dev/null; then
