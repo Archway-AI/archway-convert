@@ -67,5 +67,10 @@ export {
   type SurveyExportRow,
   type SurveyExportSink,
 } from "./workflows.ts";
-// The host-kit secret wrapper, so callers configure this package without importing host-kit themselves.
-export { Secret } from "@archwayai/host-kit";
+// The host-kit secret and webhook receiver wrappers, so callers configure this package without importing host-kit themselves.
+export {
+  Secret,
+  type WebhookOutcome,
+  type WebhookReceiver,
+  type WebhookResponse,
+} from "@archwayai/host-kit";
