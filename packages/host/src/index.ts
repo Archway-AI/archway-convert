@@ -74,3 +74,9 @@ export {
   type WebhookReceiver,
   type WebhookResponse,
 } from "@archwayai/host-kit";
+export {
+  createConvertWorker,
+  startConvertWorker,
+  type ConvertWorkerDeps,
+  type ConvertWorkerHandle,
+} from "./worker-runtime.ts";
