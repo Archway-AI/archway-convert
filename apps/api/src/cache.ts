@@ -150,10 +150,23 @@ export interface SnapshotDeps {
   readonly snapshotCache?: TenantSnapshotCache<WorkspaceSnapshot> | false;
 }
 
-export function withSnapshotCache<T extends SnapshotDeps>(deps: T) {
+const defaultCachesByPool = new WeakMap<object, TenantSnapshotCache<WorkspaceSnapshot>>();
+
+export function withSnapshotCache<T extends SnapshotDeps & { readonly pool?: object }>(deps: T) {
+  if (deps.snapshotCache !== undefined) {
+    return { ...deps, snapshotCache: deps.snapshotCache };
+  }
+  if (deps.pool && typeof deps.pool === "object") {
+    let shared = defaultCachesByPool.get(deps.pool);
+    if (!shared) {
+      shared = createTenantSnapshotCache<WorkspaceSnapshot>();
+      defaultCachesByPool.set(deps.pool, shared);
+    }
+    return { ...deps, snapshotCache: shared };
+  }
   return {
     ...deps,
-    snapshotCache: deps.snapshotCache ?? createTenantSnapshotCache<WorkspaceSnapshot>(),
+    snapshotCache: createTenantSnapshotCache<WorkspaceSnapshot>(),
   };
 }
 
