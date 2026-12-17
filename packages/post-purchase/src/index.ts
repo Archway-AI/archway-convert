@@ -4,6 +4,7 @@ import {
   evaluateRuleset,
   type EvaluationContext,
   type Ruleset,
+  type RankedCandidate,
 } from "@archwayai/convert-rules-engine";
 import {
   TermsSchema,
@@ -43,6 +44,12 @@ export interface PostPurchaseSession {
   readonly stepHistory?: readonly string[] | undefined;
   readonly acceptedVariantIds?: readonly string[] | undefined;
   readonly stepStartedAt: number;
+  /** The host resolves inherited values before signing. A missing required value suppresses the offer. */
+  readonly resolveBinding?: (
+    step: Step,
+    candidate: RankedCandidate | undefined,
+    ruleset: Ruleset | undefined,
+  ) => Pick<Terms, "customAttributes" | "attributeBinding" | "configuratorFlowKey"> | null;
 }
 
 export interface ChargeRequest {
@@ -173,6 +180,10 @@ function sign(session: OfferScope, terms: Terms) {
         terms.discountPercent,
         terms.currencyCode,
         terms.expiresAt,
+        // Preserve existing unbound signatures and authenticate all new offer fields.
+        ...(terms.attributeBinding || terms.configuratorFlowKey || terms.customAttributes
+          ? [terms.attributeBinding, terms.configuratorFlowKey, terms.customAttributes]
+          : []),
       ]),
     )
     .digest("hex");
@@ -211,7 +222,15 @@ export function renderPostPurchaseOffer(session: PostPurchaseSession, now: numbe
   const variantId = candidate?.variantId ?? step.variantId;
   const item = variantId && eligible(variantId);
   if (!item) return complete;
+  const attributeBinding = candidate?.attributeBinding ?? step.attributeBinding;
+  const bound = session.resolveBinding
+    ? session.resolveBinding(step, candidate, ruleset)
+    : attributeBinding
+      ? { attributeBinding, configuratorFlowKey: attributeBinding.configuratorFlowKey }
+      : {};
+  if (!bound) return complete;
   const { data: terms } = TermsSchema.safeParse({
+    ...bound,
     stepKey: step.stepKey,
     variantId: item.variantId,
     unitPriceCents: item.priceCents,

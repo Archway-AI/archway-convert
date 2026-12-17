@@ -90,6 +90,21 @@ describe("ConvertConfigService on PostgreSQL 18 with FORCE RLS", () => {
   it("applies, exports deterministically, round-trips as a no-op, and records audit logs", async () => {
     const profile = makeSampleProfile();
 
+    profile.experiments[0]!.guardrails = {
+      minExposuresPerArm: 500,
+      minConversionsPerArm: 20,
+      minWinProbability: 0.95,
+    };
+    profile.landingPages[0]!.attributeBinding = {
+      mode: "requires_configuration",
+      configuratorFlowKey: "choose",
+    };
+    profile.landingPages[0]!.flowBindings = {
+      hero_primary: { configuratorFlowKey: "choose", entryRoute: "/choose", returnToCart: true },
+    };
+    profile.surveys[0]!.questionType = "multi_response";
+    profile.surveys[0]!.targetProductIds = ["product-1"];
+    profile.surveys[0]!.targetCountries = ["US"];
     profile.surveys[0]!.excludeOrderTags = ["renewal"];
     profile.surveys[0]!.followUpQuestions = [
       {
@@ -113,6 +128,13 @@ describe("ConvertConfigService on PostgreSQL 18 with FORCE RLS", () => {
     expect(exported.version).toBe(1);
     expect(exported.digest).toBe(first.digest);
     expect(exported.profile.surveys).toEqual(profile.surveys);
+    expect(exported.profile.experiments).toEqual(profile.experiments);
+    expect(exported.profile.landingPages[0]?.attributeBinding).toEqual(
+      profile.landingPages[0]?.attributeBinding,
+    );
+    expect(exported.profile.landingPages[0]?.flowBindings).toEqual(
+      profile.landingPages[0]?.flowBindings,
+    );
 
     const second = await applyProfile(db.pool, tenantAId, exported.profile, {
       expectedVersion: 1,

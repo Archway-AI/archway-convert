@@ -101,7 +101,7 @@ interface TenantRow {
   config_digest: string | null;
 }
 
-async function readCurrentStateInTx(
+export async function readCurrentStateInTx(
   client: DbClient,
   tenantId: string,
   lockForUpdate: boolean,
@@ -193,6 +193,9 @@ async function readCurrentStateInTx(
     key: string;
     slot: "thank_you_after_details" | "order_status_after_details";
     prompt: string;
+    question_type: NonNullable<ProfileSurvey["questionType"]>;
+    target_product_ids: string[];
+    target_countries: string[];
     options_json: Array<{ key: string; label: string }>;
     follow_up_json: NonNullable<ProfileSurvey["followUpQuestions"]>;
     exclude_order_tags: string[];
@@ -204,7 +207,8 @@ async function readCurrentStateInTx(
     metafield_key: string;
     enabled: boolean;
   }>(
-    `select key, slot, prompt, options_json, follow_up_json, exclude_order_tags, randomize_options, allow_other, other_label,
+    `select key, slot, prompt, question_type, target_product_ids, target_countries,
+            options_json, follow_up_json, exclude_order_tags, randomize_options, allow_other, other_label,
             skip_returning_customers, metafield_namespace, metafield_key, enabled
      from convert.survey_questions
      where tenant_id = $1
@@ -218,9 +222,10 @@ async function readCurrentStateInTx(
     slot: string;
     status: ProfileExperiment["status"];
     variants_json: ProfileExperiment["variants"];
+    guardrails_json: NonNullable<ProfileExperiment["guardrails"]>;
     winner_variant_key: string | null;
   }>(
-    `select key, name, surface, slot, status, variants_json, winner_variant_key
+    `select key, name, surface, slot, status, variants_json, winner_variant_key, guardrails_json
      from convert.experiments
      where tenant_id = $1
      order by key asc`,
@@ -234,12 +239,13 @@ async function readCurrentStateInTx(
     mdx_blocks_ref: string | null;
     ruleset_key: string | null;
     experiment_key: string | null;
+    bindings_json: Pick<ProfileLandingPage, "attributeBinding" | "flowBindings">;
     offer_bindings_json: ProfileLandingPage["offerBindings"];
     targeting_json: ProfileLandingPage["targeting"];
     enabled: boolean;
   }>(
     `select key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
-            offer_bindings_json, targeting_json, enabled
+            offer_bindings_json, targeting_json, enabled, bindings_json
      from convert.landing_pages
      where tenant_id = $1
      order by key asc`,
@@ -274,6 +280,9 @@ async function readCurrentStateInTx(
     key: row.key,
     slot: row.slot,
     prompt: row.prompt,
+    questionType: row.question_type,
+    targetProductIds: row.target_product_ids,
+    targetCountries: row.target_countries,
     options: row.options_json,
     ...(row.follow_up_json.length ? { followUpQuestions: row.follow_up_json } : {}),
     ...(row.exclude_order_tags.length ? { excludeOrderTags: row.exclude_order_tags } : {}),
@@ -293,6 +302,7 @@ async function readCurrentStateInTx(
     slot: row.slot,
     status: row.status,
     variants: row.variants_json,
+    guardrails: row.guardrails_json,
     ...(row.winner_variant_key !== null ? { winnerVariantKey: row.winner_variant_key } : {}),
   }));
 
@@ -304,6 +314,8 @@ async function readCurrentStateInTx(
     ...(row.mdx_blocks_ref !== null ? { mdxBlocksRef: row.mdx_blocks_ref } : {}),
     ...(row.ruleset_key !== null ? { rulesetKey: row.ruleset_key } : {}),
     ...(row.experiment_key !== null ? { experimentKey: row.experiment_key } : {}),
+    attributeBinding: row.bindings_json.attributeBinding,
+    flowBindings: row.bindings_json.flowBindings,
     offerBindings: row.offer_bindings_json,
     targeting: row.targeting_json,
     enabled: row.enabled,
@@ -479,11 +491,16 @@ async function reconcileTenantProfileInTx(
     await client.query(
       `insert into convert.survey_questions
         (tenant_id, key, slot, prompt, options_json, randomize_options, allow_other, other_label,
-         skip_returning_customers, metafield_namespace, metafield_key, enabled, follow_up_json, exclude_order_tags)
-       values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::text[])
+         skip_returning_customers, metafield_namespace, metafield_key, enabled, follow_up_json, exclude_order_tags,
+         question_type, target_product_ids, target_countries)
+       values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::text[],
+               $15, $16::text[], $17::text[])
        on conflict (tenant_id, key) do update set
          slot = excluded.slot,
          prompt = excluded.prompt,
+         question_type = excluded.question_type,
+         target_product_ids = excluded.target_product_ids,
+         target_countries = excluded.target_countries,
          options_json = excluded.options_json,
          follow_up_json = excluded.follow_up_json,
          exclude_order_tags = excluded.exclude_order_tags,
@@ -510,6 +527,9 @@ async function reconcileTenantProfileInTx(
         survey.enabled,
         JSON.stringify(survey.followUpQuestions ?? []),
         survey.excludeOrderTags ?? [],
+        survey.questionType ?? "single_choice",
+        survey.targetProductIds ?? [],
+        survey.targetCountries ?? [],
       ],
     );
   }
@@ -523,9 +543,9 @@ async function reconcileTenantProfileInTx(
   for (const exp of profile.experiments) {
     await client.query(
       `insert into convert.experiments
-        (tenant_id, key, name, surface, slot, status, variants_json, winner_variant_key, started_at, ended_at)
+        (tenant_id, key, name, surface, slot, status, variants_json, winner_variant_key, guardrails_json, started_at, ended_at)
        values (
-         $1, $2, $3, $4, $5, $6, $7::jsonb, $8,
+         $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9::jsonb,
          case when $6 = 'running' then now() else null end,
          case when $6 in ('concluded', 'archived') then now() else null end
        )
@@ -535,6 +555,7 @@ async function reconcileTenantProfileInTx(
          slot = excluded.slot,
          status = excluded.status,
          variants_json = excluded.variants_json,
+         guardrails_json = excluded.guardrails_json,
          winner_variant_key = excluded.winner_variant_key,
          started_at = case
            when excluded.status = 'running' and convert.experiments.started_at is null then now()
@@ -555,6 +576,7 @@ async function reconcileTenantProfileInTx(
         exp.status,
         JSON.stringify(exp.variants),
         exp.winnerVariantKey ?? null,
+        JSON.stringify(exp.guardrails ?? {}),
       ],
     );
   }
@@ -569,8 +591,8 @@ async function reconcileTenantProfileInTx(
     await client.query(
       `insert into convert.landing_pages
         (tenant_id, key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
-         offer_bindings_json, targeting_json, enabled)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11)
+         offer_bindings_json, targeting_json, enabled, bindings_json)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12::jsonb)
        on conflict (tenant_id, key) do update set
          slug = excluded.slug,
          title = excluded.title,
@@ -578,6 +600,7 @@ async function reconcileTenantProfileInTx(
          mdx_blocks_ref = excluded.mdx_blocks_ref,
          ruleset_key = excluded.ruleset_key,
          experiment_key = excluded.experiment_key,
+         bindings_json = excluded.bindings_json,
          offer_bindings_json = excluded.offer_bindings_json,
          targeting_json = excluded.targeting_json,
          enabled = excluded.enabled,
@@ -594,6 +617,10 @@ async function reconcileTenantProfileInTx(
         JSON.stringify(page.offerBindings),
         JSON.stringify(page.targeting),
         page.enabled,
+        JSON.stringify({
+          attributeBinding: page.attributeBinding,
+          flowBindings: page.flowBindings,
+        }),
       ],
     );
   }

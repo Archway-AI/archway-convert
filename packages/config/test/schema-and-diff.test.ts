@@ -25,6 +25,79 @@ describe("convert-profile.json schema, canonicalization & diff", () => {
     expect(jsonSchema["required"]).toEqual(["schemaVersion", "host"]);
   });
 
+  it("requires distinct options only for choice questions", () => {
+    const base = { key: "experience", prompt: "Tell us about your experience" };
+    const option = { key: "one", label: "One" };
+    for (const questionType of [undefined, "single_choice", "multi_response"]) {
+      for (const options of [undefined, [], [option], [option, option]]) {
+        expect(SurveySchema.safeParse({ ...base, questionType, options }).success).toBe(false);
+      }
+    }
+    for (const questionType of ["nps", "date", "open_ended"]) {
+      expect(SurveySchema.parse({ ...base, questionType }).options).toEqual([]);
+      expect(
+        SurveySchema.safeParse({ ...base, questionType, targetCountries: ["USA"] }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("validates scoped conditions, collection bounds, and guardrails", () => {
+    const profile = makeSampleProfile();
+    const ruleset = profile.rulesets[0]!;
+    const rule = ruleset.rules[0]!;
+    rule.conditions = [
+      { type: "date_window", afterIso: "2026-01-01", beforeIso: "2027-01-01T10:00:00Z" },
+      { type: "cart_attribute", key: "finish", operator: "exists" },
+      { type: "discount_code", operator: "in", codes: ["WELCOME"] },
+      { type: "customer_total_spent", maxCents: 2000 },
+      { type: "scoped_cart_subtotal", requiredCollectionId: "seasonal", minCents: 500 },
+      { type: "scoped_cart_quantity", requiredTag: "bundle", min: 2 },
+    ];
+    rule.action = {
+      type: "collection_filter",
+      collectionId: "seasonal",
+      minPriceCents: 100,
+      maxPriceCents: 300,
+      attributeBinding: {
+        mode: "inherit_from_cart",
+        requiredKeys: ["finish"],
+        sourceStrategy: "trigger_line",
+        missingPolicy: "hide",
+      },
+    };
+    ruleset.fallbackAction = { type: "no_products" };
+    expect(parseConvertProfile(profile).ok).toBe(true);
+    rule.action.minPriceCents = 301;
+    expect(parseConvertProfile(profile).ok).toBe(false);
+    rule.action.minPriceCents = 100;
+    profile.experiments[0]!.guardrails = { minWinProbability: 1.1 };
+    expect(parseConvertProfile(profile).ok).toBe(false);
+  });
+
+  it("rejects ambiguous tier rewards, duplicate thresholds and incomplete bundle recipes", () => {
+    const base = {
+      ...makeSampleProfile().blocks[0],
+      quantityBreakTiers: [{ minQuantity: 2, percentOff: 10 }],
+      cartTransformBundles: [
+        {
+          type: "lines_merge",
+          parentVariantId: "parent",
+          title: "Pair",
+          components: [{ variantId: "part", quantity: 2 }],
+        },
+      ],
+    };
+    expect(BlockSchema.safeParse(base).success).toBe(true);
+    for (const invalid of [
+      { quantityBreakTiers: [{ minQuantity: 2, percentOff: 10, fixedCentsOff: 5 }] },
+      { quantityBreakTiers: [...base.quantityBreakTiers, ...base.quantityBreakTiers] },
+      { cartTransformBundles: [{ ...base.cartTransformBundles[0], components: [] }] },
+      { flowBindings: { hero: { configuratorFlowKey: "pick", entryRoute: "//outside" } } },
+      { attributeBinding: { mode: "inherit_from_cart", optionalKeys: ["private_key"] } },
+    ])
+      expect(BlockSchema.safeParse({ ...base, ...invalid }).success).toBe(false);
+  });
+
   it("validates strict follow-ups against distinct parent options including enabled Other", () => {
     const survey = makeSampleProfile().surveys[0]!;
     const other = { parentOptionKey: "other", prompt: "Where else?" };
@@ -54,6 +127,10 @@ describe("convert-profile.json schema, canonicalization & diff", () => {
     const before = computeProfileDigest(profile);
     profile.surveys[0]!.excludeOrderTags = [];
     profile.surveys[0]!.followUpQuestions = [];
+    profile.surveys[0]!.questionType = "single_choice";
+    profile.surveys[0]!.targetCountries = [];
+    profile.surveys[0]!.targetProductIds = [];
+    profile.experiments[0]!.guardrails = {};
     expect(computeProfileDigest(profile)).toBe(before);
   });
 

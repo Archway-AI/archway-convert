@@ -1,4 +1,6 @@
 import {
+  SampleSizeSchema,
+  promotionPlan,
   applyProfile,
   ConfigConflictError,
   ConfigValidationError,
@@ -18,6 +20,9 @@ import {
 } from "@archwayai/convert-config";
 import { isValidUuid, withTenantTransaction } from "@archwayai/convert-db";
 import {
+  computeSampleSizeWasm,
+  loadConvertKernelWasm,
+  type SampleSizeResult,
   evaluateRuleset,
   type EvaluationContext,
   type EvaluationResult,
@@ -44,6 +49,11 @@ export interface SurveySummary {
   options: { optionKey: string; count: number; percentage: number }[];
 }
 interface Tools {
+  convert_sample_size: [z.input<typeof SampleSizeSchema>, SampleSizeResult];
+  convert_promote_winner_plan: [
+    Tenant & { experimentKey: string; winnerVariantKey?: string },
+    NonNullable<Awaited<ReturnType<typeof promotionPlan>>>,
+  ];
   convert_config_export: [Tenant, ExportProfileResult];
   convert_config_plan: [Tenant & { profile: ConvertProfile }, PlanProfileResult];
   convert_config_apply: [Tenant & { profile: ConvertProfile } & Precondition, ApplyProfileResult];
@@ -285,6 +295,32 @@ export function createConvertMcpServer({
           );
         if (!ruleset) throw new ToolError(404, "Ruleset not found");
         return evaluateRuleset(ruleset, evaluation);
+      },
+    ),
+    convert_sample_size: tool(
+      "Plan exposure counts using exactly one relative or absolute minimum detectable effect.",
+      SampleSizeSchema,
+      async ({ input }) =>
+        computeSampleSizeWasm(await loadConvertKernelWasm(undefined, "wasm"), input),
+    ),
+    convert_promote_winner_plan: tool(
+      "Check 30-day promotion guardrails, Bayesian win probability and sample ratio mismatch without writing.",
+      base.extend({ experimentKey: key, winnerVariantKey: key.optional() }),
+      async ({ tenantId, experimentKey, winnerVariantKey }) => {
+        const kernel = await loadConvertKernelWasm(undefined, "wasm");
+        const plan = await withTenantTransaction(
+          pool,
+          tenantId,
+          (client) => promotionPlan(client, kernel, tenantId, experimentKey),
+          { ...tx, readOnly: true, isolationLevel: "repeatable read" },
+        );
+        if (!plan) throw new ToolError(404, "Experiment not found");
+        if (!winnerVariantKey) return plan;
+        const treatments = plan.treatments.filter(
+          (t) => t.treatmentVariantKey === winnerVariantKey,
+        );
+        if (!treatments.length) throw invalid();
+        return { ...plan, treatments };
       },
     ),
     convert_survey_summary: tool(

@@ -1,4 +1,9 @@
+import { withTenantTransaction } from "@archwayai/convert-db";
+import { loadConvertKernelWasm } from "@archwayai/convert-rules-engine";
 import {
+  promotionPlan,
+  readCurrentStateInTx,
+  scanForSecretsOrPii,
   applyProfile,
   ConfigConflictError,
   ConfigValidationError,
@@ -10,7 +15,7 @@ import { Hono, type Context } from "hono";
 import type pg from "pg";
 import { z } from "zod";
 import { canAdminTenant, type AdminEnv } from "../admin-auth.ts";
-import { TenantIdSchema, zodIssues } from "../contract.ts";
+import { KeySchema, TenantIdSchema, zodIssues } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
 
 const PlanBodySchema = z.object({ tenantId: TenantIdSchema, profile: z.unknown() }).strict();
@@ -121,5 +126,81 @@ export function configRoutes(pool: pg.Pool): Hono<AdminEnv> {
     }
   });
 
+  return app;
+}
+
+const PromoteSchema = z.strictObject({
+  tenantId: TenantIdSchema,
+  experimentKey: KeySchema,
+  winnerVariantKey: KeySchema,
+  force: z.boolean().default(false),
+});
+
+export function experimentRoutes(pool: pg.Pool) {
+  const app = new Hono<AdminEnv>();
+  app.post("/promote-winner", async (c) => {
+    const body = await readBody(c, PromoteSchema);
+    if (!body.ok) return body.response;
+    const { tenantId, experimentKey, winnerVariantKey, force } = body.value;
+    const actor = c.var.admin.actor.trim();
+    if (
+      !actor ||
+      actor.length > 128 ||
+      scanForSecretsOrPii({ actor, experimentKey, winnerVariantKey }).length
+    )
+      return forbidden(c);
+    const kernel = await loadConvertKernelWasm(undefined, "wasm");
+    try {
+      return await withTenantTransaction(pool, tenantId, async (client) => {
+        // Serialize with profile apply before rechecking the treatment against live data.
+        const locked = await client.query(
+          "select tenant_id from convert.tenants where tenant_id=$1 for update",
+          [tenantId],
+        );
+        if (!locked.rowCount) throw new TenantNotFoundError(tenantId);
+        const plan = await promotionPlan(client, kernel, tenantId, experimentKey);
+        if (!plan) return c.json({ error: "experiment_not_found" }, 404);
+        if (plan.status !== "running" && plan.status !== "paused")
+          return c.json({ error: "inactive_experiment" }, 409);
+        const decision = plan.treatments.find((t) => t.treatmentVariantKey === winnerVariantKey);
+        if (!decision) return c.json({ error: "invalid_winner" }, 400);
+        if (!force && decision.guardrailsPassed !== true)
+          return c.json({ error: "guardrails_pending", ...decision }, 409);
+        await client.query(
+          `update convert.experiments set status='concluded',winner_variant_key=$3,ended_at=now(),updated_at=now()
+          where tenant_id=$1 and key=$2`,
+          [tenantId, experimentKey, winnerVariantKey],
+        );
+        const { tenant, digest } = await readCurrentStateInTx(client, tenantId, false);
+        const version = tenant.config_version + 1;
+        await client.query(
+          "update convert.tenants set config_version=$2,config_digest=$3,updated_at=now() where tenant_id=$1",
+          [tenantId, version, digest],
+        );
+        await client.query(
+          `insert into convert.config_audit_log(tenant_id,from_version,to_version,profile_digest,actor,summary_json)
+          values ($1,$2,$3,$4,$5,$6::jsonb)`,
+          [
+            tenantId,
+            tenant.config_version,
+            version,
+            digest,
+            actor,
+            JSON.stringify({
+              action: "promote_winner",
+              experimentKey,
+              winnerVariantKey,
+              force,
+              days: plan.days,
+              ...decision,
+            }),
+          ],
+        );
+        return c.json({ experimentKey, winnerVariantKey, status: "concluded", version, digest });
+      });
+    } catch (error) {
+      return configError(c, error);
+    }
+  });
   return app;
 }

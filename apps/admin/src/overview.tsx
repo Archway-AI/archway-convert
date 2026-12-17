@@ -130,3 +130,7 @@ export function SrmCallout({ names }: { names: readonly string[] }) {
     </div>
   );
 }
+
+export function formatWinProbability(probability: number) {
+  return "P(B > A) " + (100 * probability).toFixed(1) + "%";
+}

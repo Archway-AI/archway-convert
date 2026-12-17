@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ProfileBlock, ProfileExperiment } from "@archwayai/convert-config";
+import type { ProfileBlock, ProfileExperiment, ProfileSurvey } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import {
   createConvertEvent,
@@ -15,7 +15,6 @@ import {
   type BucketAssignment,
   type CopurchaseEdge,
   type EvaluationContext,
-  type LineAttribute,
   type RankedCandidate,
   type Ruleset,
 } from "@archwayai/convert-rules-engine";
@@ -41,11 +40,13 @@ import {
   type RenderRequest,
   type UpsellOffer,
 } from "../contract.ts";
+import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
 import { recordImpressionsBatch } from "./surveys.ts";
 import type { CommerceSignedEnv, SignedEnv } from "../signature.ts";
 
 export interface RenderDeps {
+  readonly now?: (() => Date) | undefined;
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
   readonly subjectHashKey: Secret;
@@ -111,6 +112,7 @@ interface ExperimentRow {
 interface SurveyRow {
   readonly key: string;
   readonly prompt: string;
+  readonly question_type: ProfileSurvey["questionType"];
   readonly options_json: ReadonlyArray<{ key: string; label: string }>;
   readonly randomize_options: boolean;
   readonly allow_other: boolean;
@@ -138,7 +140,7 @@ interface UpsellPlan {
   readonly kind: "upsell";
   readonly block: UpsellBlock;
   readonly tag: ExperimentTag | undefined;
-  readonly pool: readonly RankedCandidate[];
+  readonly pool: readonly BoundCandidate[];
 }
 
 type Planned = { readonly kind: "ready"; readonly block: CheckoutBlock } | UpsellPlan;
@@ -282,7 +284,7 @@ async function loadSnapshot(
            limit 200
          ),
          srvs as (
-           select q.key, q.prompt, q.options_json, q.randomize_options, q.allow_other,
+           select q.key, q.prompt, q.question_type, q.options_json, q.randomize_options, q.allow_other,
                   q.other_label, q.skip_returning_customers, q.exclude_order_tags,
                   ($5::text is not null and exists (
                     select 1 from convert.survey_responses r
@@ -290,6 +292,8 @@ async function loadSnapshot(
                   )) as answered
            from convert.survey_questions q
            where q.tenant_id = $1 and q.enabled and q.key in (select key from srv_keys)
+             and (cardinality(q.target_product_ids) = 0 or q.target_product_ids && $4::text[])
+             and (cardinality(q.target_countries) = 0 or $6::text = any(q.target_countries))
          )
          select
            (select coalesce(bool_or(active), false) from tenant_state) as active,
@@ -298,7 +302,14 @@ async function loadSnapshot(
            coalesce((select jsonb_agg(to_jsonb(rsets)) from rsets), '[]'::jsonb) as rulesets,
            coalesce((select jsonb_agg(to_jsonb(edges) order by confidence desc, cooccurrence_count desc, target_variant_id asc) from edges), '[]'::jsonb) as edges,
            coalesce((select jsonb_agg(to_jsonb(srvs)) from srvs), '[]'::jsonb) as surveys`,
-        [req.tenantId, req.slot, CHECKOUT_SURFACES, productIds, req.orderId ?? null],
+        [
+          req.tenantId,
+          req.slot,
+          CHECKOUT_SURFACES,
+          productIds,
+          req.orderId ?? null,
+          req.countryCode ?? null,
+        ],
       );
       const row = res.rows[0];
       if (!row || !row.active) {
@@ -348,17 +359,8 @@ function assignExperiments(
   return states;
 }
 
-/** Block-level attributes first; a rule's attribute with the same key replaces the block's. */
-function mergeAttributes(
-  blockAttributes: readonly LineAttribute[],
-  ruleAttributes: readonly LineAttribute[],
-): LineAttribute[] {
-  const byKey = new Map<string, LineAttribute>();
-  for (const attribute of [...blockAttributes, ...ruleAttributes]) {
-    byKey.set(attribute.key, { key: attribute.key, value: attribute.value });
-  }
-  return [...byKey.values()];
-}
+type BoundCandidate = Omit<RankedCandidate, "attributeBinding" | "customAttributes"> &
+  Pick<UpsellOffer, "attributeBinding" | "configuratorFlowKey" | "customAttributes">;
 
 /** The deduplicated, not-in-cart candidates of an upsell block, bounded to the availability pool. */
 function candidatePool(
@@ -366,10 +368,12 @@ function candidatePool(
   snapshot: Snapshot,
   context: EvaluationContext,
   inCart: ReadonlySet<string>,
-): RankedCandidate[] {
+  triggerLineId: string | undefined,
+): BoundCandidate[] {
   let ranked: readonly RankedCandidate[];
+  const ruleset =
+    block.rulesetKey === undefined ? undefined : snapshot.rulesets.get(block.rulesetKey);
   if (block.rulesetKey !== undefined) {
-    const ruleset = snapshot.rulesets.get(block.rulesetKey);
     ranked = ruleset ? evaluateRuleset(ruleset, context).candidates : [];
   } else {
     ranked = (block.variantIds ?? []).map((variantId, i) => ({
@@ -381,11 +385,19 @@ function candidatePool(
     }));
   }
   const seen = new Set<string>();
-  const pool: RankedCandidate[] = [];
+  const pool: BoundCandidate[] = [];
   for (const candidate of ranked) {
     if (inCart.has(candidate.variantId) || seen.has(candidate.variantId)) continue;
+    const resolved = resolveOfferBinding(
+      context.cart.lines,
+      candidate,
+      block,
+      ruleset,
+      triggerLineId,
+    );
+    if (!resolved) continue;
     seen.add(candidate.variantId);
-    pool.push(candidate);
+    pool.push({ ...candidate, ...resolved, attributeBinding: resolved.attributeBinding });
     if (pool.length === CANDIDATE_POOL_SIZE) break;
   }
   return pool;
@@ -422,6 +434,7 @@ function surveyCard(
     blockKey: block.key,
     surveyKey: block.surveyKey,
     prompt: survey.prompt,
+    questionType: survey.question_type,
     options: options.map((o) => ({ key: o.key, label: o.label })),
     allowOther: survey.allow_other,
     ...(survey.other_label !== null ? { otherLabel: survey.other_label } : {}),
@@ -433,8 +446,12 @@ function plan(
   req: InternalRenderRequest,
   snapshot: Snapshot,
   experiments: ReadonlyMap<string, ExperimentState>,
+  nowIso: string,
 ): Planned[] {
   const context: EvaluationContext = {
+    nowIso,
+    cartAttributes: req.cartAttributes,
+    appliedDiscountCodes: req.appliedDiscountCodes,
     cart: {
       currencyCode: req.currencyCode,
       subtotalCents: req.subtotalCents,
@@ -460,7 +477,7 @@ function plan(
           kind: "upsell",
           block,
           tag: view.tag,
-          pool: candidatePool(block, snapshot, context, inCart),
+          pool: candidatePool(block, snapshot, context, inCart, req.triggerLineId),
         });
         break;
       case "survey_card": {
@@ -560,7 +577,11 @@ function upsellBlock(
         ...(candidate.priceDeltaCents !== undefined
           ? { priceDeltaCents: candidate.priceDeltaCents }
           : {}),
-        customAttributes: mergeAttributes(block.customAttributes ?? [], candidate.customAttributes),
+        customAttributes: candidate.customAttributes,
+        ...(candidate.attributeBinding && { attributeBinding: candidate.attributeBinding }),
+        ...(candidate.configuratorFlowKey && {
+          configuratorFlowKey: candidate.configuratorFlowKey,
+        }),
       };
     });
   if (offers.length === 0) {
@@ -572,6 +593,7 @@ function upsellBlock(
     heading: block.heading,
     ctaLabel: block.ctaLabel,
     offers,
+    ...(block.flowBindings && { flowBindings: block.flowBindings }),
     ...(upsell.tag ? { experiment: upsell.tag } : {}),
   };
 }
@@ -666,7 +688,7 @@ async function renderPhases(
     return { blocks: [], newExposures: new Set() };
   }
   const experiments = assignExperiments(deps, req, snapshot.experiments);
-  const planned = plan(req, snapshot, experiments);
+  const planned = plan(req, snapshot, experiments, (deps.now?.() ?? new Date()).toISOString());
   const catalog = await resolveCatalog(deps, req, planned, signal);
   const allBlocks = planned.flatMap((p) => {
     if (p.kind === "ready") return [p.block];

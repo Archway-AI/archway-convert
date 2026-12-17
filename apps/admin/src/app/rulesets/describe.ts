@@ -23,6 +23,33 @@ const operand = (operator: string, value?: string, list?: readonly string[]) =>
 
 export function describeCondition(condition: Condition): string {
   switch (condition.type) {
+    case "date_window":
+      return [
+        condition.afterIso && `after ${condition.afterIso}`,
+        condition.beforeIso && `before ${condition.beforeIso}`,
+      ]
+        .filter(Boolean)
+        .join(" and ");
+    case "cart_attribute":
+      return `cart attribute ${condition.key} ${operand(condition.operator, condition.value, condition.values)}`;
+    case "discount_code":
+      return `discount code ${operand(condition.operator, undefined, condition.codes)}`;
+    case "customer_total_spent":
+      return range("customer spend", condition.minCents, condition.maxCents, money);
+    case "scoped_cart_quantity":
+    case "scoped_cart_subtotal": {
+      const scope = [
+        condition.requiredTag && `tag ${condition.requiredTag}`,
+        condition.requiredCollectionId && `collection ${condition.requiredCollectionId}`,
+      ]
+        .filter(Boolean)
+        .join(" and ");
+      const bounds =
+        condition.type === "scoped_cart_quantity"
+          ? range("quantity", condition.min, condition.max)
+          : range("subtotal", condition.minCents, condition.maxCents, money);
+      return scope ? `${bounds} for ${scope}` : bounds;
+    }
     case "cart_subtotal":
       return range("subtotal", condition.minCents, condition.maxCents, money);
     case "cart_line_count":

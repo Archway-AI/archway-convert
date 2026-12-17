@@ -58,13 +58,34 @@ export function canonicalizeProfile(profile: ConvertProfile): ConvertProfile {
       }),
     // Database defaults make omitted and empty lists equivalent. Preserve legacy digests.
     surveys: profile.surveys
-      .map(({ followUpQuestions, excludeOrderTags, ...survey }) => ({
-        ...survey,
-        ...(followUpQuestions?.length ? { followUpQuestions } : {}),
-        ...(excludeOrderTags?.length ? { excludeOrderTags } : {}),
+      .map(
+        ({
+          followUpQuestions,
+          excludeOrderTags,
+          questionType,
+          targetCountries,
+          targetProductIds,
+          ...survey
+        }) => ({
+          ...survey,
+          ...(questionType && questionType !== "single_choice" ? { questionType } : {}),
+          ...(targetCountries?.length
+            ? { targetCountries: [...new Set(targetCountries)].toSorted(compareCodeUnits) }
+            : {}),
+          ...(targetProductIds?.length
+            ? { targetProductIds: [...new Set(targetProductIds)].toSorted(compareCodeUnits) }
+            : {}),
+          ...(followUpQuestions?.length ? { followUpQuestions } : {}),
+          ...(excludeOrderTags?.length ? { excludeOrderTags } : {}),
+        }),
+      )
+      .toSorted((a, b) => compareCodeUnits(a.key, b.key)),
+    experiments: profile.experiments
+      .map(({ guardrails, ...experiment }) => ({
+        ...experiment,
+        ...(guardrails && Object.keys(guardrails).length ? { guardrails } : {}),
       }))
       .toSorted((a, b) => compareCodeUnits(a.key, b.key)),
-    experiments: profile.experiments.toSorted((a, b) => compareCodeUnits(a.key, b.key)),
     landingPages: profile.landingPages
       .map((page) => ({
         ...page,

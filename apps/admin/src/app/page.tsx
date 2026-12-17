@@ -12,7 +12,8 @@ import { gatewayAuthorization } from "../http";
 import { loadReport } from "../live-data";
 import { ReportError } from "../report-error";
 import { sample } from "../sample";
-import { ciBar, compare, formatP, Metric, SrmCallout } from "../overview";
+import { PromoteWinner } from "./promote-winner";
+import { formatWinProbability, ciBar, compare, formatP, Metric, SrmCallout } from "../overview";
 import { Sep } from "../sep";
 
 /** Synthetic completions and exposures per arm: [control, treatment]. */
@@ -42,6 +43,7 @@ function previewRows() {
       const [a, b] = telemetry[e.key]!;
       const result = compare(a, b, [control.weight, treatment.weight]);
       return {
+        decision: null,
         experiment: e,
         control,
         treatment,
@@ -59,6 +61,7 @@ export default async function Dashboard() {
   const live = report.source === "live" ? report.data : null;
   const rows = live
     ? live.experiments.map((e) => ({
+        decision: e,
         experiment: { key: e.experimentKey, name: e.name, surface: e.surface, status: e.status },
         control: { variantKey: e.controlVariantKey },
         treatment: { variantKey: e.treatmentVariantKey },
@@ -170,50 +173,74 @@ export default async function Dashboard() {
                 <td colSpan={7}>No experiments to compare for this period.</td>
               </tr>
             )}
-            {rows.map(({ experiment, control, treatment, result, srmWarning, aovLiftCents }) => {
-              const bar = ciBar(result.low, result.lift, result.high);
-              return (
-                <tr key={JSON.stringify([experiment.key, treatment.variantKey])}>
-                  <th scope="row">
-                    {experiment.name}
-                    {aovLiftCents !== null && (
-                      <div className="muted">AOV lift {money(aovLiftCents, true)}</div>
-                    )}
-                  </th>
-                  {(
-                    [
-                      ["Control", control.variantKey, result.controlRate],
-                      ["Treatment", treatment.variantKey, result.treatmentRate],
-                    ] as const
-                  ).map(([label, variantKey, rate]) => (
-                    <td key={label} data-label={label}>
-                      <span className="rate">{rate.toFixed(1)}%</span>
-                      <code>{variantKey}</code>
+            {rows.map(
+              ({ decision, experiment, control, treatment, result, srmWarning, aovLiftCents }) => {
+                const ready = decision?.guardrailsPassed && !srmWarning;
+                const bar = ciBar(result.low, result.lift, result.high);
+                return (
+                  <tr key={JSON.stringify([experiment.key, treatment.variantKey])}>
+                    <th scope="row">
+                      {experiment.name}
+                      {aovLiftCents !== null && (
+                        <div className="muted">AOV lift {money(aovLiftCents, true)}</div>
+                      )}
+                    </th>
+                    {(
+                      [
+                        ["Control", control.variantKey, result.controlRate],
+                        ["Treatment", treatment.variantKey, result.treatmentRate],
+                      ] as const
+                    ).map(([label, variantKey, rate]) => (
+                      <td key={label} data-label={label}>
+                        <span className="rate">{rate.toFixed(1)}%</span>
+                        <code>{variantKey}</code>
+                      </td>
+                    ))}
+                    <td data-label="Lift">{points(result.lift)}</td>
+                    <td data-label="95% CI">
+                      <span className="range">
+                        {points(result.low)} to {points(result.high)}
+                      </span>
+                      <div className="plot" aria-hidden>
+                        <i style={{ left: bar.left + "%", width: bar.width + "%" }} />
+                        <b style={{ left: bar.marker + "%" }} />
+                      </div>
                     </td>
-                  ))}
-                  <td data-label="Lift">{points(result.lift)}</td>
-                  <td data-label="95% CI">
-                    <span className="range">
-                      {points(result.low)} to {points(result.high)}
-                    </span>
-                    <div className="plot" aria-hidden>
-                      <i style={{ left: bar.left + "%", width: bar.width + "%" }} />
-                      <b style={{ left: bar.marker + "%" }} />
-                    </div>
-                  </td>
-                  <td data-label="p-value">{formatP(result.pValue)}</td>
-                  <td data-label="Result">
-                    <Badge
-                      tone={
-                        srmWarning ? "warn" : result.status === "Significant" ? "ok" : "neutral"
-                      }
-                    >
-                      {result.status}
-                    </Badge>
-                  </td>
-                </tr>
-              );
-            })}
+                    <td data-label="p-value">{formatP(result.pValue)}</td>
+                    <td data-label="Result">
+                      <Badge
+                        tone={
+                          srmWarning ? "warn" : result.status === "Significant" ? "ok" : "neutral"
+                        }
+                      >
+                        {result.status}
+                      </Badge>
+                      {decision && (
+                        <>
+                          <div>{formatWinProbability(decision.bayesianWinProbability)}</div>
+                          <Badge tone={ready ? "ok" : "warn"}>
+                            {ready ? "Ready" : "Guardrails pending"}
+                          </Badge>
+                          {!ready &&
+                            decision.guardrailReasons.map((reason) => (
+                              <div key={reason} className="muted">
+                                {reason.replaceAll("_", " ")}
+                              </div>
+                            ))}
+                          {ready && ["running", "paused"].includes(experiment.status) && (
+                            <PromoteWinner
+                              experimentKey={experiment.key}
+                              winnerVariantKey={treatment.variantKey}
+                            />
+                          )}
+                          {experiment.status === "concluded" && <div>Concluded</div>}
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                );
+              },
+            )}
           </tbody>
         </table>
         <SrmCallout

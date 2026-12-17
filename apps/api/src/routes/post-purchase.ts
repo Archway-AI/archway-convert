@@ -18,6 +18,7 @@ import {
 } from "@archwayai/convert-post-purchase";
 import type { ApiDeps } from "../app.ts";
 import { EvaluationContextSchema, KeySchema, OrderIdSchema, TenantIdSchema } from "../contract.ts";
+import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
 import type { SignedEnv } from "../signature.ts";
 
@@ -131,6 +132,9 @@ async function trustedPostPurchaseContext(
 ): Promise<EvaluationContext> {
   const baseContext: EvaluationContext = {
     cart: rawContext.cart,
+    nowIso: (deps.now?.() ?? new Date()).toISOString(),
+    cartAttributes: rawContext.cartAttributes,
+    appliedDiscountCodes: rawContext.appliedDiscountCodes,
     ...(rawContext.customer !== undefined ? { customer: rawContext.customer } : {}),
     ...(rawContext.countryCode !== undefined ? { countryCode: rawContext.countryCode } : {}),
     ...(rawContext.utm !== undefined ? { utm: rawContext.utm } : {}),
@@ -193,6 +197,16 @@ export function postPurchaseRoutes(deps: ApiDeps) {
         ...request,
         ...scope,
         context: trustedContext,
+        resolveBinding: (step, candidate, ruleset) => {
+          if (!candidate?.attributeBinding && !step.attributeBinding) return {};
+          return resolveOfferBinding(
+            trustedContext.cart.lines,
+            candidate,
+            step,
+            ruleset,
+            request.context.triggerLineId,
+          );
+        },
         stepStartedAt: request.stepStartedAt ?? nowMs,
       },
       nowMs,
@@ -205,6 +219,11 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     return c.json({
       decision: "show",
       offer: result.offer,
+      ...(result.offer.attributeBinding && { attributeBinding: result.offer.attributeBinding }),
+      ...(result.offer.configuratorFlowKey && {
+        configuratorFlowKey: result.offer.configuratorFlowKey,
+      }),
+      ...(step.flowBindings && { flowBindings: step.flowBindings }),
       heading: step.heading,
       body: step.subheading ?? "",
       acceptLabel: "Add to order",
