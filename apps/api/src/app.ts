@@ -10,6 +10,7 @@ import { offersRoutes } from "./routes/offers.ts";
 import { postPurchaseRoutes } from "./routes/post-purchase.ts";
 import { promosRoutes } from "./routes/promos.ts";
 import { surveyRoutes } from "./routes/surveys.ts";
+import { webhooksRoutes, type WebhooksConfig } from "./routes/webhooks.ts";
 import {
   commerceSignedRequests,
   isStrongSecret,
@@ -39,6 +40,8 @@ export interface ApiDeps {
   readonly resolveProviderSecret?: ProviderSecretResolver | undefined;
   /** Optional Commerce CHECKOUTBLOCKS1B resolver mapping `X-Archway-Client-Id` / `X-Archway-Org-Id` to tenant + secret. */
   readonly resolveCommerceTenant?: CommerceTenantResolver | undefined;
+  /** Optional inbound host webhook receivers/resolvers for `POST /v1/webhooks/commerce` and `/v1/webhooks/shopify`. */
+  readonly webhooks?: WebhooksConfig | undefined;
   /** Keys experiment bucketing, exposure hashes, and cart token hashes. */
   readonly subjectHashKey: Secret;
   /** Authenticates Config-as-Code admin bearer tokens and binds the audit actor and tenant scope. */
@@ -56,6 +59,7 @@ const READY_STATEMENT_TIMEOUT_MS = 1_000;
 /** A 250-line cart is well under this; anything larger is refused before it is buffered or verified. */
 export const MAX_SIGNED_BODY_BYTES = 256 * 1024;
 export const MAX_CONFIG_BODY_BYTES = 1024 * 1024;
+export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 
 function providerSecrets(deps: ApiDeps): ProviderSecrets {
   if (deps.providerSecret !== undefined && deps.resolveProviderSecret !== undefined) {
@@ -115,6 +119,16 @@ export function createApp(deps: ApiDeps): Hono {
   if (deps.shopifyAppSecret && !isStrongSecret(deps.shopifyAppSecret)) {
     throw new Error(`shopifyAppSecret must be at least ${MIN_SECRET_BYTES} bytes`);
   }
+  if (deps.webhooks?.commerceReceiver && deps.webhooks.resolveCommerceWebhookTenant) {
+    throw new Error(
+      "Set webhooks.commerceReceiver or webhooks.resolveCommerceWebhookTenant, not both",
+    );
+  }
+  if (deps.webhooks?.shopifyReceiver && deps.webhooks.resolveShopifyWebhookTenant) {
+    throw new Error(
+      "Set webhooks.shopifyReceiver or webhooks.resolveShopifyWebhookTenant, not both",
+    );
+  }
   const app = new Hono();
   const limit = bodyLimit({
     maxSize: MAX_SIGNED_BODY_BYTES,
@@ -170,6 +184,14 @@ export function createApp(deps: ApiDeps): Hono {
     }),
   );
   app.route("/v1/config", configRoutes(deps.pool));
+  app.use(
+    "/v1/webhooks/*",
+    bodyLimit({
+      maxSize: MAX_WEBHOOK_BODY_BYTES,
+      onError: (c) => c.json({ error: "payload_too_large" }, 413),
+    }),
+  );
+  app.route("/v1/webhooks", webhooksRoutes(deps));
 
   // Never echo internal errors: they can quote SQL, hosts, or connection strings.
   app.onError((_error, c) => c.json({ error: "internal_error" }, 500));

@@ -5,7 +5,13 @@ export {
   type AdminPrincipal,
   type AdminSessionResolver,
 } from "./admin-auth.ts";
-export { createApp, type ApiDeps } from "./app.ts";
+export {
+  createApp,
+  MAX_CONFIG_BODY_BYTES,
+  MAX_SIGNED_BODY_BYTES,
+  MAX_WEBHOOK_BODY_BYTES,
+  type ApiDeps,
+} from "./app.ts";
 export {
   CHECKOUT_BLOCKS_CONTRACT,
   CheckoutBlockEventSchema,
@@ -46,6 +52,21 @@ export {
   type StorefrontPromoOverlayConfig,
   type StorefrontPromoOverlayLeadCapture,
 } from "./routes/promos.ts";
+export {
+  SHOPIFY_HMAC_HEADER,
+  SHOPIFY_SHOP_DOMAIN_HEADER,
+  SHOPIFY_TOPIC_HEADER,
+  SHOPIFY_WEBHOOK_ID_HEADER,
+  signShopifyWebhook,
+  verifyShopifyWebhookHmac,
+  webhooksRoutes,
+  type WebhookHost,
+  type WebhooksConfig,
+  type WebhookShopProof,
+  type WebhookTenantLookup,
+  type WebhookTenantResolution,
+  type WebhookTenantResolver,
+} from "./routes/webhooks.ts";
 export { serveApi, type RunningServer } from "./server.ts";
 export {
   CLIENT_ID_HEADER,
