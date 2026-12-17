@@ -7,3 +7,4 @@ export * from "./telemetry.js";
 export * from "./context-binding.js";
 export * from "./cart-drawer.js";
 export * from "./quantity-breaks.js";
+export * from "./promo-kit.js";

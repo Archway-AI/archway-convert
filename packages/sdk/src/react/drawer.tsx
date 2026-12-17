@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { AnnouncementBar } from "./promo-kit.js";
+import { useCountdown } from "./use-countdown.js";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import {
   evaluateCountdownTimer,
   previewDiscountCode,
@@ -16,10 +18,6 @@ import {
   type GiftMessageConfig,
 } from "../core/gift-options.js";
 
-export function AnnouncementBar({ children }: { children: ReactNode }) {
-  return <div role="status">{children}</div>;
-}
-
 /** Supply the initial clock for hydration. The browser advances it from mount. */
 export function CountdownTimer({
   config,
@@ -30,31 +28,7 @@ export function CountdownTimer({
   nowMs: number;
   label?: string;
 }) {
-  const [clock, setClock] = useState({ base: nowMs, elapsed: 0, tick: 0 });
-  const elapsed = clock.base === nowMs ? clock.elapsed : 0;
-  const state = evaluateCountdownTimer(config, nowMs + elapsed);
-  const anchor = useRef(0);
-  useEffect(() => {
-    anchor.current = performance.now();
-    setClock((prev) =>
-      prev.base === nowMs && prev.elapsed === 0
-        ? prev
-        : { base: nowMs, elapsed: 0, tick: prev.tick + 1 },
-    );
-  }, [nowMs]);
-  useEffect(() => {
-    if (state.expired) return;
-    const delay = state.remainingMs % 1000 || 1000;
-    const id = setTimeout(() => {
-      const measured = Math.floor(performance.now() - anchor.current);
-      setClock((prev) => ({
-        base: nowMs,
-        elapsed: Math.max(prev.base === nowMs ? prev.elapsed : 0, measured),
-        tick: prev.tick + 1,
-      }));
-    }, delay);
-    return () => clearTimeout(id);
-  }, [nowMs, state.expired, state.remainingMs, clock.tick]);
+  const state = useCountdown(nowMs, (time) => evaluateCountdownTimer(config, time));
   if (state.hidden) return null;
   return (
     <span role="timer" aria-label={label}>

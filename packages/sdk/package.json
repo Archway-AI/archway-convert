@@ -21,6 +21,14 @@
     "./react": {
       "types": "./dist/react/index.d.ts",
       "import": "./dist/react/index.js"
+    },
+    "./promo": {
+      "types": "./dist/core/promo-kit.d.ts",
+      "import": "./dist/core/promo-kit.js"
+    },
+    "./promo/react": {
+      "types": "./dist/react/promo-kit.d.ts",
+      "import": "./dist/react/promo-kit.js"
     }
   },
   "scripts": {

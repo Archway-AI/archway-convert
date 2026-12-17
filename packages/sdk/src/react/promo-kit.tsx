@@ -1,0 +1,306 @@
+"use client";
+
+import { useCountdown } from "./use-countdown.js";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import {
+  evaluatePromoCountdown,
+  evaluatePromoOverlay,
+  evaluateSmartBar,
+  resolveTrustBadges,
+  submitLeadCapture,
+  type LeadCaptureInput,
+  type PromoCountdownConfig,
+  type PromoOverlayConfig,
+  type PromoOverlayInput,
+  type LeadCaptureConfig,
+  type SmartBarConfig,
+  type SmartBarInput,
+  type TrustBadge,
+} from "../core/promo-kit.js";
+
+type BarProps = {
+  config: SmartBarConfig;
+  input: SmartBarInput;
+  onDismiss?: (key: string) => void;
+};
+
+export function AnnouncementBar(props: BarProps | { children: ReactNode }) {
+  if ("children" in props) return <div role="status">{props.children}</div>;
+  return <SmartBar key={props.config.key} {...props} />;
+}
+
+function SmartBar({ config, input, onDismiss }: BarProps) {
+  const [dismissed, setDismissed] = useState(false);
+  const bar = evaluateSmartBar(config, input);
+  if (dismissed || !bar.visible) return null;
+  return (
+    <div>
+      <div role="status">
+        {bar.message}
+        {bar.progressPercent !== undefined && (
+          <progress aria-label="Free shipping" max={100} value={bar.progressPercent} />
+        )}
+      </div>
+      {bar.ctaHref && <a href={bar.ctaHref}>{bar.ctaLabel ?? bar.ctaHref}</a>}
+      {bar.dismissible && (
+        <button
+          type="button"
+          aria-label="Dismiss announcement"
+          onClick={() => {
+            setDismissed(true);
+            onDismiss?.(config.key);
+          }}
+        >
+          ×
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function TrustBadgeStrip({ items }: { items: readonly TrustBadge[] }) {
+  return (
+    <ul role="list">
+      {resolveTrustBadges(items).map(({ id, label, sublabel, iconKey, iconUrl, ariaLabel }) => (
+        <li key={id} aria-label={ariaLabel}>
+          {iconUrl ? (
+            <img src={iconUrl} alt="" />
+          ) : (
+            iconKey && <span aria-hidden="true" data-icon={iconKey} />
+          )}
+          {label}
+          {sublabel && <small> {sublabel}</small>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Coupon({ incentive }: { incentive: NonNullable<PromoOverlayConfig["incentive"]> }) {
+  const [message, setMessage] = useState("");
+  return (
+    <div>
+      {incentive.label} <code>{incentive.couponCode}</code>
+      <button
+        type="button"
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(incentive.couponCode);
+            setMessage("Copied");
+          } catch {
+            setMessage("Select and copy the code manually.");
+          }
+        }}
+      >
+        Copy code
+      </button>
+      <span role="status">{message}</span>
+    </div>
+  );
+}
+
+export function PromoCountdownBar({
+  config,
+  nowMs,
+}: {
+  config: PromoCountdownConfig;
+  nowMs: number;
+}) {
+  const timer = useCountdown(nowMs, (time) => evaluatePromoCountdown(config, time));
+  if (!timer.visible) return null;
+  return (
+    <div role="timer" aria-live="polite">
+      {timer.message}
+      {!timer.expired && <> {timer.formatted}</>}
+    </div>
+  );
+}
+
+type Bridge = Pick<LeadCaptureInput, "tenantId" | "onLeadCaptured" | "endpointUrl" | "timeoutMs">;
+type OverlayProps = {
+  config: PromoOverlayConfig;
+  input: PromoOverlayInput;
+  open: boolean;
+  onDismiss: () => void;
+  bridge?: Bridge;
+};
+
+/** The caller owns trigger timing and visitor state. Recheck eligibility before displaying. */
+export function PromoOverlay(props: OverlayProps) {
+  if (!props.open) return null;
+  const { eligible } = evaluatePromoOverlay(props.config, props.input);
+  if (!eligible) return null;
+  return (
+    <OfferDialog
+      key={JSON.stringify([
+        props.bridge?.tenantId,
+        props.config.key,
+        props.config.experiment,
+        props.config.leadCapture,
+      ])}
+      {...props}
+    />
+  );
+}
+
+function OfferDialog(props: OverlayProps) {
+  const { config, onDismiss } = props;
+  const ref = useRef<HTMLDialogElement>(null);
+  const title = useId();
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    // Some DOM implementations expose the methods but throw when called.
+    try {
+      if (!dialog.open) dialog.showModal?.();
+    } catch {
+      // Fall back to a non-modal dialog below.
+    }
+    if (!dialog.open) {
+      dialog.setAttribute("open", "");
+      dialog.querySelector("button")?.focus();
+    }
+    return () => {
+      try {
+        if (dialog.open) dialog.close?.();
+      } catch {
+        // Removing the attribute also handles partial dialog implementations.
+      }
+      dialog.removeAttribute("open");
+    };
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={title}
+      onCancel={(event) => {
+        event.preventDefault();
+        onDismiss();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          onDismiss();
+        }
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onDismiss();
+      }}
+    >
+      <div>
+        <button type="button" aria-label="Dismiss offer" onClick={onDismiss}>
+          ×
+        </button>
+        {config.badge && <span>{config.badge}</span>}
+        <h2 id={title}>{config.heading}</h2>
+        {config.body && <p>{config.body}</p>}
+        {config.ctaHref && <a href={config.ctaHref}>{config.ctaLabel ?? config.ctaHref}</a>}
+        {config.leadCapture ? (
+          <CaptureForm {...props} lead={config.leadCapture} />
+        ) : (
+          config.incentive && <Coupon incentive={config.incentive} />
+        )}
+      </div>
+    </dialog>
+  );
+}
+
+type Submission =
+  | { phase: "idle" | "pending" | "failed" }
+  | {
+      phase: "success";
+      result: Extract<Awaited<ReturnType<typeof submitLeadCapture>>, { ok: true }>;
+    };
+
+function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: LeadCaptureConfig }) {
+  const [channel, setChannel] = useState(lead.channels[0]!);
+  const [consent, setConsent] = useState(false);
+  const [submission, setSubmission] = useState<Submission>({ phase: "idle" });
+  const busy = useRef(false);
+  if (submission.phase === "success")
+    return (
+      <div role="status">
+        Thank you!
+        {submission.result.incentive && <Coupon incentive={submission.result.incentive} />}
+      </div>
+    );
+  const pending = submission.phase === "pending";
+  const email = channel === "email";
+  const { context } = input;
+  return (
+    <form
+      aria-busy={pending}
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (busy.current || !consent) return;
+        if (!bridge) {
+          setSubmission({ phase: "failed" });
+          return;
+        }
+        const contact = new FormData(event.currentTarget).get("contact");
+        if (typeof contact !== "string") return;
+        busy.current = true;
+        setSubmission({ phase: "pending" });
+        const result = await submitLeadCapture(lead, {
+          ...bridge,
+          overlayKey: config.key,
+          channel,
+          ...(email ? { email: contact } : { phone: contact }),
+          consentGranted: consent,
+          pagePath: context.pathname,
+          ...(context.utm && { utm: context.utm }),
+          ...(config.experiment && { experiment: config.experiment }),
+          ...(config.incentive && { incentive: config.incentive }),
+        });
+        busy.current = false;
+        setSubmission(result.ok ? { phase: "success", result } : { phase: "failed" });
+      }}
+    >
+      <fieldset disabled={pending}>
+        <legend>Contact details</legend>
+        {lead.channels.length > 1 &&
+          lead.channels.map((option) => (
+            <label key={option}>
+              <input
+                type="radio"
+                name="channel"
+                checked={channel === option}
+                onChange={() => {
+                  setChannel(option);
+                  setConsent(false);
+                  setSubmission({ phase: "idle" });
+                }}
+              />
+              {option === "email" ? "Email" : "SMS"}
+            </label>
+          ))}
+        <label>
+          {email ? "Email address" : "Phone number"}
+          <input
+            key={channel}
+            required
+            name="contact"
+            type={email ? "email" : "tel"}
+            autoComplete={email ? "email" : "tel"}
+          />
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            required
+            checked={consent}
+            onChange={(event) => setConsent(event.currentTarget.checked)}
+          />
+          {lead.consentText}
+        </label>
+        {lead.privacyPolicyHref && <a href={lead.privacyPolicyHref}>Privacy policy</a>}
+        <button disabled={!consent || pending} type="submit">
+          {pending ? "Submitting…" : (lead.submitLabel ?? "Submit")}
+        </button>
+      </fieldset>
+      {submission.phase === "failed" && (
+        <p role="alert">Could not submit. Check your details and try again.</p>
+      )}
+    </form>
+  );
+}
