@@ -1,0 +1,15 @@
+api_version = "2026-10"
+
+[[extensions]]
+name = "Convert cart transform"
+handle = "convert-cart-transform"
+type = "function"
+
+[[extensions.targeting]]
+target = "cart.transform.run"
+input_query = "src/cart_transform_run.graphql"
+export = "runCartTransform"
+
+[extensions.input.variables]
+namespace = "$app:convert"
+key = "cart-transform-configuration"

@@ -39,8 +39,24 @@ struct Rule {
     #[serde(default)]
     excluded_variant_ids: Vec<String>,
     required_collection_id: Option<String>,
-    #[serde(flatten)]
-    offer: Offer,
+    #[serde(rename = "type")]
+    kind: String,
+    threshold_cents: Option<i64>,
+    gift: Option<Gift>,
+    buy_quantity: Option<i64>,
+    get_quantity: Option<i64>,
+    percent_off: Option<i64>,
+    quantity: Option<i64>,
+    fixed_price_cents: Option<i64>,
+    #[serde(default)]
+    buy_filter: LineFilter,
+    #[serde(default)]
+    get_filter: LineFilter,
+    max_uses_per_order: Option<i64>,
+    #[serde(default)]
+    scope: Scope,
+    product_ids: Option<Vec<String>>,
+    tiers: Option<Vec<Tier>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -67,12 +83,49 @@ impl LineFilter {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+// A flat wire decoder avoids buffering the whole object in serde's internally
+// tagged + flattened representation in the size-constrained discounts function.
+impl Rule {
+    fn take_offer(&mut self) -> Result<Offer, &'static str> {
+        let error = "invalid_discount_input";
+        let max_uses_per_order = self.max_uses_per_order;
+        Ok(match self.kind.as_str() {
+            "free_shipping" => Offer::FreeShipping {
+                threshold_cents: self.threshold_cents.ok_or(error)?,
+            },
+            "free_gwp" => Offer::FreeGwp {
+                threshold_cents: self.threshold_cents.ok_or(error)?,
+                gift: self.gift.take().ok_or(error)?,
+            },
+            "bxgy" => Offer::Bxgy {
+                buy_quantity: self.buy_quantity.ok_or(error)?,
+                get_quantity: self.get_quantity.ok_or(error)?,
+                percent_off: self.percent_off.ok_or(error)?,
+                buy_filter: std::mem::take(&mut self.buy_filter),
+                get_filter: std::mem::take(&mut self.get_filter),
+                max_uses_per_order,
+            },
+            "bundle" => Offer::Bundle {
+                quantity: self.quantity.ok_or(error)?,
+                fixed_price_cents: self.fixed_price_cents.ok_or(error)?,
+                buy_filter: std::mem::take(&mut self.buy_filter),
+                get_filter: std::mem::take(&mut self.get_filter),
+                max_uses_per_order,
+            },
+            "quantity_break" => Offer::QuantityBreak {
+                scope: self.scope,
+                tiers: self.tiers.take().ok_or(error)?,
+                product_ids: self.product_ids.take(),
+                max_uses_per_order,
+            },
+            "tiered_spend" => Offer::TieredSpend {
+                tiers: self.tiers.take().ok_or(error)?,
+            },
+            _ => return Err(error),
+        })
+    }
+}
+
 enum Offer {
     FreeShipping {
         threshold_cents: i64,
@@ -85,19 +138,21 @@ enum Offer {
         buy_quantity: i64,
         get_quantity: i64,
         percent_off: i64,
-        #[serde(default)]
         buy_filter: LineFilter,
-        #[serde(default)]
         get_filter: LineFilter,
         max_uses_per_order: Option<i64>,
     },
     Bundle {
         quantity: i64,
         fixed_price_cents: i64,
-        #[serde(default)]
         buy_filter: LineFilter,
-        #[serde(default)]
         get_filter: LineFilter,
+        max_uses_per_order: Option<i64>,
+    },
+    QuantityBreak {
+        scope: Scope,
+        tiers: Vec<Tier>,
+        product_ids: Option<Vec<String>>,
         max_uses_per_order: Option<i64>,
     },
     TieredSpend {
@@ -105,28 +160,63 @@ enum Offer {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
-enum Tier {
-    Percent {
-        threshold_cents: i64,
-        percent_off: i64,
-    },
-    Fixed {
-        threshold_cents: i64,
-        fixed_cents_off: i64,
-    },
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    #[default]
+    PerVariant,
+    PerProduct,
+    MixAndMatch,
+}
+
+impl Scope {
+    fn key(self, line: &Line) -> Option<&str> {
+        match self {
+            Self::PerVariant => Some(&line.variant_id),
+            Self::PerProduct => line.product_id.as_deref().filter(|id| !crate::blank(id)),
+            Self::MixAndMatch => Some(""),
+        }
+    }
+}
+
+// Both tier formats share a JSON decoder. Present fields must be integers (including zero).
+fn integer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(d).map(Some)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct Tier {
+    #[serde(deserialize_with = "integer")]
+    threshold_cents: Option<i64>,
+    #[serde(deserialize_with = "integer")]
+    min_quantity: Option<i64>,
+    #[serde(deserialize_with = "integer")]
+    percent_off: Option<i64>,
+    #[serde(deserialize_with = "integer")]
+    fixed_cents_off: Option<i64>,
+    #[serde(deserialize_with = "integer")]
+    fixed_unit_price_cents: Option<i64>,
+}
+
+enum Reward {
+    Percent(i64),
+    Fixed(i64),
+    UnitPrice(i64),
 }
 
 impl Tier {
-    fn threshold(&self) -> i64 {
-        match self {
-            Self::Percent {
-                threshold_cents, ..
-            }
-            | Self::Fixed {
-                threshold_cents, ..
-            } => *threshold_cents,
+    fn reward(&self, quantity_break: bool) -> Result<Reward, &'static str> {
+        let min = i64::from(quantity_break);
+        match (
+            self.percent_off,
+            self.fixed_cents_off,
+            self.fixed_unit_price_cents,
+        ) {
+            (Some(p), None, None) if (min..=100).contains(&p) => Ok(Reward::Percent(p)),
+            (None, Some(c), None) if c >= min => Ok(Reward::Fixed(c)),
+            (None, None, Some(c)) if quantity_break && c >= 0 => Ok(Reward::UnitPrice(c)),
+            _ => Err("invalid_tiers"),
         }
     }
 }
@@ -209,11 +299,15 @@ fn allocate_amounts<'a>(
             cents,
         ));
     }
-    shares.sort_unstable();
+    shares.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| crate::utf16_cmp(a.1, b.1))
+            .then(a.2.cmp(&b.2))
+    });
     for (_, _, cents) in shares.iter_mut().take(remaining as usize) {
         *cents += 1;
     }
-    shares.sort_unstable_by_key(|(_, id, _)| *id);
+    shares.sort_unstable_by(|a, b| crate::utf16_cmp(a.1, b.1));
     let allocations = shares
         .into_iter()
         .filter(|(_, _, c)| *c > 0)
@@ -309,7 +403,7 @@ fn bundle(lines: &mut [Line], quantity: i64, price: i64, mut uses: i64) -> Outco
     }
     outcome
         .allocations
-        .sort_unstable_by(|a, b| a.line_id.cmp(&b.line_id));
+        .sort_unstable_by(|a, b| crate::utf16_cmp(&a.line_id, &b.line_id));
     outcome.allocations.dedup_by(|a, b| {
         if a.line_id != b.line_id {
             return false;
@@ -318,6 +412,19 @@ fn bundle(lines: &mut [Line], quantity: i64, price: i64, mut uses: i64) -> Outco
         true
     });
     outcome
+}
+
+impl Reward {
+    fn allocate(self, lines: &[Line]) -> Outcome {
+        let amount = subtotal(lines);
+        let discount = match self {
+            Self::Percent(p) => percentage(amount, p),
+            Self::Fixed(cents) => cents.min(amount),
+            // Unit prices were reduced to per-unit savings before allocation.
+            Self::UnitPrice(_) => amount,
+        };
+        allocate(lines, amount, discount)
+    }
 }
 
 impl Offer {
@@ -364,25 +471,37 @@ impl Offer {
                     return Err("invalid_bundle");
                 }
             }
-            Self::TieredSpend { tiers } => {
-                tiers.sort_unstable_by_key(Tier::threshold);
-                if tiers.is_empty()
-                    || tiers
-                        .windows(2)
-                        .any(|w| w[0].threshold() == w[1].threshold())
-                    || tiers.iter().any(|tier| {
-                        tier.threshold() < 0
-                            || match tier {
-                                Tier::Percent { percent_off, .. } => {
-                                    !(0..=100).contains(percent_off)
-                                }
-                                Tier::Fixed {
-                                    fixed_cents_off, ..
-                                } => *fixed_cents_off < 0,
-                            }
-                    })
-                {
+            Self::QuantityBreak {
+                tiers,
+                max_uses_per_order,
+                ..
+            } => {
+                if tiers.is_empty() || max_uses_per_order.is_some_and(|cap| cap < 0) {
                     return Err("invalid_tiers");
+                }
+                let mut previous = 1;
+                for tier in tiers {
+                    let minimum = tier.min_quantity.ok_or("invalid_tiers")?;
+                    if minimum <= previous || tier.threshold_cents.is_some() {
+                        return Err("invalid_tiers");
+                    }
+                    tier.reward(true)?;
+                    previous = minimum;
+                }
+            }
+            Self::TieredSpend { tiers } => {
+                tiers.sort_unstable_by_key(|t| t.threshold_cents);
+                if tiers.is_empty() {
+                    return Err("invalid_tiers");
+                }
+                let mut previous = -1;
+                for tier in tiers {
+                    let minimum = tier.threshold_cents.ok_or("invalid_tiers")?;
+                    if minimum <= previous || tier.min_quantity.is_some() {
+                        return Err("invalid_tiers");
+                    }
+                    tier.reward(false)?;
+                    previous = minimum;
                 }
             }
         }
@@ -392,7 +511,8 @@ impl Offer {
 
 fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static str> {
     let mut lines = cart.lines;
-    discount.offer.validate()?;
+    let mut offer = discount.take_offer()?;
+    offer.validate()?;
     validate_lines(&lines)?;
     if crate::blank(&cart.currency_code) || crate::blank(&discount.currency_code) {
         return Err("invalid_currency");
@@ -403,7 +523,7 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
     {
         return Ok(Outcome::declined("currency_mismatch"));
     }
-    lines.sort_unstable_by(|a, b| a.line_id.cmp(&b.line_id));
+    lines.sort_unstable_by(|a, b| crate::utf16_cmp(&a.line_id, &b.line_id));
     if lines
         .windows(2)
         .any(|pair| pair[0].line_id == pair[1].line_id)
@@ -411,13 +531,13 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
         return Err("duplicate_line_id");
     }
     lines.retain(|line| line.quantity > 0);
-    let shipping = matches!(discount.offer, Offer::FreeShipping { .. });
+    let shipping = matches!(offer, Offer::FreeShipping { .. });
     let mut gift_excluded_by_tag = false;
     if !lines.is_empty() {
         let legacy_only =
             discount.excluded_tags.is_empty() && discount.excluded_variant_ids.is_empty();
         discount.excluded_tags.extend(discount.excluded_tag);
-        if let Offer::FreeGwp { gift, .. } = &discount.offer {
+        if let Offer::FreeGwp { gift, .. } = &offer {
             gift_excluded_by_tag = lines.iter().any(|line| {
                 line.variant_id == gift.variant_id
                     && line
@@ -442,7 +562,7 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
         }
     }
     let mut gifts = Vec::new();
-    if let Offer::FreeGwp { gift, .. } = &discount.offer {
+    if let Offer::FreeGwp { gift, .. } = &offer {
         if discount.excluded_variant_ids.contains(&gift.variant_id) {
             return Ok(Outcome::declined("no_eligible_lines"));
         }
@@ -468,7 +588,7 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
     lines.iter().try_fold(0i64, |sum, line| {
         sum.checked_add(line.quantity).ok_or("overflow")
     })?;
-    match discount.offer {
+    match offer {
         Offer::FreeShipping { threshold_cents } => {
             if lines.is_empty() {
                 return Ok(Outcome::declined("no_eligible_lines"));
@@ -508,7 +628,7 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
             }
             outcome
                 .allocations
-                .sort_unstable_by(|a, b| a.line_id.cmp(&b.line_id));
+                .sort_unstable_by(|a, b| crate::utf16_cmp(&a.line_id, &b.line_id));
             Ok(outcome)
         }
         Offer::Bxgy {
@@ -574,16 +694,72 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
                 max_uses_per_order.unwrap_or(i64::MAX),
             ))
         }
+        Offer::QuantityBreak {
+            scope,
+            tiers,
+            product_ids,
+            max_uses_per_order,
+        } => {
+            lines.retain(|line| {
+                scope.key(line).is_some()
+                    && product_ids.as_ref().is_none_or(|ids| {
+                        line.product_id.as_ref().is_some_and(|id| ids.contains(id))
+                    })
+            });
+            lines.sort_unstable_by(|a, b| {
+                crate::utf16_cmp(scope.key(a).unwrap(), scope.key(b).unwrap())
+                    .then_with(|| crate::utf16_cmp(&a.line_id, &b.line_id))
+            });
+            let mut remaining = max_uses_per_order.unwrap_or(i64::MAX);
+            let mut out = Outcome::default();
+            let mut reason = "threshold_not_met";
+            for bucket in lines.chunk_by_mut(|a, b| scope.key(a) == scope.key(b)) {
+                if remaining == 0 {
+                    break;
+                }
+                let quantity = bucket
+                    .iter()
+                    .fold(0i64, |sum, l| sum.saturating_add(l.quantity));
+                let Some(tier) = tiers.iter().rfind(|t| t.min_quantity <= Some(quantity)) else {
+                    continue;
+                };
+                reason = "no_savings";
+                let reward = tier.reward(true)?;
+                // Qualification uses the whole bucket. A fixed reward consumes one use,
+                // while percentage and target prices consume one use per discounted unit.
+                if matches!(reward, Reward::Fixed(_)) {
+                    if subtotal(bucket) == 0 {
+                        continue;
+                    }
+                    remaining -= 1;
+                } else {
+                    for line in bucket.iter_mut() {
+                        if let Reward::UnitPrice(price) = reward {
+                            line.unit_price_cents = (line.unit_price_cents - price).max(0);
+                        }
+                        if line.unit_price_cents > 0 {
+                            line.quantity = line.quantity.min(remaining);
+                            remaining -= line.quantity;
+                        }
+                    }
+                }
+                let savings = reward.allocate(bucket);
+                out.total_discount_cents += savings.total_discount_cents;
+                out.allocations.extend(savings.allocations);
+            }
+            if out.allocations.is_empty() {
+                return Ok(Outcome::declined(reason));
+            }
+            out.allocations
+                .sort_unstable_by(|a, b| crate::utf16_cmp(&a.line_id, &b.line_id));
+            Ok(out)
+        }
         Offer::TieredSpend { tiers } => {
-            let subtotal = subtotal(&lines);
-            let total = match tiers.into_iter().rfind(|tier| tier.threshold() <= subtotal) {
-                Some(Tier::Percent { percent_off, .. }) => percentage(subtotal, percent_off),
-                Some(Tier::Fixed {
-                    fixed_cents_off, ..
-                }) => fixed_cents_off.min(subtotal),
-                None => return Ok(Outcome::declined("threshold_not_met")),
+            let amount = subtotal(&lines);
+            let Some(tier) = tiers.iter().rfind(|t| t.threshold_cents <= Some(amount)) else {
+                return Ok(Outcome::declined("threshold_not_met"));
             };
-            Ok(allocate(&lines, subtotal, total))
+            Ok(tier.reward(false)?.allocate(&lines))
         }
     }
 }
@@ -622,6 +798,10 @@ mod tests {
         legacy["tags"] = json!(["skip"]);
         let extras = [line("wrap", 2, 3), card, protection, legacy];
         for mut rule in [
+            json!({"type":"quantity_break","scope":"mix_and_match","tiers":[
+                {"minQuantity":2,"percentOff":25},
+                {"minQuantity":3,"fixedUnitPriceCents":0}
+            ]}),
             json!({"type":"tiered_spend","tiers":[
                 {"thresholdCents":100,"percentOff":25},
                 {"thresholdCents":200,"fixedCentsOff":50},
@@ -647,6 +827,52 @@ mod tests {
         let out = apply(vec![line("purchase", 100, 1), line("wrap", 2, 1)], gift).unwrap();
         assert_eq!(out["allocations"], json!([]));
         assert_eq!(out["autoAddGifts"], json!([]));
+    }
+
+    #[test]
+    fn quantity_breaks_qualify_before_the_use_cap_and_round_once_per_bucket() {
+        let mut rule = json!({"type":"quantity_break","tiers":[
+            {"minQuantity":2,"percentOff":50},
+            {"minQuantity":4,"fixedUnitPriceCents":40}
+        ]});
+        let mut a = line("a", 101, 1);
+        let mut b = line("b", 101, 1);
+        a["productId"] = json!("p");
+        b["productId"] = json!("p");
+        let lines = vec![b.clone(), a.clone()];
+        assert_eq!(
+            apply(lines.clone(), rule.clone()).unwrap()["reason"],
+            "threshold_not_met"
+        );
+        rule["scope"] = json!("per_product");
+        assert_eq!(
+            apply(lines, rule.clone()).unwrap()["allocations"],
+            json!([{"lineId":"a","discountCents":51},{"lineId":"b","discountCents":50}])
+        );
+        b["quantity"] = json!(3);
+        b["unitPriceCents"] = json!(50);
+        rule["maxUsesPerOrder"] = json!(2);
+        assert_eq!(
+            apply(vec![b, a], rule).unwrap()["allocations"],
+            json!([{"lineId":"a","discountCents":61},{"lineId":"b","discountCents":10}])
+        );
+    }
+
+    #[test]
+    fn quantity_breaks_validate_even_without_a_cart() {
+        for tiers in [
+            json!([]),
+            json!([{"minQuantity":1,"percentOff":10}]),
+            json!([{"minQuantity":2,"percentOff":0}]),
+            json!([{"minQuantity":2,"percentOff":101}]),
+            json!([{"minQuantity":2,"fixedCentsOff":0}]),
+            json!([{"minQuantity":2,"fixedUnitPriceCents":-1}]),
+            json!([{"minQuantity":2,"percentOff":10,"fixedCentsOff":1}]),
+            json!([{"minQuantity":2,"fixedCentsOff":1},{"minQuantity":2,"percentOff":10}]),
+            json!([{"minQuantity":3,"fixedCentsOff":1},{"minQuantity":2,"percentOff":10}]),
+        ] {
+            assert!(apply(vec![], json!({"type":"quantity_break","tiers":tiers})).is_err());
+        }
     }
 
     #[test]

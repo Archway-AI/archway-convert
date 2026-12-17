@@ -8,9 +8,10 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["rules", "discounts", "experiments"]
+default = ["rules", "discounts", "experiments", "cart-transform"]
 rules = ["dep:libm"]
 discounts = []
+cart-transform = []
 experiments = ["dep:hmac", "dep:sha2", "dep:libm"]
 
 [[example]]

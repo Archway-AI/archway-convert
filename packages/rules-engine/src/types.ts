@@ -22,6 +22,7 @@ export interface CartContext {
 }
 
 export interface CustomerContext {
+  readonly totalSpentCents?: number | undefined;
   readonly tags?: readonly string[] | undefined;
   readonly isSubscriber?: boolean | undefined;
   readonly orderCount?: number | undefined;
@@ -60,6 +61,9 @@ export interface CopurchaseEdge {
 }
 
 export interface EvaluationContext {
+  readonly nowIso?: string | undefined;
+  readonly cartAttributes?: readonly LineAttribute[] | undefined;
+  readonly appliedDiscountCodes?: readonly string[] | undefined;
   readonly cart: CartContext;
   readonly customer?: CustomerContext | undefined;
   readonly countryCode?: string | undefined;
@@ -72,7 +76,45 @@ export type SetOperator = "any" | "all" | "none";
 export type StringOperator = "exists" | "not_exists" | "equals" | "not_equals" | "contains" | "in";
 export type LineAttributeScope = "any_line" | "all_lines" | "no_line";
 
+interface LineScope {
+  readonly requiredTag?: string | undefined;
+  readonly requiredCollectionId?: string | undefined;
+}
+
 export type Condition =
+  | {
+      /** Exclusive bounds. Calendar dates use UTC, timestamps require an explicit zone. */
+      readonly type: "date_window";
+      readonly afterIso?: string | undefined;
+      readonly beforeIso?: string | undefined;
+    }
+  | {
+      readonly type: "cart_attribute";
+      readonly key: string;
+      readonly operator: StringOperator;
+      readonly value?: string | undefined;
+      readonly values?: readonly string[] | undefined;
+    }
+  | {
+      readonly type: "discount_code";
+      readonly operator: "in" | "not_in" | "exists" | "not_exists";
+      readonly codes?: readonly string[] | undefined;
+    }
+  | {
+      readonly type: "customer_total_spent";
+      readonly minCents?: number | undefined;
+      readonly maxCents?: number | undefined;
+    }
+  | (LineScope & {
+      readonly type: "scoped_cart_subtotal";
+      readonly minCents?: number | undefined;
+      readonly maxCents?: number | undefined;
+    })
+  | (LineScope & {
+      readonly type: "scoped_cart_quantity";
+      readonly min?: number | undefined;
+      readonly max?: number | undefined;
+    })
   | {
       readonly type: "cart_contains_product";
       readonly operator: SetOperator;
@@ -162,7 +204,17 @@ export interface VariantUpgradeMapping {
   readonly label?: string | undefined;
 }
 
-export type RuleAction =
+export interface AttributeBinding {
+  readonly mode: "static" | "inherit_from_cart" | "requires_configuration";
+  readonly requiredKeys?: readonly string[] | undefined;
+  readonly optionalKeys?: readonly string[] | undefined;
+  readonly configuratorFlowKey?: string | undefined;
+  readonly presetKey?: string | undefined;
+  readonly missingPolicy?: string | undefined;
+}
+
+export type RuleAction = { readonly attributeBinding?: AttributeBinding | undefined } & (
+  | { readonly type: "no_products" }
   | {
       readonly type: "static_variants";
       readonly variantIds: readonly string[];
@@ -174,6 +226,8 @@ export type RuleAction =
   | {
       readonly type: "collection_filter";
       readonly collectionId: string;
+      readonly minPriceCents?: number | undefined;
+      readonly maxPriceCents?: number | undefined;
       readonly sortBy?: "bestselling" | "price_asc" | "price_desc" | "manual" | undefined;
       readonly limit?: number | undefined;
       readonly excludeInCart?: boolean | undefined;
@@ -196,7 +250,8 @@ export type RuleAction =
       readonly upgrades: readonly VariantUpgradeMapping[];
       readonly excludeInCart?: boolean | undefined;
       readonly customAttributes?: readonly LineAttribute[] | undefined;
-    };
+    }
+);
 
 export interface Rule {
   readonly id: string;
@@ -219,6 +274,7 @@ export interface Ruleset {
 }
 
 export interface RankedCandidate {
+  readonly attributeBinding?: AttributeBinding | undefined;
   readonly variantId: string;
   readonly sourceRuleId: string;
   readonly actionType: RuleAction["type"];
@@ -283,6 +339,32 @@ export type DiscountTier = { readonly thresholdCents: number } & (
   | { readonly fixedCentsOff: number; readonly percentOff?: never | undefined }
 );
 
+export type QuantityBreakTier = { readonly minQuantity: number } & (
+  | {
+      readonly percentOff: number;
+      readonly fixedCentsOff?: never;
+      readonly fixedUnitPriceCents?: never;
+    }
+  | {
+      readonly fixedCentsOff: number;
+      readonly percentOff?: never;
+      readonly fixedUnitPriceCents?: never;
+    }
+  | {
+      readonly fixedUnitPriceCents: number;
+      readonly percentOff?: never;
+      readonly fixedCentsOff?: never;
+    }
+);
+
+export interface QuantityBreakOffer extends DiscountFilter {
+  readonly type: "quantity_break";
+  readonly scope?: "per_variant" | "per_product" | "mix_and_match" | undefined;
+  readonly tiers: readonly QuantityBreakTier[];
+  /** Fixed amounts consume one use per bucket. Other rewards consume one per discounted unit. */
+  readonly maxUsesPerOrder?: number | undefined;
+}
+
 export interface DiscountGift {
   readonly variantId: string;
   readonly quantity: number;
@@ -308,7 +390,10 @@ export type DiscountRule = {
   readonly requiredTag?: string | undefined;
   readonly requiredCollectionId?: string | undefined;
   readonly excludedTag?: string | undefined;
+  readonly excludedTags?: readonly string[] | undefined;
+  readonly excludedVariantIds?: readonly string[] | undefined;
 } & (
+  | QuantityBreakOffer
   | { readonly type: "tiered_spend"; readonly tiers: readonly DiscountTier[] }
   | (OfferOptions & {
       readonly type: "bxgy";
@@ -332,6 +417,7 @@ export interface DiscountInput {
 export type DiscountReason =
   | "currency_mismatch"
   | "threshold_not_met"
+  | "no_eligible_lines"
   | "excluded_by_tag"
   | "required_tag_missing"
   | "required_collection_missing"
@@ -358,6 +444,14 @@ export interface LiftArm {
   readonly orderTotalsCents?: readonly number[] | undefined;
 }
 export interface LiftInput {
+  readonly guardrails?:
+    | {
+        readonly minExposuresPerArm?: number | undefined;
+        readonly minConversionsPerArm?: number | undefined;
+        /** Decision threshold for the caller, independent of sample quality checks. */
+        readonly minWinProbability?: number | undefined;
+      }
+    | undefined;
   /** Sample ratio mismatch significance threshold. Defaults to 0.001. */
   readonly srmAlpha?: number | undefined;
   readonly control: LiftArm;
@@ -372,6 +466,9 @@ export interface ArmMetrics {
   readonly conversionRateCI95: readonly [number, number];
 }
 export interface TreatmentMetrics extends ArmMetrics {
+  readonly bayesianWinProbability: number;
+  readonly guardrailsPassed: boolean;
+  readonly guardrailReasons: readonly string[];
   readonly conversionLiftAbs: number;
   readonly conversionLiftRel: number | null;
   readonly aovLiftCents: number;
@@ -391,4 +488,25 @@ export interface LiftResult {
   readonly treatments: readonly TreatmentMetrics[];
   readonly srmDetected: boolean;
   readonly srmPValue: number | null;
+}
+
+export type TreatmentLiftMetrics = TreatmentMetrics;
+
+export type SampleSizeInput = {
+  readonly baselineRate: number;
+  readonly alpha?: number | undefined;
+  readonly power?: number | undefined;
+  readonly controlWeight?: number | undefined;
+  readonly treatmentWeight?: number | undefined;
+  readonly dailyTraffic?: number | undefined;
+} & (
+  | { readonly mdeRelative: number; readonly mdeAbsolute?: never }
+  | { readonly mdeAbsolute: number; readonly mdeRelative?: never }
+);
+
+export interface SampleSizeResult {
+  readonly controlExposures: number;
+  readonly treatmentExposures: number;
+  readonly totalExposures: number;
+  readonly estimatedDays?: number;
 }

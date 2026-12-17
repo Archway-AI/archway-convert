@@ -65,3 +65,13 @@ endpoint!(
     compute_lift_json,
     crate::experiments::compute_experiment_lift
 );
+#[cfg(feature = "cart-transform")]
+endpoint!(
+    eval_cart_transform_json,
+    crate::cart_transform::evaluate_cart_transform
+);
+#[cfg(feature = "experiments")]
+endpoint!(
+    compute_sample_size_json,
+    crate::experiments::compute_sample_size
+);

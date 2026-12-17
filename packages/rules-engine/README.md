@@ -63,3 +63,23 @@ input directly. The high 32 bits of the result give the output pointer and
 the low 32 bits give its byte count. Refresh memory views after calls, copy
 the JSON result, and free both buffers with `dealloc(ptr, len)`. A top-level
 `error` string indicates rejection. Hosts measure elapsed time outside WASM.
+
+## Evaluation context and experiments
+
+Date windows compare the supplied `nowIso` to exclusive boundaries. Use a
+calendar date in UTC or an ISO timestamp with seconds and a zone. Missing
+or invalid times fail the condition. Scoped totals require each matching
+line to satisfy all supplied filters. A matching `no_products` rule clears
+candidates and stops evaluation without fallback. Candidate producers copy
+`attributeBinding` through to the result.
+
+Treatment win probabilities use independent uniform beta priors and
+deterministic quadrature. Sample ratio mismatch and minimum exposure and
+conversion counts determine `guardrailsPassed`. Compare the reported
+probability to `minWinProbability` separately when making a decision.
+
+`computeSampleSizeWasm(kernel, input)` plans a two-sided test for an increase
+over `baselineRate`. Supply exactly one of `mdeRelative` or `mdeAbsolute`.
+For a baseline of 0.10, a relative increase of 0.20 means an absolute increase
+of 0.02. Weights specify the allocation ratio. The defaults are equal allocation,
+0.05 significance and 0.80 power. Daily traffic covers both arms together.

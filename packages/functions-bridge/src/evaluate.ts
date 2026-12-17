@@ -1,6 +1,6 @@
+import { wasm } from "./wasm.ts";
 import {
   evaluateDiscountsWasm,
-  loadConvertKernelWasm,
   type DiscountInput,
   type CartContext,
 } from "@archwayai/convert-rules-engine";
@@ -108,7 +108,6 @@ const outputSchema = z.object({
   freeShippingUnlocked: z.boolean().optional(),
 });
 // The rules-engine public types predate shipping. Validate the extended ABI here.
-const wasm = await loadConvertKernelWasm(undefined, "wasm");
 const wasmOutputSchema = outputSchema.extend({ freeShippingUnlocked: z.boolean() });
 export const wasmDiscount: KernelEvaluator = (input) => {
   const output = evaluateDiscountsWasm(wasm, input as DiscountInput);
@@ -165,6 +164,17 @@ function defined<T extends object>(value: T): T {
 function kernelRule(rule: CompiledDiscountRule): KernelRule {
   const { currencyCode } = rule;
   switch (rule.type) {
+    case "quantity_break":
+      return defined({
+        type: rule.type,
+        currencyCode,
+        scope: rule.scope,
+        tiers: rule.tiers,
+        productIds: rule.productIds,
+        requiredTag: rule.requiredTag,
+        requiredCollectionId: rule.requiredCollectionId,
+        maxUsesPerOrder: rule.maxUsesPerOrder,
+      });
     case "tiered_spend":
       return {
         type: rule.type,

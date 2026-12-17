@@ -2,7 +2,7 @@ import { rulesCases } from "./evaluator-cases.ts";
 import { bucketCases } from "./bucketing-cases.ts";
 import { validateRulesetAst, validateExperimentVariants } from "../src/index.ts";
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { expect, it, afterAll } from "vitest";
 import {
   loadConvertKernelWasm,
@@ -13,6 +13,8 @@ import {
 } from "../src/wasm-loader.ts";
 import type {
   Ruleset,
+  RuleAction,
+  Condition,
   ExperimentDefinition,
   EvaluationContext,
   BucketAssignment,
@@ -61,12 +63,15 @@ function checkBucket(input: BucketAssignmentInput) {
 const line = { lineId: "a", productId: "book", variantId: "v", quantity: 3, unitPriceCents: 101 };
 const cart = { currencyCode: "USD", lines: [line] };
 it("matches every pilot ruleset and experiment", () => {
-  const pilot = JSON.parse(
-    readFileSync(
-      new URL("../../../examples/magic-story-pilot.convert-profile.json", import.meta.url),
-      "utf8",
-    ),
-  ) as { rulesets: Ruleset[]; experiments: (ExperimentDefinition & { key: string })[] };
+  const examples = new URL("../../../examples/", import.meta.url);
+  const profiles = readdirSync(examples).filter((name) =>
+    name.endsWith("-pilot.convert-profile.json"),
+  );
+  expect(profiles).toHaveLength(1);
+  const pilot = JSON.parse(readFileSync(new URL(profiles[0]!, examples), "utf8")) as {
+    rulesets: Ruleset[];
+    experiments: (ExperimentDefinition & { key: string })[];
+  };
   expect(pilot.rulesets.length).toBeGreaterThan(0);
   for (const ruleset of pilot.rulesets) {
     checkRules(ruleset, { cart: { ...cart, subtotalCents: 0, lines: [] } });
@@ -394,4 +399,193 @@ it("loads supplied bytes by default and keeps Rust-only operations out of TS mod
     }),
   ).toThrow("invalid_line");
   expect(auto.telemetry.fallbackCalls).toBe(0);
+});
+
+const offer = { type: "static_variants", variantIds: ["offered"] } as const;
+function withConditions(conditions: readonly Condition[], action: RuleAction = offer): Ruleset {
+  return {
+    id: "window",
+    version: 1,
+    name: "window",
+    enabled: true,
+    rules: [{ id: "rule", match: "all", conditions, action }],
+  };
+}
+const context: EvaluationContext = { cart: { ...cart, subtotalCents: 303 } };
+
+it("compares exclusive ISO windows by instant and rejects malformed dates or missing clocks", () => {
+  const ruleset = withConditions([
+    {
+      type: "date_window",
+      afterIso: "2024-02-29T00:00:00Z",
+      beforeIso: "2024-03-01",
+    },
+  ]);
+  for (const nowIso of ["2024-02-28T21:30:00-03:00", "2024-02-29T00:00:00.000000001Z"]) {
+    expect(checkRules(ruleset, { ...context, nowIso }).matchedRuleIds).toEqual(["rule"]);
+  }
+  for (const nowIso of [
+    undefined,
+    "invalid",
+    "2024-02-29T00:00:00",
+    "2024-02-29",
+    "2024-02-29T23:00:00-01:00",
+  ]) {
+    expect(checkRules(ruleset, { ...context, nowIso }).matchedRuleIds).toEqual([]);
+  }
+  for (const nowIso of ["2023-02-29", "2024-02-30T01:00:00Z", "2024-01-01T00:00:00+24:00"]) {
+    expect(
+      checkRules(withConditions([{ type: "date_window" }]), { ...context, nowIso }).matchedRuleIds,
+    ).toEqual([]);
+  }
+  expect(
+    checkRules(withConditions([{ type: "date_window", afterIso: "bad" }]), {
+      ...context,
+      nowIso: "2024-01-01",
+    }).matchedRuleIds,
+  ).toEqual([]);
+});
+
+it("matches cart attributes, scoped totals and customer spend, then filters price before limiting", () => {
+  const scope = { requiredTag: "sale", requiredCollectionId: "c" };
+  const binding = {
+    mode: "requires_configuration",
+    requiredKeys: ["name"],
+    optionalKeys: ["color"],
+    configuratorFlowKey: "configure",
+    presetKey: "base",
+    missingPolicy: "hide",
+  } as const;
+  const ruleset = withConditions(
+    [
+      { type: "cart_attribute", key: "gift", operator: "in", values: ["yes", "true"] },
+      { type: "customer_total_spent", minCents: 500, maxCents: 500 },
+      { type: "scoped_cart_quantity", ...scope, min: 3, max: 3 },
+      { type: "scoped_cart_subtotal", ...scope, minCents: 303, maxCents: 303 },
+    ],
+    {
+      type: "collection_filter",
+      collectionId: "c",
+      minPriceCents: 50,
+      maxPriceCents: 100,
+      sortBy: "price_asc",
+      limit: 3,
+      attributeBinding: binding,
+    },
+  );
+  const input = {
+    cart: {
+      ...cart,
+      subtotalCents: 909,
+      lines: [
+        { ...line, tags: ["sale"], collectionIds: ["c"] },
+        { ...line, lineId: "b", tags: ["sale"] },
+        { ...line, lineId: "c", collectionIds: ["c"] },
+      ],
+    },
+    cartAttributes: [{ key: "gift", value: "yes" }],
+    customer: { totalSpentCents: 500 },
+    catalog: [101, 49, 100, 50].map((priceCents) => ({
+      priceCents,
+      variantId: String(priceCents),
+      productId: "p",
+      available: true,
+      collectionIds: ["c"],
+    })),
+  };
+  const result = checkRules(ruleset, input);
+  expect(result.candidates.map((c) => c.variantId)).toEqual(["50", "100"]);
+  expect(result.candidates.map((c) => c.attributeBinding)).toEqual([binding, binding]);
+  for (const change of [
+    { customer: {} },
+    { customer: { totalSpentCents: 501 } },
+    { cartAttributes: [] },
+    { cart: context.cart },
+  ]) {
+    expect(checkRules(ruleset, { ...input, ...change }).matchedRuleIds).toEqual([]);
+  }
+});
+
+it("compares discount codes with ASCII folding and respects missing codes", () => {
+  const applied = { ...context, appliedDiscountCodes: ["SAVE", "ä"] };
+  const ruleset = withConditions([
+    { type: "discount_code", operator: "exists" },
+    { type: "discount_code", operator: "in", codes: ["save"] },
+    { type: "discount_code", operator: "not_in", codes: ["Ä", "none"] },
+  ]);
+  expect(checkRules(ruleset, applied).matchedRuleIds).toEqual(["rule"]);
+  expect(checkRules(ruleset, context).matchedRuleIds).toEqual([]);
+  const missing = withConditions([{ type: "discount_code", operator: "not_exists" }]);
+  expect(checkRules(missing, context).matchedRuleIds).toEqual(["rule"]);
+  expect(checkRules(missing, applied).matchedRuleIds).toEqual([]);
+});
+
+it("suppresses even a filled result set and skips subsequent rules and fallback", () => {
+  const ruleset = withConditions([]);
+  const result = checkRules(
+    {
+      ...ruleset,
+      maxResults: 1,
+      rules: [
+        ...ruleset.rules,
+        { id: "hide", match: "all", conditions: [], action: { type: "no_products" } },
+        { id: "late", match: "all", conditions: [], action: offer },
+      ],
+      fallbackAction: offer,
+    },
+    context,
+  );
+  expect(result).toMatchObject({
+    matchedRuleIds: ["rule", "hide"],
+    candidates: [],
+    usedFallback: false,
+  });
+});
+
+it("preserves binding metadata across every candidate source including fallback", () => {
+  const attributeBinding = { mode: "inherit_from_cart", requiredKeys: ["color"] } as const;
+  const actions: RuleAction[] = [
+    { ...offer, attributeBinding },
+    { type: "copurchase", attributeBinding },
+    {
+      type: "variant_upgrade",
+      upgrades: [{ fromVariantId: line.variantId, toVariantId: "new" }],
+      attributeBinding,
+    },
+  ];
+  for (const fallbackAction of actions) {
+    const result = checkRules(
+      { ...withConditions([]), rules: [], fallbackAction },
+      {
+        ...context,
+        copurchaseEdges: [
+          {
+            sourceProductId: line.productId,
+            targetProductId: "next",
+            targetVariantId: "new",
+            confidence: 1,
+            support: 1,
+            cooccurrenceCount: 1,
+            lift: 1,
+          },
+        ],
+      },
+    );
+    expect(result.candidates[0]?.attributeBinding).toEqual(attributeBinding);
+  }
+});
+
+it("reports the same new AST validation errors in either backend", () => {
+  const ruleset = withConditions(
+    [
+      { type: "discount_code", operator: "not_in" },
+      { type: "cart_attribute", key: "gift", operator: "equals" },
+      { type: "scoped_cart_subtotal" },
+      { type: "scoped_cart_quantity", min: 4, max: 1 },
+      { type: "customer_total_spent", minCents: 9, maxCents: 1 },
+    ],
+    { type: "collection_filter", collectionId: "c", maxPriceCents: 1, minPriceCents: 2 },
+  );
+  expect(validateRulesetAst(ruleset)).toHaveLength(6);
+  checkError((kernel) => evaluateRulesetWasm(kernel, ruleset, context));
 });

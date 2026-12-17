@@ -1,0 +1,79 @@
+import {
+  currencyDigits,
+  parseCartTransformManifest,
+  runShopifyCartTransformFunction,
+  type CartTransformResult,
+} from "@archwayai/convert-functions-bridge";
+
+interface Money {
+  amount: string;
+  currencyCode: string;
+}
+interface Attribute {
+  key: string;
+  value: string | null;
+}
+interface InputLine {
+  id: string;
+  quantity: number;
+  cost: { amountPerQuantity: Money; totalAmount: Money };
+  attributes?: Attribute | Attribute[] | null;
+  merchandise: {
+    __typename: string;
+    id: string;
+    product: { id: string; hasTags?: { tag: string; hasTag: boolean }[] };
+  };
+}
+interface Input {
+  cart: { lines: InputLine[] };
+  cartTransform: { metafield: { jsonValue: unknown } };
+}
+function minorUnits(money: Money, code: string) {
+  if (
+    money.currencyCode !== code ||
+    typeof money.amount !== "string" ||
+    !/^\d+(\.\d+)?$/.test(money.amount)
+  )
+    throw new Error("Invalid money");
+  const digits = currencyDigits(code);
+  const [whole, fraction = ""] = money.amount.split(".");
+  if (/[1-9]/.test(fraction.slice(digits))) throw new Error("Fractional minor unit");
+  const amount = Number(whole + fraction.slice(0, digits).padEnd(digits, "0"));
+  if (!Number.isSafeInteger(amount)) throw new Error("Amount overflow");
+  return amount;
+}
+
+function decode({ cart, cartTransform }: Input) {
+  const manifest = parseCartTransformManifest(cartTransform.metafield.jsonValue);
+  const currencyCode = cart.lines[0]?.cost.amountPerQuantity.currencyCode;
+  if (!currencyCode) throw new Error("No cart currency");
+  const lines = cart.lines.map(({ id, quantity, cost, merchandise, attributes }) => {
+    // oxlint-disable-next-line no-underscore-dangle -- GraphQL discriminator
+    if (merchandise.__typename !== "ProductVariant" || !merchandise.product.id)
+      throw new Error("Invalid merchandise");
+    const matches = new Map((merchandise.product.hasTags ?? []).map((t) => [t.tag, t.hasTag]));
+    if (manifest.tags.some((tag) => typeof matches.get(tag) !== "boolean"))
+      throw new Error("Missing tag data");
+    const attrs = Array.isArray(attributes) ? attributes : attributes ? [attributes] : [];
+    return {
+      lineId: id,
+      quantity,
+      variantId: merchandise.id,
+      productId: merchandise.product.id,
+      tags: manifest.tags.filter((t) => matches.get(t)),
+      attributes: attrs.flatMap(({ key, value }) => (value === null ? [] : [{ key, value }])),
+      unitPriceCents: minorUnits(cost.amountPerQuantity, currencyCode),
+      totalCents: minorUnits(cost.totalAmount, currencyCode),
+    };
+  });
+  return { manifest, cart: { currencyCode, lines } };
+}
+
+/** Invalid input must leave the shopper's cart unchanged. */
+export function runCartTransform(rawInput: unknown): CartTransformResult {
+  try {
+    return runShopifyCartTransformFunction(decode(rawInput as Input));
+  } catch {
+    return { operations: [] };
+  }
+}

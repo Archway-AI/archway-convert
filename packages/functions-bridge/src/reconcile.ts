@@ -30,6 +30,7 @@ export function effectiveShopifyDiscountClasses(
   rule: CompiledDiscountRule,
 ): ShopifyDiscountClass[] {
   if (rule.type === "free_shipping") return ["SHIPPING"];
+  if (rule.type === "quantity_break") return ["PRODUCT"];
   if (
     rule.type === "tiered_spend" &&
     rule.discountClass === "order" &&

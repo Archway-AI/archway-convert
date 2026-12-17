@@ -44,6 +44,14 @@ function validateAction(action: RuleAction, path: string, errors: string[]): voi
       break;
     case "collection_filter":
     case "copurchase":
+      if (
+        action.type === "collection_filter" &&
+        action.minPriceCents !== undefined &&
+        action.maxPriceCents !== undefined &&
+        action.minPriceCents > action.maxPriceCents
+      ) {
+        errors.push(`${path}: minPriceCents cannot exceed maxPriceCents`);
+      }
       if (action.limit !== undefined && (!Number.isInteger(action.limit) || action.limit < 1)) {
         errors.push(`${path}: limit must be a positive integer`);
       }
@@ -79,9 +87,11 @@ function validateConditions(
     const cond = conditions[i]!;
     const condPath = `${path}[${i}]`;
     switch (cond.type) {
+      case "customer_total_spent":
+      case "scoped_cart_subtotal":
       case "cart_subtotal":
         if (cond.minCents === undefined && cond.maxCents === undefined) {
-          errors.push(`${condPath}: cart_subtotal requires minCents and/or maxCents`);
+          errors.push(`${condPath}: ${cond.type} requires minCents and/or maxCents`);
         }
         if (
           cond.minCents !== undefined &&
@@ -93,6 +103,7 @@ function validateConditions(
           );
         }
         break;
+      case "scoped_cart_quantity":
       case "cart_line_count":
       case "customer_order_count":
         if (cond.min === undefined && cond.max === undefined) {
@@ -102,6 +113,14 @@ function validateConditions(
           errors.push(`${condPath}: min (${cond.min}) cannot exceed max (${cond.max})`);
         }
         break;
+      case "discount_code":
+        if ((cond.operator === "in" || cond.operator === "not_in") && !cond.codes?.length) {
+          errors.push(
+            `${condPath}: operator "${cond.operator}" requires a non-empty "codes" array`,
+          );
+        }
+        break;
+      case "cart_attribute":
       case "line_attribute":
       case "utm_param":
         validateStringCondition(cond.operator, cond.value, cond.values, condPath, errors);
@@ -256,6 +275,28 @@ function buildIndexedContext(context: EvaluationContext): IndexedContext {
   };
 }
 
+// Restrict parsing to calendar dates or zoned ISO timestamps. Reject normalized
+// invalid dates and retain sub-millisecond precision when comparing bounds.
+function instant(value: string | undefined): bigint | undefined {
+  if (value === undefined) return undefined;
+  const match =
+    /^(\d{4}-\d{2}-\d{2})(?:T((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.exec(
+      value,
+    );
+  if (!match) return undefined;
+  const [, date, time, fraction, zone] = match;
+  const midnight = Date.parse(date!);
+  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date)
+    return undefined;
+  const millis = time ? Date.parse(`${date}T${time}${zone}`) : midnight;
+  if (!Number.isFinite(millis)) return undefined;
+  return BigInt(millis) * 1_000_000n + BigInt((fraction ?? "").padEnd(9, "0"));
+}
+
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
 function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number): boolean {
   if (depth > MAX_AST_DEPTH) {
     throw new Error(`Condition AST exceeded max depth (${MAX_AST_DEPTH})`);
@@ -272,6 +313,58 @@ function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number):
       return matchSetOperator(idx.lineTags, cond.tags, cond.operator);
     case "cart_contains_sku":
       return matchSetOperator(idx.skus, cond.skus, cond.operator);
+    case "date_window": {
+      const now = instant(idx.raw.nowIso);
+      if (now === undefined) return false;
+      const after = instant(cond.afterIso);
+      const before = instant(cond.beforeIso);
+      return (
+        (cond.afterIso === undefined || (after !== undefined && now > after)) &&
+        (cond.beforeIso === undefined || (before !== undefined && now < before))
+      );
+    }
+    case "cart_attribute":
+      return matchStringOperator(
+        idx.raw.cartAttributes?.find((attr) => attr.key === cond.key)?.value,
+        cond.operator,
+        cond.value,
+        cond.values,
+      );
+    case "discount_code": {
+      const applied = idx.raw.appliedDiscountCodes ?? [];
+      if (cond.operator === "exists") return applied.length > 0;
+      if (cond.operator === "not_exists") return applied.length === 0;
+      const found = applied.some((code) =>
+        cond.codes?.some((candidate) => asciiLower(candidate) === asciiLower(code)),
+      );
+      return cond.operator === "in" ? found : !found;
+    }
+    case "scoped_cart_quantity":
+    case "scoped_cart_subtotal": {
+      let total = 0n;
+      for (const line of idx.raw.cart.lines) {
+        if (cond.requiredTag !== undefined && !line.tags?.includes(cond.requiredTag)) continue;
+        if (
+          cond.requiredCollectionId !== undefined &&
+          !line.collectionIds?.includes(cond.requiredCollectionId)
+        )
+          continue;
+        const quantity = BigInt(line.quantity);
+        total +=
+          cond.type === "scoped_cart_quantity" ? quantity : quantity * BigInt(line.unitPriceCents);
+      }
+      const min = cond.type === "scoped_cart_quantity" ? cond.min : cond.minCents;
+      const max = cond.type === "scoped_cart_quantity" ? cond.max : cond.maxCents;
+      return (min === undefined || total >= min) && (max === undefined || total <= max);
+    }
+    case "customer_total_spent": {
+      const spent = idx.raw.customer?.totalSpentCents;
+      return (
+        spent !== undefined &&
+        (cond.minCents === undefined || spent >= cond.minCents) &&
+        (cond.maxCents === undefined || spent <= cond.maxCents)
+      );
+    }
     case "cart_subtotal": {
       const subtotal = idx.raw.cart.subtotalCents;
       if (cond.minCents !== undefined && subtotal < cond.minCents) return false;
@@ -347,6 +440,9 @@ function executeAction(
   idx: IndexedContext,
   alreadySeen: ReadonlySet<string>,
 ): RankedCandidate[] {
+  if (action.type === "no_products") return [];
+  const binding =
+    action.attributeBinding === undefined ? {} : { attributeBinding: action.attributeBinding };
   const excludeInCart = action.excludeInCart ?? true;
   const customAttributes = action.customAttributes ? [...action.customAttributes] : [];
 
@@ -366,6 +462,7 @@ function executeAction(
           sourceRuleId,
           actionType: "static_variants",
           score: 1 / (i + 1),
+          ...binding,
           customAttributes,
           ...(action.badge !== undefined ? { badge: action.badge } : {}),
           ...(action.discountPercent !== undefined
@@ -380,6 +477,10 @@ function executeAction(
     case "collection_filter": {
       const catalog = idx.raw.catalog ?? [];
       const matching = catalog.filter((item) => {
+        if (action.minPriceCents !== undefined && item.priceCents < action.minPriceCents)
+          return false;
+        if (action.maxPriceCents !== undefined && item.priceCents > action.maxPriceCents)
+          return false;
         if (!item.collectionIds.includes(action.collectionId)) return false;
         if (!action.includeUnavailable && !item.available) return false;
         if (excludeInCart && idx.variantIds.has(item.variantId)) return false;
@@ -417,6 +518,7 @@ function executeAction(
         sourceRuleId,
         actionType: "collection_filter",
         score: 1 / (rank + 1),
+        ...binding,
         customAttributes,
         ...(action.badge !== undefined ? { badge: action.badge } : {}),
       }));
@@ -480,6 +582,7 @@ function executeAction(
         sourceRuleId,
         actionType: "copurchase",
         score,
+        ...binding,
         customAttributes,
         ...(action.badge !== undefined ? { badge: action.badge } : {}),
       }));
@@ -521,6 +624,7 @@ function executeAction(
           sourceRuleId,
           actionType: "variant_upgrade",
           score: 1,
+          ...binding,
           customAttributes,
           upgradeFromVariantId: matchedLine.variantId,
           ...(mapping.priceDeltaCents !== undefined
@@ -571,6 +675,8 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
   const candidates: RankedCandidate[] = [];
 
   for (const { rule } of orderedRules) {
+    // A full result set can still be suppressed by a later rule.
+    if (candidates.length >= maxResults && rule.action.type !== "no_products") continue;
     const matched =
       rule.conditions.length === 0
         ? true
@@ -583,6 +689,15 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
     }
 
     matchedRuleIds.push(rule.id);
+    if (rule.action.type === "no_products") {
+      return {
+        rulesetId: ruleset.id,
+        matchedRuleIds,
+        usedFallback: false,
+        candidates: [],
+        evaluationTimeMs: performance.now() - startMs,
+      };
+    }
     const produced = executeAction(rule.action, rule.id, idx, seenVariants);
     for (const candidate of produced) {
       if (candidates.length >= maxResults) {
@@ -595,7 +710,7 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
       candidates.push(candidate);
     }
 
-    if (rule.stopOnMatch || candidates.length >= maxResults) {
+    if (rule.stopOnMatch) {
       break;
     }
   }

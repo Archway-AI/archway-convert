@@ -236,6 +236,8 @@ mod bucket_tests {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LiftInput {
+    #[serde(default)]
+    guardrails: Guardrails,
     srm_alpha: Option<f64>,
     control: Arm,
     treatments: Vec<Arm>,
@@ -352,7 +354,7 @@ impl Arm {
         (centered > 0.).then(|| centered / (n * (n - 1.)))
     }
 
-    fn compare(&self, control: &Arm) -> Value {
+    fn compare(&self, control: &Arm, guardrails: &Guardrails, srm: bool) -> Value {
         let (n, m) = (self.exposures as f64, control.exposures as f64);
         let (p, q) = (self.rate(), control.rate());
         let diff = p - q;
@@ -369,6 +371,13 @@ impl Arm {
         let lo = (diff - (p - l2).hypot(u1 - q)).clamp(-1., 1.);
         let hi = (diff + (u2 - p).hypot(q - l1)).clamp(-1., 1.);
         let mut result = self.metrics();
+        let reasons = guardrails.reasons(control, self, srm);
+        result["guardrailsPassed"] = json!(reasons.is_empty());
+        result["guardrailReasons"] = json!(reasons);
+        result["bayesianWinProbability"] = json!(win_probability(
+            Posterior::new(self.orders, self.exposures),
+            Posterior::new(control.orders, control.exposures),
+        ));
         result["conversionLiftAbs"] = json!(diff);
         result["conversionLiftRel"] = json!((q > 0.).then(|| diff / q));
         for (metric, lift, n, m) in [
@@ -498,6 +507,189 @@ fn chi_square_tail(x: f64, df: usize) -> f64 {
     tail.min(1.)
 }
 
+// In log-odds coordinates a Beta(a,b) density, including the Jacobian,
+// peaks at log(a/b). Scale the peak to one and normalize by quadrature.
+// Orient toward the smaller shape to preserve precision at extreme rates.
+struct Posterior {
+    mode: f64,
+    scale: f64,
+    smaller: f64,
+    total: f64,
+    direction: f64,
+}
+
+impl Posterior {
+    fn new(orders: u64, exposures: u64) -> Self {
+        let a = orders as f64 + 1.;
+        let b = (exposures - orders) as f64 + 1.;
+        Self {
+            mode: (a / b).ln(),
+            scale: (1. / a + 1. / b).sqrt(),
+            smaller: a.min(b),
+            total: a + b,
+            direction: if a <= b { 1. } else { -1. },
+        }
+    }
+
+    fn density(&self, log_odds: f64) -> f64 {
+        let d = (log_odds - self.mode) * self.direction;
+        let shift = self.smaller / self.total * d.exp_m1();
+        (self.smaller * d - self.total * shift.ln_1p()).exp()
+    }
+}
+
+// Twelve-point Gauss-Legendre rule, exploiting reflection about the midpoint.
+fn integrate(low: f64, high: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let mid = (low + high) / 2.;
+    let half = (high - low) / 2.;
+    let mut sum = 0.;
+    for (node, weight) in [
+        (0.1252334085114689, 0.2491470458134028),
+        (0.3678314989981802, 0.2334925365383548),
+        (0.5873179542866175, 0.2031674267230659),
+        (0.7699026741943047, 0.1600783285433462),
+        (0.9041172563704749, 0.1069393259953184),
+        (0.9815606342467192, 0.04717533638651183),
+    ] {
+        sum += weight * (f(mid - half * node) + f(mid + half * node));
+    }
+    half * sum
+}
+
+fn win_probability(treatment: Posterior, control: Posterior) -> f64 {
+    if treatment.mode == control.mode && treatment.total == control.total {
+        return 0.5;
+    }
+    // Resolve both peaks even with highly unequal sample sizes. At 64 local
+    // scales even the slowest exponential tails (one shape = 1) are negligible.
+    let mut knots = Vec::with_capacity(30);
+    for arm in [&control, &treatment] {
+        knots.push(arm.mode);
+        for step in [1., 2., 4., 8., 16., 32., 64.] {
+            knots.push(arm.mode - step * arm.scale);
+            knots.push(arm.mode + step * arm.scale);
+        }
+    }
+    knots.sort_unstable_by(f64::total_cmp);
+    knots.dedup();
+    let (mut control_mass, mut treatment_mass, mut wins) = (0., 0., 0.);
+    for bounds in knots.windows(2) {
+        let (low, high) = (bounds[0], bounds[1]);
+        // Integrate f_t(x) F_c(x), reusing the control CDF up to this interval.
+        wins += integrate(low, high, |x| {
+            treatment.density(x) * (control_mass + integrate(low, x, |y| control.density(y)))
+        });
+        control_mass += integrate(low, high, |x| control.density(x));
+        treatment_mass += integrate(low, high, |x| treatment.density(x));
+    }
+    (wins / (control_mass * treatment_mass)).clamp(0., 1.)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SampleSizeInput {
+    baseline_rate: f64,
+    mde_relative: Option<f64>,
+    mde_absolute: Option<f64>,
+    alpha: Option<f64>,
+    power: Option<f64>,
+    control_weight: Option<f64>,
+    treatment_weight: Option<f64>,
+    daily_traffic: Option<u64>,
+}
+
+// Solve P(Z > z) = tail without subtracting a small tail from one.
+fn normal_critical(tail: f64) -> f64 {
+    let (mut low, mut high) = (-40., 40.);
+    for _ in 0..64 {
+        let mid = (low + high) / 2.;
+        if libm::erfc(mid / std::f64::consts::SQRT_2) > 2. * tail {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    high
+}
+
+pub fn compute_sample_size<'de>(
+    input: impl serde::Deserializer<'de, Error = serde_json::Error>,
+) -> Result<Value, String> {
+    let req = SampleSizeInput::deserialize(input)
+        .map_err(|e| crate::input_error(e, "Invalid sample size input"))?;
+    let p = req.baseline_rate;
+    let delta = match (req.mde_relative, req.mde_absolute) {
+        (Some(relative), None) => p * relative,
+        (None, Some(absolute)) => absolute,
+        _ => return Err("Provide exactly one of mdeRelative or mdeAbsolute".into()),
+    };
+    let q = p + delta;
+    let alpha = req.alpha.unwrap_or(0.05);
+    let power = req.power.unwrap_or(0.8);
+    let control = req.control_weight.unwrap_or(1.);
+    let treatment = req.treatment_weight.unwrap_or(1.);
+    if !(0. < p
+        && p < q
+        && q < 1.
+        && 0. < alpha
+        && alpha < power
+        && power < 1.
+        && control > 0.
+        && treatment > 0.
+        && req.daily_traffic != Some(0))
+    {
+        return Err("Invalid sample size parameters".into());
+    }
+
+    // Two-sided pooled Z test under H0, unpooled variance under H1.
+    let ratio = treatment / control;
+    let pooled = p + delta * (ratio / (1. + ratio));
+    let null_sd = (pooled * (1. - pooled) * (1. + 1. / ratio)).sqrt();
+    let alt_sd = (p * (1. - p) + q * (1. - q) / ratio).sqrt();
+    let n =
+        ((normal_critical(alpha / 2.) * null_sd - normal_critical(power) * alt_sd) / delta).powi(2);
+    let m = n * ratio;
+    if !(n > 0. && m > 0. && n.ceil() + m.ceil() <= 9_007_199_254_740_991.) {
+        return Err("Sample size exceeds safe integer range".into());
+    }
+    let (n, m) = (n.ceil() as u64, m.ceil() as u64);
+    let mut result = json!({"controlExposures":n,"treatmentExposures":m,"totalExposures":n+m});
+    if let Some(traffic) = req.daily_traffic {
+        result["estimatedDays"] = json!((n + m).div_ceil(traffic));
+    }
+    Ok(result)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Guardrails {
+    min_exposures_per_arm: u64,
+    min_conversions_per_arm: u64,
+    min_win_probability: Option<f64>,
+}
+
+impl Guardrails {
+    fn reasons(&self, control: &Arm, treatment: &Arm, srm: bool) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        if srm {
+            reasons.push("srm_detected");
+        }
+        if control.exposures < self.min_exposures_per_arm {
+            reasons.push("insufficient_control_exposures");
+        }
+        if treatment.exposures < self.min_exposures_per_arm {
+            reasons.push("insufficient_treatment_exposures");
+        }
+        if control.orders < self.min_conversions_per_arm {
+            reasons.push("insufficient_control_conversions");
+        }
+        if treatment.orders < self.min_conversions_per_arm {
+            reasons.push("insufficient_treatment_conversions");
+        }
+        reasons
+    }
+}
+
 pub fn compute_experiment_lift<'de>(
     input: impl serde::Deserializer<'de, Error = serde_json::Error>,
 ) -> Result<Value, String> {
@@ -505,7 +697,15 @@ pub fn compute_experiment_lift<'de>(
         control,
         treatments,
         srm_alpha,
+        guardrails,
     } = LiftInput::deserialize(input).map_err(|e| crate::input_error(e, "Invalid lift input"))?;
+    // The win threshold is a decision criterion, separate from sample quality.
+    if guardrails
+        .min_win_probability
+        .is_some_and(|p| !(0.0..=1.0).contains(&p))
+    {
+        return Err("minWinProbability must be in [0, 1]".into());
+    }
     let alpha = srm_alpha.unwrap_or(0.001);
     if !(alpha > 0. && alpha < 1.) {
         return Err("srmAlpha must be between 0 and 1 (exclusive)".into());
@@ -547,16 +747,62 @@ pub fn compute_experiment_lift<'de>(
             .sum();
         chi_square_tail(chi_square, treatments.len())
     });
+    let srm = srm_p.is_some_and(|p| p < alpha);
     Ok(json!({
         "control": control.metrics(),
-        "treatments": treatments.iter().map(|a| a.compare(&control)).collect::<Vec<_>>(),
-        "srmDetected": srm_p.is_some_and(|p| p < alpha),
+        "treatments": treatments.iter().map(|a| a.compare(&control, &guardrails, srm)).collect::<Vec<_>>(),
+        "srmDetected": srm,
         "srmPValue": srm_p
     }))
 }
 
 #[cfg(test)]
 mod lift_tests {
+    #[test]
+    fn posterior_quadrature_matches_exact_order_statistic_probabilities() {
+        // P(X > Y) via the hypergeometric CDF for two uniform order statistics.
+        for (k, n, l, m, expected) in [
+            (0, 0, 0, 0, 0.5),
+            (2, 3, 1, 3, 0.7571428571428571),
+            (100, 1000, 90, 1000, 0.7765692893010525),
+            (1, 100, 3, 500, 0.8021491360743545),
+            (33, 200, 77, 411, 0.2604028932363043),
+            (0, 99, 0, 299, 0.75),
+            (0, 999_999_999, 0, 2_999_999_999, 0.75),
+            (400_000, 999_998, 0, 0, 0.400001),
+        ] {
+            let p = win_probability(Posterior::new(k, n), Posterior::new(l, m));
+            let q = win_probability(Posterior::new(l, m), Posterior::new(k, n));
+            assert!(
+                (p - expected).abs() < 1e-11,
+                "{k}/{n} vs {l}/{m}: got {p}, expected {expected}"
+            );
+            assert!((q + p - 1.).abs() < 1e-11, "p={p}, q={q}");
+        }
+    }
+
+    #[test]
+    fn sample_sizes_round_each_arm_and_days_up() {
+        let result = compute_sample_size(json!({"baselineRate":0.1,"mdeRelative":0.2})).unwrap();
+        assert_eq!(
+            result,
+            json!({"controlExposures":3841,"treatmentExposures":3841,"totalExposures":7682})
+        );
+        let result=compute_sample_size(json!({"baselineRate":0.1,"mdeAbsolute":0.02,"controlWeight":25,"treatmentWeight":75,"dailyTraffic":1000})).unwrap();
+        assert_eq!(
+            result,
+            json!({"controlExposures":2600,"treatmentExposures":7800,"totalExposures":10400,"estimatedDays":11})
+        );
+        for input in [
+            json!({"baselineRate":0.1}),
+            json!({"baselineRate":0.1,"mdeRelative":0.2,"mdeAbsolute":0.02}),
+            json!({"baselineRate":0.1,"mdeRelative":0.2,"dailyTraffic":0}),
+            json!({"baselineRate":0.9,"mdeRelative":0.2}),
+        ] {
+            assert!(compute_sample_size(input).is_err());
+        }
+    }
+
     #[test]
     fn dead_arm_zero_exposures_flags_srm() {
         let out = compute_experiment_lift(json!({

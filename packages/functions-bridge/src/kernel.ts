@@ -2,6 +2,8 @@
 // Extensions the Rust kernel rejects: decimal `percentOff` (integers match exactly) and the
 // distinct-variant percentage bundle (`variantIds`).
 
+import type { QuantityBreakOffer } from "@archwayai/convert-rules-engine";
+
 export interface KernelLineFilter {
   readonly requiredTag?: string | undefined;
   readonly requiredCollectionId?: string | undefined;
@@ -30,6 +32,7 @@ type Grouping = {
   readonly maxUsesPerOrder?: number | undefined;
 };
 export type KernelOffer =
+  | QuantityBreakOffer
   | {
       readonly type: "free_shipping";
       readonly thresholdCents: number;
@@ -254,8 +257,85 @@ const safe = (value: bigint) => {
   return Number(value);
 };
 
+function quantityBreak(lines: Line[], offer: QuantityBreakOffer): Outcome {
+  // Lines arrive in ID order. Bucket order determines which rewards use the order cap first.
+  const buckets = new Map<string, Line[]>();
+  for (const line of lines) {
+    if (!matches(offer, line)) continue;
+    const key =
+      offer.scope === "mix_and_match"
+        ? ""
+        : offer.scope === "per_product"
+          ? line.productId
+          : line.variantId;
+    if (key === undefined || (offer.scope === "per_product" && blank(key))) continue;
+    const group = buckets.get(key);
+    if (group) group.push(line);
+    else buckets.set(key, [line]);
+  }
+  let remaining = offer.maxUsesPerOrder === undefined ? undefined : int(offer.maxUsesPerOrder);
+  let reason = "threshold_not_met";
+  const outcome: Outcome = { total: 0n, allocations: [], gifts: [] };
+  for (const key of [...buckets.keys()].toSorted()) {
+    if (remaining === 0n) break;
+    const bucket = buckets.get(key)!;
+    const quantity = bucket.reduce((sum, line) => sum + line.quantity, 0n);
+    const tier = offer.tiers.findLast((t) => int(t.minQuantity) <= quantity);
+    if (!tier) continue;
+    reason = "no_savings";
+    if (tier.fixedCentsOff !== undefined) {
+      if (subtotal(bucket) === 0n) continue;
+      if (remaining !== undefined) remaining--;
+    } else {
+      for (const line of bucket) {
+        // For a target price, allocate the exact savings of each unit.
+        if (tier.fixedUnitPriceCents !== undefined) {
+          const target = int(tier.fixedUnitPriceCents);
+          line.unit = line.unit > target ? line.unit - target : 0n;
+        }
+        if (remaining !== undefined && line.unit > 0n) {
+          if (line.quantity > remaining) line.quantity = remaining;
+          remaining -= line.quantity;
+        }
+      }
+    }
+    const amount = subtotal(bucket);
+    let discount = amount;
+    if (tier.percentOff !== undefined) discount = percentage(amount, tier.percentOff);
+    else if (tier.fixedCentsOff !== undefined && int(tier.fixedCentsOff) < amount)
+      discount = int(tier.fixedCentsOff);
+    const savings = allocate(bucket, amount, discount);
+    outcome.total += savings.total;
+    outcome.allocations.push(...savings.allocations);
+  }
+  return outcome.total > 0n ? merge(outcome) : declined(reason);
+}
+
 function validateOffer(offer: KernelOffer) {
   switch (offer.type) {
+    case "quantity_break": {
+      if (
+        offer.scope !== undefined &&
+        !["per_variant", "per_product", "mix_and_match"].includes(offer.scope)
+      )
+        throw new Error("invalid_discount_input");
+      if (negative(offer.maxUsesPerOrder) || !offer.tiers.length) throw new Error("invalid_tiers");
+      let previous = 1;
+      for (const tier of offer.tiers) {
+        if (
+          int(tier.minQuantity) <= BigInt(previous) ||
+          Object.keys(tier).length !== 2 ||
+          !(tier.percentOff !== undefined
+            ? int(tier.percentOff) >= 1n && tier.percentOff <= 100
+            : tier.fixedCentsOff !== undefined
+              ? int(tier.fixedCentsOff) > 0n
+              : tier.fixedUnitPriceCents !== undefined && int(tier.fixedUnitPriceCents) >= 0n)
+        )
+          throw new Error("invalid_tiers");
+        previous = tier.minQuantity;
+      }
+      return;
+    }
     case "free_shipping":
       if (int(offer.thresholdCents) < 0n) throw new Error("invalid_threshold");
       return;
@@ -384,6 +464,8 @@ function evaluate({ cart, discount }: KernelDiscountInput): Outcome {
       return declined("required_collection_missing");
   }
   switch (discount.type) {
+    case "quantity_break":
+      return quantityBreak(lines, discount);
     case "free_shipping":
       if (!lines.length) return declined("no_eligible_lines");
       if (subtotal(lines) < BigInt(discount.thresholdCents)) return declined("below_threshold");

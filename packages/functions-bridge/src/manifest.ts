@@ -53,7 +53,28 @@ const tier = z.discriminatedUnion("rewardType", [
     label: id,
   }),
 ]);
+const minQuantity = z.int().min(2);
+const quantityTier = z.union([
+  z.strictObject({ minQuantity, percentOff: z.int().min(1).max(100) }),
+  z.strictObject({ minQuantity, fixedCentsOff: positive }),
+  z.strictObject({ minQuantity, fixedUnitPriceCents: cents }),
+]);
 const rule = z.union([
+  z.strictObject({
+    type: z.literal("quantity_break"),
+    ...base,
+    ...filter.shape,
+    scope: z.enum(["per_variant", "per_product", "mix_and_match"]).default("per_variant"),
+    tiers: z
+      .array(quantityTier)
+      .min(1)
+      .refine(
+        (ts) => ts.every((t, i) => i === 0 || ts[i - 1]!.minQuantity < t.minQuantity),
+        "Quantity thresholds must be strictly increasing",
+      )
+      .readonly(),
+    maxUsesPerOrder: positive.optional(),
+  }),
   z.strictObject({
     type: z.literal("tiered_spend"),
     key: id,

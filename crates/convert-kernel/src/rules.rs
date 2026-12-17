@@ -1,4 +1,4 @@
-use crate::blank;
+use crate::{blank, utf16_cmp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -35,6 +35,11 @@ struct Rule {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Context {
+    now_iso: Option<String>,
+    #[serde(default)]
+    cart_attributes: Vec<Attribute>,
+    #[serde(default)]
+    applied_discount_codes: Vec<String>,
     cart: Cart,
     #[serde(default)]
     customer: Customer,
@@ -60,8 +65,8 @@ struct Cart {
 struct Line {
     variant_id: String,
     product_id: String,
-    quantity: f64,
-    unit_price_cents: f64,
+    quantity: u64,
+    unit_price_cents: u64,
     sku: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
@@ -80,6 +85,7 @@ struct Attribute {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct Customer {
+    total_spent_cents: Option<u64>,
     tags: Vec<String>,
     order_count: f64,
     is_subscriber: bool,
@@ -146,12 +152,137 @@ impl StringTest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LineScope {
+    required_tag: Option<String>,
+    required_collection_id: Option<String>,
+}
+
+impl LineScope {
+    fn matches(&self, line: &Line) -> bool {
+        self.required_tag
+            .as_ref()
+            .is_none_or(|tag| line.tags.contains(tag))
+            && self
+                .required_collection_id
+                .as_ref()
+                .is_none_or(|id| line.collection_ids.contains(id))
+    }
+}
+
+// Compare Gregorian calendar dates and explicitly zoned ISO timestamps at
+// nanosecond precision, independently of the host's timezone and clock.
+fn instant(s: &str) -> Option<i128> {
+    if !s.is_ascii() || s.get(4..5)? != "-" || s.get(7..8)? != "-" {
+        return None;
+    }
+    let digits = |v: &str| {
+        v.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| v.parse::<i128>().ok())
+            .flatten()
+    };
+    let year = digits(&s[..4])?;
+    let month = usize::try_from(digits(&s[5..7])?).ok()?.checked_sub(1)?;
+    let day = digits(s.get(8..10)?)?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let lengths = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=*lengths.get(month)?).contains(&day) {
+        return None;
+    }
+    let days = 365 * year + (year + 3) / 4 - (year + 99) / 100
+        + (year + 399) / 400
+        + lengths[..month].iter().sum::<i128>()
+        + day
+        - 1;
+    let mut seconds = days * 86400;
+    if s.len() == 10 {
+        return Some(seconds * 1_000_000_000);
+    }
+    if s.get(10..11)? != "T" || s.get(16..17)? != ":" {
+        return None;
+    }
+    let hhmm = |value: &str| {
+        let h = digits(value.get(..2)?)?;
+        let m = digits(value.get(3..5)?)?;
+        (value.get(2..3)? == ":" && h < 24 && m < 60).then_some(h * 3600 + m * 60)
+    };
+    let sec = digits(s.get(17..19)?)?;
+    if sec >= 60 {
+        return None;
+    }
+    seconds += hhmm(&s[11..16])? + sec;
+    let mut tail = &s[19..];
+    let mut nanos = 0;
+    if let Some(rest) = tail.strip_prefix('.') {
+        let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&len) {
+            return None;
+        }
+        nanos = digits(&rest[..len])? * 10_i128.pow(9 - len as u32);
+        tail = &rest[len..];
+    }
+    match tail.as_bytes() {
+        b"Z" => (),
+        [sign @ (b'+' | b'-'), _, _, _, _, _] => {
+            let offset = hhmm(&tail[1..])?;
+            seconds += if *sign == b'+' { -offset } else { offset };
+        }
+        _ => return None,
+    }
+    Some(seconds * 1_000_000_000 + nanos)
+}
+
+#[derive(Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
 enum Condition {
+    DateWindow {
+        after_iso: Option<String>,
+        before_iso: Option<String>,
+    },
+    CartAttribute {
+        key: String,
+        #[serde(flatten)]
+        test: StringTest,
+    },
+    DiscountCode {
+        operator: String,
+        #[serde(default)]
+        codes: Vec<String>,
+    },
+    CustomerTotalSpent {
+        min_cents: Option<u64>,
+        max_cents: Option<u64>,
+    },
+    ScopedCartSubtotal {
+        #[serde(flatten)]
+        scope: LineScope,
+        min_cents: Option<u64>,
+        max_cents: Option<u64>,
+    },
+    ScopedCartQuantity {
+        #[serde(flatten)]
+        scope: LineScope,
+        min: Option<u64>,
+        max: Option<u64>,
+    },
     CartContainsProduct {
         operator: SetOp,
         product_ids: Vec<String>,
@@ -217,7 +348,7 @@ enum Condition {
     },
 }
 
-fn in_range(n: f64, min: Option<f64>, max: Option<f64>) -> bool {
+fn in_range<T: PartialOrd>(n: T, min: Option<T>, max: Option<T>) -> bool {
     min.is_none_or(|v| n >= v) && max.is_none_or(|v| n <= v)
 }
 
@@ -246,7 +377,7 @@ impl<'a> IndexedContext<'a> {
         for line in lines {
             product_ids.insert(line.product_id.as_str());
             variant_ids.insert(line.variant_id.as_str());
-            total_quantity += line.quantity;
+            total_quantity += line.quantity as f64;
             if let Some(sku) = line.sku.as_deref().filter(|s| !s.is_empty()) {
                 skus.insert(sku);
             }
@@ -291,6 +422,65 @@ impl Condition {
         let ctx = index.context;
         let lines = &ctx.cart.lines;
         match self {
+            Self::DateWindow {
+                after_iso,
+                before_iso,
+            } => ctx.now_iso.as_deref().and_then(instant).is_some_and(|now| {
+                after_iso
+                    .as_deref()
+                    .is_none_or(|s| instant(s).is_some_and(|a| now > a))
+                    && before_iso
+                        .as_deref()
+                        .is_none_or(|s| instant(s).is_some_and(|b| now < b))
+            }),
+            Self::CartAttribute { key, test } => test.matches(
+                ctx.cart_attributes
+                    .iter()
+                    .find(|a| &a.key == key)
+                    .map(|a| &a.value),
+            ),
+            Self::DiscountCode { operator, codes } => {
+                let applied = &ctx.applied_discount_codes;
+                match operator.as_str() {
+                    "exists" => !applied.is_empty(),
+                    "not_exists" => applied.is_empty(),
+                    "in" | "not_in" => {
+                        applied
+                            .iter()
+                            .any(|a| codes.iter().any(|c| c.eq_ignore_ascii_case(a)))
+                            == (operator == "in")
+                    }
+                    _ => false,
+                }
+            }
+            Self::CustomerTotalSpent {
+                min_cents,
+                max_cents,
+            } => ctx
+                .customer
+                .total_spent_cents
+                .is_some_and(|n| in_range(n, *min_cents, *max_cents)),
+            Self::ScopedCartSubtotal {
+                scope,
+                min_cents: min,
+                max_cents: max,
+            }
+            | Self::ScopedCartQuantity { scope, min, max } => {
+                let subtotal = matches!(self, Self::ScopedCartSubtotal { .. });
+                let total = lines
+                    .iter()
+                    .filter(|l| scope.matches(l))
+                    .map(|l| {
+                        let units = u128::from(l.quantity);
+                        if subtotal {
+                            units * u128::from(l.unit_price_cents)
+                        } else {
+                            units
+                        }
+                    })
+                    .fold(0u128, u128::saturating_add);
+                in_range(total, min.map(u128::from), max.map(u128::from))
+            }
             Self::CartContainsProduct {
                 operator,
                 product_ids,
@@ -365,6 +555,7 @@ impl Condition {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Action {
+    attribute_binding: Option<Value>,
     exclude_in_cart: Option<bool>,
     #[serde(default)]
     custom_attributes: Vec<Value>,
@@ -380,12 +571,15 @@ struct Action {
     rename_all_fields = "camelCase"
 )]
 enum Offer {
+    NoProducts,
     StaticVariants {
         variant_ids: Vec<String>,
         discount_percent: Option<serde_json::Number>,
     },
     CollectionFilter {
         collection_id: String,
+        min_price_cents: Option<u64>,
+        max_price_cents: Option<u64>,
         sort_by: Option<String>,
         limit: Option<f64>,
         #[serde(default)]
@@ -430,7 +624,7 @@ struct Item {
     variant_id: String,
     collection_ids: Vec<String>,
     available: bool,
-    price_cents: f64,
+    price_cents: u64,
     manual_order: Option<f64>,
     bestseller_rank: Option<f64>,
 }
@@ -439,8 +633,6 @@ impl Item {
     fn order(&self, sort_by: Option<&str>) -> f64 {
         const LAST: f64 = 9007199254740991.0;
         match sort_by {
-            Some("price_asc") => self.price_cents,
-            Some("price_desc") => -self.price_cents,
             Some("manual") => self.manual_order.unwrap_or(LAST),
             _ => self.bestseller_rank.unwrap_or(LAST),
         }
@@ -460,10 +652,6 @@ fn numeric_value(number: &serde_json::Number) -> Value {
         return json!(value as i64);
     }
     Value::Number(number.clone())
-}
-
-fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
 }
 
 struct Results<'a> {
@@ -492,7 +680,8 @@ impl<'a> Results<'a> {
             lines
                 .iter()
                 .min_by(|a, b| {
-                    cmp_f64(b.unit_price_cents, a.unit_price_cents)
+                    b.unit_price_cents
+                        .cmp(&a.unit_price_cents)
                         .then_with(|| utf16_cmp(&a.product_id, &b.product_id))
                 })
                 .map(|l| &l.product_id)
@@ -554,10 +743,14 @@ impl<'a> Results<'a> {
         {
             candidate["discountPercent"] = numeric_value(percent);
         }
+        if let Some(binding) = &action.attribute_binding {
+            candidate["attributeBinding"] = binding.clone();
+        }
         self.candidates.push(candidate);
     }
     fn execute(&mut self, action: &'a Action, source: &str) {
         match &action.kind {
+            Offer::NoProducts => self.candidates.clear(),
             Offer::StaticVariants { variant_ids, .. } => {
                 for (i, id) in variant_ids.iter().enumerate() {
                     if self.eligible(id, action) {
@@ -574,6 +767,8 @@ impl<'a> Results<'a> {
             }
             Offer::CollectionFilter {
                 collection_id,
+                min_price_cents,
+                max_price_cents,
                 sort_by,
                 limit,
                 include_unavailable,
@@ -584,13 +779,18 @@ impl<'a> Results<'a> {
                     .iter()
                     .filter(|item| {
                         (*include_unavailable || item.available)
+                            && in_range(item.price_cents, *min_price_cents, *max_price_cents)
                             && item.collection_ids.contains(collection_id)
                             && self.eligible(&item.variant_id, action)
                     })
                     .collect();
                 items.sort_by(|a, b| {
-                    cmp_f64(a.order(sort_by.as_deref()), b.order(sort_by.as_deref()))
-                        .then_with(|| utf16_cmp(&a.variant_id, &b.variant_id))
+                    match sort_by.as_deref() {
+                        Some("price_asc") => a.price_cents.cmp(&b.price_cents),
+                        Some("price_desc") => b.price_cents.cmp(&a.price_cents),
+                        sort => cmp_f64(a.order(sort), b.order(sort)),
+                    }
+                    .then_with(|| utf16_cmp(&a.variant_id, &b.variant_id))
                 });
                 for (i, item) in items
                     .iter()
@@ -675,6 +875,44 @@ fn validate_conditions(
             Condition::Group { conditions, .. } => {
                 validate_conditions(conditions, depth + 1, &format!("{at}.conditions"), errors)
             }
+            Condition::DiscountCode { operator, codes }
+                if matches!(operator.as_str(), "in" | "not_in") && codes.is_empty() =>
+            {
+                errors.push(format!(
+                    r#"{at}: operator "{operator}" requires a non-empty "codes" array"#
+                ))
+            }
+            Condition::ScopedCartQuantity { min, max, .. } => match (min, max) {
+                (None, None) => errors.push(format!(
+                    "{at}: scoped_cart_quantity requires min and/or max"
+                )),
+                (Some(lo), Some(hi)) if lo > hi => {
+                    errors.push(format!("{at}: min ({lo}) cannot exceed max ({hi})"))
+                }
+                _ => {}
+            },
+            Condition::CustomerTotalSpent {
+                min_cents,
+                max_cents,
+            }
+            | Condition::ScopedCartSubtotal {
+                min_cents,
+                max_cents,
+                ..
+            } => match (min_cents, max_cents) {
+                (None, None) => {
+                    let kind = if matches!(c, Condition::CustomerTotalSpent { .. }) {
+                        "customer_total_spent"
+                    } else {
+                        "scoped_cart_subtotal"
+                    };
+                    errors.push(format!("{at}: {kind} requires minCents and/or maxCents"))
+                }
+                (Some(lo), Some(hi)) if lo > hi => errors.push(format!(
+                    "{at}: minCents ({lo}) cannot exceed maxCents ({hi})"
+                )),
+                _ => {}
+            },
             Condition::CartSubtotal {
                 min_cents,
                 max_cents,
@@ -702,17 +940,17 @@ fn validate_conditions(
                 }
                 _ => {}
             },
-            Condition::LineAttribute { test, .. } | Condition::UtmParam { test, .. } => {
-                match test.operator.as_str() {
-                    op @ ("equals" | "not_equals" | "contains") if test.value.is_none() => {
-                        errors.push(format!("{at}: operator \"{op}\" requires \"value\""))
-                    }
-                    "in" if test.values.is_empty() => errors.push(format!(
-                        "{at}: operator \"in\" requires a non-empty \"values\" array"
-                    )),
-                    _ => {}
+            Condition::CartAttribute { test, .. }
+            | Condition::LineAttribute { test, .. }
+            | Condition::UtmParam { test, .. } => match test.operator.as_str() {
+                op @ ("equals" | "not_equals" | "contains") if test.value.is_none() => {
+                    errors.push(format!("{at}: operator \"{op}\" requires \"value\""))
                 }
-            }
+                "in" if test.values.is_empty() => errors.push(format!(
+                    "{at}: operator \"in\" requires a non-empty \"values\" array"
+                )),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -724,6 +962,15 @@ fn invalid_limit(limit: Option<f64>) -> bool {
 
 impl Offer {
     fn validate(&self, path: &str, errors: &mut Vec<String>) {
+        if let Self::CollectionFilter {
+            min_price_cents: Some(lo),
+            max_price_cents: Some(hi),
+            ..
+        } = self
+            && lo > hi
+        {
+            errors.push(format!("{path}: minPriceCents cannot exceed maxPriceCents"));
+        }
         match self {
             Self::StaticVariants { variant_ids, .. } if variant_ids.is_empty() => errors.push(
                 format!("{path}: static_variants requires at least one variantId"),
@@ -824,7 +1071,12 @@ pub fn evaluate_ruleset<'de>(
         ruleset
             .rules
             .sort_by(|a, b| cmp_f64(a.priority, b.priority));
+        let mut suppressed = false;
         for rule in &ruleset.rules {
+            let suppress = matches!(rule.action.kind, Offer::NoProducts);
+            if !suppress && results.candidates.len() >= results.limit {
+                continue;
+            }
             if !rule.conditions.is_empty()
                 && !rule
                     .r#match
@@ -834,11 +1086,13 @@ pub fn evaluate_ruleset<'de>(
             }
             matched.push(&rule.id);
             results.execute(&rule.action, &rule.id);
-            if rule.stop_on_match || results.candidates.len() >= results.limit {
+            suppressed = suppress;
+            if rule.stop_on_match || suppressed {
                 break;
             }
         }
-        if results.candidates.is_empty()
+        if !suppressed
+            && results.candidates.is_empty()
             && let Some(action) = &ruleset.fallback_action
         {
             results.execute(action, "__fallback__");
