@@ -40,6 +40,18 @@ import {
   type ProviderSecrets,
 } from "./signature.ts";
 
+export interface StorefrontSession {
+  readonly tenantId: string;
+  /** Set only for authenticated, consented cart impressions from the storefront host. */
+  readonly promoCart?:
+    | {
+        readonly token: string;
+        readonly currencyCode: string;
+        readonly subtotalCents: number;
+      }
+    | undefined;
+}
+
 export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   readonly resolveLeadWebhookTarget?: PromoLeadTargetResolver | undefined;
   readonly sendLead?: PinnedHttpsSender | undefined;
@@ -49,7 +61,7 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   /** A configured resolver must authenticate the request and fix its tenant. */
   readonly resolveStorefrontSession?: (
     request: Request,
-  ) => Promise<{ tenantId: string } | null> | { tenantId: string } | null;
+  ) => Promise<StorefrontSession | null> | StorefrontSession | null;
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
   /**
@@ -240,6 +252,10 @@ export function createApp(deps: ApiDeps): Hono {
       limited("/v1/promos", deps.rateLimits?.promos ?? STOREFRONT_PROMOS_LIMIT),
     );
     app.post(
+      "/v1/promos/impression",
+      limited("/v1/promos/impression", deps.rateLimits?.promos ?? STOREFRONT_PROMOS_LIMIT),
+    );
+    app.post(
       "/v1/promos/leads",
       limited("/v1/promos/leads", deps.rateLimits?.leads ?? STOREFRONT_LEADS_LIMIT),
     );
@@ -260,6 +276,7 @@ export function createApp(deps: ApiDeps): Hono {
   app.use("/v1/offers", limit);
   app.route("/v1/offers", offersRoutes(cachedDeps));
   app.use("/v1/promos", limit);
+  app.use("/v1/promos/impression", limit);
   app.route("/v1/promos", promosRoutes(cachedDeps));
   app.route("/v1/promos", promoLeadsRoutes(deps));
   app.use("/v1/post-purchase/*", limit, signed);

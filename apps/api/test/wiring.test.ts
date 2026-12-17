@@ -27,7 +27,7 @@ describe("storefront rate limiting wiring", () => {
     await h.db.drop();
   });
 
-  it.each(["/v1/offers", "/v1/promos", "/v1/surveys/submit"])(
+  it.each(["/v1/offers", "/v1/promos", "/v1/promos/impression", "/v1/surveys/submit"])(
     "limits POST %s with 429, X-RateLimit-* and Retry-After",
     async (path) => {
       // A distinct tenant header gives each route its own key space.
@@ -95,6 +95,7 @@ describe("storefront rate limiting wiring", () => {
     const limited = Object.fromEntries(snap.rateLimitStats.map((r) => [r.route, r.limited]));
     expect(limited["/v1/offers"]).toBeGreaterThanOrEqual(2);
     expect(limited["/v1/promos/leads"]).toBe(1);
+    expect(limited["/v1/promos/impression"]).toBe(1);
   });
 });
 

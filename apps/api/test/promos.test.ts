@@ -48,13 +48,14 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
   let tenantA: string;
   let tenantB: string;
   let pausedTenant: string;
+  const carts = new Map<string, { token: string; currencyCode: string; subtotalCents: number }>();
 
   beforeAll(async () => {
     h = await createHarness({
       resolveStorefrontSession: (req) => {
         const auth = req.headers.get("authorization");
         if (!auth?.startsWith("Bearer storefront:")) return null;
-        return { tenantId: auth.slice("Bearer storefront:".length) };
+        return { tenantId: auth.slice("Bearer storefront:".length), promoCart: carts.get(auth) };
       },
     });
     server = await serveApi(h.app, { hostname: "127.0.0.1", port: 0 });
@@ -299,6 +300,44 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
       kind: "promo_overlay",
     });
     expect(overlaysOnly.map((p) => p.config.key)).toEqual(["overlay_welcome"]);
+  });
+
+  it("counts a visible treatment once for the authorized cart, rejecting stale and mismatched claims", async () => {
+    const auth = "Bearer storefront:" + tenantA;
+    const claim = { key: "overlay_welcome", experimentId: EXP_KEY, variantKey: "overlay_v1" };
+    const post = (authorization = auth, body: unknown = claim, tenant = tenantA) =>
+      h.app.request("/v1/promos/impression", {
+        method: "POST",
+        headers: { authorization, "x-tenant-id": tenant, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    expect((await post("")).status).toBe(401);
+    expect((await post()).status).toBe(403);
+    const cart = {
+      token: findSubjectToken(tenantA, "overlay_v1"),
+      currencyCode: "USD",
+      subtotalCents: 0,
+    };
+    carts.set(auth, { ...cart, token: findSubjectToken(tenantA, "control") });
+    expect((await post()).status).toBe(409);
+    carts.set(auth, cart);
+    expect((await post(auth, claim, tenantB)).status).toBe(403);
+    expect((await post(auth, { ...claim, cartToken: "wrong" })).status).toBe(400);
+    expect((await post(auth, { ...claim, variantKey: "control" })).status).toBe(409);
+    expect((await post(auth, { ...claim, experimentId: "other" })).status).toBe(409);
+    expect((await post(auth, { ...claim, key: "bar_disabled" })).status).toBe(409);
+    const responses = await Promise.all([post(), post()]);
+    expect(responses.map((r) => r.status)).toEqual([200, 200]);
+    expect(await Promise.all(responses.map((r) => r.json()))).toEqual(
+      expect.arrayContaining([{ recorded: true }, { recorded: false }]),
+    );
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      const rows = await client.query(
+        "select variant_key, is_holdout from convert.experiment_exposures",
+      );
+      expect(rows.rows).toEqual([{ variant_key: "overlay_v1", is_holdout: false }]);
+    });
+    carts.clear();
   });
 
   it("enforces storefront auth, tenant isolation, paused fail-open, input validation, and SQL PII defense", async () => {

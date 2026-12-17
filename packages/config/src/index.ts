@@ -71,3 +71,4 @@ export {
   promotionPlan,
   type ExperimentDefinition,
 } from "./experiment-planning.ts";
+export { previewPromoDraftLink, type PromoDraftLink } from "./promo-draft.ts";
