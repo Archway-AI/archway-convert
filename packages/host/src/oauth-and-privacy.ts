@@ -1,8 +1,10 @@
-import { provisionTenant, withTenantTransaction, type DbClient } from "@archwayai/convert-db";
+import { createHash } from "node:crypto";
+import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import {
   beginOAuth,
   completeOAuth,
   createWebhookReceiver,
+  scopesSatisfy,
   tenantKeyToString,
   type CallbackFailure,
   type DeliveryLog,
@@ -18,6 +20,7 @@ import {
   type TenantKey,
   type TenantResolver,
   type TokenCustody,
+  type TokenRecord,
   type WebhookReceiver,
 } from "@archwayai/host-kit";
 import type pg from "pg";
@@ -85,6 +88,33 @@ export const SHOP_REDACT_TABLES = [
   "host_connections",
 ] as const;
 
+async function lockTenantBinding(
+  client: DbClient,
+  tenantId: string,
+  key: TenantKey,
+): Promise<void> {
+  const tenant = await client.query(
+    `select 1 from convert.tenants
+     where tenant_id = $1 and tenant_key = $2 and host = $3 and deployment = $4
+       and ($5::text is null or shop_id is null or shop_id = $5)
+       and ($6::text is null or client_id is null or client_id = $6)
+     for update`,
+    tenantBinding(tenantId, key),
+  );
+  if (!tenant.rowCount) throw new Error("Tenant binding changed");
+}
+
+function tenantBinding(tenantId: string, key: TenantKey) {
+  return [
+    tenantId,
+    tenantKeyToString(key),
+    key.host,
+    key.deployment,
+    key.kind === "shop" ? key.shopId : null,
+    key.kind === "stopgap" ? key.clientId : null,
+  ];
+}
+
 async function markUninstalled(client: DbClient, tenantId: string): Promise<void> {
   await client.query(
     "update convert.tenants set status = 'uninstalled', updated_at = now() where tenant_id = $1",
@@ -151,11 +181,10 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
       }
     }
     const retainedTables = await withTenantTransaction(deps.pool, tenantId, async (client) => {
-      const tenant = await client.query(
-        "select 1 from convert.tenants where tenant_id = $1 and tenant_key = $2 and host = $3 and deployment = $4 for update",
-        [tenantId, tenantKeyToString(event.tenant), deps.host.id, deps.host.deployment],
-      );
-      if (!tenant.rowCount) throw new Error("Tenant binding changed");
+      if (event.tenant.host !== deps.host.id || event.tenant.deployment !== deps.host.deployment) {
+        throw new Error("Tenant binding changed");
+      }
+      await lockTenantBinding(client, tenantId, event.tenant);
       const held = await deps.custody.get({ tenant: event.tenant, app: CONVERT_APP });
       if (held?.grantId !== event.grantId) throw new Error("Grant changed during lifecycle check");
       if (event.topic === "shop/redact") return purgeShop(client, tenantId);
@@ -248,37 +277,93 @@ function withCookies(response: Response, setCookie: readonly string[]): Response
 const failure = (status: number, error: string): Response =>
   withCookies(Response.json({ error }, { status }), []);
 
-/** Creates or reactivates Convert's tenant and its host connection for a finished grant. Idempotent. */
-async function activateTenant(deps: ConvertOAuthHandlerDeps, grant: InstallGrant): Promise<string> {
-  const key = grant.tenant;
-  let tenantId = await deps.resolveTenantId(key);
-  if (tenantId === undefined) {
-    const tenant = await provisionTenant(deps.pool, {
-      tenantKey: tenantKeyToString(key),
-      host: key.host,
-      deployment: key.deployment,
-      ...(key.kind === "shop" ? { shopId: key.shopId } : { clientId: key.clientId }),
-    });
-    tenantId = tenant.tenantId;
-  }
-  await withTenantTransaction(deps.pool, tenantId, async (client) => {
-    const tenant = await client.query(
-      "update convert.tenants set status = 'active', updated_at = now() where tenant_id = $1 and tenant_key = $2 and host = $3 and deployment = $4",
-      [tenantId, tenantKeyToString(key), key.host, key.deployment],
-    );
-    if (!tenant.rowCount) throw new Error("Install tenant mismatch");
-    await client.query(
-      `insert into convert.host_connections
-         (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)
-       values ($1, $2, $3, $4, $5, $6, 'active', now())
-       on conflict (tenant_id, host, deployment) do update
-         set shop_domain = excluded.shop_domain, api_version = excluded.api_version,
-             scopes = excluded.scopes, status = 'active', installed_at = now(),
-             uninstalled_at = null, updated_at = now()`,
-      [tenantId, key.host, key.deployment, grant.shop, deps.apiVersion, [...grant.scopes]],
-    );
-  });
-  return tenantId;
+/** UUIDv8 for a new, host-verified tenant. Retry uses the same RLS scope even if indexing failed. */
+function newInstallId(key: TenantKey): string {
+  const bytes = createHash("sha256")
+    .update("archway-convert:oauth-tenant:v1\0")
+    .update(tenantKeyToString(key))
+    .digest();
+  bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex", 0, 16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+async function activateTenant(
+  client: DbClient,
+  tenantId: string,
+  record: TokenRecord,
+  apiVersion: string,
+): Promise<void> {
+  await client.query(
+    "update convert.tenants set status = 'active', updated_at = now() where tenant_id = $1",
+    [tenantId],
+  );
+  await client.query(
+    `insert into convert.host_connections
+       (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)
+     values ($1, $2, $3, $4, $5, $6, 'active', now())
+     on conflict (tenant_id, host, deployment) do update
+       set shop_domain = excluded.shop_domain, api_version = excluded.api_version,
+           scopes = excluded.scopes, status = 'active', installed_at = now(),
+           uninstalled_at = null, updated_at = now()`,
+    [tenantId, record.host, record.deployment, record.shop, apiVersion, [...record.scopes]],
+  );
+}
+
+/** Host-kit calls put only after verifying the grant. Serialize its CAS with uninstall and redact. */
+function installCustody(
+  deps: ConvertOAuthHandlerDeps,
+): TokenCustody & { readonly installedId: string | undefined } {
+  const { custody, host } = deps.oauth;
+  let installedId: string | undefined;
+  return {
+    get installedId() {
+      return installedId;
+    },
+    get: (grant) => custody.get(grant),
+    delete: (grant, expect) => custody.delete(grant, expect),
+    async put(grant, record, expect) {
+      const key = grant.tenant;
+      if (
+        key.host !== host.id ||
+        key.deployment !== host.deployment ||
+        record.host !== key.host ||
+        record.deployment !== key.deployment
+      ) {
+        throw new Error("Install tenant mismatch");
+      }
+      const resolved = await deps.resolveTenantId(key);
+      const tenantId = resolved ?? newInstallId(key);
+      // Host-kit retains a re-consent with insufficient scopes but refuses the install.
+      const activate = scopesSatisfy(record.scopes, host.scopes);
+      const missed = new Error("Grant changed during install");
+      let stored = false;
+      try {
+        await withTenantTransaction(deps.pool, tenantId, async (client) => {
+          if (resolved === undefined) {
+            await client.query(
+              `insert into convert.tenants
+                 (tenant_id, tenant_key, host, deployment, shop_id, client_id, status)
+               values ($1, $2, $3, $4, $5, $6, 'uninstalled')
+               on conflict (tenant_id) do nothing`,
+              tenantBinding(tenantId, key),
+            );
+          }
+          await lockTenantBinding(client, tenantId, key);
+          if (activate) await activateTenant(client, tenantId, record, deps.apiVersion);
+          stored = await custody.put(grant, record, expect);
+          if (!stored) throw missed;
+        });
+        if (activate) installedId = tenantId;
+      } catch (error) {
+        if (error === missed) return false;
+        if (!stored) throw error;
+        // A failed COMMIT cannot undo custody. Avoid host-kit's first-grant uninstall and fail the callback.
+      }
+      return true;
+    },
+  };
 }
 
 /** Wraps host-kit's OAuth begin and complete. It fails closed: any refusal is a status with an error code and no detail. */
@@ -300,15 +385,20 @@ export function createConvertOAuthHandler(deps: ConvertOAuthHandlerDeps): Conver
     async callback(request) {
       const sessionId = await deps.sessionId(request);
       if (sessionId === undefined) return failure(401, "missing_session");
-      const done = await completeOAuth(deps.oauth, {
-        request,
-        sessionId,
-        app: CONVERT_APP,
-        priorState: await deps.priorState(request),
-      });
+      const custody = installCustody(deps);
+      const done = await completeOAuth(
+        { ...deps.oauth, custody },
+        {
+          request,
+          sessionId,
+          app: CONVERT_APP,
+          priorState: await deps.priorState(request),
+        },
+      );
       if (!done.ok) return failure(callbackStatus(done.error.code), done.error.code);
       const grant = done.value;
-      const tenantId = await activateTenant(deps, grant);
+      const tenantId = custody.installedId;
+      if (tenantId === undefined) return failure(502, "activation_failed");
       await deps.onInstalled?.({ tenantId, grant });
       const target = deps.afterInstallUrl?.(grant);
       const response =

@@ -146,12 +146,21 @@ export function parseOrderWebhook(rawBody: string): OrderCreated {
   };
 }
 
+/** The standalone route snapshots the binding before checking order ownership with the host. */
+type ActiveInstall =
+  | TenantKey
+  | {
+      readonly tenantKey: string;
+      readonly host: TenantKey["host"];
+      readonly deployment: string;
+    };
+
 export interface OrdersConsumerDeps {
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
   /** Keys `hashCartToken`; the same key the render API uses when it records exposures. */
   readonly subjectHashKey: Secret;
-  readonly activeInstall?: TenantKey | undefined;
+  readonly activeInstall?: ActiveInstall | undefined;
 }
 
 export type OrderConsumeResult =
@@ -378,13 +387,18 @@ export class OrderOwnershipUnavailableError extends Error {
   }
 }
 
-async function requireActiveInstall(client: DbClient, tenantId: string, key: TenantKey) {
+async function requireActiveInstall(client: DbClient, tenantId: string, key: ActiveInstall) {
   const active = await client.query(
     `select 1 from convert.tenants t
      join convert.host_connections hc using (tenant_id, host, deployment)
      where t.tenant_id = $1 and t.tenant_key = $2 and t.host = $3 and t.deployment = $4
        and t.status = 'active' and hc.status = 'active' for share of t, hc`,
-    [tenantId, tenantKeyToString(key), key.host, key.deployment],
+    [
+      tenantId,
+      "tenantKey" in key ? key.tenantKey : tenantKeyToString(key),
+      key.host,
+      key.deployment,
+    ],
   );
   if (!active.rowCount) throw new UnknownConvertTenantError();
 }

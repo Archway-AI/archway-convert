@@ -244,6 +244,16 @@ describe("reconcileProfileFunctions", () => {
     expect(port.transforms.size).toBe(1);
   });
 
+  it("needs only cart-transform scope when no discounts are desired or managed", async () => {
+    const port = fakePort(["write_cart_transforms"]);
+    await reconcileProfileFunctions({
+      profile: { blocks: [addon("addon", [bundle(10)])] },
+      hostPort: port,
+    });
+    expect(port.transforms.size).toBe(1);
+    expect(port.discounts.size).toBe(0);
+  });
+
   it("fails closed with MissingHostScopesError before any write", async () => {
     const stale: ShopifyDiscountNode = {
       id: "d0",
@@ -261,6 +271,11 @@ describe("reconcileProfileFunctions", () => {
     expect((error as MissingHostScopesError).missingScopes).toEqual(["write_discounts"]);
     expect(noDiscounts.writes).toEqual([]);
     expect(noDiscounts.discounts.get("d0")?.status).toBe("ACTIVE");
+
+    await expect(
+      reconcileProfileFunctions({ profile: { blocks: [] }, hostPort: noDiscounts }),
+    ).rejects.toMatchObject({ missingScopes: ["write_discounts"] });
+    expect(noDiscounts.writes).toEqual([]);
 
     const noTransforms = fakePort(["write_discounts"]);
     const second = await reconcileProfileFunctions({

@@ -5,7 +5,9 @@ import {
   isPrivacyTopic,
   isShopLifecycleTopic,
   OrderPayloadError,
+  UnknownConvertTenantError,
   parseOrderWebhook,
+  type OrderConsumeResult,
   type OrderCreated,
   type Secret,
   type WebhookReceiver,
@@ -169,17 +171,19 @@ async function handleHostWebhook(
     deps.pool,
     tenantId,
     async (client) => {
-      const res = await client.query<{ host: WebhookHost; connection_allows: boolean }>(
-        `select t.host,
-                coalesce(
-                  (select bool_or(hc.host = $2 and hc.status = 'active')
-                   from convert.host_connections hc
-                   where hc.tenant_id = t.tenant_id),
-                  true
-                ) as connection_allows
+      const res = await client.query<{
+        host: WebhookHost;
+        deployment: string;
+        tenantKey: string;
+        connection_allows: boolean;
+      }>(
+        `select t.host, t.deployment, t.tenant_key as "tenantKey", hc.status is not null as connection_allows
          from convert.tenants t
+         left join convert.host_connections hc
+           on hc.tenant_id = t.tenant_id and hc.host = t.host and hc.deployment = t.deployment
+           and hc.status = 'active'
          where t.tenant_id = $1 and t.status = 'active'`,
-        [tenantId, host],
+        [tenantId],
       );
       return res.rows[0] ?? null;
     },
@@ -218,15 +222,24 @@ async function handleHostWebhook(
     }
   }
 
-  const result = await consumeOrderCreated(
-    {
-      pool: deps.pool,
-      hostPort: deps.hostPort,
-      subjectHashKey: deps.subjectHashKey,
-    },
-    tenantId,
-    order,
-  );
+  let result: OrderConsumeResult;
+  try {
+    result = await consumeOrderCreated(
+      {
+        pool: deps.pool,
+        hostPort: deps.hostPort,
+        subjectHashKey: deps.subjectHashKey,
+        activeInstall: authority,
+      },
+      tenantId,
+      order,
+    );
+  } catch (error) {
+    if (error instanceof UnknownConvertTenantError) {
+      return { status: 500, body: { outcome: "handler_failed" } };
+    }
+    throw error;
+  }
   if (result.status === "duplicate") {
     return { status: 200, body: { outcome: "duplicate" } };
   }

@@ -111,7 +111,12 @@ export async function reconcileProfileFunctions(
   ]);
 
   const missing: string[] = [];
-  if (!granted.has(DISCOUNT_WRITE_SCOPE)) missing.push(DISCOUNT_WRITE_SCOPE);
+  if (
+    (discountManifests.length > 0 || existingDiscounts.length > 0) &&
+    !granted.has(DISCOUNT_WRITE_SCOPE)
+  ) {
+    missing.push(DISCOUNT_WRITE_SCOPE);
+  }
   if (
     (desiredTransform !== undefined || existingTransforms.length > 0) &&
     !granted.has(CART_TRANSFORM_WRITE_SCOPE)

@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { applyProfile } from "@archwayai/convert-config";
-import { withTenantTransaction } from "@archwayai/convert-db";
+import { provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
 import {
   createMemoryDeliveryLog,
   createMemoryReplayLedger,
@@ -20,6 +20,12 @@ import {
   shopRedactPayload,
   type FakeWorld,
 } from "@archwayai/host-kit/testing";
+import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
+import {
+  ensureWorkflowSchema,
+  registerConvertWorkflows,
+  startRebuildCopurchaseMatrix,
+} from "../src/workflows.ts";
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   CONVERT_APP,
@@ -29,6 +35,7 @@ import {
   type ConvertDataRequestRecord,
   type ShopLifecycleOutcome,
 } from "../src/oauth-and-privacy.ts";
+import { rebuildCopurchaseMatrix } from "../src/copurchase.ts";
 import { createInMemoryHostPort } from "../src/testing.ts";
 import { loadPilotProfile } from "./support/pg.ts";
 
@@ -330,6 +337,27 @@ describe("Convert host-kit webhook bridge", () => {
         expect(aBefore["experiments"]).toBeGreaterThan(0);
       }
 
+      await withTenantTransaction(db.pool, a.tenantId, async (client) => {
+        expect(await rebuildCopurchaseMatrix(client, a.tenantId)).toBeGreaterThan(0);
+        // A concurrent redaction must wait until the rebuild commits.
+        await expect(
+          withTenantTransaction(db.pool, a.tenantId, (other) =>
+            other.query("select 1 from convert.tenants for no key update nowait"),
+          ),
+        ).rejects.toMatchObject({ code: "55P03" });
+      });
+      await ensureWorkflowSchema(db.pool);
+      const runner = new PostgresWorkflowRunner({ sql: db.pool });
+      registerConvertWorkflows(runner, {
+        pool: db.pool,
+        surveyExportSink: async () => {
+          throw new Error("unused");
+        },
+      });
+      const queued = await startRebuildCopurchaseMatrix(runner, {
+        tenantId: a.tenantId,
+        requestedOn: "2026-12-17",
+      });
       await h.uninstall(0);
       const redact = await deliver(
         h,
@@ -342,6 +370,12 @@ describe("Convert host-kit webhook bridge", () => {
       );
       expect(redact).toMatchObject({ status: 500, outcome: "handler_failed" });
 
+      // A rebuild enqueued before the purge may start after it, with receipts still present.
+      await runner.runUntilIdle("test-worker");
+      expect(await runner.getRun(queued.runId)).toMatchObject({
+        status: "completed",
+        output: { edges: 0 },
+      });
       const aAfter = await counts(db, a.tenantId);
       for (const table of SHOP_REDACT_TABLES) expect(aAfter[table]).toBe(0);
       expect((await tenantState(db, a.tenantId)).status).toBe("uninstalled");
@@ -370,7 +404,7 @@ describe("Convert host-kit webhook bridge", () => {
     },
   );
 
-  it.each(["unbound", "rotated"] as const)(
+  it.each(["unbound", "rotated", "reinstall-during-approval"] as const)(
     "keeps shop data when a signed redact outlives its grant (%s)",
     async (scenario) => {
       const world = createFakeWorld("shopify");
@@ -378,7 +412,14 @@ describe("Convert host-kit webhook bridge", () => {
       const h = harness(
         db,
         world,
-        scenario === "unbound" ? {} : { shopRedactionApproval: async () => approval },
+        scenario === "unbound"
+          ? {}
+          : {
+              shopRedactionApproval: async () => {
+                if (scenario === "reinstall-during-approval") await h.install(0, false);
+                return approval;
+              },
+            },
       );
       const { grant, tenantId } = await h.install(0, true);
       const ref = { tenant: grant.tenant, app: CONVERT_APP };
@@ -392,8 +433,8 @@ describe("Convert host-kit webhook bridge", () => {
           shopDomain: grant.shop,
         }),
       );
+      approval = { tenantId, grantId: held.grantId };
       if (scenario === "rotated") {
-        approval = { tenantId, grantId: held.grantId };
         await h.install(0, false);
         expect((await world.custody.get(ref))?.grantId).not.toBe(held.grantId);
       }
@@ -402,6 +443,9 @@ describe("Convert host-kit webhook bridge", () => {
       expect(before["blocks"]).toBeGreaterThan(0);
       const response = await h.receiver.receive({ rawBody: signed.body, headers: signed.headers });
       expect(response).toMatchObject({ status: 500, outcome: "handler_failed" });
+      if (scenario === "reinstall-during-approval") {
+        expect((await world.custody.get(ref))?.grantId).not.toBe(held.grantId);
+      }
       expect(await counts(db, tenantId)).toEqual(before);
       expect((await tenantState(db, tenantId)).status).toBe("active");
     },
@@ -527,6 +571,118 @@ describe("Convert OAuth handler", () => {
       expect(await tenantState(db, tenantId)).toEqual(first);
     },
   );
+
+  it("recovers the same tenant when the first install cannot publish its resolver binding", async () => {
+    const world = createFakeWorld("shopify");
+    const tenantIds = new Map<string, string>();
+    const index = vi.spyOn(tenantIds, "set").mockImplementationOnce(() => {
+      throw new Error("index unavailable");
+    });
+    const oauth = oauthHandler(db, world, tenantIds);
+    await expect(runInstall(oauth, world, 0)).rejects.toThrow("index unavailable");
+    const firstTenantId = index.mock.calls[0]![1];
+    expect(tenantIds.size).toBe(0);
+    expect((await runInstall(oauth, world, 0)).status).toBe(200);
+    expect([...tenantIds.values()]).toEqual([firstTenantId]);
+    expect((await tenantState(db, firstTenantId)).connections).toHaveLength(1);
+  });
+
+  it("locks an existing random tenant through grant replacement, even when custody misses", async () => {
+    const world = createFakeWorld("shopify");
+    const shopId = String(world.fake.shops[0]!.shopId);
+    const tenant = await provisionTenant(db.pool, {
+      tenantKey: `shop:shopify:shopify:${shopId}`,
+      host: "shopify",
+      deployment: "shopify",
+      shopId,
+      clientId: "app-client", // Optional profile metadata is outside this shop key.
+    });
+    const tenantIds = new Map([[tenant.tenantKey, tenant.tenantId]]);
+    const oauth = oauthHandler(db, world, tenantIds);
+    expect((await runInstall(oauth, world, 0)).status).toBe(200);
+    const put = vi.spyOn(world.custody, "put").mockImplementationOnce(async () => {
+      await expect(
+        withTenantTransaction(db.pool, tenant.tenantId, (client) =>
+          client.query("select 1 from convert.tenants for update nowait"),
+        ),
+      ).rejects.toMatchObject({ code: "55P03" });
+      return false;
+    });
+    expect((await runInstall(oauth, world, 0)).status).toBe(200);
+    expect(put).toHaveBeenCalledTimes(2);
+    expect([...tenantIds.values()]).toEqual([tenant.tenantId]);
+  });
+
+  it.each(["missing", "mismatched"] as const)(
+    "refuses an existing random tenant when its binding is %s",
+    async (scenario) => {
+      const world = createFakeWorld("shopify", { shops: 2 });
+      const [first, second] = world.fake.shops;
+      const key = `shop:shopify:shopify:${first!.shopId}`;
+      const tenant = await provisionTenant(db.pool, {
+        tenantKey: key,
+        host: "shopify",
+        deployment: "shopify",
+        shopId: String(first!.shopId),
+      });
+      const tenantIds = new Map<string, string>();
+      if (scenario === "mismatched") {
+        tenantIds.set(`shop:shopify:shopify:${second!.shopId}`, tenant.tenantId);
+      }
+      const put = vi.spyOn(world.custody, "put");
+      const oauth = oauthHandler(db, world, tenantIds);
+      const result = await runInstall(oauth, world, scenario === "missing" ? 0 : 1);
+      expect(result.status).toBe(502);
+      expect(put.mock.calls).toHaveLength(0);
+      expect((await tenantState(db, tenant.tenantId)).connections).toHaveLength(0);
+    },
+  );
+
+  it("does not provision a first install with insufficient scopes", async () => {
+    const world = createFakeWorld("shopify", { scopes: ["write_discounts"] });
+    const tenantIds = new Map<string, string>();
+    const rejected = await runInstall(oauthHandler(db, world, tenantIds), world, 0);
+    expect(rejected.status).toBe(403);
+    expect(await rejected.json()).toEqual({ error: "scope_insufficient" });
+    expect(tenantIds.size).toBe(0);
+    // A duplicate tenant key would prevent an ordinary provision even under RLS.
+    const shopId = String(world.fake.shops[0]!.shopId);
+    await provisionTenant(db.pool, {
+      tenantKey: `shop:shopify:shopify:${shopId}`,
+      host: "shopify",
+      deployment: "shopify",
+      shopId,
+    });
+  });
+
+  it("keeps a disconnected tenant inactive when consent lacks scopes or custody cannot commit", async () => {
+    const world = createFakeWorld("shopify");
+    const h = harness(db, world);
+    const { tenantId, grant } = await h.install(0, false);
+    await h.uninstall(0);
+    const body = { id: 1, name: "shop", domain: grant.shop, myshopify_domain: grant.shop };
+    expect((await deliver(h, grant.shop, "app/uninstalled", body)).status).toBe(200);
+    const before = await tenantState(db, tenantId);
+    expect(before.status).toBe("uninstalled");
+    const insufficient = oauthHandler(
+      db,
+      {
+        ...world,
+        oauth: { ...world.oauth, host: { ...world.host, scopes: ["write_discounts"] } },
+      },
+      h.tenantIds,
+    );
+    const rejected = await runInstall(insufficient, world, 0);
+    expect(rejected.status).toBe(403);
+    expect(await rejected.json()).toEqual({ error: "scope_insufficient" });
+    expect(await tenantState(db, tenantId)).toEqual(before);
+
+    const put = vi.spyOn(world.custody, "put").mockResolvedValue(false);
+    const failed = await runInstall(oauthHandler(db, world, h.tenantIds), world, 0);
+    expect(failed.status).toBe(502);
+    expect(put.mock.calls.length).toBeGreaterThan(0);
+    expect(await tenantState(db, tenantId)).toEqual(before);
+  });
 
   it("fails closed on a missing session, a bad shop and a tampered callback", async () => {
     const world = createFakeWorld("shopify");

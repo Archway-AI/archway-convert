@@ -2,7 +2,7 @@ import { applyProfile } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { Secret, type WebhookReceiver } from "@archwayai/convert-host";
 import { assignExperimentBucket } from "@archwayai/convert-rules-engine";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   CLIENT_ID_HEADER,
   MAX_WEBHOOK_BODY_BYTES,
@@ -674,6 +674,73 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
     });
     expect(tooLarge.status).toBe(413);
   });
+
+  it("requires a host connection even when the standalone resolver recognizes the tenant", async () => {
+    const tenantId = await h.provisionTenant("webhooks-no-connection", false);
+    const standalone = createApp({
+      pool: h.db.pool,
+      hostPort: h.hostPort,
+      providerSecret: PROVIDER_SECRET,
+      subjectHashKey: SUBJECT_KEY,
+      resolveAdminSession: adminSessions,
+      webhooks: { resolveShopifyWebhookTenant: () => ({ tenantId, secret: SHOPIFY_SECRET }) },
+    });
+    const body = JSON.stringify(orderPayload());
+    const response = await standalone.request("/v1/webhooks/shopify", {
+      method: "POST",
+      headers: {
+        [SHOPIFY_TOPIC_HEADER]: "orders/create",
+        [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_SHOPIFY,
+        [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SHOPIFY_SECRET, body),
+      },
+      body,
+    });
+    expect(await response.json()).toEqual({ outcome: "ignored_wrong_host" });
+  });
+
+  it.each(["tenant", "connection"] as const)(
+    "rejects the receipt when the %s disconnects during the ownership check",
+    async (target) => {
+      const table = target === "tenant" ? "tenants" : "host_connections";
+      const setStatus = (status: string) =>
+        withTenantTransaction(h.db.pool, tenantShopify, (client) =>
+          client.query(`update convert.${table} set status = $1 where tenant_id = $2`, [
+            status,
+            tenantShopify,
+          ]),
+        );
+      const ownership = vi
+        .spyOn(h.hostPort, "confirmOrderOwnership")
+        .mockImplementationOnce(async () => {
+          await setStatus(target === "tenant" ? "uninstalled" : "disconnected");
+          return "confirmed";
+        });
+      const id = target === "tenant" ? 93101 : 93102;
+      const orderId = `gid://shopify/Order/${id}`;
+      const body = JSON.stringify(orderPayload({ id, admin_graphql_api_id: orderId }));
+      try {
+        const response = await fetch(`${baseUrl}/v1/webhooks/shopify`, {
+          method: "POST",
+          headers: {
+            [SHOPIFY_TOPIC_HEADER]: "orders/create",
+            [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_SHOPIFY,
+            [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SHOPIFY_SECRET, body),
+          },
+          body,
+        });
+        expect(ownership).toHaveBeenCalledOnce();
+        const receipts = await withTenantTransaction(h.db.pool, tenantShopify, (client) =>
+          client.query("select 1 from convert.order_receipts where order_id = $1", [orderId]),
+        );
+        expect(receipts.rowCount).toBe(0);
+        expect(response.status).toBe(500);
+        expect(await response.json()).toEqual({ outcome: "handler_failed" });
+      } finally {
+        ownership.mockRestore();
+        await setStatus("active");
+      }
+    },
+  );
 
   it("always enforces hostPort.confirmOrderOwnership on /v1/webhooks/shopify (drops foreign, retries unavailable)", async () => {
     const rawForeign = JSON.stringify(
