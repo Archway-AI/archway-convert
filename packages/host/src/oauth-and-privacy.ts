@@ -56,6 +56,12 @@ export interface ConvertWebhookBridgeDeps {
   readonly onDataRequest?: ((record: ConvertDataRequestRecord) => Promise<void>) | undefined;
   readonly onCustomerRedact?:
     ((request: Parameters<ErasureHandler>[0]) => Promise<void>) | undefined;
+  /** Read independent approval for this tenant, tied to the specific grant whose removal was confirmed. */
+  readonly shopRedactionApproval?:
+    | ((
+        tenantId: string,
+      ) => Promise<{ readonly tenantId: string; readonly grantId: string } | undefined>)
+    | undefined;
   readonly onShopLifecycleHandled?:
     ((event: ShopLifecycleEvent, outcome: ShopLifecycleOutcome) => Promise<void>) | undefined;
   readonly now?: (() => Date) | undefined;
@@ -136,6 +142,13 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
     }
     if (!event.tokenHeld || event.hostAnswer.status !== "not_live") {
       throw new Error("Unconfirmed lifecycle event");
+    }
+    if (event.topic === "shop/redact") {
+      // A rotated credential can also cause a 401. Only an independently approved grant can be purged.
+      const approval = await deps.shopRedactionApproval?.(tenantId);
+      if (approval?.tenantId !== tenantId || approval.grantId !== event.grantId) {
+        throw new Error("Shop redaction is not authorized for this grant");
+      }
     }
     const retainedTables = await withTenantTransaction(deps.pool, tenantId, async (client) => {
       const tenant = await client.query(

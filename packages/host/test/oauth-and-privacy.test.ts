@@ -86,7 +86,20 @@ async function runInstall(
   return oauth.callback(browser.request(callbackUrl));
 }
 
-function harness(db: TestDb, world: FakeWorld, handlePrivacy = true): Harness {
+interface RedactionApproval {
+  tenantId: string;
+  grantId: string;
+}
+
+function harness(
+  db: TestDb,
+  world: FakeWorld,
+  options: {
+    handlePrivacy?: boolean;
+    shopRedactionApproval?: () => Promise<RedactionApproval | undefined>;
+  } = {},
+): Harness {
+  const { handlePrivacy = true } = options;
   const tenantIds = new Map<string, string>();
   const shops = new Map<ShopDomain, TenantKey>();
   const dataRequests: ConvertDataRequestRecord[] = [];
@@ -102,6 +115,7 @@ function harness(db: TestDb, world: FakeWorld, handlePrivacy = true): Harness {
     deliveries: createMemoryDeliveryLog(),
     replays: createMemoryReplayLedger(),
     custody: world.custody,
+    shopRedactionApproval: options.shopRedactionApproval,
     hostPort: createInMemoryHostPort(),
     subjectHashKey: SUBJECT_KEY,
     resolveTenantId: (key) => Promise.resolve(tenantIds.get(tenantKeyToString(key))),
@@ -292,8 +306,14 @@ describe("Convert host-kit webhook bridge", () => {
   it.each(["shopify", "commerce"] as const)(
     "shop/redact purges only the target tenant under FORCE RLS (%s)",
     async (kind) => {
-      const h = harness(db, createFakeWorld(kind, { shops: 2 }));
+      let approval: RedactionApproval | undefined;
+      const h = harness(db, createFakeWorld(kind, { shops: 2 }), {
+        shopRedactionApproval: async () => approval,
+      });
       const a = await h.install(0, kind === "shopify");
+      const token = await h.world.custody.get({ tenant: a.grant.tenant, app: CONVERT_APP });
+      if (!token) throw new Error("missing fixture grant");
+      approval = { tenantId: a.tenantId, grantId: token.grantId };
       const b = await h.install(1, kind === "shopify");
       for (const [shop, id] of [
         [a.grant.shop, 700],
@@ -350,8 +370,45 @@ describe("Convert host-kit webhook bridge", () => {
     },
   );
 
+  it.each(["unbound", "rotated"] as const)(
+    "keeps shop data when a signed redact outlives its grant (%s)",
+    async (scenario) => {
+      const world = createFakeWorld("shopify");
+      let approval: RedactionApproval | undefined;
+      const h = harness(
+        db,
+        world,
+        scenario === "unbound" ? {} : { shopRedactionApproval: async () => approval },
+      );
+      const { grant, tenantId } = await h.install(0, true);
+      const ref = { tenant: grant.tenant, app: CONVERT_APP };
+      const held = await world.custody.get(ref);
+      if (!held) throw new Error("missing fixture grant");
+      const signed = world.fake.sign(
+        grant.shop,
+        "shop/redact",
+        shopRedactPayload({
+          shopId: String(world.fake.shops[0]?.shopId),
+          shopDomain: grant.shop,
+        }),
+      );
+      if (scenario === "rotated") {
+        approval = { tenantId, grantId: held.grantId };
+        await h.install(0, false);
+        expect((await world.custody.get(ref))?.grantId).not.toBe(held.grantId);
+      }
+      world.fake.expireAccessTokens();
+      const before = await counts(db, tenantId);
+      expect(before["blocks"]).toBeGreaterThan(0);
+      const response = await h.receiver.receive({ rawBody: signed.body, headers: signed.headers });
+      expect(response).toMatchObject({ status: 500, outcome: "handler_failed" });
+      expect(await counts(db, tenantId)).toEqual(before);
+      expect((await tenantState(db, tenantId)).status).toBe("active");
+    },
+  );
+
   it("refuses to acknowledge privacy requests without a handler", async () => {
-    const h = harness(db, createFakeWorld("shopify"), false);
+    const h = harness(db, createFakeWorld("shopify"), { handlePrivacy: false });
     const { grant } = await h.install(0, false);
     const shop = { shopId: String(h.world.fake.shops[0]?.shopId), shopDomain: grant.shop };
     const redact = await deliver(

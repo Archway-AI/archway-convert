@@ -2,6 +2,8 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import {
   consumeOrderCreated,
+  isPrivacyTopic,
+  isShopLifecycleTopic,
   OrderPayloadError,
   parseOrderWebhook,
   type OrderCreated,
@@ -155,6 +157,9 @@ async function handleHostWebhook(
   }
 
   const topic = rawTopic.toLowerCase();
+  if (isPrivacyTopic(topic) || isShopLifecycleTopic(topic)) {
+    return { status: 503, body: { outcome: "receiver_unavailable" } };
+  }
   if (topic !== "orders/create") {
     return { status: 200, body: { outcome: "unhandled_topic" } };
   }

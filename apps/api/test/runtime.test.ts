@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { signStorefrontSessionToken } from "../src/index.ts";
+import { signShopifyWebhook, signStorefrontSessionToken } from "../src/index.ts";
 import { provisionTenant } from "@archwayai/convert-db";
 import { Secret, startRebuildCopurchaseMatrix } from "@archwayai/convert-host";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -166,6 +166,51 @@ describe("standalone services on PostgreSQL 18", () => {
     }
     expect(pool.ended).toBe(true);
     await expect(fetch(base + "/health")).rejects.toThrow();
+  });
+
+  it("requests retries for signed lifecycle and privacy topics without a Commerce receiver", async () => {
+    const commerce = {
+      COMMERCE_ORG_ID: tenantId,
+      COMMERCE_CLIENT_ID: "commerce-test",
+      COMMERCE_CLIENT_SECRET: randomUUID(),
+      COMMERCE_SHOP_DOMAIN: "store.example",
+    };
+    const { server, close } = await bootConvertApiServer({
+      ...env,
+      ...commerce,
+      DATABASE_URL: db.connectionString,
+      PORT: "0",
+    });
+    try {
+      const body = JSON.stringify({ shop_domain: commerce.COMMERCE_SHOP_DOMAIN });
+      const mac = signShopifyWebhook(new Secret(commerce.COMMERCE_CLIENT_SECRET), body);
+      const deliver = (topic: string, signature = mac) =>
+        fetch(`http://127.0.0.1:${server.port}/v1/webhooks/commerce`, {
+          method: "POST",
+          headers: {
+            "x-shopify-shop-domain": commerce.COMMERCE_SHOP_DOMAIN,
+            "x-shopify-topic": topic,
+            "x-shopify-hmac-sha256": signature,
+          },
+          body,
+        });
+      for (const topic of [
+        "customers/redact",
+        "customers/data_request",
+        "shop/redact",
+        "app/uninstalled",
+      ]) {
+        const response = await deliver(topic);
+        expect(response.status, topic).toBe(503);
+        expect(await response.json()).toEqual({ outcome: "receiver_unavailable" });
+      }
+      expect((await deliver("shop/redact", "invalid")).status).toBe(401);
+      const other = await deliver("orders/paid");
+      expect(other.status).toBe(200);
+      expect(await other.json()).toEqual({ outcome: "unhandled_topic" });
+    } finally {
+      await close();
+    }
   });
 
   it("boots the authenticated storefront, lead route and OAuth handler together", async () => {

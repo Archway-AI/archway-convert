@@ -79,6 +79,8 @@ export {
 // The host-kit secret and webhook receiver wrappers, so callers configure this package without importing host-kit themselves.
 export {
   Secret,
+  isPrivacyTopic,
+  isShopLifecycleTopic,
   type WebhookOutcome,
   type WebhookReceiver,
   type WebhookResponse,
