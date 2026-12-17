@@ -68,6 +68,20 @@ export {
   type WebhookTenantResolver,
 } from "./routes/webhooks.ts";
 export { serveApi, type RunningServer } from "./server.ts";
+export { type ReconcileFunctionsInput, type ConfigRouteOptions } from "./routes/config.ts";
+export {
+  createPinnedHttpsSender,
+  PROMO_LEAD_CONTRACT,
+  PromoLeadCaptureRequestSchema,
+  promoLeadsRoutes,
+  type PinnedHttpsSender,
+  type PromoLeadCaptureRequest,
+  type PromoLeadTargetResolver,
+  type PromoLeadWebhookTarget,
+} from "./routes/promo-leads.ts";
+export { hostLifecycleRoutes } from "./routes/host-lifecycle.ts";
+export * from "./storefront-auth.ts";
+export * from "./runtime/index.ts";
 export {
   CLIENT_ID_HEADER,
   commerceSignedRequests,

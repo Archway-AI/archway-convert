@@ -10,6 +10,7 @@ import {
   exportProfile,
   planProfile,
   TenantNotFoundError,
+  type ConvertProfile,
 } from "@archwayai/convert-config";
 import { Hono, type Context } from "hono";
 import type pg from "pg";
@@ -77,8 +78,25 @@ async function readBody<T extends { readonly tenantId: string }>(
   return { ok: true, value: parsed.data };
 }
 
+export interface ReconcileFunctionsInput {
+  readonly tenantId: string;
+  /** The canonical profile that was applied (or, on a dry run, would be applied). */
+  readonly profile: ConvertProfile;
+  readonly version: number;
+  readonly digest: string;
+  readonly dryRun: boolean;
+  readonly noOp: boolean;
+}
+
+export interface ConfigRouteOptions {
+  /** Honor dry runs and reconcile idempotently. A retry may see partial host changes. */
+  readonly reconcileFunctions?: ((input: ReconcileFunctionsInput) => Promise<unknown>) | undefined;
+}
+
+class FunctionSyncError extends Error {}
+
 /** Thin HTTP adapter over convert-config's single governed export/plan/apply path. */
-export function configRoutes(pool: pg.Pool): Hono<AdminEnv> {
+export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<AdminEnv> {
   const app = new Hono<AdminEnv>();
 
   app.get("/export", async (c) => {
@@ -111,17 +129,36 @@ export function configRoutes(pool: pg.Pool): Hono<AdminEnv> {
     if (!body.ok) return body.response;
     const { tenantId, profile, expectedVersion, expectedDigest, force, dryRun } = body.value;
     try {
-      return c.json(
-        await applyProfile(pool, tenantId, profile, {
-          actor: c.var.admin.actor,
-          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-          ...(expectedDigest !== undefined ? { expectedDigest } : {}),
-          ...(force !== undefined ? { force } : {}),
-          ...(dryRun !== undefined ? { dryRun } : {}),
-        }),
-        200,
-      );
+      const reconcile = options?.reconcileFunctions;
+      let functionSync: unknown;
+      const result = await applyProfile(pool, tenantId, profile, {
+        beforeCommit:
+          reconcile &&
+          (async (pending, canonical) => {
+            try {
+              functionSync = await reconcile({
+                tenantId: pending.tenantId,
+                profile: canonical,
+                version: pending.version,
+                digest: pending.digest,
+                dryRun: pending.dryRun,
+                noOp: pending.noOp,
+              });
+            } catch {
+              throw new FunctionSyncError();
+            }
+          }),
+        actor: c.var.admin.actor,
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        ...(expectedDigest !== undefined ? { expectedDigest } : {}),
+        ...(force !== undefined ? { force } : {}),
+        ...(dryRun !== undefined ? { dryRun } : {}),
+      });
+      return c.json(reconcile ? { ...result, functionSync } : result, 200);
     } catch (error) {
+      if (error instanceof FunctionSyncError) {
+        return c.json({ error: "function_sync_failed", applied: false }, 502);
+      }
       return configError(c, error);
     }
   });

@@ -25,6 +25,15 @@ export {
 } from "./host-port.ts";
 export { normalizeOrderId } from "./order-id.ts";
 export {
+  createConvertWebhookBridge,
+  createConvertOAuthHandler,
+  type ConvertOAuthHandler,
+  type ConvertOAuthHandlerDeps,
+  type ConvertWebhookBridgeDeps,
+  type ConvertDataRequestRecord,
+  type ShopLifecycleOutcome,
+} from "./oauth-and-privacy.ts";
+export {
   applyOrderToCopurchase,
   distinctOrderItems,
   lockTenantCopurchase,
@@ -70,7 +79,15 @@ export {
 // The host-kit secret and webhook receiver wrappers, so callers configure this package without importing host-kit themselves.
 export {
   Secret,
+  isPrivacyTopic,
+  isShopLifecycleTopic,
   type WebhookOutcome,
   type WebhookReceiver,
   type WebhookResponse,
 } from "@archwayai/host-kit";
+export {
+  createConvertWorker,
+  startConvertWorker,
+  type ConvertWorkerDeps,
+  type ConvertWorkerHandle,
+} from "./worker-runtime.ts";

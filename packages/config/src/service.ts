@@ -82,6 +82,9 @@ export interface ApplyProfileOptions extends ServiceTxOptions {
   readonly force?: boolean | undefined;
   readonly actor: string;
   readonly dryRun?: boolean | undefined;
+  /** Runs with the validated profile and, on live applies, the tenant row locked. Throw to roll back. */
+  readonly beforeCommit?:
+    ((result: ApplyProfileResult, profile: ConvertProfile) => Promise<void>) | undefined;
 }
 
 export interface ApplyProfileResult {
@@ -708,47 +711,21 @@ export async function applyProfile(
       checkPreconditions(tenant, currentDigest, options);
       const plan = planProfileDiff(currentProfile, canonicalDesired);
 
-      if (dryRun) {
-        return {
-          tenantId: tenant.tenant_id,
-          applied: false,
-          dryRun: true,
-          noOp: !plan.hasChanges,
-          version: tenant.config_version,
-          digest: currentDigest,
-          plan,
-        };
-      }
-
-      if (!plan.hasChanges) {
-        return {
-          tenantId: tenant.tenant_id,
-          applied: false,
-          dryRun: false,
-          noOp: true,
-          version: tenant.config_version,
-          digest: currentDigest,
-          plan,
-        };
-      }
-
-      const nextVersion = await commitProfile(
-        client,
-        tenant,
-        canonicalDesired,
-        desiredDigest,
-        actor,
-        plan,
-      );
-      return {
+      const applied = !dryRun && plan.hasChanges;
+      const version = applied
+        ? await commitProfile(client, tenant, canonicalDesired, desiredDigest, actor, plan)
+        : tenant.config_version;
+      const result = {
         tenantId: tenant.tenant_id,
-        applied: true,
-        dryRun: false,
-        noOp: false,
-        version: nextVersion,
-        digest: desiredDigest,
+        applied,
+        dryRun,
+        noOp: !plan.hasChanges,
+        version,
+        digest: applied ? desiredDigest : currentDigest,
         plan,
       };
+      await options.beforeCommit?.(result, canonicalDesired);
+      return result;
     },
     {
       ...(dryRun ? { isolationLevel: "repeatable read" as const, readOnly: true } : {}),
