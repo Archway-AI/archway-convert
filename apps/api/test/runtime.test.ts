@@ -71,6 +71,65 @@ describe("standalone runtime configuration", () => {
     expect(() => parseAdmins([first, first])).toThrow();
   });
 
+  describe("Console OIDC flag", () => {
+    const oidc = {
+      NODE_ENV: "test",
+      CONSOLE_OIDC_ENABLED: "true",
+      CONSOLE_OIDC_ISSUER: "http://127.0.0.1:4555",
+      CONSOLE_OIDC_AUDIENCE: "https://convert.example.test/api",
+      CONSOLE_OIDC_CLIENT_ID: "convert-api",
+      CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify([
+        { orgId: "org_1", storeId: "store_1", tenantId: randomUUID() },
+      ]),
+    };
+
+    it("keeps static tokens when the flag is unset, empty or false", async () => {
+      for (const flag of [undefined, "", "false"]) {
+        const config = parseRuntimeEnv({ ...env, CONSOLE_OIDC_ENABLED: flag });
+        expect(await config.resolveAdminSession(env.CONVERT_ADMIN_TOKEN)).toEqual({
+          actor: "admin",
+          allowedTenantIds: "all",
+        });
+      }
+    });
+
+    it("fails startup on a malformed flag", () => {
+      for (const flag of ["TRUE", "1", "yes", " true"]) {
+        expect(() => parseRuntimeEnv({ ...env, CONSOLE_OIDC_ENABLED: flag })).toThrow(
+          "Invalid CONSOLE_OIDC_ENABLED",
+        );
+      }
+    });
+
+    it("fails startup when the flag is on with malformed OIDC settings", () => {
+      for (const bad of [
+        { CONSOLE_OIDC_ISSUER: "https://console.example.test/" },
+        { CONSOLE_OIDC_AUDIENCE: undefined },
+        { CONSOLE_OIDC_CLIENT_ID: "" },
+        { CONSOLE_OIDC_STORE_BINDINGS_JSON: "[]" },
+        { NODE_ENV: "production" },
+      ]) {
+        expect(() => parseRuntimeEnv({ ...required, ...oidc, ...bad })).toThrow(
+          "Invalid CONSOLE_OIDC configuration",
+        );
+      }
+    });
+
+    it("boots config without static tokens and refuses to mix them, never falling back", async () => {
+      const config = parseRuntimeEnv({ ...required, ...oidc });
+      expect(await config.resolveAdminSession(env.CONVERT_ADMIN_TOKEN)).toMatchObject({
+        kind: "denied",
+        status: 401,
+      });
+      expect(() =>
+        parseRuntimeEnv({ ...required, ...oidc, CONVERT_ADMIN_TOKEN: randomUUID() }),
+      ).toThrow("cannot be combined");
+      expect(() =>
+        parseRuntimeEnv({ ...required, ...oidc, CONVERT_ADMIN_TOKENS_JSON: "[]" }),
+      ).toThrow("cannot be combined");
+    });
+  });
+
   it("resolves each lead endpoint only for its tenant and slot, without logging credentials", async () => {
     const target = {
       tenantId: randomUUID(),
@@ -227,6 +286,33 @@ describe("standalone services on PostgreSQL 18", () => {
     }
     expect(pool.ended).toBe(true);
     await expect(fetch(base + "/health")).rejects.toThrow();
+  });
+
+  it("boots with Console OIDC on and no static tokens, denying unauthenticated and static bearers", async () => {
+    const { server, close } = await bootConvertApiServer({
+      ...required,
+      NODE_ENV: "test",
+      DATABASE_URL: db.connectionString,
+      PORT: "0",
+      CONVERT_RUN_MIGRATIONS: "true",
+      CONSOLE_OIDC_ENABLED: "true",
+      CONSOLE_OIDC_ISSUER: "http://127.0.0.1:1",
+      CONSOLE_OIDC_AUDIENCE: "https://convert.example.test/api",
+      CONSOLE_OIDC_CLIENT_ID: "convert-api",
+      CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify([
+        { orgId: "org_1", storeId: "store_1", tenantId },
+      ]),
+    });
+    try {
+      const url = `http://127.0.0.1:${server.port}/v1/config/export?tenantId=${tenantId}`;
+      expect((await fetch(url)).status).toBe(401);
+      const res = await fetch(url, {
+        headers: { authorization: `Bearer ${env.CONVERT_ADMIN_TOKEN}` },
+      });
+      expect(res.status).toBe(401);
+    } finally {
+      await close();
+    }
   });
 
   it("requests retries for signed lifecycle and privacy topics without a Commerce receiver", async () => {

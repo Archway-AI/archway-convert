@@ -11,10 +11,19 @@ export interface AdminPrincipal {
   readonly allowedTenantIds: "all" | readonly string[];
 }
 
-/** Maps a presented bearer token to its principal, or `null` to refuse it. */
+/** A structured refusal that the middleware maps to its exact status, never to another credential path. */
+export interface AdminDenial {
+  readonly kind: "denied";
+  readonly status: 401 | 403 | 503;
+  readonly error: string;
+}
+
+export type AdminSessionResult = AdminPrincipal | AdminDenial | null;
+
+/** Maps a presented bearer token to its principal, `null` (401), or a structured denial. */
 export type AdminSessionResolver = (
   token: string,
-) => Promise<AdminPrincipal | null> | AdminPrincipal | null;
+) => Promise<AdminSessionResult> | AdminSessionResult;
 
 export interface AdminEnv {
   Variables: { admin: AdminPrincipal };
@@ -72,15 +81,30 @@ export function canAdminTenant(principal: AdminPrincipal, tenantId: string): boo
   );
 }
 
+/** A legacy principal (anything carrying `actor`) is never a denial, even with extra fields such as `kind`. */
+function isAdminDenial(value: AdminPrincipal | AdminDenial): value is AdminDenial {
+  return (
+    !("actor" in value) &&
+    "kind" in value &&
+    value.kind === "denied" &&
+    (value.status === 401 || value.status === 403 || value.status === 503) &&
+    typeof value.error === "string"
+  );
+}
+
 /** Requires `Authorization: Bearer <token>` that the resolver maps to a principal; exposes it as `c.var.admin`. */
 export function adminSession(resolve: AdminSessionResolver): MiddlewareHandler<AdminEnv> {
   return async (c, next) => {
     const match = /^Bearer (\S+)$/.exec(c.req.header("authorization") ?? "");
-    const principal = match ? await resolve(match[1]!) : null;
-    if (principal === null) {
+    const result = match ? await resolve(match[1]!) : null;
+    if (result === null) {
       return c.json({ error: "unauthorized" }, 401);
     }
-    c.set("admin", principal);
+    if (isAdminDenial(result)) {
+      c.header("cache-control", "private, no-store");
+      return c.json({ error: result.error }, result.status);
+    }
+    c.set("admin", result);
     await next();
   };
 }

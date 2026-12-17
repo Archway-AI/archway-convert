@@ -2,9 +2,19 @@ export {
   adminSession,
   adminTokenMap,
   canAdminTenant,
+  type AdminDenial,
   type AdminPrincipal,
   type AdminSessionResolver,
+  type AdminSessionResult,
 } from "./admin-auth.ts";
+export {
+  consoleOidcMode,
+  createConsoleOidcResolver,
+  validateConsoleOidcConfig,
+  type ConsoleOidcConfig,
+  type ConsoleOidcConfigResult,
+  type ConsoleOidcOptions,
+} from "./console-oidc.ts";
 export {
   createApp,
   MAX_CONFIG_BODY_BYTES,

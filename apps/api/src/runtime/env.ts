@@ -1,7 +1,12 @@
 import { isValidUuid } from "@archwayai/convert-db";
 import { Secret } from "@archwayai/convert-host";
 import { z } from "zod";
-import { adminTokenMap } from "../admin-auth.ts";
+import { adminTokenMap, type AdminSessionResolver } from "../admin-auth.ts";
+import {
+  consoleOidcMode,
+  createConsoleOidcResolver,
+  validateConsoleOidcConfig,
+} from "../console-oidc.ts";
 import {
   parseLeadTargetUrl,
   type PromoLeadTargetResolver,
@@ -24,6 +29,30 @@ const adminEntries = z
   )
   .min(1)
   .refine((entries) => new Set(entries.map(({ token }) => token)).size === entries.length);
+
+const STATIC_ADMIN_KEYS = [
+  "CONVERT_ADMIN_TOKEN",
+  "CONVERT_ADMIN_ACTOR",
+  "CONVERT_ADMIN_TENANT_IDS",
+  "CONVERT_ADMIN_TOKENS_JSON",
+] as const;
+
+/**
+ * Console OIDC governs admin auth only when `CONSOLE_OIDC_ENABLED=true`. Static tokens are then not required, and
+ * configuring them alongside is refused so a denied Console token can never be retried as a static credential.
+ */
+function parseAdminSession(env: Record<string, string | undefined>): AdminSessionResolver {
+  const mode = consoleOidcMode(env);
+  if (mode === "off") return parseAdmins(env);
+  if (mode === "invalid") throw new Error("Invalid CONSOLE_OIDC_ENABLED");
+  if (STATIC_ADMIN_KEYS.some((key) => env[key] !== undefined)) {
+    throw new Error("CONSOLE_OIDC_ENABLED=true cannot be combined with static admin tokens");
+  }
+  const config = validateConsoleOidcConfig(env);
+  // The validator's result carries no input, so nothing configured can leak through this message.
+  if (!config.ok) throw new Error("Invalid CONSOLE_OIDC configuration");
+  return createConsoleOidcResolver(config.config);
+}
 
 function parseAdmins(env: Record<string, string | undefined>) {
   const {
@@ -175,7 +204,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     storefrontSessionSecret: values.CONVERT_STOREFRONT_SESSION_SECRET,
     storefrontSessionPreviousSecrets,
     resolveLeadWebhookTarget: parseLeadTargets(env.CONVERT_LEAD_TARGETS_JSON),
-    resolveAdminSession: parseAdmins(env),
+    resolveAdminSession: parseAdminSession(env),
     host: values.HOST,
     port: values.PORT,
     pgPoolMax: values.PG_POOL_MAX,
