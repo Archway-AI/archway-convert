@@ -149,21 +149,26 @@ async function bootLocal() {
   const postgres = await startPostgres();
   const dbName = `load_${randomBytes(6).toString("hex")}`;
   const admin = new pg.Client({ connectionString: postgres.adminUrl });
-  await admin.connect();
-  await admin.query(`create database ${dbName}`);
-  const dbUrl = new URL(postgres.adminUrl);
-  dbUrl.pathname = `/${dbName}`;
-  const pool = new pg.Pool({ connectionString: dbUrl.toString(), max: 16 });
+  let dbCreated = false;
+  let pool;
   let server;
   const teardown = async () => {
     await server?.close().catch(() => {});
-    await pool.end().catch(() => {});
-    await admin.query(`drop database if exists ${dbName} with (force)`).catch(() => {});
+    await pool?.end().catch(() => {});
+    if (dbCreated) {
+      await admin.query(`drop database if exists ${dbName} with (force)`).catch(() => {});
+    }
     await admin.end().catch(() => {});
     postgres.stop();
   };
 
   try {
+    await admin.connect();
+    await admin.query(`create database ${dbName}`);
+    dbCreated = true;
+    const dbUrl = new URL(postgres.adminUrl);
+    dbUrl.pathname = `/${dbName}`;
+    pool = new pg.Pool({ connectionString: dbUrl.toString(), max: 16 });
     await db.migrate(pool);
     // Per-run random secrets: nothing sensitive is committed or reused between runs.
     const providerSecret = randomBytes(32).toString("hex");

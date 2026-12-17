@@ -33,18 +33,20 @@ it("keeps the compiled promo controller below 15 KiB with only local browser hel
     expect(["./money.js", "./cart.js", "./progress-bar.js"]).toContain(fileName);
 });
 
-/** Gzip level 9 of the files concatenated in a stable order: the wire size of shipping them as one bundle. */
+/** Sum of level-9 gzipped sizes for each emitted ESM file independently (matching separate module delivery). */
 function gzippedBytes(dir: string, only?: string): number {
   const names = only
     ? [only]
     : readdirSync(dir)
         .filter((name) => name.endsWith(".js"))
         .toSorted();
-  const joined = Buffer.concat(names.map((name) => readFileSync(join(dir, name))));
-  return gzipSync(joined, { level: 9 }).byteLength;
+  return names.reduce(
+    (total, name) => total + gzipSync(readFileSync(join(dir, name)), { level: 9 }).byteLength,
+    0,
+  );
 }
 
-// Measured at 5.1 / 15.3 / 8.3 KiB gzipped when these budgets were set; each keeps roughly 25-30% headroom.
+// Measured at 5.1 / 19.2 / 10.4 KiB summed per-module gzipped (level 9) when these budgets were set.
 it("keeps gzipped wire size within budget for every entry point", () => {
   const dist = join(import.meta.dirname, "../dist");
   expect(gzippedBytes(join(dist, "core"), "promo-kit.js")).toBeLessThan(6.5 * 1024);

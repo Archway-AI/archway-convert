@@ -55,10 +55,16 @@ describe("TokenBucketLimiter", () => {
     t.advance(60_000);
     const full = limiter.consume("k");
     expect(full).toMatchObject({ allowed: true, remaining: 1 });
-    // A clock stepping backwards must not mint tokens or throw.
+    // A clock stepping backwards must not mint tokens, throw, or rewind the high-water mark.
     t.advance(-120_000);
     expect(limiter.consume("k").allowed).toBe(true);
     expect(limiter.consume("k").allowed).toBe(false);
+    // Recovering back to the previous timestamp must not refill tokens a second time.
+    t.advance(120_000);
+    expect(limiter.consume("k").allowed).toBe(false);
+    // Only advancing strictly past the high-water mark refills again.
+    t.advance(500);
+    expect(limiter.consume("k").allowed).toBe(true);
   });
 
   it("isolates keys and honours cost", () => {
@@ -220,6 +226,26 @@ describe("rate limit middleware", () => {
     expect(storefrontRateLimitKey({ req: { header: () => undefined }, env: {} } as never)).toMatch(
       /^t:[0-9a-f]{16}:c:[0-9a-f]{16}$/,
     );
+  });
+
+  it("canonicalizes tenant UUID casing and client IP casing so varying case cannot bypass limits", async () => {
+    const { app, limiter } = build([], true);
+    const first = await call(app, {
+      "x-forwarded-for": "2001:DB8::1",
+      "x-archway-tenant-id": "550E8400-E29B-41D4-A716-446655440000",
+    });
+    const second = await call(app, {
+      "x-forwarded-for": "2001:db8::1",
+      "x-archway-tenant-id": "550e8400-e29b-41d4-a716-446655440000",
+    });
+    const third = await call(app, {
+      "x-forwarded-for": " 2001:Db8::1 ",
+      "x-archway-tenant-id": " 550e8400-E29B-41d4-a716-446655440000 ",
+    });
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(third.status).toBe(429);
+    expect(limiter.size()).toBe(1);
   });
 });
 
@@ -442,5 +468,27 @@ describe("telemetry middleware", () => {
     app.get("/health", (c) => c.text("ok"));
     expect((await app.request("/health")).status).toBe(200);
     expect(telemetry.snapshot().routes[0]?.count).toBe(1);
+  });
+
+  it("swallows synchronous onLog failures without altering the request outcome", async () => {
+    const telemetry = new ConvertTelemetry();
+    const app = new Hono();
+    app.use(
+      "*",
+      createTelemetryMiddleware(telemetry, () => "/v1/offers", {
+        onLog: () => {
+          throw new Error("log sink full");
+        },
+      }),
+    );
+    app.post("/v1/offers", (c) => c.json({ ok: true }));
+    const res = await app.request("/v1/offers", { method: "POST" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(telemetry.snapshot().routes[0]).toMatchObject({
+      route: "POST /v1/offers",
+      count: 1,
+      errorCount: 0,
+    });
   });
 });

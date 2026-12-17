@@ -352,15 +352,21 @@ export function createTelemetryMiddleware(
       const durationMs = now() - start;
       const route = sanitizeRouteLabel(routeLabel(c));
       telemetry.recordHttpRequest({ route, method: c.req.method, status, durationMs });
-      options.onLog?.(
-        JSON.stringify({
-          event: "http_request",
-          route,
-          method: METHODS.has(c.req.method) ? c.req.method : "OTHER",
-          status,
-          durationMs: round3(durationMs),
-        }),
-      );
+      if (options.onLog) {
+        try {
+          options.onLog(
+            JSON.stringify({
+              event: "http_request",
+              route,
+              method: METHODS.has(c.req.method) ? c.req.method : "OTHER",
+              status,
+              durationMs: round3(durationMs),
+            }),
+          );
+        } catch {
+          // Optional log-sink failures must never alter the outcome of a completed request.
+        }
+      }
     }
   };
 }

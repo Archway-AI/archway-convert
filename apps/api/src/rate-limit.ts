@@ -72,10 +72,12 @@ export class TokenBucketLimiter {
     const existing = this.#buckets.get(key);
     let bucket: Bucket;
     if (existing) {
-      // A clock that steps backwards refills nothing rather than going negative.
-      const elapsed = Math.max(0, now - existing.updatedMs);
-      existing.tokens = Math.min(this.#capacity, existing.tokens + elapsed * this.#refillPerMs);
-      existing.updatedMs = now;
+      // A clock that steps backwards refills nothing and never rewinds the high-water mark.
+      if (now > existing.updatedMs) {
+        const elapsed = now - existing.updatedMs;
+        existing.tokens = Math.min(this.#capacity, existing.tokens + elapsed * this.#refillPerMs);
+        existing.updatedMs = now;
+      }
       bucket = existing;
       this.#buckets.delete(key);
     } else {
@@ -189,8 +191,13 @@ export function storefrontRateLimitKey(
   c: Context,
   options: StorefrontRateLimitKeyOptions = {},
 ): string {
-  const tenant = c.req.header("x-archway-tenant-id") ?? c.req.header("x-tenant-id") ?? "";
-  return `t:${hashRateLimitPart(tenant)}:c:${hashRateLimitPart(clientAddress(c, options.trustProxy === true))}`;
+  const tenant = (c.req.header("x-archway-tenant-id") ?? c.req.header("x-tenant-id") ?? "")
+    .trim()
+    .toLowerCase();
+  const client = clientAddress(c, options.trustProxy === true)
+    .trim()
+    .toLowerCase();
+  return `t:${hashRateLimitPart(tenant)}:c:${hashRateLimitPart(client)}`;
 }
 
 export function createStorefrontRateLimitKey(
