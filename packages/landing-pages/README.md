@@ -29,3 +29,49 @@ For an existing cart, pass its latest attributes to `cartAttributesUpdate(cartId
 Submit each GraphQL request on the server. Check GraphQL errors and mutation user errors before redirecting to checkout.
 
 Only approved UTM codes of 1 to 128 ASCII letters, digits, underscores, or hyphens enter checkout. Set `attributionAllowlist.utmSources` and `attributionAllowlist.utmCampaigns` to public marketing codes. Each omitted list defaults to its page targeting list. Keep customer data out of these lists. The order handler can read the JSON cart attribute `checkout_experiments` as an experiment-key to variant-key map.
+
+## Edge routing
+
+Import the isolated edge entry point in middleware. The package root also loads server modules.
+
+```ts
+import { createNextEdgeMiddleware } from "@archwayai/convert-landing-pages/edge-middleware";
+
+const route = createNextEdgeMiddleware({
+  tenantId,
+  tenantSecret,
+  routes: [
+    {
+      pathname: "/shop",
+      pageKey: "shop",
+      targeting: { utm: { campaign: ["launch"] }, countries: ["CA"] },
+      experimentKey: "hero",
+      canonicalVariantKey: "base",
+      variants: [
+        { variantKey: "base", weight: 50, rewritePathname: "/pages/base" },
+        { variantKey: "offer", weight: 50, rewritePathname: "/pages/offer" },
+      ],
+    },
+  ],
+});
+
+const { rewriteUrl, headers, cookies } = await route(request);
+```
+
+Apply an internal rewrite when `rewriteUrl` is present. Merge response headers and append each serialized cookie as a separate `Set-Cookie` header. Keep personalized responses out of shared caches. Routes match GET requests in declaration order. Targeting lists are conjunctive across fields. UTM keys omit the `utm_` prefix. Devices use user-agent heuristics and referrers match exact hostnames. For targeted content without an experiment, specify only `rewritePathname` alongside the page key, pathname and targeting.
+
+The lower-level `createConvertEdgeMiddleware` returns a decision including `responseHeaders`. On an experiment route, `fetchRemoteDecision(request, signal, route, subjectToken)` may select a configured variant by key or return `null` to bucket locally. Errors, unknown variants and timeouts pass through without exposure. Local assignment uses the experiment key as the engine experiment ID. Supply the same cookie token to server-side bucketing. For pinned or remote overrides, serve the selected document directly to avoid a second assignment.
+
+For QA, sign the exact pin with `signQaPreview(qaPreviewSecret, tenantId, "hero:offer")` on a trusted server. Append the signature as `qaSignature` alongside `?experiment=hero:offer`. Keep signed preview links internal. They remain usable until key rotation. Enable `allowQaPin` only in isolated previews. A valid pin bypasses remote decisions, visitor cookie writes, exposure callbacks and signing.
+
+Carry the live `x-convert-exposure` value to checkout. Verify it with `verifyExposureHandoff(token, { tenantId, tenantSecret, subjectToken })` using the visitor cookie. Reject a null result. Apply your attribution window to `issuedAt` in Unix seconds and deduplicate exposures at ingestion. The signature authenticates the assignment but does not enforce expiration or single use.
+
+## Sections and shoppable blocks
+
+Pass `sectionVariants[sectionKey][variantKey]` bindings to `resolveSectionVariants` with a context and section-keyed assignments. Holdouts and unassigned sections keep the original document. Render interpolated strings as text nodes. Only campaign, term and country tokens support substitution, for example `{{ utm.term | All products }}`.
+
+Attach `attributeBinding` to offers and `flowBindings` to the landing page **after** parsing the shared profile. Use `ShoppableLandingPage` for the enriched page. Existing offers keep their behavior. Static values take precedence over named attributes inherited from one qualifying cart line. Missing required values hide the offer by default. Choose `missingPolicy` of `error` or `configure` to change that behavior.
+
+For an offer with `action.type` of `configure`, launch the indicated flow with its preset and attribution. The assigned variant's flow wins over a slot default, followed by the inline binding. Only approved checkout UTM codes travel with the flow. Add the resulting configured selection to the cart after the flow completes.
+
+The quantity break, bundle builder, offer strip and trust signal builders produce MDX markers with structured props. Keep a map of props by unique block key when serializing the markers. Render props through trusted components. Supply public copy and assets only. Validation catches common private data patterns but cannot determine whether arbitrary text identifies someone.

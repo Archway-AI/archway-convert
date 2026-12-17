@@ -26,6 +26,18 @@
     "./attribution": {
       "types": "./dist/attribution.d.ts",
       "import": "./dist/attribution.js"
+    },
+    "./edge-middleware": {
+      "types": "./dist/edge-middleware.d.ts",
+      "import": "./dist/edge-middleware.js"
+    },
+    "./section-experiments": {
+      "types": "./dist/section-experiments.d.ts",
+      "import": "./dist/section-experiments.js"
+    },
+    "./cro-blocks": {
+      "types": "./dist/cro-blocks.d.ts",
+      "import": "./dist/cro-blocks.js"
     }
   },
   "files": [

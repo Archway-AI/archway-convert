@@ -1,3 +1,4 @@
+import type { AttributeBinding, OfferAction } from "./storefront.ts";
 import type { ProfileLandingPage } from "@archwayai/convert-config";
 import type { BucketAssignment, LineAttribute, UtmContext } from "@archwayai/convert-rules-engine";
 
@@ -107,6 +108,8 @@ export function cartAttributesUpdate(
 
 export interface CartLineSelection {
   offer: {
+    action?: OfferAction | undefined;
+    attributeBinding?: AttributeBinding | undefined;
     variantId: string;
     sellingPlanId?: string | undefined;
     customAttributes?: readonly LineAttribute[] | undefined;
@@ -118,6 +121,8 @@ export function cartLinesAdd(cartId: string, selections: readonly CartLineSelect
   requireId(cartId, "cartId");
   if (!selections.length || selections.length > 250) throw new RangeError("Select 1 to 250 lines");
   const lines = selections.map(({ offer, quantity = 1 }) => {
+    if (offer.action?.type === "configure" || (offer.attributeBinding && !offer.action))
+      throw new Error("Resolve offer configuration before adding to cart");
     requireId(offer.variantId, "variantId");
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 2147483647)
       throw new RangeError("Expected a positive GraphQL Int quantity");

@@ -50,3 +50,39 @@ test("routing and resolution expose named success types", () => {
     Awaited<ReturnType<typeof resolveLandingPage>>
   >().toEqualTypeOf<ResolvedLandingPage | null>();
 });
+
+import type {
+  createConvertEdgeMiddleware,
+  EdgeDecision,
+  EdgeMiddlewareOptions,
+  createQuantityBreakBlock,
+  QuantityBreakBlockDescriptor,
+  createBundleBuilderBlock,
+  BundleBuilderBlockDescriptor,
+  createOfferStripBlock,
+  OfferStripBlockDescriptor,
+  createTrustSignalsBlock,
+  TrustSignalsBlockDescriptor,
+  ShoppableLandingPage,
+  SectionVariantBinding,
+} from "../src/index.ts";
+
+test("public edge, section, flow and block types compose", () => {
+  expectTypeOf<typeof createConvertEdgeMiddleware>().toEqualTypeOf<
+    (options: EdgeMiddlewareOptions) => (request: Request) => Promise<EdgeDecision>
+  >();
+  expectTypeOf<
+    ReturnType<typeof createQuantityBreakBlock>
+  >().toEqualTypeOf<QuantityBreakBlockDescriptor>();
+  expectTypeOf<
+    ReturnType<typeof createBundleBuilderBlock>
+  >().toEqualTypeOf<BundleBuilderBlockDescriptor>();
+  expectTypeOf<
+    ReturnType<typeof createOfferStripBlock>
+  >().toEqualTypeOf<OfferStripBlockDescriptor>();
+  expectTypeOf<
+    ReturnType<typeof createTrustSignalsBlock>
+  >().toEqualTypeOf<TrustSignalsBlockDescriptor>();
+  expectTypeOf<ShoppableLandingPage["offerBindings"][number]>().toMatchTypeOf<OfferBinding>();
+  expectTypeOf({ cmsBlockRef: "hero", hidden: true }).toMatchTypeOf<SectionVariantBinding>();
+});
