@@ -101,7 +101,8 @@ Size and export checks alone cannot validate the ABI or GraphQL schema.
    immediately. Use it only for an approved release. Deploy the API separately.
 3. In Settings → Checkout, customize the test checkout profile. Add the
    checkout block (`purchase.checkout.block.render`), Thank You block
-   (`purchase.checkout.thank-you.block.render`) and
+   (`purchase.thank-you.block.render`, formerly labeled
+   `purchase.checkout.thank-you.block.render` in this repository) and
    [Order Status block](https://shopify.dev/docs/apps/build/customer-accounts/inline-extensions)
    (`customer-account.order-status.block.render`, formerly labeled
    `purchase.order-status.block.render` in this repository). Configure each

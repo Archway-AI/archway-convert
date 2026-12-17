@@ -10,7 +10,7 @@ target = "purchase.checkout.block.render"
 module = "./src/checkout.ts"
 
 [[extensions.targeting]]
-target = "purchase.checkout.thank-you.block.render"
+target = "purchase.thank-you.block.render"
 module = "./src/thank-you.ts"
 
 [[extensions.targeting]]

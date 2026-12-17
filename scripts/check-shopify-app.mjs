@@ -70,7 +70,7 @@ const contracts = {
   "checkout-ui": {
     ...extension("Convert checkout blocks", "convert-checkout-blocks", "ui_extension", [
       { target: "purchase.checkout.block.render", module: "./src/checkout.ts" },
-      { target: "purchase.checkout.thank-you.block.render", module: "./src/thank-you.ts" },
+      { target: "purchase.thank-you.block.render", module: "./src/thank-you.ts" },
       { target: "customer-account.order-status.block.render", module: "./src/order-status.ts" },
     ]),
     "extensions.capabilities": [{ network_access: true }],
@@ -286,7 +286,7 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
     if (!tables) continue;
     for (const target of tables["extensions.targeting"]) {
       if (target.input_query) check(base + target.input_query, checkQuery);
-      check(base + (target.module ?? "src/index.ts"), (source) => {
+      check(base + (target.module ?? "src/index.ts").replace(/^\.\//, ""), (source) => {
         if (target.export) {
           const symbol = target.export;
           requireThat(
@@ -296,8 +296,9 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
             "missing export " + symbol,
           );
         } else {
+          const stripped = source.replace(/\/\*[\s\S]*?\*\//g, "");
           const binding = /^export \{ (\w+) as default \} from "\.\/controller\.ts";$/m.exec(
-            source,
+            stripped,
           );
           const expected = {
             "./src/checkout.ts": "mountCheckout",
@@ -307,7 +308,9 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
           requireThat(binding?.[1] === expected, "expected default export " + expected);
           check(base + "src/controller.ts", (controller) =>
             requireThat(
-              new RegExp("^export const " + expected + " =", "m").test(controller),
+              new RegExp("^export const " + expected + " =", "m").test(
+                controller.replace(/\/\*[\s\S]*?\*\//g, ""),
+              ),
               "missing export " + binding[1],
             ),
           );
@@ -332,12 +335,12 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
 }
 
 // A valid source mapping alone cannot establish a Shopify Function ABI.
-function checkWasm(errors) {
+export function checkWasm(errors = [], readBytes = (path) => readFileSync(resolve(root, path))) {
   for (const [feature, contract] of Object.entries(contracts)) {
     if (!contract["extensions.build"]) continue;
     const path = "extensions/shopify-" + feature + "/" + artifact;
     try {
-      const bytes = readFileSync(resolve(root, path));
+      const bytes = readBytes(path);
       requireThat(bytes.length < 256 * 1024, "exceeds strict <256 KiB budget");
       const symbols = WebAssembly.Module.exports(new WebAssembly.Module(bytes))
         .filter((entry) => entry.kind === "function")
@@ -350,6 +353,7 @@ function checkWasm(errors) {
       errors.push(path + ": " + error.message);
     }
   }
+  return errors;
 }
 
 if (import.meta.main) {
