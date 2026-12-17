@@ -1,6 +1,7 @@
 import { sinkClientFor, type SinkTransportOptions } from "./http-guard.ts";
 import {
   assertZeroPiiPayload,
+  parseAndDetachSinkEvent,
   type ConvertEventSink,
   type ConvertSinkEvent,
   type SinkDispatchResult,
@@ -18,20 +19,22 @@ export interface ArchwayPixelEnvelope {
   readonly properties: Readonly<Record<string, unknown>>;
 }
 
-/** Drops `undefined` so optional fields are absent, not `null`, on the wire. */
+/** Validates, detaches through JSON, and returns only declared event properties (omitting `undefined`). */
 export function eventProperties(event: ConvertSinkEvent): Record<string, unknown> {
-  const { type: _type, tenantId: _tenantId, occurredAtIso: _occurredAtIso, ...rest } = event;
+  const safe = parseAndDetachSinkEvent(event);
+  const { type: _type, tenantId: _tenantId, occurredAtIso: _occurredAtIso, ...rest } = safe;
   return Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined));
 }
 
 export function toPixelEnvelope(event: ConvertSinkEvent): ArchwayPixelEnvelope {
+  const safe = parseAndDetachSinkEvent(event);
   return {
     schemaVersion: PIXEL_SCHEMA_VERSION,
     source: "archway-convert",
-    eventName: `convert.${event.type}`,
-    tenantId: event.tenantId,
-    occurredAtIso: event.occurredAtIso,
-    properties: eventProperties(event),
+    eventName: `convert.${safe.type}`,
+    tenantId: safe.tenantId,
+    occurredAtIso: safe.occurredAtIso,
+    properties: eventProperties(safe),
   };
 }
 
@@ -43,8 +46,9 @@ export function createArchwayPixelSink(options: ArchwayPixelSinkOptions): Conver
     name: PIXEL_SINK_NAME,
     async dispatch(event: ConvertSinkEvent): Promise<SinkDispatchResult> {
       try {
-        const envelope = toPixelEnvelope(event);
+        let envelope: ArchwayPixelEnvelope;
         try {
+          envelope = toPixelEnvelope(event);
           assertZeroPiiPayload(envelope);
         } catch {
           return { ok: false, sink: PIXEL_SINK_NAME, reason: "pii_rejected" };

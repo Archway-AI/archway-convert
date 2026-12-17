@@ -1,3 +1,6 @@
+import { scanForSecretsOrPii } from "@archwayai/convert-config";
+import { z } from "zod";
+
 /**
  * Cross-estate analytics events. Every shape here is identifiers, keys, counts and money in minor units: no customer
  * email, phone, name, address or free-text answer ever belongs in a `ConvertSinkEvent`.
@@ -49,6 +52,71 @@ export type PromoInteractionAction = "impression" | "click" | "dismiss" | "lead_
 
 export type ConvertSinkEventType = ConvertSinkEvent["type"];
 
+const NonEmptyString = z.string().min(1).max(256);
+
+export const ConvertSinkEventSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("checkout_block_viewed"),
+    tenantId: NonEmptyString,
+    surface: NonEmptyString,
+    slot: NonEmptyString,
+    blockKey: NonEmptyString,
+    experimentKey: NonEmptyString.optional(),
+    variantKey: NonEmptyString.optional(),
+    occurredAtIso: NonEmptyString,
+  }),
+  z.strictObject({
+    type: z.literal("checkout_experiment_attributed"),
+    tenantId: NonEmptyString,
+    experimentKey: NonEmptyString,
+    variantKey: NonEmptyString,
+    orderId: NonEmptyString,
+    revenueCents: z.number().int(),
+    currencyCode: NonEmptyString,
+    occurredAtIso: NonEmptyString,
+  }),
+  z.strictObject({
+    type: z.literal("survey_submitted"),
+    tenantId: NonEmptyString,
+    surveyKey: NonEmptyString,
+    questionType: NonEmptyString,
+    selectedOptionKeys: z.array(NonEmptyString).max(50),
+    orderId: NonEmptyString.optional(),
+    npsScore: z.number().int().min(0).max(10).optional(),
+    occurredAtIso: NonEmptyString,
+  }),
+  z.strictObject({
+    type: z.literal("promo_interacted"),
+    tenantId: NonEmptyString,
+    promoKey: NonEmptyString,
+    promoKind: NonEmptyString,
+    action: z.enum(["impression", "click", "dismiss", "lead_relayed"]),
+    experimentKey: NonEmptyString.optional(),
+    variantKey: NonEmptyString.optional(),
+    occurredAtIso: NonEmptyString,
+  }),
+]);
+
+/**
+ * Detaches the event through JSON serialization (evaluating any custom `toJSON()` and severing caller references
+ * so post-validation mutation cannot alter what hits the wire) and strictly rejects undeclared properties.
+ */
+export function parseAndDetachSinkEvent(event: unknown): ConvertSinkEvent {
+  let detached: unknown;
+  try {
+    detached = JSON.parse(JSON.stringify(event));
+  } catch {
+    throw new PiiViolationError("$", "unserializable event");
+  }
+  const parsed = ConvertSinkEventSchema.safeParse(detached);
+  if (!parsed.success) {
+    const first = parsed.error.issues[0];
+    const path = first?.path.length ? `$.${first.path.join(".")}` : "$";
+    throw new PiiViolationError(path, "undeclared or invalid event field");
+  }
+  return parsed.data;
+}
+
 export type SinkDispatchResult =
   | { readonly ok: true; readonly sink: string; readonly status: number }
   | {
@@ -86,11 +154,13 @@ const FORBIDDEN_KEY_FRAGMENTS = [
 ] as const;
 
 const EMAIL_RE = /[^\s@"'<>()]+@[^\s@"'<>()]+\.[^\s@"'<>()]+/;
-// International (+CC ...) and formatted national numbers. Bare digit runs are deliberately not matched, because
-// Shopify order ids are long digit strings.
+const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/;
+// International (+CC ...) and formatted national numbers (including `(415)555-0132`). Bare digit runs are
+// deliberately not matched, because Shopify order ids are long digit strings.
 const PHONE_PATTERNS: readonly RegExp[] = [
   /(?<![\w+])\+\d[\d\s().-]{7,17}\d(?!\d)/,
-  /(?<![\d])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?!\d)/,
+  /(?<![\d])\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}(?!\d)/,
+  /(?<![\d])\d{3}[\s.-]\d{3}[\s.-]\d{4}(?!\d)/,
 ];
 
 const MAX_DEPTH = 8;
@@ -107,8 +177,14 @@ function scan(value: unknown, path: string, depth: number): void {
     if (EMAIL_RE.test(value)) {
       throw new PiiViolationError(path, "email address");
     }
+    if (SSN_RE.test(value)) {
+      throw new PiiViolationError(path, "ssn");
+    }
     if (PHONE_PATTERNS.some((pattern) => pattern.test(value))) {
       throw new PiiViolationError(path, "phone number");
+    }
+    if (scanForSecretsOrPii(value, path).length > 0) {
+      throw new PiiViolationError(path, "secret or pii pattern");
     }
     return;
   }

@@ -758,4 +758,81 @@ describe("composite sink", () => {
     expect(results.map((r) => r.ok)).toEqual([true, false]);
     expect(pixel.posts).toHaveLength(1);
   });
+
+  it("rejects undeclared fields, SSNs, compact parenthesized phone numbers, custom toJSON, and post-validation mutation", async () => {
+    const pixel = recordingClient();
+    const campaigns = recordingClient();
+    const pixelSink = createArchwayPixelSink({ client: pixel.client });
+    const campaignsSink = createArchwayCampaignsSink({ client: campaigns.client });
+
+    // 1. Undeclared runtime properties (e.g. customerName / free-text answer) rejected with pii_rejected.
+    const extraField = {
+      ...surveyEvent,
+      customerName: "Jane Doe",
+      answer: "123 Main Street",
+    } as unknown as typeof surveyEvent;
+    expect(await pixelSink.dispatch(extraField)).toEqual({
+      ok: false,
+      sink: "archway-pixel",
+      reason: "pii_rejected",
+    });
+    expect(await campaignsSink.dispatch(extraField)).toEqual({
+      ok: false,
+      sink: "archway-campaigns",
+      reason: "pii_rejected",
+    });
+
+    // 2. SSN pattern rejected even in declared option keys.
+    expect(
+      await pixelSink.dispatch({ ...surveyEvent, selectedOptionKeys: ["123-45-6789"] }),
+    ).toEqual({ ok: false, sink: "archway-pixel", reason: "pii_rejected" });
+
+    // 3. Compact parenthesized phone format `(415)555-0132` rejected without breaking bare Shopify order IDs.
+    expect(await pixelSink.dispatch({ ...promoEvent, promoKey: "(415)555-0132" })).toEqual({
+      ok: false,
+      sink: "archway-pixel",
+      reason: "pii_rejected",
+    });
+    expect(await pixelSink.dispatch({ ...surveyEvent, orderId: "5928374610293" })).toMatchObject({
+      ok: true,
+    });
+
+    // 4. Custom toJSON returning undeclared PII is caught before dispatch.
+    const sneaky = {
+      ...promoEvent,
+      toJSON() {
+        return { ...promoEvent, customerName: "Leaked Name" };
+      },
+    } as unknown as typeof promoEvent;
+    expect(await pixelSink.dispatch(sneaky)).toEqual({
+      ok: false,
+      sink: "archway-pixel",
+      reason: "pii_rejected",
+    });
+
+    // 5. Mutating caller arrays after dispatch begins cannot alter the detached envelope sent to transport.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const captured: unknown[] = [];
+    const slowSink = createArchwayPixelSink({
+      client: {
+        sink: "archway-pixel",
+        async postJson(payload) {
+          await gate;
+          captured.push(JSON.parse(JSON.stringify(payload)));
+          return { ok: true, sink: "archway-pixel", status: 202 };
+        },
+      },
+    });
+    const mutableKeys = ["instagram"];
+    const pending = slowSink.dispatch({ ...surveyEvent, selectedOptionKeys: mutableKeys });
+    mutableKeys.push("secret@example.com");
+    release();
+    expect(await pending).toEqual({ ok: true, sink: "archway-pixel", status: 202 });
+    expect(captured).toHaveLength(1);
+    expect(JSON.stringify(captured[0])).not.toContain("secret@example.com");
+    expect(JSON.stringify(captured[0])).toContain("instagram");
+  });
 });

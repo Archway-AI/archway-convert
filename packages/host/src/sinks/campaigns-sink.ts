@@ -2,6 +2,7 @@ import { sinkClientFor, type SinkTransportOptions } from "./http-guard.ts";
 import { eventProperties } from "./pixel-sink.ts";
 import {
   assertZeroPiiPayload,
+  parseAndDetachSinkEvent,
   type ConvertEventSink,
   type ConvertSinkEvent,
   type SinkDispatchResult,
@@ -25,13 +26,14 @@ export type ArchwayCampaignsSinkOptions = SinkTransportOptions & {
 };
 
 export function toCampaignsEnvelope(event: ConvertSinkEvent): ArchwayCampaignsEnvelope {
+  const safe = parseAndDetachSinkEvent(event);
   return {
     schemaVersion: CAMPAIGNS_SCHEMA_VERSION,
     source: "archway-convert",
-    signalType: event.type,
-    tenantId: event.tenantId,
-    occurredAtIso: event.occurredAtIso,
-    cohort: eventProperties(event),
+    signalType: safe.type,
+    tenantId: safe.tenantId,
+    occurredAtIso: safe.occurredAtIso,
+    cohort: eventProperties(safe),
   };
 }
 
@@ -45,8 +47,9 @@ export function createArchwayCampaignsSink(options: ArchwayCampaignsSinkOptions)
         if (event.type === "checkout_block_viewed" && !includeBlockViews) {
           return { ok: false, sink: CAMPAIGNS_SINK_NAME, reason: "skipped_by_policy" };
         }
-        const envelope = toCampaignsEnvelope(event);
+        let envelope: ArchwayCampaignsEnvelope;
         try {
+          envelope = toCampaignsEnvelope(event);
           assertZeroPiiPayload(envelope);
         } catch {
           return { ok: false, sink: CAMPAIGNS_SINK_NAME, reason: "pii_rejected" };
