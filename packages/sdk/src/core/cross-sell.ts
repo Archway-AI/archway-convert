@@ -1,0 +1,182 @@
+import { evaluateRuleset } from "@archwayai/convert-rules-engine/evaluator";
+import type {
+  EvaluationContext,
+  RankedCandidate,
+  Ruleset,
+} from "@archwayai/convert-rules-engine/types";
+import type { CartLineInput } from "./cart.js";
+
+export interface CatalogMetadata {
+  readonly title?: string | undefined;
+  readonly imageUrl?: string | undefined;
+  readonly priceCents?: number | undefined;
+  readonly url?: string | undefined;
+}
+
+export interface CrossSellOffer extends RankedCandidate {
+  readonly metadata?: CatalogMetadata | undefined;
+}
+
+export type CrossSellInput<Local = { context: EvaluationContext }> = (
+  | ({ readonly ruleset: Ruleset; readonly candidates?: undefined } & Local)
+  | {
+      readonly candidates: readonly RankedCandidate[];
+      readonly ruleset?: undefined;
+      readonly context?: undefined;
+    }
+) & {
+  readonly excludeVariantIds?: readonly string[] | undefined;
+  readonly excludeInCart?: boolean | undefined;
+  readonly maxItems?: number | undefined;
+  readonly catalogMetadata?: Readonly<Record<string, CatalogMetadata>> | undefined;
+};
+
+export function resolveCrossSellOffers(input: CrossSellInput): CrossSellOffer[] {
+  const candidates = input.candidates ?? evaluateRuleset(input.ruleset, input.context).candidates;
+  const limit = input.maxItems ?? candidates.length;
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("Invalid maxItems");
+  const cartVariantIds =
+    input.excludeInCart === false || input.context === undefined
+      ? []
+      : input.context.cart.lines.map((line) => line.variantId);
+  const seen = new Set([...(input.excludeVariantIds ?? []), ...cartVariantIds]);
+  const offers: CrossSellOffer[] = [];
+  for (const candidate of candidates) {
+    if (offers.length === limit) break;
+    if (seen.has(candidate.variantId)) continue;
+    seen.add(candidate.variantId);
+    const metadata =
+      input.catalogMetadata && Object.hasOwn(input.catalogMetadata, candidate.variantId)
+        ? input.catalogMetadata[candidate.variantId]
+        : undefined;
+    offers.push(metadata ? { ...candidate, metadata } : candidate);
+  }
+  return offers;
+}
+
+export function buildCrossSellLine(
+  offer: RankedCandidate,
+  quantity = 1,
+  sellingPlanId?: string,
+): CartLineInput {
+  if (sellingPlanId !== undefined && !sellingPlanId.trim())
+    throw new RangeError("Invalid sellingPlanId");
+  if (!Number.isSafeInteger(quantity) || quantity < 1)
+    throw new RangeError("Quantity must be a positive integer");
+  return {
+    merchandiseId: offer.variantId,
+    quantity,
+    attributes: offer.customAttributes,
+    ...(sellingPlanId !== undefined ? { sellingPlanId } : {}),
+  };
+}
+
+export interface ConvertApiOptions {
+  readonly baseUrl: string;
+  readonly tenantId: string;
+  readonly headers?: Record<string, string> | undefined;
+  readonly fetch?: typeof fetch | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface OffersRequest {
+  readonly headers?: Record<string, string> | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly rulesetId: string;
+  readonly context: EvaluationContext;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isCandidate(value: unknown): value is RankedCandidate {
+  return (
+    isRecord(value) &&
+    typeof value.variantId === "string" &&
+    value.variantId.trim().length > 0 &&
+    typeof value.sourceRuleId === "string" &&
+    Number.isFinite(value.score) &&
+    (value.actionType === "static_variants" ||
+      value.actionType === "collection_filter" ||
+      value.actionType === "copurchase" ||
+      value.actionType === "variant_upgrade") &&
+    (value.badge === undefined || typeof value.badge === "string") &&
+    (value.discountPercent === undefined ||
+      (typeof value.discountPercent === "number" &&
+        value.discountPercent >= 0 &&
+        value.discountPercent <= 100)) &&
+    (value.priceDeltaCents === undefined || Number.isSafeInteger(value.priceDeltaCents)) &&
+    (value.upgradeFromVariantId === undefined || typeof value.upgradeFromVariantId === "string") &&
+    Array.isArray(value.customAttributes) &&
+    value.customAttributes.every(
+      (attr: unknown) =>
+        isRecord(attr) && typeof attr.key === "string" && typeof attr.value === "string",
+    )
+  );
+}
+
+function normalizeCandidate(value: unknown): RankedCandidate[] {
+  if (!isRecord(value)) return [];
+  const candidate = { ...value };
+  for (const key of ["badge", "discountPercent", "priceDeltaCents", "upgradeFromVariantId"]) {
+    if (candidate[key] === null) delete candidate[key];
+  }
+  return isCandidate(candidate) ? [candidate] : [];
+}
+
+export interface ConvertApiClient {
+  fetchOffers(request: OffersRequest, signal?: AbortSignal | undefined): Promise<RankedCandidate[]>;
+}
+
+export function createConvertApiClient(options: ConvertApiOptions): ConvertApiClient {
+  const baseUrl = options.baseUrl.trim().replace(/\/+$/, "");
+  const tenantId = options.tenantId.trim();
+  if (!baseUrl || !tenantId) throw new RangeError("baseUrl and tenantId are required");
+  const timeout = options.timeoutMs ?? 2000;
+  const timeoutMs = Number.isFinite(timeout) ? Math.min(10000, Math.max(1, timeout)) : 2000;
+
+  async function load(
+    { rulesetId, context, headers }: OffersRequest,
+    signal: AbortSignal,
+  ): Promise<RankedCandidate[]> {
+    const response = await (options.fetch ?? fetch)(baseUrl + "/v1/offers", {
+      method: "POST",
+      headers: {
+        ...options.headers,
+        ...headers,
+        "content-type": "application/json",
+        "x-tenant-id": tenantId,
+      },
+      body: JSON.stringify({ rulesetId, context }),
+      signal,
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      return [];
+    }
+    const data: unknown = await response.json();
+    if (!isRecord(data)) return [];
+    const candidates = data.candidates ?? data.offers;
+    return Array.isArray(candidates) ? candidates.flatMap(normalizeCandidate) : [];
+  }
+
+  return {
+    async fetchOffers(request, signal = request.signal) {
+      if (signal?.aborted) return [];
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      const cancelled = new Promise<RankedCandidate[]>((resolve) => {
+        controller.signal.addEventListener("abort", () => resolve([]), { once: true });
+      });
+      signal?.addEventListener("abort", abort, { once: true });
+      const timer = setTimeout(abort, timeoutMs);
+      try {
+        return await Promise.race([load(request, controller.signal).catch(() => []), cancelled]);
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      }
+    },
+  };
+}

@@ -1,0 +1,87 @@
+import { expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ciBar, compare, formatP, Metric, SrmCallout } from "../src/overview";
+
+it("offers the given recovery action when missing and preserves a measured zero", () => {
+  const missing = renderToStaticMarkup(
+    <Metric value={null} emptyAction={{ href: "/surveys", label: "View surveys" }} />,
+  );
+  expect(missing).toContain("—");
+  expect(missing).toContain('href="/surveys"');
+  expect(missing).toContain("View surveys");
+  expect(missing).not.toContain("0%");
+  expect(renderToStaticMarkup(<Metric value={null} />)).not.toContain("<a");
+  const zero = renderToStaticMarkup(<Metric value="0%" />);
+  expect(zero).toContain("0%");
+  expect(zero).toContain('data-kpi=""');
+});
+
+it("compares balanced arms in percentage points using a Newcombe interval", () => {
+  const result = compare([500, 1000], [600, 1000]);
+  expect(result.lift).toBeCloseTo(10);
+  expect(result.low).toBeCloseTo(5.64, 1);
+  expect(result.high).toBeCloseTo(14.31, 1);
+  expect(result.status).toBe("Significant");
+  expect(result.pValue).toBeLessThan(0.0001);
+  expect(compare([500, 1000], [501, 1000]).status).toBe("Inconclusive");
+  expect(compare([500, 1000], [501, 1000]).pValue).toBeCloseTo(0.964, 2);
+});
+
+it("matches the kernel's pooled two-proportion p-value", () => {
+  // crates/convert-kernel conversion_uses_pooled_test_and_newcombe_interval
+  expect(compare([100, 1000], [150, 1000]).pValue).toBeCloseTo(0.000723232716430194, 6);
+});
+
+it("withholds significance when a 50/50 split has a sample ratio mismatch", () => {
+  expect(compare([500, 1000], [300, 400]).status).toBe("SRM warning");
+});
+
+it("uses each variant's weight for the expected split", () => {
+  expect(compare([0, 80], [0, 20]).status).toBe("SRM warning");
+  expect(compare([0, 80], [0, 20], [80, 20]).status).not.toBe("SRM warning");
+  expect(compare([0, 50], [0, 50], [80, 20]).status).toBe("SRM warning");
+});
+
+it("never produces NaN for a dead arm and flags it as SRM", () => {
+  const dead = compare([500, 10000], [0, 0]);
+  for (const value of Object.values(dead))
+    if (typeof value === "number") expect(Number.isFinite(value)).toBe(true);
+  expect(dead.treatmentRate).toBe(0);
+  expect(dead.status).toBe("SRM warning");
+  const empty = compare([0, 0], [0, 0]);
+  expect(empty).toMatchObject({
+    controlRate: 0,
+    treatmentRate: 0,
+    lift: 0,
+    status: "Inconclusive",
+  });
+  expect(Number.isFinite(empty.low) && Number.isFinite(empty.high)).toBe(true);
+});
+
+it("formats p-values honestly", () => {
+  expect(formatP(0.0000123)).toBe("< 0.001");
+  expect(formatP(0.0421)).toBe("0.042");
+  expect(formatP(1)).toBe("1.000");
+  expect(formatP(null)).toBe("—");
+});
+
+it("keeps confidence bars inside the plot", () => {
+  for (const [low, lift, high] of [
+    [-40, 0, 40],
+    [-200, -100, 300],
+    [1, 2, 3],
+  ] as const) {
+    const bar = ciBar(low, lift, high);
+    expect(bar.left).toBeGreaterThanOrEqual(0);
+    expect(bar.left + bar.width).toBeLessThanOrEqual(100);
+    expect(bar.marker).toBeGreaterThanOrEqual(0);
+    expect(bar.marker).toBeLessThanOrEqual(100);
+  }
+  expect(ciBar(-1, 0, 1)).toEqual({ left: 43, width: 14, marker: 50 });
+});
+
+it("names every experiment with SRM and stays silent otherwise", () => {
+  expect(renderToStaticMarkup(<SrmCallout names={[]} />)).toBe("");
+  const html = renderToStaticMarkup(<SrmCallout names={["Cart pairs", "Studio collection"]} />);
+  expect(html).toContain("Cart pairs and Studio collection");
+});

@@ -1,0 +1,31 @@
+{
+  "name": "archway-convert",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "description": "Archway Convert: first-party Conversion Rate Optimization (CRO) and Merchandising app for Archway Commerce and Shopify Plus",
+  "type": "module",
+  "packageManager": "pnpm@10.34.7",
+  "engines": {
+    "node": ">=24.11.0",
+    "pnpm": ">=10.0.0 <12.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "oxlint && prettier --check .",
+    "format": "prettier --write .",
+    "boundaries:check": "node scripts/check-boundaries.mjs",
+    "schema:check": "pnpm --filter @archwayai/convert-config run schema:check",
+    "wasm:check": "node crates/convert-kernel/wasm-manifest.mjs --check",
+    "verify": "pnpm build && pnpm typecheck && pnpm lint && pnpm boundaries:check && pnpm schema:check && pnpm wasm:check && pnpm test"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "oxlint": "1.88.0",
+    "prettier": "3.9.10",
+    "typescript": "5.9.3",
+    "vitest": "5.0.5"
+  }
+}

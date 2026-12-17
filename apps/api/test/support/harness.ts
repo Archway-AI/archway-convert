@@ -1,0 +1,117 @@
+import { readFileSync } from "node:fs";
+import { applyProfile } from "@archwayai/convert-config";
+import { provisionTenant } from "@archwayai/convert-db";
+import { Secret } from "@archwayai/convert-host";
+import { createInMemoryHostPort, type InMemoryHostPort } from "@archwayai/convert-host/testing";
+import type { Hono } from "hono";
+import { expect } from "vitest";
+import { createTestDb, type TestDb } from "../../../../packages/db/test/support/db.ts";
+import { adminTokenMap } from "../../src/admin-auth.ts";
+import { createApp, type ApiDeps } from "../../src/app.ts";
+import { signPayload } from "../../src/signature.ts";
+
+export const PROVIDER_SECRET = new Secret("provider-secret-for-tests-0123456789");
+export const SUBJECT_KEY = new Secret("subject-hash-key-for-tests-0123456789");
+export const ADMIN_TOKEN = new Secret("admin-token-for-tests-0123456789abcdef");
+export const ADMIN_ACTOR = "ops-bot";
+export const adminSessions = adminTokenMap([
+  [ADMIN_TOKEN, { actor: ADMIN_ACTOR, allowedTenantIds: "all" }],
+]);
+
+export const nowSeconds = (): string => String(Math.floor(Date.now() / 1000));
+
+export interface SignedPostInit {
+  readonly secret?: Secret | undefined;
+  /** Defaults to now; `null` sends no timestamp header and signs the bare body. */
+  readonly timestamp?: string | null | undefined;
+  readonly tenantHeader?: string | undefined;
+}
+
+/** Asserts the response carries a fresh `X-Archway-Timestamp` and a signature over `<timestamp>.<body>`. */
+export async function readSigned(res: Response, secret: Secret = PROVIDER_SECRET): Promise<string> {
+  const raw = await res.text();
+  const timestamp = res.headers.get("x-archway-timestamp");
+  expect(timestamp).toMatch(/^\d+$/);
+  expect(Math.abs(Number(timestamp) - Date.now() / 1000)).toBeLessThan(60);
+  expect(res.headers.get("x-archway-signature")).toBe(signPayload(secret, raw, timestamp!));
+  return raw;
+}
+
+export const V = (n: number): string => `gid://shopify/ProductVariant/${1_000_000_000 + n}`;
+export const P = (n: number): string => `gid://shopify/Product/${2_000_000_000 + n}`;
+
+export function loadPilotProfile(): Record<string, unknown> {
+  const url = new URL(
+    "../../../../examples/magic-story-pilot.convert-profile.json",
+    import.meta.url,
+  );
+  return JSON.parse(readFileSync(url, "utf8")) as Record<string, unknown>;
+}
+
+export interface Harness {
+  readonly db: TestDb;
+  readonly hostPort: InMemoryHostPort;
+  readonly app: Hono;
+  provisionTenant(shopId: string, withPilotProfile: boolean): Promise<string>;
+  signedPost(path: string, body: unknown, init?: SignedPostInit): Promise<Response>;
+}
+
+export async function createHarness(overrides: Partial<ApiDeps> = {}): Promise<Harness> {
+  const db = await createTestDb(8);
+  const hostPort = createInMemoryHostPort({
+    catalog: [1, 4, 5, 6, 7, 3].map((n) => ({
+      variantId: V(n),
+      productId: P(n),
+      title: `Story ${n}`,
+      priceCents: 2000 + n,
+      currencyCode: "USD",
+      available: n !== 7,
+    })),
+  });
+  const app = createApp({
+    pool: db.pool,
+    hostPort,
+    subjectHashKey: SUBJECT_KEY,
+    resolveAdminSession: adminSessions,
+    ...(overrides.resolveProviderSecret === undefined ? { providerSecret: PROVIDER_SECRET } : {}),
+    ...overrides,
+  });
+  return {
+    db,
+    hostPort,
+    app,
+    async provisionTenant(shopId, withPilotProfile) {
+      const tenant = await provisionTenant(db.pool, {
+        tenantKey: `shop:shopify:shopify:${shopId}`,
+        host: "shopify",
+        deployment: "shopify",
+        shopId,
+      });
+      if (withPilotProfile) {
+        await applyProfile(db.pool, tenant.tenantId, loadPilotProfile(), {
+          expectedVersion: 0,
+          actor: "test-operator",
+        });
+      }
+      return tenant.tenantId;
+    },
+    async signedPost(path, body, init = {}) {
+      const raw = JSON.stringify(body);
+      const timestamp = init.timestamp === undefined ? nowSeconds() : init.timestamp;
+      return app.request(path, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-archway-signature": signPayload(
+            init.secret ?? PROVIDER_SECRET,
+            raw,
+            timestamp ?? undefined,
+          ),
+          ...(timestamp !== null ? { "x-archway-timestamp": timestamp } : {}),
+          ...(init.tenantHeader !== undefined ? { "x-archway-tenant-id": init.tenantHeader } : {}),
+        },
+        body: raw,
+      });
+    },
+  };
+}

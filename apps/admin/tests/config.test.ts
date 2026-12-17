@@ -1,0 +1,449 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { computeProfileDigest } from "@archwayai/convert-config";
+import { applyEndpoint, loadConfigBaseline, review } from "../src/plan";
+import { sample } from "../src/sample";
+import { GET as health } from "../src/app/api/health/route";
+import { GET as ready } from "../src/app/api/ready/route";
+import { POST as plan } from "../src/app/api/config/plan/route";
+import { POST as apply } from "../src/app/api/config/apply/route";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+const tenantId = "0b5e6f2c-1d1a-4c3e-9f7a-2b8c9d0e1f2a";
+const endpoint = "https://config.example.com/v1/config/apply";
+const auth = "Bearer user-token";
+const digest = "a".repeat(64);
+const draft = { profile: sample, expectedVersion: 7, expectedDigest: digest };
+const sampleDigest = computeProfileDigest(sample);
+
+function configure() {
+  vi.stubEnv("CONVERT_CONFIG_APPLY_URL", endpoint);
+  vi.stubEnv("CONVERT_TENANT_ID", tenantId.toUpperCase());
+  vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
+  vi.stubEnv("CONVERT_ADMIN_ORIGIN", undefined);
+}
+
+function request(body: unknown, headers: Record<string, string> = {}) {
+  return new Request("https://admin.example.com/api/config/apply", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: auth, ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+function upstream(...responses: (Response | Error)[]) {
+  const send = vi.fn<typeof fetch>();
+  for (const response of responses) {
+    if (response instanceof Error) send.mockRejectedValueOnce(response);
+    else send.mockResolvedValueOnce(response);
+  }
+  vi.stubGlobal("fetch", send);
+  return send;
+}
+
+it("reports liveness and readiness without tenant data", async () => {
+  expect(await health().json()).toEqual({ status: "ok" });
+  expect(await ready().json()).toEqual({ status: "ready" });
+});
+
+it("canonicalizes reordered resources and plans additions, removals and edits", () => {
+  const baseline = review({ ...sample, blocks: sample.blocks.toReversed() });
+  expect(baseline).toMatchObject({
+    valid: true,
+    hasChanges: false,
+    currentDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+  });
+  const changed = review({
+    ...sample,
+    host: { ...sample.host, scopes: ["sample-scope"] },
+    landingPages: [{ key: "spring", slug: "spring", title: "Spring", cmsDocumentRef: "spring" }],
+  });
+  expect(changed).toMatchObject({
+    valid: true,
+    hasChanges: true,
+    summary: { added: 1, updated: 1, removed: sample.landingPages.length },
+    currentDigest: baseline.currentDigest,
+  });
+  expect(changed.desiredDigest).not.toEqual(baseline.currentDigest);
+});
+
+it("rejects malformed JSON and invalid profiles without echoing sensitive input", async () => {
+  expect((await plan(new Request(endpoint, { method: "POST", body: "{" }))).status).toBe(400);
+  const rejected = await plan(
+    request({ ...sample, host: { ...sample.host, clientId: "user@example.com" } }),
+  );
+  expect(rejected.status).toBe(422);
+  expect(await rejected.text()).not.toContain("user@example.com");
+  expect(await (await plan(request(sample))).json()).toMatchObject({
+    valid: true,
+    hasChanges: false,
+  });
+});
+
+describe("apply fails closed", () => {
+  it("without a trusted endpoint or a valid server-side tenant", async () => {
+    const send = upstream();
+    vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
+    vi.stubEnv("CONVERT_TENANT_ID", tenantId);
+    expect((await apply(request(draft))).status).toBe(503);
+    vi.stubEnv("CONVERT_CONFIG_APPLY_URL", endpoint);
+    for (const tenant of [undefined, "", "tenant-1", tenantId + "0", `{${tenantId}}`]) {
+      vi.stubEnv("CONVERT_TENANT_ID", tenant);
+      const response = await apply(request(draft));
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: "Apply is unavailable." });
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("without a single well-formed bearer token", async () => {
+    configure();
+    const send = upstream();
+    for (const authorization of ["", "Bearer ", "Bearer  ", "Bearer a b", "Basic abc", "bearer"]) {
+      const response = await apply(request(draft, { authorization }));
+      expect(response.status).toBe(401);
+      expect(await response.json()).toEqual({ error: "Sign in to apply changes." });
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("for cross-origin requests with a JSON reason", async () => {
+    configure();
+    const send = upstream();
+    for (const headers of [
+      { origin: "https://evil.example" },
+      { origin: "https://admin.example.com", "sec-fetch-site": "cross-site" },
+      {
+        origin: "https://admin.example.com",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "console.example.com",
+      },
+    ]) {
+      const response = await apply(request(draft, headers));
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: "Cross-origin request rejected." });
+    }
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", "https://console.example.com");
+    expect((await apply(request(draft, { origin: "https://admin.example.com" }))).status).toBe(403);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("for browser payloads outside the allowlist", async () => {
+    configure();
+    const send = upstream();
+    for (const body of [
+      null,
+      [],
+      { ...draft, expectedVersion: undefined },
+      { ...draft, expectedVersion: -1 },
+      { ...draft, expectedVersion: 1.5 },
+      { ...draft, expectedDigest: undefined },
+      { ...draft, expectedDigest: "bad" },
+      { ...draft, profile: {} },
+      { ...draft, dryRun: "yes" },
+      { ...draft, force: true },
+      { ...draft, force: false },
+      { ...draft, actor: "someone@example.com" },
+      { ...draft, tenantId },
+      { ...draft, extra: 1 },
+    ]) {
+      const response = await apply(request(body));
+      expect(response.status, JSON.stringify(body)).toBe(400);
+      expect(await response.text()).not.toContain("someone@example.com");
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe("apply forwards the apps/api PUT /v1/config/apply contract", () => {
+  it("binds the server tenant, both preconditions and the caller's bearer token", async () => {
+    configure();
+    const send = upstream(
+      Response.json({ applied: true, dryRun: false, noOp: false, version: 8, digest }),
+      Response.json({ applied: false, dryRun: true, noOp: false, version: 7, digest }),
+    );
+    await apply(request(draft, { origin: "https://admin.example.com" }));
+    await apply(request({ ...draft, dryRun: true }));
+    const [url, init] = send.mock.calls[0]!;
+    expect(url).toBe(endpoint);
+    expect(init).toMatchObject({
+      method: "PUT",
+      redirect: "error",
+      headers: { authorization: auth, "content-type": "application/json" },
+    });
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
+    const forwarded = JSON.parse(String(init?.body));
+    expect(Object.keys(forwarded).toSorted()).toEqual([
+      "expectedDigest",
+      "expectedVersion",
+      "profile",
+      "tenantId",
+    ]);
+    expect(forwarded).toMatchObject({ tenantId, expectedVersion: 7, expectedDigest: digest });
+    expect(review(forwarded.profile).hasChanges).toBe(false);
+    const dryRun = JSON.parse(String(send.mock.calls[1]![1]?.body));
+    expect(dryRun).toMatchObject({ tenantId, dryRun: true });
+    expect(dryRun).not.toHaveProperty("force");
+    expect(dryRun).not.toHaveProperty("actor");
+  });
+
+  it("accepts the origin a reverse proxy forwards", async () => {
+    configure();
+    upstream(Response.json({ applied: true, dryRun: false, noOp: false, version: 8, digest }));
+    const response = await apply(
+      request(draft, {
+        origin: "https://console.example.com",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "console.example.com",
+      }),
+    );
+    expect(response.status).toBe(200);
+  });
+
+  it("returns sanitized applied, no-op and dry-run results", async () => {
+    configure();
+    const summary = { hasChanges: false, summary: { added: 0, updated: 0, removed: 0 } };
+    upstream(
+      Response.json({
+        tenantId,
+        applied: true,
+        dryRun: false,
+        noOp: false,
+        version: 8,
+        digest,
+        internal: "private detail",
+      }),
+      Response.json({ tenantId, applied: false, dryRun: false, noOp: true, version: 7, digest }),
+      Response.json({
+        applied: false,
+        dryRun: true,
+        noOp: true,
+        version: 7,
+        digest,
+        plan: summary,
+      }),
+    );
+    const applied = await apply(request(draft));
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toEqual({
+      applied: true,
+      noOp: false,
+      dryRun: false,
+      version: 8,
+      digest,
+    });
+    expect(await (await apply(request(draft))).json()).toEqual({
+      applied: false,
+      noOp: true,
+      dryRun: false,
+      version: 7,
+      digest,
+    });
+    expect(await (await apply(request({ ...draft, dryRun: true }))).json()).toEqual({
+      applied: false,
+      noOp: true,
+      dryRun: true,
+      version: 7,
+      digest,
+      plan: summary,
+    });
+  });
+
+  it.each([
+    [400, 400, "Profile failed server validation."],
+    [401, 401, "Sign in to apply changes."],
+    [403, 403, "You do not have permission to modify this tenant."],
+    [404, 404, "Tenant not found."],
+    [409, 409, "Configuration changed since this draft was loaded. Refresh and review again."],
+    [413, 413, "Request body exceeds 1 MiB limit."],
+    [422, 502, "Configuration API is unavailable."],
+    [500, 502, "Configuration API is unavailable."],
+    [503, 502, "Configuration API is unavailable."],
+  ])("maps upstream %i to %i without echoing internals", async (status, expected, error) => {
+    configure();
+    upstream(Response.json({ error: "private detail", actualDigest: digest }, { status }));
+    const response = await apply(request(draft));
+    expect(response.status).toBe(expected);
+    expect(await response.json()).toEqual({ error });
+  });
+
+  it("maps network failures, timeouts and malformed success bodies to 502", async () => {
+    configure();
+    upstream(
+      new TypeError("fetch failed: private detail"),
+      new DOMException("The operation timed out.", "TimeoutError"),
+      new Response("private detail", { status: 200 }),
+      Response.json({ applied: "yes", version: 8, digest }),
+      Response.json({ applied: true, dryRun: false, noOp: false, version: 8, digest: "bad" }),
+    );
+    for (let i = 0; i < 5; i++) {
+      const response = await apply(request(draft));
+      expect(response.status).toBe(502);
+      expect(await response.json()).toEqual({ error: "Configuration API is unavailable." });
+    }
+  });
+});
+
+function streamed(path: string, counter: { pulls: number }) {
+  const chunk = new TextEncoder().encode("x".repeat(64 * 1024));
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      counter.pulls++;
+      controller.enqueue(chunk);
+    },
+  });
+  return new Request("https://admin.example.com" + path, {
+    method: "POST",
+    headers: { authorization: auth, "content-type": "application/json" },
+    body,
+    duplex: "half",
+  } as RequestInit);
+}
+
+describe("config routes cap request bodies at 1 MiB", () => {
+  const limit = 1024 * 1024;
+  const oversized = JSON.stringify({ padding: "x".repeat(limit) });
+
+  for (const [name, route, path] of [
+    ["plan", plan, "/api/config/plan"],
+    ["apply", apply, "/api/config/apply"],
+  ] as const) {
+    it(`rejects oversized ${name} bodies with and without Content-Length`, async () => {
+      configure();
+      const send = upstream();
+      const declared = new Request("https://admin.example.com" + path, {
+        method: "POST",
+        headers: { authorization: auth, "content-length": String(limit + 1) },
+        body: "{}",
+      });
+      const undeclared = new Request("https://admin.example.com" + path, {
+        method: "POST",
+        headers: { authorization: auth },
+        body: oversized,
+      });
+      const counter = { pulls: 0 };
+      for (const req of [declared, undeclared, streamed(path, counter)]) {
+        const response = await route(req);
+        expect(response.status).toBe(413);
+        expect(await response.json()).toEqual({ error: "Request body exceeds 1 MiB limit." });
+      }
+      expect(counter.pulls).toBeLessThanOrEqual(limit / (64 * 1024) + 2);
+      expect(send).not.toHaveBeenCalled();
+    });
+  }
+});
+
+describe("applyEndpoint", () => {
+  it("accepts only public HTTPS endpoints without credentials, query or fragment", () => {
+    for (const url of [
+      "http://config.example.com/apply",
+      "https://user:pass@config.example.com/apply",
+      "https://config.example.com/apply?tenantId=x",
+      "https://config.example.com/apply#x",
+      "https://localhost/apply",
+      "https://api.localhost/apply",
+      "https://127.0.0.1/apply",
+      "https://127.1/apply",
+      "https://0x7f000001/apply",
+      "https://[::1]/apply",
+      "https://[::]/apply",
+      "https://[::ffff:127.0.0.1]/apply",
+      "https://169.254.169.254/latest",
+      "https://[fe80::1]/apply",
+      "https://[fd00::1]/apply",
+      "https://10.0.0.8/apply",
+      "https://172.16.0.1/apply",
+      "https://172.31.255.255/apply",
+      "https://192.168.1.10/apply",
+      "https://0.0.0.0/apply",
+      "not a url",
+    ]) {
+      vi.stubEnv("CONVERT_CONFIG_APPLY_URL", url);
+      expect(applyEndpoint(), url).toBeNull();
+    }
+    for (const url of [endpoint, "https://172.32.0.1/apply", "https://8.8.8.8/apply"]) {
+      vi.stubEnv("CONVERT_CONFIG_APPLY_URL", url);
+      expect(applyEndpoint(), url).toBe(url);
+    }
+  });
+});
+
+describe("loadConfigBaseline", () => {
+  const live = { tenantId, version: 7, digest, profile: sample };
+
+  it("uses the sample profile in preview without calling the API", async () => {
+    const send = upstream();
+    vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
+    expect(await loadConfigBaseline(auth)).toMatchObject({
+      source: "sample",
+      version: 1,
+      digest: sampleDigest,
+      applyEnabled: false,
+    });
+    configure();
+    expect(await loadConfigBaseline(null)).toMatchObject({
+      source: "sample",
+      applyEnabled: false,
+      notice: "Sign in through the Archway Console gateway to load the live profile.",
+    });
+    expect(await loadConfigBaseline("Bearer a b")).toMatchObject({ source: "sample" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("loads the live version, digest and profile with the caller's token", async () => {
+    configure();
+    const send = upstream(Response.json(live));
+    const baseline = await loadConfigBaseline(auth);
+    expect(baseline).toMatchObject({ source: "live", version: 7, digest, applyEnabled: true });
+    expect(baseline.profile).toEqual(sample);
+    const [url, init] = send.mock.calls[0]!;
+    expect(url).toBe(`https://config.example.com/v1/config/export?tenantId=${tenantId}`);
+    expect(init).toMatchObject({
+      method: "GET",
+      redirect: "error",
+      headers: { authorization: auth },
+    });
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("prefers an explicit export URL", async () => {
+    configure();
+    vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", "https://export.example.com/v1/config/export");
+    const send = upstream(Response.json(live));
+    await loadConfigBaseline(auth);
+    expect(send.mock.calls[0]![0]).toBe(
+      `https://export.example.com/v1/config/export?tenantId=${tenantId}`,
+    );
+  });
+
+  it("falls back to a disabled preview when the export fails", async () => {
+    configure();
+    upstream(
+      new TypeError("fetch failed"),
+      new Response("nope", { status: 401 }),
+      Response.json({ ...live, digest: "bad" }),
+      Response.json({ ...live, profile: {} }),
+    );
+    for (let i = 0; i < 4; i++)
+      expect(await loadConfigBaseline(auth)).toMatchObject({
+        source: "sample",
+        applyEnabled: false,
+        notice: "The live profile is unavailable. Showing the sample profile.",
+      });
+  });
+});
+
+it("plans against the live baseline when the gateway token is present", async () => {
+  configure();
+  const changed = {
+    ...sample,
+    landingPages: sample.landingPages.map((page) => ({ ...page, enabled: false })),
+  };
+  const send = upstream(Response.json({ tenantId, version: 7, digest, profile: changed }));
+  const response = await plan(request(sample));
+  expect(await response.json()).toMatchObject({ valid: true, hasChanges: true });
+  expect(send.mock.calls[0]![1]).toMatchObject({ headers: { authorization: auth } });
+});

@@ -1,0 +1,164 @@
+import { createHash } from "node:crypto";
+import type { ProfileBlock } from "@archwayai/convert-config";
+import { z } from "zod";
+
+const id = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine((value) => value.trim() === value, "Identifiers must not have surrounding whitespace");
+const positive = z.int().positive();
+const cents = z.int().nonnegative();
+const percent = z
+  .number()
+  .positive()
+  .max(100)
+  .refine((value) => /^\d+(\.\d{1,6})?$/.test(String(value)), "At most six decimal places");
+const currency = z.string().regex(/^[A-Z]{3}$/);
+const base = { key: id, message: id, currencyCode: currency };
+const filter = z.strictObject({
+  requiredTag: id.optional(),
+  requiredCollectionId: id.optional(),
+  productIds: z.array(id).min(1).readonly().optional(),
+});
+const grouping = {
+  buyFilter: filter.optional(),
+  getFilter: filter.optional(),
+  maxUsesPerOrder: positive.optional(),
+};
+const tier = z.discriminatedUnion("rewardType", [
+  z.strictObject({
+    thresholdCents: cents,
+    rewardType: z.literal("fixed_discount"),
+    discountCents: positive,
+    label: id,
+  }),
+  z.strictObject({
+    thresholdCents: cents,
+    rewardType: z.literal("percent_discount"),
+    discountPercent: percent,
+    label: id,
+  }),
+]);
+const rule = z.union([
+  z.strictObject({
+    type: z.literal("tiered_spend"),
+    key: id,
+    currencyCode: currency,
+    tiers: z
+      .array(tier)
+      .min(1)
+      .refine((ts) => new Set(ts.map((t) => t.thresholdCents)).size === ts.length)
+      .transform((ts) => ts.toSorted((a, b) => a.thresholdCents - b.thresholdCents))
+      .readonly(),
+  }),
+  z.strictObject({
+    type: z.literal("free_gwp"),
+    ...base,
+    thresholdCents: cents,
+    giftVariantId: id,
+    quantity: positive.default(1),
+    customAttributes: z
+      .array(z.strictObject({ key: id, value: z.string().max(256) }))
+      .max(10)
+      .readonly()
+      .default([]),
+  }),
+  z.strictObject({
+    type: z.literal("bundle"),
+    ...base,
+    variantIds: z
+      .array(id)
+      .min(2)
+      .readonly()
+      .refine((ids) => new Set(ids).size === ids.length),
+    discountPercent: percent,
+    maxUsesPerOrder: positive.optional(),
+  }),
+  z.strictObject({
+    type: z.literal("bundle"),
+    ...base,
+    quantity: positive,
+    fixedPriceCents: cents,
+    ...grouping,
+  }),
+  z.strictObject({
+    type: z.literal("bxgy"),
+    ...base,
+    buyQuantity: positive,
+    getQuantity: positive,
+    discountPercent: percent,
+    ...grouping,
+  }),
+]);
+const manifest = z.strictObject({
+  version: z.literal(1),
+  target: z.enum(["commerce_wasm", "shopify_function"]),
+  rules: z
+    .array(rule)
+    .readonly()
+    .refine((rs) => new Set(rs.map((r) => r.key)).size === rs.length),
+});
+const signed = manifest.extend({ digest: z.string().regex(/^[0-9a-f]{64}$/) });
+/** Compiler input. Defaults (gift quantity 1, no attributes) apply during compilation. */
+export type DiscountRule = z.input<typeof rule>;
+/** Validated rule with canonical tier order and defaults applied. */
+export type CompiledDiscountRule = z.output<typeof rule>;
+export type FunctionManifest = z.output<typeof signed>;
+export type FunctionTarget = FunctionManifest["target"];
+
+export function compileDiscountRulesToFunctionManifest(
+  rules: readonly DiscountRule[],
+  target: FunctionTarget,
+): FunctionManifest {
+  const payload = manifest.parse({ version: 1, target, rules });
+  return { ...payload, digest: createHash("sha256").update(JSON.stringify(payload)).digest("hex") };
+}
+export function parseFunctionManifest(input: unknown): FunctionManifest {
+  const { digest, rules, target } = signed.parse(input);
+  const checked = compileDiscountRulesToFunctionManifest(rules, target);
+  if (digest !== checked.digest) throw new Error("Invalid function manifest digest");
+  return checked;
+}
+
+export function profileDiscountRules(blocks: readonly ProfileBlock[]): DiscountRule[] {
+  const rules: DiscountRule[] = [];
+  for (const block of blocks) {
+    if (!block.enabled || block.blockType !== "smart_cart_progress_bar") continue;
+    const { key, currencyCode } = block;
+    const tiers: z.input<typeof tier>[] = [];
+    for (const t of block.tiers) {
+      const { thresholdCents, label } = t;
+      switch (t.rewardType) {
+        case "free_gift":
+          rules.push({
+            type: "free_gwp",
+            key: key + ".gift." + thresholdCents,
+            currencyCode,
+            thresholdCents,
+            message: label,
+            giftVariantId: t.giftVariantId!,
+          });
+          break;
+        case "fixed_discount":
+          tiers.push({
+            thresholdCents,
+            label,
+            rewardType: t.rewardType,
+            discountCents: t.discountCents!,
+          });
+          break;
+        case "percent_discount":
+          tiers.push({
+            thresholdCents,
+            label,
+            rewardType: t.rewardType,
+            discountPercent: t.discountPercent!,
+          });
+          break;
+      }
+    }
+    if (tiers.length) rules.push({ type: "tiered_spend", key, currencyCode, tiers });
+  }
+  return rules;
+}

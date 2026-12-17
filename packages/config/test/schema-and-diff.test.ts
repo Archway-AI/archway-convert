@@ -1,0 +1,192 @@
+import { describe, expect, it } from "vitest";
+import {
+  canonicalizeProfile,
+  computeProfileDigest,
+  serializeCanonicalProfile,
+} from "../src/canonical.ts";
+import { planProfileDiff } from "../src/diff.ts";
+import { generateConvertProfileJsonSchema, parseConvertProfile } from "../src/schema.ts";
+import { makeSampleProfile } from "./support/fixtures.ts";
+
+describe("convert-profile.json schema, canonicalization & diff", () => {
+  it("parses a valid profile and generates a valid draft-2020-12 input JSON Schema", () => {
+    const parsed = parseConvertProfile(makeSampleProfile());
+    expect(parsed.ok).toBe(true);
+
+    const jsonSchema = generateConvertProfileJsonSchema();
+    expect(jsonSchema["$schema"]).toBe("https://json-schema.org/draft/2020-12/schema");
+    expect(jsonSchema["type"]).toBe("object");
+    // Defaulted top-level collections are optional in the input schema.
+    expect(jsonSchema["required"]).toEqual(["schemaVersion", "host"]);
+  });
+
+  it("rejects plaintext secrets, Doppler tokens, forbidden LineAttribute keys, and PII", () => {
+    const withShopifyToken = makeSampleProfile();
+    withShopifyToken.host.secretSlotRef = "shpat_1234567890abcdef1234567890abcdef";
+    const r1 = parseConvertProfile(withShopifyToken);
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) {
+      expect(r1.errors.some((e) => /secret/i.test(e))).toBe(true);
+    }
+
+    const withDopplerToken = makeSampleProfile();
+    withDopplerToken.host.secretSlotRef = "dp.st.prod.abcdefghijklmnopqrstuvwxyz012345";
+    const rDoppler = parseConvertProfile(withDopplerToken);
+    expect(rDoppler.ok).toBe(false);
+
+    const withEmailPii = makeSampleProfile();
+    withEmailPii.surveys[0]!.prompt = "Contact jane.doe@example.com for survey help";
+    const r2 = parseConvertProfile(withEmailPii);
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) {
+      expect(r2.errors.some((e) => /pii|email/i.test(e))).toBe(true);
+    }
+
+    const withSecretKey = {
+      ...makeSampleProfile(),
+      host: {
+        ...makeSampleProfile().host,
+        accessToken: "not-allowed",
+      },
+    };
+    const r3 = parseConvertProfile(withSecretKey);
+    expect(r3.ok).toBe(false);
+
+    const withSecretLineAttr = makeSampleProfile();
+    withSecretLineAttr.rulesets[1]!.rules[0]!.action = {
+      type: "static_variants",
+      variantIds: ["var_gift_wrap"],
+      customAttributes: [{ key: "api_secret", value: "some-secret-value" }],
+    };
+    const r4 = parseConvertProfile(withSecretLineAttr);
+    expect(r4.ok).toBe(false);
+    if (!r4.ok) {
+      expect(r4.errors.some((e) => /secret-bearing attribute key/i.test(e))).toBe(true);
+    }
+  });
+
+  it("enforces PCI surface isolation, cross-reference integrity, and funnel cycle prevention", () => {
+    const brokenRef = makeSampleProfile();
+    brokenRef.blocks[0] = {
+      ...brokenRef.blocks[0]!,
+      rulesetKey: "rs_does_not_exist",
+    };
+    const resRef = parseConvertProfile(brokenRef);
+    expect(resRef.ok).toBe(false);
+    if (!resRef.ok) {
+      expect(resRef.errors.some((e) => e.includes("rs_does_not_exist"))).toBe(true);
+    }
+
+    // PCI Checkout surface must NEVER accept a smart_cart_* block.
+    const badSurface = makeSampleProfile();
+    badSurface.blocks.push({
+      key: "blk_illegal_checkout_cart",
+      surface: "checkout",
+      slot: "before_pay_button",
+      blockType: "smart_cart_addon",
+      displayOrder: 1,
+      enabled: true,
+      heading: "Illegal checkout add-on",
+      variantId: "var_1",
+      defaultEnabled: false,
+      customAttributes: [],
+    });
+    const resSurface = parseConvertProfile(badSurface);
+    expect(resSurface.ok).toBe(false);
+    if (!resSurface.ok) {
+      expect(resSurface.errors.some((e) => /CHECKOUTBLOCKS1/i.test(e))).toBe(true);
+    }
+
+    // Post-purchase funnel cycles must be rejected.
+    const cyclicFunnel = makeSampleProfile();
+    cyclicFunnel.blocks.push({
+      key: "blk_pp_cycle",
+      surface: "post_purchase",
+      slot: "post_purchase_primary",
+      blockType: "post_purchase_funnel",
+      displayOrder: 1,
+      enabled: true,
+      steps: [
+        {
+          stepKey: "step_a",
+          heading: "Offer A",
+          variantId: "var_1",
+          declineNextStepKey: "step_b",
+        },
+        {
+          stepKey: "step_b",
+          heading: "Offer B",
+          variantId: "var_2",
+          declineNextStepKey: "step_a",
+        },
+      ],
+    });
+    const resCycle = parseConvertProfile(cyclicFunnel);
+    expect(resCycle.ok).toBe(false);
+    if (!resCycle.ok) {
+      expect(resCycle.errors.some((e) => /cycle/i.test(e))).toBe(true);
+    }
+  });
+
+  it("produces byte-identical canonical JSON and digests regardless of resource/key ordering", () => {
+    const a = makeSampleProfile();
+    const b = makeSampleProfile();
+    b.rulesets = b.rulesets.toReversed();
+    b.blocks = b.blocks.toReversed();
+    b.host.scopes = b.host.scopes.toReversed();
+
+    expect(serializeCanonicalProfile(a)).toBe(serializeCanonicalProfile(b));
+    expect(computeProfileDigest(a)).toBe(computeProfileDigest(b));
+    expect(canonicalizeProfile(a)).toEqual(canonicalizeProfile(b));
+  });
+
+  it("computes deterministic dry-run diff plans for no-op, add, update, and remove", () => {
+    const current = makeSampleProfile();
+
+    const noOp = planProfileDiff(current, makeSampleProfile());
+    expect(noOp.valid).toBe(true);
+    expect(noOp.hasChanges).toBe(false);
+    expect(noOp.summary.added).toBe(0);
+    expect(noOp.summary.updated).toBe(0);
+    expect(noOp.summary.removed).toBe(0);
+
+    const desired = makeSampleProfile();
+    desired.landingPages = [];
+    desired.surveys[0]!.prompt = "Where did you discover us?";
+    desired.blocks.push({
+      key: "blk_checkout_guarantee",
+      surface: "checkout",
+      slot: "before_pay_button",
+      blockType: "callout_banner",
+      displayOrder: 1,
+      enabled: true,
+      tone: "success",
+      title: "30-Day Happiness Guarantee",
+      body: "Love your order or we will make it right.",
+    });
+
+    const plan = planProfileDiff(current, desired);
+    expect(plan.valid).toBe(true);
+    expect(plan.hasChanges).toBe(true);
+    expect(plan.summary.added).toBe(1);
+    expect(plan.summary.updated).toBe(1);
+    expect(plan.summary.removed).toBe(1);
+    expect(plan.changes.map((c) => `${c.domain}:${c.key}:${c.action}`)).toEqual([
+      "blocks:blk_checkout_guarantee:add",
+      "landingPages:lp_holiday_gift:remove",
+      "surveys:srv_hdyhau:update",
+    ]);
+  });
+
+  it("rejects landing pages referencing an experiment on a non-landing-page surface", () => {
+    const invalid = makeSampleProfile();
+    invalid.landingPages[0]!.experimentKey = invalid.experiments[0]!.key;
+    const result = parseConvertProfile(invalid);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.some((e) => e.includes('non-landing-page surface "thank_you"'))).toBe(
+        true,
+      );
+    }
+  });
+});

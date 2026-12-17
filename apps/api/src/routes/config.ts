@@ -1,0 +1,125 @@
+import {
+  applyProfile,
+  ConfigConflictError,
+  ConfigValidationError,
+  exportProfile,
+  planProfile,
+  TenantNotFoundError,
+} from "@archwayai/convert-config";
+import { Hono, type Context } from "hono";
+import type pg from "pg";
+import { z } from "zod";
+import { canAdminTenant, type AdminEnv } from "../admin-auth.ts";
+import { TenantIdSchema, zodIssues } from "../contract.ts";
+import { parseJsonBody } from "../json.ts";
+
+const PlanBodySchema = z.object({ tenantId: TenantIdSchema, profile: z.unknown() }).strict();
+
+// The audit actor is the authenticated principal, so the body carries no `actor`.
+const ApplyBodySchema = z
+  .object({
+    tenantId: TenantIdSchema,
+    profile: z.unknown(),
+    expectedVersion: z.number().int().min(0).optional(),
+    expectedDigest: z.string().min(1).optional(),
+    force: z.boolean().optional(),
+    dryRun: z.boolean().optional(),
+  })
+  .strict();
+
+type AdminContext = Context<AdminEnv>;
+
+/** The service's typed errors become HTTP statuses; anything else is a 500 with no detail. */
+function configError(c: AdminContext, error: unknown): Response {
+  if (error instanceof ConfigValidationError) {
+    return c.json({ error: "invalid_profile", errors: error.errors }, 400);
+  }
+  if (error instanceof ConfigConflictError) {
+    return c.json(
+      { error: "conflict", actualVersion: error.actualVersion, actualDigest: error.actualDigest },
+      409,
+    );
+  }
+  if (error instanceof TenantNotFoundError) {
+    return c.json({ error: "tenant_not_found" }, 404);
+  }
+  throw error;
+}
+
+const forbidden = (c: AdminContext): Response => c.json({ error: "forbidden_tenant" }, 403);
+
+async function readBody<T extends { readonly tenantId: string }>(
+  c: AdminContext,
+  schema: z.ZodType<T, unknown>,
+): Promise<{ ok: true; value: T } | { ok: false; response: Response }> {
+  const body = parseJsonBody(await c.req.text());
+  const parsed = schema.safeParse(body.ok ? body.value : undefined);
+  if (!body.ok || !parsed.success) {
+    return {
+      ok: false,
+      response: c.json(
+        {
+          error: "invalid_request",
+          issues: body.ok && !parsed.success ? zodIssues(parsed.error) : [],
+        },
+        400,
+      ),
+    };
+  }
+  if (!canAdminTenant(c.var.admin, parsed.data.tenantId)) {
+    return { ok: false, response: forbidden(c) };
+  }
+  return { ok: true, value: parsed.data };
+}
+
+/** Thin HTTP adapter over convert-config's single governed export/plan/apply path. */
+export function configRoutes(pool: pg.Pool): Hono<AdminEnv> {
+  const app = new Hono<AdminEnv>();
+
+  app.get("/export", async (c) => {
+    const tenantId = TenantIdSchema.safeParse(c.req.query("tenantId"));
+    if (!tenantId.success) {
+      return c.json({ error: "invalid_request", issues: zodIssues(tenantId.error) }, 400);
+    }
+    if (!canAdminTenant(c.var.admin, tenantId.data)) {
+      return forbidden(c);
+    }
+    try {
+      return c.json(await exportProfile(pool, tenantId.data), 200);
+    } catch (error) {
+      return configError(c, error);
+    }
+  });
+
+  app.post("/plan", async (c) => {
+    const body = await readBody(c, PlanBodySchema);
+    if (!body.ok) return body.response;
+    try {
+      return c.json(await planProfile(pool, body.value.tenantId, body.value.profile), 200);
+    } catch (error) {
+      return configError(c, error);
+    }
+  });
+
+  app.put("/apply", async (c) => {
+    const body = await readBody(c, ApplyBodySchema);
+    if (!body.ok) return body.response;
+    const { tenantId, profile, expectedVersion, expectedDigest, force, dryRun } = body.value;
+    try {
+      return c.json(
+        await applyProfile(pool, tenantId, profile, {
+          actor: c.var.admin.actor,
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          ...(expectedDigest !== undefined ? { expectedDigest } : {}),
+          ...(force !== undefined ? { force } : {}),
+          ...(dryRun !== undefined ? { dryRun } : {}),
+        }),
+        200,
+      );
+    } catch (error) {
+      return configError(c, error);
+    }
+  });
+
+  return app;
+}

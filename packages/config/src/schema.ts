@@ -1,0 +1,1013 @@
+import { z } from "zod";
+import {
+  validateExperimentVariants,
+  validateRulesetAst,
+  type Condition,
+  type Ruleset,
+} from "@archwayai/convert-rules-engine";
+
+export const SCHEMA_VERSION = "1.0.0" as const;
+
+const KEY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+const PAGE_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SHOP_ID_RE = /^[0-9]{1,20}$/;
+const CLIENT_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const ISO_COUNTRY_RE = /^[A-Z]{2}$/;
+const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
+const SECRET_SLOT_REF_RE = /^(?:doppler|vault|kms|aws-sm|gcp-sm|env|slot):[A-Za-z0-9._:/-]+$/;
+
+export const LineAttributeSchema = z
+  .object({
+    key: z.string().min(1).max(128),
+    value: z.string().max(512),
+  })
+  .strict();
+
+const SetOperatorSchema = z.enum(["any", "all", "none"]);
+const StringOperatorSchema = z.enum([
+  "exists",
+  "not_exists",
+  "equals",
+  "not_equals",
+  "contains",
+  "in",
+]);
+const LineAttributeScopeSchema = z.enum(["any_line", "all_lines", "no_line"]);
+const UtmParamKeySchema = z.enum([
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "ref",
+  "path",
+]);
+
+const LeafConditionSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("cart_contains_product"),
+      operator: SetOperatorSchema,
+      productIds: z.array(z.string().min(1)).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("cart_contains_variant"),
+      operator: SetOperatorSchema,
+      variantIds: z.array(z.string().min(1)).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("cart_contains_collection"),
+      operator: SetOperatorSchema,
+      collectionIds: z.array(z.string().min(1)).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("cart_contains_tag"),
+      operator: SetOperatorSchema,
+      tags: z.array(z.string().min(1)).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("cart_contains_sku"),
+      operator: SetOperatorSchema,
+      skus: z.array(z.string().min(1)).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("cart_subtotal"),
+      minCents: z.number().int().min(0).optional(),
+      maxCents: z.number().int().min(0).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("cart_line_count"),
+      min: z.number().int().min(0).optional(),
+      max: z.number().int().min(0).optional(),
+      mode: z.enum(["distinct_lines", "total_quantity"]).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("line_attribute"),
+      key: z.string().min(1).max(128),
+      operator: StringOperatorSchema,
+      value: z.string().optional(),
+      values: z.array(z.string()).optional(),
+      scope: LineAttributeScopeSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("customer_tag"),
+      operator: SetOperatorSchema,
+      tags: z.array(z.string().min(1)).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("customer_subscriber"),
+      isSubscriber: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("customer_order_count"),
+      min: z.number().int().min(0).optional(),
+      max: z.number().int().min(0).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("country_code"),
+      operator: z.enum(["in", "not_in"]),
+      countries: z.array(z.string().regex(ISO_COUNTRY_RE)).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("currency_code"),
+      operator: z.enum(["in", "not_in"]),
+      currencies: z.array(z.string().regex(ISO_CURRENCY_RE)).min(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("utm_param"),
+      param: UtmParamKeySchema,
+      operator: StringOperatorSchema,
+      value: z.string().optional(),
+      values: z.array(z.string()).optional(),
+    })
+    .strict(),
+]);
+
+export const ConditionSchema: z.ZodType<Condition> = z.lazy(() =>
+  z.union([
+    LeafConditionSchema,
+    z
+      .object({
+        type: z.literal("group"),
+        match: z.enum(["all", "any", "not"]),
+        conditions: z.array(ConditionSchema).min(1),
+      })
+      .strict(),
+  ]),
+);
+
+export const RuleActionSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("static_variants"),
+      variantIds: z.array(z.string().min(1)).min(1),
+      excludeInCart: z.boolean().optional(),
+      customAttributes: z.array(LineAttributeSchema).optional(),
+      badge: z.string().max(60).optional(),
+      discountPercent: z.number().min(0).max(100).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("collection_filter"),
+      collectionId: z.string().min(1),
+      sortBy: z.enum(["bestselling", "price_asc", "price_desc", "manual"]).optional(),
+      limit: z.number().int().min(1).max(24).optional(),
+      excludeInCart: z.boolean().optional(),
+      includeUnavailable: z.boolean().optional(),
+      customAttributes: z.array(LineAttributeSchema).optional(),
+      badge: z.string().max(60).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("copurchase"),
+      source: z.enum(["cart_products", "highest_value_item"]).optional(),
+      minConfidence: z.number().min(0).max(1).optional(),
+      minSupport: z.number().min(0).max(1).optional(),
+      limit: z.number().int().min(1).max(24).optional(),
+      excludeInCart: z.boolean().optional(),
+      customAttributes: z.array(LineAttributeSchema).optional(),
+      badge: z.string().max(60).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("variant_upgrade"),
+      upgrades: z
+        .array(
+          z
+            .object({
+              fromVariantId: z.string().min(1).optional(),
+              fromProductTag: z.string().min(1).optional(),
+              toVariantId: z.string().min(1),
+              priceDeltaCents: z.number().int().optional(),
+              label: z.string().max(80).optional(),
+            })
+            .strict(),
+        )
+        .min(1),
+      excludeInCart: z.boolean().optional(),
+      customAttributes: z.array(LineAttributeSchema).optional(),
+    })
+    .strict(),
+]);
+
+export const RuleSchema = z
+  .object({
+    id: z.string().regex(KEY_SLUG_RE),
+    name: z.string().max(120).optional(),
+    priority: z.number().int().min(-1000).max(10000).optional(),
+    match: z.enum(["all", "any"]),
+    conditions: z.array(ConditionSchema),
+    action: RuleActionSchema,
+    stopOnMatch: z.boolean().optional(),
+  })
+  .strict();
+
+export const RulesetSchema = z
+  .object({
+    id: z.string().regex(KEY_SLUG_RE),
+    name: z.string().min(1).max(120),
+    version: z.number().int().min(1).default(1),
+    enabled: z.boolean().default(true),
+    maxResults: z.number().int().min(1).max(24).optional(),
+    rules: z.array(RuleSchema),
+    fallbackAction: RuleActionSchema.optional(),
+  })
+  .strict()
+  .superRefine((ruleset, ctx) => {
+    const errors = validateRulesetAst(ruleset as Ruleset);
+    for (const msg of errors) {
+      ctx.addIssue({ code: "custom", message: msg });
+    }
+  });
+
+export const HostBindingSchema = z
+  .object({
+    adapter: z.enum(["shopify", "commerce"]),
+    deployment: z.string().min(1).max(260),
+    shopId: z.string().regex(SHOP_ID_RE).optional(),
+    clientId: z.string().regex(CLIENT_ID_RE).optional(),
+    shopDomain: z.string().min(1).max(253).optional(),
+    apiVersion: z.string().min(1).max(32).default("2026-10"),
+    scopes: z.array(z.string().min(1).max(128)).default([]),
+    secretSlotRef: z
+      .string()
+      .max(256)
+      .regex(
+        SECRET_SLOT_REF_RE,
+        "secretSlotRef must be a secret reference URI (e.g. doppler:project/config:KEY)",
+      )
+      .optional(),
+    webhookSecretSlotRef: z
+      .string()
+      .max(256)
+      .regex(
+        SECRET_SLOT_REF_RE,
+        "webhookSecretSlotRef must be a secret reference URI (e.g. doppler:project/config:KEY)",
+      )
+      .optional(),
+    checkoutBlockProviderId: z.string().min(1).max(128).optional(),
+  })
+  .strict()
+  .superRefine((host, ctx) => {
+    if (host.adapter === "shopify" && host.deployment !== "shopify") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["deployment"],
+        message: 'shopify adapter requires deployment to be "shopify"',
+      });
+    }
+  });
+
+const BlockSurfaceSchema = z.enum([
+  "checkout",
+  "thank_you",
+  "order_status",
+  "cart",
+  "post_purchase",
+]);
+
+const BaseBlockFields = {
+  key: z.string().regex(KEY_SLUG_RE),
+  surface: BlockSurfaceSchema,
+  slot: z.string().min(1).max(128),
+  displayOrder: z.number().int().min(0).max(1000).default(0),
+  enabled: z.boolean().default(true),
+  rulesetKey: z.string().regex(KEY_SLUG_RE).optional(),
+};
+
+const ProgressBarTierSchema = z
+  .object({
+    thresholdCents: z.number().int().positive(),
+    rewardType: z.enum(["free_shipping", "free_gift", "percent_discount", "fixed_discount"]),
+    label: z.string().min(1).max(80),
+    completedLabel: z.string().min(1).max(80).optional(),
+    giftVariantId: z.string().min(1).optional(),
+    discountPercent: z.number().min(1).max(100).optional(),
+    discountCents: z.number().int().positive().optional(),
+  })
+  .strict()
+  .superRefine((tier, ctx) => {
+    if (tier.rewardType === "free_gift" && tier.giftVariantId === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["giftVariantId"],
+        message: 'free_gift tier requires "giftVariantId"',
+      });
+    }
+    if (tier.rewardType === "percent_discount" && tier.discountPercent === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["discountPercent"],
+        message: 'percent_discount tier requires "discountPercent"',
+      });
+    }
+    if (tier.rewardType === "fixed_discount" && tier.discountCents === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["discountCents"],
+        message: 'fixed_discount tier requires "discountCents"',
+      });
+    }
+  });
+
+const PostPurchaseStepSchema = z
+  .object({
+    stepKey: z.string().regex(KEY_SLUG_RE),
+    heading: z.string().min(1).max(140),
+    subheading: z.string().max(240).optional(),
+    rulesetKey: z.string().regex(KEY_SLUG_RE).optional(),
+    variantId: z.string().min(1).optional(),
+    discountPercent: z.number().min(0).max(100).optional(),
+    timerSeconds: z.number().int().min(0).max(3600).optional(),
+    acceptNextStepKey: z.string().regex(KEY_SLUG_RE).optional(),
+    declineNextStepKey: z.string().regex(KEY_SLUG_RE).optional(),
+  })
+  .strict()
+  .superRefine((step, ctx) => {
+    if (step.rulesetKey === undefined && step.variantId === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        message: `post-purchase step "${step.stepKey}" requires rulesetKey and/or variantId`,
+      });
+    }
+  });
+
+export const BlockSchema = z.discriminatedUnion("blockType", [
+  z
+    .object({
+      ...BaseBlockFields,
+      blockType: z.literal("upsell_offer"),
+      heading: z.string().min(1).max(120),
+      variantIds: z.array(z.string().min(1)).max(3).optional(),
+      maxItems: z.number().int().min(1).max(3).default(3),
+      ctaLabel: z.string().min(1).max(40),
+      customAttributes: z.array(LineAttributeSchema).optional(),
+      experimentKey: z.string().regex(KEY_SLUG_RE).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      ...BaseBlockFields,
+      blockType: z.literal("callout_banner"),
+      tone: z.enum(["info", "success", "warning", "neutral"]),
+      title: z.string().min(1).max(100),
+      body: z.string().min(1).max(280),
+    })
+    .strict(),
+  z
+    .object({
+      ...BaseBlockFields,
+      blockType: z.literal("survey_card"),
+      surveyKey: z.string().regex(KEY_SLUG_RE),
+    })
+    .strict(),
+  z
+    .object({
+      ...BaseBlockFields,
+      blockType: z.literal("control_holdout"),
+      experimentKey: z.string().regex(KEY_SLUG_RE),
+      label: z.string().max(120).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      ...BaseBlockFields,
+      blockType: z.literal("smart_cart_progress_bar"),
+      currencyCode: z.string().regex(ISO_CURRENCY_RE),
+      tiers: z.array(ProgressBarTierSchema).min(1).max(5),
+    })
+    .strict(),
+  z
+    .object({
+      ...BaseBlockFields,
+      blockType: z.literal("smart_cart_cross_sell"),
+      heading: z.string().min(1).max(120),
+      maxItems: z.number().int().min(1).max(6).default(3),
+      ctaLabel: z.string().min(1).max(40),
+      showSubscriptionToggle: z.boolean().optional(),
+      sellingPlanGroupKey: z.string().min(1).max(128).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      ...BaseBlockFields,
+      blockType: z.literal("smart_cart_addon"),
+      heading: z.string().min(1).max(120),
+      description: z.string().max(240).optional(),
+      variantId: z.string().min(1),
+      ctaLabel: z.string().max(40).optional(),
+      defaultEnabled: z.boolean().default(false),
+      customAttributes: z.array(LineAttributeSchema).default([]),
+      allowSubscriptionUpgrade: z.boolean().optional(),
+      sellingPlanId: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      ...BaseBlockFields,
+      blockType: z.literal("post_purchase_funnel"),
+      steps: z.array(PostPurchaseStepSchema).min(1).max(5),
+    })
+    .strict(),
+]);
+
+export const SurveySchema = z
+  .object({
+    key: z.string().regex(KEY_SLUG_RE),
+    slot: z
+      .enum(["thank_you_after_details", "order_status_after_details"])
+      .default("thank_you_after_details"),
+    prompt: z.string().min(1).max(200),
+    options: z
+      .array(
+        z
+          .object({
+            key: z.string().regex(KEY_SLUG_RE),
+            label: z.string().min(1).max(80),
+          })
+          .strict(),
+      )
+      .min(2)
+      .max(20),
+    randomizeOptions: z.boolean().default(true),
+    allowOther: z.boolean().default(true),
+    otherLabel: z.string().max(60).optional(),
+    skipReturningCustomers: z.boolean().default(true),
+    metafieldNamespace: z.string().min(1).max(64).default("archway_convert"),
+    metafieldKey: z.string().min(1).max(64).default("attribution_source"),
+    enabled: z.boolean().default(true),
+  })
+  .strict()
+  .superRefine((survey, ctx) => {
+    const seenOptions = new Set<string>();
+    for (let i = 0; i < survey.options.length; i++) {
+      const optKey = survey.options[i]!.key;
+      if (seenOptions.has(optKey)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["options", i, "key"],
+          message: `duplicate survey option key "${optKey}"`,
+        });
+      }
+      seenOptions.add(optKey);
+    }
+  });
+
+export const ExperimentSchema = z
+  .object({
+    key: z.string().regex(KEY_SLUG_RE),
+    name: z.string().min(1).max(120),
+    surface: z.enum([
+      "checkout",
+      "thank_you",
+      "order_status",
+      "cart",
+      "post_purchase",
+      "landing_page",
+    ]),
+    slot: z.string().min(1).max(128),
+    status: z.enum(["draft", "running", "paused", "concluded", "archived"]).default("draft"),
+    variants: z
+      .array(
+        z
+          .object({
+            variantKey: z.string().regex(KEY_SLUG_RE),
+            weight: z.number().int().min(0).max(100),
+            isHoldout: z.boolean().default(false),
+            blockKey: z.string().regex(KEY_SLUG_RE).optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(10),
+    winnerVariantKey: z.string().regex(KEY_SLUG_RE).optional(),
+  })
+  .strict()
+  .superRefine((exp, ctx) => {
+    const errors = validateExperimentVariants(exp.variants);
+    for (const msg of errors) {
+      ctx.addIssue({ code: "custom", message: msg });
+    }
+    if (exp.status === "concluded" && exp.winnerVariantKey === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["winnerVariantKey"],
+        message: 'concluded experiment must specify "winnerVariantKey"',
+      });
+    }
+    if (
+      exp.winnerVariantKey !== undefined &&
+      !exp.variants.some((v) => v.variantKey === exp.winnerVariantKey)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["winnerVariantKey"],
+        message: `winnerVariantKey "${exp.winnerVariantKey}" does not match any variant`,
+      });
+    }
+  });
+
+export const LandingPageSchema = z
+  .object({
+    key: z.string().regex(KEY_SLUG_RE),
+    slug: z.string().regex(PAGE_SLUG_RE),
+    title: z.string().min(1).max(160),
+    cmsDocumentRef: z.string().min(1).max(256),
+    mdxBlocksRef: z.string().min(1).max(256).optional(),
+    rulesetKey: z.string().regex(KEY_SLUG_RE).optional(),
+    experimentKey: z.string().regex(KEY_SLUG_RE).optional(),
+    offerBindings: z
+      .array(
+        z
+          .object({
+            slotKey: z.string().regex(KEY_SLUG_RE),
+            variantId: z.string().min(1),
+            sellingPlanId: z.string().min(1).optional(),
+            badge: z.string().max(60).optional(),
+            customAttributes: z.array(LineAttributeSchema).optional(),
+          })
+          .strict(),
+      )
+      .default([]),
+    targeting: z
+      .object({
+        utmSources: z.array(z.string().min(1)).optional(),
+        utmCampaigns: z.array(z.string().min(1)).optional(),
+        countries: z.array(z.string().regex(ISO_COUNTRY_RE)).optional(),
+        customerTags: z.array(z.string().min(1)).optional(),
+      })
+      .strict()
+      .default({}),
+    enabled: z.boolean().default(false),
+  })
+  .strict()
+  .superRefine((page, ctx) => {
+    const seenSlots = new Set<string>();
+    for (let i = 0; i < page.offerBindings.length; i++) {
+      const slotKey = page.offerBindings[i]!.slotKey;
+      if (seenSlots.has(slotKey)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["offerBindings", i, "slotKey"],
+          message: `duplicate offerBinding slotKey "${slotKey}"`,
+        });
+      }
+      seenSlots.add(slotKey);
+    }
+  });
+
+// Secret & PII recursive scanner — guarantees convert-profile.json is always Git/PR safe.
+const ALLOWED_SECRET_REF_KEYS = new Set([
+  "secretSlotRef",
+  "webhookSecretSlotRef",
+  "secretKeyRef",
+  "hasSecret",
+]);
+
+const FORBIDDEN_KEY_PATTERN =
+  /(secret|token|password|passwd|apikey|api_key|privatekey|private_key|authorization|credential)/i;
+
+const SECRET_VALUE_PATTERNS: ReadonlyArray<{ readonly label: string; readonly regex: RegExp }> = [
+  { label: "Shopify Admin token", regex: /\bshp(?:at|ca|pa|ss|ua)_[A-Za-z0-9_-]{16,}\b/ },
+  { label: "Stripe API or webhook secret", regex: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/ },
+  { label: "Webhook signing secret", regex: /\bwhsec_[A-Za-z0-9]{16,}\b/ },
+  { label: "Doppler service or API token", regex: /\bdp\.(?:st|sa|pt|ct)\.[A-Za-z0-9._-]{16,}\b/ },
+  { label: "AWS access key", regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  {
+    label: "GitHub token",
+    regex: /\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  },
+  { label: "Provider API key", regex: /\b(?:sk-ant-|sk-proj-|xox[baprs]-)[A-Za-z0-9_-]{16,}\b/ },
+  {
+    label: "JWT credential",
+    regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+  },
+  {
+    label: "URL-embedded credentials",
+    regex: /\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:[^\s@/]+@[^\s/]+/i,
+  },
+  { label: "Authorization header token", regex: /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}\b/i },
+  { label: "PEM private key", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+];
+
+const PII_VALUE_PATTERNS: ReadonlyArray<{ readonly label: string; readonly regex: RegExp }> = [
+  { label: "email address PII", regex: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/ },
+  { label: "US SSN PII", regex: /\b\d{3}-\d{2}-\d{4}\b/ },
+];
+
+export function scanForSecretsOrPii(value: unknown, path = "$"): string[] {
+  const issues: string[] = [];
+  if (typeof value === "string") {
+    for (const pattern of SECRET_VALUE_PATTERNS) {
+      if (pattern.regex.test(value)) {
+        issues.push(`${path}: plaintext secret detected (${pattern.label})`);
+      }
+    }
+    for (const pattern of PII_VALUE_PATTERNS) {
+      if (pattern.regex.test(value)) {
+        issues.push(`${path}: PII detected (${pattern.label})`);
+      }
+    }
+    return issues;
+  }
+
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      issues.push(...scanForSecretsOrPii(value[i], `${path}[${i}]`));
+    }
+    return issues;
+  }
+
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    // Also inspect key/value LineAttribute-like objects so `{ key: "api_secret", value: "..." }` cannot bypass checks.
+    if (
+      typeof record["key"] === "string" &&
+      "value" in record &&
+      Object.keys(record).length === 2 &&
+      FORBIDDEN_KEY_PATTERN.test(record["key"]) &&
+      !ALLOWED_SECRET_REF_KEYS.has(record["key"])
+    ) {
+      issues.push(
+        `${path}.key: secret-bearing attribute key "${record["key"]}" is forbidden in convert-profile.json`,
+      );
+    }
+
+    for (const [key, nested] of Object.entries(record)) {
+      const childPath = `${path}.${key}`;
+      if (FORBIDDEN_KEY_PATTERN.test(key) && !ALLOWED_SECRET_REF_KEYS.has(key)) {
+        issues.push(
+          `${childPath}: secret-bearing key "${key}" is forbidden in convert-profile.json`,
+        );
+      }
+      issues.push(...scanForSecretsOrPii(nested, childPath));
+    }
+  }
+
+  return issues;
+}
+
+const CHECKOUT_PCI_SURFACES = new Set(["checkout", "thank_you", "order_status"]);
+const CHECKOUT_PCI_BLOCK_TYPES = new Set([
+  "upsell_offer",
+  "callout_banner",
+  "survey_card",
+  "control_holdout",
+]);
+const CART_BLOCK_TYPES = new Set([
+  "smart_cart_progress_bar",
+  "smart_cart_cross_sell",
+  "smart_cart_addon",
+]);
+
+function hasPostPurchaseCycle(
+  steps: ReadonlyArray<{
+    readonly stepKey: string;
+    readonly acceptNextStepKey?: string | undefined;
+    readonly declineNextStepKey?: string | undefined;
+  }>,
+): boolean {
+  const byKey = new Map(steps.map((s) => [s.stepKey, s]));
+  const state = new Map<string, 0 | 1 | 2>();
+
+  const dfs = (key: string): boolean => {
+    const cur = state.get(key) ?? 0;
+    if (cur === 1) return true;
+    if (cur === 2) return false;
+    state.set(key, 1);
+    const step = byKey.get(key);
+    if (step) {
+      for (const next of [step.acceptNextStepKey, step.declineNextStepKey]) {
+        if (next !== undefined && byKey.has(next) && dfs(next)) {
+          return true;
+        }
+      }
+    }
+    state.set(key, 2);
+    return false;
+  };
+
+  for (const step of steps) {
+    if (dfs(step.stepKey)) return true;
+  }
+  return false;
+}
+
+export const ConvertProfileSchema = z
+  .object({
+    schemaVersion: z.literal(SCHEMA_VERSION),
+    host: HostBindingSchema,
+    rulesets: z.array(RulesetSchema).default([]),
+    blocks: z.array(BlockSchema).default([]),
+    surveys: z.array(SurveySchema).default([]),
+    experiments: z.array(ExperimentSchema).default([]),
+    landingPages: z.array(LandingPageSchema).default([]),
+  })
+  .strict()
+  .superRefine((profile, ctx) => {
+    // 1. Secret & PII guard
+    for (const finding of scanForSecretsOrPii(profile)) {
+      ctx.addIssue({ code: "custom", message: finding });
+    }
+
+    // 2. Uniqueness checks
+    const rulesetIds = new Set<string>();
+    for (let i = 0; i < profile.rulesets.length; i++) {
+      const id = profile.rulesets[i]!.id;
+      if (rulesetIds.has(id)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["rulesets", i, "id"],
+          message: `duplicate ruleset id "${id}"`,
+        });
+      }
+      rulesetIds.add(id);
+    }
+
+    const blockKeys = new Set<string>();
+    for (let i = 0; i < profile.blocks.length; i++) {
+      const key = profile.blocks[i]!.key;
+      if (blockKeys.has(key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocks", i, "key"],
+          message: `duplicate block key "${key}"`,
+        });
+      }
+      blockKeys.add(key);
+    }
+
+    const surveyKeys = new Set<string>();
+    for (let i = 0; i < profile.surveys.length; i++) {
+      const key = profile.surveys[i]!.key;
+      if (surveyKeys.has(key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["surveys", i, "key"],
+          message: `duplicate survey key "${key}"`,
+        });
+      }
+      surveyKeys.add(key);
+    }
+
+    const experimentKeys = new Set<string>();
+    for (let i = 0; i < profile.experiments.length; i++) {
+      const key = profile.experiments[i]!.key;
+      if (experimentKeys.has(key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["experiments", i, "key"],
+          message: `duplicate experiment key "${key}"`,
+        });
+      }
+      experimentKeys.add(key);
+    }
+
+    const pageKeys = new Set<string>();
+    const pageSlugs = new Set<string>();
+    for (let i = 0; i < profile.landingPages.length; i++) {
+      const page = profile.landingPages[i]!;
+      if (pageKeys.has(page.key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["landingPages", i, "key"],
+          message: `duplicate landing page key "${page.key}"`,
+        });
+      }
+      if (pageSlugs.has(page.slug)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["landingPages", i, "slug"],
+          message: `duplicate landing page slug "${page.slug}"`,
+        });
+      }
+      pageKeys.add(page.key);
+      pageSlugs.add(page.slug);
+    }
+
+    // 3. PCI surface invariants & cross-reference integrity
+    for (let i = 0; i < profile.blocks.length; i++) {
+      const block = profile.blocks[i]!;
+
+      if (
+        CHECKOUT_PCI_SURFACES.has(block.surface) &&
+        !CHECKOUT_PCI_BLOCK_TYPES.has(block.blockType)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocks", i, "blockType"],
+          message: `surface "${block.surface}" only permits declarative CHECKOUTBLOCKS1 types, not "${block.blockType}"`,
+        });
+      } else if (block.surface === "cart" && !CART_BLOCK_TYPES.has(block.blockType)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocks", i, "blockType"],
+          message: `surface "cart" only permits smart_cart_* block types, not "${block.blockType}"`,
+        });
+      } else if (block.surface === "post_purchase" && block.blockType !== "post_purchase_funnel") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocks", i, "blockType"],
+          message: `surface "post_purchase" only permits "post_purchase_funnel", not "${block.blockType}"`,
+        });
+      }
+
+      if (block.rulesetKey !== undefined && !rulesetIds.has(block.rulesetKey)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocks", i, "rulesetKey"],
+          message: `block "${block.key}" references unknown ruleset "${block.rulesetKey}"`,
+        });
+      }
+      if (block.blockType === "survey_card" && !surveyKeys.has(block.surveyKey)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocks", i, "surveyKey"],
+          message: `survey_card "${block.key}" references unknown survey "${block.surveyKey}"`,
+        });
+      }
+      if (
+        (block.blockType === "control_holdout" || block.blockType === "upsell_offer") &&
+        block.experimentKey !== undefined &&
+        !experimentKeys.has(block.experimentKey)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocks", i, "experimentKey"],
+          message: `block "${block.key}" references unknown experiment "${block.experimentKey}"`,
+        });
+      }
+      if (block.blockType === "smart_cart_progress_bar") {
+        const thresholds = new Set<number>();
+        for (let t = 0; t < block.tiers.length; t++) {
+          const cents = block.tiers[t]!.thresholdCents;
+          if (thresholds.has(cents)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["blocks", i, "tiers", t, "thresholdCents"],
+              message: `duplicate progress bar thresholdCents ${cents}`,
+            });
+          }
+          thresholds.add(cents);
+        }
+      }
+      if (block.blockType === "post_purchase_funnel") {
+        const stepKeys = new Set<string>();
+        for (let s = 0; s < block.steps.length; s++) {
+          const step = block.steps[s]!;
+          if (stepKeys.has(step.stepKey)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["blocks", i, "steps", s, "stepKey"],
+              message: `duplicate post-purchase stepKey "${step.stepKey}"`,
+            });
+          }
+          stepKeys.add(step.stepKey);
+        }
+        for (let s = 0; s < block.steps.length; s++) {
+          const step = block.steps[s]!;
+          if (step.rulesetKey !== undefined && !rulesetIds.has(step.rulesetKey)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["blocks", i, "steps", s, "rulesetKey"],
+              message: `post-purchase step "${step.stepKey}" references unknown ruleset "${step.rulesetKey}"`,
+            });
+          }
+          if (step.acceptNextStepKey !== undefined && !stepKeys.has(step.acceptNextStepKey)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["blocks", i, "steps", s, "acceptNextStepKey"],
+              message: `post-purchase step "${step.stepKey}" references unknown next step "${step.acceptNextStepKey}"`,
+            });
+          }
+          if (step.declineNextStepKey !== undefined && !stepKeys.has(step.declineNextStepKey)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["blocks", i, "steps", s, "declineNextStepKey"],
+              message: `post-purchase step "${step.stepKey}" references unknown decline step "${step.declineNextStepKey}"`,
+            });
+          }
+        }
+        if (hasPostPurchaseCycle(block.steps)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["blocks", i, "steps"],
+            message: `post_purchase_funnel "${block.key}" contains a step transition cycle`,
+          });
+        }
+      }
+    }
+
+    for (let i = 0; i < profile.experiments.length; i++) {
+      const exp = profile.experiments[i]!;
+      for (let v = 0; v < exp.variants.length; v++) {
+        const variant = exp.variants[v]!;
+        if (variant.blockKey !== undefined && !blockKeys.has(variant.blockKey)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["experiments", i, "variants", v, "blockKey"],
+            message: `experiment "${exp.key}" variant "${variant.variantKey}" references unknown block "${variant.blockKey}"`,
+          });
+        }
+      }
+    }
+
+    for (let i = 0; i < profile.landingPages.length; i++) {
+      const page = profile.landingPages[i]!;
+      if (page.rulesetKey !== undefined && !rulesetIds.has(page.rulesetKey)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["landingPages", i, "rulesetKey"],
+          message: `landing page "${page.key}" references unknown ruleset "${page.rulesetKey}"`,
+        });
+      }
+      if (page.experimentKey !== undefined) {
+        const exp = profile.experiments.find((e) => e.key === page.experimentKey);
+        if (exp === undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["landingPages", i, "experimentKey"],
+            message: `landing page "${page.key}" references unknown experiment "${page.experimentKey}"`,
+          });
+        } else if (exp.surface !== "landing_page") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["landingPages", i, "experimentKey"],
+            message: `landing page "${page.key}" references experiment "${page.experimentKey}" on non-landing-page surface "${exp.surface}"`,
+          });
+        }
+      }
+    }
+  });
+
+export type ConvertProfile = z.infer<typeof ConvertProfileSchema>;
+export type HostBinding = z.infer<typeof HostBindingSchema>;
+export type ProfileBlock = z.infer<typeof BlockSchema>;
+export type ProfileSurvey = z.infer<typeof SurveySchema>;
+export type ProfileExperiment = z.infer<typeof ExperimentSchema>;
+export type ProfileLandingPage = z.infer<typeof LandingPageSchema>;
+export type ProfileRuleset = z.infer<typeof RulesetSchema>;
+
+export type ParseProfileResult =
+  | { readonly ok: true; readonly value: ConvertProfile }
+  | { readonly ok: false; readonly errors: readonly string[] };
+
+export function parseConvertProfile(input: unknown): ParseProfileResult {
+  // Always run the raw secret/PII scan up front so unknown keys with secrets get explicit messages.
+  const rawSecurityIssues = scanForSecretsOrPii(input);
+  const parsed = ConvertProfileSchema.safeParse(input);
+  if (!parsed.success) {
+    const zodIssues = parsed.error.issues.map((issue) => {
+      const path = issue.path.length > 0 ? issue.path.join(".") : "$";
+      return `${path}: ${issue.message}`;
+    });
+    const combined = [...new Set([...rawSecurityIssues, ...zodIssues])];
+    return { ok: false, errors: combined };
+  }
+  return { ok: true, value: parsed.data };
+}
+
+export function generateConvertProfileJsonSchema(): Record<string, unknown> {
+  const generated = z.toJSONSchema(ConvertProfileSchema, {
+    target: "draft-2020-12",
+    io: "input",
+  }) as Record<string, unknown>;
+
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    $id: "https://archwayai.com/schemas/convert-profile.v1.schema.json",
+    title: "Archway Convert Profile (v1.0.0)",
+    description:
+      "Canonical, secret-free, PII-free declarative configuration profile for Archway Convert.",
+    ...generated,
+  };
+}

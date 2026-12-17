@@ -1,0 +1,108 @@
+import { expect, it } from "vitest";
+import { renderToStaticMarkup as render } from "react-dom/server";
+import Dashboard from "../src/app/page";
+import Blocks from "../src/app/blocks/page";
+import Surveys from "../src/app/surveys/page";
+import { SurveyPanels } from "../src/app/surveys/survey-panels";
+import Landing from "../src/app/landing-pages/page";
+import { LandingPage } from "../src/app/landing-pages/landing-page";
+import Rulesets from "../src/app/rulesets/page";
+import { sample } from "../src/sample";
+
+const pages = { Dashboard, Blocks, Surveys, Landing, Rulesets };
+const text = (html: string) => html.replace(/<[^>]+>/g, "");
+
+it("compares each active experiment with a holdout", () => {
+  const html = render(<Dashboard />);
+  expect(html.match(/control_holdout/g)).toHaveLength(3);
+  expect(html).toContain("SRM warning");
+  expect(html).toContain("64.0%");
+  expect(html).toContain("67.8%");
+  expect(html).toContain("Wilson/Newcombe");
+  expect(html).toContain("p-value");
+  expect(html.match(/data-kpi=""/g)).toHaveLength(5);
+});
+
+it("derives the SRM callout from the experiments that tripped it", () => {
+  const html = render(<Dashboard />);
+  expect(text(html)).toContain("Sample ratio mismatch (SRM) in Studio collection.");
+  expect(text(html)).not.toMatch(/SRM\) in [^.]*(Checkout pairings|Smart Cart)/);
+});
+
+it("reports AOV honestly until revenue variance syncs", () => {
+  expect(text(render(<Dashboard />))).not.toContain("+6.2%");
+});
+
+it("marks declarative slots and covers the purchase journey", () => {
+  const html = render(<Blocks />);
+  for (const label of [
+    "PCI-safe",
+    "Checkout",
+    "Thank you",
+    "Order status",
+    "Smart Cart",
+    "Post-purchase",
+    "survey_card",
+  ])
+    expect(html).toContain(label);
+  expect(html).toMatch(/<span>Slot<\/span>\s*<code>after_items<\/code>/);
+});
+
+it("shows only aggregated attribution and its destination", () => {
+  const html = render(<Surveys />);
+  for (const label of ["archway_convert.attribution_source", "Other", "Search", "42%"])
+    expect(html).toContain(label);
+});
+
+it("omits the Other channel when the survey disallows it and rounds shares", () => {
+  const [survey] = sample.surveys;
+  const html = render(
+    <SurveyPanels survey={{ ...survey!, allowOther: false }} counts={[1, 1, 1, 0]} />,
+  );
+  expect(text(html)).not.toMatch(/\bOther\s*\d/);
+  expect(html).toContain("33%");
+  expect(html).not.toMatch(/33\.3/);
+});
+
+it("connects documents to targeted offers and test traffic", () => {
+  const html = render(<Landing />);
+  for (const label of [
+    "studio/tableware",
+    "collections/studio",
+    "winter-studio",
+    "stoneware-mug",
+    "50%",
+    "running",
+  ])
+    expect(html).toContain(label);
+  expect(html).toMatch(/data-tone="ok"[^>]*>Live</);
+});
+
+it("shows drafts neutrally and empty targeting or splits as a dash", () => {
+  const [page] = sample.landingPages;
+  const html = render(
+    <LandingPage
+      page={{ ...page!, enabled: false, targeting: {}, experimentKey: undefined }}
+      experiments={[]}
+      domain="example.com"
+    />,
+  );
+  expect(html).toMatch(/data-tone="neutral"[^>]*>Draft</);
+  expect(text(html)).toContain("UTM sources · —");
+  expect(text(html)).toContain("Countries · —");
+  expect(text(html)).toContain("Split test · —");
+});
+
+it("tones ruleset status like blocks and surveys", () => {
+  const html = render(<Rulesets />);
+  expect(html).toMatch(/data-tone="ok"[^>]*>Enabled</);
+  expect(html).toMatch(/data-tone="neutral"[^>]*>Disabled</);
+});
+
+it("spaces every interpunct", () => {
+  for (const [name, Page] of Object.entries(pages)) {
+    const html = render(<Page />);
+    expect(text(html), name).not.toMatch(/\S·|·\S/);
+    expect(html.replaceAll('<span class="sep"> · </span>', ""), name).not.toContain("·");
+  }
+});

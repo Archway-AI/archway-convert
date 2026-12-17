@@ -1,0 +1,24 @@
+#[cfg(feature = "discounts")]
+pub mod discounts;
+#[cfg(feature = "experiments")]
+pub mod experiments;
+#[cfg(feature = "rules")]
+pub mod rules;
+
+#[cfg(target_arch = "wasm32")]
+mod wasm;
+
+// ECMAScript trim includes the BOM and excludes NEXT LINE.
+fn blank(s: &str) -> bool {
+    s.chars()
+        .all(|c| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+}
+
+#[cfg(any(feature = "discounts", feature = "experiments"))]
+fn input_error(error: serde_json::Error, fallback: &str) -> String {
+    if error.is_data() {
+        fallback.into()
+    } else {
+        "invalid_json".into()
+    }
+}

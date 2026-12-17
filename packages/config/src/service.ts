@@ -1,0 +1,745 @@
+import type pg from "pg";
+import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
+import { canonicalizeProfile, computeProfileDigest } from "./canonical.ts";
+import { planProfileDiff, type ProfileDiffPlan } from "./diff.ts";
+import {
+  parseConvertProfile,
+  scanForSecretsOrPii,
+  SCHEMA_VERSION,
+  type ConvertProfile,
+  type HostBinding,
+  type ProfileBlock,
+  type ProfileExperiment,
+  type ProfileLandingPage,
+  type ProfileRuleset,
+  type ProfileSurvey,
+} from "./schema.ts";
+
+export class ConfigValidationError extends Error {
+  readonly errors: readonly string[];
+
+  constructor(errors: readonly string[]) {
+    super(`Invalid convert-profile.json: ${errors.join("; ")}`);
+    this.name = "ConfigValidationError";
+    this.errors = errors;
+  }
+}
+
+export class ConfigConflictError extends Error {
+  readonly expectedVersion?: number | undefined;
+  readonly actualVersion: number;
+  readonly expectedDigest?: string | undefined;
+  readonly actualDigest: string;
+
+  constructor(params: {
+    message: string;
+    expectedVersion?: number | undefined;
+    actualVersion: number;
+    expectedDigest?: string | undefined;
+    actualDigest: string;
+  }) {
+    super(params.message);
+    this.name = "ConfigConflictError";
+    this.expectedVersion = params.expectedVersion;
+    this.actualVersion = params.actualVersion;
+    this.expectedDigest = params.expectedDigest;
+    this.actualDigest = params.actualDigest;
+  }
+}
+
+export class TenantNotFoundError extends Error {
+  constructor(tenantId: string) {
+    super(`Tenant not found or inaccessible under RLS: ${tenantId}`);
+    this.name = "TenantNotFoundError";
+  }
+}
+
+export interface ServiceTxOptions {
+  readonly switchRole?: boolean | undefined;
+}
+
+export interface ExportProfileResult {
+  readonly tenantId: string;
+  readonly version: number;
+  readonly digest: string;
+  readonly profile: ConvertProfile;
+}
+
+export interface PlanProfileResult {
+  readonly tenantId: string;
+  readonly currentVersion: number;
+  readonly currentDigest: string;
+  readonly plan: ProfileDiffPlan;
+}
+
+export interface ApplyProfileOptions extends ServiceTxOptions {
+  readonly expectedVersion?: number | undefined;
+  readonly expectedDigest?: string | undefined;
+  /** Explicit break-glass bypass when neither expectedVersion nor expectedDigest is supplied. */
+  readonly force?: boolean | undefined;
+  readonly actor: string;
+  readonly dryRun?: boolean | undefined;
+}
+
+export interface ApplyProfileResult {
+  readonly tenantId: string;
+  readonly applied: boolean;
+  readonly dryRun: boolean;
+  readonly noOp: boolean;
+  readonly version: number;
+  readonly digest: string;
+  readonly plan: ProfileDiffPlan;
+}
+
+interface TenantRow {
+  tenant_id: string;
+  host: "shopify" | "commerce";
+  deployment: string;
+  shop_id: string | null;
+  client_id: string | null;
+  config_version: number;
+  config_digest: string | null;
+}
+
+async function readCurrentStateInTx(
+  client: DbClient,
+  tenantId: string,
+  lockForUpdate: boolean,
+): Promise<{
+  tenant: TenantRow;
+  profile: ConvertProfile;
+  digest: string;
+}> {
+  const lockClause = lockForUpdate ? " for update" : "";
+  const tenantRes = await client.query<TenantRow>(
+    `select tenant_id::text, host, deployment, shop_id, client_id, config_version, config_digest
+     from convert.tenants
+     where tenant_id = $1${lockClause}`,
+    [tenantId],
+  );
+  const tenant = tenantRes.rows[0];
+  if (!tenant) {
+    throw new TenantNotFoundError(tenantId);
+  }
+
+  const hostRes = await client.query<{
+    host: "shopify" | "commerce";
+    deployment: string;
+    shop_domain: string | null;
+    api_version: string;
+    scopes: string[];
+    secret_slot_ref: string | null;
+    webhook_secret_slot_ref: string | null;
+    checkout_block_provider_id: string | null;
+  }>(
+    `select host, deployment, shop_domain, api_version, scopes,
+            secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id
+     from convert.host_connections
+     where tenant_id = $1 and status = 'active'
+     order by created_at asc
+     limit 1`,
+    [tenantId],
+  );
+
+  const hostRow = hostRes.rows[0];
+  const host: HostBinding = {
+    adapter: hostRow?.host ?? tenant.host,
+    deployment: hostRow?.deployment ?? tenant.deployment,
+    ...(tenant.shop_id !== null ? { shopId: tenant.shop_id } : {}),
+    ...(tenant.client_id !== null ? { clientId: tenant.client_id } : {}),
+    ...(hostRow?.shop_domain ? { shopDomain: hostRow.shop_domain } : {}),
+    apiVersion: hostRow?.api_version ?? "2026-10",
+    scopes: hostRow?.scopes ?? [],
+    ...(hostRow?.secret_slot_ref ? { secretSlotRef: hostRow.secret_slot_ref } : {}),
+    ...(hostRow?.webhook_secret_slot_ref
+      ? { webhookSecretSlotRef: hostRow.webhook_secret_slot_ref }
+      : {}),
+    ...(hostRow?.checkout_block_provider_id
+      ? { checkoutBlockProviderId: hostRow.checkout_block_provider_id }
+      : {}),
+  };
+
+  // Merge authoritative SQL columns onto JSONB bodies so column-level updates never drift from exports.
+  const rulesetsRes = await client.query<{
+    key: string;
+    name: string;
+    version: number;
+    enabled: boolean;
+    definition_json: ProfileRuleset;
+  }>(
+    `select key, name, version, enabled, definition_json
+     from convert.rulesets
+     where tenant_id = $1
+     order by key asc`,
+    [tenantId],
+  );
+  const blocksRes = await client.query<{
+    key: string;
+    surface: ProfileBlock["surface"];
+    slot: string;
+    block_type: ProfileBlock["blockType"];
+    ruleset_key: string | null;
+    display_order: number;
+    enabled: boolean;
+    config_json: ProfileBlock;
+  }>(
+    `select key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json
+     from convert.blocks
+     where tenant_id = $1
+     order by surface asc, slot asc, display_order asc, key asc`,
+    [tenantId],
+  );
+  const surveysRes = await client.query<{
+    key: string;
+    slot: "thank_you_after_details" | "order_status_after_details";
+    prompt: string;
+    options_json: Array<{ key: string; label: string }>;
+    randomize_options: boolean;
+    allow_other: boolean;
+    other_label: string | null;
+    skip_returning_customers: boolean;
+    metafield_namespace: string;
+    metafield_key: string;
+    enabled: boolean;
+  }>(
+    `select key, slot, prompt, options_json, randomize_options, allow_other, other_label,
+            skip_returning_customers, metafield_namespace, metafield_key, enabled
+     from convert.survey_questions
+     where tenant_id = $1
+     order by key asc`,
+    [tenantId],
+  );
+  const experimentsRes = await client.query<{
+    key: string;
+    name: string;
+    surface: ProfileExperiment["surface"];
+    slot: string;
+    status: ProfileExperiment["status"];
+    variants_json: ProfileExperiment["variants"];
+    winner_variant_key: string | null;
+  }>(
+    `select key, name, surface, slot, status, variants_json, winner_variant_key
+     from convert.experiments
+     where tenant_id = $1
+     order by key asc`,
+    [tenantId],
+  );
+  const pagesRes = await client.query<{
+    key: string;
+    slug: string;
+    title: string;
+    cms_document_ref: string;
+    mdx_blocks_ref: string | null;
+    ruleset_key: string | null;
+    experiment_key: string | null;
+    offer_bindings_json: ProfileLandingPage["offerBindings"];
+    targeting_json: ProfileLandingPage["targeting"];
+    enabled: boolean;
+  }>(
+    `select key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
+            offer_bindings_json, targeting_json, enabled
+     from convert.landing_pages
+     where tenant_id = $1
+     order by key asc`,
+    [tenantId],
+  );
+
+  const rulesets: ProfileRuleset[] = rulesetsRes.rows.map((row) => ({
+    ...row.definition_json,
+    id: row.key,
+    name: row.name,
+    version: row.version,
+    enabled: row.enabled,
+  }));
+
+  const blocks: ProfileBlock[] = blocksRes.rows.map((row) => {
+    const base = {
+      ...row.config_json,
+      key: row.key,
+      surface: row.surface,
+      slot: row.slot,
+      displayOrder: row.display_order,
+      enabled: row.enabled,
+    };
+    if (row.ruleset_key !== null) {
+      return { ...base, rulesetKey: row.ruleset_key } as ProfileBlock;
+    }
+    const { rulesetKey: _removed, ...withoutRuleset } = base;
+    return withoutRuleset as ProfileBlock;
+  });
+
+  const surveys: ProfileSurvey[] = surveysRes.rows.map((row) => ({
+    key: row.key,
+    slot: row.slot,
+    prompt: row.prompt,
+    options: row.options_json,
+    randomizeOptions: row.randomize_options,
+    allowOther: row.allow_other,
+    ...(row.other_label !== null ? { otherLabel: row.other_label } : {}),
+    skipReturningCustomers: row.skip_returning_customers,
+    metafieldNamespace: row.metafield_namespace,
+    metafieldKey: row.metafield_key,
+    enabled: row.enabled,
+  }));
+
+  const experiments: ProfileExperiment[] = experimentsRes.rows.map((row) => ({
+    key: row.key,
+    name: row.name,
+    surface: row.surface,
+    slot: row.slot,
+    status: row.status,
+    variants: row.variants_json,
+    ...(row.winner_variant_key !== null ? { winnerVariantKey: row.winner_variant_key } : {}),
+  }));
+
+  const landingPages: ProfileLandingPage[] = pagesRes.rows.map((row) => ({
+    key: row.key,
+    slug: row.slug,
+    title: row.title,
+    cmsDocumentRef: row.cms_document_ref,
+    ...(row.mdx_blocks_ref !== null ? { mdxBlocksRef: row.mdx_blocks_ref } : {}),
+    ...(row.ruleset_key !== null ? { rulesetKey: row.ruleset_key } : {}),
+    ...(row.experiment_key !== null ? { experimentKey: row.experiment_key } : {}),
+    offerBindings: row.offer_bindings_json,
+    targeting: row.targeting_json,
+    enabled: row.enabled,
+  }));
+
+  const profile = canonicalizeProfile({
+    schemaVersion: SCHEMA_VERSION,
+    host,
+    rulesets,
+    blocks,
+    surveys,
+    experiments,
+    landingPages,
+  });
+
+  return {
+    tenant,
+    profile,
+    digest: computeProfileDigest(profile),
+  };
+}
+
+export async function exportProfile(
+  pool: pg.Pool,
+  tenantId: string,
+  options: ServiceTxOptions = {},
+): Promise<ExportProfileResult> {
+  return withTenantTransaction(
+    pool,
+    tenantId,
+    async (client) => {
+      const { tenant, profile, digest } = await readCurrentStateInTx(client, tenantId, false);
+      return {
+        tenantId: tenant.tenant_id,
+        version: tenant.config_version,
+        digest,
+        profile,
+      };
+    },
+    {
+      isolationLevel: "repeatable read",
+      readOnly: true,
+      ...(options.switchRole === undefined ? {} : { switchRole: options.switchRole }),
+    },
+  );
+}
+
+export async function planProfile(
+  pool: pg.Pool,
+  tenantId: string,
+  desiredInput: unknown,
+  options: ServiceTxOptions = {},
+): Promise<PlanProfileResult> {
+  return withTenantTransaction(
+    pool,
+    tenantId,
+    async (client) => {
+      const { tenant, profile, digest } = await readCurrentStateInTx(client, tenantId, false);
+      const plan = planProfileDiff(profile, desiredInput);
+      return {
+        tenantId: tenant.tenant_id,
+        currentVersion: tenant.config_version,
+        currentDigest: digest,
+        plan,
+      };
+    },
+    {
+      isolationLevel: "repeatable read",
+      readOnly: true,
+      ...(options.switchRole === undefined ? {} : { switchRole: options.switchRole }),
+    },
+  );
+}
+
+async function reconcileTenantProfileInTx(
+  client: DbClient,
+  tenantId: string,
+  profile: ConvertProfile,
+): Promise<void> {
+  // 1. Host connection (single active binding per tenant)
+  await client.query(
+    `delete from convert.host_connections
+     where tenant_id = $1 and (host <> $2 or deployment <> $3)`,
+    [tenantId, profile.host.adapter, profile.host.deployment],
+  );
+  await client.query(
+    `insert into convert.host_connections
+      (tenant_id, host, deployment, shop_domain, api_version, scopes, secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id, status)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active')
+     on conflict (tenant_id, host, deployment) do update set
+       shop_domain = excluded.shop_domain,
+       api_version = excluded.api_version,
+       scopes = excluded.scopes,
+       secret_slot_ref = excluded.secret_slot_ref,
+       webhook_secret_slot_ref = excluded.webhook_secret_slot_ref,
+       checkout_block_provider_id = excluded.checkout_block_provider_id,
+       status = 'active',
+       updated_at = now()`,
+    [
+      tenantId,
+      profile.host.adapter,
+      profile.host.deployment,
+      profile.host.shopDomain ?? null,
+      profile.host.apiVersion,
+      profile.host.scopes,
+      profile.host.secretSlotRef ?? null,
+      profile.host.webhookSecretSlotRef ?? null,
+      profile.host.checkoutBlockProviderId ?? null,
+    ],
+  );
+
+  // 2. Rulesets
+  const rulesetKeys = profile.rulesets.map((r) => r.id);
+  await client.query(
+    `delete from convert.rulesets where tenant_id = $1 and not (key = any($2::text[]))`,
+    [tenantId, rulesetKeys],
+  );
+  for (const rs of profile.rulesets) {
+    await client.query(
+      `insert into convert.rulesets (tenant_id, key, name, version, enabled, definition_json)
+       values ($1, $2, $3, $4, $5, $6::jsonb)
+       on conflict (tenant_id, key) do update set
+         name = excluded.name,
+         version = excluded.version,
+         enabled = excluded.enabled,
+         definition_json = excluded.definition_json,
+         updated_at = now()`,
+      [tenantId, rs.id, rs.name, rs.version, rs.enabled, JSON.stringify(rs)],
+    );
+  }
+
+  // 3. Blocks
+  const blockKeys = profile.blocks.map((b) => b.key);
+  await client.query(
+    `delete from convert.blocks where tenant_id = $1 and not (key = any($2::text[]))`,
+    [tenantId, blockKeys],
+  );
+  for (const block of profile.blocks) {
+    await client.query(
+      `insert into convert.blocks
+        (tenant_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+       on conflict (tenant_id, key) do update set
+         surface = excluded.surface,
+         slot = excluded.slot,
+         block_type = excluded.block_type,
+         ruleset_key = excluded.ruleset_key,
+         display_order = excluded.display_order,
+         enabled = excluded.enabled,
+         config_json = excluded.config_json,
+         updated_at = now()`,
+      [
+        tenantId,
+        block.key,
+        block.surface,
+        block.slot,
+        block.blockType,
+        block.rulesetKey ?? null,
+        block.displayOrder,
+        block.enabled,
+        JSON.stringify(block),
+      ],
+    );
+  }
+
+  // 4. Surveys (historical survey_responses survive via ON DELETE SET NULL (survey_id))
+  const surveyKeys = profile.surveys.map((s) => s.key);
+  await client.query(
+    `delete from convert.survey_questions where tenant_id = $1 and not (key = any($2::text[]))`,
+    [tenantId, surveyKeys],
+  );
+  for (const survey of profile.surveys) {
+    await client.query(
+      `insert into convert.survey_questions
+        (tenant_id, key, slot, prompt, options_json, randomize_options, allow_other, other_label,
+         skip_returning_customers, metafield_namespace, metafield_key, enabled)
+       values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12)
+       on conflict (tenant_id, key) do update set
+         slot = excluded.slot,
+         prompt = excluded.prompt,
+         options_json = excluded.options_json,
+         randomize_options = excluded.randomize_options,
+         allow_other = excluded.allow_other,
+         other_label = excluded.other_label,
+         skip_returning_customers = excluded.skip_returning_customers,
+         metafield_namespace = excluded.metafield_namespace,
+         metafield_key = excluded.metafield_key,
+         enabled = excluded.enabled,
+         updated_at = now()`,
+      [
+        tenantId,
+        survey.key,
+        survey.slot,
+        survey.prompt,
+        JSON.stringify(survey.options),
+        survey.randomizeOptions,
+        survey.allowOther,
+        survey.otherLabel ?? null,
+        survey.skipReturningCustomers,
+        survey.metafieldNamespace,
+        survey.metafieldKey,
+        survey.enabled,
+      ],
+    );
+  }
+
+  // 5. Experiments (historical experiment_exposures survive via ON DELETE SET NULL (experiment_id))
+  const experimentKeys = profile.experiments.map((e) => e.key);
+  await client.query(
+    `delete from convert.experiments where tenant_id = $1 and not (key = any($2::text[]))`,
+    [tenantId, experimentKeys],
+  );
+  for (const exp of profile.experiments) {
+    await client.query(
+      `insert into convert.experiments
+        (tenant_id, key, name, surface, slot, status, variants_json, winner_variant_key, started_at, ended_at)
+       values (
+         $1, $2, $3, $4, $5, $6, $7::jsonb, $8,
+         case when $6 = 'running' then now() else null end,
+         case when $6 in ('concluded', 'archived') then now() else null end
+       )
+       on conflict (tenant_id, key) do update set
+         name = excluded.name,
+         surface = excluded.surface,
+         slot = excluded.slot,
+         status = excluded.status,
+         variants_json = excluded.variants_json,
+         winner_variant_key = excluded.winner_variant_key,
+         started_at = case
+           when excluded.status = 'running' and convert.experiments.started_at is null then now()
+           else convert.experiments.started_at
+         end,
+         ended_at = case
+           when excluded.status in ('concluded', 'archived') and convert.experiments.ended_at is null then now()
+           when excluded.status = 'running' then null
+           else convert.experiments.ended_at
+         end,
+         updated_at = now()`,
+      [
+        tenantId,
+        exp.key,
+        exp.name,
+        exp.surface,
+        exp.slot,
+        exp.status,
+        JSON.stringify(exp.variants),
+        exp.winnerVariantKey ?? null,
+      ],
+    );
+  }
+
+  // 6. Landing pages (slug uniqueness is DEFERRABLE INITIALLY DEFERRED so swaps commit cleanly)
+  const pageKeys = profile.landingPages.map((p) => p.key);
+  await client.query(
+    `delete from convert.landing_pages where tenant_id = $1 and not (key = any($2::text[]))`,
+    [tenantId, pageKeys],
+  );
+  for (const page of profile.landingPages) {
+    await client.query(
+      `insert into convert.landing_pages
+        (tenant_id, key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
+         offer_bindings_json, targeting_json, enabled)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11)
+       on conflict (tenant_id, key) do update set
+         slug = excluded.slug,
+         title = excluded.title,
+         cms_document_ref = excluded.cms_document_ref,
+         mdx_blocks_ref = excluded.mdx_blocks_ref,
+         ruleset_key = excluded.ruleset_key,
+         experiment_key = excluded.experiment_key,
+         offer_bindings_json = excluded.offer_bindings_json,
+         targeting_json = excluded.targeting_json,
+         enabled = excluded.enabled,
+         updated_at = now()`,
+      [
+        tenantId,
+        page.key,
+        page.slug,
+        page.title,
+        page.cmsDocumentRef,
+        page.mdxBlocksRef ?? null,
+        page.rulesetKey ?? null,
+        page.experimentKey ?? null,
+        JSON.stringify(page.offerBindings),
+        JSON.stringify(page.targeting),
+        page.enabled,
+      ],
+    );
+  }
+}
+
+/**
+ * Single governed Config-as-Code apply path shared across Admin UI, HTTP API, CLI, and MCP.
+ * Enforces strict validation, optimistic concurrency, idempotency, PG18 FORCE RLS, and audit logging.
+ */
+export async function applyProfile(
+  pool: pg.Pool,
+  tenantId: string,
+  desiredInput: unknown,
+  options: ApplyProfileOptions,
+): Promise<ApplyProfileResult> {
+  const parsed = parseConvertProfile(desiredInput);
+  if (!parsed.ok) {
+    throw new ConfigValidationError(parsed.errors);
+  }
+
+  const actor = options.actor.trim();
+  if (!actor || actor.length > 128) {
+    throw new ConfigValidationError(["actor must be a non-empty string of at most 128 characters"]);
+  }
+  const actorSecurityIssues = scanForSecretsOrPii(actor, "$.actor");
+  if (actorSecurityIssues.length > 0) {
+    throw new ConfigValidationError(actorSecurityIssues);
+  }
+
+  const dryRun = options.dryRun ?? false;
+  if (
+    !dryRun &&
+    !options.force &&
+    options.expectedVersion === undefined &&
+    options.expectedDigest === undefined
+  ) {
+    throw new ConfigValidationError([
+      "apply requires expectedVersion or expectedDigest for optimistic concurrency (or explicit force: true)",
+    ]);
+  }
+
+  const canonicalDesired = canonicalizeProfile(parsed.value);
+  const desiredDigest = computeProfileDigest(canonicalDesired);
+
+  return withTenantTransaction(
+    pool,
+    tenantId,
+    async (client) => {
+      const {
+        tenant,
+        profile: currentProfile,
+        digest: currentDigest,
+      } = await readCurrentStateInTx(client, tenantId, !dryRun);
+
+      if (
+        options.expectedVersion !== undefined &&
+        tenant.config_version !== options.expectedVersion
+      ) {
+        throw new ConfigConflictError({
+          message: `Optimistic concurrency conflict: expected version ${options.expectedVersion}, found ${tenant.config_version}`,
+          expectedVersion: options.expectedVersion,
+          actualVersion: tenant.config_version,
+          expectedDigest: options.expectedDigest,
+          actualDigest: currentDigest,
+        });
+      }
+
+      if (options.expectedDigest !== undefined && currentDigest !== options.expectedDigest) {
+        throw new ConfigConflictError({
+          message: `Optimistic concurrency conflict: expected digest ${options.expectedDigest}, found ${currentDigest}`,
+          expectedVersion: options.expectedVersion,
+          actualVersion: tenant.config_version,
+          expectedDigest: options.expectedDigest,
+          actualDigest: currentDigest,
+        });
+      }
+
+      const plan = planProfileDiff(currentProfile, canonicalDesired);
+
+      if (dryRun) {
+        return {
+          tenantId: tenant.tenant_id,
+          applied: false,
+          dryRun: true,
+          noOp: !plan.hasChanges,
+          version: tenant.config_version,
+          digest: currentDigest,
+          plan,
+        };
+      }
+
+      if (!plan.hasChanges) {
+        return {
+          tenantId: tenant.tenant_id,
+          applied: false,
+          dryRun: false,
+          noOp: true,
+          version: tenant.config_version,
+          digest: currentDigest,
+          plan,
+        };
+      }
+
+      await reconcileTenantProfileInTx(client, tenantId, canonicalDesired);
+
+      const nextVersion = tenant.config_version + 1;
+      await client.query(
+        `update convert.tenants
+         set host = $2,
+             deployment = $3,
+             shop_id = $4,
+             client_id = $5,
+             config_version = $6,
+             config_digest = $7,
+             updated_at = now()
+         where tenant_id = $1`,
+        [
+          tenantId,
+          canonicalDesired.host.adapter,
+          canonicalDesired.host.deployment,
+          canonicalDesired.host.shopId ?? null,
+          canonicalDesired.host.clientId ?? null,
+          nextVersion,
+          desiredDigest,
+        ],
+      );
+
+      await client.query(
+        `insert into convert.config_audit_log
+          (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
+         values ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [
+          tenantId,
+          tenant.config_version,
+          nextVersion,
+          desiredDigest,
+          actor,
+          JSON.stringify(plan.summary),
+        ],
+      );
+
+      return {
+        tenantId: tenant.tenant_id,
+        applied: true,
+        dryRun: false,
+        noOp: false,
+        version: nextVersion,
+        digest: desiredDigest,
+        plan,
+      };
+    },
+    {
+      ...(dryRun ? { isolationLevel: "repeatable read" as const, readOnly: true } : {}),
+      ...(options.switchRole === undefined ? {} : { switchRole: options.switchRole }),
+    },
+  );
+}

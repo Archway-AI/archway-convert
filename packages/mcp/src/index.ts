@@ -1,0 +1,387 @@
+import {
+  applyProfile,
+  ConfigConflictError,
+  ConfigValidationError,
+  ConvertProfileSchema,
+  exportProfile,
+  LineAttributeSchema,
+  parseConvertProfile,
+  planProfile,
+  RulesetSchema,
+  scanForSecretsOrPii,
+  TenantNotFoundError,
+  type ApplyProfileResult,
+  type ExportProfileResult,
+  type PlanProfileResult,
+  type ConvertProfile,
+  type ProfileRuleset,
+} from "@archwayai/convert-config";
+import { isValidUuid, withTenantTransaction } from "@archwayai/convert-db";
+import {
+  evaluateRuleset,
+  type EvaluationContext,
+  type EvaluationResult,
+} from "@archwayai/convert-rules-engine";
+import type pg from "pg";
+import { z } from "zod";
+
+export interface ServerOptions {
+  readonly pool: pg.Pool;
+  readonly actor: string;
+  readonly allowedTenantIds: readonly string[];
+  readonly switchRole?: boolean | undefined;
+}
+interface Tenant {
+  tenantId: string;
+}
+type Precondition =
+  | { expectedVersion: number; expectedDigest?: string | undefined }
+  | { expectedVersion?: number | undefined; expectedDigest: string };
+type Preview =
+  { rulesetKey: string; ruleset?: undefined } | { ruleset: ProfileRuleset; rulesetKey?: undefined };
+export interface SurveySummary {
+  total: number;
+  options: { optionKey: string; count: number; percentage: number }[];
+}
+interface Tools {
+  convert_config_export: [Tenant, ExportProfileResult];
+  convert_config_plan: [Tenant & { profile: ConvertProfile }, PlanProfileResult];
+  convert_config_apply: [Tenant & { profile: ConvertProfile } & Precondition, ApplyProfileResult];
+  convert_rules_preview: [Tenant & EvaluationContext & Preview, EvaluationResult];
+  convert_survey_summary: [Tenant & { surveyKey: string }, SurveySummary];
+}
+export type ToolName = keyof Tools;
+export type ToolInput<N extends ToolName> = Tools[N][0];
+export type ToolOutput<N extends ToolName> = Tools[N][1];
+
+export interface ProfileIssue {
+  path: string;
+  code: "unrecognized_keys" | "secret_detected" | "pii_detected" | "invalid";
+  message: string;
+}
+export type ToolErrorDetails =
+  | { error: "config_conflict"; actualVersion: number; actualDigest: string }
+  | { error: "invalid_profile"; issues: ProfileIssue[] };
+
+export class ToolError extends Error {
+  readonly status: number;
+  readonly data: { status: number } & Partial<ToolErrorDetails>;
+  constructor(status: number, message: string, details?: ToolErrorDetails) {
+    super(message);
+    this.status = status;
+    this.data = { status, ...details };
+  }
+}
+function invalid() {
+  return new ToolError(400, "Invalid tool arguments");
+}
+function parse<S extends z.ZodType>(schema: S, raw: unknown): z.output<S> {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) throw invalid();
+  return parsed.data;
+}
+const redacted = (value: string) => (scanForSecretsOrPii(value).length ? "[redacted]" : value);
+function issue(entry: string): ProfileIssue {
+  const split = entry.indexOf(": ");
+  if (split < 0) return { path: "$", code: "invalid", message: redacted(entry) };
+  const message = entry.slice(split + 2);
+  const code = message.startsWith("Unrecognized key")
+    ? "unrecognized_keys"
+    : message.includes("secret")
+      ? "secret_detected"
+      : message.includes("PII detected")
+        ? "pii_detected"
+        : "invalid";
+  return { path: redacted(entry.slice(0, split)), code, message: redacted(message) };
+}
+function sanitize(error: unknown) {
+  if (error instanceof ToolError) return error;
+  if (error instanceof ConfigConflictError)
+    return new ToolError(409, "Config conflict", {
+      error: "config_conflict",
+      actualVersion: error.actualVersion,
+      actualDigest: error.actualDigest,
+    });
+  if (error instanceof ConfigValidationError)
+    return new ToolError(400, "Invalid profile", {
+      error: "invalid_profile",
+      issues: error.errors.map(issue),
+    });
+  if (error instanceof TenantNotFoundError) return new ToolError(404, "Tenant not found");
+  return new ToolError(500, "Tool execution failed");
+}
+
+const uuid = z.string().refine(isValidUuid).toLowerCase();
+const tenant = z.looseObject({ tenantId: uuid });
+const key = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
+const cartValue = z.string().min(1).max(256);
+const ids = (max: number) => z.array(cartValue).max(max);
+const ratio = z.number().min(0).max(1);
+const context = {
+  cart: z.strictObject({
+    currencyCode: z.string().regex(/^[A-Z]{3}$/),
+    subtotalCents: z.int().nonnegative(),
+    lines: z
+      .array(
+        z.strictObject({
+          lineId: cartValue,
+          productId: cartValue,
+          variantId: cartValue,
+          sku: cartValue.optional(),
+          quantity: z.int().positive().max(10_000),
+          unitPriceCents: z.int().nonnegative(),
+          collectionIds: ids(100).optional(),
+          tags: ids(250).optional(),
+          attributes: z.array(LineAttributeSchema).max(50).optional(),
+        }),
+      )
+      .max(250),
+  }),
+  customer: z
+    .strictObject({
+      tags: ids(250).optional(),
+      isSubscriber: z.boolean().optional(),
+      orderCount: z.int().nonnegative().optional(),
+    })
+    .optional(),
+  countryCode: z
+    .string()
+    .regex(/^[A-Z]{2}$/)
+    .optional(),
+  utm: z
+    .strictObject({
+      utm_source: cartValue.optional(),
+      utm_medium: cartValue.optional(),
+      utm_campaign: cartValue.optional(),
+      utm_term: cartValue.optional(),
+      utm_content: cartValue.optional(),
+      ref: cartValue.optional(),
+      path: z.string().max(2048).optional(),
+    })
+    .optional(),
+  catalog: z
+    .array(
+      z.strictObject({
+        productId: cartValue,
+        variantId: cartValue,
+        priceCents: z.int().nonnegative(),
+        collectionIds: ids(100),
+        available: z.boolean(),
+        bestsellerRank: z.int().nonnegative().optional(),
+        manualOrder: z.int().optional(),
+      }),
+    )
+    .max(500)
+    .optional(),
+  copurchaseEdges: z
+    .array(
+      z.strictObject({
+        sourceProductId: cartValue,
+        targetProductId: cartValue,
+        targetVariantId: cartValue,
+        cooccurrenceCount: z.int().nonnegative(),
+        support: ratio,
+        confidence: ratio,
+        lift: z.number().nonnegative(),
+      }),
+    )
+    .max(1000)
+    .optional(),
+};
+const request = z.strictObject({
+  jsonrpc: z.literal("2.0"),
+  id: z
+    .union([z.string().refine((value) => scanForSecretsOrPii(value).length === 0), z.int()])
+    .optional(),
+  method: z.string(),
+  params: z.unknown().optional(),
+});
+const call = z.strictObject({ name: z.string(), arguments: z.unknown() });
+const list = z.strictObject({ cursor: z.string().optional() });
+
+function tool<S extends z.ZodType, R>(
+  description: string,
+  schema: S,
+  run: (args: z.output<S>) => Promise<R>,
+  advertised: z.ZodType = schema,
+) {
+  return {
+    description,
+    inputSchema: z.toJSONSchema(advertised, { io: "input" }) as Record<string, unknown>,
+    execute: (raw: unknown) => run(parse(schema, raw)),
+  };
+}
+const guard = {
+  expectedVersion: z.int().nonnegative().optional(),
+  expectedDigest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+};
+const guarded = (a: {
+  expectedVersion?: number | undefined;
+  expectedDigest?: string | undefined;
+}) => a.expectedVersion !== undefined || a.expectedDigest !== undefined;
+function validProfile(profile: unknown) {
+  const parsed = parseConvertProfile(profile);
+  if (!parsed.ok) throw new ConfigValidationError(parsed.errors);
+  return parsed.value;
+}
+
+export function createConvertMcpServer({
+  pool,
+  actor,
+  allowedTenantIds,
+  switchRole,
+}: ServerOptions) {
+  const trimmed = actor.trim();
+  if (!trimmed || trimmed.length > 128 || scanForSecretsOrPii(trimmed).length)
+    throw new Error("actor must be an opaque non-empty identifier of at most 128 characters");
+  if (!allowedTenantIds.length || !allowedTenantIds.every(isValidUuid))
+    throw new Error("allowedTenantIds must be a non-empty list of canonical UUIDs");
+  const allowed = new Set(allowedTenantIds.map((value) => value.toLowerCase()));
+  const tx = { switchRole };
+  const base = tenant.strict();
+  const desired = base.extend({ profile: z.unknown() });
+  const advertised = base.extend({ profile: ConvertProfileSchema });
+  const registry = {
+    convert_config_export: tool(
+      "Export the tenant's current profile and revision.",
+      base,
+      ({ tenantId }) => exportProfile(pool, tenantId, tx),
+    ),
+    convert_config_plan: tool(
+      "Preview profile changes without writing.",
+      desired,
+      ({ tenantId, profile }) => planProfile(pool, tenantId, validProfile(profile), tx),
+      advertised,
+    ),
+    convert_config_apply: tool(
+      "Apply a profile with an expected version or digest.",
+      desired.extend(guard).refine(guarded),
+      ({ tenantId, profile, expectedVersion, expectedDigest }) =>
+        applyProfile(pool, tenantId, validProfile(profile), {
+          ...tx,
+          actor: trimmed,
+          expectedVersion,
+          expectedDigest,
+        }),
+      advertised.extend(guard).refine(guarded),
+    ),
+    convert_rules_preview: tool(
+      "Evaluate a stored rulesetKey or draft ruleset against a synthetic cart and optional context.",
+      base
+        .extend({
+          ...context,
+          rulesetKey: key.optional(),
+          ruleset: RulesetSchema.optional(),
+        })
+        .refine((a) => (a.rulesetKey === undefined) !== (a.ruleset === undefined)),
+      async ({ tenantId, rulesetKey, ruleset: draft, ...evaluation }) => {
+        const ruleset =
+          draft ??
+          (await exportProfile(pool, tenantId, tx)).profile.rulesets.find(
+            (r) => r.id === rulesetKey,
+          );
+        if (!ruleset) throw new ToolError(404, "Ruleset not found");
+        return evaluateRuleset(ruleset, evaluation);
+      },
+    ),
+    convert_survey_summary: tool(
+      "Count responses by option for a survey.",
+      base.extend({ surveyKey: key }),
+      ({ tenantId, surveyKey }) =>
+        withTenantTransaction(
+          pool,
+          tenantId,
+          async (client) => {
+            const found = await client.query("select 1 from convert.tenants where tenant_id = $1", [
+              tenantId,
+            ]);
+            if (!found.rowCount) throw new TenantNotFoundError(tenantId);
+            const { rows } = await client.query<{ optionKey: string; count: string }>(
+              `select selected_option_key as "optionKey", count(*) as count
+                 from convert.survey_responses
+                where tenant_id = $1 and survey_key = $2
+                group by selected_option_key
+                order by selected_option_key`,
+              [tenantId, surveyKey],
+            );
+            const total = rows.reduce((sum, row) => sum + Number(row.count), 0);
+            return {
+              total,
+              options: rows.map((row) => ({
+                optionKey: key.parse(row.optionKey),
+                count: Number(row.count),
+                percentage: Math.round((Number(row.count) / total) * 1000) / 10,
+              })),
+            };
+          },
+          { ...tx, isolationLevel: "repeatable read", readOnly: true },
+        ),
+    ),
+  } satisfies {
+    [N in ToolName]: {
+      execute: (raw: unknown) => Promise<ToolOutput<N>>;
+      description: string;
+      inputSchema: unknown;
+    };
+  };
+
+  async function execute(name: string, raw: unknown) {
+    try {
+      if (!Object.hasOwn(registry, name)) throw invalid();
+      const args = parse(tenant, raw);
+      if (!allowed.has(args.tenantId)) throw new ToolError(403, "Tenant access denied");
+      if (scanForSecretsOrPii(args).length) throw invalid();
+      const result = await registry[name as ToolName].execute(args);
+      if (scanForSecretsOrPii(result).length) throw new ToolError(500, "Unsafe tool output");
+      return result;
+    } catch (error) {
+      throw sanitize(error);
+    }
+  }
+  function callTool<N extends ToolName>(name: N, args: ToolInput<N>): Promise<ToolOutput<N>> {
+    return execute(name, args) as Promise<ToolOutput<N>>;
+  }
+
+  async function dispatch(raw: unknown) {
+    const parsed = request.safeParse(raw);
+    const jsonrpc = "2.0" as const;
+    if (!parsed.success)
+      return { jsonrpc, id: null, error: { code: -32600, message: "Invalid request" } };
+    const { id, method, params } = parsed.data;
+    if (id === undefined) return;
+    try {
+      if (method === "tools/list") {
+        parse(list, params === undefined ? {} : params);
+        const tools = Object.entries(registry).map(([name, { description, inputSchema }]) => ({
+          name,
+          description,
+          inputSchema,
+        }));
+        return { jsonrpc, id, result: { tools } };
+      }
+      if (method !== "tools/call")
+        return { jsonrpc, id, error: { code: -32601, message: "Method not found" } };
+      const input = parse(call, params);
+      const structuredContent = await execute(input.name, input.arguments);
+      return {
+        jsonrpc,
+        id,
+        result: {
+          structuredContent,
+          content: [{ type: "text", text: JSON.stringify(structuredContent) }],
+        },
+      };
+    } catch (error) {
+      const { status, message, data } = sanitize(error);
+      const code =
+        ({ 400: -32602, 403: -32003, 404: -32004, 409: -32009 } as Record<number, number>)[
+          status
+        ] ?? -32603;
+      return { jsonrpc, id, error: { code, message, data } };
+    }
+  }
+  return { dispatch, callTool };
+}

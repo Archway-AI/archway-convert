@@ -1,0 +1,991 @@
+use crate::blank;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Deserialize)]
+struct Request {
+    ruleset: Ruleset,
+    context: Context,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ruleset {
+    id: String,
+    enabled: bool,
+    max_results: Option<f64>,
+    rules: Vec<Rule>,
+    fallback_action: Option<Action>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Rule {
+    id: String,
+    #[serde(default)]
+    priority: f64,
+    #[serde(default)]
+    stop_on_match: bool,
+    r#match: Mode,
+    conditions: Vec<Condition>,
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Context {
+    cart: Cart,
+    #[serde(default)]
+    customer: Customer,
+    #[serde(default)]
+    utm: HashMap<String, String>,
+    country_code: Option<String>,
+    #[serde(default)]
+    catalog: Vec<Item>,
+    #[serde(default)]
+    copurchase_edges: Vec<Edge>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Cart {
+    lines: Vec<Line>,
+    subtotal_cents: f64,
+    currency_code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Line {
+    variant_id: String,
+    product_id: String,
+    quantity: f64,
+    unit_price_cents: f64,
+    sku: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    collection_ids: Vec<String>,
+    #[serde(default)]
+    attributes: Vec<Attribute>,
+}
+
+#[derive(Deserialize)]
+struct Attribute {
+    key: String,
+    value: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Customer {
+    tags: Vec<String>,
+    order_count: f64,
+    is_subscriber: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    All,
+    Any,
+    Not,
+}
+
+impl Mode {
+    fn matches<T>(&self, values: &[T], test: impl Fn(&T) -> bool) -> bool {
+        match self {
+            Self::All => values.iter().all(test),
+            Self::Any => values.iter().any(test),
+            Self::Not => !values.iter().any(test),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SetOp {
+    Any,
+    All,
+    None,
+}
+
+impl SetOp {
+    fn matches(&self, needles: &[String], contains: impl Fn(&String) -> bool) -> bool {
+        match self {
+            Self::All => !needles.is_empty() && needles.iter().all(contains),
+            Self::Any => needles.iter().any(contains),
+            Self::None => !needles.iter().any(contains),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StringTest {
+    operator: String,
+    value: Option<String>,
+    #[serde(default)]
+    values: Vec<String>,
+}
+
+impl StringTest {
+    fn matches(&self, actual: Option<&String>) -> bool {
+        match self.operator.as_str() {
+            "exists" => actual.is_some_and(|v| !v.is_empty()),
+            "not_exists" => actual.is_none_or(String::is_empty),
+            "equals" => actual.is_some() && actual == self.value.as_ref(),
+            "not_equals" => self.value.is_some() && actual != self.value.as_ref(),
+            "contains" => actual
+                .zip(self.value.as_ref())
+                .is_some_and(|(s, v)| s.contains(v)),
+            "in" => actual.is_some_and(|v| self.values.contains(v)),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum Condition {
+    CartContainsProduct {
+        operator: SetOp,
+        product_ids: Vec<String>,
+    },
+    CartContainsVariant {
+        operator: SetOp,
+        variant_ids: Vec<String>,
+    },
+    CartContainsCollection {
+        operator: SetOp,
+        collection_ids: Vec<String>,
+    },
+    CartContainsTag {
+        operator: SetOp,
+        tags: Vec<String>,
+    },
+    CartContainsSku {
+        operator: SetOp,
+        skus: Vec<String>,
+    },
+    CartSubtotal {
+        min_cents: Option<f64>,
+        max_cents: Option<f64>,
+    },
+    CartLineCount {
+        min: Option<f64>,
+        max: Option<f64>,
+        mode: Option<String>,
+    },
+    LineAttribute {
+        key: String,
+        scope: Option<String>,
+        #[serde(flatten)]
+        test: StringTest,
+    },
+    CustomerTag {
+        operator: SetOp,
+        tags: Vec<String>,
+    },
+    CustomerSubscriber {
+        is_subscriber: bool,
+    },
+    CustomerOrderCount {
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    CountryCode {
+        operator: String,
+        countries: Vec<String>,
+    },
+    CurrencyCode {
+        operator: String,
+        currencies: Vec<String>,
+    },
+    UtmParam {
+        param: String,
+        #[serde(flatten)]
+        test: StringTest,
+    },
+    Group {
+        r#match: Mode,
+        conditions: Vec<Condition>,
+    },
+}
+
+fn in_range(n: f64, min: Option<f64>, max: Option<f64>) -> bool {
+    min.is_none_or(|v| n >= v) && max.is_none_or(|v| n <= v)
+}
+
+struct IndexedContext<'a> {
+    context: &'a Context,
+    country: Option<String>,
+    currency: String,
+}
+
+fn code_matches(operator: &str, code: Option<&str>, codes: &[String]) -> bool {
+    let present = code.is_some_and(|s| codes.iter().any(|c| c.to_uppercase() == s));
+    present == (operator == "in")
+}
+
+impl Condition {
+    fn matches(&self, index: &IndexedContext<'_>) -> bool {
+        let ctx = index.context;
+        let lines = &ctx.cart.lines;
+        match self {
+            Self::CartContainsProduct {
+                operator,
+                product_ids,
+            } => operator.matches(product_ids, |id| lines.iter().any(|l| &l.product_id == id)),
+            Self::CartContainsVariant {
+                operator,
+                variant_ids,
+            } => operator.matches(variant_ids, |id| lines.iter().any(|l| &l.variant_id == id)),
+            Self::CartContainsCollection {
+                operator,
+                collection_ids,
+            } => operator.matches(collection_ids, |id| {
+                lines.iter().any(|l| l.collection_ids.contains(id))
+            }),
+            Self::CartContainsTag { operator, tags } => {
+                operator.matches(tags, |tag| lines.iter().any(|l| l.tags.contains(tag)))
+            }
+            Self::CartContainsSku { operator, skus } => operator.matches(skus, |sku| {
+                !sku.is_empty() && lines.iter().any(|l| l.sku.as_ref() == Some(sku))
+            }),
+            Self::CartSubtotal {
+                min_cents,
+                max_cents,
+            } => in_range(ctx.cart.subtotal_cents, *min_cents, *max_cents),
+            Self::CartLineCount { min, max, mode } => {
+                let n = if mode.as_deref() == Some("total_quantity") {
+                    lines.iter().map(|l| l.quantity).sum()
+                } else {
+                    lines.len() as f64
+                };
+                in_range(n, *min, *max)
+            }
+            Self::LineAttribute { key, scope, test } => {
+                let predicate = |line: &Line| {
+                    test.matches(
+                        line.attributes
+                            .iter()
+                            .find(|a| &a.key == key)
+                            .map(|a| &a.value),
+                    )
+                };
+                match scope.as_deref() {
+                    Some("all_lines") => !lines.is_empty() && lines.iter().all(predicate),
+                    Some("no_line") => !lines.iter().any(predicate),
+                    _ => lines.iter().any(predicate),
+                }
+            }
+            Self::CustomerTag { operator, tags } => {
+                operator.matches(tags, |tag| ctx.customer.tags.contains(tag))
+            }
+            Self::CustomerSubscriber { is_subscriber } => {
+                *is_subscriber == ctx.customer.is_subscriber
+            }
+            Self::CustomerOrderCount { min, max } => in_range(ctx.customer.order_count, *min, *max),
+            Self::CountryCode {
+                operator,
+                countries,
+            } => code_matches(operator, index.country.as_deref(), countries),
+            Self::CurrencyCode {
+                operator,
+                currencies,
+            } => code_matches(operator, Some(&index.currency), currencies),
+            Self::UtmParam { param, test } => test.matches(ctx.utm.get(param)),
+            Self::Group {
+                r#match,
+                conditions,
+            } => r#match.matches(conditions, |c| c.matches(index)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Action {
+    exclude_in_cart: Option<bool>,
+    #[serde(default)]
+    custom_attributes: Vec<Value>,
+    badge: Option<String>,
+    #[serde(flatten)]
+    kind: Offer,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum Offer {
+    StaticVariants {
+        variant_ids: Vec<String>,
+        discount_percent: Option<serde_json::Number>,
+    },
+    CollectionFilter {
+        collection_id: String,
+        sort_by: Option<String>,
+        limit: Option<f64>,
+        #[serde(default)]
+        include_unavailable: bool,
+    },
+    Copurchase {
+        source: Option<String>,
+        #[serde(default)]
+        min_confidence: f64,
+        #[serde(default)]
+        min_support: f64,
+        limit: Option<f64>,
+    },
+    VariantUpgrade {
+        upgrades: Vec<Upgrade>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Upgrade {
+    from_variant_id: Option<String>,
+    from_product_tag: Option<String>,
+    to_variant_id: String,
+    price_delta_cents: Option<serde_json::Number>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Edge {
+    source_product_id: String,
+    target_variant_id: String,
+    confidence: f64,
+    support: f64,
+    cooccurrence_count: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    variant_id: String,
+    collection_ids: Vec<String>,
+    available: bool,
+    price_cents: f64,
+    manual_order: Option<f64>,
+    bestseller_rank: Option<f64>,
+}
+
+impl Item {
+    fn order(&self, sort_by: Option<&str>) -> f64 {
+        const LAST: f64 = 9007199254740991.0;
+        match sort_by {
+            Some("price_asc") => self.price_cents,
+            Some("price_desc") => -self.price_cents,
+            Some("manual") => self.manual_order.unwrap_or(LAST),
+            _ => self.bestseller_rank.unwrap_or(LAST),
+        }
+    }
+}
+
+fn cmp_f64(a: f64, b: f64) -> std::cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
+}
+
+fn numeric_value(number: &serde_json::Number) -> Value {
+    if let Some(value) = number.as_f64()
+        && number.is_f64()
+        && value.fract() == 0.0
+        && value.abs() <= 9_007_199_254_740_991.0
+    {
+        return json!(value as i64);
+    }
+    Value::Number(number.clone())
+}
+
+fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+struct Results<'a> {
+    context: &'a Context,
+    cart_ids: HashSet<&'a str>,
+    seen: HashSet<&'a str>,
+    candidates: Vec<Value>,
+    limit: usize,
+}
+
+impl<'a> Results<'a> {
+    fn eligible(&self, id: &str, action: &Action) -> bool {
+        !self.seen.contains(id)
+            && (action.exclude_in_cart == Some(false) || !self.cart_ids.contains(id))
+    }
+
+    fn copurchase(
+        &self,
+        action: &Action,
+        highest: bool,
+        min_confidence: f64,
+        min_support: f64,
+    ) -> Vec<(&'a str, f64)> {
+        let lines = &self.context.cart.lines;
+        let products: HashSet<_> = if highest {
+            lines
+                .iter()
+                .min_by(|a, b| {
+                    cmp_f64(b.unit_price_cents, a.unit_price_cents)
+                        .then_with(|| utf16_cmp(&a.product_id, &b.product_id))
+                })
+                .map(|l| &l.product_id)
+                .into_iter()
+                .collect()
+        } else {
+            lines.iter().map(|l| &l.product_id).collect()
+        };
+        let mut best = HashMap::new();
+        for edge in &self.context.copurchase_edges {
+            let id = edge.target_variant_id.as_str();
+            if !products.contains(&edge.source_product_id)
+                || edge.confidence < min_confidence
+                || edge.support < min_support
+                || !self.eligible(id, action)
+            {
+                continue;
+            }
+            let score =
+                edge.confidence * (1.0 + libm::log1p(edge.cooccurrence_count.max(0.0)) * 0.01);
+            best.entry(id)
+                .and_modify(|v: &mut f64| *v = v.max(score))
+                .or_insert(score);
+        }
+        let mut pairs: Vec<_> = best.into_iter().collect();
+        pairs.sort_by(|(a, x), (b, y)| cmp_f64(*y, *x).then_with(|| utf16_cmp(a, b)));
+        pairs
+    }
+
+    fn emit(
+        &mut self,
+        action: &Action,
+        source: &str,
+        id: &'a str,
+        kind: &str,
+        score: f64,
+        upgrade: Option<(&Upgrade, &Line)>,
+    ) {
+        if self.candidates.len() >= self.limit || !self.seen.insert(id) {
+            return;
+        }
+        let mut candidate = json!({"variantId":id, "actionType":kind,"sourceRuleId":source,
+                "score":score,"customAttributes":action.custom_attributes});
+        if let Some((u, line)) = upgrade {
+            candidate["upgradeFromVariantId"] = json!(line.variant_id);
+            if let Some(delta) = &u.price_delta_cents {
+                candidate["priceDeltaCents"] = numeric_value(delta);
+            }
+            if let Some(label) = &u.label {
+                candidate["badge"] = json!(label);
+            }
+        } else if let Some(badge) = &action.badge {
+            candidate["badge"] = json!(badge);
+        }
+        if let Offer::StaticVariants {
+            discount_percent: Some(percent),
+            ..
+        } = &action.kind
+        {
+            candidate["discountPercent"] = numeric_value(percent);
+        }
+        self.candidates.push(candidate);
+    }
+    fn execute(&mut self, action: &'a Action, source: &str) {
+        match &action.kind {
+            Offer::StaticVariants { variant_ids, .. } => {
+                for (i, id) in variant_ids.iter().enumerate() {
+                    if self.eligible(id, action) {
+                        self.emit(
+                            action,
+                            source,
+                            id,
+                            "static_variants",
+                            1.0 / (i + 1) as f64,
+                            None,
+                        );
+                    }
+                }
+            }
+            Offer::CollectionFilter {
+                collection_id,
+                sort_by,
+                limit,
+                include_unavailable,
+            } => {
+                let mut items: Vec<_> = self
+                    .context
+                    .catalog
+                    .iter()
+                    .filter(|item| {
+                        (*include_unavailable || item.available)
+                            && item.collection_ids.contains(collection_id)
+                            && self.eligible(&item.variant_id, action)
+                    })
+                    .collect();
+                items.sort_by(|a, b| {
+                    cmp_f64(a.order(sort_by.as_deref()), b.order(sort_by.as_deref()))
+                        .then_with(|| utf16_cmp(&a.variant_id, &b.variant_id))
+                });
+                for (i, item) in items
+                    .iter()
+                    .take(limit.unwrap_or(f64::INFINITY) as usize)
+                    .enumerate()
+                {
+                    self.emit(
+                        action,
+                        source,
+                        &item.variant_id,
+                        "collection_filter",
+                        1.0 / (i + 1) as f64,
+                        None,
+                    );
+                }
+            }
+            Offer::Copurchase {
+                source: strategy,
+                min_confidence,
+                min_support,
+                limit,
+            } => {
+                let pairs = self.copurchase(
+                    action,
+                    strategy.as_deref() == Some("highest_value_item"),
+                    *min_confidence,
+                    *min_support,
+                );
+                for (id, score) in pairs
+                    .into_iter()
+                    .take(limit.unwrap_or(f64::INFINITY) as usize)
+                {
+                    self.emit(action, source, id, "copurchase", score, None);
+                }
+            }
+            Offer::VariantUpgrade { upgrades } => {
+                for u in upgrades {
+                    if !self.eligible(&u.to_variant_id, action) {
+                        continue;
+                    }
+                    if let Some(line) = self.context.cart.lines.iter().find(|line| {
+                        line.variant_id != u.to_variant_id
+                            && u.from_variant_id
+                                .as_ref()
+                                .is_none_or(|id| id == &line.variant_id)
+                            && u.from_product_tag
+                                .as_ref()
+                                .is_none_or(|tag| line.tags.contains(tag))
+                    }) {
+                        self.emit(
+                            action,
+                            source,
+                            &u.to_variant_id,
+                            "variant_upgrade",
+                            1.0,
+                            Some((u, line)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+const MAX_AST_DEPTH: usize = 6;
+
+fn validate_conditions(
+    conditions: &[Condition],
+    depth: usize,
+    path: &str,
+    errors: &mut Vec<String>,
+) {
+    if depth > MAX_AST_DEPTH {
+        errors.push(format!(
+            "{path}: condition nesting exceeds max AST depth ({MAX_AST_DEPTH})"
+        ));
+        return;
+    }
+    for (i, c) in conditions.iter().enumerate() {
+        let at = format!("{path}[{i}]");
+        match c {
+            Condition::Group { conditions, .. } => {
+                validate_conditions(conditions, depth + 1, &format!("{at}.conditions"), errors)
+            }
+            Condition::CartSubtotal {
+                min_cents,
+                max_cents,
+            } => match (min_cents, max_cents) {
+                (None, None) => errors.push(format!(
+                    "{at}: cart_subtotal requires minCents and/or maxCents"
+                )),
+                (Some(lo), Some(hi)) if lo > hi => errors.push(format!(
+                    "{at}: minCents ({lo}) cannot exceed maxCents ({hi})"
+                )),
+                _ => {}
+            },
+            Condition::CustomerOrderCount { min, max }
+            | Condition::CartLineCount { min, max, .. } => match (min, max) {
+                (None, None) => {
+                    let kind = if matches!(c, Condition::CartLineCount { .. }) {
+                        "cart_line_count"
+                    } else {
+                        "customer_order_count"
+                    };
+                    errors.push(format!("{at}: {kind} requires min and/or max"));
+                }
+                (Some(lo), Some(hi)) if lo > hi => {
+                    errors.push(format!("{at}: min ({lo}) cannot exceed max ({hi})"))
+                }
+                _ => {}
+            },
+            Condition::LineAttribute { test, .. } | Condition::UtmParam { test, .. } => {
+                match test.operator.as_str() {
+                    op @ ("equals" | "not_equals" | "contains") if test.value.is_none() => {
+                        errors.push(format!("{at}: operator \"{op}\" requires \"value\""))
+                    }
+                    "in" if test.values.is_empty() => errors.push(format!(
+                        "{at}: operator \"in\" requires a non-empty \"values\" array"
+                    )),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn invalid_limit(limit: Option<f64>) -> bool {
+    limit.is_some_and(|n| n < 1.0 || n.fract() != 0.0)
+}
+
+impl Offer {
+    fn validate(&self, path: &str, errors: &mut Vec<String>) {
+        match self {
+            Self::StaticVariants { variant_ids, .. } if variant_ids.is_empty() => errors.push(
+                format!("{path}: static_variants requires at least one variantId"),
+            ),
+            Self::CollectionFilter { limit, .. } | Self::Copurchase { limit, .. }
+                if invalid_limit(*limit) =>
+            {
+                errors.push(format!("{path}: limit must be a positive integer"))
+            }
+            Self::VariantUpgrade { upgrades } => {
+                if upgrades.is_empty() {
+                    errors.push(format!(
+                        "{path}: variant_upgrade requires at least one upgrade mapping"
+                    ));
+                }
+                for (i, u) in upgrades.iter().enumerate() {
+                    if u.from_variant_id.is_none() && u.from_product_tag.is_none() {
+                        errors.push(format!("{path}.upgrades[{i}]: must specify at least one of fromVariantId or fromProductTag"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Ruleset {
+    fn validate(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        let mut seen = HashSet::new();
+        if blank(&self.id) {
+            errors.push("ruleset.id must be non-empty".into());
+        }
+        if invalid_limit(self.max_results) {
+            errors.push("ruleset.maxResults must be a positive integer".into());
+        }
+        for (i, r) in self.rules.iter().enumerate() {
+            if blank(&r.id) {
+                errors.push(format!("rules[{i}].id must be non-empty"));
+            } else if !seen.insert(&r.id) {
+                errors.push(format!("duplicate rule id \"{}\"", r.id));
+            }
+            validate_conditions(
+                &r.conditions,
+                1,
+                &format!("rules[{i}].conditions"),
+                &mut errors,
+            );
+            r.action
+                .kind
+                .validate(&format!("rules[{i}].action"), &mut errors);
+        }
+        if let Some(action) = &self.fallback_action {
+            action.kind.validate("fallbackAction", &mut errors);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Invalid ruleset AST ({}): {}",
+                self.id,
+                errors.join("; ")
+            ))
+        }
+    }
+}
+
+pub fn evaluate_ruleset<'de>(
+    input: impl serde::Deserializer<'de, Error = serde_json::Error>,
+) -> Result<Value, String> {
+    let Request {
+        mut ruleset,
+        context,
+    } = Request::deserialize(input).map_err(|e| {
+        if e.is_data() {
+            e.to_string()
+        } else {
+            "invalid_json".into()
+        }
+    })?;
+    ruleset.validate()?;
+    let mut matched = Vec::new();
+    let mut results = Results {
+        context: &context,
+        cart_ids: context
+            .cart
+            .lines
+            .iter()
+            .map(|line| line.variant_id.as_str())
+            .collect(),
+        seen: HashSet::new(),
+        candidates: Vec::new(),
+        limit: ruleset.max_results.unwrap_or(12.0) as usize,
+    };
+    let mut fallback = false;
+    if ruleset.enabled {
+        let index = IndexedContext {
+            context: &context,
+            country: context
+                .country_code
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_uppercase),
+            currency: context.cart.currency_code.to_uppercase(),
+        };
+        ruleset
+            .rules
+            .sort_by(|a, b| cmp_f64(a.priority, b.priority));
+        for rule in &ruleset.rules {
+            if !rule.conditions.is_empty()
+                && !rule
+                    .r#match
+                    .matches(&rule.conditions, |c| c.matches(&index))
+            {
+                continue;
+            }
+            matched.push(&rule.id);
+            results.execute(&rule.action, &rule.id);
+            if rule.stop_on_match || results.candidates.len() >= results.limit {
+                break;
+            }
+        }
+        if results.candidates.is_empty()
+            && let Some(action) = &ruleset.fallback_action
+        {
+            results.execute(action, "__fallback__");
+            fallback = !results.candidates.is_empty();
+        }
+    }
+    Ok(
+        json!({"rulesetId":ruleset.id,"candidates":results.candidates,"usedFallback":fallback,
+        "matchedRuleIds":matched,"evaluationTimeMs":0}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(action: Value) -> Value {
+        json!({
+            "ruleset": {"id":"rs","enabled":true,"rules":[
+                {"id":"r","conditions":[],"match":"all","action": action}
+            ]},
+            "context":{"cart":{"currencyCode":"usd","subtotalCents":1200,"lines":[
+                {"productId":"p","variantId":"a","tags":["book"],"quantity":2,"unitPriceCents":600}
+            ]}}
+        })
+    }
+
+    #[test]
+    fn signed_zero_priorities_preserve_input_order_and_numeric_shape() {
+        let mut req =
+            request(json!({"type":"static_variants","variantIds":["b"],"discountPercent":10.0}));
+        let first = &mut req["ruleset"]["rules"][0];
+        first["priority"] = json!(0.0);
+        let mut second = first.clone();
+        second["priority"] = json!(-0.0);
+        second["id"] = json!("second");
+        second["action"] =
+            json!({"type":"static_variants","variantIds":["c"],"discountPercent":12.5});
+        req["ruleset"]["rules"].as_array_mut().unwrap().push(second);
+        let result = evaluate_ruleset(req).unwrap();
+        assert_eq!(result["matchedRuleIds"], json!(["r", "second"]));
+        assert_eq!(result["candidates"][0]["discountPercent"], json!(10));
+        assert_eq!(result["candidates"][1]["discountPercent"], json!(12.5));
+    }
+
+    #[test]
+    fn rejects_malformed_disabled_rulesets_before_evaluating() {
+        let mut req = request(json!({"type":"variant_upgrade","upgrades":[{"toVariantId":"a"}]}));
+        req["ruleset"]["enabled"] = json!(false);
+        req["ruleset"]["maxResults"] = json!(0.5);
+        req["ruleset"]["rules"][0]["conditions"] = json!([
+            {"type":"cart_subtotal","maxCents":1,"minCents":3},
+            {"type":"utm_param","param":"path","operator":"in"}
+        ]);
+        let error = evaluate_ruleset(req).unwrap_err();
+        assert_eq!(
+            error,
+            concat!(
+                "Invalid ruleset AST (rs): ruleset.maxResults must be a positive integer; ",
+                "rules[0].conditions[0]: minCents (3) cannot exceed maxCents (1); ",
+                "rules[0].conditions[1]: operator \"in\" requires a non-empty \"values\" array; ",
+                "rules[0].action.upgrades[0]: must specify at least one of fromVariantId or fromProductTag"
+            )
+        );
+    }
+
+    #[test]
+    fn depth_limit_counts_outer_conditions_as_one() {
+        let mut req = request(json!({"type":"static_variants","variantIds":["b"]}));
+        let mut condition = json!({"type":"cart_subtotal","minCents":1});
+        for depth in 1..=7 {
+            req["ruleset"]["rules"][0]["conditions"] = json!([condition]);
+            let result = evaluate_ruleset(req.clone());
+            if depth <= 6 {
+                assert_eq!(result.unwrap()["matchedRuleIds"], json!(["r"]));
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .ends_with("condition nesting exceeds max AST depth (6)")
+                );
+            }
+            condition = json!({"type":"group","match":"all","conditions":[condition]});
+        }
+    }
+
+    #[test]
+    fn collection_respects_utf16_ties_and_availability() {
+        let mut req = request(json!({"type":"collection_filter","collectionId":"c","limit":1}));
+        req["context"]["catalog"] = json!([
+            {"variantId":"x","collectionIds":["c"],"priceCents":1,"available":false},
+            {"variantId":"\u{e000}","collectionIds":["c"],"priceCents":1,"available":true},
+            {"variantId":"😀","collectionIds":["c"],"priceCents":1,"available":true}
+        ]);
+        let result = evaluate_ruleset(req).unwrap();
+        assert_eq!(result["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(result["candidates"][0]["variantId"], "😀");
+    }
+
+    #[test]
+    fn upgrades_require_same_line_and_skip_self() {
+        let req = request(
+            json!({"type":"variant_upgrade","excludeInCart":false,"upgrades":[
+                {"fromVariantId":"a","toVariantId":"a"},
+                {"fromVariantId":"a","fromProductTag":"other","toVariantId":"b"},
+                {"fromVariantId":"a","fromProductTag":"book","toVariantId":"c","label":"plus","priceDeltaCents":50}
+            ]}),
+        );
+        let result = evaluate_ruleset(req).unwrap();
+        assert_eq!(
+            result["candidates"],
+            json!([{"variantId":"c","score":1.0,"badge":"plus","priceDeltaCents":50,
+            "actionType":"variant_upgrade","sourceRuleId":"r","upgradeFromVariantId":"a","customAttributes":[]}])
+        );
+    }
+
+    #[test]
+    fn copurchase_keeps_best_support_qualified_score_per_variant() {
+        let mut req =
+            request(json!({"type":"copurchase","source":"highest_value_item","minSupport":0.5}));
+        req["context"]["copurchaseEdges"] = json!([
+            {"targetVariantId":"y","sourceProductId":"p","support":0.1,"confidence":1,"cooccurrenceCount":1},
+            {"targetVariantId":"x","sourceProductId":"p","support":0.5,"confidence":0.8,"cooccurrenceCount":1},
+            {"targetVariantId":"x","sourceProductId":"p","support":0.9,"confidence":0.1,"cooccurrenceCount":2}
+        ]);
+        let result = evaluate_ruleset(req).unwrap();
+        assert_eq!(result["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["candidates"][0]["score"],
+            0.8 * (1.0 + std::f64::consts::LN_2 * 0.01)
+        );
+    }
+
+    #[test]
+    fn every_predicate_must_match_and_nor_rejects_either_child() {
+        let mut req = request(json!({"type":"static_variants","variantIds":["b"]}));
+        req["context"]["customer"] = json!({"tags":["vip"],"orderCount":4,"isSubscriber":true});
+        req["context"]["utm"] = json!({"ref":"referral"});
+        req["context"]["cart"]["lines"][0]["attributes"] = json!([{"key":"gift","value":"yes"}]);
+        req["ruleset"]["rules"][0]["conditions"] = json!([
+            {"type":"cart_contains_product","operator":"all","productIds":["p"]},
+            {"type":"cart_contains_variant","operator":"any","variantIds":["a"]},
+            {"type":"cart_contains_collection","operator":"none","collectionIds":["other"]},
+            {"type":"cart_contains_tag","operator":"any","tags":["book"]},
+            {"type":"cart_contains_sku","operator":"none","skus":[""]},
+            {"type":"cart_subtotal","minCents":1200},
+            {"type":"cart_line_count","min":2,"mode":"total_quantity"},
+            {"type":"cart_line_count","max":1},
+            {"type":"line_attribute","key":"gift","scope":"all_lines","operator":"equals","value":"yes"},
+            {"type":"line_attribute","key":"gift","scope":"no_line","operator":"not_exists"},
+            {"type":"customer_tag","operator":"all","tags":["vip"]},
+            {"type":"customer_subscriber","isSubscriber":true},
+            {"type":"customer_order_count","min":4},
+            {"type":"currency_code","operator":"in","currencies":["USD"]},
+            {"type":"utm_param","param":"ref","operator":"contains","value":"ref"},
+            {"type":"group","match":"not","conditions":[
+                {"type":"country_code","operator":"in","countries":["FR"]},
+                {"type":"country_code","operator":"in","countries":["BE"]}
+            ]}
+        ]);
+        assert_eq!(
+            evaluate_ruleset(req.clone()).unwrap()["matchedRuleIds"],
+            json!(["r"])
+        );
+        for country in ["fr", "BE"] {
+            req["context"]["countryCode"] = json!(country);
+            assert_eq!(
+                evaluate_ruleset(req.clone()).unwrap()["matchedRuleIds"],
+                json!([])
+            );
+        }
+    }
+
+    #[test]
+    fn orders_stably_filters_then_deduplicates_without_changing_static_scores() {
+        let mut req = request(json!({"type":"static_variants","variantIds":["a","b","b","c"]}));
+        req["ruleset"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"next","match":"any","conditions":[],
+            "action":{"type":"static_variants","variantIds":["c","d"]},"stopOnMatch":true}));
+        req["ruleset"]["rules"].as_array_mut().unwrap().push(
+            json!({"id":"first","priority":-1,"match":"all","conditions":[],
+            "action":{"type":"static_variants","variantIds":["b"]}}),
+        );
+        let result = evaluate_ruleset(req).unwrap();
+        assert_eq!(result["matchedRuleIds"], json!(["first", "r", "next"]));
+        let candidates = result["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(
+            candidates[1],
+            json!({"sourceRuleId":"r","variantId":"c","score":0.25,
+            "actionType":"static_variants","customAttributes":[]})
+        );
+    }
+}
