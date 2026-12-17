@@ -4,6 +4,8 @@ pub mod cart_transform;
 pub mod discounts;
 #[cfg(feature = "experiments")]
 pub mod experiments;
+#[cfg(feature = "experiments")]
+pub mod lift_contract;
 #[cfg(feature = "rules")]
 pub mod rules;
 

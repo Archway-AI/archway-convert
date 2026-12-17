@@ -64,3 +64,13 @@ export {
   type ConvertKernel,
   type KernelMode,
 } from "./wasm-loader.ts";
+export {
+  LIFT_CONTRACT_VERSION,
+  evaluateLiftContract,
+  computeSampleSizeContract,
+  type LiftContractVersion,
+  type LiftContractRequest,
+  type LiftContractResponse,
+  type SampleSizeContractRequest,
+  type SampleSizeContractResponse,
+} from "./lift-contract.ts";
