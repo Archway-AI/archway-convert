@@ -214,6 +214,8 @@ async function bootLocal() {
     });
 
     const app = api.createApp({
+      // One localhost client would otherwise trip the per-IP storefront buckets; this measures API/PG throughput.
+      rateLimits: false,
       pool,
       hostPort: hostTesting.createInMemoryHostPort({
         catalog: [1, 4, 5, 6, 3].map((n) => ({

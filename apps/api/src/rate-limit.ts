@@ -128,12 +128,24 @@ export interface RateLimitMiddlewareOptions {
   readonly keyExtractor: (c: Context) => string;
   /** Called on every rejection with the (already hashed) key. Never receives raw IPs or tokens. */
   readonly onLimited?: (key: string, decision: RateLimitDecision) => void;
+  /** Called once per request with the (already hashed) key, for both allowed and limited decisions. */
+  readonly onDecision?: (key: string, decision: RateLimitDecision) => void;
+}
+
+/** Telemetry callbacks must never disrupt request handling. */
+function safely(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // Intentionally ignored: observability failures cannot affect the response.
+  }
 }
 
 export function createRateLimitMiddleware(options: RateLimitMiddlewareOptions): MiddlewareHandler {
   return async (c, next) => {
     const key = options.keyExtractor(c);
     const decision = options.limiter.consume(key);
+    safely(() => options.onDecision?.(key, decision));
     c.header("X-RateLimit-Limit", String(decision.limit));
     c.header("X-RateLimit-Remaining", String(decision.remaining));
     c.header("X-RateLimit-Reset", String(decision.resetSeconds));
@@ -141,7 +153,7 @@ export function createRateLimitMiddleware(options: RateLimitMiddlewareOptions): 
       await next();
       return;
     }
-    options.onLimited?.(key, decision);
+    safely(() => options.onLimited?.(key, decision));
     c.header("Retry-After", String(decision.retryAfterSeconds));
     c.header("Cache-Control", "private, no-store");
     return c.json({ error: "rate_limited" }, 429);

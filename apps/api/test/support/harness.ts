@@ -73,6 +73,8 @@ export async function createHarness(overrides: Partial<ApiDeps> = {}): Promise<H
     hostPort,
     subjectHashKey: SUBJECT_KEY,
     resolveAdminSession: adminSessions,
+    // In-process requests share one "unknown" client key; suites opt in to limits via overrides.
+    rateLimits: false,
     ...(overrides.resolveProviderSecret === undefined ? { providerSecret: PROVIDER_SECRET } : {}),
     ...overrides,
   });

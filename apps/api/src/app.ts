@@ -1,8 +1,21 @@
 import type { ConvertHostPort, Secret } from "@archwayai/convert-host";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { routePath } from "hono/route";
 import type pg from "pg";
 import { adminSession, type AdminSessionResolver } from "./admin-auth.ts";
+import { withSnapshotCache } from "./cache.ts";
+import {
+  createRateLimitMiddleware,
+  createStorefrontRateLimitKey,
+  STOREFRONT_LEADS_LIMIT,
+  STOREFRONT_OFFERS_LIMIT,
+  STOREFRONT_PROMOS_LIMIT,
+  STOREFRONT_SURVEYS_LIMIT,
+  TokenBucketLimiter,
+  type TokenBucketConfig,
+} from "./rate-limit.ts";
+import { ConvertTelemetry, createTelemetryMiddleware } from "./telemetry.ts";
 import { checkoutBlocksRoutes, commerceCheckoutBlocksRoutes } from "./routes/checkout-blocks.ts";
 import { configRoutes, experimentRoutes, type ConfigRouteOptions } from "./routes/config.ts";
 import { hostLifecycleRoutes, type HostLifecycleDeps } from "./routes/host-lifecycle.ts";
@@ -60,6 +73,24 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   readonly requireTimestamp?: boolean | undefined;
   readonly timestampToleranceSeconds?: number | undefined;
   readonly now?: (() => Date) | undefined;
+  /** Shared in-process telemetry registry. Defaults to a fresh one per app. */
+  readonly telemetry?: ConvertTelemetry | undefined;
+  /** Receives one zero-PII JSON line per request. Omit to log nothing. */
+  readonly onTelemetryLog?: ((line: string) => void) | undefined;
+  /**
+   * Per-client storefront token buckets. `false` disables them (e.g. single-IP load tests). Forwarded
+   * client-IP headers are ignored unless `trustProxy` is explicitly true.
+   */
+  readonly rateLimits?:
+    | false
+    | {
+        readonly trustProxy?: boolean | undefined;
+        readonly offers?: TokenBucketConfig | undefined;
+        readonly promos?: TokenBucketConfig | undefined;
+        readonly leads?: TokenBucketConfig | undefined;
+        readonly surveys?: TokenBucketConfig | undefined;
+      }
+    | undefined;
 }
 
 const READY_TIMEOUT_MS = 2_000;
@@ -138,6 +169,22 @@ export function createApp(deps: ApiDeps): Hono {
     );
   }
   const app = new Hono();
+  // One cache shared by every route and by the config-change invalidation hooks.
+  const { snapshotCache } = withSnapshotCache(
+    deps.snapshotCache === undefined
+      ? { pool: deps.pool }
+      : { pool: deps.pool, snapshotCache: deps.snapshotCache },
+  );
+  const cachedDeps = { ...deps, snapshotCache };
+  const telemetry = deps.telemetry ?? new ConvertTelemetry();
+  app.use(
+    "*",
+    createTelemetryMiddleware(
+      telemetry,
+      (c) => routePath(c, -1),
+      deps.onTelemetryLog ? { onLog: deps.onTelemetryLog } : {},
+    ),
+  );
   const limit = bodyLimit({
     maxSize: MAX_SIGNED_BODY_BYTES,
     onError: (c) => c.json({ error: "payload_too_large" }, 413),
@@ -165,22 +212,61 @@ export function createApp(deps: ApiDeps): Hono {
       : c.json({ status: "unavailable" }, 503),
   );
 
+  app.get("/v1/metrics", adminSession(deps.resolveAdminSession), (c) =>
+    c.text(telemetry.toPrometheusText(), 200, {
+      "content-type": "text/plain; version=0.0.4; charset=utf-8",
+      "cache-control": "private, no-store",
+    }),
+  );
+
+  if (deps.rateLimits !== false) {
+    const keyExtractor = createStorefrontRateLimitKey({
+      trustProxy: deps.rateLimits?.trustProxy === true,
+    });
+    const limited = (route: string, config: TokenBucketConfig) =>
+      createRateLimitMiddleware({
+        limiter: new TokenBucketLimiter(config),
+        keyExtractor,
+        onDecision: (_key, decision) =>
+          telemetry.recordRateLimit({ route, allowed: decision.allowed }),
+      });
+    // Hono matches these paths exactly: `/v1/promos` never double-counts `/v1/promos/leads`.
+    app.post(
+      "/v1/offers",
+      limited("/v1/offers", deps.rateLimits?.offers ?? STOREFRONT_OFFERS_LIMIT),
+    );
+    app.post(
+      "/v1/promos",
+      limited("/v1/promos", deps.rateLimits?.promos ?? STOREFRONT_PROMOS_LIMIT),
+    );
+    app.post(
+      "/v1/promos/leads",
+      limited("/v1/promos/leads", deps.rateLimits?.leads ?? STOREFRONT_LEADS_LIMIT),
+    );
+    // The "/v1/surveys/*" label names the single storefront survey bucket shared by all survey POST
+    // routes; HTTP request telemetry records the concrete matched template (e.g. /v1/surveys/submit).
+    app.post(
+      "/v1/surveys/*",
+      limited("/v1/surveys/*", deps.rateLimits?.surveys ?? STOREFRONT_SURVEYS_LIMIT),
+    );
+  }
+
   app.route("/", hostLifecycleRoutes(deps));
   app.use("/v1/checkout-blocks/commerce-render", limit, commerceSigned);
-  app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(deps));
+  app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(cachedDeps));
   app.use("/v1/checkout-blocks/render", limit, signed);
   app.use("/v1/checkout-blocks/event", limit, signed);
-  app.route("/v1/checkout-blocks", checkoutBlocksRoutes(deps));
+  app.route("/v1/checkout-blocks", checkoutBlocksRoutes(cachedDeps));
   app.use("/v1/offers", limit);
-  app.route("/v1/offers", offersRoutes(deps));
+  app.route("/v1/offers", offersRoutes(cachedDeps));
   app.use("/v1/promos", limit);
-  app.route("/v1/promos", promosRoutes(deps));
+  app.route("/v1/promos", promosRoutes(cachedDeps));
   app.route("/v1/promos", promoLeadsRoutes(deps));
   app.use("/v1/post-purchase/*", limit, signed);
   app.route("/v1/post-purchase", postPurchaseRoutes(deps));
   app.use("/v1/analytics/*", adminSession(deps.resolveAdminSession), limit);
   app.use("/v1/experiments/*", adminSession(deps.resolveAdminSession), limit);
-  app.route("/v1/experiments", experimentRoutes(deps.pool));
+  app.route("/v1/experiments", experimentRoutes(deps.pool, cachedDeps));
   app.get("/v1/surveys/summary", adminSession(deps.resolveAdminSession));
   app.route("/v1", analyticsRoutes(deps.pool));
   app.post("/v1/surveys/*", limit, signed);
@@ -193,7 +279,7 @@ export function createApp(deps: ApiDeps): Hono {
       onError: (c) => c.json({ error: "payload_too_large" }, 413),
     }),
   );
-  app.route("/v1/config", configRoutes(deps.pool, deps));
+  app.route("/v1/config", configRoutes(deps.pool, cachedDeps));
   app.use(
     "/v1/webhooks/*",
     bodyLimit({

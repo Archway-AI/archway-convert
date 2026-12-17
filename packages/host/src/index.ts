@@ -91,3 +91,4 @@ export {
   type ConvertWorkerDeps,
   type ConvertWorkerHandle,
 } from "./worker-runtime.ts";
+export * from "./sinks/index.ts";
