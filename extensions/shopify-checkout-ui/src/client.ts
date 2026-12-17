@@ -59,7 +59,7 @@ export function createCheckoutClient(options: ClientOptions): CheckoutClient {
         },
       });
       if (!response.ok) throw new Error("Checkout request failed");
-      return response.json();
+      return (await response.json()) as T;
     }
     // Include signing and body consumption even if an adapter ignores abort.
     let timer: ReturnType<typeof setTimeout> | undefined;

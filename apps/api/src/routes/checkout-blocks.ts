@@ -113,6 +113,7 @@ interface SurveyRow {
   readonly key: string;
   readonly prompt: string;
   readonly question_type: ProfileSurvey["questionType"];
+  readonly max_selections: number | null;
   readonly options_json: ReadonlyArray<{ key: string; label: string }>;
   readonly randomize_options: boolean;
   readonly allow_other: boolean;
@@ -284,7 +285,7 @@ async function loadSnapshot(
            limit 200
          ),
          srvs as (
-           select q.key, q.prompt, q.question_type, q.options_json, q.randomize_options, q.allow_other,
+           select q.key, q.prompt, q.question_type, q.max_selections, q.options_json, q.randomize_options, q.allow_other,
                   q.other_label, q.skip_returning_customers, q.exclude_order_tags,
                   ($5::text is not null and exists (
                     select 1 from convert.survey_responses r
@@ -435,6 +436,9 @@ function surveyCard(
     surveyKey: block.surveyKey,
     prompt: survey.prompt,
     questionType: survey.question_type,
+    ...(survey.question_type === "multi_response" && survey.max_selections !== null
+      ? { maxSelections: survey.max_selections }
+      : {}),
     options: options.map((o) => ({ key: o.key, label: o.label })),
     allowOther: survey.allow_other,
     ...(survey.other_label !== null ? { otherLabel: survey.other_label } : {}),

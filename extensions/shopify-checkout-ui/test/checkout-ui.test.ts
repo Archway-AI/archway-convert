@@ -258,6 +258,46 @@ describe("Survey lifecycle", () => {
     await controller.submit("question", { selectedOptionKey: "friend" });
     expect(controller.view.kind).toBe("empty");
   });
+  it("reveals safe post-submission incentives directly or after follow-up, and rejects malformed rewards", async () => {
+    const incentive = { couponCode: "THANKS15", label: "15% off your next order", autoApply: true };
+    const direct = await mountThankYou(
+      setup([survey], { status: "recorded", metafield: "written", incentive }),
+    );
+    await direct.submit("question", { selectedOptionKey: "friend" });
+    expect(direct.view).toEqual({
+      kind: "blocks",
+      blocks: [{ type: "incentive", blockKey: "question", surveyKey, incentive }],
+    });
+    direct.close("question");
+    expect(direct.view.kind).toBe("empty");
+
+    const chained = await mountThankYou(
+      setup([survey], { status: "recorded", metafield: "written", followUp, incentive }),
+    );
+    await chained.submit("question", { selectedOptionKeys: ["social", "friend"] });
+    expect(chained.view).toEqual({
+      kind: "blocks",
+      blocks: [{ type: "clarification", blockKey: "question", surveyKey, followUp }],
+    });
+    await chained.clarify("question", { selectedOptionKey: "video" });
+    expect(chained.view).toEqual({
+      kind: "blocks",
+      blocks: [{ type: "incentive", blockKey: "question", surveyKey, incentive }],
+    });
+
+    for (const badIncentive of [
+      { couponCode: "<b>XSS</b>", label: "Bad" },
+      { couponCode: "   " },
+      { couponCode: "VALID", extra: true },
+      { couponCode: "VALID", autoApply: "yes" },
+    ]) {
+      const guarded = await mountThankYou(
+        setup([survey], { status: "recorded", metafield: "written", incentive: badIncentive }),
+      );
+      await guarded.submit("question", { npsScore: 9 });
+      expect(guarded.view.kind).toBe("empty");
+    }
+  });
 });
 
 describe("Fail-open behavior", () => {
