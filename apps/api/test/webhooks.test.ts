@@ -742,6 +742,50 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
     },
   );
 
+  it("accepts and deduplicates gid://archway/Order/<uuid> orders with zero shopify GIDs in order_receipts", async () => {
+    const archwayOrderId = "gid://archway/Order/0192f5a8-7b2e-7c3d-9a41-5e6f7a8b9c0d";
+    const raw = JSON.stringify(
+      orderPayload({ id: undefined, admin_graphql_api_id: archwayOrderId, cart_token: "cart_awn" }),
+    );
+    const headers = {
+      "content-type": "application/json",
+      [SHOPIFY_TOPIC_HEADER]: "orders/create",
+      [SHOPIFY_SHOP_DOMAIN_HEADER]: SHOP_BETA,
+      [SHOPIFY_WEBHOOK_ID_HEADER]: "wh-delivery-archway-uuid",
+      [SHOPIFY_HMAC_HEADER]: signShopifyWebhook(SECRET_BETA, raw),
+    };
+    const first = await fetch(`${baseUrl}/v1/webhooks/commerce`, {
+      method: "POST",
+      headers,
+      body: raw,
+    });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ outcome: "processed" });
+    const replay = await fetch(`${baseUrl}/v1/webhooks/commerce`, {
+      method: "POST",
+      headers,
+      body: raw,
+    });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ outcome: "duplicate" });
+
+    const receipts = await withTenantTransaction(h.db.pool, tenantB, (c) =>
+      c.query<{ order_id: string; lines: string }>(
+        "select order_id, lines_json::text as lines from convert.order_receipts where order_id like 'gid://archway/Order/%'",
+      ),
+    );
+    expect(receipts.rows).toHaveLength(1);
+    expect(receipts.rows[0]!.order_id).toBe(archwayOrderId);
+    expect(receipts.rows[0]!.lines).toContain("gid://archway/ProductVariant/");
+    expect(receipts.rows[0]!.lines).not.toContain("shopify");
+    const shopifyRows = await withTenantTransaction(h.db.pool, tenantB, (c) =>
+      c.query(
+        "select 1 from convert.order_receipts where order_id like '%shopify%' or lines_json::text like '%shopify%'",
+      ),
+    );
+    expect(shopifyRows.rowCount).toBe(0);
+  });
+
   it("always enforces hostPort.confirmOrderOwnership on /v1/webhooks/shopify (drops foreign, retries unavailable)", async () => {
     const rawForeign = JSON.stringify(
       orderPayload({ id: 93001, admin_graphql_api_id: "gid://shopify/Order/93001" }),

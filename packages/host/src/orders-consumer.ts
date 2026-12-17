@@ -17,7 +17,7 @@ import { createConvertEvent, type ArchwayEventV1 } from "./events.ts";
 import { hashCartToken } from "./hashing.ts";
 import type { ConvertHostPort } from "./host-port.ts";
 import { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift } from "./lift.ts";
-import { normalizeOrderId } from "./order-id.ts";
+import { normalizeOrderId, type GidNamespace } from "./order-id.ts";
 
 export interface OrderLine {
   readonly productId: string;
@@ -48,6 +48,20 @@ export const CHECKOUT_EXPERIMENTS_ATTRIBUTE = "checkout_experiments";
 
 const numericId = z.union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)]);
 
+// A line id is a numeric Shopify REST id or an already-formatted `gid://shopify|archway/<Kind>/<id>`.
+const LINE_GID_RE =
+  /^gid:\/\/(shopify|archway)\/(Product|ProductVariant)\/([0-9A-Za-z][0-9A-Za-z_-]{0,63})$/;
+const lineId = z.union([numericId, z.string().regex(LINE_GID_RE)]);
+
+const POSITIVE_NUMERIC_RE = /^[1-9]\d{0,19}$/;
+const OPAQUE_ID_RE = /^[0-9A-Za-z][0-9A-Za-z_-]{0,63}$/;
+
+/** Shopify line GIDs are strictly positive numeric; Archway ones may also be a non-all-digit opaque id. */
+function isValidLineGidSuffix(namespace: string, suffix: string): boolean {
+  if (/^\d+$/.test(suffix)) return POSITIVE_NUMERIC_RE.test(suffix);
+  return namespace === "archway" && OPAQUE_ID_RE.test(suffix);
+}
+
 const SUBTOTAL_RE = /^(\d{1,15})(?:\.(\d{1,3}))?$/;
 
 const OrderWebhookSchema = z.object({
@@ -60,8 +74,8 @@ const OrderWebhookSchema = z.object({
   created_at: z.iso.datetime({ offset: true }),
   line_items: z.array(
     z.object({
-      product_id: numericId.nullish(),
-      variant_id: numericId.nullish(),
+      product_id: lineId.nullish(),
+      variant_id: lineId.nullish(),
       // Removed and fully refunded lines arrive with quantity 0; they are dropped, not refused.
       quantity: z.number().int().nonnegative(),
     }),
@@ -101,7 +115,10 @@ function parseCheckoutExperiments(value: unknown): Record<string, string> {
 }
 
 /** Parses the Shopify-format order body both hosts send. Customer fields are never read. */
-export function parseOrderWebhook(rawBody: string): OrderCreated {
+export function parseOrderWebhook(
+  rawBody: string,
+  options?: { readonly defaultNamespace?: GidNamespace },
+): OrderCreated {
   let json: unknown;
   try {
     json = JSON.parse(rawBody);
@@ -115,25 +132,37 @@ export function parseOrderWebhook(rawBody: string): OrderCreated {
   const body = parsed.data;
   const rawOrderId =
     body.admin_graphql_api_id ?? (body.id !== undefined ? String(body.id) : undefined);
-  const orderId = rawOrderId === undefined ? undefined : normalizeOrderId(rawOrderId);
+  const orderId =
+    rawOrderId === undefined ? undefined : normalizeOrderId(rawOrderId, options?.defaultNamespace);
   if (!orderId) {
     throw new OrderPayloadError("missing order id");
   }
-  const lines = body.line_items.flatMap((line) =>
-    line.product_id === null ||
-    line.product_id === undefined ||
-    line.variant_id === null ||
-    line.variant_id === undefined ||
-    line.quantity === 0
+  const lineNamespace: GidNamespace = orderId.startsWith("gid://archway/") ? "archway" : "shopify";
+  const toLineGid = (kind: "Product" | "ProductVariant", id: string | number): string => {
+    const text = String(id);
+    const match = LINE_GID_RE.exec(text);
+    if (!match) {
+      return `gid://${lineNamespace}/${kind}/${text}`;
+    }
+    if (match[2] !== kind || !isValidLineGidSuffix(match[1]!, match[3]!)) {
+      throw new OrderPayloadError(`line_items.${kind}`);
+    }
+    return text;
+  };
+  const lines = body.line_items.flatMap((line) => {
+    // Validate every present id before dropping zero-quantity or incomplete lines.
+    const productId =
+      line.product_id === null || line.product_id === undefined
+        ? undefined
+        : toLineGid("Product", line.product_id);
+    const variantId =
+      line.variant_id === null || line.variant_id === undefined
+        ? undefined
+        : toLineGid("ProductVariant", line.variant_id);
+    return productId === undefined || variantId === undefined || line.quantity === 0
       ? []
-      : [
-          {
-            productId: `gid://shopify/Product/${String(line.product_id)}`,
-            variantId: `gid://shopify/ProductVariant/${String(line.variant_id)}`,
-            quantity: line.quantity,
-          },
-        ],
-  );
+      : [{ productId, variantId, quantity: line.quantity }];
+  });
   const experiments = body.note_attributes?.find((a) => a.name === CHECKOUT_EXPERIMENTS_ATTRIBUTE);
   return {
     orderId,
