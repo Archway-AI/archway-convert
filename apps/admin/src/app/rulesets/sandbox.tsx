@@ -4,26 +4,93 @@ import { useState } from "react";
 import { Badge } from "@archwayai/ui/ui";
 import type { Ruleset } from "@archwayai/convert-rules-engine/types";
 import { describeCondition } from "./describe";
-import { mugPriceCents, previewCart } from "./preview";
+import { mugItem, mugPriceCents, previewCart, type CatalogPreviewItem } from "./preview";
 import { Sep } from "../../sep";
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
-export default function Sandbox({ rulesets }: { rulesets: readonly Ruleset[] }) {
+const CUSTOM = "custom";
+const VARIANT_ID_RE = /^\S{1,256}$/;
+
+export default function Sandbox({
+  rulesets,
+  catalogItems: candidates = [],
+}: {
+  rulesets: readonly Ruleset[];
+  catalogItems?: readonly CatalogPreviewItem[];
+}) {
+  // The mug and the custom entry own their option values.
+  const catalogItems = candidates.filter(
+    ({ variantId }) => variantId !== mugItem.variantId && variantId !== CUSTOM,
+  );
   const [input, setInput] = useState("2");
   const [country, setCountry] = useState("US");
+  const [choice, setChoice] = useState(mugItem.variantId);
+  const [customId, setCustomId] = useState("");
+  const [price, setPrice] = useState((mugPriceCents / 100).toFixed(2));
+  const isMug = choice === mugItem.variantId;
+  const custom = choice === CUSTOM;
+  const item: CatalogPreviewItem | undefined = isMug
+    ? mugItem
+    : custom
+      ? VARIANT_ID_RE.test(customId)
+        ? { variantId: customId, productId: customId, label: "Variant " + customId }
+        : undefined
+      : catalogItems.find((candidate) => candidate.variantId === choice);
+  const unitPriceCents = isMug ? mugPriceCents : Math.round(Number(price) * 100);
   const quantity = Number(input);
-  const valid = Number.isInteger(quantity) && quantity >= 1 && quantity <= 99;
+  const priceValid =
+    price.trim() !== "" && Number.isSafeInteger(unitPriceCents) && unitPriceCents >= 0;
+  const quantityValid = Number.isInteger(quantity) && quantity >= 1 && quantity <= 99;
+  const valid = quantityValid && priceValid && item !== undefined;
   return (
     <>
       <section className="panel">
         <h2>Cart sandbox</h2>
         <p>
-          Stoneware mug
+          {item?.label ?? "Custom variant"}
           <Sep />
-          {usd.format(mugPriceCents / 100)} each
+          {priceValid ? usd.format(unitPriceCents / 100) : "—"} each
         </p>
         <div className="row">
+          <label>
+            Cart item
+            <select value={choice} onChange={(event) => setChoice(event.target.value)}>
+              <option value={mugItem.variantId}>
+                {mugItem.label} ({usd.format(mugPriceCents / 100)})
+              </option>
+              {catalogItems.map((candidate) => (
+                <option key={candidate.variantId} value={candidate.variantId}>
+                  {candidate.label}
+                </option>
+              ))}
+              <option value={CUSTOM}>Custom variant ID</option>
+            </select>
+          </label>
+          {custom && (
+            <label>
+              Custom variant ID
+              <input
+                required
+                spellCheck={false}
+                value={customId}
+                onChange={(event) => setCustomId(event.target.value)}
+              />
+            </label>
+          )}
+          {!isMug && (
+            <label>
+              Unit price (USD)
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                required
+                value={price}
+                onChange={(event) => setPrice(event.target.value)}
+              />
+            </label>
+          )}
           <label>
             Quantity
             <input
@@ -45,14 +112,21 @@ export default function Sandbox({ rulesets }: { rulesets: readonly Ruleset[] }) 
         </div>
         <p>
           {valid
-            ? "Subtotal " + usd.format((quantity * mugPriceCents) / 100)
-            : "Enter a whole quantity from 1 to 99."}
+            ? "Subtotal " + usd.format((quantity * unitPriceCents) / 100)
+            : !quantityValid
+              ? "Enter a whole quantity from 1 to 99."
+              : !priceValid
+                ? "Enter a unit price of $0.00 or more."
+                : "Enter a variant ID without spaces."}
         </p>
       </section>
       <div className="columns">
         {rulesets.length === 0 && <p className="muted">No rulesets for this workspace.</p>}
         {rulesets.map((ruleset) => {
-          const offer = valid ? previewCart(ruleset, quantity, country).candidates[0] : undefined;
+          const offer =
+            valid && item
+              ? previewCart(ruleset, quantity, country, item, unitPriceCents).candidates[0]
+              : undefined;
           return (
             <section key={ruleset.id} className="panel">
               <div className="row">
@@ -85,7 +159,7 @@ export default function Sandbox({ rulesets }: { rulesets: readonly Ruleset[] }) 
                 {!ruleset.enabled ? (
                   "Enable the ruleset in the profile to show offers."
                 ) : !valid ? (
-                  "Check the quantity."
+                  "Check the cart item and quantity."
                 ) : offer ? (
                   <>
                     <code>{offer.variantId}</code> via <code>{offer.sourceRuleId}</code>

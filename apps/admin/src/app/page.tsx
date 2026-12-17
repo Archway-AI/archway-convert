@@ -13,6 +13,7 @@ import { loadReport } from "../live-data";
 import { ReportError } from "../report-error";
 import { sample } from "../sample";
 import { PromoteWinner } from "./promote-winner";
+import { SampleSizeCalculator } from "./sample-size-calculator";
 import { formatWinProbability, ciBar, compare, formatP, Metric, SrmCallout } from "../overview";
 import { Sep } from "../sep";
 
@@ -253,6 +254,9 @@ export default async function Dashboard() {
             ...new Set(rows.filter((row) => row.srmWarning).map((row) => row.experiment.name)),
           ]}
         />
+      </Card>
+      <Card className="panel">
+        <SampleSizeCalculator />
       </Card>
       <p className="muted">
         {checkout && (
