@@ -68,19 +68,43 @@ export function bindContent<T extends { slotKey: string }>(
   return { source, frontmatter, blocks, slots, unboundSlotBlockIndices };
 }
 
-/** Enrich pages after profile validation. The persisted profile schema stays unchanged. */
-export interface ShoppableLandingPage extends ProfileLandingPage {
-  flowBindings?: readonly LandingPageFlowBinding[] | undefined;
-  offerBindings: (ProfileLandingPage["offerBindings"][number] & {
+/** Enrich pages after profile validation. Supports both profile record and slot-array flowBindings. */
+export interface ShoppableLandingPage extends Omit<
+  ProfileLandingPage,
+  "flowBindings" | "offerBindings"
+> {
+  flowBindings?: ProfileLandingPage["flowBindings"] | readonly LandingPageFlowBinding[] | undefined;
+  offerBindings: (Omit<ProfileLandingPage["offerBindings"][number], "attributeBinding"> & {
     attributeBinding?: AttributeBinding | undefined;
   })[];
 }
 
 export function resolveLandingPageFlowBinding(
-  bindings: readonly LandingPageFlowBinding[],
+  bindings: ProfileLandingPage["flowBindings"] | readonly LandingPageFlowBinding[],
   slotKey: string,
   variantKey?: string,
 ): LandingPageFlowBinding | undefined {
+  if (!bindings) return undefined;
+  if (!Array.isArray(bindings)) {
+    const rec = bindings as Record<
+      string,
+      { readonly configuratorFlowKey: string; readonly presetKey?: string | undefined }
+    >;
+    const key =
+      variantKey && Object.hasOwn(rec, variantKey)
+        ? variantKey
+        : Object.hasOwn(rec, slotKey)
+          ? slotKey
+          : undefined;
+    const entry = key !== undefined ? rec[key] : undefined;
+    if (!entry) return undefined;
+    return LandingPageFlowBindingSchema.parse({
+      slotKey,
+      ...(variantKey && key === variantKey ? { variantKey } : {}),
+      configuratorFlowKey: entry.configuratorFlowKey,
+      ...(entry.presetKey !== undefined ? { presetKey: entry.presetKey } : {}),
+    });
+  }
   const byVariant = new Map<string | undefined, LandingPageFlowBinding>();
   for (const binding of bindings) {
     if (binding.slotKey !== slotKey) continue;

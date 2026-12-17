@@ -61,6 +61,8 @@ export interface ChargeRequest {
   readonly discountPercent: number;
   readonly currencyCode: string;
   readonly expectedChargeCents: number;
+  readonly customAttributes?:
+    readonly { readonly key: string; readonly value: string }[] | undefined;
 }
 export type ChargeOutcome =
   "succeeded" | "declined" | "requires_action" | "pending_approval" | "transient_error";
@@ -195,6 +197,21 @@ export type RenderResult =
   | { status: "expired"; redirect: typeof THANKS; event: FunnelEvent }
   | { status: "offered"; offer: PostPurchaseOffer; event: FunnelEvent };
 
+function hasDirectAddBinding(offer: {
+  readonly attributeBinding?:
+    { readonly mode: string; readonly requiredKeys?: readonly string[] | undefined } | undefined;
+  readonly customAttributes?:
+    readonly { readonly key: string; readonly value: string }[] | undefined;
+}): boolean {
+  const binding = offer.attributeBinding;
+  if (!binding || binding.mode === "static") return true;
+  if (binding.mode === "requires_configuration") return false;
+  const required = binding.requiredKeys ?? [];
+  if (required.length === 0) return false;
+  const values = new Map((offer.customAttributes ?? []).map((a) => [a.key, a.value]));
+  return required.every((key) => Boolean(values.get(key)?.trim()));
+}
+
 export function renderPostPurchaseOffer(session: PostPurchaseSession, now: number): RenderResult {
   const active = activeStep(session, now);
   if (active.kind !== "step") return { status: active.kind, redirect: THANKS };
@@ -226,9 +243,12 @@ export function renderPostPurchaseOffer(session: PostPurchaseSession, now: numbe
   const bound = session.resolveBinding
     ? session.resolveBinding(step, candidate, ruleset)
     : attributeBinding
-      ? { attributeBinding, configuratorFlowKey: attributeBinding.configuratorFlowKey }
+      ? attributeBinding.mode === "static"
+        ? { attributeBinding }
+        : null
       : {};
   if (!bound) return complete;
+  if (!hasDirectAddBinding(bound)) return complete;
   const { data: terms } = TermsSchema.safeParse({
     ...bound,
     stepKey: step.stepKey,
@@ -317,7 +337,8 @@ async function decide(input: DecisionInput, action: "accept" | "decline"): Promi
     offer.stepKey !== active.step.stepKey ||
     offer.currencyCode !== active.currencyCode ||
     offer.expiresAt > stepStartedAt + MAX_TIMER_SECONDS * 1000 ||
-    !authenticOffer(session, offer)
+    !authenticOffer(session, offer) ||
+    !hasDirectAddBinding(offer)
   )
     return { status: "invalid" };
   const { step, depth } = active;
@@ -330,6 +351,7 @@ async function decide(input: DecisionInput, action: "accept" | "decline"): Promi
         offer.discountPercent,
         expectedChargeCents,
         offer.currencyCode,
+        offer.customAttributes ?? [],
       ]),
     )
     .digest("hex");
@@ -391,6 +413,7 @@ async function decide(input: DecisionInput, action: "accept" | "decline"): Promi
         discountPercent: offer.discountPercent,
         currencyCode: offer.currencyCode,
         expectedChargeCents,
+        ...(offer.customAttributes?.length ? { customAttributes: offer.customAttributes } : {}),
       })
       .catch(() => "transient_error" as const);
     return resolve(outcome);

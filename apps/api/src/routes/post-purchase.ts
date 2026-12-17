@@ -199,13 +199,26 @@ export function postPurchaseRoutes(deps: ApiDeps) {
         context: trustedContext,
         resolveBinding: (step, candidate, ruleset) => {
           if (!candidate?.attributeBinding && !step.attributeBinding) return {};
-          return resolveOfferBinding(
+          const resolved = resolveOfferBinding(
             trustedContext.cart.lines,
             candidate,
             step,
             ruleset,
             request.context.triggerLineId,
           );
+          if (!resolved) return null;
+          // Post-purchase is 1-click acceptance (cannot launch an external configurator);
+          // suppress offers that still require configuration or are missing requiredKeys.
+          const binding = resolved.attributeBinding;
+          if (binding?.mode === "requires_configuration") return null;
+          if (binding?.mode === "inherit_from_cart") {
+            const required = binding.requiredKeys ?? [];
+            const values = new Map(resolved.customAttributes.map((a) => [a.key, a.value]));
+            if (required.length === 0 || !required.every((k) => Boolean(values.get(k)?.trim()))) {
+              return null;
+            }
+          }
+          return resolved;
         },
         stepStartedAt: request.stepStartedAt ?? nowMs,
       },

@@ -8,6 +8,10 @@ import {
 } from "@archwayai/convert-rules-engine";
 import { z } from "zod";
 
+export const DEFAULT_MIN_EXPOSURES_PER_ARM = 100;
+export const DEFAULT_MIN_CONVERSIONS_PER_ARM = 10;
+export const DEFAULT_MIN_WIN_PROBABILITY = 0.95;
+
 const probability = z.number().gt(0).lt(1);
 export const SampleSizeSchema = z
   .strictObject({
@@ -16,7 +20,9 @@ export const SampleSizeSchema = z
     mdeRelative: z.number().positive().optional(),
     mdeAbsolute: probability.optional(),
     alpha: probability.optional(),
-    power: probability.optional(),
+    power: z.number().gt(0.5).lt(1).optional(),
+    controlWeight: z.number().positive().optional(),
+    treatmentWeight: z.number().positive().optional(),
     dailyTraffic: z.int().positive().optional(),
   })
   .refine(({ baselineRate: p, mdeRelative: r, mdeAbsolute: a, alpha = 0.05, power = 0.8 }) => {
@@ -45,18 +51,24 @@ export function evaluateExperiment(
   if (!baseline || variants.length < 2) return [];
   const control = arm(baseline);
   const treatments = variants.filter((v) => v !== baseline).map(arm);
+  const rawGuardrails = e.guardrails_json ?? {};
+  const effectiveGuardrails: NonNullable<LiftInput["guardrails"]> = {
+    minExposuresPerArm: rawGuardrails.minExposuresPerArm ?? DEFAULT_MIN_EXPOSURES_PER_ARM,
+    minConversionsPerArm: rawGuardrails.minConversionsPerArm ?? DEFAULT_MIN_CONVERSIONS_PER_ARM,
+    minWinProbability: rawGuardrails.minWinProbability ?? DEFAULT_MIN_WIN_PROBABILITY,
+  };
   const result = computeExperimentLiftWasm(kernel, {
     control,
     treatments,
-    guardrails: e.guardrails_json,
+    guardrails: effectiveGuardrails,
   });
   return result.treatments.map((metrics, index) => {
     const treatment = treatments[index]!;
     const guardrailReasons = [...metrics.guardrailReasons];
     // The kernel reports sample quality separately from the caller's decision threshold.
     if (!control.exposures || !treatment.exposures) guardrailReasons.push("missing_exposures");
-    const minimum = e.guardrails_json.minWinProbability;
-    if (minimum !== undefined && metrics.bayesianWinProbability < minimum)
+    const minimum = effectiveGuardrails.minWinProbability!;
+    if (metrics.bayesianWinProbability < minimum)
       guardrailReasons.push("below_min_win_probability");
     const decision = {
       controlVariantKey: control.variantKey,

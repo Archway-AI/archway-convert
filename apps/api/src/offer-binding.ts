@@ -2,6 +2,7 @@ import { AttributeBindingSchema, scanForSecretsOrPii } from "@archwayai/convert-
 import type {
   AttributeBinding,
   CartLine,
+  Condition,
   LineAttribute,
   RankedCandidate,
   Ruleset,
@@ -13,8 +14,69 @@ interface BindingSource {
   readonly customAttributes?: readonly LineAttribute[] | undefined;
 }
 
+const UNSAFE_TEXT_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
+const DIGIT_RUN_RE = /\+?\(?\d[\d\s().-]*\d/g;
+const MIN_PII_DIGITS = 7;
+
+function hasPhoneOrCardNumber(text: string): boolean {
+  for (const run of text.match(DIGIT_RUN_RE) ?? []) {
+    if (run.replace(/\D/g, "").length >= MIN_PII_DIGITS) return true;
+  }
+  return false;
+}
+
+function isSafeBoundKey(key: string): boolean {
+  return (
+    key.trim() !== "" &&
+    !key.startsWith("_") &&
+    !UNSAFE_TEXT_RE.test(key) &&
+    scanForSecretsOrPii(key).length === 0
+  );
+}
+
+function isSafeBoundValue(value: string): boolean {
+  return (
+    value.trim() !== "" &&
+    !UNSAFE_TEXT_RE.test(value) &&
+    scanForSecretsOrPii(value).length === 0 &&
+    !hasPhoneOrCardNumber(value)
+  );
+}
+
 const attributes = (values: Map<string, string>) =>
   Array.from(values, ([key, value]) => ({ key, value }));
+
+function collectLinePredicates(
+  conditions: readonly Condition[],
+  out: ((line: CartLine) => boolean)[],
+): void {
+  for (const condition of conditions) {
+    if (condition.type === "group") {
+      if (condition.match !== "not") collectLinePredicates(condition.conditions, out);
+      continue;
+    }
+    if (!("operator" in condition) || condition.operator === "none") continue;
+    switch (condition.type) {
+      case "cart_contains_product":
+        out.push((line) => condition.productIds.includes(line.productId));
+        break;
+      case "cart_contains_variant":
+        out.push((line) => condition.variantIds.includes(line.variantId));
+        break;
+      case "cart_contains_sku":
+        out.push((line) => line.sku !== undefined && condition.skus.includes(line.sku));
+        break;
+      case "cart_contains_collection":
+        out.push(
+          (line) => line.collectionIds?.some((id) => condition.collectionIds.includes(id)) === true,
+        );
+        break;
+      case "cart_contains_tag":
+        out.push((line) => line.tags?.some((tag) => condition.tags.includes(tag)) === true);
+        break;
+    }
+  }
+}
 
 /** A trigger can be explicit, the variant being upgraded, or the product selected by a rule. */
 function sourceLines(
@@ -33,34 +95,17 @@ function sourceLines(
     triggerLineId === undefined ? lines : lines.filter((line) => line.lineId === triggerLineId);
   const rule = ruleset?.rules.find((r) => r.id === candidate?.sourceRuleId);
   const predicates: ((line: CartLine) => boolean)[] = [];
-  for (const condition of rule?.conditions ?? []) {
-    if (!("operator" in condition) || condition.operator === "none") continue;
-    switch (condition.type) {
-      case "cart_contains_product":
-        predicates.push((line) => condition.productIds.includes(line.productId));
-        break;
-      case "cart_contains_variant":
-        predicates.push((line) => condition.variantIds.includes(line.variantId));
-        break;
-      case "cart_contains_sku":
-        predicates.push((line) => line.sku !== undefined && condition.skus.includes(line.sku));
-        break;
-      case "cart_contains_collection":
-        predicates.push(
-          (line) => line.collectionIds?.some((id) => condition.collectionIds.includes(id)) === true,
-        );
-        break;
-      case "cart_contains_tag":
-        predicates.push((line) => line.tags?.some((tag) => condition.tags.includes(tag)) === true);
-        break;
+  if (rule) collectLinePredicates(rule.conditions, predicates);
+  if (predicates.length) {
+    if (rule?.match === "all") {
+      const exact = selected.filter((line) => predicates.every((matches) => matches(line)));
+      // Cart-level AND conditions (e.g. product P1 + product P2) may be satisfied across distinct lines.
+      return exact.length > 0
+        ? exact
+        : selected.filter((line) => predicates.some((matches) => matches(line)));
     }
+    return selected.filter((line) => predicates.some((matches) => matches(line)));
   }
-  if (predicates.length)
-    return selected.filter((line) =>
-      rule?.match === "all"
-        ? predicates.every((matches) => matches(line))
-        : predicates.some((matches) => matches(line)),
-    );
   return triggerLineId === undefined ? undefined : selected;
 }
 
@@ -77,10 +122,23 @@ export function resolveOfferBinding(
   for (const attr of [
     ...(defaults?.customAttributes ?? []),
     ...(candidate?.customAttributes ?? []),
-  ])
+  ]) {
     fixed.set(attr.key, attr.value);
+  }
   if (policy === undefined) return { customAttributes: attributes(fixed) };
-  const binding = AttributeBindingSchema.parse(policy);
+
+  const parsed = AttributeBindingSchema.safeParse(policy);
+  if (!parsed.success) return null;
+  const binding = parsed.data;
+
+  // Sanitize static attributes on bound offers so private/control/PII values never bypass checks.
+  const safeFixed = new Map<string, string>();
+  for (const [key, value] of fixed) {
+    if (isSafeBoundKey(key) && isSafeBoundValue(value)) {
+      safeFixed.set(key, value);
+    }
+  }
+
   const {
     requiredKeys = [],
     optionalKeys = [],
@@ -92,39 +150,56 @@ export function resolveOfferBinding(
     attributeBinding: binding,
     ...(configuratorFlowKey && { configuratorFlowKey }),
   };
-  if (binding.mode !== "inherit_from_cart")
-    return { ...metadata, customAttributes: attributes(fixed) };
+  if (binding.mode === "static") {
+    return { ...metadata, customAttributes: attributes(safeFixed) };
+  }
+  if (binding.mode === "requires_configuration") {
+    if (!configuratorFlowKey) return null;
+    return { ...metadata, customAttributes: attributes(safeFixed) };
+  }
+
+  // inherit_from_cart: fail closed if requiredKeys is empty or contains unsafe keys.
+  if (requiredKeys.length === 0 || requiredKeys.some((key) => !isSafeBoundKey(key))) {
+    return null;
+  }
+
   const triggers = sourceLines(lines, candidate, ruleset, triggerLineId);
   const sources =
     sourceStrategy === "primary_line"
       ? lines.slice(0, 1)
       : sourceStrategy === "any_matching_line"
-        ? lines
+        ? (triggers ?? lines)
         : (triggers ?? (sourceStrategy === "trigger_line" && lines.length !== 1 ? [] : lines));
-  const allowed = new Set([...requiredKeys, ...optionalKeys]);
+  const allowed = new Set([...requiredKeys, ...optionalKeys].filter(isSafeBoundKey));
   const complete = (values: Map<string, string>) =>
-    requiredKeys.every((key) => values.get(key)?.trim());
+    requiredKeys.every((key) => {
+      const value = values.get(key);
+      return value !== undefined && isSafeBoundValue(value);
+    });
+
   for (const line of sources) {
-    const values = new Map(fixed);
+    // Last-write-wins per cart line so trailing blank/unsafe values clear earlier values.
+    const lineAttrs = new Map<string, string>();
     for (const { key, value } of line.attributes ?? []) {
-      if (
-        allowed.has(key) &&
-        !values.has(key) &&
-        value.trim() &&
-        !/[<>\p{Cc}]/u.test(value) &&
-        !scanForSecretsOrPii(value).length
-      )
-        values.set(key, value);
+      lineAttrs.set(key, value);
     }
-    if (values.size > fixed.size && complete(values))
+    const values = new Map(safeFixed);
+    for (const [key, value] of lineAttrs) {
+      if (allowed.has(key) && !values.has(key) && isSafeBoundValue(value)) {
+        values.set(key, value);
+      }
+    }
+    if (values.size > safeFixed.size && complete(values)) {
       return { ...metadata, customAttributes: attributes(values) };
+    }
   }
+
   if (
-    complete(fixed) ||
-    (missingPolicy === "fallback_static" && fixed.size > 0) ||
+    complete(safeFixed) ||
     ((missingPolicy === "configure" || missingPolicy === "launch_configurator") &&
       configuratorFlowKey)
-  )
-    return { ...metadata, customAttributes: attributes(fixed) };
+  ) {
+    return { ...metadata, customAttributes: attributes(safeFixed) };
+  }
   return null;
 }

@@ -306,19 +306,24 @@ export const CheckoutBlockEventSchema = z
 
 export type CheckoutBlockEventRequest = z.output<typeof CheckoutBlockEventSchema>;
 
+// Free text permits normal line breaks/tabs (collapsed before metafield writes) while blocking
+// NUL, ANSI escapes, other C0/C1 controls, invisible format chars (Bidi/ZWSP), and LS/PS.
+const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+const hasUnsafeFreeText = (value: string) => CONTROL_CHARS_RE.test(value.replace(/[\r\n\t]/g, ""));
+
 const SurveyText = z
   .string()
   .trim()
   .min(1)
   .max(280)
-  .refine((value) => !value.includes("\0"))
+  .refine((value) => !hasUnsafeFreeText(value))
   .optional();
 const SurveyAttribution = z
   .string()
   .trim()
   .min(1)
   .max(255)
-  .refine((value) => !value.includes("\0"))
+  .refine((value) => !CONTROL_CHARS_RE.test(value))
   .optional();
 
 export const SurveyOrderSchema = z.strictObject({
@@ -349,17 +354,22 @@ export const SurveySubmitSchema = SurveyOrderSchema.extend({
   utmSource: SurveyAttribution,
   utmCampaign: SurveyAttribution,
   couponCode: SurveyAttribution,
-}).refine(
-  (req) =>
-    [
-      req.selectedOptionKey,
-      req.selectedOptionKeys,
-      req.npsScore,
-      req.freeText,
-      req.dateAnswer,
-    ].filter((value) => value !== undefined).length === 1,
-  "expected exactly one answer",
-);
+})
+  .refine(
+    (req) =>
+      [
+        req.selectedOptionKey,
+        req.selectedOptionKeys,
+        req.npsScore,
+        req.freeText,
+        req.dateAnswer,
+      ].filter((value) => value !== undefined).length === 1,
+    "expected exactly one answer",
+  )
+  .refine(
+    (req) => req.orderSubtotalCents === undefined || req.currencyCode !== undefined,
+    "currencyCode is required when orderSubtotalCents is provided",
+  );
 
 export type SurveySubmitRequest = z.output<typeof SurveySubmitSchema>;
 

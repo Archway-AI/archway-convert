@@ -110,6 +110,7 @@ interface StoredResponse {
   readonly metafield_namespace: string | null;
   readonly metafield_key: string | null;
   readonly selected_option_key: string;
+  readonly selected_option_keys: string[];
   readonly metafield_status: MetafieldStatus;
   readonly approval_request_id: string | null;
 }
@@ -152,10 +153,28 @@ function hasPhoneOrCardNumber(text: string): boolean {
   return false;
 }
 
-/** Free text is the customer's own words: keep it unless it carries an email, phone, card number, or secret. */
+const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+const hasUnsafeFreeText = (value: string) => CONTROL_CHARS_RE.test(value.replace(/[\r\n\t]/g, ""));
+
+/** Free text is the customer's own words: keep it unless it carries unsafe controls, an email, phone, card number, or secret. */
 function sanitizeOtherText(text: string | undefined): string | null {
   if (text === undefined) return null;
-  return scanForSecretsOrPii(text).length === 0 && !hasPhoneOrCardNumber(text) ? text : null;
+  return !hasUnsafeFreeText(text) &&
+    scanForSecretsOrPii(text).length === 0 &&
+    !hasPhoneOrCardNumber(text)
+    ? text
+    : null;
+}
+
+function matchingFollowUp(
+  questions: readonly FollowUp[] | null | undefined,
+  selectedKey: string | undefined,
+  selectedKeys: readonly string[] | undefined,
+): FollowUp | undefined {
+  if (!questions?.length) return undefined;
+  const keys = selectedKeys?.length ? selectedKeys : selectedKey ? [selectedKey] : [];
+  if (!keys.length) return undefined;
+  return questions.find((q) => keys.includes(q.parentOptionKey));
 }
 
 async function lockStoredResponse(
@@ -163,7 +182,7 @@ async function lockStoredResponse(
   req: SurveyOrder,
 ): Promise<StoredResponse | undefined> {
   const res = await client.query<StoredResponse>(
-    `select r.selected_option_key, r.metafield_status, r.approval_request_id,
+    `select r.selected_option_key, r.selected_option_keys, r.metafield_status, r.approval_request_id,
             r.follow_up_option_key, r.follow_up_text, r.follow_up_submitted_at,
             r.follow_up_metafield_status, r.follow_up_approval_request_id,
             q.follow_up_json, q.metafield_namespace, q.metafield_key
@@ -184,7 +203,11 @@ async function resubmission(
 ): Promise<Claim> {
   const followUp =
     stored.follow_up_submitted_at === null
-      ? stored.follow_up_json?.find((q) => q.parentOptionKey === stored.selected_option_key)
+      ? matchingFollowUp(
+          stored.follow_up_json,
+          stored.selected_option_key,
+          stored.selected_option_keys,
+        )
       : undefined;
   if (
     stored.metafield_status !== "failed" ||
@@ -218,6 +241,7 @@ async function resubmission(
 interface SurveyQuestion {
   survey_id: string;
   question_type: NonNullable<ProfileSurvey["questionType"]>;
+  max_selections: number | null;
   follow_up_json: FollowUp[];
   options_json: Array<{ key: string }>;
   allow_other: boolean;
@@ -243,7 +267,10 @@ function answerKey(survey: SurveyQuestion, req: SurveySubmitRequest): string | u
     case "single_choice":
       return req.selectedOptionKey;
     case "multi_response":
-      return req.selectedOptionKeys ? "multi_response" : undefined;
+      return req.selectedOptionKeys &&
+        (survey.max_selections === null || req.selectedOptionKeys.length <= survey.max_selections)
+        ? "multi_response"
+        : undefined;
     case "nps":
       return req.npsScore !== undefined ? "nps" : undefined;
     case "open_ended":
@@ -269,7 +296,7 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     }
 
     const surveyRes = await client.query<SurveyQuestion>(
-      `select survey_id::text, question_type, follow_up_json, options_json, allow_other, metafield_namespace, metafield_key
+      `select survey_id::text, question_type, max_selections, follow_up_json, options_json, allow_other, metafield_namespace, metafield_key
        from convert.survey_questions where tenant_id = $1 and key = $2 and enabled`,
       [req.tenantId, req.surveyKey],
     );
@@ -318,7 +345,11 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     return {
       kind: "write",
       alreadySubmitted: false,
-      followUp: survey.follow_up_json.find((q) => q.parentOptionKey === req.selectedOptionKey),
+      followUp: matchingFollowUp(
+        survey.follow_up_json,
+        req.selectedOptionKey,
+        req.selectedOptionKeys,
+      ),
       target: {
         namespace: survey.metafield_namespace,
         key: survey.metafield_key,
@@ -387,7 +418,10 @@ type ClarificationClaim =
 
 function singleLineMetafieldValue(raw: string | null): string | null {
   if (raw === null) return null;
-  const collapsed = raw.replace(/[\r\n]+/g, " ").trim();
+  const collapsed = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")
+    .trim();
   return collapsed.length > 0 ? collapsed : null;
 }
 
@@ -399,8 +433,10 @@ async function claimClarification(
     if (!(await isActive(client, req.tenantId))) return { kind: "tenant_inactive" };
     const stored = await lockStoredResponse(client, req);
     if (!stored) return { kind: "no_parent_response" };
-    const question = stored.follow_up_json?.find(
-      (q) => q.parentOptionKey === stored.selected_option_key,
+    const question = matchingFollowUp(
+      stored.follow_up_json,
+      stored.selected_option_key,
+      stored.selected_option_keys,
     );
     if (stored.follow_up_submitted_at !== null) {
       if (

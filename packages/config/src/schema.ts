@@ -16,10 +16,23 @@ const ISO_COUNTRY_RE = /^[A-Z]{2}$/;
 const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
 const SECRET_SLOT_REF_RE = /^(?:doppler|vault|kms|aws-sm|gcp-sm|env|slot):[A-Za-z0-9._:/-]+$/;
 
+const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+const BINDING_KEY_UNSAFE_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
+
 export const LineAttributeSchema = z
   .object({
-    key: z.string().min(1).max(128),
-    value: z.string().max(512),
+    key: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine((v) => !CONTROL_CHARS_RE.test(v), "Attribute keys cannot contain control characters"),
+    value: z
+      .string()
+      .max(512)
+      .refine(
+        (v) => !CONTROL_CHARS_RE.test(v),
+        "Attribute values cannot contain control characters",
+      ),
   })
   .strict();
 
@@ -204,23 +217,57 @@ const FlowKey = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/);
 const AttributeKeys = z
   .array(
     LineAttributeSchema.shape.key.refine(
-      (key) => key.trim() !== "" && !FORBIDDEN_KEY_PATTERN.test(key),
-      "Attribute binding keys must be nonblank and cannot reference secrets",
+      (key) =>
+        key.trim() !== "" &&
+        !key.startsWith("_") &&
+        !BINDING_KEY_UNSAFE_RE.test(key) &&
+        !FORBIDDEN_KEY_PATTERN.test(key),
+      "Attribute binding keys must be public, nonblank, safe text and cannot reference secrets",
     ),
   )
   .max(128);
 
-export const AttributeBindingSchema = z.strictObject({
-  mode: z.enum(["static", "inherit_from_cart", "requires_configuration"]),
-  requiredKeys: AttributeKeys.optional(),
-  optionalKeys: AttributeKeys.optional(),
-  sourceStrategy: z.enum(["trigger_line", "primary_line", "any_matching_line"]).optional(),
-  missingPolicy: z
-    .enum(["hide", "launch_configurator", "fallback_static", "configure", "error"])
-    .optional(),
-  configuratorFlowKey: FlowKey.optional(),
-  presetKey: FlowKey.optional(),
-});
+export const AttributeBindingSchema = z
+  .strictObject({
+    mode: z.enum(["static", "inherit_from_cart", "requires_configuration"]),
+    requiredKeys: AttributeKeys.optional(),
+    optionalKeys: AttributeKeys.optional(),
+    sourceStrategy: z.enum(["trigger_line", "primary_line", "any_matching_line"]).optional(),
+    missingPolicy: z
+      .enum(["hide", "launch_configurator", "fallback_static", "configure", "error"])
+      .optional(),
+    configuratorFlowKey: FlowKey.optional(),
+    presetKey: FlowKey.optional(),
+  })
+  .superRefine((binding, ctx) => {
+    if (
+      binding.mode === "inherit_from_cart" &&
+      (!binding.requiredKeys || binding.requiredKeys.length === 0)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["requiredKeys"],
+        message: "inherit_from_cart requires at least one requiredKey",
+      });
+    }
+    if (binding.mode === "requires_configuration" && !binding.configuratorFlowKey) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["configuratorFlowKey"],
+        message: "requires_configuration requires configuratorFlowKey",
+      });
+    }
+    if (
+      (binding.missingPolicy === "configure" || binding.missingPolicy === "launch_configurator") &&
+      !binding.configuratorFlowKey
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["configuratorFlowKey"],
+        message: "configure/launch_configurator missingPolicy requires configuratorFlowKey",
+      });
+    }
+  });
 
 export const FlowBindingsSchema = z.record(
   z
@@ -659,6 +706,7 @@ export const SurveySchema = z
     targetProductIds: z.array(z.string().min(1).max(256)).max(200).optional(),
     targetCountries: z.array(z.string().regex(ISO_COUNTRY_RE)).max(250).optional(),
     options: z.array(SurveyOptionSchema).max(20).default([]),
+    maxSelections: z.number().int().min(1).max(20).optional(),
     excludeOrderTags: z.array(z.string().min(1).max(64)).max(50).optional(),
     followUpQuestions: z.array(FollowUpQuestionSchema).max(20).optional(),
     randomizeOptions: z.boolean().default(true),
@@ -679,6 +727,13 @@ export const SurveySchema = z
         message: "Choice surveys require at least two options",
       });
     }
+    if (survey.maxSelections !== undefined && type !== "multi_response") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["maxSelections"],
+        message: "maxSelections is only valid for multi_response surveys",
+      });
+    }
     const seenOptions = new Set<string>();
     for (let i = 0; i < survey.options.length; i++) {
       const optKey = survey.options[i]!.key;
@@ -692,7 +747,8 @@ export const SurveySchema = z
       seenOptions.add(optKey);
     }
 
-    if (survey.allowOther) seenOptions.add("other");
+    if ((type === "single_choice" || type === "multi_response") && survey.allowOther)
+      seenOptions.add("other");
     const seenParents = new Set<string>();
     survey.followUpQuestions?.forEach((followUp, i) => {
       const { parentOptionKey, options, allowFreeText, metafieldKey } = followUp;

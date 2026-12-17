@@ -196,6 +196,7 @@ export async function readCurrentStateInTx(
     question_type: NonNullable<ProfileSurvey["questionType"]>;
     target_product_ids: string[];
     target_countries: string[];
+    max_selections: number | null;
     options_json: Array<{ key: string; label: string }>;
     follow_up_json: NonNullable<ProfileSurvey["followUpQuestions"]>;
     exclude_order_tags: string[];
@@ -207,7 +208,7 @@ export async function readCurrentStateInTx(
     metafield_key: string;
     enabled: boolean;
   }>(
-    `select key, slot, prompt, question_type, target_product_ids, target_countries,
+    `select key, slot, prompt, question_type, target_product_ids, target_countries, max_selections,
             options_json, follow_up_json, exclude_order_tags, randomize_options, allow_other, other_label,
             skip_returning_customers, metafield_namespace, metafield_key, enabled
      from convert.survey_questions
@@ -283,6 +284,7 @@ export async function readCurrentStateInTx(
     questionType: row.question_type,
     targetProductIds: row.target_product_ids,
     targetCountries: row.target_countries,
+    ...(row.max_selections !== null ? { maxSelections: row.max_selections } : {}),
     options: row.options_json,
     ...(row.follow_up_json.length ? { followUpQuestions: row.follow_up_json } : {}),
     ...(row.exclude_order_tags.length ? { excludeOrderTags: row.exclude_order_tags } : {}),
@@ -492,15 +494,16 @@ async function reconcileTenantProfileInTx(
       `insert into convert.survey_questions
         (tenant_id, key, slot, prompt, options_json, randomize_options, allow_other, other_label,
          skip_returning_customers, metafield_namespace, metafield_key, enabled, follow_up_json, exclude_order_tags,
-         question_type, target_product_ids, target_countries)
+         question_type, target_product_ids, target_countries, max_selections)
        values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::text[],
-               $15, $16::text[], $17::text[])
+               $15, $16::text[], $17::text[], $18)
        on conflict (tenant_id, key) do update set
          slot = excluded.slot,
          prompt = excluded.prompt,
          question_type = excluded.question_type,
          target_product_ids = excluded.target_product_ids,
          target_countries = excluded.target_countries,
+         max_selections = excluded.max_selections,
          options_json = excluded.options_json,
          follow_up_json = excluded.follow_up_json,
          exclude_order_tags = excluded.exclude_order_tags,
@@ -530,6 +533,7 @@ async function reconcileTenantProfileInTx(
         survey.questionType ?? "single_choice",
         survey.targetProductIds ?? [],
         survey.targetCountries ?? [],
+        survey.maxSelections ?? null,
       ],
     );
   }

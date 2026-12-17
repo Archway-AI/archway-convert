@@ -104,9 +104,41 @@ describe("Shopify post-purchase tokens", () => {
       { variantId: "gid://shopify/Product/123" },
       { variantId: "0" },
       { variantId: "9007199254740992" },
+      {
+        attributeBinding: { mode: "requires_configuration" as const, configuratorFlowKey: "flow" },
+      },
+      {
+        attributeBinding: { mode: "inherit_from_cart" as const, requiredKeys: ["design"] },
+        customAttributes: [],
+      },
     ])
       expect(() =>
         signShopifyChangesetJwt({ ...params, offer: { ...params.offer, ...patch } }),
       ).toThrow(ShopifyTokenError);
+  });
+  it("persists signed customAttributes via set_metafield alongside add_variant for bound offers", () => {
+    const bound = signShopifyChangesetJwt({
+      ...params,
+      offer: {
+        ...params.offer,
+        attributeBinding: { mode: "inherit_from_cart", requiredKeys: ["design"] },
+        customAttributes: [{ key: "design", value: "stripe" }],
+      },
+    });
+    expect(bound.changeset.changes).toEqual([
+      {
+        type: "add_variant",
+        variantID: 123,
+        quantity: 1,
+        discount: { value: 15, valueType: "percentage", title: params.title },
+      },
+      {
+        type: "set_metafield",
+        namespace: "archway_convert",
+        key: "post_purchase_attrs_first",
+        value: JSON.stringify([{ key: "design", value: "stripe" }]),
+        valueType: "json_string",
+      },
+    ]);
   });
 });

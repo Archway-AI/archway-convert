@@ -218,22 +218,27 @@ export default async function Dashboard() {
                       {decision && (
                         <>
                           <div>{formatWinProbability(decision.bayesianWinProbability)}</div>
-                          <Badge tone={ready ? "ok" : "warn"}>
-                            {ready ? "Ready" : "Guardrails pending"}
-                          </Badge>
-                          {!ready &&
-                            decision.guardrailReasons.map((reason) => (
-                              <div key={reason} className="muted">
-                                {reason.replaceAll("_", " ")}
-                              </div>
-                            ))}
-                          {ready && ["running", "paused"].includes(experiment.status) && (
-                            <PromoteWinner
-                              experimentKey={experiment.key}
-                              winnerVariantKey={treatment.variantKey}
-                            />
+                          {experiment.status === "concluded" ? (
+                            <div>Concluded</div>
+                          ) : (
+                            <>
+                              <Badge tone={ready ? "ok" : "warn"}>
+                                {ready ? "Ready" : "Guardrails pending"}
+                              </Badge>
+                              {!ready &&
+                                decision.guardrailReasons.map((reason) => (
+                                  <div key={reason} className="muted">
+                                    {reason.replaceAll("_", " ")}
+                                  </div>
+                                ))}
+                              {ready && ["running", "paused"].includes(experiment.status) && (
+                                <PromoteWinner
+                                  experimentKey={experiment.key}
+                                  winnerVariantKey={treatment.variantKey}
+                                />
+                              )}
+                            </>
                           )}
-                          {experiment.status === "concluded" && <div>Concluded</div>}
                         </>
                       )}
                     </td>

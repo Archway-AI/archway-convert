@@ -70,7 +70,8 @@ async function surveySummary(client: DbClient, { tenantId, days }: WindowQuery) 
      ), options as (
        select survey_key,option_key as key,count(*)::int as count,
               count(follow_up_submitted_at)::int as "clarificationsCount",
-              case when count(distinct coalesce(currency_code,'')) filter (where attributed_revenue_cents>0) > 1
+              case when bool_or(currency_code is null) filter (where attributed_revenue_cents>0)
+                     or count(distinct currency_code) filter (where attributed_revenue_cents>0) > 1
                      or sum(attributed_revenue_cents)>9007199254740991 then null
                    else coalesce(sum(attributed_revenue_cents),0) end as "attributedRevenueCents"
        from responses cross join lateral unnest(
@@ -162,6 +163,7 @@ interface Counts {
   orders: number;
   revenue: number;
   squares: number;
+  mixed_currency: boolean;
 }
 
 async function overviewData(client: DbClient, { tenantId, days }: WindowQuery) {
@@ -182,11 +184,13 @@ async function overviewData(client: DbClient, { tenantId, days }: WindowQuery) {
     `select key,name,surface,status,variants_json,guardrails_json from convert.experiments where tenant_id=$1 order by key`,
     [tenantId],
   );
-  // Keep conversion & SRM across all exposures; restrict monetary moments to one currency.
+  // Keep conversion & SRM across all exposures; restrict monetary moments to one currency
+  // and flag mixed-currency arms so foreign-currency orders never dilute AOV silently.
   const { rows: counts } = await client.query<Counts>(
     `select experiment_key,variant_key,count(*)::int as exposures,count(converted_at)::int as orders,
      coalesce(sum(attributed_revenue_cents) filter(where converted_at is not null and (currency_code=$3 or currency_code is null)),0)::float8 as revenue,
-     coalesce(sum(attributed_revenue_cents::numeric * attributed_revenue_cents) filter(where converted_at is not null and (currency_code=$3 or currency_code is null)),0)::float8 as squares
+     coalesce(sum(attributed_revenue_cents::numeric * attributed_revenue_cents) filter(where converted_at is not null and (currency_code=$3 or currency_code is null)),0)::float8 as squares,
+     coalesce(bool_or(currency_code is not null and currency_code<>$3) filter(where converted_at is not null),false) as mixed_currency
      from convert.experiment_exposures where tenant_id=$1 and exposed_at>=now()-make_interval(days=>$2)
      group by experiment_key,variant_key`,
     [tenantId, days, totals!.currencyCode],
@@ -205,6 +209,8 @@ function overview(
   const experiments = data.experiments.flatMap((e) => {
     const arm = ({ variantKey, weight }: ExperimentVariant): LiftArm => {
       const row = countsByKey.get(`${e.key}\0${variantKey}`);
+      const rawRevenue = row?.revenue ?? 0;
+      const safeRevenue = Number.isSafeInteger(rawRevenue) && rawRevenue >= 0 ? rawRevenue : 0;
       const squares = row?.squares;
       return {
         variantKey,
@@ -212,16 +218,25 @@ function overview(
         exposures: row?.exposures ?? 0,
         orders: row?.orders ?? 0,
         accepts: 0,
-        revenueCents: row?.revenue ?? 0,
+        revenueCents: safeRevenue,
         // Guard against > 2^53-1 squared revenue overflow; omitting gracefully yields aovLiftPValue: null.
-        ...(squares !== undefined && Number.isSafeInteger(squares)
+        ...(safeRevenue === rawRevenue && squares !== undefined && Number.isSafeInteger(squares)
           ? { sumSquaredRevenueCents: squares }
           : {}),
       };
     };
     return evaluateExperiment(kernel, e, arm).map(
       ({ control, treatment, result, metrics, decision }) => {
-        if (control.exposures) incremental += metrics.rpsLiftCents * treatment.exposures;
+        const controlRow = countsByKey.get(`${e.key}\0${control.variantKey}`);
+        const treatmentRow = countsByKey.get(`${e.key}\0${treatment.variantKey}`);
+        const monetaryClean =
+          !controlRow?.mixed_currency &&
+          !treatmentRow?.mixed_currency &&
+          Number.isSafeInteger(controlRow?.revenue ?? 0) &&
+          Number.isSafeInteger(treatmentRow?.revenue ?? 0);
+        if (control.exposures && monetaryClean) {
+          incremental += metrics.rpsLiftCents * treatment.exposures;
+        }
         const significant = metrics.isStatisticallySignificant;
         const statusLabel = result.srmDetected
           ? "Sample ratio mismatch"
@@ -250,8 +265,11 @@ function overview(
 
           significant,
           statusLabel,
-          aovLiftCents: control.orders > 0 && treatment.orders > 0 ? metrics.aovLiftCents : null,
-          aovPValue: metrics.aovLiftPValue,
+          aovLiftCents:
+            monetaryClean && control.orders > 0 && treatment.orders > 0
+              ? metrics.aovLiftCents
+              : null,
+          aovPValue: monetaryClean ? metrics.aovLiftPValue : null,
         };
       },
     );
@@ -278,6 +296,14 @@ export function analyticsRoutes(pool: pg.Pool) {
     }
     return kernel;
   }
+  function resetIfPoisoned(error: unknown) {
+    if (
+      error instanceof Error &&
+      (error.name === "RuntimeError" || /poisoned|unreachable|RuntimeError/i.test(error.message))
+    ) {
+      kernel = undefined;
+    }
+  }
   app.post("/analytics/sample-size", async (c) => {
     const parsed = SampleSizeSchema.safeParse(await c.req.json<unknown>().catch(() => null));
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
@@ -287,9 +313,11 @@ export function analyticsRoutes(pool: pg.Pool) {
     try {
       return c.json(computeSampleSizeWasm(wasm, parsed.data.input));
     } catch (error) {
+      resetIfPoisoned(error);
       if (
         error instanceof Error &&
-        error.message.includes("Sample size exceeds safe integer range")
+        (error.message.includes("Sample size exceeds safe integer range") ||
+          error.message.includes("Invalid sample size parameters"))
       )
         return c.json({ error: "invalid_request" }, 400);
       throw error;
@@ -319,7 +347,12 @@ export function analyticsRoutes(pool: pg.Pool) {
   app.get(
     "/analytics/overview",
     read(overviewData, async (query, data) => {
-      return overview(await getKernel(), query, data);
+      try {
+        return overview(await getKernel(), query, data);
+      } catch (error) {
+        resetIfPoisoned(error);
+        throw error;
+      }
     }),
   );
   return app;

@@ -40,6 +40,36 @@ it("scopes both writes and planning to the admin tenant", async () => {
   expect(
     (await post(sample, { baselineRate: 0.1, mdeRelative: 0.2, mdeAbsolute: 0.02 })).status,
   ).toBe(400);
+  expect((await post(sample, { baselineRate: 0.1, mdeRelative: 0.2, power: 0.5 })).status).toBe(
+    400,
+  );
+  expect(
+    (
+      await post(sample, {
+        baselineRate: 0.1,
+        mdeAbsolute: 0.02,
+        controlWeight: 25,
+        treatmentWeight: 75,
+      })
+    ).status,
+  ).toBe(200);
+});
+it("blocks promotion when guardrails are omitted (safe defaults apply) and enforces expectedVersion", async () => {
+  const profile = makeSampleProfile();
+  const initial = await applyProfile(h.db.pool, tenantId, profile, { actor: "setup", force: true });
+  await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+    await client.query(
+      `insert into convert.experiment_exposures(tenant_id,experiment_key,variant_key,subject_token_hash,slot,converted_at)
+       values ($1,'exp_ty_monetize','control','c1','thank_you_after_details',now()),
+              ($1,'exp_ty_monetize','upsell_v1','t1','thank_you_after_details',null)`,
+      [tenantId],
+    );
+  });
+  expect((await post(promotion, winner)).status).toBe(409);
+  expect(
+    (await post(promotion, { ...winner, expectedVersion: initial.version + 99, force: true }))
+      .status,
+  ).toBe(409);
 });
 it.each([true, false])(
   "checks live probability and concludes exactly once (force %s)",
@@ -52,7 +82,11 @@ it.each([true, false])(
         ...profile,
         experiments: profile.experiments.map((e) => ({
           ...e,
-          guardrails: { minWinProbability: force ? 1 : 0.9 },
+          guardrails: {
+            minExposuresPerArm: 1,
+            minConversionsPerArm: 0,
+            minWinProbability: force ? 1 : 0.9,
+          },
         })),
       },
       { actor: "setup", force: true },

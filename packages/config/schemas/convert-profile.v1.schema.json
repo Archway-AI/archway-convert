@@ -3507,6 +3507,11 @@
               "additionalProperties": false
             }
           },
+          "maxSelections": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
           "excludeOrderTags": {
             "maxItems": 50,
             "type": "array",

@@ -8,7 +8,9 @@ export function PromoteWinner({
   experimentKey: string;
   winnerVariantKey: string;
 }) {
-  const [state, setState] = useState<"idle" | "pending" | "failed" | "conflict">("idle");
+  const [state, setState] = useState<"idle" | "confirm" | "pending" | "failed" | "conflict">(
+    "idle",
+  );
   async function promote() {
     setState("pending");
     try {
@@ -28,14 +30,29 @@ export function PromoteWinner({
   }
   return (
     <div>
-      <button
-        type="button"
-        disabled={state === "pending" || state === "conflict"}
-        onClick={promote}
-        aria-label={`Promote winner ${winnerVariantKey} for ${experimentKey}`}
-      >
-        {state === "pending" ? "Promoting…" : "Promote winner"}
-      </button>
+      {state === "confirm" ? (
+        <div>
+          <button
+            type="button"
+            onClick={promote}
+            aria-label={`Confirm promote winner ${winnerVariantKey} for ${experimentKey}`}
+          >
+            Confirm promote
+          </button>{" "}
+          <button type="button" onClick={() => setState("idle")}>
+            Cancel
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          disabled={state === "pending" || state === "conflict"}
+          onClick={() => setState("confirm")}
+          aria-label={`Promote winner ${winnerVariantKey} for ${experimentKey}`}
+        >
+          {state === "pending" ? "Promoting…" : "Promote winner"}
+        </button>
+      )}
       {state === "failed" && <p role="alert">Promotion failed. Try again.</p>}
       {state === "conflict" && <p role="alert">The experiment changed. Refresh to review it.</p>}
     </div>

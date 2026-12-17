@@ -27,7 +27,7 @@ export interface LandingPageRequest {
 }
 
 function assignPageExperiment(
-  profile: ConvertProfile,
+  profile: Pick<ConvertProfile, "experiments" | "blocks">,
   key: string | undefined,
   identity: LandingPageRequest["identity"],
 ): BucketAssignment | undefined {

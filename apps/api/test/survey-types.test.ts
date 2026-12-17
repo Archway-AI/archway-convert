@@ -43,10 +43,41 @@ it("rejects mismatched types, out-of-domain answers and malformed telemetry", as
     ["rating", { npsScore: 8, submitDeltaMs: 2 ** 31 }],
     ["rating", { npsScore: 8, responsePosition: -1 }],
     ["comment", { freeText: " " }],
+    ["comment", { freeText: "bad\u001b[31m" }],
+    ["channels", { selectedOptionKeys: ["a"], orderSubtotalCents: 100 }],
     ["delivery", { dateAnswer: "2025-02-29" }],
     ["delivery", { dateAnswer: "0000-01-01" }],
   ];
   for (const [key, answer] of cases) expect((await submit(key, "999", answer)).status).toBe(400);
+});
+
+it("enforces maxSelections and matches follow-up questions on multi_response surveys", async () => {
+  await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+    await client.query(
+      `insert into convert.survey_questions
+        (tenant_id,key,prompt,question_type,max_selections,options_json,allow_other,follow_up_json)
+       values ($1,'multi_fu','Pick up to 2','multi_response',2,
+         '[{"key":"a","label":"A"},{"key":"b","label":"B"},{"key":"c","label":"C"}]',false,
+         '[{"parentOptionKey":"b","prompt":"Why B?","allowFreeText":true}]'::jsonb)`,
+      [tenantId],
+    );
+  });
+  expect((await submit("multi_fu", "701", { selectedOptionKeys: ["a", "b", "c"] })).status).toBe(
+    400,
+  );
+  const res = await submit("multi_fu", "702", { selectedOptionKeys: ["a", "b"] });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({
+    status: "recorded",
+    followUp: { parentOptionKey: "b", prompt: "Why B?" },
+  });
+  const clarify = await h.signedPost("/v1/surveys/clarify", {
+    tenantId,
+    surveyKey: "multi_fu",
+    orderId: "702",
+    freeText: "Great fit",
+  });
+  expect(clarify.status).toBe(200);
 });
 
 it("counts one respondent per order, retaining full attribution per selected option", async () => {

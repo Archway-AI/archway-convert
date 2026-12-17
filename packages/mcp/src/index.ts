@@ -300,8 +300,19 @@ export function createConvertMcpServer({
     convert_sample_size: tool(
       "Plan exposure counts using exactly one relative or absolute minimum detectable effect.",
       SampleSizeSchema,
-      async ({ input }) =>
-        computeSampleSizeWasm(await loadConvertKernelWasm(undefined, "wasm"), input),
+      async ({ input }) => {
+        try {
+          return computeSampleSizeWasm(await loadConvertKernelWasm(undefined, "wasm"), input);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            (error.message.includes("Sample size exceeds safe integer range") ||
+              error.message.includes("Invalid sample size parameters"))
+          )
+            throw invalid();
+          throw error;
+        }
+      },
     ),
     convert_promote_winner_plan: tool(
       "Check 30-day promotion guardrails, Bayesian win probability and sample ratio mismatch without writing.",
@@ -335,21 +346,33 @@ export function createConvertMcpServer({
               tenantId,
             ]);
             if (!found.rowCount) throw new TenantNotFoundError(tenantId);
-            const { rows } = await client.query<{ optionKey: string; count: string }>(
-              `select selected_option_key as "optionKey", count(*) as count
+            const {
+              rows: [totals],
+            } = await client.query<{ total: number }>(
+              `select count(*)::int as total
                  from convert.survey_responses
-                where tenant_id = $1 and survey_key = $2
-                group by selected_option_key
-                order by selected_option_key`,
+                where tenant_id = $1 and survey_key = $2`,
               [tenantId, surveyKey],
             );
-            const total = rows.reduce((sum, row) => sum + Number(row.count), 0);
+            const { rows } = await client.query<{ optionKey: string; count: string }>(
+              `select option_key as "optionKey", count(*) as count
+                 from convert.survey_responses
+                 cross join lateral unnest(
+                   case when cardinality(selected_option_keys) > 0 then selected_option_keys
+                        else array[selected_option_key] end
+                 ) as selected(option_key)
+                where tenant_id = $1 and survey_key = $2
+                group by option_key
+                order by option_key`,
+              [tenantId, surveyKey],
+            );
+            const total = totals?.total ?? 0;
             return {
               total,
               options: rows.map((row) => ({
                 optionKey: key.parse(row.optionKey),
                 count: Number(row.count),
-                percentage: Math.round((Number(row.count) / total) * 1000) / 10,
+                percentage: total > 0 ? Math.round((Number(row.count) / total) * 1000) / 10 : 0,
               })),
             };
           },

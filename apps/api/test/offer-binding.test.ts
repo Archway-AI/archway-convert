@@ -16,7 +16,7 @@ const binding = {
   sourceStrategy: "trigger_line",
   missingPolicy: "hide",
   configuratorFlowKey: "customize",
-};
+} as const;
 const design = { key: "design", value: "stripe" };
 const finish = { key: "finish", value: "matte" };
 const tone = { key: "tone", value: "warm" };
@@ -182,4 +182,33 @@ it("signs the inherited values and rejects tampering before a changeset is issue
     h.signedPost("/v1/post-purchase/sign-changeset", { ...purchase, offer: input });
   expect((await sign(offer)).status).toBe(200);
   expect((await sign({ ...offer, customAttributes: [] })).status).toBe(403);
+});
+
+it("fails closed on empty requiredKeys, private keys, phone PII, and unrelated fallback_static", async () => {
+  const { resolveOfferBinding } = await import("../src/offer-binding.ts");
+  expect(
+    resolveOfferBinding(lines, undefined, {
+      attributeBinding: { mode: "inherit_from_cart", requiredKeys: [] },
+    }),
+  ).toBeNull();
+  expect(
+    resolveOfferBinding(lines, undefined, {
+      attributeBinding: { mode: "requires_configuration" },
+    }),
+  ).toBeNull();
+  expect(
+    resolveOfferBinding([], undefined, {
+      attributeBinding: {
+        mode: "inherit_from_cart",
+        requiredKeys: ["design"],
+        missingPolicy: "fallback_static",
+      },
+      customAttributes: [{ key: "campaign", value: "spring" }],
+    }),
+  ).toBeNull();
+  expect(
+    resolveOfferBinding([line(1, [{ key: "design", value: "555-555-0100" }, finish])], undefined, {
+      attributeBinding: binding,
+    }),
+  ).toBeNull();
 });

@@ -133,6 +133,8 @@ const PromoteSchema = z.strictObject({
   tenantId: TenantIdSchema,
   experimentKey: KeySchema,
   winnerVariantKey: KeySchema,
+  expectedVersion: z.number().int().min(0).optional(),
+  expectedDigest: z.string().min(1).optional(),
   force: z.boolean().default(false),
 });
 
@@ -141,7 +143,8 @@ export function experimentRoutes(pool: pg.Pool) {
   app.post("/promote-winner", async (c) => {
     const body = await readBody(c, PromoteSchema);
     if (!body.ok) return body.response;
-    const { tenantId, experimentKey, winnerVariantKey, force } = body.value;
+    const { tenantId, experimentKey, winnerVariantKey, expectedVersion, expectedDigest, force } =
+      body.value;
     const actor = c.var.admin.actor.trim();
     if (
       !actor ||
@@ -158,14 +161,37 @@ export function experimentRoutes(pool: pg.Pool) {
           [tenantId],
         );
         if (!locked.rowCount) throw new TenantNotFoundError(tenantId);
+        if (expectedVersion !== undefined || expectedDigest !== undefined) {
+          const before = await readCurrentStateInTx(client, tenantId, false);
+          if (
+            (expectedVersion !== undefined && before.tenant.config_version !== expectedVersion) ||
+            (expectedDigest !== undefined && before.digest !== expectedDigest)
+          ) {
+            throw new ConfigConflictError({
+              message: "Experiment promotion conflicted with a concurrent profile update",
+              ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+              actualVersion: before.tenant.config_version,
+              ...(expectedDigest !== undefined ? { expectedDigest } : {}),
+              actualDigest: before.digest,
+            });
+          }
+        }
         const plan = await promotionPlan(client, kernel, tenantId, experimentKey);
         if (!plan) return c.json({ error: "experiment_not_found" }, 404);
         if (plan.status !== "running" && plan.status !== "paused")
           return c.json({ error: "inactive_experiment" }, 409);
         const decision = plan.treatments.find((t) => t.treatmentVariantKey === winnerVariantKey);
-        if (!decision) return c.json({ error: "invalid_winner" }, 400);
-        if (!force && decision.guardrailsPassed !== true)
-          return c.json({ error: "guardrails_pending", ...decision }, 409);
+        const isControl =
+          !decision && plan.treatments.some((t) => t.controlVariantKey === winnerVariantKey);
+        if (!decision && !isControl) return c.json({ error: "invalid_winner" }, 400);
+        if (!force && (!decision || decision.guardrailsPassed !== true))
+          return c.json(
+            {
+              error: "guardrails_pending",
+              ...(decision ?? { controlVariantKey: winnerVariantKey, guardrailsPassed: false }),
+            },
+            409,
+          );
         await client.query(
           `update convert.experiments set status='concluded',winner_variant_key=$3,ended_at=now(),updated_at=now()
           where tenant_id=$1 and key=$2`,
@@ -192,7 +218,7 @@ export function experimentRoutes(pool: pg.Pool) {
               winnerVariantKey,
               force,
               days: plan.days,
-              ...decision,
+              ...(decision ?? { controlVariantKey: winnerVariantKey }),
             }),
           ],
         );
