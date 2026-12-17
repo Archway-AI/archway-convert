@@ -37,10 +37,6 @@ const STATIC_ADMIN_KEYS = [
   "CONVERT_ADMIN_TOKENS_JSON",
 ] as const;
 
-/**
- * Console OIDC governs admin auth only when `CONSOLE_OIDC_ENABLED=true`. Static tokens are then not required, and
- * configuring them alongside is refused so a denied Console token can never be retried as a static credential.
- */
 function parseAdminSession(env: Record<string, string | undefined>): AdminSessionResolver {
   const mode = consoleOidcMode(env);
   if (mode === "off") return parseAdmins(env);
@@ -49,7 +45,6 @@ function parseAdminSession(env: Record<string, string | undefined>): AdminSessio
     throw new Error("CONSOLE_OIDC_ENABLED=true cannot be combined with static admin tokens");
   }
   const config = validateConsoleOidcConfig(env);
-  // The validator's result carries no input, so nothing configured can leak through this message.
   if (!config.ok) throw new Error("Invalid CONSOLE_OIDC configuration");
   return createConsoleOidcResolver(config.config);
 }
@@ -69,7 +64,6 @@ function parseAdmins(env: Record<string, string | undefined>) {
     try {
       input = JSON.parse(json);
     } catch {
-      // JSON.parse errors can include a fragment of the input.
       throw new Error("Invalid CONVERT_ADMIN_TOKENS_JSON");
     }
   } else {
@@ -188,7 +182,6 @@ function parsePreviousStorefrontSecrets(
 export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   const result = environment.safeParse(env);
   if (!result.success) {
-    // Only include names from the fixed schema, never input or validator messages.
     const keys = new Set(result.error.issues.map((issue) => issue.path[0]));
     throw new Error(`Invalid runtime configuration: ${[...keys].join(", ")}`);
   }

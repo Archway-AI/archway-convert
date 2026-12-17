@@ -7,7 +7,6 @@ import { createSignedStorefrontSessionResolver } from "../storefront-auth.ts";
 import { serveApi } from "../server.ts";
 import { parseRuntimeEnv, type RuntimeConfig } from "./env.ts";
 
-// Inbound signing credentials confer no outbound host grants.
 const unboundHost: ConvertHostPort = {
   async writeOrderMetafield() {
     return { status: "failed", reason: "no_token" };

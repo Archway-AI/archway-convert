@@ -61,6 +61,9 @@ const FAIL_OPEN_COMPONENTS: readonly FailOpenComponent[] = [
   "event_sink",
   "wasm_kernel",
 ];
+function isFailOpenComponent(value: string): value is FailOpenComponent {
+  return FAIL_OPEN_COMPONENTS.some((component) => component === value);
+}
 const ID_SEGMENT_RE = /^(?:[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,}|\d+)$/i;
 const ROUTE_RE = /^[A-Za-z0-9/_:*.-]+$/;
 const TOKEN_RE = /^[a-z0-9_]{1,48}$/;
@@ -86,7 +89,6 @@ function statusClass(status: number): string {
   return hundreds >= 1 && hundreds <= 5 ? `${hundreds}xx` : OTHER_LABEL;
 }
 
-/** Fixed-size ring of the most recent samples: a sliding window with O(1) writes and O(1) memory. */
 class Reservoir {
   readonly #samples: Float64Array;
   #next = 0;
@@ -102,7 +104,6 @@ class Reservoir {
     if (this.#filled < this.#samples.length) this.#filled += 1;
   }
 
-  /** Nearest-rank percentiles for each requested fraction in 0..1. */
   percentiles(fractions: readonly number[]): number[] {
     if (this.#filled === 0) return fractions.map(() => 0);
     const sorted = this.#samples.slice(0, this.#filled).toSorted();
@@ -237,9 +238,9 @@ export class ConvertTelemetry {
       routes,
       failOpenCounters: [...this.#failOpen.entries()]
         .toSorted(([a], [b]) => a.localeCompare(b))
-        .map(([key, count]) => {
-          const [component, reason] = key.split("|") as [FailOpenComponent, string];
-          return { component, reason, count };
+        .flatMap(([key, count]) => {
+          const [component = "", reason = ""] = key.split("|");
+          return isFailOpenComponent(component) ? [{ component, reason, count }] : [];
         }),
       cacheStats: [...this.#caches.entries()]
         .toSorted(([a], [b]) => a.localeCompare(b))
@@ -320,7 +321,6 @@ export class ConvertTelemetry {
     return `${lines.join("\n")}\n`;
   }
 
-  /** Sanitizes, then folds new labels past the cap into `other` so route cardinality stays bounded. */
   #routeKey(route: string): string {
     const clean = sanitizeRouteLabel(route);
     if (clean === OTHER_LABEL) return clean;

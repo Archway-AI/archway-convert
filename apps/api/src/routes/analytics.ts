@@ -181,8 +181,6 @@ async function overviewData(client: DbClient, { tenantId, days }: WindowQuery) {
     `select key,name,surface,status,variants_json,guardrails_json from convert.experiments where tenant_id=$1 order by key`,
     [tenantId],
   );
-  // Scan the exposure window once. Choose the reporting currency from the
-  // small per-arm summaries, keeping all orders for conversion and SRM.
   const { rows: counts } = await client.query<Counts & { currencyCode: string }>(
     `with arms as materialized (
        select experiment_key, variant_key, currency_code,

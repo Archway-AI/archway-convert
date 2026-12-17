@@ -72,7 +72,6 @@ export class TokenBucketLimiter {
     const existing = this.#buckets.get(key);
     let bucket: Bucket;
     if (existing) {
-      // A clock that steps backwards refills nothing and never rewinds the high-water mark.
       if (now > existing.updatedMs) {
         const elapsed = now - existing.updatedMs;
         existing.tokens = Math.min(this.#capacity, existing.tokens + elapsed * this.#refillPerMs);
@@ -99,7 +98,6 @@ export class TokenBucketLimiter {
         resetSeconds: this.#secondsToFull(bucket.tokens),
       };
     }
-    // A cost above capacity can never succeed; report the time to a full bucket instead of a lie.
     const needed = Math.min(cost, this.#capacity) - bucket.tokens;
     return {
       allowed: false,
@@ -132,7 +130,6 @@ export interface RateLimitMiddlewareOptions {
   readonly onDecision?: (key: string, decision: RateLimitDecision) => void;
 }
 
-/** Telemetry callbacks must never disrupt request handling. */
 function safely(fn: () => void): void {
   try {
     fn();
@@ -170,6 +167,16 @@ export function hashRateLimitPart(value: string): string {
     .slice(0, 16);
 }
 
+function property(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null || !(key in value)) return undefined;
+  return Reflect.get(value, key);
+}
+
+function socketRemoteAddress(env: unknown): string | undefined {
+  const address = property(property(property(env, "incoming"), "socket"), "remoteAddress");
+  return typeof address === "string" ? address : undefined;
+}
+
 function clientAddress(c: Context, trustProxy: boolean): string {
   if (trustProxy) {
     const forwarded = c.req.header("x-forwarded-for")?.split(",")[0]?.trim();
@@ -177,17 +184,7 @@ function clientAddress(c: Context, trustProxy: boolean): string {
     const real = c.req.header("x-real-ip")?.trim();
     if (real) return real;
   }
-  const env: unknown = c.env;
-  if (typeof env === "object" && env !== null && "incoming" in env) {
-    const incoming = env.incoming;
-    if (typeof incoming === "object" && incoming !== null && "socket" in incoming) {
-      const socket = incoming.socket;
-      if (typeof socket === "object" && socket !== null && "remoteAddress" in socket) {
-        if (typeof socket.remoteAddress === "string") return socket.remoteAddress;
-      }
-    }
-  }
-  return "unknown";
+  return socketRemoteAddress(c.env) ?? "unknown";
 }
 
 export interface StorefrontRateLimitKeyOptions {
@@ -220,6 +217,5 @@ export function createStorefrontRateLimitKey(
 
 export const STOREFRONT_OFFERS_LIMIT: TokenBucketConfig = { capacity: 60, refillPerSecond: 30 };
 export const STOREFRONT_PROMOS_LIMIT: TokenBucketConfig = { capacity: 120, refillPerSecond: 60 };
-/** Lead relay is the costliest public write: 10 burst, one more every six seconds. */
 export const STOREFRONT_LEADS_LIMIT: TokenBucketConfig = { capacity: 10, refillPerSecond: 1 / 6 };
 export const STOREFRONT_SURVEYS_LIMIT: TokenBucketConfig = { capacity: 30, refillPerSecond: 3 };

@@ -187,7 +187,6 @@ type InternalRenderRequest = Omit<RenderRequest, "countryCode"> & {
   readonly countryCode?: string | undefined;
 };
 
-/** Phase 1: read active definitions and request-specific state in one PG snapshot. */
 async function loadSnapshot(
   deps: RenderDeps,
   req: InternalRenderRequest,
@@ -848,11 +847,9 @@ const COMMERCE_ARCHWAY_VARIANT_GID_RE =
 const COMMERCE_NUMERIC_RE = /^[1-9]\d{0,18}$/;
 
 function toCommerceVariantId(raw: string): string | undefined {
-  // Archway-native GIDs are preserved verbatim and never rewritten into the Shopify namespace.
   const archway = COMMERCE_ARCHWAY_VARIANT_GID_RE.exec(raw);
   if (archway) {
     const id = archway[1]!;
-    // Any all-digit suffix must be a positive int64; it never falls through to the opaque branch.
     if (/^\d+$/.test(id) && !(COMMERCE_NUMERIC_RE.test(id) && BigInt(id) <= COMMERCE_MAX_INT64)) {
       return undefined;
     }

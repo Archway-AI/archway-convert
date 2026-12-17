@@ -1,11 +1,3 @@
-/**
- * Archway Console Phase 3 first-party OIDC principal resolver for the Convert API.
- *
- * Dark-launched and disabled by default. It mirrors the Convert Admin verifier (`apps/admin/src/auth.ts`):
- * RS256 only, pinned issuer JWKS, exact issuer and audience, human `owner` or `admin` actors, and a mandatory
- * `(org_id, store_id) -> tenantId` binding with no default-tenant fallback. Every defect fails closed and
- * never falls back to a static admin token.
- */
 import { scanForSecretsOrPii } from "@archwayai/convert-config";
 import {
   createLocalJWKSet,
@@ -19,7 +11,6 @@ import type { AdminDenial, AdminSessionResolver } from "./admin-auth.ts";
 import { parseLeadTargetUrl } from "./routes/promo-leads.ts";
 
 const IDENTIFIER = /^[A-Za-z0-9._:-]{1,128}$/;
-/** `console:` + subject must stay within the 128-char actor limit enforced by the audit routes. */
 const SUBJECT = /^[A-Za-z0-9._:-]{1,120}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_TOKEN_CHARS = 8192;
@@ -28,7 +19,9 @@ const JWKS_TIMEOUT_MS = 5000;
 const JWKS_MAX_BYTES = 256 * 1024;
 export const JWKS_REFRESH_COOLDOWN_MS = 30_000;
 const JWKS_MAX_AGE_MS = 10 * 60_000;
-const OPERATOR_ROLES = new Set(["owner", "admin"]);
+function isOperatorRole(value: unknown): value is "owner" | "admin" {
+  return value === "owner" || value === "admin";
+}
 
 type Env = Record<string, string | undefined>;
 
@@ -45,13 +38,12 @@ export type ConsoleOidcConfigResult =
   | { readonly ok: false; readonly error: string };
 
 export interface ConsoleOidcOptions {
-  /** Injected key resolver for isolated tests; skips every JWKS network fetch. */
+  /** Skips the remote JWKS fetch when provided. */
   readonly jwks?: JWTVerifyGetKey;
-  /** Injected fetcher for the issuer JWKS document; defaults to the global `fetch`. */
+  /** Defaults to the global `fetch`. */
   readonly fetchJwks?: typeof fetch;
 }
 
-/** `off` keeps every existing path; `on` enforces OIDC; `invalid` is a malformed flag and fails closed. */
 export function consoleOidcMode(env: Env): "off" | "on" | "invalid" {
   const flag = env.CONSOLE_OIDC_ENABLED;
   if (flag === undefined || flag === "" || flag === "false") return "off";
@@ -110,7 +102,6 @@ function parseBindings(raw: string | undefined): Map<string, string> | null {
   return bindings;
 }
 
-/** Validates the OIDC settings; every defect is reported as the same opaque unconfigured error. */
 export function validateConsoleOidcConfig(env: Env): ConsoleOidcConfigResult {
   const bad = { ok: false, error: "console_oidc_unconfigured" } as const;
   const issuerValue = env.CONSOLE_OIDC_ISSUER;
@@ -164,11 +155,9 @@ async function readCapped(response: Response, limit: number): Promise<string | n
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
-/** Issuer-pinned remote key set: single-flight, cached, refreshed on an unknown `kid` once per cooldown. */
 function remoteKeys(issuer: string, doFetch: typeof fetch): JWTVerifyGetKey {
   let cached: JwksEntry | undefined;
   let inflight: Promise<JwksEntry> | undefined;
-  /** Start time of the latest fetch attempt, successful or not, for the refresh cooldown. */
   let lastAttempt: number | undefined;
 
   async function fetchJwks(): Promise<JwksEntry> {
@@ -214,7 +203,6 @@ function remoteKeys(issuer: string, doFetch: typeof fetch): JWTVerifyGetKey {
   return async (header, token) => {
     let entry = cached;
     if (!entry || Date.now() - entry.fetchedAt > JWKS_MAX_AGE_MS) {
-      // A stale keyset is never served as fresh, and a recent attempt keeps the issuer from being flooded.
       if (!refreshAllowed()) throw new JwksUnavailableError();
       entry = await refresh();
     }
@@ -234,8 +222,7 @@ function bind(payload: JWTPayload, config: ConsoleOidcConfig) {
   if (payload.actor_kind !== "person") return deny(403, "forbidden");
   const { org_id: orgId, org_role: orgRole, store_id: storeId } = payload;
   if (typeof orgId !== "string" || !IDENTIFIER.test(orgId)) return deny(403, "forbidden");
-  if (typeof orgRole !== "string" || !OPERATOR_ROLES.has(orgRole)) return deny(403, "forbidden");
-  // An absent store grants nothing: there is no default, sole-binding or tenant-env selection.
+  if (!isOperatorRole(orgRole)) return deny(403, "forbidden");
   if (typeof storeId !== "string" || !IDENTIFIER.test(storeId)) return deny(403, "forbidden");
   const tenantId = config.bindings.get(`${orgId}\0${storeId}`);
   if (!tenantId) return deny(403, "forbidden");

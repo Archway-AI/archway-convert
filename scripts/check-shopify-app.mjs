@@ -114,8 +114,6 @@ function requireThat(ok, message) {
   if (!ok) throw new Error(message);
 }
 
-// Accept just the repository's TOML subset. Reject unknown keys and duplicates,
-// and never echo untrusted values (including credentials) into CI logs.
 function manifest(source, contract) {
   requireThat(!FORBIDDEN_CLIENT_BRAND_RE.test(source), "forbidden client brand");
   const tables = Object.create(null);
@@ -193,8 +191,6 @@ function manifest(source, contract) {
   return tables;
 }
 
-// Named queries, variable definitions, aliases, arguments and inline fragments.
-// Reject unsupported syntax. Shopify's schema check still belongs to CLI build.
 function checkQuery(source) {
   const tokens =
     source
@@ -334,7 +330,6 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
   return errors;
 }
 
-// A valid source mapping alone cannot establish a Shopify Function ABI.
 export function checkWasm(errors = [], readBytes = (path) => readFileSync(resolve(root, path))) {
   for (const [feature, contract] of Object.entries(contracts)) {
     if (!contract["extensions.build"]) continue;

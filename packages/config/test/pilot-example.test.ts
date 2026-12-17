@@ -15,10 +15,10 @@ import { applyProfile, exportProfile } from "../src/service.ts";
 
 const PILOT_PROFILE_PATH = resolve(
   import.meta.dirname,
-  "../../../examples/magic-story-pilot.convert-profile.json",
+  "../../../examples/merchant-pilot.convert-profile.json",
 );
 
-describe("examples/magic-story-pilot.convert-profile.json end-to-end verification", () => {
+describe("examples/merchant-pilot.convert-profile.json end-to-end verification", () => {
   let db: TestDb;
   let tenantId: string;
 

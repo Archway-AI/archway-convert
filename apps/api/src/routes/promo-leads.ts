@@ -142,10 +142,6 @@ export type PinnedDispatch = (
   request: PinnedDispatchRequest,
 ) => Promise<{ readonly status: number }>;
 
-// ---------------------------------------------------------------------------------------------
-// SSRF guard
-// ---------------------------------------------------------------------------------------------
-
 // Separate lists: BlockList matches IPv4 addresses against IPv4-compatible IPv6 rules such as `::/96`.
 const BLOCKED_V4 = new BlockList();
 const GLOBAL_UNICAST_V6 = new BlockList();
@@ -169,8 +165,7 @@ for (const [network, prefix] of [
 ] as const) {
   BLOCKED_V4.addSubnet(network, prefix, "ipv4");
 }
-// For IPv6, allow only IANA Global Unicast (2000::/3) minus non-global allocations inside 2000::/3.
-// This automatically rejects ::1, ::, ::ffff:0:0/96, RFC 2765 ::ffff:0:0:0/96, NAT64, ULA, link-local, SRv6, and multicast.
+// Rejects ::1, ::, ::ffff:0:0/96, RFC 2765 ::ffff:0:0:0/96, NAT64, ULA, link-local, SRv6, and multicast.
 GLOBAL_UNICAST_V6.addSubnet("2000::", 3, "ipv6");
 for (const [network, prefix] of [
   ["2001::", 32], // Teredo
@@ -191,7 +186,6 @@ export function isBlockedAddress(address: string): boolean {
   if (family === 4) return BLOCKED_V4.check(address, "ipv4");
   if (family === 6) {
     const lower = address.toLowerCase();
-    // Mapped/compatible forms written in dotted notation (`::ffff:127.0.0.1`) are always refused.
     if (lower.includes(".")) return true;
     return !GLOBAL_UNICAST_V6.check(lower, "ipv6") || BLOCKED_GLOBAL_V6.check(lower, "ipv6");
   }
@@ -298,7 +292,6 @@ export const defaultPinnedDispatch: PinnedDispatch = (request) =>
     });
     req.on("response", (res) => {
       const status = res.statusCode ?? 0;
-      // The body is never read: redirects are not followed and nothing upstream is echoed.
       res.destroy();
       resolve({ status });
     });
@@ -393,9 +386,6 @@ export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}):
           ) {
             return { ok: false, reason: "timeout" };
           }
-          // Only a failure strictly before TCP connect may fall through to the next pre-verified public
-          // address (e.g. IPv4 fallback when IPv6 is unreachable). After connect the POST may have been
-          // delivered, so never retry it.
           if (!(error instanceof PinnedDispatchError && error.retryable)) {
             return { ok: false, reason: "network_error" };
           }
@@ -412,10 +402,6 @@ export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}):
     }
   };
 }
-
-// ---------------------------------------------------------------------------------------------
-// Route
-// ---------------------------------------------------------------------------------------------
 
 export interface PromoLeadsDeps {
   readonly pool: ApiDeps["pool"];
@@ -449,7 +435,6 @@ export function promoLeadsRoutes(deps: PromoLeadsDeps) {
       onError: (c) => c.json({ error: "payload_too_large" }, 413, NO_STORE),
     }),
     async (c) => {
-      // Fail closed unless an explicit storefront session resolver authenticates the caller.
       if (!deps.resolveStorefrontSession) return c.json({ error: "unauthorized" }, 401, NO_STORE);
       const headers = [c.req.header("x-tenant-id"), c.req.header("x-archway-tenant-id")].filter(
         (id): id is string => id !== undefined,
@@ -464,7 +449,6 @@ export function promoLeadsRoutes(deps: PromoLeadsDeps) {
 
       const raw = parseJsonBody(await c.req.text());
       const parsed = PromoLeadCaptureRequestSchema.safeParse(raw.ok ? raw.value : null);
-      // Zod issues can quote input values; never echo them.
       if (!parsed.success) return c.json({ error: "invalid_request" }, 400, NO_STORE);
       const lead = parsed.data;
 

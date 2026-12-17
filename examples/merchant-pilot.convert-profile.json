@@ -83,7 +83,7 @@
       "enabled": true,
       "experimentKey": "exp_thank_you_monetize_v1",
       "key": "blk_thank_you_monetize_holdout",
-      "label": "Thank-You Monetize Holdout (Rebuy 294992 Parity Control)",
+      "label": "Thank-You Monetize Holdout (Parity Control)",
       "slot": "thank_you_after_details",
       "surface": "thank_you"
     },
@@ -277,7 +277,7 @@
       },
       "id": "rs_thank_you_monetize",
       "maxResults": 3,
-      "name": "Thank-You Monetize Cross-Sell (Replaces Rebuy Widget 294992)",
+      "name": "Thank-You Monetize Cross-Sell (Legacy Widget Replacement)",
       "rules": [
         {
           "action": {
