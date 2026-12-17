@@ -77,6 +77,7 @@ export async function bootConvertApiServer(
         ? {
             resolveStorefrontSession: createSignedStorefrontSessionResolver({
               secret: config.storefrontSessionSecret,
+              previousSecrets: config.storefrontSessionPreviousSecrets,
             }),
           }
         : {}),

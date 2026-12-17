@@ -8,7 +8,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import type { ApiDeps } from "../app.ts";
-import { KeySchema, TenantIdSchema } from "../contract.ts";
+import { TenantIdSchema } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
 import { isStrongSecret, SIGNATURE_HEADER, signPayload, TIMESTAMP_HEADER } from "../signature.ts";
 
@@ -17,11 +17,16 @@ export const PROMO_LEAD_TIMEOUT_MS = 5_000;
 export const MAX_PROMO_LEAD_BODY_BYTES = 16 * 1024;
 
 const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
-const PHONE_RE = /^\+?[0-9][0-9\s()-]{6,22}$/;
+const OVERLAY_KEY_RE = /^[a-z_][a-z0-9_.-]{0,127}$/;
+const PHONE_RE = /^\+?[0-9][0-9 ()-]{6,22}$/;
 const SAFE_SHORT_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const UTM_KEY_RE = /^[a-z0-9_]{1,64}$/;
 
 const noControlChars = (v: string): boolean => !CONTROL_CHARS_RE.test(v);
+const isValidPhoneDigits = (v: string): boolean => {
+  const digits = v.replace(/\D/g, "").length;
+  return digits >= 7 && digits <= 15;
+};
 
 const SourceUrlSchema = z
   .string()
@@ -40,9 +45,15 @@ const SourceUrlSchema = z
 
 export const PromoLeadCaptureRequestSchema = z
   .strictObject({
-    promoKey: KeySchema,
+    promoKey: z.string().regex(OVERLAY_KEY_RE),
     email: z.string().trim().min(3).max(254).pipe(z.email()).optional(),
-    phone: z.string().trim().max(24).regex(PHONE_RE).optional(),
+    phone: z
+      .string()
+      .trim()
+      .max(24)
+      .regex(PHONE_RE)
+      .refine((v) => noControlChars(v) && isValidPhoneDigits(v), "invalid phone number")
+      .optional(),
     consentGranted: z.literal(true),
     consentTextVersion: z.string().regex(SAFE_SHORT_RE).optional(),
     subjectToken: z
@@ -53,8 +64,24 @@ export const PromoLeadCaptureRequestSchema = z
       .optional(),
     sourceUrl: SourceUrlSchema.optional(),
     utm: z
-      .record(z.string().regex(UTM_KEY_RE), z.string().max(128).refine(noControlChars))
-      .refine((v) => Object.keys(v).length <= 10, "at most 10 utm keys")
+      .preprocess(
+        (raw, ctx) => {
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+            const keys = Object.keys(raw);
+            if (
+              keys.length > 10 ||
+              keys.some((k) => k === "prototype" || Object.hasOwn(Object.prototype, k))
+            ) {
+              ctx.addIssue({
+                code: "custom",
+                message: "Expected at most 10 utm entries without prototype keys",
+              });
+            }
+          }
+          return raw;
+        },
+        z.record(z.string().regex(UTM_KEY_RE), z.string().max(128).refine(noControlChars)),
+      )
       .optional(),
   })
   .superRefine((value, ctx) => {
@@ -121,7 +148,8 @@ export type PinnedDispatch = (
 
 // Separate lists: BlockList matches IPv4 addresses against IPv4-compatible IPv6 rules such as `::/96`.
 const BLOCKED_V4 = new BlockList();
-const BLOCKED_V6 = new BlockList();
+const GLOBAL_UNICAST_V6 = new BlockList();
+const BLOCKED_GLOBAL_V6 = new BlockList();
 for (const [network, prefix] of [
   ["0.0.0.0", 8], // "this" network / unspecified
   ["10.0.0.0", 8], // RFC 1918
@@ -141,23 +169,19 @@ for (const [network, prefix] of [
 ] as const) {
   BLOCKED_V4.addSubnet(network, prefix, "ipv4");
 }
+// For IPv6, allow only IANA Global Unicast (2000::/3) minus non-global allocations inside 2000::/3.
+// This automatically rejects ::1, ::, ::ffff:0:0/96, RFC 2765 ::ffff:0:0:0/96, NAT64, ULA, link-local, SRv6, and multicast.
+GLOBAL_UNICAST_V6.addSubnet("2000::", 3, "ipv6");
 for (const [network, prefix] of [
-  ["::", 128], // unspecified
-  ["::1", 128], // loopback
-  ["::", 96], // IPv4-compatible (deprecated)
-  ["::ffff:0:0", 96], // IPv4-mapped
-  ["64:ff9b::", 96], // NAT64
-  ["64:ff9b:1::", 48], // local-use NAT64
-  ["100::", 64], // discard-only
   ["2001::", 32], // Teredo
-  ["2001:db8::", 32], // documentation
+  ["2001:2::", 48], // benchmarking (RFC 5180)
+  ["2001:10::", 28], // ORCHID (RFC 4843)
+  ["2001:20::", 28], // ORCHIDv2 (RFC 7343)
+  ["2001:db8::", 32], // documentation (RFC 3849)
   ["2002::", 16], // 6to4 (can embed private IPv4)
-  ["fc00::", 7], // unique local
-  ["fe80::", 10], // link-local
-  ["fec0::", 10], // site-local (deprecated)
-  ["ff00::", 8], // multicast
+  ["3fff::", 20], // documentation (RFC 9637)
 ] as const) {
-  BLOCKED_V6.addSubnet(network, prefix, "ipv6");
+  BLOCKED_GLOBAL_V6.addSubnet(network, prefix, "ipv6");
 }
 
 /** True when an IP literal is anything but a globally routable unicast address. Non-IPs are blocked. */
@@ -169,7 +193,7 @@ export function isBlockedAddress(address: string): boolean {
     const lower = address.toLowerCase();
     // Mapped/compatible forms written in dotted notation (`::ffff:127.0.0.1`) are always refused.
     if (lower.includes(".")) return true;
-    return BLOCKED_V6.check(lower, "ipv6");
+    return !GLOBAL_UNICAST_V6.check(lower, "ipv6") || BLOCKED_GLOBAL_V6.check(lower, "ipv6");
   }
   return true;
 }
@@ -190,7 +214,7 @@ export function parseLeadTargetUrl(raw: string): URL | null {
     return null;
   }
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "") return null;
-  const host = bareHostname(url).toLowerCase().replace(/\.$/, "");
+  const host = bareHostname(url).toLowerCase().replace(/\.+$/, "");
   if (host.length === 0) return null;
   if (host === "localhost" || host.endsWith(".localhost")) return null;
   if (isIP(host) !== 0 && isBlockedAddress(host)) return null;
@@ -207,16 +231,24 @@ const defaultResolveHost: HostResolver = async (hostname) => {
   );
 };
 
+class DeadlineExceeded extends Error {}
+
 /** Real transport: `node:https` with the socket pinned to `address` while SNI and `Host` stay on the URL host. */
 export const defaultPinnedDispatch: PinnedDispatch = (request) =>
   new Promise((resolve, reject) => {
     const host = bareHostname(request.url);
+    const sniHost = host.replace(/\.+$/, "");
+    let timedOut = false;
+    // Defer via process.nextTick so synchronous connect(2) failures (e.g. ENETUNREACH on IPv4-only
+    // containers) never throw out of tls.connect before req.on("error") is attached.
     const pinnedLookup: LookupFunction = (_hostname, options, callback) => {
-      if (options.all) {
-        callback(null, [{ address: request.address, family: request.family }]);
-      } else {
-        callback(null, request.address, request.family);
-      }
+      process.nextTick(() => {
+        if (options.all) {
+          callback(null, [{ address: request.address, family: request.family }]);
+        } else {
+          callback(null, request.address, request.family);
+        }
+      });
     };
     const req = httpsRequest({
       protocol: "https:",
@@ -225,9 +257,10 @@ export const defaultPinnedDispatch: PinnedDispatch = (request) =>
       path: `${request.url.pathname}${request.url.search}`,
       method: "POST",
       agent: false,
+      rejectUnauthorized: true,
       lookup: pinnedLookup,
       family: request.family,
-      ...(isIP(host) === 0 ? { servername: host } : {}),
+      ...(isIP(sniHost) === 0 && sniHost.length > 0 ? { servername: sniHost } : {}),
       timeout: request.timeoutMs,
       signal: request.signal,
       headers: {
@@ -242,8 +275,22 @@ export const defaultPinnedDispatch: PinnedDispatch = (request) =>
       res.destroy();
       resolve({ status });
     });
-    req.on("timeout", () => req.destroy(new Error("timeout")));
-    req.on("error", () => reject(new Error("network_error")));
+    req.on("timeout", () => {
+      timedOut = true;
+      req.destroy(new DeadlineExceeded("timeout"));
+    });
+    req.on("error", (err) => {
+      if (
+        timedOut ||
+        request.signal.aborted ||
+        err instanceof DeadlineExceeded ||
+        err.name === "AbortError"
+      ) {
+        reject(new DeadlineExceeded("timeout"));
+        return;
+      }
+      reject(new Error("network_error"));
+    });
     req.end(request.body);
   });
 
@@ -253,17 +300,19 @@ export interface PinnedHttpsSenderOptions {
   readonly timeoutMs?: number | undefined;
 }
 
-class DeadlineExceeded extends Error {}
-
 /**
  * The SSRF-guarded lead transport: `https:` only, every resolved A/AAAA record must be public, the socket is
- * pinned to a verified address (no DNS rebinding between check and connect), `3xx` is a failure, and the whole
+ * pinned to verified addresses (no DNS rebinding between check and connect), `3xx` is a failure, and the whole
  * exchange is bounded by a hard timeout.
  */
 export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}): PinnedHttpsSender {
   const resolveHost = options.resolveHost ?? defaultResolveHost;
   const dispatch = options.dispatch ?? defaultPinnedDispatch;
-  const timeoutMs = Math.min(options.timeoutMs ?? PROMO_LEAD_TIMEOUT_MS, PROMO_LEAD_TIMEOUT_MS);
+  const rawTimeout = options.timeoutMs ?? PROMO_LEAD_TIMEOUT_MS;
+  const timeoutMs =
+    Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.min(rawTimeout, PROMO_LEAD_TIMEOUT_MS)
+      : PROMO_LEAD_TIMEOUT_MS;
 
   return async (request) => {
     const url = parseLeadTargetUrl(request.url);
@@ -293,26 +342,34 @@ export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}):
       if (addresses.some((record) => isBlockedAddress(record.address))) {
         return { ok: false, reason: "ssrf_blocked" };
       }
-      const remaining = deadline - performance.now();
-      if (controller.signal.aborted || remaining <= 0) return { ok: false, reason: "timeout" };
-      const pinned = addresses[0]!;
-      let status: number;
-      try {
-        ({ status } = await dispatch({
-          url,
-          address: pinned.address,
-          family: pinned.family,
-          headers: request.headers,
-          body: request.body,
-          timeoutMs: Math.ceil(remaining),
-          signal: controller.signal,
-        }));
-      } catch {
-        return { ok: false, reason: "network_error" };
+      for (const pinned of addresses) {
+        const remaining = deadline - performance.now();
+        if (controller.signal.aborted || remaining <= 0) return { ok: false, reason: "timeout" };
+        try {
+          const { status } = await dispatch({
+            url,
+            address: pinned.address,
+            family: pinned.family,
+            headers: request.headers,
+            body: request.body,
+            timeoutMs: Math.ceil(remaining),
+            signal: controller.signal,
+          });
+          return status >= 200 && status < 300
+            ? { ok: true, status }
+            : { ok: false, reason: "upstream_status", status };
+        } catch (error) {
+          if (
+            controller.signal.aborted ||
+            error instanceof DeadlineExceeded ||
+            (error instanceof Error && error.name === "AbortError")
+          ) {
+            return { ok: false, reason: "timeout" };
+          }
+          // Try the next pre-verified public address (e.g. IPv4 fallback when IPv6 is unreachable).
+        }
       }
-      return status >= 200 && status < 300
-        ? { ok: true, status }
-        : { ok: false, reason: "upstream_status", status };
+      return { ok: false, reason: "network_error" };
     };
     try {
       return await Promise.race([attempt(), expired]);
@@ -428,7 +485,13 @@ export function promoLeadsRoutes(deps: PromoLeadsDeps) {
       } catch {
         target = null;
       }
-      if (!target || typeof target.url !== "string" || !isStrongSecret(target.secret)) {
+      if (
+        !target ||
+        typeof target.url !== "string" ||
+        !target.secret ||
+        typeof target.secret.reveal !== "function" ||
+        !isStrongSecret(target.secret)
+      ) {
         return c.json({ error: "lead_sink_unavailable" }, 503, NO_STORE);
       }
 

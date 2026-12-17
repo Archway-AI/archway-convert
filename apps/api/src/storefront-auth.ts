@@ -100,7 +100,7 @@ export function signStorefrontSessionToken(
     throw new Error("Storefront session subjectToken must be non-blank plain text");
   }
   const nowMs = (input.now ?? new Date()).getTime();
-  if (!Number.isFinite(nowMs)) {
+  if (!Number.isFinite(nowMs) || nowMs < 0) {
     throw new RangeError("Storefront session now must be a valid Date");
   }
   const iat = Math.floor(nowMs / 1000);
@@ -150,20 +150,30 @@ function parseClaims(payload: string): StorefrontSessionClaims | null {
 }
 
 export function verifyStorefrontSessionToken(
-  secret: Secret,
+  secret: Secret | readonly Secret[],
   token: string,
   now: Date = new Date(),
 ): StorefrontTokenCheck {
-  if (!isStrongSecret(secret)) return { ok: false, reason: "invalid_signature" };
+  const keys = Array.isArray(secret) ? secret : [secret];
+  if (keys.length === 0 || keys.some((key) => !isStrongSecret(key))) {
+    return { ok: false, reason: "invalid_signature" };
+  }
   if (typeof token !== "string" || token.length > MAX_TOKEN_LENGTH) {
     return { ok: false, reason: "malformed" };
   }
   const match = TOKEN_RE.exec(token);
   if (!match) return { ok: false, reason: "malformed" };
   const payload = match[1]!;
-  const expected = Buffer.from(hmacHex(secret, `${TOKEN_VERSION}.${payload}`), "hex");
+  const signingInput = `${TOKEN_VERSION}.${payload}`;
   const provided = Buffer.from(match[2]!, "hex");
-  if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) {
+  let matched = false;
+  for (const key of keys) {
+    const expected = Buffer.from(hmacHex(key, signingInput), "hex");
+    if (expected.length === provided.length && timingSafeEqual(expected, provided)) {
+      matched = true;
+    }
+  }
+  if (!matched) {
     return { ok: false, reason: "invalid_signature" };
   }
   const claims = parseClaims(payload);
@@ -179,6 +189,8 @@ export function verifyStorefrontSessionToken(
 
 export interface SignedStorefrontSessionResolverOptions {
   readonly secret: Secret;
+  /** Optional rotated signing keys still accepted during active token lifetimes. */
+  readonly previousSecrets?: readonly Secret[] | undefined;
   readonly now?: (() => Date) | undefined;
 }
 
@@ -205,13 +217,13 @@ function presentedToken(request: Request): string | null {
 export function createSignedStorefrontSessionResolver(
   options: SignedStorefrontSessionResolverOptions,
 ): StorefrontSessionResolver {
-  assertStrongSecret(options.secret);
-  const { secret } = options;
+  const keys: readonly Secret[] = [options.secret, ...(options.previousSecrets ?? [])];
+  for (const key of keys) assertStrongSecret(key);
   const now = (): Date => options.now?.() ?? new Date();
   return (request: Request): { tenantId: string } | null => {
     const token = presentedToken(request);
     if (token === null) return null;
-    const check = verifyStorefrontSessionToken(secret, token, now());
+    const check = verifyStorefrontSessionToken(keys, token, now());
     return check.ok ? { tenantId: check.claims.tenantId } : null;
   };
 }

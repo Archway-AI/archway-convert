@@ -167,6 +167,40 @@ describe("signed storefront session tokens", () => {
     expect(() => createSignedStorefrontSessionResolver({ secret: new Secret("short") })).toThrow();
   });
 
+  it("supports rotated storefront signing keys via previousSecrets and rejects weak rotated keys", () => {
+    const previous = new Secret("previous-storefront-session-secret-0123456789");
+    const foreign = new Secret("foreign-storefront-session-secret-0123456789");
+    const now = new Date("2026-12-17T12:00:00Z");
+    const oldToken = signStorefrontSessionToken(previous, { tenantId, now });
+    const newToken = signStorefrontSessionToken(SESSION_SECRET, { tenantId, now });
+    const badToken = signStorefrontSessionToken(foreign, { tenantId, now });
+
+    expect(verifyStorefrontSessionToken([SESSION_SECRET, previous], oldToken, now).ok).toBe(true);
+    expect(verifyStorefrontSessionToken([SESSION_SECRET, previous], newToken, now).ok).toBe(true);
+    expect(verifyStorefrontSessionToken([SESSION_SECRET, previous], badToken, now)).toEqual({
+      ok: false,
+      reason: "invalid_signature",
+    });
+
+    const resolve = createSignedStorefrontSessionResolver({
+      secret: SESSION_SECRET,
+      previousSecrets: [previous],
+      now: () => now,
+    });
+    expect(resolve(requestWith({ authorization: `Bearer ${oldToken}` }))).toEqual({ tenantId });
+    expect(resolve(requestWith({ authorization: `Bearer ${newToken}` }))).toEqual({ tenantId });
+    expect(resolve(requestWith({ authorization: `Bearer ${badToken}` }))).toBeNull();
+    expect(() =>
+      createSignedStorefrontSessionResolver({
+        secret: SESSION_SECRET,
+        previousSecrets: [new Secret("short")],
+      }),
+    ).toThrow();
+    expect(() =>
+      signStorefrontSessionToken(SESSION_SECRET, { tenantId, now: new Date(-1000) }),
+    ).toThrow(RangeError);
+  });
+
   it("resolver fails closed when the bearer and storefront-token header disagree", () => {
     const resolve = createSignedStorefrontSessionResolver({ secret: SESSION_SECRET });
     const token = mint(tenantId);
@@ -209,6 +243,31 @@ describe("PromoLeadCaptureRequestSchema", () => {
     expect(
       PromoLeadCaptureRequestSchema.safeParse({ ...ok, email: undefined, phone: PHONE }).success,
     ).toBe(true);
+    // Valid promo_overlay keys may include dots and leading underscores (matching PromoPlacementSchema).
+    expect(
+      PromoLeadCaptureRequestSchema.safeParse({ ...ok, promoKey: "_overlay.welcome.v1" }).success,
+    ).toBe(true);
+    // Phone rejects embedded control/newline chars and non-phone punctuation-only strings.
+    for (const badPhone of ["1\r\n\t0000000", "1------", "12345", "+12345678901234567"]) {
+      expect(
+        PromoLeadCaptureRequestSchema.safeParse({ ...ok, email: undefined, phone: badPhone })
+          .success,
+        badPhone,
+      ).toBe(false);
+    }
+    // UTM rejects prototype keys.
+    for (const key of ["constructor", "prototype"]) {
+      expect(
+        PromoLeadCaptureRequestSchema.safeParse({ ...ok, utm: { [key]: "bad" } }).success,
+        key,
+      ).toBe(false);
+    }
+    expect(
+      PromoLeadCaptureRequestSchema.safeParse({
+        ...ok,
+        utm: JSON.parse('{"__proto__":"bad"}') as Record<string, string>,
+      }).success,
+    ).toBe(false);
   });
 });
 
@@ -232,6 +291,14 @@ describe("SSRF-guarded pinned HTTPS sender", () => {
     "::ffff:127.0.0.1",
     "::ffff:7f00:1",
     "::ffff:8.8.8.8",
+    "::ffff:0:127.0.0.1",
+    "::ffff:0:7f00:1",
+    "2001:2::1",
+    "2001:10::1",
+    "2001:20::1",
+    "3fff::1",
+    "5f00::1",
+    "fe00::1",
   ];
 
   it("classifies private, reserved, and mapped addresses as blocked", () => {
@@ -257,6 +324,12 @@ describe("SSRF-guarded pinned HTTPS sender", () => {
       "https://[::1]/hook",
       "https://[fc00::1]/hook",
       "https://[::ffff:127.0.0.1]/hook",
+      "https://[::ffff:0:127.0.0.1]/hook",
+      "https://0177.0.0.1/hook",
+      "https://0x7f000001/hook",
+      "https://2130706433/hook",
+      "https://localhost../hook",
+      "https://sub.localhost/hook",
       "not a url",
     ]) {
       expect(await send({ ...request, url }), url).toEqual({ ok: false, reason: "invalid_url" });
@@ -329,6 +402,66 @@ describe("SSRF-guarded pinned HTTPS sender", () => {
     expect(await send(request)).toEqual({ ok: false, reason: "timeout" });
     expect(signals).toHaveLength(1);
     expect(signals[0]?.aborted).toBe(true);
+  });
+
+  it("falls back to the next verified public address on network failure without crashing on sync connect errors", async () => {
+    const tried: string[] = [];
+    const send = createPinnedHttpsSender({
+      resolveHost: async () => [
+        { address: "2606:4700:4700::1111", family: 6 },
+        { address: "93.184.216.34", family: 4 },
+      ],
+      dispatch: async (req) => {
+        tried.push(req.address);
+        if (req.family === 6) throw new Error("network_error");
+        return { status: 204 };
+      },
+    });
+    expect(await send(request)).toEqual({ ok: true, status: 204 });
+    expect(tried).toEqual(["2606:4700:4700::1111", "93.184.216.34"]);
+
+    // Deferred pinnedLookup prevents unhandled EventEmitter crashes on synchronous connect(2) failures
+    // (for example, unreachable IPv6 or mismatched address/family).
+    await expect(
+      defaultPinnedDispatch({
+        url: new URL("https://leads.unresolvable.invalid/hook"),
+        address: "127.0.0.1",
+        family: 6,
+        headers: { "content-type": "application/json" },
+        body: "{}",
+        timeoutMs: 500,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow("network_error");
+  });
+
+  it("classifies socket idle timeout inside defaultPinnedDispatch as timeout", async () => {
+    const sockets = new Set<Socket>();
+    const server: Server = createServer((socket) => {
+      sockets.add(socket);
+      // Accept TCP connection and stall silently to trigger socket idle timeout.
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("no port");
+    try {
+      const send = createPinnedHttpsSender({
+        resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+        dispatch: (req) =>
+          defaultPinnedDispatch({
+            ...req,
+            url: new URL(`https://leads.unresolvable.invalid:${address.port}/hook`),
+            address: "127.0.0.1",
+            family: 4,
+            timeoutMs: 40,
+          }),
+        timeoutMs: 1_000,
+      });
+      expect(await send(request)).toEqual({ ok: false, reason: "timeout" });
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("default transport connects to the pinned IP while sending the URL hostname as SNI", async () => {
@@ -415,6 +548,7 @@ describe("storefront session auth + POST /v1/promos/leads on PG18 FORCE RLS", ()
 
     await applyPromos(tenantA, [
       overlay("overlay_welcome", { leadCapture: leadCapture(SLOT_OK) }),
+      overlay("_overlay.welcome.v1", { leadCapture: leadCapture(SLOT_OK) }),
       overlay("overlay_sms", { leadCapture: leadCapture(SLOT_OK, ["email", "sms"]) }),
       overlay("overlay_unconfigured", { leadCapture: leadCapture(SLOT_UNCONFIGURED) }),
       overlay("overlay_weak", { leadCapture: leadCapture(SLOT_WEAK) }),
@@ -548,15 +682,38 @@ describe("storefront session auth + POST /v1/promos/leads on PG18 FORCE RLS", ()
       "select tablename from pg_tables where schemaname = 'convert'",
     );
     expect(tables.rows.length).toBeGreaterThan(0);
+    let totalRowsScanned = 0;
     for (const { tablename } of tables.rows) {
       const rows = await h.db.pool.query<{ row: string }>(
         `select t::text as row from convert.${JSON.stringify(tablename)} t`,
       );
+      totalRowsScanned += rows.rows.length;
       for (const { row } of rows.rows) {
-        expect(row, tablename).not.toContain(EMAIL);
-        expect(row, tablename).not.toContain("555-0100");
+        expect(row.toLowerCase(), tablename).not.toContain(EMAIL.toLowerCase());
+        expect(row.replace(/\D/g, ""), tablename).not.toContain("4155550100");
       }
     }
+    expect(totalRowsScanned).toBeGreaterThan(0);
+
+    // Dotted / leading-underscore overlay keys accepted by PromoPlacementSchema also relay cleanly.
+    const dotted = await post(
+      "/v1/promos/leads",
+      { authorization: `Bearer ${mint(tenantA)}` },
+      lead({ promoKey: "_overlay.welcome.v1" }),
+    );
+    expect(dotted.status).toBe(202);
+
+    // Bodies over 16 KiB fail closed with 413 without hitting the sink.
+    const oversize = await h.app.request("/v1/promos/leads", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${mint(tenantA)}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(lead({ sourceUrl: "/" + "a".repeat(20_000) })),
+    });
+    expect(oversize.status).toBe(413);
+    expect(await oversize.json()).toEqual({ error: "payload_too_large" });
   });
 
   it("rejects missing consent, missing channels, and malformed bodies with 400", async () => {

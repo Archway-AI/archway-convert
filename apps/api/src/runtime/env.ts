@@ -137,6 +137,25 @@ function parseLeadTargets(json: string | undefined): PromoLeadTargetResolver | u
   return ({ tenantId, slotRef }) => targets.get(tenantId + ":" + slotRef) ?? null;
 }
 
+const previousStorefrontSecretsSchema = z.array(secret).min(1).max(8);
+
+function parsePreviousStorefrontSecrets(
+  json: string | undefined,
+  primary: Secret | undefined,
+): readonly Secret[] | undefined {
+  if (json === undefined) return undefined;
+  if (primary === undefined) {
+    throw new Error(
+      "CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON requires CONVERT_STOREFRONT_SESSION_SECRET",
+    );
+  }
+  try {
+    return previousStorefrontSecretsSchema.parse(JSON.parse(json));
+  } catch {
+    throw new Error("Invalid CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON");
+  }
+}
+
 export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   const result = environment.safeParse(env);
   if (!result.success) {
@@ -145,11 +164,16 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     throw new Error(`Invalid runtime configuration: ${[...keys].join(", ")}`);
   }
   const values = result.data;
+  const storefrontSessionPreviousSecrets = parsePreviousStorefrontSecrets(
+    env.CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON,
+    values.CONVERT_STOREFRONT_SESSION_SECRET,
+  );
   return {
     databaseUrl: values.DATABASE_URL,
     subjectHashKey: values.CONVERT_SUBJECT_HASH_KEY,
     providerSecret: values.CONVERT_PROVIDER_SECRET,
     storefrontSessionSecret: values.CONVERT_STOREFRONT_SESSION_SECRET,
+    storefrontSessionPreviousSecrets,
     resolveLeadWebhookTarget: parseLeadTargets(env.CONVERT_LEAD_TARGETS_JSON),
     resolveAdminSession: parseAdmins(env),
     host: values.HOST,
