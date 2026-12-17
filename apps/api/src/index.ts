@@ -35,6 +35,17 @@ export {
   selectCommerceContentBlock,
   type RenderDeps,
 } from "./routes/checkout-blocks.ts";
+export {
+  projectPromoPlacement,
+  PromosRequestSchema,
+  promosRoutes,
+  type PromosRequest,
+  type StorefrontPromo,
+  type StorefrontPromoBarConfig,
+  type StorefrontPromoExperiment,
+  type StorefrontPromoOverlayConfig,
+  type StorefrontPromoOverlayLeadCapture,
+} from "./routes/promos.ts";
 export { serveApi, type RunningServer } from "./server.ts";
 export {
   CLIENT_ID_HEADER,

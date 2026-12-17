@@ -214,3 +214,69 @@ it("uses the default timeout for NaN and absorbs a late AbortError", async () =>
     vi.useRealTimers();
   }
 });
+
+it("fetches projected storefront promos, strips any leaked slot ref, and fails open on invalid responses", async () => {
+  const promoBar = {
+    kind: "promo_bar",
+    config: {
+      key: "bar_ship",
+      enabled: true,
+      messages: ["Add {remaining} for free shipping"],
+      completedMessage: "Free shipping unlocked!",
+      freeShippingThresholdCents: 5000,
+      currencyCode: "USD",
+    },
+    countdown: { mode: "fixed", endsAtIso: "2027-01-01T00:00:00Z" },
+  };
+  const promoOverlay = {
+    kind: "promo_overlay",
+    config: {
+      key: "overlay_welcome",
+      enabled: true,
+      heading: "10% off",
+      triggers: [{ type: "exit_intent" }],
+      leadCapture: {
+        channels: ["email"],
+        consentRequired: true,
+        consentText: "Agree",
+        campaignsWebhookSlotRef: "doppler:secret/should-strip",
+      },
+    },
+  };
+  const fetch = vi.fn(async () =>
+    Response.json({
+      promos: [
+        promoBar,
+        promoOverlay,
+        { kind: "promo_bar", config: { key: "bad", enabled: true } },
+      ],
+    }),
+  );
+  const promos = await createConvertApiClient({ ...options, fetch }).fetchPromos({
+    subjectToken: "visitor_1",
+    kind: "promo_bar",
+  });
+  expect(fetch).toHaveBeenCalledWith(
+    "https://convert.example/v1/promos",
+    expect.objectContaining({
+      method: "POST",
+      headers: expect.objectContaining({ "x-tenant-id": "tenant" }),
+      body: JSON.stringify({ subjectToken: "visitor_1", kind: "promo_bar" }),
+    }),
+  );
+  expect(promos).toHaveLength(2);
+  expect(promos[0]).toEqual(promoBar);
+  expect(promos[1]?.kind === "promo_overlay" && promos[1].config.leadCapture).not.toHaveProperty(
+    "campaignsWebhookSlotRef",
+  );
+
+  for (const badFetch of [
+    async () => Response.json({ error: "down" }, { status: 503 }),
+    async () => new Response("not json"),
+    async () => {
+      throw new Error("offline");
+    },
+  ]) {
+    expect(await createConvertApiClient({ ...options, fetch: badFetch }).fetchPromos()).toEqual([]);
+  }
+});

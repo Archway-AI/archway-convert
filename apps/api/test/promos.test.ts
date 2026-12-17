@@ -1,0 +1,393 @@
+import { randomUUID } from "node:crypto";
+import { withTenantTransaction } from "@archwayai/convert-db";
+import { assignExperimentBucket } from "@archwayai/convert-rules-engine";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  createConvertApiClient,
+  evaluatePromoCountdown,
+  evaluatePromoOverlay,
+  evaluateSmartBar,
+} from "../../../packages/sdk/dist/core/index.js";
+import { MAX_SIGNED_BODY_BYTES } from "../src/app.ts";
+import { serveApi, type RunningServer } from "../src/server.ts";
+import {
+  ADMIN_TOKEN,
+  createHarness,
+  loadPilotProfile,
+  SUBJECT_KEY,
+  type Harness,
+} from "./support/harness.ts";
+
+const EXP_KEY = "exp_promo_overlay_v1";
+
+function findSubjectToken(tenantId: string, variantKey: "control" | "overlay_v1"): string {
+  for (let i = 0; i < 1000; i++) {
+    const token = `visitor_promo_${variantKey}_${i}`;
+    const assignment = assignExperimentBucket({
+      tenantSecret: SUBJECT_KEY.reveal(),
+      tenantId,
+      subjectToken: token,
+      experiment: {
+        experimentId: EXP_KEY,
+        status: "running",
+        variants: [
+          { variantKey: "control", weight: 50, isHoldout: true },
+          { variantKey: "overlay_v1", weight: 50, isHoldout: false },
+        ],
+      },
+    });
+    if (assignment.assigned && assignment.variantKey === variantKey) return token;
+  }
+  throw new Error(`No token landed in ${variantKey}`);
+}
+
+describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FORCE RLS)", () => {
+  let h: Harness;
+  let server: RunningServer;
+  let origin: string;
+  let tenantA: string;
+  let tenantB: string;
+  let pausedTenant: string;
+
+  beforeAll(async () => {
+    h = await createHarness({
+      resolveStorefrontSession: (req) => {
+        const auth = req.headers.get("authorization");
+        if (!auth?.startsWith("Bearer storefront:")) return null;
+        return { tenantId: auth.slice("Bearer storefront:".length) };
+      },
+    });
+    server = await serveApi(h.app, { hostname: "127.0.0.1", port: 0 });
+    origin = `http://127.0.0.1:${server.port}`;
+
+    tenantA = await h.provisionTenant("88101", false);
+    tenantB = await h.provisionTenant("88102", false);
+    pausedTenant = await h.provisionTenant("88103", false);
+
+    const pilot = loadPilotProfile();
+    const profileA = {
+      ...pilot,
+      experiments: [
+        ...(pilot["experiments"] as Array<Record<string, unknown>>),
+        {
+          key: EXP_KEY,
+          name: "Promo Overlay Split",
+          surface: "landing_page",
+          slot: "promo_overlay_slot",
+          status: "running",
+          variants: [
+            { variantKey: "control", weight: 50, isHoldout: true },
+            { variantKey: "overlay_v1", weight: 50, isHoldout: false },
+          ],
+        },
+      ],
+      promoPlacements: [
+        {
+          key: "bar_free_ship",
+          kind: "promo_bar",
+          enabled: true,
+          messages: ["Add {remaining} for free shipping"],
+          completedMessage: "Free shipping unlocked!",
+          freeShippingThresholdCents: 6500,
+          currencyCode: "USD",
+          locale: "en-US",
+          dismissible: true,
+          ctaLabel: "Shop bestsellers",
+          ctaHref: "/collections/bestsellers",
+          targeting: { countries: ["US"] },
+          countdown: {
+            mode: "fixed",
+            endsAtIso: "2027-06-01T00:00:00Z",
+            message: "Summer promo live",
+            onExpire: "hide",
+          },
+        },
+        {
+          key: "bar_disabled",
+          kind: "promo_bar",
+          enabled: false,
+          messages: ["Should never return"],
+        },
+        {
+          key: "overlay_welcome",
+          kind: "promo_overlay",
+          enabled: true,
+          experimentKey: EXP_KEY,
+          heading: "Unlock 15% Off",
+          body: "Join our list for 15% off your first order.",
+          badge: "15% OFF",
+          triggers: [{ type: "cart_value", minCents: 3000 }],
+          targeting: { countries: ["US"] },
+          leadCapture: {
+            channels: ["email"],
+            consentRequired: true,
+            consentText: "I agree to receive marketing emails.",
+            submitLabel: "Claim 15% off",
+            privacyPolicyHref: "/privacy",
+            campaignsWebhookSlotRef: "doppler:synth-tenant/prod:CAMPAIGNS_WEBHOOK_URL",
+          },
+          incentive: {
+            couponCode: "WELCOME15",
+            label: "15% off first order",
+            autoApply: true,
+          },
+        },
+      ],
+    };
+
+    const applyA = await fetch(`${origin}/v1/config/apply`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN.reveal()}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ tenantId: tenantA, profile: profileA, expectedVersion: 0 }),
+    });
+    expect(applyA.status).toBe(200);
+
+    const profileB = {
+      ...pilot,
+      promoPlacements: [
+        {
+          key: "bar_tenant_b",
+          kind: "promo_bar",
+          enabled: true,
+          messages: ["Tenant B Promo"],
+        },
+      ],
+    };
+    const applyB = await fetch(`${origin}/v1/config/apply`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN.reveal()}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ tenantId: tenantB, profile: profileB, expectedVersion: 0 }),
+    });
+    expect(applyB.status).toBe(200);
+
+    const applyPaused = await fetch(`${origin}/v1/config/apply`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN.reveal()}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ tenantId: pausedTenant, profile: profileB, expectedVersion: 0 }),
+    });
+    expect(applyPaused.status).toBe(200);
+    await h.db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
+      pausedTenant,
+    ]);
+  });
+
+  afterAll(async () => {
+    await server.close();
+    await h.db.drop();
+  });
+
+  it("delivers SDK-ready promos over HTTP, strips webhook slot refs, resolves experiments, and renders completedMessage", async () => {
+    const treatmentToken = findSubjectToken(tenantA, "overlay_v1");
+    const holdoutToken = findSubjectToken(tenantA, "control");
+
+    // Raw HTTP wire check: never leaks campaignsWebhookSlotRef and sets private, no-store.
+    const rawRes = await fetch(`${origin}/v1/promos`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer storefront:${tenantA}`,
+        "x-tenant-id": tenantA,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ subjectToken: treatmentToken }),
+    });
+    expect(rawRes.status).toBe(200);
+    expect(rawRes.headers.get("cache-control")).toBe("private, no-store");
+    const rawText = await rawRes.text();
+    expect(rawText).not.toContain("campaignsWebhookSlotRef");
+    expect(rawText).not.toContain("doppler:");
+    expect(rawText).not.toContain("bar_disabled");
+    expect(rawText).not.toContain("bar_tenant_b");
+
+    // End-to-end through @archwayai/convert-sdk createConvertApiClient.fetchPromos() -> evaluateSmartBar/Overlay/Countdown
+    const sdkClient = createConvertApiClient({
+      baseUrl: origin,
+      tenantId: tenantA,
+      headers: { authorization: `Bearer storefront:${tenantA}` },
+    });
+
+    const treatmentPromos = await sdkClient.fetchPromos({ subjectToken: treatmentToken });
+    expect(treatmentPromos.map((p) => p.config.key)).toEqual(["bar_free_ship", "overlay_welcome"]);
+
+    const bar = treatmentPromos[0]!;
+    expect(bar.kind).toBe("promo_bar");
+    if (bar.kind === "promo_bar") {
+      const belowThreshold = evaluateSmartBar(bar.config, {
+        context: { pathname: "/cart", countryCode: "US" },
+        cart: {
+          currencyCode: "USD",
+          subtotalCents: 3500,
+          lines: [
+            { lineId: "l1", productId: "p1", variantId: "v1", quantity: 1, unitPriceCents: 3500 },
+          ],
+        },
+      });
+      expect(belowThreshold).toMatchObject({
+        visible: true,
+        unlocked: false,
+        remainingCents: 3000,
+        message: "Add $30.00 for free shipping",
+      });
+      const unlocked = evaluateSmartBar(bar.config, {
+        context: { pathname: "/cart", countryCode: "US" },
+        cart: {
+          currencyCode: "USD",
+          subtotalCents: 8000,
+          lines: [
+            { lineId: "l1", productId: "p1", variantId: "v1", quantity: 2, unitPriceCents: 4000 },
+          ],
+        },
+      });
+      expect(unlocked).toMatchObject({
+        visible: true,
+        unlocked: true,
+        remainingCents: 0,
+        message: "Free shipping unlocked!",
+      });
+      expect(bar.countdown?.mode).toBe("fixed");
+      if (bar.countdown?.mode === "fixed") {
+        expect(evaluatePromoCountdown(bar.countdown, Date.UTC(2027, 4, 31, 0, 0, 0))).toMatchObject(
+          {
+            visible: true,
+            expired: false,
+            days: 1,
+            message: "Summer promo live",
+          },
+        );
+      }
+    }
+
+    const overlay = treatmentPromos[1]!;
+    expect(overlay.kind).toBe("promo_overlay");
+    if (overlay.kind === "promo_overlay") {
+      expect(overlay.config.experiment).toEqual({
+        experimentId: EXP_KEY,
+        variantKey: "overlay_v1",
+      });
+      expect(overlay.config.leadCapture).not.toHaveProperty("campaignsWebhookSlotRef");
+      const evalOverlay = evaluatePromoOverlay(overlay.config, {
+        context: { pathname: "/cart", countryCode: "US" },
+        nowMs: Date.UTC(2026, 11, 17, 16, 0, 0),
+        cartValueCents: 4500,
+      });
+      expect(evalOverlay).toMatchObject({
+        eligible: true,
+        triggered: true,
+        experiment: { experimentId: EXP_KEY, variantKey: "overlay_v1" },
+      });
+    }
+
+    // Holdout subject must not receive the experiment-gated overlay.
+    const holdoutPromos = await sdkClient.fetchPromos({ subjectToken: holdoutToken });
+    expect(holdoutPromos.map((p) => p.config.key)).toEqual(["bar_free_ship"]);
+
+    // Missing subjectToken suppresses running experiment-gated promos (never bypasses holdout).
+    const anonymousPromos = await sdkClient.fetchPromos();
+    expect(anonymousPromos.map((p) => p.config.key)).toEqual(["bar_free_ship"]);
+
+    // Kind filter returns only matching kind.
+    const overlaysOnly = await sdkClient.fetchPromos({
+      subjectToken: treatmentToken,
+      kind: "promo_overlay",
+    });
+    expect(overlaysOnly.map((p) => p.config.key)).toEqual(["overlay_welcome"]);
+  });
+
+  it("enforces storefront auth, tenant isolation, paused fail-open, input validation, and SQL PII defense", async () => {
+    const post = (headers: Record<string, string>, payload?: unknown, raw?: string) =>
+      h.app.request("/v1/promos", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        ...(raw !== undefined
+          ? { body: raw }
+          : payload !== undefined
+            ? { body: JSON.stringify(payload) }
+            : {}),
+      });
+
+    // Unauthenticated & mismatched tenant headers fail closed.
+    expect((await post({})).status).toBe(401);
+    expect((await post({ "x-tenant-id": tenantA })).status).toBe(401);
+    expect(
+      (
+        await post({
+          authorization: `Bearer storefront:${tenantA}`,
+          "x-archway-tenant-id": tenantB,
+        })
+      ).status,
+    ).toBe(403);
+
+    // Oversized & malformed bodies rejected.
+    const authHeaders = {
+      authorization: `Bearer storefront:${tenantA}`,
+      "x-tenant-id": tenantA,
+    };
+    expect((await post(authHeaders, "x".repeat(MAX_SIGNED_BODY_BYTES))).status).toBe(413);
+    expect((await post(authHeaders, { unknown: true })).status).toBe(400);
+    expect((await post(authHeaders, { subjectToken: "bad\u0000tok" })).status).toBe(400);
+    expect((await post(authHeaders, { kind: "popup" })).status).toBe(400);
+    expect((await post(authHeaders, undefined, "{")).status).toBe(400);
+
+    // Empty body is valid.
+    expect((await post(authHeaders, undefined, "")).status).toBe(200);
+
+    // Tenant B sees only its own promo (PG18 FORCE RLS isolation).
+    const resB = await post({ authorization: `Bearer storefront:${tenantB}` }, {});
+    expect(resB.status).toBe(200);
+    expect(await resB.json()).toEqual({
+      promos: [
+        {
+          kind: "promo_bar",
+          config: { key: "bar_tenant_b", enabled: true, messages: ["Tenant B Promo"] },
+        },
+      ],
+    });
+
+    // Paused & nonexistent tenants fail open with empty list.
+    for (const id of [pausedTenant, randomUUID()]) {
+      const res = await post({ authorization: `Bearer storefront:${id}` }, {});
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ promos: [] });
+    }
+
+    // Fail closed with 401 when resolveStorefrontSession is not configured.
+    const unconfigured = await createHarness();
+    try {
+      const res = await unconfigured.app.request("/v1/promos", {
+        method: "POST",
+        headers: { "x-tenant-id": tenantA },
+      });
+      expect(res.status).toBe(401);
+    } finally {
+      await unconfigured.db.drop();
+    }
+
+    // Defense in depth: tampered SQL row containing PII is dropped before reaching storefront.
+    await withTenantTransaction(h.db.pool, tenantB, async (client) => {
+      await client.query(
+        `insert into convert.promo_placements (tenant_id, key, kind, enabled, config_json)
+         values ($1, 'bar_tampered', 'promo_bar', true, $2::jsonb)`,
+        [
+          tenantB,
+          JSON.stringify({
+            key: "bar_tampered",
+            kind: "promo_bar",
+            enabled: true,
+            messages: ["Contact admin@example.com for code"],
+          }),
+        ],
+      );
+    });
+    const afterTamper = await post({ authorization: `Bearer storefront:${tenantB}` }, {});
+    expect(afterTamper.status).toBe(200);
+    expect(JSON.stringify(await afterTamper.json())).not.toContain("admin@example.com");
+  });
+});

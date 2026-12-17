@@ -11,6 +11,7 @@ import {
   type OfferActionOptions,
 } from "./context-binding.js";
 import type { Cart, CartLineInput } from "./cart.js";
+import type { PromoOverlayConfig, SmartBarConfig } from "./promo-kit.js";
 
 export interface CatalogMetadata {
   readonly title?: string | undefined;
@@ -202,8 +203,116 @@ function normalizeCandidate(value: unknown): RankedCandidate[] {
   return isCandidate(candidate) ? [candidate] : [];
 }
 
+export interface PromosRequest {
+  readonly subjectToken?: string | undefined;
+  readonly kind?: "promo_bar" | "promo_overlay" | undefined;
+  readonly headers?: Record<string, string> | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export type StorefrontPromoCountdown =
+  | {
+      readonly mode: "fixed";
+      readonly endsAtIso: string;
+      readonly message?: string | undefined;
+      readonly onExpire?: "hide" | "show_expired_message" | undefined;
+      readonly expiredMessage?: string | undefined;
+    }
+  | {
+      readonly mode: "evergreen";
+      readonly durationSeconds: number;
+      readonly startedAtMs?: number | undefined;
+      readonly message?: string | undefined;
+      readonly onExpire?: "hide" | "show_expired_message" | undefined;
+      readonly expiredMessage?: string | undefined;
+    };
+
+export type StorefrontPromo =
+  | {
+      readonly kind: "promo_bar";
+      readonly config: SmartBarConfig;
+      readonly countdown?: StorefrontPromoCountdown | undefined;
+    }
+  | {
+      readonly kind: "promo_overlay";
+      readonly config: PromoOverlayConfig;
+    };
+
+function normalizeCountdown(value: unknown): StorefrontPromoCountdown | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.mode === "fixed" && typeof value.endsAtIso === "string") {
+    return value as unknown as StorefrontPromoCountdown;
+  }
+  if (
+    value.mode === "evergreen" &&
+    typeof value.durationSeconds === "number" &&
+    Number.isSafeInteger(value.durationSeconds) &&
+    value.durationSeconds > 0
+  ) {
+    return value as unknown as StorefrontPromoCountdown;
+  }
+  return undefined;
+}
+
+function normalizePromo(value: unknown): StorefrontPromo[] {
+  if (!isRecord(value) || !isRecord(value.config)) return [];
+  const config = value.config;
+  if (
+    typeof config.key !== "string" ||
+    config.key.trim().length === 0 ||
+    typeof config.enabled !== "boolean"
+  ) {
+    return [];
+  }
+  if (value.kind === "promo_bar") {
+    if (
+      !Array.isArray(config.messages) ||
+      config.messages.length === 0 ||
+      !config.messages.every((m: unknown) => typeof m === "string")
+    ) {
+      return [];
+    }
+    const countdown =
+      value.countdown === undefined ? undefined : normalizeCountdown(value.countdown);
+    if (value.countdown !== undefined && countdown === undefined) return [];
+    return [
+      {
+        kind: "promo_bar",
+        config: { ...config } as unknown as SmartBarConfig,
+        ...(countdown ? { countdown } : {}),
+      },
+    ];
+  }
+  if (value.kind === "promo_overlay") {
+    if (
+      typeof config.heading !== "string" ||
+      config.heading.trim().length === 0 ||
+      !Array.isArray(config.triggers) ||
+      config.triggers.length === 0
+    ) {
+      return [];
+    }
+    const safeConfig: Record<string, unknown> = { ...config };
+    if (isRecord(safeConfig.leadCapture)) {
+      const { campaignsWebhookSlotRef: _stripped, ...safeLead } = safeConfig.leadCapture;
+      safeConfig.leadCapture = safeLead;
+    }
+    return [
+      {
+        kind: "promo_overlay",
+        config: safeConfig as unknown as PromoOverlayConfig,
+      },
+    ];
+  }
+  return [];
+}
+
 export interface ConvertApiClient {
   fetchOffers(request: OffersRequest, signal?: AbortSignal | undefined): Promise<RankedCandidate[]>;
+  fetchPromos(
+    request?: PromosRequest,
+    signal?: AbortSignal | undefined,
+  ): Promise<StorefrontPromo[]>;
 }
 
 export function createConvertApiClient(options: ConvertApiOptions): ConvertApiClient {
@@ -213,11 +322,33 @@ export function createConvertApiClient(options: ConvertApiOptions): ConvertApiCl
   const timeout = options.timeoutMs ?? 2000;
   const timeoutMs = Number.isFinite(timeout) ? Math.min(10000, Math.max(1, timeout)) : 2000;
 
-  async function load(
-    { rulesetId, context, headers }: OffersRequest,
+  async function withTimeout<T>(
+    signal: AbortSignal | undefined,
+    run: (abortSignal: AbortSignal) => Promise<T[]>,
+  ): Promise<T[]> {
+    if (signal?.aborted) return [];
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const cancelled = new Promise<T[]>((resolve) => {
+      controller.signal.addEventListener("abort", () => resolve([]), { once: true });
+    });
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, timeoutMs);
+    try {
+      return await Promise.race([run(controller.signal).catch(() => []), cancelled]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
+  async function postJson(
+    path: string,
+    payload: unknown,
+    headers: Record<string, string> | undefined,
     signal: AbortSignal,
-  ): Promise<RankedCandidate[]> {
-    const response = await (options.fetch ?? fetch)(baseUrl + "/v1/offers", {
+  ): Promise<unknown> {
+    const response = await (options.fetch ?? fetch)(baseUrl + path, {
       method: "POST",
       headers: {
         ...options.headers,
@@ -225,35 +356,40 @@ export function createConvertApiClient(options: ConvertApiOptions): ConvertApiCl
         "content-type": "application/json",
         "x-tenant-id": tenantId,
       },
-      body: JSON.stringify({ rulesetId, context }),
+      body: JSON.stringify(payload),
       signal,
     });
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
-      return [];
+      return null;
     }
-    const data: unknown = await response.json();
-    if (!isRecord(data)) return [];
-    const candidates = data.candidates ?? data.offers;
-    return Array.isArray(candidates) ? candidates.flatMap(normalizeCandidate) : [];
+    return response.json();
   }
 
   return {
-    async fetchOffers(request, signal = request.signal) {
-      if (signal?.aborted) return [];
-      const controller = new AbortController();
-      const abort = () => controller.abort();
-      const cancelled = new Promise<RankedCandidate[]>((resolve) => {
-        controller.signal.addEventListener("abort", () => resolve([]), { once: true });
+    fetchOffers(request, signal = request.signal) {
+      return withTimeout(signal, async (abortSignal) => {
+        const data = await postJson(
+          "/v1/offers",
+          { rulesetId: request.rulesetId, context: request.context },
+          request.headers,
+          abortSignal,
+        );
+        if (!isRecord(data)) return [];
+        const candidates = data.candidates ?? data.offers;
+        return Array.isArray(candidates) ? candidates.flatMap(normalizeCandidate) : [];
       });
-      signal?.addEventListener("abort", abort, { once: true });
-      const timer = setTimeout(abort, timeoutMs);
-      try {
-        return await Promise.race([load(request, controller.signal).catch(() => []), cancelled]);
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", abort);
-      }
+    },
+    fetchPromos(request = {}, signal = request.signal) {
+      return withTimeout(signal, async (abortSignal) => {
+        const body = {
+          ...(request.subjectToken !== undefined ? { subjectToken: request.subjectToken } : {}),
+          ...(request.kind !== undefined ? { kind: request.kind } : {}),
+        };
+        const data = await postJson("/v1/promos", body, request.headers, abortSignal);
+        if (!isRecord(data) || !Array.isArray(data.promos)) return [];
+        return data.promos.flatMap(normalizePromo);
+      });
     },
   };
 }

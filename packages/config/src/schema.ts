@@ -892,6 +892,7 @@ export const PromoPlacementSchema = z.discriminatedUnion("kind", [
     kind: z.literal("promo_bar"),
     targeting: z.strictObject({ ...TargetingFields, pathPrefixes: Paths }).optional(),
     messages: z.array(safeText(500)).min(1).max(20),
+    completedMessage: safeText(500).optional(),
     freeShippingThresholdCents: z.int().nonnegative().optional(),
     currencyCode: z.string().regex(ISO_CURRENCY_RE).optional(),
     locale: safeText(64).optional(),
