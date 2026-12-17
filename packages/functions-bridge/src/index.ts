@@ -34,3 +34,4 @@ export function runCommerceFunction(
 }
 export * from "./reconcile.ts";
 export * from "./cart-transform.ts";
+export * from "./apply-reconciler.ts";

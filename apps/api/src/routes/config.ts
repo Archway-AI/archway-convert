@@ -5,11 +5,14 @@ import {
   readCurrentStateInTx,
   scanForSecretsOrPii,
   applyProfile,
+  canonicalizeProfile,
   ConfigConflictError,
   ConfigValidationError,
   exportProfile,
+  parseConvertProfile,
   planProfile,
   TenantNotFoundError,
+  type ConvertProfile,
 } from "@archwayai/convert-config";
 import { Hono, type Context } from "hono";
 import type pg from "pg";
@@ -77,8 +80,27 @@ async function readBody<T extends { readonly tenantId: string }>(
   return { ok: true, value: parsed.data };
 }
 
+export interface ReconcileFunctionsInput {
+  readonly tenantId: string;
+  /** The canonical profile that was applied (or, on a dry run, would be applied). */
+  readonly profile: ConvertProfile;
+  readonly version: number;
+  readonly digest: string;
+  readonly dryRun: boolean;
+  readonly noOp: boolean;
+}
+
+export interface ConfigRouteOptions {
+  /**
+   * Plans and executes live host function (discount / cart transform) changes for the applied profile. Its result is
+   * returned as `functionSync`. A throw answers 500 after the profile is already applied; apply is idempotent, so the
+   * caller re-applies to retry the reconcile.
+   */
+  readonly reconcileFunctions?: ((input: ReconcileFunctionsInput) => Promise<unknown>) | undefined;
+}
+
 /** Thin HTTP adapter over convert-config's single governed export/plan/apply path. */
-export function configRoutes(pool: pg.Pool): Hono<AdminEnv> {
+export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<AdminEnv> {
   const app = new Hono<AdminEnv>();
 
   app.get("/export", async (c) => {
@@ -111,16 +133,31 @@ export function configRoutes(pool: pg.Pool): Hono<AdminEnv> {
     if (!body.ok) return body.response;
     const { tenantId, profile, expectedVersion, expectedDigest, force, dryRun } = body.value;
     try {
-      return c.json(
-        await applyProfile(pool, tenantId, profile, {
-          actor: c.var.admin.actor,
-          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-          ...(expectedDigest !== undefined ? { expectedDigest } : {}),
-          ...(force !== undefined ? { force } : {}),
-          ...(dryRun !== undefined ? { dryRun } : {}),
-        }),
-        200,
-      );
+      const result = await applyProfile(pool, tenantId, profile, {
+        actor: c.var.admin.actor,
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        ...(expectedDigest !== undefined ? { expectedDigest } : {}),
+        ...(force !== undefined ? { force } : {}),
+        ...(dryRun !== undefined ? { dryRun } : {}),
+      });
+      const reconcile = options?.reconcileFunctions;
+      if (reconcile === undefined) {
+        return c.json(result, 200);
+      }
+      // applyProfile already validated the profile, so this parse cannot fail.
+      const parsed = parseConvertProfile(profile);
+      if (!parsed.ok) {
+        throw new ConfigValidationError(parsed.errors);
+      }
+      const functionSync = await reconcile({
+        tenantId,
+        profile: canonicalizeProfile(parsed.value),
+        version: result.version,
+        digest: result.digest,
+        dryRun: Boolean(dryRun),
+        noOp: result.noOp,
+      });
+      return c.json({ ...result, functionSync }, 200);
     } catch (error) {
       return configError(c, error);
     }
