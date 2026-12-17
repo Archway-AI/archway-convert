@@ -1,5 +1,10 @@
 import { it, expect } from "vitest";
-import { resolveAddonState, buildAddonToggleMutation } from "../src/core/addons.js";
+import {
+  buildAddonToggleMutation,
+  isAddonEligible,
+  planOrphanAddonRemovals,
+  resolveAddonState,
+} from "../src/core/addons.js";
 const customAttributes = [{ key: "_gift_wrap", value: "true" }];
 const config = { variantId: "wrap", customAttributes };
 const line = {
@@ -64,4 +69,75 @@ it("copies attributes and scopes a selling-plan add-on to its own lines", () => 
 it("rejects blank add-on identifiers", () => {
   expect(() => resolveAddonState({ variantId: " " }, [])).toThrow(RangeError);
   expect(() => buildAddonToggleMutation({ ...config, sellingPlanId: "" }, [])).toThrow(RangeError);
+});
+
+const wrap = { ...line, productId: "wrap", quantity: 1, unitPriceCents: 200 };
+const protection = { ...wrap, lineId: "2", variantId: "protection", productId: "protection" };
+const item = {
+  lineId: "3",
+  variantId: "large",
+  productId: "shirt",
+  tags: ["New", "Cotton"],
+  quantity: 1,
+  unitPriceCents: 2500,
+};
+
+it("removes all orphan lines once when the last regular item leaves", () => {
+  const addons = [config, { variantId: "protection" }, config];
+  const remaining = [protection, wrap, { ...wrap, lineId: "4" }];
+  expect(isAddonEligible(config, [])).toBe(false);
+  expect(isAddonEligible(config, remaining, ["protection"])).toBe(false);
+  expect(planOrphanAddonRemovals(addons, [item, ...remaining])).toBeNull();
+  expect(planOrphanAddonRemovals(addons, remaining)).toEqual({
+    action: "remove",
+    lineIds: ["1", "4", "2"],
+  });
+  expect(planOrphanAddonRemovals(addons, [])).toBeNull();
+});
+
+it("respects opt-out, selling plans and attributes without letting other add-ons anchor a line", () => {
+  const addons = [
+    { ...config, sellingPlanId: "monthly" },
+    { variantId: "protection", autoRemoveOrphan: false },
+  ];
+  const monthly = { ...wrap, lineId: "4", sellingPlanId: "monthly" };
+  expect(
+    planOrphanAddonRemovals(addons, [
+      wrap,
+      protection,
+      monthly,
+      {
+        ...monthly,
+        lineId: "5",
+        attributes: [],
+      },
+    ]),
+  ).toEqual({ action: "remove", lineIds: ["4"] });
+});
+
+it("removes only the paired add-on when its required product leaves", () => {
+  const paired = { ...config, requiredProductIds: ["hat", "shirt"] };
+  const other = { ...item, lineId: "4", productId: "pants", variantId: "small" };
+  const remaining = [wrap, protection, other];
+  const addons = [paired, { variantId: "protection" }];
+  expect(isAddonEligible(paired, [item])).toBe(true);
+  expect(planOrphanAddonRemovals(addons, [...remaining, item])).toBeNull();
+  expect(isAddonEligible(paired, remaining)).toBe(false);
+  expect(planOrphanAddonRemovals(addons, remaining)).toEqual({ action: "remove", lineIds: ["1"] });
+});
+
+it("requires one regular line matching every configured filter with exact tag case", () => {
+  const paired = {
+    ...config,
+    requiredVariantIds: ["medium", "large"],
+    requiredTags: ["Sale", "Cotton"],
+  };
+  expect(isAddonEligible(paired, [item])).toBe(true);
+  expect(
+    isAddonEligible(paired, [
+      { ...item, tags: ["cotton"] },
+      { ...item, lineId: "4", variantId: "small" },
+    ]),
+  ).toBe(false);
+  expect(isAddonEligible(paired, [{ ...item, tags: undefined }])).toBe(false);
 });

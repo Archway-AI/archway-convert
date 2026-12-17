@@ -72,12 +72,18 @@ function Switch({
 }
 export function AddonToggle({
   config,
+  allAddonVariantIds,
   label,
   render,
   children,
   ...props
-}: ButtonProps & Content<ReturnType<typeof useCartAddon>> & { config: AddonConfig }) {
-  const state = useCartAddon(config);
+}: ButtonProps &
+  Content<ReturnType<typeof useCartAddon>> & {
+    config: AddonConfig;
+    allAddonVariantIds?: readonly string[] | undefined;
+  }) {
+  const state = useCartAddon(config, undefined, allAddonVariantIds);
+  if (!state.eligible && !state.enabled && !state.loading) return null;
   return (
     <Switch
       {...props}
