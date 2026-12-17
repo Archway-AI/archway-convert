@@ -543,3 +543,29 @@ it("never substitutes preview promos for an unavailable live workspace", async (
   }
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
+
+it("shows each cart value trigger bound in cents, including zero", async () => {
+  const profile = {
+    ...sample,
+    promoPlacements: [
+      {
+        kind: "promo_overlay" as const,
+        key: "cart-reminder",
+        enabled: true,
+        heading: "Cart reminder",
+        triggers: [
+          { type: "cart_value" as const, minCents: 0 },
+          { type: "cart_value" as const, maxCents: 0 },
+          { type: "cart_value" as const, minCents: 1, maxCents: 750 },
+        ],
+      },
+    ],
+  };
+  fetchMock.mockResolvedValueOnce(
+    Response.json({ tenantId, version: 9, digest: computeProfileDigest(profile), profile }),
+  );
+  const html = render(await Promos());
+  expect(html).toContain(
+    "Cart value at least 0 cents, Cart value at most 0 cents, Cart value at least 1 cent and at most 750 cents",
+  );
+});

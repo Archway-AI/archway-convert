@@ -11,6 +11,10 @@ export const dynamic = "force-dynamic";
 type Placement = NonNullable<ConvertProfile["promoPlacements"]>[number];
 type Countdown = NonNullable<Extract<Placement, { kind: "promo_bar" }>["countdown"]>;
 
+function cents(amount: number) {
+  return `${amount} ${amount === 1 ? "cent" : "cents"}`;
+}
+
 function triggerLabel(trigger: Extract<Placement, { kind: "promo_overlay" }>["triggers"][number]) {
   switch (trigger.type) {
     case "exit_intent":
@@ -19,8 +23,12 @@ function triggerLabel(trigger: Extract<Placement, { kind: "promo_overlay" }>["tr
       return `Scroll to ${trigger.minPercent}%`;
     case "dwell_seconds":
       return `Dwell for ${trigger.minSeconds} s`;
-    case "cart_value":
-      return "Cart value";
+    case "cart_value": {
+      const bounds = [];
+      if (trigger.minCents !== undefined) bounds.push(`at least ${cents(trigger.minCents)}`);
+      if (trigger.maxCents !== undefined) bounds.push(`at most ${cents(trigger.maxCents)}`);
+      return `Cart value ${bounds.join(" and ")}`;
+    }
   }
 }
 
