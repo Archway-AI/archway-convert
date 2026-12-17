@@ -408,17 +408,19 @@ button:disabled,
     margin: 0 0 14px;
   }
   nav {
-    grid-template-columns: repeat(6, 1fr);
+    display: flex;
+    flex-wrap: wrap;
   }
   nav a {
+    flex: 1 1 auto;
     justify-content: center;
     padding: 10px 3px;
     font-size: 14px;
   }
 }
 @media (max-width: 930px) {
-  nav {
-    grid-template-columns: repeat(3, 1fr);
+  nav a {
+    flex-basis: calc(25% - 5px);
   }
   .metrics {
     grid-template-columns: repeat(2, 1fr);

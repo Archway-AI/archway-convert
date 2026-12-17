@@ -41,6 +41,7 @@ const routes = Object.entries({
   "/": "SRM warning",
   "/rulesets": "linen-towel",
   "/blocks": "PCI-safe",
+  "/promos": "studio-weekend-shipping",
   "/surveys": "archway_convert.attribution_source",
   "/landing-pages": "studio/tableware",
   "/config": "convert-profile.json",
@@ -222,6 +223,16 @@ try {
       async function checkOverflow(state) {
         const overflow = await page.evaluate(horizontalOverflow);
         assert(overflow <= 0, `${route} overflows by ${overflow}px after ${state} at ${width}`);
+      }
+      if (route === "/promos") {
+        assert(body.includes("tableware-restock"), "Missing preview overlay");
+        const promos = page.getByRole("link", { name: "Promos", exact: true });
+        assert.equal(await promos.getAttribute("aria-current"), "page");
+        assert.equal(
+          await page.locator("main form, main button").count(),
+          0,
+          "Promos is read-only",
+        );
       }
       if (route === "/rulesets") {
         await page.getByLabel("Quantity").fill("1");
