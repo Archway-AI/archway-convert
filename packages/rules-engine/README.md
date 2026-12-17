@@ -17,6 +17,31 @@ load errors. Mode `ts` skips loading. No mode retries a failed kernel call.
 Inspect `kernel.telemetry` for entries, successful responses and reference calls.
 Keep bucket assignment and tenant secrets on the server.
 
+## Metafields, inventory and widget copy
+
+`product_metafield` tests the first matching namespace and key on each cart
+line using the same operators and scopes as `line_attribute`. For
+`inventory_level`, supply an inclusive `min`, `max` or both. Without
+`variantIds`, the condition checks the cart lines. With IDs, each catalog
+entry takes precedence over its cart line, even when inventory is unknown.
+Unknown inventory fails the bounds check. Use `all_matching` to require
+every item and at least one item.
+
+`metafield_references` reads a single ID or a JSON array of IDs from matching
+cart line metafields. Variant IDs can be offered without catalog entries.
+For `referenceType: "product"`, supply the catalog to expand each product in
+bestseller order. The action skips unavailable and in-cart variants by
+default and counts distinct eligible variants toward its limit.
+
+Use `copyOverride` on a product action for plain-text `heading`, `subheading`,
+`ctaLabel` and `badge`. For example, `{{ metadata.category | Picks }}` uses
+the fallback when the value is missing or blank. `{{ cart.currency }}` and
+`{{ cart.item_count }}` insert the currency code and total quantity.
+Substitutions run once. Each field is limited to 200 Unicode scalar values.
+Render the result as text. Candidates carry their own action's copy, while
+the first matched rule defining copy supplies the widget override even if
+it emits no candidates. A matching `no_products` clears both.
+
 ## Discounts and lift
 
 `evaluateDiscountsWasm(kernel, input)` evaluates one offer per call. Filters

@@ -600,3 +600,273 @@ it("reports the same new AST validation errors in either backend", () => {
   expect(validateRulesetAst(badNumeric)).toHaveLength(4);
   checkError((kernel) => evaluateRulesetWasm(kernel, badNumeric, context));
 });
+
+const field = { namespace: "offers", key: "related" };
+const references = { type: "metafield_references", ...field } as const;
+const item = { productId: "p", variantId: "v", available: true, priceCents: 50, collectionIds: [] };
+
+it("uses the first exact metafield on each line and applies line scopes", () => {
+  const input = {
+    cart: {
+      ...context.cart,
+      lines: [
+        {
+          ...line,
+          metafields: [
+            { ...field, namespace: "other", value: "wrong" },
+            { ...field, value: "first", type: "single_line_text_field" },
+            { ...field, value: "last" },
+          ],
+        },
+        { ...line, lineId: "b", variantId: "b" },
+      ],
+    },
+  };
+  const condition = {
+    type: "product_metafield",
+    ...field,
+    operator: "equals",
+    value: "first",
+  } as const;
+  expect(
+    checkRules(
+      withConditions([
+        condition,
+        { ...condition, scope: "no_line", value: "last" },
+        { ...condition, operator: "not_exists" },
+      ]),
+      input,
+    ).matchedRuleIds,
+  ).toEqual(["rule"]);
+  expect(
+    checkRules(withConditions([{ ...condition, scope: "all_lines" }]), input).matchedRuleIds,
+  ).toEqual([]);
+});
+
+it("distinguishes zero, missing inventory and catalog precedence under both scopes", () => {
+  const input = {
+    cart: {
+      ...context.cart,
+      lines: [
+        { ...line, inventoryQuantity: 0 },
+        { ...line, variantId: "b", inventoryQuantity: 5 },
+      ],
+    },
+    catalog: [
+      { ...item, inventoryQuantity: 5 },
+      { ...item, variantId: "unknown" },
+    ],
+  };
+  const all = { type: "inventory_level", min: 5, max: 5, scope: "all_matching" } as const;
+  expect(
+    checkRules(
+      withConditions([
+        { ...all, variantIds: ["v", "b"] },
+        { type: "inventory_level", max: 0 },
+        { type: "inventory_level", min: 5, variantIds: ["missing", "b"] },
+      ]),
+      input,
+    ).matchedRuleIds,
+  ).toEqual(["rule"]);
+  for (const condition of [
+    all,
+    { ...all, variantIds: ["v", "missing"] },
+    { ...all, min: 0, variantIds: ["unknown"] },
+  ]) {
+    expect(checkRules(withConditions([condition]), input).matchedRuleIds).toEqual([]);
+  }
+  const byId = withConditions([{ ...all, min: 0, variantIds: ["v"] }]);
+  expect(checkRules(byId, { ...input, catalog: [item] }).matchedRuleIds).toEqual([]);
+  expect(
+    checkRules(withConditions([all]), { cart: { ...context.cart, lines: [] } }).matchedRuleIds,
+  ).toEqual([]);
+});
+
+it("ranks distinct eligible variants across malformed, mixed and single references", () => {
+  const action = {
+    ...references,
+    limit: 2,
+    badge: "Related",
+    attributeBinding: { mode: "static" },
+    customAttributes: [{ key: "source", value: "related" }],
+    copyOverride: { heading: "{{cart.currency}}" },
+  } as const;
+  const input = {
+    cart: {
+      ...context.cart,
+      lines: [
+        {
+          ...line,
+          metafields: [
+            { ...field, value: "[broken" },
+            { ...field, key: "different", value: "wrong" },
+            { ...field, value: '[null,42,{},false,"","  ","v","offered","sold","x","x"]' },
+          ],
+        },
+        {
+          ...line,
+          lineId: "b",
+          metafields: [
+            { ...field, value: " y " },
+            { ...field, value: "z" },
+          ],
+        },
+      ],
+    },
+    catalog: [{ ...item, variantId: "sold", available: false }],
+  };
+  const base = withConditions([]);
+  const result = checkRules(
+    { ...base, rules: [...base.rules, { id: "refs", match: "all", conditions: [], action }] },
+    input,
+  );
+  expect(result.candidates.slice(1)).toEqual(
+    ["x", "y"].map((variantId, rank) => ({
+      variantId,
+      actionType: action.type,
+      sourceRuleId: "refs",
+      score: 1 / (rank + 1),
+      badge: action.badge,
+      attributeBinding: action.attributeBinding,
+      customAttributes: action.customAttributes,
+      copyOverride: { heading: "USD" },
+    })),
+  );
+  const unrestricted = checkRules(
+    withConditions([], { ...references, includeUnavailable: true, excludeInCart: false }),
+    input,
+  );
+  expect(unrestricted.candidates.map((c) => c.variantId)).toEqual([
+    "v",
+    "offered",
+    "sold",
+    "x",
+    "y",
+    "z",
+  ]);
+});
+
+it("uses UTF-16 ties for highest price and for product variants within each reference", () => {
+  const input = {
+    cart: {
+      ...context.cart,
+      lines: [
+        { ...line, productId: "\ue000", metafields: [{ ...field, value: "other" }] },
+        { ...line, productId: "😀", metafields: [{ ...field, value: '["p","other","p"]' }] },
+      ],
+    },
+    catalog: [
+      { ...item, productId: "other", variantId: "last", bestsellerRank: 1 },
+      { ...item, variantId: "sold", bestsellerRank: 1, available: false },
+      { ...item, variantId: "\ue000", bestsellerRank: 3 },
+      { ...item, variantId: "😀", bestsellerRank: 3 },
+      { ...item, variantId: "first", bestsellerRank: 2 },
+    ],
+  };
+  const action = { ...references, source: "highest_value_item", referenceType: "product" } as const;
+  expect(checkRules(withConditions([], action), input).candidates.map((c) => c.variantId)).toEqual([
+    "first",
+    "😀",
+    "\ue000",
+    "last",
+  ]);
+});
+
+it("interpolates own metadata once and strips controls from literals, substitutions and fallbacks", () => {
+  const unsafe = "<>\u0000\u0085\u202e\u200b\u2028\u2029\u{1343f}\u{e007f}";
+  const copyOverride = {
+    heading: `Hello${unsafe} {{ metadata.user.name-1 | guest }}`,
+    subheading: `{{metadata.blank | F${unsafe}allback}} {{metadata.constructor|safe}} {{metadata.toString|own}}`,
+    ctaLabel: "{{cart.item_count}} in {{ cart.currency }} {{metadata.-invalid|literal}}",
+    badge: unsafe,
+  };
+  const result = checkRules(withConditions([], { ...offer, copyOverride }), {
+    ...context,
+    metadata: {
+      "user.name-1": `A${unsafe}{{cart.currency}}`,
+      blank: ` ${unsafe} `,
+      "-invalid": "hidden",
+    },
+  });
+  const expected = {
+    heading: "Hello A{{cart.currency}}",
+    subheading: "Fallback safe own",
+    ctaLabel: "3 in USD {{metadata.-invalid|literal}}",
+  };
+  expect(result.copyOverride).toStrictEqual(expected);
+  expect(result.candidates[0]?.copyOverride).toStrictEqual(expected);
+});
+
+it("caps resolved fields by Unicode scalar count and enforces the metadata key length", () => {
+  const key = "_".repeat(64);
+  const copyOverride = {
+    heading: `{{metadata.${key}}}end`,
+    badge: `{{metadata.${key}a}}`,
+    ctaLabel: "{{metadata.missing}}",
+  };
+  const result = checkRules(withConditions([], { ...offer, copyOverride }), {
+    ...context,
+    metadata: { [key]: "😀".repeat(199), [key + "a"]: "ignored" },
+  });
+  expect(result.copyOverride).toStrictEqual({
+    heading: "😀".repeat(199) + "e",
+    badge: copyOverride.badge,
+  });
+});
+
+it("keeps first matched copy even without candidates and clears it on suppression", () => {
+  const first = { heading: "First" };
+  const second = { heading: "Second" };
+  const base = withConditions([], { ...offer, variantIds: ["v"], copyOverride: first });
+  const ruleset: Ruleset = {
+    ...base,
+    maxResults: 1,
+    rules: [
+      ...base.rules,
+      { id: "next", match: "all", conditions: [], action: { ...offer, copyOverride: second } },
+    ],
+  };
+  const result = checkRules(ruleset, context);
+  expect(result.copyOverride).toEqual(first);
+  expect(result.candidates[0]?.copyOverride).toEqual(second);
+  const hidden = checkRules(
+    {
+      ...ruleset,
+      rules: [
+        ...ruleset.rules,
+        { id: "hide", match: "all", conditions: [], action: { type: "no_products" } },
+      ],
+    },
+    context,
+  );
+  expect(hidden).not.toHaveProperty("copyOverride");
+  expect(hidden.candidates).toEqual([]);
+  const fallback = checkRules(
+    { ...base, fallbackAction: { ...offer, copyOverride: second } },
+    context,
+  );
+  expect(fallback.copyOverride).toEqual(first);
+  expect(fallback.candidates[0]?.copyOverride).toEqual(second);
+});
+
+it("matches validation messages for metafields, inventory bounds, limits and quantities", () => {
+  const invalid = withConditions(
+    [
+      { type: "product_metafield", namespace: " ", key: "\ufeff", operator: "in", values: [] },
+      { type: "inventory_level", variantIds: [] },
+      { type: "inventory_level", min: 3, max: 2 },
+      { type: "inventory_level", min: -1, max: 0.5 },
+    ],
+    { ...references, namespace: "", key: "\t", limit: 1.5 },
+  );
+  expect(validateRulesetAst(invalid)).toHaveLength(11);
+  checkError((kernel) => evaluateRulesetWasm(kernel, invalid, context));
+  for (const inventoryQuantity of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    for (const input of [
+      { cart: { ...context.cart, lines: [{ ...line, inventoryQuantity }] } },
+      { ...context, catalog: [{ ...item, inventoryQuantity }] },
+    ]) {
+      checkError((kernel) => evaluateRulesetWasm(kernel, withConditions([]), input));
+    }
+  }
+});

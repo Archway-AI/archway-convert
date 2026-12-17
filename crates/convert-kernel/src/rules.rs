@@ -35,6 +35,8 @@ struct Rule {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Context {
+    #[serde(default)]
+    metadata: HashMap<String, String>,
     now_iso: Option<String>,
     #[serde(default)]
     cart_attributes: Vec<Attribute>,
@@ -74,6 +76,18 @@ struct Line {
     collection_ids: Vec<String>,
     #[serde(default)]
     attributes: Vec<Attribute>,
+    #[serde(default)]
+    metafields: Vec<ProductMetafield>,
+    inventory_quantity: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ProductMetafield {
+    namespace: String,
+    key: String,
+    value: String,
+    #[serde(rename = "type")]
+    _kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +326,19 @@ enum Condition {
         max: Option<f64>,
         mode: Option<String>,
     },
+    ProductMetafield {
+        namespace: String,
+        key: String,
+        scope: Option<String>,
+        #[serde(flatten)]
+        test: StringTest,
+    },
+    InventoryLevel {
+        variant_ids: Option<Vec<String>>,
+        min: Option<f64>,
+        max: Option<f64>,
+        scope: Option<String>,
+    },
     LineAttribute {
         key: String,
         scope: Option<String>,
@@ -415,6 +442,14 @@ fn code_eq(a: &str, b: &str) -> bool {
 fn code_matches(operator: &str, code: Option<&str>, codes: &[String]) -> bool {
     let present = code.is_some_and(|s| codes.iter().any(|c| code_eq(c, s)));
     present == (operator == "in")
+}
+
+fn match_scope<T>(items: &[T], scope: Option<&str>, predicate: impl Fn(&T) -> bool) -> bool {
+    match scope {
+        Some("all_lines" | "all_matching") => !items.is_empty() && items.iter().all(predicate),
+        Some("no_line") => !items.iter().any(predicate),
+        _ => items.iter().any(predicate),
+    }
 }
 
 impl Condition {
@@ -521,10 +556,46 @@ impl Condition {
                             .map(|a| &a.value),
                     )
                 };
-                match scope.as_deref() {
-                    Some("all_lines") => !lines.is_empty() && lines.iter().all(predicate),
-                    Some("no_line") => !lines.iter().any(predicate),
-                    _ => lines.iter().any(predicate),
+                match_scope(lines, scope.as_deref(), predicate)
+            }
+            Self::ProductMetafield {
+                namespace,
+                key,
+                scope,
+                test,
+            } => match_scope(lines, scope.as_deref(), |line| {
+                test.matches(
+                    line.metafields
+                        .iter()
+                        .find(|m| &m.namespace == namespace && &m.key == key)
+                        .map(|m| &m.value),
+                )
+            }),
+            Self::InventoryLevel {
+                variant_ids,
+                min,
+                max,
+                scope,
+            } => {
+                let matches = |qty: Option<f64>| qty.is_some_and(|n| in_range(n, *min, *max));
+                if let Some(ids) = variant_ids {
+                    match_scope(ids, scope.as_deref(), |id| {
+                        // An existing catalog entry with unknown inventory takes precedence.
+                        if let Some(item) = ctx.catalog.iter().find(|item| &item.variant_id == id) {
+                            matches(item.inventory_quantity)
+                        } else {
+                            matches(
+                                lines
+                                    .iter()
+                                    .find(|line| &line.variant_id == id)
+                                    .and_then(|line| line.inventory_quantity),
+                            )
+                        }
+                    })
+                } else {
+                    match_scope(lines, scope.as_deref(), |line| {
+                        matches(line.inventory_quantity)
+                    })
                 }
             }
             Self::CustomerTag { operator, tags } => {
@@ -554,6 +625,7 @@ impl Condition {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Action {
+    copy_override: Option<CopyOverride>,
     attribute_binding: Option<Value>,
     exclude_in_cart: Option<bool>,
     #[serde(default)]
@@ -580,6 +652,15 @@ enum Offer {
         min_price_cents: Option<f64>,
         max_price_cents: Option<f64>,
         sort_by: Option<String>,
+        limit: Option<f64>,
+        #[serde(default)]
+        include_unavailable: bool,
+    },
+    MetafieldReferences {
+        namespace: String,
+        key: String,
+        reference_type: Option<String>,
+        source: Option<String>,
         limit: Option<f64>,
         #[serde(default)]
         include_unavailable: bool,
@@ -620,6 +701,10 @@ struct Edge {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Item {
+    product_id: Option<String>,
+    #[serde(default, rename = "metafields")]
+    _metafields: Vec<ProductMetafield>,
+    inventory_quantity: Option<f64>,
     variant_id: String,
     collection_ids: Vec<String>,
     available: bool,
@@ -653,10 +738,147 @@ fn numeric_value(number: &serde_json::Number) -> Value {
     Value::Number(number.clone())
 }
 
+fn trim_js(value: &str) -> &str {
+    value.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CopyOverride {
+    heading: Option<String>,
+    subheading: Option<String>,
+    cta_label: Option<String>,
+    badge: Option<String>,
+}
+
+// Unicode General_Category=Cf, matching the JS evaluator's \p{Cf}.
+fn safe_copy_char(c: &char) -> bool {
+    !c.is_control()
+        && !matches!(*c as u32,
+        0x3c | 0x3e | 0x2028 | 0x2029 |
+        0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 |
+        0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 |
+        0x2066..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0x110bd | 0x110cd |
+        0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a |
+        0xe0001 | 0xe0020..=0xe007f)
+}
+
+fn valid_metadata_key(key: &str) -> bool {
+    (1..=64).contains(&key.len())
+        && key.bytes().enumerate().all(|(i, c)| {
+            c.is_ascii_alphanumeric() || c == b'_' || (i > 0 && matches!(c, b'.' | b'-'))
+        })
+}
+
+fn resolve_token<'a>(literal: &'a str, context: &'a Context, count: &'a str) -> &'a str {
+    let token = &literal[2..literal.len() - 2];
+    let (name, fallback) = token.split_once('|').unwrap_or((token, ""));
+    let value = match trim_js(name) {
+        "cart.currency" => context.cart.currency_code.as_str(),
+        "cart.item_count" => count,
+        name => {
+            let Some(key) = name
+                .strip_prefix("metadata.")
+                .filter(|key| valid_metadata_key(key))
+            else {
+                return literal;
+            };
+            context.metadata.get(key).map_or("", String::as_str)
+        }
+    };
+    if value
+        .chars()
+        .filter(safe_copy_char)
+        .any(|c| !c.is_whitespace())
+    {
+        value
+    } else {
+        trim_js(fallback)
+    }
+}
+
+fn interpolate(mut text: &str, context: &Context, count: &str) -> String {
+    let mut out = String::new();
+    let mut remaining = 200;
+    let mut append = |value: &str| {
+        for c in value.chars().filter(safe_copy_char).take(remaining) {
+            out.push(c);
+            remaining -= 1;
+        }
+        remaining > 0
+    };
+    // Only scan the original template. Substitutions never become tokens.
+    while let Some((prefix, after_open)) = text.split_once("{{")
+        && let Some((_, rest)) = after_open.split_once("}}")
+    {
+        let literal = &text[prefix.len()..text.len() - rest.len()];
+        if !append(prefix) || !append(resolve_token(literal, context, count)) {
+            return out;
+        }
+        text = rest;
+    }
+    append(text);
+    out
+}
+
+impl CopyOverride {
+    fn resolve(&self, index: &IndexedContext<'_>) -> Value {
+        let count = index.total_quantity.to_string();
+        let mut copy = serde_json::Map::new();
+        for (name, template) in [
+            ("heading", &self.heading),
+            ("subheading", &self.subheading),
+            ("ctaLabel", &self.cta_label),
+            ("badge", &self.badge),
+        ] {
+            if let Some(template) = template {
+                let resolved = interpolate(template, index.context, &count);
+                if !blank(&resolved) {
+                    copy.insert(name.into(), Value::String(resolved));
+                }
+            }
+        }
+        Value::Object(copy)
+    }
+}
+
+fn reference_ids(value: &str) -> Vec<String> {
+    let value = trim_js(value);
+    if value.starts_with('[') {
+        serde_json::from_str::<Vec<Value>>(value)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| {
+                let id = trim_js(v.as_str()?);
+                (!id.is_empty()).then(|| id.to_owned())
+            })
+            .collect()
+    } else if value.is_empty() {
+        Vec::new()
+    } else {
+        vec![value.to_owned()]
+    }
+}
+
+fn source_lines(lines: &[Line], highest: bool) -> &[Line] {
+    if highest {
+        lines
+            .iter()
+            .min_by(|a, b| {
+                b.unit_price_cents
+                    .cmp(&a.unit_price_cents)
+                    .then_with(|| utf16_cmp(&a.product_id, &b.product_id))
+            })
+            .map_or(&[], std::slice::from_ref)
+    } else {
+        lines
+    }
+}
+
 struct Results<'a> {
     context: &'a Context,
     cart_ids: HashSet<&'a str>,
-    seen: HashSet<&'a str>,
+    seen: HashSet<String>,
     candidates: Vec<Value>,
     limit: usize,
 }
@@ -674,21 +896,10 @@ impl<'a> Results<'a> {
         min_confidence: f64,
         min_support: f64,
     ) -> Vec<(&'a str, f64)> {
-        let lines = &self.context.cart.lines;
-        let products: HashSet<_> = if highest {
-            lines
-                .iter()
-                .min_by(|a, b| {
-                    b.unit_price_cents
-                        .cmp(&a.unit_price_cents)
-                        .then_with(|| utf16_cmp(&a.product_id, &b.product_id))
-                })
-                .map(|l| &l.product_id)
-                .into_iter()
-                .collect()
-        } else {
-            lines.iter().map(|l| &l.product_id).collect()
-        };
+        let products: HashSet<_> = source_lines(&self.context.cart.lines, highest)
+            .iter()
+            .map(|l| &l.product_id)
+            .collect();
         let mut best = HashMap::new();
         for edge in &self.context.copurchase_edges {
             let id = edge.target_variant_id.as_str();
@@ -714,12 +925,12 @@ impl<'a> Results<'a> {
         &mut self,
         action: &Action,
         source: &str,
-        id: &'a str,
+        id: &str,
         kind: &str,
         score: f64,
         upgrade: Option<(&Upgrade, &Line)>,
     ) {
-        if self.candidates.len() >= self.limit || !self.seen.insert(id) {
+        if self.candidates.len() >= self.limit || !self.seen.insert(id.to_owned()) {
             return;
         }
         let mut candidate = json!({"variantId":id, "actionType":kind,"sourceRuleId":source,
@@ -747,7 +958,27 @@ impl<'a> Results<'a> {
         }
         self.candidates.push(candidate);
     }
-    fn execute(&mut self, action: &'a Action, source: &str) {
+    fn execute(
+        &mut self,
+        action: &'a Action,
+        source: &str,
+        index: &IndexedContext<'_>,
+    ) -> Option<Value> {
+        let start = self.candidates.len();
+        self.execute_offer(action, source);
+        if matches!(action.kind, Offer::NoProducts) {
+            return None;
+        }
+        let copy = action.copy_override.as_ref()?.resolve(index);
+        if copy.as_object().is_some_and(|fields| !fields.is_empty()) {
+            for candidate in &mut self.candidates[start..] {
+                candidate["copyOverride"] = copy.clone();
+            }
+        }
+        Some(copy)
+    }
+
+    fn execute_offer(&mut self, action: &'a Action, source: &str) {
         match &action.kind {
             Offer::NoProducts => self.candidates.clear(),
             Offer::StaticVariants { variant_ids, .. } => {
@@ -810,6 +1041,71 @@ impl<'a> Results<'a> {
                     );
                 }
             }
+            Offer::MetafieldReferences {
+                namespace,
+                key,
+                reference_type,
+                source: strategy,
+                limit,
+                include_unavailable,
+            } => {
+                let lines = source_lines(
+                    &self.context.cart.lines,
+                    strategy.as_deref() == Some("highest_value_item"),
+                );
+                let ids = lines
+                    .iter()
+                    .flat_map(|l| &l.metafields)
+                    .filter(|m| &m.namespace == namespace && &m.key == key)
+                    .flat_map(|m| reference_ids(&m.value));
+                let catalog = &self.context.catalog;
+                let start = self.candidates.len();
+                let cap = (limit.unwrap_or(f64::INFINITY) as usize).min(self.limit - start);
+                let mut emit = |id: &str| {
+                    if self.eligible(id, action) {
+                        let rank = self.candidates.len() - start + 1;
+                        self.emit(
+                            action,
+                            source,
+                            id,
+                            "metafield_references",
+                            1.0 / rank as f64,
+                            None,
+                        );
+                    }
+                    self.candidates.len() - start == cap
+                };
+                let mut visited = HashSet::new();
+                for id in ids {
+                    if !visited.insert(id.clone()) {
+                        continue;
+                    }
+                    if reference_type.as_deref() == Some("product") {
+                        let mut items: Vec<_> = catalog
+                            .iter()
+                            .filter(|item| {
+                                item.product_id.as_ref() == Some(&id)
+                                    && (*include_unavailable || item.available)
+                            })
+                            .collect();
+                        items.sort_by(|a, b| {
+                            cmp_f64(a.order(None), b.order(None))
+                                .then_with(|| utf16_cmp(&a.variant_id, &b.variant_id))
+                        });
+                        if items.iter().any(|item| emit(&item.variant_id)) {
+                            break;
+                        }
+                    } else if (*include_unavailable
+                        || catalog
+                            .iter()
+                            .find(|item| item.variant_id == id)
+                            .is_none_or(|item| item.available))
+                        && emit(&id)
+                    {
+                        break;
+                    }
+                }
+            }
             Offer::Copurchase {
                 source: strategy,
                 min_confidence,
@@ -860,6 +1156,15 @@ impl<'a> Results<'a> {
 
 const MAX_AST_DEPTH: usize = 6;
 
+fn validate_metafield(namespace: &str, key: &str, path: &str, errors: &mut Vec<String>) {
+    if blank(namespace) {
+        errors.push(format!("{path}: namespace must be non-empty"));
+    }
+    if blank(key) {
+        errors.push(format!("{path}: key must be non-empty"));
+    }
+}
+
 fn validate_conditions(
     conditions: &[Condition],
     depth: usize,
@@ -874,7 +1179,35 @@ fn validate_conditions(
     }
     for (i, c) in conditions.iter().enumerate() {
         let at = format!("{path}[{i}]");
+        if let Condition::ProductMetafield { namespace, key, .. } = c {
+            validate_metafield(namespace, key, &at, errors);
+        }
         match c {
+            Condition::InventoryLevel {
+                variant_ids,
+                min,
+                max,
+                ..
+            } => {
+                if invalid_non_neg_int(*min) {
+                    errors.push(format!("{at}: min must be a non-negative safe integer"));
+                }
+                if invalid_non_neg_int(*max) {
+                    errors.push(format!("{at}: max must be a non-negative safe integer"));
+                }
+                match (min, max) {
+                    (None, None) => {
+                        errors.push(format!("{at}: inventory_level requires min or max"))
+                    }
+                    (Some(lo), Some(hi)) if lo > hi => {
+                        errors.push(format!("{at}: min cannot exceed max"))
+                    }
+                    _ => {}
+                }
+                if variant_ids.as_ref().is_some_and(Vec::is_empty) {
+                    errors.push(format!("{at}: variantIds must be non-empty"));
+                }
+            }
             Condition::Group { conditions, .. } => {
                 validate_conditions(conditions, depth + 1, &format!("{at}.conditions"), errors)
             }
@@ -964,6 +1297,7 @@ fn validate_conditions(
                 _ => {}
             },
             Condition::CartAttribute { test, .. }
+            | Condition::ProductMetafield { test, .. }
             | Condition::LineAttribute { test, .. }
             | Condition::UtmParam { test, .. } => match test.operator.as_str() {
                 op @ ("equals" | "not_equals" | "contains") if test.value.is_none() => {
@@ -991,6 +1325,9 @@ fn invalid_non_neg_int(value: Option<f64>) -> bool {
 
 impl Offer {
     fn validate(&self, path: &str, errors: &mut Vec<String>) {
+        if let Self::MetafieldReferences { namespace, key, .. } = self {
+            validate_metafield(namespace, key, path, errors);
+        }
         if let Self::CollectionFilter {
             min_price_cents,
             max_price_cents,
@@ -1017,7 +1354,9 @@ impl Offer {
             Self::StaticVariants { variant_ids, .. } if variant_ids.is_empty() => errors.push(
                 format!("{path}: static_variants requires at least one variantId"),
             ),
-            Self::CollectionFilter { limit, .. } | Self::Copurchase { limit, .. }
+            Self::MetafieldReferences { limit, .. }
+            | Self::CollectionFilter { limit, .. }
+            | Self::Copurchase { limit, .. }
                 if invalid_limit(*limit) =>
             {
                 errors.push(format!("{path}: limit must be a positive integer"))
@@ -1094,6 +1433,20 @@ pub fn evaluate_ruleset<'de>(
         }
     })?;
     ruleset.validate()?;
+    for (i, line) in context.cart.lines.iter().enumerate() {
+        if invalid_non_neg_int(line.inventory_quantity) {
+            return Err(format!(
+                "context.cart.lines[{i}]: inventoryQuantity must be a non-negative safe integer"
+            ));
+        }
+    }
+    for (i, item) in context.catalog.iter().enumerate() {
+        if invalid_non_neg_int(item.inventory_quantity) {
+            return Err(format!(
+                "context.catalog[{i}]: inventoryQuantity must be a non-negative safe integer"
+            ));
+        }
+    }
     let mut matched = Vec::new();
     let mut results = Results {
         context: &context,
@@ -1108,6 +1461,7 @@ pub fn evaluate_ruleset<'de>(
         limit: ruleset.max_results.unwrap_or(12.0) as usize,
     };
     let mut fallback = false;
+    let mut copy_override = None;
     if ruleset.enabled {
         let index = IndexedContext::new(&context);
         ruleset
@@ -1127,7 +1481,10 @@ pub fn evaluate_ruleset<'de>(
                 continue;
             }
             matched.push(&rule.id);
-            results.execute(&rule.action, &rule.id);
+            let copy = results.execute(&rule.action, &rule.id, &index);
+            if suppress || copy_override.is_none() {
+                copy_override = copy;
+            }
             suppressed = suppress;
             if rule.stop_on_match || suppressed {
                 break;
@@ -1137,14 +1494,18 @@ pub fn evaluate_ruleset<'de>(
             && results.candidates.is_empty()
             && let Some(action) = &ruleset.fallback_action
         {
-            results.execute(action, "__fallback__");
+            results.execute(action, "__fallback__", &index);
             fallback = !results.candidates.is_empty();
         }
     }
-    Ok(
-        json!({"rulesetId":ruleset.id,"candidates":results.candidates,"usedFallback":fallback,
-        "matchedRuleIds":matched,"evaluationTimeMs":0}),
-    )
+    let mut result = json!({"rulesetId":ruleset.id,"candidates":results.candidates,"usedFallback":fallback,
+        "matchedRuleIds":matched,"evaluationTimeMs":0});
+    if let Some(copy) = copy_override
+        && copy.as_object().is_some_and(|fields| !fields.is_empty())
+    {
+        result["copyOverride"] = copy;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
