@@ -402,6 +402,8 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_progress_bar"),
+      excludedVariantIds: z.array(z.string().min(1)).optional(),
+      excludedTags: z.array(z.string().min(1)).optional(),
       currencyCode: z.string().regex(ISO_CURRENCY_RE),
       tiers: z.array(ProgressBarTierSchema).min(1).max(5),
     })
@@ -421,6 +423,10 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_addon"),
+      requiredProductIds: z.array(z.string().min(1)).optional(),
+      requiredVariantIds: z.array(z.string().min(1)).optional(),
+      requiredTags: z.array(z.string().min(1)).optional(),
+      autoRemoveOrphan: z.boolean().optional(),
       heading: z.string().min(1).max(120),
       description: z.string().max(240).optional(),
       variantId: z.string().min(1),
@@ -440,6 +446,23 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .strict(),
 ]);
 
+const SurveyOptionSchema = z
+  .object({
+    key: z.string().regex(KEY_SLUG_RE),
+    label: z.string().min(1).max(80),
+  })
+  .strict();
+
+const FollowUpQuestionSchema = z
+  .object({
+    parentOptionKey: z.string().regex(KEY_SLUG_RE),
+    prompt: z.string().min(1).max(200),
+    options: z.array(SurveyOptionSchema).max(20).optional(),
+    allowFreeText: z.boolean().default(true),
+    metafieldKey: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
 export const SurveySchema = z
   .object({
     key: z.string().regex(KEY_SLUG_RE),
@@ -447,17 +470,9 @@ export const SurveySchema = z
       .enum(["thank_you_after_details", "order_status_after_details"])
       .default("thank_you_after_details"),
     prompt: z.string().min(1).max(200),
-    options: z
-      .array(
-        z
-          .object({
-            key: z.string().regex(KEY_SLUG_RE),
-            label: z.string().min(1).max(80),
-          })
-          .strict(),
-      )
-      .min(2)
-      .max(20),
+    options: z.array(SurveyOptionSchema).min(2).max(20),
+    excludeOrderTags: z.array(z.string().min(1).max(64)).max(50).optional(),
+    followUpQuestions: z.array(FollowUpQuestionSchema).max(20).optional(),
     randomizeOptions: z.boolean().default(true),
     allowOther: z.boolean().default(true),
     otherLabel: z.string().max(60).optional(),
@@ -480,6 +495,26 @@ export const SurveySchema = z
       }
       seenOptions.add(optKey);
     }
+
+    if (survey.allowOther) seenOptions.add("other");
+    const seenParents = new Set<string>();
+    survey.followUpQuestions?.forEach(({ parentOptionKey }, i) => {
+      const path = ["followUpQuestions", i, "parentOptionKey"];
+      if (!seenOptions.has(parentOptionKey)) {
+        ctx.addIssue({
+          code: "custom",
+          path,
+          message: `unknown parent option key "${parentOptionKey}"`,
+        });
+      } else if (seenParents.has(parentOptionKey)) {
+        ctx.addIssue({
+          code: "custom",
+          path,
+          message: `duplicate parent option key "${parentOptionKey}"`,
+        });
+      }
+      seenParents.add(parentOptionKey);
+    });
   });
 
 export const ExperimentSchema = z

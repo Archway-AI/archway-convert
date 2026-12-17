@@ -5,7 +5,12 @@ import {
   serializeCanonicalProfile,
 } from "../src/canonical.ts";
 import { planProfileDiff } from "../src/diff.ts";
-import { generateConvertProfileJsonSchema, parseConvertProfile } from "../src/schema.ts";
+import {
+  BlockSchema,
+  SurveySchema,
+  generateConvertProfileJsonSchema,
+  parseConvertProfile,
+} from "../src/schema.ts";
 import { makeSampleProfile } from "./support/fixtures.ts";
 
 describe("convert-profile.json schema, canonicalization & diff", () => {
@@ -18,6 +23,61 @@ describe("convert-profile.json schema, canonicalization & diff", () => {
     expect(jsonSchema["type"]).toBe("object");
     // Defaulted top-level collections are optional in the input schema.
     expect(jsonSchema["required"]).toEqual(["schemaVersion", "host"]);
+  });
+
+  it("validates strict follow-ups against distinct parent options including enabled Other", () => {
+    const survey = makeSampleProfile().surveys[0]!;
+    const other = { parentOptionKey: "other", prompt: "Where else?" };
+    const friend = {
+      parentOptionKey: "friend",
+      prompt: "Who recommended us?",
+      options: [{ key: "family", label: "Family" }],
+    };
+    const parsed = SurveySchema.parse({ ...survey, followUpQuestions: [friend, other] });
+    expect(parsed.followUpQuestions?.[0]?.allowFreeText).toBe(true);
+    for (const invalid of [
+      { followUpQuestions: [friend, friend] },
+      { followUpQuestions: [{ ...friend, parentOptionKey: "unknown" }] },
+      { followUpQuestions: [other], allowOther: false },
+      { followUpQuestions: [{ ...friend, extra: true }] },
+      { followUpQuestions: [{ ...friend, options: [{ key: "x", label: "X", extra: true }] }] },
+      { excludeOrderTags: [""] },
+      { excludeOrderTags: ["x".repeat(65)] },
+      { excludeOrderTags: Array.from({ length: 51 }, () => "renewal") },
+    ]) {
+      expect(SurveySchema.safeParse({ ...survey, ...invalid }).success).toBe(false);
+    }
+  });
+
+  it("preserves legacy digests for empty optional survey lists", () => {
+    const profile = makeSampleProfile();
+    const before = computeProfileDigest(profile);
+    profile.surveys[0]!.excludeOrderTags = [];
+    profile.surveys[0]!.followUpQuestions = [];
+    expect(computeProfileDigest(profile)).toBe(before);
+  });
+
+  it("accepts cart exclusions and add-on requirements and rejects empty identifiers", () => {
+    const progress = makeSampleProfile().blocks.find(
+      (b) => b.blockType === "smart_cart_progress_bar",
+    )!;
+    const bar = { ...progress, excludedVariantIds: ["v1"], excludedTags: ["gift"] };
+    const addon = {
+      key: "addon",
+      slot: "cart",
+      surface: "cart",
+      blockType: "smart_cart_addon",
+      heading: "Wrap",
+      variantId: "v2",
+      requiredProductIds: ["p1"],
+      requiredVariantIds: ["v1"],
+      requiredTags: ["gift"],
+      autoRemoveOrphan: true,
+    };
+    expect(BlockSchema.parse(bar)).toMatchObject(bar);
+    expect(BlockSchema.parse(addon)).toMatchObject(addon);
+    expect(BlockSchema.safeParse({ ...addon, requiredTags: [""] }).success).toBe(false);
+    expect(BlockSchema.safeParse({ ...bar, excludedVariantIds: [""] }).success).toBe(false);
   });
 
   it("rejects plaintext secrets, Doppler tokens, forbidden LineAttribute keys, and PII", () => {

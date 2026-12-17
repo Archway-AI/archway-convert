@@ -13,11 +13,11 @@ export const TenantIdSchema = z
   .refine(isValidUuid, "must be a canonical UUID")
   .transform((id) => id.toLowerCase());
 // Mirrors convert-profile key slugs.
-const KeySchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
+export const KeySchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
 /** CHECKOUTBLOCKS1 slots are profile slugs such as `thank_you_after_details`. */
 const SlotSchema = KeySchema;
 /** A numeric order id or order GID, canonicalized; emails, SSNs, and control characters never pass. */
-const OrderIdSchema = z
+export const OrderIdSchema = z
   .string()
   .max(64)
   .transform((raw, ctx) => {
@@ -54,6 +54,7 @@ export const RenderRequestSchema = z
     cartToken: IdSchema,
     clientId: IdSchema.optional(),
     orderId: OrderIdSchema.optional(),
+    orderTags: z.array(z.string().min(1).max(255)).max(250).optional(),
     cartLines: z.array(CartLineSchema).max(250),
     subtotalCents: z.number().int().min(0),
     countryCode: z.string().regex(/^[A-Z]{2}$/),
@@ -177,3 +178,41 @@ export type SurveySubmitRequest = z.output<typeof SurveySubmitSchema>;
 export function zodIssues(error: z.ZodError): string[] {
   return error.issues.map((issue) => `${issue.path.join(".") || "$"}: ${issue.message}`);
 }
+
+const PercentFraction = z.number().min(0).max(1);
+export const EvaluationContextSchema = z.strictObject({
+  cart: z.strictObject({
+    currencyCode: RenderRequestSchema.shape.currencyCode,
+    subtotalCents: RenderRequestSchema.shape.subtotalCents,
+    lines: RenderRequestSchema.shape.cartLines,
+  }),
+  customer: RenderRequestSchema.shape.customer,
+  countryCode: RenderRequestSchema.shape.countryCode.optional(),
+  utm: RenderRequestSchema.shape.utm,
+  catalog: z
+    .array(
+      z.strictObject({
+        productId: IdSchema,
+        variantId: IdSchema,
+        priceCents: z.int().nonnegative(),
+        collectionIds: z.array(IdSchema).max(100),
+        available: z.boolean(),
+        bestsellerRank: z.int().nonnegative().optional(),
+        manualOrder: z.int().nonnegative().optional(),
+      }),
+    )
+    .optional(),
+  copurchaseEdges: z
+    .array(
+      z.strictObject({
+        sourceProductId: IdSchema,
+        targetProductId: IdSchema,
+        targetVariantId: IdSchema,
+        cooccurrenceCount: z.int().nonnegative(),
+        support: PercentFraction,
+        confidence: PercentFraction,
+        lift: z.number().nonnegative(),
+      }),
+    )
+    .optional(),
+});

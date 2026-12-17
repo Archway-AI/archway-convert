@@ -5,7 +5,15 @@ import {
   type EvaluationContext,
   type Ruleset,
 } from "@archwayai/convert-rules-engine";
-import { z } from "zod";
+import {
+  TermsSchema,
+  OfferSchema,
+  chargeCents,
+  type Terms,
+  type PostPurchaseOffer,
+} from "./terms.ts";
+export { OfferSchema, type PostPurchaseOffer } from "./terms.ts";
+export * from "./shopify-changeset.ts";
 
 type Funnel = Extract<ProfileBlock, { blockType: "post_purchase_funnel" }>;
 type Step = Funnel["steps"][number];
@@ -36,18 +44,6 @@ export interface PostPurchaseSession {
   readonly acceptedVariantIds?: readonly string[] | undefined;
   readonly stepStartedAt: number;
 }
-
-const TermsSchema = z.strictObject({
-  stepKey: z.string().min(1),
-  variantId: z.string().min(1),
-  unitPriceCents: z.int().nonnegative(),
-  discountPercent: z.int().min(0).max(100),
-  currencyCode: z.string().regex(/^[A-Z]{3}$/),
-  expiresAt: z.int(),
-});
-const OfferSchema = TermsSchema.extend({ offerToken: z.string().regex(/^[a-f0-9]{64}$/) });
-export type PostPurchaseOffer = z.infer<typeof OfferSchema>;
-type Terms = z.infer<typeof TermsSchema>;
 
 export interface ChargeRequest {
   readonly tenantId: string;
@@ -162,7 +158,8 @@ function activeStep(session: PostPurchaseSession, now: number): Active {
   return { kind: "step", step: graph.get(path.at(-1)!)!, depth: path.length, currencyCode };
 }
 
-function sign(session: PostPurchaseSession, terms: Terms) {
+type OfferScope = Pick<PostPurchaseSession, "tenantId" | "orderId" | "funnel" | "signingKey">;
+function sign(session: OfferScope, terms: Terms) {
   return createHmac("sha256", session.signingKey)
     .update(
       JSON.stringify([
@@ -179,12 +176,6 @@ function sign(session: PostPurchaseSession, terms: Terms) {
       ]),
     )
     .digest("hex");
-}
-
-/** Matches convert-kernel: the discount rounds half-up to the cent and the charge is the rest. */
-function chargeCents({ unitPriceCents, discountPercent }: Terms) {
-  const discount = (BigInt(unitPriceCents) * BigInt(discountPercent) + 50n) / 100n;
-  return Number(BigInt(unitPriceCents) - discount);
 }
 
 export type RenderResult =
@@ -236,6 +227,32 @@ export function renderPostPurchaseOffer(session: PostPurchaseSession, now: numbe
   };
 }
 
+export const evaluatePostPurchaseStep = renderPostPurchaseOffer;
+
+function authenticOffer(scope: OfferScope, offer: PostPurchaseOffer) {
+  return (
+    chargeCents(offer) > 0 &&
+    timingSafeEqual(Buffer.from(offer.offerToken), Buffer.from(sign(scope, offer)))
+  );
+}
+
+export function verifyOffer(
+  scope: OfferScope,
+  input: unknown,
+  now: number,
+): input is PostPurchaseOffer {
+  const { data: offer } = OfferSchema.safeParse(input);
+  return (
+    !!offer &&
+    Number.isSafeInteger(now) &&
+    offer.expiresAt > now &&
+    Buffer.byteLength(scope.signingKey, "utf8") >= MIN_SECRET_BYTES &&
+    scope.funnel.enabled &&
+    scope.funnel.steps.some((step) => step.stepKey === offer.stepKey) &&
+    authenticOffer(scope, offer)
+  );
+}
+
 export interface DecisionInput {
   readonly session: PostPurchaseSession;
   readonly offer: PostPurchaseOffer;
@@ -281,8 +298,7 @@ async function decide(input: DecisionInput, action: "accept" | "decline"): Promi
     offer.stepKey !== active.step.stepKey ||
     offer.currencyCode !== active.currencyCode ||
     offer.expiresAt > stepStartedAt + MAX_TIMER_SECONDS * 1000 ||
-    chargeCents(offer) <= 0 ||
-    !timingSafeEqual(Buffer.from(offer.offerToken), Buffer.from(sign(session, offer)))
+    !authenticOffer(session, offer)
   )
     return { status: "invalid" };
   const { step, depth } = active;

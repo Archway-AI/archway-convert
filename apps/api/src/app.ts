@@ -5,6 +5,9 @@ import type pg from "pg";
 import { adminSession, type AdminSessionResolver } from "./admin-auth.ts";
 import { checkoutBlocksRoutes } from "./routes/checkout-blocks.ts";
 import { configRoutes } from "./routes/config.ts";
+import { analyticsRoutes } from "./routes/analytics.ts";
+import { offersRoutes } from "./routes/offers.ts";
+import { postPurchaseRoutes } from "./routes/post-purchase.ts";
 import { surveyRoutes } from "./routes/surveys.ts";
 import {
   isStrongSecret,
@@ -15,6 +18,13 @@ import {
 } from "./signature.ts";
 
 export interface ApiDeps {
+  readonly shopifyAppSecret?: Secret;
+  readonly shopifyApiKey?: string;
+  readonly postPurchaseSigningKey?: Secret;
+  /** A configured resolver must authenticate the request and fix its tenant. */
+  readonly resolveStorefrontSession?: (
+    request: Request,
+  ) => Promise<{ tenantId: string } | null> | { tenantId: string } | null;
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
   /**
@@ -94,6 +104,9 @@ export function createApp(deps: ApiDeps): Hono {
   if (!isStrongSecret(deps.subjectHashKey)) {
     throw new Error(`subjectHashKey must be at least ${MIN_SECRET_BYTES} bytes`);
   }
+  if (deps.postPurchaseSigningKey && !isStrongSecret(deps.postPurchaseSigningKey)) {
+    throw new Error(`postPurchaseSigningKey must be at least ${MIN_SECRET_BYTES} bytes`);
+  }
   const app = new Hono();
   const limit = bodyLimit({
     maxSize: MAX_SIGNED_BODY_BYTES,
@@ -115,7 +128,14 @@ export function createApp(deps: ApiDeps): Hono {
 
   app.use("/v1/checkout-blocks/*", limit, signed);
   app.route("/v1/checkout-blocks", checkoutBlocksRoutes(deps));
-  app.use("/v1/surveys/*", limit, signed);
+  app.use("/v1/offers", limit);
+  app.route("/v1/offers", offersRoutes(deps));
+  app.use("/v1/post-purchase/*", limit, signed);
+  app.route("/v1/post-purchase", postPurchaseRoutes(deps));
+  app.use("/v1/analytics/*", adminSession(deps.resolveAdminSession));
+  app.get("/v1/surveys/summary", adminSession(deps.resolveAdminSession));
+  app.route("/v1", analyticsRoutes(deps.pool));
+  app.post("/v1/surveys/*", limit, signed);
   app.route("/v1/surveys", surveyRoutes(deps));
   app.use(
     "/v1/config/*",

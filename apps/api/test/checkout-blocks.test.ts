@@ -381,6 +381,57 @@ describe("POST /v1/checkout-blocks/render (signed CHECKOUTBLOCKS1, PG18 FORCE RL
     expect(ofType(returning.blocks, "survey_card")).toEqual([]);
   });
 
+  it("counts a rendered survey once and excludes tagged orders from both display and impressions", async () => {
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      await client.query("update convert.survey_questions set exclude_order_tags=ARRAY['renewal']");
+    });
+    const render = async (orderId: string, orderTags: string[]) =>
+      readRender(
+        await h.signedPost(
+          "/v1/checkout-blocks/render",
+          renderBody(tenantA, THANK_YOU, "cart-exclusion", [], { orderId, orderTags }),
+        ),
+      );
+    expect(ofType((await render("9101", ["renewal"])).blocks, "survey_card")).toHaveLength(0);
+    for (let i = 0; i < 2; i++)
+      expect(ofType((await render("9102", ["new"])).blocks, "survey_card")).toHaveLength(1);
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      expect(
+        (
+          await client.query(
+            "select order_id, slot, surface from convert.survey_impressions where order_id in ($1,$2)",
+            ["gid://shopify/Order/9101", "gid://shopify/Order/9102"],
+          )
+        ).rows,
+      ).toEqual([{ order_id: "gid://shopify/Order/9102", slot: THANK_YOU, surface: "thank_you" }]);
+    });
+  });
+
+  it("keeps the card and exposure when an impression cannot acquire its lock", async () => {
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      await client.query("lock table convert.survey_impressions in share mode");
+      const response = await readRender(
+        await h.signedPost(
+          "/v1/checkout-blocks/render",
+          renderBody(tenantA, THANK_YOU, "cart-contention", [], { orderId: "9103" }),
+        ),
+      );
+      expect(response.failOpen).toBe(false);
+      expect(ofType(response.blocks, "survey_card")).toHaveLength(1);
+    });
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      const order = ["gid://shopify/Order/9103"];
+      expect(
+        (await client.query("select 1 from convert.survey_impressions where order_id=$1", order))
+          .rowCount,
+      ).toBe(0);
+      expect(
+        (await client.query("select 1 from convert.experiment_exposures where order_id=$1", order))
+          .rowCount,
+      ).toBe(1);
+    });
+  });
+
   it("rejects unsigned, mis-signed, and tampered requests with 401 before touching data", async () => {
     const body = renderBody(tenantA, THANK_YOU, "cart-401", [personalizedLine(1)]);
     const raw = JSON.stringify(body);

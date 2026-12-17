@@ -87,6 +87,12 @@ async function seedTenantData(db: TestDb, label: string, shopId: string): Promis
     const surveyId = surveyRes.rows[0]!.survey_id;
 
     await client.query(
+      `insert into convert.survey_impressions (tenant_id, survey_id, survey_key, order_id)
+       values ($1, $2, 'hdyhau', 'order_1')`,
+      [tenantId, surveyId],
+    );
+
+    await client.query(
       `insert into convert.survey_responses
         (tenant_id, survey_id, survey_key, order_id, selected_option_key)
        values ($1, $2, 'hdyhau', $3, 'tiktok')`,
@@ -143,6 +149,7 @@ const TENANT_TABLES = [
   "experiment_exposures",
   "events_rollup_daily",
   "landing_pages",
+  "survey_impressions",
   "survey_questions",
   "survey_responses",
   "copurchase_edges",
@@ -235,6 +242,23 @@ describe("PG18 FORCE ROW LEVEL SECURITY tenant isolation", () => {
         expect(res.rows[0]?.tenant_id).toBe(tenantB.tenantId);
       }
     });
+  });
+
+  it("rejects impressions forged with another tenant or a foreign survey", async () => {
+    for (const [tenantId, surveyId, code] of [
+      [tenantB.tenantId, tenantB.surveyId, "42501"],
+      [tenantA.tenantId, tenantB.surveyId, "23503"],
+    ] as const) {
+      await expect(
+        withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
+          await client.query(
+            `insert into convert.survey_impressions (tenant_id, survey_id, survey_key, order_id)
+           values ($1, $2, 'hdyhau', 'forged_order')`,
+            [tenantId, surveyId],
+          );
+        }),
+      ).rejects.toMatchObject({ code });
+    }
   });
 
   it("blocks cross-tenant INSERT, UPDATE, and DELETE attempts", async () => {
@@ -348,6 +372,11 @@ describe("PG18 FORCE ROW LEVEL SECURITY tenant isolation", () => {
         `select experiment_id::text, experiment_key from convert.experiment_exposures`,
       );
       expect(expRows.rows).toEqual([{ experiment_id: null, experiment_key: "ty_exp" }]);
+
+      const impressions = await client.query(
+        `select survey_id, order_id from convert.survey_impressions`,
+      );
+      expect(impressions.rows).toEqual([{ survey_id: null, order_id: "order_1" }]);
 
       const surveyRows = await client.query<{ survey_id: string | null; order_id: string }>(
         `select survey_id::text, order_id from convert.survey_responses`,

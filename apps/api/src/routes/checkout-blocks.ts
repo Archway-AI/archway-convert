@@ -34,6 +34,7 @@ import {
   type UpsellOffer,
 } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
+import { recordImpression } from "./surveys.ts";
 import type { SignedEnv } from "../signature.ts";
 
 export interface RenderDeps {
@@ -107,6 +108,7 @@ interface SurveyRow {
   readonly allow_other: boolean;
   readonly other_label: string | null;
   readonly skip_returning_customers: boolean;
+  readonly exclude_order_tags: string[];
   readonly answered: boolean;
 }
 
@@ -271,7 +273,7 @@ async function loadSnapshot(
           : (
               await client.query<SurveyRow>(
                 `select q.key, q.prompt, q.options_json, q.randomize_options, q.allow_other,
-                        q.other_label, q.skip_returning_customers,
+                        q.other_label, q.skip_returning_customers, q.exclude_order_tags,
                         ($3::text is not null and exists (
                           select 1 from convert.survey_responses r
                           where r.tenant_id = q.tenant_id and r.survey_key = q.key and r.order_id = $3
@@ -379,6 +381,7 @@ function surveyCard(
   if (
     !survey ||
     survey.answered ||
+    req.orderTags?.some((tag) => survey.exclude_order_tags.includes(tag)) ||
     (survey.skip_returning_customers && (req.customer?.orderCount ?? 0) > 1)
   ) {
     return null;
@@ -554,10 +557,12 @@ function upsellBlock(
 }
 
 /**
- * Phase 3: one short write transaction for the running experiments' exposures. Both arms record an exposure whether
+ * Phase 3: one short write transaction for exposures and survey impressions. Both arms record an exposure whether
  * or not the treatment had offers to show (intent to treat). Returns the experiment keys first exposed now.
  */
-async function recordExposures(
+async function recordViews(
+  blocks: readonly CheckoutBlock[],
+  snapshot: Snapshot,
   deps: RenderDeps,
   req: RenderRequest,
   experiments: ReadonlyMap<string, ExperimentState>,
@@ -565,7 +570,8 @@ async function recordExposures(
   latch: RenderLatch,
 ): Promise<ReadonlySet<string>> {
   const running = [...experiments.values()].filter(isRunning);
-  if (running.length === 0) {
+  const cards = blocks.filter((block) => block.type === "survey_card");
+  if (running.length === 0 && (!req.orderId || cards.length === 0)) {
     return new Set();
   }
   if (latch.aborted) {
@@ -593,6 +599,26 @@ async function recordExposures(
           subtotalCents: req.subtotalCents,
         });
         if (fresh) inserted.add(row.key);
+      }
+      // Only count cards returned to the buyer. A failed insert must not roll back experiment exposures.
+      if (req.orderId && cards.length > 0) {
+        await client.query("savepoint impressions");
+        try {
+          await client.query("set local lock_timeout = '20ms'");
+          for (const card of cards) {
+            const surface = snapshot.blocks.find((block) => block.key === card.blockKey)?.surface;
+            if (surface !== "thank_you" && surface !== "order_status") continue;
+            await recordImpression(client, {
+              tenantId: req.tenantId,
+              surveyKey: card.surveyKey,
+              orderId: req.orderId,
+              slot: req.slot,
+              surface,
+            });
+          }
+        } catch {
+          await client.query("rollback to savepoint impressions");
+        }
       }
       return inserted;
     },
@@ -627,7 +653,15 @@ async function renderPhases(
     const upsell = upsellBlock(p, catalog);
     return upsell ? [upsell] : [];
   });
-  const newExposures = await recordExposures(deps, req, experiments, deadlineAt, latch);
+  const newExposures = await recordViews(
+    blocks,
+    snapshot,
+    deps,
+    req,
+    experiments,
+    deadlineAt,
+    latch,
+  );
   return { blocks, newExposures };
 }
 
