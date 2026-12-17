@@ -31,6 +31,11 @@ type Grouping = {
 };
 export type KernelOffer =
   | {
+      readonly type: "free_shipping";
+      readonly thresholdCents: number;
+      readonly message?: string | undefined;
+    }
+  | {
       readonly type: "free_gwp";
       readonly thresholdCents: number;
       readonly gift: {
@@ -60,6 +65,9 @@ export type KernelOffer =
 export type KernelRule = KernelOffer & {
   readonly currencyCode: string;
   readonly requiredTag?: string | undefined;
+  readonly excludedVariantIds?: readonly string[] | undefined;
+  readonly excludedTags?: readonly string[] | undefined;
+  readonly combinesWith?: import("./manifest.ts").CompiledDiscountRule["combinesWith"];
   readonly excludedTag?: string | undefined;
   readonly requiredCollectionId?: string | undefined;
 };
@@ -68,6 +76,7 @@ export interface KernelDiscountInput {
   readonly discount: KernelRule;
 }
 export interface KernelDiscountOutput {
+  freeShippingUnlocked: boolean;
   totalDiscountCents: number;
   allocations: { lineId: string; discountCents: number }[];
   autoAddGifts: Gift[];
@@ -84,6 +93,7 @@ interface Line {
   quantity: bigint;
 }
 interface Outcome {
+  freeShippingUnlocked?: boolean;
   total: bigint;
   allocations: { lineId: string; cents: bigint }[];
   gifts: Gift[];
@@ -246,6 +256,9 @@ const safe = (value: bigint) => {
 
 function validateOffer(offer: KernelOffer) {
   switch (offer.type) {
+    case "free_shipping":
+      if (int(offer.thresholdCents) < 0n) throw new Error("invalid_threshold");
+      return;
     case "free_gwp":
       if (
         int(offer.gift.quantity) <= 0n ||
@@ -316,6 +329,16 @@ function toLines(lines: readonly KernelLine[]): Line[] {
   return parsed.toSorted(byId);
 }
 
+export function isExcluded(
+  line: Pick<KernelLine, "variantId" | "tags">,
+  rule: Pick<KernelRule, "excludedVariantIds" | "excludedTag" | "excludedTags">,
+) {
+  return (
+    rule.excludedVariantIds?.includes(line.variantId) ||
+    line.tags?.some((tag) => tag === rule.excludedTag || rule.excludedTags?.includes(tag))
+  );
+}
+
 function evaluate({ cart, discount }: KernelDiscountInput): Outcome {
   validateOffer(discount);
   let lines = toLines(cart.lines);
@@ -325,25 +348,39 @@ function evaluate({ cart, discount }: KernelDiscountInput): Outcome {
   if (lines.some((line, i) => i > 0 && lines[i - 1]!.lineId === line.lineId))
     throw new Error("duplicate_line_id");
   lines = lines.filter((l) => l.quantity > 0n);
-  const { excludedTag, requiredTag, requiredCollectionId } = discount;
-  if (excludedTag !== undefined && lines.length) {
-    lines = lines.filter((l) => !l.tags.includes(excludedTag));
-    if (!lines.length) return declined("excluded_by_tag");
+  const { requiredTag, requiredCollectionId } = discount;
+  if (lines.length) {
+    lines = lines.filter((l) => !isExcluded(l, discount));
+    if (!lines.length)
+      return declined(
+        discount.type === "free_shipping" ||
+          discount.excludedTags?.length ||
+          discount.excludedVariantIds?.length
+          ? "no_eligible_lines"
+          : "excluded_by_tag",
+      );
   }
   let gifts: Line[] = [];
   if (discount.type === "free_gwp") {
+    if (discount.excludedVariantIds?.includes(discount.gift.variantId))
+      return declined("no_eligible_lines");
     gifts = lines.filter((l) => l.variantId === discount.gift.variantId);
     lines = lines.filter((l) => l.variantId !== discount.gift.variantId);
   }
   if (requiredTag !== undefined) {
     lines = lines.filter((l) => l.tags.includes(requiredTag));
-    if (!lines.length) return declined("required_tag_missing");
+    if (!lines.length && discount.type !== "free_shipping") return declined("required_tag_missing");
   }
   if (requiredCollectionId !== undefined) {
     lines = lines.filter((l) => l.collectionIds.includes(requiredCollectionId));
-    if (!lines.length) return declined("required_collection_missing");
+    if (!lines.length && discount.type !== "free_shipping")
+      return declined("required_collection_missing");
   }
   switch (discount.type) {
+    case "free_shipping":
+      if (!lines.length) return declined("no_eligible_lines");
+      if (subtotal(lines) < BigInt(discount.thresholdCents)) return declined("below_threshold");
+      return { total: 0n, allocations: [], gifts: [], freeShippingUnlocked: true };
     case "free_gwp": {
       if (!lines.length || subtotal(lines) < BigInt(discount.thresholdCents))
         return declined("threshold_not_met");
@@ -443,8 +480,9 @@ export function selectTier<T extends { readonly thresholdCents: number }>(
 
 /** Evaluate one discount exactly as `convert_kernel.wasm` does. Throws the kernel error code. */
 export function evaluateKernelDiscount(input: KernelDiscountInput): KernelDiscountOutput {
-  const { total, allocations, gifts, reason } = evaluate(input);
+  const { total, allocations, gifts, reason, freeShippingUnlocked = false } = evaluate(input);
   return {
+    freeShippingUnlocked,
     totalDiscountCents: safe(total),
     allocations: allocations.map(({ lineId, cents }) => ({ lineId, discountCents: safe(cents) })),
     autoAddGifts: gifts,

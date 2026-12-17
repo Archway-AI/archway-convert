@@ -14,6 +14,9 @@ import {
   fromKernelDiscountOutput,
   runCommerceFunction,
   runShopifyFunction,
+  runShopifyDeliveryFunction,
+  wasmDiscount,
+  planShopifyDiscountSync,
   toKernelDiscountInput,
   type DiscountRule,
   type KernelDiscountInput,
@@ -78,9 +81,14 @@ function minorUnits(amount: string, digits: number) {
   expect(fraction).toHaveLength(digits);
   return Number(whole) * 10 ** digits + Number(fraction || 0);
 }
+function products(output: ShopifyFunctionOutput) {
+  const operation = output.operations.find((op) => "productDiscountsAdd" in op);
+  if (!operation) throw new Error("Expected product discounts");
+  return operation.productDiscountsAdd;
+}
 function shopifyTotal(output: ShopifyFunctionOutput, digits = 2) {
   return output.operations
-    .flatMap((op) => op.productDiscountsAdd.candidates)
+    .flatMap((op) => ("productDiscountsAdd" in op ? op.productDiscountsAdd.candidates : []))
     .reduce((sum, c) => sum + minorUnits(c.value.fixedAmount.amount, digits), 0);
 }
 function perLine(rules: readonly DiscountRule[], input: CartContext) {
@@ -174,16 +182,14 @@ describe("currency minor units (H2)", () => {
     const yen = { ...cart(["a", 1, 1000], ["b", 1, 1000]), currencyCode: "JPY" };
     const rule = { ...bundle, currencyCode: "JPY", discountPercent: 50 };
     const out = shopify([rule], yen);
-    expect(out.operations[0]?.productDiscountsAdd.candidates.map((c) => c.value)).toEqual([
+    expect(products(out).candidates.map((c) => c.value)).toEqual([
       { fixedAmount: { amount: "500", appliesToEachItem: false } },
       { fixedAmount: { amount: "500", appliesToEachItem: false } },
     ]);
     const dinar = { ...cart(["a", 1, 1000], ["b", 1, 1000]), currencyCode: "KWD" };
     const kwd = shopify([{ ...rule, currencyCode: "KWD" }], dinar);
     expect(shopifyTotal(kwd, 3)).toBe(1000);
-    expect(kwd.operations[0]?.productDiscountsAdd.candidates[0]?.value.fixedAmount.amount).toBe(
-      "0.500",
-    );
+    expect(products(kwd).candidates[0]?.value.fixedAmount.amount).toBe("0.500");
   });
 });
 
@@ -330,6 +336,7 @@ describe("kernel parity (C2)", () => {
     });
     const kernelOutput = evaluateKernelDiscount(kernelInput);
     expect(kernelOutput).toEqual({
+      freeShippingUnlocked: false,
       totalDiscountCents: 2,
       allocations: [
         { lineId: "a", discountCents: 1 },
@@ -339,6 +346,7 @@ describe("kernel parity (C2)", () => {
     });
     const normalized = fromKernelDiscountOutput(JSON.parse(JSON.stringify(kernelOutput)));
     expect(formatCommerceFunctionOutput(normalized)).toEqual({
+      freeShippingUnlocked: false,
       totalDiscountCents: 2,
       allocations: [
         { lineId: "a", discountCents: 1, messages: [] },
@@ -380,6 +388,7 @@ describe("kernel parity (C2)", () => {
       },
     } as const;
     expect(evaluateKernelDiscount(bxgy)).toEqual({
+      freeShippingUnlocked: false,
       totalDiscountCents: 351,
       allocations: [
         { lineId: "a", discountCents: 201 },
@@ -452,7 +461,7 @@ describe("Shopify 2026-10 output (C1, M5)", () => {
     expect(commerceOut.totalDiscountCents).toBeGreaterThan(0);
     expect(commerceOut.allocations.length).toBeGreaterThan(1);
     expect(out.operations).toHaveLength(1);
-    const { selectionStrategy, candidates } = out.operations[0]!.productDiscountsAdd;
+    const { selectionStrategy, candidates } = products(out);
     expect(selectionStrategy).toBe("ALL");
     expect(shopifyTotal(out)).toBe(commerceOut.totalDiscountCents);
     expect(
@@ -475,9 +484,10 @@ describe("Shopify 2026-10 output (C1, M5)", () => {
     ]);
     expect(out.totalDiscountCents).toBe(125);
     expect(shopifyTotal(shopify([buy, bundle], input))).toBe(125);
-    expect(
-      shopify([buy, bundle], input).operations[0]?.productDiscountsAdd.candidates[1],
-    ).toMatchObject({ message: "Free item", targets: [{ cartLine: { id: "line-1" } }] });
+    expect(products(shopify([buy, bundle], input)).candidates[1]).toMatchObject({
+      message: "Free item",
+      targets: [{ cartLine: { id: "line-1" } }],
+    });
   });
 });
 
@@ -519,8 +529,151 @@ describe("free gifts never self-fund (H1)", () => {
       { lineId: "a", discountCents: 28, messages: ["Fixed"] },
       { lineId: "gift", discountCents: 227, messages: ["Gift", "Fixed"] },
     ]);
-    expect(shopify(rules, input).operations[0]?.productDiscountsAdd.candidates[1]).toMatchObject({
+    expect(products(shopify(rules, input)).candidates[1]).toMatchObject({
       message: "Gift, Fixed",
     });
   });
+});
+
+function excludedCart(amount: number) {
+  const c = cart(["a", 1, amount], ["wrap", 1, 100], ["b", 1, 100], ["c", 1, 100]);
+  return {
+    ...c,
+    lines: c.lines.map((l, i) => ({ ...l, tags: i === 2 ? ["card"] : i === 3 ? ["cover"] : [] })),
+  };
+}
+describe("shipping and subtotal classes against the packaged Rust kernel", () => {
+  const exclusions = {
+    excludedVariantIds: ["wrap"],
+    excludedTags: ["card"],
+    excludedTag: "cover",
+  } as const;
+  const shipping = {
+    ...usd,
+    ...exclusions,
+    type: "free_shipping",
+    key: "ship",
+    thresholdCents: 100,
+    message: "Ship free",
+  } as const;
+  const tier = {
+    ...usd,
+    type: "tiered_spend",
+    key: "order",
+    discountClass: "order",
+    tiers: [
+      { thresholdCents: 100, rewardType: "percent_discount", discountPercent: 10, label: "Ten" },
+      { thresholdCents: 200, rewardType: "fixed_discount", discountCents: 50, label: "Fifty" },
+    ],
+  } as const;
+  it("uses eligible spend for delivery and tier labels at the exact boundary", () => {
+    const m = compile([shipping, { ...tier, ...exclusions }], "shopify_function");
+    for (const value of [99, 100, 200]) {
+      const c = excludedCart(value);
+      for (const rule of m.rules) {
+        const request = toKernelDiscountInput(rule, c);
+        expect(wasmDiscount(request)).toEqual(evaluateKernelDiscount(request));
+      }
+      const delivery = runShopifyDeliveryFunction(m, c, ["D1", "D2"], wasmDiscount);
+      expect(delivery).toEqual({
+        operations:
+          value < 100
+            ? []
+            : [
+                {
+                  deliveryDiscountsAdd: {
+                    selectionStrategy: "ALL",
+                    candidates: [
+                      {
+                        message: "Ship free",
+                        targets: [{ deliveryGroup: { id: "D1" } }, { deliveryGroup: { id: "D2" } }],
+                        value: { percentage: { value: "100.0" } },
+                      },
+                    ],
+                  },
+                },
+              ],
+      });
+      const output = runShopifyFunction(m, c, wasmDiscount);
+      expect(output).toEqual(runShopifyFunction(m, c, evaluateKernelDiscount));
+      if (value < 100) expect(output.operations).toEqual([]);
+      else
+        expect(products(output).candidates).toEqual([
+          {
+            message: value === 100 ? "Ten" : "Fifty",
+            targets: [{ cartLine: { id: "line-0" } }],
+            value: {
+              fixedAmount: { amount: value === 100 ? "0.10" : "0.50", appliesToEachItem: false },
+            },
+          },
+        ]);
+    }
+  });
+  it("keeps clean order amounts separate and never retries a failed evaluator", () => {
+    const m = compile([tier, shipping], "shopify_function");
+    const c = excludedCart(100);
+    expect(runShopifyFunction(m, c, wasmDiscount)).toEqual({
+      operations: [
+        {
+          orderDiscountsAdd: {
+            selectionStrategy: "FIRST",
+            candidates: [
+              {
+                message: "Fifty",
+                targets: [{ orderSubtotal: { excludedCartLineIds: [] } }],
+                value: { fixedAmount: { amount: "0.50" } },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    expect(runShopifyDeliveryFunction(m, c, [])).toEqual({ operations: [] });
+    expect(() =>
+      runShopifyDeliveryFunction(m, c, ["D"], () => {
+        throw new Error("trap");
+      }),
+    ).toThrow("trap");
+    expect(planShopifyDiscountSync([m], []).create.map((x) => x.key)).toEqual(["order", "ship"]);
+  });
+});
+
+it("compiles free shipping from enabled progress bars for both targets", () => {
+  const block = BlockSchema.parse({
+    ...progress,
+    tiers: [{ thresholdCents: 100, label: "Delivery", rewardType: "free_shipping" }],
+  });
+  const rules = profileDiscountRules([block]);
+  expect(commerce(rules, cart(["a", 1, 99])).freeShippingUnlocked).toBe(false);
+  expect(commerce(rules, cart(["a", 1, 100])).freeShippingUnlocked).toBe(true);
+  expect(
+    runShopifyDeliveryFunction(compile(rules, "shopify_function"), cart(["a", 1, 100]), ["g"])
+      .operations[0]?.deliveryDiscountsAdd.candidates[0]?.message,
+  ).toBe("Delivery");
+});
+
+it("agrees with live WASM on group and gift exclusions", () => {
+  const c = excludedCart(100);
+  for (const offer of [
+    { ...buy, buyQuantity: 1 },
+    { type: "free_gwp", thresholdCents: 100, giftVariantId: "wrap" },
+    { type: "bundle", quantity: 2, fixedPriceCents: 10 },
+  ] as const) {
+    const rule = compile(
+      [
+        {
+          key: "promo",
+          message: "Promo",
+          ...usd,
+          ...offer,
+          excludedVariantIds: ["wrap"],
+          excludedTags: ["card", "cover"],
+        },
+      ],
+      "shopify_function",
+    ).rules[0]!;
+    const request = toKernelDiscountInput(rule, c);
+    expect(wasmDiscount(request)).toEqual(evaluateKernelDiscount(request));
+    expect(wasmDiscount(request).allocations).toEqual([]);
+  }
 });

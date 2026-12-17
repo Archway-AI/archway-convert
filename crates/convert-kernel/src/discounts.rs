@@ -34,6 +34,10 @@ struct Rule {
     currency_code: String,
     required_tag: Option<String>,
     excluded_tag: Option<String>,
+    #[serde(default)]
+    excluded_tags: Vec<String>,
+    #[serde(default)]
+    excluded_variant_ids: Vec<String>,
     required_collection_id: Option<String>,
     #[serde(flatten)]
     offer: Offer,
@@ -70,6 +74,9 @@ impl LineFilter {
     rename_all_fields = "camelCase"
 )]
 enum Offer {
+    FreeShipping {
+        threshold_cents: i64,
+    },
     FreeGwp {
         threshold_cents: i64,
         gift: Gift,
@@ -142,6 +149,8 @@ struct Attribute {
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Outcome {
+    #[serde(default)]
+    free_shipping_unlocked: bool,
     total_discount_cents: i64,
     allocations: Vec<Allocation>,
     auto_add_gifts: Vec<Gift>,
@@ -314,6 +323,11 @@ fn bundle(lines: &mut [Line], quantity: i64, price: i64, mut uses: i64) -> Outco
 impl Offer {
     fn validate(&mut self) -> Result<(), &'static str> {
         match self {
+            Self::FreeShipping { threshold_cents } => {
+                if *threshold_cents < 0 {
+                    return Err("invalid_threshold");
+                }
+            }
             Self::FreeGwp {
                 gift,
                 threshold_cents,
@@ -397,29 +411,44 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
         return Err("duplicate_line_id");
     }
     lines.retain(|line| line.quantity > 0);
-    if let Some(tag) = discount.excluded_tag
-        && !lines.is_empty()
-    {
-        lines.retain(|line| !line.tags.contains(&tag));
+    let shipping = matches!(discount.offer, Offer::FreeShipping { .. });
+    if !lines.is_empty() {
+        let legacy_only =
+            discount.excluded_tags.is_empty() && discount.excluded_variant_ids.is_empty();
+        discount.excluded_tags.extend(discount.excluded_tag);
+        lines.retain(|line| {
+            !discount.excluded_variant_ids.contains(&line.variant_id)
+                && !line
+                    .tags
+                    .iter()
+                    .any(|tag| discount.excluded_tags.contains(tag))
+        });
         if lines.is_empty() {
-            return Ok(Outcome::declined("excluded_by_tag"));
+            return Ok(Outcome::declined(if legacy_only && !shipping {
+                "excluded_by_tag"
+            } else {
+                "no_eligible_lines"
+            }));
         }
     }
     let mut gifts = Vec::new();
     if let Offer::FreeGwp { gift, .. } = &discount.offer {
+        if discount.excluded_variant_ids.contains(&gift.variant_id) {
+            return Ok(Outcome::declined("no_eligible_lines"));
+        }
         gifts = lines
             .extract_if(.., |line| line.variant_id == gift.variant_id)
             .collect();
     }
     if let Some(tag) = discount.required_tag {
         lines.retain(|line| line.tags.contains(&tag));
-        if lines.is_empty() {
+        if lines.is_empty() && !shipping {
             return Ok(Outcome::declined("required_tag_missing"));
         }
     }
     if let Some(collection) = discount.required_collection_id {
         lines.retain(|line| line.collection_ids.contains(&collection));
-        if lines.is_empty() {
+        if lines.is_empty() && !shipping {
             return Ok(Outcome::declined("required_collection_missing"));
         }
     }
@@ -427,6 +456,18 @@ fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static
         sum.checked_add(line.quantity).ok_or("overflow")
     })?;
     match discount.offer {
+        Offer::FreeShipping { threshold_cents } => {
+            if lines.is_empty() {
+                return Ok(Outcome::declined("no_eligible_lines"));
+            }
+            if subtotal(&lines) < threshold_cents {
+                return Ok(Outcome::declined("below_threshold"));
+            }
+            Ok(Outcome {
+                free_shipping_unlocked: true,
+                ..Outcome::default()
+            })
+        }
         Offer::FreeGwp {
             threshold_cents,
             mut gift,
@@ -559,6 +600,94 @@ mod tests {
     }
 
     #[test]
+    fn excluded_lines_neither_fund_nor_receive_rewards() {
+        let mut card = line("card", 500, 2);
+        card["tags"] = json!(["other", "gift-card"]);
+        let mut protection = line("protection", 1, 3);
+        protection["tags"] = json!(["insurance"]);
+        let mut legacy = line("legacy", 10, 2);
+        legacy["tags"] = json!(["skip"]);
+        let extras = [line("wrap", 2, 3), card, protection, legacy];
+        for mut rule in [
+            json!({"type":"tiered_spend","tiers":[
+                {"thresholdCents":100,"percentOff":25},
+                {"thresholdCents":200,"fixedCentsOff":50},
+                {"thresholdCents":201,"percentOff":100}
+            ]}),
+            json!({"type":"free_gwp","thresholdCents":200,"gift":{"variantId":"gift","quantity":1}}),
+            json!({"type":"bxgy","buyQuantity":1,"getQuantity":1,"percentOff":100}),
+            json!({"type":"bundle","quantity":2,"fixedPriceCents":75}),
+            json!({"type":"free_shipping","thresholdCents":200}),
+        ] {
+            rule["excludedTag"] = json!("skip");
+            rule["excludedTags"] = json!(["insurance", "gift-card"]);
+            rule["excludedVariantIds"] = json!(["wrap"]);
+            for quantity in [1, 2] {
+                let mut lines = vec![line("purchase", 100, quantity)];
+                let expected = apply(lines.clone(), rule.clone()).unwrap();
+                lines.extend(extras.clone());
+                assert_eq!(apply(lines, rule.clone()).unwrap(), expected, "{rule}");
+            }
+        }
+        let gift = json!({"type":"free_gwp","thresholdCents":1,
+            "gift":{"variantId":"wrap","quantity":1}, "excludedVariantIds":["wrap"]});
+        let out = apply(vec![line("purchase", 100, 1), line("wrap", 2, 1)], gift).unwrap();
+        assert_eq!(out["allocations"], json!([]));
+        assert_eq!(out["autoAddGifts"], json!([]));
+    }
+
+    #[test]
+    fn shipping_uses_eligible_subtotal_and_never_allocates() {
+        let rule =
+            json!({"type":"free_shipping","thresholdCents":100,"excludedVariantIds":["wrap"]});
+        let unlocked = apply(vec![line("a", 50, 2)], rule.clone()).unwrap();
+        assert_eq!(
+            unlocked,
+            json!({"freeShippingUnlocked":true,
+            "totalDiscountCents":0,"allocations":[],"autoAddGifts":[]})
+        );
+        for (lines, reason) in [
+            (
+                vec![line("a", 99, 1), line("wrap", 1, 1)],
+                "below_threshold",
+            ),
+            (vec![line("wrap", 100, 1)], "no_eligible_lines"),
+            (vec![], "no_eligible_lines"),
+        ] {
+            let out = apply(lines, rule.clone()).unwrap();
+            assert_eq!(out["freeShippingUnlocked"], false);
+            assert_eq!(out["reason"], reason);
+        }
+        let out = evaluate_discounts(json!({
+            "cart":{"currencyCode":"CAD","lines":[line("a",100,1)]},
+            "discount":{"type":"free_shipping","currencyCode":"USD","thresholdCents":100}
+        }))
+        .unwrap();
+        assert_eq!(out["reason"], "currency_mismatch");
+        assert_eq!(out["freeShippingUnlocked"], false);
+    }
+
+    #[test]
+    fn shipping_rejects_invalid_money_and_overflow() {
+        let rule = json!({"type":"free_shipping","thresholdCents":i64::MAX});
+        assert_eq!(
+            apply(vec![line("a", i64::MAX, 1)], rule.clone()).unwrap()["freeShippingUnlocked"],
+            true
+        );
+        for (lines, error) in [
+            (vec![line("a", -1, 1)], "invalid_line"),
+            (vec![line("a", i64::MAX, 2)], "overflow"),
+            (vec![line("a", i64::MAX, 1), line("b", 1, 1)], "overflow"),
+        ] {
+            assert_eq!(apply(lines, rule.clone()).unwrap_err(), error);
+        }
+        assert_eq!(
+            apply(vec![], json!({"type":"free_shipping","thresholdCents":-1})).unwrap_err(),
+            "invalid_threshold"
+        );
+    }
+
+    #[test]
     fn highest_tier_and_largest_remainder_with_stable_line_ties() {
         let discount = json!({"type":"tiered_spend", "tiers":[
             {"thresholdCents":12000,"fixedCentsOff":2},
@@ -570,7 +699,7 @@ mod tests {
             result,
             json!({"totalDiscountCents":2,"allocations":[
                 {"lineId":"a","discountCents":1},{"lineId":"c","discountCents":1}
-            ],"autoAddGifts":[]})
+            ],"autoAddGifts":[],"freeShippingUnlocked":false})
         );
         lines.reverse();
         assert_eq!(apply(lines, discount.clone()).unwrap(), result);

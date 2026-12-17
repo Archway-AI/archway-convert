@@ -2,10 +2,8 @@ import type { CartContext } from "@archwayai/convert-rules-engine";
 import {
   evaluateDiscounts,
   formatCommerceFunctionOutput,
-  formatShopifyFunctionOutput,
   type CommerceFunctionOutput,
   type KernelEvaluator,
-  type ShopifyFunctionOutput,
 } from "./evaluate.ts";
 import { parseFunctionManifest, type FunctionManifest } from "./manifest.ts";
 export * from "./manifest.ts";
@@ -34,12 +32,4 @@ export function runCommerceFunction(
     throw new Error("Invalid Commerce target");
   return formatCommerceFunctionOutput(evaluateDiscounts(manifest, input.cart, kernel));
 }
-export function runShopifyFunction(
-  input: FunctionManifest,
-  cart: CartContext,
-  kernel?: KernelEvaluator,
-): ShopifyFunctionOutput {
-  const manifest = parseFunctionManifest(input);
-  if (manifest.target !== "shopify_function") throw new Error("Invalid Shopify target");
-  return formatShopifyFunctionOutput(evaluateDiscounts(manifest, cart, kernel), cart.currencyCode);
-}
+export * from "./reconcile.ts";
