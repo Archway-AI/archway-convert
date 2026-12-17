@@ -3,18 +3,19 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { FORBIDDEN_CLIENT_BRAND_RE } from "../../scripts/client-brand.mjs";
 
 const [origin, folder] = process.argv.slice(2);
-assert(
-  process.env.ADMIN_EXCLUDED_BRANDS?.trim(),
-  "Provide the excluded brand pattern for the audit",
-);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-let excluded;
-try {
-  excluded = new RegExp(process.env.ADMIN_EXCLUDED_BRANDS, "i");
-} catch {
-  throw new Error("Invalid ADMIN_EXCLUDED_BRANDS pattern");
+const excluded = [FORBIDDEN_CLIENT_BRAND_RE];
+const extraPattern = process.env.ADMIN_EXCLUDED_BRANDS;
+if (extraPattern !== undefined) {
+  assert(extraPattern.trim(), "Empty ADMIN_EXCLUDED_BRANDS pattern");
+  try {
+    excluded.push(new RegExp(extraPattern, "i"));
+  } catch {
+    throw new Error("Invalid ADMIN_EXCLUDED_BRANDS pattern");
+  }
 }
 
 // The client bundle must carry no excluded brands, server settings or database code.
@@ -24,7 +25,7 @@ const staticDir = new URL("./dist/static/", import.meta.url);
 for (const file of readdirSync(staticDir, { recursive: true })) {
   if (!/\.(js|css|html|json)$/.test(file)) continue;
   const text = readFileSync(new URL(file, staticDir), "utf8");
-  assert(!excluded.test(text), "Excluded brand in " + file);
+  assert(!excluded.some((pattern) => pattern.test(text)), "Excluded brand in " + file);
   assert(!leaks.test(text), "Server data in " + file);
 }
 console.log("static bundle scan ok");
@@ -60,7 +61,16 @@ async function checkAccessibility(page) {
   assert(await main.getByRole("heading", { level: 1, name: /\S/ }).isVisible(), "Missing named h1");
   assert(await nav.isVisible(), "Missing primary navigation");
   assert.equal(await nav.getByRole("link", { name: /\S/ }).count(), routes.length);
-  for (const role of ["button", "link", "textbox", "spinbutton", "combobox", "checkbox", "radio"]) {
+  for (const role of [
+    "button",
+    "link",
+    "textbox",
+    "spinbutton",
+    "combobox",
+    "checkbox",
+    "radio",
+    "meter",
+  ]) {
     assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
   }
   if (axePath) {
@@ -104,11 +114,16 @@ try {
       }
       // Playwright only routes the first request in a redirect chain.
       const response = await route.fetch({ maxRedirects: 0 });
-      if (response.status() >= 300 && response.status() < 400 && response.headers().location) {
-        record("Unexpected preview redirect");
-        return route.abort();
+      try {
+        if (response.status() >= 300 && response.status() < 400 && response.headers().location) {
+          record("Unexpected preview redirect");
+          await route.abort();
+          return;
+        }
+        await route.fulfill({ response });
+      } finally {
+        await response.dispose();
       }
-      await route.fulfill({ response });
     });
     await context.routeWebSocket("**/*", (socket) => {
       record("Unexpected WebSocket");
@@ -122,7 +137,7 @@ try {
       const body = await page.locator("body").innerText();
       assert(body.includes(content), route);
       assert(body.includes("Sample workspace"), "Expected preview workspace");
-      assert(!excluded.test(body), "Excluded brand on " + route);
+      assert(!excluded.some((pattern) => pattern.test(body)), "Excluded brand on " + route);
       assert.equal(await page.evaluate(() => innerWidth), width);
       await checkAccessibility(page);
       assert.equal(await page.locator("html").getAttribute("data-ds-surface"), "app");
@@ -204,12 +219,18 @@ try {
         path: join(folder, (route.slice(1) || "overview") + "-" + width + ".png"),
         fullPage: true,
       });
+      async function checkOverflow(state) {
+        const overflow = await page.evaluate(horizontalOverflow);
+        assert(overflow <= 0, `${route} overflows by ${overflow}px after ${state} at ${width}`);
+      }
       if (route === "/rulesets") {
         await page.getByLabel("Quantity").fill("1");
         const output = page.locator("p[aria-live]").first();
         assert.match(await output.innerText(), /coaster-set/);
+        await checkOverflow("quantity change");
         await page.getByLabel("Country").selectOption("CA");
         assert.match(await output.innerText(), /No match/);
+        await checkOverflow("country change");
       }
       if (route === "/config") {
         const editor = page.locator("textarea");
@@ -234,6 +255,7 @@ try {
           .getByText(/invalid|malformed|syntax|valid JSON/i)
           .first()
           .waitFor({ timeout: 3000 });
+        await checkOverflow("invalid JSON");
         profile.landingPages[0].enabled = false;
         await editor.fill(JSON.stringify(profile));
         await page.getByRole("button", { name: /dry.run/i }).click();
@@ -243,10 +265,7 @@ try {
           .first()
           .waitFor({ timeout: 5000 });
         assert.match(await page.locator("main").innerText(), /1 updated/);
-      }
-      if (route === "/rulesets" || route === "/config") {
-        const overflow = await page.evaluate(horizontalOverflow);
-        assert(overflow <= 0, `${route} overflows by ${overflow}px after interaction at ${width}`);
+        await checkOverflow("dry run");
       }
       passed++;
     }

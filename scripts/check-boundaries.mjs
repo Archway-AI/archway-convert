@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { FORBIDDEN_CLIENT_BRAND_RE } from "./client-brand.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -116,7 +117,6 @@ for (const ext of ["shopify-checkout-ui", "shopify-post-purchase"]) {
 }
 
 // 6. Zero hardcoded client/tenant brand names inside packages/*, apps/*, extensions/*, or crates/* source/SQL/manifests.
-const FORBIDDEN_CLIENT_BRAND_RE = /\bmagic[\s_-]?story\b|maginestudios|rebuy\s*widget\s*294992/i;
 for (const rootDir of ["packages", "apps", "extensions", "crates"]) {
   const base = join(ROOT, rootDir);
   if (!existsSync(base)) continue;
