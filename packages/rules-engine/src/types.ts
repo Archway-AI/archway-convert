@@ -3,7 +3,16 @@ export interface LineAttribute {
   readonly value: string;
 }
 
+export interface ProductMetafield {
+  readonly namespace: string;
+  readonly key: string;
+  readonly value: string;
+  readonly type?: string | undefined;
+}
+
 export interface CartLine {
+  readonly metafields?: readonly ProductMetafield[] | undefined;
+  readonly inventoryQuantity?: number | null | undefined;
   readonly lineId: string;
   readonly productId: string;
   readonly variantId: string;
@@ -41,6 +50,8 @@ export interface UtmContext {
 export type UtmParamKey = keyof UtmContext;
 
 export interface CatalogCandidate {
+  readonly metafields?: readonly ProductMetafield[] | undefined;
+  readonly inventoryQuantity?: number | null | undefined;
   readonly productId: string;
   readonly variantId: string;
   readonly priceCents: number;
@@ -61,6 +72,7 @@ export interface CopurchaseEdge {
 }
 
 export interface EvaluationContext {
+  readonly metadata?: Readonly<Record<string, string>> | undefined;
   readonly nowIso?: string | undefined;
   readonly cartAttributes?: readonly LineAttribute[] | undefined;
   readonly appliedDiscountCodes?: readonly string[] | undefined;
@@ -152,6 +164,22 @@ export type Condition =
       readonly mode?: "distinct_lines" | "total_quantity" | undefined;
     }
   | {
+      readonly type: "inventory_level";
+      readonly variantIds?: readonly string[] | undefined;
+      readonly min?: number | undefined;
+      readonly max?: number | undefined;
+      readonly scope?: "any_matching" | "all_matching" | undefined;
+    }
+  | {
+      readonly type: "product_metafield";
+      readonly namespace: string;
+      readonly key: string;
+      readonly operator: StringOperator;
+      readonly value?: string | undefined;
+      readonly values?: readonly string[] | undefined;
+      readonly scope?: LineAttributeScope | undefined;
+    }
+  | {
       readonly type: "line_attribute";
       readonly key: string;
       readonly operator: StringOperator;
@@ -215,45 +243,63 @@ export interface AttributeBinding {
     "hide" | "launch_configurator" | "fallback_static" | "configure" | "error" | undefined;
 }
 
-export type RuleAction = { readonly attributeBinding?: AttributeBinding | undefined } & (
-  | { readonly type: "no_products" }
-  | {
-      readonly type: "static_variants";
-      readonly variantIds: readonly string[];
-      readonly excludeInCart?: boolean | undefined;
-      readonly customAttributes?: readonly LineAttribute[] | undefined;
-      readonly badge?: string | undefined;
-      readonly discountPercent?: number | undefined;
-    }
-  | {
-      readonly type: "collection_filter";
-      readonly collectionId: string;
-      readonly minPriceCents?: number | undefined;
-      readonly maxPriceCents?: number | undefined;
-      readonly sortBy?: "bestselling" | "price_asc" | "price_desc" | "manual" | undefined;
-      readonly limit?: number | undefined;
-      readonly excludeInCart?: boolean | undefined;
-      readonly includeUnavailable?: boolean | undefined;
-      readonly customAttributes?: readonly LineAttribute[] | undefined;
-      readonly badge?: string | undefined;
-    }
-  | {
-      readonly type: "copurchase";
-      readonly source?: "cart_products" | "highest_value_item" | undefined;
-      readonly minConfidence?: number | undefined;
-      readonly minSupport?: number | undefined;
-      readonly limit?: number | undefined;
-      readonly excludeInCart?: boolean | undefined;
-      readonly customAttributes?: readonly LineAttribute[] | undefined;
-      readonly badge?: string | undefined;
-    }
-  | {
-      readonly type: "variant_upgrade";
-      readonly upgrades: readonly VariantUpgradeMapping[];
-      readonly excludeInCart?: boolean | undefined;
-      readonly customAttributes?: readonly LineAttribute[] | undefined;
-    }
-);
+export interface CopyOverride {
+  readonly heading?: string | undefined;
+  readonly subheading?: string | undefined;
+  readonly ctaLabel?: string | undefined;
+  readonly badge?: string | undefined;
+}
+
+interface ProductActionOptions {
+  readonly attributeBinding?: AttributeBinding | undefined;
+  readonly copyOverride?: CopyOverride | undefined;
+  readonly excludeInCart?: boolean | undefined;
+  readonly customAttributes?: readonly LineAttribute[] | undefined;
+}
+
+export type RuleAction =
+  | { readonly type: "no_products"; readonly attributeBinding?: AttributeBinding | undefined }
+  | (ProductActionOptions &
+      (
+        | {
+            readonly type: "metafield_references";
+            readonly namespace: string;
+            readonly key: string;
+            readonly referenceType?: "variant" | "product" | undefined;
+            readonly source?: "cart_lines" | "highest_value_item" | undefined;
+            readonly limit?: number | undefined;
+            readonly includeUnavailable?: boolean | undefined;
+            readonly badge?: string | undefined;
+          }
+        | {
+            readonly type: "static_variants";
+            readonly variantIds: readonly string[];
+            readonly badge?: string | undefined;
+            readonly discountPercent?: number | undefined;
+          }
+        | {
+            readonly type: "collection_filter";
+            readonly collectionId: string;
+            readonly minPriceCents?: number | undefined;
+            readonly maxPriceCents?: number | undefined;
+            readonly sortBy?: "bestselling" | "price_asc" | "price_desc" | "manual" | undefined;
+            readonly limit?: number | undefined;
+            readonly includeUnavailable?: boolean | undefined;
+            readonly badge?: string | undefined;
+          }
+        | {
+            readonly type: "copurchase";
+            readonly source?: "cart_products" | "highest_value_item" | undefined;
+            readonly minConfidence?: number | undefined;
+            readonly minSupport?: number | undefined;
+            readonly limit?: number | undefined;
+            readonly badge?: string | undefined;
+          }
+        | {
+            readonly type: "variant_upgrade";
+            readonly upgrades: readonly VariantUpgradeMapping[];
+          }
+      ));
 
 export interface Rule {
   readonly id: string;
@@ -276,6 +322,7 @@ export interface Ruleset {
 }
 
 export interface RankedCandidate {
+  readonly copyOverride?: CopyOverride | undefined;
   readonly attributeBinding?: AttributeBinding | undefined;
   readonly variantId: string;
   readonly sourceRuleId: string;
@@ -289,6 +336,7 @@ export interface RankedCandidate {
 }
 
 export interface EvaluationResult {
+  readonly copyOverride?: CopyOverride | undefined;
   readonly rulesetId: string;
   readonly matchedRuleIds: readonly string[];
   readonly usedFallback: boolean;

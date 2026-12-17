@@ -40,6 +40,11 @@ async function seedTenantData(db: TestDb, label: string, shopId: string): Promis
       [tenantId, JSON.stringify({ heading: `Offer ${label}` })],
     );
 
+    await client.query(
+      "insert into convert.promo_placements (tenant_id,key,kind,config_json) values ($1,'bar','promo_bar','{}')",
+      [tenantId],
+    );
+
     const expRes = await client.query<{ experiment_id: string }>(
       `insert into convert.experiments
         (tenant_id, key, name, surface, slot, status, variants_json)
@@ -143,6 +148,7 @@ async function seedTenantData(db: TestDb, label: string, shopId: string): Promis
 const TENANT_TABLES = [
   "tenants",
   "host_connections",
+  "promo_placements",
   "rulesets",
   "blocks",
   "experiments",
@@ -159,8 +165,12 @@ const TENANT_TABLES = [
   "copurchase_variant_counts",
 ] as const;
 
-/** The C2 tables, each probed with a cross-tenant INSERT that FORCE RLS must refuse. */
-const C2_CROSS_TENANT_INSERTS: ReadonlyArray<readonly [string, string]> = [
+/** Tables probed with a cross-tenant INSERT that FORCE RLS must refuse. */
+const CROSS_TENANT_INSERTS: ReadonlyArray<readonly [string, string]> = [
+  [
+    "promo_placements",
+    "insert into convert.promo_placements (tenant_id,key,kind,config_json) values ($1,'other','promo_overlay','{}')",
+  ],
   [
     "order_receipts",
     `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
@@ -260,6 +270,22 @@ describe("PG18 FORCE ROW LEVEL SECURITY tenant isolation", () => {
       ).rejects.toMatchObject({ code });
     }
   });
+
+  it.each(["checkout", "thank_you", "order_status"])(
+    "keeps promos and cart blocks off %s",
+    async (surface) => {
+      for (const type of ["promo_bar", "promo_overlay", "smart_cart_cross_sell"]) {
+        await expect(
+          withTenantTransaction(db.pool, tenantA.tenantId, (client) =>
+            client.query(
+              "insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json) values ($1,'invalid',$2,'slot',$3,'{}')",
+              [tenantA.tenantId, surface, type],
+            ),
+          ),
+        ).rejects.toMatchObject({ code: "23514" });
+      }
+    },
+  );
 
   it("blocks cross-tenant INSERT, UPDATE, and DELETE attempts", async () => {
     await withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
@@ -413,8 +439,8 @@ describe("PG18 FORCE ROW LEVEL SECURITY tenant isolation", () => {
     ).rejects.toThrow(/SUPERUSER or BYPASSRLS/i);
   });
 
-  it("refuses cross-tenant writes to every C2 table and keeps the other tenant's counts untouched", async () => {
-    for (const [table, sql] of C2_CROSS_TENANT_INSERTS) {
+  it("refuses cross-tenant writes to promo placements and order data", async () => {
+    for (const [table, sql] of CROSS_TENANT_INSERTS) {
       await withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
         let insertErr: unknown;
         try {
@@ -429,6 +455,13 @@ describe("PG18 FORCE ROW LEVEL SECURITY tenant isolation", () => {
     }
 
     await withTenantTransaction(db.pool, tenantA.tenantId, async (client) => {
+      for (const sql of [
+        "update convert.promo_placements set enabled=false",
+        "delete from convert.promo_placements",
+      ]) {
+        const result = await client.query(sql + " where tenant_id=$1", [tenantB.tenantId]);
+        expect(result.rowCount).toBe(0);
+      }
       for (const table of ["copurchase_product_counts", "copurchase_variant_counts"]) {
         const updated = await client.query(
           `update convert.${table} set order_count = 999 where tenant_id = $1`,

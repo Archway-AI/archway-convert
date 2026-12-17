@@ -1,3 +1,4 @@
+import { applyProfile } from "@archwayai/convert-config";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { Secret } from "@archwayai/convert-host";
@@ -184,6 +185,143 @@ describe("POST /v1/checkout-blocks/commerce-render (CHECKOUTBLOCKS1B wire parity
     const emitted = h.hostPort.events.slice(beforeEvents);
     expect(emitted.some((e) => e.properties["blockType"] === "survey_card")).toBe(false);
     expect(emitted.filter((e) => e.eventName === "checkout_block_viewed")).toHaveLength(1);
+  });
+
+  it("resolves widget and offer copy but projects only heading and CTA onto Commerce", async () => {
+    const id = await h.provisionTenant("98210", false);
+    const copyOverride = {
+      heading: "More for {{metadata.category|you}}",
+      subheading: "Handpicked",
+      badge: "New",
+      ctaLabel: "Add in {{cart.currency}}",
+    };
+    await applyProfile(
+      h.db.pool,
+      id,
+      {
+        schemaVersion: "1.0.0",
+        host: { adapter: "shopify", deployment: "shopify" },
+        rulesets: [
+          {
+            id: "picks",
+            name: "Picks",
+            rules: [
+              {
+                id: "all",
+                match: "all",
+                conditions: [],
+                action: { type: "static_variants", variantIds: [V(4)], copyOverride },
+              },
+            ],
+          },
+        ],
+        blocks: [
+          {
+            key: "special",
+            surface: "thank_you",
+            slot: THANK_YOU,
+            blockType: "upsell_offer",
+            rulesetKey: "picks",
+            heading: "Default",
+            ctaLabel: "Default",
+          },
+        ],
+      },
+      { actor: "test", expectedVersion: 0 },
+    );
+
+    const common = {
+      slot: THANK_YOU,
+      cartToken: "copy_test",
+      countryCode: "US",
+      currencyCode: "USD",
+    };
+    const line = { productId: P(1), variantId: V(1), quantity: 1 };
+    const checkout = await h.signedPost("/v1/checkout-blocks/render", {
+      ...common,
+      tenantId: id,
+      cartLines: [{ ...line, lineId: "a", unitPriceCents: 500 }],
+      subtotalCents: 500,
+      metadata: { category: "travel" },
+    });
+    expect(checkout.status).toBe(200);
+    const resolved = { ...copyOverride, heading: "More for travel", ctaLabel: "Add in USD" };
+    expect(await checkout.json()).toMatchObject({
+      failOpen: false,
+      blocks: [
+        {
+          type: "upsell_offer",
+          ...resolved,
+          copyOverride: resolved,
+          offers: [{ variantId: V(4), copyOverride: resolved }],
+        },
+      ],
+    });
+    const headers = { orgId: id, clientId: "test" };
+    const commerce = await postCommerce(
+      h.app,
+      { ...common, ...headers, cartLines: [line], subtotal: "5.00" },
+      headers,
+    );
+    expect(commerce.status).toBe(200);
+    expect(await commerce.json()).toEqual({
+      type: "upsell_offer",
+      heading: "More for you",
+      variantIds: [V(4)],
+      ctaLabel: "Add in USD",
+    });
+
+    // Overlong dynamic copyOverride (>100 heading / >40 ctaLabel) falls back to base block copy on Commerce
+    await applyProfile(
+      h.db.pool,
+      id,
+      {
+        schemaVersion: "1.0.0",
+        host: { adapter: "shopify", deployment: "shopify" },
+        rulesets: [
+          {
+            id: "picks",
+            name: "Picks",
+            rules: [
+              {
+                id: "all",
+                match: "all",
+                conditions: [],
+                action: {
+                  type: "static_variants",
+                  variantIds: [V(4)],
+                  copyOverride: { heading: "H".repeat(120), ctaLabel: "C".repeat(55) },
+                },
+              },
+            ],
+          },
+        ],
+        blocks: [
+          {
+            key: "special",
+            surface: "thank_you",
+            slot: THANK_YOU,
+            blockType: "upsell_offer",
+            rulesetKey: "picks",
+            heading: "Base Heading",
+            ctaLabel: "Base CTA",
+          },
+        ],
+      },
+      { actor: "test", expectedVersion: 1 },
+    );
+    const fallbackCommerce = await postCommerce(
+      h.app,
+      { ...common, ...headers, cartLines: [line], subtotal: "5.00" },
+      headers,
+    );
+    expect(fallbackCommerce.status).toBe(200);
+    expect(await fallbackCommerce.json()).toEqual({
+      type: "upsell_offer",
+      heading: "Base Heading",
+      variantIds: [V(4)],
+      ctaLabel: "Base CTA",
+    });
   });
 
   it("returns a single control_holdout object for holdout bucketed carts", async () => {

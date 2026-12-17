@@ -7,6 +7,9 @@ import {
 import { planProfileDiff } from "../src/diff.ts";
 import {
   BlockSchema,
+  ConditionSchema,
+  RuleActionSchema,
+  SurveyIncentiveSchema,
   SurveySchema,
   generateConvertProfileJsonSchema,
   parseConvertProfile,
@@ -325,5 +328,97 @@ describe("convert-profile.json schema, canonicalization & diff", () => {
         true,
       );
     }
+  });
+});
+
+describe("storewide placements and survey incentives", () => {
+  const bar = {
+    kind: "promo_bar",
+    key: "shipping",
+    messages: ["Free shipping"],
+    countdown: { mode: "evergreen", durationSeconds: 300 },
+  };
+  const leadCapture = {
+    channels: ["email", "sms"],
+    consentRequired: true,
+    consentText: "Subscribe",
+    campaignsWebhookSlotRef: "slot:campaigns",
+  };
+  const overlay = {
+    kind: "promo_overlay",
+    key: "newsletter",
+    heading: "Updates",
+    triggers: [{ type: "exit_intent" }],
+    leadCapture,
+    experimentKey: "exp_ty_monetize",
+  };
+  const profile = makeSampleProfile();
+  it("preserves legacy digests and sorts placements by key without sorting messages", () => {
+    expect(computeProfileDigest({ ...profile, promoPlacements: [] })).toBe(
+      computeProfileDigest(profile),
+    );
+    const parsed = parseConvertProfile({ ...profile, promoPlacements: [bar, overlay] });
+    if (!parsed.ok) throw new Error(parsed.errors.join());
+    const canonical = canonicalizeProfile(parsed.value);
+    expect(canonical.promoPlacements?.map((p) => [p.key, p.enabled])).toEqual([
+      ["newsletter", true],
+      ["shipping", true],
+    ]);
+    expect(
+      planProfileDiff(profile, canonical).changes.filter((c) => c.domain === "promoPlacements"),
+    ).toEqual(
+      ["newsletter", "shipping"].map((key) => ({ domain: "promoPlacements", action: "add", key })),
+    );
+  });
+  it.each([
+    "//redirect",
+    "/\\redirect",
+    "/%0a",
+    "https://user@invalid.test",
+    "http://invalid.test",
+    "javascript:void(0)",
+  ])("rejects unsafe href %s", (ctaHref) => {
+    expect(parseConvertProfile({ ...profile, promoPlacements: [{ ...bar, ctaHref }] }).ok).toBe(
+      false,
+    );
+  });
+  it("rejects duplicate keys, broken references, unsafe consent, secrets and PII", () => {
+    for (const promoPlacements of [
+      [bar, bar],
+      [{ ...overlay, experimentKey: "unknown" }],
+      [{ ...bar, targeting: { pathPrefixes: ["//redirect"] } }],
+      ...[
+        { channels: ["sms", "sms"] },
+        { consentRequired: false },
+        { campaignsWebhookSlotRef: "https://invalid.test" },
+        { consentText: "user@example.test" },
+      ].map((change) => [{ ...overlay, leadCapture: { ...leadCapture, ...change } }]),
+    ]) {
+      expect(parseConvertProfile({ ...profile, promoPlacements }).ok).toBe(false);
+    }
+  });
+  it("validates Lane 2 fields, copy and coupon values", () => {
+    const fields = { namespace: "catalog", key: "related" };
+    expect(
+      ConditionSchema.safeParse({ type: "product_metafield", ...fields, operator: "exists" })
+        .success,
+    ).toBe(true);
+    expect(ConditionSchema.safeParse({ type: "inventory_level", min: 3, max: 2 }).success).toBe(
+      false,
+    );
+    const action = {
+      type: "metafield_references",
+      ...fields,
+      copyOverride: { heading: "Related" },
+    };
+    expect(RuleActionSchema.safeParse(action).success).toBe(true);
+    expect(RuleActionSchema.safeParse({ ...action, key: " " }).success).toBe(false);
+    for (const heading of ["", "<tag>", "a\u202e", "a\u200b", "a\n", "a".repeat(201)])
+      expect(RuleActionSchema.safeParse({ ...action, copyOverride: { heading } }).success).toBe(
+        false,
+      );
+    expect(SurveyIncentiveSchema.parse({ couponCode: " SAVE " }).couponCode).toBe("SAVE");
+    for (const couponCode of [" ", "\nSAVE", "x".repeat(65)])
+      expect(SurveyIncentiveSchema.safeParse({ couponCode }).success).toBe(false);
   });
 });

@@ -84,7 +84,13 @@ export function offersRoutes(deps: ApiDeps) {
       );
       return resolved ? [{ ...candidate, ...resolved }] : [];
     });
-    return c.json({ rulesetId, candidates, matchedRuleIds });
+    const effectiveCopy = candidates.find((candidate) => candidate.copyOverride)?.copyOverride;
+    return c.json({
+      rulesetId,
+      candidates,
+      matchedRuleIds,
+      ...(effectiveCopy ? { copyOverride: effectiveCopy } : {}),
+    });
   });
   return app;
 }

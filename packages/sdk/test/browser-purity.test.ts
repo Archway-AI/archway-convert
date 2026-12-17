@@ -21,3 +21,13 @@ it("ships browser ESM across every entry point", () => {
       );
   }
 });
+
+it("keeps the compiled promo controller below 15 KiB with only local browser helpers", () => {
+  const path = join(import.meta.dirname, "../dist/core/promo-kit.js");
+  const bytes = readFileSync(path);
+  expect(bytes.byteLength).toBeLessThan(15 * 1024);
+  const js = bytes.toString("utf8");
+  expect(js).not.toMatch(/\b(?:process|Buffer|crypto|require)\b/);
+  for (const { fileName } of ts.preProcessFile(js, true, true).importedFiles)
+    expect(["./money.js", "./cart.js", "./progress-bar.js"]).toContain(fileName);
+});

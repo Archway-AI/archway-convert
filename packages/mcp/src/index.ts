@@ -1,4 +1,14 @@
 import {
+  AttributeBindingSchema,
+  EvaluationMetadataSchema,
+  ProductSignalFields,
+  CartTransformBundle,
+  QuantityBreakTiers,
+  ExperimentNotFoundError,
+  ExperimentSchema,
+  PromotionGuardrailError,
+  promoteExperimentWinner,
+  type ProfileExperiment,
   SampleSizeSchema,
   promotionPlan,
   applyProfile,
@@ -48,7 +58,20 @@ export interface SurveySummary {
   total: number;
   options: { optionKey: string; count: number; percentage: number }[];
 }
+type DraftResult = PlanProfileResult & { draftProfile: ConvertProfile };
 interface Tools {
+  convert_draft_bundle: [
+    z.input<typeof draftBundle>,
+    DraftResult & { bundleManifest: Omit<z.output<typeof draftBundle>, "tenantId"> },
+  ];
+  convert_draft_experiment: [
+    z.input<typeof draftExperiment>,
+    DraftResult & { experiment: ProfileExperiment; sampleSize: SampleSizeResult },
+  ];
+  convert_promote_winner: [
+    Tenant & { experimentKey: string; winnerVariantKey: string } & Precondition,
+    Awaited<ReturnType<typeof promoteExperimentWinner>>,
+  ];
   convert_sample_size: [z.input<typeof SampleSizeSchema>, SampleSizeResult];
   convert_promote_winner_plan: [
     Tenant & { experimentKey: string; winnerVariantKey?: string },
@@ -70,6 +93,10 @@ export interface ProfileIssue {
   message: string;
 }
 export type ToolErrorDetails =
+  | ({ error: "guardrails_not_met" } & Pick<
+      PromotionGuardrailError,
+      "guardrailReasons" | "srmWarning" | "srmPValue" | "bayesianWinProbability"
+    >)
   | { error: "config_conflict"; actualVersion: number; actualDigest: string }
   | { error: "invalid_profile"; issues: ProfileIssue[] };
 
@@ -106,6 +133,17 @@ function issue(entry: string): ProfileIssue {
 }
 function sanitize(error: unknown) {
   if (error instanceof ToolError) return error;
+  if (error instanceof ExperimentNotFoundError) return new ToolError(404, "Experiment not found");
+  if (error instanceof PromotionGuardrailError) {
+    const { guardrailReasons, srmWarning, srmPValue, bayesianWinProbability } = error;
+    return new ToolError(409, "Promotion guardrails not met", {
+      error: "guardrails_not_met",
+      guardrailReasons,
+      srmWarning,
+      srmPValue,
+      bayesianWinProbability,
+    });
+  }
   if (error instanceof ConfigConflictError)
     return new ToolError(409, "Config conflict", {
       error: "config_conflict",
@@ -127,13 +165,28 @@ const key = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
 const cartValue = z.string().min(1).max(256);
 const ids = (max: number) => z.array(cartValue).max(max);
 const ratio = z.number().min(0).max(1);
+const MAX_MCP_PAYLOAD_BYTES = 512 * 1024;
+const UNSAFE_PLAIN_TEXT_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
+const safePlainText = (max: number) =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    .refine((v) => v.trim().length > 0 && !UNSAFE_PLAIN_TEXT_RE.test(v));
+
+const mcpProductSignalFields = {
+  ...ProductSignalFields,
+  metafields: ProductSignalFields.metafields.unwrap().max(20).optional(),
+};
 const context = {
+  metadata: EvaluationMetadataSchema.optional(),
   cart: z.strictObject({
     currencyCode: z.string().regex(/^[A-Z]{3}$/),
     subtotalCents: z.int().nonnegative(),
     lines: z
       .array(
         z.strictObject({
+          ...mcpProductSignalFields,
           lineId: cartValue,
           productId: cartValue,
           variantId: cartValue,
@@ -174,6 +227,7 @@ const context = {
       z.strictObject({
         productId: cartValue,
         variantId: cartValue,
+        ...mcpProductSignalFields,
         priceCents: z.int().nonnegative(),
         collectionIds: ids(100),
         available: z.boolean(),
@@ -238,6 +292,175 @@ function validProfile(profile: unknown) {
   return parsed.value;
 }
 
+async function sampleSize({ input }: z.output<typeof SampleSizeSchema>) {
+  try {
+    return computeSampleSizeWasm(await loadConvertKernelWasm(undefined, "wasm"), input);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes("Sample size exceeds safe integer range") ||
+        error.message.includes("Invalid sample size parameters"))
+    )
+      throw invalid();
+    throw error;
+  }
+}
+
+const draftBundle = z
+  .strictObject({
+    tenantId: uuid,
+    blockKey: key,
+    surface: z.enum(["cart", "checkout", "post_purchase"]),
+    slot: key,
+    heading: safePlainText(120),
+    ctaLabel: safePlainText(40).optional(),
+    bundleType: z.enum(["quantity_break", "lines_merge", "line_expand"]),
+    quantityBreakTiers: QuantityBreakTiers.min(1).optional(),
+    cartTransformBundle: CartTransformBundle.optional(),
+    rulesetKey: key.optional(),
+    variantIds: ids(24).min(1).optional(),
+    attributeBinding: AttributeBindingSchema.optional(),
+  })
+  .refine(({ bundleType, quantityBreakTiers, cartTransformBundle }) =>
+    bundleType === "quantity_break"
+      ? quantityBreakTiers !== undefined && cartTransformBundle === undefined
+      : !quantityBreakTiers && cartTransformBundle?.type === bundleType,
+  )
+  .refine(({ surface, variantIds, rulesetKey }) => {
+    if (surface === "checkout" && variantIds && variantIds.length > 3) return false;
+    if ((surface === "cart" || surface === "checkout") && !rulesetKey && !variantIds?.length)
+      return false;
+    return true;
+  });
+
+function bundleProfile(
+  profile: ConvertProfile,
+  input: Omit<z.output<typeof draftBundle>, "tenantId">,
+) {
+  const {
+    blockKey,
+    surface,
+    slot,
+    heading,
+    ctaLabel = "Add to cart",
+    variantIds,
+    rulesetKey,
+    quantityBreakTiers,
+    cartTransformBundle,
+    attributeBinding,
+  } = input;
+  const targetBlockType =
+    surface === "cart"
+      ? "smart_cart_cross_sell"
+      : surface === "checkout"
+        ? "upsell_offer"
+        : "post_purchase_funnel";
+  const existing = profile.blocks.find((b) => b.key === blockKey);
+  if (existing && (existing.surface !== surface || existing.blockType !== targetBlockType)) {
+    throw new ToolError(
+      409,
+      "Cannot overwrite existing block with a different surface or blockType",
+    );
+  }
+  const base = {
+    key: blockKey,
+    surface,
+    slot,
+    ...(existing ? { displayOrder: existing.displayOrder, enabled: existing.enabled } : {}),
+  };
+  const existingBindings =
+    existing &&
+    (existing.blockType === "upsell_offer" || existing.blockType === "smart_cart_cross_sell")
+      ? {
+          ...(existing.flowBindings ? { flowBindings: existing.flowBindings } : {}),
+          ...(existing.blockType === "upsell_offer" && existing.customAttributes
+            ? { customAttributes: existing.customAttributes }
+            : {}),
+          ...(existing.blockType === "upsell_offer" && existing.experimentKey
+            ? { experimentKey: existing.experimentKey }
+            : {}),
+        }
+      : {};
+  const offer = {
+    heading,
+    ...(attributeBinding && { attributeBinding }),
+    ...(quantityBreakTiers && { quantityBreakTiers }),
+    ...(cartTransformBundle && { cartTransformBundles: [cartTransformBundle] }),
+  };
+  let rulesets = profile.rulesets;
+  let block;
+  switch (surface) {
+    case "cart": {
+      // Cart cross-sells source variants from rulesets, never inline IDs.
+      let source = rulesetKey;
+      if (variantIds) {
+        const generatedId = `bundle_${blockKey}`;
+        if (generatedId.length > 128 || rulesetKey || rulesets.some((r) => r.id === generatedId))
+          throw invalid();
+        source = generatedId;
+        rulesets = [
+          ...rulesets,
+          parse(RulesetSchema, {
+            id: source,
+            name: heading,
+            rules: [],
+            fallbackAction: { type: "static_variants", variantIds },
+          }),
+        ];
+      }
+      block = {
+        ...base,
+        ...existingBindings,
+        blockType: "smart_cart_cross_sell",
+        ...offer,
+        ctaLabel,
+        rulesetKey: source,
+      };
+      break;
+    }
+    case "checkout":
+      block = {
+        ...base,
+        ...existingBindings,
+        blockType: "upsell_offer",
+        ...offer,
+        ctaLabel,
+        rulesetKey,
+        variantIds,
+      };
+      break;
+    case "post_purchase": {
+      if (variantIds && variantIds.length > 1) throw invalid();
+      const variantId =
+        variantIds?.[0] ?? (rulesetKey ? undefined : cartTransformBundle?.parentVariantId);
+      block = {
+        ...base,
+        blockType: "post_purchase_funnel",
+        steps: [{ stepKey: blockKey, ...offer, rulesetKey, variantId }],
+      };
+      break;
+    }
+  }
+  return validProfile({
+    ...profile,
+    rulesets,
+    blocks: [...profile.blocks.filter((b) => b.key !== blockKey), block],
+  });
+}
+
+const { tenantId: _sampleTenant, ...sampleFields } = SampleSizeSchema.in.shape;
+const experimentFields = ExperimentSchema.shape;
+const draftExperiment = z.strictObject({
+  tenantId: uuid,
+  experimentKey: key,
+  name: experimentFields.name,
+  surface: experimentFields.surface,
+  slot: experimentFields.slot,
+  variants: experimentFields.variants.optional(),
+  guardrails: experimentFields.guardrails,
+  sampleSize: z.strictObject(sampleFields),
+});
+
 export function createConvertMcpServer({
   pool,
   actor,
@@ -254,6 +477,16 @@ export function createConvertMcpServer({
   const base = tenant.strict();
   const desired = base.extend({ profile: z.unknown() });
   const advertised = base.extend({ profile: ConvertProfileSchema });
+  async function planDraft(current: ExportProfileResult, draftProfile: ConvertProfile) {
+    const plan = await planProfile(pool, current.tenantId, draftProfile, tx);
+    if (plan.currentVersion !== current.version || plan.currentDigest !== current.digest)
+      throw new ConfigConflictError({
+        message: "Configuration changed while drafting",
+        actualVersion: plan.currentVersion,
+        actualDigest: plan.currentDigest,
+      });
+    return { ...plan, draftProfile };
+  }
   const registry = {
     convert_config_export: tool(
       "Export the tenant's current profile and revision.",
@@ -300,19 +533,80 @@ export function createConvertMcpServer({
     convert_sample_size: tool(
       "Plan exposure counts using exactly one relative or absolute minimum detectable effect.",
       SampleSizeSchema,
-      async ({ input }) => {
-        try {
-          return computeSampleSizeWasm(await loadConvertKernelWasm(undefined, "wasm"), input);
-        } catch (error) {
-          if (
-            error instanceof Error &&
-            (error.message.includes("Sample size exceeds safe integer range") ||
-              error.message.includes("Invalid sample size parameters"))
-          )
-            throw invalid();
-          throw error;
-        }
+      sampleSize,
+    ),
+    convert_draft_bundle: tool(
+      "Draft a bundle block and preview configuration changes without writing.",
+      draftBundle,
+      async ({ tenantId, ...bundleManifest }) => {
+        const current = await exportProfile(pool, tenantId, tx);
+        const draft = bundleProfile(current.profile, bundleManifest);
+        return { ...(await planDraft(current, draft)), bundleManifest };
       },
+    ),
+    convert_draft_experiment: tool(
+      "Draft an experiment and estimate sample size without writing. Multi-arm estimates compare control with the smallest active treatment.",
+      draftExperiment,
+      async ({ tenantId, experimentKey, sampleSize: options, ...definition }) => {
+        const experiment = parse(ExperimentSchema, {
+          ...definition,
+          key: experimentKey,
+          variants: definition.variants ?? [
+            { variantKey: "control", weight: 50, isHoldout: true },
+            { variantKey: "treatment", weight: 50 },
+          ],
+        });
+        const active = experiment.variants.filter((v) => v.weight > 0);
+        const control = active.find((v) => v.isHoldout) ?? active[0];
+        if (!control || active.length < 2) throw invalid();
+        if ((options.controlWeight === undefined) !== (options.treatmentWeight === undefined))
+          throw invalid();
+        const minTreatmentWeight = Math.min(
+          ...active.filter((v) => v !== control).map((v) => v.weight),
+        );
+        const controlWeight = options.controlWeight ?? control.weight;
+        const treatmentWeight = options.treatmentWeight ?? minTreatmentWeight;
+        const rawSample = await sampleSize(
+          parse(SampleSizeSchema, {
+            tenantId,
+            ...options,
+            controlWeight,
+            treatmentWeight,
+          }),
+        );
+        let sample = rawSample;
+        if (active.length > 2 && options.controlWeight === undefined) {
+          const totalWeight = active.reduce((sum, v) => sum + v.weight, 0);
+          const totalExposures = Math.ceil(
+            Math.max(
+              (rawSample.controlExposures * totalWeight) / control.weight,
+              (rawSample.treatmentExposures * totalWeight) / minTreatmentWeight,
+            ),
+          );
+          sample = {
+            ...rawSample,
+            totalExposures,
+            ...(options.dailyTraffic !== undefined
+              ? { estimatedDays: Math.ceil(totalExposures / options.dailyTraffic) }
+              : {}),
+          };
+        }
+        const current = await exportProfile(pool, tenantId, tx);
+        const { experiments } = current.profile;
+        if (experiments.some((e) => e.key === experimentKey && e.status !== "draft"))
+          throw new ToolError(409, "Cannot overwrite a non-draft experiment");
+        const draft = validProfile({
+          ...current.profile,
+          experiments: [...experiments.filter((e) => e.key !== experimentKey), experiment],
+        });
+        return { ...(await planDraft(current, draft)), experiment, sampleSize: sample };
+      },
+    ),
+    convert_promote_winner: tool(
+      "Conclude an experiment after live guardrail checks, with an expected version or digest.",
+      base.extend({ experimentKey: key, winnerVariantKey: key, ...guard }).refine(guarded),
+      ({ tenantId, ...options }) =>
+        promoteExperimentWinner(pool, tenantId, { ...tx, ...options, actor: trimmed }),
     ),
     convert_promote_winner_plan: tool(
       "Check 30-day promotion guardrails, Bayesian win probability and sample ratio mismatch without writing.",
@@ -390,6 +684,7 @@ export function createConvertMcpServer({
   async function execute(name: string, raw: unknown) {
     try {
       if (!Object.hasOwn(registry, name)) throw invalid();
+      if (raw !== undefined && JSON.stringify(raw).length > MAX_MCP_PAYLOAD_BYTES) throw invalid();
       const args = parse(tenant, raw);
       if (!allowed.has(args.tenantId)) throw new ToolError(403, "Tenant access denied");
       if (scanForSecretsOrPii(args).length) throw invalid();

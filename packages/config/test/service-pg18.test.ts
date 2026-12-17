@@ -3,6 +3,8 @@ import { provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   applyProfile,
+  promoteExperimentWinner,
+  ExperimentNotFoundError,
   ConfigConflictError,
   ConfigValidationError,
   exportProfile,
@@ -240,5 +242,68 @@ describe("ConvertConfigService on PostgreSQL 18 with FORCE RLS", () => {
     const exportedB = await exportProfile(db.pool, tenantBId);
     expect(exportedB.version).toBe(0);
     expect(exportedB.profile.rulesets).toEqual([]);
+  });
+
+  it("round-trips promos and incentives and guards promotion under the tenant lock", async () => {
+    const profile = makeSampleProfile();
+    profile.promoPlacements = [
+      { key: "bar", kind: "promo_bar", enabled: true, messages: ["Welcome"] },
+    ];
+    profile.surveys[0]!.incentive = { couponCode: "SAVE", label: "Thanks", autoApply: true };
+    const actor = "operator";
+    const initial = await exportProfile(db.pool, tenantAId);
+    const applied = await applyProfile(db.pool, tenantAId, profile, {
+      expectedVersion: initial.version,
+      actor,
+    });
+    const current = await exportProfile(db.pool, tenantAId);
+    expect(current.digest).toBe(applied.digest);
+    expect(current.profile.promoPlacements).toEqual(profile.promoPlacements);
+    expect(current.profile.surveys[0]?.incentive).toEqual(profile.surveys[0]!.incentive);
+    expect((await exportProfile(db.pool, tenantBId)).profile.promoPlacements).toBeUndefined();
+    const opts = {
+      actor,
+      experimentKey: "exp_ty_monetize",
+      winnerVariantKey: "upsell_v1",
+      expectedDigest: current.digest,
+    };
+    const promote = (overrides: Partial<typeof opts> & { expectedVersion?: number } = {}) =>
+      promoteExperimentWinner(db.pool, tenantAId, { ...opts, ...overrides });
+    await expect(promote({ actor: "user@example.test" })).rejects.toBeInstanceOf(
+      ConfigValidationError,
+    );
+    await expect(promote({ expectedVersion: initial.version })).rejects.toBeInstanceOf(
+      ConfigConflictError,
+    );
+    await expect(promote({ experimentKey: "absent" })).rejects.toBeInstanceOf(
+      ExperimentNotFoundError,
+    );
+    await expect(promote({ winnerVariantKey: "control" })).rejects.toBeInstanceOf(
+      ConfigValidationError,
+    );
+    expect((await exportProfile(db.pool, tenantAId)).version).toBe(current.version);
+    for (const status of ["draft", "archived", "concluded"] as const) {
+      const desired = makeSampleProfile();
+      desired.experiments[0]!.status = status;
+      if (status === "concluded") desired.experiments[0]!.winnerVariantKey = "upsell_v1";
+      const next = await applyProfile(db.pool, tenantAId, desired, {
+        actor,
+        expectedDigest: opts.expectedDigest,
+      });
+      opts.expectedDigest = next.digest;
+      if (status === "concluded") {
+        await expect(promote({ winnerVariantKey: "different" })).rejects.toBeInstanceOf(
+          ConfigConflictError,
+        );
+        await expect(promote()).resolves.toMatchObject({
+          promoted: false,
+          noOp: true,
+          version: next.version,
+        });
+      } else await expect(promote()).rejects.toBeInstanceOf(ConfigValidationError);
+    }
+    const after = await exportProfile(db.pool, tenantAId);
+    expect(after.profile.promoPlacements).toBeUndefined();
+    expect(after.profile.surveys[0]?.incentive).toBeUndefined();
   });
 });

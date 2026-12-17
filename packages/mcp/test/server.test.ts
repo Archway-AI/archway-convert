@@ -14,6 +14,9 @@ const names = [
   "convert_config_apply",
   "convert_rules_preview",
   "convert_sample_size",
+  "convert_draft_bundle",
+  "convert_draft_experiment",
+  "convert_promote_winner",
   "convert_promote_winner_plan",
   "convert_survey_summary",
 ];
@@ -454,4 +457,78 @@ it("plans a sample and reports guardrails without changing configuration", async
     { bayesianWinProbability: 0.5, srmWarning: false, guardrailsPassed: false },
   ]);
   expect(await server.callTool("convert_config_export", { tenantId })).toEqual(before);
+});
+
+it("evaluates bounded inventory, metafields and metadata without accepting prototype or sensitive keys", async () => {
+  const field = { namespace: "details", key: "category", value: "fruit" };
+  const line = {
+    lineId: "a",
+    productId: "p",
+    variantId: "v",
+    quantity: 1,
+    unitPriceCents: 3000,
+    inventoryQuantity: 3,
+    metafields: [field],
+  };
+  const args = {
+    tenantId,
+    cart: { ...cart, lines: [line] },
+    catalog: [
+      {
+        productId: "p2",
+        variantId: "v2",
+        available: true,
+        collectionIds: [],
+        priceCents: 500,
+        metafields: [field],
+        inventoryQuantity: null,
+      },
+    ],
+    metadata: { season: "spring" },
+    ruleset: {
+      id: "preview",
+      name: "Inventory",
+      rules: [
+        {
+          id: "match",
+          match: "all",
+          conditions: [
+            { type: "product_metafield", ...field, operator: "equals" },
+            { type: "inventory_level", min: 3 },
+          ],
+          action: {
+            type: "static_variants",
+            variantIds: ["v2"],
+            copyOverride: { heading: "For {{metadata.season}}" },
+          },
+        },
+      ],
+    },
+  };
+  expect(await rpc("convert_rules_preview", args)).toMatchObject({
+    result: {
+      structuredContent: { matchedRuleIds: ["match"], copyOverride: { heading: "For spring" } },
+    },
+  });
+  for (const invalid of [
+    ...[
+      { private: "private@example.test" },
+      { api_secret: "x" },
+      { ["__proto__"]: "x" },
+      { constructor: "x" },
+      { prototype: "x" },
+      { x: "x".repeat(257) },
+      Object.fromEntries(Array.from({ length: 51 }, (_, i) => ["a" + i, "x"])),
+    ].map((metadata) => ({ metadata })),
+    { cart: { ...cart, lines: [{ ...line, inventoryQuantity: -1 }] } },
+    {
+      catalog: [
+        { ...args.catalog[0], metafields: Array.from({ length: 51 }, () => ({ ...field })) },
+      ],
+    },
+  ]) {
+    expect(await rpc("convert_rules_preview", { ...args, ...invalid })).toMatchObject({
+      error: { data: { status: 400 } },
+    });
+  }
 });

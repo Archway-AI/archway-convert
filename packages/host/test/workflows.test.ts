@@ -47,10 +47,11 @@ describe("Archway Convert durable workflows (workflow-kit PG18 SKIP LOCKED runne
     await db.drop();
   });
 
-  it("exposes the three workflow names from the brief", () => {
+  it("exposes the registered workflow names", () => {
     expect(CONVERT_WORKFLOW_NAMES).toEqual({
       rebuildCopurchaseMatrix: "rebuild_copurchase_matrix",
       rollupExperimentLiftDaily: "rollup_experiment_lift_daily",
+      backfillSurveyOrderMetafields: "backfill_survey_order_metafields",
       exportSurveyResponses: "export_survey_responses",
     });
   });
@@ -239,6 +240,10 @@ describe("Archway Convert durable workflows (workflow-kit PG18 SKIP LOCKED runne
 
   it("fails a run whose input names a tenant other than its own workspace", async () => {
     for (const [workflowName, input] of [
+      [
+        CONVERT_WORKFLOW_NAMES.backfillSurveyOrderMetafields,
+        { tenantId: tenantB, runKey: "forged" },
+      ],
       [CONVERT_WORKFLOW_NAMES.rebuildCopurchaseMatrix, { tenantId: tenantB, requestedOn: TODAY }],
       [CONVERT_WORKFLOW_NAMES.rollupExperimentLiftDaily, { tenantId: tenantB, rollupDate: TODAY }],
       [

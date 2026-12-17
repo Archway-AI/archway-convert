@@ -1,7 +1,9 @@
 import type {
   AttributeBinding,
   CartLine,
+  CatalogCandidate,
   Condition,
+  CopyOverride,
   EvaluationContext,
   EvaluationResult,
   RankedCandidate,
@@ -13,6 +15,11 @@ import type {
 
 export const MAX_AST_DEPTH = 6;
 const DEFAULT_MAX_RESULTS = 12;
+
+const MAX_COPY_SCALARS = 200;
+const UNSAFE_COPY_CHAR = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
+const LINE_SCOPES = new Set<string>(["any_line", "all_lines", "no_line"]);
+const INVENTORY_SCOPES = new Set<string>(["any_matching", "all_matching"]);
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -54,6 +61,15 @@ function validateStringCondition(
   }
 }
 
+function validateMetafield(
+  field: { readonly namespace: string; readonly key: string },
+  path: string,
+  errors: string[],
+): void {
+  if (!field.namespace.trim()) errors.push(`${path}: namespace must be non-empty`);
+  if (!field.key.trim()) errors.push(`${path}: key must be non-empty`);
+}
+
 function validateAction(action: RuleAction, path: string, errors: string[]): void {
   switch (action.type) {
     case "static_variants":
@@ -63,6 +79,8 @@ function validateAction(action: RuleAction, path: string, errors: string[]): voi
       break;
     case "collection_filter":
     case "copurchase":
+    case "metafield_references":
+      if (action.type === "metafield_references") validateMetafield(action, path, errors);
       if (action.type === "collection_filter") {
         if (action.minPriceCents !== undefined && !isNonNegSafeInt(action.minPriceCents)) {
           errors.push(`${path}: minPriceCents must be a non-negative safe integer`);
@@ -148,6 +166,7 @@ function validateConditions(
           );
         }
         break;
+      case "inventory_level":
       case "scoped_cart_quantity":
         if (cond.min !== undefined && !isNonNegSafeInt(cond.min)) {
           errors.push(`${condPath}: min must be a non-negative safe integer`);
@@ -156,10 +175,28 @@ function validateConditions(
           errors.push(`${condPath}: max must be a non-negative safe integer`);
         }
         if (cond.min === undefined && cond.max === undefined) {
-          errors.push(`${condPath}: ${cond.type} requires min and/or max`);
+          errors.push(
+            cond.type === "inventory_level"
+              ? `${condPath}: inventory_level requires min or max`
+              : `${condPath}: scoped_cart_quantity requires min and/or max`,
+          );
         }
         if (cond.min !== undefined && cond.max !== undefined && cond.min > cond.max) {
-          errors.push(`${condPath}: min (${cond.min}) cannot exceed max (${cond.max})`);
+          errors.push(
+            cond.type === "inventory_level"
+              ? `${condPath}: min cannot exceed max`
+              : `${condPath}: min (${cond.min}) cannot exceed max (${cond.max})`,
+          );
+        }
+        if (cond.type === "inventory_level" && cond.variantIds?.length === 0) {
+          errors.push(`${condPath}: variantIds must be non-empty`);
+        }
+        if (
+          cond.type === "inventory_level" &&
+          cond.scope !== undefined &&
+          !INVENTORY_SCOPES.has(cond.scope)
+        ) {
+          errors.push(`${condPath}: invalid scope "${String(cond.scope)}"`);
         }
         break;
       case "cart_line_count":
@@ -181,6 +218,15 @@ function validateConditions(
       case "cart_attribute":
       case "line_attribute":
       case "utm_param":
+      case "product_metafield":
+        if (cond.type === "product_metafield") validateMetafield(cond, condPath, errors);
+        if (
+          (cond.type === "product_metafield" || cond.type === "line_attribute") &&
+          cond.scope !== undefined &&
+          !LINE_SCOPES.has(cond.scope)
+        ) {
+          errors.push(`${condPath}: invalid scope "${String(cond.scope)}"`);
+        }
         validateStringCondition(cond.operator, cond.value, cond.values, condPath, errors);
         break;
       case "group":
@@ -287,6 +333,19 @@ interface IndexedContext {
   readonly totalQuantity: number;
   readonly upperCountryCode: string | undefined;
   readonly upperCurrencyCode: string;
+  readonly copyTokenCache: Map<string, string | null>;
+}
+
+function validateInventory(items: readonly (CartLine | CatalogCandidate)[], path: string): void {
+  for (const [i, item] of items.entries()) {
+    if (
+      item.inventoryQuantity !== undefined &&
+      item.inventoryQuantity !== null &&
+      !isNonNegSafeInt(item.inventoryQuantity)
+    ) {
+      throw new Error(`${path}[${i}]: inventoryQuantity must be a non-negative safe integer`);
+    }
+  }
 }
 
 function buildIndexedContext(context: EvaluationContext): IndexedContext {
@@ -344,6 +403,7 @@ function buildIndexedContext(context: EvaluationContext): IndexedContext {
     totalQuantity,
     upperCountryCode: context.countryCode?.toUpperCase(),
     upperCurrencyCode: context.cart.currencyCode.toUpperCase(),
+    copyTokenCache: new Map<string, string | null>(),
   };
 }
 
@@ -451,12 +511,39 @@ function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number):
       if (cond.max !== undefined && count > cond.max) return false;
       return true;
     }
+    case "inventory_level": {
+      const lines = idx.raw.cart.lines;
+      const matches = (item: CartLine | CatalogCandidate | undefined): boolean => {
+        const qty = item?.inventoryQuantity;
+        return (
+          qty !== undefined &&
+          qty !== null &&
+          (cond.min === undefined || qty >= cond.min) &&
+          (cond.max === undefined || qty <= cond.max)
+        );
+      };
+      const all = cond.scope === "all_matching";
+      if (cond.variantIds) {
+        const test = (id: string) =>
+          matches(
+            idx.raw.catalog?.find((item) => item.variantId === id) ??
+              lines.find((line) => line.variantId === id),
+          );
+        return all ? cond.variantIds.every(test) : cond.variantIds.some(test);
+      }
+      return all ? lines.length > 0 && lines.every(matches) : lines.some(matches);
+    }
+    case "product_metafield":
     case "line_attribute": {
       const lines = idx.raw.cart.lines;
       const scope = cond.scope ?? "any_line";
       const predicate = (line: CartLine): boolean =>
         matchStringOperator(
-          getLineAttributeValue(line, cond.key),
+          cond.type === "product_metafield"
+            ? line.metafields?.find(
+                (field) => field.namespace === cond.namespace && field.key === cond.key,
+              )?.value
+            : getLineAttributeValue(line, cond.key),
           cond.operator,
           cond.value,
           cond.values,
@@ -468,6 +555,8 @@ function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number):
           return lines.length > 0 && lines.every(predicate);
         case "no_line":
           return lines.every((line) => !predicate(line));
+        default:
+          return false;
       }
     }
     case "customer_tag":
@@ -508,19 +597,226 @@ function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number):
   }
 }
 
+function sanitizeCachedValue(raw: string): string | null {
+  const out: string[] = [];
+  let nonBlank = false;
+  for (const char of raw) {
+    if (UNSAFE_COPY_CHAR.test(char)) continue;
+    if (!nonBlank && char.trim().length > 0) {
+      nonBlank = true;
+    }
+    if (out.length < MAX_COPY_SCALARS) {
+      out.push(char);
+    } else if (nonBlank) {
+      break;
+    }
+  }
+  return nonBlank ? out.join("") : null;
+}
+
+function getCachedTokenValue(cacheKey: string, raw: string, idx: IndexedContext): string | null {
+  const cached = idx.copyTokenCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const sanitized = sanitizeCachedValue(raw);
+  idx.copyTokenCache.set(cacheKey, sanitized);
+  return sanitized;
+}
+
+function appendSanitized(segment: string, out: string[]): void {
+  for (const char of segment) {
+    if (out.length >= MAX_COPY_SCALARS) break;
+    if (!UNSAFE_COPY_CHAR.test(char)) {
+      out.push(char);
+    }
+  }
+}
+
+function appendResolvedToken(token: string, idx: IndexedContext, out: string[]): void {
+  const body = token.slice(2, -2);
+  const bar = body.indexOf("|");
+  const name = (bar === -1 ? body : body.slice(0, bar)).trim();
+  const fallback = bar === -1 ? "" : body.slice(bar + 1).trim();
+  let resolved: string | null = null;
+  if (name === "cart.currency") {
+    resolved = getCachedTokenValue("cart.currency", idx.raw.cart.currencyCode, idx);
+  } else if (name === "cart.item_count") {
+    resolved = String(idx.totalQuantity);
+  } else {
+    const key = /^metadata\.([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63})$/.exec(name)?.[1];
+    if (!key) {
+      appendSanitized(token, out);
+      return;
+    }
+    const metadata = idx.raw.metadata;
+    if (metadata && Object.hasOwn(metadata, key)) {
+      resolved = getCachedTokenValue(`metadata:${key}`, metadata[key] ?? "", idx);
+    }
+  }
+  if (resolved !== null) {
+    for (const char of resolved) {
+      if (out.length >= MAX_COPY_SCALARS) break;
+      out.push(char);
+    }
+  } else {
+    appendSanitized(fallback, out);
+  }
+}
+
+// Scan only the original template. Memoize sanitized values per key so repeated
+// blank/large tokens stay linear in O(|template| + sum(|unique values|)).
+function resolveTemplate(template: string, idx: IndexedContext): string {
+  let offset = 0;
+  const out: string[] = [];
+  while (offset < template.length && out.length < MAX_COPY_SCALARS) {
+    const open = template.indexOf("{{", offset);
+    const close = open === -1 ? -1 : template.indexOf("}}", open + 2);
+    appendSanitized(template.slice(offset, close === -1 ? template.length : open), out);
+    if (close === -1 || out.length >= MAX_COPY_SCALARS) break;
+    offset = close + 2;
+    appendResolvedToken(template.slice(open, offset), idx, out);
+  }
+  return out.join("");
+}
+
+function resolveCopy(
+  copy: CopyOverride | undefined,
+  idx: IndexedContext,
+): CopyOverride | undefined {
+  if (!copy) return undefined;
+  const resolved: Partial<Record<keyof CopyOverride, string>> = {};
+  let hasFields = false;
+  for (const key of ["heading", "subheading", "ctaLabel", "badge"] as const) {
+    const template = copy[key];
+    if (template === undefined) continue;
+    const value = resolveTemplate(template, idx);
+    if (value.trim()) {
+      resolved[key] = value;
+      hasFields = true;
+    }
+  }
+  return hasFields ? resolved : undefined;
+}
+
+function copyFields(copy: CopyOverride | undefined) {
+  return copy ? { copyOverride: copy } : {};
+}
+
+function highestValueLine(lines: readonly CartLine[]): CartLine | undefined {
+  let topLine: CartLine | undefined;
+  for (const line of lines) {
+    if (
+      !topLine ||
+      line.unitPriceCents > topLine.unitPriceCents ||
+      (line.unitPriceCents === topLine.unitPriceCents &&
+        compareStrings(line.productId, topLine.productId) < 0)
+    ) {
+      topLine = line;
+    }
+  }
+  return topLine;
+}
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+      } else {
+        return true;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnsupportedJsonValue(value: unknown, depth: number): boolean {
+  if (depth > 128) return true;
+  if (typeof value === "number") return !Number.isFinite(value);
+  if (typeof value === "string") return hasLoneSurrogate(value);
+  if (Array.isArray(value)) {
+    return value.some((entry) => hasUnsupportedJsonValue(entry, depth + 1));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.entries(value).some(
+      ([k, v]) => hasLoneSurrogate(k) || hasUnsupportedJsonValue(v, depth + 1),
+    );
+  }
+  return false;
+}
+
+function parseReferences(raw: string): string[] {
+  const value = raw.trim();
+  if (!value.startsWith("[")) return value ? [value] : [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (Array.isArray(parsed) && !hasUnsupportedJsonValue(parsed, 1)) {
+      return parsed.flatMap((entry: unknown) =>
+        typeof entry === "string" && entry.trim() ? [entry.trim()] : [],
+      );
+    }
+  } catch {
+    // Malformed reference lists are ignored.
+  }
+  return [];
+}
+
+function byBestseller(a: CatalogCandidate, b: CatalogCandidate): number {
+  return (
+    (a.bestsellerRank ?? Number.MAX_SAFE_INTEGER) - (b.bestsellerRank ?? Number.MAX_SAFE_INTEGER) ||
+    compareStrings(a.variantId, b.variantId)
+  );
+}
+
+function* referencedVariants(
+  action: Extract<RuleAction, { type: "metafield_references" }>,
+  context: EvaluationContext,
+): Generator<string> {
+  const { lines } = context.cart;
+  const catalog = context.catalog ?? [];
+  const top = action.source === "highest_value_item" ? highestValueLine(lines) : undefined;
+  const refs = new Set<string>();
+  for (const line of top ? [top] : lines) {
+    for (const field of line.metafields ?? []) {
+      if (field.namespace !== action.namespace || field.key !== action.key) continue;
+      for (const id of parseReferences(field.value)) {
+        if (refs.has(id)) continue;
+        refs.add(id);
+        if (action.referenceType === "product") {
+          const items = catalog.filter(
+            (item) => item.productId === id && (action.includeUnavailable || item.available),
+          );
+          for (const item of items.toSorted(byBestseller)) yield item.variantId;
+        } else if (
+          action.includeUnavailable ||
+          catalog.find((item) => item.variantId === id)?.available !== false
+        ) {
+          yield id;
+        }
+      }
+    }
+  }
+}
+
 function executeAction(
   action: RuleAction,
   sourceRuleId: string,
   idx: IndexedContext,
   alreadySeen: ReadonlySet<string>,
+  copy: CopyOverride | undefined,
 ): RankedCandidate[] {
   if (action.type === "no_products") return [];
-  const binding =
-    action.attributeBinding === undefined
+  const presentation = {
+    ...copyFields(copy),
+    ...(action.attributeBinding === undefined
       ? {}
-      : { attributeBinding: cloneAttributeBinding(action.attributeBinding) };
+      : { attributeBinding: cloneAttributeBinding(action.attributeBinding) }),
+    customAttributes: action.customAttributes ? [...action.customAttributes] : [],
+  };
   const excludeInCart = action.excludeInCart ?? true;
-  const customAttributes = action.customAttributes ? [...action.customAttributes] : [];
 
   switch (action.type) {
     case "static_variants": {
@@ -538,8 +834,7 @@ function executeAction(
           sourceRuleId,
           actionType: "static_variants",
           score: 1 / (i + 1),
-          ...binding,
-          customAttributes,
+          ...presentation,
           ...(action.badge !== undefined ? { badge: action.badge } : {}),
           ...(action.discountPercent !== undefined
             ? { discountPercent: action.discountPercent }
@@ -548,6 +843,23 @@ function executeAction(
         out.push(candidate);
       }
       return out;
+    }
+
+    case "metafield_references": {
+      const ids = new Set<string>();
+      for (const id of referencedVariants(action, idx.raw)) {
+        if ((excludeInCart && idx.variantIds.has(id)) || alreadySeen.has(id)) continue;
+        ids.add(id);
+        if (ids.size === action.limit) break;
+      }
+      return [...ids].map((variantId, rank) => ({
+        variantId,
+        sourceRuleId,
+        actionType: "metafield_references",
+        score: 1 / (rank + 1),
+        ...presentation,
+        ...(action.badge !== undefined ? { badge: action.badge } : {}),
+      }));
     }
 
     case "collection_filter": {
@@ -580,10 +892,7 @@ function executeAction(
               (b.manualOrder ?? Number.MAX_SAFE_INTEGER);
             break;
           case "bestselling":
-            cmp =
-              (a.bestsellerRank ?? Number.MAX_SAFE_INTEGER) -
-              (b.bestsellerRank ?? Number.MAX_SAFE_INTEGER);
-            break;
+            return byBestseller(a, b);
         }
         return cmp !== 0 ? cmp : compareStrings(a.variantId, b.variantId);
       });
@@ -594,8 +903,7 @@ function executeAction(
         sourceRuleId,
         actionType: "collection_filter",
         score: 1 / (rank + 1),
-        ...binding,
-        customAttributes,
+        ...presentation,
         ...(action.badge !== undefined ? { badge: action.badge } : {}),
       }));
     }
@@ -608,17 +916,7 @@ function executeAction(
 
       const sourceProducts = new Set<string>();
       if (action.source === "highest_value_item") {
-        let topLine: CartLine | undefined;
-        for (const line of idx.raw.cart.lines) {
-          if (
-            !topLine ||
-            line.unitPriceCents > topLine.unitPriceCents ||
-            (line.unitPriceCents === topLine.unitPriceCents &&
-              compareStrings(line.productId, topLine.productId) < 0)
-          ) {
-            topLine = line;
-          }
-        }
+        const topLine = highestValueLine(idx.raw.cart.lines);
         if (topLine) {
           sourceProducts.add(topLine.productId);
         }
@@ -658,8 +956,7 @@ function executeAction(
         sourceRuleId,
         actionType: "copurchase",
         score,
-        ...binding,
-        customAttributes,
+        ...presentation,
         ...(action.badge !== undefined ? { badge: action.badge } : {}),
       }));
     }
@@ -700,8 +997,7 @@ function executeAction(
           sourceRuleId,
           actionType: "variant_upgrade",
           score: 1,
-          ...binding,
-          customAttributes,
+          ...presentation,
           upgradeFromVariantId: matchedLine.variantId,
           ...(mapping.priceDeltaCents !== undefined
             ? { priceDeltaCents: mapping.priceDeltaCents }
@@ -724,6 +1020,9 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
   if (astErrors.length > 0) {
     throw new Error(`Invalid ruleset AST (${ruleset.id}): ${astErrors.join("; ")}`);
   }
+
+  validateInventory(context.cart.lines, "context.cart.lines");
+  validateInventory(context.catalog ?? [], "context.catalog");
 
   if (!ruleset.enabled) {
     return {
@@ -749,6 +1048,7 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
   const matchedRuleIds: string[] = [];
   const seenVariants = new Set<string>();
   const candidates: RankedCandidate[] = [];
+  let firstCopy: CopyOverride | undefined;
 
   for (const { rule } of orderedRules) {
     // A full result set can still be suppressed by a later rule.
@@ -774,7 +1074,9 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
         evaluationTimeMs: performance.now() - startMs,
       };
     }
-    const produced = executeAction(rule.action, rule.id, idx, seenVariants);
+    const copy = resolveCopy(rule.action.copyOverride, idx);
+    firstCopy ??= copy;
+    const produced = executeAction(rule.action, rule.id, idx, seenVariants, copy);
     for (const candidate of produced) {
       if (candidates.length >= maxResults) {
         break;
@@ -793,23 +1095,32 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
 
   let usedFallback = false;
   if (candidates.length === 0 && ruleset.fallbackAction) {
-    const fallbackProduced = executeAction(
-      ruleset.fallbackAction,
-      "__fallback__",
-      idx,
-      seenVariants,
-    );
-    for (const candidate of fallbackProduced) {
-      if (candidates.length >= maxResults) {
-        break;
+    if (ruleset.fallbackAction.type === "no_products") {
+      firstCopy = undefined;
+    } else {
+      const fallbackCopy = resolveCopy(ruleset.fallbackAction.copyOverride, idx);
+      const fallbackProduced = executeAction(
+        ruleset.fallbackAction,
+        "__fallback__",
+        idx,
+        seenVariants,
+        fallbackCopy,
+      );
+      for (const candidate of fallbackProduced) {
+        if (candidates.length >= maxResults) {
+          break;
+        }
+        if (seenVariants.has(candidate.variantId)) {
+          continue;
+        }
+        seenVariants.add(candidate.variantId);
+        candidates.push(candidate);
       }
-      if (seenVariants.has(candidate.variantId)) {
-        continue;
+      usedFallback = candidates.length > 0;
+      if (usedFallback) {
+        firstCopy ??= fallbackCopy;
       }
-      seenVariants.add(candidate.variantId);
-      candidates.push(candidate);
     }
-    usedFallback = candidates.length > 0;
   }
 
   return {
@@ -817,6 +1128,7 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
     matchedRuleIds,
     usedFallback,
     candidates,
+    ...copyFields(firstCopy),
     evaluationTimeMs: performance.now() - startMs,
   };
 }

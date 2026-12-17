@@ -2,7 +2,7 @@ import { canonicalizeProfile, compareCodeUnits, computeProfileDigest } from "./c
 import { parseConvertProfile, type ConvertProfile } from "./schema.ts";
 
 export type ConfigDomain =
-  "host" | "rulesets" | "blocks" | "surveys" | "experiments" | "landingPages";
+  "promoPlacements" | "host" | "rulesets" | "blocks" | "surveys" | "experiments" | "landingPages";
 
 export interface ProfileChange {
   readonly domain: ConfigDomain;
@@ -149,6 +149,13 @@ export function planProfileDiff(
   }
 
   const collections = [
+    diffKeyedCollection(
+      "promoPlacements",
+      canonicalCurrent?.promoPlacements ?? [],
+      canonicalDesired.promoPlacements ?? [],
+      (item) => String(item["key"]),
+      changes,
+    ),
     diffKeyedCollection(
       "blocks",
       (canonicalCurrent?.blocks ?? []) as unknown as Record<string, unknown>[],
