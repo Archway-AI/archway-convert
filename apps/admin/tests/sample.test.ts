@@ -2,7 +2,6 @@ import { expect, test } from "vitest";
 import { sample } from "../src/sample";
 import { previewCart } from "../src/app/rulesets/preview";
 import { describeCondition } from "../src/app/rulesets/describe";
-import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Rulesets from "../src/app/rulesets/page";
 
@@ -32,8 +31,8 @@ test("quantity changes which offer wins and country changes eligibility", () => 
   expect(previewCart(ruleset, 2, "CA").candidates).toEqual([]);
 });
 
-test("the inspector shows priority, conditions and the live winning offer", () => {
-  const markup = renderToStaticMarkup(createElement(Rulesets));
+test("the inspector shows priority, conditions and the live winning offer", async () => {
+  const markup = renderToStaticMarkup(await Rulesets());
   expect(markup).toContain("Priority 1");
   expect(markup).toContain("IF subtotal ≥ $50.00 and country is US");
   expect(markup).toContain("Disabled");

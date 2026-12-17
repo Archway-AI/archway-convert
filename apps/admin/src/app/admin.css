@@ -265,6 +265,13 @@ tbody th {
   color: var(--color-ink);
   font-size: 15px;
 }
+td.variant-cell {
+  min-width: 140px;
+}
+td code.variant-key {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
 .plot {
   position: relative;
   height: 4px;
@@ -456,6 +463,13 @@ button:disabled,
     content: attr(data-label);
     color: var(--color-muted);
     margin-right: auto;
+  }
+  td.variant-cell {
+    min-width: 0;
+  }
+  td code.variant-key {
+    white-space: normal;
+    overflow-wrap: break-word;
   }
 }
 @media (max-width: 720px) {

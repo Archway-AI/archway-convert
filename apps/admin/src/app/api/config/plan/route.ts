@@ -1,19 +1,19 @@
 import { gatewayAuthorization, readJsonBodyWithLimit } from "../../../../http";
-import { configApi, loadConfigBaseline, review } from "../../../../plan";
+import { configExportApi, loadConfigBaseline, review } from "../../../../plan";
 
 export async function POST(request: Request) {
   const body = await readJsonBodyWithLimit(request);
   if (!body.ok) return body.response;
   const authorization = gatewayAuthorization(request.headers);
   const baseline = await loadConfigBaseline(authorization);
-  if (configApi() && authorization && baseline.source !== "live") {
+  if (configExportApi() && authorization && baseline.source !== "live") {
     return Response.json({ error: "Configuration API is unavailable." }, { status: 502 });
   }
   const plan = review(body.value, baseline.profile);
   if (plan.valid) return Response.json(plan);
   const [issue] = plan.validationErrors;
   const path = issue?.match(
-    /^(?:host|schemaVersion|blocks|rulesets|surveys|experiments|landingPages)(?:\.\d+)?\b/,
+    /^(?:host|schemaVersion|blocks|rulesets|surveys|promoPlacements|experiments|landingPages)(?:\.\d+)?\b/,
   )?.[0];
   return Response.json(
     {

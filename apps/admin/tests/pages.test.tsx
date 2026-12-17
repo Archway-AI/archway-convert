@@ -11,6 +11,8 @@ import { sample } from "../src/sample";
 
 beforeEach(() => {
   vi.stubEnv("CONVERT_API_URL", undefined);
+  vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
+  vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -40,8 +42,8 @@ it("reports AOV honestly until revenue variance syncs", async () => {
   expect(text(render(await Dashboard()))).not.toContain("+6.2%");
 });
 
-it("marks declarative slots and covers the purchase journey", () => {
-  const html = render(<Blocks />);
+it("marks declarative slots and covers the purchase journey", async () => {
+  const html = render(await Blocks());
   for (const label of [
     "PCI-safe",
     "Checkout",
@@ -71,8 +73,8 @@ it("omits the Other channel when the survey disallows it and rounds shares", () 
   expect(html).not.toMatch(/33\.3/);
 });
 
-it("connects documents to targeted offers and test traffic", () => {
-  const html = render(<Landing />);
+it("connects documents to targeted offers and test traffic", async () => {
+  const html = render(await Landing());
   for (const label of [
     "studio/tableware",
     "collections/studio",
@@ -100,8 +102,8 @@ it("shows drafts neutrally and empty targeting or splits as a dash", () => {
   expect(text(html)).toContain("Split test · —");
 });
 
-it("tones ruleset status like blocks and surveys", () => {
-  const html = render(<Rulesets />);
+it("tones ruleset status like blocks and surveys", async () => {
+  const html = render(await Rulesets());
   expect(html).toMatch(/data-tone="ok"[^>]*>Enabled</);
   expect(html).toMatch(/data-tone="neutral"[^>]*>Disabled</);
 });
