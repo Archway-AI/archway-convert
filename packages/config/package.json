@@ -30,6 +30,10 @@
       "types": "./dist/service.d.ts",
       "import": "./dist/service.js"
     },
+    "./envelope-v1": {
+      "types": "./dist/envelope-v1.d.ts",
+      "import": "./dist/envelope-v1.js"
+    },
     "./cli": {
       "types": "./dist/cli.d.ts",
       "import": "./dist/cli.js"

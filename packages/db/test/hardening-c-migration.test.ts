@@ -126,7 +126,11 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         ),
       );
 
-      expect((await migrate(pool)).applied.map((n) => n.slice(0, 4))).toEqual(["0008", "0009"]);
+      expect((await migrate(pool)).applied.map((n) => n.slice(0, 4))).toEqual([
+        "0008",
+        "0009",
+        "0010",
+      ]);
       const counters = await pool.query<{
         tenant_id: string;
         order_count: string;

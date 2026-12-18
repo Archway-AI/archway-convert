@@ -15,7 +15,9 @@ const SHOP_ID_RE = /^[0-9]{1,20}$/;
 const CLIENT_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const ISO_COUNTRY_RE = /^[A-Z]{2}$/;
 const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
-const SECRET_SLOT_REF_RE = /^(?:doppler|vault|kms|aws-sm|gcp-sm|env|slot):[A-Za-z0-9._:/-]+$/;
+/** A secret reference URI. `..` is rejected so a reference can never climb out of its scope. */
+export const SECRET_SLOT_REF_RE =
+  /^(?:doppler|vault|kms|aws-sm|gcp-sm|env|slot|custody|connect):(?!.*\.\.)[A-Za-z0-9._:/-]+$/;
 
 const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 const BINDING_KEY_UNSAFE_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
@@ -1188,6 +1190,11 @@ const ALLOWED_SECRET_REF_KEYS = new Set([
   "webhookSecretSlotRef",
   "secretKeyRef",
   "hasSecret",
+  // archway.convert.config.v1 envelope reference keys; their values are still scanned.
+  "$secretRef",
+  "secret_slot_ref",
+  "webhook_secret_slot_ref",
+  "campaigns_webhook_secret_ref",
 ]);
 
 const FORBIDDEN_KEY_PATTERN =

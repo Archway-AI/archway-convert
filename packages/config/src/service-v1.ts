@@ -1,0 +1,334 @@
+import type pg from "pg";
+import { withTenantTransaction } from "@archwayai/convert-db";
+import {
+  canonicalCompactJson,
+  configRevision,
+  ConfigV1Error,
+  CONVERT_CONFIG_SCHEMA_ID,
+  CONVERT_CONFIG_SCHEMA_VERSION,
+  diffConvertConfigV1,
+  fromConvertConfigV1,
+  LEGACY_CONVERT_PROFILE_ADAPTER,
+  parseExpectedRevisionValue,
+  parsePlanHashValue,
+  sha256Hex,
+  toConvertConfigV1,
+  validateConvertConfigV1,
+  type ConvertConfigDiffPlan,
+  type ConvertConfigDocumentV1,
+} from "./envelope-v1.ts";
+import { scanForSecretsOrPii, type ConvertProfile } from "./schema.ts";
+import {
+  ConfigValidationError,
+  exportProfile,
+  hostBindingErrors,
+  persistProfileInTx,
+  readCurrentStateInTx,
+  TenantNotFoundError,
+  validateActor,
+  type ApplyProfileOptions,
+  type ServiceTxOptions,
+} from "./service.ts";
+
+const IDEMPOTENCY_KEY_RE = /^[\x21-\x7e]{1,128}$/;
+
+export interface ExportConfigV1Result {
+  readonly tenantId: string;
+  readonly version: number;
+  readonly revision: string;
+  readonly content_sha256: string;
+  readonly config: ConvertConfigDocumentV1;
+}
+
+export interface DiffConfigV1Options extends ServiceTxOptions {
+  readonly overlay?: Record<string, unknown> | null | undefined;
+  readonly prune?: boolean | undefined;
+}
+
+export interface ApplyConfigV1Options extends DiffConfigV1Options {
+  readonly actor: string;
+  /** Defaults to true: a caller must opt in to a write. */
+  readonly dryRun?: boolean | undefined;
+  /** Required on a live apply. Accepts the ETag form (`"cfg_..."`). */
+  readonly expectedRevision?: string | undefined;
+  /** Required on a live apply: the `plan_hash` of the reviewed plan. */
+  readonly planHash?: string | undefined;
+  readonly idempotencyKey?: string | undefined;
+  readonly beforeCommit?: ApplyProfileOptions["beforeCommit"];
+}
+
+export interface ConfigApplyReceiptV1 {
+  readonly schema: typeof CONVERT_CONFIG_SCHEMA_ID;
+  readonly schema_version: typeof CONVERT_CONFIG_SCHEMA_VERSION;
+  readonly adapted_from: typeof LEGACY_CONVERT_PROFILE_ADAPTER | null;
+  readonly tenant_id: string;
+  readonly dry_run: boolean;
+  readonly applied: boolean;
+  readonly idempotent_replay: boolean;
+  readonly idempotency_key: string | null;
+  readonly version: number;
+  readonly revision: string;
+  readonly before_revision: string;
+  readonly after_revision: string;
+  readonly content_sha256: string;
+  readonly plan: ConvertConfigDiffPlan;
+  readonly config: ConvertConfigDocumentV1;
+  /**
+   * The pre-apply document. Applying it with `prune: true` restores every mutable setting. A `shopId` or `clientId`
+   * this apply bound for the first time is immutable from then on, so it is stamped onto the snapshot's host.
+   */
+  readonly rollback_snapshot: ConvertConfigDocumentV1;
+}
+
+type CurrentState = Awaited<ReturnType<typeof readCurrentStateInTx>>;
+
+/**
+ * The pre-image, plus any `shopId`/`clientId` this apply binds for the first time. `convert.tenants` only ever
+ * fills those columns once (`coalesce`), so a snapshot without them could never be re-applied.
+ */
+function rollbackSnapshotOf(state: CurrentState, desired: ConvertProfile): ConvertConfigDocumentV1 {
+  const { shopId, clientId } = desired.host;
+  const bindsShop = state.tenant.shop_id === null && shopId !== undefined;
+  const bindsClient = state.tenant.client_id === null && clientId !== undefined;
+  return toConvertConfigV1(
+    bindsShop || bindsClient
+      ? {
+          ...state.profile,
+          host: {
+            ...state.profile.host,
+            ...(bindsShop ? { shopId } : {}),
+            ...(bindsClient ? { clientId } : {}),
+          },
+        }
+      : state.profile,
+  );
+}
+
+/** Maps the legacy service errors onto typed `ConfigV1Error`s; anything else propagates unchanged. */
+async function asConfigV1Errors<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof TenantNotFoundError) {
+      throw new ConfigV1Error("TENANT_NOT_FOUND", "tenant not found");
+    }
+    if (error instanceof ConfigValidationError) {
+      throw new ConfigV1Error("VALIDATION_FAILED", "config is invalid", { errors: error.errors });
+    }
+    throw error;
+  }
+}
+
+const txRole = (options: ServiceTxOptions) =>
+  options.switchRole === undefined ? {} : { switchRole: options.switchRole };
+
+export async function exportConfigV1(
+  pool: pg.Pool,
+  tenantId: string,
+  options: ServiceTxOptions = {},
+): Promise<ExportConfigV1Result> {
+  return asConfigV1Errors(async () => {
+    const exported = await exportProfile(pool, tenantId, options);
+    const config = toConvertConfigV1(exported.profile);
+    return {
+      tenantId: exported.tenantId,
+      version: exported.version,
+      revision: configRevision(config),
+      content_sha256: config.content_sha256,
+      config,
+    };
+  });
+}
+
+/** A read-only plan against the tenant's current config. `prune` defaults to false. */
+export async function diffConfigV1(
+  pool: pg.Pool,
+  tenantId: string,
+  desiredInput: unknown,
+  options: DiffConfigV1Options = {},
+): Promise<ConvertConfigDiffPlan> {
+  return asConfigV1Errors(() =>
+    withTenantTransaction(
+      pool,
+      tenantId,
+      async (client) => {
+        const state = await readCurrentStateInTx(client, tenantId, false);
+        const plan = diffConvertConfigV1(toConvertConfigV1(state.profile), desiredInput, options);
+        const bindingErrors = hostBindingErrors(
+          state.tenant,
+          fromConvertConfigV1(plan.effective_desired),
+        );
+        if (bindingErrors.length > 0) throw new ConfigValidationError(bindingErrors);
+        return plan;
+      },
+      { isolationLevel: "repeatable read", readOnly: true, ...txRole(options) },
+    ),
+  );
+}
+
+function parseOptional(
+  raw: string | undefined,
+  parse: (value: string) => string | null,
+  message: string,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = parse(raw);
+  if (parsed === null) throw new ConfigV1Error("INVALID_PRECONDITION", message);
+  return parsed;
+}
+
+function parseIdempotencyKey(raw: string): string | null {
+  return IDEMPOTENCY_KEY_RE.test(raw) && scanForSecretsOrPii(raw).length === 0 ? raw : null;
+}
+
+/**
+ * The governed v1 apply. Dry-run by default; a live apply needs the reviewed `expectedRevision` and `planHash`,
+ * locks the tenant row, persists through the same write path as `applyProfile`, and records an idempotency receipt
+ * in the same transaction.
+ */
+export async function applyConfigV1(
+  pool: pg.Pool,
+  tenantId: string,
+  desiredInput: unknown,
+  options: ApplyConfigV1Options,
+): Promise<ConfigApplyReceiptV1> {
+  const dryRun = options.dryRun ?? true;
+  const prune = options.prune ?? false;
+  const overlay = options.overlay ?? null;
+  const expectedRevision = parseOptional(
+    options.expectedRevision,
+    parseExpectedRevisionValue,
+    "expected_revision must be cfg_<16 lowercase hex>",
+  );
+  const planHash = parseOptional(
+    options.planHash,
+    parsePlanHashValue,
+    "plan_hash must be sha256:<64 lowercase hex>",
+  );
+  const idempotencyKey = parseOptional(
+    options.idempotencyKey,
+    parseIdempotencyKey,
+    "idempotency_key must be 1-128 visible ASCII characters",
+  );
+  if (!dryRun && (expectedRevision === undefined || planHash === undefined)) {
+    throw new ConfigV1Error(
+      "PRECONDITION_REQUIRED",
+      "a live apply requires expected_revision and plan_hash",
+    );
+  }
+
+  return asConfigV1Errors(async () => {
+    const actor = validateActor(options.actor);
+    const validation = validateConvertConfigV1(desiredInput, { overlay, partial: true });
+    if (!validation.valid) {
+      throw new ConfigV1Error("VALIDATION_FAILED", "desired config is invalid", {
+        errors: validation.errors,
+      });
+    }
+    const requestHash = sha256Hex(
+      canonicalCompactJson({
+        expected_revision: expectedRevision ?? null,
+        plan_hash: planHash ?? null,
+        prune,
+        resources: validation.resources,
+        specified_sections: validation.specified_sections,
+        // Field presence is part of the request: omitting `secret_slot_ref` keeps the current ref while an explicit
+        // `null` clears it, so reusing a key across the two must conflict rather than replay.
+        specified_host_fields: validation.specified_host_fields,
+      }),
+    );
+
+    return withTenantTransaction(
+      pool,
+      tenantId,
+      async (client) => {
+        const state = await readCurrentStateInTx(client, tenantId, !dryRun);
+        const recordReceipt = !dryRun && idempotencyKey !== undefined;
+        if (recordReceipt) {
+          const prior = await client.query<{
+            request_hash: string;
+            receipt_json: ConfigApplyReceiptV1;
+          }>(
+            `select request_hash, receipt_json from convert.config_apply_receipts
+             where tenant_id = $1 and idempotency_key = $2`,
+            [tenantId, idempotencyKey],
+          );
+          const row = prior.rows[0];
+          if (row) {
+            if (row.request_hash !== requestHash) {
+              throw new ConfigV1Error(
+                "IDEMPOTENCY_CONFLICT",
+                "idempotency_key was already used for a different request",
+                { idempotency_key: idempotencyKey },
+              );
+            }
+            return { ...row.receipt_json, idempotent_replay: true };
+          }
+        }
+
+        const current = toConvertConfigV1(state.profile);
+        const plan = diffConvertConfigV1(current, desiredInput, { overlay, prune });
+        if (!dryRun && expectedRevision !== plan.base_revision) {
+          throw new ConfigV1Error("REVISION_CONFLICT", "config changed since it was planned", {
+            expected_revision: expectedRevision,
+            actual_revision: plan.base_revision,
+          });
+        }
+        if (!dryRun && planHash !== plan.plan_hash) {
+          throw new ConfigV1Error("PLAN_HASH_MISMATCH", "plan_hash does not match this plan", {
+            expected_plan_hash: planHash,
+            actual_plan_hash: plan.plan_hash,
+          });
+        }
+
+        const desiredProfile = fromConvertConfigV1(plan.effective_desired);
+        const result = await persistProfileInTx(client, state, desiredProfile, {
+          actor,
+          dryRun,
+          beforeCommit: options.beforeCommit,
+        });
+        const rollbackSnapshot = rollbackSnapshotOf(state, desiredProfile);
+        const receipt: ConfigApplyReceiptV1 = {
+          schema: CONVERT_CONFIG_SCHEMA_ID,
+          schema_version: CONVERT_CONFIG_SCHEMA_VERSION,
+          adapted_from: plan.adapted_from,
+          tenant_id: state.tenant.tenant_id,
+          dry_run: dryRun,
+          applied: result.applied,
+          idempotent_replay: false,
+          idempotency_key: idempotencyKey ?? null,
+          version: result.version,
+          revision: plan.desired_revision,
+          before_revision: plan.base_revision,
+          after_revision: plan.desired_revision,
+          content_sha256: plan.effective_desired.content_sha256,
+          plan,
+          config: plan.effective_desired,
+          rollback_snapshot: rollbackSnapshot,
+        };
+        if (recordReceipt) {
+          await client.query(
+            `insert into convert.config_apply_receipts
+               (tenant_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
+             values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
+            [
+              tenantId,
+              idempotencyKey,
+              requestHash,
+              plan.plan_hash,
+              plan.base_revision,
+              plan.desired_revision,
+              actor,
+              JSON.stringify(receipt),
+            ],
+          );
+        }
+        return receipt;
+      },
+      {
+        ...(dryRun ? { isolationLevel: "repeatable read" as const, readOnly: true } : {}),
+        ...txRole(options),
+      },
+    );
+  });
+}

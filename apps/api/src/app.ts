@@ -21,7 +21,12 @@ import {
 } from "./rate-limit.ts";
 import { ConvertTelemetry, createTelemetryMiddleware } from "./telemetry.ts";
 import { checkoutBlocksRoutes, commerceCheckoutBlocksRoutes } from "./routes/checkout-blocks.ts";
-import { configRoutes, experimentRoutes, type ConfigRouteOptions } from "./routes/config.ts";
+import {
+  configRoutes,
+  experimentRoutes,
+  publicConfigRoutes,
+  type ConfigRouteOptions,
+} from "./routes/config.ts";
 import { hostLifecycleRoutes, type HostLifecycleDeps } from "./routes/host-lifecycle.ts";
 import {
   promoLeadsRoutes,
@@ -137,7 +142,7 @@ const NO_STORE_CACHE_CONTROL = "private, no-store";
 
 /** Hono's `onError` and `bodyLimit` build fresh responses, so set the header there too. */
 function storefrontNoStore(path: string): Record<string, string> | undefined {
-  return /^\/v1\/(?:offers|promos)(?:\/|$)/.test(path)
+  return /^\/v1\/(?:offers|promos|config)(?:\/|$)/.test(path)
     ? { "cache-control": NO_STORE_CACHE_CONTROL }
     : undefined;
 }
@@ -355,8 +360,13 @@ export function createApp(deps: ApiDeps): Hono {
   app.route("/v1", analyticsRoutes(deps.pool));
   app.post("/v1/surveys/*", limit, signed);
   app.route("/v1/surveys", surveyRoutes(routeDeps));
+  app.route("/", publicConfigRoutes());
   app.use(
     "/v1/config/*",
+    async (c, next) => {
+      await next();
+      c.res.headers.set("cache-control", NO_STORE_CACHE_CONTROL);
+    },
     adminSession(deps.resolveAdminSession),
     bodyLimit({
       maxSize: MAX_CONFIG_BODY_BYTES,

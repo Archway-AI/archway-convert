@@ -68,8 +68,14 @@ for (const file of walkFiles(join(ROOT, "packages/db/src"), [".ts"])) {
   }
 }
 
-// 3. Pure config files (schema.ts, canonical.ts, diff.ts) must never import pg or convert-db.
-for (const pureFile of ["schema.ts", "canonical.ts", "diff.ts"]) {
+// 3. Pure config files must never import pg or convert-db.
+for (const pureFile of [
+  "schema.ts",
+  "canonical.ts",
+  "diff.ts",
+  "envelope-v1.ts",
+  "mcp-manifest.ts",
+]) {
   const full = join(ROOT, "packages/config/src", pureFile);
   const rel = relative(ROOT, full).split("\\").join("/");
   const src = readFileSync(full, "utf8");

@@ -1,0 +1,368 @@
+import type { Readable } from "node:stream";
+import pg from "pg";
+import { z } from "zod";
+import {
+  ConfigV1Error,
+  generateConvertConfigV1JsonSchema,
+  validateConvertConfigV1,
+} from "./envelope-v1.ts";
+import {
+  CONVERT_CONFIG_MCP_TOOLS,
+  CONVERT_CONFIG_SCHEMA_RESOURCE_URI,
+  CONVERT_MCP_SERVER_NAME,
+  CONVERT_MCP_SERVER_VERSION,
+} from "./mcp-manifest.ts";
+import { applyConfigV1, diffConfigV1, exportConfigV1 } from "./service-v1.ts";
+
+const PROTOCOL_VERSION = "2025-06-18";
+/** The largest stdio JSON-RPC line accepted, in bytes (excluding the newline). */
+export const MAX_MCP_LINE_BYTES = 1024 * 1024;
+
+type JsonRpcId = string | number | null;
+export interface JsonRpcResponse {
+  readonly jsonrpc: "2.0";
+  readonly id: JsonRpcId;
+  readonly result?: unknown;
+  readonly error?: { readonly code: number; readonly message: string };
+}
+
+export interface ConvertConfigMcpOptions {
+  /** Opened lazily on the first tenant tool call. */
+  readonly databaseUrl?: string | undefined;
+  readonly actor: string;
+  readonly switchRole?: boolean | undefined;
+}
+
+const TenantId = z.uuid();
+const JsonObject = z.record(z.string(), z.unknown());
+const ToolArgs = {
+  convert_config_export: z.strictObject({ tenant_id: TenantId }),
+  convert_config_validate: z.strictObject({
+    config: z.unknown(),
+    overlay: JsonObject.optional(),
+    partial: z.boolean().optional(),
+  }),
+  convert_config_diff: z.strictObject({
+    tenant_id: TenantId,
+    config: z.unknown(),
+    overlay: JsonObject.optional(),
+    prune: z.boolean().optional(),
+  }),
+  convert_config_apply: z.strictObject({
+    tenant_id: TenantId,
+    config: z.unknown(),
+    overlay: JsonObject.optional(),
+    prune: z.boolean().optional(),
+    dry_run: z.boolean().optional(),
+    confirm: z.boolean().optional(),
+    expected_revision: z.string().optional(),
+    plan_hash: z.string().optional(),
+    idempotency_key: z.string().optional(),
+  }),
+} as const;
+type ToolName = keyof typeof ToolArgs;
+
+class ToolRefusal extends Error {
+  readonly code: string;
+  readonly details: Record<string, unknown>;
+  constructor(code: string, message: string, details: Record<string, unknown> = {}) {
+    super(message);
+    this.code = code;
+    this.details = details;
+  }
+}
+
+const toolResult = (value: unknown, isError: boolean) => ({
+  content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
+  structuredContent: value,
+  isError,
+});
+
+const isToolName = (name: unknown): name is ToolName =>
+  typeof name === "string" && Object.hasOwn(ToolArgs, name);
+
+/** A JSON-RPC 2.0 handler for the config MCP tools. Returns `null` for notifications. */
+export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions): {
+  handle(message: unknown): Promise<JsonRpcResponse | null>;
+  close(): Promise<void>;
+} {
+  let pool: pg.Pool | undefined;
+  const db = (): pg.Pool => {
+    if (!options.databaseUrl) {
+      throw new ToolRefusal("database_unconfigured", "Set DATABASE_URL or --database-url");
+    }
+    pool ??= new pg.Pool({ connectionString: options.databaseUrl, max: 2 });
+    return pool;
+  };
+  const tx = options.switchRole === undefined ? {} : { switchRole: options.switchRole };
+
+  async function callTool(name: ToolName, rawArgs: unknown): Promise<unknown> {
+    const parsed = ToolArgs[name].safeParse(rawArgs ?? {});
+    if (!parsed.success) {
+      throw new ToolRefusal("invalid_arguments", "invalid tool arguments", {
+        issues: parsed.error.issues.map((i) => `${i.path.join(".") || "$"}: ${i.message}`),
+      });
+    }
+    switch (name) {
+      case "convert_config_export": {
+        const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_export"]>;
+        return exportConfigV1(db(), args.tenant_id, tx);
+      }
+      case "convert_config_validate": {
+        const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_validate"]>;
+        return validateConvertConfigV1(args.config, {
+          overlay: args.overlay ?? null,
+          partial: args.partial === true,
+        });
+      }
+      case "convert_config_diff": {
+        const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_diff"]>;
+        return diffConfigV1(db(), args.tenant_id, args.config, {
+          overlay: args.overlay ?? null,
+          prune: args.prune === true,
+          ...tx,
+        });
+      }
+      case "convert_config_apply": {
+        const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_apply"]>;
+        const dryRun = args.dry_run ?? true;
+        if (
+          !dryRun &&
+          (args.confirm !== true ||
+            !args.expected_revision ||
+            !args.plan_hash ||
+            !args.idempotency_key)
+        ) {
+          throw new ToolRefusal(
+            "confirmation_required",
+            "a live apply needs dry_run: false, confirm: true, expected_revision, plan_hash and idempotency_key",
+          );
+        }
+        return applyConfigV1(db(), args.tenant_id, args.config, {
+          actor: options.actor,
+          dryRun,
+          prune: args.prune === true,
+          overlay: args.overlay ?? null,
+          expectedRevision: args.expected_revision,
+          planHash: args.plan_hash,
+          idempotencyKey: args.idempotency_key,
+          ...tx,
+        });
+      }
+    }
+  }
+
+  async function dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
+          serverInfo: { name: CONVERT_MCP_SERVER_NAME, version: CONVERT_MCP_SERVER_VERSION },
+        };
+      case "ping":
+        return {};
+      case "tools/list":
+        return { tools: CONVERT_CONFIG_MCP_TOOLS };
+      case "resources/list":
+        return {
+          resources: [
+            {
+              uri: CONVERT_CONFIG_SCHEMA_RESOURCE_URI,
+              name: "archway.convert.config.v1 JSON Schema",
+              mimeType: "application/schema+json",
+            },
+          ],
+        };
+      case "resources/read":
+        if (params["uri"] !== CONVERT_CONFIG_SCHEMA_RESOURCE_URI) {
+          throw new RpcError(-32602, "unknown resource");
+        }
+        return {
+          contents: [
+            {
+              uri: CONVERT_CONFIG_SCHEMA_RESOURCE_URI,
+              mimeType: "application/schema+json",
+              text: JSON.stringify(generateConvertConfigV1JsonSchema()),
+            },
+          ],
+        };
+      case "tools/call": {
+        const name = params["name"];
+        if (!isToolName(name)) throw new RpcError(-32602, "unknown tool");
+        try {
+          return toolResult(await callTool(name, params["arguments"]), false);
+        } catch (error) {
+          if (error instanceof ConfigV1Error) {
+            return toolResult(
+              { error: error.code.toLowerCase(), message: error.message, ...error.details },
+              true,
+            );
+          }
+          if (error instanceof ToolRefusal) {
+            return toolResult(
+              { error: error.code, message: error.message, ...error.details },
+              true,
+            );
+          }
+          // Never echo internal errors: they can quote SQL, hosts, or connection strings.
+          return toolResult({ error: "internal_error" }, true);
+        }
+      }
+      default:
+        throw new RpcError(-32601, "method not found");
+    }
+  }
+
+  return {
+    async handle(message) {
+      const request = parseRequest(message);
+      if (request === null) return invalidRequest();
+      if (!request.hasId) return null;
+      const id = request.id;
+      try {
+        return { jsonrpc: "2.0", id, result: await dispatch(request.method, request.params) };
+      } catch (error) {
+        if (error instanceof RpcError) {
+          return { jsonrpc: "2.0", id, error: { code: error.code, message: error.message } };
+        }
+        return { jsonrpc: "2.0", id, error: { code: -32603, message: "internal error" } };
+      }
+    },
+    async close() {
+      await pool?.end();
+    },
+  };
+}
+
+const invalidRequest = (): JsonRpcResponse => ({
+  jsonrpc: "2.0",
+  id: null,
+  error: { code: -32600, message: "invalid request" },
+});
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+const isValidId = (id: unknown): id is JsonRpcId =>
+  id === null || typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+
+/**
+ * Validates the JSON-RPC 2.0 request envelope before anything is classified or dispatched; `null` when invalid.
+ * Only a well-formed request without `id` is a notification.
+ */
+function parseRequest(message: unknown): {
+  hasId: boolean;
+  id: JsonRpcId;
+  method: string;
+  params: Record<string, unknown>;
+} | null {
+  if (!isPlainObject(message)) return null;
+  if (message["jsonrpc"] !== "2.0") return null;
+  const method = message["method"];
+  if (typeof method !== "string" || method.length === 0) return null;
+  const hasId = Object.hasOwn(message, "id");
+  if (hasId && !isValidId(message["id"])) return null;
+  const params = message["params"];
+  if (params !== undefined && !isPlainObject(params) && !Array.isArray(params)) return null;
+  return {
+    hasId,
+    id: hasId ? (message["id"] as JsonRpcId) : null,
+    method,
+    params: isPlainObject(params) ? params : {},
+  };
+}
+
+type StdioLine = { readonly line: string } | { readonly oversized: true };
+
+/**
+ * Splits `input` on `\n` without ever buffering more than `maxBytes` of one line. An oversized line is reported
+ * once and its remainder discarded up to the next newline.
+ */
+export async function* boundedLines(
+  input: AsyncIterable<unknown>,
+  maxBytes: number = MAX_MCP_LINE_BYTES,
+): AsyncGenerator<StdioLine> {
+  let parts: Buffer[] = [];
+  let size = 0;
+  let discarding = false;
+  const take = (): string => {
+    const text = Buffer.concat(parts).toString("utf8");
+    return text.endsWith("\r") ? text.slice(0, -1) : text;
+  };
+  for await (const chunk of input) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+    let start = 0;
+    while (start < buf.length) {
+      const newline = buf.indexOf(0x0a, start);
+      const end = newline === -1 ? buf.length : newline;
+      if (!discarding) {
+        const piece = buf.subarray(start, end);
+        if (size + piece.length > maxBytes) {
+          discarding = true;
+          parts = [];
+          size = 0;
+          yield { oversized: true };
+        } else if (piece.length > 0) {
+          parts.push(piece);
+          size += piece.length;
+        }
+      }
+      if (newline === -1) break;
+      if (!discarding) yield { line: take() };
+      parts = [];
+      size = 0;
+      discarding = false;
+      start = newline + 1;
+    }
+  }
+  if (!discarding && size > 0) yield { line: take() };
+}
+
+class RpcError extends Error {
+  readonly code: number;
+  constructor(code: number, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** Serves newline-delimited JSON-RPC 2.0 on `input` until it closes, answering requests in order. */
+export async function runConvertConfigMcpStdio(
+  options: ConvertConfigMcpOptions & {
+    readonly input: Readable;
+    readonly write: (line: string) => void;
+    /** Defaults to `MAX_MCP_LINE_BYTES`. */
+    readonly maxLineBytes?: number | undefined;
+  },
+): Promise<void> {
+  const handler = createConvertConfigMcpHandler(options);
+  const send = (response: JsonRpcResponse) => options.write(`${JSON.stringify(response)}\n`);
+  try {
+    for await (const item of boundedLines(options.input, options.maxLineBytes)) {
+      if ("oversized" in item) {
+        send({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "request line exceeds the maximum size" },
+        });
+        continue;
+      }
+      if (item.line.trim() === "") continue;
+      let message: unknown;
+      try {
+        message = JSON.parse(item.line);
+      } catch {
+        send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
+        continue;
+      }
+      const response = await handler.handle(message);
+      if (response) send(response);
+    }
+  } finally {
+    await handler.close();
+  }
+}

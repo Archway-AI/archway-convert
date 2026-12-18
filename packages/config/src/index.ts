@@ -88,3 +88,45 @@ export {
   isKnownCurrencyCode,
   parseDecimalMoneyToMinorUnits,
 } from "./currency.ts";
+export {
+  canonicalCompactJson,
+  CONFIG_SECTIONS,
+  configRevision,
+  ConfigV1Error,
+  CONVERT_CONFIG_SCHEMA_ID,
+  CONVERT_CONFIG_SCHEMA_URI,
+  CONVERT_CONFIG_SCHEMA_VERSION,
+  diffConvertConfigV1,
+  fromConvertConfigV1,
+  generateConvertConfigV1JsonSchema,
+  LEGACY_CONVERT_PROFILE_ADAPTER,
+  MAX_CONFIG_JSON_DEPTH,
+  MAX_CONFIG_JSON_NODES,
+  parseExpectedRevisionValue,
+  parsePlanHashValue,
+  toConvertConfigV1,
+  validateConvertConfigV1,
+  type ConfigOperation,
+  type ConfigSection,
+  type ConfigV1ErrorCode,
+  type ConvertConfigDiffPlan,
+  type ConvertConfigDocumentV1,
+  type ConvertConfigResourcesV1,
+  type ConvertConfigValidationResult,
+  type SecretRef,
+} from "./envelope-v1.ts";
+export {
+  applyConfigV1,
+  diffConfigV1,
+  exportConfigV1,
+  type ApplyConfigV1Options,
+  type ConfigApplyReceiptV1,
+  type DiffConfigV1Options,
+  type ExportConfigV1Result,
+} from "./service-v1.ts";
+export {
+  CONVERT_CONFIG_MCP_TOOLS,
+  CONVERT_CONFIG_SCHEMA_RESOURCE_URI,
+  convertConfigMcpManifest,
+} from "./mcp-manifest.ts";
+export { createConvertConfigMcpHandler, type ConvertConfigMcpOptions } from "./mcp.ts";
