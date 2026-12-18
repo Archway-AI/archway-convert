@@ -6,7 +6,7 @@ import {
   previewPromoDraftLink,
   type PromoDraftLink,
 } from "@archwayai/convert-config";
-import { migrate, provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
+import { provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
 import { Secret } from "@archwayai/convert-host";
 import { createInMemoryHostPort } from "@archwayai/convert-host/testing";
 import { assignExperimentBucket } from "@archwayai/convert-rules-engine";
@@ -200,7 +200,13 @@ export async function prepareTreatment({
     });
   }
   const { html, impression } = await usingPool(async (pool) => {
-    await migrate(pool);
+    const { rows } = await pool.query(`
+      SELECT current_user = 'convert_fixture' AND NOT rolsuper AND NOT rolbypassrls
+        AND NOT has_database_privilege(current_database(), 'CREATE')
+        AND row_security_active('convert.experiment_exposures') AS restricted
+      FROM pg_roles WHERE rolname = current_user
+    `);
+    assert.equal(rows[0]?.restricted, true, "Expected a restricted Convert fixture after setup");
     await provisionTenant(pool, {
       tenantId,
       tenantKey: "shop:commerce:pilot:" + tenantId,
