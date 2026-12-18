@@ -30,6 +30,13 @@ export function distinctOrderItems(lines: readonly ProductVariantRef[]): Product
   return out;
 }
 
+/**
+ * Pair expansion is quadratic in distinct products. Past this many (the first 50 in ASCII order, so the choice is
+ * deterministic and identical on incremental ingest and rebuild) an order contributes no further edges, which
+ * bounds one order to at most 50 x 49 = 2,450 product-to-product pairs for single-variant products.
+ */
+export const MAX_COPURCHASE_PRODUCTS = 50;
+
 const byAscii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
@@ -47,9 +54,12 @@ export async function applyOrderToCopurchase(
   }
   const variants = [...new Set(items.map((item) => item.variantId))].toSorted(byAscii);
 
+  const pairProducts = products.slice(0, MAX_COPURCHASE_PRODUCTS);
+  const pairProductSet = new Set(pairProducts);
+  const pairItems = items.filter((item) => pairProductSet.has(item.productId));
   const pairs: Array<{ source: string; targetProduct: string; targetVariant: string }> = [];
-  for (const source of products) {
-    for (const target of items) {
+  for (const source of pairProducts) {
+    for (const target of pairItems) {
       if (target.productId !== source) {
         pairs.push({
           source,
@@ -228,21 +238,25 @@ export async function rebuildCopurchaseMatrix(client: DbClient, tenantId: string
     [tenantId],
   );
   const res = await client.query(
-    `insert into convert.copurchase_edges
-       (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
-     select $1, s.product_id, min(t.product_id), t.variant_id, count(distinct s.order_id)
-     from (
-       select distinct r.order_id, l->>'productId' as product_id
-       from convert.order_receipts r, jsonb_array_elements(r.lines_json) l
-       where r.tenant_id = $1
-     ) s
-     join (
+    `with items as (
        select distinct r.order_id, l->>'productId' as product_id, l->>'variantId' as variant_id
        from convert.order_receipts r, jsonb_array_elements(r.lines_json) l
        where r.tenant_id = $1
-     ) t on t.order_id = s.order_id and t.product_id <> s.product_id
+     ), capped as (
+       select order_id, product_id, variant_id
+       from (
+         select i.*, dense_rank() over (partition by order_id order by product_id collate "C") as rank
+         from items i
+       ) ranked
+       where rank <= $2
+     )
+     insert into convert.copurchase_edges
+       (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
+     select $1, s.product_id, min(t.product_id), t.variant_id, count(distinct s.order_id)
+     from capped s
+     join capped t on t.order_id = s.order_id and t.product_id <> s.product_id
      group by s.product_id, t.variant_id`,
-    [tenantId],
+    [tenantId, MAX_COPURCHASE_PRODUCTS],
   );
   await refreshCopurchaseMetrics(client, tenantId);
   return res.rowCount ?? 0;

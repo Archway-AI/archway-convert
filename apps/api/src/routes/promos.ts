@@ -190,6 +190,8 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
     if (headers.some((id) => id.toLowerCase() !== tenantId)) {
       return c.json({ error: "forbidden" }, 403);
     }
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/promos", tenantId);
+    if (limited) return limited;
 
     const text = await c.req.text();
     const raw = text.trim() === "" ? { ok: true as const, value: {} } : parseJsonBody(text);

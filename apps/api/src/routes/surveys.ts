@@ -19,11 +19,13 @@ import {
   type SurveySubmitRequest,
 } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
+import type { ApiDeps } from "../app.ts";
 import type { SignedEnv } from "../signature.ts";
 
 export interface SurveyDeps {
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
+  readonly checkTenantRateLimit?: ApiDeps["checkTenantRateLimit"];
 }
 
 export const OTHER_OPTION_KEY = "other";
@@ -549,6 +551,8 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     const parsed = ImpressionSchema.safeParse(body.ok ? body.value : undefined);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     const req = parsed.data;
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", req.tenantId);
+    if (limited) return limited;
     const result = await withTenantTransaction(deps.pool, req.tenantId, async (client) => {
       if (!(await isActive(client, req.tenantId))) return "tenant_inactive";
       return recordImpression(client, req);
@@ -564,6 +568,8 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     const req = parsed.data;
     const { tenantId, orderId, surveyKey } = req;
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", tenantId);
+    if (limited) return limited;
     const claim = await claimClarification(deps, req);
     switch (claim.kind) {
       case "tenant_inactive":
@@ -627,6 +633,8 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
       );
     }
     const req = parsed.data;
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", req.tenantId);
+    if (limited) return limited;
     const claim = await claimSubmission(deps, req);
     switch (claim.kind) {
       case "tenant_inactive":

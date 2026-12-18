@@ -62,6 +62,9 @@ function isValidLineGidSuffix(namespace: string, suffix: string): boolean {
 
 const SUBTOTAL_RE = /^(\d{1,15})(?:\.(\d{1,3}))?$/;
 
+/** Shopify caps a cart at 250 lines; anything larger is refused before it reaches co-purchase expansion. */
+export const MAX_ORDER_LINE_ITEMS = 250;
+
 const OrderWebhookSchema = z.object({
   // An unsafe JSON integer id is ignored; admin_graphql_api_id is preferred anyway.
   id: numericId.optional().catch(undefined),
@@ -70,14 +73,16 @@ const OrderWebhookSchema = z.object({
   subtotal_price: z.string().regex(SUBTOTAL_RE),
   currency: z.string().regex(/^[A-Za-z]{3}$/),
   created_at: z.iso.datetime({ offset: true }),
-  line_items: z.array(
-    z.object({
-      product_id: lineId.nullish(),
-      variant_id: lineId.nullish(),
-      // Removed and fully refunded lines arrive with quantity 0; they are dropped, not refused.
-      quantity: z.number().int().nonnegative(),
-    }),
-  ),
+  line_items: z
+    .array(
+      z.object({
+        product_id: lineId.nullish(),
+        variant_id: lineId.nullish(),
+        // Removed and fully refunded lines arrive with quantity 0; they are dropped, not refused.
+        quantity: z.number().int().nonnegative(),
+      }),
+    )
+    .max(MAX_ORDER_LINE_ITEMS),
   // Merchants and apps write arbitrary values here; only `checkout_experiments` is read, and only as a string.
   note_attributes: z.array(z.object({ name: z.string(), value: z.unknown().optional() })).nullish(),
 });

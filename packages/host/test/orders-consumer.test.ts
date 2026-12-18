@@ -10,7 +10,9 @@ import {
   hashCartToken,
   normalizeOrderId,
   OrderPayloadError,
+  MAX_COPURCHASE_PRODUCTS,
   parseOrderWebhook,
+  rebuildCopurchaseMatrix,
   recordExposure,
   type OrderCreated,
 } from "../src/index.ts";
@@ -941,5 +943,82 @@ describe("parseOrderWebhook namespace derivation", () => {
       }),
     );
     expect(ok.lines).toEqual([]);
+  });
+});
+
+describe("order webhook line-item and co-purchase bounds", () => {
+  const base = {
+    admin_graphql_api_id: "gid://shopify/Order/77",
+    subtotal_price: "1.00",
+    currency: "USD",
+    created_at: "2026-12-16T10:00:00Z",
+  };
+  const lines = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      product_id: i + 1,
+      variant_id: i + 1001,
+      quantity: 1,
+    }));
+
+  it("accepts exactly 250 line items and refuses 251 before processing", () => {
+    expect(
+      parseOrderWebhook(JSON.stringify({ ...base, line_items: lines(250) })).lines,
+    ).toHaveLength(250);
+    expect(() => parseOrderWebhook(JSON.stringify({ ...base, line_items: lines(251) }))).toThrow(
+      OrderPayloadError,
+    );
+  });
+
+  describe("on PostgreSQL 18", () => {
+    let db: TestDb;
+    beforeAll(async () => {
+      db = await createTestDb(4);
+    });
+    afterAll(async () => {
+      await db.drop();
+    });
+
+    it("expands pairs for only the first 50 sorted distinct products, on ingest and rebuild", async () => {
+      const tenantId = (await provisionPilotTenant(db.pool, "2001")).tenantId;
+      const ids = Array.from({ length: 60 }, (_, i) => String(100 + i));
+      // Shuffle so the cap must sort rather than rely on arrival order.
+      const shuffled = [...ids].reverse();
+      const result = await consumeOrderCreated(
+        {
+          pool: db.pool,
+          hostPort: createInMemoryHostPort(),
+          subjectHashKey: SUBJECT_KEY,
+        },
+        tenantId,
+        order({
+          orderId: "gid://shopify/Order/cap1",
+          lines: shuffled.map((id) => ({ productId: P(id), variantId: V(id), quantity: 1 })),
+        }),
+      );
+      expect(result.status).toBe("processed");
+      const expectedSources = ids.slice(0, MAX_COPURCHASE_PRODUCTS).map((id) => P(id));
+      const snapshot = async () =>
+        withTenantTransaction(db.pool, tenantId, async (client) => {
+          const edges = await client.query<{ s: string; t: string }>(
+            `select source_product_id as s, target_product_id as t from convert.copurchase_edges
+             order by 1, 2`,
+          );
+          const counts = await client.query<{ n: string }>(
+            "select count(*)::text as n from convert.copurchase_product_counts",
+          );
+          return { edges: edges.rows, products: Number(counts.rows[0]?.n) };
+        });
+      const ingested = await snapshot();
+      expect(ingested.edges).toHaveLength(50 * 49);
+      expect(new Set(ingested.edges.map((e) => e.s))).toEqual(new Set(expectedSources));
+      expect(new Set(ingested.edges.map((e) => e.t))).toEqual(new Set(expectedSources));
+      // Counts still cover every product the order contained.
+      expect(ingested.products).toBe(60);
+
+      await withTenantTransaction(db.pool, tenantId, (client) =>
+        rebuildCopurchaseMatrix(client, tenantId),
+      );
+      expect(await snapshot()).toEqual(ingested);
+    });
   });
 });

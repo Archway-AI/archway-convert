@@ -2,8 +2,10 @@ import { Hono } from "hono";
 import { routePath } from "hono/route";
 import { describe, expect, it } from "vitest";
 import {
+  clientRateLimitKey,
   createRateLimitMiddleware,
   createStorefrontRateLimitKey,
+  verifiedTenantRateLimitKey,
   hashRateLimitPart,
   storefrontRateLimitKey,
   STOREFRONT_LEADS_LIMIT,
@@ -182,11 +184,9 @@ describe("rate limit middleware", () => {
     expect(limitedKeys).toHaveLength(1);
     const [key] = limitedKeys;
     expect(key).toMatch(/^t:[0-9a-f]{16}:c:[0-9a-f]{16}$/);
-    expect(key).not.toContain("203.0.113");
+    expect(key).not.toContain("10.0.0.1");
     expect(key).not.toContain("tenant-secret");
-    expect(key).toBe(
-      `t:${hashRateLimitPart("tenant-secret")}:c:${hashRateLimitPart("203.0.113.77")}`,
-    );
+    expect(key).toBe(`t:${hashRateLimitPart("tenant-secret")}:c:${hashRateLimitPart("10.0.0.1")}`);
     expect(limiter.size()).toBe(1);
   });
 
@@ -246,6 +246,71 @@ describe("rate limit middleware", () => {
     expect(second.status).toBe(200);
     expect(third.status).toBe(429);
     expect(limiter.size()).toBe(1);
+  });
+});
+
+describe("trusted proxy hops and key builders", () => {
+  const xff = { "x-forwarded-for": "1.2.3.4, 198.51.100.7" };
+
+  it("selects the rightmost untrusted entry with trustedProxyHops: 1, ignoring the spoofed leftmost", async () => {
+    const app = new Hono();
+    let key = "";
+    app.get("/", (c) => {
+      key = clientRateLimitKey(c, { trustedProxyHops: 1 });
+      return c.text("ok");
+    });
+    await app.request("/", { headers: xff });
+    expect(key).toBe(`c:${hashRateLimitPart("198.51.100.7")}`);
+    expect(key).not.toBe(`c:${hashRateLimitPart("1.2.3.4")}`);
+  });
+
+  it("walks hops from the right and clamps to the leftmost entry", async () => {
+    const results: Record<string, string> = {};
+    const app = new Hono();
+    app.get("/", (c) => {
+      results["2"] = clientRateLimitKey(c, { trustedProxyHops: 2 });
+      results["5"] = clientRateLimitKey(c, { trustedProxyHops: 5 });
+      results["0"] = clientRateLimitKey(c, { trustedProxyHops: 0, trustProxy: true });
+      results["legacy"] = clientRateLimitKey(c, { trustProxy: true });
+      results["off"] = clientRateLimitKey(c);
+      return c.text("ok");
+    });
+    await app.request("/", {
+      headers: { "x-forwarded-for": "9.9.9.9, 1.2.3.4, , 198.51.100.7", "x-real-ip": "7.7.7.7" },
+    });
+    expect(results["2"]).toBe(`c:${hashRateLimitPart("1.2.3.4")}`);
+    expect(results["5"]).toBe(`c:${hashRateLimitPart("9.9.9.9")}`);
+    expect(results["legacy"]).toBe(`c:${hashRateLimitPart("198.51.100.7")}`);
+    expect(results["0"]).toBe(results["off"]);
+    expect(results["off"]).toBe(`c:${hashRateLimitPart("unknown")}`);
+  });
+
+  it("falls back to x-real-ip only when hops > 0 and x-forwarded-for is absent", async () => {
+    const results: string[] = [];
+    const app = new Hono();
+    app.get("/", (c) => {
+      results.push(clientRateLimitKey(c, { trustedProxyHops: 1 }));
+      return c.text("ok");
+    });
+    await app.request("/", { headers: { "x-real-ip": "7.7.7.7" } });
+    await app.request("/", { headers: { "x-real-ip": "7.7.7.7", "x-forwarded-for": "5.5.5.5" } });
+    expect(results[0]).toBe(`c:${hashRateLimitPart("7.7.7.7")}`);
+    expect(results[1]).toBe(`c:${hashRateLimitPart("5.5.5.5")}`);
+  });
+
+  it("never reads unauthenticated tenant headers in the pre-auth key", async () => {
+    const keys: string[] = [];
+    const app = new Hono();
+    app.get("/", (c) => {
+      keys.push(clientRateLimitKey(c), verifiedTenantRateLimitKey(c, " Tenant-A "));
+      return c.text("ok");
+    });
+    await app.request("/", { headers: { "x-tenant-id": "victim-1" } });
+    await app.request("/", { headers: { "x-archway-tenant-id": "victim-2" } });
+    expect(keys[0]).toBe(keys[2]);
+    expect(keys[0]).toMatch(/^c:[0-9a-f]{16}$/);
+    expect(keys[1]).toBe(`t:${hashRateLimitPart("tenant-a")}:c:${hashRateLimitPart("unknown")}`);
+    expect(keys[1]).toBe(keys[3]);
   });
 });
 

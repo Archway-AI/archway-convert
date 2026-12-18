@@ -136,6 +136,9 @@ async function bootLocal() {
   const postgres = await startPostgres();
   const dbName = `load_${randomBytes(6).toString("hex")}`;
   const admin = new pg.Client({ connectionString: postgres.adminUrl });
+  // Stopping the throwaway server during teardown emits 57P01 (admin_shutdown) on idle clients; without a
+  // listener Node treats it as an unhandled 'error' event and crashes the run after the results are in.
+  admin.on("error", () => {});
   let dbCreated = false;
   let pool;
   let server;
@@ -156,6 +159,7 @@ async function bootLocal() {
     const dbUrl = new URL(postgres.adminUrl);
     dbUrl.pathname = `/${dbName}`;
     pool = new pg.Pool({ connectionString: dbUrl.toString(), max: 16 });
+    pool.on("error", () => {});
     await db.migrate(pool);
     const providerSecret = randomBytes(32).toString("hex");
     const subjectKey = randomBytes(32).toString("hex");

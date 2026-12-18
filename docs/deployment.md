@@ -9,17 +9,18 @@ Build once from the repository root with BuildKit (`docker build -t convert .`).
 
 Inject settings at runtime through your secret manager. Both processes validate the same environment. Keep credentials out of image layers, command arguments and logs.
 
-| Variable                     | Value                                                                                                    |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`               | PostgreSQL connection URL. Use a role subject to row-level security.                                     |
-| `CONVERT_SUBJECT_HASH_KEY`   | Stable random key of at least 16 bytes. Changing it changes bucketing and hashes.                        |
-| `CONVERT_PROVIDER_SECRET`    | Independent signing secret of at least 16 bytes, shared across tenants.                                  |
-| `HOST`, `PORT`               | Default `127.0.0.1` (`0.0.0.0` in Docker) and `4420`. Port range 0–65535, with 0 for ephemeral binding.  |
-| `PG_POOL_MAX`                | 1–100, default 10 per process. Budget connections across replicas and allow headroom for lease renewals. |
-| `CONVERT_RENDER_TIMEOUT_MS`  | Optional render budget of 1–800 ms.                                                                      |
-| `CONVERT_WORKER_POLL_MS`     | Idle delay of 100–60000 ms, default 1000.                                                                |
-| `CONVERT_WORKER_CONCURRENCY` | 1–32, default 4.                                                                                         |
-| `CONVERT_RUN_MIGRATIONS`     | `true` or `false` (default).                                                                             |
+| Variable                     | Value                                                                                                                          |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `DATABASE_URL`               | PostgreSQL connection URL. Use a role subject to row-level security.                                                           |
+| `CONVERT_SUBJECT_HASH_KEY`   | Stable random key of at least 16 bytes. Changing it changes bucketing and hashes.                                              |
+| `CONVERT_PROVIDER_SECRET`    | Independent signing secret of at least 16 bytes, shared across tenants.                                                        |
+| `HOST`, `PORT`               | Default `127.0.0.1` (`0.0.0.0` in Docker) and `4420`. Port range 0–65535, with 0 for ephemeral binding.                        |
+| `PG_POOL_MAX`                | 1–100, default 10 per process. Budget connections across replicas and allow headroom for lease renewals.                       |
+| `CONVERT_RENDER_TIMEOUT_MS`  | Optional render budget of 1–800 ms.                                                                                            |
+| `CONVERT_WORKER_POLL_MS`     | Idle delay of 100–60000 ms, default 1000.                                                                                      |
+| `CONVERT_WORKER_CONCURRENCY` | 1–32, default 4.                                                                                                               |
+| `CONVERT_TRUSTED_PROXY_HOPS` | Trusted reverse-proxy hops, integer 0–10, default 0. The rate limiter keys on the rightmost-untrusted `X-Forwarded-For` entry. |
+| `CONVERT_RUN_MIGRATIONS`     | `true` or `false` (default).                                                                                                   |
 
 Choose exactly one admin mode. Each bearer token must be unique, contain no whitespace and have at least 16 bytes.
 

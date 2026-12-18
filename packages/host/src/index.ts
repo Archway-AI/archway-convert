@@ -12,6 +12,7 @@ export { hashCartToken } from "./hashing.ts";
 export {
   createHostKitPort,
   HostPortError,
+  mergeCatalogVariants,
   type AdminGraphql,
   type CatalogVariant,
   type ConvertHostPort,
@@ -37,6 +38,7 @@ export {
   applyOrderToCopurchase,
   distinctOrderItems,
   lockTenantCopurchase,
+  MAX_COPURCHASE_PRODUCTS,
   rebuildCopurchaseMatrix,
   refreshCopurchaseMetrics,
   refreshCopurchaseMetricsForOrder,

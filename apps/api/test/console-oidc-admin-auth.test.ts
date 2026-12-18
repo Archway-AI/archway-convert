@@ -81,6 +81,7 @@ const valid = (over: Record<string, unknown> = {}) => ({
   iss: issuer,
   aud: "https://convert.example.test/api",
   sub: "user_42",
+  azp: "convert-api",
   exp: now() + 300,
   iat: now(),
   actor_kind: "person",
@@ -226,6 +227,58 @@ describe("Console OIDC resolver negatives first", () => {
     expect((await status(resolve, sign(valid({ aud: mixed })))).status).toBe(401);
     const empty = ["https://convert.example.test/api", ""];
     expect((await status(resolve, sign(valid({ aud: empty })))).status).toBe(401);
+  });
+
+  it("binds tokens to the configured client id via azp and/or client_id", async () => {
+    const resolve = resolver();
+    const forbidden = async (over: Record<string, unknown>) => {
+      const result = await status(resolve, sign(valid(over)));
+      expect(result.status).toBe(403);
+      expect(result.cache).toBe("private, no-store");
+    };
+    // client_id alone is accepted, as is azp alone, as is both agreeing.
+    expect(
+      (await status(resolve, sign(valid({ azp: undefined, client_id: "convert-api" })))).status,
+    ).toBe(200);
+    expect((await status(resolve, sign(valid({ client_id: "convert-api" })))).status).toBe(200);
+    // Missing both, mismatched either, or conflicting claims are all forbidden.
+    await forbidden({ azp: undefined });
+    await forbidden({ azp: "other-client" });
+    await forbidden({ azp: undefined, client_id: "other-client" });
+    await forbidden({ client_id: "other-client" });
+    await forbidden({ azp: "other-client", client_id: "convert-api" });
+    await forbidden({ azp: 7 });
+    await forbidden({ azp: undefined, client_id: ["convert-api"] });
+  });
+
+  it.each([
+    ["10.0.0.5", [{ address: "10.0.0.5", family: 4 as const }]],
+    ["192.88.99.1", [{ address: "192.88.99.1", family: 4 as const }]],
+    [
+      "a mix of public and private answers",
+      [
+        { address: "93.184.216.34", family: 4 as const },
+        { address: "169.254.169.254", family: 4 as const },
+      ],
+    ],
+    ["no answers", []],
+  ])("fails closed with 503 when a public issuer resolves to %s", async (_label, answers) => {
+    const publicIssuer = "https://issuer.example.test";
+    const resolve = createConsoleOidcResolver(config({ CONSOLE_OIDC_ISSUER: publicIssuer }), {
+      resolveHost: async () => answers,
+    });
+    const result = await status(resolve, sign(valid({ iss: publicIssuer })));
+    expect(result.status).toBe(503);
+  });
+
+  it("fails closed with 503 when DNS for a public issuer errors", async () => {
+    const publicIssuer = "https://issuer.example.test";
+    const resolve = createConsoleOidcResolver(config({ CONSOLE_OIDC_ISSUER: publicIssuer }), {
+      resolveHost: async () => {
+        throw new Error("ENOTFOUND");
+      },
+    });
+    expect((await status(resolve, sign(valid({ iss: publicIssuer })))).status).toBe(503);
   });
 
   it("answers 403 for non-person actors, non-operator roles and every binding defect", async () => {
