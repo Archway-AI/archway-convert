@@ -78,6 +78,7 @@ const claims = (over: Claims = {}, omit: string[] = []): Claims => {
     iss: issuer,
     aud: AUDIENCE,
     sub: "user-1",
+    azp: "archway-console",
     actor_kind: "person",
     org_id: "org-1",
     org_role: "owner",
@@ -412,6 +413,15 @@ describe("token verification (negative first)", () => {
     await expectDenied(() => mint({}, ["aud"]), 401);
   });
 
+  it("binds tokens to the configured client id via azp and/or client_id", async () => {
+    await expectDenied(() => mint({}, ["azp"]), 403);
+    await expectDenied(() => mint({ azp: "other-client" }), 403);
+    await expectDenied(() => mint({ azp: undefined, client_id: "other-client" }), 403);
+    await expectDenied(() => mint({ client_id: "other-client" }), 403);
+    await expectDenied(() => mint({ azp: "other-client", client_id: "archway-console" }), 403);
+    await expectDenied(() => mint({ azp: 7 }), 403);
+  });
+
   it("denies non-person actors and non-operator roles with 403", async () => {
     await expectDenied(() => mint({ actor_kind: "agent" }), 403);
     await expectDenied(() => mint({ actor_kind: "service" }), 403);
@@ -681,6 +691,16 @@ describe("authorized access (positive)", () => {
     for (const aud of [AUDIENCE, [`${issuer}/api/auth/oauth2/userinfo`, AUDIENCE]])
       expect(
         (await overview(get("/api/analytics/overview", withToken(await mint({ aud }))))).status,
+      ).toBe(200);
+  });
+
+  it("accepts client_id alone, azp alone or both agreeing", async () => {
+    for (const over of [
+      { azp: undefined, client_id: "archway-console" },
+      { client_id: "archway-console" },
+    ])
+      expect(
+        (await overview(get("/api/analytics/overview", withToken(await mint(over))))).status,
       ).toBe(200);
   });
 

@@ -10,8 +10,10 @@ export function matchLandingPageTargeting(
       (utm?.utm_source !== undefined && utmSources.includes(utm.utm_source))) &&
     (!utmCampaigns?.length ||
       (utm?.utm_campaign !== undefined && utmCampaigns.includes(utm.utm_campaign))) &&
+    // Fail closed: a configured country list never matches an absent or blank caller country.
     (!countries?.length ||
-      countries.some((country) => country.toUpperCase() === countryCode?.toUpperCase())) &&
+      (!!countryCode?.trim() &&
+        countries.some((country) => country.toUpperCase() === countryCode.trim().toUpperCase()))) &&
     (!customerTags?.length || customerTags.some((tag) => customer?.tags?.includes(tag)))
   );
 }

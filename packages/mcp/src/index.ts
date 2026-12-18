@@ -31,7 +31,7 @@ import {
 import { isValidUuid, withTenantTransaction } from "@archwayai/convert-db";
 import {
   computeSampleSizeWasm,
-  loadConvertKernelWasm,
+  getSharedConvertKernelWasm,
   type SampleSizeResult,
   evaluateRuleset,
   type EvaluationContext,
@@ -294,7 +294,7 @@ function validProfile(profile: unknown) {
 
 async function sampleSize({ input }: z.output<typeof SampleSizeSchema>) {
   try {
-    return computeSampleSizeWasm(await loadConvertKernelWasm(undefined, "wasm"), input);
+    return computeSampleSizeWasm(await getSharedConvertKernelWasm(), input);
   } catch (error) {
     if (
       error instanceof Error &&
@@ -612,7 +612,7 @@ export function createConvertMcpServer({
       "Check 30-day promotion guardrails, Bayesian win probability and sample ratio mismatch without writing.",
       base.extend({ experimentKey: key, winnerVariantKey: key.optional() }),
       async ({ tenantId, experimentKey, winnerVariantKey }) => {
-        const kernel = await loadConvertKernelWasm(undefined, "wasm");
+        const kernel = await getSharedConvertKernelWasm();
         const plan = await withTenantTransaction(
           pool,
           tenantId,
@@ -684,7 +684,11 @@ export function createConvertMcpServer({
   async function execute(name: string, raw: unknown) {
     try {
       if (!Object.hasOwn(registry, name)) throw invalid();
-      if (raw !== undefined && JSON.stringify(raw).length > MAX_MCP_PAYLOAD_BYTES) throw invalid();
+      if (
+        raw !== undefined &&
+        Buffer.byteLength(JSON.stringify(raw) ?? "", "utf8") > MAX_MCP_PAYLOAD_BYTES
+      )
+        throw invalid();
       const args = parse(tenant, raw);
       if (!allowed.has(args.tenantId)) throw new ToolError(403, "Tenant access denied");
       if (scanForSecretsOrPii(args).length) throw invalid();

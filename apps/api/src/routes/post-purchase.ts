@@ -18,6 +18,7 @@ import {
 } from "@archwayai/convert-post-purchase";
 import type { ApiDeps } from "../app.ts";
 import { EvaluationContextSchema, KeySchema, OrderIdSchema, TenantIdSchema } from "../contract.ts";
+import { MAX_EDGES_PER_SOURCE_PRODUCT } from "../cache.ts";
 import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
 import type { SignedEnv } from "../signature.ts";
@@ -46,13 +47,19 @@ const ChangesetSchema = PurchaseSchema.extend({
   shopifyToken: z.string().min(1).optional(),
 });
 
-async function loadFunnel(
+/** Offers are signed with a dedicated key; the tenant subject-hash key is never reused for them. */
+class PostPurchaseNotConfiguredError extends Error {}
+
+/** Exported for the co-purchase edge regression tests. */
+export async function loadFunnel(
   deps: ApiDeps,
   purchase: Purchase,
   includeRules: boolean,
   cartProductIds: readonly string[] = [],
 ) {
   const { tenantId, funnelKey, orderId, referenceId } = purchase;
+  const signingKey = deps.postPurchaseSigningKey?.reveal();
+  if (signingKey === undefined) throw new PostPurchaseNotConfiguredError();
   const uniqueProductIds = [...new Set(cartProductIds)];
   return withTenantTransaction(
     deps.pool,
@@ -84,23 +91,34 @@ async function loadFunnel(
            where tenant_id = $1 and enabled and key in (select key from rs_keys)
          ),
          ed as (
-           select source_product_id as "sourceProductId",
-                  target_product_id as "targetProductId",
-                  target_variant_id as "targetVariantId",
-                  cooccurrence_count as "cooccurrenceCount",
-                  support, confidence, lift
-           from convert.copurchase_edges
-           where tenant_id = $1
-             and exists (select 1 from rs_keys)
-             and cardinality($4::text[]) > 0
-             and source_product_id = any($4::text[])
-           order by confidence desc, cooccurrence_count desc, target_variant_id asc
+           select e.source_product_id as "sourceProductId",
+                  e.target_product_id as "targetProductId",
+                  e.target_variant_id as "targetVariantId",
+                  e.cooccurrence_count as "cooccurrenceCount",
+                  case when coalesce(tc.order_count, 0) > 0
+                       then least(1::float8, e.cooccurrence_count::float8 / tc.order_count::float8)
+                       else e.support end as support,
+                  e.confidence, e.lift
+           from (
+             select x.*, row_number() over (
+               partition by x.source_product_id
+               order by x.confidence desc, x.cooccurrence_count desc, x.target_variant_id asc) as rn
+             from convert.copurchase_edges x
+             where x.tenant_id = $1
+               and exists (select 1 from rs_keys)
+               and cardinality($4::text[]) > 0
+               and x.source_product_id = any($4::text[])
+           ) e
+           left join convert.tenant_order_counters tc on tc.tenant_id = e.tenant_id
+           where e.rn <= ${MAX_EDGES_PER_SOURCE_PRODUCT}
+           order by e.confidence desc, e.cooccurrence_count desc, e.target_variant_id asc,
+             e.source_product_id asc
            limit 200
          )
          select
            (select config_json from picked limit 1) as funnel,
            coalesce((select jsonb_agg(definition_json) from rsets), '[]'::jsonb) as rulesets,
-           coalesce((select jsonb_agg(to_jsonb(ed) order by confidence desc, "cooccurrenceCount" desc, "targetVariantId" asc) from ed), '[]'::jsonb) as edges`,
+           coalesce((select jsonb_agg(to_jsonb(ed) order by confidence desc, "cooccurrenceCount" desc, "targetVariantId" asc, "sourceProductId" asc) from ed), '[]'::jsonb) as edges`,
         [tenantId, funnelKey ?? null, includeRules, uniqueProductIds],
       );
       const row = res.rows[0];
@@ -113,7 +131,7 @@ async function loadFunnel(
         funnel,
         rulesets: row.rulesets,
         edges: row.edges,
-        signingKey: (deps.postPurchaseSigningKey ?? deps.subjectHashKey).reveal(),
+        signingKey,
       };
     },
     { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
@@ -170,7 +188,9 @@ async function trustedPostPurchaseContext(
 export function postPurchaseRoutes(deps: ApiDeps) {
   const app = new Hono<SignedEnv>();
   const now = () => deps.now?.().getTime() ?? Date.now();
+  const notConfigured = { error: "post_purchase_not_configured" } as const;
   app.post("/offer", async (c) => {
+    if (!deps.postPurchaseSigningKey) return c.json(notConfigured, 503);
     const body = parseJsonBody(c.var.rawBody);
     const parsed = StepSchema.safeParse(body.ok ? body.value : null);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
@@ -251,37 +271,58 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     });
   });
   app.post("/sign-changeset", async (c) => {
+    if (!deps.postPurchaseSigningKey) return c.json(notConfigured, 503);
     const body = parseJsonBody(c.var.rawBody);
     const parsed = ChangesetSchema.safeParse(body.ok ? body.value : null);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     const apiKey = deps.shopifyApiKey;
     const appSecret = deps.shopifyAppSecret?.reveal();
     if (!apiKey || !appSecret) return c.json({ error: "shopify_not_configured" }, 503);
-    const { referenceId, offer, shopifyToken } = parsed.data;
+    const { tenantId, referenceId, offer, shopifyToken } = parsed.data;
+    if (shopifyToken === undefined) return c.json({ error: "missing_shopify_token" }, 401);
     const scope = await loadFunnel(deps, parsed.data, false);
     const nowMs = now();
     if (!scope || !verifyOffer(scope, offer, nowMs)) return c.json({ error: "invalid_offer" }, 403);
-    if (shopifyToken !== undefined) {
-      try {
-        verifyShopifyPostPurchaseToken(shopifyToken, appSecret, {
-          expectedReferenceId: referenceId,
-          nowMs,
-        });
-      } catch (error) {
-        if (error instanceof ShopifyTokenError)
-          return c.json({ error: "invalid_shopify_token" }, 401);
-        throw error;
+    try {
+      verifyShopifyPostPurchaseToken(shopifyToken, appSecret, {
+        expectedReferenceId: referenceId,
+        nowMs,
+      });
+    } catch (error) {
+      if (error instanceof ShopifyTokenError) {
+        return c.json({ error: "invalid_shopify_token" }, 401);
       }
+      throw error;
     }
+    let signed: ReturnType<typeof signShopifyChangesetJwt>;
     try {
       const title = scope.funnel.steps.find((step) => step.stepKey === offer.stepKey)!.heading;
-      return c.json(
-        signShopifyChangesetJwt({ apiKey, appSecret, referenceId, offer, title, nowMs }),
-      );
+      signed = signShopifyChangesetJwt({ apiKey, appSecret, referenceId, offer, title, nowMs });
     } catch (error) {
       if (error instanceof ShopifyTokenError) return c.json({ error: "invalid_offer" }, 400);
       throw error;
     }
+    // One signed changeset per (reference, funnel, step): a replayed offer cannot mint a second add_variant.
+    // The share lock on the active tenant row serializes against shop/redact, which flips status first, so a
+    // concurrent uninstall can never gain a ledger row after the redaction commits.
+    const claimed = await withTenantTransaction(deps.pool, tenantId, async (client) => {
+      const active = await client.query(
+        "select 1 from convert.tenants where tenant_id = $1 and status = 'active' for share",
+        [tenantId],
+      );
+      if (active.rowCount !== 1) return "tenant_inactive" as const;
+      const inserted = await client.query(
+        `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+         values ($1, $2, $3, $4)
+         on conflict do nothing
+         returning 1`,
+        [tenantId, referenceId, scope.funnel.key, offer.stepKey],
+      );
+      return inserted.rowCount === 1 ? ("claimed" as const) : ("already_signed" as const);
+    });
+    if (claimed === "tenant_inactive") return c.json({ error: "tenant_inactive" }, 403);
+    if (claimed === "already_signed") return c.json({ error: "changeset_already_signed" }, 409);
+    return c.json(signed);
   });
   return app;
 }

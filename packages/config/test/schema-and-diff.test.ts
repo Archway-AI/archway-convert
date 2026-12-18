@@ -8,6 +8,7 @@ import { planProfileDiff } from "../src/diff.ts";
 import {
   BlockSchema,
   ConditionSchema,
+  LandingPageSchema,
   RuleActionSchema,
   SurveyIncentiveSchema,
   SurveySchema,
@@ -26,6 +27,22 @@ describe("convert-profile.json schema, canonicalization & diff", () => {
     expect(jsonSchema["type"]).toBe("object");
     // Defaulted top-level collections are optional in the input schema.
     expect(jsonSchema["required"]).toEqual(["schemaVersion", "host"]);
+  });
+
+  it("bounds every landing-page string below the profile scanner's 8,192-character limit", () => {
+    const page = makeSampleProfile().landingPages[0]!;
+    expect(LandingPageSchema.safeParse(page).success).toBe(true);
+    const long = "x".repeat(8193);
+    for (const candidate of [
+      { ...page, slug: long },
+      { ...page, offerBindings: [{ ...page.offerBindings[0]!, variantId: long }] },
+      { ...page, offerBindings: [{ ...page.offerBindings[0]!, sellingPlanId: long }] },
+      { ...page, targeting: { utmSources: [long] } },
+      { ...page, targeting: { utmCampaigns: [long] } },
+      { ...page, targeting: { customerTags: [long] } },
+    ]) {
+      expect(LandingPageSchema.safeParse(candidate).success).toBe(false);
+    }
   });
 
   it("requires distinct options only for choice questions", () => {

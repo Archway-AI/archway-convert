@@ -35,6 +35,8 @@ export interface ConvertKernel {
   readonly backend: "wasm" | "ts";
   readonly kernelVersion: bigint | null;
   readonly loadError?: unknown;
+  /** True once a trap has poisoned the instance; load a new one. */
+  readonly poisoned?: boolean;
   readonly telemetry: Readonly<{
     wasmEntries: number;
     wasmSuccesses: number;
@@ -46,8 +48,12 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 let defaultModulePromise: Promise<WebAssembly.Module> | undefined;
 
+const MAX_KERNEL_INPUT_DEPTH = 64;
+
 function validateKernelNumbers(value: unknown, endpoint: Endpoint, key = "", depth = 0): void {
-  if (depth > 64) return;
+  if (depth > MAX_KERNEL_INPUT_DEPTH) {
+    throw new RangeError("Kernel input exceeds maximum nesting depth");
+  }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new RangeError("Kernel numbers must be finite");
     if (
@@ -209,6 +215,9 @@ export async function loadConvertKernelWasm(
     backend: abi ? "wasm" : "ts",
     kernelVersion: loaded?.version ?? null,
     loadError,
+    get poisoned() {
+      return poisoned;
+    },
     telemetry,
     [call]<T>(endpoint: Endpoint, input: unknown, reference?: () => T): T {
       if (!abi) {
@@ -227,6 +236,30 @@ export async function loadConvertKernelWasm(
       }
     },
   };
+}
+
+let sharedKernel: Promise<ConvertKernel> | undefined;
+
+/**
+ * One instantiated WASM kernel per process for hot callers, instead of a new instance (and linear memory) per
+ * caller. A kernel poisoned by a trap is dropped and the next call instantiates a fresh one. Use
+ * `loadConvertKernelWasm` where isolated per-instance telemetry is wanted.
+ */
+export async function getSharedConvertKernelWasm(): Promise<ConvertKernel> {
+  if (!sharedKernel) {
+    const created = loadConvertKernelWasm(undefined, "wasm");
+    sharedKernel = created;
+    created.catch(() => {
+      if (sharedKernel === created) sharedKernel = undefined;
+    });
+  }
+  const current = sharedKernel;
+  const kernel = await current;
+  if (kernel.poisoned) {
+    if (sharedKernel === current) sharedKernel = undefined;
+    return getSharedConvertKernelWasm();
+  }
+  return kernel;
 }
 
 export function evaluateRulesetWasm(

@@ -218,6 +218,8 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
 
   app.post("/impression", authenticate, async (c) => {
     const { tenantId, promoCart } = c.get("storefront");
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/promos/impression", tenantId);
+    if (limited) return limited;
     const cart = CartSchema.safeParse(promoCart);
     if (!cart.success) return c.json({ error: "cart_required" }, 403);
     const raw = parseJsonBody(await c.req.text());
@@ -284,6 +286,8 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
 
   app.post("/", authenticate, async (c) => {
     const { tenantId } = c.get("storefront");
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/promos", tenantId);
+    if (limited) return limited;
     const text = await c.req.text();
     const raw = text.trim() === "" ? { ok: true as const, value: {} } : parseJsonBody(text);
     const parsed = PromosRequestSchema.safeParse(raw.ok ? raw.value : null);
@@ -293,7 +297,7 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
     const snapshot = await withTenantTransaction(
       deps.pool,
       tenantId,
-      (client) => activeWorkspace(client, tenantId, deps.snapshotCache),
+      (client) => activeWorkspace(client, tenantId, deps.snapshotCache, deps.telemetry),
       { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
     );
 

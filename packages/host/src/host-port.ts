@@ -7,6 +7,7 @@ import {
   type ShopDomain,
   type TokenCustody,
 } from "@archwayai/host-kit";
+import { parseDecimalMoneyToMinorUnits } from "@archwayai/convert-config";
 import type { ArchwayEventV1 } from "./events.ts";
 import { normalizeOrderId } from "./order-id.ts";
 
@@ -44,6 +45,13 @@ export interface CatalogVariant {
   readonly priceCents: number;
   readonly currencyCode: string;
   readonly available: boolean;
+  /** Stock on hand, when the host reports it. `null` means untracked. Read by `inventory_level` rules. */
+  readonly inventoryQuantity?: number | null | undefined;
+  readonly collectionIds?: readonly string[] | undefined;
+  /** Position within the queried collection as the host lists it (0-based). Read by `sortBy: "manual"`. */
+  readonly manualOrder?: number | undefined;
+  /** Host-reported bestseller rank (0 is best), when available. Read by `sortBy: "bestselling"`. */
+  readonly bestsellerRank?: number | undefined;
 }
 
 /**
@@ -62,6 +70,24 @@ export interface ConvertHostPort {
   resolveCatalogVariants(input: {
     readonly tenantId: string;
     readonly variantIds: readonly string[];
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<readonly CatalogVariant[]>;
+  /**
+   * Variants of the products in each collection, each carrying its product's `collectionIds` (always including the
+   * queried collection). Bounded: at most 10 collections and `limitPerCollection` (default and maximum 50) variants each, and at most
+   * 100 variants per product. Variants carry `manualOrder` (host position) unless the host set one.
+   * Optional so external stubs stay compatible; callers treat a missing method as "no collection data".
+   */
+  resolveCollectionVariants?(input: {
+    readonly tenantId: string;
+    readonly collectionIds: readonly string[];
+    readonly limitPerCollection?: number | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<readonly CatalogVariant[]>;
+  /** Variants of the given products (at most 50 products, 100 variants each), in caller order. Unknown products are omitted. */
+  resolveProductVariants?(input: {
+    readonly tenantId: string;
+    readonly productIds: readonly string[];
     readonly signal?: AbortSignal | undefined;
   }): Promise<readonly CatalogVariant[]>;
   emitAnalyticsEvent(event: ArchwayEventV1): Promise<void>;
@@ -115,27 +141,103 @@ const METAFIELDS_SET = `mutation ConvertOrderMetafield($metafields: [MetafieldsS
 const RESOLVE_VARIANTS = `query ConvertResolveVariants($ids: [ID!]!) {
   shop { currencyCode }
   nodes(ids: $ids) {
-    ... on ProductVariant { id title price availableForSale product { id title } }
+    ... on ProductVariant {
+      id
+      title
+      price
+      availableForSale
+      inventoryQuantity
+      product {
+        id
+        title
+        collections(first: 10) {
+          nodes { id }
+        }
+      }
+    }
   }
 }`;
 
+const VARIANT_FIELDS = "id title price availableForSale inventoryQuantity";
+const PAGE_INFO = "pageInfo { hasNextPage endCursor }";
+
+const RESOLVE_COLLECTION_VARIANTS = `query ConvertResolveCollectionVariants($ids: [ID!]!, $productLimit: Int!) {
+  shop { currencyCode }
+  nodes(ids: $ids) {
+    ... on Collection {
+      id
+      products(first: $productLimit) {
+        nodes {
+          id
+          title
+          variants(first: 25) { nodes { ${VARIANT_FIELDS} } ${PAGE_INFO} }
+        }
+        ${PAGE_INFO}
+      }
+    }
+  }
+}`;
+
+const RESOLVE_MORE_COLLECTION_PRODUCTS = `query ConvertResolveMoreCollectionProducts($id: ID!, $productLimit: Int!, $cursor: String!) {
+  node(id: $id) {
+    ... on Collection {
+      products(first: $productLimit, after: $cursor) {
+        nodes {
+          id
+          title
+          variants(first: 25) { nodes { ${VARIANT_FIELDS} } ${PAGE_INFO} }
+        }
+        ${PAGE_INFO}
+      }
+    }
+  }
+}`;
+
+const RESOLVE_PRODUCT_VARIANTS = `query ConvertResolveProductVariants($ids: [ID!]!) {
+  shop { currencyCode }
+  nodes(ids: $ids) {
+    ... on Product {
+      id
+      title
+      variants(first: 25) { nodes { ${VARIANT_FIELDS} } ${PAGE_INFO} }
+    }
+  }
+}`;
+
+const RESOLVE_MORE_PRODUCT_VARIANTS = `query ConvertResolveMoreProductVariants($id: ID!, $cursor: String!) {
+  node(id: $id) {
+    ... on Product {
+      variants(first: 50, after: $cursor) { nodes { ${VARIANT_FIELDS} } ${PAGE_INFO} }
+    }
+  }
+}`;
+
+const MAX_COLLECTIONS_PER_CALL = 10;
+const MAX_PRODUCTS_PER_CALL = 50;
+const DEFAULT_LIMIT_PER_COLLECTION = 50;
+/** Shopify's per-product variant ceiling; both ports stop here so they answer identically. */
+export const MAX_VARIANTS_PER_PRODUCT = 100;
+/** Products read per collection in one query (12 x 25 variants keeps a 2-collection query under 1,000 points). */
+export const MAX_PRODUCTS_PER_COLLECTION = 12;
+/** Products per collection query page; follow-up pages keep each query's cost bounded the same way. */
+const PRODUCTS_PER_COLLECTION_PAGE = MAX_PRODUCTS_PER_COLLECTION;
+const MAX_COLLECTION_PRODUCT_FOLLOWUP_PAGES = 4;
+const MAX_VARIANT_FOLLOWUP_PAGES = 2;
+// Chunk sizes keep each Admin GraphQL query's worst-case cost under Shopify's 1,000-point limit.
+const VARIANT_IDS_PER_QUERY = 40;
+const COLLECTIONS_PER_QUERY = 2;
+const PRODUCTS_PER_QUERY = 15;
+
 const CONFIRM_ORDER = `query ConvertConfirmOrder($id: ID!) { order(id: $id) { id } }`;
 
-const PRICE_RE = /^(\d{1,15})(?:\.(\d{1,2}))?$/;
 /** Shopify's title for the only variant of a product without options; it adds nothing to the product title. */
 const DEFAULT_VARIANT_TITLE = "Default Title";
 
-/** A decimal money string to integer cents, or undefined. Never `Number(null) === 0`. */
-function priceToCents(value: unknown): number | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const match = PRICE_RE.exec(value);
-  if (!match) {
-    return undefined;
-  }
-  const cents = Number(match[1]) * 100 + Number((match[2] ?? "").padEnd(2, "0"));
-  return Number.isSafeInteger(cents) ? cents : undefined;
+/** A decimal money string to integer minor units for the shop currency, or undefined. */
+function priceToCents(value: unknown, currencyCode: string): number | undefined {
+  return typeof value === "string"
+    ? parseDecimalMoneyToMinorUnits(value, currencyCode, { roundHalfUp: true })
+    : undefined;
 }
 
 function abortable<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
@@ -177,10 +279,57 @@ function adminFailure(error: AdminError): HostFailureReason {
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
 
-function parseVariantNode(node: unknown, currencyCode: string): CatalogVariant | undefined {
-  const record = asRecord(node);
-  const product = asRecord(record?.["product"]);
-  const priceCents = priceToCents(record?.["price"]);
+function parseCollectionIds(product: Record<string, unknown>): string[] | undefined {
+  const ids = new Set<string>();
+  let present = false;
+  const add = (value: unknown): void => {
+    if (typeof value === "string" && value.length > 0) ids.add(value);
+  };
+  const collections = asRecord(product["collections"]);
+  if (Array.isArray(collections?.["nodes"])) {
+    present = true;
+    for (const node of collections["nodes"]) add(asRecord(node)?.["id"]);
+  }
+  if (Array.isArray(collections?.["edges"])) {
+    present = true;
+    for (const edge of collections["edges"]) add(asRecord(asRecord(edge)?.["node"])?.["id"]);
+  }
+  if (Array.isArray(product["collectionIds"])) {
+    present = true;
+    for (const id of product["collectionIds"]) add(id);
+  }
+  return present ? [...ids] : undefined;
+}
+
+function parseInventoryQuantity(value: unknown): { inventoryQuantity?: number | null } {
+  if (value === null) return { inventoryQuantity: null };
+  return typeof value === "number" && Number.isSafeInteger(value)
+    ? { inventoryQuantity: value }
+    : {};
+}
+
+const nonNegSafeInt = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+function parseRanking(
+  record: Record<string, unknown>,
+  product: Record<string, unknown>,
+): { manualOrder?: number; bestsellerRank?: number } {
+  const manualOrder = nonNegSafeInt(record["manualOrder"] ?? product["manualOrder"]);
+  const bestsellerRank = nonNegSafeInt(record["bestsellerRank"] ?? product["bestsellerRank"]);
+  return {
+    ...(manualOrder === undefined ? {} : { manualOrder }),
+    ...(bestsellerRank === undefined ? {} : { bestsellerRank }),
+  };
+}
+
+function buildVariant(
+  record: Record<string, unknown> | undefined,
+  product: Record<string, unknown> | undefined,
+  currencyCode: string,
+  extraCollectionId?: string,
+): CatalogVariant | undefined {
+  const priceCents = priceToCents(record?.["price"], currencyCode);
   if (
     typeof record?.["id"] !== "string" ||
     typeof product?.["id"] !== "string" ||
@@ -193,6 +342,11 @@ function parseVariantNode(node: unknown, currencyCode: string): CatalogVariant |
     typeof record["title"] === "string" && record["title"] !== DEFAULT_VARIANT_TITLE
       ? record["title"]
       : "";
+  const parsedCollections = parseCollectionIds(product);
+  const collectionIds =
+    extraCollectionId === undefined
+      ? parsedCollections
+      : [...new Set([...(parsedCollections ?? []), extraCollectionId])];
   return {
     variantId: record["id"],
     productId: product["id"],
@@ -200,7 +354,107 @@ function parseVariantNode(node: unknown, currencyCode: string): CatalogVariant |
     priceCents,
     currencyCode,
     available: record["availableForSale"] === true,
+    ...parseInventoryQuantity(record["inventoryQuantity"]),
+    ...parseRanking(record, product),
+    ...(collectionIds === undefined ? {} : { collectionIds }),
   };
+}
+
+function parseVariantNode(node: unknown, currencyCode: string): CatalogVariant | undefined {
+  const record = asRecord(node);
+  return buildVariant(record, asRecord(record?.["product"]), currencyCode);
+}
+
+function parseVariantRecords(
+  records: readonly unknown[],
+  product: Record<string, unknown> | undefined,
+  currencyCode: string,
+  extraCollectionId?: string,
+): CatalogVariant[] {
+  return records.flatMap((variant: unknown) => {
+    const parsed = buildVariant(asRecord(variant), product, currencyCode, extraCollectionId);
+    return parsed ? [parsed] : [];
+  });
+}
+
+function productVariantsConnection(product: Record<string, unknown> | undefined) {
+  const variants = asRecord(product?.["variants"]);
+  const nodes = Array.isArray(variants?.["nodes"]) ? (variants["nodes"] as unknown[]) : [];
+  const pageInfo = asRecord(variants?.["pageInfo"]);
+  const next =
+    pageInfo?.["hasNextPage"] === true && typeof pageInfo["endCursor"] === "string"
+      ? pageInfo["endCursor"]
+      : undefined;
+  return { nodes, next };
+}
+
+/** Caller-order dedup of ids, bounded; the order callers pass is the order they get results back in. */
+const boundedIds = (ids: readonly string[], max: number): string[] =>
+  [...new Set(ids)].slice(0, max);
+
+const chunked = <T>(items: readonly T[], size: number): T[][] => {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+};
+
+/** One entry per `variantId`, in first-seen order, with `collectionIds` unioned across duplicates. */
+export function mergeCatalogVariants(
+  variants: readonly CatalogVariant[],
+): readonly CatalogVariant[] {
+  const merged = new Map<string, CatalogVariant>();
+  for (const variant of variants) {
+    const existing = merged.get(variant.variantId);
+    if (!existing) {
+      merged.set(variant.variantId, variant);
+    } else {
+      const manualOrder = existing.manualOrder ?? variant.manualOrder;
+      const bestsellerRank = existing.bestsellerRank ?? variant.bestsellerRank;
+      const collectionIds =
+        variant.collectionIds === undefined
+          ? existing.collectionIds
+          : [...new Set([...(existing.collectionIds ?? []), ...variant.collectionIds])];
+      merged.set(variant.variantId, {
+        ...existing,
+        ...(collectionIds === undefined ? {} : { collectionIds }),
+        ...(manualOrder === undefined ? {} : { manualOrder }),
+        ...(bestsellerRank === undefined ? {} : { bestsellerRank }),
+      });
+    }
+  }
+  return [...merged.values()];
+}
+
+/** A bounded LRU (`Map` insertion order) whose entries expire; `null` values cache a known-missing answer. */
+class TtlCache<V> {
+  readonly #entries = new Map<string, { value: V; expiresAt: number }>();
+  readonly #maxEntries: number;
+
+  constructor(maxEntries: number) {
+    this.#maxEntries = maxEntries;
+  }
+
+  get(key: string, currentMs: number): { hit: true; value: V } | { hit: false } {
+    const entry = this.#entries.get(key);
+    if (!entry) return { hit: false };
+    if (entry.expiresAt <= currentMs) {
+      this.#entries.delete(key);
+      return { hit: false };
+    }
+    this.#entries.delete(key);
+    this.#entries.set(key, entry);
+    return { hit: true, value: entry.value };
+  }
+
+  set(key: string, value: V, expiresAt: number): void {
+    if (this.#entries.has(key)) {
+      this.#entries.delete(key);
+    } else if (this.#entries.size >= this.#maxEntries) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest !== undefined) this.#entries.delete(oldest);
+    }
+    this.#entries.set(key, { value, expiresAt });
+  }
 }
 
 /** The production port: every host call goes through host-kit's adapter, fetch router, and token custody. */
@@ -209,35 +463,13 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
   const catalogTtlMs = Math.max(0, deps.catalogCacheTtlMs ?? 30_000);
   const catalogMaxEntries = Math.max(1, deps.catalogCacheMaxEntries ?? 2048);
   const now = deps.now ?? Date.now;
-  // Bounded LRU cache (`Map` insertion order) keyed by `${tenantId}\0${variantId}`; null caches a known-missing variant.
-  const catalogCache = new Map<string, { value: CatalogVariant | null; expiresAt: number }>();
+  // Keyed by `${tenantId}\0${variantId}`; null caches a known-missing variant.
+  const catalogCache = new TtlCache<CatalogVariant | null>(catalogMaxEntries);
   const catalogInFlight = new Map<string, Promise<Map<string, CatalogVariant | null>>>();
-
-  function cacheGet(
-    key: string,
-    currentMs: number,
-  ): { hit: true; value: CatalogVariant | null } | { hit: false } {
-    const entry = catalogCache.get(key);
-    if (!entry) return { hit: false };
-    if (entry.expiresAt <= currentMs) {
-      catalogCache.delete(key);
-      return { hit: false };
-    }
-    // Refresh LRU recency.
-    catalogCache.delete(key);
-    catalogCache.set(key, entry);
-    return { hit: true, value: entry.value };
-  }
-
-  function cacheSet(key: string, value: CatalogVariant | null, expiresAt: number): void {
-    if (catalogCache.has(key)) {
-      catalogCache.delete(key);
-    } else if (catalogCache.size >= catalogMaxEntries) {
-      const oldest = catalogCache.keys().next().value;
-      if (oldest !== undefined) catalogCache.delete(oldest);
-    }
-    catalogCache.set(key, { value, expiresAt });
-  }
+  // Collection and product expansions are cached per id (never per batch), so cache history cannot change what a
+  // caller gets back or in which order.
+  const listCache = new TtlCache<readonly CatalogVariant[]>(catalogMaxEntries);
+  const listInFlight = new Map<string, Promise<readonly CatalogVariant[]>>();
 
   type Call = Awaited<ReturnType<AdminGraphql>>;
   const call = async (
@@ -256,11 +488,12 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
     return admin(grant.host, grant.shop, token.accessToken, query, variables);
   };
 
-  async function fetchVariantsUncached(
+  async function fetchNodes(
     tenantId: string,
-    ids: readonly string[],
-  ): Promise<Map<string, CatalogVariant | null>> {
-    const res = await call(tenantId, RESOLVE_VARIANTS, { ids: [...ids] });
+    query: string,
+    variables: Record<string, unknown>,
+  ): Promise<{ currency: string; nodes: readonly unknown[] }> {
+    const res = await call(tenantId, query, variables);
     if (typeof res === "string") {
       throw new HostPortError(res);
     }
@@ -273,17 +506,178 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
     if (typeof currency !== "string" || !Array.isArray(nodes)) {
       throw new HostPortError("graphql_error");
     }
+    return { currency, nodes };
+  }
+
+  async function fetchVariantsUncached(
+    tenantId: string,
+    ids: readonly string[],
+  ): Promise<Map<string, CatalogVariant | null>> {
     const resolved = new Map<string, CatalogVariant | null>();
     for (const id of ids) {
       resolved.set(id, null);
     }
-    for (const node of nodes) {
-      const variant = parseVariantNode(node, currency);
-      if (variant) {
-        resolved.set(variant.variantId, variant);
+    const pages = await Promise.all(
+      chunked(ids, VARIANT_IDS_PER_QUERY).map((chunk) =>
+        fetchNodes(tenantId, RESOLVE_VARIANTS, { ids: chunk }),
+      ),
+    );
+    for (const { currency, nodes } of pages) {
+      for (const node of nodes) {
+        const variant = parseVariantNode(node, currency);
+        if (variant) {
+          resolved.set(variant.variantId, variant);
+        }
       }
     }
     return resolved;
+  }
+
+  /** The rest of a product's variants after its first page, bounded by `MAX_VARIANTS_PER_PRODUCT` in total. */
+  async function expandProductVariants(
+    tenantId: string,
+    product: Record<string, unknown>,
+    currency: string,
+    signal: AbortSignal | undefined,
+    extraCollectionId?: string,
+  ): Promise<CatalogVariant[]> {
+    const first = productVariantsConnection(product);
+    const records = [...first.nodes];
+    let cursor = first.next;
+    let pages = 0;
+    const seenCursors = new Set<string>();
+    const productId = product["id"];
+    while (
+      cursor !== undefined &&
+      records.length < MAX_VARIANTS_PER_PRODUCT &&
+      typeof productId === "string" &&
+      pages < MAX_VARIANT_FOLLOWUP_PAGES &&
+      !seenCursors.has(cursor)
+    ) {
+      if (signal?.aborted) throw new HostPortError("aborted");
+      seenCursors.add(cursor);
+      pages += 1;
+      const res = await call(tenantId, RESOLVE_MORE_PRODUCT_VARIANTS, { id: productId, cursor });
+      if (typeof res === "string") throw new HostPortError(res);
+      if (!res.ok) throw new HostPortError(adminFailure(res.error));
+      const page = productVariantsConnection(asRecord(asRecord(res.value.data)?.["node"]));
+      if (page.nodes.length === 0) break;
+      records.push(...page.nodes);
+      cursor = page.next;
+    }
+    return parseVariantRecords(
+      records.slice(0, MAX_VARIANTS_PER_PRODUCT),
+      product,
+      currency,
+      extraCollectionId,
+    );
+  }
+
+  /** Follow-up product pages of one collection, each query bounded at `PRODUCTS_PER_COLLECTION_PAGE`. */
+  async function collectionVariants(
+    tenantId: string,
+    collectionId: string,
+    firstProducts: Record<string, unknown> | undefined,
+    currency: string,
+    limit: number,
+    signal: AbortSignal | undefined,
+  ): Promise<CatalogVariant[]> {
+    const variants: CatalogVariant[] = [];
+    let connection = firstProducts;
+    let pages = 0;
+    const seenCursors = new Set<string>();
+    for (;;) {
+      const nodes = Array.isArray(connection?.["nodes"]) ? (connection["nodes"] as unknown[]) : [];
+      for (const product of nodes) {
+        const record = asRecord(product);
+        if (!record || variants.length >= limit) continue;
+        variants.push(
+          ...(await expandProductVariants(tenantId, record, currency, signal, collectionId)),
+        );
+      }
+      const pageInfo = asRecord(connection?.["pageInfo"]);
+      const endCursor = pageInfo?.["endCursor"];
+      if (
+        variants.length >= limit ||
+        nodes.length === 0 ||
+        pageInfo?.["hasNextPage"] !== true ||
+        typeof endCursor !== "string" ||
+        seenCursors.has(endCursor) ||
+        pages >= MAX_COLLECTION_PRODUCT_FOLLOWUP_PAGES
+      ) {
+        break;
+      }
+      if (signal?.aborted) throw new HostPortError("aborted");
+      seenCursors.add(endCursor);
+      pages += 1;
+      const res = await call(tenantId, RESOLVE_MORE_COLLECTION_PRODUCTS, {
+        id: collectionId,
+        productLimit: PRODUCTS_PER_COLLECTION_PAGE,
+        cursor: endCursor,
+      });
+      if (typeof res === "string") throw new HostPortError(res);
+      if (!res.ok) throw new HostPortError(adminFailure(res.error));
+      connection = asRecord(asRecord(asRecord(res.value.data)?.["node"])?.["products"]);
+    }
+    return variants;
+  }
+
+  /**
+   * Per-id cached expansion. Only ids the cache and in-flight map cannot answer are fetched (in bounded chunks);
+   * the answer is always assembled in the caller's id order.
+   */
+  async function expandPerId(
+    ids: readonly string[],
+    keyOf: (id: string) => string,
+    chunkSize: number,
+    fetchChunk: (chunk: readonly string[]) => Promise<Map<string, readonly CatalogVariant[]>>,
+    signal: AbortSignal | undefined,
+  ): Promise<readonly (readonly CatalogVariant[])[]> {
+    if (signal?.aborted) {
+      throw new HostPortError("aborted");
+    }
+    const answers = new Map<string, readonly CatalogVariant[]>();
+    const waiting: Promise<void>[] = [];
+    const currentMs = now();
+    const toFetch: string[] = [];
+    for (const id of ids) {
+      if (catalogTtlMs > 0) {
+        const cached = listCache.get(keyOf(id), currentMs);
+        if (cached.hit) {
+          answers.set(id, cached.value);
+          continue;
+        }
+        const inFlight = listInFlight.get(keyOf(id));
+        if (inFlight) {
+          waiting.push(inFlight.then((value) => void answers.set(id, value)));
+          continue;
+        }
+      }
+      toFetch.push(id);
+    }
+    for (const chunk of chunked(toFetch, chunkSize)) {
+      const started = fetchChunk(chunk);
+      for (const id of chunk) {
+        const key = keyOf(id);
+        const forId = started.then((byId) => byId.get(id) ?? []);
+        if (catalogTtlMs > 0) {
+          const stored = forId.then((value) => {
+            listCache.set(key, value, now() + catalogTtlMs);
+            return value;
+          });
+          listInFlight.set(key, stored);
+          const cleanup = (): void => {
+            if (listInFlight.get(key) === stored) listInFlight.delete(key);
+          };
+          stored.then(cleanup, cleanup);
+          waiting.push(stored.then((value) => void answers.set(id, value)));
+        } else {
+          waiting.push(forId.then((value) => void answers.set(id, value)));
+        }
+      }
+    }
+    await abortable(Promise.all(waiting), signal);
+    return ids.map((id) => answers.get(id) ?? []);
   }
 
   return {
@@ -345,7 +739,7 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
       const missing: string[] = [];
       const seenMissing = new Set<string>();
       for (const id of input.variantIds) {
-        const cached = cacheGet(`${input.tenantId}\0${id}`, currentMs);
+        const cached = catalogCache.get(`${input.tenantId}\0${id}`, currentMs);
         if (cached.hit) {
           found.set(id, cached.value);
         } else if (!seenMissing.has(id)) {
@@ -361,7 +755,7 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
           pending = fetchVariantsUncached(input.tenantId, missing).then((resolved) => {
             const expiresAt = now() + catalogTtlMs;
             for (const [id, variant] of resolved) {
-              cacheSet(`${input.tenantId}\0${id}`, variant, expiresAt);
+              catalogCache.set(`${input.tenantId}\0${id}`, variant, expiresAt);
             }
             return resolved;
           });
@@ -388,6 +782,83 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
         if (variant) out.push(variant);
       }
       return out;
+    },
+
+    async resolveCollectionVariants(input) {
+      const collectionIds = boundedIds(input.collectionIds, MAX_COLLECTIONS_PER_CALL);
+      if (collectionIds.length === 0) {
+        return [];
+      }
+      const limit = Math.min(
+        Math.max(1, Math.trunc(input.limitPerCollection ?? DEFAULT_LIMIT_PER_COLLECTION)),
+        DEFAULT_LIMIT_PER_COLLECTION,
+      );
+      const productLimit = Math.min(limit, PRODUCTS_PER_COLLECTION_PAGE);
+      const perCollection = await expandPerId(
+        collectionIds,
+        (id) => `collection\0${input.tenantId}\0${limit}\0${id}`,
+        COLLECTIONS_PER_QUERY,
+        async (chunk) => {
+          const { currency, nodes } = await fetchNodes(
+            input.tenantId,
+            RESOLVE_COLLECTION_VARIANTS,
+            { ids: [...chunk], productLimit },
+          );
+          const byId = new Map<string, readonly CatalogVariant[]>();
+          for (const node of nodes) {
+            const collection = asRecord(node);
+            const collectionId = collection?.["id"];
+            const products = asRecord(collection?.["products"])?.["nodes"];
+            if (typeof collectionId !== "string" || !Array.isArray(products)) continue;
+            const variants = await collectionVariants(
+              input.tenantId,
+              collectionId,
+              asRecord(collection?.["products"]),
+              currency,
+              limit,
+              input.signal,
+            );
+            byId.set(
+              collectionId,
+              variants
+                .slice(0, limit)
+                .map((variant, position) => ({ manualOrder: position, ...variant })),
+            );
+          }
+          return byId;
+        },
+        input.signal,
+      );
+      return mergeCatalogVariants(perCollection.flat());
+    },
+
+    async resolveProductVariants(input) {
+      const productIds = boundedIds(input.productIds, MAX_PRODUCTS_PER_CALL);
+      if (productIds.length === 0) {
+        return [];
+      }
+      const perProduct = await expandPerId(
+        productIds,
+        (id) => `product\0${input.tenantId}\0${id}`,
+        PRODUCTS_PER_QUERY,
+        async (chunk) => {
+          const { currency, nodes } = await fetchNodes(input.tenantId, RESOLVE_PRODUCT_VARIANTS, {
+            ids: [...chunk],
+          });
+          const byId = new Map<string, readonly CatalogVariant[]>();
+          for (const node of nodes) {
+            const record = asRecord(node);
+            if (typeof record?.["id"] !== "string") continue;
+            byId.set(
+              record["id"],
+              await expandProductVariants(input.tenantId, record, currency, input.signal),
+            );
+          }
+          return byId;
+        },
+        input.signal,
+      );
+      return mergeCatalogVariants(perProduct.flat());
     },
 
     async emitAnalyticsEvent(event) {

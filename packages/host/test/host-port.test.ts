@@ -24,6 +24,31 @@ const variantNode = (id: number, price: unknown, title = "Hardcover"): Record<st
   product: { id: `gid://shopify/Product/${id}`, title: "Story" },
 });
 
+const productNode = (n: number, variants: number[], collections: string[]) => ({
+  id: `p${n}`,
+  title: `Product ${n}`,
+  collections: { nodes: collections.map((id) => ({ id })) },
+  variants: { nodes: variants.map((v) => stockedVariant(v)) },
+});
+
+const inventoryNode = (n: number, extra: Record<string, unknown>, collections?: unknown) => ({
+  ...variantNode(n, "10.00"),
+  ...extra,
+  product: {
+    id: `gid://shopify/Product/${n}`,
+    title: "Story",
+    ...(collections === undefined ? {} : { collections }),
+  },
+});
+
+const stockedVariant = (n: number, inventoryQuantity: number | null = n) => ({
+  id: `v${n}`,
+  title: "Default Title",
+  price: "5.00",
+  availableForSale: true,
+  inventoryQuantity,
+});
+
 describe("archway.event.v1 envelope", () => {
   it("builds a versioned, IDs-only event for every Convert event name", () => {
     const occurredAt = new Date("2026-12-16T12:00:00.000Z");
@@ -341,6 +366,157 @@ describe("createHostKitPort (dual-host adapter over @archwayai/host-kit)", () =>
     ]);
   });
 
+  it("reads inventoryQuantity and collection ids, omitting what the host does not report", async () => {
+    const { world, grant } = await installedGrant("shopify");
+    const calls: RecordedCall[] = [];
+    const port = createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      catalogCacheTtlMs: 0,
+      admin: scriptedAdmin(
+        () => ({
+          ok: true,
+          value: {
+            data: {
+              shop: { currencyCode: "USD" },
+              nodes: [
+                inventoryNode(
+                  1,
+                  { inventoryQuantity: 5 },
+                  { nodes: [{ id: "c1" }, { id: "c2" }, { id: "c1" }] },
+                ),
+                inventoryNode(
+                  2,
+                  { inventoryQuantity: 0 },
+                  { edges: [{ node: { id: "c3" } }, { node: {} }] },
+                ),
+                inventoryNode(3, { inventoryQuantity: null }, { nodes: [] }),
+                inventoryNode(4, { inventoryQuantity: 1.5 }),
+                inventoryNode(5, { inventoryQuantity: "7" }),
+              ],
+            },
+          },
+        }),
+        calls,
+      ),
+    });
+    const variants = await port.resolveCatalogVariants({
+      tenantId: TENANT_ID,
+      variantIds: [1, 2, 3, 4, 5].map((n) => `gid://shopify/ProductVariant/${n}`),
+    });
+    expect(calls[0]!.query).toContain("inventoryQuantity");
+    expect(calls[0]!.query).toContain("collections(first: 10)");
+    expect(variants.map((v) => [v.inventoryQuantity, v.collectionIds])).toEqual([
+      [5, ["c1", "c2"]],
+      [0, ["c3"]],
+      [null, []],
+      [undefined, undefined],
+      [undefined, undefined],
+    ]);
+    expect("inventoryQuantity" in variants[3]!).toBe(false);
+  });
+
+  it("expands collections and products into bounded, deduplicated variants", async () => {
+    const { world, grant } = await installedGrant("shopify");
+    const calls: RecordedCall[] = [];
+    const port = createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      catalogCacheTtlMs: 0,
+      admin: scriptedAdmin(
+        (query) => ({
+          ok: true,
+          value: {
+            data: {
+              shop: { currencyCode: "USD" },
+              nodes: query.includes("on Collection")
+                ? [
+                    { id: "colA", products: { nodes: [productNode(1, [1, 2, 3], ["other"])] } },
+                    { id: "colB", products: { nodes: [productNode(1, [1, 2, 3], ["other"])] } },
+                    null,
+                  ]
+                : [productNode(7, [70], ["colA"]), null],
+            },
+          },
+        }),
+        calls,
+      ),
+    });
+
+    const collected = await port.resolveCollectionVariants!({
+      tenantId: TENANT_ID,
+      collectionIds: ["colA", "colB", "colA"],
+      limitPerCollection: 2,
+    });
+    expect(calls[0]!.variables).toEqual({ ids: ["colA", "colB"], productLimit: 2 });
+    expect(collected.map((v) => [v.variantId, v.collectionIds])).toEqual([
+      ["v1", ["other", "colA", "colB"]],
+      ["v2", ["other", "colA", "colB"]],
+    ]);
+
+    const products = await port.resolveProductVariants!({
+      tenantId: TENANT_ID,
+      productIds: ["p7", "missing"],
+    });
+    expect(calls[1]!.query).toContain("on Product");
+    expect(products).toEqual([
+      expect.objectContaining({
+        variantId: "v70",
+        productId: "p7",
+        inventoryQuantity: 70,
+        collectionIds: ["colA"],
+      }),
+    ]);
+
+    await expect(
+      port.resolveCollectionVariants!({
+        tenantId: TENANT_ID,
+        collectionIds: Array.from({ length: 30 }, (_, i) => `c${i}`),
+        signal: AbortSignal.abort(),
+      }),
+    ).rejects.toMatchObject({ reason: "aborted" });
+    expect(
+      await port.resolveCollectionVariants!({ tenantId: TENANT_ID, collectionIds: [] }),
+    ).toEqual([]);
+    await port.resolveCollectionVariants!({
+      tenantId: TENANT_ID,
+      collectionIds: Array.from({ length: 30 }, (_, i) => `c${i}`),
+    });
+    // 30 requested collections are bounded to 10 and sent two per query.
+    const tail = calls.slice(2);
+    expect(tail).toHaveLength(5);
+    for (const recorded of tail) {
+      expect((recorded.variables as { ids: string[] }).ids).toHaveLength(2);
+    }
+  });
+
+  it("caches collection and product expansions per tenant until the TTL elapses", async () => {
+    const { world, grant } = await installedGrant("shopify");
+    let clock = 0;
+    const calls: RecordedCall[] = [];
+    const port = createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      catalogCacheTtlMs: 1_000,
+      now: () => clock,
+      admin: scriptedAdmin(
+        () => ({ ok: true, value: { data: { shop: { currencyCode: "USD" }, nodes: [] } } }),
+        calls,
+      ),
+    });
+    const ask = () =>
+      port.resolveProductVariants!({ tenantId: TENANT_ID, productIds: ["p1", "p2"] });
+    await Promise.all([ask(), ask()]);
+    await ask();
+    expect(calls).toHaveLength(1);
+    clock = 1_000;
+    await ask();
+    expect(calls).toHaveLength(2);
+  });
+
   it("confirms order ownership by re-reading the order through the tenant's own grant", async () => {
     const { world, grant } = await installedGrant("shopify");
     const port = createHostKitPort({
@@ -457,9 +633,38 @@ describe("createHostKitPort (dual-host adapter over @archwayai/host-kit)", () =>
       variantIds: [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `gid://shopify/ProductVariant/${n}`),
     });
     expect(variants.map((v) => [v.variantId, v.title, v.priceCents])).toEqual([
+      ["gid://shopify/ProductVariant/5", "Story - Hardcover", 1235],
       ["gid://shopify/ProductVariant/7", "Story", 10],
       ["gid://shopify/ProductVariant/8", "Story - Hardcover", 100000],
     ]);
+  });
+
+  it.each([
+    ["USD", "12.345", 1235],
+    ["JPY", "3500", 3500],
+    ["JPY", "3500.00", 3500],
+    ["KWD", "12.345", 12345],
+    ["IDR", "12.50", 1250],
+    ["CLF", "1.0000", 10000],
+  ])("prices %s %s at its ISO-4217 exponent", async (currencyCode, price, expected) => {
+    const { world, grant } = await installedGrant("shopify");
+    const port = createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      admin: scriptedAdmin(
+        () => ({
+          ok: true,
+          value: { data: { shop: { currencyCode }, nodes: [variantNode(1, price)] } },
+        }),
+        [],
+      ),
+    });
+    const variants = await port.resolveCatalogVariants({
+      tenantId: TENANT_ID,
+      variantIds: ["gid://shopify/ProductVariant/1"],
+    });
+    expect(variants.map((v) => v.priceCents)).toEqual([expected]);
   });
 
   it("caches catalog variants per tenant with singleflight coalescing, TTL expiry, and no error caching", async () => {
@@ -550,6 +755,440 @@ describe("createHostKitPort (dual-host adapter over @archwayai/host-kit)", () =>
     });
     await port.emitAnalyticsEvent(event);
     expect(seen).toEqual([event]);
+  });
+});
+
+describe("catalog expansion fidelity and cost bounds", () => {
+  const PRODUCT = "gid://shopify/Product/1";
+  const available = (n: number, availableForSale: boolean) => ({
+    id: `gid://shopify/ProductVariant/${n}`,
+    title: `Size ${n}`,
+    price: "5.00",
+    availableForSale,
+    inventoryQuantity: 1,
+  });
+  const variantsOf = (count: number, onlyAvailable: number, from = 1) =>
+    Array.from({ length: count }, (_, i) => available(from + i, from + i === onlyAvailable));
+
+  interface Seen {
+    query: string;
+    variables: Record<string, unknown>;
+  }
+  async function hostKit(
+    answer: (query: string, variables: Record<string, unknown>) => unknown,
+    seen: Seen[] = [],
+    extra: { catalogCacheTtlMs?: number } = {},
+  ) {
+    const { world, grant } = await installedGrant("shopify");
+    return createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      catalogCacheTtlMs: 0,
+      ...extra,
+      admin: async (_host, _shop, _token, query, variables) => {
+        seen.push({ query, variables: variables ?? {} });
+        return { ok: true, value: { data: answer(query, variables ?? {}) as never } };
+      },
+    });
+  }
+  const eligible = (variants: readonly { variantId: string; available: boolean }[]) =>
+    variants.filter((variant) => variant.available).map((variant) => variant.variantId);
+
+  it("returns an eligible 11th variant from both adapters (no 10-variant truncation)", async () => {
+    const memory = createInMemoryHostPort({
+      catalog: Array.from({ length: 11 }, (_, i) => ({
+        variantId: `m${i + 1}`,
+        productId: "mp",
+        title: `m${i + 1}`,
+        priceCents: 500,
+        currencyCode: "USD",
+        available: i + 1 === 11,
+        collectionIds: ["col"],
+      })),
+    });
+    const kit = await hostKit((query) => ({
+      shop: { currencyCode: "USD" },
+      nodes: query.includes("on Collection")
+        ? [
+            {
+              id: "col",
+              products: {
+                nodes: [{ id: PRODUCT, title: "P", variants: { nodes: variantsOf(11, 11) } }],
+              },
+            },
+          ]
+        : [{ id: PRODUCT, title: "P", variants: { nodes: variantsOf(11, 11) } }],
+    }));
+    const m = await memory.resolveCollectionVariants({
+      tenantId: TENANT_ID,
+      collectionIds: ["col"],
+    });
+    expect(eligible(m)).toEqual(["m11"]);
+    expect(
+      eligible(await memory.resolveProductVariants({ tenantId: TENANT_ID, productIds: ["mp"] })),
+    ).toEqual(["m11"]);
+    const k = await kit.resolveCollectionVariants!({ tenantId: TENANT_ID, collectionIds: ["col"] });
+    expect(eligible(k)).toEqual([`gid://shopify/ProductVariant/11`]);
+    const kp = await kit.resolveProductVariants!({ tenantId: TENANT_ID, productIds: [PRODUCT] });
+    expect(eligible(kp)).toEqual([`gid://shopify/ProductVariant/11`]);
+  });
+
+  it("follows variant pageInfo to a 26th variant, bounded at 100 variants per product", async () => {
+    const seen: Seen[] = [];
+    const kit = await hostKit((query, variables) => {
+      if (query.includes("ConvertResolveMoreProductVariants")) {
+        const cursor = variables["cursor"] as string;
+        return cursor === "c1"
+          ? {
+              node: {
+                variants: {
+                  nodes: variantsOf(50, 26, 26),
+                  pageInfo: { hasNextPage: true, endCursor: "c2" },
+                },
+              },
+            }
+          : {
+              node: {
+                variants: {
+                  nodes: variantsOf(50, 0, 76),
+                  pageInfo: { hasNextPage: true, endCursor: "c3" },
+                },
+              },
+            };
+      }
+      const product = {
+        id: PRODUCT,
+        title: "P",
+        variants: {
+          nodes: variantsOf(25, 0),
+          pageInfo: { hasNextPage: true, endCursor: "c1" },
+        },
+      };
+      return {
+        shop: { currencyCode: "USD" },
+        nodes: query.includes("on Collection")
+          ? [{ id: "col", products: { nodes: [product] } }]
+          : [product],
+      };
+    }, seen);
+    const products = await kit.resolveProductVariants!({
+      tenantId: TENANT_ID,
+      productIds: [PRODUCT],
+    });
+    expect(eligible(products)).toEqual(["gid://shopify/ProductVariant/26"]);
+    expect(products).toHaveLength(100);
+    expect(seen.filter((c) => c.query.includes("MoreProductVariants"))).toHaveLength(2);
+    const collection = await kit.resolveCollectionVariants!({
+      tenantId: TENANT_ID,
+      collectionIds: ["col"],
+      limitPerCollection: 50,
+    });
+    expect(eligible(collection)).toEqual(["gid://shopify/ProductVariant/26"]);
+    expect(collection).toHaveLength(50);
+    const memory = createInMemoryHostPort({
+      catalog: Array.from({ length: 130 }, (_, i) => ({
+        variantId: `m${i + 1}`,
+        productId: "mp",
+        title: "t",
+        priceCents: 1,
+        currencyCode: "USD",
+        available: i + 1 === 26,
+      })),
+    });
+    const m = await memory.resolveProductVariants({ tenantId: TENANT_ID, productIds: ["mp"] });
+    expect(m).toHaveLength(100);
+    expect(eligible(m)).toEqual(["m26"]);
+  });
+
+  it("keys the cache per id and answers in caller order whatever the cache holds", async () => {
+    const ids = Array.from({ length: 21 }, (_, i) => `p${i + 1}`);
+    const colIds = Array.from({ length: 10 }, (_, i) => `c${i + 1}`);
+    const answer = (query: string, variables: Record<string, unknown>) => {
+      const asked = variables["ids"] as string[];
+      return {
+        shop: { currencyCode: "USD" },
+        nodes: query.includes("on Collection")
+          ? asked.map((id) => ({
+              id,
+              products: {
+                nodes: [
+                  {
+                    id: `prod-${id}`,
+                    title: id,
+                    variants: {
+                      nodes: Array.from({ length: 3 }, (_, v) => ({
+                        ...available(1, true),
+                        id: `${id}-v${v}`,
+                      })),
+                    },
+                  },
+                ],
+              },
+            }))
+          : asked.map((id) => ({
+              id,
+              title: id,
+              variants: {
+                nodes: Array.from({ length: 10 }, (_, v) => ({
+                  ...available(1, true),
+                  id: `${id}-v${v}`,
+                })),
+              },
+            })),
+      };
+    };
+    const cold = await hostKit(answer, [], { catalogCacheTtlMs: 0 });
+    const warmed = await hostKit(answer, [], { catalogCacheTtlMs: 60_000 });
+    const reversedProducts = [...ids].reverse().slice(0, 50);
+    const reversedCollections = [...colIds].reverse();
+    await warmed.resolveProductVariants!({ tenantId: TENANT_ID, productIds: ids });
+    await warmed.resolveCollectionVariants!({ tenantId: TENANT_ID, collectionIds: colIds });
+    for (const [warm, coldPort] of [[warmed, cold]] as const) {
+      const w = await warm.resolveProductVariants!({
+        tenantId: TENANT_ID,
+        productIds: reversedProducts,
+      });
+      const c = await coldPort.resolveProductVariants!({
+        tenantId: TENANT_ID,
+        productIds: reversedProducts,
+      });
+      expect(w.map((v) => v.variantId)).toEqual(c.map((v) => v.variantId));
+      expect(w[0]!.productId).toBe("p21");
+      const wc = await warm.resolveCollectionVariants!({
+        tenantId: TENANT_ID,
+        collectionIds: reversedCollections,
+      });
+      const cc = await coldPort.resolveCollectionVariants!({
+        tenantId: TENANT_ID,
+        collectionIds: reversedCollections,
+      });
+      expect(wc.map((v) => v.variantId)).toEqual(cc.map((v) => v.variantId));
+      expect(wc[0]!.variantId).toBe("c10-v0");
+    }
+  });
+
+  it("fetches only cache-missing ids", async () => {
+    const seen: Seen[] = [];
+    const kit = await hostKit(
+      (_query, variables) => ({
+        shop: { currencyCode: "USD" },
+        nodes: (variables["ids"] as string[]).map((id) => ({
+          id,
+          title: id,
+          variants: { nodes: [available(1, true)] },
+        })),
+      }),
+      seen,
+      { catalogCacheTtlMs: 60_000 },
+    );
+    await kit.resolveProductVariants!({ tenantId: TENANT_ID, productIds: ["a", "b"] });
+    await kit.resolveProductVariants!({ tenantId: TENANT_ID, productIds: ["b", "c", "a"] });
+    expect(seen.map((c) => c.variables["ids"])).toEqual([["a", "b"], ["c"]]);
+  });
+
+  it("chunks every query so none exceeds its expansion bound or asks for redundant connections", async () => {
+    const seen: Seen[] = [];
+    const kit = await hostKit(
+      (query, variables) => ({
+        shop: { currencyCode: "USD" },
+        nodes: (variables["ids"] as string[]).map((id) =>
+          query.includes("on Collection") ? { id, products: { nodes: [] } } : null,
+        ),
+      }),
+      seen,
+    );
+    await kit.resolveCatalogVariants({
+      tenantId: TENANT_ID,
+      variantIds: Array.from({ length: 200 }, (_, i) => `v${i}`),
+    });
+    expect(seen).toHaveLength(5);
+    expect(seen.every((c) => (c.variables["ids"] as string[]).length <= 40)).toBe(true);
+    expect(seen[0]!.query).toContain("collections(first: 10)");
+    seen.length = 0;
+    await kit.resolveCollectionVariants!({
+      tenantId: TENANT_ID,
+      collectionIds: Array.from({ length: 25 }, (_, i) => `c${i}`),
+      limitPerCollection: 50,
+    });
+    expect(seen).toHaveLength(5);
+    for (const c of seen) {
+      expect((c.variables["ids"] as string[]).length).toBeLessThanOrEqual(2);
+      expect(c.variables["productLimit"]).toBe(12);
+      expect(c.query).not.toContain("collections(");
+      expect(c.query).toContain("variants(first: 25)");
+    }
+    seen.length = 0;
+    await kit.resolveProductVariants!({
+      tenantId: TENANT_ID,
+      productIds: Array.from({ length: 60 }, (_, i) => `p${i}`),
+    });
+    expect(seen).toHaveLength(4);
+    for (const c of seen) {
+      expect((c.variables["ids"] as string[]).length).toBeLessThanOrEqual(15);
+      expect(c.query).not.toContain("collections(");
+    }
+  });
+});
+
+describe("bounded pagination", () => {
+  const vnode = (n: number, availableForSale = true) => ({
+    id: `pv${n}`,
+    title: `Size ${n}`,
+    price: "5.00",
+    availableForSale,
+    inventoryQuantity: 1,
+  });
+  async function kitWith(
+    answer: (query: string, variables: Record<string, unknown>) => unknown,
+    seen: { query: string; variables: Record<string, unknown> }[] = [],
+    onCall?: () => void,
+  ) {
+    const { world, grant } = await installedGrant("shopify");
+    return createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      catalogCacheTtlMs: 0,
+      admin: async (_host, _shop, _token, query, variables) => {
+        seen.push({ query, variables: variables ?? {} });
+        onCall?.();
+        return { ok: true, value: { data: answer(query, variables ?? {}) as never } };
+      },
+    });
+  }
+
+  it("stops after one follow-up when an empty page repeats its cursor", async () => {
+    const seen: { query: string; variables: Record<string, unknown> }[] = [];
+    const port = await kitWith((query) => {
+      if (query.includes("ResolveMoreProductVariants")) {
+        return {
+          node: { variants: { nodes: [], pageInfo: { hasNextPage: true, endCursor: "c" } } },
+        };
+      }
+      return {
+        shop: { currencyCode: "USD" },
+        nodes: [
+          {
+            id: "p1",
+            title: "P",
+            variants: {
+              nodes: [vnode(1)],
+              pageInfo: { hasNextPage: true, endCursor: "c" },
+            },
+          },
+        ],
+      };
+    }, seen);
+    const out = await port.resolveProductVariants!({ tenantId: TENANT_ID, productIds: ["p1"] });
+    expect(out.map((v) => v.variantId)).toEqual(["pv1"]);
+    expect(seen.filter((c) => c.query.includes("ResolveMoreProductVariants"))).toHaveLength(1);
+  });
+
+  it("makes no follow-up request once the signal aborts", async () => {
+    const controller = new AbortController();
+    const seen: { query: string; variables: Record<string, unknown> }[] = [];
+    const port = await kitWith(
+      () => ({
+        shop: { currencyCode: "USD" },
+        nodes: [
+          {
+            id: "p1",
+            title: "P",
+            variants: { nodes: [vnode(1)], pageInfo: { hasNextPage: true, endCursor: "c1" } },
+          },
+        ],
+      }),
+      seen,
+      () => controller.abort(),
+    );
+    await expect(
+      port.resolveProductVariants!({
+        tenantId: TENANT_ID,
+        productIds: ["p1"],
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ reason: "aborted" });
+    expect(seen).toHaveLength(1);
+  });
+
+  it("finds an eligible variant on a second page of collection products, in both adapters", async () => {
+    const products = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => ({
+        id: `cp${from + i}`,
+        title: `P${from + i}`,
+        variants: { nodes: [vnode(from + i, from + i === 13)] },
+      }));
+    const seen: { query: string; variables: Record<string, unknown> }[] = [];
+    const kit = await kitWith(
+      (query) =>
+        query.includes("ResolveMoreCollectionProducts")
+          ? {
+              node: {
+                products: {
+                  nodes: products(13, 13),
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            }
+          : {
+              shop: { currencyCode: "USD" },
+              nodes: [
+                {
+                  id: "col",
+                  products: {
+                    nodes: products(1, 12),
+                    pageInfo: { hasNextPage: true, endCursor: "next" },
+                  },
+                },
+              ],
+            },
+      seen,
+    );
+    const fromKit = await kit.resolveCollectionVariants!({
+      tenantId: TENANT_ID,
+      collectionIds: ["col"],
+    });
+    expect(fromKit.filter((v) => v.available).map((v) => v.variantId)).toEqual(["pv13"]);
+    expect(seen.every((c) => (c.variables["productLimit"] ?? 12) === 12)).toBe(true);
+
+    const memory = createInMemoryHostPort({
+      catalog: Array.from({ length: 13 }, (_, i) => ({
+        variantId: `pv${i + 1}`,
+        productId: `cp${i + 1}`,
+        title: `P${i + 1}`,
+        priceCents: 500,
+        currencyCode: "USD",
+        available: i + 1 === 13,
+        collectionIds: ["col"],
+      })),
+    });
+    const fromMemory = await memory.resolveCollectionVariants({
+      tenantId: TENANT_ID,
+      collectionIds: ["col"],
+    });
+    expect(fromMemory.filter((v) => v.available).map((v) => v.variantId)).toEqual(["pv13"]);
+  });
+
+  it("parses host-supplied manualOrder and bestsellerRank and merges them without discarding", async () => {
+    const port = await kitWith(() => ({
+      shop: { currencyCode: "USD" },
+      nodes: [
+        {
+          id: "p1",
+          title: "P",
+          variants: {
+            nodes: [
+              { ...vnode(1), manualOrder: 7, bestsellerRank: 2 },
+              { ...vnode(2), manualOrder: -1 },
+            ],
+          },
+        },
+      ],
+    }));
+    const out = await port.resolveProductVariants!({ tenantId: TENANT_ID, productIds: ["p1"] });
+    expect(out[0]).toMatchObject({ manualOrder: 7, bestsellerRank: 2 });
+    expect(out[1]?.manualOrder).toBeUndefined();
   });
 });
 

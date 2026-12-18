@@ -1,4 +1,4 @@
-import { loadConvertKernelWasm } from "@archwayai/convert-rules-engine";
+import { getSharedConvertKernelWasm } from "@archwayai/convert-rules-engine";
 import { promotionPlan } from "./experiment-planning.ts";
 import type pg from "pg";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
@@ -141,10 +141,9 @@ export async function readCurrentStateInTx(
     `select host, deployment, shop_domain, api_version, scopes,
             secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id
      from convert.host_connections
-     where tenant_id = $1 and status = 'active'
-     order by created_at asc
+     where tenant_id = $1 and host = $2 and deployment = $3
      limit 1`,
-    [tenantId],
+    [tenantId, tenant.host, tenant.deployment],
   );
 
   const hostRow = hostRes.rows[0];
@@ -386,6 +385,24 @@ export async function exportProfile(
   );
 }
 
+/** The tenant's host, deployment, shop and client are fixed at provisioning; a profile may only restate them. */
+function hostBindingErrors(tenant: TenantRow, desired: ConvertProfile): string[] {
+  const errors: string[] = [];
+  if (desired.host.adapter !== tenant.host) {
+    errors.push("host.adapter cannot be changed after tenant provisioning");
+  }
+  if (desired.host.deployment !== tenant.deployment) {
+    errors.push("host.deployment cannot be changed after tenant provisioning");
+  }
+  if (tenant.shop_id !== null && (desired.host.shopId ?? null) !== tenant.shop_id) {
+    errors.push("host.shopId cannot be changed after tenant provisioning");
+  }
+  if (tenant.client_id !== null && (desired.host.clientId ?? null) !== tenant.client_id) {
+    errors.push("host.clientId cannot be changed after tenant provisioning");
+  }
+  return errors;
+}
+
 export async function planProfile(
   pool: pg.Pool,
   tenantId: string,
@@ -397,7 +414,17 @@ export async function planProfile(
     tenantId,
     async (client) => {
       const { tenant, profile, digest } = await readCurrentStateInTx(client, tenantId, false);
-      const plan = planProfileDiff(profile, desiredInput);
+      const diff = planProfileDiff(profile, desiredInput);
+      const parsed = parseConvertProfile(desiredInput);
+      const bindingErrors = parsed.ok ? hostBindingErrors(tenant, parsed.value) : [];
+      const plan =
+        bindingErrors.length === 0
+          ? diff
+          : {
+              ...diff,
+              valid: false,
+              validationErrors: [...diff.validationErrors, ...bindingErrors],
+            };
       return {
         tenantId: tenant.tenant_id,
         currentVersion: tenant.config_version,
@@ -435,7 +462,6 @@ async function reconcileTenantProfileInTx(
        secret_slot_ref = excluded.secret_slot_ref,
        webhook_secret_slot_ref = excluded.webhook_secret_slot_ref,
        checkout_block_provider_id = excluded.checkout_block_provider_id,
-       status = 'active',
        updated_at = now()`,
     [
       tenantId,
@@ -708,6 +734,8 @@ export async function applyProfile(
         digest: currentDigest,
       } = await readCurrentStateInTx(client, tenantId, !dryRun);
 
+      const bindingErrors = hostBindingErrors(tenant, canonicalDesired);
+      if (bindingErrors.length > 0) throw new ConfigValidationError(bindingErrors);
       checkPreconditions(tenant, currentDigest, options);
       const plan = planProfileDiff(currentProfile, canonicalDesired);
 
@@ -784,18 +812,14 @@ async function commitProfile(
   const nextVersion = tenant.config_version + 1;
   await client.query(
     `update convert.tenants
-         set host = $2,
-             deployment = $3,
-             shop_id = $4,
-             client_id = $5,
-             config_version = $6,
-             config_digest = $7,
+         set shop_id = coalesce(shop_id, $2),
+             client_id = coalesce(client_id, $3),
+             config_version = $4,
+             config_digest = $5,
              updated_at = now()
          where tenant_id = $1`,
     [
       tenantId,
-      canonicalDesired.host.adapter,
-      canonicalDesired.host.deployment,
       canonicalDesired.host.shopId ?? null,
       canonicalDesired.host.clientId ?? null,
       nextVersion,
@@ -824,6 +848,10 @@ export interface PromoteExperimentWinnerOptions extends Preconditions, ServiceTx
   readonly actor: string;
   readonly experimentKey: string;
   readonly winnerVariantKey: string;
+  /** Bypasses guardrails and SRM, and allows concluding on the control variant. Recorded in the audit summary. */
+  readonly force?: boolean | undefined;
+  /** Lets a caller that already authenticates the operator omit `expectedVersion` and `expectedDigest`. */
+  readonly allowUncheckedPrecondition?: boolean | undefined;
 }
 
 export class ExperimentNotFoundError extends Error {
@@ -833,8 +861,39 @@ export class ExperimentNotFoundError extends Error {
   }
 }
 
-type Treatment = NonNullable<Awaited<ReturnType<typeof promotionPlan>>>["treatments"][number];
+/** Only running or paused experiments can be promoted. */
+export class InactiveExperimentError extends ConfigValidationError {
+  constructor() {
+    super(["Only running or paused experiments can be promoted"]);
+    this.name = "InactiveExperimentError";
+  }
+}
+
+/** The experiment already concluded with a different winner. */
+export class ExperimentConcludedError extends ConfigConflictError {
+  constructor(params: ConstructorParameters<typeof ConfigConflictError>[0]) {
+    super(params);
+    this.name = "ExperimentConcludedError";
+  }
+}
+
+type PromotionPlan = NonNullable<Awaited<ReturnType<typeof promotionPlan>>>;
+type Treatment = PromotionPlan["treatments"][number];
+
+/** `unknown`: the key names no variant of the experiment. `control`: a control variant without `force`. */
+export class InvalidWinnerError extends ConfigValidationError {
+  readonly reason: "unknown" | "control";
+  readonly winnerVariantKey: string;
+  constructor(reason: "unknown" | "control", winnerVariantKey: string) {
+    super(["winnerVariantKey must identify a non-holdout active treatment variant"]);
+    this.name = "InvalidWinnerError";
+    this.reason = reason;
+    this.winnerVariantKey = winnerVariantKey;
+  }
+}
+
 export class PromotionGuardrailError extends Error {
+  readonly treatment: Treatment;
   readonly guardrailReasons: readonly string[];
   readonly srmWarning: boolean;
   readonly srmPValue: number | null;
@@ -842,6 +901,7 @@ export class PromotionGuardrailError extends Error {
   constructor(treatment: Treatment) {
     super("Experiment promotion guardrails not met");
     this.name = "PromotionGuardrailError";
+    this.treatment = treatment;
     this.guardrailReasons = treatment.guardrailReasons;
     this.srmWarning = treatment.srmWarning;
     this.srmPValue = treatment.srmPValue;
@@ -849,6 +909,7 @@ export class PromotionGuardrailError extends Error {
   }
 }
 
+/** The single promotion path for the CLI, MCP and HTTP API. */
 export async function promoteExperimentWinner(
   pool: pg.Pool,
   tenantId: string,
@@ -856,10 +917,15 @@ export async function promoteExperimentWinner(
 ) {
   const actor = validateActor(options.actor);
   const { experimentKey, winnerVariantKey } = options;
-  if (options.expectedVersion === undefined && options.expectedDigest === undefined) {
+  const force = options.force ?? false;
+  if (
+    !options.allowUncheckedPrecondition &&
+    options.expectedVersion === undefined &&
+    options.expectedDigest === undefined
+  ) {
     throw new ConfigValidationError(["Promotion requires expectedVersion or expectedDigest"]);
   }
-  const kernel = await loadConvertKernelWasm(undefined, "wasm");
+  const kernel = await getSharedConvertKernelWasm();
   return withTenantTransaction(
     pool,
     tenantId,
@@ -871,7 +937,7 @@ export async function promoteExperimentWinner(
       const result = { tenantId: tenant.tenant_id, experimentKey, winnerVariantKey };
       if (experiment.status === "concluded") {
         if (experiment.winnerVariantKey !== winnerVariantKey)
-          throw new ConfigConflictError({
+          throw new ExperimentConcludedError({
             message: "Experiment already concluded with a different winner",
             actualVersion: tenant.config_version,
             actualDigest: digest,
@@ -881,30 +947,54 @@ export async function promoteExperimentWinner(
         return { ...result, promoted: false, noOp: true, version: tenant.config_version, digest };
       }
       if (experiment.status !== "running" && experiment.status !== "paused")
-        throw new ConfigValidationError(["Only running or paused experiments can be promoted"]);
-      const winnerVariant = experiment.variants.find((v) => v.variantKey === winnerVariantKey);
-      if (!winnerVariant || winnerVariant.weight <= 0 || winnerVariant.isHoldout)
-        throw new ConfigValidationError([
-          "winnerVariantKey must identify a non-holdout active treatment variant",
-        ]);
+        throw new InactiveExperimentError();
       const plan = await promotionPlan(client, kernel, tenant.tenant_id, experimentKey);
       if (!plan) throw new ExperimentNotFoundError();
-      const treatment = plan.treatments.find((t) => t.treatmentVariantKey === winnerVariantKey);
-      if (!treatment)
-        throw new ConfigValidationError(["winnerVariantKey must identify a treatment"]);
-      if (!treatment.guardrailsPassed || treatment.srmWarning)
+      const winnerVariant = experiment.variants.find((v) => v.variantKey === winnerVariantKey);
+      if (!winnerVariant) throw new InvalidWinnerError("unknown", winnerVariantKey);
+      // Control is a property of the winning variant itself, never inferred from the treatment list.
+      const isControl = winnerVariant.isHoldout === true;
+      if (isControl && !force) throw new InvalidWinnerError("control", winnerVariantKey);
+      const treatment = isControl
+        ? undefined
+        : plan.treatments.find((t) => t.treatmentVariantKey === winnerVariantKey);
+      if (!isControl && !treatment) throw new InvalidWinnerError("unknown", winnerVariantKey);
+      if (!force && treatment && (!treatment.guardrailsPassed || treatment.srmWarning)) {
         throw new PromotionGuardrailError(treatment);
-      const desired = canonicalizeProfile({
-        ...profile,
-        experiments: profile.experiments.map((e) =>
-          e === experiment ? { ...e, status: "concluded", winnerVariantKey } : e,
-        ),
-      });
-      const diff = planProfileDiff(profile, desired);
-      if (!diff.valid) throw new ConfigValidationError(diff.validationErrors);
-      const nextDigest = computeProfileDigest(desired);
-      const version = await commitProfile(client, tenant, desired, nextDigest, actor, diff);
-      return { ...result, promoted: true, noOp: false, version, digest: nextDigest };
+      }
+      await client.query(
+        `update convert.experiments
+         set status = 'concluded', winner_variant_key = $3, ended_at = now(), updated_at = now()
+         where tenant_id = $1 and key = $2`,
+        [tenantId, experimentKey, winnerVariantKey],
+      );
+      const after = await readCurrentStateInTx(client, tenantId, false);
+      const version = tenant.config_version + 1;
+      await client.query(
+        "update convert.tenants set config_version = $2, config_digest = $3, updated_at = now() where tenant_id = $1",
+        [tenantId, version, after.digest],
+      );
+      await client.query(
+        `insert into convert.config_audit_log
+           (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
+         values ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [
+          tenantId,
+          tenant.config_version,
+          version,
+          after.digest,
+          actor,
+          JSON.stringify({
+            action: "promote_winner",
+            experimentKey,
+            winnerVariantKey,
+            force,
+            days: plan.days,
+            ...(treatment ?? { controlVariantKey: winnerVariantKey }),
+          }),
+        ],
+      );
+      return { ...result, promoted: true, noOp: false, version, digest: after.digest };
     },
     options.switchRole === undefined ? {} : { switchRole: options.switchRole },
   );

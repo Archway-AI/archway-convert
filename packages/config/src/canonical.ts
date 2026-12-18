@@ -84,8 +84,21 @@ export function canonicalizeProfile(profile: ConvertProfile): ConvertProfile {
           ...(targetProductIds?.length
             ? { targetProductIds: [...new Set(targetProductIds)].toSorted(compareCodeUnits) }
             : {}),
-          ...(followUpQuestions?.length ? { followUpQuestions } : {}),
-          ...(excludeOrderTags?.length ? { excludeOrderTags } : {}),
+          ...(followUpQuestions?.length
+            ? {
+                followUpQuestions: followUpQuestions
+                  .filter(
+                    (q, i) =>
+                      followUpQuestions.findIndex(
+                        (o) => o.parentOptionKey === q.parentOptionKey,
+                      ) === i,
+                  )
+                  .toSorted((a, b) => compareCodeUnits(a.parentOptionKey, b.parentOptionKey)),
+              }
+            : {}),
+          ...(excludeOrderTags?.length
+            ? { excludeOrderTags: [...new Set(excludeOrderTags)].toSorted(compareCodeUnits) }
+            : {}),
         }),
       )
       .toSorted((a, b) => compareCodeUnits(a.key, b.key)),

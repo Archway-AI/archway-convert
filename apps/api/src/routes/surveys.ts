@@ -1,4 +1,5 @@
 import {
+  sanitizeSurveyFreeText,
   scanForSecretsOrPii,
   SurveyIncentiveSchema,
   type ProfileSurvey,
@@ -19,11 +20,14 @@ import {
   type SurveySubmitRequest,
 } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
+import type { ApiDeps } from "../app.ts";
 import type { SignedEnv } from "../signature.ts";
 
 export interface SurveyDeps {
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
+  readonly checkTenantRateLimit?: ApiDeps["checkTenantRateLimit"];
+  readonly telemetry?: ApiDeps["telemetry"];
 }
 
 export const OTHER_OPTION_KEY = "other";
@@ -155,31 +159,7 @@ type Claim =
       readonly otherProvided?: boolean | undefined;
     };
 
-// A phone number or card number is 7 to 19 digits, possibly split by spaces, dots, dashes, or parentheses.
-const DIGIT_RUN_RE = /\+?\(?\d[\d\s().-]*\d/g;
-const MIN_PII_DIGITS = 7;
-
-function hasPhoneOrCardNumber(text: string): boolean {
-  for (const run of text.match(DIGIT_RUN_RE) ?? []) {
-    if (run.replace(/\D/g, "").length >= MIN_PII_DIGITS) {
-      return true;
-    }
-  }
-  return false;
-}
-
-const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
-const hasUnsafeFreeText = (value: string) => CONTROL_CHARS_RE.test(value.replace(/[\r\n\t]/g, ""));
-
-/** Free text is the customer's own words: keep it unless it carries unsafe controls, an email, phone, card number, or secret. */
-function sanitizeOtherText(text: string | undefined): string | null {
-  if (text === undefined) return null;
-  return !hasUnsafeFreeText(text) &&
-    scanForSecretsOrPii(text).length === 0 &&
-    !hasPhoneOrCardNumber(text)
-    ? text
-    : null;
-}
+const sanitizeOtherText = sanitizeSurveyFreeText;
 
 function matchingFollowUp(
   questions: readonly FollowUp[] | null | undefined,
@@ -229,6 +209,7 @@ async function resubmission(
         )
       : undefined;
   if (
+    !stored.same_survey ||
     stored.metafield_status !== "failed" ||
     !stored.metafield_namespace ||
     !stored.metafield_key
@@ -392,9 +373,9 @@ async function recordOutcome(
   req: SurveySubmitRequest,
   outcome: MetafieldWriteOutcome,
   claimedAt: string | null,
-): Promise<void> {
-  await withTenantTransaction(deps.pool, req.tenantId, async (client) => {
-    await client.query(
+): Promise<number> {
+  return withTenantTransaction(deps.pool, req.tenantId, async (client) => {
+    const res = await client.query(
       `update convert.survey_responses set
          metafield_status = $4,
          metafield_claimed_at = null,
@@ -411,6 +392,32 @@ async function recordOutcome(
         claimedAt,
       ],
     );
+    return res.rowCount ?? 0;
+  });
+}
+
+/**
+ * Persists a delivery outcome with one retry; a persistent failure is counted (no PII) instead of swallowed.
+ * `persist` resolves to the updated row count: zero means another worker superseded or cleared the lease.
+ */
+async function persistOutcome(deps: SurveyDeps, persist: () => Promise<number>): Promise<void> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const rows = await persist();
+      if (rows === 0) {
+        deps.telemetry?.recordFailOpen({
+          component: "host_port",
+          reason: "survey_outcome_lease_lost",
+        });
+      }
+      return;
+    } catch {
+      // Retried once, then reported below.
+    }
+  }
+  deps.telemetry?.recordFailOpen({
+    component: "host_port",
+    reason: "survey_outcome_persist_failed",
   });
 }
 
@@ -445,7 +452,11 @@ type ClarificationClaim =
       metafield: MetafieldStatus | "skipped";
       approvalRequestId: string | null;
     }
-  | { kind: "recorded" | "retry"; target: MetafieldTarget | null };
+  | {
+      kind: "recorded" | "retry";
+      target: MetafieldTarget | null;
+      claimedAt: string | null;
+    };
 
 function singleLineMetafieldValue(raw: string | null): string | null {
   if (raw === null) return null;
@@ -469,25 +480,31 @@ async function claimClarification(
       stored.selected_option_key,
       stored.selected_option_keys,
     );
+    const liveSurvey = stored.same_survey === true && stored.question_enabled === true;
     if (stored.follow_up_submitted_at !== null) {
       if (
+        liveSurvey &&
         stored.follow_up_metafield_status === "failed" &&
         question?.metafieldKey &&
         question.metafieldKey !== stored.metafield_key &&
         stored.metafield_namespace
       ) {
         const value = singleLineMetafieldValue(
-          stored.follow_up_option_key ?? stored.follow_up_text,
+          stored.follow_up_option_key ??
+            (stored.follow_up_text === null ? null : sanitizeOtherText(stored.follow_up_text)),
         );
         if (value) {
-          await client.query(
-            `update convert.survey_responses set follow_up_metafield_status = 'pending'
-             where tenant_id = $1 and survey_key = $2 and order_id = $3`,
+          const retry = await client.query<{ claimed_at: string }>(
+            `update convert.survey_responses
+             set follow_up_metafield_status = 'pending', follow_up_metafield_claimed_at = now()
+             where tenant_id = $1 and survey_key = $2 and order_id = $3
+             returning follow_up_metafield_claimed_at::text as claimed_at`,
             [req.tenantId, req.surveyKey, req.orderId],
           );
           return {
             kind: "retry",
             target: { namespace: stored.metafield_namespace, key: question.metafieldKey, value },
+            claimedAt: retry.rows[0]!.claimed_at,
           };
         }
       }
@@ -498,6 +515,7 @@ async function claimClarification(
       };
     }
     if (
+      !liveSurvey ||
       !question ||
       (req.freeText !== undefined && question.allowFreeText === false) ||
       (req.selectedOptionKey !== undefined &&
@@ -514,10 +532,12 @@ async function claimClarification(
       value
         ? { namespace: stored.metafield_namespace, key: question.metafieldKey, value }
         : null;
-    await client.query(
+    const recorded = await client.query<{ claimed_at: string | null }>(
       `update convert.survey_responses set follow_up_option_key=$4,follow_up_text=$5,
-       follow_up_submitted_at=now(), follow_up_metafield_status=$6
-       where tenant_id=$1 and survey_key=$2 and order_id=$3`,
+       follow_up_submitted_at=now(), follow_up_metafield_status=$6,
+       follow_up_metafield_claimed_at = case when $6 = 'pending' then now() end
+       where tenant_id=$1 and survey_key=$2 and order_id=$3
+       returning follow_up_metafield_claimed_at::text as claimed_at`,
       [
         req.tenantId,
         req.surveyKey,
@@ -527,7 +547,7 @@ async function claimClarification(
         target ? "pending" : "skipped",
       ],
     );
-    return { kind: "recorded", target };
+    return { kind: "recorded", target, claimedAt: recorded.rows[0]?.claimed_at ?? null };
   });
 }
 
@@ -549,6 +569,8 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     const parsed = ImpressionSchema.safeParse(body.ok ? body.value : undefined);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     const req = parsed.data;
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", req.tenantId);
+    if (limited) return limited;
     const result = await withTenantTransaction(deps.pool, req.tenantId, async (client) => {
       if (!(await isActive(client, req.tenantId))) return "tenant_inactive";
       return recordImpression(client, req);
@@ -564,6 +586,8 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     const req = parsed.data;
     const { tenantId, orderId, surveyKey } = req;
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", tenantId);
+    if (limited) return limited;
     const claim = await claimClarification(deps, req);
     switch (claim.kind) {
       case "tenant_inactive":
@@ -592,14 +616,23 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
         const outcome = await writeMetafield(deps, req, claim.target);
         const approvalRequestId =
           outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null;
-        await withTenantTransaction(deps.pool, tenantId, async (client) => {
-          await client.query(
-            `update convert.survey_responses
-             set follow_up_metafield_status=$4, follow_up_approval_request_id=$5
-             where tenant_id=$1 and survey_key=$2 and order_id=$3 and follow_up_metafield_status='pending'`,
-            [tenantId, surveyKey, orderId, outcome.status, approvalRequestId],
-          );
-        }).catch(() => undefined);
+        await persistOutcome(deps, () =>
+          withTenantTransaction(deps.pool, tenantId, async (client) => {
+            const res = await client.query(
+              `update convert.survey_responses set
+                 follow_up_metafield_status = $4,
+                 follow_up_approval_request_id = $5,
+                 follow_up_metafield_claimed_at = null,
+                 follow_up_metafield_written_at =
+                   case when $4 = 'written' then now() else follow_up_metafield_written_at end
+               where tenant_id = $1 and survey_key = $2 and order_id = $3
+                 and follow_up_metafield_status = 'pending'
+                 and follow_up_metafield_claimed_at is not distinct from $6::timestamptz`,
+              [tenantId, surveyKey, orderId, outcome.status, approvalRequestId, claim.claimedAt],
+            );
+            return res.rowCount ?? 0;
+          }),
+        );
         return c.json(
           {
             status,
@@ -627,6 +660,8 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
       );
     }
     const req = parsed.data;
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", req.tenantId);
+    if (limited) return limited;
     const claim = await claimSubmission(deps, req);
     switch (claim.kind) {
       case "tenant_inactive":
@@ -654,7 +689,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     }
 
     const outcome = await writeMetafield(deps, req, claim.target);
-    await recordOutcome(deps, req, outcome, claim.claimedAt).catch(() => undefined);
+    await persistOutcome(deps, () => recordOutcome(deps, req, outcome, claim.claimedAt));
 
     if (claim.otherProvided !== undefined) {
       emitSubmitted(deps, req, claim.target.value, claim.otherProvided);

@@ -177,24 +177,75 @@ function socketRemoteAddress(env: unknown): string | undefined {
   return typeof address === "string" ? address : undefined;
 }
 
-function clientAddress(c: Context, trustProxy: boolean): string {
-  if (trustProxy) {
-    const forwarded = c.req.header("x-forwarded-for")?.split(",")[0]?.trim();
-    if (forwarded) return forwarded;
+export const MAX_TRUSTED_PROXY_HOPS = 10;
+
+export interface StorefrontRateLimitKeyOptions {
+  /** Legacy switch: `true` is equivalent to `trustedProxyHops: 1` when `trustedProxyHops` is unset. */
+  readonly trustProxy?: boolean;
+  /**
+   * Number of trusted reverse proxies in front of the app (default 0). The client address is the entry
+   * `hops` positions from the right of `X-Forwarded-For`, because each trusted proxy appends the address it
+   * received the request from; entries to the left of that are client-controlled and never trusted.
+   */
+  readonly trustedProxyHops?: number;
+}
+
+function proxyHops(options: StorefrontRateLimitKeyOptions): number {
+  if (options.trustedProxyHops !== undefined) {
+    return Number.isInteger(options.trustedProxyHops) && options.trustedProxyHops > 0
+      ? options.trustedProxyHops
+      : 0;
+  }
+  return options.trustProxy === true ? 1 : 0;
+}
+
+function clientAddress(c: Context, options: StorefrontRateLimitKeyOptions): string {
+  const hops = proxyHops(options);
+  if (hops > 0) {
+    const forwarded = c.req.header("x-forwarded-for");
+    if (forwarded !== undefined) {
+      const parts = forwarded
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part !== "");
+      const chosen = parts[Math.max(0, parts.length - hops)];
+      if (chosen) return chosen;
+    }
     const real = c.req.header("x-real-ip")?.trim();
-    if (real) return real;
+    if (forwarded === undefined && real) return real;
   }
   return socketRemoteAddress(c.env) ?? "unknown";
 }
 
-export interface StorefrontRateLimitKeyOptions {
-  /** Only honor X-Forwarded-For / X-Real-IP when running behind a trusted reverse proxy. Defaults to false. */
-  readonly trustProxy?: boolean;
+function canonicalClient(c: Context, options: StorefrontRateLimitKeyOptions): string {
+  return clientAddress(c, options).trim().toLowerCase();
 }
 
 /**
- * Default storefront key: `t:<tenant hash>:c:<client hash>`. Ignores spoofable forwarded headers
- * unless `trustProxy: true` is explicitly configured for deployments behind a trusted edge proxy.
+ * Pre-auth key: `c:<client hash>`. Strictly IP-derived. It never reads the unauthenticated `x-tenant-id` /
+ * `x-archway-tenant-id` headers, so an anonymous caller cannot name a victim's bucket or mint new keys by
+ * rotating header values.
+ */
+export function clientRateLimitKey(
+  c: Context,
+  options: StorefrontRateLimitKeyOptions = {},
+): string {
+  return `c:${hashRateLimitPart(canonicalClient(c, options))}`;
+}
+
+/** Post-auth key: `t:<tenant hash>:c:<client hash>`. Only call with a tenant id an authenticator has verified. */
+export function verifiedTenantRateLimitKey(
+  c: Context,
+  tenantId: string,
+  options: StorefrontRateLimitKeyOptions = {},
+): string {
+  return `t:${hashRateLimitPart(tenantId.trim().toLowerCase())}:c:${hashRateLimitPart(canonicalClient(c, options))}`;
+}
+
+/**
+ * @deprecated Derives the tenant part from unauthenticated request headers, which callers can spoof. Use
+ * {@link clientRateLimitKey} before authentication and {@link verifiedTenantRateLimitKey} after it. Retained
+ * for backwards compatibility; `createApp` no longer uses it.
  */
 export function storefrontRateLimitKey(
   c: Context,
@@ -203,10 +254,7 @@ export function storefrontRateLimitKey(
   const tenant = (c.req.header("x-archway-tenant-id") ?? c.req.header("x-tenant-id") ?? "")
     .trim()
     .toLowerCase();
-  const client = clientAddress(c, options.trustProxy === true)
-    .trim()
-    .toLowerCase();
-  return `t:${hashRateLimitPart(tenant)}:c:${hashRateLimitPart(client)}`;
+  return `t:${hashRateLimitPart(tenant)}:c:${hashRateLimitPart(canonicalClient(c, options))}`;
 }
 
 export function createStorefrontRateLimitKey(
@@ -214,6 +262,9 @@ export function createStorefrontRateLimitKey(
 ): (c: Context) => string {
   return (c) => storefrontRateLimitKey(c, options);
 }
+
+/** Pre-auth per-client buckets are this many times the per-verified-tenant budget, so shared NATs are not starved. */
+export const PRE_AUTH_BURST_MULTIPLIER = 10;
 
 export const STOREFRONT_OFFERS_LIMIT: TokenBucketConfig = { capacity: 60, refillPerSecond: 30 };
 export const STOREFRONT_PROMOS_LIMIT: TokenBucketConfig = { capacity: 120, refillPerSecond: 60 };

@@ -122,7 +122,11 @@ export {
 } from "./cache.ts";
 export {
   createRateLimitMiddleware,
+  clientRateLimitKey,
   createStorefrontRateLimitKey,
+  MAX_TRUSTED_PROXY_HOPS,
+  PRE_AUTH_BURST_MULTIPLIER,
+  verifiedTenantRateLimitKey,
   hashRateLimitPart,
   storefrontRateLimitKey,
   STOREFRONT_LEADS_LIMIT,

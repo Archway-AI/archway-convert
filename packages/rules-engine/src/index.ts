@@ -1,4 +1,9 @@
-export { evaluateRuleset, MAX_AST_DEPTH, validateRulesetAst } from "./evaluator.ts";
+export {
+  evaluateRuleset,
+  MAX_AST_DEPTH,
+  metafieldReferenceIds,
+  validateRulesetAst,
+} from "./evaluator.ts";
 export {
   assignExperimentBucket,
   computeBucket,
@@ -55,6 +60,7 @@ export type {
 } from "./types.ts";
 export {
   loadConvertKernelWasm,
+  getSharedConvertKernelWasm,
   evaluateCartTransformWasm,
   computeSampleSizeWasm,
   evaluateRulesetWasm,

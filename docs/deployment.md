@@ -1,25 +1,51 @@
 # Deploy Convert
 
-Build once from the repository root with BuildKit (`docker build -t convert .`). Run two services from that image against the same PostgreSQL 18 database.
+Build from the repository root with BuildKit, one target per service: `docker build --target api -t convert-api .` (the default final stage, so a plain `docker build .` also yields the API) and `docker build --target worker -t convert-worker .`. Both share one runtime layer. Run the two services against the same PostgreSQL 18 database.
 
 - **API** uses the default command, `node apps/api/dist/runtime/serve.js`. Route HTTP traffic to port 4420 behind a TLS proxy.
-- **Worker** overrides the command with `node apps/api/dist/runtime/worker.js`. It needs no inbound port. Each replica claims up to its configured concurrency and recovers expired leases.
+- **Worker** is the `worker` target: its command is `node apps/api/dist/runtime/worker.js` and it sets `HEALTHCHECK NONE`, because the API's `/health` probe would mark it unhealthy. It needs no inbound port. Each replica claims up to its configured concurrency and recovers expired leases.
 
 ## Configuration
 
 Inject settings at runtime through your secret manager. Both processes validate the same environment. Keep credentials out of image layers, command arguments and logs.
 
-| Variable                     | Value                                                                                                    |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`               | PostgreSQL connection URL. Use a role subject to row-level security.                                     |
-| `CONVERT_SUBJECT_HASH_KEY`   | Stable random key of at least 16 bytes. Changing it changes bucketing and hashes.                        |
-| `CONVERT_PROVIDER_SECRET`    | Independent signing secret of at least 16 bytes, shared across tenants.                                  |
-| `HOST`, `PORT`               | Default `127.0.0.1` (`0.0.0.0` in Docker) and `4420`. Port range 0–65535, with 0 for ephemeral binding.  |
-| `PG_POOL_MAX`                | 1–100, default 10 per process. Budget connections across replicas and allow headroom for lease renewals. |
-| `CONVERT_RENDER_TIMEOUT_MS`  | Optional render budget of 1–800 ms.                                                                      |
-| `CONVERT_WORKER_POLL_MS`     | Idle delay of 100–60000 ms, default 1000.                                                                |
-| `CONVERT_WORKER_CONCURRENCY` | 1–32, default 4.                                                                                         |
-| `CONVERT_RUN_MIGRATIONS`     | `true` or `false` (default).                                                                             |
+| Variable                               | Value                                                                                                                          |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `DATABASE_URL`                         | PostgreSQL connection URL. Use a role subject to row-level security.                                                           |
+| `CONVERT_SUBJECT_HASH_KEY`             | Stable random key of at least 16 bytes. Changing it changes bucketing and hashes.                                              |
+| `CONVERT_PROVIDER_SECRET`              | Independent signing secret of at least 16 bytes, shared across tenants (`shared`), or the master for `derived` mode.           |
+| `CONVERT_PROVIDER_KEY_MODE`            | `shared`, `per_tenant` or `derived`. See below.                                                                                |
+| `CONVERT_TENANT_PROVIDER_SECRETS_JSON` | JSON object of tenant UUID to signing secret (at least 16 bytes each). Required for `per_tenant`.                              |
+| `CONVERT_POST_PURCHASE_SIGNING_KEY`    | Dedicated key for post-purchase offers. Without it `/v1/post-purchase/*` returns 503 `post_purchase_not_configured`.           |
+| `HOST`, `PORT`                         | Default `127.0.0.1` (`0.0.0.0` in Docker) and `4420`. Port range 0–65535, with 0 for ephemeral binding.                        |
+| `PG_POOL_MAX`                          | 1–100, default 10 per process. Budget connections across replicas and allow headroom for lease renewals.                       |
+| `CONVERT_RENDER_TIMEOUT_MS`            | Optional render budget of 1–800 ms.                                                                                            |
+| `CONVERT_WORKER_POLL_MS`               | Idle delay of 100–60000 ms, default 1000.                                                                                      |
+| `CONVERT_WORKER_CONCURRENCY`           | 1–32, default 4.                                                                                                               |
+| `CONVERT_TRUSTED_PROXY_HOPS`           | Trusted reverse-proxy hops, integer 0–10, default 0. The rate limiter keys on the rightmost-untrusted `X-Forwarded-For` entry. |
+| `CONVERT_RUN_MIGRATIONS`               | `true` or `false` (default).                                                                                                   |
+
+### Provider signing keys
+
+`CONVERT_PROVIDER_KEY_MODE` selects how `X-Archway-Signature` is verified. The mode defaults to `shared`, or to `per_tenant` when `CONVERT_TENANT_PROVIDER_SECRETS_JSON` is set without `CONVERT_PROVIDER_SECRET`.
+
+- **`shared`** (pilot default). One `CONVERT_PROVIDER_SECRET` verifies every tenant. `CONVERT_TENANT_PROVIDER_SECRETS_JSON` must be unset.
+- **`per_tenant`**. Each request is verified with the secret mapped to its `X-Archway-Tenant-Id`. A tenant missing from the map, or signing with another tenant's key, gets 401.
+- **`derived`**. A tenant's key is `HMAC-SHA256(CONVERT_PROVIDER_SECRET, "archway-convert-provider-v1:" + tenantId)` as 64 hex characters, so only the master is stored. Entries in `CONVERT_TENANT_PROVIDER_SECRETS_JSON` override the derived key for that tenant. Give each tenant its derived key and keep the master private.
+
+Signed requests are also replay-protected: an identical timestamp and signature inside the tolerance window returns 401 `replayed_request`. The guard is per process, so a client must sign each retry afresh.
+
+### Production hardening
+
+With `NODE_ENV=production` (set by the image):
+
+- `CONVERT_SUBJECT_HASH_KEY`, every provider secret, `CONVERT_STOREFRONT_SESSION_SECRET`, `CONVERT_POST_PURCHASE_SIGNING_KEY` and every admin token must be at least 32 bytes.
+- A `DATABASE_URL` host other than `localhost`, `127.0.0.1` or `::1` must carry `sslmode=require`, `verify-ca` or `verify-full`. Set `CONVERT_DATABASE_SSL_OPTIONAL=true` only for a private network that terminates TLS elsewhere.
+- `bootConvertApiServer` refuses to start without an injected `hostPort`. The standalone `serve.js` has none, so set `CONVERT_ALLOW_UNBOUND_HOST=true` only for an API that deliberately has no host grant.
+- Pooled connections carry `statement_timeout` of 30 s and `idle_in_transaction_session_timeout` of 15 s.
+- `GET /v1/metrics` requires an admin with `allowedTenantIds: "all"`.
+- The `api` target defines a `HEALTHCHECK` on `/health`; the `worker` target defines none. On SIGTERM or SIGINT a 10 s grace timer forces exit if draining stalls. Failures log only the error class and code.
+- Migrations record a SHA-256 in `public.convert_schema_migrations`. A change to an applied file fails startup with `MigrationChecksumError`. Databases migrated earlier are pinned on first run.
 
 Choose exactly one admin mode. Each bearer token must be unique, contain no whitespace and have at least 16 bytes.
 
@@ -37,7 +63,7 @@ Standalone processes have no outbound host grant or survey destination. For live
 - Supply an `oauthHandler` to `bootConvertApiServer` to serve `/oauth/start` and `/oauth/callback`. Bind host-specific receivers through `webhooks`. The default has no OAuth handlers. The standalone Commerce order resolver returns 503 for signed privacy and lifecycle topics until a full receiver is bound.
 - The standalone order resolver requires an active tenant and a matching active host connection. The receiver rechecks both when writing the order receipt. Before rollout, backfill any missing connection for a verified active installation using its authoritative host and deployment. Leave disconnected and redacted tenants alone.
 - Keep a durable mapping from the authenticated host tenant key to the Convert tenant ID. New OAuth installs derive a stable UUIDv8 from the verified key, so a fresh consent can recover an interrupted install or failed `onInstalled` update under tenant RLS. For existing random IDs, restore any missing resolver binding from trusted records before retrying. Convert refuses a conflicting key or tenant ID and never searches across tenants. Grant custody must support conditional writes and operate independently of the Convert connection pool. A grant may survive a failed database commit, which requires a fresh consent.
-- Customer privacy requests require handlers for order-linked records. For shop redaction, supply `shopRedactionApproval` to look up an independently confirmed tenant and grant ID. A failed host probe alone cannot authorize a purge. Missing or stale approval leaves shop data intact and requests a retry. Append-only order receipts require separate operator resolution. If an uninstalled tenant still has receipts and lacks a matching disconnected host connection, Convert refuses reactivation and grant replacement. Resolve the retained records before requesting fresh consent. A normal uninstall keeps its disconnected connection, so the shop can reinstall.
+- Customer privacy requests require handlers for order-linked records. For shop redaction, supply `shopRedactionApproval` to look up an independently confirmed tenant and grant ID. A failed host probe alone cannot authorize a purge. Missing or stale approval leaves shop data intact and requests a retry. `shop/redact` deletes order receipts through the audited `convert.redact_tenant_order_receipts` function, which runs only for an uninstalled tenant and records a row in `convert.gdpr_redaction_audit`. The runtime role still cannot delete or update receipts directly. Customer redact and data-request topics are refused unless the host supplies `onCustomerRedact` and `onDataRequest`. A deployment that stores no customer-linked PII can opt in with `createNoPiiPrivacyHandlers()`. A normal uninstall keeps its disconnected connection, so the shop can reinstall.
 - An optional `reconcileFunctions` hook must be tenant-scoped, bounded and idempotent. It must plan only during dry runs and await all host writes for live applies. Convert holds the tenant row lock until completion. A hook failure returns 502 with `function_sync_failed` and rolls back the local apply. Retry with the same expected version and digest. On conflict, re-read current settings first. Host changes may survive a failed transaction. Reconcile the host from its actual state on every attempt. No live function adapter is enabled by default.
 
 ## Rollout and shutdown

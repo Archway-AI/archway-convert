@@ -1,6 +1,8 @@
 import {
   activeWorkspace,
   liveEdges,
+  createActiveTenantCache,
+  type ActiveTenantCache,
   withSnapshotCache,
   type ExperimentRow,
   type SurveyDefinition,
@@ -60,6 +62,8 @@ export interface RenderDeps extends SnapshotDeps {
   readonly subjectHashKey: Secret;
   /** Clamped to [1, 800] ms. */
   readonly renderTimeoutMs?: number | undefined;
+  /** Shared with the app so snapshot invalidation and tenant lifecycle events clear it; defaults to a private one. */
+  readonly activeTenants?: ActiveTenantCache | undefined;
 }
 
 type UpsellBlock = Extract<ProfileBlock, { blockType: "upsell_offer" }>;
@@ -198,7 +202,12 @@ async function loadSnapshot(
     deps.pool,
     req.tenantId,
     async (client) => {
-      const workspace = await activeWorkspace(client, req.tenantId, deps.snapshotCache);
+      const workspace = await activeWorkspace(
+        client,
+        req.tenantId,
+        deps.snapshotCache,
+        deps.telemetry,
+      );
       if (!workspace) return null;
       const blocks = workspace.blocksBySlot[req.slot] ?? [];
       const experimentKeys = new Set(blocks.map(experimentKeyOf));
@@ -447,6 +456,7 @@ async function resolveCatalog(
     if (signal.aborted) {
       throw error;
     }
+    deps.telemetry?.recordFailOpen({ component: "host_port", reason: "catalog_error" });
     return undefined;
   }
 }
@@ -717,9 +727,17 @@ async function renderCheckoutBlocksInternal(
   const deadlineAt = Date.now() + budgetMs;
   const latch = new RenderLatch();
   const controller = new AbortController();
+  // The latch cannot gate telemetry: abort() returns false once a commit has begun, yet that failure is still a fail-open.
+  let failOpenRecorded = false;
+  const recordFailOpenOnce = (reason: "timeout" | "error"): void => {
+    if (failOpenRecorded) return;
+    failOpenRecorded = true;
+    deps.telemetry?.recordFailOpen({ component: "checkout_render", reason });
+  };
   const rendered = await new Promise<Rendered | null>((resolve) => {
     const timer = setTimeout(() => {
       if (latch.abort()) {
+        recordFailOpenOnce("timeout");
         controller.abort();
         resolve(null);
       }
@@ -729,8 +747,9 @@ async function renderCheckoutBlocksInternal(
         clearTimeout(timer);
         resolve(latch.aborted ? null : result);
       },
-      () => {
+      (error: unknown) => {
         clearTimeout(timer);
+        recordFailOpenOnce(error instanceof RenderDeadlineError ? "timeout" : "error");
         resolve(null);
       },
     );
@@ -744,6 +763,8 @@ async function renderCheckoutBlocksInternal(
 
 export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
   const deps = withSnapshotCache(options);
+  const activeTenants =
+    options.activeTenants ?? createActiveTenantCache({ snapshotCache: deps.snapshotCache });
   const app = new Hono<SignedEnv>();
   app.post("/render", async (c) => {
     const body = parseJsonBody(c.var.rawBody);
@@ -792,18 +813,24 @@ export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
         400,
       );
     }
-    const active = await withTenantTransaction(
-      deps.pool,
-      req.tenantId,
-      async (client) => {
-        const res = await client.query<{ status: string }>(
-          "select status from convert.tenants where tenant_id = $1",
-          [req.tenantId],
-        );
-        return res.rows[0]?.status === "active";
-      },
-      { readOnly: true, statementTimeoutMs: 500 },
-    );
+    let active = activeTenants.isKnownActive(req.tenantId);
+    if (!active) {
+      // An invalidation while the read is in flight makes this generation stale, so the result is not cached.
+      const generation = activeTenants.generation(req.tenantId);
+      active = await withTenantTransaction(
+        deps.pool,
+        req.tenantId,
+        async (client) => {
+          const res = await client.query<{ status: string }>(
+            "select status from convert.tenants where tenant_id = $1",
+            [req.tenantId],
+          );
+          return res.rows[0]?.status === "active";
+        },
+        { readOnly: true, statementTimeoutMs: 500 },
+      );
+      if (active) activeTenants.markActive(req.tenantId, generation);
+    }
     if (!active) return c.json({ error: "tenant_inactive" }, 403);
     deps.hostPort.emitAnalyticsEvent(event).catch(() => undefined);
     return c.json({ status: "recorded" }, 200);

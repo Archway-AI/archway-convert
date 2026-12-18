@@ -1134,7 +1134,7 @@ export const LandingPageSchema = z
   .object({
     key: z.string().regex(KEY_SLUG_RE),
     ...BindingFields,
-    slug: z.string().regex(PAGE_SLUG_RE),
+    slug: z.string().max(128).regex(PAGE_SLUG_RE),
     title: z.string().min(1).max(160),
     cmsDocumentRef: z.string().min(1).max(256),
     mdxBlocksRef: z.string().min(1).max(256).optional(),
@@ -1146,8 +1146,8 @@ export const LandingPageSchema = z
           .object({
             ...BindingFields,
             slotKey: z.string().regex(KEY_SLUG_RE),
-            variantId: z.string().min(1),
-            sellingPlanId: z.string().min(1).optional(),
+            variantId: z.string().min(1).max(512),
+            sellingPlanId: z.string().min(1).max(512).optional(),
             badge: z.string().max(60).optional(),
             customAttributes: z.array(LineAttributeSchema).optional(),
           })
@@ -1156,10 +1156,10 @@ export const LandingPageSchema = z
       .default([]),
     targeting: z
       .object({
-        utmSources: z.array(z.string().min(1)).optional(),
-        utmCampaigns: z.array(z.string().min(1)).optional(),
+        utmSources: z.array(z.string().min(1).max(512)).optional(),
+        utmCampaigns: z.array(z.string().min(1).max(512)).optional(),
         countries: z.array(z.string().regex(ISO_COUNTRY_RE)).optional(),
-        customerTags: z.array(z.string().min(1)).optional(),
+        customerTags: z.array(z.string().min(1).max(512)).optional(),
       })
       .strict()
       .default({}),
@@ -1203,43 +1203,260 @@ const SECRET_VALUE_PATTERNS: ReadonlyArray<{ readonly label: string; readonly re
     label: "GitHub token",
     regex: /\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
   },
-  { label: "Provider API key", regex: /\b(?:sk-ant-|sk-proj-|xox[baprs]-)[A-Za-z0-9_-]{16,}\b/ },
-  {
-    label: "JWT credential",
-    regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
-  },
-  {
-    label: "URL-embedded credentials",
-    regex: /\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:[^\s@/]+@[^\s/]+/i,
-  },
   { label: "Authorization header token", regex: /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}\b/i },
   { label: "PEM private key", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
 ];
 
 const PII_VALUE_PATTERNS: ReadonlyArray<{ readonly label: string; readonly regex: RegExp }> = [
-  { label: "email address PII", regex: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/ },
   { label: "US SSN PII", regex: /\b\d{3}-\d{2}-\d{4}\b/ },
 ];
 
-export function scanForSecretsOrPii(value: unknown, path = "$"): string[] {
+const MAX_SCAN_STRING_LENGTH = 8192;
+const MAX_SCAN_DEPTH = 32;
+const MAX_URL_SCHEME_LENGTH = 32;
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isEmailLocalChar(code: number): boolean {
+  // [A-Za-z0-9._%+-]
+  return (
+    isAsciiLetter(code) ||
+    isAsciiDigit(code) ||
+    code === 46 ||
+    code === 95 ||
+    code === 37 ||
+    code === 43 ||
+    code === 45
+  );
+}
+
+function isEmailDomainChar(code: number): boolean {
+  // [A-Za-z0-9.-]
+  return isAsciiLetter(code) || isAsciiDigit(code) || code === 46 || code === 45;
+}
+
+/**
+ * Strictly linear equivalent of `/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/`. Domain runs never contain `@`,
+ * so the run scanned after each `@` is disjoint from every other run: total work is O(n).
+ */
+export function hasEmailPii(text: string): boolean {
+  let at = text.indexOf("@");
+  while (at !== -1) {
+    if (at > 0 && isEmailLocalChar(text.charCodeAt(at - 1))) {
+      let end = at + 1;
+      while (end < text.length && isEmailDomainChar(text.charCodeAt(end))) {
+        end++;
+      }
+      // Need a domain label (>= 1 char) then `.` then >= 2 ASCII letters inside the run.
+      for (let dot = at + 2; dot + 2 < end; dot++) {
+        if (
+          text.charCodeAt(dot) === 46 &&
+          isAsciiLetter(text.charCodeAt(dot + 1)) &&
+          isAsciiLetter(text.charCodeAt(dot + 2))
+        ) {
+          return true;
+        }
+      }
+    }
+    at = text.indexOf("@", at + 1);
+  }
+  return false;
+}
+
+function isWordChar(code: number): boolean {
+  return isAsciiLetter(code) || isAsciiDigit(code) || code === 95;
+}
+
+function isUrlSchemeChar(code: number): boolean {
+  // [A-Za-z0-9+.-]
+  return isAsciiLetter(code) || isAsciiDigit(code) || code === 43 || code === 46 || code === 45;
+}
+
+const WHITESPACE_CHAR = /\s/;
+
+function isScanWhitespace(code: number): boolean {
+  return WHITESPACE_CHAR.test(String.fromCharCode(code));
+}
+
+/** True when a scheme `[A-Za-z][A-Za-z0-9+.-]*` (<= 32 chars) starting at a word boundary ends right before `idx`. */
+function hasSchemeBefore(text: string, idx: number): boolean {
+  const floor = Math.max(0, idx - MAX_URL_SCHEME_LENGTH);
+  let start = idx;
+  while (start > floor && isUrlSchemeChar(text.charCodeAt(start - 1))) {
+    start--;
+  }
+  for (let p = start; p < idx; p++) {
+    if (isAsciiLetter(text.charCodeAt(p)) && (p === 0 || !isWordChar(text.charCodeAt(p - 1)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strictly linear detector for `scheme://user:pass@host`. Each `://` scans back at most 32 chars and forward to the
+ * next `/`, `?`, `#` or whitespace, which is never past the next `://`'s own `/`.
+ */
+export function hasUrlCredentials(text: string): boolean {
+  let pos = text.indexOf("://");
+  while (pos !== -1) {
+    if (hasSchemeBefore(text, pos)) {
+      const authorityStart = pos + 3;
+      let authorityEnd = authorityStart;
+      while (authorityEnd < text.length) {
+        const code = text.charCodeAt(authorityEnd);
+        if (code === 47 || code === 63 || code === 35 || isScanWhitespace(code)) {
+          break;
+        }
+        authorityEnd++;
+      }
+      const authority = text.slice(authorityStart, authorityEnd);
+      const colon = authority.indexOf(":");
+      if (colon > 0 && !authority.slice(0, colon).includes("@")) {
+        const at = authority.indexOf("@", colon + 1);
+        if (at > colon + 1 && at < authority.length - 1) {
+          return true;
+        }
+      }
+    }
+    pos = text.indexOf("://", pos + 3);
+  }
+  return false;
+}
+
+function isBase64UrlChar(code: number): boolean {
+  // [A-Za-z0-9_-]
+  return isWordChar(code) || code === 45;
+}
+
+/** End (exclusive) of the [A-Za-z0-9_-] run starting at `start`. */
+function base64UrlRunEnd(text: string, start: number): number {
+  let end = start;
+  while (end < text.length && isBase64UrlChar(text.charCodeAt(end))) end++;
+  return end;
+}
+
+/**
+ * Largest index e in [start, end) where a regex `\b` can follow a greedy
+ * `[A-Za-z0-9_-]` match ending at e: text[e] is a word char and the next char
+ * (if inside the run) is not. Returns -1 when none exists. O(run length).
+ */
+function lastBoundaryEnd(text: string, start: number, end: number): number {
+  for (let e = end - 1; e >= start; e--) {
+    if (!isWordChar(text.charCodeAt(e))) continue;
+    if (e + 1 === end || !isWordChar(text.charCodeAt(e + 1))) return e;
+  }
+  return -1;
+}
+
+const PROVIDER_KEY_PREFIXES = [
+  "sk-ant-",
+  "sk-proj-",
+  "xoxb-",
+  "xoxa-",
+  "xoxp-",
+  "xoxr-",
+  "xoxs-",
+] as const;
+
+/** Strictly O(n) equivalent of /\b(?:sk-ant-|sk-proj-|xox[baprs]-)[A-Za-z0-9_-]{16,}\b/. */
+export function hasProviderApiKey(text: string): boolean {
+  let i = 0;
+  while (i < text.length) {
+    if (!isBase64UrlChar(text.charCodeAt(i))) {
+      i++;
+      continue;
+    }
+    const end = base64UrlRunEnd(text, i);
+    const lastEnd = lastBoundaryEnd(text, i, end);
+    if (lastEnd >= 0) {
+      for (let j = i; j < end; j++) {
+        // \b before the prefix: run start, or preceded by "-" inside the run.
+        if (j > i && text.charCodeAt(j - 1) !== 45) continue;
+        for (const prefix of PROVIDER_KEY_PREFIXES) {
+          if (text.startsWith(prefix, j) && lastEnd >= j + prefix.length + 15) return true;
+        }
+      }
+    }
+    i = end;
+  }
+  return false;
+}
+
+/** Strictly O(n) equivalent of the JWT regex, anchored on ".eyJ". */
+export function hasJwtCredential(text: string): boolean {
+  let pos = 0;
+  for (;;) {
+    const dot1 = text.indexOf(".eyJ", pos);
+    if (dot1 < 0) return false;
+    pos = dot1 + 4;
+    let headerStart = dot1;
+    while (headerStart > 0 && isBase64UrlChar(text.charCodeAt(headerStart - 1))) headerStart--;
+    // Header: "eyJ" at a word boundary (run start or after "-") with 13+ chars to dot1.
+    let headerOk = false;
+    for (let s = headerStart; s + 13 <= dot1; s++) {
+      if (s > headerStart && text.charCodeAt(s - 1) !== 45) continue;
+      if (text.startsWith("eyJ", s)) {
+        headerOk = true;
+        break;
+      }
+    }
+    if (!headerOk) continue;
+    const dot2 = base64UrlRunEnd(text, dot1 + 1);
+    pos = Math.max(pos, dot2);
+    if (dot2 - (dot1 + 1) < 13 || text.charCodeAt(dot2) !== 46) continue;
+    const sigEnd = base64UrlRunEnd(text, dot2 + 1);
+    if (lastBoundaryEnd(text, dot2 + 1, sigEnd) - (dot2 + 1) >= 9) return true;
+  }
+}
+
+export function scanForSecretsOrPii(value: unknown, path = "$", depth = 0): string[] {
   const issues: string[] = [];
+  if (depth > MAX_SCAN_DEPTH) {
+    issues.push(`${path}: payload nesting exceeds ${MAX_SCAN_DEPTH}-level security scan limit`);
+    return issues;
+  }
   if (typeof value === "string") {
+    if (value.length > MAX_SCAN_STRING_LENGTH) {
+      issues.push(
+        `${path}: string exceeds ${MAX_SCAN_STRING_LENGTH}-character security scan limit`,
+      );
+      return issues;
+    }
     for (const pattern of SECRET_VALUE_PATTERNS) {
       if (pattern.regex.test(value)) {
         issues.push(`${path}: plaintext secret detected (${pattern.label})`);
       }
+    }
+    if (hasProviderApiKey(value)) {
+      issues.push(`${path}: plaintext secret detected (Provider API key)`);
+    }
+    if (hasJwtCredential(value)) {
+      issues.push(`${path}: plaintext secret detected (JWT credential)`);
+    }
+    if (hasUrlCredentials(value)) {
+      issues.push(`${path}: plaintext secret detected (URL-embedded credentials)`);
     }
     for (const pattern of PII_VALUE_PATTERNS) {
       if (pattern.regex.test(value)) {
         issues.push(`${path}: PII detected (${pattern.label})`);
       }
     }
+    if (hasEmailPii(value)) {
+      issues.push(`${path}: PII detected (email address PII)`);
+    }
     return issues;
   }
 
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      issues.push(...scanForSecretsOrPii(value[i], `${path}[${i}]`));
+      issues.push(...scanForSecretsOrPii(value[i], `${path}[${i}]`, depth + 1));
     }
     return issues;
   }
@@ -1266,7 +1483,7 @@ export function scanForSecretsOrPii(value: unknown, path = "$"): string[] {
           `${childPath}: secret-bearing key "${key}" is forbidden in convert-profile.json`,
         );
       }
-      issues.push(...scanForSecretsOrPii(nested, childPath));
+      issues.push(...scanForSecretsOrPii(nested, childPath, depth + 1));
     }
   }
 

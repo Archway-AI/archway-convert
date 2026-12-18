@@ -10,7 +10,9 @@ import {
   hashCartToken,
   normalizeOrderId,
   OrderPayloadError,
+  MAX_COPURCHASE_PRODUCTS,
   parseOrderWebhook,
+  rebuildCopurchaseMatrix,
   recordExposure,
   type OrderCreated,
 } from "../src/index.ts";
@@ -286,9 +288,11 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
         variant_key: string;
         order_id: string | null;
         attributed_revenue_cents: string | null;
+        attributed_currency_code: string | null;
         converted: boolean;
       }>(
-        `select variant_key, order_id, attributed_revenue_cents::text, converted_at is not null as converted
+        `select variant_key, order_id, attributed_revenue_cents::text, attributed_currency_code,
+                converted_at is not null as converted
          from convert.experiment_exposures order by exposed_at, exposure_id`,
       );
       const converted = exposures.rows.filter((r) => r.converted);
@@ -297,12 +301,14 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
           variant_key: "monetize_upsell",
           order_id: "gid://shopify/Order/100",
           attributed_revenue_cents: "9000",
+          attributed_currency_code: "USD",
           converted: true,
         },
         {
           variant_key: "control",
           order_id: "gid://shopify/Order/101",
           attributed_revenue_cents: "4000",
+          attributed_currency_code: "USD",
           converted: true,
         },
       ]);
@@ -504,6 +510,23 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
 });
 
 describe("parseOrderWebhook", () => {
+  it.each([
+    ["JPY", "9007199254740991", 9007199254740991],
+    ["CLF", "1.00005", 10001],
+    ["USD", "1.230000", 123],
+  ])("accepts every amount the shared converter accepts: %s %s", (currency, amount, minor) => {
+    const parsed = parseOrderWebhook(
+      JSON.stringify({
+        id: 7002,
+        subtotal_price: amount,
+        currency,
+        created_at: "2026-12-16T10:00:00Z",
+        line_items: [],
+      }),
+    );
+    expect(parsed).toMatchObject({ subtotalCents: minor, currencyCode: currency });
+  });
+
   it("normalizes a Shopify/Commerce orders/create body into GIDs and integer cents", () => {
     const parsed = parseOrderWebhook(
       JSON.stringify({
@@ -542,7 +565,7 @@ describe("parseOrderWebhook", () => {
     expect(JSON.stringify(parsed)).not.toContain("buyer@example.com");
   });
 
-  it("tolerates non-string note attributes, zero-quantity lines, numeric ids, and 3-decimal subtotals", () => {
+  it("tolerates non-string note attributes, zero-quantity lines, numeric ids, and 3-decimal currencies", () => {
     const parsed = parseOrderWebhook(
       JSON.stringify({
         id: 7001,
@@ -563,7 +586,7 @@ describe("parseOrderWebhook", () => {
     );
     expect(parsed).toMatchObject({
       orderId: "gid://shopify/Order/7001",
-      subtotalCents: 1001,
+      subtotalCents: 10005,
       lines: [
         {
           productId: "gid://shopify/Product/2",
@@ -593,7 +616,7 @@ describe("parseOrderWebhook", () => {
       created_at: "2026-12-16T10:00:00Z",
       line_items: [],
     };
-    for (const subtotal_price of ["999999999999999.99", "1.2345", "-1.00", "1e3"]) {
+    for (const subtotal_price of ["99999999999999999.99", "1.2345678", "-1.00", "1e3"]) {
       expect(
         () => parseOrderWebhook(JSON.stringify({ ...base, subtotal_price })),
         subtotal_price,
@@ -617,6 +640,27 @@ describe("parseOrderWebhook", () => {
         }),
       ),
     ).toThrow(OrderPayloadError);
+  });
+
+  it("scales subtotals by ISO-4217 digits and rounds extra places half up", () => {
+    const parse = (subtotal_price: string, currency: string) =>
+      parseOrderWebhook(
+        JSON.stringify({
+          id: 9,
+          subtotal_price,
+          currency,
+          created_at: "2026-12-16T10:00:00Z",
+          line_items: [],
+        }),
+      ).subtotalCents;
+    expect(parse("12.34", "USD")).toBe(1234);
+    expect(parse("12.345", "USD")).toBe(1235);
+    expect(parse("3500", "JPY")).toBe(3500);
+    expect(parse("3500.00", "JPY")).toBe(3500);
+    expect(parse("12.345", "KWD")).toBe(12345);
+    expect(parse("12.34", "idr")).toBe(1234);
+    expect(parse("1.0000", "CLF")).toBe(10000);
+    expect(() => parse("1.00", "XXX")).toThrow(OrderPayloadError);
   });
 
   it("rejects malformed bodies and ignores malformed experiment attributes", () => {
@@ -941,5 +985,82 @@ describe("parseOrderWebhook namespace derivation", () => {
       }),
     );
     expect(ok.lines).toEqual([]);
+  });
+});
+
+describe("order webhook line-item and co-purchase bounds", () => {
+  const base = {
+    admin_graphql_api_id: "gid://shopify/Order/77",
+    subtotal_price: "1.00",
+    currency: "USD",
+    created_at: "2026-12-16T10:00:00Z",
+  };
+  const lines = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      product_id: i + 1,
+      variant_id: i + 1001,
+      quantity: 1,
+    }));
+
+  it("accepts exactly 250 line items and refuses 251 before processing", () => {
+    expect(
+      parseOrderWebhook(JSON.stringify({ ...base, line_items: lines(250) })).lines,
+    ).toHaveLength(250);
+    expect(() => parseOrderWebhook(JSON.stringify({ ...base, line_items: lines(251) }))).toThrow(
+      OrderPayloadError,
+    );
+  });
+
+  describe("on PostgreSQL 18", () => {
+    let db: TestDb;
+    beforeAll(async () => {
+      db = await createTestDb(4);
+    });
+    afterAll(async () => {
+      await db.drop();
+    });
+
+    it("expands pairs for only the first 50 sorted distinct products, on ingest and rebuild", async () => {
+      const tenantId = (await provisionPilotTenant(db.pool, "2001")).tenantId;
+      const ids = Array.from({ length: 60 }, (_, i) => String(100 + i));
+      // Shuffle so the cap must sort rather than rely on arrival order.
+      const shuffled = [...ids].reverse();
+      const result = await consumeOrderCreated(
+        {
+          pool: db.pool,
+          hostPort: createInMemoryHostPort(),
+          subjectHashKey: SUBJECT_KEY,
+        },
+        tenantId,
+        order({
+          orderId: "gid://shopify/Order/cap1",
+          lines: shuffled.map((id) => ({ productId: P(id), variantId: V(id), quantity: 1 })),
+        }),
+      );
+      expect(result.status).toBe("processed");
+      const expectedSources = ids.slice(0, MAX_COPURCHASE_PRODUCTS).map((id) => P(id));
+      const snapshot = async () =>
+        withTenantTransaction(db.pool, tenantId, async (client) => {
+          const edges = await client.query<{ s: string; t: string }>(
+            `select source_product_id as s, target_product_id as t from convert.copurchase_edges
+             order by 1, 2`,
+          );
+          const counts = await client.query<{ n: string }>(
+            "select count(*)::text as n from convert.copurchase_product_counts",
+          );
+          return { edges: edges.rows, products: Number(counts.rows[0]?.n) };
+        });
+      const ingested = await snapshot();
+      expect(ingested.edges).toHaveLength(50 * 49);
+      expect(new Set(ingested.edges.map((e) => e.s))).toEqual(new Set(expectedSources));
+      expect(new Set(ingested.edges.map((e) => e.t))).toEqual(new Set(expectedSources));
+      // Counts still cover every product the order contained.
+      expect(ingested.products).toBe(60);
+
+      await withTenantTransaction(db.pool, tenantId, (client) =>
+        rebuildCopurchaseMatrix(client, tenantId),
+      );
+      expect(await snapshot()).toEqual(ingested);
+    });
   });
 });

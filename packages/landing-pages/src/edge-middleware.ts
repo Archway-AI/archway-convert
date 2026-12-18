@@ -130,10 +130,25 @@ function exposureFrame(tenantId: string, subjectToken: string, payload: string) 
   return ["landing-exposure-v1", tenantId, subjectToken, payload];
 }
 
+const HANDOFF_CLOCK_SKEW_SECONDS = 60;
+export const DEFAULT_EXPOSURE_HANDOFF_MAX_AGE_SECONDS = 86_400;
+
+export interface VerifyExposureHandoffOptions {
+  /** Handoffs older than this (or dated in the future) are rejected. Defaults to 24 hours. */
+  readonly maxAgeSeconds?: number;
+  /** Epoch milliseconds; defaults to `Date.now()`. */
+  readonly now?: () => number;
+}
+
 export async function verifyExposureHandoff(
   token: string,
   identity: EdgeTenantIdentity & { subjectToken: string },
+  options: VerifyExposureHandoffOptions = {},
 ): Promise<EdgeExposure | null> {
+  const maxAgeSeconds = options.maxAgeSeconds ?? DEFAULT_EXPOSURE_HANDOFF_MAX_AGE_SECONDS;
+  if (!Number.isFinite(maxAgeSeconds) || maxAgeSeconds < 0) {
+    throw new RangeError("maxAgeSeconds must be a finite number >= 0");
+  }
   validateField(identity.tenantSecret);
   validateField(identity.tenantId);
   // Untrusted cookie/subject values return null instead of throwing an uncaught 500.
@@ -152,6 +167,11 @@ export async function verifyExposureHandoff(
     !Number.isSafeInteger(Number(time))
   )
     return null;
+  // Reject a stale or future-dated handoff before spending an HMAC; a small skew allowance covers clock drift.
+  const nowMs = options.now?.() ?? Date.now();
+  if (!Number.isFinite(nowMs)) return null;
+  const ageSeconds = nowMs / 1000 - Number(time);
+  if (ageSeconds > maxAgeSeconds || ageSeconds < -HANDOFF_CLOCK_SKEW_SECONDS) return null;
   const payload = token.slice(0, token.lastIndexOf("~"));
   if (
     !(await hmac(
@@ -174,7 +194,8 @@ function matches(target: EdgeTargeting, url: URL, headers: Headers, countryHeade
     : headers.get("x-vercel-ip-country")?.trim() || headers.get("cf-ipcountry")?.trim();
   if (
     target.countries?.length &&
-    !target.countries.some((code) => code.toUpperCase() === country?.toUpperCase())
+    // An absent or blank caller country never satisfies a configured country list.
+    (!country || !target.countries.some((code) => code.toUpperCase() === country.toUpperCase()))
   )
     return false;
   if (target.devices?.length) {

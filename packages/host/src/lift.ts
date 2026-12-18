@@ -67,28 +67,34 @@ export async function refreshExperimentLift(
   }
   const revenuePerImpression = holdoutImpressions > 0 ? holdoutRevenue / holdoutImpressions : 0;
 
-  for (const row of rows.rows) {
-    const incremental =
-      holdouts.has(row.variant_key) || holdoutImpressions === 0
-        ? 0
-        : Math.round(
-            Number(row.attributed_revenue_cents) - Number(row.impressions) * revenuePerImpression,
-          );
-    await client.query(
-      `update convert.events_rollup_daily set incremental_revenue_cents = $8, updated_at = now()
-       where tenant_id = $1 and rollup_date = $2 and surface = $3 and slot = $4 and block_key = $5
-         and experiment_key = $6 and variant_key = $7 and currency_code = $9`,
-      [
-        tenantId,
-        key.rollupDate,
-        row.surface,
-        row.slot,
-        EXPERIMENT_ROLLUP_BLOCK_KEY,
-        key.experimentKey,
-        row.variant_key,
-        incremental,
-        key.currencyCode,
-      ],
-    );
-  }
+  if (rows.rows.length === 0) return;
+
+  // One batched UPDATE however many surface/slot/variant rows the day has.
+  const incremental = rows.rows.map((row) =>
+    holdouts.has(row.variant_key) || holdoutImpressions === 0
+      ? 0
+      : Math.round(
+          Number(row.attributed_revenue_cents) - Number(row.impressions) * revenuePerImpression,
+        ),
+  );
+  await client.query(
+    `update convert.events_rollup_daily d
+        set incremental_revenue_cents = u.incremental_revenue_cents, updated_at = now()
+       from unnest($2::text[], $3::text[], $4::text[], $5::bigint[])
+         as u(surface, slot, variant_key, incremental_revenue_cents)
+      where d.tenant_id = $1 and d.rollup_date = $6 and d.surface = u.surface and d.slot = u.slot
+        and d.block_key = $7 and d.experiment_key = $8 and d.variant_key = u.variant_key
+        and d.currency_code = $9`,
+    [
+      tenantId,
+      rows.rows.map((row) => row.surface),
+      rows.rows.map((row) => row.slot),
+      rows.rows.map((row) => row.variant_key),
+      incremental,
+      key.rollupDate,
+      EXPERIMENT_ROLLUP_BLOCK_KEY,
+      key.experimentKey,
+      key.currencyCode,
+    ],
+  );
 }

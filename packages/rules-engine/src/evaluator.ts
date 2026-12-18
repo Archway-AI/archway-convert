@@ -7,6 +7,7 @@ import type {
   EvaluationContext,
   EvaluationResult,
   RankedCandidate,
+  Rule,
   RuleAction,
   Ruleset,
   SetOperator,
@@ -771,32 +772,38 @@ function byBestseller(a: CatalogCandidate, b: CatalogCandidate): number {
   );
 }
 
-function* referencedVariants(
+/** The distinct ids a `metafield_references` action reads from the cart's metafields, in encounter order. */
+export function metafieldReferenceIds(
   action: Extract<RuleAction, { type: "metafield_references" }>,
-  context: EvaluationContext,
-): Generator<string> {
-  const { lines } = context.cart;
-  const catalog = context.catalog ?? [];
+  lines: readonly CartLine[],
+): string[] {
   const top = action.source === "highest_value_item" ? highestValueLine(lines) : undefined;
   const refs = new Set<string>();
   for (const line of top ? [top] : lines) {
     for (const field of line.metafields ?? []) {
       if (field.namespace !== action.namespace || field.key !== action.key) continue;
-      for (const id of parseReferences(field.value)) {
-        if (refs.has(id)) continue;
-        refs.add(id);
-        if (action.referenceType === "product") {
-          const items = catalog.filter(
-            (item) => item.productId === id && (action.includeUnavailable || item.available),
-          );
-          for (const item of items.toSorted(byBestseller)) yield item.variantId;
-        } else if (
-          action.includeUnavailable ||
-          catalog.find((item) => item.variantId === id)?.available !== false
-        ) {
-          yield id;
-        }
-      }
+      for (const id of parseReferences(field.value)) refs.add(id);
+    }
+  }
+  return [...refs];
+}
+
+function* referencedVariants(
+  action: Extract<RuleAction, { type: "metafield_references" }>,
+  context: EvaluationContext,
+): Generator<string> {
+  const catalog = context.catalog ?? [];
+  for (const id of metafieldReferenceIds(action, context.cart.lines)) {
+    if (action.referenceType === "product") {
+      const items = catalog.filter(
+        (item) => item.productId === id && (action.includeUnavailable || item.available),
+      );
+      for (const item of items.toSorted(byBestseller)) yield item.variantId;
+    } else if (
+      action.includeUnavailable ||
+      catalog.find((item) => item.variantId === id)?.available !== false
+    ) {
+      yield id;
     }
   }
 }
@@ -1013,13 +1020,57 @@ function executeAction(
 /**
  * Pure, deterministic ruleset evaluator. Never mutates `ruleset` or `context`.
  */
-export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): EvaluationResult {
-  const startMs = performance.now();
+interface RulesetPlan {
+  /** Validated rules in evaluation order. */
+  readonly rules: readonly Rule[];
+}
 
+// Validation and priority sorting depend only on the ruleset, so a deeply immutable one (the tenant snapshot cache
+// freezes every ruleset it serves) is planned once instead of on every render.
+const rulesetPlans = new WeakMap<Ruleset, RulesetPlan>();
+
+/** True only when every reachable object and array is frozen; a frozen graph can never change, so a proof is final. */
+function isDeeplyFrozen(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (value === null || typeof value !== "object") return true;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  if (!Object.isFrozen(value)) return false;
+  for (const child of Array.isArray(value) ? value : Object.values(value)) {
+    if (!isDeeplyFrozen(child, seen)) return false;
+  }
+  return true;
+}
+
+function buildRulesetPlan(ruleset: Ruleset): RulesetPlan {
   const astErrors = validateRulesetAst(ruleset);
   if (astErrors.length > 0) {
     throw new Error(`Invalid ruleset AST (${ruleset.id}): ${astErrors.join("; ")}`);
   }
+  // Deterministic ordering by explicit priority ascending, preserving definition order on tie.
+  const rules = ruleset.rules
+    .map((rule, originalIndex) => ({ rule, originalIndex }))
+    .toSorted((a, b) => {
+      const priorityDiff = (a.rule.priority ?? 0) - (b.rule.priority ?? 0);
+      return priorityDiff !== 0 ? priorityDiff : a.originalIndex - b.originalIndex;
+    })
+    .map(({ rule }) => rule);
+  return { rules };
+}
+
+function rulesetPlan(ruleset: Ruleset): RulesetPlan {
+  // A cache hit is only possible for a graph already proven deeply frozen, so hits skip the recursive check.
+  const cached = rulesetPlans.get(ruleset);
+  if (cached) return cached;
+  if (!isDeeplyFrozen(ruleset)) return buildRulesetPlan(ruleset);
+  const plan = buildRulesetPlan(ruleset);
+  rulesetPlans.set(ruleset, plan);
+  return plan;
+}
+
+export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): EvaluationResult {
+  const startMs = performance.now();
+
+  const plan = rulesetPlan(ruleset);
 
   validateInventory(context.cart.lines, "context.cart.lines");
   validateInventory(context.catalog ?? [], "context.catalog");
@@ -1037,20 +1088,12 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
   const idx = buildIndexedContext(context);
   const maxResults = ruleset.maxResults ?? DEFAULT_MAX_RESULTS;
 
-  // Deterministic ordering by explicit priority ascending, preserving definition order on tie.
-  const orderedRules = ruleset.rules
-    .map((rule, originalIndex) => ({ rule, originalIndex }))
-    .toSorted((a, b) => {
-      const priorityDiff = (a.rule.priority ?? 0) - (b.rule.priority ?? 0);
-      return priorityDiff !== 0 ? priorityDiff : a.originalIndex - b.originalIndex;
-    });
-
   const matchedRuleIds: string[] = [];
   const seenVariants = new Set<string>();
   const candidates: RankedCandidate[] = [];
   let firstCopy: CopyOverride | undefined;
 
-  for (const { rule } of orderedRules) {
+  for (const rule of plan.rules) {
     // A full result set can still be suppressed by a later rule.
     if (candidates.length >= maxResults && rule.action.type !== "no_products") continue;
     const matched =

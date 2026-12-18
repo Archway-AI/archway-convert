@@ -287,6 +287,67 @@ describe("apply forwards the apps/api PUT /v1/config/apply contract", () => {
   });
 });
 
+describe("apply responses are private and upstream reads are bounded", () => {
+  const noStore = "private, no-store";
+
+  it("marks success, upstream failures and local denials private, no-store", async () => {
+    configure();
+    upstream(
+      Response.json({ applied: true, dryRun: false, noOp: false, version: 8, digest }),
+      Response.json({ error: "x" }, { status: 409 }),
+      new TypeError("fetch failed"),
+    );
+    for (const expected of [200, 409, 502]) {
+      const response = await apply(request(draft));
+      expect(response.status).toBe(expected);
+      expect(response.headers.get("cache-control")).toBe(noStore);
+    }
+    const invalid = await apply(request({ nope: true }));
+    expect(invalid.status).toBe(400);
+    expect(invalid.headers.get("cache-control")).toBe(noStore);
+    const unauthenticated = await apply(
+      new Request("https://admin.example.com/api/config/apply", {
+        method: "POST",
+        body: JSON.stringify(draft),
+      }),
+    );
+    expect(unauthenticated.status).toBe(401);
+    expect(unauthenticated.headers.get("cache-control")).toBe(noStore);
+  });
+
+  it("returns 502 for an oversized declared or streamed upstream body, cancelling the read", async () => {
+    configure();
+    const cancelled = vi.fn();
+    const declared = new Response(new ReadableStream<Uint8Array>({ cancel: cancelled }), {
+      status: 200,
+      headers: { "content-length": String(1_048_576 + 1) },
+    });
+    const chunk = new TextEncoder().encode(" ".repeat(64 * 1024));
+    let pulls = 0;
+    const streamedCancel = vi.fn();
+    const oversized = new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls++;
+          controller.enqueue(chunk);
+        },
+        cancel: streamedCancel,
+      }),
+      { status: 200 },
+    );
+    upstream(declared, oversized, new Response("{not json", { status: 200 }));
+    for (let i = 0; i < 3; i++) {
+      const response = await apply(request(draft));
+      expect(response.status).toBe(502);
+      expect(response.headers.get("cache-control")).toBe(noStore);
+      expect(await response.json()).toEqual({ error: "Configuration API is unavailable." });
+    }
+    expect(cancelled).toHaveBeenCalled();
+    expect(streamedCancel).toHaveBeenCalled();
+    expect(pulls).toBeLessThan(40);
+  });
+});
+
 function streamed(path: string, counter: { pulls: number }) {
   const chunk = new TextEncoder().encode("x".repeat(64 * 1024));
   const body = new ReadableStream<Uint8Array>({

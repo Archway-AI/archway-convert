@@ -12,23 +12,46 @@ import {
   type PromoLeadTargetResolver,
   type PromoLeadWebhookTarget,
 } from "../routes/promo-leads.ts";
-import { MIN_SECRET_BYTES } from "../signature.ts";
+import {
+  createTenantProviderSecretResolver,
+  MIN_SECRET_BYTES,
+  type ProviderSecretResolver,
+} from "../signature.ts";
 
-const strongValue = z
-  .string()
-  .refine((value) => Buffer.byteLength(value.trim()) >= MIN_SECRET_BYTES);
+/** Secrets must carry at least 256 bits of key material when NODE_ENV=production. */
+export const MIN_PROD_SECRET_BYTES = 32;
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const TLS_SSL_MODES = new Set(["require", "verify-ca", "verify-full"]);
+
+export type ProviderKeyMode = "shared" | "per_tenant" | "derived";
+
+const strongValue = z.string().refine((value) => isStrongForMode(value, false));
 const secret = strongValue.transform((value) => new Secret(value));
 const uuid = z.string().refine(isValidUuid).toLowerCase();
-const adminEntries = z
-  .array(
-    z.strictObject({
-      token: strongValue.regex(/^\S+$/),
-      actor: z.string().trim().min(1),
-      allowedTenantIds: z.union([z.literal("all"), z.array(uuid).min(1)]),
-    }),
-  )
-  .min(1)
-  .refine((entries) => new Set(entries.map(({ token }) => token)).size === entries.length);
+const isProduction = (env: Record<string, string | undefined>): boolean =>
+  env.NODE_ENV === "production";
+
+/** Trimmed UTF-8 length against the mode's floor, so padding can never satisfy the production minimum. */
+export function isStrongForMode(raw: string, isProd: boolean): boolean {
+  return (
+    Buffer.byteLength(raw.trim(), "utf8") >= (isProd ? MIN_PROD_SECRET_BYTES : MIN_SECRET_BYTES)
+  );
+}
+
+function adminEntriesFor(isProd: boolean) {
+  const strongToken = z.string().refine((value) => isStrongForMode(value, isProd));
+  return z
+    .array(
+      z.strictObject({
+        token: strongToken.regex(/^\S+$/),
+        actor: z.string().trim().min(1),
+        allowedTenantIds: z.union([z.literal("all"), z.array(uuid).min(1)]),
+      }),
+    )
+    .min(1)
+    .refine((entries) => new Set(entries.map(({ token }) => token)).size === entries.length);
+}
 
 const STATIC_ADMIN_KEYS = [
   "CONVERT_ADMIN_TOKEN",
@@ -75,7 +98,7 @@ function parseAdmins(env: Record<string, string | undefined>) {
       },
     ];
   }
-  const result = adminEntries.safeParse(input);
+  const result = adminEntriesFor(isProduction(env)).safeParse(input);
   if (!result.success) {
     throw new Error("Invalid CONVERT_ADMIN_TOKEN and scope or CONVERT_ADMIN_TOKENS_JSON");
   }
@@ -93,14 +116,18 @@ const environment = z.object({
     .regex(/^postgres(?:ql)?:\/\//i)
     .refine((value) => URL.canParse(value) && new URL(value).hostname !== ""),
   CONVERT_SUBJECT_HASH_KEY: secret,
-  CONVERT_PROVIDER_SECRET: secret,
+  CONVERT_PROVIDER_SECRET: secret.optional(),
+  CONVERT_PROVIDER_KEY_MODE: z.enum(["shared", "per_tenant", "derived"]).optional(),
+  CONVERT_DATABASE_SSL_OPTIONAL: z.enum(["true", "false"]).default("false"),
   CONVERT_STOREFRONT_SESSION_SECRET: secret.optional(),
+  CONVERT_POST_PURCHASE_SIGNING_KEY: secret.optional(),
   HOST: z.union([z.hostname(), z.ipv4(), z.ipv6()]).default("127.0.0.1"),
   PORT: integer(0, 65535).default(4420),
   PG_POOL_MAX: integer(1, 100).default(10),
   CONVERT_RENDER_TIMEOUT_MS: integer(1, 800).optional(),
   CONVERT_WORKER_POLL_MS: integer(100, 60000).default(1000),
   CONVERT_WORKER_CONCURRENCY: integer(1, 32).default(4),
+  CONVERT_TRUSTED_PROXY_HOPS: integer(0, 10).default(0),
   CONVERT_RUN_MIGRATIONS: z.enum(["true", "false"]).default("false"),
 });
 
@@ -143,7 +170,9 @@ const leadBindings = z
   )
   .min(1);
 
-function parseLeadTargets(json: string | undefined): PromoLeadTargetResolver | undefined {
+function parseLeadTargets(
+  json: string | undefined,
+): { readonly resolve: PromoLeadTargetResolver; readonly secrets: readonly Secret[] } | undefined {
   if (json === undefined) return undefined;
   const targets = new Map<string, PromoLeadWebhookTarget>();
   try {
@@ -157,7 +186,10 @@ function parseLeadTargets(json: string | undefined): PromoLeadTargetResolver | u
   } catch {
     throw new Error("Invalid CONVERT_LEAD_TARGETS_JSON");
   }
-  return ({ tenantId, slotRef }) => targets.get(tenantId + ":" + slotRef) ?? null;
+  return {
+    resolve: ({ tenantId, slotRef }) => targets.get(tenantId + ":" + slotRef) ?? null,
+    secrets: [...targets.values()].map((target) => target.secret),
+  };
 }
 
 const previousStorefrontSecretsSchema = z.array(secret).min(1).max(8);
@@ -179,6 +211,115 @@ function parsePreviousStorefrontSecrets(
   }
 }
 
+const tenantSecretMap = z.record(uuid, secret);
+
+function parseTenantProviderSecrets(json: string | undefined): [string, Secret][] | undefined {
+  if (json === undefined) return undefined;
+  try {
+    const parsed = tenantSecretMap.parse(JSON.parse(json));
+    const entries = Object.entries(parsed);
+    if (entries.length === 0) throw new Error("empty");
+    return entries;
+  } catch {
+    throw new Error("Invalid CONVERT_TENANT_PROVIDER_SECRETS_JSON");
+  }
+}
+
+interface ProviderKeys {
+  readonly mode: ProviderKeyMode;
+  readonly providerSecret: Secret | undefined;
+  readonly resolveProviderSecret: ProviderSecretResolver | undefined;
+  readonly all: readonly Secret[];
+}
+
+function parseProviderKeys(
+  env: Record<string, string | undefined>,
+  master: Secret | undefined,
+  requested: ProviderKeyMode | undefined,
+): ProviderKeys {
+  const explicit = parseTenantProviderSecrets(env.CONVERT_TENANT_PROVIDER_SECRETS_JSON);
+  const mode: ProviderKeyMode = requested ?? (explicit === undefined ? "shared" : "per_tenant");
+  if (mode === "shared") {
+    if (master === undefined || explicit !== undefined) {
+      throw new Error(
+        "Invalid provider key configuration: shared mode needs only CONVERT_PROVIDER_SECRET",
+      );
+    }
+    return { mode, providerSecret: master, resolveProviderSecret: undefined, all: [master] };
+  }
+  if (mode === "per_tenant") {
+    if (explicit === undefined) {
+      throw new Error(
+        "Invalid provider key configuration: per_tenant mode needs CONVERT_TENANT_PROVIDER_SECRETS_JSON",
+      );
+    }
+    return {
+      mode,
+      providerSecret: undefined,
+      resolveProviderSecret: createTenantProviderSecretResolver({ explicit }),
+      all: explicit.map(([, value]) => value),
+    };
+  }
+  if (master === undefined) {
+    throw new Error(
+      "Invalid provider key configuration: derived mode needs CONVERT_PROVIDER_SECRET",
+    );
+  }
+  return {
+    mode,
+    providerSecret: undefined,
+    resolveProviderSecret: createTenantProviderSecretResolver({
+      explicit,
+      masterSecret: master,
+      deriveFallback: true,
+    }),
+    all: [master, ...(explicit ?? []).map(([, value]) => value)],
+  };
+}
+
+function assertProductionDatabaseUrl(env: Record<string, string | undefined>): void {
+  const url = new URL(env.DATABASE_URL ?? "");
+  const query = new Map<string, string[]>();
+  const sslKeys: string[] = [];
+  for (const [key, value] of url.searchParams) {
+    const lower = key.toLowerCase();
+    if (lower === "sslmode") sslKeys.push(key);
+    query.set(lower, [...(query.get(lower) ?? []), value]);
+  }
+  const modes = query.get("sslmode") ?? [];
+  if (modes.length > 1) throw new Error("Ambiguous sslmode in DATABASE_URL");
+  // pg-connection-string reads `sslmode` and its value case-sensitively, so only the exact lowercase spelling
+  // is guaranteed to enable TLS; any other casing would be silently ignored by the driver.
+  if (modes[0] !== undefined && sslKeys[0] === "sslmode" && TLS_SSL_MODES.has(modes[0])) return;
+  if (env.CONVERT_DATABASE_SSL_OPTIONAL === "true") return;
+  // Without strict TLS the only safe target is a single loopback host; `host`/`hostaddr` query overrides and
+  // comma-separated multi-host lists can redirect the connection past the hostname checked here.
+  const overridden = query.has("host") || query.has("hostaddr");
+  if (overridden || !LOOPBACK_HOSTS.has(url.hostname.toLowerCase())) {
+    throw new Error(
+      "Invalid runtime configuration: DATABASE_URL requires sslmode=require|verify-ca|verify-full in production",
+    );
+  }
+}
+
+function assertProductionHardening(
+  env: Record<string, string | undefined>,
+  secrets: Record<string, readonly (Secret | undefined)[]>,
+): void {
+  if (!isProduction(env)) return;
+  const weak = Object.entries(secrets)
+    .filter(([, values]) =>
+      values.some((value) => value !== undefined && !isStrongForMode(value.reveal(), true)),
+    )
+    .map(([key]) => key);
+  if (weak.length > 0) {
+    throw new Error(
+      `Invalid runtime configuration: ${weak.join(", ")} must be at least ${MIN_PROD_SECRET_BYTES} bytes in production`,
+    );
+  }
+  assertProductionDatabaseUrl(env);
+}
+
 export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   const result = environment.safeParse(env);
   if (!result.success) {
@@ -186,17 +327,36 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     throw new Error(`Invalid runtime configuration: ${[...keys].join(", ")}`);
   }
   const values = result.data;
+  const providerKeys = parseProviderKeys(
+    env,
+    values.CONVERT_PROVIDER_SECRET,
+    values.CONVERT_PROVIDER_KEY_MODE,
+  );
   const storefrontSessionPreviousSecrets = parsePreviousStorefrontSecrets(
     env.CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON,
     values.CONVERT_STOREFRONT_SESSION_SECRET,
   );
+  const leadTargets = parseLeadTargets(env.CONVERT_LEAD_TARGETS_JSON);
+  const commerce = parseCommerce(env);
+  assertProductionHardening(env, {
+    CONVERT_SUBJECT_HASH_KEY: [values.CONVERT_SUBJECT_HASH_KEY],
+    CONVERT_PROVIDER_SECRET: [values.CONVERT_PROVIDER_SECRET, ...providerKeys.all],
+    CONVERT_STOREFRONT_SESSION_SECRET: [values.CONVERT_STOREFRONT_SESSION_SECRET],
+    CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON: storefrontSessionPreviousSecrets ?? [],
+    CONVERT_POST_PURCHASE_SIGNING_KEY: [values.CONVERT_POST_PURCHASE_SIGNING_KEY],
+    COMMERCE_CLIENT_SECRET: [commerce?.clientSecret],
+    CONVERT_LEAD_TARGETS_JSON: leadTargets?.secrets ?? [],
+  });
   return {
     databaseUrl: values.DATABASE_URL,
     subjectHashKey: values.CONVERT_SUBJECT_HASH_KEY,
-    providerSecret: values.CONVERT_PROVIDER_SECRET,
+    postPurchaseSigningKey: values.CONVERT_POST_PURCHASE_SIGNING_KEY,
+    providerKeyMode: providerKeys.mode,
+    providerSecret: providerKeys.providerSecret,
+    resolveProviderSecret: providerKeys.resolveProviderSecret,
     storefrontSessionSecret: values.CONVERT_STOREFRONT_SESSION_SECRET,
     storefrontSessionPreviousSecrets,
-    resolveLeadWebhookTarget: parseLeadTargets(env.CONVERT_LEAD_TARGETS_JSON),
+    resolveLeadWebhookTarget: leadTargets?.resolve,
     resolveAdminSession: parseAdminSession(env),
     host: values.HOST,
     port: values.PORT,
@@ -204,8 +364,9 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     renderTimeoutMs: values.CONVERT_RENDER_TIMEOUT_MS,
     workerPollMs: values.CONVERT_WORKER_POLL_MS,
     workerConcurrency: values.CONVERT_WORKER_CONCURRENCY,
+    trustedProxyHops: values.CONVERT_TRUSTED_PROXY_HOPS,
     runMigrations: values.CONVERT_RUN_MIGRATIONS === "true",
-    commerce: parseCommerce(env),
+    commerce,
   } as const;
 }
 
@@ -220,6 +381,7 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     workerPollMs: config.workerPollMs,
     workerConcurrency: config.workerConcurrency,
     runMigrations: config.runMigrations,
+    providerKeyMode: config.providerKeyMode,
     commerceEnabled: config.commerce !== undefined,
   };
 }

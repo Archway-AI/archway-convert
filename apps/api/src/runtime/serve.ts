@@ -22,6 +22,11 @@ const unboundHost: ConvertHostPort = {
   },
 };
 
+/** Server-side caps so a stuck client or runaway query cannot hold a pooled connection or its locks. */
+export const IDLE_IN_TRANSACTION_TIMEOUT_MS = 15_000;
+export const STATEMENT_TIMEOUT_MS = 30_000;
+export const SHUTDOWN_GRACE_MS = 10_000;
+
 export async function withRuntimePool<T>(
   config: RuntimeConfig,
   start: (pool: pg.Pool) => Promise<{ handle: T; drain: () => Promise<void> }>,
@@ -30,6 +35,8 @@ export async function withRuntimePool<T>(
     connectionString: config.databaseUrl,
     max: config.pgPoolMax,
     connectionTimeoutMillis: 5000,
+    idle_in_transaction_session_timeout: IDLE_IN_TRANSACTION_TIMEOUT_MS,
+    statement_timeout: STATEMENT_TIMEOUT_MS,
   });
   pool.on("error", () =>
     console.error(JSON.stringify({ ok: false, error: "idle_connection_error" })),
@@ -65,6 +72,15 @@ export async function bootConvertApiServer(
     Pick<ApiDeps, "hostPort" | "oauthHandler" | "webhooks" | "reconcileFunctions">
   > = {},
 ) {
+  if (
+    env.NODE_ENV === "production" &&
+    !overrides.hostPort &&
+    env.CONVERT_ALLOW_UNBOUND_HOST !== "true"
+  ) {
+    throw new Error(
+      "Production startup requires a bound hostPort (or explicit CONVERT_ALLOW_UNBOUND_HOST=true)",
+    );
+  }
   const config = parseRuntimeEnv(env);
   const { commerce } = config;
   const runtime = await withRuntimePool(config, async (pool) => {
@@ -72,6 +88,9 @@ export async function bootConvertApiServer(
       pool,
       hostPort: overrides.hostPort ?? unboundHost,
       subjectHashKey: config.subjectHashKey,
+      ...(config.postPurchaseSigningKey
+        ? { postPurchaseSigningKey: config.postPurchaseSigningKey }
+        : {}),
       ...(config.storefrontSessionSecret
         ? {
             resolveStorefrontSession: createSignedStorefrontSessionResolver({
@@ -83,9 +102,12 @@ export async function bootConvertApiServer(
       resolveLeadWebhookTarget: config.resolveLeadWebhookTarget,
       oauthHandler: overrides.oauthHandler,
       reconcileFunctions: overrides.reconcileFunctions,
-      providerSecret: config.providerSecret,
+      ...(config.resolveProviderSecret
+        ? { resolveProviderSecret: config.resolveProviderSecret }
+        : { providerSecret: config.providerSecret }),
       resolveAdminSession: config.resolveAdminSession,
       renderTimeoutMs: config.renderTimeoutMs,
+      rateLimits: { trustedProxyHops: config.trustedProxyHops },
       resolveCommerceTenant:
         commerce &&
         (({ clientId, orgId }) =>
@@ -109,18 +131,39 @@ export async function bootConvertApiServer(
   return { server: runtime.handle, pool: runtime.pool, close: runtime.close };
 }
 
+/** Logs only the error class and code, never a message that could carry a URL or credential. */
+function redactedFailure(service: string, error: unknown) {
+  const code = (error as { code?: unknown } | null)?.code;
+  return {
+    ok: false,
+    service,
+    errorName: error instanceof Error ? error.name : "UnknownError",
+    errorCode: typeof code === "string" || typeof code === "number" ? code : null,
+  };
+}
+
 export function runService(
   service: "convert-api" | "convert-worker",
   boot: () => Promise<{ close: () => Promise<void>; address?: { host: string; port: number } }>,
 ) {
-  function fail() {
+  function fail(error?: unknown) {
     process.exitCode = 1;
-    console.error(JSON.stringify({ ok: false, service }));
+    console.error(JSON.stringify(redactedFailure(service, error)));
   }
   void boot()
     .then(({ close, address }) => {
+      let stopping = false;
       const shutdown = () => {
-        void close().catch(fail);
+        if (stopping) return;
+        stopping = true;
+        const grace = setTimeout(() => {
+          console.error(JSON.stringify({ ok: false, service, error: "shutdown_timeout" }));
+          process.exit(1);
+        }, SHUTDOWN_GRACE_MS);
+        grace.unref();
+        void close()
+          .catch(fail)
+          .finally(() => clearTimeout(grace));
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);

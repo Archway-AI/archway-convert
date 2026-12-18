@@ -1,5 +1,5 @@
 import { applyProfile } from "@archwayai/convert-config";
-import { withTenantTransaction } from "@archwayai/convert-db";
+import { provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
 import { Secret, type WebhookReceiver } from "@archwayai/convert-host";
 import { assignExperimentBucket } from "@archwayai/convert-rules-engine";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -100,9 +100,17 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
 
   beforeAll(async () => {
     h = await createHarness();
-    tenantA = await h.provisionTenant("webhooks-alpha", false);
-    tenantB = await h.provisionTenant("webhooks-beta", false);
-    tenantCommerceAuth = await h.provisionTenant("webhooks-commerce-auth", false);
+    const commerceTenant = async (name: string) =>
+      (
+        await provisionTenant(h.db.pool, {
+          tenantKey: `shop:commerce:commerce.example.com:${name}`,
+          host: "commerce",
+          deployment: "commerce.example.com",
+        })
+      ).tenantId;
+    tenantA = await commerceTenant("webhooks-alpha");
+    tenantB = await commerceTenant("webhooks-beta");
+    tenantCommerceAuth = await commerceTenant("webhooks-commerce-auth");
     tenantShopify = await h.provisionTenant("webhooks-shopify", false);
 
     const configs = [

@@ -4915,6 +4915,7 @@
           },
           "slug": {
             "type": "string",
+            "maxLength": 128,
             "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
           },
           "title": {
@@ -5046,11 +5047,13 @@
                 },
                 "variantId": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 512
                 },
                 "sellingPlanId": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 512
                 },
                 "badge": {
                   "type": "string",
@@ -5094,14 +5097,16 @@
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 512
                 }
               },
               "utmCampaigns": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 512
                 }
               },
               "countries": {
@@ -5115,7 +5120,8 @@
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "maxLength": 512
                 }
               }
             },

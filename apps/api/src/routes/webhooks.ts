@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import {
+  backgroundCopurchaseRefresh,
   consumeOrderCreated,
   isPrivacyTopic,
   isShopLifecycleTopic,
@@ -104,13 +105,21 @@ async function handleHostWebhook(
   resolveTenant: WebhookTenantResolver | undefined,
   headers: Headers,
   readBody: () => Promise<ArrayBuffer>,
+  onReceiverThrow?: (() => void) | undefined,
 ): Promise<{
   readonly status: 200 | 400 | 401 | 404 | 500 | 503;
   readonly body: Record<string, unknown>;
 }> {
   if (receiver !== undefined) {
+    // Body-read failures happen before the receiver authenticates anything, so they must not trigger cache flushes.
     const rawBody = new Uint8Array(await readBody());
-    const res = await receiver.receive({ rawBody, headers });
+    let res: Awaited<ReturnType<WebhookReceiver["receive"]>>;
+    try {
+      res = await receiver.receive({ rawBody, headers });
+    } catch (error) {
+      onReceiverThrow?.();
+      throw error;
+    }
     return { status: res.status, body: { outcome: res.outcome } };
   }
 
@@ -230,6 +239,7 @@ async function handleHostWebhook(
         hostPort: deps.hostPort,
         subjectHashKey: deps.subjectHashKey,
         activeInstall: authority,
+        scheduleCopurchaseRefresh: backgroundCopurchaseRefresh(deps.pool),
       },
       tenantId,
       order,
@@ -254,9 +264,24 @@ async function handleHostWebhook(
   };
 }
 
-export function webhooksRoutes(deps: ApiDeps): Hono {
+const LIFECYCLE_TOPICS = new Set(["app/uninstalled", "shop/redact"]);
+
+function isLifecycleDelivery(headers: Headers): boolean {
+  const topic = (headers.get(SHOPIFY_TOPIC_HEADER) ?? headers.get("x-archway-topic") ?? "")
+    .trim()
+    .toLowerCase();
+  return LIFECYCLE_TOPICS.has(topic);
+}
+
+/**
+ * `activeTenants` is cleared only after a shop-lifecycle webhook (`app/uninstalled` or `shop/redact`) that succeeded
+ * or threw inside a configured receiver (which does not report which tenant). Rejected, unauthenticated and
+ * non-lifecycle deliveries never flush the cache.
+ */
+export function webhooksRoutes(deps: ApiDeps, activeTenants?: { clear(): void } | undefined): Hono {
   const app = new Hono();
   app.post("/commerce", async (c) => {
+    const lifecycle = isLifecycleDelivery(c.req.raw.headers);
     const res = await handleHostWebhook(
       deps,
       "commerce",
@@ -264,10 +289,13 @@ export function webhooksRoutes(deps: ApiDeps): Hono {
       deps.webhooks?.resolveCommerceWebhookTenant,
       c.req.raw.headers,
       () => c.req.arrayBuffer(),
+      lifecycle ? () => activeTenants?.clear() : undefined,
     );
+    if (lifecycle && res.status >= 200 && res.status < 300) activeTenants?.clear();
     return c.json(res.body, res.status, NO_STORE);
   });
   app.post("/shopify", async (c) => {
+    const lifecycle = isLifecycleDelivery(c.req.raw.headers);
     const res = await handleHostWebhook(
       deps,
       "shopify",
@@ -275,7 +303,9 @@ export function webhooksRoutes(deps: ApiDeps): Hono {
       deps.webhooks?.resolveShopifyWebhookTenant,
       c.req.raw.headers,
       () => c.req.arrayBuffer(),
+      lifecycle ? () => activeTenants?.clear() : undefined,
     );
+    if (lifecycle && res.status >= 200 && res.status < 300) activeTenants?.clear();
     return c.json(res.body, res.status, NO_STORE);
   });
   return app;

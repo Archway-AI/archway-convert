@@ -4,10 +4,14 @@ import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import type pg from "pg";
 import { adminSession, type AdminSessionResolver } from "./admin-auth.ts";
-import { withSnapshotCache } from "./cache.ts";
+import { createActiveTenantCache, withSnapshotCache } from "./cache.ts";
+import type { Context } from "hono";
 import {
+  clientRateLimitKey,
+  MAX_TRUSTED_PROXY_HOPS,
   createRateLimitMiddleware,
-  createStorefrontRateLimitKey,
+  PRE_AUTH_BURST_MULTIPLIER,
+  verifiedTenantRateLimitKey,
   STOREFRONT_LEADS_LIMIT,
   STOREFRONT_OFFERS_LIMIT,
   STOREFRONT_PROMOS_LIMIT,
@@ -32,6 +36,7 @@ import { surveyRoutes } from "./routes/surveys.ts";
 import { webhooksRoutes, type WebhooksConfig } from "./routes/webhooks.ts";
 import {
   commerceSignedRequests,
+  createReplayGuard,
   isStrongSecret,
   MIN_SECRET_BYTES,
   signedRequests,
@@ -52,12 +57,23 @@ export interface StorefrontSession {
     | undefined;
 }
 
+export type TenantRateLimitCheck = (
+  c: Context,
+  route: string,
+  tenantId: string,
+) => Response | undefined;
+
 export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   readonly resolveLeadWebhookTarget?: PromoLeadTargetResolver | undefined;
   readonly sendLead?: PinnedHttpsSender | undefined;
   readonly shopifyAppSecret?: Secret;
   readonly shopifyApiKey?: string;
   readonly postPurchaseSigningKey?: Secret;
+  /**
+   * Internal: set by `createApp` for route modules. Applies the per-verified-tenant bucket after authentication
+   * and returns a 429 response when the bucket is empty.
+   */
+  readonly checkTenantRateLimit?: TenantRateLimitCheck | undefined;
   /** A configured resolver must authenticate the request and fix its tenant. */
   readonly resolveStorefrontSession?: (
     request: Request,
@@ -71,6 +87,8 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   readonly providerSecret?: Secret | undefined;
   /** Per-tenant provider keys, selected by the `X-Archway-Tenant-Id` header the body must agree with. */
   readonly resolveProviderSecret?: ProviderSecretResolver | undefined;
+  /** Reject a replayed signed request inside the timestamp window. Defaults to on; tests that resend bytes opt out. */
+  readonly dedupeReplays?: boolean | undefined;
   /** Optional Commerce CHECKOUTBLOCKS1B resolver mapping `X-Archway-Client-Id` / `X-Archway-Org-Id` to tenant + secret. */
   readonly resolveCommerceTenant?: CommerceTenantResolver | undefined;
   /** Optional inbound host webhook receivers/resolvers for `POST /v1/webhooks/commerce` and `/v1/webhooks/shopify`. */
@@ -96,7 +114,10 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   readonly rateLimits?:
     | false
     | {
+        /** Legacy: `true` means one trusted proxy hop. Prefer `trustedProxyHops`. */
         readonly trustProxy?: boolean | undefined;
+        /** Trusted reverse-proxy hops (0..10, default 0). The client IP is the rightmost-untrusted `X-Forwarded-For` entry. */
+        readonly trustedProxyHops?: number | undefined;
         readonly offers?: TokenBucketConfig | undefined;
         readonly promos?: TokenBucketConfig | undefined;
         readonly leads?: TokenBucketConfig | undefined;
@@ -111,6 +132,15 @@ const READY_STATEMENT_TIMEOUT_MS = 1_000;
 export const MAX_SIGNED_BODY_BYTES = 256 * 1024;
 export const MAX_CONFIG_BODY_BYTES = 1024 * 1024;
 export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
+
+const NO_STORE_CACHE_CONTROL = "private, no-store";
+
+/** Hono's `onError` and `bodyLimit` build fresh responses, so offers paths must name the header explicitly. */
+function offersNoStore(path: string): Record<string, string> | undefined {
+  return path === "/v1/offers" || path.startsWith("/v1/offers/")
+    ? { "cache-control": NO_STORE_CACHE_CONTROL }
+    : undefined;
+}
 
 function providerSecrets(deps: ApiDeps): ProviderSecrets {
   if (deps.providerSecret !== undefined && deps.resolveProviderSecret !== undefined) {
@@ -186,8 +216,10 @@ export function createApp(deps: ApiDeps): Hono {
       ? { pool: deps.pool }
       : { pool: deps.pool, snapshotCache: deps.snapshotCache },
   );
-  const cachedDeps = { ...deps, snapshotCache };
   const telemetry = deps.telemetry ?? new ConvertTelemetry();
+  // Snapshot invalidations and tenant lifecycle events (below) clear this at once instead of waiting out its TTL.
+  const activeTenants = createActiveTenantCache({ snapshotCache });
+  const cachedDeps = { ...deps, snapshotCache, telemetry, activeTenants };
   app.use(
     "*",
     createTelemetryMiddleware(
@@ -196,14 +228,22 @@ export function createApp(deps: ApiDeps): Hono {
       deps.onTelemetryLog ? { onLog: deps.onTelemetryLog } : {},
     ),
   );
+  // Offers answer per-session, host-derived data; every response, including limiter and error ones, stays uncached.
+  app.use("/v1/offers/*", async (c, next) => {
+    c.header("cache-control", NO_STORE_CACHE_CONTROL);
+    await next();
+  });
   const limit = bodyLimit({
     maxSize: MAX_SIGNED_BODY_BYTES,
-    onError: (c) => c.json({ error: "payload_too_large" }, 413),
+    onError: (c) => c.json({ error: "payload_too_large" }, 413, offersNoStore(c.req.path)),
   });
+  const replayGuard = deps.dedupeReplays === false ? undefined : createReplayGuard();
   const signed = signedRequests({
     secrets: providerSecrets(deps),
     requireTimestamp: deps.requireTimestamp,
     toleranceSeconds: deps.timestampToleranceSeconds,
+    dedupeReplays: deps.dedupeReplays,
+    replayGuard,
     now: deps.now,
   });
 
@@ -213,6 +253,8 @@ export function createApp(deps: ApiDeps): Hono {
     // CHECKOUTBLOCKS1B always signs `<timestamp>.<body>`; never weaken replay protection.
     requireTimestamp: true,
     toleranceSeconds: deps.timestampToleranceSeconds,
+    dedupeReplays: deps.dedupeReplays,
+    replayGuard,
     now: deps.now,
   });
 
@@ -223,60 +265,86 @@ export function createApp(deps: ApiDeps): Hono {
       : c.json({ status: "unavailable" }, 503),
   );
 
+  // Process-wide counters span every tenant, so only a platform operator may read them.
   app.get("/v1/metrics", adminSession(deps.resolveAdminSession), (c) =>
-    c.text(telemetry.toPrometheusText(), 200, {
-      "content-type": "text/plain; version=0.0.4; charset=utf-8",
-      "cache-control": "private, no-store",
-    }),
+    c.var.admin.allowedTenantIds !== "all"
+      ? c.json({ error: "forbidden" }, 403, { "cache-control": "private, no-store" })
+      : c.text(telemetry.toPrometheusText(), 200, {
+          "content-type": "text/plain; version=0.0.4; charset=utf-8",
+          "cache-control": "private, no-store",
+        }),
   );
 
+  let checkTenantRateLimit: TenantRateLimitCheck | undefined;
   if (deps.rateLimits !== false) {
-    const keyExtractor = createStorefrontRateLimitKey({
+    const hops = deps.rateLimits?.trustedProxyHops;
+    if (
+      hops !== undefined &&
+      (!Number.isInteger(hops) || hops < 0 || hops > MAX_TRUSTED_PROXY_HOPS)
+    ) {
+      throw new RangeError(`trustedProxyHops must be an integer in 0..${MAX_TRUSTED_PROXY_HOPS}`);
+    }
+    const keyOptions = {
       trustProxy: deps.rateLimits?.trustProxy === true,
-    });
-    const limited = (route: string, config: TokenBucketConfig) =>
-      createRateLimitMiddleware({
-        limiter: new TokenBucketLimiter(config),
-        keyExtractor,
-        onDecision: (_key, decision) =>
-          telemetry.recordRateLimit({ route, allowed: decision.allowed }),
+      ...(hops === undefined ? {} : { trustedProxyHops: hops }),
+    };
+    const routes = {
+      "/v1/offers": deps.rateLimits?.offers ?? STOREFRONT_OFFERS_LIMIT,
+      "/v1/promos": deps.rateLimits?.promos ?? STOREFRONT_PROMOS_LIMIT,
+      "/v1/promos/impression": deps.rateLimits?.promos ?? STOREFRONT_PROMOS_LIMIT,
+      "/v1/promos/leads": deps.rateLimits?.leads ?? STOREFRONT_LEADS_LIMIT,
+      // The "/v1/surveys/*" label names the single storefront survey bucket shared by all survey POST
+      // routes; HTTP request telemetry records the concrete matched template (e.g. /v1/surveys/submit).
+      "/v1/surveys/*": deps.rateLimits?.surveys ?? STOREFRONT_SURVEYS_LIMIT,
+    } as const;
+    const tenantLimiters = new Map<string, TokenBucketLimiter>();
+    for (const [route, config] of Object.entries(routes)) {
+      tenantLimiters.set(route, new TokenBucketLimiter(config));
+      // Pre-auth: IP-only key, never the spoofable tenant headers, and a generous budget for shared NATs.
+      const preAuth = new TokenBucketLimiter({
+        ...config,
+        capacity: config.capacity * PRE_AUTH_BURST_MULTIPLIER,
+        refillPerSecond: config.refillPerSecond * PRE_AUTH_BURST_MULTIPLIER,
       });
-    app.post(
-      "/v1/offers",
-      limited("/v1/offers", deps.rateLimits?.offers ?? STOREFRONT_OFFERS_LIMIT),
-    );
-    app.post(
-      "/v1/promos",
-      limited("/v1/promos", deps.rateLimits?.promos ?? STOREFRONT_PROMOS_LIMIT),
-    );
-    app.post(
-      "/v1/promos/impression",
-      limited("/v1/promos/impression", deps.rateLimits?.promos ?? STOREFRONT_PROMOS_LIMIT),
-    );
-    app.post(
-      "/v1/promos/leads",
-      limited("/v1/promos/leads", deps.rateLimits?.leads ?? STOREFRONT_LEADS_LIMIT),
-    );
-    // The "/v1/surveys/*" label names the single storefront survey bucket shared by all survey POST
-    // routes; HTTP request telemetry records the concrete matched template (e.g. /v1/surveys/submit).
-    app.post(
-      "/v1/surveys/*",
-      limited("/v1/surveys/*", deps.rateLimits?.surveys ?? STOREFRONT_SURVEYS_LIMIT),
-    );
+      app.post(
+        route,
+        createRateLimitMiddleware({
+          limiter: preAuth,
+          keyExtractor: (c) => clientRateLimitKey(c, keyOptions),
+          onDecision: (_key, decision) =>
+            telemetry.recordRateLimit({ route, allowed: decision.allowed }),
+        }),
+      );
+    }
+    checkTenantRateLimit = (c, route, tenantId) => {
+      const limiter = tenantLimiters.get(route);
+      if (!limiter) return undefined;
+      const decision = limiter.consume(verifiedTenantRateLimitKey(c, tenantId, keyOptions));
+      telemetry.recordRateLimit({ route: `${route}/tenant`, allowed: decision.allowed });
+      c.header("X-RateLimit-Limit", String(decision.limit));
+      c.header("X-RateLimit-Remaining", String(decision.remaining));
+      c.header("X-RateLimit-Reset", String(decision.resetSeconds));
+      if (decision.allowed) return undefined;
+      c.header("Retry-After", String(decision.retryAfterSeconds));
+      c.header("Cache-Control", "private, no-store");
+      return c.json({ error: "rate_limited" }, 429);
+    };
   }
+  const routeDeps: ApiDeps = { ...deps, telemetry, checkTenantRateLimit };
+  const limitedCachedDeps = { ...cachedDeps, checkTenantRateLimit };
 
-  app.route("/", hostLifecycleRoutes(deps));
+  app.route("/", hostLifecycleRoutes(deps, activeTenants));
   app.use("/v1/checkout-blocks/commerce-render", limit, commerceSigned);
   app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(cachedDeps));
   app.use("/v1/checkout-blocks/render", limit, signed);
   app.use("/v1/checkout-blocks/event", limit, signed);
   app.route("/v1/checkout-blocks", checkoutBlocksRoutes(cachedDeps));
   app.use("/v1/offers", limit);
-  app.route("/v1/offers", offersRoutes(cachedDeps));
+  app.route("/v1/offers", offersRoutes(limitedCachedDeps));
   app.use("/v1/promos", limit);
   app.use("/v1/promos/impression", limit);
-  app.route("/v1/promos", promosRoutes(cachedDeps));
-  app.route("/v1/promos", promoLeadsRoutes(deps));
+  app.route("/v1/promos", promosRoutes(limitedCachedDeps));
+  app.route("/v1/promos", promoLeadsRoutes(routeDeps));
   app.use("/v1/post-purchase/*", limit, signed);
   app.route("/v1/post-purchase", postPurchaseRoutes(deps));
   app.use("/v1/analytics/*", adminSession(deps.resolveAdminSession), limit);
@@ -285,7 +353,7 @@ export function createApp(deps: ApiDeps): Hono {
   app.get("/v1/surveys/summary", adminSession(deps.resolveAdminSession));
   app.route("/v1", analyticsRoutes(deps.pool));
   app.post("/v1/surveys/*", limit, signed);
-  app.route("/v1/surveys", surveyRoutes(deps));
+  app.route("/v1/surveys", surveyRoutes(routeDeps));
   app.use(
     "/v1/config/*",
     adminSession(deps.resolveAdminSession),
@@ -302,10 +370,10 @@ export function createApp(deps: ApiDeps): Hono {
       onError: (c) => c.json({ error: "payload_too_large" }, 413),
     }),
   );
-  app.route("/v1/webhooks", webhooksRoutes(deps));
+  app.route("/v1/webhooks", webhooksRoutes(deps, activeTenants));
 
   // Never echo internal errors: they can quote SQL, hosts, or connection strings.
-  app.onError((_error, c) => c.json({ error: "internal_error" }, 500));
+  app.onError((_error, c) => c.json({ error: "internal_error" }, 500, offersNoStore(c.req.path)));
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   return app;
 }

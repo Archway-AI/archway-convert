@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { applyProfile } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import * as host from "@archwayai/convert-host";
@@ -12,6 +13,23 @@ const json = { "content-type": "application/json" };
 const postJson = (h: Harness, path: string, headers: Record<string, string> = {}) =>
   h.app.request(path, { method: "POST", headers: { ...json, ...headers }, body: "{}" });
 const bearer = { authorization: `Bearer ${ADMIN_TOKEN.reveal()}` };
+const resolveStorefrontSession = (req: Request) => {
+  const tenantId = req.headers.get("x-session-tenant");
+  return tenantId ? { tenantId } : null;
+};
+/** An authenticated storefront request: the session resolver (not the spoofable headers) names the tenant. */
+const postAuthed = (
+  h: Harness,
+  path: string,
+  tenantId: string,
+  headers: Record<string, string> = {},
+) => postJson(h, path, { "x-session-tenant": tenantId, ...headers });
+const surveyBody = (tenantId: string) => ({
+  tenantId,
+  surveyKey: "how-did-you-hear",
+  orderId: "7001",
+  selectedOptionKey: "instagram",
+});
 
 describe("storefront rate limiting wiring", () => {
   let h: Harness;
@@ -20,6 +38,7 @@ describe("storefront rate limiting wiring", () => {
     telemetry = new ConvertTelemetry();
     h = await createHarness({
       telemetry,
+      resolveStorefrontSession,
       rateLimits: { offers: slow, promos: slow, surveys: slow },
     });
   });
@@ -28,16 +47,20 @@ describe("storefront rate limiting wiring", () => {
   });
 
   it.each(["/v1/offers", "/v1/promos", "/v1/promos/impression", "/v1/surveys/submit"])(
-    "limits POST %s with 429, X-RateLimit-* and Retry-After",
+    "limits POST %s per verified tenant with 429, X-RateLimit-* and Retry-After",
     async (path) => {
-      // A distinct tenant header gives each route its own key space.
-      const headers = { "x-archway-tenant-id": `tenant-for-${path}` };
-      const first = await postJson(h, path, headers);
+      // A distinct verified tenant gives each route its own key space.
+      const tenantId = randomUUID();
+      const send = () =>
+        path.startsWith("/v1/surveys")
+          ? h.signedPost(path, surveyBody(tenantId))
+          : postAuthed(h, path, tenantId);
+      const first = await send();
       expect(first.status).not.toBe(429);
       expect(first.headers.get("x-ratelimit-limit")).toBe("2");
       expect(first.headers.get("x-ratelimit-remaining")).toBe("1");
-      await postJson(h, path, headers);
-      const denied = await postJson(h, path, headers);
+      await send();
+      const denied = await send();
       expect(denied.status).toBe(429);
       expect(await denied.json()).toEqual({ error: "rate_limited" });
       expect(denied.headers.get("x-ratelimit-limit")).toBe("2");
@@ -48,30 +71,41 @@ describe("storefront rate limiting wiring", () => {
     },
   );
 
+  it("keeps impression traffic separate from promo reads and other tenants", async () => {
+    const tenantId = randomUUID();
+    const impression = () => postAuthed(h, "/v1/promos/impression", tenantId);
+    await impression();
+    await impression();
+    const read = await postAuthed(h, "/v1/promos", tenantId);
+    expect(read.headers.get("x-ratelimit-remaining")).toBe("1");
+    const other = await postAuthed(h, "/v1/promos/impression", randomUUID());
+    expect(other.headers.get("x-ratelimit-remaining")).toBe("1");
+  });
+
   it("gives /v1/promos/leads its own limit of 10 and never double-counts /v1/promos", async () => {
-    const headers = { "x-archway-tenant-id": "leads-tenant" };
+    const tenantId = randomUUID();
     const statuses: number[] = [];
     const limits = new Set<string | null>();
     for (let i = 0; i < 11; i++) {
-      const res = await postJson(h, "/v1/promos/leads", headers);
+      const res = await postAuthed(h, "/v1/promos/leads", tenantId);
       statuses.push(res.status);
       limits.add(res.headers.get("x-ratelimit-limit"));
     }
     expect(limits).toEqual(new Set(["10"]));
     expect(statuses.slice(0, 10).every((s) => s !== 429)).toBe(true);
     expect(statuses[10]).toBe(429);
-    // The promos bucket for the same client is untouched by those 11 lead posts.
-    const promos = await postJson(h, "/v1/promos", headers);
+    // The promos bucket for the same verified tenant is untouched by those 11 lead posts.
+    const promos = await postAuthed(h, "/v1/promos", tenantId);
     expect(promos.status).not.toBe(429);
     expect(promos.headers.get("x-ratelimit-limit")).toBe("2");
     expect(promos.headers.get("x-ratelimit-remaining")).toBe("1");
   });
 
   it("ignores spoofed X-Forwarded-For by default", async () => {
-    const headers = { "x-archway-tenant-id": "spoof-tenant" };
-    await postJson(h, "/v1/offers", { ...headers, "x-forwarded-for": "1.1.1.1" });
-    await postJson(h, "/v1/offers", { ...headers, "x-forwarded-for": "2.2.2.2" });
-    const denied = await postJson(h, "/v1/offers", { ...headers, "x-forwarded-for": "3.3.3.3" });
+    const tenantId = randomUUID();
+    await postAuthed(h, "/v1/offers", tenantId, { "x-forwarded-for": "1.1.1.1" });
+    await postAuthed(h, "/v1/offers", tenantId, { "x-forwarded-for": "2.2.2.2" });
+    const denied = await postAuthed(h, "/v1/offers", tenantId, { "x-forwarded-for": "3.3.3.3" });
     expect(denied.status).toBe(429);
   });
 
@@ -88,14 +122,54 @@ describe("storefront rate limiting wiring", () => {
     expect(text).toContain("/v1/offers");
     expect(text).toContain("/v1/promos/leads");
     expect(text).toMatch(/limited/);
-    expect(text).not.toContain("tenant-for-");
-    expect(text).not.toContain("leads-tenant");
     expect(text).not.toContain("1.1.1.1");
     const snap = telemetry.snapshot();
     const limited = Object.fromEntries(snap.rateLimitStats.map((r) => [r.route, r.limited]));
-    expect(limited["/v1/offers"]).toBeGreaterThanOrEqual(2);
-    expect(limited["/v1/promos/leads"]).toBe(1);
-    expect(limited["/v1/promos/impression"]).toBe(1);
+    expect(limited["/v1/offers/tenant"]).toBeGreaterThanOrEqual(2);
+    expect(limited["/v1/promos/impression/tenant"]).toBe(1);
+    expect(limited["/v1/promos/leads/tenant"]).toBe(1);
+  });
+});
+
+describe("storefront rate limiting is keyed on verified tenants only", () => {
+  it("does not let unauthenticated x-tenant-id spoofing drain a victim's authenticated bucket", async () => {
+    const h = await createHarness({ resolveStorefrontSession, rateLimits: { offers: slow } });
+    try {
+      const victim = randomUUID();
+      for (let i = 0; i < 8; i++) {
+        const spoofed = await postJson(h, "/v1/offers", { "x-tenant-id": victim });
+        expect(spoofed.status).toBe(401);
+      }
+      const first = await postAuthed(h, "/v1/offers", victim);
+      expect(first.status).not.toBe(429);
+      expect(first.headers.get("x-ratelimit-remaining")).toBe("1");
+      expect((await postAuthed(h, "/v1/offers", victim)).status).not.toBe(429);
+      expect((await postAuthed(h, "/v1/offers", victim)).status).toBe(429);
+    } finally {
+      await h.db.drop();
+    }
+  });
+
+  it("keeps rotating unauthenticated tenant headers inside one pre-auth client bucket", async () => {
+    const telemetry = new ConvertTelemetry();
+    const h = await createHarness({
+      telemetry,
+      resolveStorefrontSession,
+      rateLimits: { offers: slow },
+    });
+    try {
+      const statuses: number[] = [];
+      for (let i = 0; i < 30; i++) {
+        statuses.push((await postJson(h, "/v1/offers", { "x-tenant-id": randomUUID() })).status);
+      }
+      // Pre-auth budget is PRE_AUTH_BURST_MULTIPLIER x capacity for the single client key.
+      expect(statuses.slice(0, 20).every((status) => status === 401)).toBe(true);
+      expect(statuses.slice(20).every((status) => status === 429)).toBe(true);
+      const snap = telemetry.snapshot();
+      expect(snap.rateLimitStats.map((r) => r.route)).not.toContain("/v1/offers/tenant");
+    } finally {
+      await h.db.drop();
+    }
   });
 });
 
@@ -104,13 +178,14 @@ describe("rate-limit decision telemetry", () => {
     const fresh = new ConvertTelemetry();
     const h = await createHarness({
       telemetry: fresh,
+      resolveStorefrontSession,
       rateLimits: { offers: { capacity: 2, refillPerSecond: 0.001 } },
     });
     try {
-      const headers = { "x-archway-tenant-id": "decision-tenant" };
-      expect((await postJson(h, "/v1/offers", headers)).status).not.toBe(429);
-      expect((await postJson(h, "/v1/offers", headers)).status).not.toBe(429);
-      expect((await postJson(h, "/v1/offers", headers)).status).toBe(429);
+      const tenantId = randomUUID();
+      expect((await postAuthed(h, "/v1/offers", tenantId)).status).not.toBe(429);
+      expect((await postAuthed(h, "/v1/offers", tenantId)).status).not.toBe(429);
+      expect((await postAuthed(h, "/v1/offers", tenantId)).status).toBe(429);
       const res = await h.app.request("/v1/metrics", { headers: bearer });
       const text = await res.text();
       expect(text).toContain('decision="allowed"} 2');

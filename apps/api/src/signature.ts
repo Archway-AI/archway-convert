@@ -1,6 +1,6 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { isValidUuid } from "@archwayai/convert-db";
-import type { Secret } from "@archwayai/convert-host";
+import { Secret as SecretCtor, type Secret } from "@archwayai/convert-host";
 import type { MiddlewareHandler } from "hono";
 import { parseJsonBody } from "./json.ts";
 
@@ -115,11 +115,158 @@ export function providerSecretsFromMap(
   return (tenantId) => byTenant.get(tenantId.toLowerCase()) ?? null;
 }
 
+const DERIVED_KEY_CONTEXT = "archway-convert-provider-v1:";
+
+/**
+ * A per-tenant subkey: `HMAC-SHA256(master, "archway-convert-provider-v1:" + tenantId)` as 64 hex chars. A leaked
+ * subkey signs only for its own tenant; the master secret never leaves the verifier.
+ */
+export function deriveTenantProviderSecret(masterSecret: Secret, tenantId: string): Secret {
+  if (!isValidUuid(tenantId)) {
+    throw new Error("Derived provider secrets require a tenant UUID");
+  }
+  if (!isStrongSecret(masterSecret)) {
+    throw new Error(`The master provider secret must be at least ${MIN_SECRET_BYTES} bytes`);
+  }
+  const subkey = createHmac("sha256", masterSecret.reveal())
+    .update(DERIVED_KEY_CONTEXT + tenantId.toLowerCase())
+    .digest("hex");
+  return new SecretCtor(subkey);
+}
+
+export interface TenantProviderSecretResolverOptions {
+  /** Explicit per-tenant secrets; they always win over a derived key. */
+  readonly explicit?: Iterable<readonly [string, Secret]> | undefined;
+  readonly masterSecret?: Secret | undefined;
+  /** Derive `HMAC(master, tenantId)` for tenants without an explicit secret. Off unless exactly `true`. */
+  readonly deriveFallback?: boolean | undefined;
+}
+
+/** Explicit tenant secret first, then (only when enabled) a derived subkey; otherwise `null` refuses the request. */
+export function createTenantProviderSecretResolver(
+  options: TenantProviderSecretResolverOptions,
+): ProviderSecretResolver {
+  const explicit = providerSecretsFromMap(options.explicit ?? []);
+  const { masterSecret } = options;
+  if (options.deriveFallback === true) {
+    if (masterSecret === undefined || !isStrongSecret(masterSecret)) {
+      throw new Error(`A master provider secret of at least ${MIN_SECRET_BYTES} bytes is required`);
+    }
+  }
+  const derive = options.deriveFallback === true ? masterSecret : undefined;
+  return async (tenantId) => {
+    const found = await explicit(tenantId);
+    if (found !== null) return found;
+    if (derive === undefined || !isValidUuid(tenantId)) return null;
+    return deriveTenantProviderSecret(derive, tenantId);
+  };
+}
+
 export interface SignedRequestOptions {
   readonly secrets: ProviderSecrets;
   readonly requireTimestamp?: boolean | undefined;
   readonly toleranceSeconds?: number | undefined;
   readonly now?: (() => Date) | undefined;
+  /**
+   * Reject an identical (timestamp, signature) pair seen inside the tolerance window with `401 replayed_request`.
+   * Defaults to true whenever timestamps are required; the guard is bounded and per process.
+   */
+  readonly dedupeReplays?: boolean | undefined;
+  /** One guard shared across middleware so every signed endpoint draws on the same bounded window. */
+  readonly replayGuard?: ReplayGuard | undefined;
+}
+
+export const REPLAY_GUARD_MAX_ENTRIES = 50_000;
+/** Entries examined from the oldest end of the map on every claim. */
+const REPLAY_PURGE_WINDOW = 64;
+
+export interface ReplayGuard {
+  /**
+   * `true` the first time `key` is claimed before `expiresAtMs`, `false` for a replay. `expiresAtMs` must be
+   * the instant the signed timestamp stops verifying, so an entry never expires while its signature is valid.
+   */
+  claim(key: string, expiresAtMs: number, nowMs: number): boolean;
+}
+
+/**
+ * An in-memory, per-process replay window holding at most `maxEntries` keys (default 50,000). Expired entries are
+ * purged from the oldest end on every claim, and fully swept when the map is full before any live entry is
+ * evicted. Under sustained pressure beyond `maxEntries` unexpired requests the oldest live entry is evicted, so
+ * the guarantee is bounded; multi-process deployments need a shared store for cross-instance replay protection.
+ */
+export function createReplayGuard(maxEntries: number = REPLAY_GUARD_MAX_ENTRIES): ReplayGuard {
+  const seen = new Map<string, number>();
+  return {
+    claim(key, expiresAtMs, nowMs) {
+      // Timestamps arrive up to the tolerance out of order, so expiry is not monotonic in insertion order:
+      // look past live entries at the head instead of stopping at the first one.
+      let scanned = 0;
+      for (const [entry, expiresAt] of seen) {
+        if (scanned++ >= REPLAY_PURGE_WINDOW) break;
+        if (expiresAt <= nowMs) seen.delete(entry);
+      }
+      const existing = seen.get(key);
+      if (existing !== undefined && existing > nowMs) return false;
+      seen.delete(key);
+      if (seen.size >= maxEntries) {
+        for (const [entry, expiresAt] of seen) {
+          if (expiresAt <= nowMs) seen.delete(entry);
+        }
+      }
+      while (seen.size >= maxEntries) {
+        const oldest = seen.keys().next();
+        if (oldest.done) break;
+        seen.delete(oldest.value);
+      }
+      seen.set(key, expiresAtMs);
+      return true;
+    },
+  };
+}
+
+function replayGuardFor(
+  options: SignedRequestOptions,
+  requireTimestamp: boolean,
+): ReplayGuard | undefined {
+  if (options.replayGuard !== undefined) return options.replayGuard;
+  return (options.dedupeReplays ?? requireTimestamp) ? createReplayGuard() : undefined;
+}
+
+/**
+ * Claims the exact signed request. The key binds method, path, verified tenant (or `shared`), timestamp and
+ * signature, so identical signed bytes on another endpoint or tenant never collide while a resend always does.
+ * Call only after every authentication and tenant check has passed.
+ */
+function claimReplay(
+  guard: ReplayGuard | undefined,
+  request: {
+    readonly method: string;
+    readonly path: string;
+    readonly tenantId: string;
+    readonly timestamp: string | undefined;
+    readonly signature: string | undefined;
+  },
+  toleranceSeconds: number | undefined,
+  nowMs: number,
+): boolean {
+  if (guard === undefined || request.timestamp === undefined || request.signature === undefined) {
+    return true;
+  }
+  const tolerance = toleranceSeconds ?? DEFAULT_TIMESTAMP_TOLERANCE_SECONDS;
+  // verifySignature accepts |now - ts| <= tolerance, so the request replays until one millisecond past that.
+  const expiresAtMs = (Number(request.timestamp) + tolerance) * 1000 + 1;
+  const key = createHash("sha256")
+    .update(
+      [
+        request.method,
+        request.path,
+        request.tenantId,
+        request.timestamp,
+        request.signature.trim(),
+      ].join("\0"),
+    )
+    .digest("hex");
+  return guard.claim(key, expiresAtMs, nowMs);
 }
 
 export interface SignedEnv {
@@ -183,6 +330,7 @@ function bodyTenantId(rawBody: string): string | undefined {
 export function signedRequests(options: SignedRequestOptions): MiddlewareHandler<SignedEnv> {
   assertSignedRequestOptions(options);
   const now = (): Date => options.now?.() ?? new Date();
+  const replays = replayGuardFor(options, options.requireTimestamp !== false);
   return async (c, next) => {
     const bytes = Buffer.from(await c.req.arrayBuffer());
     const headerTenant = c.req.header(TENANT_HEADER);
@@ -217,15 +365,34 @@ export function signedRequests(options: SignedRequestOptions): MiddlewareHandler
     if (!check.ok || secret === null) {
       return c.json({ error: "invalid_signature" }, 401);
     }
-
     let rawBody: string;
     try {
       rawBody = UTF8.decode(bytes);
     } catch {
       return c.json({ error: "invalid_request", issues: ["$: body is not UTF-8"] }, 400);
     }
-    if (headerTenant !== undefined && bodyTenantId(rawBody) !== headerTenant.toLowerCase()) {
+    const bodyTenant = bodyTenantId(rawBody);
+    if (headerTenant !== undefined && bodyTenant !== headerTenant.toLowerCase()) {
       return c.json({ error: "tenant_mismatch" }, 403);
+    }
+    // One canonical identity so a request with and without a matching X-Archway-Tenant-Id shares a replay key.
+    const canonicalTenant = headerTenant?.toLowerCase() ?? bodyTenant ?? "shared";
+    // Last gate: only a fully authenticated, tenant-consistent request consumes a replay claim.
+    if (
+      !claimReplay(
+        replays,
+        {
+          method: c.req.method,
+          path: c.req.path,
+          tenantId: canonicalTenant,
+          timestamp: c.req.header(TIMESTAMP_HEADER),
+          signature: c.req.header(SIGNATURE_HEADER),
+        },
+        options.toleranceSeconds,
+        now().getTime(),
+      )
+    ) {
+      return c.json({ error: "replayed_request" }, 401);
     }
 
     c.set("rawBody", rawBody);
@@ -266,6 +433,7 @@ export function commerceSignedRequests(
 ): MiddlewareHandler<CommerceSignedEnv> {
   assertSignedRequestOptions(options);
   const now = (): Date => options.now?.() ?? new Date();
+  const replays = replayGuardFor(options, options.requireTimestamp !== false);
   return async (c, next) => {
     const bytes = Buffer.from(await c.req.arrayBuffer());
     const rawTenant = parseStrictHeader(c.req.header(TENANT_HEADER));
@@ -363,6 +531,35 @@ export function commerceSignedRequests(
       rawBody = UTF8.decode(bytes);
     } catch {
       return c.json({ error: "invalid_request", issues: ["$: body is not UTF-8"] }, 400);
+    }
+    // Identity mismatches must not consume a replay slot (same checks the route repeats after parsing).
+    const parsedBody = parseJsonBody(rawBody);
+    if (parsedBody.ok && typeof parsedBody.value === "object" && parsedBody.value !== null) {
+      const { clientId, orgId } = parsedBody.value as Record<string, unknown>;
+      const clientMismatch = typeof clientId === "string" && clientId !== headerClient;
+      const orgMismatch =
+        typeof orgId === "string" &&
+        (orgId !== (headerOrg ?? resolvedTenantId) ||
+          (options.resolveCommerceTenant === undefined && orgId !== resolvedTenantId));
+      if (clientMismatch || orgMismatch) {
+        return c.json({ error: "tenant_mismatch" }, 403);
+      }
+    }
+    if (
+      !claimReplay(
+        replays,
+        {
+          method: c.req.method,
+          path: c.req.path,
+          tenantId: resolvedTenantId,
+          timestamp: c.req.header(TIMESTAMP_HEADER),
+          signature: c.req.header(SIGNATURE_HEADER),
+        },
+        options.toleranceSeconds,
+        now().getTime(),
+      )
+    ) {
+      return c.json({ error: "replayed_request" }, 401);
     }
 
     c.set("rawBody", rawBody);

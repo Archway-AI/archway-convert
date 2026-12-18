@@ -1,4 +1,10 @@
+import { lookup as dnsLookup } from "node:dns/promises";
+import type { ClientRequest, IncomingMessage } from "node:http";
+import { request as httpsRequest, type RequestOptions } from "node:https";
+import { isIP } from "node:net";
+import { Readable } from "node:stream";
 import { scanForSecretsOrPii } from "@archwayai/convert-config";
+import { createPinnedLookup, isBlockedAddress } from "@archwayai/convert-host/sinks";
 import {
   createLocalJWKSet,
   errors,
@@ -8,7 +14,11 @@ import {
   type JWTVerifyGetKey,
 } from "jose";
 import type { AdminDenial, AdminSessionResolver } from "./admin-auth.ts";
-import { parseLeadTargetUrl } from "./routes/promo-leads.ts";
+import {
+  parseLeadTargetUrl,
+  type HostResolver,
+  type ResolvedAddress,
+} from "./routes/promo-leads.ts";
 
 const IDENTIFIER = /^[A-Za-z0-9._:-]{1,128}$/;
 const SUBJECT = /^[A-Za-z0-9._:-]{1,120}$/;
@@ -40,8 +50,13 @@ export type ConsoleOidcConfigResult =
 export interface ConsoleOidcOptions {
   /** Skips the remote JWKS fetch when provided. */
   readonly jwks?: JWTVerifyGetKey;
-  /** Defaults to the global `fetch`. */
+  /**
+   * Replaces the JWKS transport entirely (tests, bespoke egress). When omitted, an `https:` issuer is fetched
+   * through a DNS-pinned client that refuses any non-public address, and a loopback dev issuer uses `fetch`.
+   */
   readonly fetchJwks?: typeof fetch;
+  /** DNS resolver for the pinned JWKS client. Defaults to `dns.lookup(all)`. Ignored with `fetchJwks`. */
+  readonly resolveHost?: HostResolver;
 }
 
 export function consoleOidcMode(env: Env): "off" | "on" | "invalid" {
@@ -128,6 +143,121 @@ export function validateConsoleOidcConfig(env: Env): ConsoleOidcConfigResult {
 }
 
 class JwksUnavailableError extends Error {}
+
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+const defaultResolveHost: HostResolver = async (hostname) => {
+  const records = await dnsLookup(hostname, { all: true, verbatim: true });
+  return records.flatMap((record) =>
+    record.family === 4 || record.family === 6
+      ? [{ address: record.address, family: record.family } as const]
+      : [],
+  );
+};
+
+/** The slice of `https.request` the pinned client uses; injectable so tests need no sockets. */
+export type HttpsTransport = (
+  options: RequestOptions,
+  onResponse: (response: IncomingMessage) => void,
+) => ClientRequest;
+
+/** Resolves `host`, rejecting as soon as `signal` aborts so a stalled resolver cannot outlive the deadline. */
+function resolveWithin(
+  resolveHost: HostResolver,
+  host: string,
+  signal: AbortSignal | undefined,
+): Promise<readonly ResolvedAddress[]> {
+  if (!signal) return resolveHost(host);
+  if (signal.aborted) return Promise.reject(new JwksUnavailableError());
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => reject(new JwksUnavailableError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    resolveHost(host)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+/**
+ * `fetch` replacement for a public `https:` issuer. DNS is resolved once, every answer must be a public unicast
+ * address (one blocked answer fails the whole lookup, closed), and the socket may then only connect to those
+ * verified addresses, so a rebinding resolver cannot swap in an internal IP between the check and the connect.
+ * The caller's `signal` bounds DNS, the request and the body stream together.
+ */
+export function pinnedJwksFetch(
+  resolveHost: HostResolver,
+  transport: HttpsTransport = httpsRequest,
+): typeof fetch {
+  return async (input, init) => {
+    const signal = init?.signal ?? undefined;
+    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+    const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    const literal = isIP(host);
+    const addresses: readonly ResolvedAddress[] =
+      literal === 4 || literal === 6
+        ? [{ address: host, family: literal }]
+        : await resolveWithin(resolveHost, host, signal);
+    if (
+      signal?.aborted ||
+      addresses.length === 0 ||
+      addresses.some((entry) => isBlockedAddress(entry.address))
+    ) {
+      throw new JwksUnavailableError();
+    }
+    return new Promise<Response>((resolve, reject) => {
+      const req = transport(
+        {
+          method: "GET",
+          protocol: "https:",
+          host,
+          port: url.port === "" ? 443 : Number(url.port),
+          path: `${url.pathname}${url.search}`,
+          agent: false,
+          rejectUnauthorized: true,
+          ...(literal === 0 ? { servername: host } : {}),
+          lookup: createPinnedLookup(addresses),
+          ...(signal ? { signal } : {}),
+          headers: { accept: "application/json", "user-agent": "archway-convert-api" },
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          if (status < 200 || status > 599 || NULL_BODY_STATUSES.has(status)) {
+            res.destroy();
+            resolve(new Response(null, { status: status >= 200 && status <= 599 ? status : 502 }));
+            return;
+          }
+          const headers = new Headers();
+          for (const name of ["content-length", "content-type"] as const) {
+            const value = res.headers[name];
+            if (typeof value === "string") headers.set(name, value);
+          }
+          if (signal) {
+            const onAbort = (): void => {
+              req.destroy();
+              res.destroy();
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            res.once("close", () => signal.removeEventListener("abort", onAbort));
+          }
+          resolve(
+            new Response(Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>, {
+              status,
+              headers,
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  };
+}
+
+function defaultJwksFetch(issuer: string, resolveHost: HostResolver | undefined): typeof fetch {
+  return new URL(issuer).protocol === "https:"
+    ? pinnedJwksFetch(resolveHost ?? defaultResolveHost)
+    : fetch;
+}
 
 interface JwksEntry {
   readonly set: JWTVerifyGetKey;
@@ -216,10 +346,22 @@ function remoteKeys(issuer: string, doFetch: typeof fetch): JWTVerifyGetKey {
   };
 }
 
+/**
+ * Binds the token to this Console client. At least one of `azp` / `client_id` must be present, and every
+ * present one must be a string equal to the configured client id.
+ */
+function clientBound(payload: JWTPayload, clientId: string): boolean {
+  const claims = [payload.azp, payload.client_id].filter((value) => value !== undefined);
+  return (
+    claims.length > 0 && claims.every((value) => typeof value === "string" && value === clientId)
+  );
+}
+
 function bind(payload: JWTPayload, config: ConsoleOidcConfig) {
   const { sub } = payload;
   if (typeof sub !== "string" || !SUBJECT.test(sub)) return deny(401, "unauthorized");
   if (payload.actor_kind !== "person") return deny(403, "forbidden");
+  if (!clientBound(payload, config.clientId)) return deny(403, "forbidden");
   const { org_id: orgId, org_role: orgRole, store_id: storeId } = payload;
   if (typeof orgId !== "string" || !IDENTIFIER.test(orgId)) return deny(403, "forbidden");
   if (!isOperatorRole(orgRole)) return deny(403, "forbidden");
@@ -239,7 +381,12 @@ export function createConsoleOidcResolver(
   config: ConsoleOidcConfig,
   options: ConsoleOidcOptions = {},
 ): AdminSessionResolver {
-  const keys = options.jwks ?? remoteKeys(config.issuer, options.fetchJwks ?? fetch);
+  const keys =
+    options.jwks ??
+    remoteKeys(
+      config.issuer,
+      options.fetchJwks ?? defaultJwksFetch(config.issuer, options.resolveHost),
+    );
   return async (token) => {
     if (token.length > MAX_TOKEN_CHARS) return deny(401, "unauthorized");
     try {

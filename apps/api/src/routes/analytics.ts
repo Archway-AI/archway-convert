@@ -6,7 +6,7 @@ import {
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import {
   computeSampleSizeWasm,
-  loadConvertKernelWasm,
+  getSharedConvertKernelWasm,
   type ExperimentVariant,
   type LiftArm,
   type ConvertKernel,
@@ -166,50 +166,62 @@ interface Counts {
   mixed_currency: boolean;
 }
 
+/** Surveys, experiments and per-arm counts for the overview in ONE round trip, as JSON aggregates. */
 async function overviewData(client: DbClient, { tenantId, days }: WindowQuery) {
   const {
-    rows: [totals],
+    rows: [row],
   } = await client.query<{
     surveyImpressions: number;
     surveyResponses: number;
+    experiments: Experiment[];
+    counts: Array<Counts & { currencyCode: string }>;
   }>(
-    `select (select count(*)::int from convert.survey_impressions where tenant_id=$1 and impressed_at>=now()-make_interval(days=>$2)) as "surveyImpressions",
-     (select count(*)::int from convert.survey_responses where tenant_id=$1 and submitted_at>=now()-make_interval(days=>$2)) as "surveyResponses"`,
-    [tenantId, days],
-  );
-  const { rows: experiments } = await client.query<Experiment>(
-    `select key,name,surface,status,variants_json,guardrails_json from convert.experiments where tenant_id=$1 order by key`,
-    [tenantId],
-  );
-  const { rows: counts } = await client.query<Counts & { currencyCode: string }>(
     `with arms as materialized (
        select experiment_key, variant_key, currency_code,
+              case when converted_at is not null
+                   then coalesce(attributed_currency_code, currency_code) end as conversion_currency,
+              case when converted_at is not null then monetary_unit_verified else true end as unit_verified,
               count(*) as exposures, count(converted_at) as orders,
               sum(attributed_revenue_cents) filter (where converted_at is not null) as revenue,
               sum(attributed_revenue_cents::numeric * attributed_revenue_cents)
                 filter (where converted_at is not null) as squares
        from convert.experiment_exposures
        where tenant_id = $1 and exposed_at >= now() - make_interval(days => $2)
-       group by experiment_key, variant_key, currency_code
+       group by experiment_key, variant_key, currency_code, 4, 5
      ), reporting as (
        select coalesce((
          select currency_code from arms where currency_code is not null
          group by currency_code order by sum(exposures) desc, currency_code limit 1
        ), 'USD') as code
+     ), counts as (
+       select experiment_key, variant_key, code as "currencyCode",
+              sum(exposures)::int as exposures, sum(orders)::int as orders,
+              coalesce(sum(revenue) filter (where conversion_currency = code and unit_verified), 0)::float8 as revenue,
+              coalesce(sum(squares) filter (where conversion_currency = code and unit_verified), 0)::float8 as squares,
+              bool_or(orders > 0 and (not unit_verified or conversion_currency is null or conversion_currency <> code)) as mixed_currency
+       from arms cross join reporting
+       group by experiment_key, variant_key, code
      )
-     select experiment_key, variant_key, code as "currencyCode",
-            sum(exposures)::int as exposures, sum(orders)::int as orders,
-            coalesce(sum(revenue) filter (where currency_code = code or currency_code is null), 0)::float8 as revenue,
-            coalesce(sum(squares) filter (where currency_code = code or currency_code is null), 0)::float8 as squares,
-            bool_or(orders > 0 and currency_code is not null and currency_code <> code) as mixed_currency
-     from arms cross join reporting
-     group by experiment_key, variant_key, code`,
+     select
+       (select count(*)::int from convert.survey_impressions
+         where tenant_id=$1 and impressed_at>=now()-make_interval(days=>$2)) as "surveyImpressions",
+       (select count(*)::int from convert.survey_responses
+         where tenant_id=$1 and submitted_at>=now()-make_interval(days=>$2)) as "surveyResponses",
+       coalesce((select json_agg(x order by x.key)
+         from (select key,name,surface,status,variants_json,guardrails_json
+               from convert.experiments where tenant_id=$1) x), '[]'::json) as experiments,
+       coalesce((select json_agg(c) from counts c), '[]'::json) as counts`,
     [tenantId, days],
   );
+  const { experiments, counts, surveyImpressions, surveyResponses } = row!;
   return {
     experiments,
     counts,
-    totals: { ...totals!, currencyCode: counts[0]?.currencyCode ?? "USD" },
+    totals: {
+      surveyImpressions,
+      surveyResponses,
+      currencyCode: counts[0]?.currencyCode ?? "USD",
+    },
   };
 }
 
@@ -301,24 +313,7 @@ function overview(
 
 export function analyticsRoutes(pool: pg.Pool) {
   const app = new Hono<AdminEnv>();
-  let kernel: Promise<ConvertKernel> | undefined;
-  function getKernel() {
-    if (!kernel) {
-      kernel = loadConvertKernelWasm(undefined, "wasm").catch((err) => {
-        kernel = undefined;
-        throw err;
-      });
-    }
-    return kernel;
-  }
-  function resetIfPoisoned(error: unknown) {
-    if (
-      error instanceof Error &&
-      (error.name === "RuntimeError" || /poisoned|unreachable|RuntimeError/i.test(error.message))
-    ) {
-      kernel = undefined;
-    }
-  }
+  const getKernel = getSharedConvertKernelWasm;
   app.post("/analytics/sample-size", async (c) => {
     const parsed = SampleSizeSchema.safeParse(await c.req.json<unknown>().catch(() => null));
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
@@ -328,7 +323,6 @@ export function analyticsRoutes(pool: pg.Pool) {
     try {
       return c.json(computeSampleSizeWasm(wasm, parsed.data.input));
     } catch (error) {
-      resetIfPoisoned(error);
       if (
         error instanceof Error &&
         (error.message.includes("Sample size exceeds safe integer range") ||
@@ -351,7 +345,7 @@ export function analyticsRoutes(pool: pg.Pool) {
         pool,
         query.tenantId,
         (client) => load(client, query),
-        { readOnly: true, isolationLevel: "repeatable read" },
+        { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 5_000 },
       );
       return c.json(await present(query, data));
     };
@@ -361,14 +355,7 @@ export function analyticsRoutes(pool: pg.Pool) {
   app.get("/analytics/surveys", summary);
   app.get(
     "/analytics/overview",
-    read(overviewData, async (query, data) => {
-      try {
-        return overview(await getKernel(), query, data);
-      } catch (error) {
-        resetIfPoisoned(error);
-        throw error;
-      }
-    }),
+    read(overviewData, async (query, data) => overview(await getKernel(), query, data)),
   );
   return app;
 }

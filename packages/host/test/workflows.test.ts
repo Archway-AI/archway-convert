@@ -205,6 +205,54 @@ describe("Archway Convert durable workflows (workflow-kit PG18 SKIP LOCKED runne
     expect(persisted.rows[0]?.j).not.toContain("podcast");
   });
 
+  it("export_survey_responses carries NPS, multi-response and date answers intact without checkpointing them", async () => {
+    const survey = "srv_structured_export";
+    await withTenantTransaction(db.pool, tenantA, async (client) => {
+      for (const [orderId, option, keys, nps, date, at] of [
+        ["gid://shopify/Order/20", "0", [], 0, null, "2026-12-01T10:00:00Z"],
+        ["gid://shopify/Order/21", "10", [], 10, null, "2026-12-01T10:01:00Z"],
+        ["gid://shopify/Order/22", "a", ["a", "b"], null, null, "2026-12-01T10:02:00Z"],
+        ["gid://shopify/Order/23", "date", [], null, "2026-12-17", "2026-12-01T10:03:00Z"],
+      ] as const) {
+        await client.query(
+          `insert into convert.survey_responses
+             (tenant_id, survey_key, order_id, selected_option_key, selected_option_keys, nps_score, date_answer, submitted_at)
+           values ($1, $2, $3, $4, $5::text[], $6, $7::date, $8)`,
+          [tenantA, survey, orderId, option, keys, nps, date, at],
+        );
+      }
+    });
+    const before = exports.length;
+    const started = await startExportSurveyResponses(runner, {
+      tenantId: tenantA,
+      surveyKey: survey,
+      exportId: "export_structured",
+    });
+    await runner.runUntilIdle("test-worker");
+    const run = await runner.getRun(started.runId);
+    expect(run?.status).toBe("completed");
+    expect(run?.output).toMatchObject({ exported: 4 });
+    expect(exports).toHaveLength(before + 1);
+    expect(
+      exports[before]!.rows.map((r) => [r.selectedOptionKeys, r.npsScore, r.dateAnswer]),
+    ).toEqual([
+      [[], 0, null],
+      [[], 10, null],
+      [["a", "b"], null, null],
+      [[], null, "2026-12-17"],
+    ]);
+
+    const persisted = await db.pool.query<{ j: string }>(
+      `select coalesce(r.input_json::text, '') || coalesce(r.output_json::text, '') ||
+              coalesce(string_agg(s.output_json::text, ''), '') as j
+       from workflow_runs r left join workflow_steps s on s.run_id = r.run_id
+       where r.run_id = $1 group by r.run_id`,
+      [started.runId],
+    );
+    expect(persisted.rows[0]?.j).not.toContain("2026-12-17");
+    expect(persisted.rows[0]?.j).not.toContain("gid://shopify/Order/22");
+  });
+
   it("refuses payloads that are not IDs-only or fail validation", async () => {
     await expect(
       startExportSurveyResponses(runner, {

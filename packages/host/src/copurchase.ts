@@ -1,4 +1,5 @@
-import type { DbClient } from "@archwayai/convert-db";
+import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
+import type pg from "pg";
 
 export interface ProductVariantRef {
   readonly productId: string;
@@ -30,6 +31,13 @@ export function distinctOrderItems(lines: readonly ProductVariantRef[]): Product
   return out;
 }
 
+/**
+ * Pair expansion is quadratic in distinct products. Past this many (the first 50 in ASCII order, so the choice is
+ * deterministic and identical on incremental ingest and rebuild) an order contributes no further edges, which
+ * bounds one order to at most 50 x 49 = 2,450 product-to-product pairs for single-variant products.
+ */
+export const MAX_COPURCHASE_PRODUCTS = 50;
+
 const byAscii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
@@ -47,9 +55,12 @@ export async function applyOrderToCopurchase(
   }
   const variants = [...new Set(items.map((item) => item.variantId))].toSorted(byAscii);
 
+  const pairProducts = products.slice(0, MAX_COPURCHASE_PRODUCTS);
+  const pairProductSet = new Set(pairProducts);
+  const pairItems = items.filter((item) => pairProductSet.has(item.productId));
   const pairs: Array<{ source: string; targetProduct: string; targetVariant: string }> = [];
-  for (const source of products) {
-    for (const target of items) {
+  for (const source of pairProducts) {
+    for (const target of pairItems) {
       if (target.productId !== source) {
         pairs.push({
           source,
@@ -116,64 +127,188 @@ export async function applyOrderToCopurchase(
   return res.rows[0]?.edges_updated ?? 0;
 }
 
+/** Orders through this count always refresh every edge inline: the edge set is small, so it stays fast and exact. */
+export const COPURCHASE_INLINE_REFRESH_MAX_ORDERS = 100;
+
+/**
+ * The order count at which the next full co-purchase refresh runs: every order through 100, then every
+ * max(100, floor(N / 100)) orders, i.e. whenever the tenant has grown by about 1%.
+ */
+export function computeNextCopurchaseRefreshAtOrder(orderCount: number): number {
+  if (orderCount < COPURCHASE_INLINE_REFRESH_MAX_ORDERS) {
+    return orderCount + 1;
+  }
+  return orderCount + Math.max(100, Math.floor(orderCount / 100));
+}
+
+export interface TenantOrderCounterBump {
+  readonly orderCount: number;
+  readonly needsFullRefresh: boolean;
+}
+
+/**
+ * Atomically counts one more order and, only when the count reaches the stored threshold, moves the threshold to
+ * `computeNextCopurchaseRefreshAtOrder`. The counter row is locked by the update, so concurrent orders of one
+ * tenant never share a count and exactly one of them crosses each threshold.
+ *
+ * A tenant with no counter row yet (a first order, or a row that was lost while receipts exist) is seeded from
+ * the receipts, which already include the order this transaction just inserted, so `support` stays exact. That
+ * count only runs on this rare path; every other order is one single-row update.
+ */
+export async function bumpTenantOrderCounter(
+  client: DbClient,
+  tenantId: string,
+): Promise<TenantOrderCounterBump> {
+  const bump = async () =>
+    (
+      await client.query<{ order_count: string; needs_full_refresh: boolean }>(
+        `update convert.tenant_order_counters c set
+           order_count = c.order_count + 1,
+           next_copurchase_refresh_at_order = case
+             when c.order_count + 1 >= c.next_copurchase_refresh_at_order then
+               case when c.order_count + 1 < $2::bigint then c.order_count + 2
+                    else c.order_count + 1 + greatest(100::bigint, (c.order_count + 1) / 100) end
+             else c.next_copurchase_refresh_at_order
+           end,
+           updated_at = now()
+         where c.tenant_id = $1
+         returning c.order_count::text,
+           (c.order_count >= old.next_copurchase_refresh_at_order) as needs_full_refresh`,
+        [tenantId, COPURCHASE_INLINE_REFRESH_MAX_ORDERS],
+      )
+    ).rows[0];
+  let row = await bump();
+  if (!row) {
+    const counted = await client.query<{ n: string }>(
+      "select count(*)::text as n from convert.order_receipts where tenant_id = $1",
+      [tenantId],
+    );
+    const seeded = Math.max(1, Number(counted.rows[0]?.n ?? 0));
+    const inserted = await client.query(
+      `insert into convert.tenant_order_counters
+         (tenant_id, order_count, next_copurchase_refresh_at_order)
+       values ($1, $2::bigint, $3::bigint)
+       on conflict (tenant_id) do nothing`,
+      [tenantId, seeded, computeNextCopurchaseRefreshAtOrder(seeded)],
+    );
+    if (inserted.rowCount === 1) {
+      // The counts were just derived from scratch, so past the inline limit every edge needs a refresh.
+      return {
+        orderCount: seeded,
+        needsFullRefresh: seeded > COPURCHASE_INLINE_REFRESH_MAX_ORDERS,
+      };
+    }
+    row = await bump();
+  }
+  if (!row) throw new Error("tenant order counter update returned no row");
+  return { orderCount: Number(row.order_count), needsFullRefresh: row.needs_full_refresh };
+}
+
+/**
+ * Makes the tenant order counter equal the receipt count (the caller holds the tenant co-purchase lock, so no
+ * order is half-counted). Returns the exact order count; self-heals a missing or stale counter.
+ */
+export async function syncTenantOrderCounter(client: DbClient, tenantId: string): Promise<number> {
+  const counted = await client.query<{ n: string }>(
+    "select count(*)::text as n from convert.order_receipts where tenant_id = $1",
+    [tenantId],
+  );
+  const total = Number(counted.rows[0]?.n ?? 0);
+  const current = await client.query<{ order_count: string }>(
+    "select order_count::text from convert.tenant_order_counters where tenant_id = $1",
+    [tenantId],
+  );
+  const existing = current.rows[0];
+  if (existing ? Number(existing.order_count) === total : total === 0) return total;
+  await client.query(
+    `insert into convert.tenant_order_counters as c
+       (tenant_id, order_count, next_copurchase_refresh_at_order)
+     values ($1, $2::bigint, $3::bigint)
+     on conflict (tenant_id) do update set
+       order_count = excluded.order_count,
+       next_copurchase_refresh_at_order = excluded.next_copurchase_refresh_at_order,
+       updated_at = now()`,
+    [tenantId, total, Math.max(1, computeNextCopurchaseRefreshAtOrder(total))],
+  );
+  return total;
+}
+
+export interface RefreshCopurchaseForOrderOptions {
+  /** A counter bump already made by the caller; omitted, this function bumps the counter itself. */
+  readonly counter?: TenantOrderCounterBump | undefined;
+  /** Past the inline limit, report a due full refresh instead of running it while the caller holds the tenant lock. */
+  readonly deferFullRefresh?: boolean | undefined;
+}
+
+export interface RefreshCopurchaseForOrderResult {
+  readonly orderCount: number;
+  readonly fullRefreshNeeded: boolean;
+}
+
 /**
  * Targeted O(touched edges) metric refresh for a single order:
- * - Always updates `confidence`, `support`, and `lift` for every edge touching this order's products/variants
- *   (so `confidence = n(s,t)/n(s)`, which ranks all checkout/cart queries, is 100% exact on every order).
- * - For small catalogs (`N <= 100`) or at every >=1% order-volume milestone (`N % max(100, floor(N/100)) == 0`),
- *   runs a full refresh of untouched edges' `support` and `lift` so global metrics stay exact at small N and
- *   within <1% drift at large N without O(E) MVCC bloat on every webhook.
+ * - Always updates `confidence` and `lift` for every edge touching this order's products/variants, so
+ *   `confidence = n(s,t)/n(s)`, which ranks every checkout/cart query, is exact after each order. (`support` is
+ *   computed on read from the tenant order counter, so it is exact too.)
+ * - Through 100 orders, or when the tenant order counter crosses its refresh threshold, refreshes every edge so
+ *   untouched edges' `lift` stays within about 1% of exact without O(E) row churn on every webhook.
+ * - With `deferFullRefresh`, a due full refresh past 100 orders is reported to the caller instead of being run.
  */
 export async function refreshCopurchaseMetricsForOrder(
   client: DbClient,
   tenantId: string,
   items: readonly ProductVariantRef[],
-): Promise<void> {
-  const totalRes = await client.query<{ n: number }>(
-    "select count(*)::int as n from convert.order_receipts where tenant_id = $1",
-    [tenantId],
-  );
-  const totalOrders = totalRes.rows[0]?.n ?? 0;
-  if (totalOrders <= 0) {
-    return;
-  }
-  const fullRefreshInterval = Math.max(100, Math.floor(totalOrders / 100));
-  if (totalOrders <= 100 || totalOrders % fullRefreshInterval === 0) {
-    await refreshCopurchaseMetrics(client, tenantId);
-    return;
+  options: RefreshCopurchaseForOrderOptions = {},
+): Promise<RefreshCopurchaseForOrderResult> {
+  const { orderCount, needsFullRefresh } =
+    options.counter ?? (await bumpTenantOrderCounter(client, tenantId));
+  if (orderCount <= COPURCHASE_INLINE_REFRESH_MAX_ORDERS) {
+    await refreshCopurchaseMetrics(client, tenantId, orderCount);
+    return { orderCount, fullRefreshNeeded: false };
   }
 
   const products = [...new Set(items.map((item) => item.productId))].toSorted(byAscii);
   const variants = [...new Set(items.map((item) => item.variantId))].toSorted(byAscii);
-  if (products.length === 0 && variants.length === 0) {
-    return;
+  if (products.length > 0 || variants.length > 0) {
+    await client.query(
+      `update convert.copurchase_edges e set
+         support = least(1, e.cooccurrence_count / $2::float8),
+         confidence = least(1, e.cooccurrence_count::float8 / sc.order_count),
+         lift = (e.cooccurrence_count::double precision * $2::float8)
+                / (sc.order_count::double precision * vc.order_count),
+         updated_at = now()
+       from convert.copurchase_product_counts sc, convert.copurchase_variant_counts vc
+       where e.tenant_id = $1
+         and (e.source_product_id = any($3::text[]) or e.target_variant_id = any($4::text[]))
+         and sc.tenant_id = $1 and sc.product_id = e.source_product_id and sc.order_count > 0
+         and vc.tenant_id = $1 and vc.variant_id = e.target_variant_id and vc.order_count > 0`,
+      [tenantId, orderCount, products, variants],
+    );
   }
-
-  await client.query(
-    `update convert.copurchase_edges e set
-       support = least(1, e.cooccurrence_count / $2::float8),
-       confidence = least(1, e.cooccurrence_count::float8 / sc.order_count),
-       lift = (e.cooccurrence_count::double precision * $2::float8)
-              / (sc.order_count::double precision * vc.order_count),
-       updated_at = now()
-     from convert.copurchase_product_counts sc, convert.copurchase_variant_counts vc
-     where e.tenant_id = $1
-       and (e.source_product_id = any($3::text[]) or e.target_variant_id = any($4::text[]))
-       and sc.tenant_id = $1 and sc.product_id = e.source_product_id and sc.order_count > 0
-       and vc.tenant_id = $1 and vc.variant_id = e.target_variant_id and vc.order_count > 0`,
-    [tenantId, totalOrders, products, variants],
-  );
+  if (!needsFullRefresh) {
+    return { orderCount, fullRefreshNeeded: false };
+  }
+  if (options.deferFullRefresh) {
+    return { orderCount, fullRefreshNeeded: true };
+  }
+  await refreshCopurchaseMetrics(client, tenantId, orderCount);
+  return { orderCount, fullRefreshNeeded: false };
 }
 
 /**
  * Recomputes support, confidence, and lift for every edge of the tenant from integer counts, where s is the source
  * product and t the target variant the edge recommends:
  * support = n(s,t)/N, confidence = n(s,t)/n(s), lift = n(s,t)·N / (n(s)·n(t)).
+ * `totalOrders` is N when the caller already knows it (the tenant order counter); otherwise it is counted.
  */
-export async function refreshCopurchaseMetrics(client: DbClient, tenantId: string): Promise<void> {
+export async function refreshCopurchaseMetrics(
+  client: DbClient,
+  tenantId: string,
+  totalOrders?: number,
+): Promise<void> {
   await client.query(
     `with total as (
-       select count(*)::float8 as n from convert.order_receipts where tenant_id = $1
+       select coalesce($2::bigint, (select count(*) from convert.order_receipts where tenant_id = $1))::float8 as n
      )
      update convert.copurchase_edges e set
        support = least(1, e.cooccurrence_count / total.n),
@@ -186,7 +321,30 @@ export async function refreshCopurchaseMetrics(client: DbClient, tenantId: strin
        and total.n > 0
        and sc.tenant_id = $1 and sc.product_id = e.source_product_id and sc.order_count > 0
        and vc.tenant_id = $1 and vc.variant_id = e.target_variant_id and vc.order_count > 0`,
-    [tenantId],
+    [tenantId, totalOrders ?? null],
+  );
+}
+
+/**
+ * The full refresh a webhook deferred: runs in its own short tenant transaction, so the order that crossed the
+ * threshold never held the tenant co-purchase lock across a full-table update.
+ */
+export async function runDeferredCopurchaseRefresh(pool: pg.Pool, tenantId: string): Promise<void> {
+  await withTenantTransaction(
+    pool,
+    tenantId,
+    async (client) => {
+      const active = await client.query(
+        "select 1 from convert.tenants where tenant_id = $1 and status = 'active' for share",
+        [tenantId],
+      );
+      if (!active.rowCount) return;
+      await lockTenantCopurchase(client, tenantId);
+      // A scheduled full refresh also reconciles the counter against the receipts, so drift cannot persist.
+      const total = await syncTenantOrderCounter(client, tenantId);
+      if (total > 0) await refreshCopurchaseMetrics(client, tenantId, total);
+    },
+    { lockTimeoutMs: 5_000, statementTimeoutMs: 60_000 },
   );
 }
 
@@ -228,22 +386,41 @@ export async function rebuildCopurchaseMatrix(client: DbClient, tenantId: string
     [tenantId],
   );
   const res = await client.query(
-    `insert into convert.copurchase_edges
-       (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
-     select $1, s.product_id, min(t.product_id), t.variant_id, count(distinct s.order_id)
-     from (
-       select distinct r.order_id, l->>'productId' as product_id
-       from convert.order_receipts r, jsonb_array_elements(r.lines_json) l
-       where r.tenant_id = $1
-     ) s
-     join (
+    `with items as (
        select distinct r.order_id, l->>'productId' as product_id, l->>'variantId' as variant_id
        from convert.order_receipts r, jsonb_array_elements(r.lines_json) l
        where r.tenant_id = $1
-     ) t on t.order_id = s.order_id and t.product_id <> s.product_id
+     ), capped as (
+       select order_id, product_id, variant_id
+       from (
+         select i.*, dense_rank() over (partition by order_id order by product_id collate "C") as rank
+         from items i
+       ) ranked
+       where rank <= $2
+     )
+     insert into convert.copurchase_edges
+       (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
+     select $1, s.product_id, min(t.product_id), t.variant_id, count(distinct s.order_id)
+     from capped s
+     join capped t on t.order_id = s.order_id and t.product_id <> s.product_id
      group by s.product_id, t.variant_id`,
+    [tenantId, MAX_COPURCHASE_PRODUCTS],
+  );
+  const total = await client.query<{ n: string }>(
+    "select count(*)::text as n from convert.order_receipts where tenant_id = $1",
     [tenantId],
   );
-  await refreshCopurchaseMetrics(client, tenantId);
+  const orderCount = Number(total.rows[0]?.n ?? 0);
+  await client.query(
+    `insert into convert.tenant_order_counters as c
+       (tenant_id, order_count, next_copurchase_refresh_at_order)
+     values ($1, $2::bigint, $3::bigint)
+     on conflict (tenant_id) do update set
+       order_count = excluded.order_count,
+       next_copurchase_refresh_at_order = excluded.next_copurchase_refresh_at_order,
+       updated_at = now()`,
+    [tenantId, orderCount, Math.max(1, computeNextCopurchaseRefreshAtOrder(orderCount))],
+  );
+  await refreshCopurchaseMetrics(client, tenantId, orderCount);
   return res.rowCount ?? 0;
 }

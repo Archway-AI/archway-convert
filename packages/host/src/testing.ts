@@ -1,6 +1,8 @@
 import type { ArchwayEventV1 } from "./events.ts";
 import {
   HostPortError,
+  MAX_VARIANTS_PER_PRODUCT,
+  mergeCatalogVariants,
   type CatalogVariant,
   type ConvertHostPort,
   type HostFailureReason,
@@ -14,10 +16,27 @@ export interface CatalogCall {
   readonly signal: AbortSignal | undefined;
 }
 
+export interface CollectionCall {
+  readonly collectionIds: readonly string[];
+  readonly limitPerCollection: number | undefined;
+  readonly signal: AbortSignal | undefined;
+}
+
+export interface ProductCall {
+  readonly productIds: readonly string[];
+  readonly signal: AbortSignal | undefined;
+}
+
 export interface InMemoryHostPort extends ConvertHostPort {
+  resolveCollectionVariants: NonNullable<ConvertHostPort["resolveCollectionVariants"]>;
+  resolveProductVariants: NonNullable<ConvertHostPort["resolveProductVariants"]>;
+  readonly collectionCalls: readonly CollectionCall[];
+  readonly productCalls: readonly ProductCall[];
   readonly metafieldWrites: readonly OrderMetafieldWrite[];
   readonly events: readonly ArchwayEventV1[];
   readonly catalogCalls: readonly CatalogCall[];
+  /** Adds or replaces one catalog variant seen by later `resolveCatalogVariants` calls. */
+  upsertCatalogVariant(variant: CatalogVariant): void;
   /** Every later metafield write fails with `reason`; `undefined` restores success. */
   failMetafieldWrites(reason: HostFailureReason | undefined): void;
   /** Every later metafield write answers PENDING_APPROVAL with `requestId`; `undefined` restores success. */
@@ -63,6 +82,8 @@ export function createInMemoryHostPort(options: InMemoryHostPortOptions = {}): I
   const metafieldWrites: OrderMetafieldWrite[] = [];
   const events: ArchwayEventV1[] = [];
   const catalogCalls: CatalogCall[] = [];
+  const collectionCalls: CollectionCall[] = [];
+  const productCalls: ProductCall[] = [];
   let failure: HostFailureReason | undefined;
   let approvalRequestId: string | undefined;
   let metafieldDelayMs = 0;
@@ -74,6 +95,11 @@ export function createInMemoryHostPort(options: InMemoryHostPortOptions = {}): I
     metafieldWrites,
     events,
     catalogCalls,
+    collectionCalls,
+    productCalls,
+    upsertCatalogVariant(variant) {
+      catalog.set(variant.variantId, variant);
+    },
     failMetafieldWrites(reason) {
       failure = reason;
     },
@@ -114,6 +140,44 @@ export function createInMemoryHostPort(options: InMemoryHostPortOptions = {}): I
         const variant = catalog.get(id);
         return variant ? [variant] : [];
       });
+    },
+    async resolveCollectionVariants(input) {
+      collectionCalls.push({
+        collectionIds: [...input.collectionIds],
+        limitPerCollection: input.limitPerCollection,
+        signal: input.signal,
+      });
+      if (catalogDelayMs > 0) {
+        await sleep(catalogDelayMs, input.signal);
+      }
+      const limit = Math.min(Math.max(1, Math.trunc(input.limitPerCollection ?? 50)), 50);
+      const perCollection = [...new Set(input.collectionIds)].slice(0, 10).map((collectionId) => {
+        const byProduct = new Map<string, CatalogVariant[]>();
+        for (const variant of catalog.values()) {
+          if (!variant.collectionIds?.includes(collectionId)) continue;
+          byProduct.set(variant.productId, [...(byProduct.get(variant.productId) ?? []), variant]);
+        }
+        return [...byProduct.values()]
+          .flatMap((variants) => variants.slice(0, MAX_VARIANTS_PER_PRODUCT))
+          .slice(0, limit)
+          .map((variant, position) => ({ manualOrder: position, ...variant }));
+      });
+      return mergeCatalogVariants(perCollection.flat());
+    },
+    async resolveProductVariants(input) {
+      productCalls.push({ productIds: [...input.productIds], signal: input.signal });
+      if (catalogDelayMs > 0) {
+        await sleep(catalogDelayMs, input.signal);
+      }
+      return mergeCatalogVariants(
+        [...new Set(input.productIds)]
+          .slice(0, 50)
+          .flatMap((productId) =>
+            [...catalog.values()]
+              .filter((variant) => variant.productId === productId)
+              .slice(0, MAX_VARIANTS_PER_PRODUCT),
+          ),
+      );
     },
     async emitAnalyticsEvent(event) {
       if (analyticsFails) {

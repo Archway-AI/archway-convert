@@ -1,9 +1,10 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
-import { BlockList, isIP, type LookupFunction } from "node:net";
+import { isIP, type LookupFunction } from "node:net";
 import { PromoPlacementSchema } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import type { Secret } from "@archwayai/convert-host";
+import { isBlockedAddress } from "@archwayai/convert-host/sinks";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
@@ -142,55 +143,7 @@ export type PinnedDispatch = (
   request: PinnedDispatchRequest,
 ) => Promise<{ readonly status: number }>;
 
-// Separate lists: BlockList matches IPv4 addresses against IPv4-compatible IPv6 rules such as `::/96`.
-const BLOCKED_V4 = new BlockList();
-const GLOBAL_UNICAST_V6 = new BlockList();
-const BLOCKED_GLOBAL_V6 = new BlockList();
-for (const [network, prefix] of [
-  ["0.0.0.0", 8], // "this" network / unspecified
-  ["10.0.0.0", 8], // RFC 1918
-  ["100.64.0.0", 10], // CGNAT
-  ["127.0.0.0", 8], // loopback
-  ["169.254.0.0", 16], // link-local / cloud metadata
-  ["172.16.0.0", 12], // RFC 1918
-  ["192.0.0.0", 24], // IETF protocol assignments
-  ["192.0.2.0", 24], // TEST-NET-1
-  ["192.88.99.0", 24], // 6to4 relay anycast
-  ["192.168.0.0", 16], // RFC 1918
-  ["198.18.0.0", 15], // benchmarking
-  ["198.51.100.0", 24], // TEST-NET-2
-  ["203.0.113.0", 24], // TEST-NET-3
-  ["224.0.0.0", 4], // multicast
-  ["240.0.0.0", 4], // reserved + broadcast
-] as const) {
-  BLOCKED_V4.addSubnet(network, prefix, "ipv4");
-}
-// Rejects ::1, ::, ::ffff:0:0/96, RFC 2765 ::ffff:0:0:0/96, NAT64, ULA, link-local, SRv6, and multicast.
-GLOBAL_UNICAST_V6.addSubnet("2000::", 3, "ipv6");
-for (const [network, prefix] of [
-  ["2001::", 32], // Teredo
-  ["2001:2::", 48], // benchmarking (RFC 5180)
-  ["2001:10::", 28], // ORCHID (RFC 4843)
-  ["2001:20::", 28], // ORCHIDv2 (RFC 7343)
-  ["2001:db8::", 32], // documentation (RFC 3849)
-  ["2002::", 16], // 6to4 (can embed private IPv4)
-  ["3fff::", 20], // documentation (RFC 9637)
-] as const) {
-  BLOCKED_GLOBAL_V6.addSubnet(network, prefix, "ipv6");
-}
-
-/** True when an IP literal is anything but a globally routable unicast address. Non-IPs are blocked. */
-export function isBlockedAddress(address: string): boolean {
-  if (address.includes("%")) return true;
-  const family = isIP(address);
-  if (family === 4) return BLOCKED_V4.check(address, "ipv4");
-  if (family === 6) {
-    const lower = address.toLowerCase();
-    if (lower.includes(".")) return true;
-    return !GLOBAL_UNICAST_V6.check(lower, "ipv6") || BLOCKED_GLOBAL_V6.check(lower, "ipv6");
-  }
-  return true;
-}
+export { isBlockedAddress };
 
 function bareHostname(url: URL): string {
   const host = url.hostname;
@@ -406,6 +359,7 @@ export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}):
 export interface PromoLeadsDeps {
   readonly pool: ApiDeps["pool"];
   readonly resolveStorefrontSession?: ApiDeps["resolveStorefrontSession"];
+  readonly checkTenantRateLimit?: ApiDeps["checkTenantRateLimit"];
   /** Maps `leadCapture.campaignsWebhookSlotRef` to the merchant's campaigns/ESP endpoint and signing key. */
   readonly resolveLeadWebhookTarget?: PromoLeadTargetResolver | undefined;
   /** Defaults to `createPinnedHttpsSender()`. */
@@ -446,6 +400,8 @@ export function promoLeadsRoutes(deps: PromoLeadsDeps) {
       if (headers.some((id) => id.toLowerCase() !== tenantId)) {
         return c.json({ error: "forbidden" }, 403, NO_STORE);
       }
+      const limited = deps.checkTenantRateLimit?.(c, "/v1/promos/leads", tenantId);
+      if (limited) return limited;
 
       const raw = parseJsonBody(await c.req.text());
       const parsed = PromoLeadCaptureRequestSchema.safeParse(raw.ok ? raw.value : null);

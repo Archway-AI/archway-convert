@@ -153,7 +153,44 @@ const FORBIDDEN_KEY_FRAGMENTS = [
   "secret",
 ] as const;
 
-const EMAIL_RE = /[^\s@"'<>()]+@[^\s@"'<>()]+\.[^\s@"'<>()]+/;
+const MAX_SINK_STRING_LENGTH = 8192;
+
+function isSinkSeparator(char: string): boolean {
+  return (
+    char === "@" ||
+    char === '"' ||
+    char === "'" ||
+    char === "<" ||
+    char === ">" ||
+    char === "(" ||
+    char === ")" ||
+    /\s/.test(char)
+  );
+}
+
+/**
+ * Strictly linear equivalent of `/[^\s@"'<>()]+@[^\s@"'<>()]+\.[^\s@"'<>()]+/`. Runs after each `@` stop at the next
+ * `@`, so they never overlap and total work is O(n).
+ */
+export function hasSinkEmail(text: string): boolean {
+  let at = text.indexOf("@");
+  while (at !== -1) {
+    if (at > 0 && !isSinkSeparator(text.charAt(at - 1))) {
+      let end = at + 1;
+      while (end < text.length && !isSinkSeparator(text.charAt(end))) {
+        end++;
+      }
+      // domain label (>= 1 char), `.`, then >= 1 more char, all inside the run
+      for (let dot = at + 2; dot + 1 < end; dot++) {
+        if (text.charCodeAt(dot) === 46) {
+          return true;
+        }
+      }
+    }
+    at = text.indexOf("@", at + 1);
+  }
+  return false;
+}
 const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/;
 // International (+CC ...) and formatted national numbers (including `(415)555-0132`). Bare digit runs are
 // deliberately not matched, because Shopify order ids are long digit strings.
@@ -174,7 +211,13 @@ function scan(value: unknown, path: string, depth: number): void {
     throw new PiiViolationError(path, "payload nesting too deep");
   }
   if (typeof value === "string") {
-    if (EMAIL_RE.test(value)) {
+    if (value.length > MAX_SINK_STRING_LENGTH) {
+      throw new PiiViolationError(
+        path,
+        `string exceeds ${MAX_SINK_STRING_LENGTH}-character security scan limit`,
+      );
+    }
+    if (hasSinkEmail(value)) {
       throw new PiiViolationError(path, "email address");
     }
     if (SSN_RE.test(value)) {

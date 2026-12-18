@@ -128,6 +128,12 @@ describe("POST /v1/checkout-blocks/commerce-render (CHECKOUTBLOCKS1B wire parity
     expect(parseDecimalMoneyToMinorUnits("1.234", "USD")).toBeUndefined();
     expect(parseDecimalMoneyToMinorUnits("9".repeat(20), "USD")).toBeUndefined();
     expect(parseDecimalMoneyToMinorUnits("10.00", "ZZZ")).toBeUndefined();
+    // ISO-4217 exponents, not ICU display digits (IDR is 2, not 0).
+    expect(parseDecimalMoneyToMinorUnits("12.50", "IDR")).toBe(1250);
+    expect(parseDecimalMoneyToMinorUnits("12.345", "KWD")).toBe(12345);
+    expect(parseDecimalMoneyToMinorUnits("1.0000", "CLF")).toBe(10000);
+    expect(parseDecimalMoneyToMinorUnits("12.345", "KWD")).not.toBe(12);
+    expect(parseDecimalMoneyToMinorUnits("12.3456", "KWD")).toBeUndefined();
   });
 
   it("returns a single top-level upsell_offer with no placement keys, signs response, and emits no phantom survey_card analytics", async () => {

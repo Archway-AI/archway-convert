@@ -12,6 +12,7 @@ export { hashCartToken } from "./hashing.ts";
 export {
   createHostKitPort,
   HostPortError,
+  mergeCatalogVariants,
   type AdminGraphql,
   type CatalogVariant,
   type ConvertHostPort,
@@ -27,6 +28,7 @@ export { normalizeOrderId } from "./order-id.ts";
 export {
   createConvertWebhookBridge,
   createConvertOAuthHandler,
+  createNoPiiPrivacyHandlers,
   type ConvertOAuthHandler,
   type ConvertOAuthHandlerDeps,
   type ConvertWebhookBridgeDeps,
@@ -35,16 +37,25 @@ export {
 } from "./oauth-and-privacy.ts";
 export {
   applyOrderToCopurchase,
+  bumpTenantOrderCounter,
+  computeNextCopurchaseRefreshAtOrder,
+  COPURCHASE_INLINE_REFRESH_MAX_ORDERS,
   distinctOrderItems,
   lockTenantCopurchase,
+  MAX_COPURCHASE_PRODUCTS,
   rebuildCopurchaseMatrix,
   refreshCopurchaseMetrics,
+  syncTenantOrderCounter,
   refreshCopurchaseMetricsForOrder,
+  runDeferredCopurchaseRefresh,
   type ProductVariantRef,
+  type RefreshCopurchaseForOrderResult,
+  type TenantOrderCounterBump,
 } from "./copurchase.ts";
 export { recordExposure, recordExposuresBatch, type ExposureRecord } from "./exposures.ts";
 export { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift, type LiftKey } from "./lift.ts";
 export {
+  backgroundCopurchaseRefresh,
   CHECKOUT_EXPERIMENTS_ATTRIBUTE,
   consumeOrderCreated,
   createOrdersCreateTopicHandler,
