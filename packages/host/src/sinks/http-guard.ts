@@ -46,6 +46,7 @@ const IPV4_BLOCKED: readonly (readonly [string, number])[] = [
   ["172.16.0.0", 12],
   ["192.0.0.0", 24],
   ["192.0.2.0", 24],
+  ["192.88.99.0", 24], // RFC 7526 6to4 relay anycast
   ["192.168.0.0", 16],
   ["198.18.0.0", 15],
   ["198.51.100.0", 24],
@@ -134,12 +135,16 @@ export function isBlockedIPv6(address: string): boolean {
 }
 
 export function isBlockedAddress(address: string): boolean {
+  if (address.includes("%")) {
+    return true;
+  }
   const family = isIP(address);
   if (family === 4) {
     return isBlockedIPv4(address);
   }
   if (family === 6) {
-    return isBlockedIPv6(address);
+    // Dotted-quad tails (`::ffff:1.2.3.4` and friends) are only ever transition encodings: refuse them outright.
+    return address.includes(".") || isBlockedIPv6(address);
   }
   return true;
 }

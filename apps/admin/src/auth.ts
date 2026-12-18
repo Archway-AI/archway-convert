@@ -222,6 +222,17 @@ function remoteKeys(issuer: string): JWTVerifyGetKey {
 
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 
+/**
+ * Binds the token to this Console client. At least one of `azp` / `client_id` must be present, and every
+ * present one must be a string equal to the configured client id.
+ */
+function clientBound(payload: JWTPayload, clientId: string): boolean {
+  const claims = [payload.azp, payload.client_id].filter((value) => value !== undefined);
+  return (
+    claims.length > 0 && claims.every((value) => typeof value === "string" && value === clientId)
+  );
+}
+
 function bind(
   payload: JWTPayload,
   config: ConsoleOidcConfig,
@@ -229,6 +240,7 @@ function bind(
 ): AdminAuthorization {
   if (!text(payload.sub)) return deny(401, "unauthorized");
   if (payload.actor_kind !== "person") return deny(403, "forbidden");
+  if (!clientBound(payload, config.clientId)) return deny(403, "forbidden");
   const { org_id: orgId, org_role: orgRole, store_id: storeId } = payload;
   if (typeof orgId !== "string" || !IDENTIFIER.test(orgId)) return deny(403, "forbidden");
   if (!isOperatorRole(orgRole)) return deny(403, "forbidden");

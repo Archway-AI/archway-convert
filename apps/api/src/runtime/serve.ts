@@ -86,6 +86,7 @@ export async function bootConvertApiServer(
       providerSecret: config.providerSecret,
       resolveAdminSession: config.resolveAdminSession,
       renderTimeoutMs: config.renderTimeoutMs,
+      rateLimits: { trustedProxyHops: config.trustedProxyHops },
       resolveCommerceTenant:
         commerce &&
         (({ clientId, orgId }) =>

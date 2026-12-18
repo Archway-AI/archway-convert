@@ -34,6 +34,8 @@ export {
   RuleActionSchema,
   RuleSchema,
   RulesetSchema,
+  hasEmailPii,
+  hasUrlCredentials,
   scanForSecretsOrPii,
   SCHEMA_VERSION,
   SurveySchema,

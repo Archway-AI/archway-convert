@@ -9,6 +9,7 @@ import {
 import type { AddressInfo } from "node:net";
 import { Secret } from "@archwayai/host-kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { hasSinkEmail } from "../src/sinks/types.ts";
 import {
   PiiViolationError,
   assertZeroPiiPayload,
@@ -82,6 +83,9 @@ describe("address classification", () => {
     "169.254.169.254",
     "172.16.0.1",
     "172.31.255.255",
+    "192.88.99.0",
+    "192.88.99.1",
+    "192.88.99.255",
     "192.168.1.1",
     "224.0.0.1",
     "240.0.0.1",
@@ -91,12 +95,18 @@ describe("address classification", () => {
     expect(isBlockedAddress(address)).toBe(true);
   });
 
-  it.each(["93.184.216.34", "8.8.8.8", "172.15.0.1", "172.32.0.1", "100.63.255.255", "1.1.1.1"])(
-    "allows public IPv4 %s",
-    (address) => {
-      expect(isBlockedIPv4(address)).toBe(false);
-    },
-  );
+  it.each([
+    "93.184.216.34",
+    "8.8.8.8",
+    "172.15.0.1",
+    "172.32.0.1",
+    "100.63.255.255",
+    "1.1.1.1",
+    "192.88.98.255",
+    "192.88.100.0",
+  ])("allows public IPv4 %s", (address) => {
+    expect(isBlockedIPv4(address)).toBe(false);
+  });
 
   it.each([
     "::1",
@@ -834,5 +844,40 @@ describe("composite sink", () => {
     expect(captured).toHaveLength(1);
     expect(JSON.stringify(captured[0])).not.toContain("secret@example.com");
     expect(JSON.stringify(captured[0])).toContain("instagram");
+  });
+});
+
+describe("assertZeroPiiPayload linear-time email scan", () => {
+  it("rejects oversized strings before regex work, in < 50 ms", () => {
+    for (const payload of [
+      "a".repeat(1_000_000),
+      Array.from({ length: 60 }, () => "a".repeat(4096)),
+    ]) {
+      const start = performance.now();
+      try {
+        assertZeroPiiPayload({ note: payload });
+      } catch {
+        /* oversized strings throw */
+      }
+      expect(performance.now() - start).toBeLessThan(50);
+    }
+    expect(() => assertZeroPiiPayload({ note: "a".repeat(9000) })).toThrow(PiiViolationError);
+  });
+
+  it("still catches emails identically", () => {
+    expect(hasSinkEmail("reach me at jane@example.com please")).toBe(true);
+    expect(hasSinkEmail("a@b.c")).toBe(true);
+    expect(hasSinkEmail("a@b")).toBe(false);
+    expect(hasSinkEmail("@b.c")).toBe(false);
+    expect(hasSinkEmail("a@.")).toBe(false);
+    expect(() => assertZeroPiiPayload({ note: "jane@example.com" })).toThrow(PiiViolationError);
+  });
+
+  it("is linear on adversarial inputs", () => {
+    for (const text of ["a@".repeat(4000), `x@${"a".repeat(8000)}`, "@".repeat(8000)]) {
+      const start = performance.now();
+      hasSinkEmail(text);
+      expect(performance.now() - start).toBeLessThan(50);
+    }
   });
 });

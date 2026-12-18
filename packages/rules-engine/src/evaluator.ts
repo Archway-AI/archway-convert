@@ -771,32 +771,38 @@ function byBestseller(a: CatalogCandidate, b: CatalogCandidate): number {
   );
 }
 
-function* referencedVariants(
+/** The distinct ids a `metafield_references` action reads from the cart's metafields, in encounter order. */
+export function metafieldReferenceIds(
   action: Extract<RuleAction, { type: "metafield_references" }>,
-  context: EvaluationContext,
-): Generator<string> {
-  const { lines } = context.cart;
-  const catalog = context.catalog ?? [];
+  lines: readonly CartLine[],
+): string[] {
   const top = action.source === "highest_value_item" ? highestValueLine(lines) : undefined;
   const refs = new Set<string>();
   for (const line of top ? [top] : lines) {
     for (const field of line.metafields ?? []) {
       if (field.namespace !== action.namespace || field.key !== action.key) continue;
-      for (const id of parseReferences(field.value)) {
-        if (refs.has(id)) continue;
-        refs.add(id);
-        if (action.referenceType === "product") {
-          const items = catalog.filter(
-            (item) => item.productId === id && (action.includeUnavailable || item.available),
-          );
-          for (const item of items.toSorted(byBestseller)) yield item.variantId;
-        } else if (
-          action.includeUnavailable ||
-          catalog.find((item) => item.variantId === id)?.available !== false
-        ) {
-          yield id;
-        }
-      }
+      for (const id of parseReferences(field.value)) refs.add(id);
+    }
+  }
+  return [...refs];
+}
+
+function* referencedVariants(
+  action: Extract<RuleAction, { type: "metafield_references" }>,
+  context: EvaluationContext,
+): Generator<string> {
+  const catalog = context.catalog ?? [];
+  for (const id of metafieldReferenceIds(action, context.cart.lines)) {
+    if (action.referenceType === "product") {
+      const items = catalog.filter(
+        (item) => item.productId === id && (action.includeUnavailable || item.available),
+      );
+      for (const item of items.toSorted(byBestseller)) yield item.variantId;
+    } else if (
+      action.includeUnavailable ||
+      catalog.find((item) => item.variantId === id)?.available !== false
+    ) {
+      yield id;
     }
   }
 }
