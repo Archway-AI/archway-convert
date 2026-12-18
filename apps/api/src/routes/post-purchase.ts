@@ -18,6 +18,7 @@ import {
 } from "@archwayai/convert-post-purchase";
 import type { ApiDeps } from "../app.ts";
 import { EvaluationContextSchema, KeySchema, OrderIdSchema, TenantIdSchema } from "../contract.ts";
+import { MAX_EDGES_PER_SOURCE_PRODUCT } from "../cache.ts";
 import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
 import type { SignedEnv } from "../signature.ts";
@@ -46,7 +47,8 @@ const ChangesetSchema = PurchaseSchema.extend({
   shopifyToken: z.string().min(1).optional(),
 });
 
-async function loadFunnel(
+/** Exported for the co-purchase edge regression tests. */
+export async function loadFunnel(
   deps: ApiDeps,
   purchase: Purchase,
   includeRules: boolean,
@@ -84,23 +86,34 @@ async function loadFunnel(
            where tenant_id = $1 and enabled and key in (select key from rs_keys)
          ),
          ed as (
-           select source_product_id as "sourceProductId",
-                  target_product_id as "targetProductId",
-                  target_variant_id as "targetVariantId",
-                  cooccurrence_count as "cooccurrenceCount",
-                  support, confidence, lift
-           from convert.copurchase_edges
-           where tenant_id = $1
-             and exists (select 1 from rs_keys)
-             and cardinality($4::text[]) > 0
-             and source_product_id = any($4::text[])
-           order by confidence desc, cooccurrence_count desc, target_variant_id asc
+           select e.source_product_id as "sourceProductId",
+                  e.target_product_id as "targetProductId",
+                  e.target_variant_id as "targetVariantId",
+                  e.cooccurrence_count as "cooccurrenceCount",
+                  case when coalesce(tc.order_count, 0) > 0
+                       then least(1::float8, e.cooccurrence_count::float8 / tc.order_count::float8)
+                       else e.support end as support,
+                  e.confidence, e.lift
+           from (
+             select x.*, row_number() over (
+               partition by x.source_product_id
+               order by x.confidence desc, x.cooccurrence_count desc, x.target_variant_id asc) as rn
+             from convert.copurchase_edges x
+             where x.tenant_id = $1
+               and exists (select 1 from rs_keys)
+               and cardinality($4::text[]) > 0
+               and x.source_product_id = any($4::text[])
+           ) e
+           left join convert.tenant_order_counters tc on tc.tenant_id = e.tenant_id
+           where e.rn <= ${MAX_EDGES_PER_SOURCE_PRODUCT}
+           order by e.confidence desc, e.cooccurrence_count desc, e.target_variant_id asc,
+             e.source_product_id asc
            limit 200
          )
          select
            (select config_json from picked limit 1) as funnel,
            coalesce((select jsonb_agg(definition_json) from rsets), '[]'::jsonb) as rulesets,
-           coalesce((select jsonb_agg(to_jsonb(ed) order by confidence desc, "cooccurrenceCount" desc, "targetVariantId" asc) from ed), '[]'::jsonb) as edges`,
+           coalesce((select jsonb_agg(to_jsonb(ed) order by confidence desc, "cooccurrenceCount" desc, "targetVariantId" asc, "sourceProductId" asc) from ed), '[]'::jsonb) as edges`,
         [tenantId, funnelKey ?? null, includeRules, uniqueProductIds],
       );
       const row = res.rows[0];

@@ -29,7 +29,22 @@ export interface TenantTransactionOptions {
   readonly readOnly?: boolean | undefined;
   /** Optional transaction-local PostgreSQL `statement_timeout` (ms), applied with tenant config in one round-trip. */
   readonly statementTimeoutMs?: number | undefined;
+  /** Optional transaction-local PostgreSQL `lock_timeout` (ms): how long a statement waits for a row or advisory lock. */
+  readonly lockTimeoutMs?: number | undefined;
   readonly beforeCommit?: (() => void | Promise<void>) | undefined;
+}
+
+function positiveIntegerMs(name: string, value: number | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > 2_147_483_647
+  ) {
+    throw new RangeError(`${name} must be an integer from 1 to 2147483647`);
+  }
+  return value;
 }
 
 const verifiedNonSuperuserClients = new WeakSet<pg.PoolClient>();
@@ -50,21 +65,24 @@ export async function withTenantTransaction<T>(
     options.isolationLevel === "repeatable read" ? "isolation level repeatable read" : "";
   const accessMode = options.readOnly ? "read only" : "";
   const beginSql = ["begin", isolation, accessMode].filter(Boolean).join(" ");
-  let timeoutStr: string | undefined;
-  if (options.statementTimeoutMs !== undefined) {
-    const ms = Math.ceil(options.statementTimeoutMs);
-    if (!Number.isSafeInteger(ms) || ms < 1) {
-      throw new RangeError("statementTimeoutMs must be a positive integer");
-    }
-    timeoutStr = String(ms);
+  const statementTimeoutMs = positiveIntegerMs("statementTimeoutMs", options.statementTimeoutMs);
+  const lockTimeoutMs = positiveIntegerMs("lockTimeoutMs", options.lockTimeoutMs);
+  // Only a canonical UUID (hex and hyphens) and validated integers are ever interpolated into the preamble.
+  const settings = [`set_config('app.current_tenant_id', '${normalizedTenantId}', true)`];
+  if (statementTimeoutMs !== undefined) {
+    settings.push(`set_config('statement_timeout', '${statementTimeoutMs}', true)`);
   }
+  if (lockTimeoutMs !== undefined) {
+    settings.push(`set_config('lock_timeout', '${lockTimeoutMs}', true)`);
+  }
+  const settingsSql = `select ${settings.join(", ")}`;
 
   const client = await pool.connect();
   let destroyClient = false;
   try {
     if (switchRole) {
-      // Combine BEGIN + SET LOCAL ROLE in one Simple Query round-trip.
-      await client.query(`${beginSql}; set local role ${CONVERT_APP_ROLE}`);
+      // BEGIN, role switch, and tenant/timeout settings in one Simple Query round-trip.
+      await client.query(`${beginSql}; set local role ${CONVERT_APP_ROLE}; ${settingsSql}`);
     } else {
       await client.query(beginSql);
       if (!verifiedNonSuperuserClients.has(client)) {
@@ -79,16 +97,7 @@ export async function withTenantTransaction<T>(
         }
         verifiedNonSuperuserClients.add(client);
       }
-    }
-    if (timeoutStr !== undefined) {
-      await client.query(
-        "select set_config('app.current_tenant_id', $1, true), set_config('statement_timeout', $2, true)",
-        [normalizedTenantId, timeoutStr],
-      );
-    } else {
-      await client.query("select set_config('app.current_tenant_id', $1, true)", [
-        normalizedTenantId,
-      ]);
+      await client.query(settingsSql);
     }
     const result = await fn(client);
     await options.beforeCommit?.();

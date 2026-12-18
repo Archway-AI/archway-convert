@@ -1,4 +1,4 @@
-import { loadConvertKernelWasm } from "@archwayai/convert-rules-engine";
+import { getSharedConvertKernelWasm } from "@archwayai/convert-rules-engine";
 import { promotionPlan } from "./experiment-planning.ts";
 import type pg from "pg";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
@@ -925,7 +925,7 @@ export async function promoteExperimentWinner(
   ) {
     throw new ConfigValidationError(["Promotion requires expectedVersion or expectedDigest"]);
   }
-  const kernel = await loadConvertKernelWasm(undefined, "wasm");
+  const kernel = await getSharedConvertKernelWasm();
   return withTenantTransaction(
     pool,
     tenantId,

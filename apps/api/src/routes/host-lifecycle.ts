@@ -17,7 +17,11 @@ const noStore = (res: Response): Response => {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 };
 
-export function hostLifecycleRoutes(deps: HostLifecycleDeps): Hono {
+/** `activeTenants` is cleared only after OAuth completes successfully, so a re-installed or re-bound tenant is re-read at once. */
+export function hostLifecycleRoutes(
+  deps: HostLifecycleDeps,
+  activeTenants?: { clear(): void } | undefined,
+): Hono {
   const app = new Hono();
   const handler = deps.oauthHandler;
 
@@ -29,6 +33,12 @@ export function hostLifecycleRoutes(deps: HostLifecycleDeps): Hono {
     );
 
   app.get("/oauth/start", delegate("start"));
-  app.get("/oauth/callback", delegate("callback"));
+  const callback = delegate("callback");
+  app.get("/oauth/callback", async (c) => {
+    const res = await callback(c);
+    // Only a completed OAuth flow can change tenant status; 4xx/404 probes must not flush the cache.
+    if (handler !== undefined && res.status >= 200 && res.status < 400) activeTenants?.clear();
+    return res;
+  });
   return app;
 }

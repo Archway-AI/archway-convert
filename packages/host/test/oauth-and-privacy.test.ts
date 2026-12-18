@@ -382,6 +382,8 @@ describe("Convert host-kit webhook bridge", () => {
       const aBefore = await counts(db, a.tenantId);
       expect(aBefore["copurchase_edges"]).toBeGreaterThan(0);
       expect(bBefore["copurchase_edges"]).toBeGreaterThan(0);
+      expect(aBefore["tenant_order_counters"]).toBe(1);
+      expect(bBefore["tenant_order_counters"]).toBe(1);
       if (kind === "shopify") {
         expect(aBefore["blocks"]).toBeGreaterThan(0);
         expect(aBefore["experiments"]).toBeGreaterThan(0);
@@ -433,6 +435,7 @@ describe("Convert host-kit webhook bridge", () => {
       });
       const aAfter = await counts(db, a.tenantId);
       for (const table of SHOP_REDACT_TABLES) expect(aAfter[table]).toBe(0);
+      expect(aAfter["tenant_order_counters"]).toBe(0);
       expect((await tenantState(db, a.tenantId)).status).toBe("uninstalled");
       // The runtime role cannot delete append-only receipts (migration 0002): they are retained and reported.
       expect(aAfter["order_receipts"]).toBe(1);
