@@ -48,8 +48,12 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 let defaultModulePromise: Promise<WebAssembly.Module> | undefined;
 
+const MAX_KERNEL_INPUT_DEPTH = 64;
+
 function validateKernelNumbers(value: unknown, endpoint: Endpoint, key = "", depth = 0): void {
-  if (depth > 64) return;
+  if (depth > MAX_KERNEL_INPUT_DEPTH) {
+    throw new RangeError("Kernel input exceeds maximum nesting depth");
+  }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new RangeError("Kernel numbers must be finite");
     if (

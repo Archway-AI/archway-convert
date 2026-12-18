@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { migrate } from "../src/migrate.ts";
+import { copyFileSync, mkdtempSync, readdirSync, writeFileSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { migrate, MigrationChecksumError } from "../src/migrate.ts";
 import { createTestDb, type TestDb } from "./support/db.ts";
 
 const EXPECTED_TABLES = [
@@ -11,9 +15,11 @@ const EXPECTED_TABLES = [
   "events_rollup_daily",
   "experiment_exposures",
   "experiments",
+  "gdpr_redaction_audit",
   "host_connections",
   "landing_pages",
   "order_receipts",
+  "post_purchase_changeset_ledger",
   "promo_placements",
   "rulesets",
   "survey_impressions",
@@ -92,5 +98,50 @@ describe("PostgreSQL 18 migrations & RLS enforcement", () => {
         rolbypassrls: false,
       },
     ]);
+  });
+
+  it("records a SHA-256 for every migration, backfills legacy rows and rejects drift", async () => {
+    const dir = new URL("../migrations/", import.meta.url);
+    const rows = await db.pool.query<{ name: string; checksum: string | null }>(
+      "select name, checksum from public.convert_schema_migrations order by name",
+    );
+    expect(rows.rows.length).toBe(readdirSync(dir).filter((f) => f.endsWith(".sql")).length);
+    for (const row of rows.rows) {
+      expect(row.checksum).toBe(
+        createHash("sha256")
+          .update(readFileSync(new URL(row.name, dir), "utf8"), "utf8")
+          .digest("hex"),
+      );
+    }
+
+    // A pre-checksum database is pinned on the next run.
+    await db.pool.query("update public.convert_schema_migrations set checksum = null");
+    expect((await migrate(db.pool)).applied).toEqual([]);
+    const pinned = await db.pool.query(
+      "select 1 from public.convert_schema_migrations where checksum is null",
+    );
+    expect(pinned.rowCount).toBe(0);
+
+    // An applied file edited afterwards fails the run.
+    const copy = mkdtempSync(join(tmpdir(), "convert-migrations-"));
+    for (const name of readdirSync(dir)) copyFileSync(new URL(name, dir), join(copy, name));
+    const first = join(copy, "0001_init.sql");
+    writeFileSync(first, `${readFileSync(first, "utf8")}\n-- tampered\n`);
+    await expect(migrate(db.pool, copy)).rejects.toBeInstanceOf(MigrationChecksumError);
+
+    // An applied migration whose file was deleted fails the run instead of silently diverging.
+    const last = readdirSync(dir)
+      .filter((f) => f.endsWith(".sql"))
+      .toSorted()
+      .at(-1)!;
+    const pruned = mkdtempSync(join(tmpdir(), "convert-migrations-"));
+    for (const name of readdirSync(dir)) {
+      if (name !== last) copyFileSync(new URL(name, dir), join(pruned, name));
+    }
+    await expect(migrate(db.pool, pruned)).rejects.toMatchObject({
+      name: "MigrationChecksumError",
+      migration: last,
+      message: `Missing applied migration file: ${last}`,
+    });
   });
 });

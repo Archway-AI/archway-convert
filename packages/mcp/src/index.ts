@@ -684,7 +684,11 @@ export function createConvertMcpServer({
   async function execute(name: string, raw: unknown) {
     try {
       if (!Object.hasOwn(registry, name)) throw invalid();
-      if (raw !== undefined && JSON.stringify(raw).length > MAX_MCP_PAYLOAD_BYTES) throw invalid();
+      if (
+        raw !== undefined &&
+        Buffer.byteLength(JSON.stringify(raw) ?? "", "utf8") > MAX_MCP_PAYLOAD_BYTES
+      )
+        throw invalid();
       const args = parse(tenant, raw);
       if (!allowed.has(args.tenantId)) throw new ToolError(403, "Tenant access denied");
       if (scanForSecretsOrPii(args).length) throw invalid();

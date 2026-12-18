@@ -47,6 +47,9 @@ const ChangesetSchema = PurchaseSchema.extend({
   shopifyToken: z.string().min(1).optional(),
 });
 
+/** Offers are signed with a dedicated key; the tenant subject-hash key is never reused for them. */
+class PostPurchaseNotConfiguredError extends Error {}
+
 /** Exported for the co-purchase edge regression tests. */
 export async function loadFunnel(
   deps: ApiDeps,
@@ -55,6 +58,8 @@ export async function loadFunnel(
   cartProductIds: readonly string[] = [],
 ) {
   const { tenantId, funnelKey, orderId, referenceId } = purchase;
+  const signingKey = deps.postPurchaseSigningKey?.reveal();
+  if (signingKey === undefined) throw new PostPurchaseNotConfiguredError();
   const uniqueProductIds = [...new Set(cartProductIds)];
   return withTenantTransaction(
     deps.pool,
@@ -126,7 +131,7 @@ export async function loadFunnel(
         funnel,
         rulesets: row.rulesets,
         edges: row.edges,
-        signingKey: (deps.postPurchaseSigningKey ?? deps.subjectHashKey).reveal(),
+        signingKey,
       };
     },
     { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
@@ -183,7 +188,9 @@ async function trustedPostPurchaseContext(
 export function postPurchaseRoutes(deps: ApiDeps) {
   const app = new Hono<SignedEnv>();
   const now = () => deps.now?.().getTime() ?? Date.now();
+  const notConfigured = { error: "post_purchase_not_configured" } as const;
   app.post("/offer", async (c) => {
+    if (!deps.postPurchaseSigningKey) return c.json(notConfigured, 503);
     const body = parseJsonBody(c.var.rawBody);
     const parsed = StepSchema.safeParse(body.ok ? body.value : null);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
@@ -264,37 +271,58 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     });
   });
   app.post("/sign-changeset", async (c) => {
+    if (!deps.postPurchaseSigningKey) return c.json(notConfigured, 503);
     const body = parseJsonBody(c.var.rawBody);
     const parsed = ChangesetSchema.safeParse(body.ok ? body.value : null);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     const apiKey = deps.shopifyApiKey;
     const appSecret = deps.shopifyAppSecret?.reveal();
     if (!apiKey || !appSecret) return c.json({ error: "shopify_not_configured" }, 503);
-    const { referenceId, offer, shopifyToken } = parsed.data;
+    const { tenantId, referenceId, offer, shopifyToken } = parsed.data;
+    if (shopifyToken === undefined) return c.json({ error: "missing_shopify_token" }, 401);
     const scope = await loadFunnel(deps, parsed.data, false);
     const nowMs = now();
     if (!scope || !verifyOffer(scope, offer, nowMs)) return c.json({ error: "invalid_offer" }, 403);
-    if (shopifyToken !== undefined) {
-      try {
-        verifyShopifyPostPurchaseToken(shopifyToken, appSecret, {
-          expectedReferenceId: referenceId,
-          nowMs,
-        });
-      } catch (error) {
-        if (error instanceof ShopifyTokenError)
-          return c.json({ error: "invalid_shopify_token" }, 401);
-        throw error;
+    try {
+      verifyShopifyPostPurchaseToken(shopifyToken, appSecret, {
+        expectedReferenceId: referenceId,
+        nowMs,
+      });
+    } catch (error) {
+      if (error instanceof ShopifyTokenError) {
+        return c.json({ error: "invalid_shopify_token" }, 401);
       }
+      throw error;
     }
+    let signed: ReturnType<typeof signShopifyChangesetJwt>;
     try {
       const title = scope.funnel.steps.find((step) => step.stepKey === offer.stepKey)!.heading;
-      return c.json(
-        signShopifyChangesetJwt({ apiKey, appSecret, referenceId, offer, title, nowMs }),
-      );
+      signed = signShopifyChangesetJwt({ apiKey, appSecret, referenceId, offer, title, nowMs });
     } catch (error) {
       if (error instanceof ShopifyTokenError) return c.json({ error: "invalid_offer" }, 400);
       throw error;
     }
+    // One signed changeset per (reference, funnel, step): a replayed offer cannot mint a second add_variant.
+    // The share lock on the active tenant row serializes against shop/redact, which flips status first, so a
+    // concurrent uninstall can never gain a ledger row after the redaction commits.
+    const claimed = await withTenantTransaction(deps.pool, tenantId, async (client) => {
+      const active = await client.query(
+        "select 1 from convert.tenants where tenant_id = $1 and status = 'active' for share",
+        [tenantId],
+      );
+      if (active.rowCount !== 1) return "tenant_inactive" as const;
+      const inserted = await client.query(
+        `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+         values ($1, $2, $3, $4)
+         on conflict do nothing
+         returning 1`,
+        [tenantId, referenceId, scope.funnel.key, offer.stepKey],
+      );
+      return inserted.rowCount === 1 ? ("claimed" as const) : ("already_signed" as const);
+    });
+    if (claimed === "tenant_inactive") return c.json({ error: "tenant_inactive" }, 403);
+    if (claimed === "already_signed") return c.json({ error: "changeset_already_signed" }, 409);
+    return c.json(signed);
   });
   return app;
 }

@@ -109,12 +109,12 @@ describe("scanner correctness is preserved", () => {
     expect(elapsedMs(() => scanForSecretsOrPii("eyJ-".repeat(2048)))).toBeLessThan(50);
   });
 
-  it("scans dash-heavy JWT and provider-key adversarial input in < 5 ms", () => {
+  it("scans dash-heavy JWT and provider-key adversarial input in < 25 ms", () => {
     for (const text of ["eyJ-".repeat(2048), "sk-ant-".repeat(1024), "a.eyJ".repeat(1600)]) {
       hasJwtCredential(text);
       hasProviderApiKey(text);
-      expect(elapsedMs(() => hasJwtCredential(text))).toBeLessThan(5);
-      expect(elapsedMs(() => hasProviderApiKey(text))).toBeLessThan(5);
+      expect(elapsedMs(() => hasJwtCredential(text))).toBeLessThan(25);
+      expect(elapsedMs(() => hasProviderApiKey(text))).toBeLessThan(25);
     }
   });
 

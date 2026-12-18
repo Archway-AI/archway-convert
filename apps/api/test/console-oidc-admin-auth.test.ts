@@ -555,14 +555,14 @@ describe("through createApp", () => {
       CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify([{ orgId: ORG, storeId: STORE, tenantId }]),
     });
 
-  it("reads the bound tenant, refuses another tenant and serves metrics", async () => {
+  it("reads the bound tenant, refuses another tenant and refuses metrics to a tenant-scoped admin", async () => {
     const resolve = bound();
     const token = sign(valid());
     expect((await call(resolve, `/v1/config/export?tenantId=${tenantId}`, token)).status).toBe(200);
     expect((await call(resolve, `/v1/config/export?tenantId=${otherTenantId}`, token)).status).toBe(
       403,
     );
-    expect((await call(resolve, "/v1/metrics", token)).status).toBe(200);
+    expect((await call(resolve, "/v1/metrics", token)).status).toBe(403);
   });
 
   it("never falls back: a missing store is 403 and a JWKS outage is 503", async () => {

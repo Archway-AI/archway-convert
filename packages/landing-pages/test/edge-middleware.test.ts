@@ -242,3 +242,49 @@ test("device detection handles Mobile Android in linear time, countryHeader over
     }),
   ).toBeNull();
 });
+
+test("exposure handoffs expire after maxAgeSeconds and reject future-dated tokens", async () => {
+  const decide = createConvertEdgeMiddleware({
+    ...options,
+    signExposureHandoff: true,
+    cookieName: "vid",
+    maxAgeSeconds: 60,
+  } as EdgeMiddlewareOptions);
+  const first = await decide(request());
+  const subjectToken = first.responseHeaders.get("set-cookie")!.split(";")[0]!.slice(4);
+  const identity = { ...options, subjectToken };
+  const token = first.signedExposureHandoff!;
+  const issuedAt = Number(token.split("~")[3]);
+  const at = (seconds: number) => ({ now: () => (issuedAt + seconds) * 1000 });
+  expect(await verifyExposureHandoff(token, identity, at(86_400))).not.toBeNull();
+  expect(await verifyExposureHandoff(token, identity, at(86_401))).toBeNull();
+  expect(
+    await verifyExposureHandoff(token, identity, { ...at(120), maxAgeSeconds: 60 }),
+  ).toBeNull();
+  expect(await verifyExposureHandoff(token, identity, at(-3600))).toBeNull();
+  // A non-finite clock must fail closed instead of slipping past the age comparisons.
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    expect(await verifyExposureHandoff(token, identity, { now: () => bad })).toBeNull();
+  }
+  await expect(verifyExposureHandoff(token, identity, { maxAgeSeconds: -1 })).rejects.toThrow(
+    RangeError,
+  );
+});
+
+test("a landing-page country list never matches a request without a country header", async () => {
+  const handler = createNextEdgeMiddleware({
+    ...options,
+    routes: [
+      {
+        pathname: "/shop",
+        pageKey: "ca",
+        targeting: { countries: ["CA"] },
+        rewritePathname: "/ca",
+      },
+    ],
+  });
+  expect((await handler(request("", { "cf-ipcountry": "CA" }))).rewriteUrl).not.toBeNull();
+  expect((await handler(request())).rewriteUrl).toBeNull();
+  expect((await handler(request("", { "cf-ipcountry": " " }))).rewriteUrl).toBeNull();
+  expect((await handler(request("", { "cf-ipcountry": "US" }))).rewriteUrl).toBeNull();
+});

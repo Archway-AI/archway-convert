@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,22 @@ const MIGRATION_LOCK_KEY = 7_918_450_317;
 export interface MigrateResult {
   readonly applied: readonly string[];
 }
+
+/** An already-applied migration file no longer matches the SHA-256 recorded when it ran, or has gone missing. */
+export class MigrationChecksumError extends Error {
+  readonly migration: string;
+  constructor(migration: string, reason: "changed" | "missing" = "changed") {
+    super(
+      reason === "missing"
+        ? `Missing applied migration file: ${migration}`
+        : `Migration ${migration} changed after it was applied`,
+    );
+    this.name = "MigrationChecksumError";
+    this.migration = migration;
+  }
+}
+
+const sha256 = (sql: string): string => createHash("sha256").update(sql, "utf8").digest("hex");
 
 /**
  * Applies every unapplied `*.sql` migration in lexical order, each in its own transaction.
@@ -39,22 +56,43 @@ export async function migrate(
       )
     `);
 
-    const existing = await client.query<{ name: string }>(
-      "select name from public.convert_schema_migrations",
+    await client.query(
+      "alter table public.convert_schema_migrations add column if not exists checksum text",
     );
-    const done = new Set(existing.rows.map((row) => row.name));
+
+    const existing = await client.query<{ name: string; checksum: string | null }>(
+      "select name, checksum from public.convert_schema_migrations",
+    );
+    const done = new Map(existing.rows.map((row) => [row.name, row.checksum]));
+    // A recorded migration with no file on disk means this build is older than (or diverged from) the database.
+    const onDisk = new Set(files);
+    for (const name of [...done.keys()].toSorted()) {
+      if (!onDisk.has(name)) throw new MigrationChecksumError(name, "missing");
+    }
 
     for (const file of files) {
+      const sql = readFileSync(join(dir, file), "utf8");
+      const checksum = sha256(sql);
       if (done.has(file)) {
+        const recorded = done.get(file);
+        if (recorded === null || recorded === undefined) {
+          // Applied before checksums existed: trust the current file once and pin it.
+          await client.query(
+            "update public.convert_schema_migrations set checksum = $2 where name = $1 and checksum is null",
+            [file, checksum],
+          );
+        } else if (recorded !== checksum) {
+          throw new MigrationChecksumError(file);
+        }
         continue;
       }
-      const sql = readFileSync(join(dir, file), "utf8");
       try {
         await client.query("begin");
         await client.query(sql);
-        await client.query("insert into public.convert_schema_migrations (name) values ($1)", [
-          file,
-        ]);
+        await client.query(
+          "insert into public.convert_schema_migrations (name, checksum) values ($1, $2)",
+          [file, checksum],
+        );
         await client.query("commit");
       } catch (error) {
         await client.query("rollback").catch(() => {

@@ -1,4 +1,4 @@
-export { migrate, type MigrateResult } from "./migrate.ts";
+export { migrate, MigrationChecksumError, type MigrateResult } from "./migrate.ts";
 export {
   assertValidTenantId,
   CONVERT_APP_ROLE,

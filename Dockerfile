@@ -21,6 +21,16 @@ COPY --from=dependencies /app/ ./
 COPY --from=build --parents /app/./apps/api/dist /app/./packages/*/dist ./
 COPY --parents packages/db/migrations packages/rules-engine/wasm ./
 USER node
+
+# Background worker: no HTTP listener, so no HTTP health probe (the base image inherits none).
+FROM runtime AS worker
+HEALTHCHECK NONE
+CMD ["node", "apps/api/dist/runtime/worker.js"]
+
+# API (default, final stage): `docker build .` produces this image.
+FROM runtime AS api
 EXPOSE 4420
-# Worker command override: node apps/api/dist/runtime/worker.js
+# node:24-slim has no curl; probe /health with the built-in fetch.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||4420)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["node", "apps/api/dist/runtime/serve.js"]

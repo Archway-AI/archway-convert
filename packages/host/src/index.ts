@@ -28,6 +28,7 @@ export { normalizeOrderId } from "./order-id.ts";
 export {
   createConvertWebhookBridge,
   createConvertOAuthHandler,
+  createNoPiiPrivacyHandlers,
   type ConvertOAuthHandler,
   type ConvertOAuthHandlerDeps,
   type ConvertWebhookBridgeDeps,

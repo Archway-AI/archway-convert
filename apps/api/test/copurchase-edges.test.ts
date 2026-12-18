@@ -1,4 +1,5 @@
 import { withTenantTransaction } from "@archwayai/convert-db";
+import { Secret } from "@archwayai/convert-host";
 import type { Ruleset } from "@archwayai/convert-rules-engine";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
@@ -49,7 +50,12 @@ describe("PG18 per-source bounded co-purchase edges", () => {
     h = await createHarness({});
   });
   afterAll(async () => h.db.drop());
-  const funnelDeps = () => ({ pool: h.db.pool, subjectHashKey: SUBJECT_KEY }) as unknown as ApiDeps;
+  const funnelDeps = () =>
+    ({
+      pool: h.db.pool,
+      subjectHashKey: SUBJECT_KEY,
+      postPurchaseSigningKey: new Secret(randomUUID()),
+    }) as unknown as ApiDeps;
 
   it("liveEdges returns the second product's edge even when the first has 210 stronger edges", async () => {
     const tenantId = await h.provisionTenant("edges-live", false);

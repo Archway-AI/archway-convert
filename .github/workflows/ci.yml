@@ -82,6 +82,11 @@ jobs:
       - run: pnpm verify
       - run: node scripts/check-shopify-app.mjs
       - run: node crates/convert-kernel/benchmark.mjs --wasm-only --gate
+      - name: HTTP load, response contract and per-route p99 gate
+        env:
+          # Hosted x86 runners start cold; the local default stays 100ms. Contracts and per-route gates still apply.
+          LOAD_TEST_P99_BUDGET_MS: 500
+        run: node scripts/load-test.mjs --concurrency 10
       - name: Install locked Playwright Chromium
         working-directory: apps/admin
         run: pnpm exec playwright install --with-deps chromium --only-shell

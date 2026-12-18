@@ -29,6 +29,7 @@ import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   CONVERT_APP,
   createConvertOAuthHandler,
+  createNoPiiPrivacyHandlers,
   createConvertWebhookBridge,
   SHOP_REDACT_TABLES,
   type ConvertDataRequestRecord,
@@ -213,6 +214,15 @@ async function counts(db: TestDb, tenantId: string): Promise<Record<string, numb
       out[table] = res.rows[0]?.n ?? 0;
     }
     return out;
+  });
+}
+
+async function redactionAudit(db: TestDb, tenantId: string): Promise<number[]> {
+  return withTenantTransaction(db.pool, tenantId, async (client) => {
+    const res = await client.query<{ deleted_receipt_count: number }>(
+      "select deleted_receipt_count from convert.gdpr_redaction_audit order by redacted_at",
+    );
+    return res.rows.map((r) => r.deleted_receipt_count);
   });
 }
 
@@ -420,12 +430,7 @@ describe("Convert host-kit webhook bridge", () => {
           shopDomain: a.grant.shop,
         }),
       );
-      expect(redact).toMatchObject({ status: 500, outcome: "handler_failed" });
-
-      const retry = await runInstall(oauthHandler(db, h.world, h.tenantIds), h.world, 0);
-      expect(retry.status).toBe(502);
-      const after = await h.world.custody.get({ tenant: a.grant.tenant, app: CONVERT_APP });
-      expect(after?.grantId).toBe(token.grantId);
+      expect(redact).toMatchObject({ status: 200, outcome: "processed" });
 
       // A rebuild enqueued before the purge may start after it, with receipts still present.
       await runner.runUntilIdle("test-worker");
@@ -437,17 +442,15 @@ describe("Convert host-kit webhook bridge", () => {
       for (const table of SHOP_REDACT_TABLES) expect(aAfter[table]).toBe(0);
       expect(aAfter["tenant_order_counters"]).toBe(0);
       expect((await tenantState(db, a.tenantId)).status).toBe("uninstalled");
-      // The runtime role cannot delete append-only receipts (migration 0002): they are retained and reported.
-      expect(aAfter["order_receipts"]).toBe(1);
-      expect(h.outcomes.at(-1)).toEqual({
-        kind: "redaction_incomplete",
-        retainedTables: ["order_receipts"],
-      });
+      // The audited SECURITY DEFINER redaction hard-deletes the append-only receipts.
+      expect(aAfter["order_receipts"]).toBe(0);
+      expect(h.outcomes.at(-1)).toEqual({ kind: "applied" });
+      expect(await redactionAudit(db, a.tenantId)).toEqual([1]);
 
       expect(await counts(db, b.tenantId)).toEqual(bBefore);
       expect((await tenantState(db, b.tenantId)).status).toBe("active");
 
-      // A repeated delivery of the same redact leaves the same result.
+      // A repeated delivery of the same redact is idempotent and leaves the other tenant untouched.
       const repeat = await deliver(
         h,
         a.grant.shop,
@@ -457,7 +460,10 @@ describe("Convert host-kit webhook bridge", () => {
           shopDomain: a.grant.shop,
         }),
       );
-      expect(repeat.status).toBe(500);
+      expect(repeat).toMatchObject({ status: 200, outcome: "processed" });
+      // The retry finds nothing left to delete: no receipts, and one more audit row recording zero deletions.
+      expect((await counts(db, a.tenantId))["order_receipts"]).toBe(0);
+      expect(await redactionAudit(db, a.tenantId)).toEqual([1, 0]);
       expect(await counts(db, b.tenantId)).toEqual(bBefore);
     },
   );
@@ -508,6 +514,73 @@ describe("Convert host-kit webhook bridge", () => {
       expect((await tenantState(db, tenantId)).status).toBe("active");
     },
   );
+
+  describe("audited SECURITY DEFINER receipt redaction", () => {
+    it("never lets convert_app delete receipts directly, nor redact another or an active tenant", async () => {
+      const h = harness(db, createFakeWorld("shopify", { shops: 2 }));
+      const a = await h.install(0, false);
+      const b = await h.install(1, false);
+      expect((await deliver(h, a.grant.shop, "orders/create", ORDER(901))).outcome).toBe(
+        "processed",
+      );
+      await expect(
+        withTenantTransaction(db.pool, a.tenantId, (client) =>
+          client.query("delete from convert.order_receipts"),
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
+      await expect(
+        withTenantTransaction(db.pool, a.tenantId, (client) =>
+          client.query("select convert.redact_tenant_order_receipts($1)", [b.tenantId]),
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
+      await expect(
+        withTenantTransaction(db.pool, a.tenantId, (client) =>
+          client.query("select convert.redact_tenant_order_receipts($1)", [a.tenantId]),
+        ),
+      ).rejects.toThrow(/not uninstalled/);
+      expect((await counts(db, a.tenantId))["order_receipts"]).toBe(1);
+      expect(await redactionAudit(db, a.tenantId)).toEqual([]);
+    });
+
+    it("completes shop/redact as applied, audits it, and allows a clean reinstall", async () => {
+      let approval: RedactionApproval | undefined;
+      const h = harness(db, createFakeWorld("shopify"), {
+        shopRedactionApproval: async () => approval,
+      });
+      const { grant, tenantId } = await h.install(0, false);
+      const held = await h.world.custody.get({ tenant: grant.tenant, app: CONVERT_APP });
+      approval = { tenantId, grantId: held!.grantId };
+      expect((await deliver(h, grant.shop, "orders/create", ORDER(902))).outcome).toBe("processed");
+      await h.uninstall(0);
+      const redact = await deliver(
+        h,
+        grant.shop,
+        "shop/redact",
+        shopRedactPayload({
+          shopId: String(h.world.fake.shops[0]?.shopId),
+          shopDomain: grant.shop,
+        }),
+      );
+      expect(redact).toMatchObject({ status: 200, outcome: "processed" });
+      expect(h.outcomes.at(-1)).toEqual({ kind: "applied" });
+      const after = await counts(db, tenantId);
+      expect(after["order_receipts"]).toBe(0);
+      expect(await redactionAudit(db, tenantId)).toEqual([1]);
+      expect((await h.install(0, false)).tenantId).toBe(tenantId);
+      expect((await tenantState(db, tenantId)).status).toBe("active");
+    });
+  });
+
+  it("exposes opt-in no-PII privacy handlers that acknowledge without storing anything", async () => {
+    const seen: string[] = [];
+    const handlers = createNoPiiPrivacyHandlers((request) => {
+      seen.push(request.kind);
+    });
+    await handlers.onCustomerRedact({
+      kind: "customer_redact",
+    } as unknown as Parameters<typeof handlers.onCustomerRedact>[0]);
+    expect(seen).toEqual(["customer_redact"]);
+  });
 
   it("refuses to acknowledge privacy requests without a handler", async () => {
     const h = harness(db, createFakeWorld("shopify"), { handlePrivacy: false });
