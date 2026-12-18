@@ -1,5 +1,18 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { ConvertProfileSchema, PROMO_IMPRESSION_SURFACE } from "./schema.ts";
+
+const Hostname = z.hostname().max(253);
+
+function validShortUrl(value: string): boolean {
+  if (typeof value !== "string" || value.length > 2048 || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return (
+    Hostname.safeParse(url.hostname).success &&
+    /^\/[a-zA-Z0-9_-]+$/.test(url.pathname) &&
+    value === `https://${url.hostname}${url.pathname}`
+  );
+}
 
 export type PromoDraftLink = (input: {
   source: "convert";
@@ -40,6 +53,9 @@ export async function previewPromoDraftLink(
     throw new Error("expected_draft_promo_bar");
   }
 
+  if (!Hostname.safeParse(scope.storefrontHost).success) {
+    throw new Error("expected_public_catalog_destination");
+  }
   const origin = `https://${scope.storefrontHost}`;
   const destination = bar.ctaHref.startsWith("/") ? origin + bar.ctaHref : bar.ctaHref;
   const target = new URL(destination);
@@ -60,11 +76,7 @@ export async function previewPromoDraftLink(
     slot: bar.key,
     destination,
   });
-  if (
-    link.active !== false ||
-    link.track !== false ||
-    !/^https:\/\/[a-z0-9.-]+\/[a-zA-Z0-9_-]+$/.test(link.shortUrl)
-  ) {
+  if (link.active !== false || link.track !== false || !validShortUrl(link.shortUrl)) {
     throw new Error("invalid_draft_link");
   }
   return { link, preview: { ...bar, ctaHref: link.shortUrl } };

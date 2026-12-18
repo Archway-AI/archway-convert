@@ -5,6 +5,7 @@ import {
   type WorkspaceSnapshot,
 } from "../cache.ts";
 import {
+  isKnownCurrencyCode,
   PROMO_IMPRESSION_SURFACE,
   PromoPlacementSchema,
   scanForSecretsOrPii,
@@ -188,7 +189,7 @@ const ImpressionSchema = z.strictObject({
 
 const CartSchema = z.object({
   token: PromosRequestSchema.shape.subjectToken.unwrap(),
-  currencyCode: z.string().regex(/^[A-Z]{3}$/),
+  currencyCode: z.string().refine(isKnownCurrencyCode),
   subtotalCents: z.number().int().nonnegative(),
 });
 
@@ -200,16 +201,16 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
   const app = new Hono<PromoEnv>();
   const authenticate: MiddlewareHandler<PromoEnv> = async (c, next) => {
     // Fail closed unless an explicit storefront session resolver authenticates the caller.
-    if (!deps.resolveStorefrontSession) return c.json({ error: "unauthorized" }, 401);
+    if (!deps.resolveStorefrontSession) return c.json({ error: "unauthorized" }, 401, NO_STORE);
     const headers = [c.req.header("x-tenant-id"), c.req.header("x-archway-tenant-id")].filter(
       (id): id is string => id !== undefined,
     );
     const session = await deps.resolveStorefrontSession(c.req.raw);
     const tenant = TenantIdSchema.safeParse(session?.tenantId);
-    if (!tenant.success) return c.json({ error: "unauthorized" }, 401);
+    if (!tenant.success) return c.json({ error: "unauthorized" }, 401, NO_STORE);
     const tenantId = tenant.data;
     if (headers.some((id) => id.toLowerCase() !== tenantId)) {
-      return c.json({ error: "forbidden" }, 403);
+      return c.json({ error: "forbidden" }, 403, NO_STORE);
     }
 
     c.set("storefront", { tenantId, promoCart: session?.promoCart });
@@ -221,17 +222,23 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
     const limited = deps.checkTenantRateLimit?.(c, "/v1/promos/impression", tenantId);
     if (limited) return limited;
     const cart = CartSchema.safeParse(promoCart);
-    if (!cart.success) return c.json({ error: "cart_required" }, 403);
+    if (!cart.success) return c.json({ error: "cart_required" }, 403, NO_STORE);
     const raw = parseJsonBody(await c.req.text());
     const claim = ImpressionSchema.safeParse(raw.ok ? raw.value : null);
-    if (!claim.success) return c.json({ error: "invalid_request" }, 400);
+    if (!claim.success) return c.json({ error: "invalid_request" }, 400, NO_STORE);
     const { key, experimentId, variantKey } = claim.data;
     const { token, currencyCode, subtotalCents } = cart.data;
     const result = await withTenantTransaction(
       deps.pool,
       tenantId,
       async (client) => {
-        // Re-evaluate the active placement and server-owned cart while the binding is stable.
+        // Match applyProfile's lock order before touching placements or experiments.
+        const tenant = await client.query(
+          "select 1 from convert.tenants where tenant_id=$1 and status='active' for share",
+          [tenantId],
+        );
+        if (!tenant.rowCount) return null;
+
         const { rows } = await client.query<
           ExperimentRow & {
             promo: WorkspaceSnapshot["promos"][number];
@@ -243,11 +250,10 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
           `select to_jsonb(p) as promo, e.key, e.status, e.variants_json, e.winner_variant_key,
                 e.experiment_id, e.surface, e.slot
          from convert.promo_placements p
-         join convert.tenants t on t.tenant_id = p.tenant_id
          join convert.experiments e on e.tenant_id=p.tenant_id and e.key=p.config_json->>'experimentKey'
-         where p.tenant_id=$1 and p.key=$2 and p.enabled and t.status='active'
+         where p.tenant_id=$1 and p.key=$2 and p.enabled
            and e.key=$3 and e.status='running' and e.surface=$4
-         for share of t,p,e`,
+         for share of p,e`,
           [tenantId, key, experimentId, PROMO_IMPRESSION_SURFACE],
         );
         const row = rows[0];
@@ -278,7 +284,7 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
           subtotalCents,
         });
       },
-      { statementTimeoutMs: 1000 },
+      { lockTimeoutMs: 500, statementTimeoutMs: 1000 },
     );
     if (result === null) return c.json({ error: "ineligible_promo" }, 409, NO_STORE);
     return c.json({ recorded: result }, 200, NO_STORE);
@@ -291,7 +297,7 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
     const text = await c.req.text();
     const raw = text.trim() === "" ? { ok: true as const, value: {} } : parseJsonBody(text);
     const parsed = PromosRequestSchema.safeParse(raw.ok ? raw.value : null);
-    if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
+    if (!parsed.success) return c.json({ error: "invalid_request" }, 400, NO_STORE);
     const { subjectToken, kind } = parsed.data;
 
     const snapshot = await withTenantTransaction(
