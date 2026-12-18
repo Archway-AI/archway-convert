@@ -8,6 +8,7 @@ import { createTestDb, type TestDb } from "./support/db.ts";
 
 const EXPECTED_TABLES = [
   "blocks",
+  "config_apply_receipts",
   "config_audit_log",
   "copurchase_edges",
   "copurchase_product_counts",

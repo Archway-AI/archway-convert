@@ -386,7 +386,7 @@ export async function exportProfile(
 }
 
 /** The tenant's host, deployment, shop and client are fixed at provisioning; a profile may only restate them. */
-function hostBindingErrors(tenant: TenantRow, desired: ConvertProfile): string[] {
+export function hostBindingErrors(tenant: TenantRow, desired: ConvertProfile): string[] {
   const errors: string[] = [];
   if (desired.host.adapter !== tenant.host) {
     errors.push("host.adapter cannot be changed after tenant provisioning");
@@ -722,38 +722,18 @@ export async function applyProfile(
   }
 
   const canonicalDesired = canonicalizeProfile(parsed.value);
-  const desiredDigest = computeProfileDigest(canonicalDesired);
 
   return withTenantTransaction(
     pool,
     tenantId,
     async (client) => {
-      const {
-        tenant,
-        profile: currentProfile,
-        digest: currentDigest,
-      } = await readCurrentStateInTx(client, tenantId, !dryRun);
-
-      const bindingErrors = hostBindingErrors(tenant, canonicalDesired);
-      if (bindingErrors.length > 0) throw new ConfigValidationError(bindingErrors);
-      checkPreconditions(tenant, currentDigest, options);
-      const plan = planProfileDiff(currentProfile, canonicalDesired);
-
-      const applied = !dryRun && plan.hasChanges;
-      const version = applied
-        ? await commitProfile(client, tenant, canonicalDesired, desiredDigest, actor, plan)
-        : tenant.config_version;
-      const result = {
-        tenantId: tenant.tenant_id,
-        applied,
+      const state = await readCurrentStateInTx(client, tenantId, !dryRun);
+      return persistProfileInTx(client, state, canonicalDesired, {
+        actor,
         dryRun,
-        noOp: !plan.hasChanges,
-        version,
-        digest: applied ? desiredDigest : currentDigest,
-        plan,
-      };
-      await options.beforeCommit?.(result, canonicalDesired);
-      return result;
+        beforeCommit: options.beforeCommit,
+        verify: () => checkPreconditions(state.tenant, state.digest, options),
+      });
     },
     {
       ...(dryRun ? { isolationLevel: "repeatable read" as const, readOnly: true } : {}),
@@ -762,7 +742,49 @@ export async function applyProfile(
   );
 }
 
-function validateActor(raw: string) {
+export type CurrentTenantState = Awaited<ReturnType<typeof readCurrentStateInTx>>;
+
+/**
+ * The single config write path. Rejects host-binding changes, runs `verify`, plans, commits on a live apply with
+ * changes (reconcile, version + digest bump, audit log), then runs `beforeCommit`. Callers lock the tenant row on
+ * live applies.
+ */
+export async function persistProfileInTx(
+  client: DbClient,
+  state: CurrentTenantState,
+  canonicalDesired: ConvertProfile,
+  options: {
+    readonly actor: string;
+    readonly dryRun: boolean;
+    readonly beforeCommit?: ApplyProfileOptions["beforeCommit"];
+    readonly verify?: (() => void) | undefined;
+  },
+): Promise<ApplyProfileResult> {
+  const { tenant, profile: currentProfile, digest: currentDigest } = state;
+  const bindingErrors = hostBindingErrors(tenant, canonicalDesired);
+  if (bindingErrors.length > 0) throw new ConfigValidationError(bindingErrors);
+  options.verify?.();
+  const desiredDigest = computeProfileDigest(canonicalDesired);
+  const plan = planProfileDiff(currentProfile, canonicalDesired);
+
+  const applied = !options.dryRun && plan.hasChanges;
+  const version = applied
+    ? await commitProfile(client, tenant, canonicalDesired, desiredDigest, options.actor, plan)
+    : tenant.config_version;
+  const result = {
+    tenantId: tenant.tenant_id,
+    applied,
+    dryRun: options.dryRun,
+    noOp: !plan.hasChanges,
+    version,
+    digest: applied ? desiredDigest : currentDigest,
+    plan,
+  };
+  await options.beforeCommit?.(result, canonicalDesired);
+  return result;
+}
+
+export function validateActor(raw: string) {
   const actor = typeof raw === "string" ? raw.trim() : "";
   if (!actor || actor.length > 128) {
     throw new ConfigValidationError(["actor must be a non-empty string of at most 128 characters"]);

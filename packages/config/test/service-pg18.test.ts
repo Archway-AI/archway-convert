@@ -13,6 +13,9 @@ import {
   InvalidWinnerError,
   PromotionGuardrailError,
 } from "../src/service.ts";
+import { ConfigV1Error, toConvertConfigV1, validateConvertConfigV1 } from "../src/envelope-v1.ts";
+import { parseConvertProfile } from "../src/schema.ts";
+import { applyConfigV1, diffConfigV1, exportConfigV1 } from "../src/service-v1.ts";
 import { makeSampleProfile } from "./support/fixtures.ts";
 
 describe("ConvertConfigService on PostgreSQL 18 with FORCE RLS", () => {
@@ -704,5 +707,254 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
     await expect(
       promoteExperimentWinner(db.pool, tenantId, promoteOptions(next.version, { force: true })),
     ).rejects.toBeInstanceOf(InactiveExperimentError);
+  });
+});
+
+describe("config v1 apply on PostgreSQL 18", () => {
+  let db: TestDb;
+  let seq = 0;
+  const actor = "v1-operator";
+
+  beforeAll(async () => {
+    db = await createTestDb();
+  });
+  afterAll(async () => {
+    await db.drop();
+  });
+
+  /** Plans, then applies live with the reviewed revision and plan hash, exactly as a caller must. */
+  async function liveApply(tenantId: string, config: unknown, prune: boolean) {
+    const plan = await diffConfigV1(db.pool, tenantId, config, { prune });
+    return applyConfigV1(db.pool, tenantId, config, {
+      actor,
+      dryRun: false,
+      prune,
+      expectedRevision: plan.base_revision,
+      planHash: plan.plan_hash,
+    });
+  }
+
+  const shopIdOf = async (tenantId: string) =>
+    (
+      await db.pool.query<{ shop_id: string | null }>(
+        "select shop_id from convert.tenants where tenant_id = $1",
+        [tenantId],
+      )
+    ).rows[0]?.shop_id;
+
+  it("keeps omitted host fields when a partial host patch is applied without prune", async () => {
+    seq += 1;
+    const shopId = `55500${seq}`;
+    const tenant = await provisionTenant(db.pool, {
+      tenantKey: `shop:shopify:shopify:${shopId}`,
+      host: "shopify",
+      deployment: "shopify",
+      shopId,
+    });
+    const profile = makeSampleProfile();
+    profile.host = { ...profile.host, shopId };
+    await applyProfile(db.pool, tenant.tenantId, profile, { expectedVersion: 0, actor });
+    const before = await exportConfigV1(db.pool, tenant.tenantId);
+
+    const patch = {
+      schema: "archway.convert.config.v1",
+      schema_version: "1",
+      resources: {
+        host: { adapter: "shopify", deployment: "shopify", shopId, apiVersion: "2027-01" },
+      },
+    };
+    const receipt = await liveApply(tenant.tenantId, patch, false);
+    expect(receipt.applied).toBe(true);
+    expect(receipt.plan.summary).toMatchObject({ update: 1, delete: 0 });
+
+    const after = await exportConfigV1(db.pool, tenant.tenantId);
+    expect(after.config.resources.host).toEqual({
+      ...before.config.resources.host,
+      apiVersion: "2027-01",
+    });
+    expect(after.config.resources.host).toMatchObject({
+      shopDomain: "demo-merchant.myshopify.com",
+      scopes: ["read_orders", "read_products", "write_orders"],
+      secret_slot_ref: { $secretRef: "doppler:archway-convert/dev:SHOPIFY_TOKEN" },
+      webhook_secret_slot_ref: { $secretRef: "doppler:archway-convert/dev:WEBHOOK_HMAC" },
+    });
+    expect(after.config.resources.rulesets).toEqual(before.config.resources.rulesets);
+  });
+
+  it("conflicts when an idempotency key is reused with an omitted vs explicit-null secret_slot_ref", async () => {
+    seq += 1;
+    const shopId = `55600${seq}`;
+    const tenant = await provisionTenant(db.pool, {
+      tenantKey: `shop:shopify:shopify:${shopId}`,
+      host: "shopify",
+      deployment: "shopify",
+      shopId,
+    });
+    const profile = makeSampleProfile();
+    const { secretSlotRef: _dropped, ...host } = profile.host;
+    profile.host = { ...host, shopId };
+    await applyProfile(db.pool, tenant.tenantId, profile, { expectedVersion: 0, actor });
+    const before = await exportConfigV1(db.pool, tenant.tenantId);
+    expect(before.config.resources.host.secret_slot_ref).toBeNull();
+
+    const patch = (hostPatch: Record<string, unknown>) => ({
+      schema: "archway.convert.config.v1",
+      schema_version: "1",
+      resources: { host: { adapter: "shopify", deployment: "shopify", shopId, ...hostPatch } },
+    });
+    const explicitNull = patch({ secret_slot_ref: null });
+    const omitted = patch({});
+    const explicitPlan = await diffConfigV1(db.pool, tenant.tenantId, explicitNull, {});
+    const omittedPlan = await diffConfigV1(db.pool, tenant.tenantId, omitted, {});
+    // Same plan either way (the ref is already unset), so only field presence tells the requests apart.
+    expect(omittedPlan.plan_hash).toBe(explicitPlan.plan_hash);
+    expect(explicitPlan.specified_host_fields).toContain("secret_slot_ref");
+    expect(omittedPlan.specified_host_fields).not.toContain("secret_slot_ref");
+
+    const options = {
+      actor,
+      dryRun: false,
+      expectedRevision: explicitPlan.base_revision,
+      planHash: explicitPlan.plan_hash,
+      idempotencyKey: "secret-ref-presence-1",
+    };
+    const first = await applyConfigV1(db.pool, tenant.tenantId, explicitNull, options);
+    expect(first.idempotent_replay).toBe(false);
+    const replay = await applyConfigV1(db.pool, tenant.tenantId, explicitNull, options);
+    expect(replay.idempotent_replay).toBe(true);
+    await expect(applyConfigV1(db.pool, tenant.tenantId, omitted, options)).rejects.toMatchObject({
+      code: "IDEMPOTENCY_CONFLICT",
+      status: 409,
+    });
+
+    const hashes = await db.pool.query<{ request_hash: string }>(
+      `select request_hash from convert.config_apply_receipts where tenant_id = $1`,
+      [tenant.tenantId],
+    );
+    expect(hashes.rows).toHaveLength(1);
+  });
+
+  it("re-diffs a receipt's effective_desired under prune: true to the same plan, then is in sync", async () => {
+    seq += 1;
+    const shopId = `55700${seq}`;
+    const tenant = await provisionTenant(db.pool, {
+      tenantKey: `shop:shopify:shopify:${shopId}`,
+      host: "shopify",
+      deployment: "shopify",
+      shopId,
+    });
+    const profile = makeSampleProfile();
+    profile.host = { ...profile.host, shopId };
+    await applyProfile(db.pool, tenant.tenantId, profile, { expectedVersion: 0, actor });
+    const before = await exportConfigV1(db.pool, tenant.tenantId);
+    expect(before.config.resources.host.secret_slot_ref).not.toBeNull();
+
+    const patch = {
+      schema: "archway.convert.config.v1",
+      schema_version: "1",
+      resources: {
+        host: { adapter: "shopify", deployment: "shopify", shopId, secret_slot_ref: null },
+      },
+    };
+    const plan = await diffConfigV1(db.pool, tenant.tenantId, patch, {});
+    const replan = await diffConfigV1(db.pool, tenant.tenantId, plan.effective_desired, {
+      prune: true,
+    });
+    expect(replan.base_revision).toBe(plan.base_revision);
+    expect(replan.desired_revision).toBe(plan.desired_revision);
+    expect(replan.operations).toEqual(plan.operations);
+
+    const receipt = await applyConfigV1(db.pool, tenant.tenantId, plan.effective_desired, {
+      actor,
+      dryRun: false,
+      prune: true,
+      expectedRevision: replan.base_revision,
+      planHash: replan.plan_hash,
+    });
+    expect(receipt.applied).toBe(true);
+    expect(receipt.plan.plan_hash).toBe(replan.plan_hash);
+    expect(receipt.revision).toBe(plan.desired_revision);
+
+    const after = await exportConfigV1(db.pool, tenant.tenantId);
+    expect(after.config).toEqual(plan.effective_desired);
+    expect(after.config.resources.host.secret_slot_ref).toBeNull();
+    const check = await diffConfigV1(db.pool, tenant.tenantId, plan.effective_desired, {
+      prune: true,
+    });
+    expect(check.in_sync).toBe(true);
+  });
+
+  it("rolls back from the receipt after first binding a shop id, which stays immutable", async () => {
+    seq += 1;
+    const tenant = await provisionTenant(db.pool, {
+      tenantKey: `shop:shopify:shopify:v1-unbound${seq}`,
+      host: "shopify",
+      deployment: "shopify",
+    });
+    expect(await shopIdOf(tenant.tenantId)).toBeNull();
+    const empty = await exportConfigV1(db.pool, tenant.tenantId);
+    expect(empty.config.resources.host.shopId).toBeUndefined();
+
+    const sample = makeSampleProfile();
+    const parsed = parseConvertProfile({
+      ...sample,
+      host: { adapter: "shopify", deployment: "shopify", shopId: "555123" },
+      blocks: sample.blocks.filter(
+        (b) => !("experimentKey" in b && b.experimentKey) && !("surveyKey" in b && b.surveyKey),
+      ),
+      surveys: [],
+      experiments: [],
+      landingPages: [],
+    });
+    if (!parsed.ok) throw new Error(parsed.errors.join("\n"));
+    const desired = toConvertConfigV1(parsed.value);
+    expect(desired.resources.rulesets.length).toBeGreaterThan(0);
+    expect(desired.resources.blocks.length).toBeGreaterThan(0);
+    const receipt = await liveApply(tenant.tenantId, desired, true);
+    expect(receipt.applied).toBe(true);
+    expect(await shopIdOf(tenant.tenantId)).toBe("555123");
+
+    const snapshot = receipt.rollback_snapshot;
+    expect(snapshot.resources.host.shopId).toBe("555123");
+    expect(snapshot.resources.rulesets).toEqual([]);
+    expect(snapshot.resources.blocks).toEqual([]);
+    expect(validateConvertConfigV1(snapshot)).toMatchObject({
+      valid: true,
+      content_sha256: snapshot.content_sha256,
+    });
+    // Only the newly immutable binding differs from the true pre-image.
+    const { shopId: _bound, ...snapshotHost } = snapshot.resources.host;
+    expect({ ...snapshot.resources, host: snapshotHost }).toEqual(empty.config.resources);
+
+    const rollback = await liveApply(tenant.tenantId, snapshot, true);
+    expect(rollback.applied).toBe(true);
+    const restored = await exportConfigV1(db.pool, tenant.tenantId);
+    expect(restored.content_sha256).toBe(snapshot.content_sha256);
+    expect(restored.config.resources.rulesets).toEqual([]);
+    expect(restored.config.resources.blocks).toEqual([]);
+    expect(await shopIdOf(tenant.tenantId)).toBe("555123");
+
+    const { content_sha256: _digest, ...unhashed } = snapshot;
+    const crossShop = {
+      ...unhashed,
+      resources: { ...snapshot.resources, host: { ...snapshot.resources.host, shopId: "999" } },
+    };
+    await expect(
+      diffConfigV1(db.pool, tenant.tenantId, crossShop, { prune: true }),
+    ).rejects.toMatchObject({
+      code: "VALIDATION_FAILED",
+      details: { errors: ["host.shopId cannot be changed after tenant provisioning"] },
+    });
+    const current = await exportConfigV1(db.pool, tenant.tenantId);
+    await expect(
+      applyConfigV1(db.pool, tenant.tenantId, crossShop, {
+        actor,
+        dryRun: false,
+        prune: true,
+        expectedRevision: current.revision,
+        planHash: `sha256:${"0".repeat(64)}`,
+      }),
+    ).rejects.toBeInstanceOf(ConfigV1Error);
+    expect(await shopIdOf(tenant.tenantId)).toBe("555123");
   });
 });

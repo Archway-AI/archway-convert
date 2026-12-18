@@ -1,0 +1,306 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Readable } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../src/cli.ts";
+import { parseAdminBaseUrl, redactSensitive } from "../src/config-cli.ts";
+import {
+  createConvertConfigMcpHandler,
+  MAX_MCP_LINE_BYTES,
+  runConvertConfigMcpStdio,
+} from "../src/mcp.ts";
+
+const INVALID = { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } };
+const TENANT = "00000000-0000-4000-8000-000000000001";
+const TOKEN = "admin-token-abcdef0123456789";
+
+async function serve(input: Iterable<string | Buffer>, maxLineBytes?: number) {
+  const lines: Array<Record<string, unknown>> = [];
+  await runConvertConfigMcpStdio({
+    actor: "test",
+    input: Readable.from(input),
+    write: (line) => lines.push(JSON.parse(line) as Record<string, unknown>),
+    maxLineBytes,
+  });
+  return lines;
+}
+const ping = (id: number) => `${JSON.stringify({ jsonrpc: "2.0", id, method: "ping" })}\n`;
+
+async function cli(...argv: string[]) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = await runCli(argv, { stdout: (c) => out.push(c), stderr: (c) => err.push(c) });
+  return { code, stdout: out.join(""), stderr: err.join("") };
+}
+
+describe("MCP JSON-RPC 2.0 envelope validation", () => {
+  const handler = createConvertConfigMcpHandler({ actor: "test" });
+
+  it.each([
+    ["an empty object", {}],
+    ["a boolean id", { jsonrpc: "2.0", method: "ping", id: true }],
+    ["an object id", { jsonrpc: "2.0", method: "ping", id: {} }],
+    ["an array id", { jsonrpc: "2.0", method: "ping", id: [1] }],
+    ["a NaN id", { jsonrpc: "2.0", method: "ping", id: Number.NaN }],
+    ["an Infinity id", { jsonrpc: "2.0", method: "ping", id: Number.POSITIVE_INFINITY }],
+    ["a missing jsonrpc", { method: "ping", id: 1 }],
+    ["jsonrpc 1.0", { jsonrpc: "1.0", method: "ping", id: 1 }],
+    ["an empty method", { jsonrpc: "2.0", method: "", id: 1 }],
+    ["a numeric method", { jsonrpc: "2.0", method: 7, id: 1 }],
+    ["a scalar params", { jsonrpc: "2.0", method: "ping", id: 1, params: "x" }],
+    ["a batch array", [{ jsonrpc: "2.0", method: "ping", id: 1 }]],
+    ["null", null],
+    ["a string", "ping"],
+    ["a notification-shaped invalid envelope", { jsonrpc: "2.0" }],
+  ])("answers %s with -32600 and id null", async (_label, message) => {
+    expect(await handler.handle(message)).toEqual(INVALID);
+  });
+
+  it.each([
+    ["a string id", "abc"],
+    ["a numeric id", 7],
+    ["a null id", null],
+  ])("dispatches a request with %s", async (_label, id) => {
+    expect(await handler.handle({ jsonrpc: "2.0", method: "ping", id })).toEqual({
+      jsonrpc: "2.0",
+      id,
+      result: {},
+    });
+  });
+
+  it("returns nothing for a valid notification", async () => {
+    expect(
+      await handler.handle({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    ).toBeNull();
+  });
+});
+
+describe("MCP stdio transport", () => {
+  it("rejects a line over 1 MiB with -32600 and keeps serving", async () => {
+    const huge = `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"${"x".repeat(MAX_MCP_LINE_BYTES)}"}}`;
+    // Fed in small chunks, so a naive reader would buffer the whole line before noticing.
+    const chunks: string[] = [];
+    for (let i = 0; i < huge.length; i += 64 * 1024) chunks.push(huge.slice(i, i + 64 * 1024));
+    const responses = await serve([...chunks, "\n", ping(2)]);
+    expect(responses).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "request line exceeds the maximum size" },
+      },
+      { jsonrpc: "2.0", id: 2, result: {} },
+    ]);
+  });
+
+  it("accepts a line of exactly the limit and splits lines across chunks", async () => {
+    const line = ping(1).trimEnd();
+    const responses = await serve(
+      [line.slice(0, 5), `${line.slice(5)}\n${ping(2).slice(0, 3)}`, ping(2).slice(3)],
+      Buffer.byteLength(line),
+    );
+    expect(responses.map((r) => r["id"])).toEqual([1, 2]);
+    const crlf = await serve([`${line}\r\n`, Buffer.from(ping(2).replace("\n", "\r\n"))]);
+    expect(crlf.map((r) => r["id"])).toEqual([1, 2]);
+    expect(await serve([`${line}x\n`, ping(3)], Buffer.byteLength(line))).toEqual([
+      expect.objectContaining({ id: null, error: expect.objectContaining({ code: -32600 }) }),
+      { jsonrpc: "2.0", id: 3, result: {} },
+    ]);
+  });
+
+  it("answers {} and parse errors instead of swallowing them", async () => {
+    expect(await serve(["{}\n", "{nope\n"])).toEqual([
+      INVALID,
+      { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } },
+    ]);
+  });
+});
+
+describe("config CLI --url safety", () => {
+  const previous = process.env["CONVERT_ADMIN_TOKEN"];
+  let server: Server | undefined;
+  afterEach(async () => {
+    if (previous === undefined) delete process.env["CONVERT_ADMIN_TOKEN"];
+    else process.env["CONVERT_ADMIN_TOKEN"] = previous;
+    if (server) await new Promise((resolve) => server!.close(resolve));
+    server = undefined;
+  });
+
+  it.each([
+    ["https://admin.example.com/", "https://admin.example.com"],
+    ["https://admin.example.com/base//", "https://admin.example.com/base"],
+    ["http://127.0.0.1:8080", "http://127.0.0.1:8080"],
+    ["http://localhost:8080/", "http://localhost:8080"],
+    ["http://[::1]:8080", "http://[::1]:8080"],
+  ])("accepts %s", (raw, expected) => {
+    expect(parseAdminBaseUrl(raw)).toBe(expected);
+  });
+
+  it.each([
+    "http://admin.example.com",
+    "http://127.0.0.2",
+    "http://localhost.example.com",
+    "ftp://admin.example.com",
+    "file:///etc/passwd",
+    "https://user:hunter2-password@admin.example.com",
+    "https://user@admin.example.com",
+    "https://admin.example.com/?token=x",
+    "https://admin.example.com/#frag",
+    "not a url",
+  ])("rejects --url %s without echoing it", async (url) => {
+    process.env["CONVERT_ADMIN_TOKEN"] = TOKEN;
+    const run = await cli("config", "export", "--url", url, "--tenant-id", TENANT);
+    expect(run.code).toBe(1);
+    expect(JSON.parse(run.stderr)).toMatchObject({
+      error: "cli_error",
+      message: expect.stringMatching(/^--url /),
+    });
+    expect(run.stderr).not.toContain("hunter2-password");
+    expect(run.stderr).not.toContain(TOKEN);
+  });
+
+  it("redacts the bearer token a failing server echoes back", async () => {
+    server = createServer((req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: "unauthorized",
+          echoed: req.headers.authorization,
+          raw: TOKEN,
+          link: "https://u:p4ss@internal.example.com/x",
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    process.env["CONVERT_ADMIN_TOKEN"] = TOKEN;
+    const run = await cli(
+      "config",
+      "export",
+      "--url",
+      `http://127.0.0.1:${port}`,
+      "--tenant-id",
+      TENANT,
+    );
+    expect(run.code).toBe(1);
+    expect(JSON.parse(run.stderr)).toMatchObject({ status: 401, body: { error: "unauthorized" } });
+    expect(run.stderr).not.toContain(TOKEN);
+    expect(run.stderr).not.toContain("p4ss");
+  });
+
+  it("redacts the bearer token a successful (200) server response echoes back", async () => {
+    server = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          config: { echoed: req.headers.authorization, raw: TOKEN, [TOKEN]: "as-key" },
+          note: `token=${TOKEN} link=https://u:p4ss@internal.example.com/x`,
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    process.env["CONVERT_ADMIN_TOKEN"] = TOKEN;
+    const run = await cli(
+      "config",
+      "export",
+      "--url",
+      `http://127.0.0.1:${port}`,
+      "--tenant-id",
+      TENANT,
+    );
+    expect(run.code).toBe(0);
+    expect(run.stdout).not.toContain(TOKEN);
+    expect(run.stdout).not.toContain("p4ss");
+    expect(JSON.parse(run.stdout)).toMatchObject({
+      config: { echoed: "Bearer [REDACTED]", raw: "[REDACTED]", "[REDACTED]": "as-key" },
+    });
+  });
+
+  describe("numeric response bodies with a numeric admin token", () => {
+    const NUMERIC_TOKEN = "7481936250849172";
+    const cases: Array<[string, string, unknown]> = [
+      ["a bare JSON number", NUMERIC_TOKEN, "[REDACTED]"],
+      ["a nested numeric value", `{"val": ${NUMERIC_TOKEN}}`, { val: "[REDACTED]" }],
+      ["a scientific-notation number", "7.481936250849172e15", "[REDACTED]"],
+      ["a unicode-escaped string", '"\\u0037481936250849172"', "[REDACTED]"],
+      [
+        "a mixed array",
+        `[42, ${NUMERIC_TOKEN}, 7.481936250849172e15, "\\u0037481936250849172", 1.5e3]`,
+        [42, "[REDACTED]", "[REDACTED]", "[REDACTED]", 1500],
+      ],
+      ["a number beyond double precision", '{"val": 74819362508491729999}', { val: "[REDACTED]" }],
+      ["a non-JSON text body", `oops ${NUMERIC_TOKEN}`, "oops [REDACTED]"],
+      ["unrelated numbers", "[42, 1500, -2.75]", [42, 1500, -2.75]],
+    ];
+
+    async function runAgainst(status: number, body: string) {
+      server = createServer((_req, res) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(body);
+      });
+      await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address() as AddressInfo;
+      process.env["CONVERT_ADMIN_TOKEN"] = NUMERIC_TOKEN;
+      return cli("config", "export", "--url", `http://127.0.0.1:${port}`, "--tenant-id", TENANT);
+    }
+
+    function expectNoLeak(output: string) {
+      expect(output).not.toContain(NUMERIC_TOKEN);
+      expect(output).not.toContain("7.481936250849172");
+      expect(output).not.toContain("\\u003");
+    }
+
+    it.each(cases)("redacts %s from an HTTP 200 response", async (_label, body, expected) => {
+      const run = await runAgainst(200, body);
+      expect(run.code).toBe(0);
+      expect(run.stderr).toBe("");
+      expect(JSON.parse(run.stdout)).toEqual(expected);
+      expectNoLeak(run.stdout);
+    });
+
+    it.each(cases)("redacts %s from an HTTP 400 response", async (_label, body, expected) => {
+      const run = await runAgainst(400, body);
+      expect(run.code).toBe(1);
+      expect(run.stdout).toBe("");
+      expect(JSON.parse(run.stderr)).toEqual({ status: 400, body: expected });
+      expectNoLeak(run.stderr);
+    });
+  });
+
+  it("reports a transport failure by origin only", async () => {
+    server = createServer();
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server!.close(resolve));
+    server = undefined;
+    process.env["CONVERT_ADMIN_TOKEN"] = TOKEN;
+    const run = await cli(
+      "config",
+      "export",
+      "--url",
+      `http://127.0.0.1:${port}/admin`,
+      "--tenant-id",
+      TENANT,
+    );
+    expect(run.code).toBe(1);
+    expect(JSON.parse(run.stderr)).toEqual({
+      error: "cli_error",
+      message: `HTTP request to http://127.0.0.1:${port} failed`,
+    });
+  });
+
+  it("redacts bearer tokens, credential URLs, database URLs and known secrets", () => {
+    const text = [
+      `Authorization: Bearer ${TOKEN}`,
+      "see https://user:pw@host.example.com/path",
+      "postgres://app:secret@db:5432/convert",
+      `token=${TOKEN}`,
+    ].join(" | ");
+    const redacted = redactSensitive(text, [TOKEN]);
+    expect(redacted).not.toContain(TOKEN);
+    expect(redacted).not.toContain("pw@");
+    expect(redacted).not.toContain("secret@");
+    expect(redacted).toContain("Bearer [REDACTED]");
+    expect(redactSensitive("Bearer abc.def-123")).toBe("Bearer [REDACTED]");
+  });
+});

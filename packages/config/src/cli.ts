@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { computeProfileDigest, serializeCanonicalProfile } from "./canonical.ts";
+import { CONFIG_CLI_USAGE, redactSensitive, runConfigCli, runMcpCli } from "./config-cli.ts";
 import { planProfileDiff } from "./diff.ts";
 import { parseConvertProfile } from "./schema.ts";
 import {
@@ -79,9 +80,8 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
 }
 
 function sanitizeMessage(message: string): string {
-  return message
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:[^\s@/]+@[^\s/]+/gi, "[REDACTED_URL]")
-    .replace(/\b(?:postgres|postgresql):\/\/[^\s]+/gi, "[REDACTED_DATABASE_URL]");
+  const token = process.env["CONVERT_ADMIN_TOKEN"];
+  return redactSensitive(message, token ? [token] : []);
 }
 
 function readJsonFile(filePath: string): unknown {
@@ -123,6 +123,8 @@ function requireDbConnection(flags: ReadonlyMap<string, string | boolean>): {
 
 export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): Promise<number> {
   try {
+    if (argv[0] === "config") return await runConfigCli(argv.slice(1), io);
+    if (argv[0] === "mcp") return await runMcpCli(argv.slice(1), io);
     const { command, positionals, flags } = parseArgv(argv);
     if (!command || command === "help" || flags.get("help") === true) {
       io.stdout(
@@ -136,6 +138,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           "  diff <desiredFile> --tenant-id <uuid>           Live dry-run diff against PostgreSQL 18 tenant",
           "  export --tenant-id <uuid> [--profile-only]      Export canonical profile from PostgreSQL 18",
           "  apply <file> --tenant-id <uuid> [flags]         Idempotent transactional apply (--expected-version, --expected-digest, --dry-run, --force, --actor)",
+          CONFIG_CLI_USAGE,
           "",
         ].join("\n"),
       );

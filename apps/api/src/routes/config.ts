@@ -1,7 +1,17 @@
 import type { TenantSnapshotCache, WorkspaceSnapshot } from "../cache.ts";
 import {
   scanForSecretsOrPii,
+  applyConfigV1,
   applyProfile,
+  configRevision,
+  ConfigV1Error,
+  convertConfigMcpManifest,
+  diffConfigV1,
+  exportConfigV1,
+  generateConvertConfigV1JsonSchema,
+  parseExpectedRevisionValue,
+  toConvertConfigV1,
+  validateConvertConfigV1,
   ConfigConflictError,
   ConfigValidationError,
   ExperimentConcludedError,
@@ -13,6 +23,7 @@ import {
   planProfile,
   promoteExperimentWinner,
   TenantNotFoundError,
+  type ApplyProfileOptions,
   type ConvertProfile,
 } from "@archwayai/convert-config";
 import { Hono, type Context } from "hono";
@@ -40,6 +51,12 @@ type AdminContext = Context<AdminEnv>;
 
 /** The service's typed errors become HTTP statuses; anything else is a 500 with no detail. */
 function configError(c: AdminContext, error: unknown): Response {
+  if (error instanceof ConfigV1Error) {
+    return c.json(
+      { error: error.code.toLowerCase(), message: error.message, ...error.details },
+      error.status,
+    );
+  }
   if (error instanceof ConfigValidationError) {
     return c.json({ error: "invalid_profile", errors: error.errors }, 400);
   }
@@ -103,6 +120,93 @@ async function readBody<T extends { readonly tenantId: string }>(
   return { ok: true, value: parsed.data };
 }
 
+const JsonObjectSchema = z.record(z.string(), z.unknown());
+const RequiredConfig = z.unknown().refine((v) => v !== undefined, "config is required");
+const ValidateBodySchema = z.strictObject({
+  config: RequiredConfig,
+  overlay: JsonObjectSchema.nullable().optional(),
+  partial: z.boolean().optional(),
+});
+const V1DiffFields = {
+  tenantId: TenantIdSchema.optional(),
+  config: RequiredConfig,
+  overlay: JsonObjectSchema.nullable().optional(),
+  prune: z.boolean().optional(),
+};
+const V1DiffBodySchema = z.strictObject(V1DiffFields);
+const V1ApplyBodySchema = z.strictObject({
+  ...V1DiffFields,
+  dry_run: z.boolean().optional(),
+  expected_revision: z.string().max(256).optional(),
+  plan_hash: z.string().max(256).optional(),
+  idempotency_key: z.string().max(256).optional(),
+});
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+function revisionHeaders(revision: string, contentSha256: string): Record<string, string> {
+  return { etag: `"${revision}"`, "x-archway-config-sha256": contentSha256 };
+}
+
+type TenantResolution = { ok: true; tenantId: string } | { ok: false; response: Response };
+
+/**
+ * An explicit tenant must be one the principal administers. An omitted tenant defaults only for a principal bound to
+ * exactly one tenant (such as a Console OIDC store session); it never widens scope.
+ */
+function resolveTenant(c: AdminContext, requested: string | undefined): TenantResolution {
+  const allowed = c.var.admin.allowedTenantIds;
+  if (requested === undefined) {
+    if (allowed !== "all" && allowed.length === 1) {
+      return { ok: true, tenantId: allowed[0]!.toLowerCase() };
+    }
+    return {
+      ok: false,
+      response: c.json({ error: "tenant_required", message: "tenantId is required" }, 400),
+    };
+  }
+  if (!canAdminTenant(c.var.admin, requested)) return { ok: false, response: forbidden(c) };
+  return { ok: true, tenantId: requested };
+}
+
+function optionalTenantId(
+  c: AdminContext,
+  raw: string | undefined,
+): { ok: true; value: string | undefined } | { ok: false; response: Response } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  const parsed = TenantIdSchema.safeParse(raw);
+  return parsed.success
+    ? { ok: true, value: parsed.data }
+    : {
+        ok: false,
+        response: c.json({ error: "invalid_request", issues: zodIssues(parsed.error) }, 400),
+      };
+}
+
+async function readV1Body<T extends { readonly tenantId?: string | undefined }>(
+  c: AdminContext,
+  schema: z.ZodType<T, unknown>,
+): Promise<{ ok: true; tenantId: string; value: T } | { ok: false; response: Response }> {
+  const body = parseJsonBody(await c.req.text());
+  const parsed = schema.safeParse(body.ok ? body.value : undefined);
+  if (!body.ok || !parsed.success) {
+    return {
+      ok: false,
+      response: c.json(
+        {
+          error: "invalid_request",
+          issues: body.ok && !parsed.success ? zodIssues(parsed.error) : [],
+        },
+        400,
+      ),
+    };
+  }
+  const tenant = resolveTenant(c, parsed.data.tenantId);
+  if (!tenant.ok) return tenant;
+  return { ok: true, tenantId: tenant.tenantId, value: parsed.data };
+}
+
 export interface ReconcileFunctionsInput {
   readonly tenantId: string;
   /** The canonical profile that was applied (or, on a dry run, would be applied). */
@@ -122,6 +226,33 @@ export interface ConfigRouteOptions {
 
 class FunctionSyncError extends Error {}
 
+/** Runs `reconcileFunctions` inside the apply transaction and keeps its result for the response. */
+function reconcileHook(reconcile: ConfigRouteOptions["reconcileFunctions"]): {
+  beforeCommit: ApplyProfileOptions["beforeCommit"];
+  readonly functionSync: () => unknown;
+} {
+  let functionSync: unknown;
+  return {
+    beforeCommit:
+      reconcile &&
+      (async (pending, canonical) => {
+        try {
+          functionSync = await reconcile({
+            tenantId: pending.tenantId,
+            profile: canonical,
+            version: pending.version,
+            digest: pending.digest,
+            dryRun: pending.dryRun,
+            noOp: pending.noOp,
+          });
+        } catch {
+          throw new FunctionSyncError();
+        }
+      }),
+    functionSync: () => functionSync,
+  };
+}
+
 function invalidateTenant(
   cache: TenantSnapshotCache<WorkspaceSnapshot> | false | undefined,
   tenantId: string,
@@ -134,6 +265,18 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
   const app = new Hono<AdminEnv>();
 
   app.get("/export", async (c) => {
+    if (c.req.query("format") === "v1") {
+      const requested = optionalTenantId(c, c.req.query("tenantId"));
+      if (!requested.ok) return requested.response;
+      const tenant = resolveTenant(c, requested.value);
+      if (!tenant.ok) return tenant.response;
+      try {
+        const result = await exportConfigV1(pool, tenant.tenantId);
+        return c.json(result, 200, revisionHeaders(result.revision, result.content_sha256));
+      } catch (error) {
+        return configError(c, error);
+      }
+    }
     const tenantId = TenantIdSchema.safeParse(c.req.query("tenantId"));
     if (!tenantId.success) {
       return c.json({ error: "invalid_request", issues: zodIssues(tenantId.error) }, 400);
@@ -142,8 +285,120 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
       return forbidden(c);
     }
     try {
-      return c.json(await exportProfile(pool, tenantId.data), 200);
+      const result = await exportProfile(pool, tenantId.data);
+      const v1 = toConvertConfigV1(result.profile);
+      return c.json(result, 200, revisionHeaders(configRevision(v1), v1.content_sha256));
     } catch (error) {
+      return configError(c, error);
+    }
+  });
+
+  app.post("/validate", async (c) => {
+    const body = parseJsonBody(await c.req.text());
+    if (!body.ok) return c.json({ error: "invalid_request", issues: [] }, 400);
+    const wrapped = ValidateBodySchema.safeParse(body.value);
+    const isWrapper =
+      isRecord(body.value) &&
+      "config" in body.value &&
+      !("schema" in body.value) &&
+      !("schemaVersion" in body.value);
+    if (isWrapper && !wrapped.success) {
+      return c.json({ error: "invalid_request", issues: zodIssues(wrapped.error) }, 400);
+    }
+    const result =
+      isWrapper && wrapped.success
+        ? validateConvertConfigV1(wrapped.data.config, {
+            overlay: wrapped.data.overlay ?? null,
+            partial: wrapped.data.partial === true,
+          })
+        : validateConvertConfigV1(body.value);
+    return c.json(result, 200);
+  });
+
+  app.post("/diff", async (c) => {
+    const body = await readV1Body(c, V1DiffBodySchema);
+    if (!body.ok) return body.response;
+    const { tenantId, value } = body;
+    try {
+      const plan = await diffConfigV1(pool, tenantId, value.config, {
+        overlay: value.overlay ?? null,
+        prune: value.prune === true,
+      });
+      return c.json(plan, 200, { etag: `"${plan.base_revision}"` });
+    } catch (error) {
+      return configError(c, error);
+    }
+  });
+
+  app.post("/apply", async (c) => {
+    const body = await readV1Body(c, V1ApplyBodySchema);
+    if (!body.ok) return body.response;
+    const { tenantId, value } = body;
+
+    const ifMatch = c.req.header("if-match");
+    let expectedRevision = value.expected_revision;
+    if (ifMatch !== undefined) {
+      const fromHeader = parseExpectedRevisionValue(ifMatch);
+      if (fromHeader === null) {
+        return c.json(
+          { error: "invalid_precondition", message: 'If-Match must be "cfg_<16 hex>"' },
+          400,
+        );
+      }
+      if (
+        expectedRevision !== undefined &&
+        parseExpectedRevisionValue(expectedRevision) !== fromHeader
+      ) {
+        return c.json(
+          { error: "precondition_conflict", message: "If-Match and expected_revision differ" },
+          400,
+        );
+      }
+      expectedRevision = fromHeader;
+    }
+    const keyHeader = c.req.header("idempotency-key");
+    if (
+      keyHeader !== undefined &&
+      value.idempotency_key !== undefined &&
+      keyHeader !== value.idempotency_key
+    ) {
+      return c.json(
+        {
+          error: "idempotency_key_conflict",
+          message: "Idempotency-Key and idempotency_key differ",
+        },
+        400,
+      );
+    }
+    const idempotencyKey = keyHeader ?? value.idempotency_key;
+
+    try {
+      const reconcile = options?.reconcileFunctions;
+      const hook = reconcileHook(reconcile);
+      const receipt = await applyConfigV1(pool, tenantId, value.config, {
+        actor: c.var.admin.actor,
+        dryRun: value.dry_run ?? true,
+        prune: value.prune === true,
+        overlay: value.overlay ?? null,
+        expectedRevision,
+        planHash: value.plan_hash,
+        idempotencyKey,
+        beforeCommit: hook.beforeCommit,
+      });
+      if (!receipt.dry_run && receipt.applied && !receipt.idempotent_replay) {
+        invalidateTenant(options?.snapshotCache, tenantId);
+      }
+      return c.json(
+        reconcile && !receipt.idempotent_replay
+          ? { ...receipt, functionSync: hook.functionSync() }
+          : receipt,
+        200,
+        revisionHeaders(receipt.after_revision, receipt.content_sha256),
+      );
+    } catch (error) {
+      if (error instanceof FunctionSyncError) {
+        return c.json({ error: "function_sync_failed", applied: false }, 502);
+      }
       return configError(c, error);
     }
   });
@@ -164,24 +419,9 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
     const { tenantId, profile, expectedVersion, expectedDigest, force, dryRun } = body.value;
     try {
       const reconcile = options?.reconcileFunctions;
-      let functionSync: unknown;
+      const hook = reconcileHook(reconcile);
       const result = await applyProfile(pool, tenantId, profile, {
-        beforeCommit:
-          reconcile &&
-          (async (pending, canonical) => {
-            try {
-              functionSync = await reconcile({
-                tenantId: pending.tenantId,
-                profile: canonical,
-                version: pending.version,
-                digest: pending.digest,
-                dryRun: pending.dryRun,
-                noOp: pending.noOp,
-              });
-            } catch {
-              throw new FunctionSyncError();
-            }
-          }),
+        beforeCommit: hook.beforeCommit,
         actor: c.var.admin.actor,
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         ...(expectedDigest !== undefined ? { expectedDigest } : {}),
@@ -191,7 +431,7 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
       if (!result.dryRun && !result.noOp && result.applied) {
         invalidateTenant(options?.snapshotCache, tenantId);
       }
-      return c.json(reconcile ? { ...result, functionSync } : result, 200);
+      return c.json(reconcile ? { ...result, functionSync: hook.functionSync() } : result, 200);
     } catch (error) {
       if (error instanceof FunctionSyncError) {
         return c.json({ error: "function_sync_failed", applied: false }, 502);
@@ -252,5 +492,27 @@ export function experimentRoutes(
       return promotionError(c, error);
     }
   });
+  return app;
+}
+
+const PUBLIC_CACHE_CONTROL = "public, max-age=300";
+
+/** Unauthenticated discovery: the config JSON Schema and the MCP manifest. Mount before the admin middleware. */
+export function publicConfigRoutes(): Hono {
+  const app = new Hono();
+  const schema = JSON.stringify(generateConvertConfigV1JsonSchema());
+  const manifest = JSON.stringify(convertConfigMcpManifest());
+  app.get("/v1/config/schema.json", (c) =>
+    c.body(schema, 200, {
+      "content-type": "application/schema+json; charset=utf-8",
+      "cache-control": PUBLIC_CACHE_CONTROL,
+    }),
+  );
+  app.get("/mcp/manifest", (c) =>
+    c.body(manifest, 200, {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": PUBLIC_CACHE_CONTROL,
+    }),
+  );
   return app;
 }
