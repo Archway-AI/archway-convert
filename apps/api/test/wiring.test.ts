@@ -46,7 +46,7 @@ describe("storefront rate limiting wiring", () => {
     await h.db.drop();
   });
 
-  it.each(["/v1/offers", "/v1/promos", "/v1/surveys/submit"])(
+  it.each(["/v1/offers", "/v1/promos", "/v1/promos/impression", "/v1/surveys/submit"])(
     "limits POST %s per verified tenant with 429, X-RateLimit-* and Retry-After",
     async (path) => {
       // A distinct verified tenant gives each route its own key space.
@@ -70,6 +70,17 @@ describe("storefront rate limiting wiring", () => {
       expect(denied.headers.get("cache-control")).toBe("private, no-store");
     },
   );
+
+  it("keeps impression traffic separate from promo reads and other tenants", async () => {
+    const tenantId = randomUUID();
+    const impression = () => postAuthed(h, "/v1/promos/impression", tenantId);
+    await impression();
+    await impression();
+    const read = await postAuthed(h, "/v1/promos", tenantId);
+    expect(read.headers.get("x-ratelimit-remaining")).toBe("1");
+    const other = await postAuthed(h, "/v1/promos/impression", randomUUID());
+    expect(other.headers.get("x-ratelimit-remaining")).toBe("1");
+  });
 
   it("gives /v1/promos/leads its own limit of 10 and never double-counts /v1/promos", async () => {
     const tenantId = randomUUID();
@@ -115,6 +126,7 @@ describe("storefront rate limiting wiring", () => {
     const snap = telemetry.snapshot();
     const limited = Object.fromEntries(snap.rateLimitStats.map((r) => [r.route, r.limited]));
     expect(limited["/v1/offers/tenant"]).toBeGreaterThanOrEqual(2);
+    expect(limited["/v1/promos/impression/tenant"]).toBe(1);
     expect(limited["/v1/promos/leads/tenant"]).toBe(1);
   });
 });

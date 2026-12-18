@@ -18,6 +18,7 @@ export {
   EvaluationMetadataSchema,
   ProductMetafieldSchema,
   ProductSignalFields,
+  PROMO_IMPRESSION_SURFACE,
   PromoPlacementSchema,
   SurveyIncentiveSchema,
   FlowBindingsSchema,
@@ -77,6 +78,7 @@ export {
   promotionPlan,
   type ExperimentDefinition,
 } from "./experiment-planning.ts";
+export { previewPromoDraftLink, type PromoDraftLink } from "./promo-draft.ts";
 export {
   DECIMAL_MONEY_RE,
   ISO_4217_CURRENCY_COUNT,

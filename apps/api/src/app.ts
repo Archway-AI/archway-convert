@@ -45,6 +45,18 @@ import {
   type ProviderSecrets,
 } from "./signature.ts";
 
+export interface StorefrontSession {
+  readonly tenantId: string;
+  /** Set only for authenticated, consented cart impressions from the storefront host. */
+  readonly promoCart?:
+    | {
+        readonly token: string;
+        readonly currencyCode: string;
+        readonly subtotalCents: number;
+      }
+    | undefined;
+}
+
 export type TenantRateLimitCheck = (
   c: Context,
   route: string,
@@ -65,7 +77,7 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   /** A configured resolver must authenticate the request and fix its tenant. */
   readonly resolveStorefrontSession?: (
     request: Request,
-  ) => Promise<{ tenantId: string } | null> | { tenantId: string } | null;
+  ) => Promise<StorefrontSession | null> | StorefrontSession | null;
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
   /**
@@ -123,9 +135,9 @@ export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 
 const NO_STORE_CACHE_CONTROL = "private, no-store";
 
-/** Hono's `onError` and `bodyLimit` build fresh responses, so offers paths must name the header explicitly. */
-function offersNoStore(path: string): Record<string, string> | undefined {
-  return path === "/v1/offers" || path.startsWith("/v1/offers/")
+/** Hono's `onError` and `bodyLimit` build fresh responses, so set the header there too. */
+function storefrontNoStore(path: string): Record<string, string> | undefined {
+  return /^\/v1\/(?:offers|promos)(?:\/|$)/.test(path)
     ? { "cache-control": NO_STORE_CACHE_CONTROL }
     : undefined;
 }
@@ -216,14 +228,15 @@ export function createApp(deps: ApiDeps): Hono {
       deps.onTelemetryLog ? { onLog: deps.onTelemetryLog } : {},
     ),
   );
-  // Offers answer per-session, host-derived data; every response, including limiter and error ones, stays uncached.
-  app.use("/v1/offers/*", async (c, next) => {
-    c.header("cache-control", NO_STORE_CACHE_CONTROL);
-    await next();
-  });
+  for (const path of ["/v1/offers/*", "/v1/promos/*"]) {
+    app.use(path, async (c, next) => {
+      c.header("cache-control", NO_STORE_CACHE_CONTROL);
+      await next();
+    });
+  }
   const limit = bodyLimit({
     maxSize: MAX_SIGNED_BODY_BYTES,
-    onError: (c) => c.json({ error: "payload_too_large" }, 413, offersNoStore(c.req.path)),
+    onError: (c) => c.json({ error: "payload_too_large" }, 413, storefrontNoStore(c.req.path)),
   });
   const replayGuard = deps.dedupeReplays === false ? undefined : createReplayGuard();
   const signed = signedRequests({
@@ -279,6 +292,7 @@ export function createApp(deps: ApiDeps): Hono {
     const routes = {
       "/v1/offers": deps.rateLimits?.offers ?? STOREFRONT_OFFERS_LIMIT,
       "/v1/promos": deps.rateLimits?.promos ?? STOREFRONT_PROMOS_LIMIT,
+      "/v1/promos/impression": deps.rateLimits?.promos ?? STOREFRONT_PROMOS_LIMIT,
       "/v1/promos/leads": deps.rateLimits?.leads ?? STOREFRONT_LEADS_LIMIT,
       // The "/v1/surveys/*" label names the single storefront survey bucket shared by all survey POST
       // routes; HTTP request telemetry records the concrete matched template (e.g. /v1/surveys/submit).
@@ -329,6 +343,7 @@ export function createApp(deps: ApiDeps): Hono {
   app.use("/v1/offers", limit);
   app.route("/v1/offers", offersRoutes(limitedCachedDeps));
   app.use("/v1/promos", limit);
+  app.use("/v1/promos/impression", limit);
   app.route("/v1/promos", promosRoutes(limitedCachedDeps));
   app.route("/v1/promos", promoLeadsRoutes(routeDeps));
   app.use("/v1/post-purchase/*", limit, signed);
@@ -359,7 +374,9 @@ export function createApp(deps: ApiDeps): Hono {
   app.route("/v1/webhooks", webhooksRoutes(deps, activeTenants));
 
   // Never echo internal errors: they can quote SQL, hosts, or connection strings.
-  app.onError((_error, c) => c.json({ error: "internal_error" }, 500, offersNoStore(c.req.path)));
+  app.onError((_error, c) =>
+    c.json({ error: "internal_error" }, 500, storefrontNoStore(c.req.path)),
+  );
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   return app;
 }

@@ -1,15 +1,23 @@
-import { activeWorkspace, withSnapshotCache, type SnapshotDeps } from "../cache.ts";
 import {
+  activeWorkspace,
+  withSnapshotCache,
+  type SnapshotDeps,
+  type WorkspaceSnapshot,
+} from "../cache.ts";
+import {
+  isKnownCurrencyCode,
+  PROMO_IMPRESSION_SURFACE,
   PromoPlacementSchema,
   scanForSecretsOrPii,
   type ProfileExperiment,
 } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
-import { assignExperimentBucket } from "@archwayai/convert-rules-engine";
-import { Hono } from "hono";
+import { hashCartToken, recordExposure } from "@archwayai/convert-host";
+import { assignExperimentBucket, computeExposureHash } from "@archwayai/convert-rules-engine";
+import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
-import type { ApiDeps } from "../app.ts";
-import { TenantIdSchema } from "../contract.ts";
+import type { ApiDeps, StorefrontSession } from "../app.ts";
+import { KeySchema, TenantIdSchema } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
 
 const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
@@ -173,30 +181,123 @@ export function projectPromoPlacement(
 
 const NO_STORE = { "cache-control": "private, no-store" } as const;
 
+const ImpressionSchema = z.strictObject({
+  key: KeySchema,
+  experimentId: KeySchema,
+  variantKey: KeySchema,
+});
+
+const CartSchema = z.object({
+  token: PromosRequestSchema.shape.subjectToken.unwrap(),
+  currencyCode: z.string().refine(isKnownCurrencyCode),
+  subtotalCents: z.number().int().nonnegative(),
+});
+
+type PromoEnv = { Variables: { storefront: StorefrontSession } };
+
 export function promosRoutes(options: ApiDeps & SnapshotDeps) {
   const deps = withSnapshotCache(options);
   const staticPromos = new WeakMap<object, StorefrontPromo | null>();
-  const app = new Hono();
-  app.post("/", async (c) => {
+  const app = new Hono<PromoEnv>();
+  const authenticate: MiddlewareHandler<PromoEnv> = async (c, next) => {
     // Fail closed unless an explicit storefront session resolver authenticates the caller.
-    if (!deps.resolveStorefrontSession) return c.json({ error: "unauthorized" }, 401);
+    if (!deps.resolveStorefrontSession) return c.json({ error: "unauthorized" }, 401, NO_STORE);
     const headers = [c.req.header("x-tenant-id"), c.req.header("x-archway-tenant-id")].filter(
       (id): id is string => id !== undefined,
     );
     const session = await deps.resolveStorefrontSession(c.req.raw);
     const tenant = TenantIdSchema.safeParse(session?.tenantId);
-    if (!tenant.success) return c.json({ error: "unauthorized" }, 401);
+    if (!tenant.success) return c.json({ error: "unauthorized" }, 401, NO_STORE);
     const tenantId = tenant.data;
     if (headers.some((id) => id.toLowerCase() !== tenantId)) {
-      return c.json({ error: "forbidden" }, 403);
+      return c.json({ error: "forbidden" }, 403, NO_STORE);
     }
+
+    c.set("storefront", { tenantId, promoCart: session?.promoCart });
+    return next();
+  };
+
+  app.post("/impression", authenticate, async (c) => {
+    const { tenantId, promoCart } = c.get("storefront");
+    const limited = deps.checkTenantRateLimit?.(c, "/v1/promos/impression", tenantId);
+    if (limited) return limited;
+    const cart = CartSchema.safeParse(promoCart);
+    if (!cart.success) return c.json({ error: "cart_required" }, 403, NO_STORE);
+    const raw = parseJsonBody(await c.req.text());
+    const claim = ImpressionSchema.safeParse(raw.ok ? raw.value : null);
+    if (!claim.success) return c.json({ error: "invalid_request" }, 400, NO_STORE);
+    const { key, experimentId, variantKey } = claim.data;
+    const { token, currencyCode, subtotalCents } = cart.data;
+    const result = await withTenantTransaction(
+      deps.pool,
+      tenantId,
+      async (client) => {
+        // Match applyProfile's lock order before touching placements or experiments.
+        const tenant = await client.query(
+          "select 1 from convert.tenants where tenant_id=$1 and status='active' for share",
+          [tenantId],
+        );
+        if (!tenant.rowCount) return null;
+
+        const { rows } = await client.query<
+          ExperimentRow & {
+            promo: WorkspaceSnapshot["promos"][number];
+            experiment_id: string;
+            surface: string;
+            slot: string;
+          }
+        >(
+          `select to_jsonb(p) as promo, e.key, e.status, e.variants_json, e.winner_variant_key,
+                e.experiment_id, e.surface, e.slot
+         from convert.promo_placements p
+         join convert.experiments e on e.tenant_id=p.tenant_id and e.key=p.config_json->>'experimentKey'
+         where p.tenant_id=$1 and p.key=$2 and p.enabled
+           and e.key=$3 and e.status='running' and e.surface=$4
+         for share of p,e`,
+          [tenantId, key, experimentId, PROMO_IMPRESSION_SURFACE],
+        );
+        const row = rows[0];
+        if (!row) return null;
+        const { kind, enabled, config_json } = row.promo;
+        const tenantSecret = deps.subjectHashKey.reveal();
+        const promo = projectPromoPlacement(
+          { ...config_json, key, kind, enabled },
+          {
+            tenantId,
+            tenantSecret,
+            subjectToken: token,
+            experiments: new Map([[row.key, row]]),
+          },
+        );
+        if (promo?.config.experiment?.variantKey !== variantKey) return null;
+        return recordExposure(client, tenantId, {
+          experimentKey: row.key,
+          experimentId: row.experiment_id,
+          variantKey,
+          isHoldout: false,
+          exposureHash: computeExposureHash(tenantSecret, tenantId, row.key, token),
+          cartTokenHash: hashCartToken(deps.subjectHashKey, tenantId, token),
+          orderId: null,
+          surface: row.surface,
+          slot: row.slot,
+          currencyCode,
+          subtotalCents,
+        });
+      },
+      { lockTimeoutMs: 500, statementTimeoutMs: 1000 },
+    );
+    if (result === null) return c.json({ error: "ineligible_promo" }, 409, NO_STORE);
+    return c.json({ recorded: result }, 200, NO_STORE);
+  });
+
+  app.post("/", authenticate, async (c) => {
+    const { tenantId } = c.get("storefront");
     const limited = deps.checkTenantRateLimit?.(c, "/v1/promos", tenantId);
     if (limited) return limited;
-
     const text = await c.req.text();
     const raw = text.trim() === "" ? { ok: true as const, value: {} } : parseJsonBody(text);
     const parsed = PromosRequestSchema.safeParse(raw.ok ? raw.value : null);
-    if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
+    if (!parsed.success) return c.json({ error: "invalid_request" }, 400, NO_STORE);
     const { subjectToken, kind } = parsed.data;
 
     const snapshot = await withTenantTransaction(

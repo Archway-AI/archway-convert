@@ -65,13 +65,14 @@ describe("DNS-pinned JWKS transport", () => {
     const verdict = resolver(token);
     await vi.waitFor(() => expect(fake.request.end).toHaveBeenCalled());
     const upstream = fake.respond(200, { "content-length": String(10 * 1024 * 1024) });
+    expect(upstream.destroyed).toBe(true);
+    expect(upstream.listenerCount("data")).toBe(0);
     upstream.write("{");
     expect(await verdict).toEqual({
       kind: "denied",
       status: 503,
       error: "console_oidc_unavailable",
     });
-    await vi.waitFor(() => expect(upstream.destroyed).toBe(true));
   });
 
   it("aborts while DNS is still pending and releases its abort listener", async () => {

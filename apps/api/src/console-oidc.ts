@@ -231,6 +231,12 @@ export function pinnedJwksFetch(
             const value = res.headers[name];
             if (typeof value === "string") headers.set(name, value);
           }
+          // Discard unusable responses before the stream adapter starts forwarding bytes.
+          if (status >= 300 || Number(headers.get("content-length")) > JWKS_MAX_BYTES) {
+            res.destroy();
+            resolve(new Response(null, { status, headers }));
+            return;
+          }
           if (signal) {
             const onAbort = (): void => {
               req.destroy();
