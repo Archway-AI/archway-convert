@@ -19,6 +19,8 @@ it("requires every configured dimension and accepts one matching tag", () => {
 it.each([
   { countryCode: "CA" },
   { countryCode: undefined },
+  { countryCode: "" },
+  { countryCode: "  " },
   { customer: { tags: ["new"] } },
   { utm: { utm_source: "social" } },
   { utm: { utm_campaign: "gift", utm_source: "other" } },

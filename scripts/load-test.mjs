@@ -1,4 +1,6 @@
-//   node scripts/load-test.mjs [--requests 300] [--concurrency 25] [--assert-p99-ms 100] [--json]
+//   node scripts/load-test.mjs [--requests 300] [--concurrency 25] [--assert-p99-ms 100]
+//        [--assert-route-p99-ms offers=80,promos=80,render=100,commerce-render=100] [--json]
+// Every response body is parsed and checked against its route contract; a 200 with a wrong body fails the run.
 //   node scripts/load-test.mjs --url http://127.0.0.1:8787 --tenant-id <uuid>   (external server)
 import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
@@ -10,11 +12,22 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+function envP99Budget() {
+  const raw = process.env.LOAD_TEST_P99_BUDGET_MS;
+  if (raw === undefined || raw === "") return "100";
+  if (!/^[1-9][0-9]*$/.test(raw))
+    throw new Error("LOAD_TEST_P99_BUDGET_MS must be a positive integer");
+  return raw;
+}
+
 const { values: flags } = parseArgs({
   options: {
     requests: { type: "string", default: "300" },
     concurrency: { type: "string", default: "25" },
-    "assert-p99-ms": { type: "string", default: "100" },
+    // LOAD_TEST_P99_BUDGET_MS raises the default for cold shared CI runners; an explicit flag still wins.
+    "assert-p99-ms": { type: "string", default: envP99Budget() },
+    // Per-route p99 budgets as name=ms pairs; routes not listed use --assert-p99-ms.
+    "assert-route-p99-ms": { type: "string", default: "" },
     warmup: { type: "string", default: "10" },
     url: { type: "string" },
     "tenant-id": { type: "string" },
@@ -33,6 +46,20 @@ const warmup = positiveInt("warmup", flags.warmup);
 const p99Budget = Number(flags["assert-p99-ms"]);
 if (!Number.isFinite(p99Budget) || p99Budget <= 0)
   throw new Error("--assert-p99-ms must be a positive number");
+
+const ROUTES = ["offers", "promos", "render", "commerce-render"];
+const routeBudgets = Object.fromEntries(ROUTES.map((route) => [route, p99Budget]));
+for (const pair of flags["assert-route-p99-ms"].split(",").filter(Boolean)) {
+  const [route, raw] = pair.split("=");
+  const ms = Number(raw);
+  if (!ROUTES.includes(route) || !Number.isFinite(ms) || ms <= 0) {
+    throw new Error(`--assert-route-p99-ms entries must be <${ROUTES.join("|")}>=<positive ms>`);
+  }
+  routeBudgets[route] = ms;
+}
+
+// Signed requests are replay-protected (identical timestamp + signature is refused), so every payload is unique.
+const RUN = randomBytes(4).toString("hex");
 
 const log = (...parts) => {
   if (!flags.json) console.log(...parts);
@@ -206,6 +233,7 @@ async function bootLocal() {
     });
 
     const app = api.createApp({
+      // One loopback client would otherwise trip the per-IP storefront limits and flake with 429.
       rateLimits: false,
       pool,
       hostPort: hostTesting.createInMemoryHostPort({
@@ -294,11 +322,45 @@ function buildRequest(target, route, index) {
       body: JSON.stringify({ subjectToken: `visitor_${index}` }),
     };
   }
+  if (route === "render") {
+    const body = JSON.stringify({
+      tenantId: target.tenantId,
+      slot: "thank_you_after_details",
+      cartToken: `render_${RUN}_${index}`,
+      cartLines: [
+        {
+          lineId: "a",
+          productId: productGid(1),
+          variantId: variantGid(1),
+          quantity: 1,
+          unitPriceCents: 3499,
+        },
+      ],
+      subtotalCents: 3499,
+      countryCode: "US",
+      currencyCode: "USD",
+    });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = createHmac("sha256", target.providerSecret)
+      .update(`${timestamp}.${body}`)
+      .digest("hex");
+    return {
+      path: "/v1/checkout-blocks/render",
+      headers: {
+        ...json,
+        // Required by per_tenant and derived provider-key modes; accepted (and body-checked) in shared mode.
+        "x-archway-tenant-id": target.tenantId,
+        "x-archway-timestamp": timestamp,
+        "x-archway-signature": `v1=${signature}`,
+      },
+      body,
+    };
+  }
   const body = JSON.stringify({
     orgId: target.tenantId,
     clientId: "app_load_test",
     slot: "thank_you_after_details",
-    cartToken: `cart_${index}`,
+    cartToken: `cart_${RUN}_${index}`,
     cartLines: [{ productId: productGid(1), variantId: variantGid(1), quantity: 1 }],
     subtotal: "34.99",
     countryCode: "US",
@@ -321,7 +383,53 @@ function buildRequest(target, route, index) {
   };
 }
 
-const ROUTES = ["offers", "promos", "commerce-render"];
+const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Returns a failure description, or `null` when the body honours the route's contract. */
+function contractFailure(route, body, target) {
+  if (!isRecord(body)) return "body is not a JSON object";
+  if (route === "offers") {
+    if (body.rulesetId !== "related") return "rulesetId is not related";
+    if (!Array.isArray(body.matchedRuleIds) || !body.matchedRuleIds.includes("pair"))
+      return "matchedRuleIds lacks the pair rule";
+    if (!Array.isArray(body.candidates) || !body.candidates.some((c) => c?.variantId === "live"))
+      return "candidates lack the live co-purchase variant";
+    return null;
+  }
+  if (route === "promos") {
+    if (!Array.isArray(body.promos)) return "promos is not an array";
+    return body.promos.every(
+      (p) => isRecord(p) && typeof p.key === "string" && typeof p.kind === "string",
+    )
+      ? null
+      : "a promo lacks key or kind";
+  }
+  if (route === "render") {
+    if (body.contract !== "CHECKOUTBLOCKS1") return `contract is ${JSON.stringify(body.contract)}`;
+    if (body.failOpen !== false) return "failOpen is not false";
+    if (body.tenantId !== target.tenantId) return "tenantId does not match the request";
+    if (body.slot !== "thank_you_after_details") return "slot does not match the request";
+    if (!Array.isArray(body.blocks) || body.blocks.length === 0) return "no blocks were rendered";
+    return body.blocks.every(
+      (b) => isRecord(b) && typeof b.type === "string" && typeof b.blockKey === "string",
+    )
+      ? null
+      : "a block lacks type or blockKey";
+  }
+  // commerce-render answers with one CHECKOUTBLOCKS1B content block: upsell, banner or experiment holdout.
+  if (body.type === "control_holdout") return null;
+  if (body.type === "callout_banner") {
+    return typeof body.title === "string" && body.title && typeof body.body === "string"
+      ? null
+      : "callout_banner lacks title or body";
+  }
+  if (body.type !== "upsell_offer")
+    return `unexpected content block type ${JSON.stringify(body.type)}`;
+  if (typeof body.heading !== "string" || body.heading.length === 0) return "heading is empty";
+  if (typeof body.ctaLabel !== "string" || body.ctaLabel.length === 0) return "ctaLabel is empty";
+  if (!Array.isArray(body.variantIds) || body.variantIds.length === 0) return "variantIds is empty";
+  return null;
+}
 
 async function fire(target, route, index) {
   const req = buildRequest(target, route, index);
@@ -332,8 +440,16 @@ async function fire(target, route, index) {
       headers: req.headers,
       body: req.body,
     });
-    await res.arrayBuffer();
-    return { route, status: res.status, ms: performance.now() - start };
+    const text = await res.text();
+    const ms = performance.now() - start;
+    if (res.status !== 200) return { route, status: res.status, ms };
+    let failure;
+    try {
+      failure = contractFailure(route, JSON.parse(text), target);
+    } catch {
+      failure = "body is not valid JSON";
+    }
+    return { route, status: res.status, ms, ...(failure ? { failure } : {}) };
   } catch {
     return { route, status: 0, ms: performance.now() - start };
   }
@@ -378,6 +494,13 @@ function summarize(results, elapsedMs) {
     rps: round(results.length / (elapsedMs / 1000)),
     statuses,
     errors: results.filter((row) => row.status !== 200).length,
+    contractFailures: Object.entries(
+      results.reduce((acc, row) => {
+        if (row.failure)
+          acc[`${row.route}: ${row.failure}`] = (acc[`${row.route}: ${row.failure}`] ?? 0) + 1;
+        return acc;
+      }, {}),
+    ).map(([reason, count]) => `${count}x ${reason}`),
     overall: stats(results),
     routes: Object.fromEntries(
       ROUTES.map((route) => [route, stats(results.filter((r) => r.route === route))]),
@@ -391,13 +514,25 @@ try {
   target = flags.url ? bootExternal() : await bootLocal();
   log(`load test target: ${flags.url ? "external server" : "in-process API on throwaway PG18"}`);
   await burst(target, warmup);
-  const { results, elapsedMs } = await burst(target, requests);
+  const { results, elapsedMs } = await burst(target, requests, warmup);
   const report = summarize(results, elapsedMs);
   const failures = [];
   if (report.errors > 0) failures.push(`${report.errors} non-200 responses`);
+  for (const reason of report.contractFailures) failures.push(`contract violation ${reason}`);
   if (report.overall.p99Ms > p99Budget)
     failures.push(`p99 ${report.overall.p99Ms}ms exceeds budget ${p99Budget}ms`);
-  const full = { ...report, assertP99Ms: p99Budget, passed: failures.length === 0, failures };
+  for (const [route, stats] of Object.entries(report.routes)) {
+    if (stats.count === 0) failures.push(`${route} received no requests`);
+    else if (stats.p99Ms > routeBudgets[route])
+      failures.push(`${route} p99 ${stats.p99Ms}ms exceeds budget ${routeBudgets[route]}ms`);
+  }
+  const full = {
+    ...report,
+    assertP99Ms: p99Budget,
+    routeBudgetsMs: routeBudgets,
+    passed: failures.length === 0,
+    failures,
+  };
   if (flags.json) {
     console.log(JSON.stringify(full));
   } else {
@@ -408,7 +543,7 @@ try {
     );
     for (const [route, s] of Object.entries(report.routes)) {
       log(
-        `  ${route.padEnd(16)} n=${s.count}  p50 ${s.p50Ms}  p95 ${s.p95Ms}  p99 ${s.p99Ms}  max ${s.maxMs}`,
+        `  ${route.padEnd(16)} n=${s.count}  p50 ${s.p50Ms}  p95 ${s.p95Ms}  p99 ${s.p99Ms}/${routeBudgets[route]}  max ${s.maxMs}`,
       );
     }
     log(

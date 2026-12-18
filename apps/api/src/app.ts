@@ -36,6 +36,7 @@ import { surveyRoutes } from "./routes/surveys.ts";
 import { webhooksRoutes, type WebhooksConfig } from "./routes/webhooks.ts";
 import {
   commerceSignedRequests,
+  createReplayGuard,
   isStrongSecret,
   MIN_SECRET_BYTES,
   signedRequests,
@@ -74,6 +75,8 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   readonly providerSecret?: Secret | undefined;
   /** Per-tenant provider keys, selected by the `X-Archway-Tenant-Id` header the body must agree with. */
   readonly resolveProviderSecret?: ProviderSecretResolver | undefined;
+  /** Reject a replayed signed request inside the timestamp window. Defaults to on; tests that resend bytes opt out. */
+  readonly dedupeReplays?: boolean | undefined;
   /** Optional Commerce CHECKOUTBLOCKS1B resolver mapping `X-Archway-Client-Id` / `X-Archway-Org-Id` to tenant + secret. */
   readonly resolveCommerceTenant?: CommerceTenantResolver | undefined;
   /** Optional inbound host webhook receivers/resolvers for `POST /v1/webhooks/commerce` and `/v1/webhooks/shopify`. */
@@ -222,10 +225,13 @@ export function createApp(deps: ApiDeps): Hono {
     maxSize: MAX_SIGNED_BODY_BYTES,
     onError: (c) => c.json({ error: "payload_too_large" }, 413, offersNoStore(c.req.path)),
   });
+  const replayGuard = deps.dedupeReplays === false ? undefined : createReplayGuard();
   const signed = signedRequests({
     secrets: providerSecrets(deps),
     requireTimestamp: deps.requireTimestamp,
     toleranceSeconds: deps.timestampToleranceSeconds,
+    dedupeReplays: deps.dedupeReplays,
+    replayGuard,
     now: deps.now,
   });
 
@@ -235,6 +241,8 @@ export function createApp(deps: ApiDeps): Hono {
     // CHECKOUTBLOCKS1B always signs `<timestamp>.<body>`; never weaken replay protection.
     requireTimestamp: true,
     toleranceSeconds: deps.timestampToleranceSeconds,
+    dedupeReplays: deps.dedupeReplays,
+    replayGuard,
     now: deps.now,
   });
 
@@ -245,11 +253,14 @@ export function createApp(deps: ApiDeps): Hono {
       : c.json({ status: "unavailable" }, 503),
   );
 
+  // Process-wide counters span every tenant, so only a platform operator may read them.
   app.get("/v1/metrics", adminSession(deps.resolveAdminSession), (c) =>
-    c.text(telemetry.toPrometheusText(), 200, {
-      "content-type": "text/plain; version=0.0.4; charset=utf-8",
-      "cache-control": "private, no-store",
-    }),
+    c.var.admin.allowedTenantIds !== "all"
+      ? c.json({ error: "forbidden" }, 403, { "cache-control": "private, no-store" })
+      : c.text(telemetry.toPrometheusText(), 200, {
+          "content-type": "text/plain; version=0.0.4; charset=utf-8",
+          "cache-control": "private, no-store",
+        }),
   );
 
   let checkTenantRateLimit: TenantRateLimitCheck | undefined;

@@ -70,6 +70,27 @@ export interface ConvertWebhookBridgeDeps {
   readonly now?: (() => Date) | undefined;
 }
 
+/**
+ * Explicit opt-in handlers for deployments that store no customer-linked PII (no free-text, order-linked survey
+ * answers). Nothing is wired by default: omitting the handlers still makes the receiver refuse to acknowledge
+ * `customers/redact` and `customers/data_request`. `onRecord` lets the host audit each acknowledged request.
+ */
+export function createNoPiiPrivacyHandlers(
+  onRecord?: (request: Parameters<ErasureHandler>[0]) => void | Promise<void>,
+): {
+  readonly onDataRequest: (record: ConvertDataRequestRecord) => Promise<void>;
+  readonly onCustomerRedact: (request: Parameters<ErasureHandler>[0]) => Promise<void>;
+} {
+  return {
+    onDataRequest: async (record) => {
+      await onRecord?.(record);
+    },
+    onCustomerRedact: async (request) => {
+      await onRecord?.(request);
+    },
+  };
+}
+
 /** Operational and configuration tables a `shop/redact` empties, children before parents. */
 export const SHOP_REDACT_TABLES = [
   "experiment_exposures",
@@ -81,6 +102,7 @@ export const SHOP_REDACT_TABLES = [
   "copurchase_product_counts",
   "copurchase_variant_counts",
   "tenant_order_counters",
+  "post_purchase_changeset_ledger",
   "promo_placements",
   "blocks",
   "rulesets",
@@ -160,7 +182,9 @@ async function purgeShop(client: DbClient, tenantId: string): Promise<readonly s
   for (const table of SHOP_REDACT_TABLES) {
     await client.query(`delete from convert.${table} where tenant_id = $1`, [tenantId]);
   }
-  // Migration 0002 makes receipts append-only. Never request DELETE or imply these rows were removed.
+  // Receipts are append-only for convert_app (migration 0002); the audited SECURITY DEFINER function is the only
+  // path that deletes them, and only for this uninstalled tenant.
+  await client.query("select convert.redact_tenant_order_receipts($1)", [tenantId]);
   const receipts = await client.query(
     "select 1 from convert.order_receipts where tenant_id = $1 limit 1",
     [tenantId],

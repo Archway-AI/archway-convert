@@ -48,6 +48,7 @@ describe("standalone runtime configuration", () => {
       workerPollMs: 1000,
       workerConcurrency: 4,
       runMigrations: false,
+      providerKeyMode: "shared",
       commerceEnabled: false,
     });
   });

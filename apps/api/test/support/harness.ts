@@ -77,6 +77,8 @@ export async function createHarness(
     resolveAdminSession: adminSessions,
     // In-process requests share one "unknown" client key; suites opt in to limits via overrides.
     rateLimits: false,
+    // The in-process client resends identical bytes within one second; replay dedup has its own tests.
+    dedupeReplays: false,
     ...(overrides.resolveProviderSecret === undefined ? { providerSecret: PROVIDER_SECRET } : {}),
     ...overrides,
   });

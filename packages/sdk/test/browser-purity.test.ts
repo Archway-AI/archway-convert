@@ -54,3 +54,42 @@ it("keeps gzipped wire size within budget for every entry point", () => {
   expect(gzippedBytes(join(dist, "react"))).toBeLessThan(11 * 1024);
   expect(gzippedBytes(dist, "index.js")).toBeLessThan(1024);
 });
+
+/** Every module reachable from a public entry through relative imports. */
+function importGraph(entry: string): string[] {
+  const seen = new Set<string>();
+  const stack = [entry];
+  while (stack.length > 0) {
+    const file = stack.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const js = readFileSync(file, "utf8");
+    for (const { fileName } of ts.preProcessFile(js, true, true).importedFiles) {
+      if (fileName.startsWith(".")) stack.push(join(file, "..", fileName));
+    }
+  }
+  return [...seen].toSorted();
+}
+
+/** Level-9 gzip of the modules concatenated, as a bundler would ship them. */
+const bundleGzipBytes = (files: readonly string[]): number =>
+  gzipSync(files.map((file) => readFileSync(file, "utf8")).join("\n"), { level: 9 }).byteLength;
+
+// Measured at ~15.3 KiB (core graph) and ~8.3 KiB (react-only modules) when these budgets were set.
+it("keeps the public core and react import graphs within their gzip bundle budgets", () => {
+  const dist = join(import.meta.dirname, "../dist");
+  const core = importGraph(join(dist, "core/index.js"));
+  const react = importGraph(join(dist, "react/index.js"));
+  const reactOnly = react.filter((file) => !file.startsWith(join(dist, "core") + "/"));
+  expect(core.length).toBeGreaterThan(5);
+  expect(reactOnly.length).toBeGreaterThan(3);
+  expect(bundleGzipBytes(core), "@archway/convert-sdk/core").toBeLessThanOrEqual(25 * 1024);
+  // The react layer on top of the shared core it imports.
+  expect(
+    bundleGzipBytes(reactOnly),
+    "@archway/convert-sdk/react (react modules)",
+  ).toBeLessThanOrEqual(15 * 1024);
+  expect(bundleGzipBytes(react), "@archway/convert-sdk/react (whole graph)").toBeLessThanOrEqual(
+    40 * 1024,
+  );
+});

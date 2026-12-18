@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { Secret } from "@archwayai/convert-host";
 import { OfferSchema } from "@archwayai/convert-post-purchase";
@@ -8,6 +8,7 @@ import { CheckoutBlocksResponseSchema } from "../src/contract.ts";
 import { createHarness, type Harness, P, readSigned, V } from "./support/harness.ts";
 
 let h: Harness;
+const appSecret = randomUUID();
 let tenantId: string;
 const binding = {
   mode: "inherit_from_cart",
@@ -41,7 +42,8 @@ beforeAll(async () => {
   h = await createHarness({
     resolveStorefrontSession: () => ({ tenantId }),
     shopifyApiKey: randomUUID(),
-    shopifyAppSecret: new Secret(randomUUID()),
+    shopifyAppSecret: new Secret(appSecret),
+    postPurchaseSigningKey: new Secret(randomUUID()),
   });
   tenantId = await h.provisionTenant("bindings", false);
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
@@ -178,8 +180,19 @@ it("signs the inherited values and rejects tampering before a changeset is issue
     configuratorFlowKey: "customize",
     customAttributes: [design, finish, tone],
   });
+  const encoded = [
+    { alg: "HS256" },
+    {
+      iat: Math.floor(Date.now() / 1000),
+      input_data: { initialPurchase: { referenceId: purchase.referenceId } },
+    },
+  ]
+    .map((value) => Buffer.from(JSON.stringify(value)).toString("base64url"))
+    .join(".");
+  const shopifyToken =
+    encoded + "." + createHmac("sha256", appSecret).update(encoded).digest("base64url");
   const sign = (input: unknown) =>
-    h.signedPost("/v1/post-purchase/sign-changeset", { ...purchase, offer: input });
+    h.signedPost("/v1/post-purchase/sign-changeset", { ...purchase, offer: input, shopifyToken });
   expect((await sign(offer)).status).toBe(200);
   expect((await sign({ ...offer, customAttributes: [] })).status).toBe(403);
 });
