@@ -34,14 +34,14 @@ function profile(ctaHref: string, status = "draft") {
   };
 }
 
-function reservation() {
+function reservation(shortUrl = "https://go.shop.test/abc") {
   return vi.fn<PromoDraftLink>(async () => ({
     id: "link",
     reference: "convert:v1:demo",
     revision: 1,
     active: false as const,
     track: false as const,
-    shortUrl: "https://go.shop.test/abc",
+    shortUrl,
   }));
 }
 
@@ -95,4 +95,34 @@ it("reuses a reservation across unrelated profile edits but separates changed de
   const [original, renamed, retargeted] = reserve.mock.calls.map(([request]) => request.draftId);
   expect(renamed).toBe(original);
   expect(retargeted).not.toBe(original);
+});
+
+it.each(["..", "shop..test", "-shop.test", "shop.test/other", "user@shop.test"])(
+  "rejects storefront %s before reserving a link",
+  async (storefrontHost) => {
+    const input = profile("/products/summer");
+    input.host.shopDomain = storefrontHost;
+    const reserve = reservation();
+    await expect(
+      previewPromoDraftLink({ ...scope, storefrontHost }, input, "banner", reserve),
+    ).rejects.toThrow();
+    expect(reserve).not.toHaveBeenCalled();
+  },
+);
+
+it("requires a usable, bounded HTTPS short URL with one slug", async () => {
+  for (const url of [
+    "https://../abc",
+    "https://go..test/abc",
+    "https://-go.test/abc",
+    "https://user:pass@go.test/abc",
+    "https://go.test:443/abc",
+    "https://go.test/a/../abc",
+    "https://go.test/abc?token=1",
+    "https://go.test/" + "a".repeat(2048),
+  ]) {
+    await expect(
+      previewPromoDraftLink(scope, profile("/products/summer"), "banner", reservation(url)),
+    ).rejects.toThrow("invalid_draft_link");
+  }
 });
