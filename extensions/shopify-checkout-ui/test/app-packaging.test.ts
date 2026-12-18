@@ -167,3 +167,21 @@ it("enforces the strict <256 KiB WASM budget and required Shopify Function expor
   expect(missingFiles).toHaveLength(2);
   expect(missingFiles[0]).toContain("ENOENT");
 });
+
+it("smoke-runs each isolated binary and reports modules it cannot execute", async () => {
+  const { smokeWasm } = (await import(pathToFileURL(script).href)) as {
+    smokeWasm: (errors?: string[], readBytes?: (path: string) => Uint8Array) => string[];
+  };
+  // Exports alone are not enough: a module without its allocator cannot be driven.
+  const noAllocator = smokeWasm([], () =>
+    buildWasm(["cartLinesDiscountsGenerateRun", "runCartTransform"]),
+  );
+  expect(noAllocator).toHaveLength(2);
+  expect(noAllocator.join("\n")).toContain("missing WASM export alloc");
+  expect(smokeWasm([], () => Uint8Array.from([0, 1, 2, 3]))).toHaveLength(2);
+  const missing = smokeWasm([], () => {
+    throw new Error("ENOENT: missing artifact");
+  });
+  expect(missing).toHaveLength(2);
+  expect(missing[0]).toContain("ENOENT");
+});

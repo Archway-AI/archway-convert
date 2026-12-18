@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -351,16 +352,172 @@ export function checkWasm(errors = [], readBytes = (path) => readFileSync(resolv
   return errors;
 }
 
+const EMPTY = '{"operations":[]}';
+const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+
+/** Golden manifests are signed over the canonical (JavaScript) text, then spelled differently. */
+function discountInput(rules, shown = rules) {
+  const body = '{"version":1,"target":"shopify_function","rules":[' + rules + "]}";
+  const manifest =
+    '{"version":1,"target":"shopify_function","rules":[' +
+    shown +
+    '],"digest":"' +
+    sha256(body) +
+    '"}';
+  const line =
+    '{"id":"l1","quantity":3,"cost":{"amountPerQuantity":{"amount":"10.00","currencyCode":"USD"}},' +
+    '"merchandise":{"__typename":"ProductVariant","id":"v1","product":{"id":"p1","hasTags":[],"inCollections":[]}}}';
+  return (
+    '{"discount":{"metafield":{"jsonValue":{"manifest":' +
+    manifest +
+    '}}},"cart":{"cost":{"subtotalAmount":{"amount":"30.00","currencyCode":"USD"}},' +
+    '"deliveryGroups":[{"id":"g"}],"lines":[' +
+    line +
+    "]}}"
+  );
+}
+const spend = (tier) =>
+  '{"type":"tiered_spend","key":"t","currencyCode":"USD","discountClass":"order","tiers":[{"thresholdCents":1000,' +
+  tier +
+  '"label":"Save"}]}';
+const shipping = '{"type":"free_shipping","key":"s","currencyCode":"USD","thresholdCents":1000}';
+const percent = '"rewardType":"percent_discount","discountPercent":';
+
+function transformInput(rules) {
+  const body = '{"rules":' + rules + ',"schemaVersion":1,"tags":[]}';
+  const money = (amount) => '{"amount":"' + amount + '","currencyCode":"USD"}';
+  const line = (id, variant, amount) =>
+    '{"id":"' +
+    id +
+    '","quantity":1,"cost":{"amountPerQuantity":' +
+    money(amount) +
+    ',"totalAmount":' +
+    money(amount) +
+    '},"merchandise":{"__typename":"ProductVariant","id":"' +
+    variant +
+    '","product":{"id":"p","hasTags":[]}}}';
+  return (
+    '{"cart":{"lines":[' +
+    line("L1", "prot", "8.00") +
+    "," +
+    line("L2", "item", "100.20") +
+    ']},"cartTransform":{"metafield":{"jsonValue":{"rules":' +
+    rules +
+    ',"schemaVersion":1,"tags":[],"digest":"' +
+    sha256(body) +
+    '"}}}}'
+  );
+}
+const update =
+  '[{"type":"line_update","variantId":"prot","pricing":{"percentOfEligibleSubtotalBps":250}}]';
+const merge = (extra) =>
+  '[{"type":"lines_merge","parentVariantId":"p","title":"Pair","components":[{"variantId":"prot","quantity":1},' +
+  '{"variantId":"item","quantity":1}],"fixedBundlePriceCents":500' +
+  extra +
+  "}]";
+
+const SMOKE = {
+  discounts: {
+    cartLinesDiscountsGenerateRun: [
+      ["unreadable", "{", EMPTY],
+      ["empty", "", EMPTY],
+      [
+        // 10.000002 spelled with 19 digits must parse to the same double as in the digest.
+        "noncanonical float",
+        discountInput(
+          spend(percent + "10.000002,") + "," + shipping,
+          spend(percent + "10.00000200000000065,") + "," + shipping,
+        ),
+        '{"operations":[{"orderDiscountsAdd":{"selectionStrategy":"FIRST","candidates":[{"message":"Save","targets":[{"orderSubtotal":{"excludedCartLineIds":[]}}],"value":{"fixedAmount":{"amount":"3.00"}}}]}}]}',
+      ],
+      ["missing percent reward", discountInput(spend('"rewardType":"percent_discount",')), EMPTY],
+      ["missing fixed reward", discountInput(spend('"rewardType":"fixed_discount",')), EMPTY],
+    ],
+    cartDeliveryOptionsDiscountsGenerateRun: [
+      ["unreadable", "{", EMPTY],
+      ["empty", "", EMPTY],
+      [
+        "free shipping",
+        discountInput(
+          spend(percent + "10.000002,") + "," + shipping,
+          spend(percent + "10.00000200000000065,") + "," + shipping,
+        ),
+        '{"operations":[{"deliveryDiscountsAdd":{"selectionStrategy":"ALL","candidates":[{"message":"Free shipping","targets":[{"deliveryGroup":{"id":"g"}}],"value":{"percentage":{"value":"100.0"}}}]}}]}',
+      ],
+      ["missing percent reward", discountInput(spend('"rewardType":"percent_discount",')), EMPTY],
+      ["missing fixed reward", discountInput(spend('"rewardType":"fixed_discount",')), EMPTY],
+    ],
+  },
+  "cart-transform": {
+    runCartTransform: [
+      ["unreadable", "{", EMPTY],
+      ["empty", "", EMPTY],
+      [
+        "line update",
+        transformInput(update),
+        '{"operations":[{"lineUpdate":{"cartLineId":"L1","price":{"adjustment":{"fixedPricePerUnit":{"amount":"2.51"}}}}}]}',
+      ],
+      ["valid merge", transformInput(merge("")), null],
+      ["maxBundlesPerOrder 2001", transformInput(merge(',"maxBundlesPerOrder":2001')), EMPTY],
+    ],
+  },
+};
+
+/** Calls `symbol(ptr, len)` through the module's own allocator and returns the JSON text. */
+function invoke(exports, symbol, text) {
+  const bytes = new TextEncoder().encode(text);
+  const pointer = bytes.length ? exports.alloc(bytes.length) : 0;
+  if (bytes.length) new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);
+  const packed = exports[symbol](pointer, bytes.length);
+  const resultPointer = Number(packed >> 32n);
+  const resultLength = Number(packed & 0xffff_ffffn);
+  const result = new TextDecoder().decode(
+    new Uint8Array(exports.memory.buffer, resultPointer, resultLength).slice(),
+  );
+  exports.dealloc(resultPointer, resultLength);
+  if (bytes.length) exports.dealloc(pointer, bytes.length);
+  return result;
+}
+
+// Size and exports alone prove nothing about behavior. Run each isolated binary on real inputs,
+// including the ones that previously trapped or parsed floats differently.
+export function smokeWasm(errors = [], readBytes = (path) => readFileSync(resolve(root, path))) {
+  for (const [feature, symbols] of Object.entries(SMOKE)) {
+    const path = "extensions/shopify-" + feature + "/" + artifact;
+    try {
+      const { exports } = new WebAssembly.Instance(new WebAssembly.Module(readBytes(path)), {});
+      for (const name of ["alloc", "dealloc", "memory"])
+        requireThat(name in exports, "missing WASM export " + name);
+      for (const [symbol, cases] of Object.entries(symbols)) {
+        for (const [label, input, expected] of cases) {
+          const actual = invoke(exports, symbol, input);
+          if (expected === null)
+            requireThat(actual !== EMPTY, symbol + " " + label + " produced no operations");
+          else requireThat(actual === expected, symbol + " " + label + " returned " + actual);
+        }
+      }
+    } catch (error) {
+      errors.push(path + ": " + error.message);
+    }
+  }
+  return errors;
+}
+
 if (import.meta.main) {
   const errors = verify();
   const wasm = process.argv.includes("--check-wasm");
-  if (wasm) checkWasm(errors);
+  if (wasm) {
+    checkWasm(errors);
+    smokeWasm(errors);
+  }
   if (errors.length) {
     console.error(errors.join("\n"));
     process.exitCode = 1;
   } else
     console.log(
       "Shopify 2026-10 source contracts passed (4 extensions). " +
-        (wasm ? "WASM sizes and exports passed." : "Use --check-wasm before release."),
+        (wasm
+          ? "WASM sizes, exports and live smoke calls passed."
+          : "Use --check-wasm before release."),
     );
 }

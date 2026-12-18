@@ -1,10 +1,13 @@
 # Shopify Plus deployment
 
 **Release blocked at this revision.** The template describes four source adapters.
-The kernel builds lack Shopify Function entry points. Checkout needs Shopify UI
-bindings, and post-purchase needs worker registration. The standalone API also
-needs OAuth, compliance and uninstall handlers and an Admin API reconciliation
-integration. Stop before deployment until each gate below passes.
+The discounts and cart-transform kernel builds now export the three Shopify
+symbols (`cartLinesDiscountsGenerateRun`, `cartDeliveryOptionsDiscountsGenerateRun`
+and `runCartTransform`) and stay under the 256 KiB budget, but nobody has run them
+under Shopify's own function runner. Checkout needs Shopify UI bindings, and
+post-purchase needs worker registration. The standalone API also needs OAuth,
+compliance and uninstall handlers and an Admin API reconciliation integration.
+Stop before deployment until each gate below passes.
 
 ## Build locally
 
@@ -44,13 +47,81 @@ rules engine. Keep that separate from these builds.
 
 The first check validates the checked-in TOML subset, target mappings,
 GraphQL selection syntax and source exports. The last check also requires
-each binary to be strictly under 256 KiB and export its declared functions.
-It currently fails because the kernels expose `eval_discounts_json` and
-`eval_cart_transform_json`. The Node builds produce `dist/index.js`.
-Supply Shopify-compatible input/output adapters, replace Node loading and
-hashing, and update the build commands, paths and contract together.
-Test the final binaries with Shopify's runner and representative carts.
-Size and export checks alone cannot validate the ABI or GraphQL schema.
+each binary to be strictly under 256 KiB and export its declared functions. It
+then instantiates both copied binaries and drives them through `alloc` and
+`dealloc` on real inputs: unreadable input, a golden discount with a
+noncanonical float (`10.000002` spelled `10.00000200000000065`), free shipping,
+tiers missing their reward (which must not trap), a golden `line_update`, and a
+`maxBundlesPerOrder` of 2001 (which must be rejected). CI runs the same builds
+and `--check-wasm` in the `rust-wasm` job.
+
+## What the WASM exports prove
+
+`crates/convert-kernel/src/shopify_abi.rs` implements the Shopify 2026-10
+GraphQL JSON adapters natively. Each export takes a pointer and length to the
+function input JSON and returns a packed `(pointer << 32) | length` of the
+output JSON, using the kernel's `alloc` and `dealloc`. Every endpoint fails
+closed to `{"operations":[]}` on malformed JSON, an empty slice, a null pointer,
+a bad digest or any invalid cart. Both isolated builds keep
+`serde_json/float_roundtrip` on, exactly like the full kernel, so a percentage
+parses to the same double as in JavaScript however it is spelled. The `discounts`
+build is 186,737 bytes and the `cart-transform` build is 155,353 bytes (limit
+262,144), leaving 75,407 and 106,791 bytes of headroom. They stay small because
+the adapters hand the shared evaluators typed requests directly: there is no JSON
+text round trip, and the isolated builds drop the `eval_discounts_json` and
+`eval_cart_transform_json` wrappers and the serde `Deserialize` code behind them.
+The full default kernel still exports all nine symbols. Re-measure both builds
+after any Rust change.
+
+Integral JSON numbers (`10.0`, `1e1`, `-0.0`) are re-typed as integers before
+validation and digesting, as `JSON.parse` does. Strings must be well-formed
+Unicode scalar values on both sides: Rust's JSON parser rejects lone surrogates
+and the TypeScript schemas reject them with `String.prototype.isWellFormed`.
+
+The extension tests load the checked-in `packages/rules-engine/wasm/convert_kernel.wasm`
+and compare its output with the TypeScript reference for USD, JPY and KWD carts,
+shuffled object keys, tampered manifests, fractional percentages, order-class
+tiers, post-discount delivery totals, `CustomProduct` lines and malformed input.
+Rust unit tests cover SHA-256 vectors, currency digits and golden vectors
+produced by the TypeScript compilers.
+
+Rule and validation parity: every rule type, including `variantIds` bundles, runs
+natively, and manifest validation repeats the Zod schemas (strict per-type key
+sets, identifier and currency checks, tier ordering and ranges, `combinesWith` and
+filter shapes). Cart transform checks `currencyCode`, `attributeKey`, attribute
+entries and tag collection per rule type. Cross-type fields such as `message` on
+`tiered_spend` are rejected even when the digest matches.
+
+Currency digits. Rust and TypeScript share one 165-code ISO 4217 Table A.1
+table (0 digits for `BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF
+XOF XPF`, 3 for `BHD IQD JOD KWD LYD OMR TND`, 4 for `CLF UYW`, otherwise 2). The
+TypeScript `currencyDigits` no longer asks `Intl`, whose display digits differ for
+codes such as `AFN`, `ALL`, `COP`, `HUF` and `IDR`. Tests compare both tables code
+by code and check `IDR` "10" against a 500-minor-unit threshold. Any other code
+fails closed.
+
+Whitespace in identifiers follows ECMAScript `trim` everywhere: the shared
+evaluator (`crate::blank`), the Shopify ABI adapter and the TypeScript reference
+all treat the byte order mark (U+FEFF) as blank and NEXT LINE (U+0085) as a
+usable character. Lone UTF-16 surrogates in line, variant, product, collection,
+tag and delivery group identifiers are rejected on both sides.
+
+`product.id` is read by the TypeScript extension (`extensions/shopify-discounts/src/index.ts`)
+for product filters and `per_product` grouping. Rules that never inspect it, such
+as an unfiltered `variantIds` bundle, accept a blank `product.id` in TypeScript,
+whereas Rust rejects any blank supplied `product.id` uniformly and the whole run
+fails closed. Real Shopify product IDs are never blank.
+
+Still required before a live Plus deployment:
+
+- Run the binaries under Shopify's function runner. Shopify's hosted runtime
+  calls a `wasm32-wasip1` entry point that reads input from stdin and writes
+  output to stdout. These exports use the kernel's pointer/length ABI instead, so
+  a WASI shim, or an equivalent supported by the selected CLI, is still needed.
+  Update the build commands, paths and contract together with it.
+- Test the final binaries with Shopify's runner and representative carts.
+  Size and export checks alone cannot validate the ABI or GraphQL schema.
+- The Node builds still produce `dist/index.js`, which uses Node hashing.
 
 ## Configure a development app
 

@@ -8,6 +8,8 @@ pub mod experiments;
 pub mod lift_contract;
 #[cfg(feature = "rules")]
 pub mod rules;
+#[cfg(any(feature = "discounts", feature = "cart-transform"))]
+pub mod shopify_abi;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm;
