@@ -1,3 +1,4 @@
+import { currencyDigits, formatMinorUnits } from "@archwayai/convert-config/currency";
 import { wasm } from "./wasm.ts";
 import { WELL_FORMED, wellFormed } from "./unicode.ts";
 import {
@@ -132,40 +133,7 @@ function defaultKernel(input: KernelDiscountInput) {
 const byLineId = (a: { lineId: string }, b: { lineId: string }) =>
   a.lineId < b.lineId ? -1 : a.lineId > b.lineId ? 1 : 0;
 
-/**
- * ISO-4217 Table A.1 minor-unit exponents, identical to `CURRENCIES`/`DIGITS` in
- * `crates/convert-kernel/src/shopify_abi.rs`. Never ask ICU: it reports display digits
- * (for example 0 for IDR, HUF, COP, AFN and ALL), which would diverge from the Rust kernel.
- * Codes are consecutive three-letter chunks; `DIGITS` holds one exponent per code.
- */
-const CURRENCIES =
-  "AEDAFNALLAMDANGAOAARSAUDAWGAZNBAMBBDBDTBGNBHDBIFBMDBNDBOBBRLBSDBTNBWPBYNBZDCADCDFCHFCLFCLPCNYCOPCRCCUCCUPCVECZKDJFDKKDOPDZDEGPERNETBEURFJDFKPGBPGELGHSGIPGMDGNFGTQGYDHKDHNLHRKHTGHUFIDRILSINRIQDIRRISKJMDJODJPYKESKGSKHRKMFKPWKRWKWDKYDKZTLAKLBPLKRLRDLSLLYDMADMDLMGAMKDMMKMNTMOPMRUMURMVRMWKMXNMYRMZNNADNGNNIONOKNPRNZDOMRPABPENPGKPHPPKRPLNPYGQARRONRSDRUBRWFSARSBDSCRSDGSEKSGDSHPSLESLLSOSSRDSSPSTNSVCSYPSZLTHBTJSTMTTNDTOPTRYTTDTWDTZSUAHUGXUSDUYIUYUUYWUZSVESVNDVUVWSTXAFXCDXCGXDRXOFXPFXSUYERZARZMWZWGZWL";
-const DIGITS =
-  "222222222222223022222222222240222222202222222222222202222222222320230222020322222223222222222222222222223222222022220222222222222222222232222220202422002022200222222";
-const currencyTable: ReadonlyMap<string, number> = new Map(
-  Array.from({ length: CURRENCIES.length / 3 }, (_, i) => [
-    CURRENCIES.slice(i * 3, i * 3 + 3),
-    Number(DIGITS[i]),
-  ]),
-);
-
-/** ISO-4217 minor-unit digits. Throws for anything other than a known uppercase code. */
-export function currencyDigits(currencyCode: string): number {
-  const digits = currencyTable.get(currencyCode);
-  if (digits === undefined) throw new Error("Invalid ISO-4217 currency code");
-  return digits;
-}
-/** Exact decimal string for an amount in the currency's minor units. */
-export function formatMinorUnits(amount: number, currencyCode: string): string {
-  const digits = currencyDigits(currencyCode);
-  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 0) {
-    throw new RangeError("Discount amount must be a non-negative safe integer");
-  }
-  const value = BigInt(amount);
-  if (!digits) return String(value);
-  const scale = 10n ** BigInt(digits);
-  return `${value / scale}.${String(value % scale).padStart(digits, "0")}`;
-}
+export { currencyDigits, formatMinorUnits };
 
 function defined<T extends object>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T;

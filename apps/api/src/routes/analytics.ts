@@ -184,13 +184,16 @@ async function overviewData(client: DbClient, { tenantId, days }: WindowQuery) {
   const { rows: counts } = await client.query<Counts & { currencyCode: string }>(
     `with arms as materialized (
        select experiment_key, variant_key, currency_code,
+              case when converted_at is not null
+                   then coalesce(attributed_currency_code, currency_code) end as conversion_currency,
+              case when converted_at is not null then monetary_unit_verified else true end as unit_verified,
               count(*) as exposures, count(converted_at) as orders,
               sum(attributed_revenue_cents) filter (where converted_at is not null) as revenue,
               sum(attributed_revenue_cents::numeric * attributed_revenue_cents)
                 filter (where converted_at is not null) as squares
        from convert.experiment_exposures
        where tenant_id = $1 and exposed_at >= now() - make_interval(days => $2)
-       group by experiment_key, variant_key, currency_code
+       group by experiment_key, variant_key, currency_code, 4, 5
      ), reporting as (
        select coalesce((
          select currency_code from arms where currency_code is not null
@@ -199,9 +202,9 @@ async function overviewData(client: DbClient, { tenantId, days }: WindowQuery) {
      )
      select experiment_key, variant_key, code as "currencyCode",
             sum(exposures)::int as exposures, sum(orders)::int as orders,
-            coalesce(sum(revenue) filter (where currency_code = code or currency_code is null), 0)::float8 as revenue,
-            coalesce(sum(squares) filter (where currency_code = code or currency_code is null), 0)::float8 as squares,
-            bool_or(orders > 0 and currency_code is not null and currency_code <> code) as mixed_currency
+            coalesce(sum(revenue) filter (where conversion_currency = code and unit_verified), 0)::float8 as revenue,
+            coalesce(sum(squares) filter (where conversion_currency = code and unit_verified), 0)::float8 as squares,
+            bool_or(orders > 0 and (not unit_verified or conversion_currency is null or conversion_currency <> code)) as mixed_currency
      from arms cross join reporting
      group by experiment_key, variant_key, code`,
     [tenantId, days],

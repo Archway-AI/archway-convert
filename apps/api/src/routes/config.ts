@@ -1,15 +1,17 @@
 import type { TenantSnapshotCache, WorkspaceSnapshot } from "../cache.ts";
-import { withTenantTransaction } from "@archwayai/convert-db";
-import { loadConvertKernelWasm } from "@archwayai/convert-rules-engine";
 import {
-  promotionPlan,
-  readCurrentStateInTx,
   scanForSecretsOrPii,
   applyProfile,
   ConfigConflictError,
   ConfigValidationError,
+  ExperimentConcludedError,
+  ExperimentNotFoundError,
+  InactiveExperimentError,
+  InvalidWinnerError,
+  PromotionGuardrailError,
   exportProfile,
   planProfile,
+  promoteExperimentWinner,
   TenantNotFoundError,
   type ConvertProfile,
 } from "@archwayai/convert-config";
@@ -51,6 +53,28 @@ function configError(c: AdminContext, error: unknown): Response {
     return c.json({ error: "tenant_not_found" }, 404);
   }
   throw error;
+}
+
+function promotionError(c: AdminContext, error: unknown): Response {
+  if (error instanceof ExperimentNotFoundError)
+    return c.json({ error: "experiment_not_found" }, 404);
+  if (error instanceof InactiveExperimentError || error instanceof ExperimentConcludedError)
+    return c.json({ error: "inactive_experiment" }, 409);
+  if (error instanceof InvalidWinnerError) {
+    return error.reason === "unknown"
+      ? c.json({ error: "invalid_winner" }, 400)
+      : c.json(
+          {
+            error: "guardrails_pending",
+            controlVariantKey: error.winnerVariantKey,
+            guardrailsPassed: false,
+          },
+          409,
+        );
+  }
+  if (error instanceof PromotionGuardrailError)
+    return c.json({ error: "guardrails_pending", ...error.treatment }, 409);
+  return configError(c, error);
 }
 
 const forbidden = (c: AdminContext): Response => c.json({ error: "forbidden_tenant" }, 403);
@@ -205,84 +229,27 @@ export function experimentRoutes(
       scanForSecretsOrPii({ actor, experimentKey, winnerVariantKey }).length
     )
       return forbidden(c);
-    const kernel = await loadConvertKernelWasm(undefined, "wasm");
     try {
-      let promoted = false;
-      const response = await withTenantTransaction(pool, tenantId, async (client) => {
-        // Serialize with profile apply before rechecking the treatment against live data.
-        const locked = await client.query(
-          "select tenant_id from convert.tenants where tenant_id=$1 for update",
-          [tenantId],
-        );
-        if (!locked.rowCount) throw new TenantNotFoundError(tenantId);
-        if (expectedVersion !== undefined || expectedDigest !== undefined) {
-          const before = await readCurrentStateInTx(client, tenantId, false);
-          if (
-            (expectedVersion !== undefined && before.tenant.config_version !== expectedVersion) ||
-            (expectedDigest !== undefined && before.digest !== expectedDigest)
-          ) {
-            throw new ConfigConflictError({
-              message: "Experiment promotion conflicted with a concurrent profile update",
-              ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-              actualVersion: before.tenant.config_version,
-              ...(expectedDigest !== undefined ? { expectedDigest } : {}),
-              actualDigest: before.digest,
-            });
-          }
-        }
-        const plan = await promotionPlan(client, kernel, tenantId, experimentKey);
-        if (!plan) return c.json({ error: "experiment_not_found" }, 404);
-        if (plan.status !== "running" && plan.status !== "paused")
-          return c.json({ error: "inactive_experiment" }, 409);
-        const decision = plan.treatments.find((t) => t.treatmentVariantKey === winnerVariantKey);
-        const isControl =
-          !decision && plan.treatments.some((t) => t.controlVariantKey === winnerVariantKey);
-        if (!decision && !isControl) return c.json({ error: "invalid_winner" }, 400);
-        if (!force && (!decision || decision.guardrailsPassed !== true))
-          return c.json(
-            {
-              error: "guardrails_pending",
-              ...(decision ?? { controlVariantKey: winnerVariantKey, guardrailsPassed: false }),
-            },
-            409,
-          );
-        await client.query(
-          `update convert.experiments set status='concluded',winner_variant_key=$3,ended_at=now(),updated_at=now()
-          where tenant_id=$1 and key=$2`,
-          [tenantId, experimentKey, winnerVariantKey],
-        );
-        const { tenant, digest } = await readCurrentStateInTx(client, tenantId, false);
-        const version = tenant.config_version + 1;
-        await client.query(
-          "update convert.tenants set config_version=$2,config_digest=$3,updated_at=now() where tenant_id=$1",
-          [tenantId, version, digest],
-        );
-        await client.query(
-          `insert into convert.config_audit_log(tenant_id,from_version,to_version,profile_digest,actor,summary_json)
-          values ($1,$2,$3,$4,$5,$6::jsonb)`,
-          [
-            tenantId,
-            tenant.config_version,
-            version,
-            digest,
-            actor,
-            JSON.stringify({
-              action: "promote_winner",
-              experimentKey,
-              winnerVariantKey,
-              force,
-              days: plan.days,
-              ...(decision ?? { controlVariantKey: winnerVariantKey }),
-            }),
-          ],
-        );
-        promoted = true;
-        return c.json({ experimentKey, winnerVariantKey, status: "concluded", version, digest });
+      const result = await promoteExperimentWinner(pool, tenantId, {
+        actor,
+        experimentKey,
+        winnerVariantKey,
+        force,
+        allowUncheckedPrecondition: true,
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        ...(expectedDigest !== undefined ? { expectedDigest } : {}),
       });
-      if (promoted) invalidateTenant(options?.snapshotCache, tenantId);
-      return response;
+      if (result.noOp) return c.json({ error: "inactive_experiment" }, 409);
+      invalidateTenant(options?.snapshotCache, tenantId);
+      return c.json({
+        experimentKey,
+        winnerVariantKey,
+        status: "concluded",
+        version: result.version,
+        digest: result.digest,
+      });
     } catch (error) {
-      return configError(c, error);
+      return promotionError(c, error);
     }
   });
   return app;

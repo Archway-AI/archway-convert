@@ -201,8 +201,8 @@ export function createApp(deps: ApiDeps): Hono {
       ? { pool: deps.pool }
       : { pool: deps.pool, snapshotCache: deps.snapshotCache },
   );
-  const cachedDeps = { ...deps, snapshotCache };
   const telemetry = deps.telemetry ?? new ConvertTelemetry();
+  const cachedDeps = { ...deps, snapshotCache, telemetry };
   app.use(
     "*",
     createTelemetryMiddleware(
@@ -304,7 +304,7 @@ export function createApp(deps: ApiDeps): Hono {
       return c.json({ error: "rate_limited" }, 429);
     };
   }
-  const routeDeps: ApiDeps = { ...deps, checkTenantRateLimit };
+  const routeDeps: ApiDeps = { ...deps, telemetry, checkTenantRateLimit };
   const limitedCachedDeps = { ...cachedDeps, checkTenantRateLimit };
 
   app.route("/", hostLifecycleRoutes(deps));

@@ -198,7 +198,12 @@ async function loadSnapshot(
     deps.pool,
     req.tenantId,
     async (client) => {
-      const workspace = await activeWorkspace(client, req.tenantId, deps.snapshotCache);
+      const workspace = await activeWorkspace(
+        client,
+        req.tenantId,
+        deps.snapshotCache,
+        deps.telemetry,
+      );
       if (!workspace) return null;
       const blocks = workspace.blocksBySlot[req.slot] ?? [];
       const experimentKeys = new Set(blocks.map(experimentKeyOf));
@@ -447,6 +452,7 @@ async function resolveCatalog(
     if (signal.aborted) {
       throw error;
     }
+    deps.telemetry?.recordFailOpen({ component: "host_port", reason: "catalog_error" });
     return undefined;
   }
 }
@@ -717,9 +723,17 @@ async function renderCheckoutBlocksInternal(
   const deadlineAt = Date.now() + budgetMs;
   const latch = new RenderLatch();
   const controller = new AbortController();
+  // The latch cannot gate telemetry: abort() returns false once a commit has begun, yet that failure is still a fail-open.
+  let failOpenRecorded = false;
+  const recordFailOpenOnce = (reason: "timeout" | "error"): void => {
+    if (failOpenRecorded) return;
+    failOpenRecorded = true;
+    deps.telemetry?.recordFailOpen({ component: "checkout_render", reason });
+  };
   const rendered = await new Promise<Rendered | null>((resolve) => {
     const timer = setTimeout(() => {
       if (latch.abort()) {
+        recordFailOpenOnce("timeout");
         controller.abort();
         resolve(null);
       }
@@ -729,8 +743,9 @@ async function renderCheckoutBlocksInternal(
         clearTimeout(timer);
         resolve(latch.aborted ? null : result);
       },
-      () => {
+      (error: unknown) => {
         clearTimeout(timer);
+        recordFailOpenOnce(error instanceof RenderDeadlineError ? "timeout" : "error");
         resolve(null);
       },
     );
