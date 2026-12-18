@@ -1,3 +1,4 @@
+import { DECIMAL_MONEY_RE, parseDecimalMoneyToMinorUnits } from "@archwayai/convert-config";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import {
   tenantKeyToString,
@@ -60,8 +61,6 @@ function isValidLineGidSuffix(namespace: string, suffix: string): boolean {
   return namespace === "archway" && OPAQUE_ID_RE.test(suffix);
 }
 
-const SUBTOTAL_RE = /^(\d{1,15})(?:\.(\d{1,3}))?$/;
-
 /** Shopify caps a cart at 250 lines; anything larger is refused before it reaches co-purchase expansion. */
 export const MAX_ORDER_LINE_ITEMS = 250;
 
@@ -70,7 +69,7 @@ const OrderWebhookSchema = z.object({
   id: numericId.optional().catch(undefined),
   admin_graphql_api_id: z.string().optional(),
   cart_token: z.string().min(1).max(256).nullish(),
-  subtotal_price: z.string().regex(SUBTOTAL_RE),
+  subtotal_price: z.string().regex(DECIMAL_MONEY_RE),
   currency: z.string().regex(/^[A-Za-z]{3}$/),
   created_at: z.iso.datetime({ offset: true }),
   line_items: z
@@ -91,18 +90,11 @@ const OrderWebhookSchema = z.object({
 const ProfileKeySchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
 const CheckoutExperimentsSchema = z.record(ProfileKeySchema, ProfileKeySchema);
 
-/** Integer cents from a decimal with up to 3 places, rounding a third place half up. */
-function toCents(decimal: string): number {
-  const match = SUBTOTAL_RE.exec(decimal);
-  if (!match) {
-    throw new OrderPayloadError("subtotal_price");
-  }
-  const thousandths = Number((match[2] ?? "").padEnd(3, "0"));
-  const cents = Number(match[1]) * 100 + Math.floor((thousandths + 5) / 10);
-  if (!Number.isSafeInteger(cents)) {
-    throw new OrderPayloadError("subtotal_price");
-  }
-  return cents;
+/** Integer minor units from a decimal at the currency's ISO-4217 exponent, rounding extra places half up. */
+function toMinorUnits(decimal: string, currencyCode: string): number {
+  const minor = parseDecimalMoneyToMinorUnits(decimal, currencyCode, { roundHalfUp: true });
+  if (minor === undefined) throw new OrderPayloadError("subtotal_price");
+  return minor;
 }
 
 function parseCheckoutExperiments(value: unknown): Record<string, string> {
@@ -166,11 +158,12 @@ export function parseOrderWebhook(
       : [{ productId, variantId, quantity: line.quantity }];
   });
   const experiments = body.note_attributes?.find((a) => a.name === CHECKOUT_EXPERIMENTS_ATTRIBUTE);
+  const currencyCode = body.currency.toUpperCase();
   return {
     orderId,
     cartToken: body.cart_token ?? undefined,
-    subtotalCents: toCents(body.subtotal_price),
-    currencyCode: body.currency.toUpperCase(),
+    subtotalCents: toMinorUnits(body.subtotal_price, currencyCode),
+    currencyCode,
     orderedAt: new Date(body.created_at),
     lines,
     checkoutExperiments: parseCheckoutExperiments(experiments?.value),
@@ -261,7 +254,8 @@ async function attributeExposures(
   if (attributed.length > 0) {
     await client.query(
       `update convert.experiment_exposures set
-         order_id = $2, converted_at = $3, attributed_revenue_cents = $4
+         order_id = $2, converted_at = $3, attributed_revenue_cents = $4,
+         attributed_currency_code = $6
        where tenant_id = $1 and exposure_id = any($5::uuid[])`,
       [
         tenantId,
@@ -269,6 +263,7 @@ async function attributeExposures(
         order.orderedAt,
         order.subtotalCents,
         attributed.map((a) => a.exposure_id),
+        order.currencyCode,
       ],
     );
   }

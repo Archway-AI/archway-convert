@@ -85,14 +85,17 @@ export async function createHarness(
     hostPort,
     app,
     async provisionTenant(shopId, withPilotProfile) {
+      // A pilot-profile tenant is pre-bound to the profile's shop; the rest stay unbound so a test can bind them first.
+      const pilot = loadPilotProfile();
+      const pilotShopId = (pilot.host as { shopId: string }).shopId;
       const tenant = await provisionTenant(db.pool, {
         tenantKey: `shop:shopify:shopify:${shopId}`,
         host: "shopify",
         deployment: "shopify",
-        shopId,
+        ...(withPilotProfile ? { shopId: pilotShopId } : {}),
       });
       if (withPilotProfile) {
-        await applyProfile(db.pool, tenant.tenantId, loadPilotProfile(), {
+        await applyProfile(db.pool, tenant.tenantId, pilot, {
           expectedVersion: 0,
           actor: "test-operator",
         });

@@ -13,13 +13,15 @@ export function loadPilotProfile(): Record<string, unknown> {
 }
 
 export async function provisionPilotTenant(pool: pg.Pool, shopId: string): Promise<TenantRecord> {
+  // Pre-bound to the shop the pilot profile names, so later applies of that profile keep the binding.
+  const pilot = loadPilotProfile();
   const tenant = await provisionTenant(pool, {
     tenantKey: `shop:shopify:shopify:${shopId}`,
     host: "shopify",
     deployment: "shopify",
-    shopId,
+    shopId: (pilot.host as { shopId: string }).shopId,
   });
-  await applyProfile(pool, tenant.tenantId, loadPilotProfile(), {
+  await applyProfile(pool, tenant.tenantId, pilot, {
     expectedVersion: 0,
     actor: "test-operator",
   });

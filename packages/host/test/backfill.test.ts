@@ -64,8 +64,9 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
     await withTenantTransaction(db.pool, tenant, (client) =>
       client.query(
         `insert into convert.survey_responses
-       (tenant_id, survey_key, order_id, selected_option_key, other_text, metafield_status, submitted_at)
-       values ($1, $2, $3, $4, 'private answer', $5, $6)`,
+       (tenant_id, survey_id, survey_key, order_id, selected_option_key, other_text, metafield_status, submitted_at)
+       values ($1, (select survey_id from convert.survey_questions where tenant_id = $1 and key = $2),
+               $2, $3, $4, 'private answer', $5, $6)`,
         [tenant, survey, orderId, answer, status, at],
       ),
     );
@@ -312,5 +313,167 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
     });
     expect(write).toHaveBeenCalledTimes(1);
     expect(write.mock.calls[0]?.[0]).toMatchObject({ orderId: "102" });
+  });
+
+  describe("follow-up metafield writes", () => {
+    const followUps = [
+      { parentOptionKey: "other", prompt: "Which?", metafieldKey: "source_detail" },
+      { parentOptionKey: "same", prompt: "Same key?", metafieldKey: "source" },
+      { parentOptionKey: "bare", prompt: "No key?" },
+    ];
+
+    async function seedFollowUp(
+      orderId: string,
+      status: string,
+      {
+        answer = "other",
+        option = null,
+        text = null,
+        claimedAt = null,
+        submittedAt = "2020-01-01T00:00:00Z",
+      }: {
+        answer?: string;
+        option?: string | null;
+        text?: string | null;
+        claimedAt?: string | null;
+        submittedAt?: string;
+      } = {},
+    ) {
+      await withTenantTransaction(db.pool, tenantId, (client) =>
+        client.query(
+          `insert into convert.survey_responses
+             (tenant_id, survey_id, survey_key, order_id, selected_option_key, metafield_status, submitted_at,
+              follow_up_option_key, follow_up_text, follow_up_submitted_at,
+              follow_up_metafield_status, follow_up_metafield_claimed_at)
+           values ($1, (select survey_id from convert.survey_questions where tenant_id = $1 and key = 'survey'),
+                   'survey', $2, $3, 'written', $4, $5, $6, $4, $7, $8)`,
+          [tenantId, orderId, answer, submittedAt, option, text, status, claimedAt],
+        ),
+      );
+    }
+
+    async function followUpRows() {
+      return withTenantTransaction(
+        db.pool,
+        tenantId,
+        async (client) =>
+          (
+            await client.query(
+              `select order_id, follow_up_metafield_status as status, follow_up_metafield_attempts as attempts,
+                      follow_up_metafield_claimed_at as claimed, follow_up_metafield_written_at as written
+               from convert.survey_responses order by order_id`,
+            )
+          ).rows,
+      );
+    }
+
+    beforeEach(async () => {
+      await withTenantTransaction(db.pool, tenantId, (client) =>
+        client.query(
+          "update convert.survey_questions set follow_up_json = $2::jsonb where tenant_id = $1 and key = 'survey'",
+          [tenantId, JSON.stringify(followUps)],
+        ),
+      );
+    });
+
+    it("writes failed and stale pending follow-ups to the follow-up metafield key and marks them written", async () => {
+      await seedFollowUp("201", "failed", { text: "A podcast\nI love" });
+      await seedFollowUp("202", "pending", { option: "podcast" });
+      await seedFollowUp("203", "pending", {
+        option: "fresh",
+        submittedAt: new Date().toISOString(),
+      });
+      await seedFollowUp("204", "pending", {
+        option: "leased",
+        claimedAt: new Date().toISOString(),
+      });
+      await seedFollowUp("205", "written", { option: "done" });
+      await seedFollowUp("206", "failed", { answer: "same", option: "same_key" });
+      await seedFollowUp("207", "failed", { answer: "bare", option: "no_key" });
+      await seedFollowUp("208", "failed", { text: "mail me at buyer@example.com" });
+      await seedFollowUp("209", "failed", { text: "call me on 415-555-0123" });
+      await seedFollowUp("210", "failed", { text: "card 4111 1111 1111 1111" });
+
+      expect(await run({ runKey: "follow-ups" })).toEqual({
+        dryRun: false,
+        scanned: 5,
+        claimed: 5,
+        written: 2,
+        pendingApproval: 0,
+        failed: 3,
+        skipped: 0,
+      });
+      expect(write.mock.calls.map(([arg]) => [arg.orderId, arg.key, arg.value])).toEqual([
+        ["201", "source_detail", "A podcast I love"],
+        ["202", "source_detail", "podcast"],
+      ]);
+      expect(await followUpRows()).toMatchObject([
+        {
+          order_id: "201",
+          status: "written",
+          attempts: 1,
+          claimed: null,
+          written: expect.any(Date),
+        },
+        {
+          order_id: "202",
+          status: "written",
+          attempts: 1,
+          claimed: null,
+          written: expect.any(Date),
+        },
+        { order_id: "203", status: "pending", attempts: 0 },
+        { order_id: "204", status: "pending", attempts: 0 },
+        { order_id: "205", status: "written", attempts: 0 },
+        { order_id: "206", status: "failed", attempts: 0 },
+        { order_id: "207", status: "failed", attempts: 0 },
+        { order_id: "208", status: "failed", attempts: 1, claimed: null, written: null },
+        { order_id: "209", status: "failed", attempts: 1, claimed: null, written: null },
+        { order_id: "210", status: "failed", attempts: 1, claimed: null, written: null },
+      ]);
+      expect(await run({ runKey: "again", maxAttempts: 1 })).toMatchObject({ scanned: 0 });
+    });
+
+    it("shares one limit across primary and follow-up writes and honors maxAttempts", async () => {
+      await seed("101", "failed");
+      await seedFollowUp("201", "failed", { option: "one" });
+      await seedFollowUp("202", "failed", { option: "two" });
+      expect(await run({ runKey: "limited", limit: 2 })).toMatchObject({ scanned: 2, written: 2 });
+      expect(write.mock.calls.map(([arg]) => [arg.orderId, arg.key])).toEqual([
+        ["101", "source"],
+        ["201", "source_detail"],
+      ]);
+      expect(await run({ runKey: "rest", limit: 2 })).toMatchObject({ scanned: 1, written: 1 });
+
+      write.mockReset().mockResolvedValue({ status: "failed", reason: "refused" });
+      await seedFollowUp("301", "failed", { option: "poison" });
+      expect(await run({ runKey: "poison1", maxAttempts: 1 })).toMatchObject({ failed: 1 });
+      expect(await run({ runKey: "poison2", maxAttempts: 1 })).toMatchObject({ scanned: 0 });
+    });
+
+    it("skips a response whose survey was deleted and recreated under the same key", async () => {
+      await seedFollowUp("201", "failed", { option: "one" });
+      await withTenantTransaction(db.pool, tenantId, async (client) => {
+        await client.query(
+          "delete from convert.survey_questions where tenant_id = $1 and key = 'survey'",
+          [tenantId],
+        );
+        await client.query(
+          `insert into convert.survey_questions
+             (tenant_id, key, prompt, options_json, metafield_namespace, metafield_key, follow_up_json)
+           values ($1, 'survey', 'Source?', '[]', 'example', 'source', $2::jsonb)`,
+          [tenantId, JSON.stringify([{ ...followUps[0], metafieldKey: "replacement" }])],
+        );
+      });
+      expect(await run({ runKey: "orphan" })).toMatchObject({ scanned: 0, claimed: 0, written: 0 });
+      expect(write).not.toHaveBeenCalled();
+    });
+
+    it("only counts eligible follow-ups on a dry run", async () => {
+      await seedFollowUp("201", "failed", { option: "one" });
+      expect(await run({ runKey: "dry", dryRun: true })).toMatchObject({ scanned: 1, claimed: 0 });
+      expect(write).not.toHaveBeenCalled();
+      expect(await followUpRows()).toMatchObject([{ status: "failed", attempts: 0 }]);
+    });
   });
 });

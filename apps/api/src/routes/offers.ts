@@ -42,7 +42,12 @@ export function offersRoutes(options: ApiDeps & SnapshotDeps) {
       deps.pool,
       tenantId,
       async (client) => {
-        const workspace = await activeWorkspace(client, tenantId, deps.snapshotCache);
+        const workspace = await activeWorkspace(
+          client,
+          tenantId,
+          deps.snapshotCache,
+          deps.telemetry,
+        );
         const ruleset = workspace?.rulesetsByKey[rulesetId];
         if (!ruleset) return null;
         return { ruleset, edges: await liveEdges(client, tenantId, productIds, [ruleset]) };

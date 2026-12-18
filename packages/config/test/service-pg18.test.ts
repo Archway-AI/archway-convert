@@ -9,6 +9,9 @@ import {
   ConfigValidationError,
   exportProfile,
   planProfile,
+  InactiveExperimentError,
+  InvalidWinnerError,
+  PromotionGuardrailError,
 } from "../src/service.ts";
 import { makeSampleProfile } from "./support/fixtures.ts";
 
@@ -305,5 +308,401 @@ describe("ConvertConfigService on PostgreSQL 18 with FORCE RLS", () => {
     const after = await exportProfile(db.pool, tenantAId);
     expect(after.profile.promoPlacements).toBeUndefined();
     expect(after.profile.surveys[0]?.incentive).toBeUndefined();
+  });
+});
+
+describe("immutable host binding and experiment promotion parity on PostgreSQL 18", () => {
+  let db: TestDb;
+  let seq = 0;
+  const actor = "test-operator";
+
+  beforeAll(async () => {
+    db = await createTestDb();
+  });
+  afterAll(async () => {
+    await db.drop();
+  });
+
+  async function provisioned(binding: { clientId?: string } = {}) {
+    seq += 1;
+    const shopId = `98765${seq}`;
+    const tenant = await provisionTenant(db.pool, {
+      tenantKey: `shop:shopify:shopify:${shopId}`,
+      host: "shopify",
+      deployment: "shopify",
+      shopId,
+      ...(binding.clientId === undefined ? {} : { clientId: binding.clientId }),
+    });
+    const profile = makeSampleProfile();
+    profile.host = {
+      ...profile.host,
+      shopId,
+      ...(binding.clientId === undefined ? {} : { clientId: binding.clientId }),
+    };
+    const applied = await applyProfile(db.pool, tenant.tenantId, profile, {
+      expectedVersion: 0,
+      actor,
+    });
+    return { tenantId: tenant.tenantId, profile, shopId, version: applied.version };
+  }
+
+  it.each([
+    ["host.adapter", (h: Record<string, unknown>) => ({ ...h, adapter: "commerce" })],
+    ["host.shopId", (h: Record<string, unknown>) => ({ ...h, shopId: "11111" })],
+    ["host.clientId", (h: Record<string, unknown>) => ({ ...h, clientId: "client-b" })],
+  ])("rejects changing %s on both plan and apply", async (field, mutate) => {
+    const { tenantId, profile, version } = await provisioned({ clientId: "client-a" });
+    const desired = {
+      ...profile,
+      host: mutate(profile.host as unknown as Record<string, unknown>),
+    };
+    const message = `${field} cannot be changed after tenant provisioning`;
+
+    const planned = await planProfile(db.pool, tenantId, desired);
+    expect(planned.plan.valid).toBe(false);
+    expect(planned.plan.validationErrors).toContain(message);
+
+    for (const dryRun of [true, false]) {
+      const attempt = applyProfile(db.pool, tenantId, desired, {
+        expectedVersion: version,
+        actor,
+        dryRun,
+      });
+      await expect(attempt).rejects.toBeInstanceOf(ConfigValidationError);
+      await expect(attempt).rejects.toMatchObject({ errors: expect.arrayContaining([message]) });
+    }
+    expect((await exportProfile(db.pool, tenantId)).version).toBe(version);
+    const row = await db.pool.query<{ host: string; deployment: string; shop_id: string }>(
+      "select host, deployment, shop_id from convert.tenants where tenant_id = $1",
+      [tenantId],
+    );
+    expect(row.rows[0]).toMatchObject({ host: "shopify", deployment: "shopify" });
+  });
+
+  it("rejects changing host.deployment on both plan and apply", async () => {
+    seq += 1;
+    const tenant = await provisionTenant(db.pool, {
+      tenantKey: `shop:commerce:a.example.com:${seq}`,
+      host: "commerce",
+      deployment: "a.example.com",
+      shopId: String(seq),
+    });
+    const profile = makeSampleProfile();
+    profile.host = {
+      ...profile.host,
+      adapter: "commerce",
+      deployment: "a.example.com",
+      shopId: String(seq),
+    };
+    await applyProfile(db.pool, tenant.tenantId, profile, { expectedVersion: 0, actor });
+    const desired = { ...profile, host: { ...profile.host, deployment: "b.example.com" } };
+    const message = "host.deployment cannot be changed after tenant provisioning";
+    const planned = await planProfile(db.pool, tenant.tenantId, desired);
+    expect(planned.plan.valid).toBe(false);
+    expect(planned.plan.validationErrors).toContain(message);
+    await expect(
+      applyProfile(db.pool, tenant.tenantId, desired, { expectedVersion: 1, actor }),
+    ).rejects.toMatchObject({ errors: [message] });
+  });
+
+  it("binds a previously unset shop id once and then keeps it", async () => {
+    seq += 1;
+    const tenant = await provisionTenant(db.pool, {
+      tenantKey: `shop:shopify:shopify:unbound${seq}`,
+      host: "shopify",
+      deployment: "shopify",
+    });
+    const profile = makeSampleProfile();
+    await applyProfile(db.pool, tenant.tenantId, profile, { expectedVersion: 0, actor });
+    const bound = await db.pool.query<{ shop_id: string }>(
+      "select shop_id from convert.tenants where tenant_id = $1",
+      [tenant.tenantId],
+    );
+    expect(bound.rows[0]?.shop_id).toBe(profile.host.shopId);
+    await expect(
+      applyProfile(
+        db.pool,
+        tenant.tenantId,
+        { ...profile, host: { ...profile.host, shopId: "222" } },
+        { expectedVersion: 1, actor },
+      ),
+    ).rejects.toBeInstanceOf(ConfigValidationError);
+  });
+
+  it.each(["disconnected", "pending"] as const)(
+    "never flips a %s host connection back to active when a profile is applied",
+    async (status) => {
+      const { tenantId, profile, version } = await provisioned();
+      await withTenantTransaction(db.pool, tenantId, (client) =>
+        client.query("update convert.host_connections set status = $2 where tenant_id = $1", [
+          tenantId,
+          status,
+        ]),
+      );
+      const next = structuredClone(profile);
+      next.surveys[0]!.prompt = "Where did you first hear about us?";
+      const result = await applyProfile(db.pool, tenantId, next, {
+        expectedVersion: version,
+        actor,
+      });
+      expect(result.applied).toBe(true);
+      const rows = await withTenantTransaction(db.pool, tenantId, (client) =>
+        client.query("select status from convert.host_connections where tenant_id = $1", [
+          tenantId,
+        ]),
+      );
+      expect(rows.rows).toEqual([{ status }]);
+    },
+  );
+
+  it("keeps a new host connection active on first apply", async () => {
+    const { tenantId } = await provisioned();
+    const rows = await withTenantTransaction(db.pool, tenantId, (client) =>
+      client.query("select status from convert.host_connections where tenant_id = $1", [tenantId]),
+    );
+    expect(rows.rows).toEqual([{ status: "active" }]);
+  });
+
+  it.each(["disconnected", "pending"])(
+    "keeps a %s host connection digest-stable across export, apply, and re-apply",
+    async (status) => {
+      const { tenantId, profile, version } = await provisioned();
+      await withTenantTransaction(db.pool, tenantId, (client) =>
+        client.query("update convert.host_connections set status = $2 where tenant_id = $1", [
+          tenantId,
+          status,
+        ]),
+      );
+      const exported = await exportProfile(db.pool, tenantId);
+      const changed = { ...profile, host: { ...profile.host, scopes: ["read_orders"] } };
+      const applied = await applyProfile(db.pool, tenantId, changed, {
+        expectedVersion: version,
+        actor,
+      });
+      expect(applied.applied).toBe(true);
+      expect(applied.digest).toBe((await exportProfile(db.pool, tenantId)).digest);
+      expect(exported.digest).not.toBe(applied.digest);
+
+      const again = await applyProfile(db.pool, tenantId, changed, {
+        expectedDigest: applied.digest,
+        actor,
+      });
+      expect(again).toMatchObject({ applied: false, noOp: true, version: applied.version });
+      const rows = await withTenantTransaction(db.pool, tenantId, (client) =>
+        client.query("select status from convert.host_connections where tenant_id = $1", [
+          tenantId,
+        ]),
+      );
+      expect(rows.rows).toEqual([{ status }]);
+    },
+  );
+
+  it("rejects a second holdout as a promotion winner without force", async () => {
+    const { tenantId, version } = await provisioned();
+    await withTenantTransaction(db.pool, tenantId, (client) =>
+      client.query(
+        `update convert.experiments
+         set variants_json = (
+           select jsonb_agg(case when v ->> 'variantKey' = 'upsell_v1' then v || '{"isHoldout": true}'::jsonb else v end)
+           from jsonb_array_elements(variants_json) v)
+         where tenant_id = $1 and key = 'exp_ty_monetize'`,
+        [tenantId],
+      ),
+    );
+    await seedExposures(tenantId, "control", 200, 20);
+    await seedExposures(tenantId, "upsell_v1", 200, 40);
+    await expect(
+      promoteExperimentWinner(db.pool, tenantId, promoteOptions(version)),
+    ).rejects.toBeInstanceOf(InvalidWinnerError);
+    // Under force the winner's own holdout flag marks it as control, so it concludes instead of being rejected.
+    await expect(
+      promoteExperimentWinner(db.pool, tenantId, promoteOptions(version, { force: true })),
+    ).resolves.toMatchObject({ promoted: true, version: version + 1 });
+  });
+
+  it("resolves control from the winning variant, so an all-holdout experiment still concludes under force", async () => {
+    const { tenantId, version } = await provisioned();
+    await withTenantTransaction(db.pool, tenantId, (client) =>
+      client.query(
+        `update convert.experiments
+         set variants_json = (
+           select jsonb_agg(v || '{"isHoldout": true}'::jsonb) from jsonb_array_elements(variants_json) v)
+         where tenant_id = $1 and key = 'exp_ty_monetize'`,
+        [tenantId],
+      ),
+    );
+    for (const winnerVariantKey of ["control", "upsell_v1"]) {
+      await expect(
+        promoteExperimentWinner(db.pool, tenantId, promoteOptions(version, { winnerVariantKey })),
+      ).rejects.toMatchObject({ reason: "control" });
+    }
+    await expect(
+      promoteExperimentWinner(
+        db.pool,
+        tenantId,
+        promoteOptions(version, { winnerVariantKey: "ghost", force: true }),
+      ),
+    ).rejects.toMatchObject({ reason: "unknown" });
+    const forced = await promoteExperimentWinner(
+      db.pool,
+      tenantId,
+      promoteOptions(version, { winnerVariantKey: "control", force: true }),
+    );
+    expect(forced).toMatchObject({ promoted: true, version: version + 1 });
+  });
+
+  async function seedExposures(
+    tenantId: string,
+    variant: string,
+    count: number,
+    conversions: number,
+    batch = "a",
+  ) {
+    await withTenantTransaction(db.pool, tenantId, (client) =>
+      client.query(
+        `insert into convert.experiment_exposures
+           (tenant_id, experiment_key, variant_key, is_holdout, subject_token_hash, slot, converted_at, exposed_at)
+         select $1, 'exp_ty_monetize', $2, $2 = 'control', $2 || $5 || i, 'primary',
+                case when i <= $3 then now() end, now()
+         from generate_series(1, $4::int) i`,
+        [tenantId, variant, conversions, count, batch],
+      ),
+    );
+  }
+
+  const promoteOptions = (version: number, extra: Record<string, unknown> = {}) => ({
+    actor,
+    experimentKey: "exp_ty_monetize",
+    winnerVariantKey: "upsell_v1",
+    expectedVersion: version,
+    ...extra,
+  });
+
+  it("blocks on guardrails and SRM with the full treatment, then promotes with ended_at and an audit action", async () => {
+    const { tenantId, version } = await provisioned();
+    await expect(
+      promoteExperimentWinner(db.pool, tenantId, promoteOptions(version)),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof PromotionGuardrailError &&
+        error.treatment.treatmentVariantKey === "upsell_v1" &&
+        error.guardrailReasons.length > 0,
+    );
+    await seedExposures(tenantId, "control", 200, 20);
+    await seedExposures(tenantId, "upsell_v1", 200, 140);
+    await expect(
+      promoteExperimentWinner(db.pool, tenantId, promoteOptions(version)),
+    ).rejects.toMatchObject({
+      srmWarning: true,
+    });
+    expect((await exportProfile(db.pool, tenantId)).version).toBe(version);
+
+    await seedExposures(tenantId, "upsell_v1", 600, 420, "b");
+    const promoted = await promoteExperimentWinner(db.pool, tenantId, promoteOptions(version));
+    expect(promoted).toMatchObject({ promoted: true, noOp: false, version: version + 1 });
+    const current = await exportProfile(db.pool, tenantId);
+    expect(current.digest).toBe(promoted.digest);
+    expect(current.profile.experiments[0]).toMatchObject({
+      status: "concluded",
+      winnerVariantKey: "upsell_v1",
+    });
+    const rows = await withTenantTransaction(db.pool, tenantId, async (client) => {
+      const experiment = await client.query(
+        "select ended_at is not null as ended from convert.experiments where tenant_id = $1 and key = 'exp_ty_monetize'",
+        [tenantId],
+      );
+      const audit = await client.query(
+        "select actor, profile_digest, summary_json from convert.config_audit_log where tenant_id = $1 and to_version = $2",
+        [tenantId, version + 1],
+      );
+      return { experiment: experiment.rows, audit: audit.rows };
+    });
+    expect(rows.experiment).toEqual([{ ended: true }]);
+    expect(rows.audit).toMatchObject([
+      {
+        actor,
+        profile_digest: promoted.digest,
+        summary_json: {
+          action: "promote_winner",
+          experimentKey: "exp_ty_monetize",
+          winnerVariantKey: "upsell_v1",
+          force: false,
+        },
+      },
+    ]);
+  });
+
+  it("lets force bypass guardrails and conclude on the control variant, but never an unknown one", async () => {
+    const { tenantId, version } = await provisioned();
+    await expect(
+      promoteExperimentWinner(
+        db.pool,
+        tenantId,
+        promoteOptions(version, { winnerVariantKey: "control" }),
+      ),
+    ).rejects.toMatchObject({ reason: "control", winnerVariantKey: "control" });
+    await expect(
+      promoteExperimentWinner(
+        db.pool,
+        tenantId,
+        promoteOptions(version, { winnerVariantKey: "ghost", force: true }),
+      ),
+    ).rejects.toBeInstanceOf(InvalidWinnerError);
+
+    const forced = await promoteExperimentWinner(
+      db.pool,
+      tenantId,
+      promoteOptions(version, { winnerVariantKey: "control", force: true }),
+    );
+    expect(forced).toMatchObject({ promoted: true, version: version + 1 });
+    const audit = await withTenantTransaction(db.pool, tenantId, (client) =>
+      client.query("select summary_json from convert.config_audit_log where to_version = $1", [
+        version + 1,
+      ]),
+    );
+    expect(audit.rows[0]?.summary_json).toMatchObject({
+      action: "promote_winner",
+      force: true,
+      winnerVariantKey: "control",
+    });
+    await expect(
+      promoteExperimentWinner(db.pool, tenantId, promoteOptions(forced.version, { force: true })),
+    ).rejects.toMatchObject({ name: "ExperimentConcludedError" });
+  });
+
+  it("enforces optimistic concurrency unless the caller opts out of unchecked preconditions", async () => {
+    const { tenantId, version } = await provisioned();
+    await expect(
+      promoteExperimentWinner(db.pool, tenantId, promoteOptions(version + 5, { force: true })),
+    ).rejects.toBeInstanceOf(ConfigConflictError);
+    await expect(
+      promoteExperimentWinner(db.pool, tenantId, {
+        actor,
+        experimentKey: "exp_ty_monetize",
+        winnerVariantKey: "upsell_v1",
+        force: true,
+      }),
+    ).rejects.toBeInstanceOf(ConfigValidationError);
+    const unchecked = await promoteExperimentWinner(db.pool, tenantId, {
+      actor,
+      experimentKey: "exp_ty_monetize",
+      winnerVariantKey: "upsell_v1",
+      force: true,
+      allowUncheckedPrecondition: true,
+    });
+    expect(unchecked).toMatchObject({ promoted: true, version: version + 1 });
+  });
+
+  it("refuses to promote an experiment that is not running or paused", async () => {
+    const { tenantId, profile, version } = await provisioned();
+    const archived = structuredClone(profile);
+    archived.experiments[0]!.status = "archived";
+    const next = await applyProfile(db.pool, tenantId, archived, {
+      expectedVersion: version,
+      actor,
+    });
+    await expect(
+      promoteExperimentWinner(db.pool, tenantId, promoteOptions(next.version, { force: true })),
+    ).rejects.toBeInstanceOf(InactiveExperimentError);
   });
 });

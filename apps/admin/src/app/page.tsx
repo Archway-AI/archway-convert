@@ -9,6 +9,7 @@ import {
 import { headers } from "next/headers";
 import Link from "next/link";
 import { gatewayAuthorization } from "../http";
+import { formatMinorUnitsMoney } from "../money";
 import { loadReport } from "../live-data";
 import { ReportError } from "../report-error";
 import { sample } from "../sample";
@@ -85,12 +86,7 @@ export default async function Dashboard() {
   );
   const checkout = running.find((r) => r.aovLiftCents !== null) ?? running[0];
   const currency = live?.currencyCode ?? "USD";
-  const money = (cents: number, signed = false) =>
-    new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-      signDisplay: signed ? "exceptZero" : "auto",
-    }).format(cents / 100);
+  const money = (minor: number, signed = false) => formatMinorUnitsMoney(minor, currency, signed);
   const aov = checkout?.aovLiftCents;
   const metrics = [
     [

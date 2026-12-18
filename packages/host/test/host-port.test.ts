@@ -633,9 +633,38 @@ describe("createHostKitPort (dual-host adapter over @archwayai/host-kit)", () =>
       variantIds: [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `gid://shopify/ProductVariant/${n}`),
     });
     expect(variants.map((v) => [v.variantId, v.title, v.priceCents])).toEqual([
+      ["gid://shopify/ProductVariant/5", "Story - Hardcover", 1235],
       ["gid://shopify/ProductVariant/7", "Story", 10],
       ["gid://shopify/ProductVariant/8", "Story - Hardcover", 100000],
     ]);
+  });
+
+  it.each([
+    ["USD", "12.345", 1235],
+    ["JPY", "3500", 3500],
+    ["JPY", "3500.00", 3500],
+    ["KWD", "12.345", 12345],
+    ["IDR", "12.50", 1250],
+    ["CLF", "1.0000", 10000],
+  ])("prices %s %s at its ISO-4217 exponent", async (currencyCode, price, expected) => {
+    const { world, grant } = await installedGrant("shopify");
+    const port = createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      admin: scriptedAdmin(
+        () => ({
+          ok: true,
+          value: { data: { shop: { currencyCode }, nodes: [variantNode(1, price)] } },
+        }),
+        [],
+      ),
+    });
+    const variants = await port.resolveCatalogVariants({
+      tenantId: TENANT_ID,
+      variantIds: ["gid://shopify/ProductVariant/1"],
+    });
+    expect(variants.map((v) => v.priceCents)).toEqual([expected]);
   });
 
   it("caches catalog variants per tenant with singleflight coalescing, TTL expiry, and no error caching", async () => {

@@ -288,9 +288,11 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
         variant_key: string;
         order_id: string | null;
         attributed_revenue_cents: string | null;
+        attributed_currency_code: string | null;
         converted: boolean;
       }>(
-        `select variant_key, order_id, attributed_revenue_cents::text, converted_at is not null as converted
+        `select variant_key, order_id, attributed_revenue_cents::text, attributed_currency_code,
+                converted_at is not null as converted
          from convert.experiment_exposures order by exposed_at, exposure_id`,
       );
       const converted = exposures.rows.filter((r) => r.converted);
@@ -299,12 +301,14 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
           variant_key: "monetize_upsell",
           order_id: "gid://shopify/Order/100",
           attributed_revenue_cents: "9000",
+          attributed_currency_code: "USD",
           converted: true,
         },
         {
           variant_key: "control",
           order_id: "gid://shopify/Order/101",
           attributed_revenue_cents: "4000",
+          attributed_currency_code: "USD",
           converted: true,
         },
       ]);
@@ -506,6 +510,23 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
 });
 
 describe("parseOrderWebhook", () => {
+  it.each([
+    ["JPY", "9007199254740991", 9007199254740991],
+    ["CLF", "1.00005", 10001],
+    ["USD", "1.230000", 123],
+  ])("accepts every amount the shared converter accepts: %s %s", (currency, amount, minor) => {
+    const parsed = parseOrderWebhook(
+      JSON.stringify({
+        id: 7002,
+        subtotal_price: amount,
+        currency,
+        created_at: "2026-12-16T10:00:00Z",
+        line_items: [],
+      }),
+    );
+    expect(parsed).toMatchObject({ subtotalCents: minor, currencyCode: currency });
+  });
+
   it("normalizes a Shopify/Commerce orders/create body into GIDs and integer cents", () => {
     const parsed = parseOrderWebhook(
       JSON.stringify({
@@ -544,7 +565,7 @@ describe("parseOrderWebhook", () => {
     expect(JSON.stringify(parsed)).not.toContain("buyer@example.com");
   });
 
-  it("tolerates non-string note attributes, zero-quantity lines, numeric ids, and 3-decimal subtotals", () => {
+  it("tolerates non-string note attributes, zero-quantity lines, numeric ids, and 3-decimal currencies", () => {
     const parsed = parseOrderWebhook(
       JSON.stringify({
         id: 7001,
@@ -565,7 +586,7 @@ describe("parseOrderWebhook", () => {
     );
     expect(parsed).toMatchObject({
       orderId: "gid://shopify/Order/7001",
-      subtotalCents: 1001,
+      subtotalCents: 10005,
       lines: [
         {
           productId: "gid://shopify/Product/2",
@@ -595,7 +616,7 @@ describe("parseOrderWebhook", () => {
       created_at: "2026-12-16T10:00:00Z",
       line_items: [],
     };
-    for (const subtotal_price of ["999999999999999.99", "1.2345", "-1.00", "1e3"]) {
+    for (const subtotal_price of ["99999999999999999.99", "1.2345678", "-1.00", "1e3"]) {
       expect(
         () => parseOrderWebhook(JSON.stringify({ ...base, subtotal_price })),
         subtotal_price,
@@ -619,6 +640,27 @@ describe("parseOrderWebhook", () => {
         }),
       ),
     ).toThrow(OrderPayloadError);
+  });
+
+  it("scales subtotals by ISO-4217 digits and rounds extra places half up", () => {
+    const parse = (subtotal_price: string, currency: string) =>
+      parseOrderWebhook(
+        JSON.stringify({
+          id: 9,
+          subtotal_price,
+          currency,
+          created_at: "2026-12-16T10:00:00Z",
+          line_items: [],
+        }),
+      ).subtotalCents;
+    expect(parse("12.34", "USD")).toBe(1234);
+    expect(parse("12.345", "USD")).toBe(1235);
+    expect(parse("3500", "JPY")).toBe(3500);
+    expect(parse("3500.00", "JPY")).toBe(3500);
+    expect(parse("12.345", "KWD")).toBe(12345);
+    expect(parse("12.34", "idr")).toBe(1234);
+    expect(parse("1.0000", "CLF")).toBe(10000);
+    expect(() => parse("1.00", "XXX")).toThrow(OrderPayloadError);
   });
 
   it("rejects malformed bodies and ignores malformed experiment attributes", () => {

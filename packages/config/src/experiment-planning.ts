@@ -50,7 +50,8 @@ export function evaluateExperiment(
   const baseline = variants.find((v) => v.isHoldout) ?? variants[0];
   if (!baseline || variants.length < 2) return [];
   const control = arm(baseline);
-  const treatments = variants.filter((v) => v !== baseline).map(arm);
+  const treatments = variants.filter((v) => v !== baseline && !v.isHoldout).map(arm);
+  if (treatments.length === 0) return [];
   const rawGuardrails = e.guardrails_json ?? {};
   const effectiveGuardrails: NonNullable<LiftInput["guardrails"]> = {
     minExposuresPerArm: rawGuardrails.minExposuresPerArm ?? DEFAULT_MIN_EXPOSURES_PER_ARM,

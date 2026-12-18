@@ -1,4 +1,4 @@
-import { scanForSecretsOrPii } from "@archwayai/convert-config";
+import { sanitizeSurveyFreeText, scanForSecretsOrPii } from "@archwayai/convert-config";
 import { isValidUuid, withTenantTransaction } from "@archwayai/convert-db";
 import {
   WORKFLOW_KIT_MIGRATION_SQL,
@@ -77,6 +77,10 @@ export interface SurveyExportRow {
   readonly surveyKey: string;
   readonly selectedOptionKey: string;
   readonly otherText: string | null;
+  readonly selectedOptionKeys: readonly string[];
+  readonly npsScore: number | null;
+  /** `YYYY-MM-DD`. */
+  readonly dateAnswer: string | null;
   readonly submittedAt: string;
 }
 
@@ -156,7 +160,7 @@ async function writeSurveyMetafield(
 const ELIGIBLE_SURVEY_RESPONSES = `
   from convert.survey_responses r
   join convert.tenants t on t.tenant_id = r.tenant_id and t.status = 'active'
-  join convert.survey_questions q on q.tenant_id = r.tenant_id and q.key = r.survey_key
+  join convert.survey_questions q on q.tenant_id = r.tenant_id and q.survey_id = r.survey_id
   where r.tenant_id = $1
     and r.metafield_attempts < $6
     and (r.metafield_status = 'failed' or (
@@ -169,31 +173,108 @@ const ELIGIBLE_SURVEY_RESPONSES = `
     and ($4::timestamptz is null or r.submitted_at >= $4)
     and ($5::timestamptz is null or r.submitted_at <= $5)`;
 
+/** The first follow-up entry whose parent option the response selected, when it names a distinct metafield. */
+const ELIGIBLE_FOLLOW_UP_RESPONSES = `
+  from convert.survey_responses r
+  join convert.tenants t on t.tenant_id = r.tenant_id and t.status = 'active'
+  join convert.survey_questions q on q.tenant_id = r.tenant_id and q.survey_id = r.survey_id
+  cross join lateral (
+    select f.entry ->> 'metafieldKey' as follow_up_key
+    from jsonb_array_elements(q.follow_up_json) with ordinality as f(entry, position)
+    where f.entry ->> 'parentOptionKey' = any(
+      case when cardinality(r.selected_option_keys) > 0 then r.selected_option_keys
+           else array[r.selected_option_key] end)
+    order by f.position
+    limit 1
+  ) fu
+  where r.tenant_id = $1
+    and r.follow_up_submitted_at is not null
+    and r.follow_up_metafield_attempts < $6
+    and (r.follow_up_metafield_status = 'failed' or (
+      r.follow_up_metafield_status = 'pending'
+      and r.follow_up_submitted_at <= now() - make_interval(mins => $2)
+      and (r.follow_up_metafield_claimed_at is null
+           or r.follow_up_metafield_claimed_at <= now() - make_interval(mins => $2))
+    ))
+    and q.metafield_namespace is not null
+    and fu.follow_up_key is not null
+    and fu.follow_up_key is distinct from q.metafield_key
+    and ($3::text is null or r.survey_key = $3)
+    and ($4::timestamptz is null or r.submitted_at >= $4)
+    and ($5::timestamptz is null or r.submitted_at <= $5)`;
+
+interface FollowUpClaim {
+  order_id: string;
+  metafield_namespace: string;
+  follow_up_key: string;
+  value: string | null;
+  claimed_at: string;
+}
+
+function singleLineValue(raw: string | null): string | null {
+  if (raw === null) return null;
+  const collapsed = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")
+    .trim();
+  return collapsed.length > 0 ? collapsed : null;
+}
+
+async function writeFollowUpMetafield(
+  host: ConvertHostPort,
+  tenantId: string,
+  claim: FollowUpClaim,
+): Promise<MetafieldWriteOutcome> {
+  const value = singleLineValue(claim.value);
+  if (value === null || sanitizeSurveyFreeText(value) === null) {
+    return { status: "failed", reason: "refused" };
+  }
+  try {
+    return await host.writeOrderMetafield({
+      tenantId,
+      orderId: claim.order_id,
+      namespace: claim.metafield_namespace,
+      key: claim.follow_up_key,
+      value,
+      type: "single_line_text_field",
+    });
+  } catch {
+    return { status: "failed", reason: "network_error" };
+  }
+}
+
+const PRIMARY_OUTCOME_SQL = `update convert.survey_responses
+  set metafield_status = $4, approval_request_id = $5, metafield_claimed_at = null,
+      metafield_written_at = case when $4 = 'written' then now() else metafield_written_at end
+  where tenant_id = $1 and response_id = $2
+    and metafield_status = 'pending' and metafield_claimed_at = $3`;
+const FOLLOW_UP_OUTCOME_SQL = `update convert.survey_responses
+  set follow_up_metafield_status = $4, follow_up_approval_request_id = $5,
+      follow_up_metafield_claimed_at = null,
+      follow_up_metafield_written_at =
+        case when $4 = 'written' then now() else follow_up_metafield_written_at end
+  where tenant_id = $1 and response_id = $2
+    and follow_up_metafield_status = 'pending' and follow_up_metafield_claimed_at = $3`;
+
 async function recordBackfillOutcomeWithRetry(
   pool: pg.Pool,
   tenantId: string,
   responseId: string,
   claimedAt: string,
   outcome: MetafieldWriteOutcome,
+  sql: string = PRIMARY_OUTCOME_SQL,
 ): Promise<number | null> {
   const maxRetries = 3;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       const saved = await withTenantTransaction(pool, tenantId, (client) =>
-        client.query(
-          `update convert.survey_responses
-           set metafield_status = $4, approval_request_id = $5, metafield_claimed_at = null,
-               metafield_written_at = case when $4 = 'written' then now() else metafield_written_at end
-           where tenant_id = $1 and response_id = $2
-             and metafield_status = 'pending' and metafield_claimed_at = $3`,
-          [
-            tenantId,
-            responseId,
-            claimedAt,
-            outcome.status,
-            outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null,
-          ],
-        ),
+        client.query(sql, [
+          tenantId,
+          responseId,
+          claimedAt,
+          outcome.status,
+          outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null,
+        ]),
       );
       return saved.rowCount ?? 0;
     } catch {
@@ -230,9 +311,25 @@ async function backfillSurveyMetafields(
       ),
     { readOnly: true },
   );
+  const followUpBudget = limit - candidates.rows.length;
+  const followUpCandidates =
+    followUpBudget > 0
+      ? await withTenantTransaction(
+          pool,
+          tenantId,
+          (client) =>
+            client.query<{ response_id: string }>(
+              `select r.response_id ${ELIGIBLE_FOLLOW_UP_RESPONSES}
+               order by r.follow_up_metafield_attempts asc, r.follow_up_submitted_at asc, r.order_id asc, r.response_id asc
+               limit $7`,
+              [...filters, followUpBudget],
+            ),
+          { readOnly: true },
+        )
+      : { rows: [] };
   const counts = {
     dryRun,
-    scanned: candidates.rows.length,
+    scanned: candidates.rows.length + followUpCandidates.rows.length,
     claimed: 0,
     written: 0,
     pendingApproval: 0,
@@ -274,6 +371,44 @@ async function backfillSurveyMetafields(
       id,
       claim.claimed_at,
       outcome,
+    );
+    if (!savedRows) counts.skipped++;
+    else counts[outcome.status === "pending_approval" ? "pendingApproval" : outcome.status]++;
+  }
+
+  for (const { response_id: id } of followUpCandidates.rows) {
+    const claim = await withTenantTransaction(pool, tenantId, async (client) => {
+      const result = await client.query<FollowUpClaim>(
+        `with candidate as (
+           select r.response_id, q.metafield_namespace, fu.follow_up_key
+           ${ELIGIBLE_FOLLOW_UP_RESPONSES}
+             and r.response_id = $7 for update of r skip locked
+         )
+         update convert.survey_responses r
+         set follow_up_metafield_status = 'pending',
+             follow_up_metafield_claimed_at = now(),
+             follow_up_metafield_attempts = r.follow_up_metafield_attempts + 1
+         from candidate c where r.tenant_id = $1 and r.response_id = c.response_id
+         returning r.order_id, c.metafield_namespace, c.follow_up_key,
+                   coalesce(r.follow_up_option_key, r.follow_up_text) as value,
+                   r.follow_up_metafield_claimed_at::text as claimed_at`,
+        [...filters, id],
+      );
+      return result.rows[0];
+    });
+    if (!claim) {
+      counts.skipped++;
+      continue;
+    }
+    counts.claimed++;
+    const outcome = await writeFollowUpMetafield(hostPort, tenantId, claim);
+    const savedRows = await recordBackfillOutcomeWithRetry(
+      pool,
+      tenantId,
+      id,
+      claim.claimed_at,
+      outcome,
+      FOLLOW_UP_OUTCOME_SQL,
     );
     if (!savedRows) counts.skipped++;
     else counts[outcome.status === "pending_approval" ? "pendingApproval" : outcome.status]++;
@@ -337,9 +472,13 @@ export function registerConvertWorkflows(
               order_id: string;
               selected_option_key: string;
               other_text: string | null;
+              selected_option_keys: string[];
+              nps_score: number | null;
+              date_answer: Date | string | null;
               submitted_at: Date;
             }>(
-              `select order_id, selected_option_key, other_text, submitted_at
+              `select order_id, selected_option_key, other_text, selected_option_keys, nps_score,
+                      date_answer::text as date_answer, submitted_at
                from convert.survey_responses
                where tenant_id = $1 and survey_key = $2
                order by submitted_at asc, order_id asc`,
@@ -350,6 +489,12 @@ export function registerConvertWorkflows(
               surveyKey,
               selectedOptionKey: row.selected_option_key,
               otherText: row.other_text,
+              selectedOptionKeys: row.selected_option_keys,
+              npsScore: row.nps_score,
+              dateAnswer:
+                row.date_answer instanceof Date
+                  ? row.date_answer.toISOString().slice(0, 10)
+                  : row.date_answer,
               submittedAt: row.submitted_at.toISOString(),
             }));
           },

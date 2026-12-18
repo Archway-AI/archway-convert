@@ -33,10 +33,10 @@ describe("archway-convert-config CLI", () => {
     tmpDir = mkdtempSync(join(tmpdir(), "convert-cli-test-"));
     db = await createTestDb();
     const tenant = await provisionTenant(db.pool, {
-      tenantKey: "shop:shopify:shopify:5550001",
+      tenantKey: "shop:shopify:shopify:987654321",
       host: "shopify",
       deployment: "shopify",
-      shopId: "5550001",
+      shopId: "987654321",
       displayName: "CLI Tenant",
     });
     tenantId = tenant.tenantId;

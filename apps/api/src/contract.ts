@@ -5,6 +5,7 @@ import {
   EvaluationMetadataSchema,
   ProductSignalFields,
 } from "@archwayai/convert-config";
+import { parseDecimalMoneyToMinorUnits as parseMoney } from "@archwayai/convert-config";
 import { isValidUuid } from "@archwayai/convert-db";
 import { normalizeOrderId } from "@archwayai/convert-host";
 import { z } from "zod";
@@ -104,57 +105,12 @@ export const COMMERCE_MAX_CUSTOM_ATTRIBUTES = 5;
 export const COMMERCE_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 export const COMMERCE_VARIANT_ID_RE = /^(?:gid:\/\/shopify\/ProductVariant\/)?([1-9]\d{0,18})$/;
 
-// Cached ISO-4217 / Commerce minor-unit exponents (avoids per-request Intl.NumberFormat allocation).
-// Overrides align with Archway Commerce's `storedExponent()` where Intl differs (e.g., MGA = 2).
-const CURRENCY_EXPONENT_CACHE = new Map<string, number>([
-  ["USD", 2],
-  ["CAD", 2],
-  ["EUR", 2],
-  ["GBP", 2],
-  ["AUD", 2],
-  ["NZD", 2],
-  ["JPY", 0],
-  ["KRW", 0],
-  ["VND", 0],
-  ["CLP", 0],
-  ["ISK", 0],
-  ["MGA", 2],
-  ["MRU", 2],
-]);
-const SUPPORTED_CURRENCIES = new Set(Intl.supportedValuesOf("currency"));
-
-function currencyMinorDigits(currencyCode: string): number | undefined {
-  const cached = CURRENCY_EXPONENT_CACHE.get(currencyCode);
-  if (cached !== undefined) return cached;
-  if (!/^[A-Z]{3}$/.test(currencyCode) || !SUPPORTED_CURRENCIES.has(currencyCode)) {
-    return undefined;
-  }
-  const digits =
-    new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: currencyCode,
-    }).resolvedOptions().maximumFractionDigits ?? 2;
-  CURRENCY_EXPONENT_CACHE.set(currencyCode, digits);
-  return digits;
-}
-
-/** Exact decimal-string to integer minor-unit conversion without floating-point drift. */
+/** Exact decimal-string to integer minor-unit conversion at the ISO-4217 exponent (shared with the Rust kernel). */
 export function parseDecimalMoneyToMinorUnits(
   raw: string,
   currencyCode: string,
 ): number | undefined {
-  if (!DECIMAL_MONEY_RE.test(raw)) return undefined;
-  const digits = currencyMinorDigits(currencyCode);
-  if (digits === undefined) return undefined;
-  const [whole = "0", frac = ""] = raw.split(".");
-  // Commerce's decimal() emits trailing `.0` for zero-decimal currencies (e.g. "3500.0" for JPY).
-  // Allow trailing zeros beyond `digits`, but reject any non-zero fractional precision past `digits`.
-  if (frac.length > digits && !/^0*$/.test(frac.slice(digits))) return undefined;
-  const keptFrac = digits === 0 ? "" : frac.slice(0, digits).padEnd(digits, "0");
-  const minor =
-    BigInt(whole) * 10n ** BigInt(digits) + BigInt(keptFrac.length === 0 ? "0" : keptFrac);
-  if (minor > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
-  return Number(minor);
+  return parseMoney(raw, currencyCode);
 }
 
 export const CommerceCartLineSchema = z

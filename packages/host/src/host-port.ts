@@ -7,6 +7,7 @@ import {
   type ShopDomain,
   type TokenCustody,
 } from "@archwayai/host-kit";
+import { parseDecimalMoneyToMinorUnits } from "@archwayai/convert-config";
 import type { ArchwayEventV1 } from "./events.ts";
 import { normalizeOrderId } from "./order-id.ts";
 
@@ -229,21 +230,14 @@ const PRODUCTS_PER_QUERY = 15;
 
 const CONFIRM_ORDER = `query ConvertConfirmOrder($id: ID!) { order(id: $id) { id } }`;
 
-const PRICE_RE = /^(\d{1,15})(?:\.(\d{1,2}))?$/;
 /** Shopify's title for the only variant of a product without options; it adds nothing to the product title. */
 const DEFAULT_VARIANT_TITLE = "Default Title";
 
-/** A decimal money string to integer cents, or undefined. Never `Number(null) === 0`. */
-function priceToCents(value: unknown): number | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const match = PRICE_RE.exec(value);
-  if (!match) {
-    return undefined;
-  }
-  const cents = Number(match[1]) * 100 + Number((match[2] ?? "").padEnd(2, "0"));
-  return Number.isSafeInteger(cents) ? cents : undefined;
+/** A decimal money string to integer minor units for the shop currency, or undefined. */
+function priceToCents(value: unknown, currencyCode: string): number | undefined {
+  return typeof value === "string"
+    ? parseDecimalMoneyToMinorUnits(value, currencyCode, { roundHalfUp: true })
+    : undefined;
 }
 
 function abortable<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
@@ -335,7 +329,7 @@ function buildVariant(
   currencyCode: string,
   extraCollectionId?: string,
 ): CatalogVariant | undefined {
-  const priceCents = priceToCents(record?.["price"]);
+  const priceCents = priceToCents(record?.["price"], currencyCode);
   if (
     typeof record?.["id"] !== "string" ||
     typeof product?.["id"] !== "string" ||

@@ -6,6 +6,7 @@ import {
 } from "@archwayai/convert-config";
 import type { DbClient } from "@archwayai/convert-db";
 import type { CopurchaseEdge, Ruleset } from "@archwayai/convert-rules-engine";
+import type { ConvertTelemetry } from "./telemetry.ts";
 
 export interface TenantSnapshotCacheOptions {
   maxEntries?: number;
@@ -145,6 +146,7 @@ export interface WorkspaceSnapshot extends Pick<
 
 export interface SnapshotDeps {
   readonly snapshotCache?: TenantSnapshotCache<WorkspaceSnapshot> | false;
+  readonly telemetry?: Pick<ConvertTelemetry, "recordCacheEvent" | "recordFailOpen"> | undefined;
 }
 
 const defaultCachesByPool = new WeakMap<object, TenantSnapshotCache<WorkspaceSnapshot>>();
@@ -224,6 +226,7 @@ export async function activeWorkspace(
   client: DbClient,
   tenantId: string,
   cache: SnapshotDeps["snapshotCache"],
+  telemetry?: SnapshotDeps["telemetry"],
 ) {
   const {
     rows: [tenant],
@@ -234,8 +237,12 @@ export async function activeWorkspace(
   if (tenant?.status !== "active") return null;
   const load = () => loadWorkspace(client, tenantId, tenant.snapshot_revision);
   if (!cache) return load();
-  const { value } = await cache.getOrLoad(tenantId, tenant.config_version, load);
-  if (value.revision === tenant.snapshot_revision) return value;
+  const { value, hit } = await cache.getOrLoad(tenantId, tenant.config_version, load);
+  if (value.revision === tenant.snapshot_revision) {
+    telemetry?.recordCacheEvent({ cache: "workspace_snapshot", hit });
+    return value;
+  }
+  telemetry?.recordCacheEvent({ cache: "workspace_snapshot", hit: false });
   cache.invalidateTenant(tenantId);
   return load();
 }

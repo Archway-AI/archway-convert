@@ -48,12 +48,16 @@ export {
   type ProfileRuleset,
   type ProfileSurvey,
 } from "./schema.ts";
+export { sanitizeSurveyFreeText } from "./survey-text.ts";
 export {
   readCurrentStateInTx,
   applyProfile,
   promoteExperimentWinner,
   type PromoteExperimentWinnerOptions,
+  ExperimentConcludedError,
   ExperimentNotFoundError,
+  InactiveExperimentError,
+  InvalidWinnerError,
   PromotionGuardrailError,
   ConfigConflictError,
   ConfigValidationError,
@@ -73,3 +77,12 @@ export {
   promotionPlan,
   type ExperimentDefinition,
 } from "./experiment-planning.ts";
+export {
+  DECIMAL_MONEY_RE,
+  ISO_4217_CURRENCY_COUNT,
+  currencyDigits,
+  currencyDigitsOrUndefined,
+  formatMinorUnits,
+  isKnownCurrencyCode,
+  parseDecimalMoneyToMinorUnits,
+} from "./currency.ts";

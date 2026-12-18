@@ -202,7 +202,7 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
     const snapshot = await withTenantTransaction(
       deps.pool,
       tenantId,
-      (client) => activeWorkspace(client, tenantId, deps.snapshotCache),
+      (client) => activeWorkspace(client, tenantId, deps.snapshotCache, deps.telemetry),
       { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
     );
 
