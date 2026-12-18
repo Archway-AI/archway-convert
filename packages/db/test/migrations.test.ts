@@ -19,6 +19,7 @@ const EXPECTED_TABLES = [
   "survey_impressions",
   "survey_questions",
   "survey_responses",
+  "tenant_order_counters",
   "tenants",
 ] as const;
 

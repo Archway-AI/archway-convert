@@ -1,6 +1,8 @@
 import {
   activeWorkspace,
   liveEdges,
+  createActiveTenantCache,
+  type ActiveTenantCache,
   withSnapshotCache,
   type ExperimentRow,
   type SurveyDefinition,
@@ -60,6 +62,8 @@ export interface RenderDeps extends SnapshotDeps {
   readonly subjectHashKey: Secret;
   /** Clamped to [1, 800] ms. */
   readonly renderTimeoutMs?: number | undefined;
+  /** Shared with the app so snapshot invalidation and tenant lifecycle events clear it; defaults to a private one. */
+  readonly activeTenants?: ActiveTenantCache | undefined;
 }
 
 type UpsellBlock = Extract<ProfileBlock, { blockType: "upsell_offer" }>;
@@ -759,6 +763,8 @@ async function renderCheckoutBlocksInternal(
 
 export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
   const deps = withSnapshotCache(options);
+  const activeTenants =
+    options.activeTenants ?? createActiveTenantCache({ snapshotCache: deps.snapshotCache });
   const app = new Hono<SignedEnv>();
   app.post("/render", async (c) => {
     const body = parseJsonBody(c.var.rawBody);
@@ -807,18 +813,24 @@ export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
         400,
       );
     }
-    const active = await withTenantTransaction(
-      deps.pool,
-      req.tenantId,
-      async (client) => {
-        const res = await client.query<{ status: string }>(
-          "select status from convert.tenants where tenant_id = $1",
-          [req.tenantId],
-        );
-        return res.rows[0]?.status === "active";
-      },
-      { readOnly: true, statementTimeoutMs: 500 },
-    );
+    let active = activeTenants.isKnownActive(req.tenantId);
+    if (!active) {
+      // An invalidation while the read is in flight makes this generation stale, so the result is not cached.
+      const generation = activeTenants.generation(req.tenantId);
+      active = await withTenantTransaction(
+        deps.pool,
+        req.tenantId,
+        async (client) => {
+          const res = await client.query<{ status: string }>(
+            "select status from convert.tenants where tenant_id = $1",
+            [req.tenantId],
+          );
+          return res.rows[0]?.status === "active";
+        },
+        { readOnly: true, statementTimeoutMs: 500 },
+      );
+      if (active) activeTenants.markActive(req.tenantId, generation);
+    }
     if (!active) return c.json({ error: "tenant_inactive" }, 403);
     deps.hostPort.emitAnalyticsEvent(event).catch(() => undefined);
     return c.json({ status: "recorded" }, 200);

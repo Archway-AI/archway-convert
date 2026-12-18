@@ -31,7 +31,7 @@ import {
 import { isValidUuid, withTenantTransaction } from "@archwayai/convert-db";
 import {
   computeSampleSizeWasm,
-  loadConvertKernelWasm,
+  getSharedConvertKernelWasm,
   type SampleSizeResult,
   evaluateRuleset,
   type EvaluationContext,
@@ -294,7 +294,7 @@ function validProfile(profile: unknown) {
 
 async function sampleSize({ input }: z.output<typeof SampleSizeSchema>) {
   try {
-    return computeSampleSizeWasm(await loadConvertKernelWasm(undefined, "wasm"), input);
+    return computeSampleSizeWasm(await getSharedConvertKernelWasm(), input);
   } catch (error) {
     if (
       error instanceof Error &&
@@ -612,7 +612,7 @@ export function createConvertMcpServer({
       "Check 30-day promotion guardrails, Bayesian win probability and sample ratio mismatch without writing.",
       base.extend({ experimentKey: key, winnerVariantKey: key.optional() }),
       async ({ tenantId, experimentKey, winnerVariantKey }) => {
-        const kernel = await loadConvertKernelWasm(undefined, "wasm");
+        const kernel = await getSharedConvertKernelWasm();
         const plan = await withTenantTransaction(
           pool,
           tenantId,

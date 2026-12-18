@@ -13,6 +13,7 @@ import {
   distinctOrderItems,
   lockTenantCopurchase,
   refreshCopurchaseMetricsForOrder,
+  runDeferredCopurchaseRefresh,
 } from "./copurchase.ts";
 import { createConvertEvent, type ArchwayEventV1 } from "./events.ts";
 import { hashCartToken } from "./hashing.ts";
@@ -184,6 +185,22 @@ export interface OrdersConsumerDeps {
   /** Keys `hashCartToken`; the same key the render API uses when it records exposures. */
   readonly subjectHashKey: Secret;
   readonly activeInstall?: ActiveInstall | undefined;
+  /**
+   * Runs a full co-purchase metric refresh outside the order transaction. When provided, a due refresh is deferred
+   * to it and invoked after the order commits (never awaited, never able to fail the delivery). When omitted, the
+   * refresh runs inline under the tenant co-purchase lock.
+   */
+  readonly scheduleCopurchaseRefresh?:
+    ((tenantId: string, orderCount: number) => Promise<void> | void) | undefined;
+}
+
+/** A scheduler that runs the deferred refresh on the pool in the background, swallowing its failures. */
+export function backgroundCopurchaseRefresh(
+  pool: pg.Pool,
+): NonNullable<OrdersConsumerDeps["scheduleCopurchaseRefresh"]> {
+  return (tenantId) => {
+    void runDeferredCopurchaseRefresh(pool, tenantId).catch(() => {});
+  };
 }
 
 export type OrderConsumeResult =
@@ -270,6 +287,9 @@ async function attributeExposures(
   return { attributed, rejectedClaims };
 }
 
+/** A webhook waits briefly for the tenant lock and is cut off rather than pinning a connection. */
+const ORDER_TRANSACTION_OPTIONS = { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000 } as const;
+
 /**
  * Applies one orders/create delivery exactly once per (tenant, order): co-purchase counts and metrics, experiment
  * attribution, and the daily lift rollup all commit with the receipt, so a retried delivery changes nothing.
@@ -285,39 +305,44 @@ export async function consumeOrderCreated(
       ? null
       : hashCartToken(deps.subjectHashKey, tenantId, order.cartToken);
 
-  const outcome = await withTenantTransaction(deps.pool, tenantId, async (client) => {
-    if (deps.activeInstall) await requireActiveInstall(client, tenantId, deps.activeInstall);
-    await lockTenantCopurchase(client, tenantId);
-    const receipt = await client.query(
-      `insert into convert.order_receipts
+  const outcome = await withTenantTransaction(
+    deps.pool,
+    tenantId,
+    async (client) => {
+      if (deps.activeInstall) await requireActiveInstall(client, tenantId, deps.activeInstall);
+      await lockTenantCopurchase(client, tenantId);
+      const receipt = await client.query(
+        `insert into convert.order_receipts
          (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
        values ($1, $2, $3::jsonb, $4, $5, $6)
        on conflict (tenant_id, order_id) do nothing`,
-      [
+        [
+          tenantId,
+          order.orderId,
+          JSON.stringify(items),
+          order.subtotalCents,
+          order.currencyCode,
+          order.orderedAt,
+        ],
+      );
+      if (receipt.rowCount !== 1) {
+        return { status: "duplicate" as const };
+      }
+
+      const edgesUpdated = await applyOrderToCopurchase(client, tenantId, items);
+      const refresh = await refreshCopurchaseMetricsForOrder(client, tenantId, items, {
+        deferFullRefresh: deps.scheduleCopurchaseRefresh !== undefined,
+      });
+
+      const { attributed, rejectedClaims } = await attributeExposures(
+        client,
         tenantId,
-        order.orderId,
-        JSON.stringify(items),
-        order.subtotalCents,
-        order.currencyCode,
-        order.orderedAt,
-      ],
-    );
-    if (receipt.rowCount !== 1) {
-      return { status: "duplicate" as const };
-    }
-
-    const edgesUpdated = await applyOrderToCopurchase(client, tenantId, items);
-    await refreshCopurchaseMetricsForOrder(client, tenantId, items);
-
-    const { attributed, rejectedClaims } = await attributeExposures(
-      client,
-      tenantId,
-      order,
-      cartTokenHash,
-    );
-    if (attributed.length > 0) {
-      await client.query(
-        `insert into convert.events_rollup_daily
+        order,
+        cartTokenHash,
+      );
+      if (attributed.length > 0) {
+        await client.query(
+          `insert into convert.events_rollup_daily
            (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
             orders_count, attributed_revenue_cents)
          select $1, x.cohort_date::date, x.surface, x.slot, $6, x.experiment_key, x.variant_key, $7,
@@ -331,40 +356,54 @@ export async function consumeOrderCreated(
            orders_count = convert.events_rollup_daily.orders_count + excluded.orders_count,
            attributed_revenue_cents = convert.events_rollup_daily.attributed_revenue_cents + excluded.attributed_revenue_cents,
            updated_at = now()`,
-        [
-          tenantId,
-          attributed.map((a) => a.cohort_date),
-          attributed.map((a) => a.surface),
-          attributed.map((a) => a.slot),
-          attributed.map((a) => a.experiment_key),
-          EXPERIMENT_ROLLUP_BLOCK_KEY,
-          order.currencyCode,
-          order.subtotalCents,
-          attributed.map((a) => a.variant_key),
-        ],
+          [
+            tenantId,
+            attributed.map((a) => a.cohort_date),
+            attributed.map((a) => a.surface),
+            attributed.map((a) => a.slot),
+            attributed.map((a) => a.experiment_key),
+            EXPERIMENT_ROLLUP_BLOCK_KEY,
+            order.currencyCode,
+            order.subtotalCents,
+            attributed.map((a) => a.variant_key),
+          ],
+        );
+      }
+      const experimentDays = new Map(
+        attributed.map((a) => [`${a.cohort_date}\0${a.experiment_key}`, a] as const),
       );
-    }
-    const experimentDays = new Map(
-      attributed.map((a) => [`${a.cohort_date}\0${a.experiment_key}`, a] as const),
-    );
-    for (const exposure of experimentDays.values()) {
-      await refreshExperimentLift(client, tenantId, {
-        rollupDate: exposure.cohort_date,
-        experimentKey: exposure.experiment_key,
-        currencyCode: order.currencyCode,
-      });
-    }
+      for (const exposure of experimentDays.values()) {
+        await refreshExperimentLift(client, tenantId, {
+          rollupDate: exposure.cohort_date,
+          experimentKey: exposure.experiment_key,
+          currencyCode: order.currencyCode,
+        });
+      }
 
-    return {
-      status: "processed" as const,
-      edgesUpdated,
-      attributed,
-      rejectedClaims,
-    };
-  });
+      return {
+        status: "processed" as const,
+        edgesUpdated,
+        attributed,
+        rejectedClaims,
+        refresh,
+      };
+    },
+    ORDER_TRANSACTION_OPTIONS,
+  );
 
   if (outcome.status === "duplicate") {
     return outcome;
+  }
+
+  if (outcome.refresh.fullRefreshNeeded && deps.scheduleCopurchaseRefresh) {
+    try {
+      // Fire and forget: the receipt is committed, so a failing scheduler must not turn it into a retry.
+      void Promise.resolve(
+        deps.scheduleCopurchaseRefresh(tenantId, outcome.refresh.orderCount),
+      ).catch(() => {});
+    } catch {
+      // Dropped: the next threshold crossing or a rebuild refreshes the untouched edges.
+    }
   }
 
   // The receipt is committed: analytics is best effort and never turns a processed delivery into a retry.

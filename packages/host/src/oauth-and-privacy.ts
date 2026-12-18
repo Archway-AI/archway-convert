@@ -25,7 +25,7 @@ import {
 } from "@archwayai/host-kit";
 import type pg from "pg";
 import type { ConvertHostPort } from "./host-port.ts";
-import { createOrdersCreateTopicHandler } from "./orders-consumer.ts";
+import { backgroundCopurchaseRefresh, createOrdersCreateTopicHandler } from "./orders-consumer.ts";
 
 export const CONVERT_APP = "convert";
 
@@ -80,6 +80,7 @@ export const SHOP_REDACT_TABLES = [
   "copurchase_edges",
   "copurchase_product_counts",
   "copurchase_variant_counts",
+  "tenant_order_counters",
   "promo_placements",
   "blocks",
   "rulesets",
@@ -232,6 +233,7 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
         pool: deps.pool,
         hostPort: deps.hostPort,
         subjectHashKey: deps.subjectHashKey,
+        scheduleCopurchaseRefresh: backgroundCopurchaseRefresh(deps.pool),
         resolveTenantId: deps.resolveTenantId,
         requireActiveInstall: true,
       }),

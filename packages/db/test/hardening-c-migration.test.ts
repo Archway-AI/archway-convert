@@ -1,0 +1,155 @@
+import { copyFileSync, mkdtempSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
+import { createTestDb, type TestDb } from "./support/db.ts";
+
+async function tenant(db: { pool: pg.Pool }, shopId: string) {
+  return provisionTenant(db.pool, {
+    tenantKey: `shop:shopify:shopify:${shopId}`,
+    host: "shopify",
+    deployment: "shopify",
+    shopId,
+  });
+}
+
+describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => {
+  let db: TestDb;
+
+  beforeAll(async () => {
+    db = await createTestDb();
+  });
+
+  afterAll(async () => {
+    await db.drop();
+  });
+
+  it("protects tenant_order_counters with FORCE RLS, a strict policy and least-privilege grants", async () => {
+    const rls = await db.pool.query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      "select relrowsecurity, relforcerowsecurity from pg_class where oid = 'convert.tenant_order_counters'::regclass",
+    );
+    expect(rls.rows).toEqual([{ relrowsecurity: true, relforcerowsecurity: true }]);
+
+    const policy = await db.pool.query<{ qual: string; with_check: string }>(
+      "select qual, with_check from pg_policies where schemaname = 'convert' and tablename = 'tenant_order_counters'",
+    );
+    expect(policy.rows).toHaveLength(1);
+    expect(policy.rows[0]?.qual).toContain("current_tenant_id()");
+    expect(policy.rows[0]?.with_check).toContain("current_tenant_id()");
+
+    for (const [privilege, expected] of [
+      ["SELECT", true],
+      ["INSERT", true],
+      ["UPDATE", true],
+      ["DELETE", true],
+      ["TRUNCATE", false],
+      ["REFERENCES", false],
+      ["TRIGGER", false],
+    ] as const) {
+      const granted = await db.pool.query<{ ok: boolean }>(
+        "select has_table_privilege('convert_app', 'convert.tenant_order_counters', $1) as ok",
+        [privilege],
+      );
+      expect(granted.rows, privilege).toEqual([{ ok: expected }]);
+    }
+  });
+
+  it("isolates counters per tenant and refuses a cross-tenant write", async () => {
+    const a = await tenant(db, "8001");
+    const b = await tenant(db, "8002");
+    await withTenantTransaction(db.pool, a.tenantId, (client) =>
+      client.query(
+        "insert into convert.tenant_order_counters (tenant_id, order_count) values ($1, 7)",
+        [a.tenantId],
+      ),
+    );
+    const seenByB = await withTenantTransaction(db.pool, b.tenantId, (client) =>
+      client.query("select * from convert.tenant_order_counters"),
+    );
+    expect(seenByB.rows).toEqual([]);
+    await expect(
+      withTenantTransaction(db.pool, b.tenantId, (client) =>
+        client.query("insert into convert.tenant_order_counters (tenant_id) values ($1)", [
+          a.tenantId,
+        ]),
+      ),
+    ).rejects.toMatchObject({ code: "42501" });
+    await expect(
+      withTenantTransaction(db.pool, a.tenantId, (client) =>
+        client.query("update convert.tenant_order_counters set order_count = -1"),
+      ),
+    ).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("creates the partial and covering indexes", async () => {
+    const res = await db.pool.query<{ indexname: string; indexdef: string }>(
+      `select indexname, indexdef from pg_indexes where schemaname = 'convert'
+       and indexname in ('idx_convert_exposures_unconverted_cart_only', 'idx_experiment_exposures_tenant_exp_cover')
+       order by indexname`,
+    );
+    const byName = new Map(res.rows.map((row) => [row.indexname, row.indexdef]));
+    const cart = byName.get("idx_convert_exposures_unconverted_cart_only") ?? "";
+    expect(cart).toMatch(/\(tenant_id, cart_token_hash\) WHERE/);
+    expect(cart).toContain("WHERE ((converted_at IS NULL) AND (cart_token_hash IS NOT NULL))");
+    const cover = byName.get("idx_experiment_exposures_tenant_exp_cover") ?? "";
+    expect(cover).toContain("attributed_currency_code");
+    expect(cover).toContain("monetary_unit_verified");
+  });
+
+  it("backfills counters for existing tenants (including one with no orders) through the real runner", async () => {
+    const adminUrl = inject("pgAdminUrl");
+    const name = `t_upg_${Math.random().toString(16).slice(2, 10)}`;
+    const admin = new pg.Client({ connectionString: adminUrl });
+    await admin.connect();
+    await admin.query(`create database ${name}`);
+    await admin.end();
+    const url = new URL(adminUrl);
+    url.pathname = `/${name}`;
+    const pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+    const legacyDir = mkdtempSync(join(tmpdir(), "convert-mig-0007-"));
+    try {
+      const source = new URL("../migrations/", import.meta.url);
+      for (const file of readdirSync(source).filter((f) => f < "0008")) {
+        copyFileSync(new URL(file, source), join(legacyDir, file));
+      }
+      expect((await migrate(pool, legacyDir)).applied.at(-1)?.startsWith("0007")).toBe(true);
+
+      const busy = await tenant({ pool }, "8100");
+      const idle = await tenant({ pool }, "8101");
+      await withTenantTransaction(pool, busy.tenantId, (client) =>
+        client.query(
+          `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+           select $1, 'o' || g, '[]', 100, 'USD', now() from generate_series(1, 10000) g`,
+          [busy.tenantId],
+        ),
+      );
+
+      expect((await migrate(pool)).applied.map((n) => n.slice(0, 4))).toEqual(["0008"]);
+      const counters = await pool.query<{
+        tenant_id: string;
+        order_count: string;
+        next_copurchase_refresh_at_order: string;
+      }>(
+        "select tenant_id, order_count::text, next_copurchase_refresh_at_order::text from convert.tenant_order_counters",
+      );
+      const byTenant = new Map(counters.rows.map((row) => [row.tenant_id, row]));
+      // The test connects as superuser, so the backfill proves SET LOCAL row_security = off still saw every tenant.
+      expect(byTenant.get(busy.tenantId)).toMatchObject({
+        order_count: "10000",
+        next_copurchase_refresh_at_order: "10100",
+      });
+      expect(byTenant.get(idle.tenantId)).toMatchObject({
+        order_count: "0",
+        next_copurchase_refresh_at_order: "100",
+      });
+    } finally {
+      await pool.end();
+      const cleanup = new pg.Client({ connectionString: adminUrl });
+      await cleanup.connect();
+      await cleanup.query(`drop database if exists ${name} with (force)`);
+      await cleanup.end();
+    }
+  });
+});

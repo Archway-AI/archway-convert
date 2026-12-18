@@ -60,6 +60,7 @@ export type {
 } from "./types.ts";
 export {
   loadConvertKernelWasm,
+  getSharedConvertKernelWasm,
   evaluateCartTransformWasm,
   computeSampleSizeWasm,
   evaluateRulesetWasm,

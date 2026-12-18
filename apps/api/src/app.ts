@@ -4,7 +4,7 @@ import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import type pg from "pg";
 import { adminSession, type AdminSessionResolver } from "./admin-auth.ts";
-import { withSnapshotCache } from "./cache.ts";
+import { createActiveTenantCache, withSnapshotCache } from "./cache.ts";
 import type { Context } from "hono";
 import {
   clientRateLimitKey,
@@ -202,7 +202,9 @@ export function createApp(deps: ApiDeps): Hono {
       : { pool: deps.pool, snapshotCache: deps.snapshotCache },
   );
   const telemetry = deps.telemetry ?? new ConvertTelemetry();
-  const cachedDeps = { ...deps, snapshotCache, telemetry };
+  // Snapshot invalidations and tenant lifecycle events (below) clear this at once instead of waiting out its TTL.
+  const activeTenants = createActiveTenantCache({ snapshotCache });
+  const cachedDeps = { ...deps, snapshotCache, telemetry, activeTenants };
   app.use(
     "*",
     createTelemetryMiddleware(
@@ -307,7 +309,7 @@ export function createApp(deps: ApiDeps): Hono {
   const routeDeps: ApiDeps = { ...deps, telemetry, checkTenantRateLimit };
   const limitedCachedDeps = { ...cachedDeps, checkTenantRateLimit };
 
-  app.route("/", hostLifecycleRoutes(deps));
+  app.route("/", hostLifecycleRoutes(deps, activeTenants));
   app.use("/v1/checkout-blocks/commerce-render", limit, commerceSigned);
   app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(cachedDeps));
   app.use("/v1/checkout-blocks/render", limit, signed);
@@ -343,7 +345,7 @@ export function createApp(deps: ApiDeps): Hono {
       onError: (c) => c.json({ error: "payload_too_large" }, 413),
     }),
   );
-  app.route("/v1/webhooks", webhooksRoutes(deps));
+  app.route("/v1/webhooks", webhooksRoutes(deps, activeTenants));
 
   // Never echo internal errors: they can quote SQL, hosts, or connection strings.
   app.onError((_error, c) => c.json({ error: "internal_error" }, 500, offersNoStore(c.req.path)));

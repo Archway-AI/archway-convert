@@ -163,17 +163,19 @@ async function bootLocal() {
     await db.migrate(pool);
     const providerSecret = randomBytes(32).toString("hex");
     const subjectKey = randomBytes(32).toString("hex");
-    const tenant = await db.provisionTenant(pool, {
-      tenantKey: "shop:shopify:shopify:load-test",
-      host: "shopify",
-      deployment: "shopify",
-      shopId: "load-test",
-    });
     const profileFile = readdirSync(join(ROOT, "examples")).find((name) =>
       name.endsWith(".convert-profile.json"),
     );
     if (!profileFile) throw new Error("No example *.convert-profile.json found under examples/");
     const profile = JSON.parse(readFileSync(join(ROOT, "examples", profileFile), "utf8"));
+    // A tenant's shop id is bound at provisioning and the profile may not change it, so provision with the shop it names.
+    const shopId = String(profile.host?.shopId ?? "load-test");
+    const tenant = await db.provisionTenant(pool, {
+      tenantKey: `shop:shopify:shopify:${shopId}`,
+      host: "shopify",
+      deployment: "shopify",
+      shopId,
+    });
     await config.applyProfile(pool, tenant.tenantId, profile, {
       expectedVersion: 0,
       actor: "load-test",

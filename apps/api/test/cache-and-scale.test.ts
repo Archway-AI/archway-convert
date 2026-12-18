@@ -1,7 +1,11 @@
 import { applyProfile } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createTenantSnapshotCache, type WorkspaceSnapshot } from "../src/cache.ts";
+import {
+  activeWorkspace,
+  createTenantSnapshotCache,
+  type WorkspaceSnapshot,
+} from "../src/cache.ts";
 import { createApp } from "../src/app.ts";
 import { signPayload } from "../src/signature.ts";
 import {
@@ -31,7 +35,7 @@ describe("tenant snapshot cache", () => {
     now = 9;
     expect((await get("a")).hit).toBe(true);
     await get("c");
-    expect(cache.stats()).toEqual({ size: 2, hits: 1, misses: 3, evictions: 1 });
+    expect(cache.stats()).toMatchObject({ size: 2, hits: 1, misses: 3, evictions: 1 });
     expect((await get("a")).hit).toBe(true);
     expect((await get("b")).hit).toBe(false);
     now = 11;
@@ -55,17 +59,63 @@ describe("tenant snapshot cache", () => {
     expect(await cache.getOrLoad("a", 2, load)).toEqual({ value: 42, hit: false });
   });
 
-  it("purges all versions of only the selected tenant", async () => {
+  it("purges only the selected tenant and evicts superseded revisions once a newer one resolves", async () => {
     const cache = createTenantSnapshotCache<string>();
-    const get = (id: string, version: number) => cache.getOrLoad(id, version, async () => id);
+    const get = (id: string, version: string | number) =>
+      cache.getOrLoad(id, version, async () => id);
     await get("a", 1);
     await get("a", 2);
+    expect(cache.stats().size).toBe(1);
+    expect((await get("a", 1)).hit).toBe(false);
+    await get("a", 2);
     expect(await get("ab", 1)).toEqual({ hit: false, value: "ab" });
-    expect(cache.invalidateTenant("a")).toBe(2);
+    expect(cache.invalidateTenant("a")).toBe(1);
     expect(await get("ab", 1)).toEqual({ hit: true, value: "ab" });
     expect((await get("a", 2)).hit).toBe(false);
     cache.clear();
     expect(cache.stats().size).toBe(0);
+  });
+
+  it("coalesces concurrent loads of a new revision key and drops the old one", async () => {
+    const cache = createTenantSnapshotCache<string>();
+    await cache.getOrLoad("a", "1:10", async () => "old");
+    const load = vi.fn(async () => "new");
+    const results = await Promise.all(
+      Array.from({ length: 20 }, () => cache.getOrLoad("a", "1:11", load)),
+    );
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(results.filter((r) => !r.hit)).toHaveLength(1);
+    expect(cache.stats().size).toBe(1);
+    expect((await cache.getOrLoad("a", "1:11", load)).hit).toBe(true);
+  });
+
+  it("keeps resolved snapshots under maxBytes by evicting least recently used entries", async () => {
+    const cache = createTenantSnapshotCache<{ blob: string }>({ maxBytes: 2_500 });
+    const load = (n: string) => async () => ({ blob: n.repeat(1_000) });
+    await cache.getOrLoad("a", 1, load("a"));
+    await cache.getOrLoad("b", 1, load("b"));
+    expect((await cache.getOrLoad("a", 1, load("a"))).hit).toBe(true);
+    await cache.getOrLoad("c", 1, load("c"));
+    const stats = cache.stats();
+    expect(stats.bytes).toBeLessThanOrEqual(2_500);
+    expect(stats.size).toBe(2);
+    // "b" was least recently used.
+    expect((await cache.getOrLoad("b", 1, load("b"))).hit).toBe(false);
+    // A single snapshot over the cap is served but never retained.
+    const huge = await cache.getOrLoad("z", 1, async () => ({ blob: "z".repeat(10_000) }));
+    expect(huge.hit).toBe(false);
+    expect(cache.stats().bytes).toBeLessThanOrEqual(2_500);
+    expect((await cache.getOrLoad("z", 1, async () => ({ blob: "z" }))).hit).toBe(false);
+  });
+
+  it("prunes expired entries when a new snapshot is stored", async () => {
+    let now = 0;
+    const cache = createTenantSnapshotCache<string>({ ttlMs: 10, nowMs: () => now });
+    await cache.getOrLoad("a", 1, async () => "a");
+    await cache.getOrLoad("b", 1, async () => "b");
+    now = 50;
+    await cache.getOrLoad("c", 1, async () => "c");
+    expect(cache.stats().size).toBe(1);
   });
 
   it("does not let an invalidated pending load overwrite a replacement", async () => {
@@ -83,6 +133,173 @@ describe("tenant snapshot cache", () => {
       hit: true,
       value: "new",
     });
+  });
+
+  it("keeps valid entries and exact byte accounting when an oversized snapshot resolves", async () => {
+    const cache = createTenantSnapshotCache<{ blob: string }>({ maxBytes: 600 });
+    await cache.getOrLoad("a", 1, async () => ({ blob: "a".repeat(100) }));
+    await cache.getOrLoad("b", 1, async () => ({ blob: "b".repeat(100) }));
+    const valid = cache.stats().bytes;
+    expect(valid).toBeGreaterThan(0);
+    const huge = await cache.getOrLoad("c", 1, async () => ({ blob: "c".repeat(2_000) }));
+    expect(huge.hit).toBe(false);
+    expect(cache.stats()).toMatchObject({ size: 2, bytes: valid, evictions: 0 });
+    expect((await cache.getOrLoad("a", 1, async () => ({ blob: "x" }))).hit).toBe(true);
+    expect((await cache.getOrLoad("b", 1, async () => ({ blob: "x" }))).hit).toBe(true);
+  });
+
+  it("never evicts a resolved snapshot to make room for an oversized load", async () => {
+    const cache = createTenantSnapshotCache<{ blob: string }>({ maxEntries: 1, maxBytes: 600 });
+    await cache.getOrLoad("a", 1, async () => ({ blob: "a".repeat(5) }));
+    expect(cache.stats()).toMatchObject({ size: 1 });
+    const huge = await cache.getOrLoad("b", 1, async () => ({ blob: "b".repeat(2_000) }));
+    expect(huge.hit).toBe(false);
+    expect(cache.stats()).toMatchObject({ size: 1, evictions: 0 });
+    expect((await cache.getOrLoad("a", 1, async () => ({ blob: "x" }))).hit).toBe(true);
+    expect(cache.stats().evictions).toBe(0);
+  });
+
+  it("does not let a delayed older revision displace a newer cached one", async () => {
+    const cache = createTenantSnapshotCache<string>();
+    // Revision 9 "saw" its tenant row, then paused before getOrLoad.
+    const epoch9 = cache.epoch("a");
+    await cache.getOrLoad("a", "1:10", async () => "r10", {
+      revisionTuple: [1n, 10n],
+      epoch: cache.epoch("a"),
+    });
+    const late = await cache.getOrLoad("a", "1:9", async () => "r9", {
+      revisionTuple: [1n, 9n],
+      epoch: epoch9,
+    });
+    expect(late).toEqual({ hit: false, value: "r9" });
+    expect(cache.stats()).toMatchObject({ size: 1, evictions: 0 });
+    expect(await cache.getOrLoad("a", "1:10", async () => "x")).toEqual({
+      hit: true,
+      value: "r10",
+    });
+  });
+
+  it("does not repopulate from a lookup that raced an invalidation", async () => {
+    const cache = createTenantSnapshotCache<string>();
+    const startEpoch = cache.epoch("a");
+    cache.invalidateTenant("a");
+    expect(cache.epoch("a")).not.toBe(startEpoch);
+    await cache.getOrLoad("a", "1:5", async () => "stale", {
+      revisionTuple: [1n, 5n],
+      epoch: startEpoch,
+    });
+    expect(cache.stats().size).toBe(0);
+    const clearEpoch = cache.epoch("b");
+    cache.clear();
+    await cache.getOrLoad("b", 1, async () => "stale", { epoch: clearEpoch });
+    expect(cache.stats().size).toBe(0);
+  });
+
+  describe("activeWorkspace revision race", () => {
+    const fakeClient = (revision: number, gate?: Promise<void>) => {
+      const rows = { blocks: [], rulesets: [], experiments: [], surveys: [], promos: [] };
+      return {
+        query: async (sql: string) => {
+          if (sql.includes("snapshot_revision from convert.tenants")) {
+            const row = {
+              status: "active",
+              config_version: 1,
+              snapshot_revision: String(revision),
+            };
+            await gate;
+            return { rows: [row] };
+          }
+          return { rows: [rows] };
+        },
+      } as never;
+    };
+
+    it("keeps revision 10 cached when a lookup that saw revision 9 resumes late", async () => {
+      const cache = createTenantSnapshotCache<WorkspaceSnapshot>();
+      let resume!: () => void;
+      const gate = new Promise<void>((resolve) => (resume = resolve));
+      const slow = activeWorkspace(fakeClient(9, gate), "t1", cache);
+      const fresh = await activeWorkspace(fakeClient(10), "t1", cache);
+      expect(fresh?.revision).toBe("10");
+      resume();
+      expect((await slow)?.revision).toBe("9");
+      expect(cache.stats()).toMatchObject({ size: 1, evictions: 0 });
+      expect((await cache.getOrLoad("t1", "1:10", async () => fresh!)).hit).toBe(true);
+    });
+
+    it("does not repopulate from a lookup delayed across invalidateTenant", async () => {
+      const cache = createTenantSnapshotCache<WorkspaceSnapshot>();
+      let resume!: () => void;
+      const gate = new Promise<void>((resolve) => (resume = resolve));
+      const slow = activeWorkspace(fakeClient(9, gate), "t1", cache);
+      cache.invalidateTenant("t1");
+      resume();
+      await slow;
+      expect(cache.stats().size).toBe(0);
+    });
+  });
+
+  it("never goes negative on bytes with ttlMs 0 and an oversized entry", async () => {
+    const cache = createTenantSnapshotCache<{ blob: string }>({ maxBytes: 150, ttlMs: 0 });
+    await cache.getOrLoad("a", 1, async () => ({ blob: "a".repeat(1_000) }));
+    await cache.getOrLoad("b", 1, async () => ({ blob: "b" }));
+    expect(cache.stats()).toMatchObject({ size: 0, bytes: 0 });
+  });
+
+  it("sizes snapshots by UTF-8 bytes", async () => {
+    const cache = createTenantSnapshotCache<{ t: string }>({ maxBytes: 205 });
+    await cache.getOrLoad("a", 1, async () => ({ t: "界".repeat(100) }));
+    // 300 payload bytes alone exceed 205, though the string has only 100 UTF-16 units.
+    expect(cache.stats()).toMatchObject({ size: 0, bytes: 0 });
+    const roomy = createTenantSnapshotCache<{ t: string }>({ maxBytes: 10_000 });
+    await roomy.getOrLoad("a", 1, async () => ({ t: "界".repeat(100) }));
+    expect(roomy.stats().bytes).toBeGreaterThan(300);
+  });
+
+  it("does not let an older pending revision evict a newer resolved one", async () => {
+    const cache = createTenantSnapshotCache<string>();
+    let finishOld!: (value: string) => void;
+    const old = cache.getOrLoad(
+      "a",
+      "1:9",
+      () => new Promise<string>((resolve) => (finishOld = resolve)),
+    );
+    expect(await cache.getOrLoad("a", "1:10", async () => "new")).toEqual({
+      hit: false,
+      value: "new",
+    });
+    finishOld("old");
+    expect(await old).toEqual({ hit: false, value: "old" });
+    const third = vi.fn(async () => "third");
+    expect(await cache.getOrLoad("a", "1:10", third)).toEqual({ hit: true, value: "new" });
+    expect(third).not.toHaveBeenCalled();
+    expect(cache.stats().size).toBe(1);
+  });
+
+  it("does not store a load that was in flight when its tenant was invalidated or the cache cleared", async () => {
+    const cache = createTenantSnapshotCache<string>();
+    let finish!: (value: string) => void;
+    const inFlight = cache.getOrLoad(
+      "a",
+      1,
+      () => new Promise<string>((resolve) => (finish = resolve)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    cache.invalidateTenant("a");
+    finish("stale");
+    await inFlight;
+    expect(cache.stats().size).toBe(0);
+    let finish2!: (value: string) => void;
+    const second = cache.getOrLoad(
+      "b",
+      1,
+      () => new Promise<string>((resolve) => (finish2 = resolve)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    cache.clear();
+    finish2("stale");
+    await second;
+    expect(cache.stats()).toMatchObject({ size: 0, bytes: 0 });
   });
 });
 
@@ -263,6 +480,66 @@ describe("PG18 storefront workspace snapshots", () => {
     });
     expect((await request(h, tenant, "checkout-blocks/commerce-render", 3)).status).toBe(204);
     expect(snapshotCache.stats()).toMatchObject({ hits: hits + 4, misses: misses + 1 });
+  });
+
+  it("single-flights 20 concurrent requests after a snapshot_revision bump without a config_version change", async () => {
+    const tenant = await h.provisionTenant("revision-bump", false);
+    await applyProfile(h.db.pool, tenant, profile("bump"), { expectedVersion: 0, actor: "test" });
+    const cache = createTenantSnapshotCache<WorkspaceSnapshot>();
+    let snapshotLoads = 0;
+    const countingPool = {
+      connect: async () => {
+        const client = await h.db.pool.connect();
+        const query = client.query.bind(client) as (...args: unknown[]) => unknown;
+        const release = client.release.bind(client);
+        (client as { query: unknown }).query = (...args: unknown[]) => {
+          const text = typeof args[0] === "string" ? args[0] : "";
+          if (text.includes("json_agg(config_json")) snapshotLoads++;
+          return query(...args);
+        };
+        (client as { release: unknown }).release = (destroy?: boolean) => {
+          (client as { query: unknown }).query = query;
+          (client as { release: unknown }).release = release;
+          release(destroy);
+        };
+        return client;
+      },
+    } as unknown as typeof h.db.pool;
+    const read = () =>
+      withTenantTransaction(
+        countingPool,
+        tenant,
+        (client) => activeWorkspace(client, tenant, cache),
+        { readOnly: true, isolationLevel: "repeatable read" },
+      );
+
+    const first = await read();
+    expect(snapshotLoads).toBe(1);
+    const before = await h.db.pool.query<{ config_version: number; snapshot_revision: string }>(
+      "select config_version, snapshot_revision from convert.tenants where tenant_id = $1",
+      [tenant],
+    );
+    await h.db.pool.query(
+      "update convert.tenants set snapshot_revision = snapshot_revision + 1 where tenant_id = $1",
+      [tenant],
+    );
+    const after = await h.db.pool.query<{ config_version: number; snapshot_revision: string }>(
+      "select config_version, snapshot_revision from convert.tenants where tenant_id = $1",
+      [tenant],
+    );
+    expect(after.rows[0]?.config_version).toBe(before.rows[0]?.config_version);
+    expect(after.rows[0]?.snapshot_revision).not.toBe(before.rows[0]?.snapshot_revision);
+
+    const results = await Promise.all(Array.from({ length: 20 }, read));
+    expect(snapshotLoads).toBe(2);
+    expect(new Set(results.map((r) => r?.revision))).toEqual(
+      new Set([after.rows[0]?.snapshot_revision]),
+    );
+    expect(results[0]?.revision).not.toBe(first?.revision);
+    expect(cache.stats().size).toBe(1);
+
+    expect((await read())?.revision).toBe(after.rows[0]?.snapshot_revision);
+    expect(snapshotLoads).toBe(2);
   });
 
   it("reads new co-purchase edges on a hit and honors direct definition changes", async () => {

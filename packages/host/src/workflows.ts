@@ -13,6 +13,9 @@ import { rebuildCopurchaseMatrix } from "./copurchase.ts";
 import type { ConvertHostPort, MetafieldWriteOutcome } from "./host-port.ts";
 import { refreshExperimentLift } from "./lift.ts";
 
+const SURVEY_EXPORT_PAGE_SIZE = 5_000;
+const SURVEY_EXPORT_MAX_ROWS = 100_000;
+
 export const CONVERT_WORKFLOW_NAMES = {
   rebuildCopurchaseMatrix: "rebuild_copurchase_matrix",
   rollupExperimentLiftDaily: "rollup_experiment_lift_daily",
@@ -468,35 +471,60 @@ export function registerConvertWorkflows(
           deps.pool,
           tenantId,
           async (client) => {
-            const res = await client.query<{
-              order_id: string;
-              selected_option_key: string;
-              other_text: string | null;
-              selected_option_keys: string[];
-              nps_score: number | null;
-              date_answer: Date | string | null;
-              submitted_at: Date;
-            }>(
-              `select order_id, selected_option_key, other_text, selected_option_keys, nps_score,
-                      date_answer::text as date_answer, submitted_at
-               from convert.survey_responses
-               where tenant_id = $1 and survey_key = $2
-               order by submitted_at asc, order_id asc`,
-              [tenantId, surveyKey],
-            );
-            return res.rows.map((row): SurveyExportRow => ({
-              orderId: row.order_id,
-              surveyKey,
-              selectedOptionKey: row.selected_option_key,
-              otherText: row.other_text,
-              selectedOptionKeys: row.selected_option_keys,
-              npsScore: row.nps_score,
-              dateAnswer:
-                row.date_answer instanceof Date
-                  ? row.date_answer.toISOString().slice(0, 10)
-                  : row.date_answer,
-              submittedAt: row.submitted_at.toISOString(),
-            }));
+            const out: SurveyExportRow[] = [];
+            let cursor: { at: string; orderId: string } | null = null;
+            // Keyset pages inside one repeatable-read snapshot: bounded work_mem per query, one consistent view.
+            for (;;) {
+              const res: pg.QueryResult<{
+                order_id: string;
+                selected_option_key: string;
+                other_text: string | null;
+                selected_option_keys: string[];
+                nps_score: number | null;
+                date_answer: Date | string | null;
+                submitted_at: Date;
+                cursor_at: string;
+              }> = await client.query(
+                `select order_id, selected_option_key, other_text, selected_option_keys, nps_score,
+                        date_answer::text as date_answer, submitted_at, submitted_at::text as cursor_at
+                 from convert.survey_responses
+                 where tenant_id = $1 and survey_key = $2
+                   and ($3::timestamptz is null or (submitted_at, order_id) > ($3::timestamptz, $4::text))
+                 order by submitted_at asc, order_id asc
+                 limit $5`,
+                [
+                  tenantId,
+                  surveyKey,
+                  cursor?.at ?? null,
+                  cursor?.orderId ?? null,
+                  SURVEY_EXPORT_PAGE_SIZE,
+                ],
+              );
+              for (const row of res.rows) {
+                out.push({
+                  orderId: row.order_id,
+                  surveyKey,
+                  selectedOptionKey: row.selected_option_key,
+                  otherText: row.other_text,
+                  selectedOptionKeys: row.selected_option_keys,
+                  npsScore: row.nps_score,
+                  dateAnswer:
+                    row.date_answer instanceof Date
+                      ? row.date_answer.toISOString().slice(0, 10)
+                      : row.date_answer,
+                  submittedAt: row.submitted_at.toISOString(),
+                });
+              }
+              if (out.length > SURVEY_EXPORT_MAX_ROWS) {
+                // Refuse rather than hand the sink a silently partial export.
+                throw new Error(
+                  `Survey export exceeds ${SURVEY_EXPORT_MAX_ROWS} rows; narrow the export`,
+                );
+              }
+              const last = res.rows.at(-1);
+              if (res.rows.length < SURVEY_EXPORT_PAGE_SIZE || !last) return out;
+              cursor = { at: last.cursor_at, orderId: last.order_id };
+            }
           },
           { readOnly: true, isolationLevel: "repeatable read" },
         );

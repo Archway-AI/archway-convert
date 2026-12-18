@@ -61,8 +61,9 @@ const FAIL_OPEN_COMPONENTS: readonly FailOpenComponent[] = [
   "event_sink",
   "wasm_kernel",
 ];
+const FAIL_OPEN_COMPONENT_SET: ReadonlySet<string> = new Set(FAIL_OPEN_COMPONENTS);
 function isFailOpenComponent(value: string): value is FailOpenComponent {
-  return FAIL_OPEN_COMPONENTS.some((component) => component === value);
+  return FAIL_OPEN_COMPONENT_SET.has(value);
 }
 const ID_SEGMENT_RE = /^(?:[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,}|\d+)$/i;
 const ROUTE_RE = /^[A-Za-z0-9/_:*.-]+$/;
@@ -188,7 +189,7 @@ export class ConvertTelemetry {
   }
 
   recordFailOpen(input: { component: FailOpenComponent; reason: string }): void {
-    const component = FAIL_OPEN_COMPONENTS.includes(input.component) ? input.component : null;
+    const component = FAIL_OPEN_COMPONENT_SET.has(input.component) ? input.component : null;
     if (component === null) return;
     let reason = boundedToken(input.reason);
     if (!this.#failOpen.has(`${component}|${reason}`)) {
