@@ -74,7 +74,7 @@ export type StorefrontPromo =
       readonly config: StorefrontPromoOverlayConfig;
     };
 
-interface ExperimentRow {
+export interface PromoExperimentRow {
   readonly key: string;
   readonly status: ProfileExperiment["status"];
   readonly variants_json: ProfileExperiment["variants"];
@@ -83,7 +83,7 @@ interface ExperimentRow {
 
 function resolvePromoExperiment(
   experimentKey: string | undefined,
-  experiments: ReadonlyMap<string, ExperimentRow>,
+  experiments: ReadonlyMap<string, PromoExperimentRow>,
   tenantId: string,
   subjectToken: string | undefined,
   tenantSecret: string,
@@ -130,7 +130,7 @@ export function projectPromoPlacement(
     readonly tenantId: string;
     readonly subjectToken?: string | undefined;
     readonly tenantSecret: string;
-    readonly experiments: ReadonlyMap<string, ExperimentRow>;
+    readonly experiments: ReadonlyMap<string, PromoExperimentRow>;
   },
 ): StorefrontPromo | null {
   const parsed = PromoPlacementSchema.safeParse(raw);
@@ -240,7 +240,7 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
         if (!tenant.rowCount) return null;
 
         const { rows } = await client.query<
-          ExperimentRow & {
+          PromoExperimentRow & {
             promo: WorkspaceSnapshot["promos"][number];
             experiment_id: string;
             surface: string;

@@ -4,6 +4,7 @@ import type pg from "pg";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import { canonicalizeProfile, computeProfileDigest } from "./canonical.ts";
 import { planProfileDiff, type ProfileDiffPlan } from "./diff.ts";
+import { configRevision, toConvertConfigV1 } from "./envelope-v1.ts";
 import {
   parseConvertProfile,
   PromoPlacementSchema,
@@ -867,6 +868,8 @@ async function commitProfile(
 }
 
 export interface PromoteExperimentWinnerOptions extends Preconditions, ServiceTxOptions {
+  /** The `archway.convert.config.v1` revision (`cfg_<16 hex>`), verified under the tenant row lock. */
+  readonly expectedRevision?: string | undefined;
   readonly actor: string;
   readonly experimentKey: string;
   readonly winnerVariantKey: string;
@@ -931,6 +934,8 @@ export class PromotionGuardrailError extends Error {
   }
 }
 
+const EXPECTED_REVISION_RE = /^cfg_[0-9a-f]{16}$/;
+
 /** The single promotion path for the CLI, MCP and HTTP API. */
 export async function promoteExperimentWinner(
   pool: pg.Pool,
@@ -942,10 +947,19 @@ export async function promoteExperimentWinner(
   const force = options.force ?? false;
   if (
     !options.allowUncheckedPrecondition &&
+    options.expectedRevision === undefined &&
     options.expectedVersion === undefined &&
     options.expectedDigest === undefined
   ) {
-    throw new ConfigValidationError(["Promotion requires expectedVersion or expectedDigest"]);
+    throw new ConfigValidationError([
+      "Promotion requires expectedRevision, expectedVersion or expectedDigest",
+    ]);
+  }
+  if (
+    options.expectedRevision !== undefined &&
+    !EXPECTED_REVISION_RE.test(options.expectedRevision)
+  ) {
+    throw new ConfigValidationError(["expectedRevision must be cfg_<16 lowercase hex>"]);
   }
   const kernel = await getSharedConvertKernelWasm();
   return withTenantTransaction(
@@ -954,6 +968,19 @@ export async function promoteExperimentWinner(
     async (client) => {
       const { tenant, profile, digest } = await readCurrentStateInTx(client, tenantId, true);
       checkPreconditions(tenant, digest, options);
+      if (options.expectedRevision !== undefined) {
+        // The live revision covers the locked profile and host binding, so any drift since export is caught here.
+        const currentRevision = configRevision(toConvertConfigV1(profile));
+        if (currentRevision !== options.expectedRevision) {
+          throw new ConfigConflictError({
+            message: `Optimistic concurrency conflict: expected revision ${options.expectedRevision}, found ${currentRevision}`,
+            expectedVersion: options.expectedVersion,
+            actualVersion: tenant.config_version,
+            expectedDigest: options.expectedDigest,
+            actualDigest: digest,
+          });
+        }
+      }
       const experiment = profile.experiments.find((e) => e.key === experimentKey);
       if (!experiment) throw new ExperimentNotFoundError();
       const result = { tenantId: tenant.tenant_id, experimentKey, winnerVariantKey };

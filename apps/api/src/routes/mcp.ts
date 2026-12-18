@@ -1,0 +1,483 @@
+// Remote MCP over Streamable HTTP (JSON responses, protocol 2025-06-18). One POST carries one JSON-RPC message;
+// notifications get 202. Every tenant-scoped tool call is authorized against the admin principal before any read.
+import {
+  applyConfigV1,
+  ConfigV1Error,
+  CONVERT_CONFIG_SCHEMA_RESOURCE_URI,
+  CONVERT_MCP_SERVER_NAME,
+  CONVERT_MCP_SERVER_VERSION,
+  CONVERT_MCP_TOOLS,
+  diffConfigV1,
+  exportConfigV1,
+  generateConvertConfigV1JsonSchema,
+  MCP_PROTOCOL_VERSION,
+  parseJsonRpcRequest,
+  scanForSecretsOrPii,
+  validateConvertConfigV1,
+  type ConvertMcpToolName,
+  type JsonRpcId,
+} from "@archwayai/convert-config";
+import { withTenantTransaction } from "@archwayai/convert-db";
+import { createConvertMcpServer, ToolError, type ToolName } from "@archwayai/convert-mcp";
+import { getSharedConvertKernelWasm } from "@archwayai/convert-rules-engine";
+import { Hono } from "hono";
+import type pg from "pg";
+import { z } from "zod";
+import { canAdminTenant, type AdminEnv, type AdminPrincipal } from "../admin-auth.ts";
+import { KeySchema, TenantIdSchema } from "../contract.ts";
+import {
+  getAnalyticsOverview,
+  getCopurchaseOpportunities,
+  getSurveysSummary,
+} from "../growth-reads.ts";
+import { parseJsonBody } from "../json.ts";
+import {
+  FunctionSyncError,
+  invalidateTenant,
+  reconcileHook,
+  type ConfigRouteOptions,
+} from "./config.ts";
+import {
+  traceOffer,
+  TraceOfferBodySchema,
+  tracePromo,
+  TracePromoBodySchema,
+  type DebugDeps,
+} from "./debug.ts";
+
+export type McpRouteDeps = DebugDeps & ConfigRouteOptions;
+
+const SUPPORTED_PROTOCOL_VERSIONS = new Set([MCP_PROTOCOL_VERSION, "2025-03-26"]);
+const TOOL_NAMES = new Set<string>(CONVERT_MCP_TOOLS.map((tool) => tool.name));
+const ANALYTICS_TX = {
+  readOnly: true,
+  isolationLevel: "repeatable read",
+  statementTimeoutMs: 5_000,
+} as const;
+
+/** JSON-RPC error codes: -32003 is the server-defined "forbidden" code shared with `@archwayai/convert-mcp`. */
+class RpcError extends Error {
+  readonly code: number;
+  readonly data: Record<string, unknown> | undefined;
+  constructor(code: number, message: string, data?: Record<string, unknown>) {
+    super(message);
+    this.code = code;
+    this.data = data;
+  }
+}
+
+/** A tool-level refusal reported as `isError: true` so the model can read and correct it. */
+class ToolRefusal extends Error {
+  readonly body: Record<string, unknown>;
+  constructor(body: Record<string, unknown>) {
+    super(String(body["error"]));
+    this.body = body;
+  }
+}
+
+const toolResult = (value: unknown, isError: boolean) => ({
+  content: [{ type: "text", text: JSON.stringify(value) }],
+  structuredContent: value,
+  isError,
+});
+
+const camel = (key: string) => key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+const camelKeys = (args: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(args).map(([key, value]) => [camel(key), value]));
+
+function parseArgs<S extends z.ZodType>(schema: S, args: unknown): z.output<S> {
+  const parsed = schema.safeParse(args);
+  if (!parsed.success) {
+    throw new ToolRefusal({
+      error: "invalid_arguments",
+      issues: parsed.error.issues.map((i) => `${i.path.join(".") || "$"}: ${i.message}`),
+    });
+  }
+  return parsed.data;
+}
+
+const JsonObject = z.record(z.string(), z.unknown());
+const ConfigArgs = {
+  convert_config_export: z.strictObject({ tenant_id: TenantIdSchema }),
+  convert_config_validate: z.strictObject({
+    config: z.unknown(),
+    overlay: JsonObject.optional(),
+    partial: z.boolean().optional(),
+  }),
+  convert_config_diff: z.strictObject({
+    tenant_id: TenantIdSchema,
+    config: z.unknown(),
+    overlay: JsonObject.optional(),
+    prune: z.boolean().optional(),
+  }),
+  convert_config_apply: z.strictObject({
+    tenant_id: TenantIdSchema,
+    config: z.unknown(),
+    overlay: JsonObject.optional(),
+    prune: z.boolean().optional(),
+    dry_run: z.boolean().optional(),
+    confirm: z.boolean().optional(),
+    expected_revision: z.string().max(256).optional(),
+    plan_hash: z.string().max(256).optional(),
+    idempotency_key: z.string().max(256).optional(),
+  }),
+} as const;
+const Window = z.strictObject({
+  tenantId: TenantIdSchema,
+  days: z.int().min(1).max(365).default(30),
+});
+const Copurchase = z.strictObject({
+  tenantId: TenantIdSchema,
+  sourceProductId: z.string().min(1).max(256).optional(),
+  minConfidence: z.number().min(0).max(1).optional(),
+  minSupport: z.number().min(0).max(1).optional(),
+  limit: z.int().min(1).max(100).optional(),
+});
+const PromoteWinner = z
+  .strictObject({
+    tenantId: TenantIdSchema,
+    experimentKey: KeySchema,
+    winnerVariantKey: KeySchema,
+    confirm: z.boolean(),
+    expectedRevision: z
+      .string()
+      .regex(/^cfg_[0-9a-f]{16}$/)
+      .optional(),
+    expectedVersion: z.int().min(0).optional(),
+    expectedDigest: z.string().min(1).optional(),
+  })
+  .refine((a) => a.expectedRevision === undefined || a.expectedVersion === undefined, {
+    message: "give expected_revision or expected_version, not both",
+  });
+
+/** Growth tools that delegate to `@archwayai/convert-mcp`, the existing source of truth for drafts and promotion. */
+const DELEGATED: Partial<Record<ConvertMcpToolName, ToolName>> = {
+  convert_experiment_sample_size: "convert_sample_size",
+  convert_experiment_promote_plan: "convert_promote_winner_plan",
+  convert_draft_bundle: "convert_draft_bundle",
+  convert_draft_experiment: "convert_draft_experiment",
+};
+
+function delegatedError(error: unknown): never {
+  if (error instanceof ToolError) {
+    throw new ToolRefusal({ error: "tool_error", message: error.message, ...error.data });
+  }
+  throw error;
+}
+
+function configError(error: unknown): never {
+  if (error instanceof ConfigV1Error) {
+    throw new ToolRefusal({
+      error: error.code.toLowerCase(),
+      message: error.message,
+      ...error.details,
+    });
+  }
+  if (error instanceof FunctionSyncError) {
+    throw new ToolRefusal({ error: "function_sync_failed", applied: false });
+  }
+  throw error;
+}
+
+function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincipal) {
+  const delegate = (tenantId: string) =>
+    createConvertMcpServer({ pool, actor: admin.actor, allowedTenantIds: [tenantId] });
+
+  async function configTool(name: keyof typeof ConfigArgs, raw: unknown): Promise<unknown> {
+    switch (name) {
+      case "convert_config_export": {
+        const args = parseArgs(ConfigArgs[name], raw);
+        return exportConfigV1(pool, args.tenant_id).catch(configError);
+      }
+      case "convert_config_validate": {
+        const args = parseArgs(ConfigArgs[name], raw);
+        return validateConvertConfigV1(args.config, {
+          overlay: args.overlay ?? null,
+          partial: args.partial === true,
+        });
+      }
+      case "convert_config_diff": {
+        const args = parseArgs(ConfigArgs[name], raw);
+        return diffConfigV1(pool, args.tenant_id, args.config, {
+          overlay: args.overlay ?? null,
+          prune: args.prune === true,
+        }).catch(configError);
+      }
+      case "convert_config_apply": {
+        const args = parseArgs(ConfigArgs[name], raw);
+        const dryRun = args.dry_run ?? true;
+        if (
+          !dryRun &&
+          (args.confirm !== true ||
+            !args.expected_revision ||
+            !args.plan_hash ||
+            !args.idempotency_key)
+        ) {
+          throw new ToolRefusal({
+            error: "confirmation_required",
+            message:
+              "a live apply needs dry_run: false, confirm: true, expected_revision, plan_hash and idempotency_key",
+          });
+        }
+        // The same governed path as `POST /v1/config/apply`, including host function reconciliation.
+        const hook = reconcileHook(deps.reconcileFunctions);
+        const receipt = await applyConfigV1(pool, args.tenant_id, args.config, {
+          actor: admin.actor,
+          dryRun,
+          prune: args.prune === true,
+          overlay: args.overlay ?? null,
+          expectedRevision: args.expected_revision,
+          planHash: args.plan_hash,
+          idempotencyKey: args.idempotency_key,
+          beforeCommit: hook.beforeCommit,
+        }).catch(configError);
+        if (!receipt.dry_run && receipt.applied && !receipt.idempotent_replay) {
+          invalidateTenant(deps.snapshotCache, args.tenant_id);
+        }
+        return deps.reconcileFunctions && !receipt.idempotent_replay
+          ? { ...receipt, functionSync: hook.functionSync() }
+          : receipt;
+      }
+    }
+  }
+
+  async function promoteWinner(raw: Record<string, unknown>): Promise<unknown> {
+    const args = parseArgs(PromoteWinner, camelKeys(raw));
+    if (args.confirm !== true) {
+      throw new ToolRefusal({
+        error: "confirmation_required",
+        message: "promoting a winner needs confirm: true",
+      });
+    }
+    const { expectedRevision, expectedVersion, expectedDigest } = args;
+    const precondition =
+      expectedRevision !== undefined
+        ? { expectedRevision, expectedVersion, expectedDigest }
+        : expectedVersion !== undefined
+          ? { expectedVersion, expectedDigest }
+          : expectedDigest !== undefined
+            ? { expectedDigest }
+            : undefined;
+    if (precondition === undefined) {
+      throw new ToolRefusal({
+        error: "precondition_required",
+        message: "give expected_revision, expected_version or expected_digest",
+      });
+    }
+    // Every precondition, including the config.v1 revision, is checked inside the locked promotion transaction.
+    const result = await delegate(args.tenantId)
+      .callTool("convert_promote_winner", {
+        tenantId: args.tenantId,
+        experimentKey: args.experimentKey,
+        winnerVariantKey: args.winnerVariantKey,
+        ...precondition,
+      })
+      .catch(delegatedError);
+    if (result.noOp) throw new ToolRefusal({ error: "inactive_experiment" });
+    invalidateTenant(deps.snapshotCache, args.tenantId);
+    return {
+      experimentKey: args.experimentKey,
+      winnerVariantKey: args.winnerVariantKey,
+      status: "concluded",
+      version: result.version,
+      digest: result.digest,
+    };
+  }
+
+  async function growthTool(name: ConvertMcpToolName, raw: Record<string, unknown>) {
+    const args = camelKeys(raw);
+    const delegated = DELEGATED[name];
+    if (delegated !== undefined) {
+      const tenantId = String(args["tenantId"]);
+      return delegate(tenantId)
+        .callTool(delegated, args as never)
+        .catch(delegatedError);
+    }
+    switch (name) {
+      case "convert_trace_offer": {
+        const outcome = await traceOffer(deps, parseArgs(TraceOfferBodySchema, args));
+        if (outcome.status !== 200) throw new ToolRefusal(outcome.body);
+        return outcome.body;
+      }
+      case "convert_trace_promo": {
+        const outcome = await tracePromo(deps, parseArgs(TracePromoBodySchema, args));
+        if (outcome.status !== 200) throw new ToolRefusal(outcome.body);
+        return outcome.body;
+      }
+      case "convert_analytics_overview": {
+        const query = parseArgs(Window, args);
+        const kernel = await getSharedConvertKernelWasm();
+        return withTenantTransaction(
+          pool,
+          query.tenantId,
+          (client) => getAnalyticsOverview(client, kernel, query),
+          ANALYTICS_TX,
+        );
+      }
+      case "convert_surveys_summary": {
+        const query = parseArgs(Window, args);
+        return withTenantTransaction(
+          pool,
+          query.tenantId,
+          (client) => getSurveysSummary(client, query),
+          ANALYTICS_TX,
+        );
+      }
+      case "convert_copurchase_opportunities": {
+        const query = parseArgs(Copurchase, args);
+        return withTenantTransaction(
+          pool,
+          query.tenantId,
+          (client) => getCopurchaseOpportunities(client, query),
+          ANALYTICS_TX,
+        );
+      }
+      case "convert_experiment_promote_winner":
+        return promoteWinner(raw);
+      default:
+        throw new RpcError(-32602, "unknown tool");
+    }
+  }
+
+  return async function callTool(name: string, rawArgs: unknown) {
+    if (!TOOL_NAMES.has(name)) throw new RpcError(-32602, "unknown tool");
+    const args = rawArgs ?? {};
+    if (args === null || typeof args !== "object" || Array.isArray(args)) {
+      throw new RpcError(-32602, "tool arguments must be an object");
+    }
+    const record = args as Record<string, unknown>;
+    if (name !== "convert_config_validate") {
+      // Authorize before validating anything else, and answer an unknown tenant exactly like a foreign one.
+      const tenant = TenantIdSchema.safeParse(record["tenant_id"]);
+      if (!tenant.success) {
+        return toolResult(
+          { error: "invalid_arguments", issues: ["tenant_id: invalid uuid"] },
+          true,
+        );
+      }
+      if (!canAdminTenant(admin, tenant.data)) {
+        throw new RpcError(-32003, "forbidden_tenant", { error: "forbidden_tenant" });
+      }
+    }
+    const isConfigTool = Object.hasOwn(ConfigArgs, name);
+    // Config documents are scanned by their own validators; everything else is refused up front.
+    // `subject_token` is an opaque bucketing input by design, so only its value is scanned, not its key name.
+    const { subject_token: subjectToken, ...scanned } = record;
+    if (
+      !isConfigTool &&
+      (scanForSecretsOrPii(scanned).length > 0 ||
+        scanForSecretsOrPii(subjectToken ?? "").length > 0)
+    ) {
+      return toolResult({ error: "unsafe_arguments" }, true);
+    }
+    try {
+      const value = isConfigTool
+        ? await configTool(name as keyof typeof ConfigArgs, record)
+        : await growthTool(name as ConvertMcpToolName, record);
+      if (!isConfigTool && scanForSecretsOrPii(value).length > 0) {
+        return toolResult({ error: "unsafe_tool_output" }, true);
+      }
+      return toolResult(value, false);
+    } catch (error) {
+      if (error instanceof ToolRefusal) {
+        return toolResult(
+          scanForSecretsOrPii(error.body).length ? { error: "tool_error" } : error.body,
+          true,
+        );
+      }
+      if (error instanceof RpcError) throw error;
+      // Never echo internal errors: they can quote SQL, hosts, or connection strings.
+      return toolResult({ error: "internal_error" }, true);
+    }
+  };
+}
+
+const SCHEMA_RESOURCE = {
+  uri: CONVERT_CONFIG_SCHEMA_RESOURCE_URI,
+  name: "archway.convert.config.v1 JSON Schema",
+  mimeType: "application/schema+json",
+};
+
+const rpcError = (id: JsonRpcId, code: number, message: string, data?: unknown) => ({
+  jsonrpc: "2.0" as const,
+  id,
+  error: { code, message, ...(data === undefined ? {} : { data }) },
+});
+
+export function mcpRoutes(pool: pg.Pool, deps: McpRouteDeps): Hono<AdminEnv> {
+  const app = new Hono<AdminEnv>();
+  const schemaText = JSON.stringify(generateConvertConfigV1JsonSchema());
+
+  app.post("/", async (c) => {
+    const version = c.req.header("mcp-protocol-version");
+    if (version !== undefined && !SUPPORTED_PROTOCOL_VERSIONS.has(version)) {
+      return c.json(rpcError(null, -32600, "unsupported MCP protocol version"), 400);
+    }
+    const body = parseJsonBody(await c.req.text());
+    if (!body.ok) return c.json(rpcError(null, -32700, "parse error"), 400);
+    if (Array.isArray(body.value)) {
+      return c.json(rpcError(null, -32600, "batch requests are not supported"), 400);
+    }
+    const request = parseJsonRpcRequest(body.value);
+    if (!request.ok) {
+      // A malformed notification is still a notification: accepted and never answered.
+      if (!request.hasId) return c.body(null, 202);
+      return request.code === -32600
+        ? c.json(rpcError(null, -32600, request.message), 400)
+        : c.json(rpcError(request.id, request.code, request.message), 200);
+    }
+    // Notifications (including notifications/initialized) are accepted and never answered.
+    if (!request.hasId) return c.body(null, 202);
+    const { id, method, params } = request;
+    const callTool = createToolRunner(pool, deps, c.var.admin);
+    try {
+      let result: unknown;
+      switch (method) {
+        case "initialize":
+          result = {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
+            serverInfo: { name: CONVERT_MCP_SERVER_NAME, version: CONVERT_MCP_SERVER_VERSION },
+          };
+          break;
+        case "ping":
+          result = {};
+          break;
+        case "tools/list":
+          result = { tools: CONVERT_MCP_TOOLS };
+          break;
+        case "resources/list":
+          result = { resources: [SCHEMA_RESOURCE] };
+          break;
+        case "resources/read":
+          if (params["uri"] !== CONVERT_CONFIG_SCHEMA_RESOURCE_URI) {
+            throw new RpcError(-32602, "unknown resource");
+          }
+          result = {
+            contents: [
+              { uri: SCHEMA_RESOURCE.uri, mimeType: SCHEMA_RESOURCE.mimeType, text: schemaText },
+            ],
+          };
+          break;
+        case "tools/call":
+          if (typeof params["name"] !== "string") throw new RpcError(-32602, "tool name required");
+          result = await callTool(params["name"], params["arguments"]);
+          break;
+        default:
+          throw new RpcError(-32601, "method not found");
+      }
+      return c.json({ jsonrpc: "2.0", id, result }, 200);
+    } catch (error) {
+      if (error instanceof RpcError) {
+        return c.json(rpcError(id, error.code, error.message, error.data), 200);
+      }
+      return c.json(rpcError(id, -32603, "internal error"), 200);
+    }
+  });
+
+  // This server never opens a server-initiated SSE stream or session.
+  app.on(["GET", "DELETE"], "/", (c) =>
+    c.json(rpcError(null, -32600, "only POST is supported"), 405, { allow: "POST" }),
+  );
+  return app;
+}

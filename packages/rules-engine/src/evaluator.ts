@@ -15,7 +15,7 @@ import type {
 } from "./types.ts";
 
 export const MAX_AST_DEPTH = 6;
-const DEFAULT_MAX_RESULTS = 12;
+export const DEFAULT_MAX_RESULTS = 12;
 
 const MAX_COPY_SCALARS = 200;
 const UNSAFE_COPY_CHAR = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
@@ -322,7 +322,7 @@ function getLineAttributeValue(line: CartLine, key: string): string | undefined 
   return undefined;
 }
 
-interface IndexedContext {
+export interface IndexedContext {
   readonly raw: EvaluationContext;
   readonly productIds: ReadonlySet<string>;
   readonly variantIds: ReadonlySet<string>;
@@ -337,7 +337,10 @@ interface IndexedContext {
   readonly copyTokenCache: Map<string, string | null>;
 }
 
-function validateInventory(items: readonly (CartLine | CatalogCandidate)[], path: string): void {
+export function validateInventory(
+  items: readonly (CartLine | CatalogCandidate)[],
+  path: string,
+): void {
   for (const [i, item] of items.entries()) {
     if (
       item.inventoryQuantity !== undefined &&
@@ -349,7 +352,7 @@ function validateInventory(items: readonly (CartLine | CatalogCandidate)[], path
   }
 }
 
-function buildIndexedContext(context: EvaluationContext): IndexedContext {
+export function buildIndexedContext(context: EvaluationContext): IndexedContext {
   const productIds = new Set<string>();
   const variantIds = new Set<string>();
   const collectionIds = new Set<string>();
@@ -410,7 +413,7 @@ function buildIndexedContext(context: EvaluationContext): IndexedContext {
 
 // Restrict parsing to calendar dates or zoned ISO timestamps. Reject normalized
 // invalid dates and retain sub-millisecond precision when comparing bounds.
-function instant(value: string | undefined): bigint | undefined {
+export function instant(value: string | undefined): bigint | undefined {
   if (value === undefined) return undefined;
   const match =
     /^(\d{4}-\d{2}-\d{2})(?:T((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.exec(
@@ -430,7 +433,7 @@ function asciiLower(value: string): string {
   return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
-function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number): boolean {
+export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number): boolean {
   if (depth > MAX_AST_DEPTH) {
     throw new Error(`Condition AST exceeded max depth (${MAX_AST_DEPTH})`);
   }
@@ -679,7 +682,7 @@ function resolveTemplate(template: string, idx: IndexedContext): string {
   return out.join("");
 }
 
-function resolveCopy(
+export function resolveCopy(
   copy: CopyOverride | undefined,
   idx: IndexedContext,
 ): CopyOverride | undefined {
@@ -702,7 +705,7 @@ function copyFields(copy: CopyOverride | undefined) {
   return copy ? { copyOverride: copy } : {};
 }
 
-function highestValueLine(lines: readonly CartLine[]): CartLine | undefined {
+export function highestValueLine(lines: readonly CartLine[]): CartLine | undefined {
   let topLine: CartLine | undefined;
   for (const line of lines) {
     if (
@@ -765,7 +768,7 @@ function parseReferences(raw: string): string[] {
   return [];
 }
 
-function byBestseller(a: CatalogCandidate, b: CatalogCandidate): number {
+export function byBestseller(a: CatalogCandidate, b: CatalogCandidate): number {
   return (
     (a.bestsellerRank ?? Number.MAX_SAFE_INTEGER) - (b.bestsellerRank ?? Number.MAX_SAFE_INTEGER) ||
     compareStrings(a.variantId, b.variantId)
@@ -808,7 +811,7 @@ function* referencedVariants(
   }
 }
 
-function executeAction(
+export function executeAction(
   action: RuleAction,
   sourceRuleId: string,
   idx: IndexedContext,
@@ -1057,7 +1060,7 @@ function buildRulesetPlan(ruleset: Ruleset): RulesetPlan {
   return { rules };
 }
 
-function rulesetPlan(ruleset: Ruleset): RulesetPlan {
+export function rulesetPlan(ruleset: Ruleset): RulesetPlan {
   // A cache hit is only possible for a graph already proven deeply frozen, so hits skip the recursive check.
   const cached = rulesetPlans.get(ruleset);
   if (cached) return cached;

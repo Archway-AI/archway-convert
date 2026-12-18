@@ -87,6 +87,9 @@ importers:
       '@archwayai/convert-host':
         specifier: workspace:^
         version: link:../../packages/host
+      '@archwayai/convert-mcp':
+        specifier: workspace:^
+        version: link:../../packages/mcp
       '@archwayai/convert-post-purchase':
         specifier: workspace:^
         version: link:../../packages/post-purchase

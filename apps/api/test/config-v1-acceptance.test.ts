@@ -246,9 +246,12 @@ describe("archway.convert.config.v1 across HTTP, CLI and MCP on PostgreSQL 18", 
       "/v1/config/validate",
       "/v1/config/diff",
       "/v1/config/apply",
+      "/v1/mcp",
+      "/v1/debug/trace-offer",
+      "/v1/debug/trace-promo",
     ]);
     expect(body.resources.map((r) => r.uri)).toEqual(["archway://convert/config/schema"]);
-    expect(body.tools.map((t) => t.name)).toEqual([
+    expect(body.tools.map((t) => t.name).slice(0, 4)).toEqual([
       "convert_config_export",
       "convert_config_validate",
       "convert_config_diff",

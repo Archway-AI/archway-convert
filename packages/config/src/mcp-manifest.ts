@@ -23,6 +23,25 @@ const prune = {
   description: "Delete current keys that a specified section omits.",
 } as const;
 
+const READ_ONLY = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+const GOVERNED_WRITE = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+const ONE_WAY_WRITE = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+} as const;
+
 export const CONVERT_CONFIG_MCP_TOOLS = [
   {
     name: "convert_config_export",
@@ -33,6 +52,7 @@ export const CONVERT_CONFIG_MCP_TOOLS = [
       required: ["tenant_id"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY,
   },
   {
     name: "convert_config_validate",
@@ -43,6 +63,7 @@ export const CONVERT_CONFIG_MCP_TOOLS = [
       required: ["config"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY,
   },
   {
     name: "convert_config_diff",
@@ -53,6 +74,7 @@ export const CONVERT_CONFIG_MCP_TOOLS = [
       required: ["tenant_id", "config"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY,
   },
   {
     name: "convert_config_apply",
@@ -74,8 +96,178 @@ export const CONVERT_CONFIG_MCP_TOOLS = [
       required: ["tenant_id", "config"],
       additionalProperties: false,
     },
+    annotations: GOVERNED_WRITE,
   },
 ] as const;
+
+const key = { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,127}$" } as const;
+const days = { type: "integer", minimum: 1, maximum: 365, default: 30 } as const;
+const subjectToken = {
+  type: "string",
+  minLength: 1,
+  maxLength: 256,
+  description: "Opaque visitor or cart token used only to compute a read-only bucket assignment.",
+} as const;
+const object = (description: string) => ({ type: "object", description }) as const;
+const tenantTool = (properties: Record<string, unknown>, required: readonly string[] = []) => ({
+  type: "object",
+  properties: { tenant_id: tenantId, ...properties },
+  required: ["tenant_id", ...required],
+  additionalProperties: false,
+});
+
+/** Read-only tools beyond config v1, plus the one governed experiment write. Arguments are snake_case. */
+export const CONVERT_GROWTH_MCP_TOOLS = [
+  {
+    name: "convert_trace_offer",
+    description:
+      "Explain an offer decision step by step: every rule, condition, dropped candidate and attribute-binding drop, plus optional block and experiment visibility. Exactly one of ruleset_id (stored) or ruleset (draft). Never records exposures.",
+    inputSchema: tenantTool(
+      {
+        ruleset_id: key,
+        ruleset: object("Inline draft ruleset validated like a stored one."),
+        context: object(
+          "Synthetic evaluation context (cart, customer, utm, ...). Omit catalog to hydrate it from the host.",
+        ),
+        block_key: key,
+        subject_token: subjectToken,
+      },
+      ["context"],
+    ),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_trace_promo",
+    description:
+      "Explain whether each promo placement would show, mirroring the storefront promo projection. Never records exposures.",
+    inputSchema: tenantTool({
+      promo_key: key,
+      kind: { type: "string", enum: ["promo_bar", "promo_overlay"] },
+      subject_token: subjectToken,
+    }),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_analytics_overview",
+    description:
+      "Experiment lift, significance, guardrail decisions and survey totals over a trailing window.",
+    inputSchema: tenantTool({ days }),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_surveys_summary",
+    description: "Per-survey impressions, responses, option shares, NPS and attributed revenue.",
+    inputSchema: tenantTool({ days }),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_copurchase_opportunities",
+    description:
+      "Highest-lift co-purchase pairs for cross-sell discovery, ordered by lift, confidence and co-occurrence.",
+    inputSchema: tenantTool({
+      source_product_id: { type: "string", minLength: 1, maxLength: 256 },
+      min_confidence: { type: "number", minimum: 0, maximum: 1 },
+      min_support: { type: "number", minimum: 0, maximum: 1 },
+      limit: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+    }),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_experiment_sample_size",
+    description:
+      "Exposures needed per arm for a conversion-rate test. Give exactly one of mde_relative or mde_absolute.",
+    inputSchema: tenantTool(
+      {
+        baseline_rate: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 1 },
+        mde_relative: { type: "number", exclusiveMinimum: 0 },
+        mde_absolute: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 1 },
+        alpha: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 1 },
+        power: { type: "number", exclusiveMinimum: 0.5, exclusiveMaximum: 1 },
+        control_weight: { type: "number", exclusiveMinimum: 0 },
+        treatment_weight: { type: "number", exclusiveMinimum: 0 },
+        daily_traffic: { type: "integer", minimum: 1 },
+      },
+      ["baseline_rate"],
+    ),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_experiment_promote_plan",
+    description:
+      "Check 30-day promotion guardrails, Bayesian win probability and sample ratio mismatch without writing.",
+    inputSchema: tenantTool({ experiment_key: key, winner_variant_key: key }, ["experiment_key"]),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_draft_bundle",
+    description:
+      "Draft a cart, checkout or post-purchase bundle block and return the planned config change. Never writes.",
+    inputSchema: tenantTool(
+      {
+        block_key: key,
+        surface: { type: "string", enum: ["cart", "checkout", "post_purchase"] },
+        slot: key,
+        heading: { type: "string", minLength: 1, maxLength: 120 },
+        cta_label: { type: "string", minLength: 1, maxLength: 40 },
+        bundle_type: { type: "string", enum: ["quantity_break", "lines_merge", "line_expand"] },
+        quantity_break_tiers: { type: "array", items: { type: "object" } },
+        cart_transform_bundle: object("Cart transform bundle definition."),
+        ruleset_key: key,
+        variant_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 24 },
+        attribute_binding: object("Attribute binding policy for the offered lines."),
+      },
+      ["block_key", "surface", "slot", "heading", "bundle_type"],
+    ),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_draft_experiment",
+    description:
+      "Draft an experiment with a sample-size estimate and return the planned config change. Never writes.",
+    inputSchema: tenantTool(
+      {
+        experiment_key: key,
+        name: { type: "string", minLength: 1 },
+        surface: { type: "string" },
+        slot: key,
+        variants: { type: "array", items: { type: "object" } },
+        guardrails: object("Promotion guardrails."),
+        sample_size: object(
+          "Sample-size options in camelCase: baselineRate plus exactly one of mdeRelative or mdeAbsolute.",
+        ),
+      },
+      ["experiment_key", "name", "surface", "slot", "sample_size"],
+    ),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_experiment_promote_winner",
+    description:
+      "Conclude a running experiment with a winner after live guardrail checks. Requires confirm: true and expected_revision, or expected_version / expected_digest. Guardrails are never bypassed.",
+    inputSchema: tenantTool(
+      {
+        experiment_key: key,
+        winner_variant_key: key,
+        confirm: { type: "boolean", default: false },
+        expected_revision: { type: "string", pattern: "^cfg_[0-9a-f]{16}$" },
+        expected_version: { type: "integer", minimum: 0 },
+        expected_digest: { type: "string", minLength: 1 },
+      },
+      ["experiment_key", "winner_variant_key", "confirm"],
+    ),
+    annotations: ONE_WAY_WRITE,
+  },
+] as const;
+
+/** Every tool the remote `POST /v1/mcp` server exposes. `CONVERT_CONFIG_MCP_TOOLS` stays the stdio direct-DB subset. */
+export const CONVERT_MCP_TOOLS = [
+  ...CONVERT_CONFIG_MCP_TOOLS,
+  ...CONVERT_GROWTH_MCP_TOOLS,
+] as const;
+
+export type ConvertMcpToolName = (typeof CONVERT_MCP_TOOLS)[number]["name"];
+
+export const CONVERT_MCP_HTTP_PATH = "/v1/mcp";
 
 /** The public discovery document served at `GET /mcp/manifest`. */
 export function convertConfigMcpManifest(): Record<string, unknown> {
@@ -84,7 +276,10 @@ export function convertConfigMcpManifest(): Record<string, unknown> {
     server: {
       name: CONVERT_MCP_SERVER_NAME,
       version: CONVERT_MCP_SERVER_VERSION,
-      transports: [{ type: "stdio", command: "archway-convert-config", args: ["mcp"] }],
+      transports: [
+        { type: "streamable-http", path: CONVERT_MCP_HTTP_PATH, auth: "bearer" },
+        { type: "stdio", command: "archway-convert-config", args: ["mcp"] },
+      ],
     },
     configSchema: CONVERT_CONFIG_SCHEMA_ID,
     configSchemaUri: CONVERT_CONFIG_SCHEMA_URI,
@@ -94,6 +289,9 @@ export function convertConfigMcpManifest(): Record<string, unknown> {
       validate: { method: "POST", path: "/v1/config/validate", auth: "bearer" },
       diff: { method: "POST", path: "/v1/config/diff", auth: "bearer" },
       apply: { method: "POST", path: "/v1/config/apply", auth: "bearer" },
+      mcp: { method: "POST", path: CONVERT_MCP_HTTP_PATH, auth: "bearer" },
+      traceOffer: { method: "POST", path: "/v1/debug/trace-offer", auth: "bearer" },
+      tracePromo: { method: "POST", path: "/v1/debug/trace-promo", auth: "bearer" },
     },
     resources: [
       {
@@ -102,6 +300,6 @@ export function convertConfigMcpManifest(): Record<string, unknown> {
         mimeType: "application/schema+json",
       },
     ],
-    tools: CONVERT_CONFIG_MCP_TOOLS,
+    tools: CONVERT_MCP_TOOLS,
   };
 }

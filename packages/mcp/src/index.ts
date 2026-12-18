@@ -49,9 +49,19 @@ export interface ServerOptions {
 interface Tenant {
   tenantId: string;
 }
-type Precondition =
+type VersionOrDigest =
   | { expectedVersion: number; expectedDigest?: string | undefined }
   | { expectedVersion?: number | undefined; expectedDigest: string };
+/** Legacy `convert_config_apply` guard: a version and/or digest, never a config.v1 revision. */
+type Precondition = VersionOrDigest & { expectedRevision?: undefined };
+/** `convert_promote_winner` also accepts a config.v1 revision, checked under the tenant lock. */
+type PromotionPrecondition =
+  | (VersionOrDigest & { expectedRevision?: string | undefined })
+  | {
+      expectedRevision: string;
+      expectedVersion?: number | undefined;
+      expectedDigest?: string | undefined;
+    };
 type Preview =
   { rulesetKey: string; ruleset?: undefined } | { ruleset: ProfileRuleset; rulesetKey?: undefined };
 export interface SurveySummary {
@@ -69,7 +79,7 @@ interface Tools {
     DraftResult & { experiment: ProfileExperiment; sampleSize: SampleSizeResult },
   ];
   convert_promote_winner: [
-    Tenant & { experimentKey: string; winnerVariantKey: string } & Precondition,
+    Tenant & { experimentKey: string; winnerVariantKey: string } & PromotionPrecondition,
     Awaited<ReturnType<typeof promoteExperimentWinner>>,
   ];
   convert_sample_size: [z.input<typeof SampleSizeSchema>, SampleSizeResult];
@@ -286,6 +296,17 @@ const guarded = (a: {
   expectedVersion?: number | undefined;
   expectedDigest?: string | undefined;
 }) => a.expectedVersion !== undefined || a.expectedDigest !== undefined;
+/** Promotion also accepts a config.v1 revision, which `promoteExperimentWinner` verifies under the tenant lock. */
+const promoteGuard = {
+  ...guard,
+  expectedRevision: z
+    .string()
+    .regex(/^cfg_[0-9a-f]{16}$/)
+    .optional(),
+};
+const promoteGuarded = (
+  a: { expectedRevision?: string | undefined } & Parameters<typeof guarded>[0],
+) => a.expectedRevision !== undefined || guarded(a);
 function validProfile(profile: unknown) {
   const parsed = parseConvertProfile(profile);
   if (!parsed.ok) throw new ConfigValidationError(parsed.errors);
@@ -604,7 +625,9 @@ export function createConvertMcpServer({
     ),
     convert_promote_winner: tool(
       "Conclude an experiment after live guardrail checks, with an expected version or digest.",
-      base.extend({ experimentKey: key, winnerVariantKey: key, ...guard }).refine(guarded),
+      base
+        .extend({ experimentKey: key, winnerVariantKey: key, ...promoteGuard })
+        .refine(promoteGuarded),
       ({ tenantId, ...options }) =>
         promoteExperimentWinner(pool, tenantId, { ...tx, ...options, actor: trimmed }),
     ),

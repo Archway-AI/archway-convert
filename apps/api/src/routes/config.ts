@@ -224,10 +224,10 @@ export interface ConfigRouteOptions {
   readonly reconcileFunctions?: ((input: ReconcileFunctionsInput) => Promise<unknown>) | undefined;
 }
 
-class FunctionSyncError extends Error {}
+export class FunctionSyncError extends Error {}
 
 /** Runs `reconcileFunctions` inside the apply transaction and keeps its result for the response. */
-function reconcileHook(reconcile: ConfigRouteOptions["reconcileFunctions"]): {
+export function reconcileHook(reconcile: ConfigRouteOptions["reconcileFunctions"]): {
   beforeCommit: ApplyProfileOptions["beforeCommit"];
   readonly functionSync: () => unknown;
 } {
@@ -253,7 +253,7 @@ function reconcileHook(reconcile: ConfigRouteOptions["reconcileFunctions"]): {
   };
 }
 
-function invalidateTenant(
+export function invalidateTenant(
   cache: TenantSnapshotCache<WorkspaceSnapshot> | false | undefined,
   tenantId: string,
 ): void {

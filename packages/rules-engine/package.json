@@ -19,6 +19,10 @@
       "types": "./dist/evaluator.d.ts",
       "import": "./dist/evaluator.js"
     },
+    "./trace": {
+      "types": "./dist/trace.d.ts",
+      "import": "./dist/trace.js"
+    },
     "./bucketing": {
       "types": "./dist/bucketing.d.ts",
       "import": "./dist/bucketing.js"

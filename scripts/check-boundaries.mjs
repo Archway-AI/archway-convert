@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildAgentPackManifest, renderManifest, scanAgentPack } from "./agent-pack-manifest.mjs";
 import { FORBIDDEN_CLIENT_BRAND_RE } from "./client-brand.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -195,6 +196,31 @@ for (const rel of docTargets) {
     FORBIDDEN_CLIENT_BRAND_RE.test(readFileSync(join(ROOT, rel), "utf8"))
   ) {
     violations.push(`${rel}: hardcoded client reference detected in OSS docs/examples`);
+  }
+}
+
+// 7. agent-pack/ is portable: regular files only, zero client brands, and a current sha256 manifest.
+{
+  const { files, problems } = scanAgentPack();
+  violations.push(...problems);
+  for (const file of [...files, "archway.manifest.json"]) {
+    const rel = `agent-pack/${file}`;
+    const full = join(ROOT, rel);
+    if (
+      FORBIDDEN_CLIENT_BRAND_RE.test(rel.replace(/[_./-]+/g, " ")) ||
+      (existsSync(full) && FORBIDDEN_CLIENT_BRAND_RE.test(readFileSync(full, "utf8")))
+    ) {
+      violations.push(`${rel}: hardcoded client reference detected in agent pack`);
+    }
+  }
+  if (problems.length === 0) {
+    const manifestPath = join(ROOT, "agent-pack/archway.manifest.json");
+    const current = existsSync(manifestPath) ? readFileSync(manifestPath, "utf8") : "";
+    if (current !== renderManifest(buildAgentPackManifest().manifest)) {
+      violations.push(
+        "agent-pack/archway.manifest.json: stale or missing; run node scripts/agent-pack-manifest.mjs",
+      );
+    }
   }
 }
 

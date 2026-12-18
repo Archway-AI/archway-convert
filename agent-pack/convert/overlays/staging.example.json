@@ -1,0 +1,11 @@
+{
+  "resources": {
+    "host": {
+      "shopDomain": "example-outfitters-staging.myshopify.com",
+      "secret_slot_ref": { "$secretRef": "doppler:convert-example/stg:SHOPIFY_ADMIN_TOKEN" },
+      "webhook_secret_slot_ref": {
+        "$secretRef": "doppler:convert-example/stg:SHOPIFY_WEBHOOK_HMAC"
+      }
+    }
+  }
+}

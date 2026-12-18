@@ -1,0 +1,28 @@
+{
+  "schema": "archway.mcp-wiring.v1",
+  "servers": {
+    "archway-convert": {
+      "description": "Archway Convert config, trace, growth analytics and experimentation tools.",
+      "stdio": {
+        "command": "archway-convert-config",
+        "args": ["mcp"],
+        "env": {
+          "CONVERT_URL": "${CONVERT_URL}",
+          "CONVERT_ADMIN_TOKEN": "${CONVERT_ADMIN_TOKEN}"
+        }
+      },
+      "remoteHttp": {
+        "type": "streamable-http",
+        "url": "${CONVERT_URL}/v1/mcp",
+        "headers": { "Authorization": "Bearer ${CONVERT_ADMIN_TOKEN}" }
+      },
+      "httpDiscovery": {
+        "baseUrl": "${CONVERT_URL}",
+        "manifest": "/mcp/manifest",
+        "configSchema": "/v1/config/schema.json"
+      },
+      "permissions": "./permissions.json",
+      "instructions": "./AGENTS.md"
+    }
+  }
+}

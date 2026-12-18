@@ -7,7 +7,15 @@ import {
   validateConvertConfigV1,
   type ConvertConfigDocumentV1,
 } from "./envelope-v1.ts";
-import { runConvertConfigMcpStdio } from "./mcp.ts";
+import type { Readable } from "node:stream";
+import {
+  boundedLines,
+  MAX_MCP_LINE_BYTES,
+  MCP_PROTOCOL_VERSION,
+  runConvertConfigMcpStdio,
+  type JsonRpcId,
+} from "./mcp.ts";
+import { CONVERT_MCP_HTTP_PATH } from "./mcp-manifest.ts";
 import { applyConfigV1, diffConfigV1, exportConfigV1 } from "./service-v1.ts";
 
 export interface ConfigCliIo {
@@ -196,26 +204,29 @@ async function http(
     // Transport errors can quote the URL or request headers; report only the origin.
     throw new Error(`HTTP request to ${new URL(target.baseUrl).origin} failed`);
   }
-  // Every response, success or failure, is redacted before it can reach stdout or stderr: a server that echoes
-  // the bearer token back must not leak it through the CLI. The original text is parsed first (redacting raw text
-  // would splice an unquoted marker into the JSON and break it); the reviver checks each number's source text as
-  // well as its value, since digits past double precision or scientific notation hide the token from either alone.
-  const text = await res.text();
-  const secrets = [target.token];
-  let redacted: unknown;
+  const redacted = redactResponse(await res.text(), [target.token]);
+  if (!res.ok) throw new HttpFailure(res.status, redacted);
+  return redacted;
+}
+
+/**
+ * Every response, success or failure, is redacted before it can reach stdout or stderr: a server that echoes the
+ * bearer token back must not leak it through the CLI. The original text is parsed first (redacting raw text would
+ * splice an unquoted marker into the JSON and break it); the reviver checks each number's source text as well as its
+ * value, since digits past double precision or scientific notation hide the token from either alone.
+ */
+function redactResponse(text: string, secrets: readonly string[]): unknown {
   try {
     const parsed = JSON.parse(text, (_key, value: unknown, context?: { source?: string }) =>
       typeof value === "number" && numberLeaks(value, context?.source, secrets)
         ? "[REDACTED]"
         : value,
     ) as unknown;
-    redacted = redactDeep(parsed, secrets);
+    return redactDeep(parsed, secrets);
   } catch {
     // Non-JSON bodies are reported as redacted text.
-    redacted = redactSensitive(text, secrets);
+    return redactSensitive(text, secrets);
   }
-  if (!res.ok) throw new HttpFailure(res.status, redacted);
-  return redacted;
 }
 
 function numberLeaks(
@@ -352,6 +363,7 @@ export const CONFIG_CLI_USAGE = [
   "  config drift <file> [--overlay <file>] [--prune] --tenant-id <uuid>   Exit 0 in sync, 2 on drift",
   "  config apply <file> [--overlay <file>] [--prune] --tenant-id <uuid> [--dry-run | --confirm --expected-revision <rev> --plan-hash <hash> [--idempotency-key <key>]]",
   "  mcp [--database-url <url>] [--actor <name>]      Serve the config tools over stdio JSON-RPC (MCP)",
+  "  mcp --url <base> (or CONVERT_URL) + CONVERT_ADMIN_TOKEN   Proxy every Convert MCP tool to <base>/v1/mcp",
 ].join("\n");
 
 const print = (io: ConfigCliIo, value: unknown) => io.stdout(`${JSON.stringify(value, null, 2)}\n`);
@@ -412,12 +424,148 @@ export async function runConfigCli(argv: readonly string[], io: ConfigCliIo): Pr
   }
 }
 
-/** `archway-convert-config mcp`: serves the MCP tools on stdin/stdout until stdin closes. */
+export interface McpHttpProxyOptions {
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly input: Readable | AsyncIterable<unknown>;
+  readonly write: (line: string) => void;
+  readonly maxLineBytes?: number | undefined;
+  /** The largest HTTP response body read for one message. Defaults to `MAX_MCP_LINE_BYTES`. */
+  readonly maxResponseBytes?: number | undefined;
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** Only a valid JSON-RPC 2.0 notification goes unanswered; anything malformed still gets the remote's error. */
+function classify(line: string): { id: JsonRpcId; notification: boolean } {
+  let message: unknown;
+  try {
+    message = JSON.parse(line) as unknown;
+  } catch {
+    return { id: null, notification: false };
+  }
+  if (!isObject(message)) return { id: null, notification: false };
+  const notification =
+    message["jsonrpc"] === "2.0" &&
+    typeof message["method"] === "string" &&
+    message["method"].length > 0 &&
+    !Object.hasOwn(message, "id");
+  const id = message["id"];
+  return {
+    id: typeof id === "string" || (typeof id === "number" && Number.isFinite(id)) ? id : null,
+    notification,
+  };
+}
+
+class ResponseTooLargeError extends Error {}
+
+/** Reads a response body without ever buffering more than `maxBytes` of UTF-8. */
+async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new ResponseTooLargeError();
+  }
+  if (res.body === null) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new ResponseTooLargeError();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/**
+ * Forwards each newline-delimited JSON-RPC message on `input` to the remote Streamable HTTP endpoint, in order, and
+ * writes the redacted reply. Redirects are refused, response bodies are bounded, and a transport failure on one
+ * message is reported for that message (by origin only) without stopping the loop.
+ */
+export async function runConvertMcpHttpProxy(options: McpHttpProxyOptions): Promise<void> {
+  const endpoint = `${options.baseUrl}${CONVERT_MCP_HTTP_PATH}`;
+  const origin = new URL(options.baseUrl).origin;
+  const secrets = [options.token];
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_MCP_LINE_BYTES;
+  const send = (value: unknown) => options.write(`${JSON.stringify(value)}\n`);
+  const fail = (id: JsonRpcId, code: number, message: string, data?: unknown) =>
+    send({ jsonrpc: "2.0", id, error: { code, message, ...(data === undefined ? {} : { data }) } });
+  for await (const item of boundedLines(options.input, options.maxLineBytes)) {
+    if ("oversized" in item) {
+      fail(null, -32600, "request line exceeds the maximum size");
+      continue;
+    }
+    if (item.line.trim() === "") continue;
+    const { id, notification } = classify(item.line);
+    let status: number;
+    let text: string;
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          authorization: `Bearer ${options.token}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": MCP_PROTOCOL_VERSION,
+        },
+        body: item.line,
+      });
+      status = res.status;
+      text = await readBoundedText(res, maxResponseBytes);
+    } catch (error) {
+      if (!notification) {
+        fail(
+          id,
+          -32603,
+          error instanceof ResponseTooLargeError
+            ? `MCP response from ${origin} exceeds the maximum size`
+            : `MCP request to ${origin} failed`,
+        );
+      }
+      continue;
+    }
+    // JSON-RPC 2.0: a valid notification never gets a response, whatever the remote replied.
+    if (status === 202 || notification) continue;
+    const body = redactResponse(text, secrets);
+    if (isObject(body) && body["jsonrpc"] === "2.0") send(body);
+    else fail(id, -32603, `MCP server responded with HTTP ${status}`, body);
+  }
+}
+
+/**
+ * `archway-convert-config mcp`: serves the MCP tools on stdin/stdout until stdin closes. With `--url` (or
+ * `CONVERT_URL`) and `CONVERT_ADMIN_TOKEN` it proxies every tool to the remote server; otherwise it serves the config
+ * tools directly against `DATABASE_URL`.
+ */
 export async function runMcpCli(argv: readonly string[], io: ConfigCliIo): Promise<number> {
   const { positionals, flags } = parseArgs(argv);
-  if (positionals.length > 0) throw new Error("Usage: mcp [--database-url <url>] [--actor <name>]");
+  const usage = "Usage: mcp [--database-url <url>] [--actor <name>] | mcp --url <base>";
+  if (positionals.length > 0) throw new Error(usage);
+  const databaseUrl = str(flags, "database-url");
+  const url =
+    str(flags, "url") ?? (databaseUrl === undefined ? process.env["CONVERT_URL"] : undefined);
+  if (url !== undefined) {
+    if (databaseUrl !== undefined) throw new Error("Use either --url or --database-url, not both");
+    const token = process.env["CONVERT_ADMIN_TOKEN"];
+    if (!token) throw new Error("Remote MCP reads the bearer token from CONVERT_ADMIN_TOKEN");
+    await runConvertMcpHttpProxy({
+      baseUrl: parseAdminBaseUrl(url),
+      token,
+      input: process.stdin,
+      write: io.stdout,
+    });
+    return 0;
+  }
   await runConvertConfigMcpStdio({
-    databaseUrl: str(flags, "database-url") ?? process.env["DATABASE_URL"],
+    databaseUrl: databaseUrl ?? process.env["DATABASE_URL"],
     actor: str(flags, "actor") ?? "mcp",
     switchRole: flags.get("no-switch-role") !== true,
     input: process.stdin,

@@ -123,7 +123,7 @@ interface Snapshot {
   readonly surveys: ReadonlyMap<string, SurveyRow>;
 }
 
-interface ExperimentState {
+export interface ExperimentState {
   readonly row: ExperimentRow;
   readonly assignment: BucketAssignment;
 }
@@ -137,7 +137,7 @@ interface UpsellPlan {
 
 type Planned = { readonly kind: "ready"; readonly block: CheckoutBlock } | UpsellPlan;
 
-function experimentKeyOf(block: ProfileBlock): string | undefined {
+export function experimentKeyOf(block: ProfileBlock): string | undefined {
   return block.blockType === "upsell_offer" || block.blockType === "control_holdout"
     ? block.experimentKey
     : undefined;
@@ -160,7 +160,7 @@ function tagOf(assignment: Assigned): ExperimentTag {
  * holdout variant and the treatment blocks for any other variant. An unassigned experiment shows its treatment blocks
  * untagged and never a holdout.
  */
-function visibility(
+export function visibility(
   block: ProfileBlock,
   state: ExperimentState | undefined,
 ): { readonly show: boolean; readonly tag?: ExperimentTag } {

@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli.ts";
-import { parseAdminBaseUrl, redactSensitive } from "../src/config-cli.ts";
+import { parseAdminBaseUrl, redactSensitive, runConvertMcpHttpProxy } from "../src/config-cli.ts";
 import {
   createConvertConfigMcpHandler,
   MAX_MCP_LINE_BYTES,
@@ -43,11 +43,11 @@ describe("MCP JSON-RPC 2.0 envelope validation", () => {
     ["an array id", { jsonrpc: "2.0", method: "ping", id: [1] }],
     ["a NaN id", { jsonrpc: "2.0", method: "ping", id: Number.NaN }],
     ["an Infinity id", { jsonrpc: "2.0", method: "ping", id: Number.POSITIVE_INFINITY }],
+    ["a null id", { jsonrpc: "2.0", method: "ping", id: null }],
     ["a missing jsonrpc", { method: "ping", id: 1 }],
     ["jsonrpc 1.0", { jsonrpc: "1.0", method: "ping", id: 1 }],
     ["an empty method", { jsonrpc: "2.0", method: "", id: 1 }],
     ["a numeric method", { jsonrpc: "2.0", method: 7, id: 1 }],
-    ["a scalar params", { jsonrpc: "2.0", method: "ping", id: 1, params: "x" }],
     ["a batch array", [{ jsonrpc: "2.0", method: "ping", id: 1 }]],
     ["null", null],
     ["a string", "ping"],
@@ -59,12 +59,38 @@ describe("MCP JSON-RPC 2.0 envelope validation", () => {
   it.each([
     ["a string id", "abc"],
     ["a numeric id", 7],
-    ["a null id", null],
   ])("dispatches a request with %s", async (_label, id) => {
     expect(await handler.handle({ jsonrpc: "2.0", method: "ping", id })).toEqual({
       jsonrpc: "2.0",
       id,
       result: {},
+    });
+  });
+
+  it.each([
+    ["initialize with array params", "initialize", []],
+    ["ping with scalar params", "ping", "x"],
+    ["ping with null params", "ping", null],
+  ])("answers %s with -32602 and the request id", async (_label, method, params) => {
+    expect(await handler.handle({ jsonrpc: "2.0", id: 4, method, params })).toEqual({
+      jsonrpc: "2.0",
+      id: 4,
+      error: { code: -32602, message: "params must be an object" },
+    });
+  });
+
+  it.each([null, [], "x", 3])("answers tools/call with arguments %j with -32602", async (args) => {
+    expect(
+      await handler.handle({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "convert_config_validate", arguments: args },
+      }),
+    ).toEqual({
+      jsonrpc: "2.0",
+      id: 5,
+      error: { code: -32602, message: "tool arguments must be an object" },
     });
   });
 
@@ -302,5 +328,149 @@ describe("config CLI --url safety", () => {
     expect(redacted).not.toContain("secret@");
     expect(redacted).toContain("Bearer [REDACTED]");
     expect(redactSensitive("Bearer abc.def-123")).toBe("Bearer [REDACTED]");
+  });
+});
+
+describe("MCP stdio proxy to a remote /v1/mcp", () => {
+  const backend = createConvertConfigMcpHandler({ actor: "test" });
+  let server: Server | undefined;
+  afterEach(async () => {
+    if (server) await new Promise((resolve) => server!.close(resolve));
+    server = undefined;
+  });
+
+  /** A Streamable HTTP stand-in: `big*` and `reset` misbehave, `rejectNotifications` answers id-less messages with HTTP 400, everything else is answered like `/v1/mcp`. */
+  async function remote(limit: number, rejectNotifications = false): Promise<string> {
+    server = createServer((req, res) => {
+      const parts: Buffer[] = [];
+      req.on("data", (c: Buffer) => parts.push(c));
+      req.on("end", () => {
+        void (async () => {
+          const text = Buffer.concat(parts).toString("utf8");
+          const message = JSON.parse(text) as Record<string, unknown>;
+          const pad = "x".repeat(limit * 2);
+          if (message["method"] === "big_declared") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: message["id"], result: { pad } }));
+            return;
+          }
+          if (message["method"] === "big_streamed") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.write(`{"jsonrpc":"2.0","id":${JSON.stringify(message["id"])},"result":{"pad":"`);
+            for (let i = 0; i < 4; i++) res.write(pad);
+            res.end('"}}');
+            return;
+          }
+          if (rejectNotifications && !("id" in message)) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify(INVALID));
+            return;
+          }
+          if (message["method"] === "reset") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.write('{"jsonrpc":"2.0","id":');
+            setTimeout(() => res.destroy(), 20);
+            return;
+          }
+          const reply = await backend.handle(message);
+          if (reply === null) {
+            res.writeHead(202).end();
+            return;
+          }
+          res.writeHead(reply.error?.code === -32600 ? 400 : 200, {
+            "content-type": "application/json",
+          });
+          res.end(JSON.stringify(reply));
+        })();
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  async function proxy(baseUrl: string, messages: unknown[], maxResponseBytes: number) {
+    const lines: Array<Record<string, unknown>> = [];
+    await runConvertMcpHttpProxy({
+      baseUrl,
+      token: TOKEN,
+      input: Readable.from(
+        messages.map((m) => `${typeof m === "string" ? m : JSON.stringify(m)}\n`),
+      ),
+      write: (line) => lines.push(JSON.parse(line) as Record<string, unknown>),
+      maxResponseBytes,
+    });
+    return lines;
+  }
+
+  it("bounds the response body, reports the oversize request and keeps serving", async () => {
+    const limit = 4096;
+    const base = await remote(limit);
+    const lines = await proxy(
+      base,
+      [
+        { jsonrpc: "2.0", id: 1, method: "big_declared" },
+        { jsonrpc: "2.0", id: 2, method: "ping" },
+        { jsonrpc: "2.0", id: 3, method: "big_streamed" },
+        { jsonrpc: "2.0", id: 4, method: "ping" },
+      ],
+      limit,
+    );
+    const origin = new URL(base).origin;
+    const tooLarge = (id: number) => ({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32603, message: `MCP response from ${origin} exceeds the maximum size` },
+    });
+    expect(lines).toEqual([
+      tooLarge(1),
+      { jsonrpc: "2.0", id: 2, result: {} },
+      tooLarge(3),
+      { jsonrpc: "2.0", id: 4, result: {} },
+    ]);
+  });
+
+  it("reports a response reset mid-stream for that request only and keeps serving", async () => {
+    const base = await remote(1024);
+    const lines = await proxy(
+      base,
+      [
+        { jsonrpc: "2.0", id: "a", method: "reset" },
+        { jsonrpc: "2.0", id: "b", method: "ping" },
+      ],
+      1024 * 1024,
+    );
+    expect(lines).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: "a",
+        error: { code: -32603, message: `MCP request to ${new URL(base).origin} failed` },
+      },
+      { jsonrpc: "2.0", id: "b", result: {} },
+    ]);
+    expect(JSON.stringify(lines)).not.toContain(TOKEN);
+  });
+
+  it("emits the remote -32600 for malformed objects and nothing for valid notifications", async () => {
+    const base = await remote(1024);
+    const lines = await proxy(
+      base,
+      [
+        {},
+        { jsonrpc: "1.0", method: "ping" },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: null, method: "ping" },
+        { jsonrpc: "2.0", id: 9, method: "ping" },
+      ],
+      1024 * 1024,
+    );
+    expect(lines).toEqual([INVALID, INVALID, INVALID, { jsonrpc: "2.0", id: 9, result: {} }]);
+  });
+
+  it("emits nothing for a valid notification even when the remote answers HTTP 400 -32600", async () => {
+    const base = await remote(1024, true);
+    expect(
+      await proxy(base, [{ jsonrpc: "2.0", method: "notifications/initialized" }], 1024 * 1024),
+    ).toEqual([]);
+    expect(await proxy(base, [{}], 1024 * 1024)).toEqual([INVALID]);
   });
 });

@@ -127,6 +127,20 @@ export {
 export {
   CONVERT_CONFIG_MCP_TOOLS,
   CONVERT_CONFIG_SCHEMA_RESOURCE_URI,
+  CONVERT_GROWTH_MCP_TOOLS,
+  CONVERT_MCP_HTTP_PATH,
+  CONVERT_MCP_SERVER_NAME,
+  CONVERT_MCP_SERVER_VERSION,
+  CONVERT_MCP_TOOLS,
   convertConfigMcpManifest,
+  type ConvertMcpToolName,
 } from "./mcp-manifest.ts";
-export { createConvertConfigMcpHandler, type ConvertConfigMcpOptions } from "./mcp.ts";
+export {
+  createConvertConfigMcpHandler,
+  MCP_PROTOCOL_VERSION,
+  parseJsonRpcRequest,
+  type ConvertConfigMcpOptions,
+  type JsonRpcId,
+  type JsonRpcResponse,
+  type ParsedJsonRpcRequest,
+} from "./mcp.ts";

@@ -5,6 +5,16 @@ export {
   validateRulesetAst,
 } from "./evaluator.ts";
 export {
+  traceRuleset,
+  type ActionTrace,
+  type ConditionTrace,
+  type DroppedCandidate,
+  type DroppedCandidateReason,
+  type RuleTrace,
+  type RuleTraceStatus,
+  type RulesetTraceResult,
+} from "./trace.ts";
+export {
   assignExperimentBucket,
   computeBucket,
   computeExposureHash,
