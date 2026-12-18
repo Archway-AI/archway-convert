@@ -5,6 +5,7 @@ import {
   type WorkspaceSnapshot,
 } from "../cache.ts";
 import {
+  PROMO_IMPRESSION_SURFACE,
   PromoPlacementSchema,
   scanForSecretsOrPii,
   type ProfileExperiment,
@@ -245,9 +246,9 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
          join convert.tenants t on t.tenant_id = p.tenant_id
          join convert.experiments e on e.tenant_id=p.tenant_id and e.key=p.config_json->>'experimentKey'
          where p.tenant_id=$1 and p.key=$2 and p.enabled and t.status='active'
-           and e.key=$3 and e.status='running' and e.surface='landing_page'
+           and e.key=$3 and e.status='running' and e.surface=$4
          for share of t,p,e`,
-          [tenantId, key, experimentId],
+          [tenantId, key, experimentId, PROMO_IMPRESSION_SURFACE],
         );
         const row = rows[0];
         if (!row) return null;

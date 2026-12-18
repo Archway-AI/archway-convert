@@ -862,6 +862,9 @@ const TargetingFields = {
   utm: boundedRecord(safeText(256)).optional(),
   suppressOnPaths: Paths,
 };
+// Storewide promos can use other experiments, but only this surface records promo impressions.
+export const PROMO_IMPRESSION_SURFACE = "landing_page";
+
 const PromoFields = {
   key: z.string().regex(KEY_SLUG_RE),
   enabled: z.boolean().default(true),

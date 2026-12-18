@@ -18,6 +18,7 @@ export {
   EvaluationMetadataSchema,
   ProductMetafieldSchema,
   ProductSignalFields,
+  PROMO_IMPRESSION_SURFACE,
   PromoPlacementSchema,
   SurveyIncentiveSchema,
   FlowBindingsSchema,

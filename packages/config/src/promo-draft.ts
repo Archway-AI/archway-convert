@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { ConvertProfileSchema } from "./schema.ts";
+import { ConvertProfileSchema, PROMO_IMPRESSION_SURFACE } from "./schema.ts";
 
 export type PromoDraftLink = (input: {
   source: "convert";
@@ -34,6 +34,7 @@ export async function previewPromoDraftLink(
     !bar.ctaLabel ||
     !bar.ctaHref ||
     experiment?.status !== "draft" ||
+    experiment.surface !== PROMO_IMPRESSION_SURFACE ||
     !experiment.variants.some((v) => !v.isHoldout && v.weight > 0)
   ) {
     throw new Error("expected_draft_promo_bar");

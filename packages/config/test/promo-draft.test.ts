@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { previewPromoDraftLink, type PromoDraftLink } from "../src/promo-draft.ts";
+import { parseConvertProfile } from "../src/schema.ts";
 
 const scope = { workspaceId: "shop-a", storefrontHost: "shop.test" };
 
@@ -68,6 +69,18 @@ it("previews a draft treatment without changing the original bar or reserving un
     await expect(previewPromoDraftLink(scope, candidate, "banner", reserve)).rejects.toThrow();
   }
   expect(reserve).toHaveBeenCalledTimes(1);
+});
+
+it("allows an ordinary cart promo but refuses a Links draft that cannot record impressions", async () => {
+  const input = profile("/products/summer");
+  input.experiments[0]!.surface = "cart";
+  const reserve = reservation();
+
+  expect(parseConvertProfile(input).ok).toBe(true);
+  await expect(previewPromoDraftLink(scope, input, "banner", reserve)).rejects.toThrow(
+    "expected_draft_promo_bar",
+  );
+  expect(reserve).not.toHaveBeenCalled();
 });
 
 it("reuses a reservation across unrelated profile edits but separates changed destinations", async () => {
