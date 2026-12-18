@@ -36,9 +36,14 @@ jobs:
       - run: |
           cargo build -p convert-kernel --locked --release --target wasm32-unknown-unknown --no-default-features --features discounts
           test "$(wc -c < target/wasm32-unknown-unknown/release/convert_kernel.wasm)" -lt 262144
+          mkdir -p extensions/shopify-discounts/target/wasm32-unknown-unknown/release
+          cp target/wasm32-unknown-unknown/release/convert_kernel.wasm extensions/shopify-discounts/target/wasm32-unknown-unknown/release/
       - run: |
           cargo build -p convert-kernel --locked --release --target wasm32-unknown-unknown --no-default-features --features cart-transform
           test "$(wc -c < target/wasm32-unknown-unknown/release/convert_kernel.wasm)" -lt 262144
+          mkdir -p extensions/shopify-cart-transform/target/wasm32-unknown-unknown/release
+          cp target/wasm32-unknown-unknown/release/convert_kernel.wasm extensions/shopify-cart-transform/target/wasm32-unknown-unknown/release/
+      - run: node scripts/check-shopify-app.mjs --check-wasm
       - run: crates/convert-kernel/build-wasm.sh
       - run: node crates/convert-kernel/wasm-manifest.mjs --check
       - run: pnpm install --frozen-lockfile --ignore-scripts --filter @archwayai/convert-rules-engine...

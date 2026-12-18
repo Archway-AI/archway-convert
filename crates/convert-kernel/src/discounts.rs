@@ -2,69 +2,69 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Deserialize)]
-struct Request {
-    cart: Cart,
-    discount: Rule,
+pub(crate) struct Request {
+    pub(crate) cart: Cart,
+    pub(crate) discount: Rule,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Cart {
-    currency_code: String,
-    lines: Vec<Line>,
+pub(crate) struct Cart {
+    pub(crate) currency_code: String,
+    pub(crate) lines: Vec<Line>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Line {
-    line_id: String,
-    product_id: Option<String>,
-    variant_id: String,
+pub(crate) struct Line {
+    pub(crate) line_id: String,
+    pub(crate) product_id: Option<String>,
+    pub(crate) variant_id: String,
     #[serde(default)]
-    collection_ids: Vec<String>,
+    pub(crate) collection_ids: Vec<String>,
     #[serde(default)]
-    tags: Vec<String>,
-    unit_price_cents: i64,
-    quantity: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Rule {
-    currency_code: String,
-    required_tag: Option<String>,
-    excluded_tag: Option<String>,
-    #[serde(default)]
-    excluded_tags: Vec<String>,
-    #[serde(default)]
-    excluded_variant_ids: Vec<String>,
-    required_collection_id: Option<String>,
-    #[serde(rename = "type")]
-    kind: String,
-    threshold_cents: Option<i64>,
-    gift: Option<Gift>,
-    buy_quantity: Option<i64>,
-    get_quantity: Option<i64>,
-    percent_off: Option<i64>,
-    quantity: Option<i64>,
-    fixed_price_cents: Option<i64>,
-    #[serde(default)]
-    buy_filter: LineFilter,
-    #[serde(default)]
-    get_filter: LineFilter,
-    max_uses_per_order: Option<i64>,
-    #[serde(default)]
-    scope: Scope,
-    product_ids: Option<Vec<String>>,
-    tiers: Option<Vec<Tier>>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) unit_price_cents: i64,
+    pub(crate) quantity: i64,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LineFilter {
-    required_tag: Option<String>,
-    required_collection_id: Option<String>,
-    product_ids: Option<Vec<String>>,
+pub(crate) struct Rule {
+    pub(crate) currency_code: String,
+    pub(crate) required_tag: Option<String>,
+    pub(crate) excluded_tag: Option<String>,
+    #[serde(default)]
+    pub(crate) excluded_tags: Vec<String>,
+    #[serde(default)]
+    pub(crate) excluded_variant_ids: Vec<String>,
+    pub(crate) required_collection_id: Option<String>,
+    #[serde(rename = "type")]
+    pub(crate) kind: String,
+    pub(crate) threshold_cents: Option<i64>,
+    pub(crate) gift: Option<Gift>,
+    pub(crate) buy_quantity: Option<i64>,
+    pub(crate) get_quantity: Option<i64>,
+    pub(crate) percent_off: Option<i64>,
+    pub(crate) quantity: Option<i64>,
+    pub(crate) fixed_price_cents: Option<i64>,
+    #[serde(default)]
+    pub(crate) buy_filter: LineFilter,
+    #[serde(default)]
+    pub(crate) get_filter: LineFilter,
+    pub(crate) max_uses_per_order: Option<i64>,
+    #[serde(default)]
+    pub(crate) scope: Scope,
+    pub(crate) product_ids: Option<Vec<String>>,
+    pub(crate) tiers: Option<Vec<Tier>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LineFilter {
+    pub(crate) required_tag: Option<String>,
+    pub(crate) required_collection_id: Option<String>,
+    pub(crate) product_ids: Option<Vec<String>>,
 }
 
 impl LineFilter {
@@ -162,7 +162,7 @@ enum Offer {
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Scope {
+pub(crate) enum Scope {
     #[default]
     PerVariant,
     PerProduct,
@@ -186,17 +186,17 @@ fn integer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Err
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-struct Tier {
+pub(crate) struct Tier {
     #[serde(deserialize_with = "integer")]
-    threshold_cents: Option<i64>,
+    pub(crate) threshold_cents: Option<i64>,
     #[serde(deserialize_with = "integer")]
-    min_quantity: Option<i64>,
+    pub(crate) min_quantity: Option<i64>,
     #[serde(deserialize_with = "integer")]
-    percent_off: Option<i64>,
+    pub(crate) percent_off: Option<i64>,
     #[serde(deserialize_with = "integer")]
-    fixed_cents_off: Option<i64>,
+    pub(crate) fixed_cents_off: Option<i64>,
     #[serde(deserialize_with = "integer")]
-    fixed_unit_price_cents: Option<i64>,
+    pub(crate) fixed_unit_price_cents: Option<i64>,
 }
 
 enum Reward {
@@ -223,36 +223,36 @@ impl Tier {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Gift {
-    variant_id: String,
-    quantity: i64,
+pub(crate) struct Gift {
+    pub(crate) variant_id: String,
+    pub(crate) quantity: i64,
     #[serde(default)]
-    custom_attributes: Vec<Attribute>,
+    pub(crate) custom_attributes: Vec<Attribute>,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Attribute {
-    key: String,
-    value: String,
+pub(crate) struct Attribute {
+    pub(crate) key: String,
+    pub(crate) value: String,
 }
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct Outcome {
+pub(crate) struct Outcome {
     #[serde(default)]
-    free_shipping_unlocked: bool,
-    total_discount_cents: i64,
-    allocations: Vec<Allocation>,
-    auto_add_gifts: Vec<Gift>,
+    pub(crate) free_shipping_unlocked: bool,
+    pub(crate) total_discount_cents: i64,
+    pub(crate) allocations: Vec<Allocation>,
+    pub(crate) auto_add_gifts: Vec<Gift>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'static str>,
+    pub(crate) reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Allocation {
-    line_id: String,
-    discount_cents: i64,
+pub(crate) struct Allocation {
+    pub(crate) line_id: String,
+    pub(crate) discount_cents: i64,
 }
 
 impl Outcome {
@@ -325,8 +325,8 @@ fn allocate_amounts<'a>(
 
 fn validate_lines(lines: &[Line]) -> Result<i64, &'static str> {
     lines.iter().try_fold(0i64, |sum, line| {
-        if line.line_id.trim().is_empty()
-            || line.variant_id.trim().is_empty()
+        if crate::blank(&line.line_id)
+            || crate::blank(&line.variant_id)
             || line.quantity < 0
             || line.unit_price_cents < 0
         {
@@ -439,7 +439,7 @@ impl Offer {
                 gift,
                 threshold_cents,
             } => {
-                if gift.quantity <= 0 || gift.variant_id.trim().is_empty() || *threshold_cents < 0 {
+                if gift.quantity <= 0 || crate::blank(&gift.variant_id) || *threshold_cents < 0 {
                     return Err("invalid_gift");
                 }
             }
@@ -509,7 +509,7 @@ impl Offer {
     }
 }
 
-fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static str> {
+pub(crate) fn evaluate(Request { cart, mut discount }: Request) -> Result<Outcome, &'static str> {
     let mut lines = cart.lines;
     let mut offer = discount.take_offer()?;
     offer.validate()?;
@@ -791,6 +791,20 @@ mod tests {
         evaluate_discounts(
             json!({"cart":{"currencyCode":"USD","lines":lines}, "discount":discount}),
         )
+    }
+
+    #[test]
+    fn identifier_blankness_follows_ecmascript_trim() {
+        let rule = json!({"type":"tiered_spend","tiers":[{"thresholdCents":1000,"percentOff":10}]});
+        // U+0085 is not ECMAScript whitespace, so it is a usable identifier.
+        let ok = apply(vec![line("\u{85}", 1000, 3)], rule.clone()).unwrap();
+        assert_eq!(ok["totalDiscountCents"], json!(300));
+        let gift = json!({"type":"free_gwp","thresholdCents":1,"gift":{"variantId":"\u{85}","quantity":1}});
+        assert!(apply(vec![line("a", 1000, 1)], gift).is_ok());
+        // U+FEFF is ECMAScript whitespace, so it is blank.
+        assert!(apply(vec![line("\u{feff}", 1000, 3)], rule.clone()).is_err());
+        let gift = json!({"type":"free_gwp","thresholdCents":1,"gift":{"variantId":"\u{feff}","quantity":1}});
+        assert!(apply(vec![line("a", 1000, 1)], gift).is_err());
     }
 
     #[test]

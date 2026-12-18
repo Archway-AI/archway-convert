@@ -1,4 +1,5 @@
 import { wasm } from "./wasm.ts";
+import { WELL_FORMED, wellFormed } from "./unicode.ts";
 import {
   evaluateDiscountsWasm,
   type DiscountInput,
@@ -71,7 +72,8 @@ export interface ShopifyDeliveryFunctionOutput {
 
 export type KernelEvaluator = (input: KernelDiscountInput) => KernelDiscountOutput;
 
-const text = z.string().min(1);
+const wellFormedText = z.string().refine(wellFormed, WELL_FORMED);
+const text = z.string().min(1).refine(wellFormed, WELL_FORMED);
 const money = z.int().nonnegative();
 const cartSchema = z.object({
   currencyCode: z.string(),
@@ -83,8 +85,8 @@ const cartSchema = z.object({
       variantId: text,
       quantity: z.int().positive(),
       unitPriceCents: money,
-      collectionIds: z.array(z.string()).optional(),
-      tags: z.array(z.string()).optional(),
+      collectionIds: z.array(wellFormedText).optional(),
+      tags: z.array(wellFormedText).optional(),
     }),
   ),
 });
@@ -127,23 +129,30 @@ function defaultKernel(input: KernelDiscountInput) {
     return evaluateKernelDiscount(input);
   return wasmDiscount(input);
 }
-const currencies = new Set(Intl.supportedValuesOf("currency"));
-const currencyDigitsCache = new Map<string, number>();
 const byLineId = (a: { lineId: string }, b: { lineId: string }) =>
   a.lineId < b.lineId ? -1 : a.lineId > b.lineId ? 1 : 0;
 
+/**
+ * ISO-4217 Table A.1 minor-unit exponents, identical to `CURRENCIES`/`DIGITS` in
+ * `crates/convert-kernel/src/shopify_abi.rs`. Never ask ICU: it reports display digits
+ * (for example 0 for IDR, HUF, COP, AFN and ALL), which would diverge from the Rust kernel.
+ * Codes are consecutive three-letter chunks; `DIGITS` holds one exponent per code.
+ */
+const CURRENCIES =
+  "AEDAFNALLAMDANGAOAARSAUDAWGAZNBAMBBDBDTBGNBHDBIFBMDBNDBOBBRLBSDBTNBWPBYNBZDCADCDFCHFCLFCLPCNYCOPCRCCUCCUPCVECZKDJFDKKDOPDZDEGPERNETBEURFJDFKPGBPGELGHSGIPGMDGNFGTQGYDHKDHNLHRKHTGHUFIDRILSINRIQDIRRISKJMDJODJPYKESKGSKHRKMFKPWKRWKWDKYDKZTLAKLBPLKRLRDLSLLYDMADMDLMGAMKDMMKMNTMOPMRUMURMVRMWKMXNMYRMZNNADNGNNIONOKNPRNZDOMRPABPENPGKPHPPKRPLNPYGQARRONRSDRUBRWFSARSBDSCRSDGSEKSGDSHPSLESLLSOSSRDSSPSTNSVCSYPSZLTHBTJSTMTTNDTOPTRYTTDTWDTZSUAHUGXUSDUYIUYUUYWUZSVESVNDVUVWSTXAFXCDXCGXDRXOFXPFXSUYERZARZMWZWGZWL";
+const DIGITS =
+  "222222222222223022222222222240222222202222222222222202222222222320230222020322222223222222222222222222223222222022220222222222222222222232222220202422002022200222222";
+const currencyTable: ReadonlyMap<string, number> = new Map(
+  Array.from({ length: CURRENCIES.length / 3 }, (_, i) => [
+    CURRENCIES.slice(i * 3, i * 3 + 3),
+    Number(DIGITS[i]),
+  ]),
+);
+
 /** ISO-4217 minor-unit digits. Throws for anything other than a known uppercase code. */
 export function currencyDigits(currencyCode: string): number {
-  const cached = currencyDigitsCache.get(currencyCode);
-  if (cached !== undefined) return cached;
-  if (!/^[A-Z]{3}$/.test(currencyCode) || !currencies.has(currencyCode))
-    throw new Error("Invalid ISO-4217 currency code");
-  const digits = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: currencyCode,
-  }).resolvedOptions().maximumFractionDigits;
-  if (digits === undefined) throw new Error("Unknown currency minor units");
-  currencyDigitsCache.set(currencyCode, digits);
+  const digits = currencyTable.get(currencyCode);
+  if (digits === undefined) throw new Error("Invalid ISO-4217 currency code");
   return digits;
 }
 /** Exact decimal string for an amount in the currency's minor units. */
@@ -517,13 +526,11 @@ export function runShopifyDeliveryFunction(
   kernel?: KernelEvaluator,
 ): ShopifyDeliveryFunctionOutput {
   const { shippingMessage } = evaluateRules(shopifyManifest(input), cart, "delivery", kernel);
-  if (
-    !shippingMessage ||
-    !deliveryGroupIds.length ||
-    deliveryGroupIds.some((id) => !id.trim()) ||
-    new Set(deliveryGroupIds).size !== deliveryGroupIds.length
-  )
-    return { operations: [] };
+  if (!shippingMessage || !deliveryGroupIds.length) return { operations: [] };
+  // Throw so the extension fails closed, exactly like Rust, which rejects the whole input.
+  if (deliveryGroupIds.some((id) => !wellFormed(id) || !id.trim()))
+    throw new Error("Delivery group ids must be well-formed and non-blank");
+  if (new Set(deliveryGroupIds).size !== deliveryGroupIds.length) return { operations: [] };
   return {
     operations: [
       {
