@@ -3,12 +3,14 @@ import { z } from "zod";
 import { evaluateCartTransformWasm, type ConvertKernel } from "@archwayai/convert-rules-engine";
 import { wasm } from "./wasm.ts";
 import { createHash } from "node:crypto";
+import { WELL_FORMED, wellFormed } from "./unicode.ts";
 
 const id = z
   .string()
   .min(1)
   .max(256)
-  .refine((s) => s.trim() === s);
+  .refine((s) => s.trim() === s)
+  .refine(wellFormed, WELL_FORMED);
 const ids = z.array(id).readonly();
 const cents = z.int().nonnegative();
 const quantity = z.int().min(1).max(2000);
@@ -120,7 +122,8 @@ export function parseCartTransformManifest(input: unknown): CartTransformManifes
   return { ...parsed, digest: expected };
 }
 
-const attribute = z.strictObject({ key: z.string(), value: z.string() });
+const text = z.string().refine(wellFormed, WELL_FORMED);
+const attribute = z.strictObject({ key: text, value: text });
 const cartSchema = z.object({
   currencyCode: currency.optional(),
   lines: z

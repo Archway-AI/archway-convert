@@ -181,7 +181,6 @@ export function createApp(deps: ApiDeps): Hono {
     );
   }
   const app = new Hono();
-  // One cache shared by every route and by the config-change invalidation hooks.
   const { snapshotCache } = withSnapshotCache(
     deps.snapshotCache === undefined
       ? { pool: deps.pool }
@@ -242,7 +241,6 @@ export function createApp(deps: ApiDeps): Hono {
         onDecision: (_key, decision) =>
           telemetry.recordRateLimit({ route, allowed: decision.allowed }),
       });
-    // Hono matches these paths exactly: `/v1/promos` never double-counts `/v1/promos/leads`.
     app.post(
       "/v1/offers",
       limited("/v1/offers", deps.rateLimits?.offers ?? STOREFRONT_OFFERS_LIMIT),

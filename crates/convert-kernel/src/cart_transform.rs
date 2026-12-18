@@ -8,35 +8,35 @@ const MAX_EXPANDED_ITEMS: usize = 150;
 const INVALID: &str = "invalid_cart_transform";
 
 #[derive(Deserialize)]
-struct Request {
-    cart: Cart,
-    rules: Vec<Rule>,
+pub(crate) struct Request {
+    pub(crate) cart: Cart,
+    pub(crate) rules: Vec<Rule>,
 }
 #[derive(Deserialize)]
-struct Cart {
-    digits: Option<usize>,
-    lines: Vec<Line>,
+pub(crate) struct Cart {
+    pub(crate) digits: Option<usize>,
+    pub(crate) lines: Vec<Line>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Line {
-    line_id: String,
-    variant_id: String,
-    product_id: Option<String>,
-    quantity: u32,
-    unit_price_cents: u64,
-    total_cents: Option<u64>,
+pub(crate) struct Line {
+    pub(crate) line_id: String,
+    pub(crate) variant_id: String,
+    pub(crate) product_id: Option<String>,
+    pub(crate) quantity: u32,
+    pub(crate) unit_price_cents: u64,
+    pub(crate) total_cents: Option<u64>,
     #[serde(default)]
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
     #[serde(default)]
-    attributes: Vec<Attribute>,
+    pub(crate) attributes: Vec<Attribute>,
     #[serde(default)]
-    has_selling_plan: bool,
+    pub(crate) has_selling_plan: bool,
 }
 #[derive(Deserialize)]
-struct Attribute {
-    key: String,
-    value: String,
+pub(crate) struct Attribute {
+    pub(crate) key: String,
+    pub(crate) value: String,
 }
 impl Line {
     fn total(&self) -> u64 {
@@ -51,7 +51,7 @@ impl Line {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-enum Rule {
+pub(crate) enum Rule {
     LinesMerge {
         parent_variant_id: String,
         title: String,
@@ -76,40 +76,40 @@ enum Rule {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Part {
-    variant_id: String,
-    quantity: u32,
+pub(crate) struct Part {
+    pub(crate) variant_id: String,
+    pub(crate) quantity: u32,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Mix {
+pub(crate) struct Mix {
     #[serde(default)]
-    product_ids: Vec<String>,
+    pub(crate) product_ids: Vec<String>,
     #[serde(default)]
-    tags: Vec<String>,
-    quantity: u32,
+    pub(crate) tags: Vec<String>,
+    pub(crate) quantity: u32,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Component {
-    merchandise_id: String,
-    quantity: u32,
-    weight_bps: Option<u32>,
-    fixed_unit_price_cents: Option<u64>,
+pub(crate) struct Component {
+    pub(crate) merchandise_id: String,
+    pub(crate) quantity: u32,
+    pub(crate) weight_bps: Option<u32>,
+    pub(crate) fixed_unit_price_cents: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Pricing {
-    percent_of_eligible_subtotal_bps: Option<u32>,
-    min_cents: Option<u64>,
-    max_cents: Option<u64>,
-    tiers: Option<Vec<Tier>>,
+pub(crate) struct Pricing {
+    pub(crate) percent_of_eligible_subtotal_bps: Option<u32>,
+    pub(crate) min_cents: Option<u64>,
+    pub(crate) max_cents: Option<u64>,
+    pub(crate) tiers: Option<Vec<Tier>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Tier {
-    min_subtotal_cents: u64,
-    price_cents: u64,
+pub(crate) struct Tier {
+    pub(crate) min_subtotal_cents: u64,
+    pub(crate) price_cents: u64,
 }
 
 fn price(cents: u64, digits: usize) -> Value {
@@ -265,7 +265,7 @@ fn decrease(total: u64, target: u64) -> String {
         .into()
 }
 
-fn evaluate(
+pub(crate) fn evaluate(
     Request {
         cart: Cart { mut lines, digits },
         rules,

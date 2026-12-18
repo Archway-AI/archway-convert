@@ -8,8 +8,12 @@ pub mod experiments;
 pub mod lift_contract;
 #[cfg(feature = "rules")]
 pub mod rules;
+#[cfg(any(feature = "discounts", feature = "cart-transform"))]
+pub mod shopify_abi;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+mod wasi;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod wasm;
 
 // ECMAScript trim includes the BOM and excludes NEXT LINE.

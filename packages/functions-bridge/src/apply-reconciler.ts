@@ -127,7 +127,6 @@ export async function reconcileProfileFunctions(
 
   const discountPlan = planShopifyDiscountSync(discountManifests, existingDiscounts);
 
-  // One transform per shop: keep the node already holding the desired digest, else the first by id.
   const sortedTransforms = [...existingTransforms].toSorted(byId);
   const keeper = desiredTransform
     ? (sortedTransforms.find((node) => node.configDigest === desiredTransform.digest) ??
@@ -158,9 +157,26 @@ export async function reconcileProfileFunctions(
   };
   if (dryRun) return summary;
 
-  // Removals first, so nothing removed stays live if a later write fails.
-  for (const node of discountPlan.expire) await hostPort.expireDiscount(node);
-  for (const node of transformDeletes) await hostPort.deleteCartTransform(node.id);
+  await expireRemovedHostFunctions(hostPort, discountPlan.expire, transformDeletes);
+  await upsertDesiredHostFunctions(hostPort, discountPlan, desiredTransform, keeper);
+  return summary;
+}
+
+async function expireRemovedHostFunctions(
+  hostPort: HostFunctionAdminPort,
+  expiredDiscounts: readonly ShopifyDiscountNode[],
+  deletedTransforms: readonly HostCartTransformNode[],
+): Promise<void> {
+  for (const node of expiredDiscounts) await hostPort.expireDiscount(node);
+  for (const node of deletedTransforms) await hostPort.deleteCartTransform(node.id);
+}
+
+async function upsertDesiredHostFunctions(
+  hostPort: HostFunctionAdminPort,
+  discountPlan: ReturnType<typeof planShopifyDiscountSync>,
+  desiredTransform: ReturnType<typeof desiredCartTransformManifest>,
+  keeper: HostCartTransformNode | undefined,
+): Promise<void> {
   for (const config of discountPlan.update) await hostPort.updateDiscount(config);
   for (const config of discountPlan.create) await hostPort.createDiscount(config);
   if (desiredTransform) {
@@ -169,5 +185,4 @@ export async function reconcileProfileFunctions(
       await hostPort.updateCartTransform(keeper.id, desiredTransform);
     }
   }
-  return summary;
 }

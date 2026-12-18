@@ -7,14 +7,10 @@ const json = (body: unknown, status = 200) => Response.json(body, { status, head
 
 export async function POST(request: Request) {
   const authorization = gatewayAuthorization(request.headers);
-  // With Console OIDC enabled (or malformed) access is decided before the body is read, so
-  // 401/403/503 always precede 400/413 and an unauthorized caller costs no body parsing.
-  const oidcActive = consoleOidcMode() !== "off";
   let baseline: Awaited<ReturnType<typeof loadConfigBaseline>> | undefined;
-  if (oidcActive) {
+  if (consoleOidcMode() !== "off") {
     if (crossOrigin(request)) return json({ error: "cross_origin" }, 403);
     baseline = await loadConfigBaseline(authorization, request);
-    // Console OIDC never plans against a sample: denial and outage surface as their own status.
     if (baseline.source === "unavailable") return json({ error: baseline.error }, baseline.status);
   }
   const body = await readJsonBodyWithLimit(request, undefined, NO_STORE);

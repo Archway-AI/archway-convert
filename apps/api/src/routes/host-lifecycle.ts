@@ -17,7 +17,6 @@ const noStore = (res: Response): Response => {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 };
 
-/** Thin install/OAuth routes. All OAuth validation (state, HMAC, shop) lives in the injected handler. */
 export function hostLifecycleRoutes(deps: HostLifecycleDeps): Hono {
   const app = new Hono();
   const handler = deps.oauthHandler;

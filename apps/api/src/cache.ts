@@ -58,8 +58,6 @@ export function createTenantSnapshotCache<T>({
         evictions++;
       }
       misses++;
-      // Reserve a slot before invoking the loader. Invalidating a pending entry
-      // detaches its waiters without letting completion put it back in the LRU.
       const entry = {
         tenantId,
         pending: Promise.resolve()
@@ -73,7 +71,6 @@ export function createTenantSnapshotCache<T>({
       entries.set(key, entry);
       try {
         const value = await entry.pending;
-        // Retain only the frozen value, never a promise carrying request context.
         if (entries.get(key) === entry)
           entries.set(key, { tenantId, value, expires: nowMs() + ttlMs });
         return { value, hit: false };
@@ -170,7 +167,6 @@ export function withSnapshotCache<T extends SnapshotDeps & { readonly pool?: obj
   };
 }
 
-// Only database JSON enters this tree. Freeze nested arrays and definitions too.
 function freezeJson<T>(value: T): T {
   if (value && typeof value === "object") {
     for (const item of Object.values(value)) freezeJson(item);
@@ -183,8 +179,6 @@ function safeDefinition(value: unknown) {
   return scanForSecretsOrPii(value).length === 0;
 }
 
-// All routes share one shape. Never restrict the loader by the first caller's
-// slot, cart, order, subject, country, or placement kind.
 async function loadWorkspace(
   client: DbClient,
   tenantId: string,
@@ -208,7 +202,6 @@ async function loadWorkspace(
     [tenantId],
   );
   const row = rows[0]!;
-  // Null prototypes keep arbitrary merchant keys separate from built-in properties.
   const blocksBySlot: Record<string, ProfileBlock[]> = Object.create(null);
   for (const block of row.blocks) {
     if (safeDefinition(block)) (blocksBySlot[block.slot] ??= []).push(block);
@@ -243,8 +236,6 @@ export async function activeWorkspace(
   if (!cache) return load();
   const { value } = await cache.getOrLoad(tenantId, tenant.config_version, load);
   if (value.revision === tenant.snapshot_revision) return value;
-  // A direct SQL edit can bypass profile versioning. Reload from this
-  // transaction's own snapshot, even if a newer writer races this request.
   cache.invalidateTenant(tenantId);
   return load();
 }

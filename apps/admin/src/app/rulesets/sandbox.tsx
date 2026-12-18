@@ -12,6 +12,46 @@ const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" 
 const CUSTOM = "custom";
 const VARIANT_ID_RE = /^\S{1,256}$/;
 
+function selectItem(
+  choice: string,
+  customId: string,
+  catalogItems: readonly CatalogPreviewItem[],
+): CatalogPreviewItem | undefined {
+  if (choice === mugItem.variantId) return mugItem;
+  if (choice === CUSTOM) {
+    return VARIANT_ID_RE.test(customId)
+      ? { variantId: customId, productId: customId, label: "Variant " + customId }
+      : undefined;
+  }
+  return catalogItems.find((candidate) => candidate.variantId === choice);
+}
+
+function invalidMessage(flags: {
+  quantityValid: boolean;
+  priceValid: boolean;
+  productValid: boolean;
+}): string {
+  if (!flags.quantityValid) return "Enter a whole quantity from 1 to 99.";
+  if (!flags.priceValid) return "Enter a unit price of $0.00 or more.";
+  if (!flags.productValid) return "Enter a product ID without spaces.";
+  return "Enter a variant ID without spaces.";
+}
+
+function offerMessage(
+  enabled: boolean,
+  valid: boolean,
+  offer: { variantId: string; sourceRuleId: string } | undefined,
+) {
+  if (!enabled) return "Enable the ruleset in the profile to show offers.";
+  if (!valid) return "Check the cart item and quantity.";
+  if (!offer) return "No match. Try the United States.";
+  return (
+    <>
+      <code>{offer.variantId}</code> via <code>{offer.sourceRuleId}</code>
+    </>
+  );
+}
+
 export default function Sandbox({
   rulesets,
   catalogItems: candidates = [],
@@ -19,7 +59,6 @@ export default function Sandbox({
   rulesets: readonly Ruleset[];
   catalogItems?: readonly CatalogPreviewItem[];
 }) {
-  // The mug and the custom entry own their option values.
   const catalogItems = candidates.filter(
     ({ variantId }) => variantId !== mugItem.variantId && variantId !== CUSTOM,
   );
@@ -33,13 +72,7 @@ export default function Sandbox({
   const custom = choice === CUSTOM;
   const trimmedProduct = productOverride.trim();
   const productValid = isMug || trimmedProduct === "" || VARIANT_ID_RE.test(trimmedProduct);
-  const selected = isMug
-    ? mugItem
-    : custom
-      ? VARIANT_ID_RE.test(customId)
-        ? { variantId: customId, productId: customId, label: "Variant " + customId }
-        : undefined
-      : catalogItems.find((candidate) => candidate.variantId === choice);
+  const selected = selectItem(choice, customId, catalogItems);
   const item: CatalogPreviewItem | undefined =
     selected && !isMug && trimmedProduct !== "" && productValid
       ? { ...selected, productId: trimmedProduct }
@@ -131,13 +164,7 @@ export default function Sandbox({
         <p>
           {valid
             ? "Subtotal " + usd.format((quantity * unitPriceCents) / 100)
-            : !quantityValid
-              ? "Enter a whole quantity from 1 to 99."
-              : !priceValid
-                ? "Enter a unit price of $0.00 or more."
-                : !productValid
-                  ? "Enter a product ID without spaces."
-                  : "Enter a variant ID without spaces."}
+            : invalidMessage({ quantityValid, priceValid, productValid })}
         </p>
       </section>
       <div className="columns">
@@ -175,19 +202,7 @@ export default function Sandbox({
                   </div>
                 ))}
               <h3>Offer preview</h3>
-              <p aria-live="polite">
-                {!ruleset.enabled ? (
-                  "Enable the ruleset in the profile to show offers."
-                ) : !valid ? (
-                  "Check the cart item and quantity."
-                ) : offer ? (
-                  <>
-                    <code>{offer.variantId}</code> via <code>{offer.sourceRuleId}</code>
-                  </>
-                ) : (
-                  "No match. Try the United States."
-                )}
-              </p>
+              <p aria-live="polite">{offerMessage(ruleset.enabled, valid, offer)}</p>
             </section>
           );
         })}

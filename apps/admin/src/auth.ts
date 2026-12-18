@@ -1,10 +1,3 @@
-/**
- * Server-only Archway Console Phase 3 first-party OIDC gateway adapter.
- *
- * Disabled by default. When `CONSOLE_OIDC_ENABLED=true` every admin entry point must call
- * `authorizeAdminRequest` / `authorizeAdminAuthorization`; any configuration, token, JWKS or
- * binding problem fails closed and never falls back to preview or legacy credentials.
- */
 import {
   createLocalJWKSet,
   errors,
@@ -29,7 +22,10 @@ const JWKS_TIMEOUT_MS = 5000;
 const JWKS_MAX_BYTES = 256 * 1024;
 const JWKS_REFRESH_COOLDOWN_MS = 30_000;
 const JWKS_MAX_AGE_MS = 10 * 60_000;
-const OPERATOR_ROLES = new Set(["owner", "admin"]);
+
+function isOperatorRole(value: unknown): value is "owner" | "admin" {
+  return value === "owner" || value === "admin";
+}
 
 type Env = Record<string, string | undefined>;
 
@@ -62,7 +58,6 @@ export type AdminAuthorization =
 
 export type AdminAuthOptions = {
   readonly env?: Env;
-  /** Injected key resolver for isolated tests; skips every JWKS network fetch. */
   readonly jwks?: JWTVerifyGetKey;
 };
 
@@ -126,7 +121,6 @@ function parseBindings(raw: string | undefined) {
   return bindings;
 }
 
-/** Validates the OIDC settings; every defect is reported as the same opaque unconfigured error. */
 export function validateConsoleOidcConfig(env: Env = process.env): ConsoleOidcConfigResult {
   const bad = { ok: false, error: "console_oidc_unconfigured" } as const;
   const issuerValue = env.CONSOLE_OIDC_ISSUER;
@@ -157,7 +151,6 @@ class JwksUnavailableError extends Error {}
 type JwksEntry = { set: JWTVerifyGetKey; fetchedAt: number };
 const jwksCache = new Map<string, JwksEntry>();
 const jwksInflight = new Map<string, Promise<JwksEntry>>();
-/** Start time of the latest fetch attempt per issuer, successful or not, for the refresh cooldown. */
 const jwksAttempts = new Map<string, number>();
 
 /** Clears cached issuer keys (tests and key-compromise recovery). */
@@ -190,7 +183,6 @@ async function fetchJwks(issuer: string): Promise<JwksEntry> {
   }
 }
 
-/** Single-flight refresh; a failed refresh keeps the previous keys cached but never serves them as fresh. */
 function refresh(issuer: string): Promise<JwksEntry> {
   const pending = jwksInflight.get(issuer);
   if (pending) return pending;
@@ -205,19 +197,16 @@ function refresh(issuer: string): Promise<JwksEntry> {
   return inflight;
 }
 
-/** True when no fetch is in flight and the last attempt, of any outcome, is older than the cooldown. */
 function refreshAllowed(issuer: string) {
   if (jwksInflight.has(issuer)) return true;
   const last = jwksAttempts.get(issuer);
   return last === undefined || Date.now() - last >= JWKS_REFRESH_COOLDOWN_MS;
 }
 
-/** Issuer-pinned remote key set: cached, refreshed on an unknown `kid` at most once per cooldown. */
 function remoteKeys(issuer: string): JWTVerifyGetKey {
   return async (header, token) => {
     let entry = jwksCache.get(issuer);
     if (!entry || Date.now() - entry.fetchedAt > JWKS_MAX_AGE_MS) {
-      // No fresh keyset: refresh, but a recent failed attempt keeps the issuer from being flooded.
       if (!refreshAllowed(issuer)) throw new JwksUnavailableError();
       entry = await refresh(issuer);
     }
@@ -242,8 +231,7 @@ function bind(
   if (payload.actor_kind !== "person") return deny(403, "forbidden");
   const { org_id: orgId, org_role: orgRole, store_id: storeId } = payload;
   if (typeof orgId !== "string" || !IDENTIFIER.test(orgId)) return deny(403, "forbidden");
-  if (typeof orgRole !== "string" || !OPERATOR_ROLES.has(orgRole)) return deny(403, "forbidden");
-  // An absent store grants nothing: there is no default, sole-binding or tenant-env selection.
+  if (!isOperatorRole(orgRole)) return deny(403, "forbidden");
   if (typeof storeId !== "string" || !IDENTIFIER.test(storeId)) return deny(403, "forbidden");
   const tenantId = config.bindings.get(`${orgId}\0${storeId}`);
   if (!tenantId) return deny(403, "forbidden");
@@ -253,7 +241,7 @@ function bind(
       subject: payload.sub,
       orgId,
       storeId,
-      orgRole: orgRole as "owner" | "admin",
+      orgRole,
       tenantId,
       authorization,
     },
@@ -341,6 +329,5 @@ export async function authorizeAdminRequest(
   });
 }
 
-/** Alias for callers that already hold a bare bearer token. */
 export const authorizeAdminToken = (token: string, options: AdminAuthOptions = {}) =>
   authorizeAdminAuthorization(`Bearer ${token}`, options);

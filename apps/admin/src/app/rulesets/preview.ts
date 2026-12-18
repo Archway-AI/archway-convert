@@ -3,7 +3,6 @@ import type { Ruleset } from "@archwayai/convert-rules-engine/types";
 
 export const mugPriceCents = 2500;
 
-/** A cart line the sandbox can simulate. */
 export interface CatalogPreviewItem {
   readonly variantId: string;
   readonly productId: string;
@@ -29,10 +28,6 @@ const variantKeys = new Set([
 ]);
 const productKeys = new Set(["productId", "productIds", "requiredProductIds"]);
 
-/**
- * Collects the variant and product IDs a workspace profile references, so the sandbox
- * can simulate carts holding real workspace items. Variants come first, then products.
- */
 export function collectCatalogItems(sections: readonly unknown[]): CatalogPreviewItem[] {
   const variants = new Map<string, string>();
   const products = new Set<string>();

@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import type { ProfileBlock } from "@archwayai/convert-config";
 import { z } from "zod";
+import { WELL_FORMED, wellFormed } from "./unicode.ts";
 
 const id = z
   .string()
   .min(1)
   .max(256)
-  .refine((value) => value.trim() === value, "Identifiers must not have surrounding whitespace");
+  .refine((value) => value.trim() === value, "Identifiers must not have surrounding whitespace")
+  .refine(wellFormed, WELL_FORMED);
 const positive = z.int().positive();
 const cents = z.int().nonnegative();
 const percent = z
@@ -101,7 +103,12 @@ const rule = z.union([
     giftVariantId: id,
     quantity: positive.default(1),
     customAttributes: z
-      .array(z.strictObject({ key: id, value: z.string().max(256) }))
+      .array(
+        z.strictObject({
+          key: id,
+          value: z.string().max(256).refine(wellFormed, WELL_FORMED),
+        }),
+      )
       .max(10)
       .readonly()
       .default([]),

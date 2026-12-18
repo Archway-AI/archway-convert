@@ -192,7 +192,6 @@ export async function refreshCopurchaseMetrics(client: DbClient, tenantId: strin
 
 /** Rebuilds counts and edges from the IDs-only order receipts, then recomputes every metric. */
 export async function rebuildCopurchaseMatrix(client: DbClient, tenantId: string): Promise<number> {
-  // Match receipt lock order. A queued job must not rebuild a redacted shop from retained receipts.
   const active = await client.query(
     "select 1 from convert.tenants where tenant_id = $1 and status = 'active' for share",
     [tenantId],

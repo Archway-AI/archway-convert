@@ -3,7 +3,6 @@
 import { Button } from "@archwayai/ui/ui";
 import { useId, useState } from "react";
 
-// Lightweight client checks only. The server validates the full schema on every plan.
 type Json = { [key: string]: unknown };
 export type Built = { readonly ok: true; readonly profile: Json } | Failure;
 type Failure = { readonly ok: false; readonly message: string };
@@ -24,7 +23,6 @@ const entries = (profile: Json, collection: string): readonly unknown[] => {
 };
 const fail = (message: string): Failure => ({ ok: false, message });
 
-/** Parses the editor text, or returns null when it is not a JSON object. */
 export function readDraft(text: string): Json | null {
   try {
     const value: unknown = JSON.parse(text);
@@ -34,7 +32,6 @@ export function readDraft(text: string): Json | null {
   }
 }
 
-/** Replaces the entry with the same key, or appends it. */
 function upsert(profile: Json, collection: string, entry: Json, field = "key"): Json {
   const current = entries(profile, collection);
   const index = current.findIndex((item) => isObject(item) && item[field] === entry[field]);
@@ -47,7 +44,6 @@ function upsert(profile: Json, collection: string, entry: Json, field = "key"): 
 const hasKey = (profile: Json | null, collection: string, key: string) =>
   !!profile && entries(profile, collection).some((item) => isObject(item) && item["key"] === key);
 
-/** Trimmed plain text within the schema's length limit, or a failure naming the field. */
 function plain(value: string, label: string, max: number): string | Failure {
   const text = value.trim();
   if (!text) return fail(`Enter ${label}.`);
@@ -77,8 +73,6 @@ const splitList = (value: string) =>
     .split(",")
     .map((part) => part.trim())
     .filter(Boolean);
-
-// ---------------------------------------------------------------- Promo placement
 
 export interface PromoForm {
   readonly kind: "promo_bar" | "promo_overlay";
@@ -203,8 +197,6 @@ export function buildPromo(profile: Json, form: PromoForm): Built {
   return failed(entry) ? entry : { ok: true, profile: upsert(profile, "promoPlacements", entry) };
 }
 
-// ---------------------------------------------------------------- Survey
-
 export const questionTypes = [
   ["single_choice", "Single choice"],
   ["multi_response", "Multiple choice"],
@@ -258,8 +250,6 @@ export function buildSurvey(profile: Json, form: SurveyForm): Built {
   return { ok: true, profile: upsert(profile, "surveys", entry) };
 }
 
-// ---------------------------------------------------------------- Bundle / quantity break
-
 export interface OfferForm {
   readonly blockKey: string;
   readonly mode: "bundle" | "breaks";
@@ -280,7 +270,6 @@ export const offerDefaults: OfferForm = {
   tiers: "2:10, 4:15",
 };
 
-/** Keys of blocks that accept quantity breaks and cart transform bundles. */
 export function offerBlockKeys(profile: Json | null): string[] {
   if (!profile) return [];
   return entries(profile, "blocks").flatMap((block) =>
@@ -351,8 +340,6 @@ export function buildOffer(profile: Json, form: OfferForm): Built {
   return { ok: true, profile: { ...profile, blocks: blocks.with(index, next) } };
 }
 
-// ---------------------------------------------------------------- Experiment
-
 export const surfaces = [
   ["checkout", "Checkout"],
   ["thank_you", "Thank you"],
@@ -369,7 +356,6 @@ export interface ExperimentForm {
   readonly slot: string;
   readonly status: "draft" | "running";
   readonly treatmentWeight: string;
-  /** Optional enabled upsell block key at this surface/slot to bind the experiment to. */
   readonly blockKey?: string;
 }
 
@@ -465,8 +451,6 @@ export function buildExperiment(profile: Json, form: ExperimentForm): Built {
     }),
   };
 }
-
-// ---------------------------------------------------------------- UI
 
 function useForm<T extends object>(initial: T) {
   const [form, setForm] = useState(initial);
@@ -914,7 +898,6 @@ export function GuidedBuilders({
         ))}
       </div>
       {!profile && <p className="warning">{MALFORMED_MESSAGE}</p>}
-      {/* Keep every builder mounted so switching tabs keeps unsaved input. */}
       {builders.map(([key, , Builder]) => (
         <div
           key={key}

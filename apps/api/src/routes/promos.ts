@@ -196,8 +196,6 @@ type PromoEnv = { Variables: { storefront: StorefrontSession } };
 
 export function promosRoutes(options: ApiDeps & SnapshotDeps) {
   const deps = withSnapshotCache(options);
-  // Only static public definitions are reusable. Weak keys tie their lifetime
-  // to the workspace and leave experiment assignment on the request path.
   const staticPromos = new WeakMap<object, StorefrontPromo | null>();
   const app = new Hono<PromoEnv>();
   const authenticate: MiddlewareHandler<PromoEnv> = async (c, next) => {

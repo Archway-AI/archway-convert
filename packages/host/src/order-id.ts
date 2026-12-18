@@ -2,7 +2,6 @@ const SHOPIFY_ORDER_GID_RE = /^gid:\/\/shopify\/Order\/[1-9]\d{0,19}$/;
 const ARCHWAY_ORDER_GID_RE = /^gid:\/\/archway\/Order\/([0-9A-Za-z][0-9A-Za-z_-]{0,63})$/;
 const NUMERIC_RE = /^[1-9]\d{0,19}$/;
 
-/** An Archway order GID suffix is strictly positive numeric when all digits; otherwise any opaque id. */
 function isArchwayOrderGid(raw: string): boolean {
   const suffix = ARCHWAY_ORDER_GID_RE.exec(raw)?.[1];
   if (suffix === undefined) return false;

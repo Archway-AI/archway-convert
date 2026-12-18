@@ -29,7 +29,6 @@ const unit = (v: unknown): v is number => finite(v) && v > 0 && v < 1;
 
 type Input = Record<string, number>;
 
-/** Mirrors SampleSizeSchema in packages/config; the tenant is never accepted from the dashboard. */
 function parseInput(body: unknown): Input | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   if (Object.getPrototypeOf(body) !== Object.prototype) return null;
@@ -39,15 +38,15 @@ function parseInput(body: unknown): Input | null {
   const { controlWeight, treatmentWeight, dailyTraffic } = draft;
   if (!unit(p) || !unit(alpha) || !(finite(power) && power > 0.5 && power < 1)) return null;
   if ((r === undefined) === (a === undefined)) return null;
-  if (r !== undefined && !(finite(r) && r > 0)) return null;
-  if (a !== undefined && !unit(a)) return null;
-  const target = p + (a !== undefined ? (a as number) : p * (r as number));
+  const lift = a === undefined ? (finite(r) && r > 0 ? p * r : null) : unit(a) ? a : null;
+  if (lift === null) return null;
+  const target = p + lift;
   if (!(p < target && target < 1 && alpha < power)) return null;
   for (const weight of [controlWeight, treatmentWeight])
     if (weight !== undefined && !(finite(weight) && weight > 0)) return null;
   if (
     dailyTraffic !== undefined &&
-    !(Number.isSafeInteger(dailyTraffic) && (dailyTraffic as number) > 0)
+    !(finite(dailyTraffic) && Number.isSafeInteger(dailyTraffic) && dailyTraffic > 0)
   )
     return null;
   return Object.fromEntries(
@@ -55,7 +54,8 @@ function parseInput(body: unknown): Input | null {
   ) as Input;
 }
 
-const exposure = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+const exposure = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 function parseResult(data: unknown) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;

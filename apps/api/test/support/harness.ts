@@ -41,10 +41,7 @@ export const V = (n: number): string => `gid://shopify/ProductVariant/${1_000_00
 export const P = (n: number): string => `gid://shopify/Product/${2_000_000_000 + n}`;
 
 export function loadPilotProfile(): Record<string, unknown> {
-  const url = new URL(
-    "../../../../examples/magic-story-pilot.convert-profile.json",
-    import.meta.url,
-  );
+  const url = new URL("../../../../examples/merchant-pilot.convert-profile.json", import.meta.url);
   return JSON.parse(readFileSync(url, "utf8")) as Record<string, unknown>;
 }
 
