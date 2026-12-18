@@ -1,14 +1,27 @@
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { WASI } from "node:wasi";
 import { FORBIDDEN_CLIENT_BRAND_RE } from "./client-brand.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const version = "2026-10";
 const origin = "https://convert.example.com";
 const uri = "/v1/webhooks/shopify";
-const artifact = "target/wasm32-unknown-unknown/release/convert_kernel.wasm";
+const artifact = "target/wasm32-wasip1/release/convert_kernel.wasm";
+const WASI_MODULE = "wasi_snapshot_preview1";
+const MAX_BYTES = 256 * 1024;
+const MAX_INPUT_BYTES = 4 * 1024 * 1024;
 const app = {
   "": [
     {
@@ -59,7 +72,7 @@ function functionExtension(feature, name, key, targets) {
     "extensions.build": [
       {
         command:
-          "cargo build --locked -p convert-kernel --release --target wasm32-unknown-unknown --target-dir target --no-default-features --features " +
+          "cargo build --locked -p convert-kernel --release --target wasm32-wasip1 --target-dir target --no-default-features --features " +
           feature,
         path: artifact,
       },
@@ -331,19 +344,84 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
   return errors;
 }
 
+/**
+ * Mirrors `Shopify/function-runner` `validated_module.rs`: a module that imports only
+ * `wasi_snapshot_preview1` runs with the WASI stdin/stdout codec. Any other import
+ * (`shopify_function_v*`, unknown modules) selects a different or unsupported ABI.
+ */
+function requireWasiOnly(module) {
+  const imports = WebAssembly.Module.imports(module);
+  requireThat(imports.length > 0, "module has no " + WASI_MODULE + " imports");
+  const foreign = imports.filter((entry) => entry.module !== WASI_MODULE);
+  requireThat(
+    foreign.length === 0,
+    "non-WASI imports: " + foreign.map((entry) => entry.module + "." + entry.name).join(", "),
+  );
+  requireThat(
+    imports.every((entry) => entry.kind === "function"),
+    "non-function WASI import",
+  );
+  return imports;
+}
+
+function requireExports(module, targets) {
+  const exported = WebAssembly.Module.exports(module);
+  for (const target of targets) {
+    requireThat(
+      exported.some((entry) => entry.name === target.export && entry.kind === "function"),
+      "missing WASM export " + target.export,
+    );
+  }
+  requireThat(
+    exported.some((entry) => entry.name === "memory" && entry.kind === "memory"),
+    "missing WASM export memory",
+  );
+}
+
+/** Shopify targets are `() -> ()` exports: no parameters and no result. */
+function requireVoidExport(instance, symbol) {
+  const fn = instance.exports[symbol];
+  requireThat(
+    typeof fn === "function" && fn.length === 0,
+    symbol + " must be a () -> () export (takes parameters)",
+  );
+  requireThat(fn() === undefined, symbol + " must be a () -> () export (returns a value)");
+}
+
+/** Instantiates with inert WASI stubs (no start function runs) to read exported arities. */
+function requireNoParams(module, targets) {
+  const stubs = {};
+  for (const entry of WebAssembly.Module.imports(module)) stubs[entry.name] = () => 0;
+  const instance = new WebAssembly.Instance(module, { [WASI_MODULE]: stubs });
+  for (const target of targets) {
+    const fn = instance.exports[target.export];
+    requireThat(
+      typeof fn === "function" && fn.length === 0,
+      target.export + " must be a () -> () export (takes parameters)",
+    );
+  }
+}
+
 export function checkWasm(errors = [], readBytes = (path) => readFileSync(resolve(root, path))) {
   for (const [feature, contract] of Object.entries(contracts)) {
     if (!contract["extensions.build"]) continue;
     const path = "extensions/shopify-" + feature + "/" + artifact;
     try {
       const bytes = readBytes(path);
-      requireThat(bytes.length < 256 * 1024, "exceeds strict <256 KiB budget");
-      const symbols = WebAssembly.Module.exports(new WebAssembly.Module(bytes))
-        .filter((entry) => entry.kind === "function")
-        .map((entry) => entry.name);
+      requireThat(bytes.length < MAX_BYTES, "exceeds strict <256 KiB budget");
+      const module = new WebAssembly.Module(bytes);
+      try {
+        requireWasiOnly(module);
+      } catch (error) {
+        errors.push(path + ": " + error.message);
+      }
       for (const target of contract["extensions.targeting"]) {
-        if (!symbols.includes(target.export))
-          errors.push(path + ": missing WASM export " + target.export);
+        try {
+          requireExports(module, [target]);
+          requireNoParams(module, [target]);
+        } catch (error) {
+          errors.push(path + ": " + error.message);
+        }
       }
     } catch (error) {
       errors.push(path + ": " + error.message);
@@ -457,26 +535,147 @@ const SMOKE = {
         transformInput(update),
         '{"operations":[{"lineUpdate":{"cartLineId":"L1","price":{"adjustment":{"fixedPricePerUnit":{"amount":"2.51"}}}}}]}',
       ],
-      ["valid merge", transformInput(merge("")), null],
+      [
+        "valid merge",
+        transformInput(merge("")),
+        '{"operations":[{"linesMerge":{"attributes":[],"cartLines":[{"cartLineId":"L1","quantity":1},{"cartLineId":"L2","quantity":1}],"parentVariantId":"p","price":{"percentageDecrease":{"value":"95.378927911275416"}},"title":"Pair"}}]}',
+      ],
       ["maxBundlesPerOrder 2001", transformInput(merge(',"maxBundlesPerOrder":2001')), EMPTY],
     ],
   },
 };
 
-/** Calls `symbol(ptr, len)` through the module's own allocator and returns the JSON text. */
-function invoke(exports, symbol, text) {
-  const bytes = new TextEncoder().encode(text);
-  const pointer = bytes.length ? exports.alloc(bytes.length) : 0;
-  if (bytes.length) new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);
-  const packed = exports[symbol](pointer, bytes.length);
-  const resultPointer = Number(packed >> 32n);
-  const resultLength = Number(packed & 0xffff_ffffn);
-  const result = new TextDecoder().decode(
-    new Uint8Array(exports.memory.buffer, resultPointer, resultLength).slice(),
-  );
-  exports.dealloc(resultPointer, resultLength);
-  if (bytes.length) exports.dealloc(pointer, bytes.length);
-  return result;
+const EBADF = 8;
+const EIO = 29;
+
+/**
+ * In-memory `wasi_snapshot_preview1` host shaped like `function-runner`'s WASI IO handler:
+ * stdin carries the JSON input, stdout is captured, and the export is called as `() -> ()`
+ * with no `_initialize` or `_start`. `readMax`/`writeMax` force partial reads and writes.
+ */
+function runWasiHost(module, symbol, text, options = {}) {
+  const { readMax = Infinity, writeMax = Infinity, readErrno = 0, writeErrno = 0 } = options;
+  const stdin = typeof text === "string" ? new TextEncoder().encode(text) : text;
+  const stdout = [];
+  let offset = 0;
+  let memory;
+  const view = () => new DataView(memory.buffer);
+  const host = {
+    fd_read(fd, iovs, count, nreadPtr) {
+      iovs >>>= 0;
+      count >>>= 0;
+      nreadPtr >>>= 0;
+      if (fd !== 0) return EBADF;
+      if (readErrno) return readErrno;
+      const dv = view();
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const ptr = dv.getUint32(iovs + 8 * i, true) >>> 0;
+        const len = dv.getUint32(iovs + 8 * i + 4, true) >>> 0;
+        const n = Math.min(len, readMax - total, stdin.length - offset);
+        new Uint8Array(memory.buffer, ptr, n).set(stdin.subarray(offset, offset + n));
+        offset += n;
+        total += n;
+        if (n < len) break;
+      }
+      dv.setUint32(nreadPtr, total, true);
+      return 0;
+    },
+    fd_write(fd, iovs, count, nwrittenPtr) {
+      iovs >>>= 0;
+      count >>>= 0;
+      nwrittenPtr >>>= 0;
+      if (fd !== 1 && fd !== 2) return EBADF;
+      if (writeErrno) return writeErrno;
+      const dv = view();
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const ptr = dv.getUint32(iovs + 8 * i, true) >>> 0;
+        const len = dv.getUint32(iovs + 8 * i + 4, true) >>> 0;
+        const n = Math.min(len, writeMax - total);
+        if (fd === 1) stdout.push(new Uint8Array(memory.buffer, ptr, n).slice());
+        total += n;
+        if (n < len) break;
+      }
+      dv.setUint32(nwrittenPtr, total, true);
+      return 0;
+    },
+    environ_sizes_get(countPtr, sizePtr) {
+      countPtr >>>= 0;
+      sizePtr >>>= 0;
+      view().setUint32(countPtr, 0, true);
+      view().setUint32(sizePtr, 0, true);
+      return 0;
+    },
+    environ_get: () => 0,
+    clock_time_get(_id, _precision, ptr) {
+      ptr >>>= 0;
+      view().setBigUint64(ptr, 0n, true);
+      return 0;
+    },
+    proc_exit(code) {
+      throw new Error("guest called proc_exit(" + code + ")");
+    },
+  };
+  const wasi = {};
+  for (const entry of WebAssembly.Module.imports(module)) {
+    wasi[entry.name] =
+      host[entry.name] ??
+      (() => {
+        throw new Error("unsupported WASI call " + entry.name);
+      });
+  }
+  const instance = new WebAssembly.Instance(module, { [WASI_MODULE]: wasi });
+  memory = instance.exports.memory;
+  requireVoidExport(instance, symbol);
+  return new TextDecoder().decode(Buffer.concat(stdout));
+}
+
+/** Real Node `node:wasi` Preview 1 runtime, with stdin/stdout bound to temp file descriptors. */
+function runNodeWasi(module, symbol, text) {
+  const dir = mkdtempSync(join(tmpdir(), "convert-wasi-"));
+  const fds = [];
+  let output;
+  let failure;
+  try {
+    const open = (name, flags) => {
+      const fd = openSync(join(dir, name), flags);
+      fds.push(fd);
+      return fd;
+    };
+    writeFileSync(join(dir, "stdin"), text);
+    const stdin = open("stdin", "r");
+    const stdout = open("stdout", "w");
+    const stderr = open("stderr", "w");
+    const wasi = new WASI({ version: "preview1", stdin, stdout, stderr, returnOnExit: true });
+    const instance = new WebAssembly.Instance(module, wasi.getImportObject());
+    // The cdylib exports `_initialize`; Node's `initialize` runs it and binds memory.
+    // function-runner skips it, which `runWasiHost` covers.
+    wasi.initialize(instance);
+    requireVoidExport(instance, symbol);
+    output = readFileSync(join(dir, "stdout"), "utf8");
+  } catch (error) {
+    failure = { error };
+  }
+  // Every close and the directory removal run independently; a cleanup error only surfaces
+  // when execution itself succeeded.
+  const cleanup = [];
+  for (const fd of fds) {
+    try {
+      closeSync(fd);
+    } catch (error) {
+      cleanup.push(error);
+    }
+  }
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch (error) {
+    cleanup.push(error);
+  }
+  if (failure) throw failure.error;
+  if (cleanup.length)
+    throw new AggregateError(cleanup, "node:wasi cleanup failed: " + cleanup[0].message);
+  return output;
 }
 
 // Size and exports alone prove nothing about behavior. Run each isolated binary on real inputs,
@@ -485,16 +684,62 @@ export function smokeWasm(errors = [], readBytes = (path) => readFileSync(resolv
   for (const [feature, symbols] of Object.entries(SMOKE)) {
     const path = "extensions/shopify-" + feature + "/" + artifact;
     try {
-      const { exports } = new WebAssembly.Instance(new WebAssembly.Module(readBytes(path)), {});
-      for (const name of ["alloc", "dealloc", "memory"])
-        requireThat(name in exports, "missing WASM export " + name);
+      const module = new WebAssembly.Module(readBytes(path));
+      requireWasiOnly(module);
+      requireExports(
+        module,
+        Object.keys(symbols).map((name) => ({ export: name })),
+      );
+      const expect = (symbol, label, actual, expected) => {
+        requireThat(actual === expected, symbol + " " + label + " returned " + actual);
+      };
       for (const [symbol, cases] of Object.entries(symbols)) {
         for (const [label, input, expected] of cases) {
-          const actual = invoke(exports, symbol, input);
-          if (expected === null)
-            requireThat(actual !== EMPTY, symbol + " " + label + " produced no operations");
-          else requireThat(actual === expected, symbol + " " + label + " returned " + actual);
+          expect(symbol, label, runWasiHost(module, symbol, input), expected);
+          // Partial reads (17 bytes) and writes (13 bytes) prove the guest loops.
+          expect(
+            symbol,
+            label + " (chunked 17/13)",
+            runWasiHost(module, symbol, input, { readMax: 17, writeMax: 13 }),
+            expected,
+          );
+          if (expected !== EMPTY)
+            expect(symbol, label + " (node:wasi)", runNodeWasi(module, symbol, input), expected);
         }
+        const [, golden, goldenOutput] = cases.find(([, , expected]) => expected !== EMPTY);
+        expect(
+          symbol,
+          "fd_read EIO",
+          runWasiHost(module, symbol, golden, { readErrno: EIO }),
+          EMPTY,
+        );
+        // Trailing spaces keep the golden input valid JSON: exactly the cap is accepted,
+        // one byte more is refused.
+        const padded = (size) => {
+          const raw = new TextEncoder().encode(golden);
+          const bytes = new Uint8Array(size).fill(0x20);
+          bytes.set(raw);
+          return bytes;
+        };
+        expect(
+          symbol,
+          "stdin exactly 4 MiB",
+          runWasiHost(module, symbol, padded(MAX_INPUT_BYTES)),
+          goldenOutput,
+        );
+        expect(
+          symbol,
+          "stdin over 4 MiB",
+          runWasiHost(module, symbol, padded(MAX_INPUT_BYTES + 1)),
+          EMPTY,
+        );
+        // A failing stdout must neither hang nor trap the guest.
+        expect(
+          symbol,
+          "fd_write EIO",
+          runWasiHost(module, symbol, golden, { writeErrno: EIO }),
+          "",
+        );
       }
     } catch (error) {
       errors.push(path + ": " + error.message);
@@ -517,7 +762,7 @@ if (import.meta.main) {
     console.log(
       "Shopify 2026-10 source contracts passed (4 extensions). " +
         (wasm
-          ? "WASM sizes, exports and live smoke calls passed."
+          ? "WASM sizes, WASI imports, exports and live WASI smoke calls passed."
           : "Use --check-wasm before release."),
     );
 }

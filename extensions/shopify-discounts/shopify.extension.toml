@@ -19,5 +19,5 @@ export = "cartDeliveryOptionsDiscountsGenerateRun"
 
 # Isolated kernel build only. See docs/shopify-plus-deploy.md before deployment.
 [extensions.build]
-command = "cargo build --locked -p convert-kernel --release --target wasm32-unknown-unknown --target-dir target --no-default-features --features discounts"
-path = "target/wasm32-unknown-unknown/release/convert_kernel.wasm"
+command = "cargo build --locked -p convert-kernel --release --target wasm32-wasip1 --target-dir target --no-default-features --features discounts"
+path = "target/wasm32-wasip1/release/convert_kernel.wasm"
