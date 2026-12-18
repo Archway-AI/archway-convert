@@ -1,0 +1,233 @@
+{
+  "schema": "archway.convert.config.v1",
+  "schema_version": "1",
+  "resources": {
+    "host": {
+      "adapter": "shopify",
+      "apiVersion": "2026-10",
+      "checkoutBlockProviderId": "archway_convert_checkout_provider",
+      "deployment": "shopify",
+      "scopes": ["read_orders", "read_products", "write_orders"],
+      "shopDomain": "example-outfitters.myshopify.com",
+      "shopId": "100000001",
+      "secret_slot_ref": { "$secretRef": "doppler:convert-example/dev:SHOPIFY_ADMIN_TOKEN" },
+      "webhook_secret_slot_ref": {
+        "$secretRef": "doppler:convert-example/dev:SHOPIFY_WEBHOOK_HMAC"
+      }
+    },
+    "rulesets": [
+      {
+        "id": "rs_cart_cross_sell",
+        "name": "Cart Cross-Sell (Copurchase, Bestseller Backfill)",
+        "version": 1,
+        "enabled": true,
+        "maxResults": 3,
+        "rules": [
+          {
+            "id": "r_copurchase",
+            "match": "all",
+            "priority": 10,
+            "conditions": [{ "type": "cart_subtotal", "minCents": 2500 }],
+            "action": {
+              "type": "copurchase",
+              "source": "cart_products",
+              "minConfidence": 0.2,
+              "minSupport": 0.01,
+              "limit": 3,
+              "excludeInCart": true,
+              "badge": "Frequently Bought Together"
+            }
+          },
+          {
+            "id": "r_bestseller_backfill",
+            "match": "all",
+            "priority": 20,
+            "conditions": [{ "type": "cart_line_count", "min": 1 }],
+            "action": {
+              "type": "collection_filter",
+              "collectionId": "col_accessories",
+              "maxPriceCents": 3000,
+              "sortBy": "bestselling",
+              "limit": 3,
+              "excludeInCart": true,
+              "badge": "Bestseller"
+            }
+          }
+        ]
+      },
+      {
+        "id": "rs_checkout_upgrade",
+        "name": "Checkout Premium Upgrade",
+        "version": 1,
+        "enabled": true,
+        "maxResults": 1,
+        "rules": [
+          {
+            "id": "r_upgrade_standard_tee",
+            "match": "all",
+            "priority": 10,
+            "stopOnMatch": true,
+            "conditions": [
+              { "type": "cart_contains_tag", "operator": "any", "tags": ["standard-tee"] }
+            ],
+            "action": {
+              "type": "variant_upgrade",
+              "excludeInCart": true,
+              "upgrades": [
+                {
+                  "fromProductTag": "standard-tee",
+                  "toVariantId": "gid://shopify/ProductVariant/2000000002",
+                  "priceDeltaCents": 800,
+                  "label": "Upgrade to Organic Heavyweight"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "rs_post_purchase",
+        "name": "Post-Purchase One-Click Add-On",
+        "version": 1,
+        "enabled": true,
+        "maxResults": 2,
+        "rules": [
+          {
+            "id": "r_post_purchase_copurchase",
+            "match": "all",
+            "priority": 10,
+            "conditions": [],
+            "action": {
+              "type": "copurchase",
+              "source": "highest_value_item",
+              "minConfidence": 0.15,
+              "limit": 2,
+              "excludeInCart": true,
+              "badge": "Add to your order"
+            }
+          }
+        ],
+        "fallbackAction": {
+          "type": "static_variants",
+          "variantIds": ["gid://shopify/ProductVariant/2000000004"],
+          "discountPercent": 15,
+          "excludeInCart": true,
+          "badge": "Top Pick"
+        }
+      }
+    ],
+    "blocks": [
+      {
+        "key": "blk_cart_cross_sell",
+        "blockType": "smart_cart_cross_sell",
+        "surface": "cart",
+        "slot": "cart_drawer_footer",
+        "displayOrder": 1,
+        "enabled": true,
+        "heading": "Complete the Look",
+        "ctaLabel": "Add",
+        "maxItems": 3,
+        "rulesetKey": "rs_cart_cross_sell"
+      },
+      {
+        "key": "blk_checkout_upgrade",
+        "blockType": "upsell_offer",
+        "surface": "checkout",
+        "slot": "after_order_summary",
+        "displayOrder": 1,
+        "enabled": true,
+        "heading": "Upgrade your tee?",
+        "ctaLabel": "Upgrade",
+        "maxItems": 1,
+        "rulesetKey": "rs_checkout_upgrade"
+      },
+      {
+        "key": "blk_thank_you_holdout",
+        "blockType": "control_holdout",
+        "surface": "thank_you",
+        "slot": "thank_you_after_details",
+        "displayOrder": 1,
+        "enabled": true,
+        "label": "Post-Purchase Holdout (Control)",
+        "experimentKey": "exp_post_purchase_v1"
+      },
+      {
+        "key": "blk_thank_you_upsell",
+        "blockType": "upsell_offer",
+        "surface": "thank_you",
+        "slot": "thank_you_after_details",
+        "displayOrder": 1,
+        "enabled": true,
+        "heading": "Add one more for 15% off",
+        "ctaLabel": "Add to order",
+        "maxItems": 2,
+        "rulesetKey": "rs_post_purchase",
+        "experimentKey": "exp_post_purchase_v1"
+      },
+      {
+        "key": "blk_thank_you_survey",
+        "blockType": "survey_card",
+        "surface": "thank_you",
+        "slot": "thank_you_after_details",
+        "displayOrder": 2,
+        "enabled": true,
+        "surveyKey": "srv_attribution"
+      }
+    ],
+    "promo_placements": [
+      {
+        "key": "free_shipping_bar",
+        "kind": "promo_bar",
+        "messages": ["Free shipping on orders over $75"],
+        "completedMessage": "You unlocked free shipping",
+        "freeShippingThresholdCents": 7500,
+        "currencyCode": "USD",
+        "dismissible": true
+      }
+    ],
+    "surveys": [
+      {
+        "key": "srv_attribution",
+        "slot": "thank_you_after_details",
+        "enabled": true,
+        "prompt": "How did you hear about us?",
+        "metafieldNamespace": "archway_convert",
+        "metafieldKey": "attribution_source",
+        "options": [
+          { "key": "social", "label": "Social media" },
+          { "key": "search", "label": "Search engine" },
+          { "key": "friend_family", "label": "Friend or family" },
+          { "key": "podcast", "label": "Podcast" }
+        ],
+        "allowOther": true,
+        "otherLabel": "Other",
+        "randomizeOptions": true,
+        "skipReturningCustomers": true
+      }
+    ],
+    "experiments": [
+      {
+        "key": "exp_post_purchase_v1",
+        "name": "Post-Purchase Upsell vs Holdout",
+        "surface": "thank_you",
+        "slot": "thank_you_after_details",
+        "status": "draft",
+        "variants": [
+          {
+            "variantKey": "control",
+            "weight": 20,
+            "isHoldout": true,
+            "blockKey": "blk_thank_you_holdout"
+          },
+          {
+            "variantKey": "upsell",
+            "weight": 80,
+            "isHoldout": false,
+            "blockKey": "blk_thank_you_upsell"
+          }
+        ]
+      }
+    ],
+    "landing_pages": []
+  }
+}

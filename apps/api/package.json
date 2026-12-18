@@ -32,6 +32,7 @@
     "@archwayai/convert-config": "workspace:^",
     "@archwayai/convert-db": "workspace:^",
     "@archwayai/convert-host": "workspace:^",
+    "@archwayai/convert-mcp": "workspace:^",
     "@archwayai/convert-post-purchase": "workspace:^",
     "@archwayai/convert-rules-engine": "workspace:^",
     "@hono/node-server": "2.1.13",

@@ -203,3 +203,25 @@ export function resolveOfferBinding(
   }
   return null;
 }
+
+export type BindingDropReason =
+  | "invalid_binding_policy"
+  | "missing_configurator_flow"
+  | "missing_required_keys"
+  | "unsafe_attribute_key_or_value";
+
+/** Why `resolveOfferBinding` returned `null` for this candidate. Call it only after a `null`. */
+export function bindingDropReason(
+  candidate: RankedCandidate,
+  defaults?: BindingSource,
+): BindingDropReason {
+  const parsed = AttributeBindingSchema.safeParse(
+    candidate.attributeBinding ?? defaults?.attributeBinding,
+  );
+  if (!parsed.success) return "invalid_binding_policy";
+  if (parsed.data.mode === "requires_configuration") return "missing_configurator_flow";
+  const requiredKeys = parsed.data.requiredKeys ?? [];
+  if (requiredKeys.length === 0) return "invalid_binding_policy";
+  if (requiredKeys.some((key) => !isSafeBoundKey(key))) return "unsafe_attribute_key_or_value";
+  return "missing_required_keys";
+}

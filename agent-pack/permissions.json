@@ -1,0 +1,26 @@
+{
+  "schema": "archway.permissions.v1",
+  "server": "archway-convert",
+  "default": "deny",
+  "allow": [
+    "convert_config_export",
+    "convert_config_validate",
+    "convert_config_diff",
+    "convert_trace_offer",
+    "convert_trace_promo",
+    "convert_analytics_overview",
+    "convert_surveys_summary",
+    "convert_copurchase_opportunities",
+    "convert_experiment_sample_size",
+    "convert_experiment_promote_plan",
+    "convert_draft_bundle",
+    "convert_draft_experiment"
+  ],
+  "requireApproval": ["convert_config_apply", "convert_experiment_promote_winner"],
+  "constraints": {
+    "forbidSelfApproval": true,
+    "requirePlanHashOnConfigApply": true,
+    "requireConfirmOnLiveWrites": true,
+    "forbidForcePromotion": true
+  }
+}

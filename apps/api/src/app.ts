@@ -34,6 +34,8 @@ import {
   type PromoLeadTargetResolver,
 } from "./routes/promo-leads.ts";
 import { analyticsRoutes } from "./routes/analytics.ts";
+import { debugRoutes } from "./routes/debug.ts";
+import { mcpRoutes } from "./routes/mcp.ts";
 import { offersRoutes } from "./routes/offers.ts";
 import { postPurchaseRoutes } from "./routes/post-purchase.ts";
 import { promosRoutes } from "./routes/promos.ts";
@@ -142,7 +144,7 @@ const NO_STORE_CACHE_CONTROL = "private, no-store";
 
 /** Hono's `onError` and `bodyLimit` build fresh responses, so set the header there too. */
 function storefrontNoStore(path: string): Record<string, string> | undefined {
-  return /^\/v1\/(?:offers|promos|config)(?:\/|$)/.test(path)
+  return /^\/v1\/(?:offers|promos|config|debug|mcp)(?:\/|$)/.test(path)
     ? { "cache-control": NO_STORE_CACHE_CONTROL }
     : undefined;
 }
@@ -374,6 +376,23 @@ export function createApp(deps: ApiDeps): Hono {
     }),
   );
   app.route("/v1/config", configRoutes(deps.pool, cachedDeps));
+  // Admin debug traces and the remote MCP server: authenticated, size-capped and never cached, errors included.
+  for (const path of ["/v1/debug/*", "/v1/mcp"]) {
+    app.use(
+      path,
+      async (c, next) => {
+        await next();
+        c.res.headers.set("cache-control", NO_STORE_CACHE_CONTROL);
+      },
+      adminSession(deps.resolveAdminSession),
+      bodyLimit({
+        maxSize: MAX_CONFIG_BODY_BYTES,
+        onError: (c) => c.json({ error: "payload_too_large" }, 413),
+      }),
+    );
+  }
+  app.route("/v1/debug", debugRoutes(deps));
+  app.route("/v1/mcp", mcpRoutes(deps.pool, cachedDeps));
   app.use(
     "/v1/webhooks/*",
     bodyLimit({

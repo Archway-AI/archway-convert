@@ -14,11 +14,11 @@ import {
 } from "./mcp-manifest.ts";
 import { applyConfigV1, diffConfigV1, exportConfigV1 } from "./service-v1.ts";
 
-const PROTOCOL_VERSION = "2025-06-18";
+export const MCP_PROTOCOL_VERSION = "2025-06-18";
 /** The largest stdio JSON-RPC line accepted, in bytes (excluding the newline). */
 export const MAX_MCP_LINE_BYTES = 1024 * 1024;
 
-type JsonRpcId = string | number | null;
+export type JsonRpcId = string | number | null;
 export interface JsonRpcResponse {
   readonly jsonrpc: "2.0";
   readonly id: JsonRpcId;
@@ -156,7 +156,7 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
     switch (method) {
       case "initialize":
         return {
-          protocolVersion: PROTOCOL_VERSION,
+          protocolVersion: MCP_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
           serverInfo: { name: CONVERT_MCP_SERVER_NAME, version: CONVERT_MCP_SERVER_VERSION },
         };
@@ -216,8 +216,15 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
 
   return {
     async handle(message) {
-      const request = parseRequest(message);
-      if (request === null) return invalidRequest();
+      const request = parseJsonRpcRequest(message);
+      if (!request.ok) {
+        if (!request.hasId) return null;
+        return {
+          jsonrpc: "2.0",
+          id: request.id,
+          error: { code: request.code, message: request.message },
+        };
+      }
       if (!request.hasId) return null;
       const id = request.id;
       try {
@@ -235,45 +242,67 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
   };
 }
 
-const invalidRequest = (): JsonRpcResponse => ({
-  jsonrpc: "2.0",
-  id: null,
-  error: { code: -32600, message: "invalid request" },
-});
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value) as unknown;
   return proto === Object.prototype || proto === null;
 }
 
-const isValidId = (id: unknown): id is JsonRpcId =>
-  id === null || typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+/** MCP 2025-06-18: a request `id` is a string or a finite number, never `null`. */
+const isValidId = (id: unknown): id is string | number =>
+  typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+
+export type ParsedJsonRpcRequest =
+  | {
+      readonly ok: true;
+      readonly hasId: boolean;
+      readonly id: JsonRpcId;
+      readonly method: string;
+      readonly params: Record<string, unknown>;
+    }
+  | {
+      readonly ok: false;
+      /** Whether the message was a notification, which is never answered. */
+      readonly hasId: boolean;
+      readonly id: JsonRpcId;
+      readonly code: -32600 | -32602;
+      readonly message: string;
+    };
 
 /**
- * Validates the JSON-RPC 2.0 request envelope before anything is classified or dispatched; `null` when invalid.
- * Only a well-formed request without `id` is a notification.
+ * Strictly validates the JSON-RPC 2.0 envelope before anything is classified or dispatched. Only a well-formed
+ * message without `id` is a notification. `params`, and `arguments` on `tools/call`, must be plain objects.
  */
-function parseRequest(message: unknown): {
-  hasId: boolean;
-  id: JsonRpcId;
-  method: string;
-  params: Record<string, unknown>;
-} | null {
-  if (!isPlainObject(message)) return null;
-  if (message["jsonrpc"] !== "2.0") return null;
+export function parseJsonRpcRequest(message: unknown): ParsedJsonRpcRequest {
+  const invalid = {
+    ok: false,
+    hasId: true,
+    id: null,
+    code: -32600,
+    message: "invalid request",
+  } as const;
+  if (!isPlainObject(message)) return invalid;
+  if (message["jsonrpc"] !== "2.0") return invalid;
   const method = message["method"];
-  if (typeof method !== "string" || method.length === 0) return null;
+  if (typeof method !== "string" || method.length === 0) return invalid;
   const hasId = Object.hasOwn(message, "id");
-  if (hasId && !isValidId(message["id"])) return null;
+  if (hasId && !isValidId(message["id"])) return invalid;
+  const id = hasId ? (message["id"] as string | number) : null;
+  const invalidParams = (text: string) =>
+    ({ ok: false, hasId, id, code: -32602, message: text }) as const;
   const params = message["params"];
-  if (params !== undefined && !isPlainObject(params) && !Array.isArray(params)) return null;
-  return {
-    hasId,
-    id: hasId ? (message["id"] as JsonRpcId) : null,
-    method,
-    params: isPlainObject(params) ? params : {},
-  };
+  if (params !== undefined && !isPlainObject(params)) {
+    return invalidParams("params must be an object");
+  }
+  if (
+    method === "tools/call" &&
+    params !== undefined &&
+    Object.hasOwn(params, "arguments") &&
+    !isPlainObject(params["arguments"])
+  ) {
+    return invalidParams("tool arguments must be an object");
+  }
+  return { ok: true, hasId, id, method, params: params ?? {} };
 }
 
 type StdioLine = { readonly line: string } | { readonly oversized: true };
