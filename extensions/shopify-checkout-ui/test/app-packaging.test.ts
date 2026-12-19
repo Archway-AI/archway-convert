@@ -33,7 +33,24 @@ it.each([
   [manifest, "--features discounts", "--features rules", "command"],
   [query, "", "", "file missing"],
   [query, "cart {", "cart {} {", "expected name"],
-  [discounts + "src/index.ts", "export function cartLines", "function cartLines", "missing export"],
+  [
+    discounts + "src/reference.ts",
+    "export function cartLines",
+    "function cartLines",
+    "missing export",
+  ],
+  [
+    "extensions/shopify-checkout-ui/package.json",
+    '"@shopify/ui-extensions": "2026.10.3"',
+    '"@shopify/ui-extensions-removed": "2026.10.3"',
+    "dependencies must pin @shopify/ui-extensions 2026.10.x",
+  ],
+  [
+    "extensions/shopify-checkout-ui/package.json",
+    '"@shopify/ui-extensions": "2026.10.3"',
+    '"@shopify/ui-extensions": "^2026.10.3"',
+    "dependencies must pin @shopify/ui-extensions 2026.10.x",
+  ],
   [
     "extensions/shopify-checkout-ui/src/checkout.ts",
     'export { runCheckoutExtension as default } from "./shopify-runtime.ts";',
@@ -94,6 +111,22 @@ it.each([
   expect(errors[0]).toContain(diagnostic);
   expect(errors[0]).not.toContain("fixture-only");
 });
+
+it.each(["shopify-discounts", "shopify-cart-transform"])(
+  "rejects a JS entry in the %s Rust function",
+  async (dir) => {
+    const entry = "extensions/" + dir + "/src/index.ts";
+    const { verify } = await import(pathToFileURL(script).href);
+    const errors: string[] = verify((path: string) =>
+      path === entry
+        ? 'export * from "./reference.ts";\n'
+        : readFileSync(resolve(root, path), "utf8"),
+    );
+    expect(errors).toEqual([
+      entry + ": forbidden JS entry src/index.* breaks Shopify CLI Rust function detection",
+    ]);
+  },
+);
 
 it("checks readiness from the CLI and as a function", async () => {
   const result = spawnSync(process.execPath, [script, "--check-readiness"], { encoding: "utf8" });

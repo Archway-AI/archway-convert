@@ -6,7 +6,7 @@ import {
   formatMinorUnits,
   type CartTransformRule,
 } from "@archwayai/convert-functions-bridge";
-import { runCartTransform } from "../src/index.ts";
+import { runCartTransform } from "../src/reference.ts";
 
 function line(id: string, amount: string, skip = false) {
   const money = { amount, currencyCode: "USD" };

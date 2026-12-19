@@ -141,7 +141,11 @@ importers:
         specifier: 5.0.5
         version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
-  extensions/shopify-checkout-ui: {}
+  extensions/shopify-checkout-ui:
+    dependencies:
+      '@shopify/ui-extensions':
+        specifier: 2026.10.3
+        version: 2026.10.3
 
   extensions/shopify-discounts:
     dependencies:
@@ -1656,6 +1660,17 @@ packages:
   '@shopify/storefront-api-client@2.0.1':
     resolution: {integrity: sha512-GsEb5L3y8ffqWHr7LPyrs8tFtfZJPlyC1kS3YClGQXX1eWS3HqWysvMwnEiXbYwCA0pUkthvAcqLZj/xXx3wCQ==}
 
+  '@shopify/ui-extensions@2026.10.3':
+    resolution: {integrity: sha512-p/m+Oq1/nSro6Ay5l91+rNjEDyN3EO3cSyTGUwQE2ZuYe/75nmnpgkwfsekm/CEdNJG0ABhOwK/wcFmXImVxSQ==}
+    peerDependencies:
+      '@preact/signals': '*'
+      preact: '*'
+    peerDependenciesMeta:
+      '@preact/signals':
+        optional: true
+      preact:
+        optional: true
+
   '@swc/helpers@0.5.23':
     resolution: {integrity: sha512-5lSsMOTXURePglDfvuAQUqkGek9Hg2kksOYay2m0+XR++b2NWYL/4sWyuvVBIs8oKnJaxkdi9whaL/sqN13afw==}
 
@@ -1933,6 +1948,9 @@ packages:
   hono@5.0.3:
     resolution: {integrity: sha512-2xMH6gh8+aX9cAOtx+IflNZIwEHP5tvs7ENACWW07kyAIAdSqKl3XkfcTvZLfIgmAuPvhOSVcCW6toMOMpHANw==}
     engines: {node: '>=22.12.0'}
+
+  htm@3.1.1:
+    resolution: {integrity: sha512-983Vyg8NwUE7JkZ6NmOqpCZ+sh1bKv2iYTlUkzlWmA5JD2acKoxd4KVxbMmxX/85mtfdnDmTFoNKcg5DGAvxNQ==}
 
   html-void-elements@3.0.0:
     resolution: {integrity: sha512-bEqo66MRXsUGxWHV5IP0PUiAWwoEjba4VCzg0LjFJBpchPaTfyfCKTG6bc5F8ucKec3q5y6qOdGyYTSBEvhCrg==}
@@ -3914,6 +3932,10 @@ snapshots:
     dependencies:
       '@shopify/graphql-client': 2.0.1
 
+  '@shopify/ui-extensions@2026.10.3':
+    dependencies:
+      htm: 3.1.1
+
   '@swc/helpers@0.5.23':
     dependencies:
       tslib: 2.9.1
@@ -4233,6 +4255,8 @@ snapshots:
       space-separated-tokens: 2.0.2
 
   hono@5.0.3: {}
+
+  htm@3.1.1: {}
 
   html-void-elements@3.0.0: {}
 
