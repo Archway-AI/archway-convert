@@ -214,6 +214,25 @@ describe("Survey lifecycle", () => {
       { ...key, slot, surface: "order_status", orderId: "99" },
     ]);
   });
+  it("treats an OrderIdentity GID and its Order GID as one order", async () => {
+    const identity = "gid://shopify/OrderIdentity/12";
+    const deps = setup([survey], {
+      status: "recorded",
+      metafield: "written",
+      orderId,
+      incentive: { couponCode: "THANKS" },
+    });
+    const controller = await mountThankYou({ ...deps, request: { ...request, orderId: identity } });
+    await mountOrderStatus(deps);
+    expect(deps.requests.filter((r) => r.path === "/v1/surveys/impression")).toHaveLength(1);
+    await controller.submit("question", { selectedOptionKey: "friend" });
+    expect(controller.view).toEqual({
+      kind: "blocks",
+      blocks: [
+        { type: "incentive", blockKey: "question", surveyKey, incentive: { couponCode: "THANKS" } },
+      ],
+    });
+  });
   it("never requests impressions without an order", async () => {
     const { orderId: _, ...cart } = request;
     const deps = setup([survey]);

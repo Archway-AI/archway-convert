@@ -403,7 +403,10 @@ export function createApp(deps: ApiDeps): Hono {
   const routeDeps: ApiDeps = { ...deps, telemetry, checkTenantRateLimit };
   const limitedCachedDeps = { ...cachedDeps, checkTenantRateLimit };
 
-  app.route("/", hostLifecycleRoutes(deps, activeTenants, snapshotCache));
+  // `/v1/host` matches shopify.app.toml `redirect_urls`; `/` stays for existing callers.
+  const lifecycle = hostLifecycleRoutes(deps, activeTenants, snapshotCache);
+  app.route("/v1/host", lifecycle);
+  app.route("/", lifecycle);
   // In Hono `/commerce-render/*` also matches `/commerce-render`; one registration keeps one replay claim.
   app.use("/v1/checkout-blocks/commerce-render/*", limit, commerceSigned);
   app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(cachedDeps));

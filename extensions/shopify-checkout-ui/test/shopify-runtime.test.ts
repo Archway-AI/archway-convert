@@ -682,6 +682,137 @@ describe("readShopifyRenderRequest", () => {
     ).toBeNull();
   });
 
+  it("canonicalizes the Thank-You OrderIdentity GID to the Order GID", () => {
+    const api = shopifyApi({
+      orderConfirmation: { value: { order: { id: "gid://shopify/OrderIdentity/12" } } },
+      checkoutToken: undefined,
+    });
+    expect(readShopifyRenderRequest("thank_you", api)?.request).toMatchObject({
+      orderId: orderGid,
+      cartToken: orderGid,
+    });
+    for (const id of [
+      "gid://shopify/OrderIdentity/012",
+      "gid://shopify/OrderIdentity/12?x=1",
+      "gid://shopify/OrderIdentity/12/",
+    ]) {
+      const bad = shopifyApi({ orderConfirmation: { value: { order: { id } } } });
+      expect(readShopifyRenderRequest("thank_you", bad)?.request.orderId, id).not.toBe(orderGid);
+    }
+  });
+
+  it("omits an absent country after checkout but fails closed on a malformed one", () => {
+    const noCountry = { localization: { currency: { value: { isoCode: "USD" } } } };
+    for (const surface of ["thank_you", "order_status"] as const) {
+      const request = readShopifyRenderRequest(surface, shopifyApi(noCountry))?.request;
+      expect(request).toBeDefined();
+      expect(request).not.toHaveProperty("countryCode");
+      for (const bad of ["us", "USA", "", 1]) {
+        const malformed = shopifyApi({
+          localization: { country: { value: { isoCode: bad as string } } },
+        });
+        expect(readShopifyRenderRequest(surface, malformed), String(bad)).toBeNull();
+        const shipping = shopifyApi({
+          ...noCountry,
+          shippingAddress: { value: { countryCode: bad as string } },
+        });
+        expect(readShopifyRenderRequest(surface, shipping), String(bad)).toBeNull();
+      }
+    }
+    expect(readShopifyRenderRequest("checkout", shopifyApi(noCountry))).toBeNull();
+  });
+
+  it("falls back to the shipping address country", () => {
+    for (const surface of ["checkout", "thank_you", "order_status"] as const) {
+      const api = shopifyApi({
+        localization: { currency: { value: { isoCode: "USD" } } },
+        shippingAddress: { value: { countryCode: "CA" } },
+      });
+      expect(readShopifyRenderRequest(surface, api)?.request.countryCode).toBe("CA");
+    }
+    const both = shopifyApi({ shippingAddress: { value: { countryCode: "CA" } } });
+    expect(readShopifyRenderRequest("thank_you", both)?.request.countryCode).toBe("US");
+  });
+
+  it.each(["OrderLineItem", "LineItem"])("accepts %s line GIDs only after checkout", (type) => {
+    const lines = { value: [cartLine({ id: `gid://shopify/${type}/2` })] };
+    const cost = { subtotalAmount: { value: { amount: "5.00", currencyCode: "USD" } } };
+    for (const surface of ["thank_you", "order_status"] as const) {
+      expect(
+        readShopifyRenderRequest(surface, shopifyApi({ lines, cost }))?.request.cartLines,
+      ).toEqual([
+        {
+          lineId: `gid://shopify/${type}/2`,
+          productId: "gid://shopify/Product/4",
+          variantId: "gid://shopify/ProductVariant/8",
+          quantity: 1,
+          unitPriceCents: 500,
+        },
+      ]);
+    }
+    expect(readShopifyRenderRequest("checkout", shopifyApi({ lines, cost }))).toBeNull();
+  });
+
+  it("derives the order-status subtotal from line totals when cost has not hydrated", () => {
+    const lines = {
+      value: [
+        cartLine({ id: "gid://shopify/LineItem/1" }),
+        cartLine({
+          id: "gid://shopify/OrderLineItem/2",
+          quantity: 3,
+          cost: { totalAmount: { amount: "10.01", currencyCode: "USD" } },
+        }),
+      ],
+    };
+    const request = readShopifyRenderRequest("order_status", shopifyApi({ lines, cost: {} }));
+    expect(request?.request).toMatchObject({ subtotalCents: 1501, currencyCode: "USD" });
+    const noCost = readShopifyRenderRequest(
+      "order_status",
+      shopifyApi({
+        lines,
+        cost: undefined,
+        localization: undefined,
+      } as unknown as Partial<ShopifyCheckoutRuntimeApi>),
+    );
+    expect(noCost?.request).toMatchObject({ subtotalCents: 1501, currencyCode: "USD" });
+    expect(noCost?.request).not.toHaveProperty("countryCode");
+
+    for (const surface of ["checkout", "thank_you"] as const) {
+      expect(readShopifyRenderRequest(surface, shopifyApi({ lines, cost: {} }))).toBeNull();
+    }
+    const fail = (overrides: Record<string, unknown>) =>
+      expect(
+        readShopifyRenderRequest(
+          "order_status",
+          shopifyApi({ cost: {}, ...overrides } as Partial<ShopifyCheckoutRuntimeApi>),
+        ),
+      ).toBeNull();
+    fail({ lines: { value: [] } });
+    fail({ lines: undefined });
+    fail({
+      localization: undefined,
+      lines: {
+        value: [
+          cartLine(),
+          cartLine({ cost: { totalAmount: { amount: "5.00", currencyCode: "EUR" } } }),
+        ],
+      },
+    });
+    fail({
+      localization: undefined,
+      lines: { value: [cartLine({ cost: { totalAmount: { amount: "5", currencyCode: "ZZZ" } } })] },
+    });
+    fail({
+      localization: undefined,
+      lines: {
+        value: [
+          cartLine({ cost: { totalAmount: { amount: "90071992547409.91", currencyCode: "USD" } } }),
+          cartLine({ cost: { totalAmount: { amount: "90071992547409.91", currencyCode: "USD" } } }),
+        ],
+      },
+    });
+  });
+
   it("fails closed on thank-you without an order", () => {
     expect(
       readShopifyRenderRequest(
@@ -933,6 +1064,26 @@ describe("runShopifyCheckoutExtension", () => {
     expect(doc.body.all("s-banner")).toHaveLength(1);
   });
 
+  it("sends the canonical Order GID on Thank-You render, impression and submit", async () => {
+    const { fetch, requests } = serverFetch([survey()], {
+      status: "recorded",
+      metafield: "written",
+      orderId: orderGid,
+    });
+    const doc = fakeDocument();
+    const api = shopifyApi({
+      orderConfirmation: { value: { order: { id: "gid://shopify/OrderIdentity/12" } } },
+    });
+    const controller = await runThankYouExtension({ shopify: api, document: doc, fetch });
+    await controller!.submit("question", { selectedOptionKey: "social" });
+    await flush();
+    expect(requests.map((r) => [r.path, r.body["orderId"]])).toEqual([
+      ["/v1/checkout-blocks/render", orderGid],
+      ["/v1/surveys/impression", orderGid],
+      ["/v1/surveys/submit", orderGid],
+    ]);
+  });
+
   it("falls back to the global shopify and document objects", async () => {
     const { fetch } = serverFetch([callout]);
     const doc = fakeDocument();
@@ -977,5 +1128,163 @@ describe("runShopifyCheckoutExtension", () => {
     });
     expect(down.body.children).toHaveLength(0);
     expect(await runCheckoutExtension({ shopify: undefined, document: undefined })).toBeUndefined();
+  });
+});
+
+/** A subscribable signal that starts at `initial` and notifies listeners on `set`. */
+function signal<T>(initial: T) {
+  const listeners = new Set<(value: T) => void>();
+  const unsubscribe = vi.fn();
+  const source = {
+    value: initial,
+    subscribe: vi.fn((listener: (value: T) => void) => {
+      listeners.add(listener);
+      return () => {
+        unsubscribe();
+        listeners.delete(listener);
+      };
+    }),
+    set(value: T) {
+      source.value = value;
+      for (const listener of listeners) listener(value);
+    },
+    unsubscribe,
+    get listeners() {
+      return listeners.size;
+    },
+  };
+  return source;
+}
+
+describe("runShopifyCheckoutExtension signal hydration", () => {
+  it("mounts once when order-status signals hydrate after the initial read", async () => {
+    const { fetch, requests } = serverFetch([callout]);
+    const doc = fakeDocument();
+    doc.body.appendChild(new FakeElement("s-text"));
+    const order = signal<{ id: string } | undefined>(undefined);
+    const lines = signal<readonly ShopifyCartLine[] | undefined>(undefined);
+    const settings = signal<Record<string, unknown> | undefined>(undefined);
+    const api = shopifyApi({
+      order,
+      lines,
+      settings,
+      cost: {},
+      localization: undefined,
+      checkoutToken: undefined,
+    } as unknown as Partial<ShopifyCheckoutRuntimeApi>);
+
+    expect(await runOrderStatusExtension({ shopify: api, document: doc, fetch })).toBeUndefined();
+    expect(doc.body.children).toHaveLength(0);
+    expect(fetch).not.toHaveBeenCalled();
+
+    settings.set({ api_base_url: apiBaseUrl, tenant_id: tenantId, slot: "after_details" });
+    order.set({ id: "gid://shopify/Order/99" });
+    await flush();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(order.unsubscribe).not.toHaveBeenCalled();
+
+    lines.set([cartLine({ id: "gid://shopify/OrderLineItem/5" })]);
+    expect(order.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(lines.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(settings.unsubscribe).toHaveBeenCalledTimes(1);
+    lines.set([cartLine({ id: "gid://shopify/OrderLineItem/6" })]);
+    order.set({ id: "gid://shopify/Order/100" });
+    await flush();
+    await flush();
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.body).toMatchObject({
+      orderId: "gid://shopify/Order/99",
+      cartToken: "gid://shopify/Order/99",
+      subtotalCents: 500,
+      cartLines: [{ lineId: "gid://shopify/OrderLineItem/5" }],
+    });
+    expect(requests[0]!.body).not.toHaveProperty("countryCode");
+    expect(doc.body.all("s-banner")).toHaveLength(1);
+  });
+
+  it("starts at most once when a signal notifies synchronously on subscribe", async () => {
+    const { fetch, requests } = serverFetch([callout]);
+    const doc = fakeDocument();
+    let hydrated = false;
+    const order = {
+      get value() {
+        return hydrated ? { id: "gid://shopify/Order/99" } : undefined;
+      },
+      subscribe: vi.fn((listener: (value: unknown) => void) => {
+        hydrated = true;
+        listener(order.value);
+        listener(order.value);
+      }),
+    };
+    const lines = signal<readonly ShopifyCartLine[]>([cartLine()]);
+    const api = shopifyApi({
+      order,
+      lines,
+      cost: { subtotalAmount: { value: { amount: "5.00", currencyCode: "USD" } } },
+    } as unknown as Partial<ShopifyCheckoutRuntimeApi>);
+    await runOrderStatusExtension({ shopify: api, document: doc, fetch });
+    await flush();
+    await flush();
+    expect(order.subscribe).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(1);
+    expect(lines.listeners).toBe(0);
+    expect(doc.body.all("s-banner")).toHaveLength(1);
+  });
+
+  it("does not subscribe without a session token or a subscribable signal", async () => {
+    const order = signal<{ id: string } | undefined>(undefined);
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    await runOrderStatusExtension({
+      shopify: shopifyApi({
+        order,
+        sessionToken: undefined,
+      } as unknown as Partial<ShopifyCheckoutRuntimeApi>),
+      document: fakeDocument(),
+      fetch,
+    });
+    expect(order.subscribe).not.toHaveBeenCalled();
+    expect(
+      await runOrderStatusExtension({
+        shopify: shopifyApi({ order: { value: undefined } }),
+        document: fakeDocument(),
+        fetch,
+      }),
+    ).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("unsubscribes and renders nothing when a hydrated signal throws", async () => {
+    const order = signal<{ id: string } | undefined>(undefined);
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const api = shopifyApi({ order });
+    await runOrderStatusExtension({ shopify: api, document: fakeDocument(), fetch });
+    Object.defineProperty(api, "lines", {
+      get() {
+        throw new Error("broken signal");
+      },
+    });
+    expect(() => order.set({ id: "gid://shopify/Order/99" })).not.toThrow();
+    expect(order.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("clears the root when the deferred mount fails", async () => {
+    const { fetch } = serverFetch([callout]);
+    const body = new FakeElement("body");
+    const doc: RuntimeDocument & { body: FakeElement } = {
+      body,
+      createElement: () => {
+        throw new Error("render failed");
+      },
+    };
+    const order = signal<{ id: string } | undefined>(undefined);
+    await runOrderStatusExtension({ shopify: shopifyApi({ order }), document: doc, fetch });
+    body.appendChild(new FakeElement("s-text"));
+    order.set({ id: "gid://shopify/Order/99" });
+    await flush();
+    await flush();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(body.children).toHaveLength(0);
   });
 });

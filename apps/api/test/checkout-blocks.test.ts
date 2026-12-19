@@ -407,6 +407,56 @@ describe("POST /v1/checkout-blocks/render (signed CHECKOUTBLOCKS1, PG18 FORCE RL
     });
   });
 
+  it("renders Thank-You for an OrderIdentity GID under the canonical Order GID", async () => {
+    const res = await h.signedPost(
+      "/v1/checkout-blocks/render",
+      renderBody(tenantA, THANK_YOU, "cart-order-identity", [], {
+        orderId: "gid://shopify/OrderIdentity/9111",
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(ofType((await readRender(res)).blocks, "survey_card")).toHaveLength(1);
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      expect(
+        (
+          await client.query(
+            "select order_id from convert.survey_impressions where order_id like '%/9111'",
+          )
+        ).rows,
+      ).toEqual([{ order_id: "gid://shopify/Order/9111" }]);
+    });
+  });
+
+  it("renders post-checkout without countryCode and fails closed country-targeted surveys", async () => {
+    const render = async (orderId: string, extra: Record<string, unknown>) => {
+      const { countryCode: _, ...body } = renderBody(tenantA, THANK_YOU, "cart-no-country", [], {
+        orderId,
+      });
+      return h.signedPost("/v1/checkout-blocks/render", { ...body, ...extra });
+    };
+    const untargeted = await render("9121", {});
+    expect(untargeted.status).toBe(200);
+    expect(ofType((await readRender(untargeted)).blocks, "survey_card")).toHaveLength(1);
+
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      await client.query("update convert.survey_questions set target_countries='{US}'");
+    });
+    try {
+      const omitted = await render("9122", {});
+      expect(omitted.status).toBe(200);
+      expect(ofType((await readRender(omitted)).blocks, "survey_card")).toHaveLength(0);
+      const us = await render("9123", { countryCode: "US" });
+      expect(ofType((await readRender(us)).blocks, "survey_card")).toHaveLength(1);
+    } finally {
+      await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+        await client.query("update convert.survey_questions set target_countries='{}'");
+      });
+    }
+    for (const countryCode of ["us", "USA", "", null, 1]) {
+      expect((await render("9124", { countryCode })).status, String(countryCode)).toBe(400);
+    }
+  });
+
   it("keeps the card and exposure when an impression cannot acquire its lock", async () => {
     await withTenantTransaction(h.db.pool, tenantA, async (client) => {
       await client.query("lock table convert.survey_impressions in share mode");

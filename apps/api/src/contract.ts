@@ -70,7 +70,10 @@ export const RenderRequestSchema = z
     cartAttributes: z.array(LineAttributeSchema).max(50).optional(),
     appliedDiscountCodes: z.array(IdSchema).max(50).optional(),
     subtotalCents: z.number().int().min(0),
-    countryCode: z.string().regex(/^[A-Z]{2}$/),
+    countryCode: z
+      .string()
+      .regex(/^[A-Z]{2}$/)
+      .optional(),
     currencyCode: z.string().regex(/^[A-Z]{3}$/),
     // Segment signals only: the strict object refuses names, emails, and any other customer field.
     customer: z

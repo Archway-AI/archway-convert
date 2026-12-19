@@ -3,6 +3,7 @@ import {
   parseFunctionManifest,
   reconcileProfileFunctions,
   type CartTransformManifest,
+  type FunctionManifest,
   type FunctionReconcileSummary,
   type HostCartTransformNode,
   type HostFunctionAdminPort,
@@ -152,16 +153,52 @@ function adminFailure(error: AdminError): ShopifyFunctionAdminFailure {
   }
 }
 
-/** The `{ manifest }` a Convert metafield holds, or undefined for anything else. Never throws. */
-function metafieldManifest(node: Record<string, unknown>): unknown {
+/** The JSON object a node's Convert metafield holds, or undefined for anything else. Never throws. */
+function metafieldJson(node: Record<string, unknown>): Record<string, unknown> | undefined {
   const value = asRecord(node["metafield"])?.["value"];
   if (typeof value !== "string") return undefined;
   try {
-    return asRecord(JSON.parse(value))?.["manifest"];
+    return asRecord(JSON.parse(value));
   } catch {
     return undefined;
   }
 }
+
+/**
+ * Marks a config written by an earlier release. It never equals a 64-hex digest, so the reconciler sees drift and
+ * rewrites the node in place.
+ */
+const legacyDigest = (digest: string) => `legacy:${digest}`;
+
+const sortedUnique = (values: Iterable<string>) => [...new Set(values)].toSorted();
+
+/**
+ * The discount Function's `function-configuration` JSON. Shopify resolves the input query's `$tags` and
+ * `$collectionIds` from its top level, so they list every tag and collection an enabled rule filters on, exactly as
+ * `crates/convert-kernel/src/shopify_abi.rs` collects them.
+ */
+function discountFunctionConfiguration(manifest: FunctionManifest) {
+  const tags: string[] = [];
+  const collectionIds: string[] = [];
+  for (const rule of manifest.rules as readonly Record<string, unknown>[]) {
+    if (rule["enabled"] === false) continue;
+    for (const source of [rule, asRecord(rule["buyFilter"]), asRecord(rule["getFilter"])]) {
+      const tag = source?.["requiredTag"];
+      const collectionId = source?.["requiredCollectionId"];
+      if (typeof tag === "string") tags.push(tag);
+      if (typeof collectionId === "string") collectionIds.push(collectionId);
+    }
+    if (typeof rule["excludedTag"] === "string") tags.push(rule["excludedTag"]);
+    const excluded = rule["excludedTags"];
+    if (Array.isArray(excluded)) tags.push(...excluded.filter((t) => typeof t === "string"));
+  }
+  return { manifest, tags: sortedUnique(tags), collectionIds: sortedUnique(collectionIds) };
+}
+
+const sameStrings = (actual: unknown, expected: readonly string[]) =>
+  Array.isArray(actual) &&
+  actual.length === expected.length &&
+  actual.every((value, i) => value === expected[i]);
 
 const DISCOUNT_STATUSES = new Set(["ACTIVE", "SCHEDULED", "EXPIRED"]);
 const DISCOUNT_CLASSES = new Set<string>(["PRODUCT", "ORDER", "SHIPPING"]);
@@ -186,9 +223,10 @@ function parseDiscountNode(raw: unknown): ShopifyDiscountNode | undefined {
   const node = asRecord(raw);
   const id = node?.["id"];
   if (!node || typeof id !== "string") return undefined;
+  const config = metafieldJson(node);
   let manifest;
   try {
-    manifest = parseFunctionManifest(metafieldManifest(node));
+    manifest = parseFunctionManifest(config?.["manifest"]);
   } catch {
     // Another app's automatic discount, or one without a Convert manifest: never ours to touch.
     return undefined;
@@ -202,10 +240,14 @@ function parseDiscountNode(raw: unknown): ShopifyDiscountNode | undefined {
   }
   const combines = asRecord(discount?.["combinesWith"]);
   const classes = discount?.["discountClasses"];
+  const expected = discountFunctionConfiguration(manifest);
+  const current =
+    sameStrings(config?.["tags"], expected.tags) &&
+    sameStrings(config?.["collectionIds"], expected.collectionIds);
   return {
     id,
     key: manifest.rules[0]!.key,
-    configDigest: manifest.digest,
+    configDigest: current ? manifest.digest : legacyDigest(manifest.digest),
     status: status as ShopifyDiscountNode["status"],
     combinesWith: {
       orderDiscounts: combines?.["orderDiscounts"] === true,
@@ -222,22 +264,30 @@ function parseDiscountNode(raw: unknown): ShopifyDiscountNode | undefined {
   };
 }
 
+/**
+ * The Function reads the manifest at the top level (`$tags` included). An earlier release wrapped it in
+ * `{ manifest }`; that node is still Convert's, so it is updated in place rather than duplicated.
+ */
 function parseCartTransformNode(raw: unknown): HostCartTransformNode | undefined {
   const node = asRecord(raw);
   const id = node?.["id"];
   if (!node || typeof id !== "string" || !id.trim()) return undefined;
+  const config = metafieldJson(node);
+  if (!config) return undefined;
   try {
-    return { id, configDigest: parseCartTransformManifest(metafieldManifest(node)).digest };
+    return "manifest" in config
+      ? { id, configDigest: legacyDigest(parseCartTransformManifest(config["manifest"]).digest) }
+      : { id, configDigest: parseCartTransformManifest(config).digest };
   } catch {
     return undefined;
   }
 }
 
-const functionConfigMetafield = (key: string, manifest: unknown) => ({
+const functionConfigMetafield = (key: string, config: unknown) => ({
   namespace: CONVERT_METAFIELD_NAMESPACE,
   key,
   type: "json",
-  value: JSON.stringify({ manifest }),
+  value: JSON.stringify(config),
 });
 
 /** A connection's nodes and page info, or a fail-closed error when the shape is not one. */
@@ -302,10 +352,10 @@ export function createShopifyFunctionAdminPort(
     }
   }
 
-  const setConfig = (ownerId: string, key: string, manifest: unknown) =>
+  const setConfig = (ownerId: string, key: string, config: unknown) =>
     mutate(
       METAFIELDS_SET,
-      { metafields: [{ ownerId, ...functionConfigMetafield(key, manifest) }] },
+      { metafields: [{ ownerId, ...functionConfigMetafield(key, config) }] },
       "metafieldsSet",
     );
 
@@ -354,7 +404,12 @@ export function createShopifyFunctionAdminPort(
             startsAt: now().toISOString(),
             discountClasses: config.discountClasses,
             combinesWith: config.combinesWith,
-            metafields: [functionConfigMetafield(DISCOUNT_CONFIG_METAFIELD_KEY, config.manifest)],
+            metafields: [
+              functionConfigMetafield(
+                DISCOUNT_CONFIG_METAFIELD_KEY,
+                discountFunctionConfiguration(config.manifest),
+              ),
+            ],
           },
         },
         "discountAutomaticAppCreate",
@@ -363,7 +418,11 @@ export function createShopifyFunctionAdminPort(
 
     async updateDiscount(config) {
       // The manifest goes first: a reactivated discount must never run with the stale one.
-      await setConfig(config.id, DISCOUNT_CONFIG_METAFIELD_KEY, config.manifest);
+      await setConfig(
+        config.id,
+        DISCOUNT_CONFIG_METAFIELD_KEY,
+        discountFunctionConfiguration(config.manifest),
+      );
       // `endsAt: null` alone leaves a SCHEDULED discount waiting for its future start, so the reconciler would see it
       // as drifted on every pass. Starting it now moves it to ACTIVE. A node this port never listed gets the same
       // treatment, since the update's whole purpose is a discount that is live now.

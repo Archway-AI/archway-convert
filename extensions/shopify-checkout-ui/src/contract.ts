@@ -24,7 +24,8 @@ export interface RenderRequest {
   orderTags?: string[];
   cartLines: CartLine[];
   subtotalCents: number;
-  countryCode: string;
+  /** Omitted after checkout when Shopify reports no country; country-targeted content then fails closed. */
+  countryCode?: string;
   currencyCode: string;
   customer?: { tags?: string[]; isSubscriber?: boolean; orderCount?: number };
   utm?: Partial<
