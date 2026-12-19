@@ -2,7 +2,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { isValidUuid } from "@archwayai/convert-db";
 import type { Secret } from "@archwayai/convert-host";
 import type { MiddlewareHandler } from "hono";
-import { MIN_SECRET_BYTES } from "./signature.ts";
+import { MIN_SECRET_BYTES, SIGNATURE_HEADER, TIMESTAMP_HEADER } from "./signature.ts";
+import { STOREFRONT_TOKEN_HEADER } from "./storefront-auth.ts";
 
 /** Who an admin bearer token authenticates, and which tenants it may read or change. */
 export interface AdminPrincipal {
@@ -29,7 +30,163 @@ export interface AdminEnv {
   Variables: { admin: AdminPrincipal };
 }
 
+export type HeaderMap = Headers | Readonly<Record<string, string | string[] | undefined>>;
+
+export const S2S_HEADER_SIGNATURE = "x-archway-s2s-signature" as const;
+export const S2S_HEADER_TIMESTAMP = "x-archway-s2s-timestamp" as const;
+export const S2S_HEADER_NONCE = "x-archway-s2s-nonce" as const;
+
+export const CONFLICTING_ADMIN_CREDENTIAL_HEADERS = [
+  S2S_HEADER_SIGNATURE,
+  S2S_HEADER_TIMESTAMP,
+  S2S_HEADER_NONCE,
+  SIGNATURE_HEADER,
+  TIMESTAMP_HEADER,
+  STOREFRONT_TOKEN_HEADER,
+  "x-admin-token",
+  "x-api-key",
+  "x-shopify-hmac-sha256",
+  "x-console-signature",
+  "x-hub-signature",
+  "x-hub-signature-256",
+] as const;
+
+const STRICT_BEARER_RE = /^Bearer ([^\s,]+)$/;
+const SECOND_AUTH_SCHEME_RE = /\s(?:bearer|basic|digest|hmac|token)\s/i;
+
 const digest = (value: string): Buffer => createHash("sha256").update(value).digest();
+
+function headerIsPresent(headers: HeaderMap, name: string): boolean {
+  if (headers instanceof Headers) {
+    return headers.has(name);
+  }
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== target || value === undefined) continue;
+    if (typeof value === "string") return true;
+    if (Array.isArray(value) && value.length > 0) return true;
+  }
+  return false;
+}
+
+function inspectAuthorizationHeader(headers: HeaderMap): {
+  readonly present: boolean;
+  readonly duplicate: boolean;
+} {
+  if (headers instanceof Headers) {
+    const val = headers.get("authorization");
+    if (val === null) return { present: false, duplicate: false };
+    const trimmed = val.trim();
+    const duplicate = trimmed.includes(",") || SECOND_AUTH_SCHEME_RE.test(trimmed);
+    return { present: trimmed.length > 0, duplicate };
+  }
+  let count = 0;
+  let hasNonEmpty = false;
+  let duplicate = false;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== "authorization" || value === undefined) continue;
+    if (Array.isArray(value)) {
+      if (value.length === 0) continue;
+      count += value.length;
+      if (value.length > 1) duplicate = true;
+      for (const item of value) {
+        if (typeof item !== "string") continue;
+        const trimmed = item.trim();
+        if (trimmed.length > 0) hasNonEmpty = true;
+        if (trimmed.includes(",") || SECOND_AUTH_SCHEME_RE.test(trimmed)) duplicate = true;
+      }
+    } else if (typeof value === "string") {
+      count += 1;
+      const trimmed = value.trim();
+      if (trimmed.length > 0) hasNonEmpty = true;
+      if (trimmed.includes(",") || SECOND_AUTH_SCHEME_RE.test(trimmed)) duplicate = true;
+    }
+  }
+  if (count > 1) duplicate = true;
+  return { present: hasNonEmpty, duplicate };
+}
+
+/**
+ * Rejects requests presenting duplicate `Authorization` headers or both an `Authorization` header and
+ * S2S HMAC / alternate credential headers with `401 dual_credentials_rejected` per the Archway Console
+ * App Plug-In Standard.
+ */
+export function rejectDualCredentials(
+  headers: HeaderMap,
+  conflictingHeaders: readonly string[] = CONFLICTING_ADMIN_CREDENTIAL_HEADERS,
+):
+  | { readonly ok: true }
+  | { readonly ok: false; readonly status: 401; readonly error: "dual_credentials_rejected" } {
+  const auth = inspectAuthorizationHeader(headers);
+  if (auth.duplicate) {
+    return { ok: false, status: 401, error: "dual_credentials_rejected" };
+  }
+  if (!auth.present) return { ok: true };
+  if (conflictingHeaders.some((name) => headerIsPresent(headers, name))) {
+    return { ok: false, status: 401, error: "dual_credentials_rejected" };
+  }
+  return { ok: true };
+}
+
+function mergeVaryAuthorization(existingValues: readonly string[]): string {
+  const tokens: string[] = [];
+  const seenLower = new Set<string>();
+  for (const raw of existingValues) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (trimmed === "*") return "*";
+      const lower = trimmed.toLowerCase();
+      if (!seenLower.has(lower)) {
+        seenLower.add(lower);
+        tokens.push(trimmed);
+      }
+    }
+  }
+  if (!seenLower.has("authorization")) {
+    tokens.push("Authorization");
+  }
+  return tokens.join(", ");
+}
+
+/**
+ * Applies Archway Console admin security headers (`Cache-Control: private, no-store`,
+ * `Vary: Authorization`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`).
+ */
+export function applyAdminResponseHeaders(headers: Headers): Headers;
+export function applyAdminResponseHeaders(headers: Record<string, string>): Record<string, string>;
+export function applyAdminResponseHeaders(
+  headers: Headers | Record<string, string>,
+): Headers | Record<string, string> {
+  if (headers instanceof Headers) {
+    headers.set("cache-control", "private, no-store");
+    const existingVary = headers.get("vary");
+    headers.set("vary", mergeVaryAuthorization(existingVary ? [existingVary] : []));
+    headers.set("x-content-type-options", "nosniff");
+    headers.set("referrer-policy", "no-referrer");
+    return headers;
+  }
+  const dict = headers as Record<string, string>;
+  const existingVaryValues: string[] = [];
+  for (const key of Object.keys(dict)) {
+    const lower = key.toLowerCase();
+    if (lower === "cache-control" && key !== "Cache-Control") delete dict[key];
+    if (lower === "x-content-type-options" && key !== "X-Content-Type-Options") delete dict[key];
+    if (lower === "referrer-policy" && key !== "Referrer-Policy") delete dict[key];
+    if (lower === "vary") {
+      const val = dict[key];
+      if (typeof val === "string") existingVaryValues.push(val);
+      if (key !== "Vary") delete dict[key];
+    }
+  }
+  dict["Cache-Control"] = "private, no-store";
+  dict["Vary"] = mergeVaryAuthorization(existingVaryValues);
+  dict["X-Content-Type-Options"] = "nosniff";
+  dict["Referrer-Policy"] = "no-referrer";
+  return headers;
+}
+
+const ADMIN_ERROR_HEADERS = Object.freeze(applyAdminResponseHeaders({}));
 
 /**
  * A resolver over a fixed token-to-principal map, validated up front: tokens under 16 bytes, empty actors, and
@@ -92,19 +249,36 @@ function isAdminDenial(value: AdminPrincipal | AdminDenial): value is AdminDenia
   );
 }
 
-/** Requires `Authorization: Bearer <token>` that the resolver maps to a principal; exposes it as `c.var.admin`. */
+/**
+ * Requires a single `Authorization: Bearer <token>` that the resolver maps to a principal;
+ * rejects dual credentials fail-closed with 401, exposes the principal as `c.var.admin`, and emits
+ * `Cache-Control: private, no-store` plus admin security headers on every response (success and error).
+ */
 export function adminSession(resolve: AdminSessionResolver): MiddlewareHandler<AdminEnv> {
   return async (c, next) => {
-    const match = /^Bearer (\S+)$/.exec(c.req.header("authorization") ?? "");
+    const dual = rejectDualCredentials(c.req.raw.headers);
+    if (!dual.ok) {
+      return c.json({ error: dual.error }, dual.status, ADMIN_ERROR_HEADERS);
+    }
+    const match = STRICT_BEARER_RE.exec(c.req.header("authorization") ?? "");
     const result = match ? await resolve(match[1]!) : null;
     if (result === null) {
-      return c.json({ error: "unauthorized" }, 401);
+      return c.json({ error: "unauthorized" }, 401, ADMIN_ERROR_HEADERS);
     }
     if (isAdminDenial(result)) {
-      c.header("cache-control", "private, no-store");
-      return c.json({ error: result.error }, result.status);
+      return c.json({ error: result.error }, result.status, ADMIN_ERROR_HEADERS);
     }
     c.set("admin", result);
     await next();
+    try {
+      applyAdminResponseHeaders(c.res.headers);
+    } catch {
+      const headers = applyAdminResponseHeaders(new Headers(c.res.headers));
+      c.res = new Response(c.res.body, {
+        status: c.res.status,
+        statusText: c.res.statusText,
+        headers,
+      });
+    }
   };
 }

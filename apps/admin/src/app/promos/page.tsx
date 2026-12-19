@@ -50,8 +50,9 @@ function countdownSummary(timer: Countdown, now: number) {
 }
 
 export default async function Promos() {
-  const authorization = hasLiveConfigSource() ? gatewayAuthorization(await headers()) : null;
-  const workspace = await loadWorkspaceProfile(authorization);
+  const requestHeaders = hasLiveConfigSource() ? await headers() : undefined;
+  const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
+  const workspace = await loadWorkspaceProfile(authorization, requestHeaders);
   if (workspace.source === "error") return <ReportError title="Promos" />;
   const { promoPlacements = [], experiments } = workspace.profile;
   const now = Date.now();

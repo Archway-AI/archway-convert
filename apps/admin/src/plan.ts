@@ -6,7 +6,13 @@ import {
 } from "@archwayai/convert-config";
 import { authorizeAdminAuthorization, authorizeAdminRequest, consoleOidcMode } from "./auth";
 import { sample } from "./sample";
-import { gatewayAuthorization, readJsonBodyWithLimit, trustedEndpoint, UUID } from "./http";
+import {
+  gatewayAuthorization,
+  readJsonBodyWithLimit,
+  rejectDualCredentials,
+  trustedEndpoint,
+  UUID,
+} from "./http";
 
 export function review(profile: unknown, baseline: ConvertProfile = sample) {
   return planProfileDiff(baseline, profile);
@@ -90,7 +96,10 @@ const unavailable = (status: 401 | 403 | 502 | 503, error: string): ConfigBaseli
   source: "unavailable",
   status,
   error,
-  notice: "The live profile is unavailable for this session.",
+  notice:
+    error === "store_selection_required"
+      ? "Select a store in Archway Console to load the live profile."
+      : "The live profile is unavailable for this session.",
   applyEnabled: false,
 });
 
@@ -102,7 +111,17 @@ const unavailable = (status: 401 | 403 | 502 | 503, error: string): ConfigBaseli
 export async function loadConfigBaseline(
   authorization: string | null,
   request?: Request,
+  requestHeaders?: Headers,
 ): Promise<ConfigBaseline> {
+  if (!request && consoleOidcMode() !== "invalid") {
+    if (requestHeaders) {
+      const dual = rejectDualCredentials(requestHeaders);
+      if (!dual.ok) return unavailable(dual.status, dual.error);
+    } else if (authorization) {
+      const dual = rejectDualCredentials(new Headers({ authorization }));
+      if (!dual.ok) return unavailable(dual.status, dual.error);
+    }
+  }
   const oidc = await (request
     ? authorizeAdminRequest(request)
     : authorizeAdminAuthorization(authorization));
@@ -167,9 +186,19 @@ export type WorkspaceProfileResult =
 /** Loads the live tenant profile for workspace views, failing closed when live config is configured but unavailable. */
 export async function loadWorkspaceProfile(
   authorization: string | null,
+  requestHeaders?: Headers,
 ): Promise<WorkspaceProfileResult> {
+  if (consoleOidcMode() !== "invalid") {
+    if (requestHeaders) {
+      const dual = rejectDualCredentials(requestHeaders);
+      if (!dual.ok) return { source: "error", status: dual.status, error: dual.error };
+    } else if (authorization) {
+      const dual = rejectDualCredentials(new Headers({ authorization }));
+      if (!dual.ok) return { source: "error", status: dual.status, error: dual.error };
+    }
+  }
   if (!hasLiveConfigSource()) return { source: "preview", profile: sample };
-  const baseline = await loadConfigBaseline(authorization);
+  const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
   if (baseline.source === "live") {
     return { source: "live", profile: baseline.profile, version: baseline.version };
   }

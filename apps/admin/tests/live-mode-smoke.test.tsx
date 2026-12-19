@@ -202,3 +202,21 @@ it("fails visibly on every configured page when the caller has no gateway creden
   expect(render(await Config())).toContain("Sign in through the Archway Console gateway");
   expect(fetchMock).not.toHaveBeenCalled();
 });
+
+it("fails closed on every configured SSR page when dual credentials are presented", async () => {
+  const dualHeaders = new Headers({
+    authorization: "Bearer " + token,
+    "x-archway-signature": "deadbeef",
+  });
+  for (const [name, Page] of pages) {
+    headerMock.mockResolvedValueOnce(dualHeaders);
+    const html = render(await Page());
+    expect(html, name).toContain('role="alert"');
+    expect(html, name).not.toMatch(PREVIEW);
+  }
+  headerMock.mockResolvedValueOnce(dualHeaders);
+  const configHtml = render(await Config());
+  expect(configHtml).toContain("The live profile is unavailable for this session.");
+  expect(configHtml).not.toMatch(PREVIEW);
+  expect(fetchMock).not.toHaveBeenCalled();
+});
