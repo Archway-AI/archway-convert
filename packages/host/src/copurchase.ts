@@ -40,6 +40,46 @@ export const MAX_COPURCHASE_PRODUCTS = 50;
 
 const byAscii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
+interface CopurchasePair {
+  readonly source: string;
+  readonly targetProduct: string;
+  readonly targetVariant: string;
+}
+
+/**
+ * One order's distinct products, distinct variants, and the distinct (source product -> target variant) pairs it adds.
+ * One variant listed under two products (A,v1), (B,v2), (C,v2) still pairs A with v2 once: an order adds at most one
+ * co-occurrence per edge, exactly as `rebuildCopurchaseMatrix` counts distinct orders. The pair keeps the last-seen
+ * target product, as sequential upserts of the duplicates would.
+ */
+function expandOrder(items: readonly ProductVariantRef[]): {
+  products: string[];
+  variants: string[];
+  pairs: CopurchasePair[];
+} {
+  const products = [...new Set(items.map((item) => item.productId))].toSorted(byAscii);
+  const variants = [...new Set(items.map((item) => item.variantId))].toSorted(byAscii);
+  const pairProducts = products.slice(0, MAX_COPURCHASE_PRODUCTS);
+  const pairProductSet = new Set(pairProducts);
+  const pairItems = items.filter((item) => pairProductSet.has(item.productId));
+  const pairs = new Map<string, CopurchasePair>();
+  for (const source of pairProducts) {
+    for (const target of pairItems) {
+      if (target.productId !== source) {
+        const key = `${source}\0${target.variantId}`;
+        // Delete first so the pair takes the position (and product) of its last occurrence.
+        pairs.delete(key);
+        pairs.set(key, {
+          source,
+          targetProduct: target.productId,
+          targetVariant: target.variantId,
+        });
+      }
+    }
+  }
+  return { products, variants, pairs: [...pairs.values()] };
+}
+
 /**
  * Adds one order to product counts, variant counts, and every (source product -> target variant) edge of
  * distinct products in one batched PostgreSQL CTE with canonical sorted key order (deadlock-free under concurrency).
@@ -49,82 +89,85 @@ export async function applyOrderToCopurchase(
   tenantId: string,
   items: readonly ProductVariantRef[],
 ): Promise<number> {
-  const products = [...new Set(items.map((item) => item.productId))].toSorted(byAscii);
-  if (products.length === 0) {
-    return 0;
-  }
-  const variants = [...new Set(items.map((item) => item.variantId))].toSorted(byAscii);
+  const [edgesUpdated] = await applyOrdersToCopurchaseBatch(client, tenantId, [items]);
+  return edgesUpdated ?? 0;
+}
 
-  const pairProducts = products.slice(0, MAX_COPURCHASE_PRODUCTS);
-  const pairProductSet = new Set(pairProducts);
-  const pairItems = items.filter((item) => pairProductSet.has(item.productId));
-  const pairs: Array<{ source: string; targetProduct: string; targetVariant: string }> = [];
-  for (const source of pairProducts) {
-    for (const target of pairItems) {
-      if (target.productId !== source) {
-        pairs.push({
-          source,
-          targetProduct: target.productId,
-          targetVariant: target.variantId,
-        });
-      }
+/**
+ * Applies several orders of one tenant in a single round-trip, as `applyOrderToCopurchase` applied to each in
+ * turn: every count moves by the number of the batch's orders that contain it, and every edge by the number
+ * that contain its pair. Returns each order's edge count, in the order given.
+ *
+ * Two orders of the batch sharing an edge would collide in one statement ("cannot affect row a second time"),
+ * so the per-order deltas are summed here instead. An edge's `target_product_id` is the last writer's, which
+ * for sequential application is the batch's last order that pairs that source with that target variant.
+ */
+export async function applyOrdersToCopurchaseBatch(
+  client: DbClient,
+  tenantId: string,
+  orderItemsList: readonly (readonly ProductVariantRef[])[],
+): Promise<number[]> {
+  const shapes = orderItemsList.map(expandOrder);
+  const edgesUpdated = shapes.map((shape) => shape.pairs.length);
+  const productCounts = new Map<string, number>();
+  const variantCounts = new Map<string, number>();
+  const edges = new Map<string, CopurchasePair & { delta: number }>();
+  for (const shape of shapes) {
+    for (const product of shape.products) {
+      productCounts.set(product, (productCounts.get(product) ?? 0) + 1);
+    }
+    for (const variant of shape.variants) {
+      variantCounts.set(variant, (variantCounts.get(variant) ?? 0) + 1);
+    }
+    for (const pair of shape.pairs) {
+      const key = `${pair.source}\0${pair.targetVariant}`;
+      edges.set(key, { ...pair, delta: (edges.get(key)?.delta ?? 0) + 1 });
     }
   }
-  pairs.sort((a, b) => byAscii(a.source, b.source) || byAscii(a.targetVariant, b.targetVariant));
-
-  if (pairs.length === 0) {
-    await client.query(
-      `with pc as (
-         insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
-         select $1, product_id, 1 from unnest($2::text[]) as product_id
-         on conflict (tenant_id, product_id) do update set
-           order_count = convert.copurchase_product_counts.order_count + 1,
-           updated_at = now()
-       )
-       insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
-       select $1, variant_id, 1 from unnest($3::text[]) as variant_id
-       on conflict (tenant_id, variant_id) do update set
-         order_count = convert.copurchase_variant_counts.order_count + 1,
-         updated_at = now()`,
-      [tenantId, products, variants],
-    );
-    return 0;
+  if (productCounts.size === 0) {
+    return edgesUpdated;
   }
 
-  const res = await client.query<{ edges_updated: number }>(
+  const products = [...productCounts.keys()].toSorted(byAscii);
+  const variants = [...variantCounts.keys()].toSorted(byAscii);
+  const pairs = [...edges.values()].toSorted(
+    (a, b) => byAscii(a.source, b.source) || byAscii(a.targetVariant, b.targetVariant),
+  );
+  await client.query(
     `with pc as (
        insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
-       select $1, product_id, 1 from unnest($2::text[]) as product_id
+       select $1, p, d from unnest($2::text[], $3::bigint[]) as x(p, d)
        on conflict (tenant_id, product_id) do update set
-         order_count = convert.copurchase_product_counts.order_count + 1,
+         order_count = convert.copurchase_product_counts.order_count + excluded.order_count,
          updated_at = now()
      ), vc as (
        insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
-       select $1, variant_id, 1 from unnest($3::text[]) as variant_id
+       select $1, v, d from unnest($4::text[], $5::bigint[]) as x(v, d)
        on conflict (tenant_id, variant_id) do update set
-         order_count = convert.copurchase_variant_counts.order_count + 1,
+         order_count = convert.copurchase_variant_counts.order_count + excluded.order_count,
          updated_at = now()
-     ), ed as (
-       insert into convert.copurchase_edges
-         (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
-       select $1, s, tp, tv, 1 from unnest($4::text[], $5::text[], $6::text[]) as e(s, tp, tv)
-       on conflict (tenant_id, source_product_id, target_variant_id) do update set
-         target_product_id = excluded.target_product_id,
-         cooccurrence_count = convert.copurchase_edges.cooccurrence_count + 1,
-         updated_at = now()
-       returning 1
      )
-     select count(*)::int as edges_updated from ed`,
+     insert into convert.copurchase_edges
+       (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
+     select $1, s, tp, tv, d from unnest($6::text[], $7::text[], $8::text[], $9::bigint[])
+       as e(s, tp, tv, d)
+     on conflict (tenant_id, source_product_id, target_variant_id) do update set
+       target_product_id = excluded.target_product_id,
+       cooccurrence_count = convert.copurchase_edges.cooccurrence_count + excluded.cooccurrence_count,
+       updated_at = now()`,
     [
       tenantId,
       products,
+      products.map((product) => productCounts.get(product)!),
       variants,
-      pairs.map((p) => p.source),
-      pairs.map((p) => p.targetProduct),
-      pairs.map((p) => p.targetVariant),
+      variants.map((variant) => variantCounts.get(variant)!),
+      pairs.map((pair) => pair.source),
+      pairs.map((pair) => pair.targetProduct),
+      pairs.map((pair) => pair.targetVariant),
+      pairs.map((pair) => pair.delta),
     ],
   );
-  return res.rows[0]?.edges_updated ?? 0;
+  return edgesUpdated;
 }
 
 /** Orders through this count always refresh every edge inline: the edge set is small, so it stays fast and exact. */
@@ -146,36 +189,74 @@ export interface TenantOrderCounterBump {
   readonly needsFullRefresh: boolean;
 }
 
-/**
- * Atomically counts one more order and, only when the count reaches the stored threshold, moves the threshold to
- * `computeNextCopurchaseRefreshAtOrder`. The counter row is locked by the update, so concurrent orders of one
- * tenant never share a count and exactly one of them crosses each threshold.
- *
- * A tenant with no counter row yet (a first order, or a row that was lost while receipts exist) is seeded from
- * the receipts, which already include the order this transaction just inserted, so `support` stays exact. That
- * count only runs on this rare path; every other order is one single-row update.
- */
+/** Counts one more order; see `bumpTenantOrderCounterBatch`. */
 export async function bumpTenantOrderCounter(
   client: DbClient,
   tenantId: string,
 ): Promise<TenantOrderCounterBump> {
+  return bumpTenantOrderCounterBatch(client, tenantId, 1);
+}
+
+/**
+ * Atomically counts `delta` more orders and, only when the count reaches the stored threshold, moves the threshold
+ * to `computeNextCopurchaseRefreshAtOrder`. The counter row is locked by the update, so concurrent orders of one
+ * tenant never share a count and exactly one transaction crosses each threshold.
+ *
+ * The threshold lands where `delta` single bumps would leave it, and `needsFullRefresh` is true exactly when one
+ * of them would have crossed. Below the inline limit every order crosses, so the threshold walks to the new count
+ * plus one; at or above it a batch crosses at most once, because the next interval is at least 100 orders wide
+ * and a batch is far smaller.
+ *
+ * A tenant with no counter row yet (a first order, or a row that was lost while receipts exist) is seeded from
+ * the receipts, which already include the orders this transaction just inserted, so `support` stays exact. That
+ * count only runs on this rare path; every other batch is one single-row update.
+ */
+export async function bumpTenantOrderCounterBatch(
+  client: DbClient,
+  tenantId: string,
+  delta: number,
+): Promise<TenantOrderCounterBump> {
+  if (!Number.isSafeInteger(delta) || delta < 1) {
+    throw new RangeError("tenant order counter delta must be an integer of at least 1");
+  }
+  // A single order keeps the plain one-step update; a batch walks the threshold as `delta` single bumps would.
   const bump = async () =>
-    (
-      await client.query<{ order_count: string; needs_full_refresh: boolean }>(
-        `update convert.tenant_order_counters c set
-           order_count = c.order_count + 1,
+    (delta === 1
+      ? await client.query<{ order_count: string; needs_full_refresh: boolean }>(
+          `update convert.tenant_order_counters c set
+               order_count = c.order_count + 1,
+               next_copurchase_refresh_at_order = case
+                 when c.order_count + 1 >= c.next_copurchase_refresh_at_order then
+                   case when c.order_count + 1 < $2::bigint then c.order_count + 2
+                        else c.order_count + 1 + greatest(100::bigint, (c.order_count + 1) / 100) end
+                 else c.next_copurchase_refresh_at_order
+               end,
+               updated_at = now()
+             where c.tenant_id = $1
+             returning c.order_count::text,
+               (c.order_count >= old.next_copurchase_refresh_at_order) as needs_full_refresh`,
+          [tenantId, COPURCHASE_INLINE_REFRESH_MAX_ORDERS],
+        )
+      : await client.query<{ order_count: string; needs_full_refresh: boolean }>(
+          // greatest(next, order_count + 1) is the first count of this batch that reaches the threshold.
+          `update convert.tenant_order_counters c set
+           order_count = c.order_count + $3::bigint,
            next_copurchase_refresh_at_order = case
-             when c.order_count + 1 >= c.next_copurchase_refresh_at_order then
-               case when c.order_count + 1 < $2::bigint then c.order_count + 2
-                    else c.order_count + 1 + greatest(100::bigint, (c.order_count + 1) / 100) end
-             else c.next_copurchase_refresh_at_order
+             when c.order_count + $3::bigint < c.next_copurchase_refresh_at_order
+               then c.next_copurchase_refresh_at_order
+             when greatest(c.next_copurchase_refresh_at_order, c.order_count + 1) >= $2::bigint
+               then greatest(c.next_copurchase_refresh_at_order, c.order_count + 1)
+                  + greatest(100::bigint,
+                             greatest(c.next_copurchase_refresh_at_order, c.order_count + 1) / 100)
+             when c.order_count + $3::bigint < $2::bigint then c.order_count + $3::bigint + 1
+             else $2::bigint + greatest(100::bigint, $2::bigint / 100)
            end,
            updated_at = now()
          where c.tenant_id = $1
          returning c.order_count::text,
            (c.order_count >= old.next_copurchase_refresh_at_order) as needs_full_refresh`,
-        [tenantId, COPURCHASE_INLINE_REFRESH_MAX_ORDERS],
-      )
+          [tenantId, COPURCHASE_INLINE_REFRESH_MAX_ORDERS, delta],
+        )
     ).rows[0];
   let row = await bump();
   if (!row) {
@@ -183,13 +264,20 @@ export async function bumpTenantOrderCounter(
       "select count(*)::text as n from convert.order_receipts where tenant_id = $1",
       [tenantId],
     );
-    const seeded = Math.max(1, Number(counted.rows[0]?.n ?? 0));
+    // The receipts include this batch's `delta` orders. Sequentially, the first of them would have seeded the row
+    // at `firstCount` and each later one bumped it, moving the threshold only when it was reached.
+    const seeded = Math.max(delta, Number(counted.rows[0]?.n ?? 0));
+    const firstCount = Math.max(1, seeded - delta + 1);
+    let next = computeNextCopurchaseRefreshAtOrder(firstCount);
+    for (let n = firstCount + 1; n <= seeded; n++) {
+      if (n >= next) next = computeNextCopurchaseRefreshAtOrder(n);
+    }
     const inserted = await client.query(
       `insert into convert.tenant_order_counters
          (tenant_id, order_count, next_copurchase_refresh_at_order)
        values ($1, $2::bigint, $3::bigint)
        on conflict (tenant_id) do nothing`,
-      [tenantId, seeded, computeNextCopurchaseRefreshAtOrder(seeded)],
+      [tenantId, seeded, next],
     );
     if (inserted.rowCount === 1) {
       // The counts were just derived from scratch, so past the inline limit every edge needs a refresh.
@@ -293,6 +381,20 @@ export async function refreshCopurchaseMetricsForOrder(
   }
   await refreshCopurchaseMetrics(client, tenantId, orderCount);
   return { orderCount, fullRefreshNeeded: false };
+}
+
+/**
+ * The same targeted refresh for a batch of orders: the union of their touched products and variants is one edge
+ * set, so one `refreshCopurchaseMetricsForOrder` over the concatenated items is exactly the batch's refresh.
+ * `counter` carries the batch's single counter bump.
+ */
+export async function refreshCopurchaseMetricsForOrderBatch(
+  client: DbClient,
+  tenantId: string,
+  allItems: readonly ProductVariantRef[],
+  options: RefreshCopurchaseForOrderOptions = {},
+): Promise<RefreshCopurchaseForOrderResult> {
+  return refreshCopurchaseMetricsForOrder(client, tenantId, allItems, options);
 }
 
 /**

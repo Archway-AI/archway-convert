@@ -2,7 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { isValidUuid } from "@archwayai/convert-db";
 import { Secret as SecretCtor, type Secret } from "@archwayai/convert-host";
 import type { MiddlewareHandler } from "hono";
-import { parseJsonBody } from "./json.ts";
+import { parseJsonBody, type JsonBody } from "./json.ts";
 
 export const SIGNATURE_HEADER = "x-archway-signature";
 export const TIMESTAMP_HEADER = "x-archway-timestamp";
@@ -295,6 +295,8 @@ export interface CommerceSignedOptions extends SignedRequestOptions {
 export interface CommerceSignedEnv {
   Variables: {
     rawBody: string;
+    /** `rawBody` parsed once by the middleware for its identity checks; routes reuse it. */
+    parsedBody?: JsonBody;
     tenantId: string;
     clientId: string;
     orgId: string;
@@ -397,7 +399,7 @@ export function signedRequests(options: SignedRequestOptions): MiddlewareHandler
 
     c.set("rawBody", rawBody);
     await next();
-    const body = await c.res.clone().text();
+    const body = await c.res.text();
     const timestamp = String(Math.floor(now().getTime() / 1000));
     const headers = new Headers(c.res.headers);
     headers.set(TIMESTAMP_HEADER, timestamp);
@@ -566,13 +568,14 @@ export function commerceSignedRequests(
     }
 
     c.set("rawBody", rawBody);
+    c.set("parsedBody", parsedBody);
     c.set("tenantId", resolvedTenantId);
     c.set("clientId", headerClient);
     c.set("orgId", headerOrg ?? resolvedTenantId);
     c.set("customResolvedTenant", options.resolveCommerceTenant !== undefined);
     await next();
     const status = c.res.status;
-    const body = status === 204 ? "" : await c.res.clone().text();
+    const body = status === 204 ? "" : await c.res.text();
     const timestamp = String(Math.floor(now().getTime() / 1000));
     const headers = new Headers(c.res.headers);
     headers.set(TIMESTAMP_HEADER, timestamp);

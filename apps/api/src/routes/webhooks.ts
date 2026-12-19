@@ -273,40 +273,48 @@ function isLifecycleDelivery(headers: Headers): boolean {
   return LIFECYCLE_TOPICS.has(topic);
 }
 
+/** What a lifecycle event flushes; the snapshot cache's `clear` also empties its linked exposure dedup cache. */
+export interface LifecycleCaches {
+  readonly activeTenants?: { clear(): void } | undefined;
+  readonly snapshotCache?: { clear(): void } | false | undefined;
+}
+
+/** Clears every cache a tenant lifecycle change can make stale. Clearing the snapshot cache also clears its listeners. */
+export function flushLifecycleCaches({ activeTenants, snapshotCache }: LifecycleCaches): void {
+  activeTenants?.clear();
+  if (snapshotCache) snapshotCache.clear();
+}
+
 /**
- * `activeTenants` is cleared only after a shop-lifecycle webhook (`app/uninstalled` or `shop/redact`) that succeeded
- * or threw inside a configured receiver (which does not report which tenant). Rejected, unauthenticated and
- * non-lifecycle deliveries never flush the cache.
+ * `activeTenants` and the snapshot cache (with its linked exposure dedup cache) are cleared only after a shop-lifecycle
+ * webhook (`app/uninstalled` or `shop/redact`) that succeeded or threw inside a configured receiver (which does not
+ * report which tenant). Rejected, unauthenticated and non-lifecycle deliveries never flush them. Another process never
+ * sees this webhook: there the dedup cache's revision- and experiment-scoped keys and TTL bound staleness instead.
  */
-export function webhooksRoutes(deps: ApiDeps, activeTenants?: { clear(): void } | undefined): Hono {
+export function webhooksRoutes(
+  deps: ApiDeps,
+  activeTenants?: { clear(): void } | undefined,
+  snapshotCache?: { clear(): void } | false | undefined,
+): Hono {
+  const flush = () => flushLifecycleCaches({ activeTenants, snapshotCache });
   const app = new Hono();
-  app.post("/commerce", async (c) => {
-    const lifecycle = isLifecycleDelivery(c.req.raw.headers);
-    const res = await handleHostWebhook(
-      deps,
-      "commerce",
-      deps.webhooks?.commerceReceiver,
-      deps.webhooks?.resolveCommerceWebhookTenant,
-      c.req.raw.headers,
-      () => c.req.arrayBuffer(),
-      lifecycle ? () => activeTenants?.clear() : undefined,
-    );
-    if (lifecycle && res.status >= 200 && res.status < 300) activeTenants?.clear();
-    return c.json(res.body, res.status, NO_STORE);
-  });
-  app.post("/shopify", async (c) => {
-    const lifecycle = isLifecycleDelivery(c.req.raw.headers);
-    const res = await handleHostWebhook(
-      deps,
-      "shopify",
-      deps.webhooks?.shopifyReceiver,
-      deps.webhooks?.resolveShopifyWebhookTenant,
-      c.req.raw.headers,
-      () => c.req.arrayBuffer(),
-      lifecycle ? () => activeTenants?.clear() : undefined,
-    );
-    if (lifecycle && res.status >= 200 && res.status < 300) activeTenants?.clear();
-    return c.json(res.body, res.status, NO_STORE);
-  });
+  for (const host of ["commerce", "shopify"] as const) {
+    app.post(`/${host}`, async (c) => {
+      const lifecycle = isLifecycleDelivery(c.req.raw.headers);
+      const res = await handleHostWebhook(
+        deps,
+        host,
+        host === "commerce" ? deps.webhooks?.commerceReceiver : deps.webhooks?.shopifyReceiver,
+        host === "commerce"
+          ? deps.webhooks?.resolveCommerceWebhookTenant
+          : deps.webhooks?.resolveShopifyWebhookTenant,
+        c.req.raw.headers,
+        () => c.req.arrayBuffer(),
+        lifecycle ? flush : undefined,
+      );
+      if (lifecycle && res.status >= 200 && res.status < 300) flush();
+      return c.json(res.body, res.status, NO_STORE);
+    });
+  }
   return app;
 }

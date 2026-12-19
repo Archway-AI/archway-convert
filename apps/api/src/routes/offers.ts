@@ -1,6 +1,19 @@
-import { withTenantTransaction } from "@archwayai/convert-db";
-import { evaluateRuleset } from "@archwayai/convert-rules-engine";
-import { activeWorkspace, liveEdges, withSnapshotCache, type SnapshotDeps } from "../cache.ts";
+import {
+  evaluateRuleset,
+  type CopurchaseEdge,
+  type EvaluationContext,
+  type Ruleset,
+} from "@archwayai/convert-rules-engine";
+import {
+  liveEdges,
+  loadActiveWorkspace,
+  needsCopurchaseEdges,
+  readConsistently,
+  readLiveEdgesCoalesced,
+  sameRevision,
+  withSnapshotCache,
+  type SnapshotDeps,
+} from "../cache.ts";
 import { Hono } from "hono";
 import { z } from "zod";
 import type { ApiDeps } from "../app.ts";
@@ -10,6 +23,8 @@ import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
 
 const NO_STORE = { "cache-control": "private, no-store" } as const;
+
+const OFFERS_STATEMENT_TIMEOUT_MS = 1000;
 
 const OffersRequest = z.strictObject({ rulesetId: KeySchema, context: EvaluationContextSchema });
 
@@ -38,41 +53,75 @@ export function offersRoutes(options: ApiDeps & SnapshotDeps) {
     const { rulesetId } = parsed.data;
     const context = safeContext;
     const productIds = [...new Set(context.cart.lines.map((line) => line.productId))];
-    const snapshot = await withTenantTransaction(
+    const workspace = await loadActiveWorkspace(
       deps.pool,
       tenantId,
-      async (client) => {
-        const workspace = await activeWorkspace(
-          client,
+      deps.snapshotCache,
+      deps.telemetry,
+      { statementTimeoutMs: OFFERS_STATEMENT_TIMEOUT_MS },
+    );
+    let ruleset = workspace?.rulesetsByKey[rulesetId];
+    if (!workspace || !ruleset) return c.json({ error: "ruleset_not_found" }, 404, NO_STORE);
+    const evaluate = async (active: Ruleset, copurchaseEdges: readonly CopurchaseEdge[]) => {
+      const catalog = await hydrateCatalog(
+        deps.hostPort,
+        tenantId,
+        catalogNeeds(active, context.cart.lines),
+      );
+      const evaluation: Omit<EvaluationContext, "copurchaseEdges"> = {
+        ...context,
+        cart: { ...context.cart, lines: withHostInventory(context.cart.lines, catalog) },
+        ...(catalog.length > 0 ? { catalog } : {}),
+        nowIso: (deps.now?.() ?? new Date()).toISOString(),
+      };
+      return {
+        evaluation,
+        result: evaluateRuleset(active, { ...evaluation, copurchaseEdges }),
+      };
+    };
+    // Edges are read only when the edgeless result shows a co-purchase rule or fallback would consume them.
+    const edgeless = await evaluate(ruleset, []);
+    let result = edgeless.result;
+    if (productIds.length > 0 && needsCopurchaseEdges(ruleset, result)) {
+      const live = await readLiveEdgesCoalesced(
+        deps.pool,
+        tenantId,
+        productIds,
+        deps.snapshotCache,
+        OFFERS_STATEMENT_TIMEOUT_MS,
+      );
+      // The edges' own statement saw the tenant row: a pause since the workspace probe fails closed.
+      if (live.tenant?.status !== "active")
+        return c.json({ error: "ruleset_not_found" }, 404, NO_STORE);
+      if (sameRevision(workspace, live.tenant)) {
+        result = evaluateRuleset(ruleset, { ...edgeless.evaluation, copurchaseEdges: live.edges });
+      } else {
+        // The configuration changed between the two reads: re-read both in one snapshot so the ruleset and its edges
+        // come from a state that actually existed.
+        const consistent = await readConsistently(
+          deps.pool,
           tenantId,
           deps.snapshotCache,
           deps.telemetry,
+          OFFERS_STATEMENT_TIMEOUT_MS,
+          async (client, fresh) => {
+            const current = fresh.rulesetsByKey[rulesetId];
+            return current ? liveEdges(client, tenantId, productIds, [current]) : [];
+          },
         );
-        const ruleset = workspace?.rulesetsByKey[rulesetId];
-        if (!ruleset) return null;
-        return { ruleset, edges: await liveEdges(client, tenantId, productIds, [ruleset]) };
-      },
-      { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
-    );
-    if (!snapshot) return c.json({ error: "ruleset_not_found" }, 404, NO_STORE);
-    const catalog = await hydrateCatalog(
-      deps.hostPort,
-      tenantId,
-      catalogNeeds(snapshot.ruleset, context.cart.lines),
-    );
-    const { candidates: ranked, matchedRuleIds } = evaluateRuleset(snapshot.ruleset, {
-      ...context,
-      cart: { ...context.cart, lines: withHostInventory(context.cart.lines, catalog) },
-      ...(catalog.length > 0 ? { catalog } : {}),
-      nowIso: (deps.now?.() ?? new Date()).toISOString(),
-      copurchaseEdges: snapshot.edges,
-    });
+        ruleset = consistent?.workspace.rulesetsByKey[rulesetId];
+        if (!consistent || !ruleset) return c.json({ error: "ruleset_not_found" }, 404, NO_STORE);
+        result = (await evaluate(ruleset, consistent.data)).result;
+      }
+    }
+    const active = ruleset;
+    const { candidates: ranked, matchedRuleIds } = result;
     const candidates = ranked.flatMap((candidate) => {
       const resolved = resolveOfferBinding(
         context.cart.lines,
         candidate,
         undefined,
-        snapshot.ruleset,
+        active,
         context.triggerLineId,
       );
       return resolved ? [{ ...candidate, ...resolved }] : [];

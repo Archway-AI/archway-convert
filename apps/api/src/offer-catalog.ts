@@ -33,43 +33,82 @@ export type ActionNeed =
   | { readonly kind: "collection"; readonly id: string; readonly limit?: number }
   | { readonly kind: "product"; readonly id: string };
 
+/** One `inventory_level` condition's variants, in rule order: its own ids, or `null` for every cart line. */
+type InventoryStep = readonly string[] | null;
+
 function visitInventoryConditions(
   conditions: readonly Condition[],
-  lines: readonly CartLine[],
-  out: Set<string>,
+  out: InventoryStep[],
   depth: number,
 ): void {
   if (depth > MAX_CONDITION_DEPTH) return;
   for (const condition of conditions) {
     if (condition.type === "group") {
-      visitInventoryConditions(condition.conditions, lines, out, depth + 1);
+      visitInventoryConditions(condition.conditions, out, depth + 1);
     } else if (condition.type === "inventory_level") {
-      for (const id of condition.variantIds ?? lines.map((line) => line.variantId)) out.add(id);
+      out.push(condition.variantIds ?? null);
     }
   }
 }
 
-/**
- * Reads the catalog ids a ruleset can consult, walking rules in the evaluator's order (priority ascending, then
- * definition order) and the fallback last. `static_variants` ids are emitted without a catalog lookup, so they are
- * never hydrated and cannot crowd out the ids that are.
- */
-export function catalogNeeds(ruleset: Ruleset, lines: readonly CartLine[]): CatalogNeeds {
+/** The cart-independent part of `catalogNeeds`: rules in evaluator order, reduced to what they read. */
+interface CatalogPlan {
+  readonly inventorySteps: readonly InventoryStep[];
+  readonly actions: readonly RuleAction[];
+  /** The whole answer, when no inventory condition reads cart lines and no action reads metafields. */
+  readonly cartIndependent: CatalogNeeds | undefined;
+}
+
+const catalogPlans = new WeakMap<Ruleset, CatalogPlan>();
+
+/** True only when every reachable object and array is frozen, so a plan derived from it can never go stale. */
+function isDeeplyFrozen(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (value === null || typeof value !== "object") return true;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  if (!Object.isFrozen(value)) return false;
+  for (const child of Array.isArray(value) ? value : Object.values(value)) {
+    if (!isDeeplyFrozen(child, seen)) return false;
+  }
+  return true;
+}
+
+function buildCatalogPlan(ruleset: Ruleset): CatalogPlan {
+  const ordered = ruleset.rules
+    .map((rule, index) => ({ rule, index }))
+    .toSorted((a, b) => (a.rule.priority ?? 0) - (b.rule.priority ?? 0) || a.index - b.index);
+  const inventorySteps: InventoryStep[] = [];
+  const actions: RuleAction[] = [];
+  for (const { rule } of ordered) {
+    visitInventoryConditions(rule.conditions, inventorySteps, 0);
+    actions.push(rule.action);
+  }
+  if (ruleset.fallbackAction) actions.push(ruleset.fallbackAction);
+  const plan = { inventorySteps, actions, cartIndependent: undefined };
+  const readsCart =
+    inventorySteps.includes(null) || actions.some((a) => a.type === "metafield_references");
+  return readsCart ? plan : { ...plan, cartIndependent: Object.freeze(needsFor(plan, [])) };
+}
+
+/** Plans a deeply frozen ruleset (as the snapshot cache serves them) once; any other ruleset on every call. */
+function catalogPlan(ruleset: Ruleset): CatalogPlan {
+  const cached = catalogPlans.get(ruleset);
+  if (cached) return cached;
+  const plan = buildCatalogPlan(ruleset);
+  if (isDeeplyFrozen(ruleset)) catalogPlans.set(ruleset, plan);
+  return plan;
+}
+
+function needsFor(plan: CatalogPlan, lines: readonly CartLine[]): CatalogNeeds {
   const inventory = new Set<string>();
   const variants = new Set<string>();
   const collections = new Set<string>();
   const products = new Set<string>();
-  const ordered = ruleset.rules
-    .map((rule, index) => ({ rule, index }))
-    .toSorted((a, b) => (a.rule.priority ?? 0) - (b.rule.priority ?? 0) || a.index - b.index);
-  const actions: RuleAction[] = [];
-  for (const { rule } of ordered) {
-    visitInventoryConditions(rule.conditions, lines, inventory, 0);
-    actions.push(rule.action);
+  for (const step of plan.inventorySteps) {
+    for (const id of step ?? lines.map((line) => line.variantId)) inventory.add(id);
   }
-  if (ruleset.fallbackAction) actions.push(ruleset.fallbackAction);
   const actionNeeds: ActionNeed[] = [];
-  for (const action of actions) {
+  for (const action of plan.actions) {
     if (action.type === "collection_filter") {
       collections.add(action.collectionId);
       actionNeeds.push({
@@ -92,6 +131,16 @@ export function catalogNeeds(ruleset: Ruleset, lines: readonly CartLine[]): Cata
     productIds: [...products].slice(0, MAX_REFERENCED_PRODUCTS),
     actionNeeds,
   };
+}
+
+/**
+ * Reads the catalog ids a ruleset can consult, walking rules in the evaluator's order (priority ascending, then
+ * definition order) and the fallback last. `static_variants` ids are emitted without a catalog lookup, so they are
+ * never hydrated and cannot crowd out the ids that are.
+ */
+export function catalogNeeds(ruleset: Ruleset, lines: readonly CartLine[]): CatalogNeeds {
+  const plan = catalogPlan(ruleset);
+  return plan.cartIndependent ?? needsFor(plan, lines);
 }
 
 const isNonNegSafeInt = (value: unknown): value is number =>

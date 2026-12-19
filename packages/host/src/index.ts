@@ -37,7 +37,9 @@ export {
 } from "./oauth-and-privacy.ts";
 export {
   applyOrderToCopurchase,
+  applyOrdersToCopurchaseBatch,
   bumpTenantOrderCounter,
+  bumpTenantOrderCounterBatch,
   computeNextCopurchaseRefreshAtOrder,
   COPURCHASE_INLINE_REFRESH_MAX_ORDERS,
   distinctOrderItems,
@@ -47,18 +49,26 @@ export {
   refreshCopurchaseMetrics,
   syncTenantOrderCounter,
   refreshCopurchaseMetricsForOrder,
+  refreshCopurchaseMetricsForOrderBatch,
   runDeferredCopurchaseRefresh,
   type ProductVariantRef,
   type RefreshCopurchaseForOrderResult,
   type TenantOrderCounterBump,
 } from "./copurchase.ts";
-export { recordExposure, recordExposuresBatch, type ExposureRecord } from "./exposures.ts";
+export {
+  recordExposure,
+  recordExposuresBatch,
+  recordExposuresBatchDetailed,
+  type ExposureRecord,
+  type NewExposure,
+} from "./exposures.ts";
 export { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift, type LiftKey } from "./lift.ts";
 export {
   backgroundCopurchaseRefresh,
   CHECKOUT_EXPERIMENTS_ATTRIBUTE,
   consumeOrderCreated,
   createOrdersCreateTopicHandler,
+  MAX_ORDER_BATCH_SIZE,
   OrderOwnershipUnavailableError,
   OrderPayloadError,
   parseOrderWebhook,

@@ -11,7 +11,7 @@ import type pg from "pg";
 import { z } from "zod";
 import { rebuildCopurchaseMatrix } from "./copurchase.ts";
 import type { ConvertHostPort, MetafieldWriteOutcome } from "./host-port.ts";
-import { refreshExperimentLift } from "./lift.ts";
+import { lockExperimentRollups, refreshExperimentLift } from "./lift.ts";
 
 const SURVEY_EXPORT_PAGE_SIZE = 5_000;
 const SURVEY_EXPORT_MAX_ROWS = 100_000;
@@ -442,6 +442,12 @@ export function registerConvertWorkflows(
            where tenant_id = $1 and rollup_date = $2 and experiment_key <> '' and block_key = ''
            order by experiment_key, currency_code`,
           [tenantId, rollupDate],
+        );
+        // Step 2 of the rollup lock hierarchy (`rollupLocksCte`) before any rollup row lock.
+        await lockExperimentRollups(
+          client,
+          tenantId,
+          keys.rows.map((key) => ({ experimentKey: key.experiment_key, rollupDate })),
         );
         for (const key of keys.rows) {
           await refreshExperimentLift(client, tenantId, {
