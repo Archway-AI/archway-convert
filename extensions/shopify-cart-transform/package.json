@@ -7,12 +7,12 @@
   "engines": {
     "node": ">=24.11.0"
   },
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/reference.js",
+  "types": "./dist/reference.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "types": "./dist/reference.d.ts",
+      "import": "./dist/reference.js"
     }
   },
   "files": [

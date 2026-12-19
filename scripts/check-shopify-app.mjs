@@ -124,6 +124,19 @@ const contracts = {
   ),
 };
 
+/** TypeScript reference adapter for a Rust function; never `src/index.*` (see `verify()`). */
+const FUNCTION_REFERENCE = "src/reference.ts";
+const FORBIDDEN_FUNCTION_ENTRIES = [
+  "src/index.ts",
+  "src/index.tsx",
+  "src/index.js",
+  "src/index.jsx",
+];
+/** Shopify CLI resolves `@shopify/ui-extensions/<target>` while building the checkout UI extension. */
+const CHECKOUT_UI_PACKAGE = "extensions/shopify-checkout-ui/package.json";
+const UI_EXTENSIONS_PACKAGE = "@shopify/ui-extensions";
+const UI_EXTENSIONS_VERSION_RE = new RegExp("^" + version.replace("-", "\\.") + "\\.\\d+$");
+
 function requireThat(ok, message) {
   if (!ok) throw new Error(message);
 }
@@ -314,9 +327,11 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
     const base = "extensions/shopify-" + feature + "/";
     const tables = check(base + "shopify.extension.toml", (source) => manifest(source, contract));
     if (!tables) continue;
+    const rustFunction = Boolean(tables["extensions.build"]);
     for (const target of tables["extensions.targeting"]) {
       if (target.input_query) check(base + target.input_query, checkQuery);
-      check(base + (target.module ?? "src/index.ts").replace(/^\.\//, ""), (source) => {
+      const module = target.module ?? (rustFunction ? FUNCTION_REFERENCE : "src/index.ts");
+      check(base + module.replace(/^\.\//, ""), (source) => {
         if (target.export) {
           const symbol = target.export;
           requireThat(
@@ -340,7 +355,23 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
         }
       });
     }
-    if (tables["extensions.build"]) {
+    if (rustFunction) {
+      // Shopify CLI classifies a function as JavaScript when `src/index.{ts,js}` exists and then
+      // ignores `[extensions.build]`, so the TypeScript reference adapter must live elsewhere.
+      for (const entry of FORBIDDEN_FUNCTION_ENTRIES) {
+        let present = true;
+        try {
+          read(base + entry);
+        } catch {
+          present = false;
+        }
+        if (present)
+          errors.push(
+            base +
+              entry +
+              ": forbidden JS entry src/index.* breaks Shopify CLI Rust function detection",
+          );
+      }
       check("crates/convert-kernel/Cargo.toml", (cargo) => {
         requireThat(
           /^name = "convert-kernel"$/m.test(cargo) &&
@@ -354,6 +385,13 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
       );
     }
   }
+  check(CHECKOUT_UI_PACKAGE, (source) => {
+    const pinned = JSON.parse(source).dependencies?.[UI_EXTENSIONS_PACKAGE];
+    requireThat(
+      typeof pinned === "string" && UI_EXTENSIONS_VERSION_RE.test(pinned),
+      "dependencies must pin " + UI_EXTENSIONS_PACKAGE + " " + version.replace("-", ".") + ".x",
+    );
+  });
   return errors;
 }
 

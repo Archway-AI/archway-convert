@@ -29,11 +29,19 @@ export async function createTestDb(maxConnections = 4): Promise<TestDb> {
   url.pathname = `/${name}`;
   const connectionString = url.toString();
   const pool = new pg.Pool({ connectionString, max: maxConnections });
+  // `drop database ... with (force)` terminates sockets the pool is still closing, which surfaces as
+  // 57P01 on idle clients. Swallow only that, only during drop(); any other pool error fails the run.
+  let dropping = false;
+  pool.on("error", (error) => {
+    if (dropping && (error as { code?: string }).code === "57P01") return;
+    throw error;
+  });
 
   return {
     pool,
     connectionString,
     async drop() {
+      dropping = true;
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });
       await cleanup.connect();

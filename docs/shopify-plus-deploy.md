@@ -20,6 +20,17 @@ extensions now have Shopify 2026-10 runtime bindings in source:
   `cartDeliveryOptionsDiscountsGenerateRun` and `runCartTransform`) as
   `() -> ()` stdin/stdout entry points, under the 256 KiB budget.
 
+All four extensions build with Shopify CLI 5.2.2 `shopify app build`. Two
+layout rules keep it that way, and `scripts/check-shopify-app.mjs` enforces both:
+
+- The Rust functions keep their TypeScript reference adapter at
+  `src/reference.ts`. Shopify CLI treats any function with `src/index.{ts,js}`
+  as a JavaScript function and ignores `[extensions.build]`, so
+  `src/index.{ts,tsx,js,jsx}` is forbidden in `shopify-discounts` and
+  `shopify-cart-transform`.
+- `shopify-checkout-ui` pins `@shopify/ui-extensions` to an exact `2026.10.x`
+  release, which Shopify CLI resolves for each checkout target during the build.
+
 The standalone API composes OAuth, compliance and uninstall handlers through
 `createShopifyRuntimeAdapters` (`apps/api/src/runtime/shopify.ts`). It verifies
 Shopify session tokens on the extension routes, bound to the tenant's active
@@ -161,7 +172,7 @@ all treat the byte order mark (U+FEFF) as blank and NEXT LINE (U+0085) as a
 usable character. Lone UTF-16 surrogates in line, variant, product, collection,
 tag and delivery group identifiers are rejected on both sides.
 
-`product.id` is read by the TypeScript extension (`extensions/shopify-discounts/src/index.ts`)
+`product.id` is read by the TypeScript extension (`extensions/shopify-discounts/src/reference.ts`)
 for product filters and `per_product` grouping. Rules that never inspect it, such
 as an unfiltered `variantIds` bundle, accept a blank `product.id` in TypeScript,
 whereas Rust rejects any blank supplied `product.id` uniformly and the whole run

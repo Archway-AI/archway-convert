@@ -12,7 +12,7 @@ import {
   cartDeliveryOptionsDiscountsGenerateRun as delivery,
   discountConfiguration,
   type ShopifyDeliveryOptionsInput,
-} from "../src/index.ts";
+} from "../src/reference.ts";
 
 const currencyCode = "USD";
 const filters = { excludedVariantIds: ["wrap"], excludedTags: ["card"] };
