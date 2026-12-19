@@ -42,8 +42,30 @@
   "files": [
     "dist",
     "schemas",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "NOTICE"
   ],
+  "keywords": [
+    "archway",
+    "convert",
+    "config-as-code",
+    "cro",
+    "experiments",
+    "ecommerce"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-convert.git",
+    "directory": "packages/config"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-convert/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-convert/tree/main/packages/config#readme",
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
     "test": "vitest run",

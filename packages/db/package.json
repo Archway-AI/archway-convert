@@ -27,8 +27,30 @@
   "files": [
     "dist",
     "migrations",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "NOTICE"
   ],
+  "keywords": [
+    "archway",
+    "convert",
+    "postgres",
+    "rls",
+    "migrations",
+    "ecommerce"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-convert.git",
+    "directory": "packages/db"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-convert/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-convert/tree/main/packages/db#readme",
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
     "test": "vitest run",
