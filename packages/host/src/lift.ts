@@ -12,18 +12,80 @@ export interface LiftKey {
  */
 export const EXPERIMENT_ROLLUP_BLOCK_KEY = "";
 
+/**
+ * Experiment rollup rows are written under one global lock hierarchy, shared by render batches
+ * (`recordExposuresBatchDetailed`), order attribution and the daily lift refresh:
+ *
+ *   1. `convert.experiment_exposures` rows, in (experiment_key, subject_token_hash) "C" order;
+ *   2. one transaction advisory lock per touched (tenant, experiment, cohort day), in (experiment_key "C", day) order;
+ *   3. `convert.events_rollup_daily` rows.
+ *
+ * Step 2 serializes every write to an experiment-day's rollup rows whatever its currency and whether the rows exist
+ * yet, so two writers never meet at step 3 holding rows of the same experiment-day.
+ *
+ * Returns a `rollup_locks` CTE taking those advisory locks for the distinct (experiment_key, cohort_date) pairs of the
+ * `source` FROM item, whose `cohort_date` is a `date` or a 'YYYY-MM-DD' text. A consumer forces it before writing
+ * rollups with `cross join (select count(*) from rollup_locks)`; `materialized` keeps it from being inlined.
+ */
+export function rollupLocksCte(tenantParam: string, source: string): string {
+  return `rollup_locks as materialized (
+       select pg_advisory_xact_lock(hashtextextended(
+                'convert.rollup:' || lower(${tenantParam}::uuid::text) || ':' || d.experiment_key || ':' || d.cohort_day, 0))
+                as locked
+       from (
+         select k.experiment_key, k.cohort_day
+         from (select distinct experiment_key, to_char(cohort_date::date, 'YYYY-MM-DD') as cohort_day
+               from ${source}) k
+         order by k.experiment_key collate "C", k.cohort_day
+       ) d
+     )`;
+}
+
+/** Takes step 2 of the rollup lock hierarchy (see `rollupLocksCte`) for callers that write no exposures. */
+export async function lockExperimentRollups(
+  client: DbClient,
+  tenantId: string,
+  keys: readonly { readonly experimentKey: string; readonly rollupDate: string }[],
+): Promise<void> {
+  if (keys.length === 0) return;
+  await client.query(
+    `with ${rollupLocksCte("$1", "unnest($2::text[], $3::text[]) as u(experiment_key, cohort_date)")}
+     select count(*) from rollup_locks`,
+    [tenantId, keys.map((k) => k.experimentKey), keys.map((k) => k.rollupDate)],
+  );
+}
+
+/**
+ * The experiment's holdout variants: the ones its definition declares, plus the ones its exposures recorded as
+ * holdout, so attribution keeps working after the experiment row is deleted.
+ *
+ * `select distinct variant_key` over the exposures reads every holdout row of the experiment; a recursive
+ * walk of `idx_convert_exposures_holdout_variants` (migration 0011) instead costs one index descent per
+ * distinct holdout variant, of which an experiment has one or two however many orders it has taken.
+ */
 async function holdoutVariantKeys(
   client: DbClient,
   tenantId: string,
   experimentKey: string,
 ): Promise<Set<string>> {
   const res = await client.query<{ variant_key: string }>(
-    `select v->>'variantKey' as variant_key
+    `with recursive holdout_exposed as (
+       ( select e.variant_key from convert.experiment_exposures e
+         where e.tenant_id = $1 and e.experiment_key = $2 and e.is_holdout
+         order by e.variant_key asc limit 1 )
+       union all
+       select next_v.variant_key from holdout_exposed he
+       cross join lateral (
+         select e.variant_key from convert.experiment_exposures e
+         where e.tenant_id = $1 and e.experiment_key = $2 and e.is_holdout
+           and e.variant_key > he.variant_key
+         order by e.variant_key asc limit 1 ) as next_v
+     )
+     select v->>'variantKey' as variant_key
      from convert.experiments x, jsonb_array_elements(x.variants_json) v
      where x.tenant_id = $1 and x.key = $2 and coalesce((v->>'isHoldout')::boolean, false)
      union
-     select distinct variant_key from convert.experiment_exposures
-     where tenant_id = $1 and experiment_key = $2 and is_holdout`,
+     select variant_key from holdout_exposed`,
     [tenantId, experimentKey],
   );
   return new Set(res.rows.map((row) => row.variant_key));

@@ -105,6 +105,52 @@ export async function recordImpressionsBatch(
   );
 }
 
+const ascii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+export interface OrderImpressionItem {
+  readonly orderId: string;
+  readonly surveyKey: string;
+  readonly slot: string;
+  readonly surface: "thank_you" | "order_status";
+}
+
+/**
+ * `recordImpressionsBatch` across many orders in one statement. Items are merged per (survey, order) and inserted in
+ * that ASCII order, so concurrent batches lock impression keys in one order.
+ */
+export async function recordImpressionsMultiOrderBatch(
+  client: DbClient,
+  tenantId: string,
+  items: ReadonlyArray<OrderImpressionItem>,
+): Promise<void> {
+  const unique = new Map<string, OrderImpressionItem>();
+  for (const item of items) {
+    const key = `${item.surveyKey}\0${item.orderId}`;
+    if (!unique.has(key)) unique.set(key, item);
+  }
+  if (unique.size === 0) return;
+  const rows = [...unique.values()].toSorted(
+    (a, b) => ascii(a.surveyKey, b.surveyKey) || ascii(a.orderId, b.orderId),
+  );
+  await client.query(
+    `insert into convert.survey_impressions (tenant_id, survey_id, survey_key, order_id, surface, slot)
+     select q.tenant_id, q.survey_id, q.key, x.order_id, x.surface, x.slot
+     from unnest($2::text[], $3::text[], $4::text[], $5::text[]) with ordinality
+       as x(survey_key, order_id, surface, slot, ord)
+     join convert.survey_questions q
+       on q.tenant_id = $1 and q.key = x.survey_key and q.enabled
+     order by x.ord
+     on conflict (tenant_id, survey_key, order_id) do nothing`,
+    [
+      tenantId,
+      rows.map((item) => item.surveyKey),
+      rows.map((item) => item.orderId),
+      rows.map((item) => item.surface),
+      rows.map((item) => item.slot),
+    ],
+  );
+}
+
 /**
  * Metafield delivery state of one stored answer. `pending` is claimed by an in-flight write; `pending_approval` waits
  * on a Commerce approver. Resubmission retries only `failed`. The backfill can recover stale `pending` claims.
@@ -751,7 +797,7 @@ function commerceTenantMatches(
 export function commerceSurveyRoutes(deps: SurveyDeps): Hono<CommerceSignedEnv> {
   const app = new Hono<CommerceSignedEnv>();
   app.post("/commerce-submit", async (c) => {
-    const body = parseJsonBody(c.var.rawBody);
+    const body = c.var.parsedBody ?? parseJsonBody(c.var.rawBody);
     const parsed = CommerceSurveySubmitSchema.safeParse(body.ok ? body.value : undefined);
     if (!body.ok || !parsed.success) {
       return c.json(
@@ -782,7 +828,7 @@ export function commerceSurveyRoutes(deps: SurveyDeps): Hono<CommerceSignedEnv> 
     });
   });
   app.post("/commerce-clarify", async (c) => {
-    const body = parseJsonBody(c.var.rawBody);
+    const body = c.var.parsedBody ?? parseJsonBody(c.var.rawBody);
     const parsed = CommerceSurveyClarifySchema.safeParse(body.ok ? body.value : undefined);
     if (!body.ok || !parsed.success) {
       return c.json(

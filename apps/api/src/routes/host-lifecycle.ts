@@ -1,5 +1,6 @@
 import type { ConvertOAuthHandler } from "@archwayai/convert-host";
 import { Hono } from "hono";
+import { flushLifecycleCaches } from "./webhooks.ts";
 
 export type HostOAuthHandler = ConvertOAuthHandler;
 
@@ -17,10 +18,14 @@ const noStore = (res: Response): Response => {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 };
 
-/** `activeTenants` is cleared only after OAuth completes successfully, so a re-installed or re-bound tenant is re-read at once. */
+/**
+ * `activeTenants` and the snapshot cache are cleared only after OAuth completes successfully, so a re-installed or
+ * re-bound tenant is re-read at once.
+ */
 export function hostLifecycleRoutes(
   deps: HostLifecycleDeps,
   activeTenants?: { clear(): void } | undefined,
+  snapshotCache?: { clear(): void } | false | undefined,
 ): Hono {
   const app = new Hono();
   const handler = deps.oauthHandler;
@@ -37,7 +42,8 @@ export function hostLifecycleRoutes(
   app.get("/oauth/callback", async (c) => {
     const res = await callback(c);
     // Only a completed OAuth flow can change tenant status; 4xx/404 probes must not flush the cache.
-    if (handler !== undefined && res.status >= 200 && res.status < 400) activeTenants?.clear();
+    if (handler !== undefined && res.status >= 200 && res.status < 400)
+      flushLifecycleCaches({ activeTenants, snapshotCache });
     return res;
   });
   return app;

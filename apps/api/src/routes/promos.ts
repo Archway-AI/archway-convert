@@ -1,6 +1,7 @@
 import {
-  activeWorkspace,
+  loadActiveWorkspace,
   withSnapshotCache,
+  type ExperimentRow,
   type SnapshotDeps,
   type WorkspaceSnapshot,
 } from "../cache.ts";
@@ -79,6 +80,18 @@ export interface PromoExperimentRow {
   readonly status: ProfileExperiment["status"];
   readonly variants_json: ProfileExperiment["variants"];
   readonly winner_variant_key: string | null;
+}
+
+const experimentMaps = new WeakMap<WorkspaceSnapshot, ReadonlyMap<string, ExperimentRow>>();
+
+/** Built once per immutable snapshot rather than once per request. */
+function experimentMapOf(snapshot: WorkspaceSnapshot): ReadonlyMap<string, ExperimentRow> {
+  let experiments = experimentMaps.get(snapshot);
+  if (!experiments) {
+    experiments = new Map(snapshot.experiments.map((row) => [row.key, row]));
+    experimentMaps.set(snapshot, experiments);
+  }
+  return experiments;
 }
 
 function resolvePromoExperiment(
@@ -300,18 +313,19 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400, NO_STORE);
     const { subjectToken, kind } = parsed.data;
 
-    const snapshot = await withTenantTransaction(
+    const snapshot = await loadActiveWorkspace(
       deps.pool,
       tenantId,
-      (client) => activeWorkspace(client, tenantId, deps.snapshotCache, deps.telemetry),
-      { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1000 },
+      deps.snapshotCache,
+      deps.telemetry,
+      { statementTimeoutMs: 1000 },
     );
 
     if (!snapshot) {
       return c.json({ promos: [] }, 200, NO_STORE);
     }
 
-    const experiments = new Map(snapshot.experiments.map((row) => [row.key, row]));
+    const experiments = experimentMapOf(snapshot);
     const tenantSecret = deps.subjectHashKey.reveal();
     const promos = snapshot.promos.flatMap((row) => {
       if (kind && row.kind !== kind) return [];

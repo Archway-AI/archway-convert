@@ -1,21 +1,34 @@
 import {
-  activeWorkspace,
-  liveEdges,
+  COALESCE_MIN_BUDGET_MS,
   createActiveTenantCache,
+  liveEdges,
+  loadActiveWorkspace,
+  needsCopurchaseEdges,
+  readConsistently,
+  readLiveEdgesCoalesced,
+  sameRevision,
   type ActiveTenantCache,
+  type LiveEdgesRead,
   withSnapshotCache,
   type ExperimentRow,
   type SurveyDefinition,
   type SnapshotDeps,
+  type TenantSnapshotCache,
+  type WorkspaceSnapshot,
 } from "../cache.ts";
 import { createHash } from "node:crypto";
 import type { ProfileBlock } from "@archwayai/convert-config";
-import { withTenantTransaction } from "@archwayai/convert-db";
+import {
+  withTenantTransaction,
+  type DbClient,
+  type TenantRevisionRow,
+} from "@archwayai/convert-db";
 import {
   createConvertEvent,
   hashCartToken,
-  recordExposuresBatch,
+  recordExposuresBatchDetailed,
   type CatalogVariant,
+  type ExposureRecord,
   type ConvertHostPort,
   type Secret,
 } from "@archwayai/convert-host";
@@ -54,7 +67,11 @@ import {
 } from "../contract.ts";
 import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
-import { OTHER_OPTION_KEY, recordImpressionsBatch } from "./surveys.ts";
+import {
+  OTHER_OPTION_KEY,
+  recordImpressionsMultiOrderBatch,
+  type OrderImpressionItem,
+} from "./surveys.ts";
 import type { CommerceSignedEnv, SignedEnv } from "../signature.ts";
 
 export interface RenderDeps extends SnapshotDeps {
@@ -116,14 +133,24 @@ interface SurveyRow extends SurveyDefinition {
   readonly answered: boolean;
 }
 
-/** Everything a render reads from Postgres, loaded in one short read-only transaction. */
+/** Everything a render reads from Postgres. */
 interface Snapshot {
+  /** The workspace's `snapshot_revision`: request data read later must have been read at this same revision. */
+  readonly revision: string;
   readonly blocks: readonly ProfileBlock[];
   readonly knownBlockKeys: Readonly<Record<string, true>>;
   readonly experiments: readonly ExperimentRow[];
   readonly rulesets: ReadonlyMap<string, Ruleset>;
+  readonly productIds: readonly string[];
   readonly edges: readonly CopurchaseEdge[];
+  /** False until a shown upsell block's edgeless evaluation proves it needs edges (see `needsCopurchaseEdges`). */
+  readonly edgesLoaded: boolean;
   readonly surveys: ReadonlyMap<string, SurveyRow>;
+  /**
+   * The order's `survey_responses` were read. Neither a survey submission nor a co-purchase edge update bumps
+   * `snapshot_revision`, so edges read later could be newer than the answers: such a render reads both again, together.
+   */
+  readonly queriedSurveyAnswers: boolean;
 }
 
 export interface ExperimentState {
@@ -136,6 +163,8 @@ interface UpsellPlan {
   readonly block: UpsellBlock;
   readonly tag: ExperimentTag | undefined;
   readonly pool: readonly BoundCandidate[];
+  /** Its edgeless evaluation matched a co-purchase rule or fallback, so the plan must be redone with live edges. */
+  readonly needsEdges: boolean;
 }
 
 type Planned = { readonly kind: "ready"; readonly block: CheckoutBlock } | UpsellPlan;
@@ -194,62 +223,174 @@ type InternalRenderRequest = Omit<RenderRequest, "countryCode"> & {
   readonly countryCode?: string | undefined;
 };
 
+function readEdges(
+  deps: RenderDeps,
+  req: InternalRenderRequest,
+  productIds: readonly string[],
+  deadlineAt: number,
+): Promise<LiveEdgesRead> {
+  return readLiveEdgesCoalesced(
+    deps.pool,
+    req.tenantId,
+    productIds,
+    deps.snapshotCache,
+    remainingBudgetMs(deadlineAt),
+  );
+}
+
+/** The slot's blocks, their experiments, rulesets and targeted survey definitions, all from one workspace. */
+function slotView(
+  workspace: WorkspaceSnapshot,
+  req: InternalRenderRequest,
+  productIds: readonly string[],
+) {
+  const blocks = workspace.blocksBySlot[req.slot] ?? [];
+  const experimentKeys = new Set(blocks.map(experimentKeyOf));
+  const rulesets = new Map<string, Ruleset>();
+  const surveyKeys = new Set<string>();
+  for (const block of blocks) {
+    if (block.blockType === "survey_card") surveyKeys.add(block.surveyKey);
+    if (block.blockType === "upsell_offer" && block.rulesetKey) {
+      const definition = workspace.rulesetsByKey[block.rulesetKey];
+      if (definition) rulesets.set(block.rulesetKey, definition);
+    }
+  }
+  const definitions = workspace.surveys.filter(
+    (q) =>
+      surveyKeys.has(q.key) &&
+      (!q.target_product_ids.length ||
+        q.target_product_ids.some((id) => productIds.includes(id))) &&
+      (!q.target_countries.length ||
+        (req.countryCode && q.target_countries.includes(req.countryCode))),
+  );
+  return { blocks, experimentKeys, rulesets, definitions };
+}
+
+function toSnapshot(
+  workspace: WorkspaceSnapshot,
+  view: ReturnType<typeof slotView>,
+  productIds: readonly string[],
+  answered: ReadonlySet<string> | undefined,
+  edges: readonly CopurchaseEdge[] | undefined,
+): Snapshot {
+  return {
+    revision: workspace.revision,
+    blocks: view.blocks,
+    knownBlockKeys: workspace.knownBlockKeys,
+    experiments: workspace.experiments.filter((e) => view.experimentKeys.has(e.key)),
+    rulesets: view.rulesets,
+    productIds,
+    edges: edges ?? [],
+    edgesLoaded: edges !== undefined,
+    surveys: new Map(
+      view.definitions.map((q) => [q.key, { ...q, answered: answered?.has(q.key) ?? false }]),
+    ),
+    queriedSurveyAnswers: answered !== undefined,
+  };
+}
+
+/**
+ * The order's answered survey keys and the tenant row, read by one statement: the tenant is left-joined to the answers
+ * so the caller can tell whether they belong with the workspace it loaded, at no extra round-trip.
+ */
+async function queryAnswered(
+  client: DbClient,
+  tenantId: string,
+  orderId: string,
+  surveyKeys: readonly string[],
+): Promise<{ readonly answered: ReadonlySet<string>; readonly tenant: TenantRevisionRow | null }> {
+  const { rows } = await client.query<TenantRevisionRow & { survey_key: string | null }>(
+    `select t.status, t.config_version, t.snapshot_revision, r.survey_key
+     from convert.tenants t
+     left join convert.survey_responses r
+       on r.tenant_id = t.tenant_id and r.order_id = $2 and r.survey_key = any($3::text[])
+     where t.tenant_id = $1`,
+    [tenantId, orderId, surveyKeys],
+  );
+  return {
+    answered: new Set(rows.flatMap((row) => (row.survey_key === null ? [] : [row.survey_key]))),
+    tenant: rows[0] ?? null,
+  };
+}
+
+/**
+ * The fallback when a later read showed the configuration changed after the workspace was loaded: the workspace, the
+ * order's survey answers and (when a slot ruleset can use them) the cart's co-purchase edges, in one repeatable-read
+ * snapshot. The render then evaluates a state that existed. Null when the tenant is no longer active.
+ */
+async function loadConsistentSnapshot(
+  deps: RenderDeps,
+  req: InternalRenderRequest,
+  productIds: readonly string[],
+  deadlineAt: number,
+): Promise<Snapshot | null> {
+  const read = await readConsistently(
+    deps.pool,
+    req.tenantId,
+    deps.snapshotCache,
+    deps.telemetry,
+    remainingBudgetMs(deadlineAt),
+    async (client, workspace) => {
+      const view = slotView(workspace, req, productIds);
+      const answered =
+        req.orderId !== undefined && view.definitions.length > 0
+          ? (
+              await queryAnswered(
+                client,
+                req.tenantId,
+                req.orderId,
+                view.definitions.map((q) => q.key),
+              )
+            ).answered
+          : undefined;
+      const edges = await liveEdges(
+        client,
+        req.tenantId,
+        [...productIds],
+        [...view.rulesets.values()],
+      );
+      return toSnapshot(workspace, view, productIds, answered, edges);
+    },
+  );
+  return read?.data ?? null;
+}
+
 async function loadSnapshot(
   deps: RenderDeps,
   req: InternalRenderRequest,
   deadlineAt: number,
 ): Promise<Snapshot | null> {
   const productIds = [...new Set(req.cartLines.map((line) => line.productId))];
-  const statementTimeoutMs = remainingBudgetMs(deadlineAt);
-  return withTenantTransaction(
+  const workspace = await loadActiveWorkspace(
     deps.pool,
     req.tenantId,
-    async (client) => {
-      const workspace = await activeWorkspace(
+    deps.snapshotCache,
+    deps.telemetry,
+    { statementTimeoutMs: remainingBudgetMs(deadlineAt) },
+  );
+  if (!workspace) return null;
+  const view = slotView(workspace, req, productIds);
+  const orderId = req.orderId;
+  // Edges are never read here: plan() evaluates edgeless first and asks for them only when a shown block needs them.
+  if (orderId === undefined || view.definitions.length === 0) {
+    return toSnapshot(workspace, view, productIds, undefined, undefined);
+  }
+  const { answered, tenant } = await withTenantTransaction(
+    deps.pool,
+    req.tenantId,
+    (client) =>
+      queryAnswered(
         client,
         req.tenantId,
-        deps.snapshotCache,
-        deps.telemetry,
-      );
-      if (!workspace) return null;
-      const blocks = workspace.blocksBySlot[req.slot] ?? [];
-      const experimentKeys = new Set(blocks.map(experimentKeyOf));
-      const rulesets = new Map<string, Ruleset>();
-      const surveyKeys = new Set<string>();
-      for (const block of blocks) {
-        if (block.blockType === "survey_card") surveyKeys.add(block.surveyKey);
-        if (block.blockType === "upsell_offer" && block.rulesetKey) {
-          const definition = workspace.rulesetsByKey[block.rulesetKey];
-          if (definition) rulesets.set(block.rulesetKey, definition);
-        }
-      }
-      const definitions = workspace.surveys.filter(
-        (q) =>
-          surveyKeys.has(q.key) &&
-          (!q.target_product_ids.length ||
-            q.target_product_ids.some((id) => productIds.includes(id))) &&
-          (!q.target_countries.length ||
-            (req.countryCode && q.target_countries.includes(req.countryCode))),
-      );
-      const answered = new Set<string>();
-      if (req.orderId && definitions.length) {
-        const { rows } = await client.query<{ survey_key: string }>(
-          "select survey_key from convert.survey_responses where tenant_id=$1 and order_id=$2 and survey_key=any($3::text[])",
-          [req.tenantId, req.orderId, definitions.map((q) => q.key)],
-        );
-        for (const row of rows) answered.add(row.survey_key);
-      }
-      return {
-        blocks,
-        knownBlockKeys: workspace.knownBlockKeys,
-        experiments: workspace.experiments.filter((e) => experimentKeys.has(e.key)),
-        rulesets,
-        edges: await liveEdges(client, req.tenantId, productIds, [...rulesets.values()]),
-        surveys: new Map(definitions.map((q) => [q.key, { ...q, answered: answered.has(q.key) }])),
-      };
-    },
-    { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs },
+        orderId,
+        view.definitions.map((q) => q.key),
+      ),
+    { readOnly: true, statementTimeoutMs: remainingBudgetMs(deadlineAt) },
   );
+  if (tenant?.status !== "active") return null;
+  if (!sameRevision(workspace, tenant))
+    return loadConsistentSnapshot(deps, req, productIds, deadlineAt);
+  return toSnapshot(workspace, view, productIds, answered, undefined);
 }
 
 function assignExperiments(
@@ -286,12 +427,20 @@ function candidatePool(
   context: EvaluationContext,
   inCart: ReadonlySet<string>,
   triggerLineId: string | undefined,
-): BoundCandidate[] {
+): { readonly pool: BoundCandidate[]; readonly needsEdges: boolean } {
   let ranked: readonly RankedCandidate[];
+  let needsEdges = false;
   const ruleset =
     block.rulesetKey === undefined ? undefined : snapshot.rulesets.get(block.rulesetKey);
   if (block.rulesetKey !== undefined) {
-    ranked = ruleset ? evaluateRuleset(ruleset, context).candidates : [];
+    const result = ruleset ? evaluateRuleset(ruleset, context) : undefined;
+    ranked = result?.candidates ?? [];
+    needsEdges =
+      !snapshot.edgesLoaded &&
+      ruleset !== undefined &&
+      result !== undefined &&
+      snapshot.productIds.length > 0 &&
+      needsCopurchaseEdges(ruleset, result);
   } else {
     ranked = (block.variantIds ?? []).map((variantId, i) => ({
       variantId,
@@ -317,7 +466,7 @@ function candidatePool(
     pool.push({ ...candidate, ...resolved, attributeBinding: resolved.attributeBinding });
     if (pool.length === CANDIDATE_POOL_SIZE) break;
   }
-  return pool;
+  return { pool, needsEdges };
 }
 
 const ascii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -398,7 +547,7 @@ function plan(
           kind: "upsell",
           block,
           tag: view.tag,
-          pool: candidatePool(block, snapshot, context, inCart, req.triggerLineId),
+          ...candidatePool(block, snapshot, context, inCart, req.triggerLineId),
         });
         break;
       case "survey_card": {
@@ -525,9 +674,275 @@ function upsellBlock(
   };
 }
 
+/** Which committed exposure a dedup entry stands for. */
+export interface ExposureDedupKey {
+  readonly tenantId: string;
+  /** The workspace `snapshot_revision` the exposure was rendered under. */
+  readonly revision: string;
+  /** The experiment row's id: a recreated experiment (re-apply, redact and reinstall) gets a new one. */
+  readonly experimentId: string | null;
+  readonly experimentKey: string;
+  readonly exposureHash: string;
+}
+
+/** Default lifetime of a dedup entry: a bound on staleness when an invalidation never reaches this process. */
+export const EXPOSURE_DEDUP_TTL_MS = 60_000;
+
 /**
- * Phase 3: one batched write transaction for exposures and survey impressions. Both arms record an exposure whether
- * or not the treatment had offers to show (intent to treat). Returns the experiment keys first exposed now.
+ * Exposures recorded (and committed) recently, so a repeat render of one cart skips its no-op write. Entries are keyed
+ * by workspace revision and experiment id as well as (tenant, experiment, subject), so an exposure deleted by a redact
+ * and recreated under a new revision or experiment row can never match an old entry, even in a process that missed
+ * the lifecycle webhook. Entries also expire after `ttlMs`.
+ */
+export class ExposureDedupCache {
+  private readonly entries = new Map<
+    string,
+    { readonly tenantId: string; readonly hasOrderId: boolean; readonly expiresAt: number }
+  >();
+
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+  private readonly nowMs: () => number;
+
+  constructor(
+    maxEntries = 50_000,
+    {
+      ttlMs = EXPOSURE_DEDUP_TTL_MS,
+      nowMs = Date.now,
+    }: { ttlMs?: number; nowMs?: () => number } = {},
+  ) {
+    this.maxEntries = maxEntries;
+    this.ttlMs = ttlMs;
+    this.nowMs = nowMs;
+  }
+
+  private static keyOf(key: ExposureDedupKey): string {
+    return [
+      key.tenantId,
+      key.revision,
+      key.experimentId ?? "",
+      key.experimentKey,
+      key.exposureHash,
+    ].join("\0");
+  }
+
+  /** Undefined unless this exposure committed within the TTL under the same revision and experiment row. */
+  get(key: ExposureDedupKey) {
+    const id = ExposureDedupCache.keyOf(key);
+    const entry = this.entries.get(id);
+    if (!entry) return undefined;
+    this.entries.delete(id);
+    if (entry.expiresAt <= this.nowMs()) return undefined;
+    this.entries.set(id, entry);
+    return entry;
+  }
+
+  /** Call only after the exposure's transaction committed. */
+  remember(key: ExposureDedupKey, hasOrderId: boolean) {
+    const id = ExposureDedupCache.keyOf(key);
+    const prior = this.entries.get(id);
+    const now = this.nowMs();
+    this.entries.delete(id);
+    if (this.entries.size >= this.maxEntries) {
+      this.entries.delete(this.entries.keys().next().value!);
+    }
+    this.entries.set(id, {
+      tenantId: key.tenantId,
+      hasOrderId: hasOrderId || (prior !== undefined && prior.expiresAt > now && prior.hasOrderId),
+      expiresAt: now + this.ttlMs,
+    });
+  }
+
+  invalidateTenant(tenantId: string): void {
+    for (const [key, entry] of this.entries) {
+      if (entry.tenantId === tenantId) this.entries.delete(key);
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+const dedupCaches = new WeakMap<TenantSnapshotCache<WorkspaceSnapshot>, ExposureDedupCache>();
+
+/** One dedup cache per snapshot cache, emptied whenever that cache invalidates a tenant or clears. */
+export function exposureDedupFor(
+  cache: RenderDeps["snapshotCache"],
+): ExposureDedupCache | undefined {
+  if (!cache) return undefined;
+  let dedup = dedupCaches.get(cache);
+  if (!dedup) {
+    const created = new ExposureDedupCache();
+    cache.onInvalidate((tenantId) =>
+      tenantId === null ? created.clear() : created.invalidateTenant(tenantId),
+    );
+    dedupCaches.set(cache, created);
+    dedup = created;
+  }
+  return dedup;
+}
+
+/** One render's Phase 3 writes, waiting for its turn in the tenant's group commit. */
+interface ViewWrite {
+  readonly exposures: readonly ExposureRecord[];
+  readonly impressions: readonly OrderImpressionItem[];
+  readonly deadlineAt: number;
+  readonly latch: RenderLatch;
+  readonly resolve: (newExposures: ReadonlySet<string>) => void;
+  readonly reject: (error: unknown) => void;
+}
+
+export const MAX_EXPOSURE_BATCH_SIZE = 128;
+
+/** Thrown from `beforeCommit` when a batched render timed out: the batch rolls back and its survivors retry. */
+class BatchRetrySurvivorsError extends Error {}
+
+interface TenantWriteQueue {
+  readonly queued: ViewWrite[];
+  flushing: boolean;
+}
+
+const writeQueues = new WeakMap<pg.Pool, Map<string, TenantWriteQueue>>();
+
+/**
+ * Commits a batch of renders' writes in one transaction. Timed-out renders are dropped before it starts, and one
+ * that times out while it runs rolls the whole batch back before any latch commits, so the survivors retry without
+ * it. Every latch flips to committing in the same synchronous step that decides to COMMIT. A batch that fails for any
+ * other reason retries each render alone, so one bad render never fails its peers. Never rejects.
+ */
+async function flushViews(pool: pg.Pool, tenantId: string, batch: readonly ViewWrite[]) {
+  let pending = batch;
+  for (;;) {
+    const now = Date.now();
+    pending = pending.filter((item) => {
+      if (!item.latch.aborted && now < item.deadlineAt) return true;
+      item.latch.abort();
+      item.reject(new RenderDeadlineError());
+      return false;
+    });
+    if (pending.length === 0) return;
+    const statementTimeoutMs = Math.min(...pending.map((item) => Math.ceil(item.deadlineAt - now)));
+    const live = pending;
+    try {
+      const inserted = await withTenantTransaction(
+        pool,
+        tenantId,
+        async (client) => {
+          const rows = await recordExposuresBatchDetailed(
+            client,
+            tenantId,
+            live.flatMap((item) => item.exposures),
+          );
+          const impressions = live.flatMap((item) => item.impressions);
+          // Only count cards returned to the buyer. A failed insert must not roll back experiment exposures.
+          if (impressions.length > 0) {
+            await client.query("savepoint impressions; set local lock_timeout = '20ms'");
+            try {
+              await recordImpressionsMultiOrderBatch(client, tenantId, impressions);
+            } catch {
+              await client.query("rollback to savepoint impressions");
+            }
+          }
+          return rows;
+        },
+        {
+          statementTimeoutMs,
+          beforeCommit: () => {
+            // The deadline itself decides, not its timer: a stalled event loop can run this continuation before the
+            // timer callback fires. An overdue render is aborted here, synchronously, so it fails open and the
+            // transaction rolls back; the loop above then rejects it and retries only its survivors.
+            const committingAt = Date.now();
+            let expired = false;
+            for (const item of live) {
+              if (item.latch.aborted || committingAt >= item.deadlineAt) {
+                item.latch.abort();
+                expired = true;
+              }
+            }
+            if (expired) throw new BatchRetrySurvivorsError();
+            for (const item of live) item.latch.beginCommit();
+          },
+        },
+      );
+      // A pair rendered twice in one batch is new only for the render that listed it first.
+      const owners = new Map<string, number>();
+      live.forEach((item, index) => {
+        for (const e of item.exposures) {
+          const key = `${e.experimentKey}\0${e.exposureHash}`;
+          if (!owners.has(key)) owners.set(key, index);
+        }
+      });
+      const perItem = live.map(() => new Set<string>());
+      for (const row of inserted) {
+        const owner = owners.get(`${row.experimentKey}\0${row.exposureHash}`);
+        if (owner !== undefined) perItem[owner]!.add(row.experimentKey);
+      }
+      live.forEach((item, index) => item.resolve(perItem[index]!));
+      return;
+    } catch (error) {
+      if (error instanceof BatchRetrySurvivorsError) continue;
+      if (live.length === 1) {
+        live[0]!.reject(error);
+        return;
+      }
+      await Promise.all(live.map((item) => flushViews(pool, tenantId, [item])));
+      return;
+    }
+  }
+}
+
+async function drainWrites(
+  pool: pg.Pool,
+  tenants: Map<string, TenantWriteQueue>,
+  tenantId: string,
+  queue: TenantWriteQueue,
+) {
+  queue.flushing = true;
+  try {
+    while (queue.queued.length > 0) {
+      await flushViews(pool, tenantId, queue.queued.splice(0, MAX_EXPOSURE_BATCH_SIZE));
+    }
+  } finally {
+    queue.flushing = false;
+    if (tenants.get(tenantId) === queue && queue.queued.length === 0) tenants.delete(tenantId);
+  }
+}
+
+/**
+ * Durably commits one render's exposures and impressions before resolving with the experiment keys it exposed first.
+ * Group commit per (pool, tenant): an idle tenant writes at once; renders arriving while a write is in flight share
+ * the next transaction. A render with under 50 ms left writes alone so it never holds up, or rolls back, a batch.
+ */
+function writeViews(
+  pool: pg.Pool,
+  tenantId: string,
+  write: Omit<ViewWrite, "resolve" | "reject">,
+): Promise<ReadonlySet<string>> {
+  return new Promise((resolve, reject) => {
+    const item: ViewWrite = { ...write, resolve, reject };
+    if (remainingBudgetMs(write.deadlineAt) < COALESCE_MIN_BUDGET_MS) {
+      void flushViews(pool, tenantId, [item]);
+      return;
+    }
+    let tenants = writeQueues.get(pool);
+    if (!tenants) {
+      tenants = new Map();
+      writeQueues.set(pool, tenants);
+    }
+    let queue = tenants.get(tenantId);
+    if (!queue) {
+      queue = { queued: [], flushing: false };
+      tenants.set(tenantId, queue);
+    }
+    queue.queued.push(item);
+    if (!queue.flushing) void drainWrites(pool, tenants, tenantId, queue);
+  });
+}
+
+/**
+ * Phase 3: the render's exposures and survey impressions, committed before it returns. Both arms record an exposure
+ * whether or not the treatment had offers to show (intent to treat). Returns the experiment keys first exposed now.
  */
 async function recordViews(
   blocks: readonly CheckoutBlock[],
@@ -539,58 +954,79 @@ async function recordViews(
   latch: RenderLatch,
 ): Promise<ReadonlySet<string>> {
   const running = [...experiments.values()].filter(isRunning);
-  const impressionItems =
-    req.orderId === undefined
+  const orderId = req.orderId;
+  const impressions: OrderImpressionItem[] =
+    orderId === undefined
       ? []
       : blocks.flatMap((block) => {
           if (block.type !== "survey_card") return [];
           const surface = snapshot.blocks.find((b) => b.key === block.blockKey)?.surface;
           return surface === "thank_you" || surface === "order_status"
-            ? [{ surveyKey: block.surveyKey, slot: req.slot, surface }]
+            ? [{ orderId, surveyKey: block.surveyKey, slot: req.slot, surface }]
             : [];
         });
-  if (running.length === 0 && impressionItems.length === 0) {
+  if (running.length === 0 && impressions.length === 0) {
     return new Set();
   }
   if (latch.aborted) {
     throw new RenderDeadlineError();
   }
-  const statementTimeoutMs = remainingBudgetMs(deadlineAt);
+  // Skipping the write never extends the budget: a render past its deadline fails open either way.
+  remainingBudgetMs(deadlineAt);
+  const dedup = exposureDedupFor(deps.snapshotCache);
+  // A repeat render whose exposures all committed (with any order id it carries) would write nothing new.
+  if (
+    dedup &&
+    impressions.length === 0 &&
+    running.every(({ row, assignment }) => {
+      const seen = dedup.get({
+        tenantId: req.tenantId,
+        revision: snapshot.revision,
+        experimentId: row.experiment_id,
+        experimentKey: row.key,
+        exposureHash: assignment.exposureHash,
+      });
+      return seen !== undefined && (seen.hasOrderId || orderId === undefined);
+    })
+  ) {
+    return new Set();
+  }
   const cartTokenHash = hashCartToken(deps.subjectHashKey, req.tenantId, req.cartToken);
-  return withTenantTransaction(
-    deps.pool,
-    req.tenantId,
-    async (client) => {
-      const inserted = await recordExposuresBatch(
-        client,
-        req.tenantId,
-        running.map(({ row, assignment }) => ({
-          experimentKey: row.key,
-          experimentId: row.experiment_id,
-          variantKey: assignment.variantKey,
-          isHoldout: assignment.isHoldout,
-          exposureHash: assignment.exposureHash,
-          cartTokenHash,
-          orderId: req.orderId ?? null,
-          surface: row.surface,
-          slot: req.slot,
-          currencyCode: req.currencyCode,
-          subtotalCents: req.subtotalCents,
-        })),
+  const exposures = running.map(({ row, assignment }): ExposureRecord => ({
+    experimentKey: row.key,
+    experimentId: row.experiment_id,
+    variantKey: assignment.variantKey,
+    isHoldout: assignment.isHoldout,
+    exposureHash: assignment.exposureHash,
+    cartTokenHash,
+    orderId: orderId ?? null,
+    surface: row.surface,
+    slot: req.slot,
+    currencyCode: req.currencyCode,
+    subtotalCents: req.subtotalCents,
+  }));
+  const epoch = deps.snapshotCache ? deps.snapshotCache.epoch(req.tenantId) : undefined;
+  const inserted = await writeViews(deps.pool, req.tenantId, {
+    exposures,
+    impressions,
+    deadlineAt,
+    latch,
+  });
+  // Committed. An invalidation since the write began may have removed these rows, so it is not remembered then.
+  if (dedup && deps.snapshotCache && deps.snapshotCache.epoch(req.tenantId) === epoch) {
+    for (const e of exposures)
+      dedup.remember(
+        {
+          tenantId: req.tenantId,
+          revision: snapshot.revision,
+          experimentId: e.experimentId,
+          experimentKey: e.experimentKey,
+          exposureHash: e.exposureHash,
+        },
+        e.orderId !== null,
       );
-      // Only count cards returned to the buyer. A failed insert must not roll back experiment exposures.
-      if (req.orderId !== undefined && impressionItems.length > 0) {
-        await client.query("savepoint impressions; set local lock_timeout = '20ms'");
-        try {
-          await recordImpressionsBatch(client, req.tenantId, req.orderId, impressionItems);
-        } catch {
-          await client.query("rollback to savepoint impressions");
-        }
-      }
-      return inserted;
-    },
-    { statementTimeoutMs, beforeCommit: () => latch.beginCommit() },
-  );
+  }
+  return inserted;
 }
 
 interface Rendered {
@@ -615,15 +1051,49 @@ async function renderPhases(
   latch: RenderLatch,
   commerce: CommercePlacement | undefined,
 ): Promise<Rendered> {
-  const snapshot = await loadSnapshot(deps, req, deadlineAt);
+  let snapshot = await loadSnapshot(deps, req, deadlineAt);
   if (latch.aborted) {
     throw new RenderDeadlineError();
   }
   if (snapshot === null) {
     return { blocks: [], newExposures: new Set() };
   }
-  const experiments = assignExperiments(deps, req, snapshot.experiments);
-  const planned = plan(req, snapshot, experiments, (deps.now?.() ?? new Date()).toISOString());
+  let experiments = assignExperiments(deps, req, snapshot.experiments);
+  const nowIso = (deps.now?.() ?? new Date()).toISOString();
+  let planned = plan(req, snapshot, experiments, nowIso);
+  if (planned.some((p) => p.kind === "upsell" && p.needsEdges)) {
+    // Answers already read must not meet edges read later (see `Snapshot.queriedSurveyAnswers`): such a render re-reads
+    // the workspace, answers and edges in one snapshot. Every other render takes the coalesced edge read.
+    let consistentRead = snapshot.queriedSurveyAnswers;
+    if (!consistentRead) {
+      const live = await readEdges(deps, req, snapshot.productIds, deadlineAt);
+      if (latch.aborted) {
+        throw new RenderDeadlineError();
+      }
+      // The edges' own statement saw the tenant row: a pause since the workspace probe fails closed, and a
+      // configuration change re-reads everything in one snapshot instead of mixing old blocks with new edges.
+      if (live.tenant?.status !== "active") {
+        return { blocks: [], newExposures: new Set() };
+      }
+      if (sameRevision(snapshot, live.tenant)) {
+        snapshot = { ...snapshot, edges: live.edges, edgesLoaded: true };
+      } else {
+        consistentRead = true;
+      }
+    }
+    if (consistentRead) {
+      const consistent = await loadConsistentSnapshot(deps, req, snapshot.productIds, deadlineAt);
+      if (latch.aborted) {
+        throw new RenderDeadlineError();
+      }
+      if (consistent === null) {
+        return { blocks: [], newExposures: new Set() };
+      }
+      snapshot = consistent;
+      experiments = assignExperiments(deps, req, snapshot.experiments);
+    }
+    planned = plan(req, snapshot, experiments, nowIso);
+  }
   const catalog = await resolveCatalog(deps, req, planned, signal);
   const allBlocks = planned.flatMap((p) => {
     if (p.kind === "ready") return [p.block];
@@ -1120,7 +1590,7 @@ async function commerceRender(
   deps: RenderDeps,
   blockKey: string | undefined,
 ): Promise<Response> {
-  const body = parseJsonBody(c.var.rawBody);
+  const body = c.var.parsedBody ?? parseJsonBody(c.var.rawBody);
   const parsed = CommerceRenderRequestSchema.safeParse(body.ok ? body.value : undefined);
   if (!body.ok || !parsed.success) {
     return c.json(

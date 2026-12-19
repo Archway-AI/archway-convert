@@ -366,7 +366,7 @@ export function createApp(deps: ApiDeps): Hono {
   const routeDeps: ApiDeps = { ...deps, telemetry, checkTenantRateLimit };
   const limitedCachedDeps = { ...cachedDeps, checkTenantRateLimit };
 
-  app.route("/", hostLifecycleRoutes(deps, activeTenants));
+  app.route("/", hostLifecycleRoutes(deps, activeTenants, snapshotCache));
   // In Hono `/commerce-render/*` also matches `/commerce-render`; one registration keeps one replay claim.
   app.use("/v1/checkout-blocks/commerce-render/*", noStore, limit, commerceSigned);
   app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(cachedDeps));
@@ -425,7 +425,7 @@ export function createApp(deps: ApiDeps): Hono {
       onError: (c) => c.json({ error: "payload_too_large" }, 413),
     }),
   );
-  app.route("/v1/webhooks", webhooksRoutes(deps, activeTenants));
+  app.route("/v1/webhooks", webhooksRoutes(deps, activeTenants, snapshotCache));
 
   // Never echo internal errors: they can quote SQL, hosts, or connection strings.
   app.onError((_error, c) =>

@@ -5,9 +5,11 @@ export {
   isPgError,
   isValidUuid,
   provisionTenant,
+  readTenantRevision,
   withTenantTransaction,
   type DbClient,
   type ProvisionTenantInput,
   type TenantRecord,
+  type TenantRevisionRow,
   type TenantTransactionOptions,
 } from "./rls.ts";

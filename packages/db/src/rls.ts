@@ -113,6 +113,67 @@ export async function withTenantTransaction<T>(
   }
 }
 
+export interface TenantRevisionRow {
+  readonly status: string;
+  readonly config_version: number;
+  readonly snapshot_revision: string;
+}
+
+const TENANT_REVISION_COLUMNS = "status, config_version, snapshot_revision";
+
+/**
+ * Reads a tenant's status and revision tuple under FORCE RLS in ONE round-trip: BEGIN READ ONLY, the role switch,
+ * the tenant (and optional timeout) settings, the read, and COMMIT travel as a single Simple Query. Returns null
+ * for a tenant this scope cannot see.
+ */
+export async function readTenantRevision(
+  pool: pg.Pool,
+  tenantId: string,
+  options: {
+    readonly switchRole?: boolean | undefined;
+    readonly statementTimeoutMs?: number | undefined;
+  } = {},
+): Promise<TenantRevisionRow | null> {
+  const normalizedTenantId = assertValidTenantId(tenantId);
+  const statementTimeoutMs = positiveIntegerMs("statementTimeoutMs", options.statementTimeoutMs);
+  if (!(options.switchRole ?? true)) {
+    return withTenantTransaction(
+      pool,
+      normalizedTenantId,
+      async (client) =>
+        (
+          await client.query<TenantRevisionRow>(
+            `select ${TENANT_REVISION_COLUMNS} from convert.tenants where tenant_id = $1`,
+            [normalizedTenantId],
+          )
+        ).rows[0] ?? null,
+      { switchRole: false, readOnly: true, statementTimeoutMs },
+    );
+  }
+  // Only a canonical UUID (hex and hyphens) and a validated integer are ever interpolated, exactly as in the preamble.
+  const settings = [`set_config('app.current_tenant_id', '${normalizedTenantId}', true)`];
+  if (statementTimeoutMs !== undefined) {
+    settings.push(`set_config('statement_timeout', '${statementTimeoutMs}', true)`);
+  }
+  const client = await pool.connect();
+  let destroyClient = false;
+  try {
+    const results = (await client.query(
+      `begin read only; set local role ${CONVERT_APP_ROLE}; select ${settings.join(", ")}; ` +
+        `select ${TENANT_REVISION_COLUMNS} from convert.tenants where tenant_id = '${normalizedTenantId}'; commit`,
+    )) as unknown as pg.QueryResult<TenantRevisionRow>[] | pg.QueryResult<TenantRevisionRow>;
+    if (!Array.isArray(results)) throw new Error("Expected a multi-statement result");
+    return results[3]?.rows[0] ?? null;
+  } catch (error) {
+    await client.query("rollback").catch(() => {
+      destroyClient = true;
+    });
+    throw error;
+  } finally {
+    client.release(destroyClient);
+  }
+}
+
 export interface ProvisionTenantInput {
   readonly tenantId?: string | undefined;
   readonly tenantKey: string;

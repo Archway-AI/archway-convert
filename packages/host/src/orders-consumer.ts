@@ -9,16 +9,18 @@ import {
 import type pg from "pg";
 import { z } from "zod";
 import {
-  applyOrderToCopurchase,
+  applyOrdersToCopurchaseBatch,
+  bumpTenantOrderCounterBatch,
   distinctOrderItems,
-  lockTenantCopurchase,
-  refreshCopurchaseMetricsForOrder,
+  refreshCopurchaseMetricsForOrderBatch,
   runDeferredCopurchaseRefresh,
+  type ProductVariantRef,
+  type RefreshCopurchaseForOrderResult,
 } from "./copurchase.ts";
 import { createConvertEvent, type ArchwayEventV1 } from "./events.ts";
 import { hashCartToken } from "./hashing.ts";
 import type { ConvertHostPort } from "./host-port.ts";
-import { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift } from "./lift.ts";
+import { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift, rollupLocksCte } from "./lift.ts";
 import { normalizeOrderId, type GidNamespace } from "./order-id.ts";
 
 export interface OrderLine {
@@ -223,217 +225,530 @@ interface AttributedExposure {
   readonly cohort_date: string;
 }
 
+interface OrderAttribution {
+  readonly attributed: AttributedExposure[];
+  readonly rejectedClaims: number;
+}
+
+/** What attribution needs of an order: its payload and the cart token hash computed with the caller's key. */
+interface AttributableOrder {
+  readonly order: OrderCreated;
+  readonly cartTokenHash: string | null;
+}
+
+const byAscii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
 /**
- * Converts the server-recorded exposures this order belongs to: matched by order id, or by cart token hash when the
+ * Converts the server-recorded exposures each order belongs to: matched by order id, or by cart token hash when the
  * order carries one (holdout and express-checkout orders often omit `note_attributes`). A client claim only ever
  * removes attribution: a claim the server never recorded, or one that names another variant, is rejected.
+ *
+ * Several orders are matched against one locked candidate set: an exposure attributed to an earlier order of the
+ * batch is consumed, exactly as its `converted_at` would have hidden it from the next order's own query, so orders
+ * sharing a cart token keep the first-order-wins semantics of one-at-a-time ingestion. The attributed exposures,
+ * their rollup rows, and the lift of every (day, experiment, currency) they touch then settle in one pass each.
  */
-async function attributeExposures(
+async function attributeExposuresBatch(
   client: DbClient,
   tenantId: string,
-  order: OrderCreated,
-  cartTokenHash: string | null,
-): Promise<{ attributed: AttributedExposure[]; rejectedClaims: number }> {
-  const candidates = await client.query<AttributedExposure>(
+  orders: readonly AttributableOrder[],
+): Promise<OrderAttribution[]> {
+  const cartTokenHashes = orders.flatMap(({ cartTokenHash }) => cartTokenHash ?? []);
+  // A single order matches by scalar equality, and the cart-token arm is dropped when no order carries a token,
+  // so the common one-order transaction plans as plain index lookups instead of array scans.
+  const single = orders.length === 1;
+  const byOrder = single ? "order_id = $2" : "order_id = any($2::text[])";
+  const byToken = single ? "cart_token_hash = $3" : "cart_token_hash = any($3::text[])";
+  const match = cartTokenHashes.length > 0 ? `(${byOrder} or ${byToken})` : byOrder;
+  const orderParam = single ? orders[0]!.order.orderId : orders.map(({ order }) => order.orderId);
+  const params: unknown[] = [tenantId, orderParam];
+  if (cartTokenHashes.length > 0) params.push(single ? cartTokenHashes[0]! : cartTokenHashes);
+  // Rows are locked in the exposure order render batches lock them in (step 1 of the rollup lock hierarchy, see
+  // `rollupLocksCte`), never chronologically: two exposures whose hash order reverses their chronology would
+  // otherwise deadlock against a render batch re-exposing both subjects.
+  const candidates = await client.query<
+    AttributedExposure & {
+      order_id: string | null;
+      cart_token_hash: string | null;
+      exposed_at_iso: string;
+    }
+  >(
     `select exposure_id::text, experiment_key, variant_key, is_holdout, slot,
             coalesce(surface, 'unknown') as surface,
-            to_char((exposed_at at time zone 'utc')::date, 'YYYY-MM-DD') as cohort_date
+            to_char((exposed_at at time zone 'utc')::date, 'YYYY-MM-DD') as cohort_date,
+            order_id, cart_token_hash,
+            to_char(exposed_at at time zone 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as exposed_at_iso
      from convert.experiment_exposures
-     where tenant_id = $1 and converted_at is null
-       and (order_id = $2 or ($3::text is not null and cart_token_hash = $3))
-     order by experiment_key, exposed_at asc, exposure_id asc
+     where tenant_id = $1 and converted_at is null and ${match}
+     order by experiment_key collate "C", subject_token_hash collate "C"
      for update`,
-    [tenantId, order.orderId, cartTokenHash],
+    params,
   );
-  const firstPerExperiment = new Map<string, AttributedExposure>();
-  for (const row of candidates.rows) {
-    if (!firstPerExperiment.has(row.experiment_key)) {
-      firstPerExperiment.set(row.experiment_key, row);
+  // First exposure wins: chronological per experiment, exposure id breaking microsecond ties.
+  const chronological = candidates.rows.toSorted(
+    (a, b) =>
+      byAscii(a.experiment_key, b.experiment_key) ||
+      byAscii(a.exposed_at_iso, b.exposed_at_iso) ||
+      byAscii(a.exposure_id, b.exposure_id),
+  );
+
+  const consumed = new Set<string>();
+  const perOrder: OrderAttribution[] = [];
+  for (const { order, cartTokenHash } of orders) {
+    const firstPerExperiment = new Map<string, AttributedExposure>();
+    for (const row of chronological) {
+      const mine =
+        row.order_id === order.orderId ||
+        (cartTokenHash !== null && row.cart_token_hash === cartTokenHash);
+      if (!mine || consumed.has(row.exposure_id)) continue;
+      if (!firstPerExperiment.has(row.experiment_key)) {
+        firstPerExperiment.set(row.experiment_key, row);
+      }
     }
+
+    const attributed: AttributedExposure[] = [];
+    let rejectedClaims = 0;
+    for (const [experimentKey, exposure] of firstPerExperiment) {
+      const claim = order.checkoutExperiments[experimentKey];
+      if (claim !== undefined && claim !== exposure.variant_key) {
+        rejectedClaims += 1;
+      } else {
+        attributed.push(exposure);
+      }
+    }
+    for (const experimentKey of Object.keys(order.checkoutExperiments)) {
+      if (!firstPerExperiment.has(experimentKey)) {
+        rejectedClaims += 1;
+      }
+    }
+    // Only an attributed exposure is written, so a rejected claim leaves its exposure free for the next order.
+    for (const exposure of attributed) consumed.add(exposure.exposure_id);
+    perOrder.push({ attributed, rejectedClaims });
   }
 
-  const attributed: AttributedExposure[] = [];
-  let rejectedClaims = 0;
-  for (const [experimentKey, exposure] of firstPerExperiment) {
-    const claim = order.checkoutExperiments[experimentKey];
-    if (claim !== undefined && claim !== exposure.variant_key) {
-      rejectedClaims += 1;
-    } else {
-      attributed.push(exposure);
-    }
-  }
-  for (const experimentKey of Object.keys(order.checkoutExperiments)) {
-    if (!firstPerExperiment.has(experimentKey)) {
-      rejectedClaims += 1;
-    }
+  const converted = orders.flatMap(({ order }, index) =>
+    perOrder[index]!.attributed.map((exposure) => ({ order, exposure })),
+  );
+  if (converted.length === 0) {
+    return perOrder;
   }
 
-  if (attributed.length > 0) {
-    await client.query(
-      `update convert.experiment_exposures set
-         order_id = $2, converted_at = $3, attributed_revenue_cents = $4,
-         attributed_currency_code = $6
-       where tenant_id = $1 and exposure_id = any($5::uuid[])`,
-      [
-        tenantId,
-        order.orderId,
-        order.orderedAt,
-        order.subtotalCents,
-        attributed.map((a) => a.exposure_id),
-        order.currencyCode,
-      ],
-    );
+  await client.query(
+    `update convert.experiment_exposures e set
+       order_id = u.order_id, converted_at = u.converted_at,
+       attributed_revenue_cents = u.attributed_revenue_cents, attributed_currency_code = u.currency_code
+     from unnest($2::uuid[], $3::text[], $4::timestamptz[], $5::bigint[], $6::text[])
+       as u(exposure_id, order_id, converted_at, attributed_revenue_cents, currency_code)
+     where e.tenant_id = $1 and e.exposure_id = u.exposure_id`,
+    [
+      tenantId,
+      converted.map(({ exposure }) => exposure.exposure_id),
+      converted.map(({ order }) => order.orderId),
+      converted.map(({ order }) => order.orderedAt),
+      converted.map(({ order }) => order.subtotalCents),
+      converted.map(({ order }) => order.currencyCode),
+    ],
+  );
+
+  const experimentDays = new Map(
+    converted.map(({ order, exposure }) => [
+      `${exposure.cohort_date}\0${exposure.experiment_key}\0${order.currencyCode}`,
+      {
+        rollupDate: exposure.cohort_date,
+        experimentKey: exposure.experiment_key,
+        currencyCode: order.currencyCode,
+      },
+    ]),
+  );
+  // Step 2 of the rollup lock hierarchy (`rollupLocksCte`) runs inside the upsert, before it writes a rollup row: every
+  // write to a touched experiment-day, in any currency, from a render batch, another order or the lift refresh, waits
+  // here until this transaction commits. The upsert and `refreshExperimentLift` below then never meet another writer
+  // on a rollup row, existing or not yet inserted.
+  await client.query(
+    `with ${rollupLocksCte("$1", "unnest($3::text[], $6::text[]) as k(cohort_date, experiment_key)")}
+     insert into convert.events_rollup_daily
+       (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+        orders_count, attributed_revenue_cents)
+     select $1, x.cohort_date::date, x.surface, x.slot, $2, x.experiment_key, x.variant_key, x.currency_code,
+            count(*)::bigint, sum(x.subtotal_cents)::bigint
+     from unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[])
+       as x(cohort_date, surface, slot, experiment_key, variant_key, currency_code, subtotal_cents)
+     cross join (select count(*) from rollup_locks) _locked
+     group by x.cohort_date, x.surface, x.slot, x.experiment_key, x.variant_key, x.currency_code
+     order by x.cohort_date, x.surface, x.slot, x.experiment_key, x.variant_key, x.currency_code
+     on conflict (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code)
+     do update set
+       orders_count = convert.events_rollup_daily.orders_count + excluded.orders_count,
+       attributed_revenue_cents = convert.events_rollup_daily.attributed_revenue_cents + excluded.attributed_revenue_cents,
+       updated_at = now()`,
+    [
+      tenantId,
+      EXPERIMENT_ROLLUP_BLOCK_KEY,
+      converted.map(({ exposure }) => exposure.cohort_date),
+      converted.map(({ exposure }) => exposure.surface),
+      converted.map(({ exposure }) => exposure.slot),
+      converted.map(({ exposure }) => exposure.experiment_key),
+      converted.map(({ exposure }) => exposure.variant_key),
+      converted.map(({ order }) => order.currencyCode),
+      converted.map(({ order }) => order.subtotalCents),
+    ],
+  );
+
+  // One fixed order over the whole batch, so concurrent refreshes of a day queue instead of deadlocking.
+  for (const key of [...experimentDays.keys()].toSorted()) {
+    await refreshExperimentLift(client, tenantId, experimentDays.get(key)!);
   }
-  return { attributed, rejectedClaims };
+  return perOrder;
 }
 
 /** A webhook waits briefly for the tenant lock and is cut off rather than pinning a connection. */
 const ORDER_TRANSACTION_OPTIONS = { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000 } as const;
 
 /**
+ * Orders spliced into one group commit. Pair expansion and the exposure match are the per-order work; everything
+ * else is one statement for the whole batch, so a batch of this size costs about as much as a single order.
+ */
+export const MAX_ORDER_BATCH_SIZE = 64;
+
+/** One queued delivery: its payload, the key-dependent hash computed for its own caller, and its caller's promise. */
+interface QueuedOrder {
+  readonly deps: OrdersConsumerDeps;
+  readonly tenantId: string;
+  readonly order: OrderCreated;
+  readonly items: readonly ProductVariantRef[];
+  readonly cartTokenHash: string | null;
+  readonly resolve: (result: OrderConsumeResult) => void;
+  readonly reject: (error: unknown) => void;
+}
+
+interface OrderBatchState {
+  readonly queue: QueuedOrder[];
+  flushing: boolean;
+}
+
+type CommittedOrder =
+  | { readonly status: "duplicate" }
+  | {
+      readonly status: "processed";
+      readonly edgesUpdated: number;
+      readonly attributed: readonly AttributedExposure[];
+      readonly rejectedClaims: number;
+    };
+
+interface CommittedBatch {
+  readonly orders: readonly CommittedOrder[];
+  readonly refresh: RefreshCopurchaseForOrderResult | undefined;
+}
+
+/**
+ * Per pool, the group-commit queue of each (tenant, active install, defer-full-refresh) key. Orders of one key
+ * are interchangeable inside one transaction: they take the same install check, the same tenant lock, and the
+ * same refresh policy. The pool is the weak key, so a discarded pool takes its queues with it.
+ */
+const orderBatches = new WeakMap<pg.Pool, Map<string, OrderBatchState>>();
+
+function orderBatchKey(deps: OrdersConsumerDeps, tenantId: string): string {
+  const install = deps.activeInstall;
+  // The three values requireActiveInstall checks, so one key always means one verdict.
+  const installKey =
+    install === undefined
+      ? ""
+      : [
+          "tenantKey" in install ? install.tenantKey : tenantKeyToString(install),
+          install.host,
+          install.deployment,
+        ].join("\u0000");
+  return [
+    tenantId.toLowerCase(),
+    installKey,
+    String(deps.scheduleCopurchaseRefresh !== undefined),
+  ].join("\u0001");
+}
+
+/**
  * Applies one orders/create delivery exactly once per (tenant, order): co-purchase counts and metrics, experiment
  * attribution, and the daily lift rollup all commit with the receipt, so a retried delivery changes nothing.
+ *
+ * Deliveries that arrive while another is committing are spliced into its successor's transaction, so a burst of
+ * concurrent orders for one tenant costs one transaction instead of queueing on the tenant co-purchase lock.
+ * A delivery that arrives alone waits for nothing. Every caller gets the result it would have got on its own.
  */
 export async function consumeOrderCreated(
   deps: OrdersConsumerDeps,
   tenantId: string,
   order: OrderCreated,
 ): Promise<OrderConsumeResult> {
-  const items = distinctOrderItems(order.lines);
-  const cartTokenHash =
-    order.cartToken === undefined
-      ? null
-      : hashCartToken(deps.subjectHashKey, tenantId, order.cartToken);
+  let resolve!: (result: OrderConsumeResult) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<OrderConsumeResult>((settle, fail) => {
+    resolve = settle;
+    reject = fail;
+  });
+  const queued: QueuedOrder = {
+    deps,
+    tenantId,
+    order,
+    items: distinctOrderItems(order.lines),
+    cartTokenHash:
+      order.cartToken === undefined
+        ? null
+        : hashCartToken(deps.subjectHashKey, tenantId, order.cartToken),
+    resolve,
+    reject,
+  };
 
-  const outcome = await withTenantTransaction(
+  let states = orderBatches.get(deps.pool);
+  if (!states) {
+    states = new Map();
+    orderBatches.set(deps.pool, states);
+  }
+  const key = orderBatchKey(deps, tenantId);
+  const state = states.get(key) ?? { queue: [], flushing: false };
+  states.set(key, state);
+  if (state.flushing) {
+    state.queue.push(queued);
+  } else {
+    state.flushing = true;
+    void drainOrderBatches(states, key, state, [queued]);
+  }
+  return promise;
+}
+
+/** Runs batches back to back until the queue empties. Every queued order is settled, however its batch ends. */
+async function drainOrderBatches(
+  states: Map<string, OrderBatchState>,
+  key: string,
+  state: OrderBatchState,
+  first: QueuedOrder[],
+): Promise<void> {
+  let batch = first;
+  try {
+    while (batch.length > 0) {
+      try {
+        await runOrderBatch(batch);
+      } catch (error) {
+        // runOrderBatch settles its own orders; this is the last resort so that no caller waits forever.
+        for (const queued of batch) queued.reject(error);
+      }
+      batch = state.queue.splice(0, MAX_ORDER_BATCH_SIZE);
+    }
+  } finally {
+    state.flushing = false;
+    if (state.queue.length === 0) states.delete(key);
+  }
+}
+
+async function runOrderBatch(batch: readonly QueuedOrder[]): Promise<void> {
+  let committed: CommittedBatch;
+  try {
+    committed = await commitOrderBatch(batch);
+  } catch (error) {
+    if (batch.length === 1) {
+      batch[0]!.reject(error);
+      return;
+    }
+    // The batch rolled back whole. One unusable order must not fail its healthy peers, so each retries alone.
+    for (const queued of batch) await runOrderBatch([queued]);
+    return;
+  }
+  // Not awaited: a slow analytics sink must not hold the next queued batch's transaction. It never rejects.
+  void settleOrderBatch(batch, committed).catch(() => {});
+}
+
+/**
+ * The whole batch in one tenant transaction: one install check, one tenant lock, one receipt insert that also
+ * decides which orders are duplicates, and one pass each of co-purchase application, counter bump, metric
+ * refresh and exposure attribution over the orders that are new.
+ */
+async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<CommittedBatch> {
+  const { deps, tenantId } = batch[0]!;
+  return withTenantTransaction(
     deps.pool,
     tenantId,
     async (client) => {
       if (deps.activeInstall) await requireActiveInstall(client, tenantId, deps.activeInstall);
-      await lockTenantCopurchase(client, tenantId);
-      const receipt = await client.query(
-        `insert into convert.order_receipts
-         (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
-       values ($1, $2, $3::jsonb, $4, $5, $6)
-       on conflict (tenant_id, order_id) do nothing`,
-        [
-          tenantId,
-          order.orderId,
-          JSON.stringify(items),
-          order.subtotalCents,
-          order.currencyCode,
-          order.orderedAt,
-        ],
-      );
-      if (receipt.rowCount !== 1) {
-        return { status: "duplicate" as const };
-      }
 
-      const edgesUpdated = await applyOrderToCopurchase(client, tenantId, items);
-      const refresh = await refreshCopurchaseMetricsForOrder(client, tenantId, items, {
-        deferFullRefresh: deps.scheduleCopurchaseRefresh !== undefined,
+      const orders: CommittedOrder[] = Array.from(batch, () => ({ status: "duplicate" as const }));
+      // A re-delivered order id inside one batch is a duplicate of the batch's first delivery of it.
+      const firstDelivery = new Map<string, number>();
+      const pending: Array<{ queued: QueuedOrder; index: number }> = [];
+      batch.forEach((queued, index) => {
+        if (firstDelivery.has(queued.order.orderId)) return;
+        firstDelivery.set(queued.order.orderId, index);
+        pending.push({ queued, index });
       });
 
-      const { attributed, rejectedClaims } = await attributeExposures(
-        client,
-        tenantId,
-        order,
-        cartTokenHash,
-      );
-      if (attributed.length > 0) {
-        await client.query(
-          `insert into convert.events_rollup_daily
-           (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
-            orders_count, attributed_revenue_cents)
-         select $1, x.cohort_date::date, x.surface, x.slot, $6, x.experiment_key, x.variant_key, $7,
-                count(*)::bigint, sum($8::bigint)::bigint
-         from unnest($2::text[], $3::text[], $4::text[], $5::text[], $9::text[])
-           as x(cohort_date, surface, slot, experiment_key, variant_key)
-         group by x.cohort_date, x.surface, x.slot, x.experiment_key, x.variant_key
-         order by x.cohort_date, x.surface, x.slot, x.experiment_key, x.variant_key
-         on conflict (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code)
-         do update set
-           orders_count = convert.events_rollup_daily.orders_count + excluded.orders_count,
-           attributed_revenue_cents = convert.events_rollup_daily.attributed_revenue_cents + excluded.attributed_revenue_cents,
-           updated_at = now()`,
-          [
-            tenantId,
-            attributed.map((a) => a.cohort_date),
-            attributed.map((a) => a.surface),
-            attributed.map((a) => a.slot),
-            attributed.map((a) => a.experiment_key),
-            EXPERIMENT_ROLLUP_BLOCK_KEY,
-            order.currencyCode,
-            order.subtotalCents,
-            attributed.map((a) => a.variant_key),
-          ],
-        );
-      }
-      const experimentDays = new Map(
-        attributed.map((a) => [`${a.cohort_date}\0${a.experiment_key}`, a] as const),
-      );
-      for (const exposure of experimentDays.values()) {
-        await refreshExperimentLift(client, tenantId, {
-          rollupDate: exposure.cohort_date,
-          experimentKey: exposure.experiment_key,
-          currencyCode: order.currencyCode,
-        });
+      // The tenant co-purchase lock (the key `lockTenantCopurchase` takes) rides in the receipt insert's round-trip.
+      const lockCte = `with locked as (
+           select pg_advisory_xact_lock(hashtextextended('convert.copurchase:' || lower($1::text), 0))
+         )`;
+      const receipts =
+        pending.length === 1
+          ? await client.query<{ order_id: string }>(
+              `${lockCte}
+               insert into convert.order_receipts
+                 (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+               select $1::uuid, $2, $3::jsonb, $4, $5, $6 from locked
+               on conflict (tenant_id, order_id) do nothing
+               returning order_id`,
+              [
+                tenantId,
+                pending[0]!.queued.order.orderId,
+                JSON.stringify(pending[0]!.queued.items),
+                pending[0]!.queued.order.subtotalCents,
+                pending[0]!.queued.order.currencyCode,
+                pending[0]!.queued.order.orderedAt,
+              ],
+            )
+          : await client.query<{ order_id: string }>(
+              `${lockCte}
+               insert into convert.order_receipts
+                 (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+               select $1::uuid, x.order_id, x.lines_json::jsonb, x.subtotal_cents, x.currency_code,
+                      x.ordered_at
+               from locked
+               cross join unnest($2::text[], $3::text[], $4::bigint[], $5::text[], $6::timestamptz[])
+                 as x(order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+               order by x.order_id
+               on conflict (tenant_id, order_id) do nothing
+               returning order_id`,
+              [
+                tenantId,
+                pending.map(({ queued }) => queued.order.orderId),
+                pending.map(({ queued }) => JSON.stringify(queued.items)),
+                pending.map(({ queued }) => queued.order.subtotalCents),
+                pending.map(({ queued }) => queued.order.currencyCode),
+                pending.map(({ queued }) => queued.order.orderedAt),
+              ],
+            );
+      const insertedIds = new Set(receipts.rows.map((row) => row.order_id));
+      const fresh = pending.filter(({ queued }) => insertedIds.has(queued.order.orderId));
+      if (fresh.length === 0) {
+        return { orders, refresh: undefined };
       }
 
-      return {
-        status: "processed" as const,
-        edgesUpdated,
-        attributed,
-        rejectedClaims,
-        refresh,
-      };
+      const edgesUpdated = await applyOrdersToCopurchaseBatch(
+        client,
+        tenantId,
+        fresh.map(({ queued }) => queued.items),
+      );
+      const counter = await bumpTenantOrderCounterBatch(client, tenantId, fresh.length);
+      const refresh = await refreshCopurchaseMetricsForOrderBatch(
+        client,
+        tenantId,
+        fresh.flatMap(({ queued }) => queued.items),
+        { counter, deferFullRefresh: deps.scheduleCopurchaseRefresh !== undefined },
+      );
+      const attribution = await attributeExposuresBatch(
+        client,
+        tenantId,
+        fresh.map(({ queued }) => queued),
+      );
+
+      fresh.forEach(({ index }, position) => {
+        orders[index] = {
+          status: "processed",
+          edgesUpdated: edgesUpdated[position] ?? 0,
+          attributed: attribution[position]!.attributed,
+          rejectedClaims: attribution[position]!.rejectedClaims,
+        };
+      });
+      return { orders, refresh };
     },
     ORDER_TRANSACTION_OPTIONS,
   );
+}
 
-  if (outcome.status === "duplicate") {
-    return outcome;
+function consumeResult(result: CommittedOrder): OrderConsumeResult {
+  return result.status === "duplicate"
+    ? result
+    : {
+        status: "processed",
+        edgesUpdated: result.edgesUpdated,
+        attributed: result.attributed.length,
+        rejectedClaims: result.rejectedClaims,
+      };
+}
+
+/**
+ * After the commit: one deferred refresh for the batch, then each order's own best-effort analytics. Runs off the
+ * drain loop, so every caller is resolved here whatever happens: the receipts are already committed. Each order
+ * settles independently: a duplicate or unattributed order resolves at once, and an attributed one as soon as its
+ * own events were attempted, so one stalled analytics sink never holds up its batch peers.
+ */
+async function settleOrderBatch(
+  batch: readonly QueuedOrder[],
+  committed: CommittedBatch,
+): Promise<void> {
+  try {
+    scheduleDeferredRefresh(batch, committed);
+  } catch {
+    // Dropped: the next threshold crossing or a rebuild refreshes the untouched edges.
   }
-
-  if (outcome.refresh.fullRefreshNeeded && deps.scheduleCopurchaseRefresh) {
-    try {
-      // Fire and forget: the receipt is committed, so a failing scheduler must not turn it into a retry.
-      void Promise.resolve(
-        deps.scheduleCopurchaseRefresh(tenantId, outcome.refresh.orderCount),
-      ).catch(() => {});
-    } catch {
-      // Dropped: the next threshold crossing or a rebuild refreshes the untouched edges.
+  try {
+    for (const [index, queued] of batch.entries()) {
+      const result = committed.orders[index]!;
+      if (result.status === "duplicate" || result.attributed.length === 0) {
+        queued.resolve(consumeResult(result));
+        continue;
+      }
+      void emitAttributedAndResolve(queued, result);
+    }
+  } catch {
+    // Last resort; resolving twice is a no-op, so this only reaches callers an unexpected throw skipped.
+    for (const [index, queued] of batch.entries()) {
+      queued.resolve(consumeResult(committed.orders[index]!));
     }
   }
+}
 
-  // The receipt is committed: analytics is best effort and never turns a processed delivery into a retry.
-  for (const exposure of outcome.attributed) {
-    try {
-      const event: ArchwayEventV1 = createConvertEvent({
-        eventName: "checkout_experiment_attributed",
-        tenantId,
-        occurredAt: order.orderedAt,
-        properties: {
-          experimentKey: exposure.experiment_key,
-          variantKey: exposure.variant_key,
-          holdout: exposure.is_holdout,
-          orderId: order.orderId,
-          attributedRevenueCents: order.subtotalCents,
-          currencyCode: order.currencyCode,
-        },
-      });
-      await deps.hostPort.emitAnalyticsEvent(event);
-    } catch {
-      // Dropped: a retry would replay as a duplicate and could not re-send it anyway.
-    }
+function scheduleDeferredRefresh(batch: readonly QueuedOrder[], committed: CommittedBatch): void {
+  // The scheduler of an order this batch actually processed, never of a duplicate delivery.
+  const scheduler = batch.find(
+    (queued, index) =>
+      committed.orders[index]?.status === "processed" &&
+      queued.deps.scheduleCopurchaseRefresh !== undefined,
+  );
+  const schedule = scheduler?.deps.scheduleCopurchaseRefresh;
+  if (committed.refresh?.fullRefreshNeeded && scheduler && schedule) {
+    // Fire and forget: the receipts are committed, so a failing scheduler must not turn them into retries.
+    void Promise.resolve(schedule(scheduler.tenantId, committed.refresh.orderCount)).catch(
+      () => {},
+    );
   }
+}
 
-  return {
-    status: "processed",
-    edgesUpdated: outcome.edgesUpdated,
-    attributed: outcome.attributed.length,
-    rejectedClaims: outcome.rejectedClaims,
-  };
+/** One order's analytics, then its caller. Never rejects; always resolves the caller. */
+async function emitAttributedAndResolve(
+  queued: QueuedOrder,
+  result: Extract<CommittedOrder, { status: "processed" }>,
+): Promise<void> {
+  const { order } = queued;
+  try {
+    // The receipt is committed: analytics is best effort and never turns a processed delivery into a retry.
+    for (const exposure of result.attributed) {
+      try {
+        const event: ArchwayEventV1 = createConvertEvent({
+          eventName: "checkout_experiment_attributed",
+          tenantId: queued.tenantId,
+          occurredAt: order.orderedAt,
+          properties: {
+            experimentKey: exposure.experiment_key,
+            variantKey: exposure.variant_key,
+            holdout: exposure.is_holdout,
+            orderId: order.orderId,
+            attributedRevenueCents: order.subtotalCents,
+            currencyCode: order.currencyCode,
+          },
+        });
+        await queued.deps.hostPort.emitAnalyticsEvent(event);
+      } catch {
+        // Dropped: a retry would replay as a duplicate and could not re-send it anyway.
+      }
+    }
+  } finally {
+    queued.resolve(consumeResult(result));
+  }
 }
 
 export class UnknownConvertTenantError extends Error {

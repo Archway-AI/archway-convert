@@ -70,6 +70,16 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
            from generate_series(1, 700) n`,
           [id],
         );
+        // Holdout exposures of a few variants over many rows: what the lift lookup skips through.
+        await client.query(
+          `insert into convert.experiment_exposures
+             (tenant_id, experiment_key, variant_key, subject_token_hash, cart_token_hash, slot,
+              is_holdout, exposed_at)
+           select $1::uuid, 'exp-' || (n % 3), 'ctl-' || (n % 4), md5('holdout' || $1::text || n),
+                  md5('hcart' || $1::text || n), 'top', true, now() - (n % 40) * interval '1 hour'
+           from generate_series(1, 700) n`,
+          [id],
+        );
         await client.query(
           `insert into convert.copurchase_edges
              (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, confidence)
@@ -116,6 +126,41 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
       [tenantId, "order-1", cart],
     );
     expectIndexed(plan, "experiment_exposures");
+  });
+
+  it("walks the distinct holdout variants of an experiment through the partial holdout index", async () => {
+    // The refreshExperimentLift holdout lookup: one loose index scan per distinct holdout variant,
+    // never a scan of the experiment's exposures.
+    const plan = await explain(
+      db,
+      tenantId,
+      `with recursive holdout_exposed as (
+         ( select e.variant_key from convert.experiment_exposures e
+           where e.tenant_id = $1 and e.experiment_key = $2 and e.is_holdout
+           order by e.variant_key asc limit 1 )
+         union all
+         select next_v.variant_key from holdout_exposed he
+         cross join lateral (
+           select e.variant_key from convert.experiment_exposures e
+           where e.tenant_id = $1 and e.experiment_key = $2 and e.is_holdout
+             and e.variant_key > he.variant_key
+           order by e.variant_key asc limit 1 ) as next_v
+       )
+       select v->>'variantKey' as variant_key
+       from convert.experiments x, jsonb_array_elements(x.variants_json) v
+       where x.tenant_id = $1 and x.key = $2 and coalesce((v->>'isHoldout')::boolean, false)
+       union
+       select variant_key from holdout_exposed`,
+      [tenantId, "exp-1"],
+    );
+    expectIndexed(plan, "experiment_exposures");
+    const exposureScans = plan.filter((node) => node["Relation Name"] === "experiment_exposures");
+    expect(exposureScans.length, "both loose index scans must appear").toBeGreaterThanOrEqual(2);
+    for (const node of exposureScans) {
+      expect(node["Index Name"], JSON.stringify(node)).toBe(
+        "idx_convert_exposures_holdout_variants",
+      );
+    }
   });
 
   it("reads co-purchase top-K for a source product through an index", async () => {
