@@ -36,7 +36,7 @@ export const OrderIdSchema = z
     }
     return orderId;
   });
-const IdSchema = z.string().min(1).max(256);
+export const IdSchema = z.string().min(1).max(256);
 const LineAttributeSchema = z
   .object({ key: z.string().min(1).max(128), value: z.string().max(512) })
   .strict();
@@ -105,6 +105,21 @@ export const COMMERCE_MAX_CUSTOM_ATTRIBUTES = 5;
 export const COMMERCE_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 export const COMMERCE_VARIANT_ID_RE = /^(?:gid:\/\/shopify\/ProductVariant\/)?([1-9]\d{0,18})$/;
 
+/** Every content type CHECKOUTBLOCKS1B can return. Callers that omit `acceptedTypes` get all but `survey_card`. */
+export const COMMERCE_BLOCK_TYPES = [
+  "upsell_offer",
+  "callout_banner",
+  "control_holdout",
+  "survey_card",
+] as const;
+export type CommerceBlockType = (typeof COMMERCE_BLOCK_TYPES)[number];
+export const CommerceBlockTypeSchema = z.enum(COMMERCE_BLOCK_TYPES);
+/** A Commerce-safe identifier that can never name an `Object.prototype` member. */
+export const CommerceIdentifierSchema = z
+  .string()
+  .regex(COMMERCE_IDENTIFIER_RE)
+  .refine((v) => !Object.hasOwn(Object.prototype, v), "invalid identifier");
+
 /** Exact decimal-string to integer minor-unit conversion at the ISO-4217 exponent (shared with the Rust kernel). */
 export function parseDecimalMoneyToMinorUnits(
   raw: string,
@@ -135,6 +150,15 @@ export const CommerceRenderRequestSchema = z
       .nullable()
       .optional(),
     currencyCode: z.string().regex(/^[A-Z]{3}$/),
+    // v1.1, all optional: a v1.0 caller sends none and keeps the v1.0 surface.
+    orderId: OrderIdSchema.optional(),
+    placementId: CommerceIdentifierSchema.optional(),
+    acceptedTypes: z
+      .array(CommerceBlockTypeSchema)
+      .min(1)
+      .max(COMMERCE_BLOCK_TYPES.length)
+      .refine((types) => new Set(types).size === types.length, "duplicate type")
+      .optional(),
   })
   .strict();
 
@@ -163,6 +187,17 @@ export type CommerceContentBlock =
   | {
       readonly type: "control_holdout";
       readonly experiment?: CommerceExperimentMetadata;
+    }
+  | {
+      readonly type: "survey_card";
+      readonly surveyKey: string;
+      readonly prompt: string;
+      readonly questionType: "single_choice" | "multi_response" | "nps" | "date" | "open_ended";
+      readonly maxSelections?: number;
+      readonly options?: ReadonlyArray<{ readonly key: string; readonly label: string }>;
+      readonly allowOther?: boolean;
+      readonly otherLabel?: string;
+      readonly submitLabel: string;
     };
 
 export const ExperimentTagSchema = z
@@ -301,7 +336,7 @@ export const SurveyOrderSchema = z.strictObject({
   orderId: OrderIdSchema,
 });
 
-export const SurveySubmitSchema = SurveyOrderSchema.extend({
+const SurveyAnswerFields = {
   selectedOptionKey: KeySchema.optional(),
   otherText: SurveyText,
   selectedOptionKeys: z
@@ -318,29 +353,70 @@ export const SurveySubmitSchema = SurveyOrderSchema.extend({
     .optional(),
   responsePosition: z.int32().nonnegative().optional(),
   submitDeltaMs: z.int32().nonnegative().optional(),
-  orderSubtotalCents: z.int().nonnegative().optional(),
   currencyCode: RenderRequestSchema.shape.currencyCode.optional(),
   utmSource: SurveyAttribution,
   utmCampaign: SurveyAttribution,
   couponCode: SurveyAttribution,
+};
+
+type SurveyAnswerKey =
+  "selectedOptionKey" | "selectedOptionKeys" | "npsScore" | "freeText" | "dateAnswer";
+const hasExactlyOneAnswer = (req: Partial<Record<SurveyAnswerKey, unknown>>): boolean =>
+  [
+    req.selectedOptionKey,
+    req.selectedOptionKeys,
+    req.npsScore,
+    req.freeText,
+    req.dateAnswer,
+  ].filter((value) => value !== undefined).length === 1;
+
+export const SurveySubmitSchema = SurveyOrderSchema.extend({
+  ...SurveyAnswerFields,
+  orderSubtotalCents: z.int().nonnegative().optional(),
 })
-  .refine(
-    (req) =>
-      [
-        req.selectedOptionKey,
-        req.selectedOptionKeys,
-        req.npsScore,
-        req.freeText,
-        req.dateAnswer,
-      ].filter((value) => value !== undefined).length === 1,
-    "expected exactly one answer",
-  )
+  .refine(hasExactlyOneAnswer, "expected exactly one answer")
   .refine(
     (req) => req.orderSubtotalCents === undefined || req.currencyCode !== undefined,
     "currencyCode is required when orderSubtotalCents is provided",
   );
 
 export type SurveySubmitRequest = z.output<typeof SurveySubmitSchema>;
+
+/** The survey order as Archway Commerce names it; the tenant comes from the verified Commerce signature. */
+const CommerceSurveyOrderFields = {
+  orgId: TenantIdSchema,
+  clientId: IdSchema,
+  surveyKey: KeySchema,
+  orderId: OrderIdSchema,
+};
+
+export const CommerceSurveySubmitSchema = z
+  .strictObject({
+    ...CommerceSurveyOrderFields,
+    ...SurveyAnswerFields,
+    // A decimal string at the currency's ISO-4217 exponent, like `subtotal` on commerce-render.
+    subtotal: z.string().regex(DECIMAL_MONEY_RE).optional(),
+  })
+  .refine(hasExactlyOneAnswer, "expected exactly one answer")
+  .refine(
+    (req) => req.subtotal === undefined || req.currencyCode !== undefined,
+    "currencyCode is required when subtotal is provided",
+  );
+
+export type CommerceSurveySubmitRequest = z.output<typeof CommerceSurveySubmitSchema>;
+
+export const CommerceSurveyClarifySchema = z
+  .strictObject({
+    ...CommerceSurveyOrderFields,
+    selectedOptionKey: KeySchema.optional(),
+    freeText: SurveyText,
+  })
+  .refine(
+    (req) => req.selectedOptionKey !== undefined || req.freeText !== undefined,
+    "expected selectedOptionKey or freeText",
+  );
+
+export type CommerceSurveyClarifyRequest = z.output<typeof CommerceSurveyClarifySchema>;
 
 export function zodIssues(error: z.ZodError): string[] {
   return error.issues.map((issue) => `${issue.path.join(".") || "$"}: ${issue.message}`);

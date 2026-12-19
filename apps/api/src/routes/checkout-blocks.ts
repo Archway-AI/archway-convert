@@ -28,7 +28,7 @@ import {
   type RankedCandidate,
   type Ruleset,
 } from "@archwayai/convert-rules-engine";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type pg from "pg";
 import {
   CHECKOUT_BLOCKS_CONTRACT,
@@ -37,6 +37,7 @@ import {
   COMMERCE_MAX_CUSTOM_ATTRIBUTES,
   COMMERCE_VARIANT_ID_RE,
   CommerceRenderRequestSchema,
+  KeySchema,
   MAX_RENDER_BUDGET_MS,
   MAX_UPSELL_OFFERS,
   parseDecimalMoneyToMinorUnits,
@@ -44,6 +45,7 @@ import {
   zodIssues,
   type CheckoutBlock,
   type CheckoutBlocksResponse,
+  type CommerceBlockType,
   type CommerceContentBlock,
   type CommerceExperimentMetadata,
   type ExperimentTag,
@@ -52,7 +54,7 @@ import {
 } from "../contract.ts";
 import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
-import { recordImpressionsBatch } from "./surveys.ts";
+import { OTHER_OPTION_KEY, recordImpressionsBatch } from "./surveys.ts";
 import type { CommerceSignedEnv, SignedEnv } from "../signature.ts";
 
 export interface RenderDeps extends SnapshotDeps {
@@ -117,6 +119,7 @@ interface SurveyRow extends SurveyDefinition {
 /** Everything a render reads from Postgres, loaded in one short read-only transaction. */
 interface Snapshot {
   readonly blocks: readonly ProfileBlock[];
+  readonly knownBlockKeys: Readonly<Record<string, true>>;
   readonly experiments: readonly ExperimentRow[];
   readonly rulesets: ReadonlyMap<string, Ruleset>;
   readonly edges: readonly CopurchaseEdge[];
@@ -238,6 +241,7 @@ async function loadSnapshot(
       }
       return {
         blocks,
+        knownBlockKeys: workspace.knownBlockKeys,
         experiments: workspace.experiments.filter((e) => experimentKeys.has(e.key)),
         rulesets,
         edges: await liveEdges(client, req.tenantId, productIds, [...rulesets.values()]),
@@ -595,13 +599,21 @@ interface Rendered {
   readonly commerceEncoded?: string | undefined;
 }
 
+/** Where a CHECKOUTBLOCKS1B render lands on the Commerce page and which content types that page can render. */
+interface CommercePlacement {
+  readonly acceptedTypes: ReadonlySet<CommerceBlockType> | undefined;
+  readonly placementId: string | undefined;
+  /** From `/blocks/:blockKey`: binds the render to that block even when it is not in the slot. */
+  readonly blockKey: string | undefined;
+}
+
 async function renderPhases(
   deps: RenderDeps,
   req: InternalRenderRequest,
   deadlineAt: number,
   signal: AbortSignal,
   latch: RenderLatch,
-  commerceMode: boolean,
+  commerce: CommercePlacement | undefined,
 ): Promise<Rendered> {
   const snapshot = await loadSnapshot(deps, req, deadlineAt);
   if (latch.aborted) {
@@ -619,9 +631,26 @@ async function renderPhases(
     return upsell ? [upsell] : [];
   });
 
-  if (commerceMode) {
+  if (commerce) {
     const baseBlocks = new Map(snapshot.blocks.map((b) => [b.key, b]));
-    const match = selectCommerceRenderMatch(allBlocks, req.slot, baseBlocks);
+    // A placement naming any configured block stays bound to it, even when that block is disabled, answered or in
+    // another slot: it then renders nothing rather than whichever sibling comes next in the slot.
+    const targetBlockKey =
+      commerce.blockKey ??
+      (commerce.placementId !== undefined &&
+      Object.hasOwn(snapshot.knownBlockKeys, commerce.placementId)
+        ? commerce.placementId
+        : undefined);
+    const match = selectCommerceRenderMatch(
+      allBlocks,
+      req.slot,
+      {
+        acceptedTypes: commerce.acceptedTypes,
+        hasOrderId: req.orderId !== undefined,
+        targetBlockKey,
+      },
+      baseBlocks,
+    );
     if (match === null) {
       // No deliverable Commerce block (or >16 KiB): skip exposure/impression writes so 204 leaves no phantom state.
       return { blocks: [], newExposures: new Set(), commerceEncoded: undefined };
@@ -718,7 +747,7 @@ export async function renderCheckoutBlocks(
 async function renderCheckoutBlocksInternal(
   deps: RenderDeps,
   req: InternalRenderRequest,
-  commerceMode = false,
+  commerce?: CommercePlacement,
 ): Promise<CheckoutBlocksResponse & { readonly commerceEncoded?: string | undefined }> {
   const budgetMs = Math.min(
     Math.max(deps.renderTimeoutMs ?? MAX_RENDER_BUDGET_MS, 1),
@@ -742,7 +771,7 @@ async function renderCheckoutBlocksInternal(
         resolve(null);
       }
     }, budgetMs);
-    renderPhases(deps, req, deadlineAt, controller.signal, latch, commerceMode).then(
+    renderPhases(deps, req, deadlineAt, controller.signal, latch, commerce).then(
       (result) => {
         clearTimeout(timer);
         resolve(latch.aborted ? null : result);
@@ -841,22 +870,16 @@ export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
 const COMMERCE_MAX_RESPONSE_BYTES = 16_384;
 const COMMERCE_MAX_INT64 = 9_223_372_036_854_775_807n;
 
-function hasDisallowedPlainChar(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (
-      code <= 0x1f ||
-      code === 0x7f ||
-      code === 0x2028 ||
-      code === 0x2029 ||
-      code === 0x3c ||
-      code === 0x3e
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
+/** C0, DEL, C1, LS, PS, and markup brackets. Format characters stay legal so emoji ZWJ sequences render. */
+const DISALLOWED_PLAIN_CHAR_RE = /[\p{Cc}\u2028\u2029<>]/u;
+/** Survey text also refuses invisible format characters: Bidi overrides, zero-width spaces, soft hyphens. */
+const DISALLOWED_SURVEY_CHAR_RE = /\p{Cf}/u;
+/**
+ * An executable `javascript:` or `vbscript:` scheme even with nothing after the colon, an RFC 3986 scheme immediately
+ * followed by a non-space (`https://x`, `sms:1`, `geo:1,2`), a protocol-relative `//host`, or a bare `www.` host:
+ * survey copy never carries a link. Prose such as `Note: pick one` or `10:30` passes.
+ */
+const SURVEY_URL_RE = /(?:javascript|vbscript):|[a-z][a-z0-9+.-]{1,15}:\S|\/\/\S|\bwww\.\S/i;
 
 function isCommerceIdentifier(value: string): boolean {
   return COMMERCE_IDENTIFIER_RE.test(value) && !Object.hasOwn(Object.prototype, value);
@@ -864,9 +887,17 @@ function isCommerceIdentifier(value: string): boolean {
 
 function toCommercePlain(value: string, limit: number): string | undefined {
   const trimmed = value.trim();
-  if (trimmed.length === 0 || hasDisallowedPlainChar(trimmed)) return undefined;
+  if (trimmed.length === 0 || DISALLOWED_PLAIN_CHAR_RE.test(trimmed)) return undefined;
   if ([...trimmed].length > limit) return undefined;
   return trimmed;
+}
+
+function toCommerceSurveyText(value: string, limit: number): string | undefined {
+  const plain = toCommercePlain(value, limit);
+  if (plain === undefined || DISALLOWED_SURVEY_CHAR_RE.test(plain) || SURVEY_URL_RE.test(plain)) {
+    return undefined;
+  }
+  return plain;
 }
 
 const COMMERCE_ARCHWAY_VARIANT_GID_RE =
@@ -903,12 +934,85 @@ interface CommerceRenderMatch {
   readonly encoded: string;
 }
 
+export interface CommerceRenderSelectOptions {
+  /** Defaults to the v1.0 types: everything but `survey_card`. */
+  readonly acceptedTypes?: ReadonlySet<CommerceBlockType> | undefined;
+  readonly hasOrderId?: boolean | undefined;
+  readonly targetBlockKey?: string | undefined;
+}
+
+const COMMERCE_V1_TYPES: ReadonlySet<CommerceBlockType> = new Set([
+  "upsell_offer",
+  "callout_banner",
+  "control_holdout",
+]);
+const COMMERCE_SURVEY_SLOT = "thank_you_after_details";
+const COMMERCE_MAX_SURVEY_OPTIONS = 20;
+
+/**
+ * Fails closed: a choice survey with fewer than two Commerce-safe named options is not delivered at all. With
+ * `allowOther`, the `"other"` key belongs to the synthetic Other choice, so a configured `"other"` option is never
+ * listed twice; its label stands in for a missing `otherLabel`.
+ */
+function toCommerceSurveyCard(
+  block: Extract<CheckoutBlock, { type: "survey_card" }>,
+): CommerceContentBlock | undefined {
+  const prompt = toCommerceSurveyText(block.prompt, 200);
+  if (!isCommerceIdentifier(block.surveyKey) || prompt === undefined) return undefined;
+  const questionType = block.questionType ?? "single_choice";
+  const card = { type: "survey_card", surveyKey: block.surveyKey, prompt, questionType } as const;
+  if (questionType !== "single_choice" && questionType !== "multi_response") {
+    return { ...card, submitLabel: "Submit" };
+  }
+  const allowOther = block.allowOther === true;
+  let configuredOtherLabel: string | undefined;
+  const options = new Map<string, string>();
+  for (const option of block.options) {
+    if (allowOther && option.key === OTHER_OPTION_KEY) {
+      configuredOtherLabel ??= toCommerceSurveyText(option.label, 100);
+      continue;
+    }
+    if (options.size === COMMERCE_MAX_SURVEY_OPTIONS) continue;
+    const label = toCommerceSurveyText(option.label, 100);
+    if (!isCommerceIdentifier(option.key) || label === undefined || options.has(option.key)) {
+      continue;
+    }
+    options.set(option.key, label);
+  }
+  if (options.size < 2) return undefined;
+  const choices = options.size + (allowOther ? 1 : 0);
+  const max = block.maxSelections;
+  const otherLabel = !allowOther
+    ? undefined
+    : block.otherLabel !== undefined
+      ? toCommerceSurveyText(block.otherLabel, 100)
+      : configuredOtherLabel;
+  return {
+    ...card,
+    ...(questionType === "multi_response" &&
+    max !== undefined &&
+    Number.isInteger(max) &&
+    max >= 1 &&
+    max <= COMMERCE_MAX_SURVEY_OPTIONS
+      ? { maxSelections: Math.min(max, choices) }
+      : {}),
+    options: [...options].map(([key, label]) => ({ key, label })),
+    ...(allowOther ? { allowOther: true } : {}),
+    ...(otherLabel !== undefined ? { otherLabel } : {}),
+    submitLabel: "Submit",
+  };
+}
+
 function selectCommerceRenderMatch(
   blocks: readonly CheckoutBlock[],
   slot: string,
+  options: CommerceRenderSelectOptions = {},
   baseBlocks?: ReadonlyMap<string, ProfileBlock>,
 ): CommerceRenderMatch | null {
+  const acceptedTypes = options.acceptedTypes ?? COMMERCE_V1_TYPES;
   for (const block of blocks) {
+    if (!acceptedTypes.has(block.type)) continue;
+    if (options.targetBlockKey !== undefined && block.blockKey !== options.targetBlockKey) continue;
     let content: CommerceContentBlock | undefined;
     if (block.type === "upsell_offer") {
       if (slot === "order_status_after_details") continue;
@@ -986,6 +1090,10 @@ function selectCommerceRenderMatch(
       const experiment = toCommerceExperiment(block.experiment);
       if (!experiment) continue;
       content = { type: "control_holdout", experiment };
+    } else if (block.type === "survey_card") {
+      // Surveys are answered per order, so only the order-bearing Thank-You page can show one.
+      if (slot !== COMMERCE_SURVEY_SLOT || options.hasOrderId !== true) continue;
+      content = toCommerceSurveyCard(block);
     }
     if (!content) continue;
     const encoded = JSON.stringify(content);
@@ -1002,64 +1110,83 @@ function selectCommerceRenderMatch(
 export function selectCommerceContentBlock(
   blocks: readonly CheckoutBlock[],
   slot: string,
+  options?: CommerceRenderSelectOptions,
 ): CommerceContentBlock | null {
-  return selectCommerceRenderMatch(blocks, slot)?.content ?? null;
+  return selectCommerceRenderMatch(blocks, slot, options)?.content ?? null;
 }
 
-/** Thin CHECKOUTBLOCKS1B provider route for Archway Commerce (`POST /v1/checkout-blocks/commerce-render`). */
+async function commerceRender(
+  c: Context<CommerceSignedEnv>,
+  deps: RenderDeps,
+  blockKey: string | undefined,
+): Promise<Response> {
+  const body = parseJsonBody(c.var.rawBody);
+  const parsed = CommerceRenderRequestSchema.safeParse(body.ok ? body.value : undefined);
+  if (!body.ok || !parsed.success) {
+    return c.json(
+      {
+        error: "invalid_request",
+        issues: body.ok && !parsed.success ? zodIssues(parsed.error) : [],
+      },
+      400,
+    );
+  }
+  const req = parsed.data;
+  if (req.orgId !== c.var.orgId || req.clientId !== c.var.clientId) {
+    return c.json({ error: "tenant_mismatch" }, 403);
+  }
+  if (!c.var.customResolvedTenant && req.orgId !== c.var.tenantId) {
+    return c.json({ error: "tenant_mismatch" }, 403);
+  }
+  const subtotalCents = parseDecimalMoneyToMinorUnits(req.subtotal, req.currencyCode);
+  if (subtotalCents === undefined) {
+    return c.json({ error: "invalid_request", issues: ["subtotal: invalid decimal amount"] }, 400);
+  }
+
+  const adapted: InternalRenderRequest = {
+    tenantId: c.var.tenantId,
+    slot: req.slot,
+    cartToken: req.cartToken,
+    clientId: req.clientId,
+    cartLines: req.cartLines.map((line, index) => ({
+      lineId: `commerce-line-${index}`,
+      productId: line.productId,
+      variantId: line.variantId,
+      quantity: line.quantity,
+      unitPriceCents: 0,
+    })),
+    subtotalCents,
+    currencyCode: req.currencyCode,
+    ...(req.countryCode ? { countryCode: req.countryCode } : {}),
+    // Suppresses answered surveys, records survey impressions, and stamps Thank-You exposures with the order.
+    ...(req.orderId !== undefined ? { orderId: req.orderId } : {}),
+  };
+
+  const rendered = await renderCheckoutBlocksInternal(deps, adapted, {
+    acceptedTypes: req.acceptedTypes && new Set(req.acceptedTypes),
+    placementId: req.placementId,
+    blockKey,
+  });
+  if (rendered.failOpen || rendered.commerceEncoded === undefined) {
+    return c.body(null, 204);
+  }
+  return c.body(rendered.commerceEncoded, 200, { "content-type": "application/json" });
+}
+
+/**
+ * CHECKOUTBLOCKS1B provider routes for Archway Commerce: `POST /v1/checkout-blocks/commerce-render` picks the first
+ * deliverable block in the slot, and `.../commerce-render/blocks/:blockKey` renders only the named block.
+ */
 export function commerceCheckoutBlocksRoutes(options: RenderDeps): Hono<CommerceSignedEnv> {
   const deps = withSnapshotCache(options);
   const app = new Hono<CommerceSignedEnv>();
-  app.post("/", async (c) => {
-    const body = parseJsonBody(c.var.rawBody);
-    const parsed = CommerceRenderRequestSchema.safeParse(body.ok ? body.value : undefined);
-    if (!body.ok || !parsed.success) {
-      return c.json(
-        {
-          error: "invalid_request",
-          issues: body.ok && !parsed.success ? zodIssues(parsed.error) : [],
-        },
-        400,
-      );
+  app.post("/", (c) => commerceRender(c, deps, undefined));
+  app.post("/blocks/:blockKey", (c) => {
+    const blockKey = KeySchema.safeParse(c.req.param("blockKey"));
+    if (!blockKey.success) {
+      return c.json({ error: "invalid_request", issues: ["blockKey: invalid block key"] }, 400);
     }
-    const req = parsed.data;
-    if (req.orgId !== c.var.orgId || req.clientId !== c.var.clientId) {
-      return c.json({ error: "tenant_mismatch" }, 403);
-    }
-    if (!c.var.customResolvedTenant && req.orgId !== c.var.tenantId) {
-      return c.json({ error: "tenant_mismatch" }, 403);
-    }
-
-    const subtotalCents = parseDecimalMoneyToMinorUnits(req.subtotal, req.currencyCode);
-    if (subtotalCents === undefined) {
-      return c.json(
-        { error: "invalid_request", issues: ["subtotal: invalid decimal amount"] },
-        400,
-      );
-    }
-
-    const adapted: InternalRenderRequest = {
-      tenantId: c.var.tenantId,
-      slot: req.slot,
-      cartToken: req.cartToken,
-      clientId: req.clientId,
-      cartLines: req.cartLines.map((line, index) => ({
-        lineId: `commerce-line-${index}`,
-        productId: line.productId,
-        variantId: line.variantId,
-        quantity: line.quantity,
-        unitPriceCents: 0,
-      })),
-      subtotalCents,
-      currencyCode: req.currencyCode,
-      ...(req.countryCode ? { countryCode: req.countryCode } : {}),
-    };
-
-    const rendered = await renderCheckoutBlocksInternal(deps, adapted, true);
-    if (rendered.failOpen || rendered.commerceEncoded === undefined) {
-      return c.body(null, 204);
-    }
-    return c.body(rendered.commerceEncoded, 200, { "content-type": "application/json" });
+    return commerceRender(c, deps, blockKey.data);
   });
   return app;
 }

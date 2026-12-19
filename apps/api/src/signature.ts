@@ -535,7 +535,10 @@ export function commerceSignedRequests(
     // Identity mismatches must not consume a replay slot (same checks the route repeats after parsing).
     const parsedBody = parseJsonBody(rawBody);
     if (parsedBody.ok && typeof parsedBody.value === "object" && parsedBody.value !== null) {
-      const { clientId, orgId } = parsedBody.value as Record<string, unknown>;
+      const { clientId, orgId: rawOrgId } = parsedBody.value as Record<string, unknown>;
+      // Canonicalized like the route's TenantIdSchema, so an upper-case UUID is the same org.
+      const orgId =
+        typeof rawOrgId === "string" && isValidUuid(rawOrgId) ? rawOrgId.toLowerCase() : rawOrgId;
       const clientMismatch = typeof clientId === "string" && clientId !== headerClient;
       const orgMismatch =
         typeof orgId === "string" &&

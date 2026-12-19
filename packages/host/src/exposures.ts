@@ -20,6 +20,8 @@ export interface ExposureRecord {
 /**
  * Records exposures for one or more (experiment, subject) pairs and increments their daily rollup impressions
  * in a single PostgreSQL CTE round-trip. Deterministic ordering prevents multi-experiment rollup deadlocks.
+ * A repeat exposure of the same subject only backfills a missing `order_id` on an unconverted exposure, never
+ * overwrites an established one, and never counts a second impression.
  * Returns the set of experiment keys that were newly exposed in this call.
  */
 export async function recordExposuresBatch(
@@ -31,7 +33,7 @@ export async function recordExposuresBatch(
     return new Set();
   }
   const res = await client.query<{ experiment_key: string }>(
-    `with inserted as (
+    `with upserted as (
        insert into convert.experiment_exposures
          (tenant_id, experiment_id, experiment_key, variant_key, is_holdout, subject_token_hash,
           cart_token_hash, order_id, slot, currency_code, subtotal_cents, surface)
@@ -42,9 +44,18 @@ export async function recordExposuresBatch(
          $7::text[], $8::text[], $9::text[], $10::text[], $11::bigint[], $12::text[]
        ) as x(experiment_id, experiment_key, variant_key, is_holdout, subject_token_hash,
               cart_token_hash, order_id, slot, currency_code, subtotal_cents, surface)
-       on conflict (tenant_id, experiment_key, subject_token_hash) do nothing
+       on conflict (tenant_id, experiment_key, subject_token_hash)
+       do update set order_id = excluded.order_id
+       where convert.experiment_exposures.order_id is null
+         and convert.experiment_exposures.converted_at is null
+         and excluded.order_id is not null
        returning experiment_key, variant_key, slot, surface, currency_code,
-                 (exposed_at at time zone 'utc')::date as cohort_date
+                 (exposed_at at time zone 'utc')::date as cohort_date,
+                 (xmax = 0) as was_inserted
+     ), inserted as (
+       select experiment_key, variant_key, slot, surface, currency_code, cohort_date
+       from upserted
+       where was_inserted
      ), rolled as (
        insert into convert.events_rollup_daily
          (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code, impressions)

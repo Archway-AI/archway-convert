@@ -53,6 +53,9 @@ function estimateBytes(value: unknown): number {
   }
 }
 
+const compareRevision = (a: readonly [bigint, bigint], b: readonly [bigint, bigint]) =>
+  a[0] !== b[0] ? (a[0] < b[0] ? -1 : 1) : a[1] === b[1] ? 0 : a[1] < b[1] ? -1 : 1;
+
 export function createTenantSnapshotCache<T>({
   maxEntries = 500,
   ttlMs = 30_000,
@@ -92,8 +95,6 @@ export function createTenantSnapshotCache<T>({
   const latestRevision = new Map<string, readonly [bigint, bigint]>();
   const currentEpoch = (tenantId: string) =>
     Math.max(tenantEpochs.get(tenantId) ?? 0, clearedEpoch);
-  const compareRevision = (a: readonly [bigint, bigint], b: readonly [bigint, bigint]) =>
-    a[0] !== b[0] ? (a[0] < b[0] ? -1 : 1) : a[1] === b[1] ? 0 : a[1] < b[1] ? -1 : 1;
   let hits = 0,
     misses = 0,
     evictions = 0,
@@ -301,6 +302,7 @@ interface PromoRow {
 
 interface WorkspaceRows {
   readonly blocks: readonly ProfileBlock[];
+  readonly all_block_keys: readonly string[];
   readonly rulesets: readonly { readonly key: string; readonly definition_json: Ruleset }[];
   readonly experiments: readonly ExperimentRow[];
   readonly surveys: readonly SurveyDefinition[];
@@ -314,6 +316,8 @@ export interface WorkspaceSnapshot extends Pick<
   readonly revision: string;
   readonly blocksBySlot: Readonly<Partial<Record<string, readonly ProfileBlock[]>>>;
   readonly rulesetsByKey: Readonly<Partial<Record<string, Ruleset>>>;
+  /** Every configured block key on any surface and slot, enabled or not. A Commerce placement naming one stays bound. */
+  readonly knownBlockKeys: Readonly<Record<string, true>>;
 }
 
 export interface SnapshotDeps {
@@ -364,6 +368,7 @@ async function loadWorkspace(
       coalesce((select json_agg(config_json || jsonb_build_object('slot',slot) order by display_order,key)
         from convert.blocks where tenant_id=$1 and enabled
         and surface in ('checkout','thank_you','order_status')), '[]') as blocks,
+      coalesce((select json_agg(key) from convert.blocks where tenant_id=$1), '[]') as all_block_keys,
       coalesce((select json_agg(r) from (select key,definition_json from convert.rulesets
         where tenant_id=$1 and enabled) r), '[]') as rulesets,
       coalesce((select json_agg(e) from (select experiment_id,key,surface,status,variants_json,winner_variant_key
@@ -380,6 +385,8 @@ async function loadWorkspace(
   for (const block of row.blocks) {
     if (safeDefinition(block)) (blocksBySlot[block.slot] ??= []).push(block);
   }
+  const knownBlockKeys: Record<string, true> = Object.create(null);
+  for (const key of row.all_block_keys) knownBlockKeys[key] = true;
   const rulesetsByKey: Record<string, Ruleset> = Object.create(null);
   for (const rule of row.rulesets)
     if (safeDefinition(rule)) rulesetsByKey[rule.key] = rule.definition_json;
@@ -387,6 +394,7 @@ async function loadWorkspace(
     revision,
     blocksBySlot,
     rulesetsByKey,
+    knownBlockKeys,
     experiments: row.experiments.filter(safeDefinition),
     surveys: row.surveys.filter(safeDefinition),
     promos: row.promos.filter(safeDefinition),

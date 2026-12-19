@@ -16,9 +16,12 @@ import {
   signPayload,
   verifySignature,
 } from "../src/index.ts";
+import type { CheckoutBlock, CommerceBlockType } from "../src/index.ts";
 import {
+  ADMIN_TOKEN,
   adminSessions,
   createHarness,
+  loadPilotProfile,
   nowSeconds,
   P,
   PROVIDER_SECRET,
@@ -78,6 +81,7 @@ function postCommerce(
     orgId?: string;
     clientId?: string;
     extraHeaders?: Record<string, string>;
+    path?: string;
   } = {},
 ): Promise<Response> {
   const secret = options.secret ?? PROVIDER_SECRET;
@@ -92,7 +96,7 @@ function postCommerce(
     ...options.extraHeaders,
   };
   return Promise.resolve(
-    app.request("http://convert.test/v1/checkout-blocks/commerce-render", {
+    app.request(`http://convert.test${options.path ?? "/v1/checkout-blocks/commerce-render"}`, {
       method: "POST",
       headers,
       body: rawBody,
@@ -811,5 +815,1032 @@ describe("POST /v1/checkout-blocks/commerce-render (CHECKOUTBLOCKS1B wire parity
       return Number(r.rows[0]!.n);
     });
     expect(afterCount).toBe(beforeCount);
+  });
+});
+
+const SURVEY_KEY = "srv_post_purchase_attribution";
+const SURVEY_BLOCK = "blk_survey";
+const ALL_TYPES: readonly CommerceBlockType[] = [
+  "upsell_offer",
+  "callout_banner",
+  "control_holdout",
+  "survey_card",
+];
+const PILOT_OPTION_KEYS = [
+  "facebook",
+  "friend_family",
+  "google_search",
+  "instagram",
+  "podcast",
+  "tiktok",
+];
+
+const card = (overrides: Partial<Extract<CheckoutBlock, { type: "survey_card" }>> = {}) =>
+  ({
+    type: "survey_card",
+    blockKey: SURVEY_BLOCK,
+    surveyKey: "srv_attr",
+    prompt: "How did you hear about us?",
+    options: [
+      { key: "instagram", label: "Instagram" },
+      { key: "podcast", label: "Podcast" },
+    ],
+    allowOther: false,
+    ...overrides,
+  }) as CheckoutBlock;
+
+async function expectSigned204(res: Response): Promise<void> {
+  expect(res.status).toBe(204);
+  expect(res.headers.get("cache-control")).toBe("private, no-store");
+  expect(
+    verifySignature({
+      secret: PROVIDER_SECRET,
+      rawBody: "",
+      signature: res.headers.get(SIGNATURE_HEADER) ?? undefined,
+      timestamp: res.headers.get(TIMESTAMP_HEADER) ?? undefined,
+      now: new Date(),
+    }),
+  ).toEqual({ ok: true });
+}
+
+describe("CHECKOUTBLOCKS1B v1.1 survey_card projection (selectCommerceContentBlock)", () => {
+  const banner: CheckoutBlock = {
+    type: "callout_banner",
+    blockKey: "blk_banner",
+    tone: "info",
+    title: "Thanks",
+    body: "Your order is confirmed.",
+  };
+  const surveyOptions = { acceptedTypes: new Set(ALL_TYPES), hasOrderId: true } as const;
+
+  it("projects single_choice by default with zero placement keys and a fixed submit label", () => {
+    expect(selectCommerceContentBlock([card()], THANK_YOU, surveyOptions)).toEqual({
+      type: "survey_card",
+      surveyKey: "srv_attr",
+      prompt: "How did you hear about us?",
+      questionType: "single_choice",
+      options: [
+        { key: "instagram", label: "Instagram" },
+        { key: "podcast", label: "Podcast" },
+      ],
+      submitLabel: "Submit",
+    });
+  });
+
+  it("never selects survey_card for legacy callers, order-less renders, or non-Thank-You slots", () => {
+    expect(selectCommerceContentBlock([card()], THANK_YOU)).toBeNull();
+    expect(selectCommerceContentBlock([card()], THANK_YOU, { hasOrderId: true })).toBeNull();
+    expect(
+      selectCommerceContentBlock([card()], THANK_YOU, { ...surveyOptions, hasOrderId: false }),
+    ).toBeNull();
+    expect(
+      selectCommerceContentBlock([card()], "order_status_after_details", surveyOptions),
+    ).toBeNull();
+    expect(
+      selectCommerceContentBlock([card()], THANK_YOU, {
+        ...surveyOptions,
+        acceptedTypes: new Set<CommerceBlockType>(["upsell_offer", "callout_banner"]),
+      }),
+    ).toBeNull();
+  });
+
+  it("caps multi_response maxSelections at the delivered option count", () => {
+    const three = [
+      { key: "a1", label: "A" },
+      { key: "b2", label: "B" },
+      { key: "c3", label: "C" },
+    ];
+    expect(
+      selectCommerceContentBlock(
+        [card({ questionType: "multi_response", maxSelections: 5, options: three })],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toMatchObject({ questionType: "multi_response", maxSelections: 3, options: three });
+    expect(
+      selectCommerceContentBlock(
+        [card({ questionType: "multi_response", maxSelections: 2, options: three })],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toMatchObject({ maxSelections: 2 });
+    const unbounded = selectCommerceContentBlock(
+      [card({ questionType: "multi_response", options: three })],
+      THANK_YOU,
+      surveyOptions,
+    );
+    expect(unbounded).not.toHaveProperty("maxSelections");
+  });
+
+  it.each(["nps", "open_ended", "date"] as const)(
+    "projects %s without options, other, or selection limits",
+    (questionType) => {
+      expect(
+        selectCommerceContentBlock(
+          [card({ questionType, allowOther: true, otherLabel: "Other", maxSelections: 2 })],
+          THANK_YOU,
+          surveyOptions,
+        ),
+      ).toEqual({
+        type: "survey_card",
+        surveyKey: "srv_attr",
+        prompt: "How did you hear about us?",
+        questionType,
+        submitLabel: "Submit",
+      });
+    },
+  );
+
+  it("includes allowOther and keeps otherLabel only when it is Commerce-plain", () => {
+    expect(
+      selectCommerceContentBlock(
+        [card({ allowOther: true, otherLabel: "Something else" })],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toMatchObject({ allowOther: true, otherLabel: "Something else" });
+    const unsafe = selectCommerceContentBlock(
+      [card({ allowOther: true, otherLabel: "<b>Other</b>" })],
+      THANK_YOU,
+      surveyOptions,
+    );
+    expect(unsafe).toMatchObject({ allowOther: true });
+    expect(unsafe).not.toHaveProperty("otherLabel");
+  });
+
+  it("drops unsafe option keys and labels, deduplicates, caps at 20, and fails closed under 2", () => {
+    expect(
+      selectCommerceContentBlock(
+        [
+          card({
+            options: [
+              { key: "ok", label: "Fine" },
+              { key: "bad key", label: "Spaces" },
+              { key: "constructor", label: "Prototype" },
+              { key: "markup", label: "<script>" },
+              { key: "ok", label: "Duplicate" },
+              { key: "two", label: "Two" },
+            ],
+          }),
+        ],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toMatchObject({
+      options: [
+        { key: "ok", label: "Fine" },
+        { key: "two", label: "Two" },
+      ],
+    });
+    const many = Array.from({ length: 25 }, (_, i) => ({ key: `opt${i}`, label: `Option ${i}` }));
+    const capped = selectCommerceContentBlock([card({ options: many })], THANK_YOU, surveyOptions);
+    expect(capped).toMatchObject({ options: many.slice(0, 20) });
+    expect(
+      selectCommerceContentBlock(
+        [
+          card({
+            options: [
+              { key: "ok", label: "Fine" },
+              { key: "markup", label: "<i>x</i>" },
+            ],
+          }),
+        ],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toBeNull();
+    expect(
+      selectCommerceContentBlock([card({ prompt: "Where <from>?" })], THANK_YOU, surveyOptions),
+    ).toBeNull();
+    expect(
+      selectCommerceContentBlock([card({ surveyKey: "bad key" })], THANK_YOU, surveyOptions),
+    ).toBeNull();
+  });
+
+  it.each([
+    ["https://example.org", "an https URL"],
+    ["see http://example.org", "an http URL"],
+    ["visit www.example.org", "a bare www host"],
+    ["javascript:alert(1)", "a javascript: scheme"],
+    ["mailto:buyer", "a mailto: scheme"],
+    ["go to //evil.example", "a protocol-relative URL"],
+    ["//example.org/p", "a leading protocol-relative URL"],
+    ["www.example.org", "a leading bare www host"],
+    ["text sms:12345", "an sms: scheme"],
+    ["geo:42,42", "a geo: scheme"],
+    ["data:text/html,x", "a data: scheme"],
+    ["tel:+1555", "a tel: scheme"],
+    ["1javascript:alert(1)", "a scheme glued to a digit"],
+    ["javascript:", "a bare javascript: scheme with no payload"],
+    ["1javascript:", "a bare javascript: scheme glued to a digit"],
+    ["vbscript:", "a bare vbscript: scheme with no payload"],
+    ["click javascript: now", "a javascript: scheme followed by a space"],
+    ["Next\u0085line", "a C1 control"],
+    ["abc\u202Edef", "a Bidi override"],
+    ["zero\u200Bwidth", "a zero-width space"],
+    ["soft\u00ADhyphen", "a soft hyphen"],
+  ])("refuses survey text carrying %j (%s) in the prompt, labels, and otherLabel", (unsafe) => {
+    const three = [
+      { key: "instagram", label: "Instagram" },
+      { key: "podcast", label: "Podcast" },
+      { key: "tiktok", label: "TikTok" },
+    ];
+    expect(
+      selectCommerceContentBlock([card({ prompt: unsafe })], THANK_YOU, surveyOptions),
+    ).toBeNull();
+    expect(
+      selectCommerceContentBlock(
+        [card({ options: [...three.slice(0, 2), { key: "bad", label: unsafe }] })],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toMatchObject({ options: three.slice(0, 2) });
+    // Dropping the unsafe label leaves one safe option, so the card is not delivered.
+    expect(
+      selectCommerceContentBlock(
+        [card({ options: [three[0]!, { key: "bad", label: unsafe }] })],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toBeNull();
+    const other = selectCommerceContentBlock(
+      [card({ allowOther: true, otherLabel: unsafe })],
+      THANK_YOU,
+      surveyOptions,
+    );
+    expect(other).toMatchObject({ allowOther: true });
+    expect(other).not.toHaveProperty("otherLabel");
+  });
+
+  it.each([
+    "Your data: how often?",
+    "Note: pick one",
+    "Delivered by 10:30 AM?",
+    "Hotel: where did you stay? A/B test, 50/50",
+  ])("keeps prose %j that only resembles a link in the prompt, labels, and otherLabel", (prose) => {
+    const options = [
+      { key: "instagram", label: "Instagram" },
+      { key: "prose", label: prose },
+    ];
+    expect(
+      selectCommerceContentBlock(
+        [card({ prompt: prose, options, allowOther: true, otherLabel: prose })],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toMatchObject({ prompt: prose, options, allowOther: true, otherLabel: prose });
+  });
+
+  it("keeps emoji ZWJ sequences in upsell and banner copy while survey text refuses format characters", () => {
+    const coder = "\u{1F469}\u200D\u{1F4BB}";
+    expect(
+      selectCommerceContentBlock(
+        [
+          {
+            type: "callout_banner",
+            blockKey: "banner_zwj",
+            tone: "info",
+            title: `Built by ${coder}`,
+            body: `Thanks ${coder}`,
+          },
+        ],
+        "before_express_checkout",
+      ),
+    ).toEqual({
+      type: "callout_banner",
+      tone: "info",
+      title: `Built by ${coder}`,
+      body: `Thanks ${coder}`,
+    });
+    expect(
+      selectCommerceContentBlock(
+        [
+          {
+            type: "upsell_offer",
+            blockKey: "upsell_zwj",
+            heading: `Made for ${coder}`,
+            ctaLabel: "Add",
+            offers: [{ variantId: "101", customAttributes: [] }],
+          },
+        ],
+        "after_order_summary",
+      ),
+    ).toMatchObject({ type: "upsell_offer", heading: `Made for ${coder}` });
+    for (const unsafe of [`Hi ${coder}`, "abc\u202Edef", "zero\u200Bwidth", "Next\u0085line"]) {
+      expect(
+        selectCommerceContentBlock([card({ prompt: unsafe })], THANK_YOU, surveyOptions),
+      ).toBeNull();
+    }
+    // C1 controls stay refused on legacy copy too.
+    expect(
+      selectCommerceContentBlock(
+        [
+          {
+            type: "callout_banner",
+            blockKey: "banner_c1",
+            tone: "info",
+            title: "Next\u0085line",
+            body: "Body",
+          },
+        ],
+        "before_express_checkout",
+      ),
+    ).toBeNull();
+  });
+
+  it("reserves 'other' for the synthetic Other choice when allowOther is on", () => {
+    const named = [
+      { key: "instagram", label: "Instagram" },
+      { key: "podcast", label: "Podcast" },
+    ];
+    const explicitOther = { key: "other", label: "Something else" };
+    const reserved = selectCommerceContentBlock(
+      [card({ allowOther: true, options: [named[0]!, explicitOther, named[1]!] })],
+      THANK_YOU,
+      surveyOptions,
+    );
+    // The configured label stands in for the missing otherLabel; "other" is never listed twice.
+    expect(reserved).toMatchObject({
+      options: named,
+      allowOther: true,
+      otherLabel: "Something else",
+    });
+    expect(
+      selectCommerceContentBlock(
+        [card({ allowOther: true, otherLabel: "Other", options: [...named, explicitOther] })],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toMatchObject({ options: named, otherLabel: "Other" });
+    // Two named options are required after "other" is set aside.
+    expect(
+      selectCommerceContentBlock(
+        [card({ allowOther: true, options: [named[0]!, explicitOther] })],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toBeNull();
+    // Without allowOther, "other" is an ordinary configured option.
+    expect(
+      selectCommerceContentBlock(
+        [card({ allowOther: false, options: [named[0]!, explicitOther] })],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toMatchObject({ options: [named[0], explicitOther] });
+    // The synthetic Other choice counts toward maxSelections; the configured "other" does not.
+    expect(
+      selectCommerceContentBlock(
+        [
+          card({
+            questionType: "multi_response",
+            maxSelections: 5,
+            allowOther: true,
+            options: [...named, explicitOther],
+          }),
+        ],
+        THANK_YOU,
+        surveyOptions,
+      ),
+    ).toMatchObject({ options: named, maxSelections: 3 });
+  });
+
+  it("binds to a target block key strictly instead of falling back to a sibling", () => {
+    expect(selectCommerceContentBlock([banner, card()], THANK_YOU, surveyOptions)).toMatchObject({
+      type: "callout_banner",
+    });
+    expect(
+      selectCommerceContentBlock([banner, card()], THANK_YOU, {
+        ...surveyOptions,
+        targetBlockKey: SURVEY_BLOCK,
+      }),
+    ).toMatchObject({ type: "survey_card" });
+    expect(
+      selectCommerceContentBlock([banner], THANK_YOU, {
+        ...surveyOptions,
+        targetBlockKey: SURVEY_BLOCK,
+      }),
+    ).toBeNull();
+  });
+});
+
+type ProfileRecord = Record<string, unknown>;
+
+/** The pilot profile with its survey block keyed `SURVEY_BLOCK`, each block and the pilot survey then remapped. */
+async function applySurveyProfile(
+  h: Harness,
+  tenant: string,
+  mapSurvey: (survey: ProfileRecord) => ProfileRecord = (survey) => survey,
+  mapBlock: (block: ProfileRecord) => ProfileRecord = (block) => block,
+): Promise<void> {
+  const profile = loadPilotProfile();
+  await applyProfile(
+    h.db.pool,
+    tenant,
+    {
+      ...profile,
+      blocks: (profile["blocks"] as ProfileRecord[]).map((block) =>
+        mapBlock(block["blockType"] === "survey_card" ? { ...block, key: SURVEY_BLOCK } : block),
+      ),
+      surveys: (profile["surveys"] as ProfileRecord[]).map((survey) =>
+        survey["key"] === SURVEY_KEY ? mapSurvey(survey) : survey,
+      ),
+    },
+    { expectedVersion: 0, actor: "test-operator" },
+  );
+}
+
+describe("CHECKOUTBLOCKS1B v1.1 survey placements over signed HTTP (PG18)", () => {
+  let h: Harness;
+  let tenantId: string;
+  const CLIENT = "app_convert_pilot";
+  const FOLLOW_UP = {
+    parentOptionKey: "podcast",
+    prompt: "Which show?",
+    options: [{ key: "daily_story", label: "Daily Story" }],
+    allowFreeText: true,
+  } as const;
+  const INCENTIVE = { couponCode: "THANKS15", label: "15% off your next order", autoApply: true };
+
+  const provisionSurveyTenant = async (shopId: string): Promise<string> => {
+    const tenant = await h.provisionTenant(shopId, false);
+    await applySurveyProfile(h, tenant, (survey) => ({
+      ...survey,
+      followUpQuestions: [{ ...FOLLOW_UP, metafieldKey: "attribution_detail" }],
+      incentive: INCENTIVE,
+    }));
+    return tenant;
+  };
+
+  beforeAll(async () => {
+    h = await createHarness();
+    tenantId = await provisionSurveyTenant("98500");
+  });
+
+  afterAll(async () => {
+    await h.db.drop();
+  });
+
+  const renderBody = (
+    orderId: string | undefined,
+    extra: Record<string, unknown> = {},
+    tenant = tenantId,
+  ) => ({
+    orgId: tenant,
+    clientId: CLIENT,
+    slot: THANK_YOU,
+    // One cart per order: exposures deduplicate per cart subject.
+    cartToken: findCart(tenant, "monetize_upsell", `_${orderId ?? "none"}`),
+    cartLines: [{ productId: P(1), variantId: V(1), quantity: 1 }],
+    subtotal: "79.98",
+    countryCode: "US",
+    currencyCode: "USD",
+    ...(orderId !== undefined ? { orderId } : {}),
+    ...extra,
+  });
+  const post = (body: Record<string, unknown>, path?: string, tenant = tenantId) =>
+    postCommerce(h.app, body, {
+      orgId: tenant,
+      clientId: CLIENT,
+      ...(path !== undefined ? { path } : {}),
+    });
+  const BOUND_PATH = `/v1/checkout-blocks/commerce-render/blocks/${SURVEY_BLOCK}`;
+  const counts = (orderId: string) =>
+    withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      const exposures = await client.query<{ n: number }>(
+        "select count(*)::int as n from convert.experiment_exposures where order_id = $1",
+        [orderId],
+      );
+      const impressions = await client.query<{ n: number }>(
+        "select count(*)::int as n from convert.survey_impressions where order_id = $1",
+        [orderId],
+      );
+      return { exposures: exposures.rows[0]!.n, impressions: impressions.rows[0]!.n };
+    });
+  const surveyViews = (from: number) =>
+    h.hostPort.events
+      .slice(from)
+      .filter(
+        (e) =>
+          e.eventName === "checkout_block_viewed" && e.properties["blockType"] === "survey_card",
+      );
+
+  it("keeps legacy callers on the v1.0 surface: no survey_card, no phantom survey analytics or impressions", async () => {
+    const orderId = "gid://shopify/Order/88000";
+    const before = h.hostPort.events.length;
+    const legacy = await post(renderBody(undefined));
+    expect(legacy.status).toBe(200);
+    expect(legacy.headers.get("cache-control")).toBe("private, no-store");
+    expect(((await legacy.json()) as Record<string, unknown>)["type"]).toBe("upsell_offer");
+    // A v1.0 caller that adds an orderId still never receives a survey it cannot render.
+    await expectSigned204(await post(renderBody(orderId), BOUND_PATH));
+    await expectSigned204(await post(renderBody(orderId, { placementId: SURVEY_BLOCK })));
+    expect(surveyViews(before)).toHaveLength(0);
+    expect((await counts(orderId)).impressions).toBe(0);
+  });
+
+  it("gates survey_card on acceptedTypes, orderId, and the Thank-You slot", async () => {
+    const orderId = "gid://shopify/Order/88001";
+    const before = h.hostPort.events.length;
+    const bound = { placementId: SURVEY_BLOCK };
+    await expectSigned204(
+      await post(renderBody(orderId, { ...bound, acceptedTypes: ["upsell_offer"] })),
+    );
+    await expectSigned204(
+      await post(renderBody(undefined, { ...bound, acceptedTypes: ALL_TYPES })),
+    );
+    await expectSigned204(
+      await post(
+        renderBody(orderId, { slot: "order_status_after_details", acceptedTypes: ALL_TYPES }),
+        BOUND_PATH,
+      ),
+    );
+    expect(surveyViews(before)).toHaveLength(0);
+    expect(await counts(orderId)).toEqual({ exposures: 0, impressions: 0 });
+  });
+
+  it("rejects malformed path block keys and duplicate acceptedTypes", async () => {
+    const badKey = await post(
+      renderBody("gid://shopify/Order/88002", { acceptedTypes: ALL_TYPES }),
+      "/v1/checkout-blocks/commerce-render/blocks/Not%20A%20Key",
+    );
+    expect(badKey.status).toBe(400);
+    expect(badKey.headers.get("cache-control")).toBe("private, no-store");
+    expect(await badKey.json()).toEqual({
+      error: "invalid_request",
+      issues: ["blockKey: invalid block key"],
+    });
+    const duplicate = await post(
+      renderBody("gid://shopify/Order/88002", { acceptedTypes: ["survey_card", "survey_card"] }),
+    );
+    expect(duplicate.status).toBe(400);
+    expect(duplicate.headers.get("cache-control")).toBe("private, no-store");
+    const unknown = await post(
+      renderBody("gid://shopify/Order/88002", { acceptedTypes: ["popup"] }),
+    );
+    expect(unknown.status).toBe(400);
+    const badPlacement = await post(
+      renderBody("gid://shopify/Order/88002", { placementId: "constructor" }),
+    );
+    expect(badPlacement.status).toBe(400);
+  });
+
+  it("serves the upsell to the generic placement and the survey to its bound placement, then never leaks the sibling", async () => {
+    const orderId = "gid://shopify/Order/88003";
+    const v11 = { acceptedTypes: ALL_TYPES };
+
+    const generic = await post(renderBody(orderId, { ...v11, placementId: "convert_upsell" }));
+    expect(generic.status).toBe(200);
+    expect(((await generic.json()) as Record<string, unknown>)["type"]).toBe("upsell_offer");
+    expect(await counts(orderId)).toEqual({ exposures: 1, impressions: 0 });
+
+    const surveyOrder = "gid://shopify/Order/88004";
+    const before = h.hostPort.events.length;
+    for (const [body, path] of [
+      [renderBody(surveyOrder, { ...v11, placementId: SURVEY_BLOCK }), undefined],
+      [renderBody(surveyOrder, v11), BOUND_PATH],
+    ] as const) {
+      const res = await post(body, path);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("private, no-store");
+      const raw = await res.text();
+      expect(Buffer.byteLength(raw, "utf8")).toBeLessThanOrEqual(16_384);
+      expect(raw).not.toMatch(/https?:/);
+      expect(
+        verifySignature({
+          secret: PROVIDER_SECRET,
+          rawBody: raw,
+          signature: res.headers.get(SIGNATURE_HEADER) ?? undefined,
+          timestamp: res.headers.get(TIMESTAMP_HEADER) ?? undefined,
+          now: new Date(),
+        }),
+      ).toEqual({ ok: true });
+      const block = JSON.parse(raw) as Record<string, unknown>;
+      for (const forbidden of [...FORBIDDEN_PLACEMENT_KEYS, "experiment", "placementId"]) {
+        expect(Object.hasOwn(block, forbidden)).toBe(false);
+      }
+      expect(block).toMatchObject({
+        type: "survey_card",
+        surveyKey: SURVEY_KEY,
+        prompt: "How did you hear about us?",
+        questionType: "single_choice",
+        allowOther: true,
+        otherLabel: "Other",
+        submitLabel: "Submit",
+      });
+      const options = block["options"] as Array<{ key: string; label: string }>;
+      expect(options.map((o) => o.key).toSorted()).toEqual(PILOT_OPTION_KEYS);
+    }
+    // Two deliveries, one deduplicated impression, and no upsell exposure for the survey placement.
+    expect(await counts(surveyOrder)).toEqual({ exposures: 0, impressions: 1 });
+    const views = h.hostPort.events
+      .slice(before)
+      .filter((e) => e.eventName === "checkout_block_viewed");
+    expect(views.map((e) => e.properties["blockType"])).toEqual(["survey_card", "survey_card"]);
+
+    const submitted = await post(
+      {
+        orgId: tenantId,
+        clientId: CLIENT,
+        surveyKey: SURVEY_KEY,
+        orderId: surveyOrder,
+        selectedOptionKey: "instagram",
+      },
+      "/v1/surveys/commerce-submit",
+    );
+    expect(submitted.status).toBe(200);
+
+    await expectSigned204(
+      await post(renderBody(surveyOrder, { ...v11, placementId: SURVEY_BLOCK })),
+    );
+    await expectSigned204(await post(renderBody(surveyOrder, v11), BOUND_PATH));
+    expect((await counts(surveyOrder)).exposures).toBe(0);
+  });
+
+  it("closes the loop: render, submit with subtotal, idempotent retry, clarify, and summary", async () => {
+    // Its own tenant, so the summary counts only this order whatever ran before.
+    const tenant = await provisionSurveyTenant("98510");
+    const orderId = "gid://shopify/Order/88010";
+    const rendered = await post(
+      renderBody(orderId, { acceptedTypes: ALL_TYPES, placementId: SURVEY_BLOCK }, tenant),
+      undefined,
+      tenant,
+    );
+    expect(((await rendered.json()) as Record<string, unknown>)["type"]).toBe("survey_card");
+
+    const answer = {
+      orgId: tenant,
+      clientId: CLIENT,
+      surveyKey: SURVEY_KEY,
+      orderId: "88010",
+      selectedOptionKey: "podcast",
+      subtotal: "79.98",
+      currencyCode: "USD",
+      responsePosition: 1,
+      submitDeltaMs: 1200,
+      utmSource: "newsletter",
+    };
+    const first = await post(answer, "/v1/surveys/commerce-submit", tenant);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("cache-control")).toBe("private, no-store");
+    expect(await first.json()).toEqual({
+      status: "recorded",
+      alreadySubmitted: false,
+      metafield: "written",
+      followUp: FOLLOW_UP,
+      incentive: INCENTIVE,
+    });
+    const submittedEvents = h.hostPort.events.filter(
+      (e) => e.eventName === "survey_submitted" && e.properties["orderId"] === orderId,
+    );
+    expect(submittedEvents).toHaveLength(1);
+
+    const retry = await post(answer, "/v1/surveys/commerce-submit", tenant);
+    expect(await retry.json()).toEqual({
+      status: "recorded",
+      alreadySubmitted: true,
+      metafield: "written",
+      followUp: FOLLOW_UP,
+      incentive: INCENTIVE,
+    });
+
+    const clarify = await post(
+      {
+        orgId: tenant,
+        clientId: CLIENT,
+        surveyKey: SURVEY_KEY,
+        orderId,
+        selectedOptionKey: "daily_story",
+      },
+      "/v1/surveys/commerce-clarify",
+      tenant,
+    );
+    expect(clarify.status).toBe(200);
+    expect(clarify.headers.get("cache-control")).toBe("private, no-store");
+    expect(await clarify.json()).toEqual({
+      status: "recorded",
+      orderId,
+      surveyKey: SURVEY_KEY,
+      metafield: "written",
+    });
+
+    expect(h.hostPort.metafieldWrites.filter((w) => w.orderId === orderId)).toEqual([
+      {
+        tenantId: tenant,
+        orderId,
+        namespace: "archway_convert",
+        key: "attribution_source",
+        value: "podcast",
+        type: "single_line_text_field",
+      },
+      {
+        tenantId: tenant,
+        orderId,
+        namespace: "archway_convert",
+        key: "attribution_detail",
+        value: "daily_story",
+        type: "single_line_text_field",
+      },
+    ]);
+
+    await expectSigned204(
+      await post(
+        renderBody(orderId, { acceptedTypes: ALL_TYPES, placementId: SURVEY_BLOCK }, tenant),
+        undefined,
+        tenant,
+      ),
+    );
+
+    const summary = await h.app.request(`/v1/surveys/summary?tenantId=${tenant}`, {
+      headers: { authorization: `Bearer ${ADMIN_TOKEN.reveal()}` },
+    });
+    expect(summary.status).toBe(200);
+    const body = (await summary.json()) as { surveys: Array<Record<string, unknown>> };
+    const survey = body.surveys.find((s) => s["surveyKey"] === SURVEY_KEY);
+    expect(survey).toMatchObject({ impressions: 1, responses: 1, clarificationsCount: 1 });
+    expect(survey!["options"]).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ key: "podcast", count: 1, attributedRevenueCents: 7998 }),
+      ]),
+    );
+  });
+});
+
+describe("CHECKOUTBLOCKS1B bound placements, survey safety, and exposure backfill with replay dedup (PG18)", () => {
+  let h: Harness;
+  const CLIENT = "app_convert_pilot";
+  let baseTs: number | undefined;
+  let tsOffset = 0;
+  /**
+   * Replay dedup is on: every request gets its own timestamp inside the tolerance window.
+   * One baseline per suite, stepped back per call, so two calls never share a timestamp across a second boundary.
+   */
+  const freshTs = () => {
+    baseTs ??= Math.floor(Date.now() / 1000);
+    if (tsOffset >= 240) throw new Error("freshTs exhausted the replay tolerance window");
+    return String(baseTs - tsOffset++);
+  };
+  const post = (
+    tenant: string,
+    body: Record<string, unknown>,
+    options: { path?: string; timestamp?: string; clientId?: string; tenantHeader?: string } = {},
+  ) =>
+    postCommerce(h.app, body, {
+      orgId: tenant,
+      clientId: options.clientId ?? CLIENT,
+      timestamp: options.timestamp ?? freshTs(),
+      ...(options.path !== undefined ? { path: options.path } : {}),
+      ...(options.tenantHeader !== undefined
+        ? { extraHeaders: { [TENANT_HEADER]: options.tenantHeader } }
+        : {}),
+    });
+  const renderBody = (
+    tenant: string,
+    cartSuffix: string,
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    orgId: tenant,
+    clientId: CLIENT,
+    slot: THANK_YOU,
+    cartToken: findCart(tenant, "monetize_upsell", cartSuffix),
+    cartLines: [{ productId: P(1), variantId: V(1), quantity: 1 }],
+    subtotal: "79.98",
+    countryCode: "US",
+    currencyCode: "USD",
+    ...extra,
+  });
+  const exposureState = (tenant: string) =>
+    withTenantTransaction(h.db.pool, tenant, async (client) => {
+      const rows = await client.query<{ order_id: string | null }>(
+        "select order_id from convert.experiment_exposures order by exposed_at",
+      );
+      const rolled = await client.query<{ n: number }>(
+        "select coalesce(sum(impressions), 0)::int as n from convert.events_rollup_daily where experiment_key = $1",
+        [EXPERIMENT],
+      );
+      const impressions = await client.query<{ n: number }>(
+        "select count(*)::int as n from convert.survey_impressions",
+      );
+      return {
+        exposures: rows.rows.map((r) => r.order_id),
+        rolledImpressions: rolled.rows[0]!.n,
+        surveyImpressions: impressions.rows[0]!.n,
+      };
+    });
+  const viewedSince = (from: number) =>
+    h.hostPort.events.slice(from).filter((e) => e.eventName === "checkout_block_viewed");
+
+  let pilot: string;
+  let disabled: string;
+
+  beforeAll(async () => {
+    h = await createHarness({ dedupeReplays: true });
+    pilot = await h.provisionTenant("98600", false);
+    await applySurveyProfile(h, pilot);
+    disabled = await h.provisionTenant("98601", false);
+    await applySurveyProfile(h, disabled, undefined, (block) =>
+      block["key"] === SURVEY_BLOCK ? { ...block, enabled: false } : block,
+    );
+  });
+
+  afterAll(async () => {
+    await h.db.drop();
+  });
+
+  it("keeps a placement bound to a disabled or cross-slot block: 204, no sibling, no exposure", async () => {
+    const before = h.hostPort.events.length;
+    const orderId = "gid://shopify/Order/96001";
+    const v11 = { acceptedTypes: ALL_TYPES, orderId };
+    await expectSigned204(
+      await post(
+        disabled,
+        renderBody(disabled, "_disabled", { ...v11, placementId: SURVEY_BLOCK }),
+      ),
+    );
+    await expectSigned204(
+      await post(disabled, renderBody(disabled, "_disabled", v11), {
+        path: `/v1/checkout-blocks/commerce-render/blocks/${SURVEY_BLOCK}`,
+      }),
+    );
+    // A known block configured on the checkout surface never binds the Thank-You placement to a sibling.
+    await expectSigned204(
+      await post(
+        disabled,
+        renderBody(disabled, "_disabled", {
+          ...v11,
+          placementId: "blk_checkout_hardcover_upgrade",
+        }),
+      ),
+    );
+    await expectSigned204(
+      await post(
+        pilot,
+        renderBody(pilot, "_cross", { ...v11, placementId: "blk_checkout_hardcover_upgrade" }),
+      ),
+    );
+    expect(viewedSince(before)).toEqual([]);
+    expect(await exposureState(disabled)).toEqual({
+      exposures: [],
+      rolledImpressions: 0,
+      surveyImpressions: 0,
+    });
+
+    // An unknown placement id keeps generic slot order.
+    const generic = await post(
+      disabled,
+      renderBody(disabled, "_disabled", { ...v11, placementId: "convert_thankyou_upsell" }),
+    );
+    expect(generic.status).toBe(200);
+    expect(((await generic.json()) as Record<string, unknown>)["type"]).toBe("upsell_offer");
+    expect((await exposureState(disabled)).exposures).toEqual([orderId]);
+  });
+
+  it("refuses a survey whose prompt carries a URL, and never lists a configured 'other' twice", async () => {
+    const urlTenant = await h.provisionTenant("98602", false);
+    await applySurveyProfile(h, urlTenant, (survey) => ({
+      ...survey,
+      prompt: "Tell us at https://example.org",
+    }));
+    const v11 = { acceptedTypes: ALL_TYPES, placementId: SURVEY_BLOCK };
+    await expectSigned204(
+      await post(
+        urlTenant,
+        renderBody(urlTenant, "_url", { ...v11, orderId: "gid://shopify/Order/96010" }),
+      ),
+    );
+    expect((await exposureState(urlTenant)).surveyImpressions).toBe(0);
+
+    const otherTenant = await h.provisionTenant("98603", false);
+    await applySurveyProfile(h, otherTenant, (survey) => {
+      const { otherLabel: _drop, ...rest } = survey;
+      return {
+        ...rest,
+        randomizeOptions: false,
+        options: [...(survey["options"] as ProfileRecord[]), { key: "other", label: "Elsewhere" }],
+      };
+    });
+    const orderId = "gid://shopify/Order/96011";
+    const res = await post(otherTenant, renderBody(otherTenant, "_other", { ...v11, orderId }));
+    expect(res.status).toBe(200);
+    const block = (await res.json()) as {
+      options: Array<{ key: string }>;
+      allowOther: boolean;
+      otherLabel: string;
+    };
+    expect(block.options.map((o) => o.key)).toEqual([
+      "instagram",
+      "facebook",
+      "tiktok",
+      "google_search",
+      "friend_family",
+      "podcast",
+    ]);
+    expect(block).toMatchObject({ allowOther: true, otherLabel: "Elsewhere" });
+    const submitted = await post(
+      otherTenant,
+      {
+        orgId: otherTenant,
+        clientId: CLIENT,
+        surveyKey: SURVEY_KEY,
+        orderId,
+        selectedOptionKey: "other",
+        otherText: "A local fair",
+      },
+      { path: "/v1/surveys/commerce-submit" },
+    );
+    expect(submitted.status).toBe(200);
+  });
+
+  it("backfills the order on the same cart's orderless exposure without a second impression or view", async () => {
+    const tenant = await h.provisionTenant("98604", false);
+    await applySurveyProfile(h, tenant);
+    const legacy = (orderId?: string) =>
+      renderBody(tenant, "_backfill", {
+        placementId: "convert_thankyou_upsell",
+        ...(orderId !== undefined ? { orderId } : {}),
+      });
+    const before = h.hostPort.events.length;
+
+    const orderless = await post(tenant, legacy());
+    expect(((await orderless.json()) as Record<string, unknown>)["type"]).toBe("upsell_offer");
+    expect(await exposureState(tenant)).toEqual({
+      exposures: [null],
+      rolledImpressions: 1,
+      surveyImpressions: 0,
+    });
+    expect(viewedSince(before)).toHaveLength(1);
+
+    const ordered = await post(tenant, legacy("gid://shopify/Order/96020"));
+    expect(ordered.status).toBe(200);
+    expect(await exposureState(tenant)).toEqual({
+      exposures: ["gid://shopify/Order/96020"],
+      rolledImpressions: 1,
+      surveyImpressions: 0,
+    });
+    expect(viewedSince(before)).toHaveLength(1);
+
+    // An established order is never overwritten by a later render of the same cart.
+    expect((await post(tenant, legacy("gid://shopify/Order/96021"))).status).toBe(200);
+    expect(await exposureState(tenant)).toEqual({
+      exposures: ["gid://shopify/Order/96020"],
+      rolledImpressions: 1,
+      surveyImpressions: 0,
+    });
+    expect(viewedSince(before)).toHaveLength(1);
+  });
+
+  it("accepts an upper-case body orgId equal to the lower-case header org", async () => {
+    const body = renderBody(pilot, "_upper", {
+      orgId: pilot.toUpperCase(),
+      placementId: "convert_thankyou_upsell",
+    });
+    const res = await post(pilot, body);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as Record<string, unknown>)["type"]).toBe("upsell_offer");
+    const otherOrg = await post(
+      pilot,
+      renderBody(pilot, "_upper", { orgId: "00000000-0000-4000-8000-0000000000AB" }),
+    );
+    expect(otherOrg.status).toBe(403);
+    expect(await otherOrg.json()).toEqual({ error: "tenant_mismatch" });
+    const malformed = await post(pilot, renderBody(pilot, "_upper", { orgId: "not-a-uuid" }));
+    expect(malformed.status).toBe(403);
+  });
+
+  it("keeps the replay slot of a request refused with 403 tenant_mismatch", async () => {
+    for (const mismatch of [
+      { clientId: "intruder_client" },
+      { tenantHeader: "00000000-0000-4000-8000-0000000000ac" },
+    ]) {
+      const body = renderBody(pilot, `_replay_${Object.keys(mismatch)[0]}`, {
+        placementId: "convert_thankyou_upsell",
+      });
+      const timestamp = freshTs();
+      const refused = await post(pilot, body, { timestamp, ...mismatch });
+      expect(refused.status).toBe(403);
+      expect(refused.headers.get("cache-control")).toBe("private, no-store");
+      expect(refused.headers.get(SIGNATURE_HEADER)).toBeNull();
+      expect(await refused.json()).toEqual({ error: "tenant_mismatch" });
+      // The same signed bytes, now with consistent headers, still hold their one claim.
+      expect((await post(pilot, body, { timestamp })).status).toBe(200);
+      const replay = await post(pilot, body, { timestamp });
+      expect(replay.status).toBe(401);
+      expect(replay.headers.get("cache-control")).toBe("private, no-store");
+      expect(await replay.json()).toEqual({ error: "replayed_request" });
+    }
+  });
+
+  it("answers early 401 and 413 unsigned and uncached", async () => {
+    const body = renderBody(pilot, "_early");
+    const stale = await post(pilot, body, { timestamp: String(Number(nowSeconds()) - 3_600) });
+    expect(stale.status).toBe(401);
+    expect(stale.headers.get("cache-control")).toBe("private, no-store");
+    expect(stale.headers.get(SIGNATURE_HEADER)).toBeNull();
+
+    const huge = await post(pilot, { ...body, padding: "x".repeat(300 * 1024) });
+    expect(huge.status).toBe(413);
+    expect(huge.headers.get("cache-control")).toBe("private, no-store");
+    expect(huge.headers.get(SIGNATURE_HEADER)).toBeNull();
+    expect(await huge.json()).toEqual({ error: "payload_too_large" });
   });
 });
