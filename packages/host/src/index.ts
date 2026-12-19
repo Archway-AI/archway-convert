@@ -26,6 +26,23 @@ export {
 } from "./host-port.ts";
 export { normalizeOrderId } from "./order-id.ts";
 export {
+  AUTOMATIC_APP_DISCOUNT_SEARCH,
+  CART_TRANSFORM_CONFIG_METAFIELD_KEY,
+  CONVERT_METAFIELD_NAMESPACE,
+  createShopifyFunctionAdminPort,
+  createShopifyFunctionsReconciler,
+  DEFAULT_CART_TRANSFORM_FUNCTION_HANDLE,
+  DEFAULT_DISCOUNT_FUNCTION_HANDLE,
+  DISCOUNT_CONFIG_METAFIELD_KEY,
+  MAX_DISCOUNT_PAGES,
+  ShopifyFunctionAdminError,
+  type ShopifyFunctionAdminFailure,
+  type ShopifyFunctionAdminPortDeps,
+  type ShopifyFunctionsReconcileInput,
+  type ShopifyFunctionsReconcileResult,
+  type ShopifyFunctionsReconcilerDeps,
+} from "./shopify-functions-admin.ts";
+export {
   createConvertWebhookBridge,
   createConvertOAuthHandler,
   createNoPiiPrivacyHandlers,
@@ -100,12 +117,18 @@ export {
 // The host-kit secret and webhook receiver wrappers, so callers configure this package without importing host-kit themselves.
 export {
   Secret,
+  createFetchRouter,
+  shopifyHost,
   isPrivacyTopic,
   isShopLifecycleTopic,
+  type FetchRouter,
+  type HostAdapter,
   type WebhookOutcome,
   type WebhookReceiver,
   type WebhookResponse,
 } from "@archwayai/host-kit";
+/** The Admin GraphQL version host-kit pins every Shopify call to; the runtime refuses any other configured version. */
+export { ADMIN_API_VERSION as SHOPIFY_ADMIN_API_VERSION } from "@archwayai/host-kit/hosts";
 export {
   createConvertWorker,
   startConvertWorker,

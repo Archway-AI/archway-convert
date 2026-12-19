@@ -1,0 +1,981 @@
+/// <reference types="node" />
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import checkoutEntry from "../src/checkout.ts";
+import orderStatusEntry from "../src/order-status.ts";
+import thankYouEntry from "../src/thank-you.ts";
+import {
+  createShopifySessionClient,
+  ISO_CURRENCY_DIGITS,
+  mountThankYou,
+  readShopifyRenderRequest,
+  renderBlocksToPolarisRoot,
+  runCheckoutExtension,
+  runOrderStatusExtension,
+  runThankYouExtension,
+  toMinorUnits,
+  TIMEOUT_MS,
+  type CheckoutBlock,
+  type CheckoutClient,
+  type RuntimeDocument,
+  type RuntimeElement,
+  type ShopifyCartLine,
+  type ShopifyCheckoutRuntimeApi,
+} from "../src/index.ts";
+
+const tenantId = "00000000-0000-4000-b000-000000000001";
+const apiBaseUrl = "https://api.example.com";
+const orderGid = "gid://shopify/Order/12";
+
+class FakeElement implements RuntimeElement {
+  readonly children: FakeElement[] = [];
+  readonly attributes = new Map<string, string>();
+  readonly listeners = new Map<string, ((event: unknown) => void)[]>();
+  textContent: string | null = null;
+  value?: unknown;
+  values?: unknown;
+  readonly tag: string;
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+  get firstChild(): FakeElement | null {
+    return this.children[0] ?? null;
+  }
+  set innerHTML(_value: string) {
+    throw new Error("innerHTML is forbidden");
+  }
+  setAttribute(name: string, value: string) {
+    this.attributes.set(name, value);
+  }
+  appendChild(child: RuntimeElement) {
+    this.children.push(child as FakeElement);
+    return child;
+  }
+  removeChild(child: never) {
+    this.children.splice(this.children.indexOf(child), 1);
+    return child;
+  }
+  addEventListener(type: string, listener: (event: unknown) => void) {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  }
+  click() {
+    for (const listener of this.listeners.get("click") ?? []) listener({ currentTarget: this });
+  }
+  all(tag: string): FakeElement[] {
+    return this.children.flatMap((c) => [...(c.tag === tag ? [c] : []), ...c.all(tag)]);
+  }
+  text(): string {
+    return [this.textContent ?? "", ...this.children.map((c) => c.text())].join(" ").trim();
+  }
+  button(label: string): FakeElement {
+    const found = this.all("s-button").find((b) => b.textContent === label);
+    if (!found) throw new Error("no button " + label);
+    return found;
+  }
+}
+
+function fakeDocument(): RuntimeDocument & { body: FakeElement } {
+  return { body: new FakeElement("body"), createElement: (tag) => new FakeElement(tag) };
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+function cartLine(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "gid://shopify/CartLine/2",
+    quantity: 1,
+    merchandise: {
+      id: "gid://shopify/ProductVariant/8",
+      product: { id: "gid://shopify/Product/4" },
+    },
+    cost: { totalAmount: { amount: "5.00", currencyCode: "USD" } },
+    ...overrides,
+  } as unknown as ShopifyCartLine;
+}
+
+function shopifyApi(overrides: Partial<ShopifyCheckoutRuntimeApi> = {}): ShopifyCheckoutRuntimeApi {
+  return {
+    settings: { value: { api_base_url: apiBaseUrl, tenant_id: tenantId, slot: "after_details" } },
+    lines: {
+      value: [
+        {
+          id: "gid://shopify/CartLine/1",
+          quantity: 2,
+          merchandise: {
+            id: "gid://shopify/ProductVariant/7",
+            product: { id: "gid://shopify/Product/3" },
+          },
+          cost: { totalAmount: { amount: "24.68", currencyCode: "USD" } },
+          attributes: [{ key: "Name", value: "Ada" }],
+        },
+      ],
+    },
+    cost: { subtotalAmount: { value: { amount: "24.68", currencyCode: "USD" } } },
+    localization: {
+      country: { value: { isoCode: "US" } },
+      currency: { value: { isoCode: "USD" } },
+    },
+    checkoutToken: { value: "checkout-token" },
+    orderConfirmation: { value: { order: { id: orderGid } } },
+    order: { value: { id: "gid://shopify/Order/99" } },
+    sessionToken: { get: vi.fn(async () => "header.payload.signature") },
+    applyCartLinesChange: vi.fn(async () => ({ type: "success" as const })),
+    ...overrides,
+  };
+}
+
+function serverFetch(
+  blocks: CheckoutBlock[],
+  submitAnswer: unknown = { status: "recorded", metafield: "written" },
+) {
+  const requests: {
+    path: string;
+    body: Record<string, unknown>;
+    headers: Headers;
+    init: RequestInit;
+  }[] = [];
+  const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    requests.push({
+      path,
+      body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+      headers: new Headers(init?.headers),
+      init: init!,
+    });
+    if (path === "/v1/checkout-blocks/render") {
+      return Response.json({
+        tenantId,
+        slot: "after_details",
+        contract: "CHECKOUTBLOCKS1",
+        failOpen: false,
+        blocks,
+      });
+    }
+    if (path === "/v1/surveys/submit") return Response.json(submitAnswer);
+    return Response.json({ status: "recorded" });
+  });
+  return { fetch, requests };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("createShopifySessionClient", () => {
+  it("sends a fresh session token on every call and no signature or provider secret", async () => {
+    let n = 0;
+    const getSessionToken = vi.fn(async () => `tok.en.${++n}`);
+    const { fetch, requests } = serverFetch([]);
+    const client = createShopifySessionClient({ apiBaseUrl, getSessionToken, fetch });
+    await client.trackEvent({
+      tenantId,
+      blockKey: "b",
+      cartToken: "c",
+      slot: "s",
+      surface: "checkout",
+      event: "accept",
+      variantId: "v",
+    });
+    await client.recordSurveyImpression({
+      tenantId,
+      surveyKey: "k",
+      orderId: "1",
+      surface: "thank_you",
+      slot: "s",
+    });
+    expect(getSessionToken).toHaveBeenCalledTimes(2);
+    expect(requests.map((r) => r.headers.get("authorization"))).toEqual([
+      "Bearer tok.en.1",
+      "Bearer tok.en.2",
+    ]);
+    for (const { headers, init } of requests) {
+      expect(headers.get("content-type")).toBe("application/json");
+      expect(headers.get("x-archway-tenant-id")).toBe(tenantId);
+      expect(headers.get("x-archway-signature")).toBeNull();
+      expect(init.redirect).toBe("error");
+      expect(init.credentials).toBe("omit");
+    }
+    expect(requests.map((r) => r.path)).toEqual([
+      "/v1/checkout-blocks/event",
+      "/v1/surveys/impression",
+    ]);
+  });
+
+  it("echoes the survey key and order on submit", async () => {
+    const { fetch } = serverFetch([], { status: "recorded", metafield: "written" });
+    const client = createShopifySessionClient({
+      apiBaseUrl,
+      getSessionToken: async () => "a.b.c",
+      fetch,
+    });
+    expect(
+      await client.submitSurvey({ tenantId, surveyKey: "k", orderId: "1", freeText: "x" }),
+    ).toEqual({ surveyKey: "k", orderId: "1", status: "recorded", metafield: "written" });
+  });
+
+  it.each(["http://api.example.com", "https://user:pw@api.example.com"])(
+    "refuses the origin %s before asking for a token",
+    async (base) => {
+      const getSessionToken = vi.fn(async () => "a.b.c");
+      const client = createShopifySessionClient({
+        apiBaseUrl: base,
+        getSessionToken,
+        fetch: vi.fn(),
+      });
+      await expect(
+        client.clarifySurvey({ tenantId, surveyKey: "k", orderId: "1", freeText: "x" }),
+      ).rejects.toThrow(/origin/);
+      expect(getSessionToken).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a token with header-breaking characters and a failed response", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("no", { status: 401 }));
+    const bad = createShopifySessionClient({
+      apiBaseUrl,
+      getSessionToken: async () => "a\r\nb",
+      fetch,
+    });
+    await expect(bad.renderBlock({} as never)).rejects.toThrow(/session token/);
+    expect(fetch).not.toHaveBeenCalled();
+    const good = createShopifySessionClient({
+      apiBaseUrl,
+      getSessionToken: async () => "a.b.c",
+      fetch,
+    });
+    await expect(good.renderBlock({ tenantId } as never)).rejects.toThrow(/failed/);
+  });
+
+  it("counts a slow session token against the 800 ms deadline", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const client = createShopifySessionClient({
+      apiBaseUrl,
+      getSessionToken: () => new Promise((r) => setTimeout(() => r("a.b.c"), TIMEOUT_MS + 50)),
+      fetch,
+    });
+    const pending = expect(client.renderBlock({ tenantId } as never)).rejects.toThrow(/deadline/);
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS + 100);
+    await pending;
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("toMinorUnits", () => {
+  it.each([
+    ["24.68", "USD", 2468],
+    [19.99, "USD", 1999],
+    [0.1 + 0.2, "USD", 30],
+    ["1500", "JPY", 1500],
+    [1500, "JPY", 1500],
+    ["1.234", "KWD", 1234],
+    ["0.005", "USD", 1],
+    ["7", "USD", 700],
+  ] as const)("converts %s %s to %s", (amount, currency, expected) => {
+    expect(toMinorUnits(amount, currency)).toBe(expected);
+  });
+
+  it.each([
+    ["-1", "USD"],
+    ["1e5", "USD"],
+    ["abc", "USD"],
+    [Number.NaN, "USD"],
+    ["1", "usd"],
+    [1e21, "USD"],
+  ] as const)("refuses %s %s", (amount, currency) => {
+    expect(toMinorUnits(amount, currency)).toBeUndefined();
+  });
+
+  it.each([
+    ["undefined", undefined],
+    ["null", null],
+    ["an object", { amount: "5.00" }],
+    ["an array", ["5.00"]],
+    ["a boolean", true],
+  ])("returns undefined without throwing for a %s amount", (_label, amount) => {
+    expect(() => toMinorUnits(amount, "USD")).not.toThrow();
+    expect(toMinorUnits(amount, "USD")).toBeUndefined();
+  });
+
+  it("returns undefined without throwing for a non-string currency", () => {
+    expect(toMinorUnits("5.00", undefined)).toBeUndefined();
+    expect(toMinorUnits("5.00", 840)).toBeUndefined();
+  });
+});
+
+describe("ISO 4217 Table A.1 minor units", () => {
+  const table = (path: string) => {
+    const source = readFileSync(new URL(path, import.meta.url), "utf8");
+    const codes = /CURRENCIES(?:: &str)? =\s*"([A-Z]+)"/.exec(source)![1]!;
+    const digits = /DIGITS(?:: &str)? =\s*"([0-9]+)"/.exec(source)![1]!;
+    expect(digits).toHaveLength(codes.length / 3);
+    return Array.from({ length: codes.length / 3 }, (_, i): [string, number] => [
+      codes.slice(i * 3, i * 3 + 3),
+      Number(digits[i]),
+    ]);
+  };
+
+  it("is the 165-code table shared with packages/config, post-purchase and the Rust kernel", () => {
+    const config = table("../../../packages/config/src/currency.ts");
+    expect(config).toHaveLength(165);
+    expect([...ISO_CURRENCY_DIGITS]).toEqual(config);
+    expect(table("../../../crates/convert-kernel/src/shopify_abi.rs")).toEqual(config);
+    expect(table("../../shopify-post-purchase/src/shopify-runtime.ts")).toEqual(config);
+    for (const [code, digits] of config) expect(toMinorUnits("1", code)).toBe(10 ** digits);
+  });
+
+  it.each([
+    ["HUF", 10000],
+    ["IQD", 100000],
+    ["JPY", 100],
+    ["USD", 10000],
+    ["KWD", 100000],
+  ] as const)("maps 100 %s to %s minor units in subtotal and line cost", (currencyCode, minor) => {
+    expect(toMinorUnits("100", currencyCode)).toBe(minor);
+    const result = readShopifyRenderRequest(
+      "checkout",
+      shopifyApi({
+        cost: { subtotalAmount: { value: { amount: "100", currencyCode } } },
+        lines: {
+          value: [
+            cartLine({ quantity: 1, cost: { totalAmount: { amount: "100", currencyCode } } }),
+          ],
+        },
+      }),
+    );
+    expect(result?.request.subtotalCents).toBe(minor);
+    expect(result?.request.cartLines?.[0]?.unitPriceCents).toBe(minor);
+  });
+
+  it("fails closed on a nonexistent currency code", () => {
+    expect(ISO_CURRENCY_DIGITS.has("ZZZ")).toBe(false);
+    expect(toMinorUnits("100", "ZZZ")).toBeUndefined();
+    expect(
+      readShopifyRenderRequest(
+        "checkout",
+        shopifyApi({
+          cost: { subtotalAmount: { value: { amount: "100", currencyCode: "ZZZ" } } },
+          lines: {
+            value: [cartLine({ cost: { totalAmount: { amount: "100", currencyCode: "ZZZ" } } })],
+          },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      readShopifyRenderRequest(
+        "checkout",
+        shopifyApi({
+          cost: { subtotalAmount: { value: { amount: "100", currencyCode: "USD" } } },
+          lines: {
+            value: [cartLine({ cost: { totalAmount: { amount: "100", currencyCode: "ZZZ" } } })],
+          },
+        }),
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("readShopifyRenderRequest", () => {
+  it("keeps a CartLine GID with a cart query suffix", () => {
+    const lineId = "gid://shopify/CartLine/0c5b7e6c-1d2e-4f3a-9b8c-7d6e5f4a3b2c?cart=abc123";
+    const request = readShopifyRenderRequest(
+      "checkout",
+      shopifyApi({
+        cost: { subtotalAmount: { value: { amount: "5.00", currencyCode: "USD" } } },
+        lines: { value: [cartLine({ id: lineId })] },
+      }),
+    );
+    expect(request?.request.cartLines?.map((l) => l.lineId)).toEqual([lineId]);
+  });
+
+  it("maps the checkout runtime into a render request", () => {
+    expect(readShopifyRenderRequest("checkout", shopifyApi())).toEqual({
+      apiBaseUrl,
+      request: {
+        tenantId,
+        slot: "after_details",
+        cartToken: "checkout-token",
+        cartLines: [
+          {
+            lineId: "gid://shopify/CartLine/1",
+            productId: "gid://shopify/Product/3",
+            variantId: "gid://shopify/ProductVariant/7",
+            quantity: 2,
+            unitPriceCents: 1234,
+            attributes: [{ key: "Name", value: "Ada" }],
+          },
+        ],
+        subtotalCents: 2468,
+        countryCode: "US",
+        currencyCode: "USD",
+      },
+    });
+  });
+
+  it("reads `.current` subscribables and plain values, and JPY/KWD minor units", () => {
+    const jpy = readShopifyRenderRequest(
+      "checkout",
+      shopifyApi({
+        settings: {
+          current: { api_base_url: apiBaseUrl + "/ignored", tenant_id: tenantId, slot: "s" },
+        },
+        cost: { subtotalAmount: { current: { amount: 3000, currencyCode: "JPY" } } },
+        lines: {
+          current: [cartLine({ cost: { totalAmount: { amount: 3000, currencyCode: "JPY" } } })],
+        },
+        checkoutToken: "plain-token",
+      }),
+    );
+    expect(jpy?.apiBaseUrl).toBe(apiBaseUrl);
+    expect(jpy?.request).toMatchObject({
+      subtotalCents: 3000,
+      currencyCode: "JPY",
+      cartToken: "plain-token",
+    });
+    const kwd = readShopifyRenderRequest(
+      "checkout",
+      shopifyApi({
+        cost: { subtotalAmount: { value: { amount: "12.345", currencyCode: "KWD" } } },
+        lines: {
+          value: [cartLine({ cost: { totalAmount: { amount: "12.345", currencyCode: "KWD" } } })],
+        },
+      }),
+    );
+    expect(kwd?.request.subtotalCents).toBe(12345);
+  });
+
+  it("accepts an empty line list only for a zero-value cart", () => {
+    const empty = readShopifyRenderRequest(
+      "checkout",
+      shopifyApi({
+        lines: { value: [] },
+        cost: { subtotalAmount: { value: { amount: "0.00", currencyCode: "USD" } } },
+      }),
+    );
+    expect(empty?.request).toMatchObject({ cartLines: [], subtotalCents: 0 });
+    for (const surface of ["checkout", "thank_you", "order_status"] as const) {
+      expect(readShopifyRenderRequest(surface, shopifyApi({ lines: { value: [] } }))).toBeNull();
+    }
+  });
+
+  it.each([
+    ["missing lines", undefined],
+    ["null lines", { value: null }],
+    ["non-array lines", { value: { 0: cartLine() } }],
+    ["a null line among valid ones", { value: [cartLine(), null] }],
+    ["a line without an id", { value: [cartLine(), cartLine({ id: undefined })] }],
+    ["a line with an empty id", { value: [cartLine(), cartLine({ id: "" })] }],
+    [
+      "a line without a product",
+      { value: [cartLine(), cartLine({ merchandise: { id: "gid://shopify/ProductVariant/8" } })] },
+    ],
+    ["a line without a variant", { value: [cartLine(), cartLine({ merchandise: undefined })] }],
+    ["a zero quantity line", { value: [cartLine(), cartLine({ quantity: 0 })] }],
+    ["a fractional quantity line", { value: [cartLine(), cartLine({ quantity: 1.5 })] }],
+    ["a line without a cost", { value: [cartLine(), cartLine({ cost: undefined })] }],
+    [
+      "a line with an unparseable amount",
+      {
+        value: [
+          cartLine(),
+          cartLine({ cost: { totalAmount: { amount: "1e3", currencyCode: "USD" } } }),
+        ],
+      },
+    ],
+    [
+      "a line in another currency",
+      {
+        value: [
+          cartLine(),
+          cartLine({ cost: { totalAmount: { amount: "5.00", currencyCode: "EUR" } } }),
+        ],
+      },
+    ],
+    ["a whitespace-only line id", { value: [cartLine(), cartLine({ id: "   " })] }],
+    ["a non-string line id", { value: [cartLine(), cartLine({ id: 2 })] }],
+    [
+      "a bare CartLine GID prefix",
+      { value: [cartLine(), cartLine({ id: "gid://shopify/CartLine/" })] },
+    ],
+    [
+      "a line id of another resource type",
+      { value: [cartLine(), cartLine({ id: "gid://shopify/Order/2" })] },
+    ],
+    [
+      "an empty variant id",
+      {
+        value: [
+          cartLine(),
+          cartLine({ merchandise: { id: "", product: { id: "gid://shopify/Product/4" } } }),
+        ],
+      },
+    ],
+    [
+      "a whitespace-only variant id",
+      {
+        value: [
+          cartLine(),
+          cartLine({ merchandise: { id: " \t", product: { id: "gid://shopify/Product/4" } } }),
+        ],
+      },
+    ],
+    [
+      "a bare ProductVariant GID prefix",
+      {
+        value: [
+          cartLine(),
+          cartLine({
+            merchandise: {
+              id: "gid://shopify/ProductVariant/",
+              product: { id: "gid://shopify/Product/4" },
+            },
+          }),
+        ],
+      },
+    ],
+    [
+      "an empty product id",
+      {
+        value: [
+          cartLine(),
+          cartLine({ merchandise: { id: "gid://shopify/ProductVariant/8", product: { id: "" } } }),
+        ],
+      },
+    ],
+    [
+      "a whitespace-only product id",
+      {
+        value: [
+          cartLine(),
+          cartLine({
+            merchandise: { id: "gid://shopify/ProductVariant/8", product: { id: "  " } },
+          }),
+        ],
+      },
+    ],
+    [
+      "a bare Product GID prefix",
+      {
+        value: [
+          cartLine(),
+          cartLine({
+            merchandise: {
+              id: "gid://shopify/ProductVariant/8",
+              product: { id: "gid://shopify/Product/" },
+            },
+          }),
+        ],
+      },
+    ],
+    [
+      "a GID with an empty segment",
+      {
+        value: [
+          cartLine(),
+          cartLine({
+            merchandise: {
+              id: "gid://shopify//8",
+              product: { id: "gid://shopify/Product/4" },
+            },
+          }),
+        ],
+      },
+    ],
+    [
+      "a missing amount",
+      { value: [cartLine(), cartLine({ cost: { totalAmount: { currencyCode: "USD" } } })] },
+    ],
+    [
+      "a null amount",
+      {
+        value: [
+          cartLine(),
+          cartLine({ cost: { totalAmount: { amount: null, currencyCode: "USD" } } }),
+        ],
+      },
+    ],
+    [
+      "an object amount",
+      {
+        value: [
+          cartLine(),
+          cartLine({ cost: { totalAmount: { amount: { value: "5" }, currencyCode: "USD" } } }),
+        ],
+      },
+    ],
+    ["a non-object money", { value: [cartLine(), cartLine({ cost: { totalAmount: "5.00" } })] }],
+  ] as const)("fails closed on every surface with %s", (_label, lines) => {
+    for (const surface of ["checkout", "thank_you", "order_status"] as const) {
+      expect(
+        readShopifyRenderRequest(
+          surface,
+          shopifyApi({ lines } as unknown as Partial<ShopifyCheckoutRuntimeApi>),
+        ),
+      ).toBeNull();
+    }
+  });
+
+  it("takes the order from orderConfirmation on thank-you and from order on order status", () => {
+    expect(readShopifyRenderRequest("thank_you", shopifyApi())?.request.orderId).toBe(orderGid);
+    const status = readShopifyRenderRequest(
+      "order_status",
+      shopifyApi({ checkoutToken: undefined }),
+    );
+    expect(status?.request).toMatchObject({
+      orderId: "gid://shopify/Order/99",
+      cartToken: "gid://shopify/Order/99",
+    });
+    expect(readShopifyRenderRequest("checkout", shopifyApi())?.request.orderId).toBeUndefined();
+  });
+
+  it.each([
+    ["no settings", { settings: undefined }],
+    [
+      "a blank tenant",
+      { settings: { value: { api_base_url: apiBaseUrl, tenant_id: " ", slot: "s" } } },
+    ],
+    ["no slot", { settings: { value: { api_base_url: apiBaseUrl, tenant_id: tenantId } } }],
+    [
+      "an http API",
+      {
+        settings: {
+          value: { api_base_url: "http://api.example.com", tenant_id: tenantId, slot: "s" },
+        },
+      },
+    ],
+    [
+      "an API with userinfo",
+      {
+        settings: {
+          value: { api_base_url: "https://u:p@api.example.com", tenant_id: tenantId, slot: "s" },
+        },
+      },
+    ],
+    [
+      "an unparsable API",
+      { settings: { value: { api_base_url: "not a url", tenant_id: tenantId, slot: "s" } } },
+    ],
+    ["no subtotal", { cost: {} }],
+    ["no country", { localization: { currency: { value: { isoCode: "USD" } } } }],
+    ["no checkout token", { checkoutToken: { value: undefined } }],
+    [
+      "a bad amount",
+      { cost: { subtotalAmount: { value: { amount: "1e3", currencyCode: "USD" } } } },
+    ],
+    ["a missing subtotal amount", { cost: { subtotalAmount: { value: { currencyCode: "USD" } } } }],
+    [
+      "a null subtotal amount",
+      { cost: { subtotalAmount: { value: { amount: null, currencyCode: "USD" } } } },
+    ],
+    [
+      "an object subtotal amount",
+      { cost: { subtotalAmount: { value: { amount: {}, currencyCode: "USD" } } } },
+    ],
+  ] as const)("fails closed with %s", (_label, overrides) => {
+    expect(
+      readShopifyRenderRequest(
+        "checkout",
+        shopifyApi(overrides as Partial<ShopifyCheckoutRuntimeApi>),
+      ),
+    ).toBeNull();
+  });
+
+  it("fails closed on thank-you without an order", () => {
+    expect(
+      readShopifyRenderRequest(
+        "thank_you",
+        shopifyApi({ orderConfirmation: { value: undefined } }),
+      ),
+    ).toBeNull();
+  });
+});
+
+const callout: CheckoutBlock = {
+  type: "callout_banner",
+  blockKey: "trust",
+  title: "Shipping",
+  body: "Free delivery",
+  tone: "neutral",
+};
+const upsell: CheckoutBlock = {
+  type: "upsell_offer",
+  blockKey: "addon",
+  heading: "Add a bag?",
+  ctaLabel: "Add",
+  offers: [
+    {
+      variantId: "gid://shopify/ProductVariant/50",
+      title: "Bag <b>",
+      priceCents: 1500,
+      currencyCode: "JPY",
+      badge: "New",
+      customAttributes: [{ key: "size", value: "small" }],
+    },
+  ],
+};
+const survey = (
+  extra: Partial<Extract<CheckoutBlock, { type: "survey_card" }>> = {},
+): CheckoutBlock => ({
+  type: "survey_card",
+  blockKey: "question",
+  surveyKey: "source",
+  prompt: "How did you find us?",
+  options: [
+    { key: "social", label: "Social" },
+    { key: "friend", label: "Friend" },
+  ],
+  allowOther: false,
+  ...extra,
+});
+
+async function mounted(blocks: CheckoutBlock[], submitAnswer?: unknown) {
+  const { fetch, requests } = serverFetch(blocks, submitAnswer);
+  const api = shopifyApi();
+  const doc = fakeDocument();
+  const controller = await runThankYouExtension({ shopify: api, document: doc, fetch });
+  if (!controller) throw new Error("not mounted");
+  return { doc, root: doc.body, api, controller, requests };
+}
+
+describe("renderBlocksToPolarisRoot", () => {
+  it("renders banners and offers with Polaris components and text-only content", async () => {
+    const { root } = await mounted([callout, upsell]);
+    const [stack] = root.children;
+    expect(stack?.tag).toBe("s-stack");
+    const banner = root.all("s-banner")[0]!;
+    expect(Object.fromEntries(banner.attributes)).toEqual({ heading: "Shipping", tone: "auto" });
+    expect(banner.text()).toContain("Free delivery");
+    expect(root.all("s-divider")).toHaveLength(1);
+    expect(root.all("s-heading")[0]!.textContent).toBe("Add a bag?");
+    // Markup in data stays text.
+    expect(root.all("s-text").some((t) => t.textContent === "Bag <b>")).toBe(true);
+    expect(root.text()).toMatch(/1,500/);
+    expect(root.text()).toContain("New");
+  });
+
+  it("shows no price for an offer in a nonexistent currency", async () => {
+    const offer = (upsell as Extract<CheckoutBlock, { type: "upsell_offer" }>).offers[0]!;
+    const { root } = await mounted([
+      { ...upsell, offers: [{ ...offer, priceCents: 1500, currencyCode: "ZZZ" }] },
+    ] as CheckoutBlock[]);
+    expect(root.text()).not.toMatch(/1,?500|ZZZ/);
+    expect(root.all("s-text").every((t) => t.textContent !== "")).toBe(true);
+  });
+
+  it("accepts an offer through applyCartLinesChange and re-renders", async () => {
+    const { root, api, requests } = await mounted([upsell]);
+    root.button("Add").click();
+    expect(root.text()).toBe("…");
+    await flush();
+    await flush();
+    expect(api.applyCartLinesChange).toHaveBeenCalledWith({
+      type: "addCartLine",
+      merchandiseId: "gid://shopify/ProductVariant/50",
+      quantity: 1,
+      attributes: [{ key: "size", value: "small" }],
+    });
+    expect(root.children).toHaveLength(0);
+    expect(requests.some((r) => r.path === "/v1/checkout-blocks/event")).toBe(true);
+  });
+
+  it("dismisses a banner and declines an offer", async () => {
+    const { root } = await mounted([callout, upsell]);
+    root.button("Dismiss").click();
+    expect(root.all("s-banner")).toHaveLength(0);
+    root.button("No thanks").click();
+    expect(root.children).toHaveLength(0);
+  });
+
+  it("submits a single choice with other text, then clarifies and shows the incentive", async () => {
+    const followUp = {
+      parentOptionKey: "social",
+      prompt: "Which network?",
+      options: [{ key: "video", label: "Video" }],
+      allowFreeText: true,
+    };
+    const { root, requests } = await mounted(
+      [survey({ allowOther: true, otherLabel: "Something else" })],
+      {
+        status: "recorded",
+        metafield: "written",
+        followUp,
+        incentive: { couponCode: "THANKS10", label: "10% off next time" },
+      },
+    );
+    const list = root.all("s-choice-list")[0]!;
+    expect(list.all("s-choice").map((c) => c.attributes.get("value"))).toEqual([
+      "social",
+      "friend",
+    ]);
+    // Nothing selected: submit does nothing.
+    root.button("Submit").click();
+    expect(requests.filter((r) => r.path === "/v1/surveys/submit")).toHaveLength(0);
+    list.values = ["social"];
+    root.all("s-text-field")[0]!.value = " via a reel ";
+    root.button("Submit").click();
+    await flush();
+    await flush();
+    expect(requests.find((r) => r.path === "/v1/surveys/submit")?.body).toMatchObject({
+      selectedOptionKey: "social",
+      otherText: "via a reel",
+      orderId: orderGid,
+    });
+    expect(root.all("s-heading")[0]!.textContent).toBe("Which network?");
+    root.all("s-choice-list")[0]!.values = ["video"];
+    root.all("s-text-field")[0]!.value = "shorts";
+    root.button("Submit").click();
+    await flush();
+    await flush();
+    expect(requests.find((r) => r.path === "/v1/surveys/clarify")?.body).toMatchObject({
+      selectedOptionKey: "video",
+      freeText: "shorts",
+    });
+    const banner = root.all("s-banner")[0]!;
+    expect(banner.attributes.get("tone")).toBe("success");
+    expect(banner.text()).toContain("THANKS10");
+  });
+
+  it.each([
+    [
+      "multi_response",
+      { questionType: "multi_response", maxSelections: 1 },
+      (root: FakeElement): void => {
+        root.all("s-choice-list")[0]!.values = ["friend", "social"];
+      },
+      { selectedOptionKeys: ["friend"] },
+    ],
+    [
+      "nps",
+      { questionType: "nps" },
+      (root: FakeElement): void => {
+        root.all("s-choice-list")[0]!.value = "9";
+      },
+      { npsScore: 9 },
+    ],
+    [
+      "open_ended",
+      { questionType: "open_ended" },
+      (root: FakeElement): void => {
+        root.all("s-text-field")[0]!.value = "A friend";
+      },
+      { freeText: "A friend" },
+    ],
+    [
+      "date",
+      { questionType: "date" },
+      (root: FakeElement): void => {
+        root.all("s-text-field")[0]!.value = "2026-12-01";
+      },
+      { dateAnswer: "2026-12-01" },
+    ],
+  ] as const)("submits a %s answer", async (_label, extra, answer, expected) => {
+    const { root, requests } = await mounted([survey(extra as never)]);
+    if (_label === "nps") expect(root.all("s-choice")).toHaveLength(11);
+    answer(root);
+    root.button("Submit").click();
+    await flush();
+    await flush();
+    expect(requests.find((r) => r.path === "/v1/surveys/submit")?.body).toMatchObject(expected);
+  });
+
+  it("clears the previous render and never touches innerHTML", async () => {
+    const doc = fakeDocument();
+    const client = {
+      renderBlock: async () => ({
+        contract: "CHECKOUTBLOCKS1",
+        tenantId,
+        slot: "s",
+        failOpen: false,
+        blocks: [callout],
+      }),
+    } as unknown as CheckoutClient;
+    const controller = await mountThankYou({
+      client,
+      request: {
+        tenantId,
+        slot: "s",
+        cartToken: "c",
+        cartLines: [],
+        subtotalCents: 0,
+        countryCode: "US",
+        currencyCode: "USD",
+      },
+    });
+    renderBlocksToPolarisRoot(doc, doc.body, controller);
+    renderBlocksToPolarisRoot(doc, doc.body, controller);
+    expect(doc.body.children).toHaveLength(1);
+    const source = readFileSync(resolve(import.meta.dirname, "../src/shopify-runtime.ts"), "utf8");
+    expect(source).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|eval\(/);
+    expect(source).not.toMatch(/from "node:|X-Archway-Signature/);
+  });
+});
+
+describe("runShopifyCheckoutExtension", () => {
+  it("wires the three entry modules to the runtime", async () => {
+    expect(checkoutEntry).toBe(runCheckoutExtension);
+    expect(thankYouEntry).toBe(runThankYouExtension);
+    expect(orderStatusEntry).toBe(runOrderStatusExtension);
+  });
+
+  it.each([
+    ["checkout", runCheckoutExtension, undefined],
+    ["thank_you", runThankYouExtension, orderGid],
+    ["order_status", runOrderStatusExtension, "gid://shopify/Order/99"],
+  ] as const)("renders %s through a session-token request", async (_surface, run, orderId) => {
+    const { fetch, requests } = serverFetch([callout]);
+    const doc = fakeDocument();
+    const api = shopifyApi();
+    await run({ shopify: api, document: doc, fetch });
+    expect(requests[0]!.headers.get("authorization")).toBe("Bearer header.payload.signature");
+    expect(requests[0]!.body["orderId"]).toBe(orderId);
+    expect(doc.body.all("s-banner")).toHaveLength(1);
+  });
+
+  it("falls back to the global shopify and document objects", async () => {
+    const { fetch } = serverFetch([callout]);
+    const doc = fakeDocument();
+    vi.stubGlobal("shopify", shopifyApi());
+    vi.stubGlobal("document", doc);
+    try {
+      await runCheckoutExtension({ fetch });
+      expect(doc.body.all("s-banner")).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders nothing when settings, the session token or the API fail", async () => {
+    const stale = fakeDocument();
+    stale.body.appendChild(new FakeElement("s-text"));
+    expect(
+      await runCheckoutExtension({
+        shopify: shopifyApi({ settings: { value: {} } }),
+        document: stale,
+      }),
+    ).toBeUndefined();
+    expect(stale.body.children).toHaveLength(0);
+
+    const failing = fakeDocument();
+    const broken = shopifyApi({
+      sessionToken: { get: async () => Promise.reject(new Error("no token")) },
+    });
+    const controller = await runCheckoutExtension({
+      shopify: broken,
+      document: failing,
+      fetch: vi.fn(),
+    });
+    expect(controller?.view).toEqual({ kind: "empty" });
+    expect(failing.body.children).toHaveLength(0);
+
+    const down = fakeDocument();
+    await runCheckoutExtension({
+      shopify: shopifyApi(),
+      document: down,
+      fetch: vi.fn(async () => new Response("", { status: 500 })),
+    });
+    expect(down.body.children).toHaveLength(0);
+    expect(await runCheckoutExtension({ shopify: undefined, document: undefined })).toBeUndefined();
+  });
+});

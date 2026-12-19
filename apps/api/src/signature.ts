@@ -270,7 +270,13 @@ function claimReplay(
 }
 
 export interface SignedEnv {
-  Variables: { rawBody: string };
+  /** `parsedBody` is set only by middleware that already parsed `rawBody` for its own identity checks. */
+  Variables: {
+    rawBody: string;
+    parsedBody?: JsonBody;
+    /** The verified Shopify post-purchase input token a bearer caller authenticated with; unset on the HMAC path. */
+    shopifyPostPurchaseToken?: string | undefined;
+  };
 }
 
 export interface CommerceTenantLookup {

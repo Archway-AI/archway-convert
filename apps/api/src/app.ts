@@ -42,6 +42,13 @@ import { promosRoutes } from "./routes/promos.ts";
 import { commerceSurveyRoutes, surveyRoutes } from "./routes/surveys.ts";
 import { webhooksRoutes, type WebhooksConfig } from "./routes/webhooks.ts";
 import {
+  SHOPIFY_CHECKOUT_EXTENSION_PATHS,
+  SHOPIFY_POST_PURCHASE_EXTENSION_PATHS,
+  shopifyCheckoutOrSignedRequests,
+  shopifyExtensionCors,
+  shopifyPostPurchaseOrSignedRequests,
+} from "./shopify-session-auth.ts";
+import {
   commerceSignedRequests,
   createReplayGuard,
   isStrongSecret,
@@ -161,9 +168,7 @@ function storefrontNoStore(path: string): Record<string, string> | undefined {
   ) {
     return { ...ADMIN_ERROR_SECURITY_HEADERS };
   }
-  return /^\/v1\/(?:(?:offers|promos|checkout-blocks\/commerce-render)(?:\/|$)|surveys\/commerce-(?:submit|clarify)$)/.test(
-    path,
-  )
+  return /^\/v1\/(?:offers|promos|checkout-blocks|surveys|post-purchase)(?:\/|$)/.test(path)
     ? { "cache-control": NO_STORE_CACHE_CONTROL }
     : undefined;
 }
@@ -260,6 +265,25 @@ export function createApp(deps: ApiDeps): Hono {
       deps.onTelemetryLog ? { onLog: deps.onTelemetryLog } : {},
     ),
   );
+  const shopify =
+    deps.shopifyApiKey && deps.shopifyAppSecret
+      ? { apiKey: deps.shopifyApiKey, appSecret: deps.shopifyAppSecret }
+      : undefined;
+  // Outermost on extension routes, so every response (rate limits and auth errors included) carries the CORS answer.
+  if (shopify) {
+    const cors = shopifyExtensionCors();
+    for (const path of [
+      ...SHOPIFY_CHECKOUT_EXTENSION_PATHS,
+      ...SHOPIFY_POST_PURCHASE_EXTENSION_PATHS,
+    ]) {
+      app.use(path, cors);
+    }
+  }
+  // Extension and survey routes are per-buyer: mark every response private before any rate limit, size limit or
+  // auth middleware can answer early (400/401/403/413/429), and onError/notFound use storefrontNoStore as well.
+  for (const path of ["/v1/checkout-blocks/*", "/v1/surveys/*", "/v1/post-purchase/*"]) {
+    app.use(path, noStore);
+  }
   for (const path of ["/v1/offers/*", "/v1/promos/*"]) {
     app.use(path, async (c, next) => {
       c.header("cache-control", NO_STORE_CACHE_CONTROL);
@@ -277,6 +301,19 @@ export function createApp(deps: ApiDeps): Hono {
     toleranceSeconds: deps.timestampToleranceSeconds,
     dedupeReplays: deps.dedupeReplays,
     replayGuard,
+    now: deps.now,
+  });
+
+  const checkoutAuth = shopifyCheckoutOrSignedRequests({
+    signed,
+    pool: deps.pool,
+    shopify,
+    now: deps.now,
+  });
+  const postPurchaseAuth = shopifyPostPurchaseOrSignedRequests({
+    signed,
+    pool: deps.pool,
+    shopify,
     now: deps.now,
   });
 
@@ -368,10 +405,10 @@ export function createApp(deps: ApiDeps): Hono {
 
   app.route("/", hostLifecycleRoutes(deps, activeTenants, snapshotCache));
   // In Hono `/commerce-render/*` also matches `/commerce-render`; one registration keeps one replay claim.
-  app.use("/v1/checkout-blocks/commerce-render/*", noStore, limit, commerceSigned);
+  app.use("/v1/checkout-blocks/commerce-render/*", limit, commerceSigned);
   app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(cachedDeps));
-  app.use("/v1/checkout-blocks/render", limit, signed);
-  app.use("/v1/checkout-blocks/event", limit, signed);
+  app.use("/v1/checkout-blocks/render", limit, checkoutAuth);
+  app.use("/v1/checkout-blocks/event", limit, checkoutAuth);
   app.route("/v1/checkout-blocks", checkoutBlocksRoutes(cachedDeps));
   app.use("/v1/offers", limit);
   app.route("/v1/offers", offersRoutes(limitedCachedDeps));
@@ -379,7 +416,7 @@ export function createApp(deps: ApiDeps): Hono {
   app.use("/v1/promos/impression", limit);
   app.route("/v1/promos", promosRoutes(limitedCachedDeps));
   app.route("/v1/promos", promoLeadsRoutes(routeDeps));
-  app.use("/v1/post-purchase/*", limit, signed);
+  app.use("/v1/post-purchase/*", limit, postPurchaseAuth);
   app.route("/v1/post-purchase", postPurchaseRoutes(deps));
   app.use("/v1/analytics/*", adminSession(deps.resolveAdminSession), limit);
   app.use("/v1/experiments/*", adminSession(deps.resolveAdminSession), limit);
@@ -388,10 +425,10 @@ export function createApp(deps: ApiDeps): Hono {
   app.route("/v1", analyticsRoutes(deps.pool));
   // The IP pre-auth bucket above covers every survey POST; each path then picks its signature scheme.
   for (const path of ["/v1/surveys/impression", "/v1/surveys/submit", "/v1/surveys/clarify"]) {
-    app.post(path, limit, signed);
+    app.post(path, limit, checkoutAuth);
   }
   for (const path of ["/v1/surveys/commerce-submit", "/v1/surveys/commerce-clarify"]) {
-    app.post(path, noStore, limit, commerceSigned);
+    app.post(path, limit, commerceSigned);
   }
   app.route("/v1/surveys", surveyRoutes(routeDeps));
   app.route("/v1/surveys", commerceSurveyRoutes(routeDeps));

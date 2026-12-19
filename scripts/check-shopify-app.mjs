@@ -113,12 +113,12 @@ const contracts = {
       {
         target: "Checkout::PostPurchase::ShouldRender",
         module: "./src/index.ts",
-        export: "handleShouldRender",
+        export: "shouldRenderHandler",
       },
       {
         target: "Checkout::PostPurchase::Render",
         module: "./src/index.ts",
-        export: "createPostPurchaseController",
+        export: "renderHandler",
       },
     ],
   ),
@@ -127,6 +127,23 @@ const contracts = {
 function requireThat(ok, message) {
   if (!ok) throw new Error(message);
 }
+
+const stripComments = (source) => source.replace(/\/\*[\s\S]*?\*\//g, "");
+
+/** A top-level `export const NAME =` or `export (async) function NAME(`. */
+function exportsSymbol(source, symbol) {
+  return new RegExp(
+    "^export (?:const " + symbol + " =|(?:async )?function " + symbol + "[<(])",
+    "m",
+  ).test(stripComments(source));
+}
+
+/** Each checkout UI module's default export and the controller mount it builds on. */
+const CHECKOUT_ENTRIES = {
+  "./src/checkout.ts": ["runCheckoutExtension", "mountCheckout"],
+  "./src/thank-you.ts": ["runThankYouExtension", "mountThankYou"],
+  "./src/order-status.ts": ["runOrderStatusExtension", "mountOrderStatus"],
+};
 
 function manifest(source, contract) {
   requireThat(!FORBIDDEN_CLIENT_BRAND_RE.test(source), "forbidden client brand");
@@ -191,10 +208,13 @@ function manifest(source, contract) {
       const actual = tables[table][i];
       const label = table ? table + "[" + i + "]." : "";
       for (const [key, value] of Object.entries(expected)) {
-        requireThat(
-          isDeepStrictEqual(actual[key], value),
-          label + key + " expected " + JSON.stringify(value),
-        );
+        // A function is a predicate (dev configs); it never echoes the value it rejects.
+        if (typeof value === "function") requireThat(value(actual[key]), label + key + " invalid");
+        else
+          requireThat(
+            isDeepStrictEqual(actual[key], value),
+            label + key + " expected " + JSON.stringify(value),
+          );
       }
       requireThat(
         Object.keys(actual).length === Object.keys(expected).length,
@@ -306,23 +326,16 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
             "missing export " + symbol,
           );
         } else {
-          const stripped = source.replace(/\/\*[\s\S]*?\*\//g, "");
-          const binding = /^export \{ (\w+) as default \} from "\.\/controller\.ts";$/m.exec(
-            stripped,
+          const binding = /^export \{ (\w+) as default \} from "\.\/shopify-runtime\.ts";$/m.exec(
+            stripComments(source),
           );
-          const expected = {
-            "./src/checkout.ts": "mountCheckout",
-            "./src/thank-you.ts": "mountThankYou",
-            "./src/order-status.ts": "mountOrderStatus",
-          }[target.module];
-          requireThat(binding?.[1] === expected, "expected default export " + expected);
-          check(base + "src/controller.ts", (controller) =>
-            requireThat(
-              new RegExp("^export const " + expected + " =", "m").test(
-                controller.replace(/\/\*[\s\S]*?\*\//g, ""),
-              ),
-              "missing export " + binding[1],
-            ),
+          const [runtime, controller] = CHECKOUT_ENTRIES[target.module];
+          requireThat(binding?.[1] === runtime, "expected default export " + runtime);
+          check(base + "src/shopify-runtime.ts", (text) =>
+            requireThat(exportsSymbol(text, runtime), "missing export " + runtime),
+          );
+          check(base + "src/controller.ts", (text) =>
+            requireThat(exportsSymbol(text, controller), "missing export " + controller),
           );
         }
       });
@@ -342,6 +355,152 @@ export function verify(read = (path) => readFileSync(resolve(root, path), "utf8"
     }
   }
   return errors;
+}
+
+const SCOPES = app.access_scopes[0].scopes.split(",");
+
+/** Source modules whose runtime bindings must exist before a Plus development store run. */
+const READINESS_EXPORTS = {
+  "extensions/shopify-checkout-ui/src/shopify-runtime.ts": [
+    "runCheckoutExtension",
+    "runThankYouExtension",
+    "runOrderStatusExtension",
+    "createShopifySessionClient",
+  ],
+  "extensions/shopify-post-purchase/src/shopify-runtime.ts": [
+    "registerPostPurchaseExtension",
+    "createPostPurchaseHandlers",
+    "createShopifyPostPurchaseClient",
+    "mapShopifyPostPurchaseInput",
+    "parseOutstandingCharge",
+  ],
+  "extensions/shopify-post-purchase/src/index.ts": [
+    "shouldRenderHandler",
+    "renderHandler",
+    "bootPostPurchaseWorker",
+    "resolvePostPurchaseRuntimeConfig",
+  ],
+  "packages/host/src/shopify-functions-admin.ts": [
+    "createShopifyFunctionAdminPort",
+    "createShopifyFunctionsReconciler",
+  ],
+  "apps/api/src/shopify-session-auth.ts": ["verifyShopifyCheckoutSessionToken"],
+  "apps/api/src/runtime/shopify.ts": ["createShopifyRuntimeAdapters"],
+};
+
+const sameList = (actual, expected) =>
+  actual.length === expected.length && actual.every((scope, i) => scope === expected[i]);
+
+/** `verify()` plus the runtime bindings and one scope list across the app TOML, the runtime env and the docs. */
+export function checkReadiness(read = (path) => readFileSync(resolve(root, path), "utf8")) {
+  const errors = verify(read);
+  function check(path, validate) {
+    try {
+      validate(read(path));
+    } catch (error) {
+      errors.push(path + ": " + error.message);
+    }
+  }
+  for (const [path, symbols] of Object.entries(READINESS_EXPORTS)) {
+    check(path, (source) => {
+      for (const symbol of symbols)
+        requireThat(exportsSymbol(source, symbol), "missing export " + symbol);
+    });
+  }
+  // Shopify CLI discovers the post-purchase worker at `src/index.{js,jsx,ts,tsx}`. That module must register both
+  // targets when Shopify loads it, and stay runtime-pure.
+  check("extensions/shopify-post-purchase/src/index.ts", (source) => {
+    const code = stripComments(source);
+    requireThat(
+      /^bootPostPurchaseWorker\(\);$/m.test(code),
+      "missing top-level bootPostPurchaseWorker()",
+    );
+    requireThat(
+      /registerPostPurchaseExtension\(/.test(code),
+      "bootPostPurchaseWorker must call registerPostPurchaseExtension",
+    );
+    const imports = [...code.matchAll(/^(?:import|export)[^;]*?from "([^"]+)";$/gms)].map(
+      (m) => m[1],
+    );
+    requireThat(imports.length > 0, "missing runtime import");
+    for (const specifier of imports) {
+      requireThat(
+        specifier.startsWith("./"),
+        "worker entry may only import local modules: " + specifier,
+      );
+    }
+  });
+  check("apps/api/src/runtime/env.ts", (source) => {
+    const list = /^export const SHOPIFY_REQUIRED_SCOPES = \[([^\]]*)\] as const;$/m.exec(source);
+    requireThat(list, "missing SHOPIFY_REQUIRED_SCOPES");
+    const scopes = [...list[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
+    requireThat(sameList(scopes, SCOPES), "SHOPIFY_REQUIRED_SCOPES expected " + SCOPES.join(","));
+  });
+  check("docs/shopify-plus-deploy.md", (source) => {
+    const table = [...source.matchAll(/^\| `([a-z_]+)` +\|/gm)].map((m) => m[1]);
+    requireThat(sameList(table, SCOPES), "scope table expected " + SCOPES.join(","));
+    const lists = [...source.matchAll(/`((?:read|write)_[a-z_]+(?:,(?:read|write)_[a-z_]+)+)`/g)];
+    requireThat(lists.length > 0, "missing comma-separated scope list");
+    for (const [, list] of lists) {
+      requireThat(sameList(list.split(","), SCOPES), "scope list expected " + SCOPES.join(","));
+    }
+  });
+  return errors;
+}
+
+const DEV_PLACEHOLDER_IDS = new Set(["", "replace_me", "fixture-only"]);
+const CALLBACK_PATH = "/v1/host/oauth/callback";
+
+function isDevOrigin(value) {
+  if (typeof value !== "string" || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  const host = url.hostname;
+  return (
+    url.protocol === "https:" &&
+    value === url.origin &&
+    !url.port &&
+    host !== "example.com" &&
+    !host.endsWith(".example.com")
+  );
+}
+
+const devApp = {
+  ...app,
+  "": [
+    {
+      ...app[""][0],
+      client_id: (value) =>
+        typeof value === "string" &&
+        /^[A-Za-z0-9_-]{1,128}$/.test(value) &&
+        !DEV_PLACEHOLDER_IDS.has(value.toLowerCase()),
+      application_url: isDevOrigin,
+    },
+  ],
+  auth: [
+    {
+      redirect_urls: (value) =>
+        Array.isArray(value) && value.length === 1 && typeof value[0] === "string",
+    },
+  ],
+};
+
+/**
+ * Validates a merchant or development `shopify.app.dev.toml` against the checked-in contract. Only the client ID,
+ * the HTTPS origin and its callback may differ; scopes, webhooks, build and POS must match and no credential field
+ * or client brand may appear.
+ */
+export function checkDevConfig(source) {
+  try {
+    const tables = manifest(source, devApp);
+    const devOrigin = tables[""][0].application_url;
+    requireThat(
+      isDeepStrictEqual(tables.auth[0].redirect_urls, [devOrigin + CALLBACK_PATH]),
+      "auth[0].redirect_urls expected [application_url + " + JSON.stringify(CALLBACK_PATH) + "]",
+    );
+    return [];
+  } catch (error) {
+    return [error.message];
+  }
 }
 
 /**
@@ -748,21 +907,50 @@ export function smokeWasm(errors = [], readBytes = (path) => readFileSync(resolv
   return errors;
 }
 
+function argument(flag) {
+  const index = process.argv.indexOf(flag);
+  return index === -1 ? undefined : process.argv[index + 1];
+}
+
 if (import.meta.main) {
-  const errors = verify();
+  const readiness = process.argv.includes("--check-readiness");
+  const errors = readiness ? checkReadiness() : verify();
   const wasm = process.argv.includes("--check-wasm");
   if (wasm) {
     checkWasm(errors);
     smokeWasm(errors);
+  }
+  const devConfig = process.argv.includes("--dev-config") ? argument("--dev-config") : undefined;
+  if (process.argv.includes("--dev-config")) {
+    if (!devConfig) errors.push("--dev-config: missing path");
+    else {
+      try {
+        errors.push(
+          ...checkDevConfig(readFileSync(resolve(devConfig), "utf8")).map(
+            (e) => devConfig + ": " + e,
+          ),
+        );
+      } catch {
+        errors.push(devConfig + ": unreadable");
+      }
+    }
   }
   if (errors.length) {
     console.error(errors.join("\n"));
     process.exitCode = 1;
   } else
     console.log(
-      "Shopify 2026-10 source contracts passed (4 extensions). " +
-        (wasm
+      [
+        "Shopify 2026-10 source contracts passed (4 extensions).",
+        readiness
+          ? "Runtime bindings, Admin reconciler, session-token auth and 6-scope parity passed."
+          : "",
+        devConfig ? "Dev config " + devConfig + " passed." : "",
+        wasm
           ? "WASM sizes, WASI imports, exports and live WASI smoke calls passed."
-          : "Use --check-wasm before release."),
+          : "Use --check-wasm before release.",
+      ]
+        .filter(Boolean)
+        .join(" "),
     );
 }

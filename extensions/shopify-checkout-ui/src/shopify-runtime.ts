@@ -1,0 +1,649 @@
+// Shopify 2026-10 checkout UI extension binding: the global `shopify` runtime object in, Polaris web components out.
+// Web APIs only. The extension holds no provider key: requests carry Shopify's own session token.
+import { TIMEOUT_MS, type CheckoutClient } from "./client.ts";
+import type { CartLine, RenderRequest, Surface, SurveyAnswer, SurveyOption } from "./contract.ts";
+import {
+  mountCheckoutBlocks,
+  type BlockView,
+  type CartChange,
+  type CheckoutController,
+} from "./controller.ts";
+
+/** A Shopify target value: a 2026-10 signal (`.value`), an older subscribable (`.current`), or a plain value. */
+export type ShopifySignal<T> = { readonly value: T } | { readonly current: T } | T;
+
+export interface ShopifyMoney {
+  readonly amount: number | string;
+  readonly currencyCode: string;
+}
+
+export interface ShopifyCartLine {
+  readonly id: string;
+  readonly quantity: number;
+  readonly merchandise: { readonly id: string; readonly product?: { readonly id: string } };
+  readonly cost?: { readonly totalAmount?: ShopifySignal<ShopifyMoney> };
+  readonly attributes?: readonly { readonly key: string; readonly value: string }[];
+}
+
+export interface ShopifyCheckoutRuntimeApi {
+  readonly settings?: ShopifySignal<Readonly<Record<string, unknown>>>;
+  readonly lines?: ShopifySignal<readonly ShopifyCartLine[]>;
+  readonly cost?: { readonly subtotalAmount?: ShopifySignal<ShopifyMoney> };
+  readonly localization?: {
+    readonly country?: ShopifySignal<{ readonly isoCode: string } | undefined>;
+    readonly currency?: ShopifySignal<{ readonly isoCode: string } | undefined>;
+  };
+  readonly checkoutToken?: ShopifySignal<string | undefined>;
+  readonly orderConfirmation?: ShopifySignal<
+    { readonly order?: { readonly id: string } } | undefined
+  >;
+  readonly order?: ShopifySignal<{ readonly id: string } | undefined>;
+  readonly sessionToken?: { get(): Promise<string> };
+  readonly applyCartLinesChange?: (change: CartChange) => Promise<{ type: "success" | "error" }>;
+}
+
+/** The DOM surface the extension sandbox provides. Text goes in through `textContent` only, never markup. */
+export interface RuntimeElement {
+  readonly firstChild: unknown;
+  textContent: string | null;
+  value?: unknown;
+  values?: unknown;
+  setAttribute(name: string, value: string): void;
+  appendChild(child: RuntimeElement): unknown;
+  removeChild(child: never): unknown;
+  addEventListener(type: string, listener: (event: unknown) => void): void;
+}
+
+export interface RuntimeDocument {
+  readonly body?: RuntimeElement | null;
+  createElement(tag: string): RuntimeElement;
+}
+
+export interface ShopifyRenderInput {
+  readonly apiBaseUrl: string;
+  readonly request: RenderRequest;
+}
+
+export interface ShopifySessionClientOptions {
+  readonly apiBaseUrl: string;
+  readonly getSessionToken: () => Promise<string>;
+  readonly fetch?: typeof fetch;
+}
+
+const SAFE_TOKEN_RE = /^[A-Za-z0-9_.-]{1,8192}$/;
+
+function apiUrl(path: string, apiBaseUrl: string): URL {
+  const url = new URL(path, apiBaseUrl);
+  if (url.protocol !== "https:" || url.username || url.password) {
+    throw new Error("Invalid API origin");
+  }
+  return url;
+}
+
+/** A `CheckoutClient` that authenticates each call with a fresh Shopify session token, inside the 800 ms budget. */
+export function createShopifySessionClient(options: ShopifySessionClientOptions): CheckoutClient {
+  async function post<T>(path: string, req: { tenantId: string }): Promise<T> {
+    const abort = new AbortController();
+    async function send(): Promise<T> {
+      const url = apiUrl(path, options.apiBaseUrl);
+      const token = await options.getSessionToken();
+      abort.signal.throwIfAborted();
+      if (typeof token !== "string" || !SAFE_TOKEN_RE.test(token)) {
+        throw new Error("Invalid session token");
+      }
+      const response = await (options.fetch ?? fetch)(url, {
+        method: "POST",
+        body: JSON.stringify(req),
+        redirect: "error",
+        credentials: "omit",
+        signal: abort.signal,
+        headers: {
+          Authorization: "Bearer " + token,
+          "Content-Type": "application/json",
+          "X-Archway-Tenant-Id": req.tenantId,
+        },
+      });
+      if (!response.ok) throw new Error("Checkout request failed");
+      return (await response.json()) as T;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        abort.abort();
+        reject(new Error("Checkout deadline exceeded"));
+      }, TIMEOUT_MS);
+    });
+    try {
+      return await Promise.race([send(), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return {
+    renderBlock: (req) => post("/v1/checkout-blocks/render", req),
+    trackEvent: (req) => post("/v1/checkout-blocks/event", req),
+    recordSurveyImpression: (req) => post("/v1/surveys/impression", req),
+    async submitSurvey(req) {
+      const result = await post<Record<string, unknown>>("/v1/surveys/submit", req);
+      return { surveyKey: req.surveyKey, orderId: req.orderId, ...result } as Awaited<
+        ReturnType<CheckoutClient["submitSurvey"]>
+      >;
+    },
+    clarifySurvey: (req) => post("/v1/surveys/clarify", req),
+  };
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Reads a signal, a subscribable or a plain value without assuming which one Shopify handed over. */
+export function readSignal<T>(source: ShopifySignal<T> | undefined): T | undefined {
+  if (isRecord(source)) {
+    if ("value" in source) return source["value"] as T;
+    if ("current" in source) return source["current"] as T;
+  }
+  return source as T | undefined;
+}
+
+const DECIMAL_RE = /^(\d{1,15})(?:\.(\d{1,30}))?$/;
+
+/**
+ * ISO 4217 Table A.1 codes and minor-unit exponents, identical to `packages/config/src/currency.ts`,
+ * `extensions/shopify-post-purchase/src/shopify-runtime.ts` and `crates/convert-kernel/src/shopify_abi.rs`. Static
+ * because `Intl.NumberFormat` reports display digits (0 for HUF, IQD, IDR, COP) and accepts any well-formed code.
+ */
+const ISO_CURRENCIES =
+  "AEDAFNALLAMDANGAOAARSAUDAWGAZNBAMBBDBDTBGNBHDBIFBMDBNDBOBBRLBSDBTNBWPBYNBZDCADCDFCHFCLFCLPCNYCOPCRCCUCCUPCVECZKDJFDKKDOPDZDEGPERNETBEURFJDFKPGBPGELGHSGIPGMDGNFGTQGYDHKDHNLHRKHTGHUFIDRILSINRIQDIRRISKJMDJODJPYKESKGSKHRKMFKPWKRWKWDKYDKZTLAKLBPLKRLRDLSLLYDMADMDLMGAMKDMMKMNTMOPMRUMURMVRMWKMXNMYRMZNNADNGNNIONOKNPRNZDOMRPABPENPGKPHPPKRPLNPYGQARRONRSDRUBRWFSARSBDSCRSDGSEKSGDSHPSLESLLSOSSRDSSPSTNSVCSYPSZLTHBTJSTMTTNDTOPTRYTTDTWDTZSUAHUGXUSDUYIUYUUYWUZSVESVNDVUVWSTXAFXCDXCGXDRXOFXPFXSUYERZARZMWZWGZWL";
+const ISO_DIGITS =
+  "222222222222223022222222222240222222202222222222222202222222222320230222020322222223222222222222222222223222222022220222222222222222222232222220202422002022200222222";
+
+/** The 165 ISO 4217 Table A.1 codes and their minor-unit digits. */
+export const ISO_CURRENCY_DIGITS: ReadonlyMap<string, number> = new Map(
+  Array.from({ length: ISO_CURRENCIES.length / 3 }, (_, i) => [
+    ISO_CURRENCIES.slice(i * 3, i * 3 + 3),
+    Number(ISO_DIGITS[i]),
+  ]),
+);
+
+/** Minor-unit digits for an ISO 4217 Table A.1 code; undefined for anything else, `ZZZ` and `usd` included. */
+function minorDigits(currencyCode: unknown): number | undefined {
+  return typeof currencyCode === "string" ? ISO_CURRENCY_DIGITS.get(currencyCode) : undefined;
+}
+
+/**
+ * A money amount in the currency's minor units, by integer string arithmetic: `"12.34" USD` is 1234, `"1500" JPY` is
+ * 1500, `"1.234" KWD` is 1234. Digits past the minor unit round half up, so a binary float never drifts a cent.
+ */
+export function toMinorUnits(amount: unknown, currencyCode: unknown): number | undefined {
+  if (typeof currencyCode !== "string" || !/^[A-Z]{3}$/.test(currencyCode)) return undefined;
+  const digits = minorDigits(currencyCode);
+  if (digits === undefined) return undefined;
+  // Only a finite number or a string is an amount; null, objects and missing values never reach `.trim()`.
+  const text =
+    typeof amount === "number"
+      ? Number.isFinite(amount)
+        ? String(amount)
+        : ""
+      : typeof amount === "string"
+        ? amount.trim()
+        : "";
+  const match = DECIMAL_RE.exec(text);
+  if (!match) return undefined;
+  const fraction = (match[2] ?? "").padEnd(digits + 1, "0");
+  const minor =
+    Number(match[1]! + fraction.slice(0, digits)) + (Number(fraction[digits]) >= 5 ? 1 : 0);
+  return Number.isSafeInteger(minor) ? minor : undefined;
+}
+
+function setting(settings: Record<string, unknown>, key: string): string | undefined {
+  const value = settings[key];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function httpsBase(value: string | undefined): string | undefined {
+  if (value === undefined || !URL.canParse(value)) return undefined;
+  const url = new URL(value);
+  return url.protocol === "https:" && !url.username && !url.password ? url.origin : undefined;
+}
+
+/**
+ * A complete Shopify GID of `type`: `gid://shopify/{type}/{id}`, with an optional `?key=value` suffix as on cart
+ * lines. Non-strings, empty or whitespace ids, another resource type and a bare `gid://shopify/{type}/` are undefined.
+ */
+const SHOPIFY_GID_RE = /^gid:\/\/shopify\/([A-Za-z]+)\/[A-Za-z0-9_-]+(?:\?[A-Za-z0-9_.=&%-]+)?$/;
+
+function shopifyGid(value: unknown, type: "CartLine" | "Product" | "ProductVariant") {
+  if (typeof value !== "string") return undefined;
+  return SHOPIFY_GID_RE.exec(value)?.[1] === type ? value : undefined;
+}
+
+/** One cart line in `currencyCode` minor units, or undefined if any part of it is unusable. */
+function mapLine(line: ShopifyCartLine, currencyCode: string): CartLine | undefined {
+  if (!isRecord(line)) return undefined;
+  const money = readSignal(line.cost?.totalAmount);
+  const lineId = shopifyGid(line.id, "CartLine");
+  const variantId = shopifyGid(
+    isRecord(line.merchandise) ? line.merchandise.id : undefined,
+    "ProductVariant",
+  );
+  const product = isRecord(line.merchandise) ? line.merchandise.product : undefined;
+  const productId = shopifyGid(isRecord(product) ? product.id : undefined, "Product");
+  if (
+    !lineId ||
+    !variantId ||
+    !productId ||
+    !Number.isSafeInteger(line.quantity) ||
+    line.quantity <= 0 ||
+    !isRecord(money) ||
+    money.currencyCode !== currencyCode
+  ) {
+    return undefined;
+  }
+  const total = toMinorUnits(money.amount, money.currencyCode);
+  if (total === undefined) return undefined;
+  const attributes = (line.attributes ?? []).filter(
+    (a) => typeof a?.key === "string" && typeof a.value === "string",
+  );
+  return {
+    lineId,
+    productId,
+    variantId,
+    quantity: line.quantity,
+    unitPriceCents: Math.round(total / line.quantity),
+    ...(attributes.length
+      ? { attributes: attributes.map(({ key, value }) => ({ key, value })) }
+      : {}),
+  };
+}
+
+function surfaceOrderId(surface: Surface, api: ShopifyCheckoutRuntimeApi): string | undefined {
+  const id =
+    surface === "thank_you"
+      ? readSignal(api.orderConfirmation)?.order?.id
+      : surface === "order_status"
+        ? readSignal(api.order)?.id
+        : undefined;
+  return typeof id === "string" && id ? id : undefined;
+}
+
+/** The render request for this surface, or `null` (render nothing) when settings or checkout data are incomplete. */
+export function readShopifyRenderRequest(
+  surface: Surface,
+  api: ShopifyCheckoutRuntimeApi,
+): ShopifyRenderInput | null {
+  const settings = readSignal(api.settings);
+  if (!isRecord(settings)) return null;
+  const apiBaseUrl = httpsBase(setting(settings, "api_base_url"));
+  const tenantId = setting(settings, "tenant_id");
+  const slot = setting(settings, "slot");
+  if (!apiBaseUrl || !tenantId || !slot) return null;
+
+  const subtotal = readSignal(api.cost?.subtotalAmount);
+  const currencyCode = subtotal?.currencyCode ?? readSignal(api.localization?.currency)?.isoCode;
+  const countryCode = readSignal(api.localization?.country)?.isoCode;
+  if (!isRecord(subtotal) || typeof currencyCode !== "string" || typeof countryCode !== "string") {
+    return null;
+  }
+  if (!/^[A-Z]{2}$/.test(countryCode)) return null;
+  const subtotalCents = toMinorUnits(subtotal.amount, currencyCode);
+  if (subtotalCents === undefined) return null;
+
+  const orderId = surfaceOrderId(surface, api);
+  const checkoutToken = readSignal(api.checkoutToken);
+  const cartToken = typeof checkoutToken === "string" && checkoutToken ? checkoutToken : orderId;
+  if (!cartToken || (surface !== "checkout" && !orderId)) return null;
+
+  // Every surface exposes `shopify.lines`. A missing list, or any line that does not parse, renders nothing: a
+  // silently dropped line would skew product eligibility against the subtotal. Only an empty, zero-value cart may
+  // have no lines.
+  const lines = readSignal(api.lines);
+  if (!Array.isArray(lines)) return null;
+  if (lines.length === 0 && subtotalCents !== 0) return null;
+  const cartLines: CartLine[] = [];
+  for (const line of lines as readonly ShopifyCartLine[]) {
+    const mapped = mapLine(line, currencyCode);
+    if (!mapped) return null;
+    cartLines.push(mapped);
+  }
+  return {
+    apiBaseUrl,
+    request: {
+      tenantId,
+      slot,
+      cartToken,
+      ...(orderId ? { orderId } : {}),
+      cartLines,
+      subtotalCents,
+      countryCode,
+      currencyCode,
+    },
+  };
+}
+
+const BANNER_TONE = {
+  info: "info",
+  success: "success",
+  warning: "warning",
+  neutral: "auto",
+} as const;
+
+function el(
+  doc: RuntimeDocument,
+  tag: string,
+  attributes: Record<string, string> = {},
+  text?: string,
+): RuntimeElement {
+  const node = doc.createElement(tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function append(parent: RuntimeElement, ...children: RuntimeElement[]): RuntimeElement {
+  for (const child of children) parent.appendChild(child);
+  return parent;
+}
+
+function clear(root: RuntimeElement): void {
+  while (root.firstChild) root.removeChild(root.firstChild as never);
+}
+
+/**
+ * The buyer-facing price. Only an ISO 4217 Table A.1 code is ever formatted (anything else shows no price); when the
+ * runtime's `Intl.NumberFormat` is missing or rejects the code, the exact `CODE major.minor` form is shown instead.
+ */
+function formatPrice(minor: number, currencyCode: string): string {
+  const digits = minorDigits(currencyCode);
+  if (digits === undefined || !Number.isSafeInteger(minor) || minor < 0) return "";
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: "currency",
+      currency: currencyCode,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    }).format(minor / 10 ** digits);
+  } catch {
+    const text = String(minor).padStart(digits + 1, "0");
+    const major = text.slice(0, text.length - digits);
+    return digits === 0
+      ? `${currencyCode} ${major}`
+      : `${currencyCode} ${major}.${text.slice(-digits)}`;
+  }
+}
+
+/** Selected values of a choice list, as Polaris reports them on `values` (or a single `value`). */
+function selected(list: RuntimeElement): string[] {
+  const values = Array.isArray(list.values) ? list.values : [list.value];
+  return values.filter((v): v is string => typeof v === "string" && v.length > 0);
+}
+
+const fieldText = (field: RuntimeElement | undefined): string =>
+  typeof field?.value === "string" ? field.value.trim() : "";
+
+function choiceList(
+  doc: RuntimeDocument,
+  name: string,
+  label: string,
+  options: readonly SurveyOption[],
+  multiple: boolean,
+): RuntimeElement {
+  const list = el(doc, "s-choice-list", { name, label, ...(multiple ? { multiple: "" } : {}) });
+  for (const option of options)
+    append(list, el(doc, "s-choice", { value: option.key }, option.label));
+  return list;
+}
+
+type Survey = Extract<BlockView, { type: "survey_card" }>;
+const NPS_OPTIONS: SurveyOption[] = Array.from({ length: 11 }, (_, n) => ({
+  key: String(n),
+  label: String(n),
+}));
+
+/** The survey form and the answer it reads back when submitted, or `undefined` when nothing valid is selected. */
+function surveyForm(
+  doc: RuntimeDocument,
+  block: Survey,
+): { readonly nodes: RuntimeElement[]; readonly answer: () => SurveyAnswer | undefined } {
+  const type = block.questionType ?? "single_choice";
+  const other = block.allowOther
+    ? el(doc, "s-text-field", {
+        label: block.otherLabel ?? "Other",
+        name: block.blockKey + "-other",
+      })
+    : undefined;
+  const otherText = () => {
+    const text = fieldText(other);
+    return text ? { otherText: text } : {};
+  };
+  switch (type) {
+    case "open_ended":
+    case "date": {
+      const field = el(doc, "s-text-field", {
+        label: block.prompt,
+        name: block.blockKey,
+        ...(type === "date" ? { placeholder: "YYYY-MM-DD" } : {}),
+      });
+      return {
+        nodes: [field],
+        answer: () => {
+          const text = fieldText(field);
+          if (!text) return undefined;
+          return type === "date" ? { dateAnswer: text } : { freeText: text };
+        },
+      };
+    }
+    case "nps": {
+      const list = choiceList(doc, block.blockKey, block.prompt, NPS_OPTIONS, false);
+      return {
+        nodes: [list],
+        answer: () => {
+          const [score] = selected(list);
+          return score === undefined ? undefined : { npsScore: Number(score) };
+        },
+      };
+    }
+    case "multi_response": {
+      const list = choiceList(doc, block.blockKey, block.prompt, block.options, true);
+      return {
+        nodes: other ? [list, other] : [list],
+        answer: () => {
+          const keys = selected(list).slice(0, block.maxSelections ?? block.options.length);
+          return keys.length ? { selectedOptionKeys: keys, ...otherText() } : undefined;
+        },
+      };
+    }
+    case "single_choice": {
+      const list = choiceList(doc, block.blockKey, block.prompt, block.options, false);
+      return {
+        nodes: other ? [list, other] : [list],
+        answer: () => {
+          const [key] = selected(list);
+          return key === undefined ? undefined : { selectedOptionKey: key, ...otherText() };
+        },
+      };
+    }
+  }
+}
+
+/**
+ * Renders the controller's view into `root` with Polaris web components, replacing what was there. Every action
+ * re-renders once it starts (the pending state) and again when it settles.
+ */
+export function renderBlocksToPolarisRoot(
+  doc: RuntimeDocument,
+  root: RuntimeElement,
+  controller: CheckoutController,
+): void {
+  const rerender = () => renderBlocksToPolarisRoot(doc, root, controller);
+  const act = (work: () => Promise<void> | void) => {
+    const running = work();
+    rerender();
+    void Promise.resolve(running).then(rerender, rerender);
+  };
+  const button = (label: string, onClick: () => void, variant = "primary") => {
+    const node = el(doc, "s-button", { variant }, label);
+    node.addEventListener("click", onClick);
+    return node;
+  };
+  const dismiss = (blockKey: string) =>
+    button("Dismiss", () => act(() => controller.close(blockKey)), "secondary");
+
+  clear(root);
+  const view = controller.view;
+  if (view.kind === "empty") return;
+  const stack = el(doc, "s-stack", { direction: "block", gap: "base" });
+  for (const [index, block] of view.blocks.entries()) {
+    if (index > 0) append(stack, el(doc, "s-divider"));
+    switch (block.type) {
+      case "callout_banner":
+        append(
+          stack,
+          append(
+            el(doc, "s-banner", { heading: block.title, tone: BANNER_TONE[block.tone] ?? "auto" }),
+            el(doc, "s-text", {}, block.body),
+            dismiss(block.blockKey),
+          ),
+        );
+        break;
+      case "upsell_offer": {
+        const offers = el(doc, "s-stack", { direction: "block", gap: "small-200" });
+        append(offers, el(doc, "s-heading", {}, block.heading));
+        for (const offer of block.offers) {
+          const row = el(doc, "s-stack", { direction: "inline", gap: "base" });
+          if (offer.title) append(row, el(doc, "s-text", {}, offer.title));
+          const price =
+            offer.priceCents !== undefined && offer.currencyCode
+              ? formatPrice(offer.priceCents, offer.currencyCode)
+              : "";
+          if (price) append(row, el(doc, "s-text", {}, price));
+          if (offer.badge) append(row, el(doc, "s-text", { type: "strong" }, offer.badge));
+          append(
+            row,
+            button(block.ctaLabel, () =>
+              act(() => controller.accept(block.blockKey, offer.variantId)),
+            ),
+          );
+          append(offers, row);
+        }
+        append(
+          offers,
+          button("No thanks", () => act(() => controller.close(block.blockKey)), "secondary"),
+        );
+        append(stack, offers);
+        break;
+      }
+      case "survey_card": {
+        const form = surveyForm(doc, block);
+        const card = el(doc, "s-stack", { direction: "block", gap: "small-200" });
+        append(card, el(doc, "s-heading", {}, block.prompt), ...form.nodes);
+        append(
+          card,
+          button("Submit", () => {
+            const answer = form.answer();
+            if (answer) act(() => controller.submit(block.blockKey, answer));
+          }),
+        );
+        append(stack, card);
+        break;
+      }
+      case "clarification": {
+        const { followUp } = block;
+        const card = el(doc, "s-stack", { direction: "block", gap: "small-200" });
+        append(card, el(doc, "s-heading", {}, followUp.prompt));
+        const list = followUp.options?.length
+          ? choiceList(doc, block.blockKey, followUp.prompt, followUp.options, false)
+          : undefined;
+        const field = followUp.allowFreeText
+          ? el(doc, "s-text-field", { label: followUp.prompt, name: block.blockKey + "-text" })
+          : undefined;
+        if (list) append(card, list);
+        if (field) append(card, field);
+        append(
+          card,
+          button("Submit", () => {
+            const [selectedOptionKey] = list ? selected(list) : [];
+            const freeText = fieldText(field);
+            if (selectedOptionKey !== undefined) {
+              act(() =>
+                controller.clarify(block.blockKey, {
+                  selectedOptionKey,
+                  ...(freeText ? { freeText } : {}),
+                }),
+              );
+            } else if (freeText) {
+              act(() => controller.clarify(block.blockKey, { freeText }));
+            }
+          }),
+        );
+        append(stack, card);
+        break;
+      }
+      case "incentive":
+        append(
+          stack,
+          append(
+            el(doc, "s-banner", { heading: block.incentive.label ?? "Thank you", tone: "success" }),
+            el(doc, "s-text", { type: "strong" }, block.incentive.couponCode),
+            dismiss(block.blockKey),
+          ),
+        );
+        break;
+      case "pending":
+        append(stack, el(doc, "s-text", { color: "subdued" }, "…"));
+        break;
+    }
+  }
+  append(root, stack);
+}
+
+export interface ShopifyExtensionEnv {
+  readonly shopify?: ShopifyCheckoutRuntimeApi | undefined;
+  readonly document?: RuntimeDocument | undefined;
+  readonly fetch?: typeof fetch | undefined;
+}
+
+/**
+ * The extension entry point for one surface. Anything missing or failing renders nothing: checkout must never break
+ * because Convert could not answer.
+ */
+export async function runShopifyCheckoutExtension(
+  surface: Surface,
+  env: ShopifyExtensionEnv = {},
+): Promise<CheckoutController | undefined> {
+  const scope = globalThis as { shopify?: ShopifyCheckoutRuntimeApi; document?: RuntimeDocument };
+  const api = env.shopify ?? scope.shopify;
+  const doc = env.document ?? scope.document;
+  const root = doc?.body;
+  if (!api || !doc || !root) return undefined;
+  try {
+    const input = readShopifyRenderRequest(surface, api);
+    const sessionToken = api.sessionToken;
+    if (!input || !sessionToken) {
+      clear(root);
+      return undefined;
+    }
+    const client = createShopifySessionClient({
+      apiBaseUrl: input.apiBaseUrl,
+      getSessionToken: () => sessionToken.get(),
+      ...(env.fetch ? { fetch: env.fetch } : {}),
+    });
+    const apply = api.applyCartLinesChange;
+    const controller = await mountCheckoutBlocks(surface, {
+      client,
+      request: input.request,
+      ...(apply ? { applyCartLinesChange: (change: CartChange) => apply(change) } : {}),
+    });
+    renderBlocksToPolarisRoot(doc, root, controller);
+    return controller;
+  } catch {
+    clear(root);
+    return undefined;
+  }
+}
+
+export const runCheckoutExtension = (env?: ShopifyExtensionEnv) =>
+  runShopifyCheckoutExtension("checkout", env);
+export const runThankYouExtension = (env?: ShopifyExtensionEnv) =>
+  runShopifyCheckoutExtension("thank_you", env);
+export const runOrderStatusExtension = (env?: ShopifyExtensionEnv) =>
+  runShopifyCheckoutExtension("order_status", env);

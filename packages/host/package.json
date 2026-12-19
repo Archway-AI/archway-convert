@@ -36,6 +36,7 @@
   "dependencies": {
     "@archwayai/convert-config": "workspace:^",
     "@archwayai/convert-db": "workspace:^",
+    "@archwayai/convert-functions-bridge": "workspace:^",
     "@archwayai/convert-rules-engine": "workspace:^",
     "@archwayai/host-kit": "0.1.0",
     "@archwayai/workflow-kit": "0.1.0",
