@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { type ProfileBlock } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import {
@@ -46,6 +47,13 @@ const ChangesetSchema = PurchaseSchema.extend({
   offer: OfferSchema,
   shopifyToken: z.string().min(1).optional(),
 });
+
+/** Constant-time string equality; a length mismatch is refused before comparing. */
+function sameToken(a: string, b: string): boolean {
+  const left = Buffer.from(a, "utf8");
+  const right = Buffer.from(b, "utf8");
+  return left.length === right.length && timingSafeEqual(left, right);
+}
 
 /** Offers are signed with a dedicated key; the tenant subject-hash key is never reused for them. */
 class PostPurchaseNotConfiguredError extends Error {}
@@ -278,7 +286,18 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     const apiKey = deps.shopifyApiKey;
     const appSecret = deps.shopifyAppSecret?.reveal();
     if (!apiKey || !appSecret) return c.json({ error: "shopify_not_configured" }, 503);
-    const { tenantId, referenceId, offer, shopifyToken } = parsed.data;
+    const { tenantId, referenceId, offer } = parsed.data;
+    // A bearer caller already authenticated with its Shopify input token; that token is authoritative, and a body
+    // token, when sent, must be byte-for-byte the same one. HMAC callers keep supplying `shopifyToken` in the body.
+    const bearerToken = c.get("shopifyPostPurchaseToken");
+    if (
+      bearerToken !== undefined &&
+      parsed.data.shopifyToken !== undefined &&
+      !sameToken(parsed.data.shopifyToken, bearerToken)
+    ) {
+      return c.json({ error: "invalid_shopify_token" }, 401);
+    }
+    const shopifyToken = bearerToken ?? parsed.data.shopifyToken;
     if (shopifyToken === undefined) return c.json({ error: "missing_shopify_token" }, 401);
     const scope = await loadFunnel(deps, parsed.data, false);
     const nowMs = now();

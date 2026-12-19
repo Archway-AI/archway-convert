@@ -200,3 +200,19 @@ export {
   type TelemetryMiddlewareOptions,
   type TelemetrySnapshot,
 } from "./telemetry.ts";
+export {
+  parseShopDomainClaim,
+  SHOPIFY_CHECKOUT_EXTENSION_PATHS,
+  SHOPIFY_EXTENSION_ORIGIN,
+  SHOPIFY_POST_PURCHASE_EXTENSION_PATHS,
+  ShopifySessionTokenError,
+  shopifyCheckoutOrSignedRequests,
+  shopifyExtensionCors,
+  shopifyPostPurchaseOrSignedRequests,
+  verifyShopifyCheckoutSessionToken,
+  verifyShopifyTenantConnection,
+  type CheckoutSessionTokenOptions,
+  type ShopifyExtensionAuthConfig,
+  type ShopifyExtensionAuthOptions,
+  type VerifiedCheckoutSession,
+} from "./shopify-session-auth.ts";

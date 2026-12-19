@@ -1,1 +1,1 @@
-export { mountCheckout as default } from "./controller.ts";
+export { runCheckoutExtension as default } from "./shopify-runtime.ts";

@@ -1,1 +1,1 @@
-export { mountOrderStatus as default } from "./controller.ts";
+export { runOrderStatusExtension as default } from "./shopify-runtime.ts";

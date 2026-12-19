@@ -91,6 +91,9 @@ export async function bootConvertApiServer(
       ...(config.postPurchaseSigningKey
         ? { postPurchaseSigningKey: config.postPurchaseSigningKey }
         : {}),
+      ...(config.shopify
+        ? { shopifyApiKey: config.shopify.apiKey, shopifyAppSecret: config.shopify.appSecret }
+        : {}),
       ...(config.storefrontSessionSecret
         ? {
             resolveStorefrontSession: createSignedStorefrontSessionResolver({

@@ -155,6 +155,92 @@ function parseCommerce(env: Record<string, string | undefined>) {
   };
 }
 
+/** The Admin scopes Convert needs. Must match `shopify.app.toml` and `docs/shopify-plus-deploy.md`. */
+export const SHOPIFY_REQUIRED_SCOPES = [
+  "read_products",
+  "read_orders",
+  "write_orders",
+  "read_discounts",
+  "write_discounts",
+  "write_cart_transforms",
+] as const;
+/**
+ * The only Admin API version Convert runs against: `@archwayai/host-kit` pins `ApiVersion.October26`, so recording any
+ * other version in `host_connections` would misdescribe every call actually sent.
+ */
+export const SUPPORTED_SHOPIFY_API_VERSION = "2026-10";
+export const DEFAULT_SHOPIFY_API_VERSION = SUPPORTED_SHOPIFY_API_VERSION;
+
+const SHOPIFY_KEYS = [
+  "SHOPIFY_API_KEY",
+  "SHOPIFY_APP_SECRET",
+  "SHOPIFY_APP_ORIGIN",
+  "SHOPIFY_API_VERSION",
+  "SHOPIFY_SCOPES",
+] as const;
+const SCOPE_RE = /^[a-z_]{1,64}$/;
+
+/** An `https:` origin with nothing after the host; plain `http:` only for loopback outside production. */
+function parseAppOrigin(raw: string | undefined, isProd: boolean): string | undefined {
+  if (raw === undefined || !URL.canParse(raw)) return undefined;
+  const url = new URL(raw);
+  const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost";
+  const schemeOk = url.protocol === "https:" || (!isProd && url.protocol === "http:" && loopback);
+  if (
+    !schemeOk ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    url.pathname !== "/" ||
+    !(raw === url.origin || raw === url.origin + "/")
+  ) {
+    return undefined;
+  }
+  return url.origin;
+}
+
+function parseShopifyScopes(raw: string | undefined): readonly string[] | undefined {
+  if (raw === undefined) return SHOPIFY_REQUIRED_SCOPES;
+  const scopes = raw.split(",").map((scope) => scope.trim());
+  if (scopes.some((scope) => !SCOPE_RE.test(scope))) return undefined;
+  const unique = [...new Set(scopes)];
+  return SHOPIFY_REQUIRED_SCOPES.every((scope) => unique.includes(scope)) ? unique : undefined;
+}
+
+const shopifyBinding = z.object({
+  SHOPIFY_API_KEY: z
+    .string()
+    .trim()
+    .min(1)
+    .max(256)
+    .regex(/^[^\p{Cc}]+$/u),
+  SHOPIFY_APP_SECRET: secret,
+  SHOPIFY_APP_ORIGIN: z.string(),
+  SHOPIFY_API_VERSION: z
+    .literal(SUPPORTED_SHOPIFY_API_VERSION)
+    .default(SUPPORTED_SHOPIFY_API_VERSION),
+  SHOPIFY_SCOPES: z.string().optional(),
+});
+
+/** All-or-nothing: no SHOPIFY_* key means no Shopify binding; any key means the required ones must all be valid. */
+function parseShopify(env: Record<string, string | undefined>) {
+  if (SHOPIFY_KEYS.every((key) => env[key] === undefined)) return undefined;
+  const result = shopifyBinding.safeParse(env);
+  const appOrigin = parseAppOrigin(env.SHOPIFY_APP_ORIGIN, isProduction(env));
+  const scopes = parseShopifyScopes(env.SHOPIFY_SCOPES);
+  if (!result.success || appOrigin === undefined || scopes === undefined) {
+    throw new Error("Incomplete or invalid SHOPIFY binding");
+  }
+  return {
+    apiKey: result.data.SHOPIFY_API_KEY,
+    appSecret: result.data.SHOPIFY_APP_SECRET,
+    appOrigin,
+    apiVersion: result.data.SHOPIFY_API_VERSION,
+    scopes,
+  } as const;
+}
+
 const leadBindings = z
   .array(
     z.strictObject({
@@ -334,6 +420,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   );
   const leadTargets = parseLeadTargets(env.CONVERT_LEAD_TARGETS_JSON);
   const commerce = parseCommerce(env);
+  const shopify = parseShopify(env);
   assertProductionHardening(env, {
     CONVERT_SUBJECT_HASH_KEY: [values.CONVERT_SUBJECT_HASH_KEY],
     CONVERT_PROVIDER_SECRET: [values.CONVERT_PROVIDER_SECRET, ...providerKeys.all],
@@ -341,6 +428,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON: storefrontSessionPreviousSecrets ?? [],
     CONVERT_POST_PURCHASE_SIGNING_KEY: [values.CONVERT_POST_PURCHASE_SIGNING_KEY],
     COMMERCE_CLIENT_SECRET: [commerce?.clientSecret],
+    SHOPIFY_APP_SECRET: [shopify?.appSecret],
     CONVERT_LEAD_TARGETS_JSON: leadTargets?.secrets ?? [],
   });
   return {
@@ -363,6 +451,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     trustedProxyHops: values.CONVERT_TRUSTED_PROXY_HOPS,
     runMigrations: values.CONVERT_RUN_MIGRATIONS === "true",
     commerce,
+    shopify,
   } as const;
 }
 
@@ -379,5 +468,6 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     runMigrations: config.runMigrations,
     providerKeyMode: config.providerKeyMode,
     commerceEnabled: config.commerce !== undefined,
+    shopifyEnabled: config.shopify !== undefined,
   };
 }

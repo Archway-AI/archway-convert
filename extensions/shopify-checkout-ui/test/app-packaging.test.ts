@@ -1,7 +1,8 @@
 /// <reference types="node" />
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it } from "vitest";
 
@@ -35,15 +36,51 @@ it.each([
   [discounts + "src/index.ts", "export function cartLines", "function cartLines", "missing export"],
   [
     "extensions/shopify-checkout-ui/src/checkout.ts",
-    'export { mountCheckout as default } from "./controller.ts";',
-    '/*\nexport { mountCheckout as default } from "./controller.ts";\n*/',
-    "expected default export",
+    'export { runCheckoutExtension as default } from "./shopify-runtime.ts";',
+    '/*\nexport { runCheckoutExtension as default } from "./shopify-runtime.ts";\n*/',
+    "expected default export runCheckoutExtension",
+  ],
+  [
+    "extensions/shopify-checkout-ui/src/thank-you.ts",
+    'export { runThankYouExtension as default } from "./shopify-runtime.ts";',
+    'export { mountThankYou as default } from "./controller.ts";',
+    "expected default export runThankYouExtension",
+  ],
+  [
+    "extensions/shopify-checkout-ui/src/order-status.ts",
+    "runOrderStatusExtension as default",
+    "runCheckoutExtension as default",
+    "expected default export runOrderStatusExtension",
+  ],
+  [
+    "extensions/shopify-checkout-ui/src/shopify-runtime.ts",
+    "export const runThankYouExtension =",
+    "const runThankYouExtension =",
+    "missing export runThankYouExtension",
   ],
   [
     "extensions/shopify-checkout-ui/src/controller.ts",
     "export const mountCheckout =",
     "/*\nexport const mountCheckout =\n*/",
     "missing export mountCheckout",
+  ],
+  [
+    "extensions/shopify-post-purchase/shopify.extension.toml",
+    'module = "./src/index.ts"\nexport = "renderHandler"',
+    'module = "./src/entry.ts"\nexport = "renderHandler"',
+    "module",
+  ],
+  [
+    "extensions/shopify-post-purchase/shopify.extension.toml",
+    'export = "shouldRenderHandler"',
+    'export = "handleShouldRender"',
+    "export",
+  ],
+  [
+    "extensions/shopify-post-purchase/src/index.ts",
+    "export async function renderHandler(",
+    "async function renderHandler(",
+    "missing export renderHandler",
   ],
 ] as const)("rejects %s drift at %s", async (file, before, after, diagnostic) => {
   const { verify } = await import(pathToFileURL(script).href);
@@ -56,6 +93,229 @@ it.each([
   expect(errors[0]).toContain(file);
   expect(errors[0]).toContain(diagnostic);
   expect(errors[0]).not.toContain("fixture-only");
+});
+
+it("checks readiness from the CLI and as a function", async () => {
+  const result = spawnSync(process.execPath, [script, "--check-readiness"], { encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain("6-scope parity passed");
+  const { checkReadiness } = await import(pathToFileURL(script).href);
+  expect(checkReadiness()).toEqual([]);
+});
+
+it.each([
+  [
+    "extensions/shopify-post-purchase/src/shopify-runtime.ts",
+    "export function registerPostPurchaseExtension(",
+    "function registerPostPurchaseExtension(",
+    "missing export registerPostPurchaseExtension",
+  ],
+  [
+    "extensions/shopify-post-purchase/src/index.ts",
+    "export function bootPostPurchaseWorker(",
+    "function bootPostPurchaseWorker(",
+    "missing export bootPostPurchaseWorker",
+  ],
+  [
+    "extensions/shopify-post-purchase/src/index.ts",
+    "\nbootPostPurchaseWorker();\n",
+    "\n",
+    "missing top-level bootPostPurchaseWorker()",
+  ],
+  [
+    "extensions/shopify-post-purchase/src/index.ts",
+    "registerPostPurchaseExtension(extend",
+    "void (extend",
+    "must call registerPostPurchaseExtension",
+  ],
+  [
+    "extensions/shopify-post-purchase/src/index.ts",
+    '} from "./shopify-runtime.ts";\n',
+    '} from "./shopify-runtime.ts";\nimport pg from "pg";\n',
+    "may only import local modules: pg",
+  ],
+  [
+    "extensions/shopify-post-purchase/src/index.ts",
+    'export * from "./controller.ts";\n',
+    'export * from "./controller.ts";\nexport * from "pg";\n',
+    "may only import local modules: pg",
+  ],
+  [
+    "extensions/shopify-checkout-ui/src/shopify-runtime.ts",
+    "export function createShopifySessionClient(",
+    "function createShopifySessionClient(",
+    "missing export createShopifySessionClient",
+  ],
+  [
+    "packages/host/src/shopify-functions-admin.ts",
+    "export function createShopifyFunctionsReconciler(",
+    "function createShopifyFunctionsReconciler(",
+    "missing export createShopifyFunctionsReconciler",
+  ],
+  [
+    "apps/api/src/shopify-session-auth.ts",
+    "export function verifyShopifyCheckoutSessionToken(",
+    "/*\nexport function verifyShopifyCheckoutSessionToken(*/ function x(",
+    "missing export verifyShopifyCheckoutSessionToken",
+  ],
+  [
+    "apps/api/src/runtime/shopify.ts",
+    "export function createShopifyRuntimeAdapters(",
+    "function createShopifyRuntimeAdapters(",
+    "missing export createShopifyRuntimeAdapters",
+  ],
+  [
+    "apps/api/src/runtime/env.ts",
+    '  "write_cart_transforms",\n',
+    "",
+    "SHOPIFY_REQUIRED_SCOPES expected",
+  ],
+  [
+    "apps/api/src/runtime/env.ts",
+    '"read_orders",\n  "write_orders"',
+    '"write_orders",\n  "read_orders"',
+    "SHOPIFY_REQUIRED_SCOPES expected",
+  ],
+  [
+    "docs/shopify-plus-deploy.md",
+    "| `write_cart_transforms` |",
+    "| `write_products`        |",
+    "scope table expected",
+  ],
+  [
+    "docs/shopify-plus-deploy.md",
+    "write_discounts,write_cart_transforms`",
+    "write_discounts`",
+    "scope list expected",
+  ],
+] as const)("readiness rejects %s drift at %s", async (file, before, after, diagnostic) => {
+  const { checkReadiness } = await import(pathToFileURL(script).href);
+  const errors: string[] = checkReadiness((path: string) => {
+    const text = readFileSync(resolve(root, path), "utf8");
+    if (path === file) {
+      expect(text).toContain(before);
+      return text.replace(before, after);
+    }
+    return text;
+  });
+  expect(errors).toHaveLength(1);
+  expect(errors[0]).toContain(file);
+  expect(errors[0]).toContain(diagnostic);
+});
+
+const devOrigin = "https://convert-dev.archway.test";
+function devConfig(): string {
+  return readFileSync(resolve(root, app), "utf8")
+    .replace('client_id = ""', 'client_id = "0123456789abcdef0123456789abcdef"')
+    .replaceAll("https://convert.example.com", devOrigin);
+}
+
+it("accepts a filled-in dev config from the CLI and as a function", async () => {
+  const { checkDevConfig } = await import(pathToFileURL(script).href);
+  expect(checkDevConfig(devConfig())).toEqual([]);
+  const dir = mkdtempSync(join(tmpdir(), "convert-dev-config-"));
+  try {
+    const path = join(dir, "shopify.app.dev.toml");
+    writeFileSync(path, devConfig());
+    const ok = spawnSync(process.execPath, [script, "--dev-config", path], { encoding: "utf8" });
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(ok.stdout).toContain("Dev config");
+    writeFileSync(path, readFileSync(resolve(root, app), "utf8"));
+    const bad = spawnSync(process.execPath, [script, "--dev-config", path], { encoding: "utf8" });
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toContain("client_id invalid");
+    const missing = spawnSync(process.execPath, [script, "--dev-config"], { encoding: "utf8" });
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain("missing path");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  [
+    "an empty client_id",
+    'client_id = "0123456789abcdef0123456789abcdef"',
+    'client_id = ""',
+    "client_id invalid",
+  ],
+  [
+    "a REPLACE_ME client_id",
+    'client_id = "0123456789abcdef0123456789abcdef"',
+    'client_id = "REPLACE_ME"',
+    "client_id invalid",
+  ],
+  [
+    "a fixture client_id",
+    'client_id = "0123456789abcdef0123456789abcdef"',
+    'client_id = "fixture-only"',
+    "client_id invalid",
+  ],
+  [
+    "an example.com origin",
+    `application_url = "${devOrigin}"`,
+    'application_url = "https://convert.example.com"',
+    "application_url invalid",
+  ],
+  [
+    "a bare example.com origin",
+    `application_url = "${devOrigin}"`,
+    'application_url = "https://example.com"',
+    "application_url invalid",
+  ],
+  [
+    "an http origin",
+    `application_url = "${devOrigin}"`,
+    'application_url = "http://convert-dev.archway.test"',
+    "application_url invalid",
+  ],
+  [
+    "an origin with a path",
+    `application_url = "${devOrigin}"`,
+    `application_url = "${devOrigin}/app"`,
+    "application_url invalid",
+  ],
+  [
+    "a foreign redirect",
+    `${devOrigin}/v1/host/oauth/callback`,
+    "https://other.archway.test/v1/host/oauth/callback",
+    "redirect_urls expected",
+  ],
+  [
+    "two redirects",
+    `["${devOrigin}/v1/host/oauth/callback"]`,
+    `["${devOrigin}/v1/host/oauth/callback", "${devOrigin}/x"]`,
+    "redirect_urls invalid",
+  ],
+  ["a changed scope", "write_cart_transforms", "write_products", "scopes expected"],
+  ["a changed webhook", "orders/create", "orders/updated", "topics expected"],
+  [
+    "a changed build table",
+    "include_config_on_deploy = true",
+    "include_config_on_deploy = false",
+    "include_config_on_deploy expected",
+  ],
+  ["an embedded POS", "[pos]\nembedded = false", "[pos]\nembedded = true", "embedded expected"],
+  [
+    "a credential field",
+    "embedded = true",
+    'embedded = true\nclient_secret = "s3cr3t-canary"',
+    "forbidden credential",
+  ],
+  [
+    "an access token field",
+    "embedded = true",
+    'embedded = true\naccess_token = "canary"',
+    "forbidden credential",
+  ],
+] as const)("rejects a dev config with %s", async (_label, before, after, diagnostic) => {
+  const { checkDevConfig } = await import(pathToFileURL(script).href);
+  const source = devConfig();
+  expect(source).toContain(before);
+  const errors: string[] = checkDevConfig(source.replace(before, after));
+  expect(errors).toHaveLength(1);
+  expect(errors[0]).toContain(diagnostic);
+  expect(errors[0]).not.toContain("canary");
 });
 
 function leb128(value: number): number[] {

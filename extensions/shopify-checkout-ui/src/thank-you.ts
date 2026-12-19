@@ -1,1 +1,1 @@
-export { mountThankYou as default } from "./controller.ts";
+export { runThankYouExtension as default } from "./shopify-runtime.ts";

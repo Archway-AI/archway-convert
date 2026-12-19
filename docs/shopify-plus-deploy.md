@@ -1,15 +1,42 @@
 # Shopify Plus deployment
 
-**Release blocked at this revision.** The template describes four source adapters.
-The discounts and cart-transform kernel builds are `wasm32-wasip1` modules that
-export the three Shopify symbols (`cartLinesDiscountsGenerateRun`,
-`cartDeliveryOptionsDiscountsGenerateRun` and `runCartTransform`) as `() -> ()`
-stdin/stdout entry points and stay under the 256 KiB budget. They pass a host
-shaped like Shopify's `function-runner` and Node 24 `node:wasi`, but nobody has
-run them on a Plus development store. Checkout needs Shopify UI bindings, and
-post-purchase needs worker registration. The standalone API also needs OAuth,
-compliance and uninstall handlers and an Admin API reconciliation integration.
-Stop before deployment until each gate below passes.
+**Release blocked until a Plus development store run passes.** All four
+extensions now have Shopify 2026-10 runtime bindings in source:
+
+- `shopify-checkout-ui` renders with Polaris web components (`s-stack`,
+  `s-banner`, `s-choice-list` and the rest) from the global `shopify` object
+  and calls the API with Shopify's checkout session token
+  (`src/shopify-runtime.ts`).
+- `shopify-post-purchase` ships its worker entry at `src/index.ts`, the path
+  Shopify CLI discovers for `checkout_post_purchase` (`src/index.{js,jsx,ts,tsx}`).
+  Loading it registers both targets through Shopify's `extend` and it also
+  exports them as `shouldRenderHandler` and `renderHandler`. The pure
+  controller and API client live in `src/controller.ts`. It calls the API
+  with the signed `inputData.token` as a bearer token and shows the buyer
+  Shopify's calculated `totalOutstandingSet.presentmentMoney`, never the
+  pre-tax offer price.
+- `shopify-discounts` and `shopify-cart-transform` build `wasm32-wasip1`
+  kernels that export the three Shopify symbols (`cartLinesDiscountsGenerateRun`,
+  `cartDeliveryOptionsDiscountsGenerateRun` and `runCartTransform`) as
+  `() -> ()` stdin/stdout entry points, under the 256 KiB budget.
+
+The standalone API composes OAuth, compliance and uninstall handlers through
+`createShopifyRuntimeAdapters` (`apps/api/src/runtime/shopify.ts`). It verifies
+Shopify session tokens on the extension routes, bound to the tenant's active
+Shopify connection. Checkout UI and customer account tokens may omit `iss`, as
+Shopify documents; a present `iss` must be the `dest` shop. Every extension
+route response, early errors included, is `Cache-Control: private, no-store`. It reconciles discounts and the cart transform through an
+Admin GraphQL `HostFunctionAdminPort` (`createShopifyFunctionsReconciler` in
+`packages/host`). It lists automatic app discounts with Shopify's documented
+`method:automatic discount_type:app` search and starts a `SCHEDULED` Convert
+discount now when it must be live or expired. `node scripts/check-shopify-app.mjs --check-readiness` and
+`--dev-config shopify.app.dev.toml` check all of this before deployment.
+
+None of it has run against Shopify yet. The kernels pass a host shaped like
+`function-runner` and Node 24 `node:wasi`; the extension bindings and Admin
+calls pass unit tests against fakes. Stop before production release until
+`shopify app deploy --no-release`, Shopify's hosted `function-runner` and the
+Plus development store acceptance checklist below all pass.
 
 ## Build locally
 
@@ -28,7 +55,7 @@ rustup target add wasm32-wasip1 wasm32-unknown-unknown
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm build
 pnpm --filter "./extensions/*" test
-node scripts/check-shopify-app.mjs
+node scripts/check-shopify-app.mjs --check-readiness
 pnpm boundaries:check
 
 for feature in discounts cart-transform; do
@@ -49,7 +76,15 @@ the other. The crate's `build-wasm.sh` packages the default features for the
 rules engine. Keep that separate from these builds.
 
 The first check validates the checked-in TOML subset, target mappings,
-GraphQL selection syntax and source exports. The last check also requires
+GraphQL selection syntax and source exports. With `--check-readiness` it also
+requires the runtime bindings (`runCheckoutExtension`, `runThankYouExtension`,
+`runOrderStatusExtension`, `createShopifySessionClient`,
+`registerPostPurchaseExtension`, `createShopifyPostPurchaseClient`,
+`mapShopifyPostPurchaseInput`), the Admin reconciler
+(`createShopifyFunctionAdminPort`, `createShopifyFunctionsReconciler`), session
+token verification (`verifyShopifyCheckoutSessionToken`), the runtime adapters
+(`createShopifyRuntimeAdapters`) and the same six scopes in `shopify.app.toml`,
+`SHOPIFY_REQUIRED_SCOPES` and this document. The last check also requires
 each binary to be strictly under 256 KiB, to import only
 `wasi_snapshot_preview1` functions (as `Shopify/function-runner`'s module
 validation requires; any `shopify_function_v*` or unknown module is rejected),
@@ -138,7 +173,9 @@ Still required before a live Plus deployment:
   `shopify app deploy --no-release` and Shopify's hosted runner, with
   representative carts. The local hosts reproduce `function-runner`'s documented
   WASI contract, not the hosted service or the GraphQL schema.
-- Bind the checkout UI and post-purchase extensions as described below.
+- Load the checkout UI and post-purchase bindings in a real checkout and
+  confirm Shopify's session tokens, sandbox origin and Remote UI components
+  behave as the fakes assume.
 - The Node builds still produce `dist/index.js`, which uses Node hashing.
 
 ## Configure a development app
@@ -150,8 +187,27 @@ Still required before a live Plus deployment:
    empty ID is intentional. [Select the named configuration](https://shopify.dev/docs/api/shopify-cli/app/app-config-use)
    with `shopify app config use dev` and confirm the app identity with
    `shopify app info`. Preserve CLI-generated extension UIDs per app.
-2. Inject server values through the deployment secret manager. Map the
-   app client ID to `shopifyApiKey` and the app secret to `shopifyAppSecret`
+   Check the copy before using it:
+
+   ```sh
+   node scripts/check-shopify-app.mjs --check-readiness --dev-config shopify.app.dev.toml
+   ```
+
+   The copy must keep the checked-in scopes, webhooks, `build` and `pos`
+   tables exactly. Its `client_id` must be a real ID (not empty,
+   `REPLACE_ME` or `fixture-only`), its `application_url` an `https://`
+   origin outside `example.com`, and its only redirect URL that origin plus
+   `/v1/host/oauth/callback`. Credential fields are refused.
+
+2. Inject server values through the deployment secret manager. The
+   standalone API reads `SHOPIFY_API_KEY` (the app client ID),
+   `SHOPIFY_APP_SECRET` (at least 32 bytes in production) and
+   `SHOPIFY_APP_ORIGIN` (an `https:` origin), plus optional
+   `SHOPIFY_API_VERSION` (only `2026-10`, the version host-kit sends; any other
+   value is refused at startup) and `SHOPIFY_SCOPES` (default
+   `read_products,read_orders,write_orders,read_discounts,write_discounts,write_cart_transforms`;
+   an explicit list must include all six). Set all of them or none. They
+   become `shopifyApiKey` and `shopifyAppSecret`
    for Shopify token verification and HS256 changeset signing. Configure
    webhook verification with that app's secret. Supply a separate
    `postPurchaseSigningKey` for offer integrity and tenant provider keys for
@@ -172,15 +228,32 @@ Still required before a live Plus deployment:
 
 ## Validate, release and activate
 
-1. Bind the checkout controllers to Shopify rendering and session APIs.
-   Map `api_base_url`, `tenant_id` and `slot` to the HTTPS client and render
-   request. Authenticate through a trusted server adapter. The controllers
-   require injected dependencies. Register `handleShouldRender` and
-   `createPostPurchaseController` through Shopify's
-   [post-purchase extension points](https://shopify.dev/docs/apps/build/checkout/product-offers/build-a-post-purchase-offer).
-   TOML mappings alone cannot register callbacks. Verify the
+1. Confirm the bindings load. Each checkout UI target's default export
+   (`runCheckoutExtension`, `runThankYouExtension`, `runOrderStatusExtension`)
+   reads `api_base_url`, `tenant_id` and `slot` from the extension settings and
+   renders nothing when any is missing or the API is not `https://`. Every
+   request carries a fresh `shopify.sessionToken.get()` token as
+   `Authorization: Bearer`. The API accepts it only for a tenant whose active
+   Shopify connection is the token's shop. Because Shopify's extension worker
+   origins can change, the extension routes answer with the
+   [required CORS headers](https://shopify.dev/docs/apps/build/checkout/capabilities#required-cors-headers)
+   `Access-Control-Allow-Origin: *` and never
+   `Access-Control-Allow-Credentials`; the bearer token, not the origin or a
+   cookie, authenticates each call. For post-purchase, the TOML maps both
+   targets to `./src/index.ts` (`shouldRenderHandler` and `renderHandler`).
+   Loading that module in the worker calls `bootPostPurchaseWorker()`, which
+   registers both
+   [post-purchase extension points](https://shopify.dev/docs/apps/build/checkout/product-offers/build-a-post-purchase-offer)
+   with `globalThis.extend`. Provide `{ apiBaseUrl, tenantId, funnelKey? }` as
+   the `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global at bundle time, or per
+   call as `inputData.extension.config`. Without a valid `https:` config the
+   extension declines to render. A changeset Shopify cannot price in the
+   buyer's presentment currency also ends the offer without acceptance. Verify
+   the
    [post-purchase configuration](https://shopify.dev/docs/api/checkout-extensions/post-purchase/configuration)
-   against the selected CLI.
+   against the selected CLI. Wire `createShopifyRuntimeAdapters` into
+   `bootConvertApiServer(env, adapters)` with production stores for token
+   custody, OAuth state, webhook deliveries and replays.
 2. Run `shopify app build` and `shopify app dev` against the development store.
    Resolve schema errors and verify all four extensions load. Confirm the
    HTTPS API receives requests since automatic URL updates are disabled.
@@ -211,8 +284,11 @@ Still required before a live Plus deployment:
 - [ ] Confirm a signed `ORDERS_CREATE` (`orders/create`) delivery to
       `/v1/webhooks/shopify`, one order receipt and correct tenant attribution.
       Replay the event and verify attribution stays unchanged.
-- [ ] Accept a test offer. Verify `POST /v1/post-purchase/sign-changeset`
-      returns a signed token and Shopify applies the change once. Exercise
+- [ ] Accept a test offer. Check the shown amount matches Shopify's
+      calculated charge, including tax, shipping and presentment currency.
+      Verify `POST /v1/post-purchase/sign-changeset` returns a signed token
+      for the bearer token alone and refuses a different body `shopifyToken`,
+      and that Shopify applies the change once. Exercise
       decline and expiry without charging the buyer.
 - [ ] Submit the Thank-You survey, verify its response and read back the order
       metafield after required approvals. Check Order Status rendering.

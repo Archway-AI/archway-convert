@@ -8,9 +8,9 @@ type = "checkout_post_purchase"
 [[extensions.targeting]]
 target = "Checkout::PostPurchase::ShouldRender"
 module = "./src/index.ts"
-export = "handleShouldRender"
+export = "shouldRenderHandler"
 
 [[extensions.targeting]]
 target = "Checkout::PostPurchase::Render"
 module = "./src/index.ts"
-export = "createPostPurchaseController"
+export = "renderHandler"

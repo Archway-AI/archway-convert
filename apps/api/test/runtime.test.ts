@@ -2,14 +2,22 @@ import { randomUUID } from "node:crypto";
 import { signShopifyWebhook, signStorefrontSessionToken } from "../src/index.ts";
 import { createSignedStorefrontSessionResolver } from "../src/storefront-auth.ts";
 import { provisionTenant } from "@archwayai/convert-db";
-import { Secret, startRebuildCopurchaseMatrix } from "@archwayai/convert-host";
+import {
+  createFetchRouter,
+  Secret,
+  SHOPIFY_ADMIN_API_VERSION,
+  startRebuildCopurchaseMatrix,
+} from "@archwayai/convert-host";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createTestDb, type TestDb } from "../../../packages/db/test/support/db.ts";
 import {
   bootConvertApiServer,
   bootConvertWorker,
+  createShopifyRuntimeAdapters,
   parseRuntimeEnv,
+  SHOPIFY_REQUIRED_SCOPES,
   summarizeRuntimeConfig,
+  SUPPORTED_SHOPIFY_API_VERSION,
 } from "../src/runtime/index.ts";
 
 const required = {
@@ -50,6 +58,7 @@ describe("standalone runtime configuration", () => {
       runMigrations: false,
       providerKeyMode: "shared",
       commerceEnabled: false,
+      shopifyEnabled: false,
     });
   });
 
@@ -230,6 +239,180 @@ describe("standalone runtime configuration", () => {
     });
   });
 
+  describe("SHOPIFY_* binding", () => {
+    const shopify = {
+      SHOPIFY_API_KEY: "shopify-client-id",
+      SHOPIFY_APP_SECRET: "shopify-app-secret-" + "s".repeat(32),
+      SHOPIFY_APP_ORIGIN: "https://convert.archway.test",
+    };
+    const prodBase = {
+      ...env,
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://db.internal/convert?sslmode=verify-full",
+      CONVERT_SUBJECT_HASH_KEY: "k".repeat(32),
+      CONVERT_PROVIDER_SECRET: "p".repeat(32),
+      CONVERT_ADMIN_TOKEN: "a".repeat(32),
+    };
+
+    it("is off with no SHOPIFY_* key and parses a complete binding with defaults", () => {
+      expect(parseRuntimeEnv(env).shopify).toBeUndefined();
+      const config = parseRuntimeEnv({ ...env, ...shopify });
+      expect(config.shopify).toMatchObject({
+        apiKey: "shopify-client-id",
+        appOrigin: "https://convert.archway.test",
+        apiVersion: "2026-10",
+        scopes: SHOPIFY_REQUIRED_SCOPES,
+      });
+      expect(config.shopify?.appSecret).toBeInstanceOf(Secret);
+      const summary = summarizeRuntimeConfig(config);
+      expect(summary.shopifyEnabled).toBe(true);
+      expect(JSON.stringify(summary)).not.toContain(shopify.SHOPIFY_APP_SECRET);
+      expect(SHOPIFY_REQUIRED_SCOPES).toEqual([
+        "read_products",
+        "read_orders",
+        "write_orders",
+        "read_discounts",
+        "write_discounts",
+        "write_cart_transforms",
+      ]);
+    });
+
+    it("accepts the supported explicit version, extra scopes and a trailing slash origin", () => {
+      const config = parseRuntimeEnv({
+        ...env,
+        ...shopify,
+        SHOPIFY_APP_ORIGIN: "https://convert.archway.test/",
+        SHOPIFY_API_VERSION: "2026-10",
+        SHOPIFY_SCOPES: [...SHOPIFY_REQUIRED_SCOPES, "read_customers"].join(", "),
+      });
+      expect(config.shopify?.appOrigin).toBe("https://convert.archway.test");
+      expect(config.shopify?.apiVersion).toBe(SUPPORTED_SHOPIFY_API_VERSION);
+      expect(config.shopify?.scopes).toContain("read_customers");
+    });
+
+    it("pins the API version to the one host-kit actually sends", () => {
+      expect(SUPPORTED_SHOPIFY_API_VERSION).toBe("2026-10");
+      expect(SHOPIFY_ADMIN_API_VERSION).toBe(SUPPORTED_SHOPIFY_API_VERSION);
+      expect(parseRuntimeEnv({ ...env, ...shopify }).shopify?.apiVersion).toBe(
+        SUPPORTED_SHOPIFY_API_VERSION,
+      );
+    });
+
+    it.each([
+      ["a missing key", { SHOPIFY_API_KEY: undefined }],
+      ["a missing secret", { SHOPIFY_APP_SECRET: undefined }],
+      ["a missing origin", { SHOPIFY_APP_ORIGIN: undefined }],
+      [
+        "a lone optional key",
+        {
+          SHOPIFY_API_KEY: undefined,
+          SHOPIFY_APP_SECRET: undefined,
+          SHOPIFY_APP_ORIGIN: undefined,
+          SHOPIFY_API_VERSION: "2026-10",
+        },
+      ],
+      ["a weak secret", { SHOPIFY_APP_SECRET: "weak-canary" }],
+      ["a control char key", { SHOPIFY_API_KEY: "a\u0007b" }],
+      ["an over-long key", { SHOPIFY_API_KEY: "k".repeat(257) }],
+      ["an http origin", { SHOPIFY_APP_ORIGIN: "http://convert.archway.test" }],
+      ["an origin with a path", { SHOPIFY_APP_ORIGIN: "https://convert.archway.test/app" }],
+      ["an origin with a query", { SHOPIFY_APP_ORIGIN: "https://convert.archway.test?x=1" }],
+      ["an origin with a hash", { SHOPIFY_APP_ORIGIN: "https://convert.archway.test#x" }],
+      ["an origin with userinfo", { SHOPIFY_APP_ORIGIN: "https://user:pw@convert.archway.test" }],
+      ["a bad version", { SHOPIFY_API_VERSION: "2026-10-01" }],
+      ["a newer version host-kit does not send", { SHOPIFY_API_VERSION: "2027-01" }],
+      ["an older version host-kit does not send", { SHOPIFY_API_VERSION: "2026-07" }],
+      ["an unstable version", { SHOPIFY_API_VERSION: "unstable" }],
+      ["an empty version", { SHOPIFY_API_VERSION: "" }],
+      ["scopes missing a required one", { SHOPIFY_SCOPES: "read_products,read_orders" }],
+      ["malformed scopes", { SHOPIFY_SCOPES: SHOPIFY_REQUIRED_SCOPES.join(",") + ",Bad Scope" }],
+    ])("rejects %s without quoting inputs", (_label, overrides) => {
+      const parse = () => parseRuntimeEnv({ ...env, ...shopify, ...overrides });
+      expect(parse).toThrow(/^Incomplete or invalid SHOPIFY binding$/);
+      expect(parse).not.toThrow(/canary/);
+    });
+
+    it("allows loopback http only outside production and enforces the 32-byte secret floor", () => {
+      for (const origin of ["http://127.0.0.1:3000", "http://localhost:3000"]) {
+        expect(
+          parseRuntimeEnv({ ...env, ...shopify, SHOPIFY_APP_ORIGIN: origin }).shopify?.appOrigin,
+        ).toBe(origin);
+        expect(() =>
+          parseRuntimeEnv({ ...prodBase, ...shopify, SHOPIFY_APP_ORIGIN: origin }),
+        ).toThrow(/SHOPIFY binding/);
+      }
+      expect(parseRuntimeEnv({ ...prodBase, ...shopify }).shopify).toBeDefined();
+      expect(() =>
+        parseRuntimeEnv({ ...prodBase, ...shopify, SHOPIFY_APP_SECRET: "x".repeat(20) }),
+      ).toThrow(/SHOPIFY_APP_SECRET must be at least 32 bytes in production/);
+    });
+
+    it("refuses to compose adapters for an unsupported API version", () => {
+      const config = parseRuntimeEnv({ ...env, ...shopify });
+      expect(() =>
+        createShopifyRuntimeAdapters({
+          shopify: { ...config.shopify!, apiVersion: "2027-01" as never },
+          router: createFetchRouter(),
+        } as never),
+      ).toThrow(/^Shopify API version must be 2026-10$/);
+    });
+
+    it("composes the Shopify adapters without a network call or a leaked secret", async () => {
+      const config = parseRuntimeEnv({ ...env, ...shopify });
+      const unused = new Proxy(
+        {},
+        {
+          get() {
+            throw new Error("store not expected in this test");
+          },
+        },
+      ) as never;
+      let lookups = 0;
+      const adapters = createShopifyRuntimeAdapters({
+        pool: unused,
+        shopify: config.shopify!,
+        subjectHashKey: config.subjectHashKey,
+        custody: { get: async () => undefined } as never,
+        states: unused,
+        tenants: unused,
+        deliveries: unused,
+        replays: unused,
+        resolveShopGrant: async (tenantId) => {
+          lookups++;
+          return tenantId === "known"
+            ? ({ shop: "shop-a.myshopify.com", grant: {} } as never)
+            : undefined;
+        },
+        resolveTenantId: async () => undefined,
+        analytics: async () => {},
+        sessionId: () => undefined,
+        priorState: async () => ({ kind: "none" }) as never,
+        onLifecycleRefused: async () => {},
+        router: createFetchRouter(),
+        admin: async () => {
+          throw new Error("no network");
+        },
+      });
+      expect(config.shopify!.apiVersion).toBe(SUPPORTED_SHOPIFY_API_VERSION);
+      expect(adapters.host.id).toBe("shopify");
+      expect(adapters.host.scopes).toEqual(SHOPIFY_REQUIRED_SCOPES);
+      expect(adapters.host.appOrigin).toBe("https://convert.archway.test");
+      expect(typeof adapters.webhooks.shopifyReceiver).toBe("object");
+      await expect(
+        adapters.reconcileFunctions({ tenantId: "unknown", profile: { blocks: [] }, dryRun: true }),
+      ).rejects.toMatchObject({ reason: "unknown_tenant" });
+      await expect(
+        adapters.reconcileFunctions({ tenantId: "known", profile: { blocks: [] }, dryRun: true }),
+      ).rejects.toMatchObject({ reason: "no_token" });
+      expect(lookups).toBe(3);
+      const start = await adapters.oauthHandler.start(
+        new Request("https://convert.archway.test/oauth/start"),
+      );
+      expect(start.status).toBe(401);
+      expect(JSON.stringify(adapters.host)).not.toContain(shopify.SHOPIFY_APP_SECRET);
+    });
+  });
+
   it.each([
     ["DATABASE_URL", "https://localhost/test"],
     ["CONVERT_STOREFRONT_SESSION_SECRET", "weak-canary"],
@@ -389,6 +572,37 @@ describe("standalone services on PostgreSQL 18", () => {
       expect(start.status).toBe(302);
       expect(start.headers.get("cache-control")).toBe("private, no-store");
       expect(await (await fetch(base + "/oauth/callback")).json()).toEqual({ status: "installed" });
+    } finally {
+      await close();
+    }
+  });
+
+  it("passes the SHOPIFY_* binding into the app, enabling extension CORS and bearer auth", async () => {
+    const { server, close } = await bootConvertApiServer({
+      ...env,
+      DATABASE_URL: db.connectionString,
+      PORT: "0",
+      SHOPIFY_API_KEY: "shopify-client-id",
+      SHOPIFY_APP_SECRET: "shopify-app-secret-" + "s".repeat(32),
+      SHOPIFY_APP_ORIGIN: "https://convert.archway.test",
+    });
+    const base = `http://127.0.0.1:${server.port}`;
+    try {
+      const preflight = await fetch(base + "/v1/checkout-blocks/render", {
+        method: "OPTIONS",
+        headers: { origin: "https://extensions.shopifycdn.com" },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+      expect(preflight.headers.get("access-control-allow-credentials")).toBeNull();
+      const bearer = await fetch(base + "/v1/checkout-blocks/render", {
+        method: "POST",
+        headers: { authorization: "Bearer a.b.c", "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(bearer.status).toBe(401);
+      expect(bearer.headers.get("access-control-allow-origin")).toBe("*");
+      expect(await bearer.json()).toEqual({ error: "invalid_session_token" });
     } finally {
       await close();
     }
