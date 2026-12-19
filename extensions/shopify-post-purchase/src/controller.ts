@@ -119,9 +119,15 @@ export function createPostPurchaseClient(
 /** The controller's default network budget per request. */
 export const DEFAULT_NETWORK_TIMEOUT_MS = 800;
 
-/** A positive finite integer timeout, else the 800 ms default. */
+/** The largest delay setTimeout honors; larger values fire after 1 ms. */
+export const MAX_NETWORK_TIMEOUT_MS = 2_147_483_647;
+
+/** A positive integer timeout within the setTimeout range, else the 800 ms default. */
 function budgetMs(timeoutMs: number | undefined): number {
-  return typeof timeoutMs === "number" && Number.isSafeInteger(timeoutMs) && timeoutMs > 0
+  return typeof timeoutMs === "number" &&
+    Number.isSafeInteger(timeoutMs) &&
+    timeoutMs > 0 &&
+    timeoutMs <= MAX_NETWORK_TIMEOUT_MS
     ? timeoutMs
     : DEFAULT_NETWORK_TIMEOUT_MS;
 }

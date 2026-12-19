@@ -4,6 +4,7 @@ import {
   createPostPurchaseClient,
   createPostPurchaseController,
   handleShouldRender,
+  MAX_NETWORK_TIMEOUT_MS,
   type ShowOffer,
   type PostPurchaseClient,
 } from "../src/index.ts";
@@ -316,5 +317,68 @@ it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
     await vi.advanceTimersByTimeAsync(1);
     expect(signal?.aborted).toBe(true);
     expect(await pending).toEqual({ render: false });
+  },
+);
+
+it("accepts the signed 32-bit setTimeout maximum as timeoutMs", async () => {
+  expect(MAX_NETWORK_TIMEOUT_MS).toBe(2_147_483_647);
+  const response = Promise.withResolvers<Response>();
+  const send = vi.fn<typeof fetch>().mockReturnValue(response.promise);
+  const client = createPostPurchaseClient("https://example.test", async () => ({}), send);
+  const pending = handleShouldRender(inputData, { update: vi.fn() }, client, {
+    timeoutMs: MAX_NETWORK_TIMEOUT_MS,
+  });
+  await vi.advanceTimersByTimeAsync(800);
+  const signal = send.mock.calls[0]?.[1]?.signal;
+  expect(signal?.aborted).toBe(false);
+  response.resolve(Response.json({ decision: "complete", redirectTo: "/orders/thanks" }));
+  expect(await pending).toEqual({ render: false });
+  expect(signal?.aborted).toBe(false);
+});
+
+it.each([2_147_483_648, Number.MAX_SAFE_INTEGER])(
+  "falls back to 800 ms for a timeoutMs above the setTimeout maximum (%s)",
+  async (timeoutMs) => {
+    const response = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>().mockReturnValue(response.promise);
+    const client = createPostPurchaseClient("https://example.test", async () => ({}), send);
+    const pending = handleShouldRender(inputData, { update: vi.fn() }, client, { timeoutMs });
+    await vi.advanceTimersByTimeAsync(1);
+    const signal = send.mock.calls[0]?.[1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(798);
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal?.aborted).toBe(true);
+    expect(await pending).toEqual({ render: false });
+  },
+);
+
+it.each(["accept", "decline"] as const)(
+  "abandons a stalled follow-up offer after %s at timeoutMs without previewing it",
+  async (action) => {
+    const deps = setup();
+    const followUp = Promise.withResolvers<ShowOffer>();
+    deps.client.offer.mockReturnValue(followUp.promise);
+    const controller = createPostPurchaseController({ ...deps, timeoutMs: 1500 });
+    await controller.ready;
+    expect(deps.calculateChangeset).toHaveBeenCalledOnce();
+    const pending = controller[action]();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deps.client.offer).toHaveBeenCalledOnce();
+    const signal = deps.client.offer.mock.calls[0]?.[1];
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(signal?.aborted).toBe(false);
+    expect(deps.done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(signal?.aborted).toBe(true);
+    expect(deps.done).toHaveBeenCalledOnce();
+    expect(controller.state).toEqual({ kind: "done" });
+    followUp.resolve(second);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(deps.calculateChangeset).toHaveBeenCalledOnce();
+    expect(controller.state).toEqual({ kind: "done" });
+    expect(deps.done).toHaveBeenCalledOnce();
   },
 );
