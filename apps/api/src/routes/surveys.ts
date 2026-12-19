@@ -10,10 +10,13 @@ import {
   type ConvertHostPort,
   type MetafieldWriteOutcome,
 } from "@archwayai/convert-host";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type pg from "pg";
 import { z } from "zod";
 import {
+  CommerceSurveyClarifySchema,
+  CommerceSurveySubmitSchema,
+  parseDecimalMoneyToMinorUnits,
   SurveyOrderSchema,
   SurveySubmitSchema,
   zodIssues,
@@ -21,7 +24,7 @@ import {
 } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
 import type { ApiDeps } from "../app.ts";
-import type { SignedEnv } from "../signature.ts";
+import type { CommerceSignedEnv, SignedEnv } from "../signature.ts";
 
 export interface SurveyDeps {
   readonly pool: pg.Pool;
@@ -562,6 +565,131 @@ async function writeMetafield(deps: SurveyDeps, req: SurveyOrder, target: Metafi
     .catch((): MetafieldWriteOutcome => ({ status: "failed", reason: "network_error" }));
 }
 
+type ClarifyRequest = z.output<typeof ClarifySchema>;
+
+/** Shared by the CHECKOUTBLOCKS1 and Commerce routes once each has authenticated the tenant and parsed the body. */
+async function handleSurveyClarify(
+  c: Context,
+  deps: SurveyDeps,
+  req: ClarifyRequest,
+): Promise<Response> {
+  const { tenantId, orderId, surveyKey } = req;
+  const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", tenantId);
+  if (limited) return limited;
+  const claim = await claimClarification(deps, req);
+  switch (claim.kind) {
+    case "tenant_inactive":
+      return c.json({ error: claim.kind }, 403);
+    case "no_parent_response":
+      return c.json({ error: claim.kind }, 404);
+    case "invalid_option":
+      return c.json({ error: claim.kind }, 400);
+    case "already_recorded":
+      return c.json(
+        {
+          status: claim.kind,
+          orderId,
+          surveyKey,
+          metafield: claim.metafield,
+          ...(claim.approvalRequestId !== null
+            ? { approvalRequestId: claim.approvalRequestId }
+            : {}),
+        },
+        200,
+      );
+    case "recorded":
+    case "retry": {
+      const status = claim.kind === "retry" ? "already_recorded" : "recorded";
+      if (!claim.target) return c.json({ status, orderId, surveyKey, metafield: "skipped" }, 200);
+      const outcome = await writeMetafield(deps, req, claim.target);
+      const approvalRequestId =
+        outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null;
+      await persistOutcome(deps, () =>
+        withTenantTransaction(deps.pool, tenantId, async (client) => {
+          const res = await client.query(
+            `update convert.survey_responses set
+               follow_up_metafield_status = $4,
+               follow_up_approval_request_id = $5,
+               follow_up_metafield_claimed_at = null,
+               follow_up_metafield_written_at =
+                 case when $4 = 'written' then now() else follow_up_metafield_written_at end
+             where tenant_id = $1 and survey_key = $2 and order_id = $3
+               and follow_up_metafield_status = 'pending'
+               and follow_up_metafield_claimed_at is not distinct from $6::timestamptz`,
+            [tenantId, surveyKey, orderId, outcome.status, approvalRequestId, claim.claimedAt],
+          );
+          return res.rowCount ?? 0;
+        }),
+      );
+      return c.json(
+        {
+          status,
+          orderId,
+          surveyKey,
+          metafield: outcome.status,
+          ...(approvalRequestId !== null ? { approvalRequestId } : {}),
+        },
+        200,
+      );
+    }
+  }
+}
+
+/** Shared by the CHECKOUTBLOCKS1 and Commerce routes once each has authenticated the tenant and parsed the body. */
+async function handleSurveySubmit(
+  c: Context,
+  deps: SurveyDeps,
+  req: SurveySubmitRequest,
+): Promise<Response> {
+  const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", req.tenantId);
+  if (limited) return limited;
+  const claim = await claimSubmission(deps, req);
+  switch (claim.kind) {
+    case "tenant_inactive":
+      return c.json({ error: "tenant_inactive" }, 403);
+    case "survey_not_found":
+      return c.json({ error: "survey_not_found" }, 404);
+    case "invalid_option":
+      return c.json({ error: "invalid_option" }, 400);
+    case "settled":
+      return c.json(
+        {
+          status: "recorded",
+          alreadySubmitted: true,
+          metafield: claim.metafield,
+          followUp: publicQuestion(claim.followUp),
+          ...(claim.incentive ? { incentive: claim.incentive } : {}),
+          ...(claim.approvalRequestId !== null
+            ? { approvalRequestId: claim.approvalRequestId }
+            : {}),
+        },
+        200,
+      );
+    case "write":
+      break;
+  }
+
+  const outcome = await writeMetafield(deps, req, claim.target);
+  await persistOutcome(deps, () => recordOutcome(deps, req, outcome, claim.claimedAt));
+
+  if (claim.otherProvided !== undefined) {
+    emitSubmitted(deps, req, claim.target.value, claim.otherProvided);
+  }
+  return c.json(
+    {
+      status: "recorded",
+      alreadySubmitted: claim.alreadySubmitted,
+      metafield: outcome.status,
+      followUp: publicQuestion(claim.followUp),
+      ...(claim.incentive ? { incentive: claim.incentive } : {}),
+      ...(outcome.status === "pending_approval" && outcome.requestId !== undefined
+        ? { approvalRequestId: outcome.requestId }
+        : {}),
+    },
+    200,
+  );
+}
+
 export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
   const app = new Hono<SignedEnv>();
   app.post("/impression", async (c) => {
@@ -584,67 +712,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     const body = parseJsonBody(c.var.rawBody);
     const parsed = ClarifySchema.safeParse(body.ok ? body.value : undefined);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
-    const req = parsed.data;
-    const { tenantId, orderId, surveyKey } = req;
-    const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", tenantId);
-    if (limited) return limited;
-    const claim = await claimClarification(deps, req);
-    switch (claim.kind) {
-      case "tenant_inactive":
-        return c.json({ error: claim.kind }, 403);
-      case "no_parent_response":
-        return c.json({ error: claim.kind }, 404);
-      case "invalid_option":
-        return c.json({ error: claim.kind }, 400);
-      case "already_recorded":
-        return c.json(
-          {
-            status: claim.kind,
-            orderId,
-            surveyKey,
-            metafield: claim.metafield,
-            ...(claim.approvalRequestId !== null
-              ? { approvalRequestId: claim.approvalRequestId }
-              : {}),
-          },
-          200,
-        );
-      case "recorded":
-      case "retry": {
-        const status = claim.kind === "retry" ? "already_recorded" : "recorded";
-        if (!claim.target) return c.json({ status, orderId, surveyKey, metafield: "skipped" }, 200);
-        const outcome = await writeMetafield(deps, req, claim.target);
-        const approvalRequestId =
-          outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null;
-        await persistOutcome(deps, () =>
-          withTenantTransaction(deps.pool, tenantId, async (client) => {
-            const res = await client.query(
-              `update convert.survey_responses set
-                 follow_up_metafield_status = $4,
-                 follow_up_approval_request_id = $5,
-                 follow_up_metafield_claimed_at = null,
-                 follow_up_metafield_written_at =
-                   case when $4 = 'written' then now() else follow_up_metafield_written_at end
-               where tenant_id = $1 and survey_key = $2 and order_id = $3
-                 and follow_up_metafield_status = 'pending'
-                 and follow_up_metafield_claimed_at is not distinct from $6::timestamptz`,
-              [tenantId, surveyKey, orderId, outcome.status, approvalRequestId, claim.claimedAt],
-            );
-            return res.rowCount ?? 0;
-          }),
-        );
-        return c.json(
-          {
-            status,
-            orderId,
-            surveyKey,
-            metafield: outcome.status,
-            ...(approvalRequestId !== null ? { approvalRequestId } : {}),
-          },
-          200,
-        );
-      }
-    }
+    return handleSurveyClarify(c, deps, parsed.data);
   });
 
   app.post("/submit", async (c) => {
@@ -659,54 +727,75 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
         400,
       );
     }
-    const req = parsed.data;
-    const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", req.tenantId);
-    if (limited) return limited;
-    const claim = await claimSubmission(deps, req);
-    switch (claim.kind) {
-      case "tenant_inactive":
-        return c.json({ error: "tenant_inactive" }, 403);
-      case "survey_not_found":
-        return c.json({ error: "survey_not_found" }, 404);
-      case "invalid_option":
-        return c.json({ error: "invalid_option" }, 400);
-      case "settled":
+    return handleSurveySubmit(c, deps, parsed.data);
+  });
+  return app;
+}
+
+/** True when the parsed body names the org and client the Commerce signature verified. */
+function commerceTenantMatches(
+  c: Context<CommerceSignedEnv>,
+  req: { readonly orgId: string; readonly clientId: string },
+): boolean {
+  return (
+    req.orgId === c.var.orgId &&
+    req.clientId === c.var.clientId &&
+    (c.var.customResolvedTenant || req.orgId === c.var.tenantId)
+  );
+}
+
+/**
+ * CHECKOUTBLOCKS1B survey writes for Archway Commerce Thank-You pages. The tenant is the one the Commerce signature
+ * resolved, never a body field; the answer then follows exactly the CHECKOUTBLOCKS1 submit and clarify paths.
+ */
+export function commerceSurveyRoutes(deps: SurveyDeps): Hono<CommerceSignedEnv> {
+  const app = new Hono<CommerceSignedEnv>();
+  app.post("/commerce-submit", async (c) => {
+    const body = parseJsonBody(c.var.rawBody);
+    const parsed = CommerceSurveySubmitSchema.safeParse(body.ok ? body.value : undefined);
+    if (!body.ok || !parsed.success) {
+      return c.json(
+        {
+          error: "invalid_request",
+          issues: body.ok && !parsed.success ? zodIssues(parsed.error) : [],
+        },
+        400,
+      );
+    }
+    const { orgId: _org, clientId: _client, subtotal, ...answer } = parsed.data;
+    if (!commerceTenantMatches(c, parsed.data)) return c.json({ error: "tenant_mismatch" }, 403);
+    let orderSubtotalCents: number | undefined;
+    if (subtotal !== undefined) {
+      // The schema requires currencyCode whenever subtotal is present.
+      orderSubtotalCents = parseDecimalMoneyToMinorUnits(subtotal, answer.currencyCode!);
+      if (orderSubtotalCents === undefined) {
         return c.json(
-          {
-            status: "recorded",
-            alreadySubmitted: true,
-            metafield: claim.metafield,
-            followUp: publicQuestion(claim.followUp),
-            ...(claim.incentive ? { incentive: claim.incentive } : {}),
-            ...(claim.approvalRequestId !== null
-              ? { approvalRequestId: claim.approvalRequestId }
-              : {}),
-          },
-          200,
+          { error: "invalid_request", issues: ["subtotal: invalid decimal amount"] },
+          400,
         );
-      case "write":
-        break;
+      }
     }
-
-    const outcome = await writeMetafield(deps, req, claim.target);
-    await persistOutcome(deps, () => recordOutcome(deps, req, outcome, claim.claimedAt));
-
-    if (claim.otherProvided !== undefined) {
-      emitSubmitted(deps, req, claim.target.value, claim.otherProvided);
+    return handleSurveySubmit(c, deps, {
+      ...answer,
+      tenantId: c.var.tenantId,
+      ...(orderSubtotalCents !== undefined ? { orderSubtotalCents } : {}),
+    });
+  });
+  app.post("/commerce-clarify", async (c) => {
+    const body = parseJsonBody(c.var.rawBody);
+    const parsed = CommerceSurveyClarifySchema.safeParse(body.ok ? body.value : undefined);
+    if (!body.ok || !parsed.success) {
+      return c.json(
+        {
+          error: "invalid_request",
+          issues: body.ok && !parsed.success ? zodIssues(parsed.error) : [],
+        },
+        400,
+      );
     }
-    return c.json(
-      {
-        status: "recorded",
-        alreadySubmitted: claim.alreadySubmitted,
-        metafield: outcome.status,
-        followUp: publicQuestion(claim.followUp),
-        ...(claim.incentive ? { incentive: claim.incentive } : {}),
-        ...(outcome.status === "pending_approval" && outcome.requestId !== undefined
-          ? { approvalRequestId: outcome.requestId }
-          : {}),
-      },
-      200,
-    );
+    const { orgId: _org, clientId: _client, ...clarification } = parsed.data;
+    if (!commerceTenantMatches(c, parsed.data)) return c.json({ error: "tenant_mismatch" }, 403);
+    return handleSurveyClarify(c, deps, { ...clarification, tenantId: c.var.tenantId });
   });
   return app;
 }

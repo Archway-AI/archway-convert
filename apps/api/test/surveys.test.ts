@@ -1,7 +1,28 @@
 import { applyProfile } from "@archwayai/convert-config";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withTenantTransaction } from "@archwayai/convert-db";
-import { createHarness, readSigned, type Harness } from "./support/harness.ts";
+import { Secret } from "@archwayai/convert-host";
+import {
+  CLIENT_ID_HEADER,
+  CommerceSurveyClarifySchema,
+  CommerceSurveySubmitSchema,
+  createApp,
+  ORG_ID_HEADER,
+  SIGNATURE_HEADER,
+  signPayload,
+  TENANT_HEADER,
+  TIMESTAMP_HEADER,
+  type ApiDeps,
+} from "../src/index.ts";
+import {
+  adminSessions,
+  createHarness,
+  nowSeconds,
+  PROVIDER_SECRET,
+  readSigned,
+  SUBJECT_KEY,
+  type Harness,
+} from "./support/harness.ts";
 
 const SURVEY = "srv_post_purchase_attribution";
 
@@ -726,6 +747,560 @@ describe("Signed survey impressions and clarifications", () => {
         key: "series",
         value: "Morning Commute Show",
       }),
+    ]);
+  });
+});
+
+describe("Commerce-authenticated survey submit and clarify (CHECKOUTBLOCKS1B v1.1)", () => {
+  let h: Harness;
+  let tenantA: string;
+  let tenantB: string;
+  const CLIENT = "app_convert_pilot";
+  const NO_STORE = "private, no-store";
+
+  let tenantC: string;
+
+  beforeAll(async () => {
+    h = await createHarness();
+    tenantA = await h.provisionTenant("5801", true);
+    tenantB = await h.provisionTenant("5802", true);
+    tenantC = await h.provisionTenant("5803", true);
+    await withTenantTransaction(h.db.pool, tenantC, async (client) => {
+      await client.query("update convert.survey_questions set follow_up_json=$1 where key=$2", [
+        JSON.stringify([
+          {
+            parentOptionKey: "podcast",
+            prompt: "Which show?",
+            allowFreeText: true,
+            metafieldKey: "attribution_detail",
+          },
+        ]),
+        SURVEY,
+      ]);
+    });
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      await client.query("update convert.survey_questions set follow_up_json=$1 where key=$2", [
+        JSON.stringify([
+          { parentOptionKey: "podcast", prompt: "Which show?", allowFreeText: true },
+        ]),
+        SURVEY,
+      ]);
+    });
+  });
+  afterAll(async () => {
+    await h.db.drop();
+  });
+
+  interface PostInit {
+    readonly app?: Harness["app"];
+    readonly secret?: Secret;
+    readonly orgId?: string;
+    readonly clientId?: string;
+    readonly timestamp?: string;
+    readonly signature?: string;
+    readonly tenantHeader?: string;
+    readonly unsigned?: boolean;
+  }
+  function commercePost(
+    path: "commerce-submit" | "commerce-clarify",
+    body: Record<string, unknown>,
+    init: PostInit = {},
+  ): Promise<Response> {
+    const raw = JSON.stringify(body);
+    const timestamp = init.timestamp ?? nowSeconds();
+    return Promise.resolve(
+      (init.app ?? h.app).request(`/v1/surveys/${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(init.unsigned
+            ? {}
+            : {
+                [TIMESTAMP_HEADER]: timestamp,
+                [SIGNATURE_HEADER]:
+                  init.signature ?? signPayload(init.secret ?? PROVIDER_SECRET, raw, timestamp),
+              }),
+          [ORG_ID_HEADER]: init.orgId ?? (body["orgId"] as string),
+          [CLIENT_ID_HEADER]: init.clientId ?? CLIENT,
+          ...(init.tenantHeader !== undefined ? { [TENANT_HEADER]: init.tenantHeader } : {}),
+        },
+        body: raw,
+      }),
+    );
+  }
+  const answer = (orgId: string, orderId: string, extra: Record<string, unknown> = {}) => ({
+    orgId,
+    clientId: CLIENT,
+    surveyKey: SURVEY,
+    orderId,
+    selectedOptionKey: "podcast",
+    ...extra,
+  });
+  let baseTs: number | undefined;
+  let tsOffset = 0;
+  /**
+   * With replay dedup on, a retry of the same body is a new request only under a fresh timestamp.
+   * One baseline per suite, stepped back per call, so two calls never share a timestamp across a second boundary.
+   */
+  const freshTs = () => {
+    baseTs ??= Math.floor(Date.now() / 1000);
+    if (tsOffset >= 240) throw new Error("freshTs exhausted the replay tolerance window");
+    return String(baseTs - tsOffset++);
+  };
+  const clarification = (orgId: string, orderId: string, extra: Record<string, unknown>) => ({
+    orgId,
+    clientId: CLIENT,
+    surveyKey: SURVEY,
+    orderId,
+    ...extra,
+  });
+  const appWith = (overrides: Partial<ApiDeps>) =>
+    createApp({
+      pool: h.db.pool,
+      hostPort: h.hostPort,
+      subjectHashKey: SUBJECT_KEY,
+      resolveAdminSession: adminSessions,
+      providerSecret: PROVIDER_SECRET,
+      rateLimits: false,
+      ...overrides,
+    });
+
+  it("parses the strict v1.1 submit and clarify contracts", () => {
+    const base = { orgId: tenantA ?? "00000000-0000-4000-8000-000000000001", clientId: CLIENT };
+    const order = { ...base, surveyKey: SURVEY, orderId: "1" };
+    expect(CommerceSurveySubmitSchema.safeParse({ ...order, npsScore: 9 }).success).toBe(true);
+    expect(
+      CommerceSurveySubmitSchema.safeParse({ ...order, npsScore: 9, freeText: "x" }).success,
+    ).toBe(false);
+    expect(
+      CommerceSurveySubmitSchema.safeParse({ ...order, npsScore: 9, subtotal: "1.00" }).success,
+    ).toBe(false);
+    expect(
+      CommerceSurveySubmitSchema.safeParse({ ...order, npsScore: 9, tenantId: base.orgId }).success,
+    ).toBe(false);
+    expect(
+      CommerceSurveySubmitSchema.safeParse({ ...order, npsScore: 9, orderSubtotalCents: 100 })
+        .success,
+    ).toBe(false);
+    expect(CommerceSurveyClarifySchema.safeParse(order).success).toBe(false);
+    expect(CommerceSurveyClarifySchema.safeParse({ ...order, freeText: "Daily" }).success).toBe(
+      true,
+    );
+  });
+
+  it("refuses unsigned, badly signed, and replayed requests without caching any response", async () => {
+    const body = answer(tenantA, "9100");
+    for (const path of ["commerce-submit", "commerce-clarify"] as const) {
+      const unsigned = await h.app.request(`/v1/surveys/${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(unsigned.status).toBe(401);
+      expect(unsigned.headers.get("cache-control")).toBe(NO_STORE);
+      const forged = await commercePost(path, body, {
+        secret: new Secret("not-the-provider-secret-0123456789"),
+      });
+      expect(forged.status).toBe(401);
+      expect(forged.headers.get("cache-control")).toBe(NO_STORE);
+      // The plain CHECKOUTBLOCKS1 signature scheme never authenticates a Commerce route.
+      expect((await h.signedPost(`/v1/surveys/${path}`, body)).status).toBe(401);
+    }
+
+    const replaying = appWith({ dedupeReplays: true });
+    const timestamp = nowSeconds();
+    const first = await commercePost("commerce-submit", answer(tenantA, "9101"), {
+      app: replaying,
+      timestamp,
+    });
+    expect(first.status).toBe(200);
+    const replay = await commercePost("commerce-submit", answer(tenantA, "9101"), {
+      app: replaying,
+      timestamp,
+    });
+    expect(replay.status).toBe(401);
+    expect(replay.headers.get("cache-control")).toBe(NO_STORE);
+    expect(await replay.json()).toEqual({ error: "replayed_request" });
+  });
+
+  it("refuses orgId and clientId mismatches and invalid payloads", async () => {
+    const orgMismatch = await commercePost("commerce-submit", answer(tenantB, "9102"), {
+      orgId: tenantA,
+    });
+    expect(orgMismatch.status).toBe(403);
+    expect(orgMismatch.headers.get("cache-control")).toBe(NO_STORE);
+    expect(await orgMismatch.json()).toEqual({ error: "tenant_mismatch" });
+    const clientMismatch = await commercePost(
+      "commerce-clarify",
+      { ...answer(tenantA, "9102"), clientId: "other_client", selectedOptionKey: undefined },
+      { clientId: CLIENT },
+    );
+    expect(clientMismatch.status).toBe(403);
+
+    const jpy = await commercePost(
+      "commerce-submit",
+      answer(tenantA, "9103", { subtotal: "10.5", currencyCode: "JPY" }),
+    );
+    expect(jpy.status).toBe(400);
+    expect(jpy.headers.get("cache-control")).toBe(NO_STORE);
+    expect(await jpy.json()).toEqual({
+      error: "invalid_request",
+      issues: ["subtotal: invalid decimal amount"],
+    });
+    const noCurrency = await commercePost(
+      "commerce-submit",
+      answer(tenantA, "9103", { subtotal: "10.50" }),
+    );
+    expect(noCurrency.status).toBe(400);
+    const twoAnswers = await commercePost(
+      "commerce-submit",
+      answer(tenantA, "9103", { npsScore: 9 }),
+    );
+    expect(twoAnswers.status).toBe(400);
+    expect(twoAnswers.headers.get("cache-control")).toBe(NO_STORE);
+    const emptyClarify = await commercePost("commerce-clarify", {
+      orgId: tenantA,
+      clientId: CLIENT,
+      surveyKey: SURVEY,
+      orderId: "9103",
+    });
+    expect(emptyClarify.status).toBe(400);
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      expect(
+        (await client.query("select 1 from convert.survey_responses where order_id like '%9103'"))
+          .rowCount,
+      ).toBe(0);
+    });
+  });
+
+  it("stores minor-unit revenue and keeps each tenant's answers isolated under FORCE RLS", async () => {
+    const zeroDecimal = await commercePost(
+      "commerce-submit",
+      answer(tenantA, "9104", { subtotal: "3500.0", currencyCode: "JPY" }),
+    );
+    expect(zeroDecimal.status).toBe(200);
+    expect(await zeroDecimal.json()).toMatchObject({ status: "recorded", alreadySubmitted: false });
+
+    const other = await commercePost(
+      "commerce-submit",
+      answer(tenantB, "9104", { selectedOptionKey: "tiktok" }),
+    );
+    expect(await other.json()).toMatchObject({ alreadySubmitted: false });
+    const crossClarify = await commercePost("commerce-clarify", {
+      orgId: tenantB,
+      clientId: CLIENT,
+      surveyKey: SURVEY,
+      orderId: "9104",
+      freeText: "Daily Story",
+    });
+    // Tenant B answered tiktok, which has no follow-up; tenant A's podcast follow-up is invisible to it.
+    expect(crossClarify.status).toBe(400);
+    expect(
+      (
+        await commercePost("commerce-clarify", {
+          orgId: tenantB,
+          clientId: CLIENT,
+          surveyKey: SURVEY,
+          orderId: "9199",
+          freeText: "Daily Story",
+        })
+      ).status,
+    ).toBe(404);
+
+    for (const [tenant, expected] of [
+      [
+        tenantA,
+        { selected_option_key: "podcast", attributed_revenue_cents: "3500", currency_code: "JPY" },
+      ],
+      [
+        tenantB,
+        { selected_option_key: "tiktok", attributed_revenue_cents: null, currency_code: null },
+      ],
+    ] as const) {
+      await withTenantTransaction(h.db.pool, tenant, async (client) => {
+        const rows = await client.query(
+          `select selected_option_key, attributed_revenue_cents::text as attributed_revenue_cents, currency_code
+           from convert.survey_responses where order_id = 'gid://shopify/Order/9104'`,
+        );
+        expect(rows.rows).toEqual([expected]);
+      });
+    }
+
+    const clarified = await commercePost("commerce-clarify", {
+      orgId: tenantA,
+      clientId: CLIENT,
+      surveyKey: SURVEY,
+      orderId: "gid://shopify/Order/9104",
+      freeText: "Daily Story",
+    });
+    expect(clarified.status).toBe(200);
+    expect(await clarified.json()).toMatchObject({ status: "recorded", metafield: "skipped" });
+  });
+
+  it("writes to the resolved tenant when a custom Commerce resolver maps orgId to a different tenant", async () => {
+    const orgId = "00000000-0000-4000-8000-0000000000aa";
+    const secret = new Secret("commerce-survey-client-secret-32b!");
+    const custom = appWith({
+      resolveCommerceTenant: ({ clientId, orgId: org }) =>
+        clientId === CLIENT && org === orgId ? { tenantId: tenantA, secret } : null,
+    });
+    const res = await commercePost("commerce-submit", answer(orgId, "9105"), {
+      app: custom,
+      secret,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe(NO_STORE);
+    expect(await readSigned(res, secret)).toContain('"alreadySubmitted":false');
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      expect(
+        (
+          await client.query(
+            "select 1 from convert.survey_responses where order_id = 'gid://shopify/Order/9105'",
+          )
+        ).rowCount,
+      ).toBe(1);
+    });
+    const unknownOrg = await commercePost(
+      "commerce-submit",
+      answer("00000000-0000-4000-8000-0000000000bb", "9105"),
+      { app: custom, secret },
+    );
+    expect(unknownOrg.status).toBe(401);
+  });
+
+  it("applies the per-tenant survey bucket and answers 429 privately", async () => {
+    const limited = appWith({ rateLimits: { surveys: { capacity: 1, refillPerSecond: 0.001 } } });
+    const first = await commercePost("commerce-submit", answer(tenantB, "9106"), {
+      app: limited,
+    });
+    expect(first.status).toBe(200);
+    const second = await commercePost(
+      "commerce-clarify",
+      { orgId: tenantB, clientId: CLIENT, surveyKey: SURVEY, orderId: "9106", freeText: "x" },
+      { app: limited },
+    );
+    expect(second.status).toBe(429);
+    expect(second.headers.get("cache-control")).toBe(NO_STORE);
+    expect(await readSigned(second)).toBe('{"error":"rate_limited"}');
+  });
+
+  it("accepts an upper-case body orgId equal to the lower-case header org on submit and clarify", async () => {
+    const replaying = appWith({ dedupeReplays: true });
+    const upper = tenantA.toUpperCase();
+    const submitted = await commercePost("commerce-submit", answer(upper, "9201"), {
+      app: replaying,
+      orgId: tenantA,
+      timestamp: freshTs(),
+    });
+    expect(submitted.status).toBe(200);
+    expect(await submitted.json()).toMatchObject({ status: "recorded", alreadySubmitted: false });
+    const clarified = await commercePost(
+      "commerce-clarify",
+      clarification(upper, "9201", { freeText: "Daily Story" }),
+      { app: replaying, orgId: tenantA, timestamp: freshTs() },
+    );
+    expect(clarified.status).toBe(200);
+    expect(await clarified.json()).toMatchObject({ status: "recorded" });
+    const otherOrg = await commercePost(
+      "commerce-submit",
+      answer("00000000-0000-4000-8000-0000000000AB", "9201"),
+      { app: replaying, orgId: tenantA, timestamp: freshTs() },
+    );
+    expect(otherOrg.status).toBe(403);
+  });
+
+  it("clarifies through a custom Commerce resolver that maps orgId to a different tenant", async () => {
+    const orgId = "00000000-0000-4000-8000-0000000000cc";
+    const secret = new Secret("commerce-clarify-client-secret-32!");
+    const custom = appWith({
+      dedupeReplays: true,
+      resolveCommerceTenant: ({ clientId, orgId: org }) =>
+        clientId === CLIENT && org === orgId ? { tenantId: tenantA, secret } : null,
+    });
+    const init = () => ({ app: custom, secret, timestamp: freshTs() });
+    expect((await commercePost("commerce-submit", answer(orgId, "9202"), init())).status).toBe(200);
+    const clarified = await commercePost(
+      "commerce-clarify",
+      clarification(orgId, "9202", { freeText: "Daily Story" }),
+      init(),
+    );
+    expect(clarified.status).toBe(200);
+    expect(JSON.parse(await readSigned(clarified, secret))).toEqual({
+      status: "recorded",
+      orderId: "gid://shopify/Order/9202",
+      surveyKey: SURVEY,
+      metafield: "skipped",
+    });
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      const rows = await client.query(
+        "select follow_up_text from convert.survey_responses where order_id = 'gid://shopify/Order/9202'",
+      );
+      expect(rows.rows).toEqual([{ follow_up_text: "Daily Story" }]);
+    });
+    // The body names the resolved tenant, not the signed org: refused.
+    const mismatch = await commercePost(
+      "commerce-clarify",
+      clarification(tenantA, "9202", { freeText: "Daily Story" }),
+      { ...init(), orgId },
+    );
+    expect(mismatch.status).toBe(403);
+  });
+
+  it("keeps the replay slot of a submit or clarify refused with 403 tenant_mismatch", async () => {
+    const replaying = appWith({ dedupeReplays: true });
+    const cases = [
+      ["commerce-submit", answer(tenantB, "9203"), { clientId: "intruder_client" }],
+      [
+        "commerce-submit",
+        answer(tenantB, "9204"),
+        { tenantHeader: "00000000-0000-4000-8000-0000000000ad" },
+      ],
+      [
+        "commerce-clarify",
+        clarification(tenantB, "9203", { freeText: "x" }),
+        { clientId: "intruder_client" },
+      ],
+    ] as const;
+    for (const [path, body, mismatch] of cases) {
+      const timestamp = freshTs();
+      const refused = await commercePost(path, body, { app: replaying, timestamp, ...mismatch });
+      expect(refused.status).toBe(403);
+      expect(refused.headers.get("cache-control")).toBe(NO_STORE);
+      expect(refused.headers.get(SIGNATURE_HEADER)).toBeNull();
+      const accepted = await commercePost(path, body, { app: replaying, timestamp });
+      // tiktok has no follow-up on tenant B, so the clarify reaches the handler and answers 400 there.
+      expect(accepted.status).toBe(path === "commerce-submit" ? 200 : 400);
+      const replay = await commercePost(path, body, { app: replaying, timestamp });
+      expect(replay.status).toBe(401);
+      expect(await replay.json()).toEqual({ error: "replayed_request" });
+    }
+  });
+
+  it("answers early 401, 403, 413 and pre-auth 429 unsigned and uncached", async () => {
+    const limited = appWith({ rateLimits: { surveys: { capacity: 1, refillPerSecond: 0.001 } } });
+    const early: Response[] = [
+      await commercePost("commerce-submit", answer(tenantA, "9205"), {
+        timestamp: String(Number(nowSeconds()) - 3_600),
+      }),
+      await commercePost("commerce-submit", answer(tenantA, "9205"), {
+        tenantHeader: tenantB,
+      }),
+      await commercePost("commerce-clarify", {
+        ...clarification(tenantA, "9205", { freeText: "x" }),
+        padding: "x".repeat(300 * 1024),
+      }),
+    ];
+    expect(early.map((res) => res.status)).toEqual([401, 403, 413]);
+    // The pre-auth bucket is keyed by client IP and allows PRE_AUTH_BURST_MULTIPLIER times the tenant budget.
+    let preAuth: Response | undefined;
+    for (let i = 0; i < 11; i++) {
+      preAuth = await commercePost("commerce-submit", answer(tenantA, "9205"), {
+        app: limited,
+        unsigned: true,
+      });
+    }
+    expect(preAuth!.status).toBe(429);
+    early.push(preAuth!);
+    for (const res of early) {
+      expect(res.headers.get("cache-control")).toBe(NO_STORE);
+      expect(res.headers.get(SIGNATURE_HEADER)).toBeNull();
+    }
+  });
+
+  it("scrubs PII from Commerce otherText and clarify freeText and checks the other option", async () => {
+    const storedOther = (orderId: string) =>
+      withTenantTransaction(h.db.pool, tenantC, async (client) => {
+        const row = await client.query<{
+          other_text: string | null;
+          follow_up_text: string | null;
+        }>("select other_text, follow_up_text from convert.survey_responses where order_id = $1", [
+          `gid://shopify/Order/${orderId}`,
+        ]);
+        return row.rows[0];
+      });
+    for (const [orderId, otherText, stored] of [
+      ["9301", "email me at buyer@example.com", null],
+      ["9302", "call me on +1 (415) 555-0134", null],
+      ["9303", "  A local book fair  ", "A local book fair"],
+    ] as const) {
+      const res = await commercePost(
+        "commerce-submit",
+        answer(tenantC, orderId, { selectedOptionKey: "other", otherText }),
+      );
+      expect(res.status).toBe(200);
+      expect((await storedOther(orderId))?.other_text).toBe(stored);
+    }
+    expect(JSON.stringify(h.hostPort.events)).not.toContain("buyer@example.com");
+    expect(JSON.stringify(h.hostPort.events)).not.toContain("book fair");
+    const notOther = await commercePost(
+      "commerce-submit",
+      answer(tenantC, "9304", { otherText: "stray text" }),
+    );
+    expect(notOther.status).toBe(400);
+    expect(await notOther.json()).toEqual({ error: "invalid_option" });
+
+    await commercePost("commerce-submit", answer(tenantC, "9305"));
+    const scrubbed = await commercePost(
+      "commerce-clarify",
+      clarification(tenantC, "9305", { freeText: "card 4111 1111 1111 1111" }),
+    );
+    expect(scrubbed.status).toBe(200);
+    expect((await storedOther("9305"))?.follow_up_text).toBeNull();
+    expect(h.hostPort.metafieldWrites.filter((w) => w.value.includes("4111"))).toEqual([]);
+  });
+
+  it("retries only a failed metafield write on Commerce submit and clarify retries", async () => {
+    const replaying = appWith({ dedupeReplays: true });
+    const send = (path: "commerce-submit" | "commerce-clarify", body: Record<string, unknown>) =>
+      commercePost(path, body, { app: replaying, timestamp: freshTs() });
+    const orderId = "gid://shopify/Order/9306";
+    const writes = (key: string) =>
+      h.hostPort.metafieldWrites.filter((w) => w.orderId === orderId && w.key === key);
+
+    h.hostPort.failMetafieldWrites("http_error");
+    try {
+      const failed = await send("commerce-submit", answer(tenantC, "9306"));
+      expect(await failed.json()).toMatchObject({
+        status: "recorded",
+        alreadySubmitted: false,
+        metafield: "failed",
+      });
+    } finally {
+      h.hostPort.failMetafieldWrites(undefined);
+    }
+    const retried = await send("commerce-submit", answer(tenantC, "9306"));
+    expect(await retried.json()).toMatchObject({ alreadySubmitted: true, metafield: "written" });
+    const settled = await send("commerce-submit", answer(tenantC, "9306"));
+    expect(await settled.json()).toMatchObject({ alreadySubmitted: true, metafield: "written" });
+    expect(writes("attribution_source")).toHaveLength(1);
+
+    h.hostPort.failMetafieldWrites("http_error");
+    try {
+      const failed = await send(
+        "commerce-clarify",
+        clarification(tenantC, "9306", { freeText: "Daily Story" }),
+      );
+      expect(await failed.json()).toEqual({
+        status: "recorded",
+        orderId,
+        surveyKey: SURVEY,
+        metafield: "failed",
+      });
+    } finally {
+      h.hostPort.failMetafieldWrites(undefined);
+    }
+    const retry = await send(
+      "commerce-clarify",
+      clarification(tenantC, "9306", { freeText: "ignored on retry" }),
+    );
+    expect(await retry.json()).toEqual({
+      status: "already_recorded",
+      orderId,
+      surveyKey: SURVEY,
+      metafield: "written",
+    });
+    expect(writes("attribution_detail")).toEqual([
+      expect.objectContaining({ value: "Daily Story" }),
     ]);
   });
 });

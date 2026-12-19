@@ -19,6 +19,33 @@ import {
   V,
 } from "./support/harness.ts";
 
+const blobLoader = (n: string) => async () => ({ blob: n.repeat(1_000) });
+
+const fakeClient = (revision: number, gate?: Promise<void>) => {
+  const rows = {
+    blocks: [],
+    all_block_keys: [],
+    rulesets: [],
+    experiments: [],
+    surveys: [],
+    promos: [],
+  };
+  return {
+    query: async (sql: string) => {
+      if (sql.includes("snapshot_revision from convert.tenants")) {
+        const row = {
+          status: "active",
+          config_version: 1,
+          snapshot_revision: String(revision),
+        };
+        await gate;
+        return { rows: [row] };
+      }
+      return { rows: [rows] };
+    },
+  } as never;
+};
+
 describe("tenant snapshot cache", () => {
   it("refreshes LRU order on hits without extending the TTL", async () => {
     let now = 0;
@@ -91,16 +118,15 @@ describe("tenant snapshot cache", () => {
 
   it("keeps resolved snapshots under maxBytes by evicting least recently used entries", async () => {
     const cache = createTenantSnapshotCache<{ blob: string }>({ maxBytes: 2_500 });
-    const load = (n: string) => async () => ({ blob: n.repeat(1_000) });
-    await cache.getOrLoad("a", 1, load("a"));
-    await cache.getOrLoad("b", 1, load("b"));
-    expect((await cache.getOrLoad("a", 1, load("a"))).hit).toBe(true);
-    await cache.getOrLoad("c", 1, load("c"));
+    await cache.getOrLoad("a", 1, blobLoader("a"));
+    await cache.getOrLoad("b", 1, blobLoader("b"));
+    expect((await cache.getOrLoad("a", 1, blobLoader("a"))).hit).toBe(true);
+    await cache.getOrLoad("c", 1, blobLoader("c"));
     const stats = cache.stats();
     expect(stats.bytes).toBeLessThanOrEqual(2_500);
     expect(stats.size).toBe(2);
     // "b" was least recently used.
-    expect((await cache.getOrLoad("b", 1, load("b"))).hit).toBe(false);
+    expect((await cache.getOrLoad("b", 1, blobLoader("b"))).hit).toBe(false);
     // A single snapshot over the cap is served but never retained.
     const huge = await cache.getOrLoad("z", 1, async () => ({ blob: "z".repeat(10_000) }));
     expect(huge.hit).toBe(false);
@@ -196,24 +222,6 @@ describe("tenant snapshot cache", () => {
   });
 
   describe("activeWorkspace revision race", () => {
-    const fakeClient = (revision: number, gate?: Promise<void>) => {
-      const rows = { blocks: [], rulesets: [], experiments: [], surveys: [], promos: [] };
-      return {
-        query: async (sql: string) => {
-          if (sql.includes("snapshot_revision from convert.tenants")) {
-            const row = {
-              status: "active",
-              config_version: 1,
-              snapshot_revision: String(revision),
-            };
-            await gate;
-            return { rows: [row] };
-          }
-          return { rows: [rows] };
-        },
-      } as never;
-    };
-
     it("keeps revision 10 cached when a lookup that saw revision 9 resumes late", async () => {
       const cache = createTenantSnapshotCache<WorkspaceSnapshot>();
       let resume!: () => void;

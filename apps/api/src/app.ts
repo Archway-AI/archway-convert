@@ -5,7 +5,7 @@ import { routePath } from "hono/route";
 import type pg from "pg";
 import { adminSession, type AdminSessionResolver } from "./admin-auth.ts";
 import { createActiveTenantCache, withSnapshotCache } from "./cache.ts";
-import type { Context } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 import {
   clientRateLimitKey,
   MAX_TRUSTED_PROXY_HOPS,
@@ -39,7 +39,7 @@ import { mcpRoutes } from "./routes/mcp.ts";
 import { offersRoutes } from "./routes/offers.ts";
 import { postPurchaseRoutes } from "./routes/post-purchase.ts";
 import { promosRoutes } from "./routes/promos.ts";
-import { surveyRoutes } from "./routes/surveys.ts";
+import { commerceSurveyRoutes, surveyRoutes } from "./routes/surveys.ts";
 import { webhooksRoutes, type WebhooksConfig } from "./routes/webhooks.ts";
 import {
   commerceSignedRequests,
@@ -142,12 +142,19 @@ export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 
 const NO_STORE_CACHE_CONTROL = "private, no-store";
 
+const NO_STORE_PATH_RE =
+  /^\/v1\/(?:(?:offers|promos|config|debug|mcp|checkout-blocks\/commerce-render)(?:\/|$)|surveys\/commerce-(?:submit|clarify)$)/;
+
 /** Hono's `onError` and `bodyLimit` build fresh responses, so set the header there too. */
 function storefrontNoStore(path: string): Record<string, string> | undefined {
-  return /^\/v1\/(?:offers|promos|config|debug|mcp)(?:\/|$)/.test(path)
-    ? { "cache-control": NO_STORE_CACHE_CONTROL }
-    : undefined;
+  return NO_STORE_PATH_RE.test(path) ? { "cache-control": NO_STORE_CACHE_CONTROL } : undefined;
 }
+
+/** Marks every response private, including those an inner auth or size middleware returns early. */
+const noStore: MiddlewareHandler = async (c, next) => {
+  await next();
+  c.res.headers.set("cache-control", NO_STORE_CACHE_CONTROL);
+};
 
 function providerSecrets(deps: ApiDeps): ProviderSecrets {
   if (deps.providerSecret !== undefined && deps.resolveProviderSecret !== undefined) {
@@ -342,7 +349,8 @@ export function createApp(deps: ApiDeps): Hono {
   const limitedCachedDeps = { ...cachedDeps, checkTenantRateLimit };
 
   app.route("/", hostLifecycleRoutes(deps, activeTenants));
-  app.use("/v1/checkout-blocks/commerce-render", limit, commerceSigned);
+  // In Hono `/commerce-render/*` also matches `/commerce-render`; one registration keeps one replay claim.
+  app.use("/v1/checkout-blocks/commerce-render/*", noStore, limit, commerceSigned);
   app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(cachedDeps));
   app.use("/v1/checkout-blocks/render", limit, signed);
   app.use("/v1/checkout-blocks/event", limit, signed);
@@ -360,8 +368,15 @@ export function createApp(deps: ApiDeps): Hono {
   app.route("/v1/experiments", experimentRoutes(deps.pool, cachedDeps));
   app.get("/v1/surveys/summary", adminSession(deps.resolveAdminSession));
   app.route("/v1", analyticsRoutes(deps.pool));
-  app.post("/v1/surveys/*", limit, signed);
+  // The IP pre-auth bucket above covers every survey POST; each path then picks its signature scheme.
+  for (const path of ["/v1/surveys/impression", "/v1/surveys/submit", "/v1/surveys/clarify"]) {
+    app.post(path, limit, signed);
+  }
+  for (const path of ["/v1/surveys/commerce-submit", "/v1/surveys/commerce-clarify"]) {
+    app.post(path, noStore, limit, commerceSigned);
+  }
   app.route("/v1/surveys", surveyRoutes(routeDeps));
+  app.route("/v1/surveys", commerceSurveyRoutes(routeDeps));
   app.route("/", publicConfigRoutes());
   app.use(
     "/v1/config/*",
