@@ -691,14 +691,39 @@ describe("readShopifyRenderRequest", () => {
       orderId: orderGid,
       cartToken: orderGid,
     });
+    expect(
+      readShopifyRenderRequest(
+        "order_status",
+        shopifyApi({ order: { value: { id: "gid://shopify/OrderIdentity/99" } } }),
+      )?.request.orderId,
+    ).toBe("gid://shopify/Order/99");
+    const twentyOne = "1".repeat(21);
+    for (const type of ["OrderIdentity", "Order"]) {
+      for (const suffix of ["012", "12?x=1", "12\n", "12/", "0", twentyOne, ""]) {
+        const id = `gid://shopify/${type}/${suffix}`;
+        const thankYou = shopifyApi({ orderConfirmation: { value: { order: { id } } } });
+        expect(readShopifyRenderRequest("thank_you", thankYou), JSON.stringify(id)).toBeNull();
+        const status = shopifyApi({ order: { value: { id } } });
+        expect(readShopifyRenderRequest("order_status", status), JSON.stringify(id)).toBeNull();
+      }
+    }
     for (const id of [
-      "gid://shopify/OrderIdentity/012",
-      "gid://shopify/OrderIdentity/12?x=1",
-      "gid://shopify/OrderIdentity/12/",
+      "gid://shopify/Customer/12",
+      "gid://archway/Order/12",
+      "12",
+      " gid://shopify/Order/12",
     ]) {
       const bad = shopifyApi({ orderConfirmation: { value: { order: { id } } } });
-      expect(readShopifyRenderRequest("thank_you", bad)?.request.orderId, id).not.toBe(orderGid);
+      expect(readShopifyRenderRequest("thank_you", bad), id).toBeNull();
     }
+    expect(
+      readShopifyRenderRequest(
+        "thank_you",
+        shopifyApi({
+          orderConfirmation: { value: { order: { id: `gid://shopify/Order/${"9".repeat(20)}` } } },
+        }),
+      )?.request.orderId,
+    ).toBe(`gid://shopify/Order/${"9".repeat(20)}`);
   });
 
   it("omits an absent country after checkout but fails closed on a malformed one", () => {
@@ -1097,6 +1122,23 @@ describe("runShopifyCheckoutExtension", () => {
     }
   });
 
+  it("clears the root and resolves undefined when the sessionToken getter throws", async () => {
+    const doc = fakeDocument();
+    doc.body.appendChild(new FakeElement("s-text"));
+    const api = shopifyApi();
+    Object.defineProperty(api, "sessionToken", {
+      get() {
+        throw new Error("sessionToken unavailable");
+      },
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    await expect(
+      runCheckoutExtension({ shopify: api, document: doc, fetch }),
+    ).resolves.toBeUndefined();
+    expect(doc.body.children).toHaveLength(0);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("renders nothing when settings, the session token or the API fail", async () => {
     const stale = fakeDocument();
     stale.body.appendChild(new FakeElement("s-text"));
@@ -1267,6 +1309,114 @@ describe("runShopifyCheckoutExtension signal hydration", () => {
     expect(() => order.set({ id: "gid://shopify/Order/99" })).not.toThrow();
     expect(order.unsubscribe).toHaveBeenCalledTimes(1);
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("still starts and removes every other listener when an unsubscriber throws during async hydration", async () => {
+    const { fetch, requests } = serverFetch([callout]);
+    const doc = fakeDocument();
+    const order = signal<{ id: string } | undefined>(undefined);
+    const lines = signal<readonly ShopifyCartLine[] | undefined>(undefined);
+    const settings = signal<Record<string, unknown>>({
+      api_base_url: apiBaseUrl,
+      tenant_id: tenantId,
+      slot: "after_details",
+    });
+    settings.unsubscribe.mockImplementation(() => {
+      throw new Error("unsubscribe failed");
+    });
+    order.unsubscribe.mockImplementation(() => {
+      throw new Error("unsubscribe failed");
+    });
+    const api = shopifyApi({
+      order,
+      lines,
+      settings,
+    } as unknown as Partial<ShopifyCheckoutRuntimeApi>);
+    await runOrderStatusExtension({ shopify: api, document: doc, fetch });
+    order.set({ id: "gid://shopify/Order/99" });
+    expect(() => lines.set([cartLine()])).not.toThrow();
+    await flush();
+    await flush();
+    expect(settings.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(order.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(lines.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(lines.listeners).toBe(0);
+    expect(requests).toHaveLength(1);
+    expect(doc.body.all("s-banner")).toHaveLength(1);
+  });
+
+  it("still starts when an earlier unsubscriber throws during synchronous registration", async () => {
+    const { fetch, requests } = serverFetch([callout]);
+    const doc = fakeDocument();
+    const settings = signal<Record<string, unknown>>({
+      api_base_url: apiBaseUrl,
+      tenant_id: tenantId,
+      slot: "after_details",
+    });
+    settings.unsubscribe.mockImplementation(() => {
+      throw new Error("unsubscribe failed");
+    });
+    let hydrated = false;
+    const order = {
+      get value() {
+        return hydrated ? { id: "gid://shopify/Order/99" } : undefined;
+      },
+      subscribe: vi.fn((listener: (value: unknown) => void) => {
+        hydrated = true;
+        listener(order.value);
+      }),
+    };
+    const lines = signal<readonly ShopifyCartLine[]>([cartLine()]);
+    const api = shopifyApi({
+      settings,
+      order,
+      lines,
+      cost: { subtotalAmount: { value: { amount: "5.00", currencyCode: "USD" } } },
+    } as unknown as Partial<ShopifyCheckoutRuntimeApi>);
+    await runOrderStatusExtension({ shopify: api, document: doc, fetch });
+    await flush();
+    await flush();
+    expect(settings.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(1);
+    expect(doc.body.all("s-banner")).toHaveLength(1);
+  });
+
+  it("mounts checkout once checkoutToken hydrates asynchronously", async () => {
+    const { fetch, requests } = serverFetch([callout]);
+    const doc = fakeDocument();
+    const checkoutToken = signal<string | undefined>(undefined);
+    const api = shopifyApi({ checkoutToken } as unknown as Partial<ShopifyCheckoutRuntimeApi>);
+    expect(await runCheckoutExtension({ shopify: api, document: doc, fetch })).toBeUndefined();
+    expect(checkoutToken.subscribe).toHaveBeenCalledTimes(1);
+    expect(fetch).not.toHaveBeenCalled();
+    checkoutToken.set("checkout-token");
+    await flush();
+    await flush();
+    expect(checkoutToken.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.body["cartToken"]).toBe("checkout-token");
+    expect(doc.body.all("s-banner")).toHaveLength(1);
+  });
+
+  it("re-checks once after registration when a signal changed silently during setup", async () => {
+    const { fetch, requests } = serverFetch([callout]);
+    const doc = fakeDocument();
+    let hydrated = false;
+    const order = {
+      get value() {
+        return hydrated ? { id: "gid://shopify/Order/99" } : undefined;
+      },
+      subscribe: vi.fn(() => {
+        hydrated = true;
+        return () => undefined;
+      }),
+    };
+    const api = shopifyApi({ order } as unknown as Partial<ShopifyCheckoutRuntimeApi>);
+    await runOrderStatusExtension({ shopify: api, document: doc, fetch });
+    await flush();
+    await flush();
+    expect(requests).toHaveLength(1);
+    expect(doc.body.all("s-banner")).toHaveLength(1);
   });
 
   it("clears the root when the deferred mount fails", async () => {

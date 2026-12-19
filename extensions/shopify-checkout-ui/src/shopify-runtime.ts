@@ -285,7 +285,8 @@ function mapLine(
 }
 
 // Thank-You's `orderConfirmation.order.id` names the order as an OrderIdentity; the API keys orders by Order GID.
-const ORDER_IDENTITY_GID_RE = /^gid:\/\/shopify\/OrderIdentity\/([1-9]\d{0,19})$/;
+// Only a canonical Order or OrderIdentity GID is accepted; anything else renders nothing.
+const ORDER_GID_RE = /^gid:\/\/shopify\/(?:Order|OrderIdentity)\/([1-9]\d{0,19})$/;
 
 function surfaceOrderId(surface: Surface, api: ShopifyCheckoutRuntimeApi): string | undefined {
   const id =
@@ -294,9 +295,9 @@ function surfaceOrderId(surface: Surface, api: ShopifyCheckoutRuntimeApi): strin
       : surface === "order_status"
         ? readSignal(api.order)?.id
         : undefined;
-  if (typeof id !== "string" || !id) return undefined;
-  const identity = ORDER_IDENTITY_GID_RE.exec(id)?.[1];
-  return identity === undefined ? id : `gid://shopify/Order/${identity}`;
+  if (typeof id !== "string") return undefined;
+  const numeric = ORDER_GID_RE.exec(id)?.[1];
+  return numeric === undefined ? undefined : `gid://shopify/Order/${numeric}`;
 }
 
 function firstLineCurrency(lines: readonly unknown[]): unknown {
@@ -675,7 +676,6 @@ export async function runShopifyCheckoutExtension(
   const doc = env.document ?? scope.document;
   const root = doc?.body;
   if (!api || !doc || !root) return undefined;
-  const sessionToken = api.sessionToken;
   const mount = async (input: ShopifyRenderInput, token: { get(): Promise<string> }) => {
     const client = createShopifySessionClient({
       apiBaseUrl: input.apiBaseUrl,
@@ -692,6 +692,7 @@ export async function runShopifyCheckoutExtension(
     return controller;
   };
   try {
+    const sessionToken = api.sessionToken;
     const input = readShopifyRenderRequest(surface, api);
     if (input && sessionToken) return await mount(input, sessionToken);
     clear(root);
@@ -718,6 +719,7 @@ function whenHydrated(
 ): void {
   const sources: unknown[] = [
     api.settings,
+    api.checkoutToken,
     api.order,
     api.orderConfirmation,
     api.lines,
@@ -730,7 +732,13 @@ function whenHydrated(
   let started = false;
   const stop = () => {
     started = true;
-    for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
+    for (const unsubscribe of unsubscribers.splice(0)) {
+      try {
+        unsubscribe();
+      } catch {
+        // One failing unsubscriber must not leak the rest or skip the start.
+      }
+    }
   };
   const check = () => {
     if (started) return;
@@ -758,7 +766,9 @@ function whenHydrated(
     stop();
     throw error;
   }
+  // A signal may change during setup without notifying: check once more now that every listener is registered.
   if (started) stop();
+  else check();
 }
 
 export const runCheckoutExtension = (env?: ShopifyExtensionEnv) =>

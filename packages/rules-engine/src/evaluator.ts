@@ -574,9 +574,7 @@ export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: n
       return true;
     }
     case "country_code": {
-      if (!idx.upperCountryCode) {
-        return cond.operator === "not_in";
-      }
+      if (!idx.upperCountryCode) return false;
       const allowed = cond.countries.some((c) => c.toUpperCase() === idx.upperCountryCode);
       return cond.operator === "in" ? allowed : !allowed;
     }

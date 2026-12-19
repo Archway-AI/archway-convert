@@ -233,6 +233,39 @@ describe("Survey lifecycle", () => {
       ],
     });
   });
+  it("keeps malformed Shopify order GIDs distinct from the canonical order", async () => {
+    for (const suffix of ["012", "12?foo=1", "12\n", "1".repeat(21)]) {
+      const deps = setup([survey]);
+      await mountThankYou({
+        ...deps,
+        request: { ...request, orderId: `gid://shopify/OrderIdentity/${suffix}` },
+      });
+      await mountThankYou({
+        ...deps,
+        request: { ...request, orderId: `gid://shopify/Order/${suffix}` },
+      });
+      await mountOrderStatus(deps);
+      expect(
+        deps.requests.filter((r) => r.path === "/v1/surveys/impression"),
+        JSON.stringify(suffix),
+      ).toHaveLength(3);
+    }
+  });
+  it("keys plain numeric ids with their Shopify order and non-Shopify GIDs as given", async () => {
+    const deps = setup([survey]);
+    await mountThankYou({ ...deps, request: { ...request, orderId: "12" } });
+    await mountThankYou({ ...deps, request: { ...request, orderId: "gid://archway/Order/12" } });
+    await mountOrderStatus(deps);
+    await mountOrderStatus({
+      ...deps,
+      request: { ...request, orderId: "gid://shopify/OrderIdentity/12" },
+    });
+    expect(
+      deps.requests
+        .filter((r) => r.path === "/v1/surveys/impression")
+        .map((r) => (r.body as { orderId?: unknown }).orderId),
+    ).toEqual(["12", "gid://archway/Order/12"]);
+  });
   it("never requests impressions without an order", async () => {
     const { orderId: _, ...cart } = request;
     const deps = setup([survey]);

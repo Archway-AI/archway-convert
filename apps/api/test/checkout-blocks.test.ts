@@ -769,6 +769,66 @@ describe("offer selection and experiment lifecycle", () => {
     ]);
   });
 
+  it("fails closed for country_code in and not_in rules when a post-checkout render omits countryCode", async () => {
+    const leaf = (operator: string) => ({ type: "country_code", operator, countries: ["US"] });
+    const rule = (id: string, conditions: unknown[]) => ({
+      id,
+      match: "all",
+      conditions,
+      action: { type: "static_variants", variantIds: [V(5)] },
+    });
+    const rulesets: Record<string, unknown[]> = {
+      rs_country_not_in: [rule("not-in", [leaf("not_in")])],
+      rs_country_in: [rule("in", [leaf("in")])],
+      rs_country_all_not_in: [
+        rule("all", [{ type: "group", match: "all", conditions: [leaf("not_in")] }]),
+      ],
+      rs_country_any_not_in: [
+        rule("any", [{ type: "group", match: "any", conditions: [leaf("not_in"), leaf("in")] }]),
+      ],
+    };
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      for (const [key, rules] of Object.entries(rulesets)) {
+        await client.query(
+          "insert into convert.rulesets(tenant_id,key,name,definition_json,enabled) values ($1,$2,$2,$3,true)",
+          [tenantId, key, { id: key, name: key, version: 1, enabled: true, rules }],
+        );
+      }
+    });
+    for (const rulesetKey of Object.keys(rulesets)) {
+      await insertBlock(h, tenantId, {
+        key: `blk_${rulesetKey}`,
+        surface: "thank_you",
+        slot: `slot_${rulesetKey}`,
+        blockType: "upsell_offer",
+        heading: "More stories",
+        ctaLabel: "Add",
+        maxItems: 1,
+        rulesetKey,
+      });
+    }
+    const render = async (rulesetKey: string, countryCode?: string) => {
+      const { countryCode: _, ...body } = renderBody(
+        tenantId,
+        `slot_${rulesetKey}`,
+        `cart-${rulesetKey}-${countryCode ?? "none"}`,
+        [personalizedLine(1)],
+        { orderId: "gid://shopify/Order/9201" },
+      );
+      const res = await h.signedPost("/v1/checkout-blocks/render", {
+        ...body,
+        ...(countryCode ? { countryCode } : {}),
+      });
+      expect(res.status).toBe(200);
+      return ofType((await readRender(res)).blocks, "upsell_offer");
+    };
+    for (const rulesetKey of Object.keys(rulesets)) {
+      expect(await render(rulesetKey), rulesetKey).toEqual([]);
+    }
+    expect(await render("rs_country_not_in", "CA")).toHaveLength(1);
+    expect(await render("rs_country_in", "US")).toHaveLength(1);
+  });
+
   it("merges block attributes under rule attributes on ruleset-backed upsell blocks", async () => {
     await insertBlock(h, tenantId, {
       key: "blk_attr_test",

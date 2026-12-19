@@ -275,6 +275,39 @@ export function rulesCases({
     expect(result.candidates.map((c) => c.variantId)).toEqual(["var-sibling-book-1"]);
   });
 
+  it("fails closed for country_code in and not_in when countryCode is missing", () => {
+    const leaf = (operator: "in" | "not_in") =>
+      ({ type: "country_code", operator, countries: ["US"] }) as const;
+    const rule = (id: string, conditions: Ruleset["rules"][number]["conditions"]) => ({
+      id,
+      match: "all" as const,
+      conditions,
+      action: { type: "static_variants" as const, variantIds: ["var-sibling-book-1"] },
+    });
+    const ruleset: Ruleset = {
+      id: "rs-country-missing",
+      name: "Country missing",
+      version: 1,
+      enabled: true,
+      rules: [
+        rule("in", [leaf("in")]),
+        rule("not-in", [leaf("not_in")]),
+        rule("all-not-in", [{ type: "group", match: "all", conditions: [leaf("not_in")] }]),
+        rule("any-not-in", [
+          { type: "group", match: "any", conditions: [leaf("not_in"), leaf("in")] },
+        ]),
+        rule("nor-in", [{ type: "group", match: "not", conditions: [leaf("in")] }]),
+      ],
+    };
+    for (const countryCode of [undefined, ""]) {
+      const result = evaluateRuleset(ruleset, makeBaseContext({ countryCode }));
+      expect(result.matchedRuleIds).toEqual(["nor-in"]);
+    }
+    expect(evaluateRuleset(ruleset, makeBaseContext({ countryCode: "ca" })).matchedRuleIds).toEqual(
+      ["not-in", "all-not-in", "any-not-in", "nor-in"],
+    );
+  });
+
   it("supports variant_upgrade actions (Softcover -> Hardcover)", () => {
     const ruleset: Ruleset = {
       id: "rs-upgrade",

@@ -440,8 +440,10 @@ fn code_eq(a: &str, b: &str) -> bool {
 }
 
 fn code_matches(operator: &str, code: Option<&str>, codes: &[String]) -> bool {
-    let present = code.is_some_and(|s| codes.iter().any(|c| code_eq(c, s)));
-    present == (operator == "in")
+    let Some(code) = code else {
+        return false;
+    };
+    codes.iter().any(|c| code_eq(c, code)) == (operator == "in")
 }
 
 fn match_line_scope<T>(items: &[T], scope: Option<&str>, predicate: impl Fn(&T) -> bool) -> bool {
@@ -1770,6 +1772,51 @@ mod tests {
                 json!([])
             );
         }
+    }
+
+    #[test]
+    fn missing_country_code_fails_closed_for_in_and_not_in() {
+        let leaf = |op: &str| json!({"type":"country_code","operator":op,"countries":["US"]});
+        let rule = |id: &str, conditions: Value| {
+            json!({"id":id,"match":"all","conditions":conditions,
+                "action":{"type":"static_variants","variantIds":["a"]}})
+        };
+        let mut req = request(json!({"type":"static_variants","variantIds":["a"]}));
+        req["ruleset"]["rules"] = json!([
+            rule("in", json!([leaf("in")])),
+            rule("not-in", json!([leaf("not_in")])),
+            rule(
+                "all-not-in",
+                json!([{"type":"group","match":"all","conditions":[leaf("not_in")]}])
+            ),
+            rule(
+                "any-not-in",
+                json!([{"type":"group","match":"any","conditions":[leaf("not_in"), leaf("in")]}])
+            ),
+            rule(
+                "nor-in",
+                json!([{"type":"group","match":"not","conditions":[leaf("in")]}])
+            ),
+        ]);
+        for country in [Value::Null, json!("")] {
+            req["context"]["countryCode"] = country;
+            assert_eq!(
+                evaluate_ruleset(req.clone()).unwrap()["matchedRuleIds"],
+                json!(["nor-in"])
+            );
+        }
+        if let Some(ctx) = req["context"].as_object_mut() {
+            ctx.remove("countryCode");
+        }
+        assert_eq!(
+            evaluate_ruleset(req.clone()).unwrap()["matchedRuleIds"],
+            json!(["nor-in"])
+        );
+        req["context"]["countryCode"] = json!("ca");
+        assert_eq!(
+            evaluate_ruleset(req).unwrap()["matchedRuleIds"],
+            json!(["not-in", "all-not-in", "any-not-in", "nor-in"])
+        );
     }
 
     #[test]

@@ -30,11 +30,14 @@ export function hostLifecycleRoutes(
   const app = new Hono();
   const handler = deps.oauthHandler;
 
+  // Hono serves HEAD from GET routes; a HEAD must never consume one-time OAuth state or flush caches.
   const delegate = (name: keyof HostOAuthHandler) => async (c: { req: { raw: Request } }) =>
     noStore(
-      handler === undefined
-        ? Response.json({ error: "not_found" }, { status: 404 })
-        : await handler[name](c.req.raw),
+      c.req.raw.method !== "GET"
+        ? Response.json({ error: "method_not_allowed" }, { status: 405, headers: { allow: "GET" } })
+        : handler === undefined
+          ? Response.json({ error: "not_found" }, { status: 404 })
+          : await handler[name](c.req.raw),
     );
 
   app.get("/oauth/start", delegate("start"));

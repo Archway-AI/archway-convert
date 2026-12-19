@@ -168,7 +168,9 @@ function storefrontNoStore(path: string): Record<string, string> | undefined {
   ) {
     return { ...ADMIN_ERROR_SECURITY_HEADERS };
   }
-  return /^\/v1\/(?:offers|promos|checkout-blocks|surveys|post-purchase)(?:\/|$)/.test(path)
+  return /^\/v1\/(?:offers|promos|checkout-blocks|surveys|post-purchase)(?:\/|$)|^\/(?:v1\/host\/)?oauth(?:\/|$)/.test(
+    path,
+  )
     ? { "cache-control": NO_STORE_CACHE_CONTROL }
     : undefined;
 }
