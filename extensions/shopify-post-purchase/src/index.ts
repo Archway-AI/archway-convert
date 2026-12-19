@@ -1,7 +1,8 @@
 // Shopify CLI's `checkout_post_purchase` worker entry: the CLI discovers `src/index.{js,jsx,ts,tsx}`, and
 // `shopify.extension.toml` points both targets here. Web APIs only: no Node, database or server import may reach it.
 //
-// Loading this module inside Shopify's post-purchase worker registers both targets through `globalThis.extend`.
+// Loading this module inside Shopify's post-purchase worker registers both targets through `globalThis.shopify.extend`
+// (falling back to a top-level `globalThis.extend`).
 // The same handlers are also exported by name, so explicit target exports work too. Configuration comes from the
 // per-call `inputData.extension.config`, else the `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global, else the API
 // origin Shopify CLI inlines from `ARCHWAY_CONVERT_API_BASE_URL` at build time. A `checkout_post_purchase` extension
@@ -25,6 +26,9 @@ export const POST_PURCHASE_CONFIG_GLOBAL = "__ARCHWAY_CONVERT_POST_PURCHASE_CONF
 
 /** The slice of the worker's global scope this entry reads. */
 export interface PostPurchaseWorkerRuntime {
+  /** Shopify's live post-purchase worker exposes `extend` here (`self.shopify.extend`). */
+  readonly shopify?: { readonly extend?: unknown } | undefined;
+  /** A top-level `extend`, kept for hosts and harnesses that install one. */
   readonly extend?: unknown;
   readonly [POST_PURCHASE_CONFIG_GLOBAL]?: unknown;
 }
@@ -117,16 +121,25 @@ export async function renderHandler(root: RemoteRoot, api: ShopifyRenderApi): Pr
   return handlers.render(root, api);
 }
 
+/** `shopify.extend` bound to `shopify`, as `@shopify/post-purchase-ui-extensions` calls it, else a top-level `extend`. */
+function resolveExtend(runtime: PostPurchaseWorkerRuntime): ShopifyExtend | undefined {
+  const shopify: unknown = runtime.shopify;
+  if (isRecord(shopify) && typeof shopify["extend"] === "function") {
+    return (shopify["extend"] as ShopifyExtend).bind(shopify);
+  }
+  return typeof runtime.extend === "function" ? (runtime.extend as ShopifyExtend) : undefined;
+}
+
 /**
- * Registers both targets with the runtime's `extend` when it has one. Returns whether it registered; outside the
- * worker (tests, bundlers, Node) there is no `extend` and this is a no-op.
+ * Registers both targets with the runtime's `shopify.extend` (Shopify's live worker) or top-level `extend`. Returns
+ * whether it registered; outside the worker (tests, bundlers, Node) there is neither and this is a no-op.
  */
 export function bootPostPurchaseWorker(
   runtime: PostPurchaseWorkerRuntime = globalThis as PostPurchaseWorkerRuntime,
 ): boolean {
-  const extend = runtime.extend;
-  if (typeof extend !== "function") return false;
-  registerPostPurchaseExtension(extend as ShopifyExtend, (inputData) =>
+  const extend = resolveExtend(runtime);
+  if (extend === undefined) return false;
+  registerPostPurchaseExtension(extend, (inputData) =>
     resolvePostPurchaseRuntimeConfig(inputData, runtime),
   );
   return true;

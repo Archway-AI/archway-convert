@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  createPostPurchaseHandlers,
   createShopifyPostPurchaseClient,
   mapShopifyPostPurchaseInput,
   parseOutstandingCharge,
   registerPostPurchaseExtension,
+  SHOPIFY_WORKER_NETWORK_TIMEOUT_MS,
   VALID_ISO_CURRENCIES,
   type RemoteComponent,
   type RemoteRoot,
@@ -1227,5 +1229,237 @@ describe("build-time API origin (ARCHWAY_CONVERT_API_BASE_URL)", () => {
       const text = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
       expect(text, file).not.toMatch(/from "node:|require\(|from "(pg|@archwayai\/)/);
     }
+  });
+});
+
+describe("Shopify's live worker global (self.shopify.extend)", () => {
+  const RENDER = "Checkout::PostPurchase::Render";
+  const SHOULD_RENDER = "Checkout::PostPurchase::ShouldRender";
+  const CONFIG_GLOBAL = "__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__";
+  const scope = globalThis as Record<string, unknown>;
+  const buildOrigin = "https://convert.example.com";
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.stubEnv("ARCHWAY_CONVERT_API_BASE_URL", undefined);
+  });
+  afterEach(() => {
+    delete scope["shopify"];
+    delete scope["extend"];
+    delete scope[CONFIG_GLOBAL];
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  function shopifyGlobal() {
+    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
+    const receivers: unknown[] = [];
+    const shopify = {
+      extend: vi.fn(function (
+        this: unknown,
+        target: string,
+        handler: (...args: unknown[]) => Promise<unknown>,
+      ) {
+        receivers.push(this);
+        handlers.set(target, handler);
+      }),
+    };
+    return { shopify, handlers, receivers };
+  }
+
+  it("registers both targets through globalThis.shopify.extend at load, bound to shopify", async () => {
+    const { shopify, handlers, receivers } = shopifyGlobal();
+    scope["shopify"] = shopify;
+    await import("../src/index.ts");
+    expect([...handlers.keys()]).toEqual([SHOULD_RENDER, RENDER]);
+    expect(receivers).toEqual([shopify, shopify]);
+    for (const receiver of receivers) expect(receiver).toBe(shopify);
+  });
+
+  it("runs end-to-end from shopify.extend with only the build-time origin and no tenantId", async () => {
+    vi.stubEnv("ARCHWAY_CONVERT_API_BASE_URL", buildOrigin);
+    const { shopify, handlers } = shopifyGlobal();
+    scope["shopify"] = shopify;
+    const { fetch, calls } = api({
+      "/v1/post-purchase/offer": showOffer(),
+      "/v1/post-purchase/sign-changeset": { token: "changeset.jwt.token" },
+    });
+    vi.stubGlobal("fetch", fetch);
+    await import("../src/index.ts");
+
+    const update = vi.fn(async (_data: StoredStep) => {});
+    expect(
+      await handlers.get(SHOULD_RENDER)!({ inputData: shopifyInput(), storage: { update } }),
+    ).toEqual({ render: true });
+    const root = fakeRoot();
+    const worker = {
+      inputData: shopifyInput(),
+      storage: { initialData: update.mock.calls[0]![0] },
+      calculateChangeset: vi.fn(async () => ({
+        status: "processed" as const,
+        calculatedPurchase: {
+          totalOutstandingSet: { presentmentMoney: { amount: "19.80", currencyCode: "USD" } },
+        },
+      })),
+      applyChangeset: vi.fn(async () => ({
+        status: "processed" as const,
+        changesetApplicationsRemaining: 1,
+      })),
+      done: vi.fn(async () => {}),
+    };
+    await handlers.get(RENDER)!(root, worker);
+    const accept = root.nodes[0]!.find("Button")[0]!;
+    expect(accept.props).toMatchObject({ submit: true, loading: false, disabled: false });
+    (accept.props["onPress"] as () => void)();
+    await flush();
+    expect(worker.applyChangeset).toHaveBeenCalledWith("changeset.jwt.token");
+    expect(worker.done).toHaveBeenCalled();
+    expect(fetch.mock.calls.map((call) => String(call[0]))).toEqual([
+      buildOrigin + "/v1/post-purchase/offer",
+      buildOrigin + "/v1/post-purchase/sign-changeset",
+    ]);
+    for (const call of calls) {
+      expect(call.headers.get("authorization")).toBe("Bearer " + token);
+      expect(call.headers.has("x-archway-tenant-id")).toBe(false);
+      expect(call.body).not.toHaveProperty("tenantId");
+    }
+  });
+
+  it("prefers shopify.extend over a top-level extend when both exist", async () => {
+    const entry = await import("../src/index.ts");
+    const { shopify, handlers } = shopifyGlobal();
+    const extend = vi.fn();
+    expect(entry.bootPostPurchaseWorker({ shopify, extend })).toBe(true);
+    expect([...handlers.keys()]).toEqual([SHOULD_RENDER, RENDER]);
+    expect(extend).not.toHaveBeenCalled();
+  });
+
+  it("falls back to a top-level extend when shopify has no extend function", async () => {
+    const entry = await import("../src/index.ts");
+    const extend = vi.fn();
+    expect(entry.bootPostPurchaseWorker({ shopify: {}, extend })).toBe(true);
+    expect(extend.mock.calls.map((call) => call[0])).toEqual([SHOULD_RENDER, RENDER]);
+  });
+
+  it.each([
+    ["an empty shopify object", { shopify: {} }],
+    ["a non-function shopify.extend", { shopify: { extend: "extend" } }],
+    ["a null shopify", { shopify: null }],
+    ["a non-function top-level extend", { shopify: {}, extend: {} }],
+  ])("returns false with %s", async (_label, runtime) => {
+    const entry = await import("../src/index.ts");
+    expect(entry.bootPostPurchaseWorker(runtime as never)).toBe(false);
+  });
+});
+
+describe("Shopify worker network budget", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** A fetch that answers each path after `delayMs`, or never when the delay is undefined. */
+  function slowApi(responses: Record<string, unknown>, delays: Record<string, number | undefined>) {
+    const signals: AbortSignal[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const path = new URL(String(input)).pathname;
+      signals.push(init!.signal!);
+      const delay = delays[path];
+      return new Promise<Response>((resolve) => {
+        if (delay !== undefined) setTimeout(() => resolve(Response.json(responses[path])), delay);
+      });
+    });
+    return { fetch, signals };
+  }
+
+  const shouldRender = (handlers: ReturnType<typeof createPostPurchaseHandlers>) => {
+    const update = vi.fn(async (_data: StoredStep) => {});
+    const pending = handlers.shouldRender({ inputData: shopifyInput(), storage: { update } });
+    return { update, pending };
+  };
+
+  it("defaults to the 2500 ms Shopify worker budget", () => {
+    expect(SHOPIFY_WORKER_NETWORK_TIMEOUT_MS).toBe(2500);
+  });
+
+  it("serves a 1000 ms offer response that the 800 ms controller default would drop", async () => {
+    const { fetch } = slowApi(
+      { "/v1/post-purchase/offer": showOffer() },
+      { "/v1/post-purchase/offer": 1000 },
+    );
+    const { update, pending } = shouldRender(createPostPurchaseHandlers({ apiBaseUrl, fetch }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await pending).toEqual({ render: true });
+    expect(update).toHaveBeenCalledOnce();
+  });
+
+  it("aborts a stalled offer at 2500 ms without writing late storage", async () => {
+    const { fetch, signals } = slowApi(
+      { "/v1/post-purchase/offer": showOffer() },
+      { "/v1/post-purchase/offer": 10_000 },
+    );
+    const { update, pending } = shouldRender(createPostPurchaseHandlers({ apiBaseUrl, fetch }));
+    await vi.advanceTimersByTimeAsync(2499);
+    expect(signals[0]!.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(await pending).toEqual({ render: false });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("abandons a stalled signing at 2500 ms without applying a late changeset", async () => {
+    const { fetch, signals } = slowApi(
+      { "/v1/post-purchase/sign-changeset": { token: "late.jwt.token" } },
+      { "/v1/post-purchase/sign-changeset": 10_000 },
+    );
+    const handlers = createPostPurchaseHandlers({ apiBaseUrl, fetch });
+    const root = fakeRoot();
+    const shopify = {
+      inputData: shopifyInput(),
+      storage: { initialData: { ...showOffer(), depth: 1 } as StoredStep },
+      calculateChangeset: vi.fn(async () => ({
+        status: "processed" as const,
+        calculatedPurchase: {
+          totalOutstandingSet: { presentmentMoney: { amount: "18.00", currencyCode: "USD" } },
+        },
+      })),
+      applyChangeset: vi.fn(async () => ({
+        status: "processed" as const,
+        changesetApplicationsRemaining: 1,
+      })),
+      done: vi.fn(async () => {}),
+    };
+    await handlers.render(root, shopify);
+    (root.nodes[0]!.find("Button")[0]!.props["onPress"] as () => void)();
+    await vi.advanceTimersByTimeAsync(2499);
+    expect(signals[0]!.aborted).toBe(false);
+    expect(shopify.done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(shopify.done).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(shopify.applyChangeset).not.toHaveBeenCalled();
+    expect(shopify.done).toHaveBeenCalledOnce();
+  });
+
+  it("honors an explicit config.timeoutMs", async () => {
+    const { fetch, signals } = slowApi(
+      { "/v1/post-purchase/offer": showOffer() },
+      { "/v1/post-purchase/offer": 1000 },
+    );
+    const { update, pending } = shouldRender(
+      createPostPurchaseHandlers({ apiBaseUrl, fetch, timeoutMs: 500 }),
+    );
+    await vi.advanceTimersByTimeAsync(499);
+    expect(signals[0]!.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(await pending).toEqual({ render: false });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(update).not.toHaveBeenCalled();
   });
 });

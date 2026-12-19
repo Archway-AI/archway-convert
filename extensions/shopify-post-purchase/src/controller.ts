@@ -116,15 +116,28 @@ export function createPostPurchaseClient(
   };
 }
 
+/** The controller's default network budget per request. */
+export const DEFAULT_NETWORK_TIMEOUT_MS = 800;
+
+/** A positive finite integer timeout, else the 800 ms default. */
+function budgetMs(timeoutMs: number | undefined): number {
+  return typeof timeoutMs === "number" && Number.isSafeInteger(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : DEFAULT_NETWORK_TIMEOUT_MS;
+}
+
 // Include signing, body reads and non-cooperative transports in the same budget.
-async function withinBudget<T>(work: (signal: AbortSignal) => Promise<T>) {
+async function withinBudget<T>(
+  work: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number = DEFAULT_NETWORK_TIMEOUT_MS,
+) {
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       abort.abort();
       reject(new Error("Post-purchase request timed out"));
-    }, 800);
+    }, budgetMs(timeoutMs));
   });
   try {
     return await Promise.race([work(abort.signal), timeout]);
@@ -166,6 +179,7 @@ export async function handleShouldRender(
   inputData: InputData,
   storage: { update(data: StoredStep): Promise<void> },
   client: Pick<PostPurchaseClient, "offer">,
+  options: { readonly timeoutMs?: number | undefined } = {},
 ): Promise<{ render: boolean }> {
   try {
     return await withinBudget(async (signal) => {
@@ -176,7 +190,7 @@ export async function handleShouldRender(
       if (signal.aborted || step.decision !== "show" || !active(step)) return { render: false };
       await storage.update({ ...step, depth: 1 });
       return { render: active(step) };
-    });
+    }, options.timeoutMs);
   } catch {
     return { render: false };
   }
@@ -217,6 +231,8 @@ export interface ControllerDependencies<Preview> {
     changesetApplicationsRemaining: number;
   }>;
   done(): void | Promise<void>;
+  /** Per-request network budget; omitted or invalid means 800 ms. */
+  readonly timeoutMs?: number | undefined;
 }
 
 export type PostPurchaseState<Preview> =
@@ -225,7 +241,7 @@ export type PostPurchaseState<Preview> =
   | { kind: "ready"; step: StoredStep; calculatedPurchase: Preview };
 
 export function createPostPurchaseController<Preview>(deps: ControllerDependencies<Preview>) {
-  const { client, inputData, initialData } = deps;
+  const { client, inputData, initialData, timeoutMs } = deps;
   let state: PostPurchaseState<Preview> = { kind: "calculating", step: initialData };
   let expiry: ReturnType<typeof setTimeout>;
 
@@ -271,15 +287,17 @@ export function createPostPurchaseController<Preview>(deps: ControllerDependenci
     try {
       const order = purchase(inputData);
       if (action === "accept") {
-        const { token } = await withinBudget((signal) =>
-          client.signChangeset(
-            {
-              ...order,
-              shopifyToken: inputData.token,
-              offer: step.offer,
-            },
-            signal,
-          ),
+        const { token } = await withinBudget(
+          (signal) =>
+            client.signChangeset(
+              {
+                ...order,
+                shopifyToken: inputData.token,
+                offer: step.offer,
+              },
+              signal,
+            ),
+          timeoutMs,
         );
         if (!current() || typeof token !== "string" || !token.trim()) return finish();
         // Once committed to applyChangeset, step 1's expiry timer must not interrupt settlement.
@@ -295,17 +313,19 @@ export function createPostPurchaseController<Preview>(deps: ControllerDependenci
       const branch = action === "accept" ? "acceptNextStepKey" : "declineNextStepKey";
       const stepKey = step[branch] ?? deps.branches?.[step.offer.stepKey]?.[branch];
       if (!stepKey || stepKey === step.offer.stepKey) return finish();
-      const next = await withinBudget((signal) =>
-        client.offer(
-          {
-            ...order,
-            context: inputData.context,
-            stepKey,
-            stepHistory: [step.offer.stepKey],
-            acceptedVariantIds: action === "accept" ? [step.offer.variantId] : [],
-          },
-          signal,
-        ),
+      const next = await withinBudget(
+        (signal) =>
+          client.offer(
+            {
+              ...order,
+              context: inputData.context,
+              stepKey,
+              stepHistory: [step.offer.stepKey],
+              acceptedVariantIds: action === "accept" ? [step.offer.variantId] : [],
+            },
+            signal,
+          ),
+        timeoutMs,
       );
       if (isDone() || next.decision !== "show" || next.offer.stepKey !== stepKey) return finish();
       await preview({ ...next, depth: 2 });

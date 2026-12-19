@@ -270,3 +270,51 @@ it("skips an insecure endpoint before signing or transmitting purchase data", as
   expect(authenticate).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
 });
+
+it("honors an explicit timeoutMs for ShouldRender and controller requests", async () => {
+  const update = vi.fn();
+  const response = Promise.withResolvers<Response>();
+  const send = vi.fn<typeof fetch>().mockReturnValue(response.promise);
+  const client = createPostPurchaseClient("https://example.test", async () => ({}), send);
+  const pending = handleShouldRender(inputData, { update }, client, { timeoutMs: 2000 });
+  await vi.advanceTimersByTimeAsync(1999);
+  const signal = send.mock.calls[0]?.[1]?.signal;
+  expect(signal?.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(signal?.aborted).toBe(true);
+  expect(await pending).toEqual({ render: false });
+  response.resolve(Response.json(first));
+  await vi.advanceTimersByTimeAsync(1);
+  expect(update).not.toHaveBeenCalled();
+
+  const deps = setup();
+  const signing = Promise.withResolvers<{ token: string }>();
+  deps.client.signChangeset.mockReturnValue(signing.promise);
+  const controller = createPostPurchaseController({ ...deps, timeoutMs: 1500 });
+  await controller.ready;
+  const accepting = controller.accept();
+  await vi.advanceTimersByTimeAsync(1499);
+  expect(deps.done).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await accepting;
+  signing.resolve({ token: "late" });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(deps.applyChangeset).not.toHaveBeenCalled();
+  expect(deps.done).toHaveBeenCalledOnce();
+});
+
+it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+  "falls back to 800 ms for an invalid timeoutMs (%s)",
+  async (timeoutMs) => {
+    const response = Promise.withResolvers<Response>();
+    const send = vi.fn<typeof fetch>().mockReturnValue(response.promise);
+    const client = createPostPurchaseClient("https://example.test", async () => ({}), send);
+    const pending = handleShouldRender(inputData, { update: vi.fn() }, client, { timeoutMs });
+    await vi.advanceTimersByTimeAsync(799);
+    const signal = send.mock.calls[0]?.[1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal?.aborted).toBe(true);
+    expect(await pending).toEqual({ render: false });
+  },
+);

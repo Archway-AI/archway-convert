@@ -20,7 +20,16 @@ export interface ShopifyPostPurchaseConfig {
   readonly tenantId?: string | undefined;
   readonly funnelKey?: string | undefined;
   readonly fetch?: typeof fetch | undefined;
+  /** Per-request network budget in ms; defaults to `SHOPIFY_WORKER_NETWORK_TIMEOUT_MS`. */
+  readonly timeoutMs?: number | undefined;
 }
+
+/**
+ * The network budget per request inside Shopify's worker. `ShouldRender` has about 3 s; a buyer on mobile with a cold
+ * TLS handshake, a CORS preflight and a live catalog lookup can legitimately take 900-1800 ms, which the controller's
+ * 800 ms default would silently turn into no post-purchase page.
+ */
+export const SHOPIFY_WORKER_NETWORK_TIMEOUT_MS = 2500;
 
 export interface ShopifyPostPurchaseClientOptions {
   readonly apiBaseUrl: string;
@@ -340,7 +349,7 @@ function renderState(
     text(
       root,
       "Button",
-      { onPress: actions.accept, loading: busy, disabled: busy },
+      { onPress: actions.accept, submit: true, loading: busy, disabled: busy },
       step.acceptLabel,
     ),
   );
@@ -379,6 +388,8 @@ export function createPostPurchaseHandlers(
       return undefined;
     }
   };
+  const timeoutFor = (config: ShopifyPostPurchaseConfig) =>
+    config.timeoutMs ?? SHOPIFY_WORKER_NETWORK_TIMEOUT_MS;
   const clientFor = (config: ShopifyPostPurchaseConfig, input: InputData) =>
     createShopifyPostPurchaseClient({
       apiBaseUrl: config.apiBaseUrl,
@@ -391,7 +402,9 @@ export function createPostPurchaseHandlers(
       const config = configFor(inputData);
       const input = config ? mapShopifyPostPurchaseInput(inputData, config) : undefined;
       if (!config || !input) return { render: false };
-      return await handleShouldRender(input, storage, clientFor(config, input));
+      return await handleShouldRender(input, storage, clientFor(config, input), {
+        timeoutMs: timeoutFor(config),
+      });
     } catch {
       return { render: false };
     }
@@ -426,6 +439,7 @@ export function createPostPurchaseHandlers(
       calculateChangeset,
       applyChangeset: api.applyChangeset,
       done: api.done,
+      timeoutMs: timeoutFor(config),
     });
     let shown: { step: StoredStep; charge: OutstandingCharge } | undefined;
     const draw = () => {
