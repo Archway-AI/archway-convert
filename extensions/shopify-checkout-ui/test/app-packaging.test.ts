@@ -210,6 +210,12 @@ it.each([
     "SHOPIFY_REQUIRED_SCOPES expected",
   ],
   [
+    "shopify.app.toml",
+    "automatically_update_urls_on_dev = false\n",
+    "automatically_update_urls_on_dev = false\ninclude_config_on_deploy = true\n",
+    "build[0].unexpected field",
+  ],
+  [
     "docs/shopify-plus-deploy.md",
     "| `write_cart_transforms` |",
     "| `write_products`        |",
@@ -324,9 +330,15 @@ it.each([
   ["a changed webhook", "orders/create", "orders/updated", "topics expected"],
   [
     "a changed build table",
-    "include_config_on_deploy = true",
-    "include_config_on_deploy = false",
-    "include_config_on_deploy expected",
+    "automatically_update_urls_on_dev = false",
+    "automatically_update_urls_on_dev = true",
+    "automatically_update_urls_on_dev expected",
+  ],
+  [
+    "the deprecated include_config_on_deploy",
+    "automatically_update_urls_on_dev = false",
+    "automatically_update_urls_on_dev = false\ninclude_config_on_deploy = true",
+    "build[0].unexpected field",
   ],
   ["an embedded POS", "[pos]\nembedded = false", "[pos]\nembedded = true", "embedded expected"],
   [

@@ -8,6 +8,11 @@ import {
 import type { AdminError, GraphqlResponse, Result } from "@archwayai/host-kit";
 import { createFakeWorld } from "@archwayai/host-kit/testing";
 import { describe, expect, it } from "vitest";
+import { runCartTransform } from "../../../extensions/shopify-cart-transform/src/reference.ts";
+import {
+  cartLinesDiscountsGenerateRun,
+  discountConfiguration,
+} from "../../../extensions/shopify-discounts/src/reference.ts";
 import {
   AUTOMATIC_APP_DISCOUNT_SEARCH,
   createShopifyFunctionAdminPort,
@@ -323,7 +328,7 @@ describe("createShopifyFunctionAdminPort", () => {
               namespace: "$app:convert",
               key: "function-configuration",
               type: "json",
-              value: JSON.stringify({ manifest }),
+              value: JSON.stringify({ manifest, tags: [], collectionIds: [] }),
             },
           ],
         },
@@ -370,7 +375,7 @@ describe("createShopifyFunctionAdminPort", () => {
           namespace: "$app:convert",
           key: "function-configuration",
           type: "json",
-          value: JSON.stringify({ manifest }),
+          value: JSON.stringify({ manifest, tags: [], collectionIds: [] }),
         },
       ],
     });
@@ -659,7 +664,7 @@ describe("createShopifyFunctionAdminPort", () => {
             namespace: "$app:convert",
             key: "cart-transform-configuration",
             type: "json",
-            value: JSON.stringify({ manifest }),
+            value: JSON.stringify(manifest),
           },
         ],
       },
@@ -773,6 +778,392 @@ describe("createShopifyFunctionAdminPort", () => {
       metafield: JSON.stringify({ manifest: discountManifest("ship", 1) }),
     });
     await expect(port.listDiscounts()).rejects.toMatchObject({ reason: "invalid_response" });
+  });
+});
+
+/** The input Shopify builds for a Function: `$tags` and `$collectionIds` come from the stored JSON's top level. */
+function storedConfig(metafield: string | null | undefined) {
+  const jsonValue = JSON.parse(metafield!) as Record<string, unknown>;
+  const tags = Array.isArray(jsonValue["tags"]) ? (jsonValue["tags"] as string[]) : [];
+  const collectionIds = Array.isArray(jsonValue["collectionIds"])
+    ? (jsonValue["collectionIds"] as string[])
+    : [];
+  return { jsonValue, tags, collectionIds };
+}
+
+const usd = (amount: string) => ({ amount, currencyCode: "USD" });
+
+function transformLine(id: string, amount: string, tags: readonly string[], tagged: boolean) {
+  return {
+    id: `line-${id}`,
+    quantity: 1,
+    cost: { amountPerQuantity: usd(amount), totalAmount: usd(amount) },
+    merchandise: {
+      __typename: "ProductVariant",
+      id,
+      product: { id: `product-${id}`, hasTags: tags.map((tag) => ({ tag, hasTag: tagged })) },
+    },
+  };
+}
+
+function discountInput(
+  metafield: string | null | undefined,
+  lines: readonly {
+    id: string;
+    quantity: number;
+    amount: string;
+    tagged?: boolean;
+    inCollection?: boolean;
+  }[],
+) {
+  const { jsonValue, tags, collectionIds } = storedConfig(metafield);
+  let subtotal = 0;
+  return {
+    discount: { metafield: { jsonValue } },
+    cart: {
+      cost: {
+        subtotalAmount: usd(
+          (lines.reduce((sum, l) => (subtotal = sum + l.quantity * Number(l.amount)), 0),
+          subtotal).toFixed(2),
+        ),
+      },
+      lines: lines.map((l) => ({
+        id: `line-${l.id}`,
+        quantity: l.quantity,
+        cost: { amountPerQuantity: usd(l.amount) },
+        merchandise: {
+          __typename: "ProductVariant" as const,
+          id: l.id,
+          product: {
+            id: `product-${l.id}`,
+            hasTags: tags.map((tag) => ({ tag, hasTag: l.tagged === true })),
+            inCollections: collectionIds.map((collectionId) => ({
+              collectionId,
+              isMember: l.inCollection === true,
+            })),
+          },
+        },
+      })),
+    },
+  };
+}
+
+const discountConfig = (manifest: ReturnType<typeof discountManifest>) => ({
+  key: manifest.rules[0]!.key,
+  manifest,
+  configDigest: manifest.digest,
+  combinesWith: { orderDiscounts: false, productDiscounts: false, shippingDiscounts: false },
+  discountClasses: ["ORDER" as const],
+});
+
+describe("Function metafield contract parity", () => {
+  it("stores the cart transform manifest at the top level, which the Function runs", async () => {
+    const { port, shopify } = await setup();
+    const manifest = compileCartTransformManifest([
+      {
+        type: "lines_merge",
+        parentVariantId: "parent",
+        title: "Pair",
+        discountPercent: 10,
+        components: [
+          { variantId: "a", quantity: 1 },
+          { variantId: "b", quantity: 1 },
+        ],
+      },
+    ]);
+    await port.createCartTransform(manifest);
+    const [stored] = [...shopify.transforms.values()];
+    const { jsonValue, tags } = storedConfig(stored!.metafield);
+    expect(jsonValue).toEqual(JSON.parse(JSON.stringify(manifest)));
+    expect(Object.keys(jsonValue).toSorted()).toEqual(["digest", "rules", "schemaVersion", "tags"]);
+    const result = runCartTransform({
+      cart: {
+        lines: [transformLine("a", "10.00", tags, false), transformLine("b", "5.00", tags, false)],
+      },
+      cartTransform: { metafield: { jsonValue } },
+    });
+    expect(result.operations).toEqual([
+      {
+        linesMerge: {
+          parentVariantId: "parent",
+          title: "Pair",
+          price: { percentageDecrease: { value: "10" } },
+          cartLines: [
+            { cartLineId: "line-a", quantity: 1 },
+            { cartLineId: "line-b", quantity: 1 },
+          ],
+          attributes: [],
+        },
+      },
+    ]);
+    // The previous `{ manifest }` wrapper never reached the Function's parser: the cart was left unchanged.
+    const legacy = runCartTransform({
+      cart: {
+        lines: [transformLine("a", "10.00", [], false), transformLine("b", "5.00", [], false)],
+      },
+      cartTransform: { metafield: { jsonValue: { manifest: jsonValue } } },
+    });
+    expect(legacy.operations).toEqual([]);
+  });
+
+  it("exposes mixAndMatch tags as the top-level $tags input variable", async () => {
+    const { port, shopify } = await setup();
+    const manifest = compileCartTransformManifest([
+      {
+        type: "lines_merge",
+        parentVariantId: "parent",
+        title: "Tagged",
+        discountPercent: 5,
+        mixAndMatch: { tags: ["bundle-me"], quantity: 2 },
+      },
+    ]);
+    await port.createCartTransform(manifest);
+    const { jsonValue, tags } = storedConfig([...shopify.transforms.values()][0]!.metafield);
+    expect(tags).toEqual(["bundle-me"]);
+    const result = runCartTransform({
+      cart: {
+        lines: [transformLine("a", "10.00", tags, true), transformLine("b", "5.00", tags, true)],
+      },
+      cartTransform: { metafield: { jsonValue } },
+    });
+    expect(result.operations).toEqual([
+      expect.objectContaining({
+        linesMerge: expect.objectContaining({ parentVariantId: "parent", title: "Tagged" }),
+      }),
+    ]);
+  });
+
+  it("stores a plain tiered_spend discount with empty filter variables, which the Function runs", async () => {
+    const { port, shopify } = await setup();
+    const manifest = compileDiscountRulesToFunctionManifest(
+      [
+        {
+          type: "tiered_spend",
+          key: "spend",
+          currencyCode: "USD",
+          discountClass: "order",
+          tiers: [
+            {
+              thresholdCents: 1000,
+              rewardType: "percent_discount",
+              discountPercent: 10,
+              label: "Save",
+            },
+          ],
+        },
+      ],
+      "shopify_function",
+    );
+    await port.createDiscount(discountConfig(manifest));
+    const stored = [...shopify.discounts.values()][0]!.metafield;
+    expect(storedConfig(stored).jsonValue).toEqual(
+      JSON.parse(JSON.stringify({ manifest, tags: [], collectionIds: [] })),
+    );
+    const out = cartLinesDiscountsGenerateRun(
+      discountInput(stored, [{ id: "a", quantity: 3, amount: "10.00" }]),
+    );
+    expect(out.operations).toEqual([
+      {
+        orderDiscountsAdd: {
+          selectionStrategy: "FIRST",
+          candidates: [
+            {
+              message: "Save",
+              targets: [{ orderSubtotal: { excludedCartLineIds: [] } }],
+              value: { fixedAmount: { amount: "3.00" } },
+            },
+          ],
+        },
+      },
+    ]);
+  });
+
+  it.each([
+    [
+      "excludedTags",
+      {
+        type: "tiered_spend",
+        key: "filtered",
+        currencyCode: "USD",
+        discountClass: "order",
+        excludedTags: ["card", "gift"],
+        tiers: [
+          {
+            thresholdCents: 1000,
+            rewardType: "percent_discount",
+            discountPercent: 10,
+            label: "Save",
+          },
+        ],
+      },
+      { tags: ["card", "gift"], collectionIds: [] },
+    ],
+    [
+      "requiredTag and requiredCollectionId",
+      {
+        type: "quantity_break",
+        key: "bulk",
+        message: "Buy 2 save 20%",
+        currencyCode: "USD",
+        requiredTag: "bulk",
+        requiredCollectionId: "gid://shopify/Collection/7",
+        scope: "per_variant",
+        tiers: [{ minQuantity: 2, percentOff: 20 }],
+      },
+      { tags: ["bulk"], collectionIds: ["gid://shopify/Collection/7"] },
+    ],
+  ] as const)(
+    "stores %s as top-level $tags and $collectionIds the Function needs",
+    async (_label, rule, filters) => {
+      const { port, shopify } = await setup();
+      const manifest = compileDiscountRulesToFunctionManifest([rule as never], "shopify_function");
+      await port.createDiscount(discountConfig(manifest));
+      const stored = [...shopify.discounts.values()][0]!.metafield;
+      const { jsonValue } = storedConfig(stored);
+      expect({ tags: jsonValue["tags"], collectionIds: jsonValue["collectionIds"] }).toEqual(
+        filters,
+      );
+      const reference = discountConfiguration(manifest);
+      expect(filters).toEqual({ tags: reference.tags, collectionIds: reference.collectionIds });
+
+      const cart = [
+        {
+          id: "a",
+          quantity: 2,
+          amount: "20.00",
+          tagged: rule.type === "quantity_break",
+          inCollection: true,
+        },
+        { id: "b", quantity: 1, amount: "10.00" },
+      ];
+      const out = cartLinesDiscountsGenerateRun(discountInput(stored, cart));
+      expect(out.operations.length).toBeGreaterThan(0);
+      // Without the top-level variables Shopify resolves `$tags`/`$collectionIds` to [] and the Function bails.
+      const legacy = cartLinesDiscountsGenerateRun(
+        discountInput(JSON.stringify({ manifest }), cart),
+      );
+      expect(legacy.operations).toEqual([]);
+    },
+  );
+
+  it("collects filter variables only from enabled rules, sorted and unique", async () => {
+    const { port, shopify } = await setup();
+    const bxgy = (enabled: boolean) =>
+      compileDiscountRulesToFunctionManifest(
+        [
+          {
+            type: "bxgy",
+            key: "bxgy",
+            message: "Buy one get one",
+            currencyCode: "USD",
+            enabled,
+            buyQuantity: 1,
+            getQuantity: 1,
+            discountPercent: 100,
+            excludedTag: "zeta",
+            buyFilter: { requiredTag: "alpha", requiredCollectionId: "gid://shopify/Collection/2" },
+            getFilter: { requiredTag: "alpha", requiredCollectionId: "gid://shopify/Collection/1" },
+          },
+        ],
+        "shopify_function",
+      );
+    for (const [enabled, tags, collectionIds] of [
+      [true, ["alpha", "zeta"], ["gid://shopify/Collection/1", "gid://shopify/Collection/2"]],
+      [false, [], []],
+    ] as const) {
+      const manifest = bxgy(enabled);
+      shopify.discounts.clear();
+      await port.createDiscount(discountConfig(manifest));
+      const { jsonValue } = storedConfig([...shopify.discounts.values()][0]!.metafield);
+      expect(jsonValue["tags"]).toEqual(tags);
+      expect(jsonValue["collectionIds"]).toEqual(collectionIds);
+      const reference = discountConfiguration(manifest);
+      expect(jsonValue["tags"]).toEqual(reference.tags);
+      expect(jsonValue["collectionIds"]).toEqual(reference.collectionIds);
+    }
+  });
+});
+
+describe("legacy Function metafield migration", () => {
+  const profile = { blocks: [bar("ship", 5000), addon(10)] };
+
+  it("rewrites legacy wrapped configs in place, then converges", async () => {
+    const { reconcile, shopify } = await setup();
+    await reconcile({ tenantId: TENANT_ID, profile, dryRun: false });
+    const [discount] = [...shopify.discounts.values()];
+    const [transform] = [...shopify.transforms.values()];
+    const canonicalDiscount = discount!.metafield;
+    const canonicalTransform = transform!.metafield;
+    // What the previous release wrote: `{ manifest }` for both, without filter variables.
+    discount!.metafield = JSON.stringify({ manifest: JSON.parse(canonicalDiscount!).manifest });
+    transform!.metafield = JSON.stringify({ manifest: JSON.parse(canonicalTransform!) });
+
+    shopify.calls.length = 0;
+    const migrated = await reconcile({ tenantId: TENANT_ID, profile, dryRun: false });
+    expect(migrated).toMatchObject({
+      discounts: { created: [], updated: [SHIP], expired: [] },
+      cartTransforms: {
+        created: [],
+        updated: [JSON.parse(canonicalTransform!).digest],
+        deleted: [],
+      },
+    });
+    expect(shopify.discounts.size).toBe(1);
+    expect(shopify.transforms.size).toBe(1);
+    expect(discount!.metafield).toBe(canonicalDiscount);
+    expect(transform!.metafield).toBe(canonicalTransform);
+
+    shopify.calls.length = 0;
+    const again = await reconcile({ tenantId: TENANT_ID, profile, dryRun: false });
+    expect(again).toMatchObject({
+      discounts: { created: [], updated: [], expired: [], unchanged: [SHIP] },
+      cartTransforms: { created: [], updated: [], deleted: [] },
+    });
+    expect(shopify.ops().some((op) => /Create|Update|Delete|Metafield/.test(op))).toBe(false);
+  });
+
+  it("treats a discount with stale filter variables as drifted", async () => {
+    const { reconcile, shopify, port } = await setup();
+    await reconcile({ tenantId: TENANT_ID, profile, dryRun: false });
+    const [discount] = [...shopify.discounts.values()];
+    const canonical = discount!.metafield!;
+    const { manifest } = JSON.parse(canonical) as { manifest: { digest: string } };
+    for (const stale of [
+      { manifest, tags: ["x"], collectionIds: [] },
+      { manifest, tags: [], collectionIds: ["gid://shopify/Collection/1"] },
+      { manifest, tags: [] },
+      { manifest, tags: "x", collectionIds: [] },
+    ]) {
+      discount!.metafield = JSON.stringify(stale);
+      const [listed] = await port.listDiscounts();
+      expect(listed).toMatchObject({ id: discount!.id, configDigest: `legacy:${manifest.digest}` });
+    }
+    discount!.metafield = canonical;
+    expect((await port.listDiscounts())[0]!.configDigest).toBe(manifest.digest);
+  });
+
+  it("recognizes only Convert cart transform configs", async () => {
+    const { port, shopify } = await setup();
+    const manifest = compileCartTransformManifest([
+      {
+        type: "line_update",
+        variantId: "gid://shopify/ProductVariant/5",
+        pricing: { percentOfEligibleSubtotalBps: 250 },
+      },
+    ]);
+    const seed = (id: string, metafield: string | null) =>
+      shopify.transforms.set(id, { id, functionId: "fn", metafield });
+    seed("canonical", JSON.stringify(manifest));
+    seed("legacy", JSON.stringify({ manifest }));
+    seed("tampered", JSON.stringify({ ...manifest, digest: "0".repeat(64) }));
+    seed("tampered-legacy", JSON.stringify({ manifest: { ...manifest, digest: "0".repeat(64) } }));
+    seed("array", "[]");
+    seed("not-json", "{");
+    seed("none", null);
+    expect(await port.listCartTransforms()).toEqual([
+      { id: "canonical", configDigest: manifest.digest },
+      { id: "legacy", configDigest: `legacy:${manifest.digest}` },
+    ]);
   });
 });
 

@@ -1274,4 +1274,25 @@ describe("normalizeOrderId", () => {
       expect(normalizeOrderId(bad), JSON.stringify(bad)).toBeUndefined();
     }
   });
+
+  it("canonicalizes the Thank-You OrderIdentity GID to the Order GID", () => {
+    expect(normalizeOrderId("gid://shopify/OrderIdentity/7001")).toBe("gid://shopify/Order/7001");
+    expect(normalizeOrderId("gid://shopify/OrderIdentity/7001", "archway")).toBe(
+      "gid://shopify/Order/7001",
+    );
+    for (const bad of [
+      "gid://shopify/OrderIdentity/",
+      "gid://shopify/OrderIdentity/0",
+      "gid://shopify/OrderIdentity/007001",
+      "gid://shopify/OrderIdentity/70a1",
+      "gid://shopify/OrderIdentity/7001?x=1",
+      "gid://shopify/OrderIdentity/7001/",
+      " gid://shopify/OrderIdentity/7001",
+      "gid://shopify/OrderIdentity/7001\n",
+      `gid://shopify/OrderIdentity/${"1".repeat(21)}`,
+      "gid://archway/OrderIdentity/7001",
+    ]) {
+      expect(normalizeOrderId(bad), JSON.stringify(bad)).toBeUndefined();
+    }
+  });
 });

@@ -9,8 +9,16 @@ import {
   type CheckoutController,
 } from "./controller.ts";
 
+/** Present on Shopify signals that hydrate after mount (Order Status, Thank-You). */
+export interface ShopifySubscribable<T> {
+  readonly subscribe?: (listener: (value: T) => void) => (() => void) | void;
+}
+
 /** A Shopify target value: a 2026-10 signal (`.value`), an older subscribable (`.current`), or a plain value. */
-export type ShopifySignal<T> = { readonly value: T } | { readonly current: T } | T;
+export type ShopifySignal<T> =
+  | ({ readonly value: T } & ShopifySubscribable<T>)
+  | ({ readonly current: T } & ShopifySubscribable<T>)
+  | T;
 
 export interface ShopifyMoney {
   readonly amount: number | string;
@@ -38,6 +46,9 @@ export interface ShopifyCheckoutRuntimeApi {
     { readonly order?: { readonly id: string } } | undefined
   >;
   readonly order?: ShopifySignal<{ readonly id: string } | undefined>;
+  readonly shippingAddress?: ShopifySignal<
+    { readonly countryCode?: string | undefined } | undefined
+  >;
   readonly sessionToken?: { get(): Promise<string> };
   readonly applyCartLinesChange?: (change: CartChange) => Promise<{ type: "success" | "error" }>;
 }
@@ -212,16 +223,30 @@ function httpsBase(value: string | undefined): string | undefined {
  */
 const SHOPIFY_GID_RE = /^gid:\/\/shopify\/([A-Za-z]+)\/[A-Za-z0-9_-]+(?:\?[A-Za-z0-9_.=&%-]+)?$/;
 
-function shopifyGid(value: unknown, type: "CartLine" | "Product" | "ProductVariant") {
+type GidType = "CartLine" | "OrderLineItem" | "LineItem" | "Product" | "ProductVariant";
+
+function shopifyGid(value: unknown, ...types: readonly GidType[]) {
   if (typeof value !== "string") return undefined;
-  return SHOPIFY_GID_RE.exec(value)?.[1] === type ? value : undefined;
+  const type = SHOPIFY_GID_RE.exec(value)?.[1];
+  return types.some((t) => t === type) ? value : undefined;
 }
 
-/** One cart line in `currencyCode` minor units, or undefined if any part of it is unusable. */
-function mapLine(line: ShopifyCartLine, currencyCode: string): CartLine | undefined {
+/** Post-checkout surfaces may report order line items instead of cart lines. */
+const LINE_TYPES: Readonly<Record<Surface, readonly GidType[]>> = {
+  checkout: ["CartLine"],
+  thank_you: ["CartLine", "OrderLineItem", "LineItem"],
+  order_status: ["CartLine", "OrderLineItem", "LineItem"],
+};
+
+/** One cart line and its total in `currencyCode` minor units, or undefined if any part of it is unusable. */
+function mapLine(
+  line: ShopifyCartLine,
+  currencyCode: string,
+  surface: Surface,
+): { readonly line: CartLine; readonly totalCents: number } | undefined {
   if (!isRecord(line)) return undefined;
   const money = readSignal(line.cost?.totalAmount);
-  const lineId = shopifyGid(line.id, "CartLine");
+  const lineId = shopifyGid(line.id, ...LINE_TYPES[surface]);
   const variantId = shopifyGid(
     isRecord(line.merchandise) ? line.merchandise.id : undefined,
     "ProductVariant",
@@ -245,16 +270,23 @@ function mapLine(line: ShopifyCartLine, currencyCode: string): CartLine | undefi
     (a) => typeof a?.key === "string" && typeof a.value === "string",
   );
   return {
-    lineId,
-    productId,
-    variantId,
-    quantity: line.quantity,
-    unitPriceCents: Math.round(total / line.quantity),
-    ...(attributes.length
-      ? { attributes: attributes.map(({ key, value }) => ({ key, value })) }
-      : {}),
+    line: {
+      lineId,
+      productId,
+      variantId,
+      quantity: line.quantity,
+      unitPriceCents: Math.round(total / line.quantity),
+      ...(attributes.length
+        ? { attributes: attributes.map(({ key, value }) => ({ key, value })) }
+        : {}),
+    },
+    totalCents: total,
   };
 }
+
+// Thank-You's `orderConfirmation.order.id` names the order as an OrderIdentity; the API keys orders by Order GID.
+// Only a canonical Order or OrderIdentity GID is accepted; anything else renders nothing.
+const ORDER_GID_RE = /^gid:\/\/shopify\/(?:Order|OrderIdentity)\/([1-9]\d{0,19})$/;
 
 function surfaceOrderId(surface: Surface, api: ShopifyCheckoutRuntimeApi): string | undefined {
   const id =
@@ -263,7 +295,15 @@ function surfaceOrderId(surface: Surface, api: ShopifyCheckoutRuntimeApi): strin
       : surface === "order_status"
         ? readSignal(api.order)?.id
         : undefined;
-  return typeof id === "string" && id ? id : undefined;
+  if (typeof id !== "string") return undefined;
+  const numeric = ORDER_GID_RE.exec(id)?.[1];
+  return numeric === undefined ? undefined : `gid://shopify/Order/${numeric}`;
+}
+
+function firstLineCurrency(lines: readonly unknown[]): unknown {
+  const cost = isRecord(lines[0]) ? lines[0]["cost"] : undefined;
+  const money = isRecord(cost) ? readSignal(cost["totalAmount"]) : undefined;
+  return isRecord(money) ? money["currencyCode"] : undefined;
 }
 
 /** The render request for this surface, or `null` (render nothing) when settings or checkout data are incomplete. */
@@ -278,15 +318,17 @@ export function readShopifyRenderRequest(
   const slot = setting(settings, "slot");
   if (!apiBaseUrl || !tenantId || !slot) return null;
 
-  const subtotal = readSignal(api.cost?.subtotalAmount);
-  const currencyCode = subtotal?.currencyCode ?? readSignal(api.localization?.currency)?.isoCode;
-  const countryCode = readSignal(api.localization?.country)?.isoCode;
-  if (!isRecord(subtotal) || typeof currencyCode !== "string" || typeof countryCode !== "string") {
+  // Checkout always knows the buyer's country. After checkout Shopify may report none: the request then omits it
+  // and the API fails country-targeted content closed. A malformed country fails closed everywhere.
+  const countryCode =
+    readSignal(api.localization?.country)?.isoCode ?? readSignal(api.shippingAddress)?.countryCode;
+  if (
+    countryCode === undefined
+      ? surface === "checkout"
+      : typeof countryCode !== "string" || !/^[A-Z]{2}$/.test(countryCode)
+  ) {
     return null;
   }
-  if (!/^[A-Z]{2}$/.test(countryCode)) return null;
-  const subtotalCents = toMinorUnits(subtotal.amount, currencyCode);
-  if (subtotalCents === undefined) return null;
 
   const orderId = surfaceOrderId(surface, api);
   const checkoutToken = readSignal(api.checkoutToken);
@@ -298,13 +340,32 @@ export function readShopifyRenderRequest(
   // have no lines.
   const lines = readSignal(api.lines);
   if (!Array.isArray(lines)) return null;
-  if (lines.length === 0 && subtotalCents !== 0) return null;
+  const subtotal = readSignal(api.cost?.subtotalAmount);
+  // Order Status can hydrate `cost` after `lines`; there the subtotal is the exact sum of the line totals.
+  const derived = surface === "order_status" && subtotal === undefined;
+  const currencyCode =
+    subtotal?.currencyCode ??
+    readSignal(api.localization?.currency)?.isoCode ??
+    (derived ? firstLineCurrency(lines) : undefined);
+  if (typeof currencyCode !== "string") return null;
+
   const cartLines: CartLine[] = [];
+  let lineTotalCents = 0;
   for (const line of lines as readonly ShopifyCartLine[]) {
-    const mapped = mapLine(line, currencyCode);
+    const mapped = mapLine(line, currencyCode, surface);
     if (!mapped) return null;
-    cartLines.push(mapped);
+    cartLines.push(mapped.line);
+    lineTotalCents += mapped.totalCents;
   }
+  const subtotalCents = derived
+    ? cartLines.length && Number.isSafeInteger(lineTotalCents)
+      ? lineTotalCents
+      : undefined
+    : isRecord(subtotal)
+      ? toMinorUnits(subtotal.amount, currencyCode)
+      : undefined;
+  if (subtotalCents === undefined) return null;
+  if (cartLines.length === 0 && subtotalCents !== 0) return null;
   return {
     apiBaseUrl,
     request: {
@@ -314,7 +375,7 @@ export function readShopifyRenderRequest(
       ...(orderId ? { orderId } : {}),
       cartLines,
       subtotalCents,
-      countryCode,
+      ...(countryCode !== undefined ? { countryCode } : {}),
       currencyCode,
     },
   };
@@ -615,16 +676,10 @@ export async function runShopifyCheckoutExtension(
   const doc = env.document ?? scope.document;
   const root = doc?.body;
   if (!api || !doc || !root) return undefined;
-  try {
-    const input = readShopifyRenderRequest(surface, api);
-    const sessionToken = api.sessionToken;
-    if (!input || !sessionToken) {
-      clear(root);
-      return undefined;
-    }
+  const mount = async (input: ShopifyRenderInput, token: { get(): Promise<string> }) => {
     const client = createShopifySessionClient({
       apiBaseUrl: input.apiBaseUrl,
-      getSessionToken: () => sessionToken.get(),
+      getSessionToken: () => token.get(),
       ...(env.fetch ? { fetch: env.fetch } : {}),
     });
     const apply = api.applyCartLinesChange;
@@ -635,10 +690,85 @@ export async function runShopifyCheckoutExtension(
     });
     renderBlocksToPolarisRoot(doc, root, controller);
     return controller;
+  };
+  try {
+    const sessionToken = api.sessionToken;
+    const input = readShopifyRenderRequest(surface, api);
+    if (input && sessionToken) return await mount(input, sessionToken);
+    clear(root);
+    if (!input && sessionToken) {
+      whenHydrated(surface, api, (ready) => {
+        mount(ready, sessionToken).catch(() => clear(root));
+      });
+    }
+    return undefined;
   } catch {
     clear(root);
     return undefined;
   }
+}
+
+/**
+ * Subscribes to the signals Shopify may hydrate after mount and calls `start` exactly once, the first time they form
+ * a complete render request, unsubscribing everything first. Never calls it if they never do.
+ */
+function whenHydrated(
+  surface: Surface,
+  api: ShopifyCheckoutRuntimeApi,
+  start: (input: ShopifyRenderInput) => void,
+): void {
+  const sources: unknown[] = [
+    api.settings,
+    api.checkoutToken,
+    api.order,
+    api.orderConfirmation,
+    api.lines,
+    api.cost?.subtotalAmount,
+    api.localization?.country,
+    api.localization?.currency,
+    api.shippingAddress,
+  ];
+  const unsubscribers: (() => void)[] = [];
+  let started = false;
+  const stop = () => {
+    started = true;
+    for (const unsubscribe of unsubscribers.splice(0)) {
+      try {
+        unsubscribe();
+      } catch {
+        // One failing unsubscriber must not leak the rest or skip the start.
+      }
+    }
+  };
+  const check = () => {
+    if (started) return;
+    let input: ShopifyRenderInput | null;
+    try {
+      input = readShopifyRenderRequest(surface, api);
+    } catch {
+      // The root is already empty: stop listening and render nothing.
+      stop();
+      return;
+    }
+    if (!input) return;
+    stop();
+    start(input);
+  };
+  try {
+    for (const source of sources) {
+      if (started) break;
+      const subscribe = isRecord(source) ? source["subscribe"] : undefined;
+      if (typeof subscribe !== "function") continue;
+      const unsubscribe: unknown = subscribe.call(source, check);
+      if (typeof unsubscribe === "function") unsubscribers.push(unsubscribe as () => void);
+    }
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  // A signal may change during setup without notifying: check once more now that every listener is registered.
+  if (started) stop();
+  else check();
 }
 
 export const runCheckoutExtension = (env?: ShopifyExtensionEnv) =>

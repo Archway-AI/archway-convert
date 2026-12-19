@@ -168,7 +168,9 @@ function storefrontNoStore(path: string): Record<string, string> | undefined {
   ) {
     return { ...ADMIN_ERROR_SECURITY_HEADERS };
   }
-  return /^\/v1\/(?:offers|promos|checkout-blocks|surveys|post-purchase)(?:\/|$)/.test(path)
+  return /^\/v1\/(?:offers|promos|checkout-blocks|surveys|post-purchase)(?:\/|$)|^\/(?:v1\/host\/)?oauth(?:\/|$)/.test(
+    path,
+  )
     ? { "cache-control": NO_STORE_CACHE_CONTROL }
     : undefined;
 }
@@ -403,7 +405,10 @@ export function createApp(deps: ApiDeps): Hono {
   const routeDeps: ApiDeps = { ...deps, telemetry, checkTenantRateLimit };
   const limitedCachedDeps = { ...cachedDeps, checkTenantRateLimit };
 
-  app.route("/", hostLifecycleRoutes(deps, activeTenants, snapshotCache));
+  // `/v1/host` matches shopify.app.toml `redirect_urls`; `/` stays for existing callers.
+  const lifecycle = hostLifecycleRoutes(deps, activeTenants, snapshotCache);
+  app.route("/v1/host", lifecycle);
+  app.route("/", lifecycle);
   // In Hono `/commerce-render/*` also matches `/commerce-render`; one registration keeps one replay claim.
   app.use("/v1/checkout-blocks/commerce-render/*", limit, commerceSigned);
   app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(cachedDeps));

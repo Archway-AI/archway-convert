@@ -1,6 +1,8 @@
 import { Hono } from "hono";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.ts";
+import { createTenantSnapshotCache, type WorkspaceSnapshot } from "../src/cache.ts";
+import { SHOPIFY_OAUTH_CALLBACK_PATH } from "../src/runtime/shopify.ts";
 import type { ConfigRouteOptions, ReconcileFunctionsInput } from "../src/routes/config.ts";
 import { hostLifecycleRoutes, type HostOAuthHandler } from "../src/routes/host-lifecycle.ts";
 import {
@@ -57,6 +59,136 @@ describe("host lifecycle routes", () => {
     const app = new Hono().route("/", hostLifecycleRoutes({ oauthHandler: handler }));
     expect((await app.request("/oauth/start", { method: "POST" })).status).toBe(404);
   });
+
+  it("rejects HEAD with 405 without consuming OAuth state", async () => {
+    const start = vi.fn(handler.start);
+    const callback = vi.fn(handler.callback);
+    const app = new Hono().route("/", hostLifecycleRoutes({ oauthHandler: { start, callback } }));
+    for (const path of ["/oauth/start?shop=a.myshopify.com", "/oauth/callback?code=1&state=2"]) {
+      const res = await app.request(path, { method: "HEAD" });
+      expect(res.status, path).toBe(405);
+      expect(res.headers.get("cache-control")).toBe("private, no-store");
+      expect(res.headers.get("allow")).toBe("GET");
+    }
+    expect(start).not.toHaveBeenCalled();
+    expect(callback).not.toHaveBeenCalled();
+  });
+});
+
+const respondWith = (status: number): HostOAuthHandler => ({
+  start: () =>
+    Promise.resolve(
+      new Response(null, { status: 302, headers: { location: "https://shop.example/a" } }),
+    ),
+  callback: () => Promise.resolve(new Response(null, { status })),
+});
+
+describe("createApp OAuth lifecycle paths", () => {
+  let h: Harness;
+
+  beforeAll(async () => {
+    h = await createHarness();
+  });
+  afterAll(async () => {
+    await h.db.drop();
+  });
+
+  function appWith(oauthHandler: HostOAuthHandler | undefined) {
+    const snapshotCache = createTenantSnapshotCache<WorkspaceSnapshot>();
+    const clear = vi.spyOn(snapshotCache, "clear");
+    const app = createApp({
+      pool: h.db.pool,
+      hostPort: h.hostPort,
+      resolveAdminSession: adminSessions,
+      subjectHashKey: SUBJECT_KEY,
+      providerSecret: PROVIDER_SECRET,
+      snapshotCache,
+      oauthHandler,
+    });
+    return { app, clear };
+  }
+
+  it.each(["/v1/host", ""])(
+    "serves %s/oauth/start and /oauth/callback with no-store",
+    async (prefix) => {
+      const { app } = appWith(respondWith(302));
+      const start = await app.request(`${prefix}/oauth/start?shop=a.myshopify.com`);
+      expect(start.status).toBe(302);
+      expect(start.headers.get("location")).toBe("https://shop.example/a");
+      expect(start.headers.get("cache-control")).toBe("private, no-store");
+      const callback = await app.request(`${prefix}/oauth/callback?code=1&state=2`);
+      expect(callback.status).toBe(302);
+      expect(callback.headers.get("cache-control")).toBe("private, no-store");
+    },
+  );
+
+  it.each(["/v1/host", ""])(
+    "rejects HEAD on %s/oauth/* with 405 and never flushes",
+    async (prefix) => {
+      const start = vi.fn(respondWith(302).start);
+      const callback = vi.fn(respondWith(200).callback);
+      const { app, clear } = appWith({ start, callback });
+      for (const path of [
+        `${prefix}/oauth/start?shop=a.myshopify.com`,
+        `${prefix}/oauth/callback?code=1`,
+      ]) {
+        const res = await app.request(path, { method: "HEAD" });
+        expect(res.status, path).toBe(405);
+        expect(res.headers.get("cache-control")).toBe("private, no-store");
+        expect(res.headers.get("allow")).toBe("GET");
+      }
+      expect(start).not.toHaveBeenCalled();
+      expect(callback).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["/v1/host", ""])(
+    "keeps no-store on a 500 when %s/oauth/* handlers throw",
+    async (prefix) => {
+      const fail = () => Promise.reject(new Error("oauth exploded"));
+      const { app, clear } = appWith({ start: fail, callback: fail });
+      for (const path of [
+        `${prefix}/oauth/start?shop=a.myshopify.com`,
+        `${prefix}/oauth/callback?code=1`,
+      ]) {
+        const res = await app.request(path);
+        expect(res.status, path).toBe(500);
+        expect(await res.json()).toEqual({ error: "internal_error" });
+        expect(res.headers.get("cache-control")).toBe("private, no-store");
+      }
+      expect(clear).not.toHaveBeenCalled();
+    },
+  );
+
+  it("matches the shopify.app.toml redirect path", () => {
+    expect(SHOPIFY_OAUTH_CALLBACK_PATH).toBe("/v1/host/oauth/callback");
+  });
+
+  it("fails closed with 404 on /v1/host when OAuth is unset and does not flush", async () => {
+    const { app, clear } = appWith(undefined);
+    for (const path of ["/v1/host/oauth/start?shop=a.myshopify.com", "/v1/host/oauth/callback"]) {
+      const res = await app.request(path);
+      expect(res.status).toBe(404);
+      expect(res.headers.get("cache-control")).toBe("private, no-store");
+    }
+    expect(clear).not.toHaveBeenCalled();
+  });
+
+  it.each([200, 302])("flushes caches on a %i /v1/host/oauth/callback", async (status) => {
+    const { app, clear } = appWith(respondWith(status));
+    expect((await app.request("/v1/host/oauth/callback?code=1")).status).toBe(status);
+    expect(clear).toHaveBeenCalled();
+  });
+
+  it.each([400, 401, 500])(
+    "does not flush caches on a %i /v1/host/oauth/callback",
+    async (status) => {
+      const { app, clear } = appWith(respondWith(status));
+      expect((await app.request("/v1/host/oauth/callback?code=1")).status).toBe(status);
+      expect(clear).not.toHaveBeenCalled();
+    },
+  );
 });
 
 const apply = (app: Hono, body: unknown): Promise<Response> =>

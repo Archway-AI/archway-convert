@@ -32,7 +32,7 @@ const app = {
       embedded: true,
     },
   ],
-  build: [{ automatically_update_urls_on_dev: false, include_config_on_deploy: true }],
+  build: [{ automatically_update_urls_on_dev: false }],
   access_scopes: [
     {
       scopes:

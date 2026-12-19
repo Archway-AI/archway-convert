@@ -64,9 +64,11 @@ function parseIncentive(raw: unknown): SurveyIncentive | undefined {
 
 // One client per checkout session. Remounts share impressions without retaining old sessions.
 const impressions = new WeakMap<CheckoutClient, Set<string>>();
+/** A canonical Shopify Order or OrderIdentity GID keys by its numeric id; anything else keys as given. */
 function orderKey(orderId: string) {
-  return orderId.replace(/^gid:\/\/shopify\/Order\//, "");
+  return SHOPIFY_ORDER_GID_RE.exec(orderId)?.[1] ?? orderId;
 }
+const SHOPIFY_ORDER_GID_RE = /^gid:\/\/shopify\/(?:Order|OrderIdentity)\/([1-9]\d{0,19})$/;
 async function beacon(send: () => Promise<unknown>) {
   try {
     await send();

@@ -260,6 +260,31 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
     });
   });
 
+  it("canonicalizes a Thank-You OrderIdentity GID before the metafield write", async () => {
+    const first = await submit({
+      tenantId: tenantA,
+      orderId: "gid://shopify/OrderIdentity/7011",
+      selectedOptionKey: "instagram",
+    });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ alreadySubmitted: false, metafield: "written" });
+    expect(h.hostPort.metafieldWrites.filter((w) => w.orderId.endsWith("/7011"))).toEqual([
+      expect.objectContaining({ tenantId: tenantA, orderId: "gid://shopify/Order/7011" }),
+    ]);
+    const again = await submit({
+      tenantId: tenantA,
+      orderId: "gid://shopify/Order/7011",
+      selectedOptionKey: "instagram",
+    });
+    expect(await again.json()).toMatchObject({ alreadySubmitted: true, metafield: "written" });
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      const rows = await client.query<{ order_id: string }>(
+        "select order_id from convert.survey_responses where order_id like '%/7011'",
+      );
+      expect(rows.rows).toEqual([{ order_id: "gid://shopify/Order/7011" }]);
+    });
+  });
+
   it("treats a numeric order id and its GID as the same order", async () => {
     const res = await submit({
       tenantId: tenantA,

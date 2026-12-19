@@ -220,6 +220,59 @@ const reasons = (trace: RulesetTraceResult, index = 0) =>
   trace.rules[index]!.action!.dropped.map((d) => `${d.variantId ?? "-"}:${d.reason}`);
 
 describe("traceRuleset explanations", () => {
+  it("keeps an unknown countryCode unknown through groups and only short-circuits on known values", () => {
+    const usOnly = { type: "country_code", operator: "in", countries: ["US"] } as const;
+    const trace = expectParity(
+      ruleset([
+        rule(
+          "r",
+          { type: "static_variants", variantIds: ["v-cap"] },
+          {
+            conditions: [
+              {
+                type: "group",
+                match: "not",
+                conditions: [usOnly, { type: "cart_subtotal", maxCents: 1 }],
+              },
+              {
+                type: "group",
+                match: "all",
+                conditions: [usOnly, { type: "cart_subtotal", maxCents: 1 }, usOnly],
+              },
+              {
+                type: "group",
+                match: "any",
+                conditions: [usOnly, { type: "cart_subtotal", minCents: 1 }, usOnly],
+              },
+            ],
+            match: "any",
+          },
+        ),
+      ]),
+      makeContext({ countryCode: undefined }),
+    );
+    const [nor, and, or] = trace.rules[0]!.conditions;
+    expect(trace.rules[0]!.status).toBe("matched");
+    expect(nor).toMatchObject({ type: "group", passed: false });
+    expect(nor!.conditions!.map((c) => [c.passed, c.shortCircuited ?? false])).toEqual([
+      [false, false],
+      [false, false],
+    ]);
+    expect(nor!.conditions![0]!.detail).toBe("country=unknown; operator=in [US]");
+    expect(and).toMatchObject({ type: "group", passed: false });
+    expect(and!.conditions!.map((c) => [c.passed, c.shortCircuited ?? false])).toEqual([
+      [false, false],
+      [false, false],
+      [false, true],
+    ]);
+    expect(or).toMatchObject({ type: "group", passed: true });
+    expect(or!.conditions!.map((c) => [c.passed, c.shortCircuited ?? false])).toEqual([
+      [false, false],
+      [true, false],
+      [false, true],
+    ]);
+  });
+
   it("explains static drops: already in cart, duplicates and maxResults", () => {
     const trace = expectParity(
       ruleset(

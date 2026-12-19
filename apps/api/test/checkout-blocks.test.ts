@@ -407,6 +407,56 @@ describe("POST /v1/checkout-blocks/render (signed CHECKOUTBLOCKS1, PG18 FORCE RL
     });
   });
 
+  it("renders Thank-You for an OrderIdentity GID under the canonical Order GID", async () => {
+    const res = await h.signedPost(
+      "/v1/checkout-blocks/render",
+      renderBody(tenantA, THANK_YOU, "cart-order-identity", [], {
+        orderId: "gid://shopify/OrderIdentity/9111",
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(ofType((await readRender(res)).blocks, "survey_card")).toHaveLength(1);
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      expect(
+        (
+          await client.query(
+            "select order_id from convert.survey_impressions where order_id like '%/9111'",
+          )
+        ).rows,
+      ).toEqual([{ order_id: "gid://shopify/Order/9111" }]);
+    });
+  });
+
+  it("renders post-checkout without countryCode and fails closed country-targeted surveys", async () => {
+    const render = async (orderId: string, extra: Record<string, unknown>) => {
+      const { countryCode: _, ...body } = renderBody(tenantA, THANK_YOU, "cart-no-country", [], {
+        orderId,
+      });
+      return h.signedPost("/v1/checkout-blocks/render", { ...body, ...extra });
+    };
+    const untargeted = await render("9121", {});
+    expect(untargeted.status).toBe(200);
+    expect(ofType((await readRender(untargeted)).blocks, "survey_card")).toHaveLength(1);
+
+    await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+      await client.query("update convert.survey_questions set target_countries='{US}'");
+    });
+    try {
+      const omitted = await render("9122", {});
+      expect(omitted.status).toBe(200);
+      expect(ofType((await readRender(omitted)).blocks, "survey_card")).toHaveLength(0);
+      const us = await render("9123", { countryCode: "US" });
+      expect(ofType((await readRender(us)).blocks, "survey_card")).toHaveLength(1);
+    } finally {
+      await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+        await client.query("update convert.survey_questions set target_countries='{}'");
+      });
+    }
+    for (const countryCode of ["us", "USA", "", null, 1]) {
+      expect((await render("9124", { countryCode })).status, String(countryCode)).toBe(400);
+    }
+  });
+
   it("keeps the card and exposure when an impression cannot acquire its lock", async () => {
     await withTenantTransaction(h.db.pool, tenantA, async (client) => {
       await client.query("lock table convert.survey_impressions in share mode");
@@ -717,6 +767,69 @@ describe("offer selection and experiment lifecycle", () => {
     expect(upsell!.offers.map((o) => [o.variantId, o.customAttributes])).toEqual([
       [V(5), [{ key: "_source", value: "pool" }]],
     ]);
+  });
+
+  it("fails closed for country_code rules, including negated groups, when a post-checkout render omits countryCode", async () => {
+    const leaf = (operator: string) => ({ type: "country_code", operator, countries: ["US"] });
+    const rule = (id: string, conditions: unknown[]) => ({
+      id,
+      match: "all",
+      conditions,
+      action: { type: "static_variants", variantIds: [V(5)] },
+    });
+    const rulesets: Record<string, unknown[]> = {
+      rs_country_not_in: [rule("not-in", [leaf("not_in")])],
+      rs_country_in: [rule("in", [leaf("in")])],
+      rs_country_all_not_in: [
+        rule("all", [{ type: "group", match: "all", conditions: [leaf("not_in")] }]),
+      ],
+      rs_country_any_not_in: [
+        rule("any", [{ type: "group", match: "any", conditions: [leaf("not_in"), leaf("in")] }]),
+      ],
+      rs_country_nor_in: [rule("nor", [{ type: "group", match: "not", conditions: [leaf("in")] }])],
+    };
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      for (const [key, rules] of Object.entries(rulesets)) {
+        await client.query(
+          "insert into convert.rulesets(tenant_id,key,name,definition_json,enabled) values ($1,$2,$2,$3,true)",
+          [tenantId, key, { id: key, name: key, version: 1, enabled: true, rules }],
+        );
+      }
+    });
+    for (const rulesetKey of Object.keys(rulesets)) {
+      await insertBlock(h, tenantId, {
+        key: `blk_${rulesetKey}`,
+        surface: "thank_you",
+        slot: `slot_${rulesetKey}`,
+        blockType: "upsell_offer",
+        heading: "More stories",
+        ctaLabel: "Add",
+        maxItems: 1,
+        rulesetKey,
+      });
+    }
+    const render = async (rulesetKey: string, countryCode?: string) => {
+      const { countryCode: _, ...body } = renderBody(
+        tenantId,
+        `slot_${rulesetKey}`,
+        `cart-${rulesetKey}-${countryCode ?? "none"}`,
+        [personalizedLine(1)],
+        { orderId: "gid://shopify/Order/9201" },
+      );
+      const res = await h.signedPost("/v1/checkout-blocks/render", {
+        ...body,
+        ...(countryCode ? { countryCode } : {}),
+      });
+      expect(res.status).toBe(200);
+      return ofType((await readRender(res)).blocks, "upsell_offer");
+    };
+    for (const rulesetKey of Object.keys(rulesets)) {
+      expect(await render(rulesetKey), rulesetKey).toEqual([]);
+    }
+    expect(await render("rs_country_not_in", "CA")).toHaveLength(1);
+    expect(await render("rs_country_in", "US")).toHaveLength(1);
+    expect(await render("rs_country_nor_in", "CA")).toHaveLength(1);
+    expect(await render("rs_country_nor_in", "US")).toEqual([]);
   });
 
   it("merges block attributes under rule attributes on ruleset-backed upsell blocks", async () => {
