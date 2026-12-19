@@ -113,12 +113,42 @@ enum Mode {
     Not,
 }
 
+/// Kleene three-valued truth. `Unknown` means the context cannot decide a condition (a missing
+/// countryCode); groups propagate it so `not` never turns it into a match, and rule boundaries
+/// resolve it to `false` (fail closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+impl From<bool> for Truth {
+    fn from(value: bool) -> Self {
+        if value { Self::True } else { Self::False }
+    }
+}
+
 impl Mode {
-    fn matches<T>(&self, values: &[T], test: impl Fn(&T) -> bool) -> bool {
-        match self {
-            Self::All => values.iter().all(test),
-            Self::Any => values.iter().any(test),
-            Self::Not => !values.iter().any(test),
+    /// Kleene AND/OR/NOR, short-circuiting only on a known deciding value.
+    fn combine<T>(&self, values: &[T], test: impl Fn(&T) -> Truth) -> Truth {
+        let decisive = if matches!(self, Self::All) {
+            Truth::False
+        } else {
+            Truth::True
+        };
+        let mut unknown = false;
+        for value in values {
+            match test(value) {
+                truth if truth == decisive => return matches!(self, Self::Any).into(),
+                Truth::Unknown => unknown = true,
+                _ => {}
+            }
+        }
+        if unknown {
+            Truth::Unknown
+        } else {
+            (!matches!(self, Self::Any)).into()
         }
     }
 }
@@ -439,10 +469,7 @@ fn code_eq(a: &str, b: &str) -> bool {
     }
 }
 
-fn code_matches(operator: &str, code: Option<&str>, codes: &[String]) -> bool {
-    let Some(code) = code else {
-        return false;
-    };
+fn code_matches(operator: &str, code: &str, codes: &[String]) -> bool {
     codes.iter().any(|c| code_eq(c, code)) == (operator == "in")
 }
 
@@ -467,10 +494,10 @@ fn match_inventory_scope<T>(
 }
 
 impl Condition {
-    fn matches(&self, index: &IndexedContext<'_>) -> bool {
+    fn truth(&self, index: &IndexedContext<'_>) -> Truth {
         let ctx = index.context;
         let lines = &ctx.cart.lines;
-        match self {
+        let known = match self {
             Self::DateWindow {
                 after_iso,
                 before_iso,
@@ -622,17 +649,22 @@ impl Condition {
             Self::CountryCode {
                 operator,
                 countries,
-            } => code_matches(operator, index.country, countries),
+            } => {
+                return index.country.map_or(Truth::Unknown, |country| {
+                    code_matches(operator, country, countries).into()
+                });
+            }
             Self::CurrencyCode {
                 operator,
                 currencies,
-            } => code_matches(operator, Some(index.currency), currencies),
+            } => code_matches(operator, index.currency, currencies),
             Self::UtmParam { param, test } => test.matches(ctx.utm.get(param)),
             Self::Group {
                 r#match,
                 conditions,
-            } => r#match.matches(conditions, |c| c.matches(index)),
-        }
+            } => return r#match.combine(conditions, |c| c.truth(index)),
+        };
+        known.into()
     }
 }
 
@@ -1573,9 +1605,7 @@ pub fn evaluate_ruleset<'de>(
                 continue;
             }
             if !rule.conditions.is_empty()
-                && !rule
-                    .r#match
-                    .matches(&rule.conditions, |c| c.matches(&index))
+                && rule.r#match.combine(&rule.conditions, |c| c.truth(&index)) != Truth::True
             {
                 continue;
             }
@@ -1763,6 +1793,11 @@ mod tests {
         ]);
         assert_eq!(
             evaluate_ruleset(req.clone()).unwrap()["matchedRuleIds"],
+            json!([])
+        );
+        req["context"]["countryCode"] = json!("de");
+        assert_eq!(
+            evaluate_ruleset(req.clone()).unwrap()["matchedRuleIds"],
             json!(["r"])
         );
         for country in ["fr", "BE"] {
@@ -1775,48 +1810,124 @@ mod tests {
     }
 
     #[test]
-    fn missing_country_code_fails_closed_for_in_and_not_in() {
+    fn unknown_country_code_propagates_through_groups_and_fails_closed() {
         let leaf = |op: &str| json!({"type":"country_code","operator":op,"countries":["US"]});
-        let rule = |id: &str, conditions: Value| {
-            json!({"id":id,"match":"all","conditions":conditions,
+        let group = |mode: &str, conditions: Vec<Value>| json!({"type":"group","match":mode,"conditions":conditions});
+        let at_least_100 = json!({"type":"cart_subtotal","minCents":100});
+        let below_100 = json!({"type":"cart_subtotal","maxCents":99});
+        let rule = |id: &str, mode: &str, conditions: Vec<Value>| {
+            json!({"id":id,"match":mode,"conditions":conditions,
                 "action":{"type":"static_variants","variantIds":["a"]}})
         };
         let mut req = request(json!({"type":"static_variants","variantIds":["a"]}));
         req["ruleset"]["rules"] = json!([
-            rule("in", json!([leaf("in")])),
-            rule("not-in", json!([leaf("not_in")])),
+            rule("in", "all", vec![leaf("in")]),
+            rule("not-in", "all", vec![leaf("not_in")]),
+            rule("not(in)", "all", vec![group("not", vec![leaf("in")])]),
             rule(
-                "all-not-in",
-                json!([{"type":"group","match":"all","conditions":[leaf("not_in")]}])
+                "not(not-in)",
+                "all",
+                vec![group("not", vec![leaf("not_in")])]
             ),
             rule(
-                "any-not-in",
-                json!([{"type":"group","match":"any","conditions":[leaf("not_in"), leaf("in")]}])
+                "not(not(in))",
+                "all",
+                vec![group("not", vec![group("not", vec![leaf("in")])])]
             ),
             rule(
-                "nor-in",
-                json!([{"type":"group","match":"not","conditions":[leaf("in")]}])
+                "all(not-in)",
+                "all",
+                vec![group("all", vec![leaf("not_in")])]
+            ),
+            rule(
+                "any(not-in,in)",
+                "all",
+                vec![group("any", vec![leaf("not_in"), leaf("in")])]
+            ),
+            rule(
+                "all(subtotal,not(in))",
+                "all",
+                vec![group(
+                    "all",
+                    vec![at_least_100.clone(), group("not", vec![leaf("in")])]
+                )]
+            ),
+            rule(
+                "rule-any(not(in))",
+                "any",
+                vec![group("not", vec![leaf("in")])]
+            ),
+            rule(
+                "any(subtotal,in)",
+                "all",
+                vec![group("any", vec![at_least_100.clone(), leaf("in")])]
+            ),
+            rule(
+                "rule-any(subtotal,in)",
+                "any",
+                vec![at_least_100.clone(), leaf("in")]
+            ),
+            rule(
+                "not(all(subtotal<100,in))",
+                "all",
+                vec![group(
+                    "not",
+                    vec![group("all", vec![below_100, leaf("in")])]
+                )]
             ),
         ]);
+        let known = [
+            "any(subtotal,in)",
+            "rule-any(subtotal,in)",
+            "not(all(subtotal<100,in))",
+        ];
+        let matched =
+            |req: &Value| evaluate_ruleset(req.clone()).unwrap()["matchedRuleIds"].clone();
         for country in [Value::Null, json!("")] {
             req["context"]["countryCode"] = country;
-            assert_eq!(
-                evaluate_ruleset(req.clone()).unwrap()["matchedRuleIds"],
-                json!(["nor-in"])
-            );
+            assert_eq!(matched(&req), json!(known));
         }
         if let Some(ctx) = req["context"].as_object_mut() {
             ctx.remove("countryCode");
         }
-        assert_eq!(
-            evaluate_ruleset(req.clone()).unwrap()["matchedRuleIds"],
-            json!(["nor-in"])
-        );
+        assert_eq!(matched(&req), json!(known));
         req["context"]["countryCode"] = json!("ca");
-        assert_eq!(
-            evaluate_ruleset(req).unwrap()["matchedRuleIds"],
-            json!(["not-in", "all-not-in", "any-not-in", "nor-in"])
-        );
+        let mut expected = vec![
+            "not-in",
+            "not(in)",
+            "all(not-in)",
+            "any(not-in,in)",
+            "all(subtotal,not(in))",
+            "rule-any(not(in))",
+        ];
+        expected.extend(known);
+        assert_eq!(matched(&req), json!(expected));
+        req["context"]["countryCode"] = json!("us");
+        let mut expected = vec!["in", "not(not-in)", "not(not(in))", "any(not-in,in)"];
+        expected.extend(known);
+        assert_eq!(matched(&req), json!(expected));
+    }
+
+    #[test]
+    fn kleene_combine_short_circuits_only_on_known_values() {
+        use Truth::{False, True, Unknown};
+        let cases = [
+            (Mode::All, vec![True, Unknown], Unknown),
+            (Mode::All, vec![Unknown, False], False),
+            (Mode::All, vec![True, True], True),
+            (Mode::Any, vec![Unknown, True], True),
+            (Mode::Any, vec![False, Unknown], Unknown),
+            (Mode::Any, vec![False, False], False),
+            (Mode::Not, vec![Unknown, True], False),
+            (Mode::Not, vec![False, Unknown], Unknown),
+            (Mode::Not, vec![False, False], True),
+            (Mode::All, vec![], True),
+            (Mode::Any, vec![], False),
+            (Mode::Not, vec![], True),
+        ];
+        for (mode, values, expected) in cases {
+            assert_eq!(mode.combine(&values, |t| *t), expected);
+        }
     }
 
     #[test]

@@ -433,7 +433,30 @@ function asciiLower(value: string): string {
   return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
-export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number): boolean {
+/**
+ * Kleene three-valued truth: `undefined` means the context cannot decide the condition (an unknown
+ * countryCode). Groups propagate it so a `not` group never turns an unknown into a match; rule
+ * boundaries resolve it to `false` (fail closed).
+ */
+export type Truth = boolean | undefined;
+
+/** Kleene AND/OR/NOR over children, short-circuiting only on a known deciding value. */
+export function combineTruth(
+  match: "all" | "any" | "not",
+  conditions: readonly Condition[],
+  evaluate: (cond: Condition) => Truth,
+): Truth {
+  const decisive = match !== "all";
+  let unknown = false;
+  for (const cond of conditions) {
+    const truth = evaluate(cond);
+    if (truth === decisive) return match === "any";
+    if (truth === undefined) unknown = true;
+  }
+  return unknown ? undefined : match !== "any";
+}
+
+export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: number): Truth {
   if (depth > MAX_AST_DEPTH) {
     throw new Error(`Condition AST exceeded max depth (${MAX_AST_DEPTH})`);
   }
@@ -574,7 +597,7 @@ export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: n
       return true;
     }
     case "country_code": {
-      if (!idx.upperCountryCode) return false;
+      if (!idx.upperCountryCode) return undefined;
       const allowed = cond.countries.some((c) => c.toUpperCase() === idx.upperCountryCode);
       return cond.operator === "in" ? allowed : !allowed;
     }
@@ -586,16 +609,11 @@ export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: n
       const actual = idx.raw.utm?.[cond.param];
       return matchStringOperator(actual, cond.operator, cond.value, cond.values);
     }
-    case "group": {
-      if (cond.match === "all") {
-        return cond.conditions.every((child) => evaluateCondition(child, idx, depth + 1));
-      }
-      if (cond.match === "any") {
-        return cond.conditions.some((child) => evaluateCondition(child, idx, depth + 1));
-      }
-      // NOR semantics: matches only when NONE of the child conditions match.
-      return !cond.conditions.some((child) => evaluateCondition(child, idx, depth + 1));
-    }
+    case "group":
+      // `not` is NOR: true only when every child is known false.
+      return combineTruth(cond.match, cond.conditions, (child) =>
+        evaluateCondition(child, idx, depth + 1),
+      );
   }
 }
 
@@ -1098,11 +1116,8 @@ export function evaluateRuleset(ruleset: Ruleset, context: EvaluationContext): E
     // A full result set can still be suppressed by a later rule.
     if (candidates.length >= maxResults && rule.action.type !== "no_products") continue;
     const matched =
-      rule.conditions.length === 0
-        ? true
-        : rule.match === "all"
-          ? rule.conditions.every((cond) => evaluateCondition(cond, idx, 1))
-          : rule.conditions.some((cond) => evaluateCondition(cond, idx, 1));
+      rule.conditions.length === 0 ||
+      combineTruth(rule.match, rule.conditions, (cond) => evaluateCondition(cond, idx, 1)) === true;
 
     if (!matched) {
       continue;

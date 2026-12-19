@@ -5,6 +5,7 @@ import {
   DEFAULT_MAX_RESULTS,
   buildIndexedContext,
   byBestseller,
+  combineTruth,
   evaluateCondition,
   executeAction,
   highestValueLine,
@@ -14,6 +15,7 @@ import {
   rulesetPlan,
   validateInventory,
   type IndexedContext,
+  type Truth,
 } from "./evaluator.ts";
 import type {
   CatalogCandidate,
@@ -225,30 +227,43 @@ function conditionDetail(cond: Condition, idx: IndexedContext, passed: boolean):
   }
 }
 
-/** Mirrors the engine's every/some short-circuit: `all` stops at the first failure, `any` and `not` at the first pass. */
-function traceConditions(
-  conditions: readonly Condition[],
-  stopWhen: boolean,
-  idx: IndexedContext,
-  depth: number,
-): ConditionTrace[] {
-  let decided = false;
-  return conditions.map((cond) => {
-    const node = traceCondition(cond, idx, depth);
-    const traced = decided ? { ...node, shortCircuited: true } : node;
-    if (node.passed === stopWhen) decided = true;
-    return traced;
-  });
+interface TracedConditions {
+  readonly conditions: ConditionTrace[];
+  readonly truth: Truth;
 }
 
-function traceCondition(cond: Condition, idx: IndexedContext, depth: number): ConditionTrace {
-  const passed = evaluateCondition(cond, idx, depth);
+/**
+ * Mirrors the engine's Kleene short-circuit: `all` stops at the first known failure, `any` and `not` at the
+ * first known pass. An unknown child never decides its parent, and `passed` reports it as `false`.
+ */
+function traceConditions(
+  match: "all" | "any" | "not",
+  conditions: readonly Condition[],
+  idx: IndexedContext,
+  depth: number,
+): TracedConditions {
+  const traces: ConditionTrace[] = [];
+  const truth = combineTruth(match, conditions, (cond) => {
+    const node = traceCondition(cond, idx, depth);
+    traces.push(node.trace);
+    return node.truth;
+  });
+  for (const cond of conditions.slice(traces.length))
+    traces.push({ ...traceCondition(cond, idx, depth).trace, shortCircuited: true });
+  return { conditions: traces, truth };
+}
+
+function traceCondition(
+  cond: Condition,
+  idx: IndexedContext,
+  depth: number,
+): { trace: ConditionTrace; truth: Truth } {
+  const truth = evaluateCondition(cond, idx, depth);
+  const passed = truth === true;
   const base = { type: cond.type, passed, detail: conditionDetail(cond, idx, passed) };
-  if (cond.type !== "group") return base;
-  return {
-    ...base,
-    conditions: traceConditions(cond.conditions, cond.match !== "all", idx, depth + 1),
-  };
+  if (cond.type !== "group") return { trace: base, truth };
+  const children = traceConditions(cond.match, cond.conditions, idx, depth + 1);
+  return { trace: { ...base, conditions: children.conditions }, truth };
 }
 
 type Drop = DroppedCandidate;
@@ -509,10 +524,9 @@ export function traceRuleset(ruleset: Ruleset, context: EvaluationContext): Rule
       rules.push({ ...head, status: "skipped_max_results", conditions: [] });
       continue;
     }
-    const conditions = traceConditions(rule.conditions, rule.match === "any", idx, 1);
-    const matched =
-      rule.conditions.length === 0 ||
-      (rule.match === "all" ? conditions.every((c) => c.passed) : conditions.some((c) => c.passed));
+    const traced = traceConditions(rule.match, rule.conditions, idx, 1);
+    const conditions = traced.conditions;
+    const matched = rule.conditions.length === 0 || traced.truth === true;
     if (!matched) {
       rules.push({ ...head, status: "not_matched", conditions });
       continue;

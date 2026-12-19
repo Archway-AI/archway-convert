@@ -769,7 +769,7 @@ describe("offer selection and experiment lifecycle", () => {
     ]);
   });
 
-  it("fails closed for country_code in and not_in rules when a post-checkout render omits countryCode", async () => {
+  it("fails closed for country_code rules, including negated groups, when a post-checkout render omits countryCode", async () => {
     const leaf = (operator: string) => ({ type: "country_code", operator, countries: ["US"] });
     const rule = (id: string, conditions: unknown[]) => ({
       id,
@@ -786,6 +786,7 @@ describe("offer selection and experiment lifecycle", () => {
       rs_country_any_not_in: [
         rule("any", [{ type: "group", match: "any", conditions: [leaf("not_in"), leaf("in")] }]),
       ],
+      rs_country_nor_in: [rule("nor", [{ type: "group", match: "not", conditions: [leaf("in")] }])],
     };
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       for (const [key, rules] of Object.entries(rulesets)) {
@@ -827,6 +828,8 @@ describe("offer selection and experiment lifecycle", () => {
     }
     expect(await render("rs_country_not_in", "CA")).toHaveLength(1);
     expect(await render("rs_country_in", "US")).toHaveLength(1);
+    expect(await render("rs_country_nor_in", "CA")).toHaveLength(1);
+    expect(await render("rs_country_nor_in", "US")).toEqual([]);
   });
 
   it("merges block attributes under rule attributes on ruleset-backed upsell blocks", async () => {

@@ -275,12 +275,21 @@ export function rulesCases({
     expect(result.candidates.map((c) => c.variantId)).toEqual(["var-sibling-book-1"]);
   });
 
-  it("fails closed for country_code in and not_in when countryCode is missing", () => {
-    const leaf = (operator: "in" | "not_in") =>
-      ({ type: "country_code", operator, countries: ["US"] }) as const;
-    const rule = (id: string, conditions: Ruleset["rules"][number]["conditions"]) => ({
+  it("propagates an unknown countryCode through groups with Kleene logic and fails closed", () => {
+    type Cond = Ruleset["rules"][number]["conditions"][number];
+    const leaf = (operator: "in" | "not_in"): Cond => ({
+      type: "country_code",
+      operator,
+      countries: ["US"],
+    });
+    const not = (...conditions: Cond[]): Cond => ({ type: "group", match: "not", conditions });
+    const all = (...conditions: Cond[]): Cond => ({ type: "group", match: "all", conditions });
+    const any = (...conditions: Cond[]): Cond => ({ type: "group", match: "any", conditions });
+    const subtotalAtLeast100: Cond = { type: "cart_subtotal", minCents: 100 };
+    const subtotalBelow100: Cond = { type: "cart_subtotal", maxCents: 99 };
+    const rule = (id: string, conditions: Cond[], match: "all" | "any" = "all") => ({
       id,
-      match: "all" as const,
+      match,
       conditions,
       action: { type: "static_variants" as const, variantIds: ["var-sibling-book-1"] },
     });
@@ -292,19 +301,36 @@ export function rulesCases({
       rules: [
         rule("in", [leaf("in")]),
         rule("not-in", [leaf("not_in")]),
-        rule("all-not-in", [{ type: "group", match: "all", conditions: [leaf("not_in")] }]),
-        rule("any-not-in", [
-          { type: "group", match: "any", conditions: [leaf("not_in"), leaf("in")] },
-        ]),
-        rule("nor-in", [{ type: "group", match: "not", conditions: [leaf("in")] }]),
+        rule("not(in)", [not(leaf("in"))]),
+        rule("not(not-in)", [not(leaf("not_in"))]),
+        rule("not(not(in))", [not(not(leaf("in")))]),
+        rule("all(not-in)", [all(leaf("not_in"))]),
+        rule("any(not-in,in)", [any(leaf("not_in"), leaf("in"))]),
+        rule("all(subtotal,not(in))", [all(subtotalAtLeast100, not(leaf("in")))]),
+        rule("rule-any(not(in))", [not(leaf("in"))], "any"),
+        rule("any(subtotal,in)", [any(subtotalAtLeast100, leaf("in"))]),
+        rule("rule-any(subtotal,in)", [subtotalAtLeast100, leaf("in")], "any"),
+        rule("not(all(subtotal<100,in))", [not(all(subtotalBelow100, leaf("in")))]),
       ],
     };
+    const known = ["any(subtotal,in)", "rule-any(subtotal,in)", "not(all(subtotal<100,in))"];
     for (const countryCode of [undefined, ""]) {
       const result = evaluateRuleset(ruleset, makeBaseContext({ countryCode }));
-      expect(result.matchedRuleIds).toEqual(["nor-in"]);
+      expect(result.matchedRuleIds, String(countryCode)).toEqual(known);
     }
     expect(evaluateRuleset(ruleset, makeBaseContext({ countryCode: "ca" })).matchedRuleIds).toEqual(
-      ["not-in", "all-not-in", "any-not-in", "nor-in"],
+      [
+        "not-in",
+        "not(in)",
+        "all(not-in)",
+        "any(not-in,in)",
+        "all(subtotal,not(in))",
+        "rule-any(not(in))",
+        ...known,
+      ],
+    );
+    expect(evaluateRuleset(ruleset, makeBaseContext({ countryCode: "us" })).matchedRuleIds).toEqual(
+      ["in", "not(not-in)", "not(not(in))", "any(not-in,in)", ...known],
     );
   });
 
