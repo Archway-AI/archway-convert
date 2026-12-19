@@ -9,8 +9,9 @@ import Sandbox from "./sandbox";
 export const dynamic = "force-dynamic";
 
 export default async function Rulesets() {
-  const authorization = hasLiveConfigSource() ? gatewayAuthorization(await headers()) : null;
-  const workspace = await loadWorkspaceProfile(authorization);
+  const requestHeaders = hasLiveConfigSource() ? await headers() : undefined;
+  const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
+  const workspace = await loadWorkspaceProfile(authorization, requestHeaders);
   if (workspace.source === "error") return <ReportError title="Rulesets" />;
 
   return (

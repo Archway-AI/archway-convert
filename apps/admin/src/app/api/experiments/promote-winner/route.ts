@@ -1,5 +1,6 @@
 import { authorizeAdminRequest } from "../../../../auth";
 import {
+  ADMIN_RESPONSE_HEADERS,
   crossOrigin,
   gatewayAuthorization,
   readJsonBodyWithLimit,
@@ -7,7 +8,7 @@ import {
   UUID,
 } from "../../../../http";
 
-const NO_STORE = { "cache-control": "private, no-store" } as const;
+const NO_STORE = ADMIN_RESPONSE_HEADERS;
 const MAX_PROMOTE_BODY_BYTES = 4096;
 const fail = (status: number, error: string) =>
   Response.json({ error }, { status, headers: NO_STORE });
@@ -24,9 +25,7 @@ export async function POST(request: Request) {
   const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (!authorization) return fail(401, "unauthorized");
   if (!granted && crossOrigin(request)) return fail(403, "cross_origin");
-  const body = await readJsonBodyWithLimit(request, MAX_PROMOTE_BODY_BYTES, {
-    "cache-control": "private, no-store",
-  });
+  const body = await readJsonBodyWithLimit(request, MAX_PROMOTE_BODY_BYTES, NO_STORE);
   if (!body.ok) return body.response;
   const draft = body.value;
   // The dashboard cannot override the tenant or force a decision.

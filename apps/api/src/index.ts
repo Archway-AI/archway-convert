@@ -1,15 +1,48 @@
 export {
   adminSession,
   adminTokenMap,
+  applyAdminResponseHeaders,
   canAdminTenant,
+  CONFLICTING_ADMIN_CREDENTIAL_HEADERS,
+  rejectDualCredentials,
+  S2S_HEADER_NONCE,
+  S2S_HEADER_SIGNATURE,
+  S2S_HEADER_TIMESTAMP,
   type AdminDenial,
   type AdminPrincipal,
   type AdminSessionResolver,
   type AdminSessionResult,
+  type HeaderMap,
 } from "./admin-auth.ts";
 export {
+  APP_SLUG_RE,
+  CONSOLE_ACTOR_KINDS,
+  CONSOLE_APP_CATEGORIES,
+  CONSOLE_APP_SCHEMA_ID,
+  CONSOLE_ORG_ROLES,
+  CONSOLE_STORE_SCOPES,
+  resolveAppDeepLink,
+  validateConsoleAppManifest,
+  type ConsoleActorKind,
+  type ConsoleAppAuthContract,
+  type ConsoleAppCategory,
+  type ConsoleAppConfigContract,
+  type ConsoleAppManifest,
+  type ConsoleAppSurfaces,
+  type ConsoleAppTier,
+  type ConsoleAppValidationIssue,
+  type ConsoleAppValidationResult,
+  type ConsoleOrgRole,
+  type ConsoleStoreScope,
+  type ValidateManifestOptions,
+} from "./console-app-manifest.ts";
+export {
+  assertUnambiguousAdminAuthMode,
+  CLOCK_TOLERANCE_SECONDS,
   consoleOidcMode,
   createConsoleOidcResolver,
+  DEFAULT_MAX_TOKEN_TTL_SECONDS,
+  MIN_TOKEN_TTL_SECONDS,
   validateConsoleOidcConfig,
   type ConsoleOidcConfig,
   type ConsoleOidcConfigResult,
@@ -77,7 +110,17 @@ export {
   type WebhookTenantResolution,
   type WebhookTenantResolver,
 } from "./routes/webhooks.ts";
-export { serveApi, type RunningServer } from "./server.ts";
+export {
+  DEFAULT_HEADERS_TIMEOUT_MS,
+  DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  hardenNodeHttpServer,
+  resolveServerTimeouts,
+  serveApi,
+  type NodeServerHardeningOptions,
+  type ResolvedServerTimeouts,
+  type RunningServer,
+} from "./server.ts";
 export { type ReconcileFunctionsInput, type ConfigRouteOptions } from "./routes/config.ts";
 export {
   createPinnedHttpsSender,

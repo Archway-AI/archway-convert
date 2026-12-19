@@ -1,17 +1,25 @@
 import { consoleOidcMode } from "../../../../auth";
-import { crossOrigin, gatewayAuthorization, readJsonBodyWithLimit } from "../../../../http";
+import {
+  ADMIN_RESPONSE_HEADERS,
+  gatewayAuthorization,
+  readJsonBodyWithLimit,
+  rejectDualCredentials,
+} from "../../../../http";
 import { configExportApi, loadConfigBaseline, review } from "../../../../plan";
 
-const NO_STORE = { "cache-control": "private, no-store" } as const;
+const NO_STORE = ADMIN_RESPONSE_HEADERS;
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: NO_STORE });
 
 export async function POST(request: Request) {
+  const mode = consoleOidcMode();
   const authorization = gatewayAuthorization(request.headers);
   let baseline: Awaited<ReturnType<typeof loadConfigBaseline>> | undefined;
-  if (consoleOidcMode() !== "off") {
-    if (crossOrigin(request)) return json({ error: "cross_origin" }, 403);
+  if (mode !== "off") {
     baseline = await loadConfigBaseline(authorization, request);
     if (baseline.source === "unavailable") return json({ error: baseline.error }, baseline.status);
+  } else {
+    const dual = rejectDualCredentials(request.headers);
+    if (!dual.ok) return json({ error: dual.error }, dual.status);
   }
   const body = await readJsonBodyWithLimit(request, undefined, NO_STORE);
   if (!body.ok) return body.response;

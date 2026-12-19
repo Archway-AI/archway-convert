@@ -3,7 +3,7 @@ import { Secret } from "@archwayai/convert-host";
 import { z } from "zod";
 import { adminTokenMap, type AdminSessionResolver } from "../admin-auth.ts";
 import {
-  consoleOidcMode,
+  assertUnambiguousAdminAuthMode,
   createConsoleOidcResolver,
   validateConsoleOidcConfig,
 } from "../console-oidc.ts";
@@ -61,12 +61,8 @@ const STATIC_ADMIN_KEYS = [
 ] as const;
 
 function parseAdminSession(env: Record<string, string | undefined>): AdminSessionResolver {
-  const mode = consoleOidcMode(env);
-  if (mode === "off") return parseAdmins(env);
-  if (mode === "invalid") throw new Error("Invalid CONSOLE_OIDC_ENABLED");
-  if (STATIC_ADMIN_KEYS.some((key) => env[key] !== undefined)) {
-    throw new Error("CONSOLE_OIDC_ENABLED=true cannot be combined with static admin tokens");
-  }
+  const { mode } = assertUnambiguousAdminAuthMode(env, STATIC_ADMIN_KEYS);
+  if (mode !== "oidc") return parseAdmins(env);
   const config = validateConsoleOidcConfig(env);
   if (!config.ok) throw new Error("Invalid CONSOLE_OIDC configuration");
   return createConsoleOidcResolver(config.config);
