@@ -261,7 +261,21 @@ Still required before a live Plus deployment:
    `shopify app build`; Shopify CLI inlines it into the bundle. With no
    `tenantId`, the API resolves the tenant from `input_data.shop.domain` in
    Shopify's signed input token and serves only when exactly one active
-   Shopify tenant has an active connection to that shop. A
+   Shopify tenant has an active connection to that shop. That path requires
+   the token's
+   [documented claims](https://shopify.dev/docs/api/checkout-extensions/post-purchase/jwt-specification)
+   exactly: `iss: "shopify"` and `sub` equal to the purchase `referenceId`.
+   A request that names `tenantId` keeps the legacy leniency (`iss` omitted,
+   `"shopify"`, the API key or the shop URL; `sub` omitted or the
+   `referenceId`). Either way the token is verified before any
+   `X-Archway-Tenant-Id` comparison or database read, so a bad token is
+   always `401 invalid_session_token`. The lookup is
+   `convert.resolve_active_shopify_tenant`, created by migration `0012` as
+   `SECURITY DEFINER` with `SET row_security = off`. Apply `0012` with a
+   `SUPERUSER` or `BYPASSRLS` migration role and keep that role as the
+   function's owner: the migration refuses a restricted role (`42501`), and
+   an owner that later loses `BYPASSRLS` makes the lookup fail with an RLS
+   error rather than silently resolve no shop. A
    `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
    (`{ apiBaseUrl, tenantId?, funnelKey? }`) or a per-call
    `inputData.extension.config` overrides the build-time origin; a present but

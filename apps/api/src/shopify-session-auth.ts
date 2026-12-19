@@ -248,7 +248,7 @@ type BearerRequest =
       readonly headerTenant: string | undefined;
       /** The body with a required, valid `tenantId` that any `X-Archway-Tenant-Id` must match. */
       readonly body: () => Promise<BodyResult<string>>;
-      /** The body with an optional `tenantId`: valid when present, and then matched against the header. */
+      /** The body with an optional `tenantId`, valid when present. The caller compares the header after auth. */
       readonly bodyWithOptionalTenant: () => Promise<BodyResult<string | undefined>>;
     };
 
@@ -281,7 +281,11 @@ function classify(c: Context<SignedEnv>): BearerRequest {
     }
     const tenant = TenantIdSchema.safeParse(record["tenantId"]);
     if (!tenant.success) return { ok: false, response: fail(400, "invalid_request") };
-    if (headerTenant !== undefined && headerTenant.toLowerCase() !== tenant.data) {
+    if (
+      !tenantOptional &&
+      headerTenant !== undefined &&
+      headerTenant.toLowerCase() !== tenant.data
+    ) {
       return { ok: false, response: fail(403, "tenant_mismatch") };
     }
     return { ok: true, rawBody, parsed, record, tenantId: tenant.data };
@@ -358,9 +362,9 @@ function postPurchaseShop(payload: Record<string, unknown>): string | undefined 
  *
  * A `checkout_post_purchase` extension has no merchant settings, so one bundle serves every shop and may omit
  * `tenantId`. The tenant is then resolved from the verified token's shop, and only when exactly one active Shopify
- * tenant holds an active connection to it. The token is always verified before any database read, and a
- * `X-Archway-Tenant-Id` header is compared with the resolved tenant only afterwards, so an unauthenticated caller
- * learns nothing about tenants. The verified tenant is exposed to routes as `resolvedTenantId`.
+ * tenant holds an active connection to it. The token is always verified before any database read or any
+ * `X-Archway-Tenant-Id` comparison, so an unauthenticated caller learns nothing about tenants. The verified tenant
+ * is exposed to routes as `resolvedTenantId`.
  */
 export function shopifyPostPurchaseOrSignedRequests(
   options: ShopifyExtensionAuthOptions,
@@ -389,20 +393,26 @@ export function shopifyPostPurchaseOrSignedRequests(
     }
     const shopDomain = postPurchaseShop(payload);
     const { iss, sub } = payload;
-    // Shopify's post-purchase JWT specification sets `iss: "shopify"` and `sub` to the purchase reference
-    // (https://shopify.dev/docs/api/checkout-extensions/post-purchase/jwt-specification).
-    if (
-      shopDomain === undefined ||
-      (iss !== undefined &&
-        iss !== "shopify" &&
-        iss !== shopify.apiKey &&
-        !issuerMatchesShop(iss, shopDomain)) ||
-      (sub !== undefined && sub !== referenceId)
-    ) {
+    // Shopify's post-purchase JWT specification always sets `iss: "shopify"` and `sub` to the purchase reference
+    // (https://shopify.dev/docs/api/checkout-extensions/post-purchase/jwt-specification). Resolving a tenant from
+    // the shop alone requires exactly those claims. An explicit body tenant keeps the legacy leniency (omitted
+    // claims, or `iss` as the API key or shop URL) because the body already names the tenant being bound.
+    const claimsOk =
+      body.tenantId === undefined
+        ? iss === "shopify" && sub === referenceId
+        : (iss === undefined ||
+            iss === "shopify" ||
+            iss === shopify.apiKey ||
+            (shopDomain !== undefined && issuerMatchesShop(iss, shopDomain))) &&
+          (sub === undefined || sub === referenceId);
+    if (shopDomain === undefined || !claimsOk) {
       return request.fail(401, "invalid_session_token");
     }
+    const mismatched = (tenantId: string) =>
+      request.headerTenant !== undefined && request.headerTenant.toLowerCase() !== tenantId;
     let tenantId: string;
     if (body.tenantId !== undefined) {
+      if (mismatched(body.tenantId)) return request.fail(403, "tenant_mismatch");
       if (!(await verifyShopifyTenantConnection(options.pool, body.tenantId, shopDomain))) {
         return request.fail(401, "invalid_session_token");
       }
@@ -410,9 +420,7 @@ export function shopifyPostPurchaseOrSignedRequests(
     } else {
       const resolved = await resolveActiveShopifyTenant(options.pool, shopDomain);
       if (resolved === null) return request.fail(401, "invalid_session_token");
-      if (request.headerTenant !== undefined && request.headerTenant.toLowerCase() !== resolved) {
-        return request.fail(403, "tenant_mismatch");
-      }
+      if (mismatched(resolved)) return request.fail(403, "tenant_mismatch");
       tenantId = resolved;
     }
     c.set("shopifyPostPurchaseToken", request.token);

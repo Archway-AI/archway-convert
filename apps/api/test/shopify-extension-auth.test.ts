@@ -777,6 +777,75 @@ describe("Shopify extension session-token auth", () => {
     });
 
     it.each([
+      ["a missing iss", { iss: undefined }],
+      ["iss set to the API key", { iss: API_KEY }],
+      ["iss set to the shop URL", { iss: `https://${SHOP_A}` }],
+      ["a missing sub", { sub: undefined }],
+      ["a sub that is not the purchase", { sub: randomUUID() }],
+    ])(
+      "requires Shopify's iss and sub without a body tenant: refuses %s",
+      async (_label, claims) => {
+        for (const path of ["/v1/post-purchase/offer", "/v1/post-purchase/sign-changeset"]) {
+          const referenceId = randomUUID();
+          await refusedWithCors(
+            await bearer(
+              path,
+              { referenceId, funnelKey: "recommend", context: ppContext, offer: {} },
+              specToken(referenceId, SHOP_A, claims),
+            ),
+            401,
+            "invalid_session_token",
+          );
+        }
+      },
+    );
+
+    it.each([
+      [
+        "an expired token",
+        (ref: string) => specToken(ref, SHOP_A, { iat: Math.floor(clock / 1000) - 3600 }),
+      ],
+      [
+        "the wrong secret",
+        (ref: string) =>
+          jwt(
+            { alg: "HS256" },
+            {
+              iat: Math.floor(clock / 1000),
+              iss: "shopify",
+              sub: ref,
+              input_data: { initialPurchase: { referenceId: ref }, shop: { domain: SHOP_A } },
+            },
+            "y".repeat(40),
+          ),
+      ],
+      ["a malformed token", () => "not.a.jwt"],
+    ])(
+      "authenticates %s before comparing an explicit body tenant with X-Archway-Tenant-Id",
+      async (_label, mint) => {
+        for (const path of ["/v1/post-purchase/offer", "/v1/post-purchase/sign-changeset"]) {
+          const referenceId = randomUUID();
+          await refusedWithCors(
+            await bearer(
+              path,
+              {
+                tenantId: tenantA,
+                referenceId,
+                funnelKey: "recommend",
+                context: ppContext,
+                offer: {},
+              },
+              mint(referenceId),
+              { "x-archway-tenant-id": tenantB },
+            ),
+            401,
+            "invalid_session_token",
+          );
+        }
+      },
+    );
+
+    it.each([
       ["an unknown shop", SHOP_UNKNOWN],
       ["a disconnected shop", SHOP_C],
       ["a commerce-only shop", SHOP_D],
@@ -866,10 +935,24 @@ describe("Shopify extension session-token auth", () => {
     });
 
     it("still requires a body tenant on the HMAC path and on checkout routes", async () => {
-      for (const path of ["/v1/post-purchase/offer", "/v1/post-purchase/sign-changeset"]) {
-        const res = await h.signedPost(path, { referenceId: randomUUID(), context: ppContext });
-        expect([400, 401]).toContain(res.status);
-        expect(res.headers.get("cache-control")).toBe("private, no-store");
+      // Otherwise valid HMAC payloads for both endpoints, omitting only tenantId.
+      const referenceId = randomUUID();
+      const purchase = { tenantId: tenantA, referenceId, funnelKey: "recommend" };
+      const offerRes = await h.signedPost("/v1/post-purchase/offer", {
+        ...purchase,
+        context: ppContext,
+      });
+      expect(offerRes.status).toBe(200);
+      const { offer } = (await offerRes.json()) as { offer: Record<string, unknown> };
+      const { tenantId: _tenant, ...withoutTenant } = purchase;
+      for (const [path, body] of [
+        ["/v1/post-purchase/offer", { ...withoutTenant, context: ppContext }],
+        [
+          "/v1/post-purchase/sign-changeset",
+          { ...withoutTenant, offer, shopifyToken: postPurchaseToken(clock, referenceId) },
+        ],
+      ] as const) {
+        await expectRefused(await h.signedPost(path, body), 400, "invalid_request");
       }
       const { tenantId: _omit, ...noTenant } = renderBody(tenantA);
       await refusedWithCors(
