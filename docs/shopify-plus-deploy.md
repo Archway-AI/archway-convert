@@ -255,9 +255,17 @@ Still required before a live Plus deployment:
    Loading that module in the worker calls `bootPostPurchaseWorker()`, which
    registers both
    [post-purchase extension points](https://shopify.dev/docs/apps/build/checkout/product-offers/build-a-post-purchase-offer)
-   with `globalThis.extend`. Provide `{ apiBaseUrl, tenantId, funnelKey? }` as
-   the `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global at bundle time, or per
-   call as `inputData.extension.config`. Without a valid `https:` config the
+   with `globalThis.extend`. A `checkout_post_purchase` extension has no
+   merchant settings, so one bundle serves every installed shop. Set
+   `ARCHWAY_CONVERT_API_BASE_URL` in the app's `.env` or environment before
+   `shopify app build`; Shopify CLI inlines it into the bundle. With no
+   `tenantId`, the API resolves the tenant from `input_data.shop.domain` in
+   Shopify's signed input token and serves only when exactly one active
+   Shopify tenant has an active connection to that shop. A
+   `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
+   (`{ apiBaseUrl, tenantId?, funnelKey? }`) or a per-call
+   `inputData.extension.config` overrides the build-time origin; a present but
+   invalid one never falls back. Without a valid `https:` config the
    extension declines to render. A changeset Shopify cannot price in the
    buyer's presentment currency also ends the offer without acceptance. Verify
    the

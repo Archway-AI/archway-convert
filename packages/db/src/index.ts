@@ -6,6 +6,7 @@ export {
   isValidUuid,
   provisionTenant,
   readTenantRevision,
+  resolveActiveShopifyTenant,
   withTenantTransaction,
   type DbClient,
   type ProvisionTenantInput,

@@ -10,7 +10,8 @@ export interface PostPurchaseOffer {
 }
 
 export interface Purchase {
-  tenantId: string;
+  /** Omitted in multi-tenant mode: the API resolves the tenant from the shop in Shopify's signed bearer token. */
+  tenantId?: string | undefined;
   orderId?: string;
   funnelKey?: string;
   referenceId: string;
@@ -97,7 +98,7 @@ export function createPostPurchaseClient(
     const headers = new Headers(await authenticate(body, signal));
     signal.throwIfAborted();
     headers.set("Content-Type", "application/json");
-    headers.set("X-Archway-Tenant-Id", payload.tenantId);
+    if (payload.tenantId !== undefined) headers.set("X-Archway-Tenant-Id", payload.tenantId);
     const response = await send(url, {
       method: "POST",
       body,
@@ -134,7 +135,7 @@ async function withinBudget<T>(work: (signal: AbortSignal) => Promise<T>) {
 
 function purchase({ tenantId, orderId, funnelKey, initialPurchase }: InputData): Purchase {
   return {
-    tenantId,
+    ...(tenantId !== undefined ? { tenantId } : {}),
     referenceId: initialPurchase.referenceId,
     ...(orderId ? { orderId } : {}),
     ...(funnelKey ? { funnelKey } : {}),

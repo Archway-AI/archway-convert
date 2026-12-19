@@ -49,6 +49,19 @@ function positiveIntegerMs(name: string, value: number | undefined): number | un
 
 const verifiedNonSuperuserClients = new WeakSet<pg.PoolClient>();
 
+/** For `switchRole: false`: refuses a SUPERUSER or BYPASSRLS session, which RLS would not bind. Cached per client. */
+async function assertUnprivilegedClient(client: pg.PoolClient): Promise<void> {
+  if (verifiedNonSuperuserClients.has(client)) return;
+  const roleCheck = await client.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+    "select rolsuper, rolbypassrls from pg_roles where rolname = current_user",
+  );
+  const role = roleCheck.rows[0];
+  if (!role || role.rolsuper || role.rolbypassrls) {
+    throw new Error("Refusing switchRole=false on a SUPERUSER or BYPASSRLS database connection");
+  }
+  verifiedNonSuperuserClients.add(client);
+}
+
 /**
  * Executes `fn` inside a single transaction scoped to `tenantId` using transaction-local
  * `SET LOCAL` settings so tenant state can never leak across pooled connections.
@@ -85,18 +98,7 @@ export async function withTenantTransaction<T>(
       await client.query(`${beginSql}; set local role ${CONVERT_APP_ROLE}; ${settingsSql}`);
     } else {
       await client.query(beginSql);
-      if (!verifiedNonSuperuserClients.has(client)) {
-        const roleCheck = await client.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
-          "select rolsuper, rolbypassrls from pg_roles where rolname = current_user",
-        );
-        const role = roleCheck.rows[0];
-        if (!role || role.rolsuper || role.rolbypassrls) {
-          throw new Error(
-            "Refusing switchRole=false on a SUPERUSER or BYPASSRLS database connection",
-          );
-        }
-        verifiedNonSuperuserClients.add(client);
-      }
+      await assertUnprivilegedClient(client);
       await client.query(settingsSql);
     }
     const result = await fn(client);
@@ -164,6 +166,52 @@ export async function readTenantRevision(
     )) as unknown as pg.QueryResult<TenantRevisionRow>[] | pg.QueryResult<TenantRevisionRow>;
     if (!Array.isArray(results)) throw new Error("Expected a multi-statement result");
     return results[3]?.rows[0] ?? null;
+  } catch (error) {
+    await client.query("rollback").catch(() => {
+      destroyClient = true;
+    });
+    throw error;
+  } finally {
+    client.release(destroyClient);
+  }
+}
+
+/**
+ * The one active Shopify tenant whose active Shopify connection is `shopDomain` (case-insensitive), as a lowercase
+ * UUID, or null for an empty domain, no match, or a shop claimed by two or more active tenants. Runs as `convert_app`
+ * in a read-only transaction with no tenant scope, so the narrow `convert.resolve_active_shopify_tenant` SECURITY
+ * DEFINER function is the only thing that can see across tenants. Callers must already have verified the shop.
+ */
+export async function resolveActiveShopifyTenant(
+  pool: pg.Pool,
+  shopDomain: string,
+  options: Pick<TenantTransactionOptions, "switchRole" | "statementTimeoutMs"> = {},
+): Promise<string | null> {
+  const statementTimeoutMs =
+    positiveIntegerMs("statementTimeoutMs", options.statementTimeoutMs) ?? 1000;
+  const domain = shopDomain.trim();
+  if (domain === "") return null;
+  // Only a validated integer is ever interpolated.
+  const timeoutSql = `select set_config('statement_timeout', '${statementTimeoutMs}', true)`;
+  const beginSql = "begin isolation level repeatable read read only";
+
+  const client = await pool.connect();
+  let destroyClient = false;
+  try {
+    if (options.switchRole ?? true) {
+      await client.query(`${beginSql}; set local role ${CONVERT_APP_ROLE}; ${timeoutSql}`);
+    } else {
+      await client.query(beginSql);
+      await assertUnprivilegedClient(client);
+      await client.query(timeoutSql);
+    }
+    const res = await client.query<{ tenant_id: string | null }>(
+      "select convert.resolve_active_shopify_tenant($1) as tenant_id",
+      [domain],
+    );
+    await client.query("commit");
+    const tenantId = res.rows[0]?.tenant_id;
+    return tenantId ? tenantId.toLowerCase() : null;
   } catch (error) {
     await client.query("rollback").catch(() => {
       destroyClient = true;

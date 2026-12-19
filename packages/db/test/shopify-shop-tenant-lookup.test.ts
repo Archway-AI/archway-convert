@@ -1,0 +1,194 @@
+import { randomUUID } from "node:crypto";
+import type pg from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  provisionTenant,
+  resolveActiveShopifyTenant,
+  withTenantTransaction,
+} from "../src/index.ts";
+import { createTestDb, type TestDb } from "./support/db.ts";
+
+const FUNCTION = "convert.resolve_active_shopify_tenant(text)";
+const shop = () => `shop-${randomUUID().slice(0, 8)}.myshopify.com`;
+
+describe("resolveActiveShopifyTenant (migration 0012)", () => {
+  let db: TestDb;
+
+  beforeAll(async () => {
+    db = await createTestDb();
+  });
+
+  afterAll(async () => {
+    await db.drop();
+  });
+
+  async function tenant(
+    host: "shopify" | "commerce" = "shopify",
+    deployment: string = host,
+    status: "active" | "paused" | "uninstalled" = "active",
+  ): Promise<string> {
+    const { tenantId } = await provisionTenant(db.pool, {
+      tenantKey: `shop:${host}:${deployment}:${randomUUID()}`,
+      host,
+      deployment,
+    });
+    if (status !== "active") {
+      await withTenantTransaction(db.pool, tenantId, (client) =>
+        client.query("update convert.tenants set status = $2 where tenant_id = $1", [
+          tenantId,
+          status,
+        ]),
+      );
+    }
+    return tenantId;
+  }
+
+  async function connect(
+    tenantId: string,
+    shopDomain: string,
+    {
+      host = "shopify",
+      deployment = host,
+      status = "active",
+    }: { host?: string; deployment?: string; status?: string } = {},
+  ): Promise<void> {
+    await withTenantTransaction(db.pool, tenantId, (client) =>
+      client.query(
+        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+         values ($1, $2, $3, $4, '2026-10', $5)`,
+        [tenantId, host, deployment, shopDomain, status],
+      ),
+    );
+  }
+
+  it("resolves the one active Shopify tenant for a shop, in any case, as a lowercase UUID", async () => {
+    const domain = shop();
+    const tenantId = await tenant();
+    await connect(tenantId, domain.replace("shop-", "Shop-"));
+    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBe(tenantId.toLowerCase());
+    expect(await resolveActiveShopifyTenant(db.pool, domain.toUpperCase())).toBe(tenantId);
+    expect(await resolveActiveShopifyTenant(db.pool, `  ${domain}\t`)).toBe(tenantId);
+  });
+
+  it("returns null for an unknown shop, and for empty or whitespace input without a query", async () => {
+    expect(await resolveActiveShopifyTenant(db.pool, shop())).toBeNull();
+    const noPool = {
+      connect: () => Promise.reject(new Error("must not query")),
+      query: () => Promise.reject(new Error("must not query")),
+    } as unknown as pg.Pool;
+    expect(await resolveActiveShopifyTenant(noPool, "")).toBeNull();
+    expect(await resolveActiveShopifyTenant(noPool, "   \t ")).toBeNull();
+    // The SQL function fails closed on its own too.
+    const direct = await db.pool.query<{ a: string | null; b: string | null; c: string | null }>(
+      `select convert.resolve_active_shopify_tenant('') as a,
+              convert.resolve_active_shopify_tenant('   ') as b,
+              convert.resolve_active_shopify_tenant(null) as c`,
+    );
+    expect(direct.rows[0]).toEqual({ a: null, b: null, c: null });
+  });
+
+  it.each(["paused", "uninstalled"] as const)("returns null for a %s tenant", async (status) => {
+    const domain = shop();
+    await connect(await tenant("shopify", "shopify", status), domain);
+    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBeNull();
+  });
+
+  it.each(["pending", "disconnected"])("returns null for a %s connection", async (status) => {
+    const domain = shop();
+    await connect(await tenant(), domain, { status });
+    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBeNull();
+  });
+
+  it("returns null for a commerce tenant connection with the same shop domain", async () => {
+    const domain = shop();
+    await connect(await tenant("commerce"), domain, { host: "commerce" });
+    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBeNull();
+  });
+
+  it("returns null for a connection whose deployment does not match its tenant", async () => {
+    const domain = shop();
+    await connect(await tenant("shopify", "shopify"), domain, { deployment: "shopify-other" });
+    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBeNull();
+  });
+
+  it("fails closed when two active Shopify tenants claim the same shop", async () => {
+    const domain = shop();
+    const first = await tenant("shopify", "shopify");
+    await connect(first, domain);
+    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBe(first);
+    await connect(await tenant("shopify", "shopify-eu"), domain.toUpperCase(), {
+      deployment: "shopify-eu",
+    });
+    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBeNull();
+  });
+
+  it("validates options and refuses switchRole=false on a superuser connection", async () => {
+    await expect(
+      resolveActiveShopifyTenant(db.pool, shop(), { statementTimeoutMs: 0 }),
+    ).rejects.toBeInstanceOf(RangeError);
+    await expect(
+      resolveActiveShopifyTenant(db.pool, shop(), { switchRole: false }),
+    ).rejects.toThrow(/SUPERUSER or BYPASSRLS/);
+  });
+
+  it("grants EXECUTE to convert_app only, as a STABLE SECURITY DEFINER with a pinned search_path", async () => {
+    const fn = await db.pool.query<{
+      prosecdef: boolean;
+      provolatile: string;
+      proconfig: string[] | null;
+    }>(`select prosecdef, provolatile, proconfig from pg_proc where oid = $1::regprocedure`, [
+      FUNCTION,
+    ]);
+    expect(fn.rows[0]).toEqual({
+      prosecdef: true,
+      provolatile: "s",
+      proconfig: ["search_path=pg_catalog, convert"],
+    });
+    const acl = await db.pool.query<{ grantee: string; privilege_type: string }>(
+      `select case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end as grantee,
+              a.privilege_type
+         from pg_proc p, aclexplode(p.proacl) a
+        where p.oid = $1::regprocedure`,
+      [FUNCTION],
+    );
+    const grantees = acl.rows.filter((r) => r.privilege_type === "EXECUTE").map((r) => r.grantee);
+    expect(grantees).toContain("convert_app");
+    expect(grantees).not.toContain("PUBLIC");
+    const privileges = await db.pool.query<{ app: boolean }>(
+      `select has_function_privilege('convert_app', $1, 'EXECUTE') as app`,
+      [FUNCTION],
+    );
+    expect(privileges.rows[0]).toEqual({ app: true });
+  });
+
+  it("leaves convert_app unable to read tenants or connections directly without a tenant scope", async () => {
+    const domain = shop();
+    await connect(await tenant(), domain);
+    const client = await db.pool.connect();
+    try {
+      await client.query("begin read only; set local role convert_app");
+      const tenants = await client.query("select tenant_id from convert.tenants");
+      const connections = await client.query("select tenant_id from convert.host_connections");
+      expect(tenants.rowCount).toBe(0);
+      expect(connections.rowCount).toBe(0);
+      // The narrow SECURITY DEFINER function is the only path, and it answers just one shop.
+      const resolved = await client.query<{ tenant_id: string | null }>(
+        "select convert.resolve_active_shopify_tenant($1) as tenant_id",
+        [domain],
+      );
+      expect(resolved.rows[0]?.tenant_id).not.toBeNull();
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
+  });
+
+  it("adds the partial expression index on active Shopify shop domains", async () => {
+    const res = await db.pool.query<{ indexdef: string }>(
+      `select indexdef from pg_indexes
+        where schemaname = 'convert' and indexname = 'idx_convert_host_connections_shopify_active_shop'`,
+    );
+    expect(res.rows[0]?.indexdef).toMatch(/\(lower\(shop_domain\)\)/);
+    expect(res.rows[0]?.indexdef).toMatch(/WHERE/);
+  });
+});

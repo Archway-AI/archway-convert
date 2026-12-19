@@ -659,6 +659,227 @@ describe("Shopify extension session-token auth", () => {
     expect(ok.status).toBe(200);
   });
 
+  describe("multi-tenant post-purchase without a body tenant", () => {
+    const SHOP_UNKNOWN = "shop-unknown.myshopify.com";
+    const SHOP_PAUSED = "shop-paused.myshopify.com";
+    const SHOP_UNINSTALLED = "shop-uninstalled.myshopify.com";
+    const SHOP_DUPLICATE = "shop-duplicate.myshopify.com";
+    let paused: string;
+
+    /** Shopify's documented post-purchase claims: `iss: "shopify"` and `sub` is the purchase reference. */
+    const specToken = (referenceId: string, shop = SHOP_A, extra: Record<string, unknown> = {}) =>
+      postPurchaseToken(clock, referenceId, shop, { iss: "shopify", sub: referenceId, ...extra });
+
+    async function refusedWithCors(res: Response, status: number, error: string) {
+      expect(res.headers.get("access-control-allow-origin")).toBe("*");
+      await expectRefused(res, status, error);
+    }
+
+    async function setStatus(tenantId: string, status: string) {
+      await withTenantTransaction(h.db.pool, tenantId, (client) =>
+        client.query("update convert.tenants set status = $2 where tenant_id = $1", [
+          tenantId,
+          status,
+        ]),
+      );
+    }
+
+    beforeAll(async () => {
+      paused = await h.provisionTenant("8011", false);
+      await connect(h, paused, "shopify", SHOP_PAUSED);
+      await setStatus(paused, "paused");
+      const uninstalled = await h.provisionTenant("8012", false);
+      await connect(h, uninstalled, "shopify", SHOP_UNINSTALLED);
+      await setStatus(uninstalled, "uninstalled");
+      // Two active Shopify tenants (different deployments) claiming one shop: ambiguous, never guessed.
+      const first = await h.provisionTenant("8013", false);
+      await connect(h, first, "shopify", SHOP_DUPLICATE);
+      const second = (
+        await provisionTenant(h.db.pool, {
+          tenantKey: "shop:shopify:shopify-eu:8014",
+          host: "shopify",
+          deployment: "shopify-eu",
+        })
+      ).tenantId;
+      await withTenantTransaction(h.db.pool, second, (client) =>
+        client.query(
+          `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+           values ($1, 'shopify', 'shopify-eu', $2, '2026-10', 'active')`,
+          [second, SHOP_DUPLICATE],
+        ),
+      );
+    });
+
+    it("resolves the tenant from the token's shop and signs one changeset per purchase", async () => {
+      const referenceId = randomUUID();
+      const purchase = { referenceId, funnelKey: "recommend" };
+      const token = specToken(referenceId);
+      const offerRes = await bearer(
+        "/v1/post-purchase/offer",
+        { ...purchase, context: ppContext },
+        token,
+      );
+      expect(offerRes.status).toBe(200);
+      expect(offerRes.headers.get("cache-control")).toBe("private, no-store");
+      expect(offerRes.headers.get("access-control-allow-origin")).toBe("*");
+      const shown = (await offerRes.json()) as { decision: string; offer: Record<string, unknown> };
+      expect(shown).toMatchObject({ decision: "show", offer: { variantId: V(4) } });
+
+      const signed = await bearer(
+        "/v1/post-purchase/sign-changeset",
+        { ...purchase, offer: shown.offer },
+        token,
+      );
+      expect(signed.status).toBe(200);
+      expect(await signed.json()).toMatchObject({ changeset: { iss: API_KEY, sub: referenceId } });
+      const ledger = await withTenantTransaction(h.db.pool, tenantA, (client) =>
+        client.query(
+          "select funnel_key, step_key from convert.post_purchase_changeset_ledger where reference_id = $1",
+          [referenceId],
+        ),
+      );
+      expect(ledger.rows).toEqual([{ funnel_key: "recommend", step_key: "first" }]);
+
+      await refusedWithCors(
+        await bearer(
+          "/v1/post-purchase/sign-changeset",
+          { ...purchase, offer: shown.offer },
+          token,
+        ),
+        409,
+        "changeset_already_signed",
+      );
+    });
+
+    it("accepts iss shopify and refuses a foreign iss or a sub that is not the purchase", async () => {
+      const referenceId = randomUUID();
+      const ok = await bearer(
+        "/v1/post-purchase/offer",
+        { tenantId: tenantA, referenceId, context: ppContext },
+        specToken(referenceId),
+      );
+      expect(ok.status).toBe(200);
+      for (const [body, token] of [
+        [{ referenceId, context: ppContext }, specToken(referenceId, SHOP_A, { iss: "evil" })],
+        [{ referenceId, context: ppContext }, specToken(referenceId, SHOP_A, { sub: "other" })],
+        [
+          { tenantId: tenantA, referenceId, context: ppContext },
+          specToken(referenceId, SHOP_A, { sub: randomUUID() }),
+        ],
+        [{ referenceId, context: ppContext }, specToken(referenceId, SHOP_A, { sub: 1 })],
+      ] as const) {
+        await refusedWithCors(
+          await bearer("/v1/post-purchase/offer", body, token),
+          401,
+          "invalid_session_token",
+        );
+      }
+    });
+
+    it.each([
+      ["an unknown shop", SHOP_UNKNOWN],
+      ["a disconnected shop", SHOP_C],
+      ["a commerce-only shop", SHOP_D],
+      ["a paused tenant", SHOP_PAUSED],
+      ["an uninstalled tenant", SHOP_UNINSTALLED],
+      ["an ambiguous shop", SHOP_DUPLICATE],
+    ])("fails closed for %s", async (_label, shop) => {
+      for (const path of ["/v1/post-purchase/offer", "/v1/post-purchase/sign-changeset"]) {
+        const referenceId = randomUUID();
+        await refusedWithCors(
+          await bearer(
+            path,
+            { referenceId, context: ppContext, offer: {} },
+            specToken(referenceId, shop),
+          ),
+          401,
+          "invalid_session_token",
+        );
+      }
+    });
+
+    it("checks X-Archway-Tenant-Id against the resolved tenant only after authenticating", async () => {
+      const referenceId = randomUUID();
+      const token = specToken(referenceId);
+      const body = { referenceId, context: ppContext };
+      for (const header of [tenantB, "not-a-uuid"]) {
+        await refusedWithCors(
+          await bearer("/v1/post-purchase/offer", body, token, { "x-archway-tenant-id": header }),
+          403,
+          "tenant_mismatch",
+        );
+      }
+      // An unauthenticated caller learns nothing about tenants: the token fails first.
+      await refusedWithCors(
+        await bearer("/v1/post-purchase/offer", body, specToken(randomUUID()), {
+          "x-archway-tenant-id": tenantB,
+        }),
+        401,
+        "invalid_session_token",
+      );
+      const matching = await bearer("/v1/post-purchase/offer", body, token, {
+        "x-archway-tenant-id": tenantA.toUpperCase(),
+      });
+      expect(matching.status).toBe(200);
+    });
+
+    it("keeps an explicit body tenant authoritative and validated", async () => {
+      const referenceId = randomUUID();
+      const token = specToken(referenceId);
+      await refusedWithCors(
+        await bearer(
+          "/v1/post-purchase/offer",
+          { tenantId: "nope", referenceId, context: ppContext },
+          token,
+        ),
+        400,
+        "invalid_request",
+      );
+      await refusedWithCors(
+        await bearer(
+          "/v1/post-purchase/offer",
+          { tenantId: null, referenceId, context: ppContext },
+          token,
+        ),
+        400,
+        "invalid_request",
+      );
+      await refusedWithCors(
+        await bearer(
+          "/v1/post-purchase/offer",
+          { tenantId: tenantB, referenceId, context: ppContext },
+          token,
+        ),
+        401,
+        "invalid_session_token",
+      );
+      await refusedWithCors(
+        await bearer(
+          "/v1/post-purchase/offer",
+          { tenantId: tenantA, referenceId, context: ppContext },
+          token,
+          { "x-archway-tenant-id": tenantB },
+        ),
+        403,
+        "tenant_mismatch",
+      );
+    });
+
+    it("still requires a body tenant on the HMAC path and on checkout routes", async () => {
+      for (const path of ["/v1/post-purchase/offer", "/v1/post-purchase/sign-changeset"]) {
+        const res = await h.signedPost(path, { referenceId: randomUUID(), context: ppContext });
+        expect([400, 401]).toContain(res.status);
+        expect(res.headers.get("cache-control")).toBe("private, no-store");
+      }
+      const { tenantId: _omit, ...noTenant } = renderBody(tenantA);
+      await refusedWithCors(
+        await bearer("/v1/checkout-blocks/render", noTenant, sessionToken(clock)),
+        400,
+        "invalid_request",
+      );
+    });
+  });
+
   describe("Cache-Control on early extension errors", () => {
     const EXTENSION_PATHS = [
       "/v1/checkout-blocks/render",

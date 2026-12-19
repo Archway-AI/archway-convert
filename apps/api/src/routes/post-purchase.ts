@@ -7,7 +7,7 @@ import {
   type EvaluationContext,
   type Ruleset,
 } from "@archwayai/convert-rules-engine";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
   OfferSchema,
@@ -35,7 +35,9 @@ const PurchaseSchema = z.strictObject({
   funnelKey: KeySchema.optional(),
 });
 type Purchase = z.output<typeof PurchaseSchema>;
-const StepSchema = PurchaseSchema.extend({
+// A Shopify bearer caller may omit `tenantId`; the auth middleware then supplies the verified `resolvedTenantId`.
+const RequestSchema = PurchaseSchema.extend({ tenantId: TenantIdSchema.optional() });
+const StepSchema = RequestSchema.extend({
   context: EvaluationContextSchema,
   paymentSucceeded: z.boolean().default(true),
   stepStartedAt: z.int().nonnegative().optional(),
@@ -43,7 +45,7 @@ const StepSchema = PurchaseSchema.extend({
   stepHistory: z.array(KeySchema).max(5).optional(),
   acceptedVariantIds: z.array(z.string().min(1).max(256)).max(5).optional(),
 });
-const ChangesetSchema = PurchaseSchema.extend({
+const ChangesetSchema = RequestSchema.extend({
   offer: OfferSchema,
   shopifyToken: z.string().min(1).optional(),
 });
@@ -193,16 +195,39 @@ async function trustedPostPurchaseContext(
   };
 }
 
+/**
+ * The authoritative tenant: the one the Shopify bearer middleware verified, else the body's (HMAC callers, whose
+ * middleware already bound it). A body tenant that disagrees with the verified one is refused.
+ */
+function requestTenant(
+  c: Context<SignedEnv>,
+  bodyTenantId: string | undefined,
+): { readonly tenantId: string } | { readonly response: Response } {
+  const resolvedTenantId = c.get("resolvedTenantId");
+  if (
+    resolvedTenantId !== undefined &&
+    bodyTenantId !== undefined &&
+    resolvedTenantId !== bodyTenantId
+  ) {
+    return { response: c.json({ error: "tenant_mismatch" }, 403) };
+  }
+  const tenantId = resolvedTenantId ?? bodyTenantId;
+  if (tenantId === undefined) return { response: c.json({ error: "invalid_request" }, 400) };
+  return { tenantId };
+}
+
 export function postPurchaseRoutes(deps: ApiDeps) {
   const app = new Hono<SignedEnv>();
   const now = () => deps.now?.().getTime() ?? Date.now();
   const notConfigured = { error: "post_purchase_not_configured" } as const;
   app.post("/offer", async (c) => {
     if (!deps.postPurchaseSigningKey) return c.json(notConfigured, 503);
-    const body = parseJsonBody(c.var.rawBody);
+    const body = c.get("parsedBody") ?? parseJsonBody(c.var.rawBody);
     const parsed = StepSchema.safeParse(body.ok ? body.value : null);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
-    const request = parsed.data;
+    const tenant = requestTenant(c, parsed.data.tenantId);
+    if ("response" in tenant) return tenant.response;
+    const request = { ...parsed.data, tenantId: tenant.tenantId };
     const scope = await loadFunnel(
       deps,
       request,
@@ -280,13 +305,16 @@ export function postPurchaseRoutes(deps: ApiDeps) {
   });
   app.post("/sign-changeset", async (c) => {
     if (!deps.postPurchaseSigningKey) return c.json(notConfigured, 503);
-    const body = parseJsonBody(c.var.rawBody);
+    const body = c.get("parsedBody") ?? parseJsonBody(c.var.rawBody);
     const parsed = ChangesetSchema.safeParse(body.ok ? body.value : null);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
+    const tenant = requestTenant(c, parsed.data.tenantId);
+    if ("response" in tenant) return tenant.response;
+    const { tenantId } = tenant;
     const apiKey = deps.shopifyApiKey;
     const appSecret = deps.shopifyAppSecret?.reveal();
     if (!apiKey || !appSecret) return c.json({ error: "shopify_not_configured" }, 503);
-    const { tenantId, referenceId, offer } = parsed.data;
+    const { referenceId, offer } = parsed.data;
     // A bearer caller already authenticated with its Shopify input token; that token is authoritative, and a body
     // token, when sent, must be byte-for-byte the same one. HMAC callers keep supplying `shopifyToken` in the body.
     const bearerToken = c.get("shopifyPostPurchaseToken");
@@ -299,7 +327,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     }
     const shopifyToken = bearerToken ?? parsed.data.shopifyToken;
     if (shopifyToken === undefined) return c.json({ error: "missing_shopify_token" }, 401);
-    const scope = await loadFunnel(deps, parsed.data, false);
+    const scope = await loadFunnel(deps, { ...parsed.data, tenantId }, false);
     const nowMs = now();
     if (!scope || !verifyOffer(scope, offer, nowMs)) return c.json({ error: "invalid_offer" }, 403);
     try {

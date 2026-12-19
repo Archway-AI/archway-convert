@@ -855,10 +855,13 @@ describe("CLI-discovered worker entry (src/index.ts)", () => {
 
   beforeEach(() => {
     vi.resetModules();
+    // A developer shell exporting the build-time origin must not turn "no config" into a configured worker.
+    vi.stubEnv("ARCHWAY_CONVERT_API_BASE_URL", undefined);
   });
   afterEach(() => {
     delete scope["extend"];
     delete scope[CONFIG_GLOBAL];
+    vi.unstubAllEnvs();
   });
 
   it("is the module Shopify CLI discovers and both manifest targets bind", () => {
@@ -1015,6 +1018,214 @@ describe("CLI-discovered worker entry (src/index.ts)", () => {
       expect(fetch).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("multi-tenant mode (no tenantId in config)", () => {
+  const RENDER = "Checkout::PostPurchase::Render";
+  const SHOULD_RENDER = "Checkout::PostPurchase::ShouldRender";
+  const CONFIG_GLOBAL = "__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__";
+  const scope = globalThis as Record<string, unknown>;
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.stubEnv("ARCHWAY_CONVERT_API_BASE_URL", undefined);
+  });
+  afterEach(() => {
+    delete scope["extend"];
+    delete scope[CONFIG_GLOBAL];
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("parses a config without tenantId and still rejects a malformed one", async () => {
+    const { parsePostPurchaseConfig } = await import("../src/index.ts");
+    expect(parsePostPurchaseConfig({ apiBaseUrl })).toEqual({ apiBaseUrl });
+    expect(parsePostPurchaseConfig({ apiBaseUrl, funnelKey: "recommend" })).toEqual({
+      apiBaseUrl,
+      funnelKey: "recommend",
+    });
+    expect(parsePostPurchaseConfig({ apiBaseUrl, tenantId })).toEqual({ apiBaseUrl, tenantId });
+    for (const bad of ["not-a-uuid", "", 123, null]) {
+      expect(parsePostPurchaseConfig({ apiBaseUrl, tenantId: bad }), String(bad)).toBeUndefined();
+    }
+  });
+
+  it("maps Shopify input without a tenant, and refuses a malformed explicit tenant", () => {
+    const mapped = mapShopifyPostPurchaseInput(shopifyInput(), {});
+    expect(mapped).toBeDefined();
+    expect(mapped).not.toHaveProperty("tenantId");
+    expect(mapped?.initialPurchase).toEqual({ referenceId: "ref-1" });
+    expect(mapShopifyPostPurchaseInput(shopifyInput(), { tenantId })?.tenantId).toBe(
+      tenantId.toLowerCase(),
+    );
+    for (const bad of ["not-a-uuid", ""]) {
+      expect(mapShopifyPostPurchaseInput(shopifyInput(), { tenantId: bad })).toBeUndefined();
+    }
+  });
+
+  it("sends no tenant header and no tenant field from the client when the purchase has none", async () => {
+    const { fetch, calls } = api({ "/v1/post-purchase/offer": showOffer() });
+    const client = createShopifyPostPurchaseClient({ apiBaseUrl, token, fetch });
+    await client.offer(
+      {
+        referenceId: "ref-1",
+        context: { cart: { currencyCode: "USD", subtotalCents: 0, lines: [] } },
+      },
+      new AbortController().signal,
+    );
+    expect(calls[0]!.headers.get("authorization")).toBe("Bearer " + token);
+    expect(calls[0]!.headers.has("x-archway-tenant-id")).toBe(false);
+    expect(calls[0]!.body).not.toHaveProperty("tenantId");
+  });
+
+  it("runs ShouldRender and Render end-to-end with only the bearer token identifying the shop", async () => {
+    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
+    scope["extend"] = vi.fn((target: string, handler: (...args: unknown[]) => Promise<unknown>) => {
+      handlers.set(target, handler);
+    });
+    scope[CONFIG_GLOBAL] = { apiBaseUrl, funnelKey: "recommend" };
+    const { fetch, calls } = api({
+      "/v1/post-purchase/offer": showOffer(),
+      "/v1/post-purchase/sign-changeset": { token: "changeset.jwt.token" },
+    });
+    vi.stubGlobal("fetch", fetch);
+    await import("../src/index.ts");
+
+    const update = vi.fn(async (_data: StoredStep) => {});
+    expect(
+      await handlers.get(SHOULD_RENDER)!({ inputData: shopifyInput(), storage: { update } }),
+    ).toEqual({ render: true });
+    const root = fakeRoot();
+    const shopify = {
+      inputData: shopifyInput(),
+      storage: { initialData: update.mock.calls[0]![0] },
+      calculateChangeset: vi.fn(async () => ({
+        status: "processed" as const,
+        calculatedPurchase: {
+          totalOutstandingSet: { presentmentMoney: { amount: "19.80", currencyCode: "USD" } },
+        },
+      })),
+      applyChangeset: vi.fn(async () => ({
+        status: "processed" as const,
+        changesetApplicationsRemaining: 1,
+      })),
+      done: vi.fn(async () => {}),
+    };
+    await handlers.get(RENDER)!(root, shopify);
+    (root.nodes[0]!.find("Button")[0]!.props["onPress"] as () => void)();
+    await flush();
+    expect(shopify.applyChangeset).toHaveBeenCalledWith("changeset.jwt.token");
+
+    expect(calls.map((call) => call.path)).toEqual([
+      "/v1/post-purchase/offer",
+      "/v1/post-purchase/sign-changeset",
+    ]);
+    for (const call of calls) {
+      expect(call.headers.get("authorization")).toBe("Bearer " + token);
+      expect(call.headers.has("x-archway-tenant-id")).toBe(false);
+      expect(call.body).not.toHaveProperty("tenantId");
+      expect(call.body).toMatchObject({ referenceId: "ref-1", funnelKey: "recommend" });
+    }
+  });
+
+  it("keeps sending the explicit tenant as body field and header when configured", async () => {
+    const { fetch, calls } = api({ "/v1/post-purchase/offer": showOffer() });
+    const handlers = registered({ apiBaseUrl, tenantId, fetch });
+    await handlers.get(SHOULD_RENDER)!({ inputData: shopifyInput(), storage: { update: vi.fn() } });
+    expect(calls[0]!.headers.get("x-archway-tenant-id")).toBe(tenantId.toLowerCase());
+    expect(calls[0]!.body).toMatchObject({ tenantId: tenantId.toLowerCase() });
+  });
+});
+
+describe("build-time API origin (ARCHWAY_CONVERT_API_BASE_URL)", () => {
+  const CONFIG_GLOBAL = "__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__";
+  const scope = globalThis as Record<string, unknown>;
+  const buildOrigin = "https://convert.example.com";
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.stubEnv("ARCHWAY_CONVERT_API_BASE_URL", undefined);
+  });
+  afterEach(() => {
+    delete scope[CONFIG_GLOBAL];
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("falls back to the build-time origin only when no per-call or global config is present", async () => {
+    const { resolvePostPurchaseRuntimeConfig: resolve } = await import("../src/index.ts");
+    expect(resolve({}, {}, buildOrigin)).toEqual({ apiBaseUrl: buildOrigin });
+    expect(resolve({}, {}, undefined)).toBeUndefined();
+    // Per-call and global configs win, even over a valid build-time origin.
+    expect(resolve({ extension: { config: { apiBaseUrl } } }, {}, buildOrigin)).toEqual({
+      apiBaseUrl,
+    });
+    expect(resolve({}, { [CONFIG_GLOBAL]: { apiBaseUrl, tenantId } }, buildOrigin)).toEqual({
+      apiBaseUrl,
+      tenantId,
+    });
+  });
+
+  it.each([
+    ["an http per-call config", { extension: { config: { apiBaseUrl: "http://a.example" } } }, {}],
+    ["a bad per-call tenant", { extension: { config: { apiBaseUrl, tenantId: "x" } } }, {}],
+    ["a non-object per-call config", { extension: { config: "nope" } }, {}],
+    ["an http global", {}, { [CONFIG_GLOBAL]: { apiBaseUrl: "http://a.example" } }],
+    ["a bad global tenant", {}, { [CONFIG_GLOBAL]: { apiBaseUrl, tenantId: 123 } }],
+    ["a null global", {}, { [CONFIG_GLOBAL]: null }],
+  ])("never falls back to the build-time origin past %s", async (_label, input, runtime) => {
+    const { resolvePostPurchaseRuntimeConfig: resolve } = await import("../src/index.ts");
+    expect(resolve(input, runtime, buildOrigin)).toBeUndefined();
+  });
+
+  it.each([
+    ["http", "http://convert.example.com"],
+    ["userinfo", "https://user:pass@convert.example.com"],
+    ["not a URL", "convert.example.com"],
+    ["empty", ""],
+  ])("declines an unsafe build-time origin (%s)", async (_label, origin) => {
+    const { resolvePostPurchaseRuntimeConfig: resolve } = await import("../src/index.ts");
+    expect(resolve({}, {}, origin)).toBeUndefined();
+  });
+
+  it("reads process.env.ARCHWAY_CONVERT_API_BASE_URL and serves a request with it", async () => {
+    vi.stubEnv("ARCHWAY_CONVERT_API_BASE_URL", buildOrigin);
+    const { fetch, calls } = api({ "/v1/post-purchase/offer": showOffer() });
+    vi.stubGlobal("fetch", fetch);
+    const entry = await import("../src/index.ts");
+    expect(entry.readBuildTimeApiBaseUrl()).toBe(buildOrigin);
+    expect(
+      await entry.shouldRenderHandler({
+        inputData: shopifyInput(),
+        storage: { update: vi.fn(async () => {}) },
+      }),
+    ).toEqual({ render: true });
+    expect(String(fetch.mock.calls[0]![0])).toBe(buildOrigin + "/v1/post-purchase/offer");
+    expect(calls[0]!.headers.has("x-archway-tenant-id")).toBe(false);
+    expect(calls[0]!.body).not.toHaveProperty("tenantId");
+  });
+
+  it("returns undefined where process does not exist, as in Shopify's worker", async () => {
+    const { readBuildTimeApiBaseUrl } = await import("../src/index.ts");
+    vi.stubGlobal("process", undefined);
+    let value: string | undefined = "unset";
+    try {
+      value = readBuildTimeApiBaseUrl();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(value).toBeUndefined();
+  });
+
+  it("keeps the exact member chain esbuild's define replaces, and no Node import", () => {
+    const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+    expect(source).toMatch(/[^?.\w]process\.env\.ARCHWAY_CONVERT_API_BASE_URL[^!?\w]/);
+    expect(source).not.toMatch(/process\?\.|env\?\.ARCHWAY|ARCHWAY_CONVERT_API_BASE_URL!/);
+    for (const file of ["index.ts", "controller.ts", "shopify-runtime.ts"]) {
+      const text = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+      expect(text, file).not.toMatch(/from "node:|require\(|from "(pg|@archwayai\/)/);
     }
   });
 });

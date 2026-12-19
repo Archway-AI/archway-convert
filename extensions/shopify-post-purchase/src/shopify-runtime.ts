@@ -13,7 +13,11 @@ import {
 
 export interface ShopifyPostPurchaseConfig {
   readonly apiBaseUrl: string;
-  readonly tenantId: string;
+  /**
+   * Pins every request to one tenant. Omit it for a bundle shared by every installed shop: the API then resolves the
+   * tenant from the shop in Shopify's signed input token.
+   */
+  readonly tenantId?: string | undefined;
   readonly funnelKey?: string | undefined;
   readonly fetch?: typeof fetch | undefined;
 }
@@ -155,8 +159,8 @@ function purchaseLine(
 }
 
 /**
- * Shopify's `inputData` plus Convert's tenant and funnel, as the `InputData` the controller runs on. Undefined when
- * anything required is missing, so the extension declines to render.
+ * Shopify's `inputData` plus Convert's optional tenant and funnel, as the `InputData` the controller runs on.
+ * Undefined when anything required is missing or a configured tenant is not a UUID, so the extension declines.
  *
  * Every line must parse: one dropped line would skew product eligibility and the subtotal. The subtotal is the sum
  * of the lines' discounted merchandise totals, never `initialPurchase.totalPriceSet`, which includes tax and shipping.
@@ -165,7 +169,8 @@ export function mapShopifyPostPurchaseInput(
   rawInput: unknown,
   config: Pick<ShopifyPostPurchaseConfig, "tenantId" | "funnelKey">,
 ): InputData | undefined {
-  if (!isRecord(rawInput) || !UUID_RE.test(config.tenantId)) return undefined;
+  if (!isRecord(rawInput)) return undefined;
+  if (config.tenantId !== undefined && !UUID_RE.test(config.tenantId)) return undefined;
   if (config.funnelKey !== undefined && !KEY_RE.test(config.funnelKey)) return undefined;
   const { token, initialPurchase } = rawInput;
   if (typeof token !== "string" || !SAFE_TOKEN_RE.test(token) || !isRecord(initialPurchase)) {
@@ -196,7 +201,7 @@ export function mapShopifyPostPurchaseInput(
 
   const country = initialPurchase["destinationCountryCode"];
   return {
-    tenantId: config.tenantId.toLowerCase(),
+    ...(config.tenantId !== undefined ? { tenantId: config.tenantId.toLowerCase() } : {}),
     ...(config.funnelKey ? { funnelKey: config.funnelKey } : {}),
     initialPurchase: { referenceId },
     token,
