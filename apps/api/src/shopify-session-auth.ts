@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { withTenantTransaction } from "@archwayai/convert-db";
+import { resolveActiveShopifyTenant, withTenantTransaction } from "@archwayai/convert-db";
 import type { Secret } from "@archwayai/convert-host";
 import {
   ShopifyTokenError,
@@ -226,6 +226,17 @@ export interface ShopifyExtensionAuthOptions {
 
 type Fail = (status: 400 | 401 | 403, error: string) => Response;
 
+interface BearerBody<Tenant extends string | undefined> {
+  readonly ok: true;
+  readonly rawBody: string;
+  readonly parsed: JsonBody;
+  readonly record: Record<string, unknown>;
+  readonly tenantId: Tenant;
+}
+
+type BodyResult<Tenant extends string | undefined> =
+  BearerBody<Tenant> | { readonly ok: false; readonly response: Response };
+
 type BearerRequest =
   | { readonly kind: "signed" }
   | { readonly kind: "response"; readonly response: Response }
@@ -233,16 +244,12 @@ type BearerRequest =
       readonly kind: "bearer";
       readonly token: string;
       readonly fail: Fail;
-      readonly body: () => Promise<
-        | {
-            readonly ok: true;
-            readonly rawBody: string;
-            readonly parsed: JsonBody;
-            readonly record: Record<string, unknown>;
-            readonly tenantId: string;
-          }
-        | { readonly ok: false; readonly response: Response }
-      >;
+      /** `X-Archway-Tenant-Id` as sent, if any. */
+      readonly headerTenant: string | undefined;
+      /** The body with a required, valid `tenantId` that any `X-Archway-Tenant-Id` must match. */
+      readonly body: () => Promise<BodyResult<string>>;
+      /** The body with an optional `tenantId`, valid when present. The caller compares the header after auth. */
+      readonly bodyWithOptionalTenant: () => Promise<BodyResult<string | undefined>>;
     };
 
 /** Splits a request into the HMAC path, an early refusal, or a Shopify bearer token with a lazy body reader. */
@@ -255,30 +262,41 @@ function classify(c: Context<SignedEnv>): BearerRequest {
   }
   const match = BEARER_RE.exec(authorization);
   if (!match) return { kind: "response", response: fail(401, "invalid_session_token") };
+  const headerTenant = c.req.header(TENANT_HEADER);
+  async function read(tenantOptional: boolean): Promise<BodyResult<string | undefined>> {
+    let rawBody: string;
+    try {
+      rawBody = UTF8.decode(await c.req.arrayBuffer());
+    } catch {
+      return { ok: false, response: fail(400, "invalid_request") };
+    }
+    const parsed = parseJsonBody(rawBody);
+    const record =
+      parsed.ok && typeof parsed.value === "object" && parsed.value !== null
+        ? (parsed.value as Record<string, unknown>)
+        : undefined;
+    if (!record) return { ok: false, response: fail(400, "invalid_request") };
+    if (tenantOptional && record["tenantId"] === undefined) {
+      return { ok: true, rawBody, parsed, record, tenantId: undefined };
+    }
+    const tenant = TenantIdSchema.safeParse(record["tenantId"]);
+    if (!tenant.success) return { ok: false, response: fail(400, "invalid_request") };
+    if (
+      !tenantOptional &&
+      headerTenant !== undefined &&
+      headerTenant.toLowerCase() !== tenant.data
+    ) {
+      return { ok: false, response: fail(403, "tenant_mismatch") };
+    }
+    return { ok: true, rawBody, parsed, record, tenantId: tenant.data };
+  }
   return {
     kind: "bearer",
     token: match[1]!,
     fail,
-    async body() {
-      let rawBody: string;
-      try {
-        rawBody = UTF8.decode(await c.req.arrayBuffer());
-      } catch {
-        return { ok: false, response: fail(400, "invalid_request") };
-      }
-      const parsed = parseJsonBody(rawBody);
-      const record =
-        parsed.ok && typeof parsed.value === "object" && parsed.value !== null
-          ? (parsed.value as Record<string, unknown>)
-          : undefined;
-      const tenant = TenantIdSchema.safeParse(record?.["tenantId"]);
-      if (!record || !tenant.success) return { ok: false, response: fail(400, "invalid_request") };
-      const headerTenant = c.req.header(TENANT_HEADER);
-      if (headerTenant !== undefined && headerTenant.toLowerCase() !== tenant.data) {
-        return { ok: false, response: fail(403, "tenant_mismatch") };
-      }
-      return { ok: true, rawBody, parsed, record, tenantId: tenant.data };
-    },
+    headerTenant,
+    body: () => read(false) as Promise<BodyResult<string>>,
+    bodyWithOptionalTenant: () => read(true),
   };
 }
 
@@ -341,6 +359,12 @@ function postPurchaseShop(payload: Record<string, unknown>): string | undefined 
 /**
  * Post-purchase offer and changeset signing: Shopify's signed `inputData.token` as a bearer token, bound to the
  * purchase reference in the body and to the tenant's active Shopify connection, or the existing HMAC.
+ *
+ * A `checkout_post_purchase` extension has no merchant settings, so one bundle serves every shop and may omit
+ * `tenantId`. The tenant is then resolved from the verified token's shop, and only when exactly one active Shopify
+ * tenant holds an active connection to it. The token is always verified before any database read or any
+ * `X-Archway-Tenant-Id` comparison, so an unauthenticated caller learns nothing about tenants. The verified tenant
+ * is exposed to routes as `resolvedTenantId`.
  */
 export function shopifyPostPurchaseOrSignedRequests(
   options: ShopifyExtensionAuthOptions,
@@ -351,7 +375,7 @@ export function shopifyPostPurchaseOrSignedRequests(
     const request = classify(c);
     if (request.kind === "signed") return signed(c, next);
     if (request.kind === "response") return request.response;
-    const body = await request.body();
+    const body = await request.bodyWithOptionalTenant();
     if (!body.ok) return body.response;
     const referenceId = body.record["referenceId"];
     if (typeof referenceId !== "string" || referenceId.length === 0) {
@@ -368,17 +392,39 @@ export function shopifyPostPurchaseOrSignedRequests(
       throw error;
     }
     const shopDomain = postPurchaseShop(payload);
-    const { iss } = payload;
-    if (
-      shopDomain === undefined ||
-      (iss !== undefined && iss !== shopify.apiKey && !issuerMatchesShop(iss, shopDomain))
-    ) {
+    const { iss, sub } = payload;
+    // Shopify's post-purchase JWT specification always sets `iss: "shopify"` and `sub` to the purchase reference
+    // (https://shopify.dev/docs/api/checkout-extensions/post-purchase/jwt-specification). Resolving a tenant from
+    // the shop alone requires exactly those claims. An explicit body tenant keeps the legacy leniency (omitted
+    // claims, or `iss` as the API key or shop URL) because the body already names the tenant being bound.
+    const claimsOk =
+      body.tenantId === undefined
+        ? iss === "shopify" && sub === referenceId
+        : (iss === undefined ||
+            iss === "shopify" ||
+            iss === shopify.apiKey ||
+            (shopDomain !== undefined && issuerMatchesShop(iss, shopDomain))) &&
+          (sub === undefined || sub === referenceId);
+    if (shopDomain === undefined || !claimsOk) {
       return request.fail(401, "invalid_session_token");
     }
-    if (!(await verifyShopifyTenantConnection(options.pool, body.tenantId, shopDomain))) {
-      return request.fail(401, "invalid_session_token");
+    const mismatched = (tenantId: string) =>
+      request.headerTenant !== undefined && request.headerTenant.toLowerCase() !== tenantId;
+    let tenantId: string;
+    if (body.tenantId !== undefined) {
+      if (mismatched(body.tenantId)) return request.fail(403, "tenant_mismatch");
+      if (!(await verifyShopifyTenantConnection(options.pool, body.tenantId, shopDomain))) {
+        return request.fail(401, "invalid_session_token");
+      }
+      tenantId = body.tenantId;
+    } else {
+      const resolved = await resolveActiveShopifyTenant(options.pool, shopDomain);
+      if (resolved === null) return request.fail(401, "invalid_session_token");
+      if (mismatched(resolved)) return request.fail(403, "tenant_mismatch");
+      tenantId = resolved;
     }
     c.set("shopifyPostPurchaseToken", request.token);
+    c.set("resolvedTenantId", tenantId);
     await proceed(c, next, body.rawBody, body.parsed);
   };
 }

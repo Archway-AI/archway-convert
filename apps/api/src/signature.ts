@@ -276,6 +276,8 @@ export interface SignedEnv {
     parsedBody?: JsonBody;
     /** The verified Shopify post-purchase input token a bearer caller authenticated with; unset on the HMAC path. */
     shopifyPostPurchaseToken?: string | undefined;
+    /** The tenant UUID the Shopify bearer middleware verified or resolved for this request; unset on the HMAC path. */
+    resolvedTenantId?: string | undefined;
   };
 }
 

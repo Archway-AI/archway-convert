@@ -255,9 +255,38 @@ Still required before a live Plus deployment:
    Loading that module in the worker calls `bootPostPurchaseWorker()`, which
    registers both
    [post-purchase extension points](https://shopify.dev/docs/apps/build/checkout/product-offers/build-a-post-purchase-offer)
-   with `globalThis.extend`. Provide `{ apiBaseUrl, tenantId, funnelKey? }` as
-   the `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global at bundle time, or per
-   call as `inputData.extension.config`. Without a valid `https:` config the
+   with `globalThis.shopify.extend` (`self.shopify.extend`, where Shopify's
+   live worker and `@shopify/post-purchase-ui-extensions` expose it), falling
+   back to a top-level `globalThis.extend`. Each request has a 2500 ms budget
+   inside the worker (`SHOPIFY_WORKER_NETWORK_TIMEOUT_MS`; `ShouldRender` has
+   about 3 s), so a slow mobile connection, CORS preflight and catalog lookup
+   do not silently drop the page. A `checkout_post_purchase` extension has no
+   merchant settings, so one bundle serves every installed shop. Set
+   `ARCHWAY_CONVERT_API_BASE_URL` in the app's `.env` or environment before
+   `shopify app build`; Shopify CLI inlines it into the bundle. With no
+   `tenantId`, the API resolves the tenant from `input_data.shop.domain` in
+   Shopify's signed input token and serves only when exactly one active
+   Shopify tenant has an active connection to that shop. That path requires
+   the token's
+   [documented claims](https://shopify.dev/docs/api/checkout-extensions/post-purchase/jwt-specification)
+   exactly: `iss: "shopify"` and `sub` equal to the purchase `referenceId`.
+   A request that names `tenantId` keeps the legacy leniency (`iss` omitted,
+   `"shopify"`, the API key or the shop URL; `sub` omitted or the
+   `referenceId`). Either way the token is verified before any
+   `X-Archway-Tenant-Id` comparison or database read, so a bad token on an
+   otherwise valid request is `401 invalid_session_token`. A request missing
+   `referenceId` or with an invalid `body.tenantId` is rejected first with
+   `400 invalid_request`, before token verification. The lookup is
+   `convert.resolve_active_shopify_tenant`, created by migration `0012` as
+   `SECURITY DEFINER` with `SET row_security = off`. Apply `0012` with a
+   `SUPERUSER` or `BYPASSRLS` migration role and keep that role as the
+   function's owner: the migration refuses a restricted role (`42501`), and
+   an owner that later loses `BYPASSRLS` makes the lookup fail with an RLS
+   error rather than silently resolve no shop. A
+   `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
+   (`{ apiBaseUrl, tenantId?, funnelKey? }`) or a per-call
+   `inputData.extension.config` overrides the build-time origin; a present but
+   invalid one never falls back. Without a valid `https:` config the
    extension declines to render. A changeset Shopify cannot price in the
    buyer's presentment currency also ends the offer without acceptance. Verify
    the
@@ -272,6 +301,15 @@ Still required before a live Plus deployment:
    with `shopify app deploy --no-release`. Review the app ID, scopes, extension
    UIDs and webhook changes. Plain `shopify app deploy` builds and releases
    immediately. Use it only for an approved release. Deploy the API separately.
+   Two Shopify CLI `5.2.2` details, verified live:
+   - With `-c <env>` (for example `shopify app deploy -c dev`), the CLI loads
+     `.env.<env>` (`.env.dev`), not `.env`, for the
+     `process.env.ARCHWAY_CONVERT_API_BASE_URL` it inlines. Set the origin
+     there, or the bundle ships without one and declines to render.
+   - Shopify rejects a `checkout_post_purchase` upload containing more than
+     one script. Before deploying, make sure
+     `extensions/shopify-post-purchase/dist` holds only the CLI's bundled
+     `dist/convert-post-purchase.js`, with no stray `tsc` output beside it.
 3. In Settings → Checkout, customize the test checkout profile. Add the
    checkout block (`purchase.checkout.block.render`), Thank You block
    (`purchase.thank-you.block.render`, formerly labeled
