@@ -1,9 +1,14 @@
 import { authorizeAdminRequest } from "../../../../auth";
 import { canonicalizeProfile, parseConvertProfile } from "@archwayai/convert-config";
-import { crossOrigin, gatewayAuthorization, readJsonBodyWithLimit } from "../../../../http";
+import {
+  ADMIN_RESPONSE_HEADERS,
+  crossOrigin,
+  gatewayAuthorization,
+  readJsonBodyWithLimit,
+} from "../../../../http";
 import { configApi, DIGEST } from "../../../../plan";
 
-const NO_STORE = { "cache-control": "private, no-store" } as const;
+const NO_STORE = ADMIN_RESPONSE_HEADERS;
 const MAX_UPSTREAM_BYTES = 1_048_576;
 const fail = (status: number, error: string) =>
   Response.json({ error }, { status, headers: NO_STORE });
@@ -82,7 +87,12 @@ function parseResult(data: unknown) {
 
 export async function POST(request: Request) {
   const oidc = await authorizeAdminRequest(request);
-  if (oidc.kind === "denied") return fail(oidc.status, deniedMessages[oidc.status]);
+  if (oidc.kind === "denied") {
+    if (oidc.error === "store_selection_required" || oidc.error === "dual_credentials_rejected") {
+      return fail(oidc.status, oidc.error);
+    }
+    return fail(oidc.status, deniedMessages[oidc.status]);
+  }
   const granted = oidc.kind === "granted" ? oidc.principal : null;
   const api = configApi(granted?.tenantId);
   if (!api) return fail(503, "Apply is unavailable.");
@@ -103,6 +113,7 @@ export async function POST(request: Request) {
       body: JSON.stringify({ tenantId: api.tenantId, ...draft }),
     });
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
       const error = upstreamErrors[response.status];
       return error ? fail(response.status, error) : unavailable();
     }

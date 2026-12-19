@@ -1,5 +1,8 @@
-import { createServer, type Server } from "node:http";
+import { EventEmitter } from "node:events";
+import { createServer, type ClientRequest, type IncomingMessage, type Server } from "node:http";
+import type { RequestOptions } from "node:https";
 import type { AddressInfo } from "node:net";
+import { PassThrough } from "node:stream";
 import { generateKeyPairSync, type KeyObject } from "node:crypto";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -10,9 +13,18 @@ import {
   authorizeAdminRequest,
   authorizeAdminToken,
   consoleOidcMode,
+  pinnedJwksFetch,
+  rejectDualCredentials,
   resetConsoleOidcKeyCache,
   validateConsoleOidcConfig,
+  type HttpsTransport,
 } from "../src/auth";
+import {
+  gatewayAuthorization,
+  isBlockedIpAddress,
+  privateHost,
+  readJsonBodyWithLimit,
+} from "../src/http";
 import { loadReport } from "../src/live-data";
 import { loadConfigBaseline, loadWorkspaceProfile } from "../src/plan";
 import { sample } from "../src/sample";
@@ -47,6 +59,39 @@ const publicJwk = (key: KeyObject, kid: string): JWK => ({
   alg: "RS256",
   use: "sig",
 });
+
+function makeFakeJwksTransport() {
+  const request = Object.assign(new EventEmitter(), { destroy: vi.fn(), end: vi.fn() });
+  let capturedOptions: RequestOptions | undefined;
+  let onResponse: ((response: IncomingMessage) => void) | undefined;
+  const transport: HttpsTransport = (options, callback) => {
+    capturedOptions = options;
+    onResponse = callback;
+    return request as unknown as ClientRequest;
+  };
+  return {
+    transport,
+    request,
+    get options() {
+      return capturedOptions;
+    },
+    respond(statusCode: number, headers: Record<string, string>) {
+      const response = Object.assign(new PassThrough(), { statusCode, headers });
+      onResponse!(response as unknown as IncomingMessage);
+      return response;
+    },
+  };
+}
+
+const PUBLIC_IPV4_ANSWER = [{ address: "93.184.216.34", family: 4 as const }] as const;
+const MIXED_PRIVATE_ANSWER = [
+  { address: "93.184.216.34", family: 4 as const },
+  { address: "169.254.169.254", family: 4 as const },
+] as const;
+const MISMATCHED_FAMILY_ANSWER = [{ address: "93.184.216.34", family: 6 as const }] as const;
+const resolvePublicIpv4 = async () => PUBLIC_IPV4_ANSWER;
+const resolveMixedPrivate = async () => MIXED_PRIVATE_ANSWER;
+const resolveMismatchedFamily = async () => MISMATCHED_FAMILY_ANSWER;
 
 // ---- ephemeral JWKS issuer on 127.0.0.1:0 ----
 let server: Server;
@@ -477,15 +522,22 @@ describe("token verification (negative first)", () => {
       "x-console-org-id": "org-1",
       "x-store-id": "store-1",
       "x-archway-tenant-id": T1,
-      "x-archway-signature": "deadbeef",
     };
     const incomplete = await mint({}, ["store_id"]);
-    for (const [name, call] of routes)
-      expect((await call(withToken(incomplete, hints))).status, name).toBe(403);
+    for (const [name, call] of routes) {
+      const response = await call(withToken(incomplete, hints));
+      expect(response.status, name).toBe(403);
+      expect(await response.json(), name).toEqual({ error: "store_selection_required" });
+      expect(response.headers.get("cache-control"), name).toBe("private, no-store");
+      expect(response.headers.get("vary"), name).toBe("Authorization");
+      expect(response.headers.get("x-content-type-options"), name).toBe("nosniff");
+      expect(response.headers.get("referrer-policy"), name).toBe("no-referrer");
+    }
     const forged = await overview(
       get("/api/analytics/overview?org_id=org-1&store_id=store-1", withToken(incomplete, hints)),
     );
     expect(forged.status).toBe(403);
+    expect(await forged.json()).toEqual({ error: "store_selection_required" });
     // Hints that disagree with a verified token do not steer the tenant either.
     const verified = await mint({ store_id: "store-1" });
     const response = await overview(
@@ -498,6 +550,78 @@ describe("token verification (negative first)", () => {
     );
     expect(response.status).toBe(200);
     expect(new URL(String(upstream.mock.calls[0]![0])).searchParams.get("tenantId")).toBe(T1);
+  });
+
+  it("rejects dual credentials (Bearer + S2S/HMAC headers) with 401 before touching JWKS or upstream", async () => {
+    const token = await mint();
+    for (const conflicting of [
+      { "x-archway-signature": "deadbeef" },
+      { "x-archway-timestamp": String(now()) },
+      { "x-archway-s2s-signature": "0".repeat(64) },
+      { "x-archway-s2s-timestamp": String(now()) },
+      { "x-archway-s2s-nonce": "nonce-0123456789abcdef" },
+      { "x-admin-token": "static-token" },
+    ]) {
+      for (const [name, call] of routes) {
+        const res = await call(withToken(token, conflicting));
+        expect(res.status, `${name} ${Object.keys(conflicting)[0]}`).toBe(401);
+        expect(await res.json(), name).toEqual({ error: "dual_credentials_rejected" });
+        expect(res.headers.get("cache-control"), name).toBe("private, no-store");
+        expect(res.headers.get("vary"), name).toBe("Authorization");
+        expect(res.headers.get("x-content-type-options"), name).toBe("nosniff");
+        expect(res.headers.get("referrer-policy"), name).toBe("no-referrer");
+      }
+    }
+    expect(upstream).not.toHaveBeenCalled();
+    expect(jwksHits).toBe(0);
+  });
+
+  it("enforces archway.console-app.v1 OIDC hardening: store_ids[], store_role without store_id, TTL <= 3600, human actor_kind, and UUID store_id canonicalization", async () => {
+    // Plural store_ids rejected with 403 forbidden
+    const plural = await overview(
+      get("/api/analytics/overview", withToken(await mint({ store_ids: ["store-1"] }))),
+    );
+    expect(plural.status).toBe(403);
+    expect(await plural.json()).toEqual({ error: "forbidden" });
+
+    // store_role without store_id rejected with 403 forbidden (not store_selection_required)
+    const orphanRole = await overview(
+      get("/api/analytics/overview", withToken(await mint({ store_role: "admin" }, ["store_id"]))),
+    );
+    expect(orphanRole.status).toBe(403);
+    expect(await orphanRole.json()).toEqual({ error: "forbidden" });
+
+    // Retired actor_kind: "human" rejected
+    await expectDenied(() => mint({ actor_kind: "human" }), 403);
+
+    // Excessive TTL (> 3600s) and missing iat rejected with 401
+    await expectDenied(() => mint({ iat: now(), exp: now() + 3601 }), 401);
+    await expectDenied(() => mint({}, ["iat"]), 401);
+    await expectDenied(() => mint({ iat: now(), exp: now() }), 401);
+
+    // Static admin secret env alongside OIDC fails closed with 503
+    vi.stubEnv("CONVERT_ADMIN_TOKEN", "static-secret-0123456789");
+    expect((await overview(get("/api/analytics/overview", withToken(await mint())))).status).toBe(
+      503,
+    );
+    vi.stubEnv("CONVERT_ADMIN_TOKEN", undefined);
+
+    // Uppercase UUID store_id canonicalizes to lowercase and sets console:<sub> actor
+    const STORE_UUID = "11111111-1111-4111-8111-ABCDEF123456";
+    vi.stubEnv(
+      "CONSOLE_OIDC_STORE_BINDINGS_JSON",
+      JSON.stringify([{ orgId: "org-1", storeId: STORE_UUID, tenantId: T1.toUpperCase() }]),
+    );
+    const uuidToken = await mint({ store_id: STORE_UUID, store_role: "admin" });
+    const granted = await authorizeAdminToken(uuidToken);
+    expect(granted).toMatchObject({
+      kind: "granted",
+      principal: {
+        actor: "console:user-1",
+        storeId: STORE_UUID.toLowerCase(),
+        tenantId: T1,
+      },
+    });
   });
 
   it("only lets ?tenantId= narrow to the bound tenant", async () => {
@@ -705,7 +829,7 @@ describe("authorized access (positive)", () => {
   });
 
   it("accepts small clock skew on nbf and exp", async () => {
-    for (const over of [{ nbf: now() + 10 }, { exp: now() - 10 }])
+    for (const over of [{ nbf: now() + 10 }, { iat: now() - 60, exp: now() - 10 }])
       expect(
         (await overview(get("/api/analytics/overview", withToken(await mint(over))))).status,
       ).toBe(200);
@@ -1190,6 +1314,302 @@ describe("review fixes: ordering, audience, JWKS cooldown, unavailable view and 
         const big = await route(post(path, oversize, headers));
         expect(big.status, path).toBe(413);
         expect(big.headers.get("cache-control"), path).toBe(NO_STORE);
+      }
+    });
+  });
+
+  describe("security audit hardening: DNS-pinned JWKS, global-unicast privateHost, gateway dual-credentials, and body cancellation", () => {
+    it("enforces global-unicast IPv4/IPv6 rules and blocks single-label / internal host suffixes in privateHost and isBlockedIpAddress", () => {
+      for (const blockedHost of [
+        "metadata",
+        "redis",
+        "db",
+        "localhost",
+        "api.localhost",
+        "auth.internal",
+        "service.local",
+        "host.localdomain",
+        "router.home.arpa",
+        "xn--evil.example.com",
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.0.0.1",
+        "192.0.2.1",
+        "192.88.99.1",
+        "192.168.1.1",
+        "198.18.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "[::]",
+        "[::1]",
+        "[::ffff:127.0.0.1]",
+        "[::ffff:169.254.169.254]",
+        "[100::1]",
+        "[2001::1]",
+        "[2001:db8::1]",
+        "[2002::1]",
+        "[3fff::1]",
+        "[fc00::1]",
+        "[fd00::1]",
+        "[fe80::1]",
+        "[ff02::1]",
+      ]) {
+        expect(privateHost(blockedHost), blockedHost).toBe(true);
+      }
+
+      expect(isBlockedIpAddress("2606:4700:4700::1111%eth0")).toBe(true);
+      expect(isBlockedIpAddress("2606:4700:4700::1111")).toBe(false);
+      expect(isBlockedIpAddress("93.184.216.34")).toBe(false);
+      expect(privateHost("api.convert.archwayai.com")).toBe(false);
+      expect(privateHost("93.184.216.34")).toBe(false);
+      expect(privateHost("[2606:4700:4700::1111]")).toBe(false);
+    });
+
+    it("enforces DNS-pinned HTTPS transport, SSRF blocking, and clean teardown in pinnedJwksFetch", async () => {
+      const fakeErr = makeFakeJwksTransport();
+      const target = "https://auth.example.org/.well-known/jwks.json";
+
+      // Rejects non-HTTPS, explicit :443, dot-segments, mixed private DNS, and family mismatches
+      await expect(
+        pinnedJwksFetch(
+          resolvePublicIpv4,
+          fakeErr.transport,
+        )("http://127.0.0.1:4000/.well-known/jwks.json"),
+      ).rejects.toThrow();
+      await expect(
+        pinnedJwksFetch(
+          resolvePublicIpv4,
+          fakeErr.transport,
+        )("https://auth.example.org:443/.well-known/jwks.json"),
+      ).rejects.toThrow();
+      await expect(
+        pinnedJwksFetch(
+          resolvePublicIpv4,
+          fakeErr.transport,
+        )("https://auth.example.org/../jwks.json"),
+      ).rejects.toThrow();
+      await expect(
+        pinnedJwksFetch(resolveMixedPrivate, fakeErr.transport)(target),
+      ).rejects.toThrow();
+      await expect(
+        pinnedJwksFetch(resolveMismatchedFamily, fakeErr.transport)(target),
+      ).rejects.toThrow();
+      expect(fakeErr.request.end).not.toHaveBeenCalled();
+
+      // Pins lookup + TLS verification + SNI, and tears down redirects cleanly
+      const fakeRedirect = makeFakeJwksTransport();
+      const redirectPending = pinnedJwksFetch(resolvePublicIpv4, fakeRedirect.transport)(target);
+      await vi.waitFor(() => expect(fakeRedirect.request.end).toHaveBeenCalled());
+      expect(fakeRedirect.options).toMatchObject({
+        agent: false,
+        rejectUnauthorized: true,
+        servername: "auth.example.org",
+        port: 443,
+      });
+      const redirectRes = fakeRedirect.respond(302, {
+        location: "https://evil.example/jwks.json",
+      });
+      expect((await redirectPending).status).toBe(302);
+      expect(redirectRes.destroyed).toBe(true);
+      expect(fakeRedirect.request.destroy).toHaveBeenCalled();
+
+      // Rejects non-numeric and oversized content-length with 413 and destroys req & res
+      for (const badLength of ["not-a-number", String(256 * 1024 + 1)]) {
+        const fakeBad = makeFakeJwksTransport();
+        const pending = pinnedJwksFetch(resolvePublicIpv4, fakeBad.transport)(target);
+        await vi.waitFor(() => expect(fakeBad.request.end).toHaveBeenCalled());
+        const upstreamRes = fakeBad.respond(200, { "content-length": badLength });
+        expect((await pending).status, badLength).toBe(413);
+        expect(upstreamRes.destroyed, badLength).toBe(true);
+        expect(fakeBad.request.destroy, badLength).toHaveBeenCalled();
+      }
+
+      // Streams oversized body past 256 KiB cap through authorizeAdminToken -> 503 console_oidc_unavailable
+      const oversizedStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("x".repeat(256 * 1024 + 64)));
+          controller.close();
+        },
+      });
+      const env = {
+        CONSOLE_OIDC_ENABLED: "true",
+        CONSOLE_OIDC_ISSUER: "https://auth.example.org",
+        CONSOLE_OIDC_AUDIENCE: AUDIENCE,
+        CONSOLE_OIDC_CLIENT_ID: "archway-convert",
+        CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify(BINDINGS),
+      };
+      const tok = await mint({ iss: "https://auth.example.org" });
+      const denied = await authorizeAdminToken(tok, {
+        env,
+        fetchJwks: async () => new Response(oversizedStream, { status: 200 }),
+      });
+      expect(denied).toEqual({ kind: "denied", status: 503, error: "console_oidc_unavailable" });
+    });
+
+    it("cancels request.body on oversized or non-numeric declared Content-Length in readJsonBodyWithLimit", async () => {
+      for (const headerValue of ["9999999", "invalid"]) {
+        const cancelled = vi.fn();
+        const req = new Response(new ReadableStream<Uint8Array>({ cancel: cancelled }), {
+          headers: { "content-length": headerValue },
+        });
+        const result = await readJsonBodyWithLimit(req, 1024);
+        expect(result.ok, headerValue).toBe(false);
+        if (!result.ok) expect(result.response.status, headerValue).toBe(413);
+        expect(cancelled, headerValue).toHaveBeenCalled();
+      }
+    });
+
+    it("cancels upstream response.body on non-OK apply responses", async () => {
+      vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+      vi.stubEnv("CONVERT_CONFIG_APPLY_URL", APPLY_URL);
+      vi.stubEnv("CONVERT_TENANT_ID", T1);
+      const cancelled = vi.fn();
+      upstream.mockResolvedValueOnce(
+        new Response(new ReadableStream<Uint8Array>({ cancel: cancelled }), { status: 503 }),
+      );
+      const res = await apply(
+        post(
+          "/api/config/apply",
+          { profile: sample, expectedVersion: 1, expectedDigest: digest },
+          { authorization: "Bearer gateway-token" },
+        ),
+      );
+      expect(res.status).toBe(502);
+      expect(cancelled).toHaveBeenCalled();
+    });
+
+    it("rejects dual credentials in gateway mode (CONSOLE_OIDC_ENABLED=off) across all API routes and SSR loaders", async () => {
+      vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+      vi.stubEnv("CONVERT_API_URL", API);
+      vi.stubEnv("CONVERT_CONFIG_APPLY_URL", APPLY_URL);
+      vi.stubEnv("CONVERT_TENANT_ID", T1);
+
+      const gatewayToken = "gateway-user-token";
+      const conflictingSets: readonly Record<string, string>[] = [
+        { authorization: `Bearer ${gatewayToken}`, "x-archway-signature": "deadbeef" },
+        { authorization: `Bearer ${gatewayToken}`, "x-shopify-hmac-sha256": "sig" },
+        { authorization: `Bearer ${gatewayToken}`, "x-console-signature": "sig" },
+        { authorization: `Bearer ${gatewayToken}`, "x-hub-signature": "sha1=deadbeef" },
+        { authorization: `Bearer ${gatewayToken}`, "x-hub-signature-256": "sha256=deadbeef" },
+        { authorization: `Bearer ${gatewayToken}, Bearer second-token` },
+        { authorization: `Bearer ${gatewayToken} Bearer second-token` },
+      ];
+
+      for (const headers of conflictingSets) {
+        const hdrs = new Headers(headers);
+        expect(gatewayAuthorization(hdrs)).toBeNull();
+        expect(rejectDualCredentials(hdrs)).toEqual({
+          ok: false,
+          status: 401,
+          error: "dual_credentials_rejected",
+        });
+
+        for (const [name, call] of routes) {
+          const res = await call(headers);
+          expect(res.status, `${name} ${JSON.stringify(headers)}`).toBe(401);
+          expect(await res.json(), name).toEqual({ error: "dual_credentials_rejected" });
+          expect(res.headers.get("cache-control"), name).toBe(NO_STORE);
+          expect(res.headers.get("vary"), name).toBe("Authorization");
+          expect(res.headers.get("x-content-type-options"), name).toBe("nosniff");
+          expect(res.headers.get("referrer-policy"), name).toBe("no-referrer");
+        }
+
+        // SSR loaders fail closed with 401 dual_credentials_rejected and zero preview fallback
+        expect(await loadReport("analytics/overview", null, hdrs)).toEqual({
+          source: "error",
+          status: 401,
+          error: "dual_credentials_rejected",
+        });
+        expect(await loadConfigBaseline(null, undefined, hdrs)).toMatchObject({
+          source: "unavailable",
+          status: 401,
+          error: "dual_credentials_rejected",
+        });
+        expect(await loadWorkspaceProfile(null, hdrs)).toEqual({
+          source: "error",
+          status: 401,
+          error: "dual_credentials_rejected",
+        });
+      }
+
+      // Record-header duplicate Authorization forms rejected directly too
+      expect(rejectDualCredentials({ authorization: ["Bearer a", "Bearer b"] })).toEqual({
+        ok: false,
+        status: 401,
+        error: "dual_credentials_rejected",
+      });
+      expect(
+        rejectDualCredentials({ authorization: "Bearer a", Authorization: "Bearer b" }),
+      ).toEqual({
+        ok: false,
+        status: 401,
+        error: "dual_credentials_rejected",
+      });
+
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it("enforces strict canonical HTTPS URLs and static admin env-key parity (ignoring empty values) in validateConsoleOidcConfig", () => {
+      const base = {
+        CONSOLE_OIDC_ISSUER: "https://auth.example.org",
+        CONSOLE_OIDC_AUDIENCE: AUDIENCE,
+        CONSOLE_OIDC_CLIENT_ID: "archway-convert",
+        CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify(BINDINGS),
+      };
+
+      // Empty/whitespace static admin vars do not block OIDC
+      expect(
+        validateConsoleOidcConfig({
+          ...base,
+          CONVERT_ADMIN_TOKEN: "",
+          CONVERT_ADMIN_ACTOR: "   ",
+          CONVERT_ADMIN_TENANT_IDS: "",
+          CONVERT_ADMIN_TOKENS_JSON: "  ",
+        }).ok,
+      ).toBe(true);
+
+      // Any non-empty static admin env key blocks OIDC startup
+      for (const staticKey of [
+        "CONVERT_ADMIN_TOKEN",
+        "CONVERT_ADMIN_ACTOR",
+        "CONVERT_ADMIN_TENANT_IDS",
+        "CONVERT_ADMIN_TOKENS_JSON",
+      ]) {
+        expect(
+          validateConsoleOidcConfig({ ...base, [staticKey]: "configured" }).ok,
+          staticKey,
+        ).toBe(false);
+      }
+
+      // Strict canonical HTTPS URL rules reject :443, dot-segments, single-label, internal suffixes
+      for (const badIssuer of [
+        "https://auth.example.org:443",
+        "https://metadata",
+        "https://auth.internal",
+        "https://auth.local",
+        "https://auth.localdomain",
+        "https://router.home.arpa",
+      ]) {
+        expect(
+          validateConsoleOidcConfig({ ...base, CONSOLE_OIDC_ISSUER: badIssuer }).ok,
+          badIssuer,
+        ).toBe(false);
+      }
+      for (const badJwks of [
+        "https://auth.example.org/../jwks.json",
+        "https://auth.example.org/./jwks.json",
+        "https://auth.example.org//jwks.json",
+      ]) {
+        expect(
+          validateConsoleOidcConfig({ ...base, CONSOLE_OIDC_JWKS_URL: badJwks }).ok,
+          badJwks,
+        ).toBe(false);
       }
     });
   });

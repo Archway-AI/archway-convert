@@ -141,13 +141,31 @@ export const MAX_CONFIG_BODY_BYTES = 1024 * 1024;
 export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 
 const NO_STORE_CACHE_CONTROL = "private, no-store";
+const PROBE_HEADERS = {
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+const ADMIN_ERROR_SECURITY_HEADERS = {
+  "cache-control": NO_STORE_CACHE_CONTROL,
+  vary: "Authorization",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+} as const;
 
-const NO_STORE_PATH_RE =
-  /^\/v1\/(?:(?:offers|promos|config|debug|mcp|checkout-blocks\/commerce-render)(?:\/|$)|surveys\/commerce-(?:submit|clarify)$)/;
-
-/** Hono's `onError` and `bodyLimit` build fresh responses, so set the header there too. */
+/** Hono's `onError`, `notFound`, and `bodyLimit` build fresh responses, so set the header there too. */
 function storefrontNoStore(path: string): Record<string, string> | undefined {
-  return NO_STORE_PATH_RE.test(path) ? { "cache-control": NO_STORE_CACHE_CONTROL } : undefined;
+  if (
+    /^\/v1\/(?:config|debug|mcp|metrics|analytics|experiments)(?:\/|$)|^\/v1\/surveys\/summary(?:\/|$)/.test(
+      path,
+    )
+  ) {
+    return { ...ADMIN_ERROR_SECURITY_HEADERS };
+  }
+  return /^\/v1\/(?:(?:offers|promos|checkout-blocks\/commerce-render)(?:\/|$)|surveys\/commerce-(?:submit|clarify)$)/.test(
+    path,
+  )
+    ? { "cache-control": NO_STORE_CACHE_CONTROL }
+    : undefined;
 }
 
 /** Marks every response private, including those an inner auth or size middleware returns early. */
@@ -273,11 +291,11 @@ export function createApp(deps: ApiDeps): Hono {
     now: deps.now,
   });
 
-  app.get("/health", (c) => c.json({ status: "ok" }, 200));
+  app.get("/health", (c) => c.json({ status: "ok" }, 200, PROBE_HEADERS));
   app.get("/ready", async (c) =>
     (await databaseReady(deps.pool))
-      ? c.json({ status: "ready" }, 200)
-      : c.json({ status: "unavailable" }, 503),
+      ? c.json({ status: "ready" }, 200, PROBE_HEADERS)
+      : c.json({ status: "unavailable" }, 503, PROBE_HEADERS),
   );
 
   // Process-wide counters span every tenant, so only a platform operator may read them.
@@ -380,29 +398,21 @@ export function createApp(deps: ApiDeps): Hono {
   app.route("/", publicConfigRoutes());
   app.use(
     "/v1/config/*",
-    async (c, next) => {
-      await next();
-      c.res.headers.set("cache-control", NO_STORE_CACHE_CONTROL);
-    },
     adminSession(deps.resolveAdminSession),
     bodyLimit({
       maxSize: MAX_CONFIG_BODY_BYTES,
-      onError: (c) => c.json({ error: "payload_too_large" }, 413),
+      onError: (c) => c.json({ error: "payload_too_large" }, 413, storefrontNoStore(c.req.path)),
     }),
   );
   app.route("/v1/config", configRoutes(deps.pool, cachedDeps));
   // Admin debug traces and the remote MCP server: authenticated, size-capped and never cached, errors included.
-  for (const path of ["/v1/debug/*", "/v1/mcp"]) {
+  for (const path of ["/v1/debug/*", "/v1/mcp/*"]) {
     app.use(
       path,
-      async (c, next) => {
-        await next();
-        c.res.headers.set("cache-control", NO_STORE_CACHE_CONTROL);
-      },
       adminSession(deps.resolveAdminSession),
       bodyLimit({
         maxSize: MAX_CONFIG_BODY_BYTES,
-        onError: (c) => c.json({ error: "payload_too_large" }, 413),
+        onError: (c) => c.json({ error: "payload_too_large" }, 413, storefrontNoStore(c.req.path)),
       }),
     );
   }
@@ -421,6 +431,6 @@ export function createApp(deps: ApiDeps): Hono {
   app.onError((_error, c) =>
     c.json({ error: "internal_error" }, 500, storefrontNoStore(c.req.path)),
   );
-  app.notFound((c) => c.json({ error: "not_found" }, 404));
+  app.notFound((c) => c.json({ error: "not_found" }, 404, storefrontNoStore(c.req.path)));
   return app;
 }

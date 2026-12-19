@@ -1,6 +1,7 @@
 import type { SampleSizeInput } from "@archwayai/convert-rules-engine";
 import { authorizeAdminRequest } from "../../../../auth";
 import {
+  ADMIN_RESPONSE_HEADERS,
   crossOrigin,
   gatewayAuthorization,
   readJsonBodyWithLimit,
@@ -8,7 +9,7 @@ import {
   UUID,
 } from "../../../../http";
 
-const NO_STORE = { "cache-control": "private, no-store" } as const;
+const NO_STORE = ADMIN_RESPONSE_HEADERS;
 const MAX_BODY_BYTES = 4096;
 const fail = (status: number, error: string) =>
   Response.json({ error }, { status, headers: NO_STORE });

@@ -6,6 +6,11 @@ import { ConfigView } from "./view";
 export const dynamic = "force-dynamic";
 
 export default async function Page() {
-  const baseline = await loadConfigBaseline(gatewayAuthorization(await headers()));
+  const requestHeaders = await headers();
+  const baseline = await loadConfigBaseline(
+    gatewayAuthorization(requestHeaders),
+    undefined,
+    requestHeaders,
+  );
   return <ConfigView baseline={baseline} />;
 }

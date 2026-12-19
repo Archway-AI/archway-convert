@@ -1,8 +1,10 @@
 import { authorizeAdminAuthorization, authorizeAdminRequest, consoleOidcMode } from "./auth";
 import {
+  ADMIN_RESPONSE_HEADERS,
   crossOrigin,
   gatewayAuthorization,
   readJsonBodyWithLimit,
+  rejectDualCredentials,
   trustedEndpoint,
   UUID,
 } from "./http";
@@ -239,7 +241,7 @@ async function read<P extends keyof Reports>(
 
 export async function proxyRead(path: keyof Reports, request: Request) {
   const { body, status } = await read(path, gatewayAuthorization(request.headers), request);
-  return Response.json(body, { status, headers: { "cache-control": "private, no-store" } });
+  return Response.json(body, { status, headers: ADMIN_RESPONSE_HEADERS });
 }
 
 const numeric = (...values: unknown[]) => values.every(Number.isFinite);
@@ -323,8 +325,19 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
 export async function loadReport<P extends keyof Reports>(
   path: P,
   authorization: string | null,
+  requestHeaders?: Headers,
 ): Promise<ReadResult<Reports[P]>> {
-  if (consoleOidcMode() === "off" && !process.env.CONVERT_API_URL) return { source: "preview" };
+  const mode = consoleOidcMode();
+  if (mode !== "invalid") {
+    if (requestHeaders) {
+      const dual = rejectDualCredentials(requestHeaders);
+      if (!dual.ok) return { source: "error", status: dual.status, error: dual.error };
+    } else if (authorization) {
+      const dual = rejectDualCredentials(new Headers({ authorization }));
+      if (!dual.ok) return { source: "error", status: dual.status, error: dual.error };
+    }
+  }
+  if (mode === "off" && !process.env.CONVERT_API_URL) return { source: "preview" };
   const { status, body } = await read(path, authorization);
   if (status === 200) {
     return { source: "live", data: body as Reports[P] };
