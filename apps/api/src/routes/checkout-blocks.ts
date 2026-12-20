@@ -73,6 +73,7 @@ import {
   type OrderImpressionItem,
 } from "./surveys.ts";
 import type { CommerceSignedEnv, SignedEnv } from "../signature.ts";
+import { verifySessionOrder } from "../order-verification.ts";
 
 export interface RenderDeps extends SnapshotDeps {
   readonly now?: (() => Date) | undefined;
@@ -221,6 +222,8 @@ function remainingBudgetMs(deadlineAt: number): number {
 
 type InternalRenderRequest = Omit<RenderRequest, "countryCode"> & {
   readonly countryCode?: string | undefined;
+  /** Renders without recording exposures or survey impressions. */
+  readonly readOnly?: boolean | undefined;
 };
 
 function readEdges(
@@ -953,6 +956,7 @@ async function recordViews(
   deadlineAt: number,
   latch: RenderLatch,
 ): Promise<ReadonlySet<string>> {
+  if (req.readOnly) return new Set();
   const running = [...experiments.values()].filter(isRunning);
   const orderId = req.orderId;
   const impressions: OrderImpressionItem[] =
@@ -1260,10 +1264,99 @@ async function renderCheckoutBlocksInternal(
   return { ...respond(req, rendered.blocks, false), commerceEncoded: rendered.commerceEncoded };
 }
 
+const SESSION_ORDER_TIMEOUT_MS = 350;
+const SESSION_ORDER_CACHE_TTL_MS = 30_000;
+const SESSION_ORDER_CACHE_MAX_ENTRIES = 4_096;
+const SESSION_WRITE_RENDERS = 16;
+const SESSION_WRITE_WINDOW_MS = 10 * 60 * 1000;
+const SESSION_WRITE_MAX_KEYS = 10_000;
+
+/** Bounded map of expiring entries; when full, expired entries are swept and the oldest live entry is evicted. */
+function expiringMap<V>(maxEntries: number) {
+  const entries = new Map<string, { value: V; expiresAt: number }>();
+  return {
+    get(key: string, now: number): V | undefined {
+      const entry = entries.get(key);
+      if (entry === undefined) return undefined;
+      if (entry.expiresAt > now) return entry.value;
+      entries.delete(key);
+      return undefined;
+    },
+    /** False when the map is full of live entries and `evict` is false. */
+    set(key: string, value: V, expiresAt: number, now: number, evict: boolean): boolean {
+      entries.delete(key);
+      if (entries.size >= maxEntries) {
+        for (const [k, entry] of entries) if (entry.expiresAt <= now) entries.delete(k);
+      }
+      if (entries.size >= maxEntries) {
+        if (!evict) return false;
+        entries.delete(entries.keys().next().value!);
+      }
+      entries.set(key, { value, expiresAt });
+      return true;
+    },
+  };
+}
+
+/**
+ * A Shopify checkout session proves the shop, not the cart or order it describes. Its inventory signals are dropped,
+ * an `orderId` survives only once the host confirms it (cached briefly, bounded to 350 ms), and each session token
+ * may record exposures and impressions on at most 16 renders per 10 minutes; later renders still render.
+ */
+function sessionRenderGuard(deps: RenderDeps) {
+  const orders = expiringMap<boolean>(SESSION_ORDER_CACHE_MAX_ENTRIES);
+  const writes = expiringMap<{ count: number }>(SESSION_WRITE_MAX_KEYS);
+  const clock = () => (deps.now?.() ?? new Date()).getTime();
+
+  async function orderVerified(req: RenderRequest, customerId: string | undefined) {
+    const key = [req.tenantId, req.orderId, customerId ?? ""].join("\0");
+    const cached = orders.get(key, clock());
+    if (cached !== undefined) return cached;
+    const check = await verifySessionOrder(deps, {
+      tenantId: req.tenantId,
+      orderId: req.orderId!,
+      customerId,
+      timeoutMs: SESSION_ORDER_TIMEOUT_MS,
+    }).catch(() => undefined);
+    if (check === undefined || (!check.ok && check.status === 503)) return false;
+    const now = clock();
+    orders.set(key, check.ok, now + SESSION_ORDER_CACHE_TTL_MS, now, true);
+    return check.ok;
+  }
+
+  function mayWrite(tenantId: string, jti: string | undefined): boolean {
+    if (jti === undefined) return false;
+    const key = `${tenantId}\0${jti}`;
+    const now = clock();
+    const entry = writes.get(key, now);
+    if (entry !== undefined) {
+      if (entry.count >= SESSION_WRITE_RENDERS) return false;
+      entry.count++;
+      return true;
+    }
+    return writes.set(key, { count: 1 }, now + SESSION_WRITE_WINDOW_MS, now, false);
+  }
+
+  return async (c: Context<SignedEnv>, req: RenderRequest): Promise<InternalRenderRequest> => {
+    if (c.get("authKind") !== "shopify_session") return req;
+    const cartLines = req.cartLines.map(({ inventoryQuantity: _dropped, ...line }) => line);
+    const { orderId, ...rest } = req;
+    const keepOrder =
+      orderId !== undefined && (await orderVerified(req, c.get("shopifySessionSub")));
+    return {
+      ...rest,
+      cartLines,
+      ...(keepOrder && { orderId }),
+      readOnly: !mayWrite(req.tenantId, c.get("shopifySessionJti")),
+    };
+  };
+}
+
 export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
   const deps = withSnapshotCache(options);
   const activeTenants =
     options.activeTenants ?? createActiveTenantCache({ snapshotCache: deps.snapshotCache });
+  const sessionGuard = sessionRenderGuard(deps);
   const app = new Hono<SignedEnv>();
   app.post("/render", async (c) => {
     const body = parseJsonBody(c.var.rawBody);
@@ -1277,7 +1370,10 @@ export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
         400,
       );
     }
-    return c.json(await renderCheckoutBlocks(deps, parsed.data), 200);
+    return c.json(
+      await renderCheckoutBlocksInternal(deps, await sessionGuard(c, parsed.data)),
+      200,
+    );
   });
   app.post("/event", async (c) => {
     const body = parseJsonBody(c.var.rawBody);

@@ -574,6 +574,91 @@ describe("createHostKitPort (dual-host adapter over @archwayai/host-kit)", () =>
     );
   });
 
+  it("summarizes an order through the tenant's grant: creation time, shop subtotal and customer", async () => {
+    const { world, grant } = await installedGrant("shopify");
+    const queries: string[] = [];
+    const orders: Record<string, unknown> = {
+      "gid://shopify/Order/9": {
+        id: "gid://shopify/Order/9",
+        createdAt: "2026-12-01T10:00:00Z",
+        currentSubtotalPriceSet: { shopMoney: { amount: "42.50", currencyCode: "USD" } },
+        customer: { id: "gid://shopify/Customer/77" },
+      },
+      "gid://shopify/Order/10": {
+        id: "gid://shopify/Order/10",
+        createdAt: "2026-12-02T10:00:00Z",
+        currentSubtotalPriceSet: { shopMoney: { amount: "1500", currencyCode: "JPY" } },
+        customer: null,
+      },
+      "gid://shopify/Order/11": { id: "gid://shopify/Order/11", createdAt: "not a date" },
+      "gid://shopify/Order/12": { id: "gid://shopify/Order/99", createdAt: "2026-12-02T10:00:00Z" },
+    };
+    const port = createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      admin: async (_h, _s, _t, query, variables) => {
+        queries.push(query);
+        return { ok: true, value: { data: { order: orders[String(variables?.["id"])] ?? null } } };
+      },
+    });
+    expect(await port.getOrderSummary!({ tenantId: TENANT_ID, orderId: "9" })).toEqual({
+      status: "found",
+      order: {
+        orderId: "gid://shopify/Order/9",
+        createdAtMs: Date.parse("2026-12-01T10:00:00Z"),
+        subtotalCents: 4250,
+        currencyCode: "USD",
+        customerId: "gid://shopify/Customer/77",
+      },
+    });
+    expect(queries[0]).toContain("currentSubtotalPriceSet");
+    expect(queries[0]).toContain("customer { id }");
+    expect(
+      await port.getOrderSummary!({ tenantId: TENANT_ID, orderId: "gid://shopify/Order/10" }),
+    ).toEqual({
+      status: "found",
+      order: {
+        orderId: "gid://shopify/Order/10",
+        createdAtMs: Date.parse("2026-12-02T10:00:00Z"),
+        subtotalCents: 1500,
+        currencyCode: "JPY",
+      },
+    });
+    expect(await port.getOrderSummary!({ tenantId: TENANT_ID, orderId: "11" })).toEqual({
+      status: "unavailable",
+    });
+    for (const orderId of ["12", "13", "not-an-order"])
+      expect(await port.getOrderSummary!({ tenantId: TENANT_ID, orderId }), orderId).toEqual({
+        status: "not_found",
+      });
+  });
+
+  it("answers an aborted order read as unavailable without waiting on the host", async () => {
+    const { world, grant } = await installedGrant("shopify");
+    const port = createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      admin: () => new Promise(() => {}),
+    });
+    const aborted = AbortSignal.abort();
+    expect(
+      await port.getOrderSummary!({ tenantId: TENANT_ID, orderId: "9", signal: aborted }),
+    ).toEqual({ status: "unavailable" });
+    expect(
+      await port.confirmOrderOwnership({ tenantId: TENANT_ID, orderId: "9", signal: aborted }),
+    ).toBe("unavailable");
+    const late = new AbortController();
+    const pending = port.getOrderSummary!({
+      tenantId: TENANT_ID,
+      orderId: "9",
+      signal: late.signal,
+    });
+    late.abort();
+    expect(await pending).toEqual({ status: "unavailable" });
+  });
+
   it("rejects a catalog lookup as aborted when its signal fires, without waiting on the host", async () => {
     const { world, grant } = await installedGrant("shopify");
     const port = createHostKitPort({
@@ -1250,6 +1335,36 @@ describe("createInMemoryHostPort (test adapter)", () => {
     expect(await port.confirmOrderOwnership({ tenantId: TENANT_ID, orderId: "o1" })).toBe(
       "confirmed",
     );
+  });
+
+  it("scripts order summaries and records every order lookup", async () => {
+    const port = createInMemoryHostPort({ foreignOrderIds: ["foreign"] });
+    const found = await port.getOrderSummary!({ tenantId: TENANT_ID, orderId: "o1" });
+    expect(found).toMatchObject({ status: "found", order: { orderId: "o1" } });
+    expect(await port.getOrderSummary!({ tenantId: TENANT_ID, orderId: "foreign" })).toEqual({
+      status: "not_found",
+    });
+    const scripted = {
+      status: "found",
+      order: { orderId: "o2", createdAtMs: 1, subtotalCents: 900, customerId: "c" },
+    } as const;
+    port.setOrderSummary("o2", scripted);
+    expect(await port.getOrderSummary!({ tenantId: TENANT_ID, orderId: "o2" })).toEqual(scripted);
+    port.setOrderSummary("o2", undefined);
+    port.setOrderOwnership("unavailable");
+    expect(await port.getOrderSummary!({ tenantId: TENANT_ID, orderId: "o2" })).toEqual({
+      status: "unavailable",
+    });
+    const signal = new AbortController().signal;
+    await port.confirmOrderOwnership({ tenantId: TENANT_ID, orderId: "o3", signal });
+    expect(port.orderLookups.map((l) => [l.kind, l.orderId])).toEqual([
+      ["summary", "o1"],
+      ["summary", "foreign"],
+      ["summary", "o2"],
+      ["summary", "o2"],
+      ["ownership", "o3"],
+    ]);
+    expect(port.orderLookups.at(-1)?.signal).toBe(signal);
   });
 });
 

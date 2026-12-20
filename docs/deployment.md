@@ -9,21 +9,21 @@ Build from the repository root with BuildKit, one target per service: `docker bu
 
 Inject settings at runtime through your secret manager. Both processes validate the same environment. Keep credentials out of image layers, command arguments and logs.
 
-| Variable                               | Value                                                                                                                          |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `DATABASE_URL`                         | PostgreSQL connection URL. Use a role subject to row-level security.                                                           |
-| `CONVERT_SUBJECT_HASH_KEY`             | Stable random key of at least 16 bytes. Changing it changes bucketing and hashes.                                              |
-| `CONVERT_PROVIDER_SECRET`              | Independent signing secret of at least 16 bytes, shared across tenants (`shared`), or the master for `derived` mode.           |
-| `CONVERT_PROVIDER_KEY_MODE`            | `shared`, `per_tenant` or `derived`. See below.                                                                                |
-| `CONVERT_TENANT_PROVIDER_SECRETS_JSON` | JSON object of tenant UUID to signing secret (at least 16 bytes each). Required for `per_tenant`.                              |
-| `CONVERT_POST_PURCHASE_SIGNING_KEY`    | Dedicated key for post-purchase offers. Without it `/v1/post-purchase/*` returns 503 `post_purchase_not_configured`.           |
-| `HOST`, `PORT`                         | Default `127.0.0.1` (`0.0.0.0` in Docker) and `4420`. Port range 0–65535, with 0 for ephemeral binding.                        |
-| `PG_POOL_MAX`                          | 1–100, default 10 per process. Budget connections across replicas and allow headroom for lease renewals.                       |
-| `CONVERT_RENDER_TIMEOUT_MS`            | Optional render budget of 1–800 ms.                                                                                            |
-| `CONVERT_WORKER_POLL_MS`               | Idle delay of 100–60000 ms, default 1000.                                                                                      |
-| `CONVERT_WORKER_CONCURRENCY`           | 1–32, default 4.                                                                                                               |
-| `CONVERT_TRUSTED_PROXY_HOPS`           | Trusted reverse-proxy hops, integer 0–10, default 0. The rate limiter keys on the rightmost-untrusted `X-Forwarded-For` entry. |
-| `CONVERT_RUN_MIGRATIONS`               | `true` or `false` (default).                                                                                                   |
+| Variable                               | Value                                                                                                                                                                                                                           |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                         | PostgreSQL connection URL. Use a role subject to row-level security.                                                                                                                                                            |
+| `CONVERT_SUBJECT_HASH_KEY`             | Stable random key of at least 16 bytes. Changing it changes bucketing and hashes.                                                                                                                                               |
+| `CONVERT_PROVIDER_SECRET`              | Independent signing secret of at least 16 bytes, shared across tenants (`shared`), or the master for `derived` mode.                                                                                                            |
+| `CONVERT_PROVIDER_KEY_MODE`            | `shared`, `per_tenant` or `derived`. See below.                                                                                                                                                                                 |
+| `CONVERT_TENANT_PROVIDER_SECRETS_JSON` | JSON object of tenant UUID to signing secret (at least 16 bytes each). Required for `per_tenant`.                                                                                                                               |
+| `CONVERT_POST_PURCHASE_SIGNING_KEY`    | Dedicated key for post-purchase offers. Without it `/v1/post-purchase/*` returns 503 `post_purchase_not_configured`.                                                                                                            |
+| `HOST`, `PORT`                         | Default `127.0.0.1` (`0.0.0.0` in Docker) and `4420`. Port range 0–65535, with 0 for ephemeral binding.                                                                                                                         |
+| `PG_POOL_MAX`                          | 1–100, default 10 per process. Budget connections across replicas and allow headroom for lease renewals.                                                                                                                        |
+| `CONVERT_RENDER_TIMEOUT_MS`            | Optional render budget of 1–800 ms.                                                                                                                                                                                             |
+| `CONVERT_WORKER_POLL_MS`               | Idle delay of 100–60000 ms, default 1000.                                                                                                                                                                                       |
+| `CONVERT_WORKER_CONCURRENCY`           | 1–32, default 4.                                                                                                                                                                                                                |
+| `CONVERT_TRUSTED_PROXY_HOPS`           | Trusted reverse-proxy hops, integer 0 to 10, default 0. The rate limiter keys on the address the first trusted proxy recorded in `X-Forwarded-For`, and falls back to the socket address when the header is short or malformed. |
+| `CONVERT_RUN_MIGRATIONS`               | `true` or `false` (default).                                                                                                                                                                                                    |
 
 ### Provider signing keys
 
@@ -33,7 +33,16 @@ Inject settings at runtime through your secret manager. Both processes validate 
 - **`per_tenant`**. Each request is verified with the secret mapped to its `X-Archway-Tenant-Id`. A tenant missing from the map, or signing with another tenant's key, gets 401.
 - **`derived`**. A tenant's key is `HMAC-SHA256(CONVERT_PROVIDER_SECRET, "archway-convert-provider-v1:" + tenantId)` as 64 hex characters, so only the master is stored. Entries in `CONVERT_TENANT_PROVIDER_SECRETS_JSON` override the derived key for that tenant. Give each tenant its derived key and keep the master private.
 
-Signed requests are also replay-protected: an identical timestamp and signature inside the tolerance window returns 401 `replayed_request`. The guard is per process, so a client must sign each retry afresh.
+#### Signature versions
+
+The API accepts two signature versions in `X-Archway-Signature`:
+
+- **`v1=<hex>`**. `HMAC-SHA256(secret, timestamp + "." + body)`, or of the body alone when the request has no timestamp. It binds the body and timestamp only.
+- **`v2=<hex>`**. `HMAC-SHA256(secret, input)`, where `input` joins these lines with `\n`: `request`, the HTTP method in upper case, the request path, the tenant scope, the timestamp, then the raw body. The tenant scope is the lower-cased `X-Archway-Tenant-Id` header, or the body's `tenantId` when the header is absent. Commerce routes use the organization id. `v2` requires `X-Archway-Timestamp`.
+
+Prefer `v2`: a `v2` signature is valid only for the route, method and tenant it was made for. The API signs each response in the version the request used. A `v2` response signature uses the same input with `response` as the first line. `signPayloadV2` and `verifySignatureV2` implement both directions.
+
+Signed requests are also replay-protected. The replay key is the tenant, timestamp and signature, so a signature replayed inside the tolerance window returns 401 `replayed_request` on any route. The guard is per process, so a client must sign each retry afresh. It holds at most 4,096 live entries per tenant and 50,000 in total, and it never evicts a live entry. When a window is full the API returns 503 `replay_guard_saturated` with `Retry-After: 5`.
 
 ### Production hardening
 

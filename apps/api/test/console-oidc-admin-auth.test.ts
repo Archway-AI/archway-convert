@@ -177,13 +177,19 @@ describe("flag and configuration validation", () => {
     expect(validateConsoleOidcConfig(env()).ok).toBe(true);
   });
 
-  it("allows loopback HTTP only under NODE_ENV=test or the explicit dev flag", () => {
+  it("allows loopback HTTP only under NODE_ENV=test or the explicit dev flag outside production", () => {
     expect(validateConsoleOidcConfig(env({ NODE_ENV: "production" })).ok).toBe(false);
     expect(
       validateConsoleOidcConfig(
         env({ NODE_ENV: "production", CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "true" }),
+      ),
+    ).toEqual({ ok: false, error: "console_oidc_unconfigured" });
+    expect(
+      validateConsoleOidcConfig(
+        env({ NODE_ENV: "development", CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "true" }),
       ).ok,
     ).toBe(true);
+    expect(validateConsoleOidcConfig(env({ NODE_ENV: "development" })).ok).toBe(false);
   });
 });
 

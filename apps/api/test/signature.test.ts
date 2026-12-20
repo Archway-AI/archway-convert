@@ -32,7 +32,7 @@ describe("CHECKOUTBLOCKS1 request signatures", () => {
         requireTimestamp: false,
         now: NOW,
       }),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, version: "v1" });
   });
 
   it("accepts a valid signature under a fresh timestamp", () => {
@@ -45,7 +45,7 @@ describe("CHECKOUTBLOCKS1 request signatures", () => {
         timestamp: ts,
         now: NOW,
       }),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, version: "v1" });
   });
 
   it("fails closed on missing, malformed, wrong, tampered, stale, or required-but-absent input", () => {

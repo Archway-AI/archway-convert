@@ -226,7 +226,7 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
       return c.json({ error: "forbidden" }, 403, NO_STORE);
     }
 
-    c.set("storefront", { tenantId, promoCart: session?.promoCart });
+    c.set("storefront", { tenantId, promoCart: session?.promoCart, subject: session?.subject });
     return next();
   };
 
@@ -304,14 +304,15 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
   });
 
   app.post("/", authenticate, async (c) => {
-    const { tenantId } = c.get("storefront");
+    const { tenantId, subject } = c.get("storefront");
     const limited = deps.checkTenantRateLimit?.(c, "/v1/promos", tenantId);
     if (limited) return limited;
     const text = await c.req.text();
     const raw = text.trim() === "" ? { ok: true as const, value: {} } : parseJsonBody(text);
     const parsed = PromosRequestSchema.safeParse(raw.ok ? raw.value : null);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400, NO_STORE);
-    const { subjectToken, kind } = parsed.data;
+    const subjectToken = subject ?? parsed.data.subjectToken;
+    const { kind } = parsed.data;
 
     const snapshot = await loadActiveWorkspace(
       deps.pool,

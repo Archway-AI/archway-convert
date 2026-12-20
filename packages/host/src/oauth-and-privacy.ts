@@ -103,6 +103,7 @@ export const SHOP_REDACT_TABLES = [
   "copurchase_variant_counts",
   "tenant_order_counters",
   "post_purchase_changeset_ledger",
+  "post_purchase_funnel_state",
   "promo_placements",
   "blocks",
   "rulesets",
@@ -272,6 +273,8 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
 export interface ConvertOAuthHandler {
   start(request: Request): Promise<Response>;
   callback(request: Request): Promise<Response>;
+  /** The tenant a successful `callback` response installed, so callers can invalidate only that tenant's caches. */
+  installedTenantId?(response: Response): string | undefined;
 }
 
 export interface ConvertOAuthHandlerDeps {
@@ -434,7 +437,9 @@ function installCustody(
 
 /** Wraps host-kit's OAuth begin and complete. It fails closed: any refusal is a status with an error code and no detail. */
 export function createConvertOAuthHandler(deps: ConvertOAuthHandlerDeps): ConvertOAuthHandler {
+  const installedTenants = new WeakMap<Response, string>();
   return {
+    installedTenantId: (response) => installedTenants.get(response),
     async start(request) {
       const sessionId = await deps.sessionId(request);
       if (sessionId === undefined) return failure(401, "missing_session");
@@ -471,7 +476,9 @@ export function createConvertOAuthHandler(deps: ConvertOAuthHandlerDeps): Conver
         target === undefined
           ? Response.json({ status: "installed", shop: grant.shop }, { status: 200 })
           : new Response(null, { status: 302, headers: { location: target } });
-      return withCookies(response, grant.setCookie);
+      const installed = withCookies(response, grant.setCookie);
+      installedTenants.set(installed, tenantId);
+      return installed;
     },
   };
 }

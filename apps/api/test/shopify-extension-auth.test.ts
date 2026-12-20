@@ -11,6 +11,7 @@ import {
   MAX_SIGNED_BODY_BYTES,
   parseShopDomainClaim,
   SHOPIFY_EXTENSION_ORIGIN,
+  ShopifySessionTokenError,
   verifyShopifyCheckoutSessionToken,
 } from "../src/index.ts";
 import {
@@ -87,8 +88,24 @@ function postPurchaseToken(
   return jwt(
     { alg: "HS256" },
     {
+      iss: "shopify",
+      sub: referenceId,
+      jti: randomUUID(),
       iat: Math.floor(nowMs / 1000),
-      input_data: { initialPurchase: { referenceId }, shop: { domain: shop } },
+      input_data: {
+        initialPurchase: {
+          referenceId,
+          totalPriceSet: { shopMoney: { amount: "15.00", currencyCode: "USD" } },
+          lineItems: [
+            {
+              product: { id: 2_000_000_001, variant: { id: 1_000_000_001 } },
+              quantity: 1,
+              totalPriceSet: { shopMoney: { amount: "15.00", currencyCode: "USD" } },
+            },
+          ],
+        },
+        shop: { domain: shop },
+      },
       ...extra,
     },
   );
@@ -262,6 +279,11 @@ describe("Shopify extension session-token auth", () => {
       ],
     ];
     for (const [index, [path, body]] of cases.entries()) {
+      const orderId = `gid://shopify/Order/${9100 + index}`;
+      h.hostPort.setOrderSummary(orderId, {
+        status: "found",
+        order: { orderId, createdAtMs: clock, customerId: "gid://shopify/Customer/1" },
+      });
       const viaBearer = await bearer(path, body(String(9100 + index)), sessionToken(clock));
       const viaHmac = await h.signedPost(path, body(String(9200 + index)));
       expect([path, viaBearer.status]).toEqual([path, viaHmac.status]);
@@ -522,6 +544,75 @@ describe("Shopify extension session-token auth", () => {
     expect(hmac.headers.get("x-archway-signature")).toMatch(/^v1=/);
   });
 
+  it("evaluates a bearer offer on the purchase Shopify signed, not the body cart or start time", async () => {
+    const offer = (referenceId: string, token: string, context: unknown, extra = {}) =>
+      bearer(
+        "/v1/post-purchase/offer",
+        { tenantId: tenantA, referenceId, funnelKey: "recommend", context, ...extra },
+        token,
+      ).then(async (res) => {
+        expect(res.status).toBe(200);
+        return (await res.json()) as { decision: string; timerSeconds?: number };
+      });
+    const smallPurchase = (referenceId: string) =>
+      postPurchaseToken(clock, referenceId, SHOP_A, {
+        input_data: {
+          shop: { domain: SHOP_A },
+          initialPurchase: {
+            referenceId,
+            totalPriceSet: { shopMoney: { amount: "1.00", currencyCode: "USD" } },
+            lineItems: [
+              {
+                product: { id: 2_000_000_001, variant: { id: 1_000_000_001 } },
+                quantity: 1,
+                totalPriceSet: { shopMoney: { amount: "1.00", currencyCode: "USD" } },
+              },
+            ],
+          },
+        },
+      });
+    const inflated = {
+      cart: {
+        currencyCode: "USD",
+        subtotalCents: 900_000,
+        lines: [{ ...lines[0], unitPriceCents: 900_000, inventoryQuantity: 0, tags: ["vip"] }],
+      },
+    };
+    const small = randomUUID();
+    expect(await offer(small, smallPurchase(small), inflated)).toEqual({
+      decision: "complete",
+      redirectTo: "/orders/thanks",
+    });
+
+    // A token that signs no purchase lines declines; the caller's body cart is never trusted in their place.
+    const unsigned = randomUUID();
+    const noLines = postPurchaseToken(clock, unsigned, SHOP_A, {
+      input_data: {
+        shop: { domain: SHOP_A },
+        initialPurchase: {
+          referenceId: unsigned,
+          totalPriceSet: { shopMoney: { amount: "9000.00", currencyCode: "USD" } },
+        },
+      },
+    });
+    expect(await offer(unsigned, noLines, inflated)).toEqual({
+      decision: "complete",
+      redirectTo: "/orders/thanks",
+    });
+
+    const control = randomUUID();
+    expect(await offer(control, postPurchaseToken(clock, control), inflated)).toMatchObject({
+      decision: "show",
+    });
+
+    const fresh = randomUUID();
+    expect(
+      await offer(fresh, postPurchaseToken(clock, fresh), ppContext, {
+        stepStartedAt: clock - 59_000,
+      }),
+    ).toMatchObject({ decision: "show", timerSeconds: 60 });
+  });
+
   it.each([
     ["another shop", (ref: string) => postPurchaseToken(clock, ref, SHOP_B)],
     ["another purchase", () => postPurchaseToken(clock, randomUUID())],
@@ -558,15 +649,26 @@ describe("Shopify extension session-token auth", () => {
     await expectRefused(res, 401, "invalid_session_token");
   });
 
-  it("accepts a post-purchase iss that is the API key or the shop URL", async () => {
-    for (const iss of [API_KEY, `https://${SHOP_A}`]) {
+  it("refuses a post-purchase token without Shopify's iss, sub or jti even with a body tenant", async () => {
+    const cases: [string, (ref: string) => Record<string, unknown>][] = [
+      ["iss as the API key", () => ({ iss: API_KEY })],
+      ["iss as the shop URL", () => ({ iss: `https://${SHOP_A}` })],
+      ["no iss", () => ({ iss: undefined })],
+      ["no sub", () => ({ sub: undefined })],
+      ["a sub for another purchase", () => ({ sub: randomUUID() })],
+      ["no jti", () => ({ jti: undefined })],
+      ["an empty jti", () => ({ jti: "" })],
+      ["a changeset claim", () => ({ changes: [] })],
+    ];
+    for (const [label, extra] of cases) {
       const referenceId = randomUUID();
       const res = await bearer(
         "/v1/post-purchase/offer",
         { tenantId: tenantA, referenceId, funnelKey: "recommend", context: ppContext },
-        postPurchaseToken(clock, referenceId, SHOP_A, { iss }),
+        postPurchaseToken(clock, referenceId, SHOP_A, extra(referenceId)),
       );
-      expect(res.status).toBe(200);
+      expect(res.status, label).toBe(401);
+      expect(await res.json(), label).toEqual({ error: "invalid_session_token" });
     }
   });
 
@@ -1249,14 +1351,27 @@ describe("verifyShopifyCheckoutSessionToken", () => {
   const appSecret = new Secret(APP_SECRET);
   const now = Date.now();
 
-  it("returns only the shop, audience and token id", () => {
+  it("returns the shop, audience, token id and the customer sub when Shopify sent one", () => {
     const claims = sessionClaims(now, { dest: `https://${SHOP_A}` });
-    const verified = verifyShopifyCheckoutSessionToken(jwt({ alg: "HS256" }, claims), {
-      apiKey: API_KEY,
-      appSecret,
-      nowMs: now,
+    const verify = (token: string) =>
+      verifyShopifyCheckoutSessionToken(token, { apiKey: API_KEY, appSecret, nowMs: now });
+    expect(verify(jwt({ alg: "HS256" }, claims))).toEqual({
+      shopDomain: SHOP_A,
+      aud: API_KEY,
+      jti: claims.jti,
+      sub: "gid://shopify/Customer/1",
     });
-    expect(verified).toEqual({ shopDomain: SHOP_A, aud: API_KEY, jti: claims.jti });
+    const guest = sessionClaims(now, { sub: undefined });
+    expect(verify(jwt({ alg: "HS256" }, guest))).toEqual({
+      shopDomain: SHOP_A,
+      aud: API_KEY,
+      jti: guest.jti,
+    });
+    for (const sub of [42, "", "a\u0000b", "x".repeat(129)]) {
+      expect(() => verify(jwt({ alg: "HS256" }, sessionClaims(now, { sub })))).toThrow(
+        ShopifySessionTokenError,
+      );
+    }
   });
 
   it("accepts the documented claim set without iss and binds dest only", () => {

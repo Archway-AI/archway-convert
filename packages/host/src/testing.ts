@@ -8,6 +8,7 @@ import {
   type HostFailureReason,
   type MetafieldWriteOutcome,
   type OrderMetafieldWrite,
+  type OrderSummaryResult,
   type OrderOwnership,
 } from "./host-port.ts";
 
@@ -24,6 +25,13 @@ export interface CollectionCall {
 
 export interface ProductCall {
   readonly productIds: readonly string[];
+  readonly signal: AbortSignal | undefined;
+}
+
+export interface OrderLookup {
+  readonly kind: "ownership" | "summary";
+  readonly tenantId: string;
+  readonly orderId: string;
   readonly signal: AbortSignal | undefined;
 }
 
@@ -47,6 +55,13 @@ export interface InMemoryHostPort extends ConvertHostPort {
   delayCatalog(ms: number): void;
   /** Every later ownership re-read answers `outcome`; `undefined` restores the per-order default. */
   setOrderOwnership(outcome: OrderOwnership | undefined): void;
+  /**
+   * Later `getOrderSummary` reads of `orderId` answer `result`; `undefined` restores the default, which follows the
+   * ownership outcome and reports an order created now with no customer or subtotal.
+   */
+  setOrderSummary(orderId: string, result: OrderSummaryResult | undefined): void;
+  /** Every `confirmOrderOwnership` and `getOrderSummary` call, in order. */
+  readonly orderLookups: readonly OrderLookup[];
   /** Every later analytics emit rejects; `false` restores delivery. */
   failAnalytics(fail: boolean): void;
 }
@@ -56,6 +71,12 @@ export interface InMemoryHostPortOptions {
   /** Orders the fake host does not know (`not_found`); every other order is confirmed. */
   readonly foreignOrderIds?: readonly string[] | undefined;
 }
+
+const lookup = (input: {
+  readonly tenantId: string;
+  readonly orderId: string;
+  readonly signal?: AbortSignal | undefined;
+}) => ({ tenantId: input.tenantId, orderId: input.orderId, signal: input.signal });
 
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -89,6 +110,8 @@ export function createInMemoryHostPort(options: InMemoryHostPortOptions = {}): I
   let metafieldDelayMs = 0;
   let catalogDelayMs = 0;
   let ownership: OrderOwnership | undefined;
+  const summaries = new Map<string, OrderSummaryResult>();
+  const orderLookups: OrderLookup[] = [];
   let analyticsFails = false;
 
   return {
@@ -185,8 +208,24 @@ export function createInMemoryHostPort(options: InMemoryHostPortOptions = {}): I
       }
       events.push(event);
     },
+    orderLookups,
+    setOrderSummary(orderId, result) {
+      if (result === undefined) summaries.delete(orderId);
+      else summaries.set(orderId, result);
+    },
     async confirmOrderOwnership(input) {
+      orderLookups.push({ kind: "ownership", ...lookup(input) });
       return ownership ?? (foreign.has(input.orderId) ? "not_found" : "confirmed");
+    },
+    async getOrderSummary(input) {
+      orderLookups.push({ kind: "summary", ...lookup(input) });
+      if (input.signal?.aborted) return { status: "unavailable" };
+      const set = summaries.get(input.orderId);
+      if (set !== undefined) return set;
+      const outcome = ownership ?? (foreign.has(input.orderId) ? "not_found" : "confirmed");
+      return outcome === "confirmed"
+        ? { status: "found", order: { orderId: input.orderId, createdAtMs: Date.now() } }
+        : { status: outcome };
     },
   };
 }

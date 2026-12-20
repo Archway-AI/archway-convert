@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { type ProfileBlock } from "@archwayai/convert-config";
+import { parseDecimalMoneyToMinorUnits, type ProfileBlock } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import {
   evaluateRuleset,
@@ -8,11 +8,16 @@ import {
   type Ruleset,
 } from "@archwayai/convert-rules-engine";
 import { Hono, type Context } from "hono";
+import type pg from "pg";
 import { z } from "zod";
 import {
   OfferSchema,
+  POST_PURCHASE_DEFAULT_TIMER_SECONDS,
+  POST_PURCHASE_MAX_DEPTH,
   ShopifyTokenError,
   evaluatePostPurchaseStep,
+  type ShopifyMoney,
+  type ShopifyPostPurchaseClaims,
   signShopifyChangesetJwt,
   verifyOffer,
   verifyShopifyPostPurchaseToken,
@@ -23,6 +28,7 @@ import { MAX_EDGES_PER_SOURCE_PRODUCT } from "../cache.ts";
 import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
 import type { SignedEnv } from "../signature.ts";
+import { verifyShopifyTenantConnection } from "../shopify-session-auth.ts";
 
 const PurchaseSchema = z.strictObject({
   tenantId: TenantIdSchema,
@@ -152,10 +158,10 @@ export async function loadFunnel(
 async function trustedPostPurchaseContext(
   deps: ApiDeps,
   tenantId: string,
-  funnel: Extract<ProfileBlock, { blockType: "post_purchase_funnel" }>,
+  funnel: Funnel,
   rulesets: readonly Ruleset[],
   edges: readonly CopurchaseEdge[],
-  rawContext: z.output<typeof EvaluationContextSchema>,
+  rawContext: RawContext,
   requestedStepKey?: string,
 ): Promise<EvaluationContext> {
   const baseContext: EvaluationContext = {
@@ -182,17 +188,210 @@ async function trustedPostPurchaseContext(
   }
   const variantIds = [...candidateIds];
   if (variantIds.length === 0) return { ...baseContext, catalog: [] };
-  const resolved = await deps.hostPort.resolveCatalogVariants({ tenantId, variantIds });
+  const resolved = await deps.hostPort.resolveCatalogVariants({
+    tenantId,
+    variantIds,
+    signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
+  });
+  // Prices are only comparable in the cart's currency; a variant priced in another is dropped, never relabelled.
   return {
     ...baseContext,
-    catalog: resolved.map((v) => ({
-      productId: v.productId,
-      variantId: v.variantId,
-      priceCents: v.priceCents,
-      collectionIds: [],
-      available: v.available,
-    })),
+    catalog: resolved
+      .filter((v) => v.currencyCode === baseContext.cart.currencyCode)
+      .map((v) => ({
+        productId: v.productId,
+        variantId: v.variantId,
+        priceCents: v.priceCents,
+        collectionIds: [],
+        available: v.available,
+      })),
   };
+}
+
+const CATALOG_TIMEOUT_MS = 3_000;
+
+type Funnel = Extract<ProfileBlock, { blockType: "post_purchase_funnel" }>;
+type RawContext = z.output<typeof EvaluationContextSchema>;
+type CartLine = RawContext["cart"]["lines"][number];
+
+/** A Shopify money amount in its currency's minor units, or undefined when it is missing or unparseable. */
+function minorUnits(money: ShopifyMoney | undefined) {
+  if (!money) return undefined;
+  const cents = parseDecimalMoneyToMinorUnits(money.amount, money.currencyCode, {
+    roundHalfUp: true,
+  });
+  return cents === undefined ? undefined : { cents, currencyCode: money.currencyCode };
+}
+
+/**
+ * A Shopify bearer caller's cart is the purchase Shopify signed into its token, rebuilt exactly as the extension
+ * does (`extensions/shopify-post-purchase/src/shopify-runtime.ts`): every line priced in shop money, the subtotal the
+ * exact sum of the lines' merchandise totals (never `initialPurchase.totalPriceSet`, which includes shipping and tax).
+ * Host catalog prices are in shop currency, so presentment money is never used. Body lines contribute only the
+ * descriptive fields the token lacks, matched by variant; caller inventory signals are dropped. Undefined, so the
+ * offer declines, when the token signs no purchase lines, any line lacks shop money, the lines mix currencies, or a
+ * signed order total disagrees with the lines' shop currency. Exported for the shop-money regression tests.
+ */
+export function shopifySessionContext(
+  raw: RawContext,
+  claims: ShopifyPostPurchaseClaims,
+): RawContext | undefined {
+  const purchase = claims.initialPurchase;
+  const items = purchase?.lineItems;
+  if (purchase === undefined || items === undefined || items.length === 0) return undefined;
+  const { countryCode: _ignored, ...rest } = raw;
+  const country = purchase.destinationCountryCode !== undefined && {
+    countryCode: purchase.destinationCountryCode,
+  };
+  const bodyLines = new Map(raw.cart.lines.map((line) => [line.variantId, line]));
+  const lines: CartLine[] = [];
+  let currencyCode: string | undefined;
+  let subtotalCents = 0;
+  for (const [index, item] of items.entries()) {
+    const total = minorUnits(item.totalPriceSet?.shopMoney);
+    if (total === undefined || total.cents < 0) return undefined;
+    if (currencyCode !== undefined && total.currencyCode !== currencyCode) return undefined;
+    currencyCode = total.currencyCode;
+    subtotalCents += total.cents;
+    if (!Number.isSafeInteger(subtotalCents)) return undefined;
+    const body = bodyLines.get(item.variantId);
+    lines.push({
+      lineId: body?.lineId ?? `purchase-line-${index}`,
+      productId: item.productId,
+      variantId: item.variantId,
+      quantity: item.quantity,
+      unitPriceCents: Math.round(total.cents / item.quantity),
+      ...(body?.sku !== undefined && { sku: body.sku }),
+      ...(body?.collectionIds !== undefined && { collectionIds: body.collectionIds }),
+      ...(body?.tags !== undefined && { tags: body.tags }),
+      ...(body?.attributes !== undefined && { attributes: body.attributes }),
+    });
+  }
+  if (currencyCode === undefined) return undefined;
+  if (
+    purchase.totalPriceSet !== undefined &&
+    purchase.totalPriceSet.shopMoney?.currencyCode !== currencyCode
+  )
+    return undefined;
+  return { ...rest, cart: { currencyCode, subtotalCents, lines }, ...country };
+}
+
+/**
+ * Serializes every funnel-state and ledger transition for one purchase, including the first, before any state row
+ * exists. Taken first in the tenant transaction and released at commit.
+ */
+async function lockPurchase(client: pg.PoolClient, tenantId: string, referenceId: string) {
+  await client.query("select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2, 0))", [
+    tenantId,
+    referenceId,
+  ]);
+}
+
+interface FunnelState {
+  readonly stepKey: string;
+  readonly stepHistory: readonly string[];
+  readonly acceptedVariantIds: readonly string[];
+  readonly stepStartedAt: number;
+}
+
+interface FunnelStateRow {
+  funnel_key: string;
+  current_step_key: string;
+  step_history: string[];
+  accepted_variant_ids: string[];
+  started_ms: string;
+}
+
+const STATE_COLUMNS = `funnel_key, current_step_key, step_history, accepted_variant_ids,
+  floor(extract(epoch from step_started_at) * 1000)::bigint as started_ms`;
+const AT_MS = (param: string) =>
+  `timestamptz 'epoch' + ${param}::bigint * interval '1 millisecond'`;
+
+const toState = (row: FunnelStateRow): FunnelState => ({
+  stepKey: row.current_step_key,
+  stepHistory: row.step_history,
+  acceptedVariantIds: row.accepted_variant_ids,
+  stepStartedAt: Number(row.started_ms),
+});
+
+/**
+ * Moves the purchase's persisted funnel position to the requested step, or returns null when that move is not
+ * allowed. A purchase enters at the funnel's first step and stays on the funnel it entered. Re-requesting the
+ * current step keeps its original start, so a refresh never resets the countdown. Advancing follows the current
+ * step's accept branch only once its changeset was signed and its decline branch only while none was.
+ */
+async function advanceFunnelState(
+  deps: ApiDeps,
+  tenantId: string,
+  referenceId: string,
+  funnel: Funnel,
+  requestedStepKey: string | undefined,
+  entryStartedAt: number,
+  nowMs: number,
+): Promise<FunnelState | null> {
+  return withTenantTransaction(
+    deps.pool,
+    tenantId,
+    async (client) => {
+      await lockPurchase(client, tenantId, referenceId);
+      const select = async () =>
+        (
+          await client.query<FunnelStateRow>(
+            `select ${STATE_COLUMNS} from convert.post_purchase_funnel_state
+             where tenant_id = $1 and reference_id = $2 for update`,
+            [tenantId, referenceId],
+          )
+        ).rows[0];
+      const entry = funnel.steps[0]?.stepKey;
+      if (entry === undefined) return null;
+      let row = await select();
+      if (row === undefined) {
+        if (requestedStepKey !== undefined && requestedStepKey !== entry) return null;
+        const inserted = await client.query<FunnelStateRow>(
+          `insert into convert.post_purchase_funnel_state
+             (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+           values ($1, $2, $3, $4, ${AT_MS("$5")})
+           on conflict (tenant_id, reference_id) do nothing
+           returning ${STATE_COLUMNS}`,
+          [tenantId, referenceId, funnel.key, entry, entryStartedAt],
+        );
+        if (inserted.rows[0] !== undefined) return toState(inserted.rows[0]);
+        row = await select();
+        if (row === undefined) return null;
+      }
+      if (row.funnel_key !== funnel.key) return null;
+      if (requestedStepKey === undefined || requestedStepKey === row.current_step_key)
+        return toState(row);
+      const current = funnel.steps.find((step) => step.stepKey === row.current_step_key);
+      const history = [...row.step_history, row.current_step_key];
+      if (
+        current === undefined ||
+        !funnel.steps.some((step) => step.stepKey === requestedStepKey) ||
+        history.length + 1 > POST_PURCHASE_MAX_DEPTH
+      )
+        return null;
+      const signed = await client.query(
+        `select 1 from convert.post_purchase_changeset_ledger
+         where tenant_id = $1 and reference_id = $2 and funnel_key = $3 and step_key = $4`,
+        [tenantId, referenceId, funnel.key, current.stepKey],
+      );
+      const allowed =
+        signed.rowCount === 1
+          ? current.acceptNextStepKey === requestedStepKey
+          : current.declineNextStepKey === requestedStepKey;
+      if (!allowed) return null;
+      const updated = await client.query<FunnelStateRow>(
+        `update convert.post_purchase_funnel_state
+         set current_step_key = $3, step_history = $4::jsonb, step_started_at = ${AT_MS("$5")},
+             updated_at = now()
+         where tenant_id = $1 and reference_id = $2
+         returning ${STATE_COLUMNS}`,
+        [tenantId, referenceId, requestedStepKey, JSON.stringify(history), nowMs],
+      );
+      return toState(updated.rows[0]!);
+    },
+    { statementTimeoutMs: 1000 },
+  );
 }
 
 /**
@@ -227,7 +426,14 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     const tenant = requestTenant(c, parsed.data.tenantId);
     if ("response" in tenant) return tenant.response;
-    const request = { ...parsed.data, tenantId: tenant.tenantId };
+    const claims =
+      c.get("authKind") === "shopify_session" ? c.get("shopifyPostPurchaseClaims") : undefined;
+    const context = claims
+      ? shopifySessionContext(parsed.data.context, claims)
+      : parsed.data.context;
+    if (context === undefined)
+      return c.json({ decision: "complete", redirectTo: "/orders/thanks" });
+    const request = { ...parsed.data, tenantId: tenant.tenantId, context };
     const scope = await loadFunnel(
       deps,
       request,
@@ -236,6 +442,16 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     );
     if (!scope) return c.json({ decision: "complete", redirectTo: "/orders/thanks" });
     const nowMs = now();
+    const state = await advanceFunnelState(
+      deps,
+      scope.tenantId,
+      request.referenceId,
+      scope.funnel,
+      request.stepKey,
+      claims ? nowMs : (request.stepStartedAt ?? nowMs),
+      nowMs,
+    );
+    if (!state) return c.json({ decision: "complete", redirectTo: "/orders/thanks" });
     const trustedContext = await trustedPostPurchaseContext(
       deps,
       scope.tenantId,
@@ -243,7 +459,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
       scope.rulesets,
       scope.edges,
       request.context,
-      request.stepKey,
+      state.stepKey,
     );
     const result = evaluatePostPurchaseStep(
       {
@@ -273,7 +489,13 @@ export function postPurchaseRoutes(deps: ApiDeps) {
           }
           return resolved;
         },
-        stepStartedAt: request.stepStartedAt ?? nowMs,
+        stepKey: state.stepKey,
+        stepHistory: state.stepHistory,
+        // A bearer caller's accepted variants are only the ones its signed changesets recorded.
+        acceptedVariantIds: claims
+          ? state.acceptedVariantIds
+          : [...new Set([...state.acceptedVariantIds, ...(request.acceptedVariantIds ?? [])])],
+        stepStartedAt: state.stepStartedAt,
       },
       nowMs,
     );
@@ -330,9 +552,13 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     const scope = await loadFunnel(deps, { ...parsed.data, tenantId }, false);
     const nowMs = now();
     if (!scope || !verifyOffer(scope, offer, nowMs)) return c.json({ error: "invalid_offer" }, 403);
+    let claims: ShopifyPostPurchaseClaims;
     try {
-      verifyShopifyPostPurchaseToken(shopifyToken, appSecret, {
+      claims = verifyShopifyPostPurchaseToken(shopifyToken, appSecret, {
         expectedReferenceId: referenceId,
+        requireShopifyIssuer: true,
+        requireSubject: true,
+        requireJti: true,
         nowMs,
       });
     } catch (error) {
@@ -341,23 +567,62 @@ export function postPurchaseRoutes(deps: ApiDeps) {
       }
       throw error;
     }
+    // The bearer middleware already bound the token's shop to this tenant; an HMAC caller's body token is bound here.
+    if (
+      c.get("authKind") !== "shopify_session" &&
+      (claims.shopDomain === undefined ||
+        !(await verifyShopifyTenantConnection(deps.pool, tenantId, claims.shopDomain)))
+    ) {
+      return c.json({ error: "invalid_shopify_token" }, 401);
+    }
+    const step = scope.funnel.steps.find((candidate) => candidate.stepKey === offer.stepKey)!;
     let signed: ReturnType<typeof signShopifyChangesetJwt>;
     try {
-      const title = scope.funnel.steps.find((step) => step.stepKey === offer.stepKey)!.heading;
-      signed = signShopifyChangesetJwt({ apiKey, appSecret, referenceId, offer, title, nowMs });
+      signed = signShopifyChangesetJwt({
+        apiKey,
+        appSecret,
+        referenceId,
+        offer,
+        title: step.heading,
+        nowMs,
+      });
     } catch (error) {
       if (error instanceof ShopifyTokenError) return c.json({ error: "invalid_offer" }, 400);
       throw error;
     }
-    // One signed changeset per (reference, funnel, step): a replayed offer cannot mint a second add_variant.
-    // The share lock on the active tenant row serializes against shop/redact, which flips status first, so a
-    // concurrent uninstall can never gain a ledger row after the redaction commits.
+    // One signed changeset per (reference, funnel, step), at most POST_PURCHASE_MAX_DEPTH per reference, and only for
+    // the purchase's active step while its countdown runs. The share lock on the active tenant row serializes against
+    // shop/redact, which flips status first, so a concurrent uninstall never gains a ledger row after the redaction.
     const claimed = await withTenantTransaction(deps.pool, tenantId, async (client) => {
+      await lockPurchase(client, tenantId, referenceId);
       const active = await client.query(
         "select 1 from convert.tenants where tenant_id = $1 and status = 'active' for share",
         [tenantId],
       );
       if (active.rowCount !== 1) return "tenant_inactive" as const;
+      const state = (
+        await client.query<FunnelStateRow>(
+          `select ${STATE_COLUMNS} from convert.post_purchase_funnel_state
+           where tenant_id = $1 and reference_id = $2 for update`,
+          [tenantId, referenceId],
+        )
+      ).rows[0];
+      if (state !== undefined) {
+        if (state.funnel_key !== scope.funnel.key || state.current_step_key !== offer.stepKey)
+          return "step_not_active" as const;
+        const timerMs = (step.timerSeconds ?? POST_PURCHASE_DEFAULT_TIMER_SECONDS) * 1000;
+        if (nowMs >= Number(state.started_ms) + timerMs) return "offer_expired" as const;
+      }
+      const ledger = await client.query<{ funnel_key: string; step_key: string }>(
+        `select funnel_key, step_key from convert.post_purchase_changeset_ledger
+         where tenant_id = $1 and reference_id = $2`,
+        [tenantId, referenceId],
+      );
+      if (
+        ledger.rows.some((r) => r.funnel_key === scope.funnel.key && r.step_key === offer.stepKey)
+      )
+        return "already_signed" as const;
+      if (ledger.rows.length >= POST_PURCHASE_MAX_DEPTH) return "max_depth_reached" as const;
       const inserted = await client.query(
         `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
          values ($1, $2, $3, $4)
@@ -365,9 +630,22 @@ export function postPurchaseRoutes(deps: ApiDeps) {
          returning 1`,
         [tenantId, referenceId, scope.funnel.key, offer.stepKey],
       );
-      return inserted.rowCount === 1 ? ("claimed" as const) : ("already_signed" as const);
+      if (inserted.rowCount !== 1) return "already_signed" as const;
+      if (state !== undefined) {
+        await client.query(
+          `update convert.post_purchase_funnel_state
+           set accepted_variant_ids = accepted_variant_ids || jsonb_build_array($3::text),
+               signed_steps = signed_steps + 1, updated_at = now()
+           where tenant_id = $1 and reference_id = $2`,
+          [tenantId, referenceId, offer.variantId],
+        );
+      }
+      return "claimed" as const;
     });
     if (claimed === "tenant_inactive") return c.json({ error: "tenant_inactive" }, 403);
+    if (claimed === "offer_expired") return c.json({ error: "offer_expired" }, 403);
+    if (claimed === "step_not_active") return c.json({ error: "step_not_active" }, 409);
+    if (claimed === "max_depth_reached") return c.json({ error: "max_depth_reached" }, 409);
     if (claimed === "already_signed") return c.json({ error: "changeset_already_signed" }, 409);
     return c.json(signed);
   });

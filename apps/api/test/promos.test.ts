@@ -55,6 +55,10 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
       resolveStorefrontSession: (req) => {
         const auth = req.headers.get("authorization");
         if (auth === "Bearer unavailable") throw new Error("storefront unavailable");
+        if (auth?.startsWith("Bearer subject:")) {
+          const [tenantId, subject] = auth.slice("Bearer subject:".length).split("/");
+          return { tenantId: tenantId!, subject: subject! };
+        }
         if (!auth?.startsWith("Bearer storefront:")) return null;
         return { tenantId: auth.slice("Bearer storefront:".length), promoCart: carts.get(auth) };
       },
@@ -294,6 +298,26 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
     // Missing subjectToken suppresses running experiment-gated promos (never bypasses holdout).
     const anonymousPromos = await sdkClient.fetchPromos();
     expect(anonymousPromos.map((p) => p.config.key)).toEqual(["bar_free_ship"]);
+
+    // A verified session subject outranks the subject the body names.
+    const bySubject = (subject: string, body: Record<string, unknown>) =>
+      fetch(`${origin}/v1/promos`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer subject:${tenantA}/${subject}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }).then(
+        async (res) => ((await res.json()) as { promos: { config: { key: string } }[] }).promos,
+      );
+    expect(
+      (await bySubject(holdoutToken, { subjectToken: treatmentToken })).map((p) => p.config.key),
+    ).toEqual(["bar_free_ship"]);
+    expect((await bySubject(treatmentToken, {})).map((p) => p.config.key)).toEqual([
+      "bar_free_ship",
+      "overlay_welcome",
+    ]);
 
     // Kind filter returns only matching kind.
     const overlaysOnly = await sdkClient.fetchPromos({

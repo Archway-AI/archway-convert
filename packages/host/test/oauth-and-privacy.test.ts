@@ -161,6 +161,7 @@ function harness(
       const grant = grants.get(world.shop(index));
       const tenantId = grant && tenantIds.get(tenantKeyToString(grant.tenant));
       if (!grant || !tenantId) throw new Error("install did not register a tenant");
+      expect(oauth.installedTenantId?.(done)).toBe(tenantId);
       if (withProfile) {
         const profile = loadPilotProfile();
         profile.host = {
@@ -388,8 +389,20 @@ describe("Convert host-kit webhook bridge", () => {
       ] as const) {
         expect((await deliver(h, shop, "orders/create", ORDER(id))).outcome).toBe("processed");
       }
+      for (const tenantId of [a.tenantId, b.tenantId]) {
+        await withTenantTransaction(db.pool, tenantId, (client) =>
+          client.query(
+            `insert into convert.post_purchase_funnel_state
+               (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+             values ($1, 'ref-redact', 'recommend', 'upsell', now())`,
+            [tenantId],
+          ),
+        );
+      }
       const bBefore = await counts(db, b.tenantId);
       const aBefore = await counts(db, a.tenantId);
+      expect(aBefore["post_purchase_funnel_state"]).toBe(1);
+      expect(bBefore["post_purchase_funnel_state"]).toBe(1);
       expect(aBefore["copurchase_edges"]).toBeGreaterThan(0);
       expect(bBefore["copurchase_edges"]).toBeGreaterThan(0);
       expect(aBefore["tenant_order_counters"]).toBe(1);
@@ -846,6 +859,7 @@ describe("Convert OAuth handler", () => {
     tampered.searchParams.set("hmac", "0".repeat(64));
     const refused = await oauth.callback(browser.request(tampered.toString()));
     expect(refused.status).toBe(400);
+    expect(oauth.installedTenantId?.(refused)).toBeUndefined();
     expect(tenantIds.size).toBe(0);
   });
 });

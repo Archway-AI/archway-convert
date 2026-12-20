@@ -1,19 +1,28 @@
 import type { ConvertHostPort, Secret } from "@archwayai/convert-host";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { every } from "hono/combine";
 import { routePath } from "hono/route";
 import type pg from "pg";
 import { MAX_CONFIG_BODY_BYTES } from "@archwayai/convert-config";
-import { adminSession, requireAdminScope, type AdminSessionResolver } from "./admin-auth.ts";
+import {
+  adminSession,
+  requireAdminScope,
+  type AdminEnv,
+  type AdminSessionResolver,
+} from "./admin-auth.ts";
 import { createHumanApprovalVerifier } from "./approval.ts";
 import { createActiveTenantCache, withSnapshotCache } from "./cache.ts";
 import type { Context, MiddlewareHandler } from "hono";
 import {
   clientRateLimitKey,
+  DEFAULT_ROUTE_RATE_LIMITS,
   MAX_TRUSTED_PROXY_HOPS,
   createRateLimitMiddleware,
   PRE_AUTH_BURST_MULTIPLIER,
+  principalRateLimitKey,
   verifiedTenantRateLimitKey,
+  type RouteRateLimits,
   STOREFRONT_LEADS_LIMIT,
   STOREFRONT_OFFERS_LIMIT,
   STOREFRONT_PROMOS_LIMIT,
@@ -59,10 +68,13 @@ import {
   type CommerceTenantResolver,
   type ProviderSecretResolver,
   type ProviderSecrets,
+  type ReplayGuardOptions,
 } from "./signature.ts";
 
 export interface StorefrontSession {
   readonly tenantId: string;
+  /** The verified token `sub`; storefront routes prefer it over any subject the request body names. */
+  readonly subject?: string | undefined;
   /** Set only for authenticated, consented cart impressions from the storefront host. */
   readonly promoCart?:
     | {
@@ -109,6 +121,8 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   readonly resolveProviderSecret?: ProviderSecretResolver | undefined;
   /** Reject a replayed signed request inside the timestamp window. Defaults to on; tests that resend bytes opt out. */
   readonly dedupeReplays?: boolean | undefined;
+  /** Replay window caps (defaults: 50,000 live signatures, 4,096 per tenant). A full window answers 503. */
+  readonly replayGuardLimits?: ReplayGuardOptions | undefined;
   /** Optional Commerce CHECKOUTBLOCKS1B resolver mapping `X-Archway-Client-Id` / `X-Archway-Org-Id` to tenant + secret. */
   readonly resolveCommerceTenant?: CommerceTenantResolver | undefined;
   /** Optional inbound host webhook receivers/resolvers for `POST /v1/webhooks/commerce` and `/v1/webhooks/shopify`. */
@@ -142,11 +156,20 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
         readonly promos?: TokenBucketConfig | undefined;
         readonly leads?: TokenBucketConfig | undefined;
         readonly surveys?: TokenBucketConfig | undefined;
+        /** Buckets for every other route group; unset groups keep `DEFAULT_ROUTE_RATE_LIMITS`. */
+        readonly routes?: RouteRateLimits | undefined;
       }
     | undefined;
+  /**
+   * How long a `/ready` answer is reused: healthy for 1,500 ms and unhealthy for 500 ms by default. A number sets both;
+   * `0` probes on every request (concurrent probes still share one database round-trip).
+   */
+  readonly readyCacheTtlMs?: number | undefined;
 }
 
 const READY_TIMEOUT_MS = 2_000;
+const READY_HEALTHY_TTL_MS = 1_500;
+const READY_UNHEALTHY_TTL_MS = 500;
 const READY_STATEMENT_TIMEOUT_MS = 1_000;
 /** A 250-line cart is well under this; anything larger is refused before it is buffered or verified. */
 export const MAX_SIGNED_BODY_BYTES = 256 * 1024;
@@ -154,6 +177,10 @@ export { MAX_CONFIG_BODY_BYTES };
 export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 
 const NO_STORE_CACHE_CONTROL = "private, no-store";
+const API_SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+} as const;
 const PROBE_HEADERS = {
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
@@ -184,7 +211,7 @@ function storefrontNoStore(path: string): Record<string, string> | undefined {
 /** Marks every response private, including those an inner auth or size middleware returns early. */
 const noStore: MiddlewareHandler = async (c, next) => {
   await next();
-  c.res.headers.set("cache-control", NO_STORE_CACHE_CONTROL);
+  setResponseHeaders(c, { "cache-control": NO_STORE_CACHE_CONTROL });
 };
 
 function providerSecrets(deps: ApiDeps): ProviderSecrets {
@@ -200,8 +227,13 @@ function providerSecrets(deps: ApiDeps): ProviderSecrets {
   return { kind: "shared", secret: deps.providerSecret };
 }
 
-async function probe(pool: pg.Pool): Promise<boolean> {
+/** True once the database answered; false when it failed or `connect` returned only after `deadline`. */
+async function probe(pool: pg.Pool, deadline: number): Promise<boolean> {
   const client = await pool.connect();
+  if (Date.now() >= deadline) {
+    client.release();
+    return false;
+  }
   let broken = false;
   try {
     await client.query("begin read only");
@@ -219,20 +251,62 @@ async function probe(pool: pg.Pool): Promise<boolean> {
   }
 }
 
-async function databaseReady(pool: pg.Pool): Promise<boolean> {
+/** `promise`'s value, or `"timeout"` once `ms` elapse first. */
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | "timeout"> {
   let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<false>((resolve) => {
-    timer = setTimeout(() => resolve(false), READY_TIMEOUT_MS);
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ms);
   });
-  const ready = await Promise.race([
-    probe(pool).then(
-      () => true,
-      () => false,
-    ),
-    timeout,
-  ]);
-  clearTimeout(timer);
-  return ready;
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * One database probe at a time per app, its answer reused briefly so a probe flood costs one round-trip. The probe is
+ * tracked until it settles, independently of each request's response deadline: a request that arrives while an
+ * earlier probe is still connecting waits on that probe instead of checking out a second connection.
+ */
+function coalescedReadiness(pool: pg.Pool, ttlMs: number | undefined): () => Promise<boolean> {
+  const healthyMs = ttlMs ?? READY_HEALTHY_TTL_MS;
+  const unhealthyMs = ttlMs ?? READY_UNHEALTHY_TTL_MS;
+  let cached: { readonly ready: boolean; readonly until: number } | undefined;
+  let inFlightDbProbe: Promise<boolean> | undefined;
+  const remember = (ready: boolean) => {
+    cached = { ready, until: Date.now() + (ready ? healthyMs : unhealthyMs) };
+  };
+  return async () => {
+    if (cached !== undefined && cached.until > Date.now()) return cached.ready;
+    let current = inFlightDbProbe;
+    if (current === undefined) {
+      const started = probe(pool, Date.now() + READY_TIMEOUT_MS).catch(() => false);
+      inFlightDbProbe = current = started;
+      void started.then(remember).finally(() => {
+        if (inFlightDbProbe === started) inFlightDbProbe = undefined;
+      });
+    }
+    const ready = await within(current, READY_TIMEOUT_MS);
+    if (ready !== "timeout") return ready;
+    if (inFlightDbProbe === current) remember(false);
+    return false;
+  };
+}
+
+/** Sets response headers, rebuilding a response whose headers are immutable (such as `Response.redirect`). */
+function setResponseHeaders(c: Context, headers: Readonly<Record<string, string>>): void {
+  try {
+    for (const [name, value] of Object.entries(headers)) c.res.headers.set(name, value);
+  } catch {
+    const copy = new Headers(c.res.headers);
+    for (const [name, value] of Object.entries(headers)) copy.set(name, value);
+    c.res = new Response(c.res.body, {
+      status: c.res.status,
+      statusText: c.res.statusText,
+      headers: copy,
+    });
+  }
 }
 
 export function createApp(deps: ApiDeps): Hono {
@@ -278,6 +352,10 @@ export function createApp(deps: ApiDeps): Hono {
       deps.onTelemetryLog ? { onLog: deps.onTelemetryLog } : {},
     ),
   );
+  app.use("*", async (c, next) => {
+    await next();
+    setResponseHeaders(c, API_SECURITY_HEADERS);
+  });
   const shopify =
     deps.shopifyApiKey && deps.shopifyAppSecret
       ? { apiKey: deps.shopifyApiKey, appSecret: deps.shopifyAppSecret }
@@ -298,16 +376,14 @@ export function createApp(deps: ApiDeps): Hono {
     app.use(path, noStore);
   }
   for (const path of ["/v1/offers/*", "/v1/promos/*"]) {
-    app.use(path, async (c, next) => {
-      c.header("cache-control", NO_STORE_CACHE_CONTROL);
-      await next();
-    });
+    app.use(path, noStore);
   }
   const limit = bodyLimit({
     maxSize: MAX_SIGNED_BODY_BYTES,
     onError: (c) => c.json({ error: "payload_too_large" }, 413, storefrontNoStore(c.req.path)),
   });
-  const replayGuard = deps.dedupeReplays === false ? undefined : createReplayGuard();
+  const replayGuard =
+    deps.dedupeReplays === false ? undefined : createReplayGuard(deps.replayGuardLimits);
   const signed = signedRequests({
     secrets: providerSecrets(deps),
     requireTimestamp: deps.requireTimestamp,
@@ -341,24 +417,9 @@ export function createApp(deps: ApiDeps): Hono {
     now: deps.now,
   });
 
-  app.get("/health", (c) => c.json({ status: "ok" }, 200, PROBE_HEADERS));
-  app.get("/ready", async (c) =>
-    (await databaseReady(deps.pool))
-      ? c.json({ status: "ready" }, 200, PROBE_HEADERS)
-      : c.json({ status: "unavailable" }, 503, PROBE_HEADERS),
-  );
-
-  // Process-wide counters span every tenant, so only a platform operator may read them.
-  app.get("/v1/metrics", adminSession(deps.resolveAdminSession), (c) =>
-    c.var.admin.allowedTenantIds !== "all"
-      ? c.json({ error: "forbidden" }, 403, { "cache-control": "private, no-store" })
-      : c.text(telemetry.toPrometheusText(), 200, {
-          "content-type": "text/plain; version=0.0.4; charset=utf-8",
-          "cache-control": "private, no-store",
-        }),
-  );
-
   let checkTenantRateLimit: TenantRateLimitCheck | undefined;
+  const preAuthLimits = new Map<keyof RouteRateLimits, MiddlewareHandler>();
+  const principalLimits = new Map<keyof RouteRateLimits, MiddlewareHandler<AdminEnv>>();
   if (deps.rateLimits !== false) {
     const hops = deps.rateLimits?.trustedProxyHops;
     if (
@@ -412,19 +473,98 @@ export function createApp(deps: ApiDeps): Hono {
       c.header("Cache-Control", "private, no-store");
       return c.json({ error: "rate_limited" }, 429);
     };
+    const configured = deps.rateLimits?.routes ?? {};
+    const configFor = (group: keyof RouteRateLimits): TokenBucketConfig =>
+      configured[group] ?? DEFAULT_ROUTE_RATE_LIMITS[group];
+    for (const group of [
+      "ready",
+      "checkoutBlocks",
+      "commerceRender",
+      "postPurchase",
+      "oauth",
+      "webhooks",
+      "adminPreAuth",
+    ] as const) {
+      preAuthLimits.set(
+        group,
+        createRateLimitMiddleware({
+          limiter: new TokenBucketLimiter(configFor(group)),
+          keyExtractor: (c) => clientRateLimitKey(c, keyOptions),
+          onDecision: (_key, decision) =>
+            telemetry.recordRateLimit({ route: group, allowed: decision.allowed }),
+        }),
+      );
+    }
+    for (const group of ["adminPrincipal", "debugTrace"] as const) {
+      principalLimits.set(
+        group,
+        createRateLimitMiddleware({
+          limiter: new TokenBucketLimiter(configFor(group)),
+          keyExtractor: (c) => principalRateLimitKey((c as Context<AdminEnv>).var.admin.actor),
+          onDecision: (_key, decision) =>
+            telemetry.recordRateLimit({ route: group, allowed: decision.allowed }),
+        }),
+      );
+    }
   }
+  const passThrough: MiddlewareHandler = (_c, next) => next();
+  const preAuth = (group: keyof RouteRateLimits): MiddlewareHandler =>
+    preAuthLimits.get(group) ?? passThrough;
+  const perPrincipal = (group: keyof RouteRateLimits): MiddlewareHandler<AdminEnv> =>
+    principalLimits.get(group) ?? passThrough;
+  const admin = (): MiddlewareHandler<AdminEnv> =>
+    every(adminSession(deps.resolveAdminSession), perPrincipal("adminPrincipal"));
   const routeDeps: ApiDeps = { ...deps, telemetry, checkTenantRateLimit };
   const limitedCachedDeps = { ...cachedDeps, checkTenantRateLimit };
 
+  const ready = coalescedReadiness(deps.pool, deps.readyCacheTtlMs);
+  app.get("/health", (c) => c.json({ status: "ok" }, 200, PROBE_HEADERS));
+  app.get("/ready", preAuth("ready"), async (c) =>
+    (await ready())
+      ? c.json({ status: "ready" }, 200, PROBE_HEADERS)
+      : c.json({ status: "unavailable" }, 503, PROBE_HEADERS),
+  );
+
+  for (const path of [
+    "/v1/metrics",
+    "/v1/analytics/*",
+    "/v1/experiments/*",
+    "/v1/surveys/summary",
+    "/v1/config/*",
+    "/v1/debug/*",
+    "/v1/mcp/*",
+  ]) {
+    app.use(path, preAuth("adminPreAuth"));
+  }
+
+  // Process-wide counters span every tenant, so only a platform operator may read them.
+  app.get("/v1/metrics", admin(), (c) =>
+    c.var.admin.allowedTenantIds !== "all"
+      ? c.json({ error: "forbidden" }, 403, { "cache-control": "private, no-store" })
+      : c.text(telemetry.toPrometheusText(), 200, {
+          "content-type": "text/plain; version=0.0.4; charset=utf-8",
+          "cache-control": "private, no-store",
+        }),
+  );
+
   // `/v1/host` matches shopify.app.toml `redirect_urls`; `/` stays for existing callers.
+  for (const path of ["/v1/host/oauth/*", "/oauth/*"]) {
+    app.use(path, preAuth("oauth"));
+  }
   const lifecycle = hostLifecycleRoutes(deps, activeTenants, snapshotCache);
   app.route("/v1/host", lifecycle);
   app.route("/", lifecycle);
-  // In Hono `/commerce-render/*` also matches `/commerce-render`; one registration keeps one replay claim.
-  app.use("/v1/checkout-blocks/commerce-render/*", limit, commerceSigned);
+  // Exact signed mounts: an unknown subpath is a plain 404 that never consumes a replay claim or gets signed.
+  for (const path of [
+    "/v1/checkout-blocks/commerce-render",
+    "/v1/checkout-blocks/commerce-render/blocks/:blockKey",
+  ]) {
+    app.post(path, preAuth("commerceRender"), limit, commerceSigned);
+  }
   app.route("/v1/checkout-blocks/commerce-render", commerceCheckoutBlocksRoutes(cachedDeps));
-  app.use("/v1/checkout-blocks/render", limit, checkoutAuth);
-  app.use("/v1/checkout-blocks/event", limit, checkoutAuth);
+  for (const path of ["/v1/checkout-blocks/render", "/v1/checkout-blocks/event"]) {
+    app.post(path, preAuth("checkoutBlocks"), limit, checkoutAuth);
+  }
   app.route("/v1/checkout-blocks", checkoutBlocksRoutes(cachedDeps));
   app.use("/v1/offers", limit);
   app.route("/v1/offers", offersRoutes(limitedCachedDeps));
@@ -432,12 +572,14 @@ export function createApp(deps: ApiDeps): Hono {
   app.use("/v1/promos/impression", limit);
   app.route("/v1/promos", promosRoutes(limitedCachedDeps));
   app.route("/v1/promos", promoLeadsRoutes(routeDeps));
-  app.use("/v1/post-purchase/*", limit, postPurchaseAuth);
+  for (const path of ["/v1/post-purchase/offer", "/v1/post-purchase/sign-changeset"]) {
+    app.post(path, preAuth("postPurchase"), limit, postPurchaseAuth);
+  }
   app.route("/v1/post-purchase", postPurchaseRoutes(deps));
-  app.use("/v1/analytics/*", adminSession(deps.resolveAdminSession), limit);
-  app.use("/v1/experiments/*", adminSession(deps.resolveAdminSession), limit);
+  app.use("/v1/analytics/*", admin(), limit);
+  app.use("/v1/experiments/*", admin(), limit);
   app.route("/v1/experiments", experimentRoutes(deps.pool, cachedDeps));
-  app.get("/v1/surveys/summary", adminSession(deps.resolveAdminSession));
+  app.get("/v1/surveys/summary", admin());
   app.route("/v1", analyticsRoutes(deps.pool));
   // The IP pre-auth bucket above covers every survey POST; each path then picks its signature scheme.
   for (const path of ["/v1/surveys/impression", "/v1/surveys/submit", "/v1/surveys/clarify"]) {
@@ -451,7 +593,7 @@ export function createApp(deps: ApiDeps): Hono {
   app.route("/", publicConfigRoutes());
   app.use(
     "/v1/config/*",
-    adminSession(deps.resolveAdminSession),
+    admin(),
     requireAdminScope("config:read"),
     bodyLimit({
       maxSize: MAX_CONFIG_BODY_BYTES,
@@ -463,7 +605,7 @@ export function createApp(deps: ApiDeps): Hono {
   for (const path of ["/v1/debug/*", "/v1/mcp/*"]) {
     app.use(
       path,
-      adminSession(deps.resolveAdminSession),
+      admin(),
       requireAdminScope("config:read"),
       bodyLimit({
         maxSize: MAX_CONFIG_BODY_BYTES,
@@ -471,10 +613,12 @@ export function createApp(deps: ApiDeps): Hono {
       }),
     );
   }
+  app.post("/v1/debug/trace-offer", perPrincipal("debugTrace"));
   app.route("/v1/debug", debugRoutes(deps));
   app.route("/v1/mcp", mcpRoutes(deps.pool, cachedDeps));
   app.use(
     "/v1/webhooks/*",
+    preAuth("webhooks"),
     bodyLimit({
       maxSize: MAX_WEBHOOK_BODY_BYTES,
       onError: (c) => c.json({ error: "payload_too_large" }, 413),

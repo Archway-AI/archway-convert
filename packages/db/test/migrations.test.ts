@@ -21,6 +21,7 @@ const EXPECTED_TABLES = [
   "landing_pages",
   "order_receipts",
   "post_purchase_changeset_ledger",
+  "post_purchase_funnel_state",
   "promo_placements",
   "rulesets",
   "survey_impressions",

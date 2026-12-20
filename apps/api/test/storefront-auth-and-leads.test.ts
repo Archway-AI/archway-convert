@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import { applyProfile } from "@archwayai/convert-config";
 import { Secret } from "@archwayai/convert-host";
@@ -216,6 +217,76 @@ describe("signed storefront session tokens", () => {
     ).toBeNull();
     expect(resolve(requestWith({}))).toBeNull();
     expect(resolve(requestWith({ authorization: `Basic ${token}` }))).toBeNull();
+  });
+});
+
+describe("storefront token binding (M-8)", () => {
+  const tenantId = "0195f6a8-3c1e-7d2a-9b4f-1a2b3c4d5e6f";
+  const resolve = createSignedStorefrontSessionResolver({ secret: SESSION_SECRET });
+
+  it("accepts only an exact `Bearer <token>` with one ASCII space", () => {
+    const token = mint(tenantId);
+    expect(resolve(requestWith({ authorization: `Bearer ${token}` }))).toEqual({ tenantId });
+    for (const authorization of [
+      `bearer ${token}`,
+      `BEARER ${token}`,
+      `Bearer  ${token}`,
+      `Bearer\t${token}`,
+      `Bearer ${token}\u00a0`,
+    ]) {
+      expect(resolve(requestWith({ authorization })), authorization).toBeNull();
+    }
+  });
+
+  it("refuses a bearer that arrives alongside an HMAC signature header", () => {
+    const token = mint(tenantId);
+    expect(
+      resolve(
+        requestWith({
+          authorization: `Bearer ${token}`,
+          "x-archway-signature": `v1=${"0".repeat(64)}`,
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("exposes the verified `sub` as the session subject", () => {
+    const token = signStorefrontSessionToken(SESSION_SECRET, {
+      tenantId,
+      subjectToken: "cart-123",
+    });
+    expect(resolve(requestWith({ authorization: `Bearer ${token}` }))).toEqual({
+      tenantId,
+      subject: "cart-123",
+    });
+  });
+
+  it("accepts a storefront scope or purpose and refuses any other audience", () => {
+    const now = new Date();
+    const scoped = signStorefrontSessionToken(SESSION_SECRET, { tenantId, scoped: true, now });
+    const check = verifyStorefrontSessionToken(SESSION_SECRET, scoped, now);
+    expect(check).toMatchObject({ ok: true, claims: { scope: "storefront" } });
+    const forge = (claims: Record<string, unknown>) => {
+      const payload = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
+      const input = `v1.${payload}`;
+      return `${input}.${createHmac("sha256", SESSION_SECRET.reveal()).update(input).digest("hex")}`;
+    };
+    const iat = Math.floor(now.getTime() / 1000);
+    const base = { tenantId, iat, exp: iat + 60 };
+    expect(
+      verifyStorefrontSessionToken(SESSION_SECRET, forge({ ...base, purpose: "storefront" }), now)
+        .ok,
+    ).toBe(true);
+    for (const claims of [
+      { ...base, scope: "admin" },
+      { ...base, purpose: "post_purchase" },
+      { ...base, scope: ["storefront"] },
+    ]) {
+      expect(verifyStorefrontSessionToken(SESSION_SECRET, forge(claims), now)).toEqual({
+        ok: false,
+        reason: "malformed",
+      });
+    }
   });
 });
 
@@ -766,7 +837,7 @@ describe("storefront session auth + POST /v1/promos/leads on PG18 FORCE RLS", ()
         timestamp: out.headers["x-archway-timestamp"],
         now: new Date(),
       }),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, version: "v1" });
     expect(
       verifySignature({
         secret: SESSION_SECRET,

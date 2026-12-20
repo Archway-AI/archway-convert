@@ -22,10 +22,14 @@ type Step = Funnel["steps"][number];
 const SIGNATURE_DOMAIN = "archway-convert:post-purchase-offer:v1";
 const MIN_SECRET_BYTES = 16;
 const DEFAULT_TIMER_SECONDS = 300;
+/** A step's countdown when the funnel does not set `timerSeconds`. */
+export const POST_PURCHASE_DEFAULT_TIMER_SECONDS = DEFAULT_TIMER_SECONDS;
 const MIN_TIMER_SECONDS = 15;
 const MAX_TIMER_SECONDS = 600;
 const MAX_STEPS = 5;
 const MAX_DEPTH = 2;
+/** The most steps one purchase can be shown, and so the most changesets it can be signed. */
+export const POST_PURCHASE_MAX_DEPTH = MAX_DEPTH;
 const THANKS = "/orders/thanks";
 
 /**
