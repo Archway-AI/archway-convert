@@ -1,4 +1,4 @@
-import { Secret } from "@archwayai/convert-host";
+import { createConvertCustomerRedactHandler, Secret } from "@archwayai/convert-host";
 import { createHmac, randomUUID } from "node:crypto";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { POST_PURCHASE_MAX_DEPTH } from "@archwayai/convert-post-purchase";
@@ -561,6 +561,70 @@ describe("post-purchase funnel state (H-5)", () => {
       step_history: ["first"],
       accepted_variant_ids: [V(4), V(5)],
       signed_steps: 2,
+    });
+  });
+
+  it("records the canonical order id beside the checkout reference, so customers/redact can erase both tables", async () => {
+    const recorded = async (ref: string) =>
+      (
+        await h.db.pool.query(
+          `select (select array_agg(order_id order by step_key) from convert.post_purchase_changeset_ledger
+                    where tenant_id = $1 and reference_id = $2) as ledger,
+                  (select array_agg(order_id) from convert.post_purchase_funnel_state
+                    where tenant_id = $1 and reference_id = $2) as funnel`,
+          [tenantId, ref],
+        )
+      ).rows[0] as { ledger: (string | null)[] | null; funnel: (string | null)[] | null };
+    const purchaseOf = async (ref: string, orderId?: string) => {
+      const patch = orderId === undefined ? {} : { orderId };
+      const first = await step(ref, patch);
+      expect(first.decision).toBe("show");
+      const signed = await h.signedPost(signPath, {
+        tenantId,
+        referenceId: ref,
+        funnelKey: "branching",
+        offer: first.offer,
+        shopifyToken: shopifyJwt(clock, ref),
+        ...patch,
+      });
+      expect(signed.status).toBe(200);
+    };
+    // A UUID checkout reference, distinct from the order it became.
+    const redacted = randomUUID();
+    await purchaseOf(redacted, "123");
+    expect(await recorded(redacted)).toEqual({
+      ledger: ["gid://shopify/Order/123"],
+      funnel: ["gid://shopify/Order/123"],
+    });
+    // An order id reported only after the funnel started is still recorded on the state row.
+    const late = randomUUID();
+    expect((await step(late)).decision).toBe("show");
+    expect(await recorded(late)).toEqual({ ledger: null, funnel: [null] });
+    expect((await step(late, { orderId: "gid://shopify/Order/126" })).decision).toBe("show");
+    expect(await recorded(late)).toEqual({ ledger: null, funnel: ["gid://shopify/Order/126"] });
+    const kept = randomUUID();
+    await purchaseOf(kept, "gid://shopify/Order/124");
+
+    const redact = createConvertCustomerRedactHandler({
+      pool: h.db.pool,
+      resolveTenantId: async () => tenantId,
+    });
+    const request = (ordersToRedact: string[]) =>
+      ({
+        kind: "customer_redact",
+        tenant: { kind: "shop", host: "shopify", deployment: "shopify", shopId: "1" },
+        webhookId: randomUUID(),
+        receivedAt: new Date(),
+        customerId: "9001",
+        ordersToRedact,
+      }) as unknown as Parameters<typeof redact>[0];
+    expect(await redact(request(["123"]))).toEqual({ deletedRows: 2 });
+    expect(await redact(request(["gid://shopify/Order/126"]))).toEqual({ deletedRows: 1 });
+    expect(await recorded(redacted)).toEqual({ ledger: null, funnel: null });
+    expect(await recorded(late)).toEqual({ ledger: null, funnel: null });
+    expect(await recorded(kept)).toEqual({
+      ledger: ["gid://shopify/Order/124"],
+      funnel: ["gid://shopify/Order/124"],
     });
   });
 

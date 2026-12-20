@@ -290,9 +290,17 @@ Still required before a live Plus deployment:
    an owner that later loses `BYPASSRLS` makes the lookup fail with an RLS
    error rather than silently resolve no shop. Since migration `0015` only
    the `NOLOGIN` role `convert_shop_lookup` may call it, so grant that role
-   to the API's database login. A superuser migration also hands the
-   function to `convert_shop_lookup_owner`, a `NOLOGIN BYPASSRLS` role that
-   can read only `convert.tenants` and `convert.host_connections`. A
+   to the API's database login. Migration `0015` decides who owns this
+   lookup and `convert.is_shopify_shop_claimed_by_other_tenant` from the
+   migration role. A `SUPERUSER` creates `convert_shop_lookup_owner`, a
+   `NOLOGIN BYPASSRLS` role that can read only `convert.tenants` and
+   `convert.host_connections`, and hands both functions to it. A role that is
+   a member of a pre-provisioned `NOSUPERUSER BYPASSRLS`
+   `convert_shop_lookup_owner` also hands both to it. A managed
+   `NOSUPERUSER BYPASSRLS` migration role that is not such a member keeps
+   ownership itself, which still reads through `FORCE ROW LEVEL SECURITY`.
+   Any other role, with neither `SUPERUSER` nor `BYPASSRLS` nor that
+   membership, is refused with `42501` before `0015` changes anything. A
    `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
    (`{ apiBaseUrl, tenantId?, funnelKey? }`) or a per-call
    `inputData.extension.config` may add a `tenantId` and `funnelKey`, but when

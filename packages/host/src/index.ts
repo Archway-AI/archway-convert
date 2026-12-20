@@ -144,10 +144,18 @@ export {
 /** The Admin GraphQL version host-kit pins every Shopify call to; the runtime refuses any other configured version. */
 export { ADMIN_API_VERSION as SHOPIFY_ADMIN_API_VERSION } from "@archwayai/host-kit/hosts";
 export {
+  assertWorkflowKitClaimCompatible,
   createConvertWorker,
   createFairClaimSqlClient,
   startConvertWorker,
+  WorkflowKitClaimMismatchError,
   type ConvertWorkerDeps,
   type ConvertWorkerHandle,
+  type FairClaimOptions,
 } from "./worker-runtime.ts";
+export {
+  losslessOrdersToRedact,
+  readOrdersToRedactLossless,
+  type LosslessOrderId,
+} from "./lossless-order-ids.ts";
 export * from "./sinks/index.ts";

@@ -142,17 +142,26 @@ export interface ConvertWorkflowDeps {
   readonly surveyExportPageSink?: SurveyExportPageSink | undefined;
 }
 
+const WORKFLOW_TABLES = [
+  "public.workflow_runs",
+  "public.workflow_steps",
+  "public.workflow_signals",
+];
+
 /**
  * Creates the workflow-kit tables when migration `0015` has not. Idempotent. They hold IDs-only payloads, never
- * tenant data. Once `0015` has put the tables under row-level security it owns their schema, and this does nothing,
- * so a worker role that does not own them can still start.
+ * tenant data. Once `0015` has created all three tables with row-level security enabled and forced, it owns their
+ * schema and this does nothing, so a worker role that does not own them can still start. Any table missing or not
+ * forced runs the kit's DDL, which needs table ownership, so a partial schema fails loudly instead of being used.
  */
 export async function ensureWorkflowSchema(pool: pg.Pool): Promise<void> {
-  const managed = await pool.query<{ rls: boolean }>(
-    `select c.relrowsecurity as rls from pg_catalog.pg_class c
-      where c.oid = pg_catalog.to_regclass('public.workflow_runs')`,
+  const managed = await pool.query<{ ready: number }>(
+    `select count(*)::int as ready from pg_catalog.pg_class c
+      where c.oid = any (array(select pg_catalog.to_regclass(t) from pg_catalog.unnest($1::text[]) t))
+        and c.relrowsecurity and c.relforcerowsecurity`,
+    [WORKFLOW_TABLES],
   );
-  if (managed.rows[0]?.rls === true) return;
+  if (managed.rows[0]?.ready === WORKFLOW_TABLES.length) return;
   await pool.query(WORKFLOW_KIT_MIGRATION_SQL);
 }
 
@@ -572,7 +581,6 @@ const SURVEY_EXPORT_PAGE_SQL = `select order_id, selected_option_key, other_text
    from convert.survey_responses
   where tenant_id = $1 and survey_key = $2
     and ($3::timestamptz is null or (submitted_at, order_id) > ($3::timestamptz, $4::text))
-    and ($6::timestamptz is null or submitted_at <= $6::timestamptz)
   order by submitted_at asc, order_id asc
   limit $5`;
 
@@ -605,7 +613,6 @@ async function readExportPage(
   surveyKey: string,
   cursor: ExportCursor | null,
   delivered: number,
-  asOf: string | null,
 ): Promise<{ readonly rows: SurveyExportRow[]; readonly next: ExportCursor | null }> {
   const limit = Math.min(SURVEY_EXPORT_PAGE_SIZE, SURVEY_EXPORT_MAX_ROWS - delivered + 1);
   const res = await client.query<SurveyExportDbRow>(SURVEY_EXPORT_PAGE_SQL, [
@@ -614,7 +621,6 @@ async function readExportPage(
     cursor?.at ?? null,
     cursor?.orderId ?? null,
     limit,
-    asOf,
   ]);
   if (delivered + res.rows.length > SURVEY_EXPORT_MAX_ROWS) {
     // Refuse rather than hand the sink a silently partial export.
@@ -651,7 +657,7 @@ async function exportAllAtOnce(
       const out: SurveyExportRow[] = [];
       let cursor: ExportCursor | null = null;
       do {
-        const page = await readExportPage(client, tenantId, surveyKey, cursor, out.length, null);
+        const page = await readExportPage(client, tenantId, surveyKey, cursor, out.length);
         for (const row of page.rows) out.push(row);
         cursor = page.next;
       } while (cursor !== null);
@@ -663,9 +669,23 @@ async function exportAllAtOnce(
   return { exported: rows.length, exportRef: validExportRef(sent?.exportRef) };
 }
 
+const SURVEY_EXPORT_IDS_SQL = `select response_id from convert.survey_responses
+  where tenant_id = $1 and survey_key = $2
+  order by submitted_at asc, order_id asc, response_id asc
+  limit $3`;
+
+const SURVEY_EXPORT_ROWS_SQL = `select order_id, selected_option_key, other_text, selected_option_keys, nps_score,
+        date_answer::text as date_answer, submitted_at, submitted_at::text as cursor_at
+   from convert.survey_responses
+  where tenant_id = $1 and survey_key = $2 and response_id = any($3::uuid[])
+  order by submitted_at asc, order_id asc, response_id asc`;
+
 /**
- * One short transaction per page, so no snapshot stays open while the sink works. Rows submitted after the export
- * began are left out, and the whole window is counted first, so pages go out only for an export within the cap.
+ * Fixes the export's rows up front: one repeatable-read snapshot reads only the ordered response ids, at most one past
+ * the cap, so an export over `SURVEY_EXPORT_MAX_ROWS` is refused before any page goes out, whatever commits later.
+ * Each page then reads only its own ids in a short transaction that first checks the tenant is still active, so no
+ * snapshot stays open while the sink works and an uninstall mid-export stops the next page. A row erased mid-export
+ * (customers/redact) is left out rather than sent.
  */
 async function exportByPage(
   deps: ConvertWorkflowDeps,
@@ -673,47 +693,52 @@ async function exportByPage(
   input: ExportSurveyResponsesInput,
 ): Promise<{ readonly exported: number; readonly exportRef: string }> {
   const { tenantId, surveyKey, exportId } = input;
-  const readOptions: TenantTransactionOptions = { readOnly: true, ...EXPORT_TX };
-  const asOf = await withTenantTransaction(
+  const ids = await withTenantTransaction(
     deps.pool,
     tenantId,
     async (client) => {
       if (!(await isActiveTenant(client, tenantId, false))) {
         throw new WorkflowFailure(TENANT_NOT_ACTIVE);
       }
-      const window = await client.query<{ as_of: string; total: number }>(
-        `select now()::text as as_of,
-                (select count(*)::int from (
-                   select 1 from convert.survey_responses
-                    where tenant_id = $1 and survey_key = $2 and submitted_at <= now()
-                    limit $3) capped) as total`,
-        [tenantId, surveyKey, SURVEY_EXPORT_MAX_ROWS + 1],
-      );
-      const row = window.rows[0];
-      if (!row || row.total > SURVEY_EXPORT_MAX_ROWS) throw new WorkflowFailure(EXPORT_TOO_LARGE);
-      return row.as_of;
+      const res = await client.query<{ response_id: string }>(SURVEY_EXPORT_IDS_SQL, [
+        tenantId,
+        surveyKey,
+        SURVEY_EXPORT_MAX_ROWS + 1,
+      ]);
+      if (res.rows.length > SURVEY_EXPORT_MAX_ROWS) throw new WorkflowFailure(EXPORT_TOO_LARGE);
+      return res.rows.map((row) => row.response_id);
     },
-    readOptions,
+    { readOnly: true, isolationLevel: "repeatable read", ...EXPORT_TX },
   );
+  const readOptions: TenantTransactionOptions = { readOnly: true, ...EXPORT_TX };
+  const requireActive = (client: pg.PoolClient) =>
+    isActiveTenant(client, tenantId, false).then((active) => {
+      if (!active) throw new WorkflowFailure(TENANT_NOT_ACTIVE);
+    });
   let delivered = 0;
   let pageIndex = 0;
-  let cursor: ExportCursor | null = null;
-  do {
-    const page = await withTenantTransaction(
+  for (let start = 0; start < ids.length; start += SURVEY_EXPORT_PAGE_SIZE) {
+    const chunk = ids.slice(start, start + SURVEY_EXPORT_PAGE_SIZE);
+    const rows = await withTenantTransaction(
       deps.pool,
       tenantId,
-      (client) => readExportPage(client, tenantId, surveyKey, cursor, delivered, asOf),
+      async (client) => {
+        await requireActive(client);
+        const res = await client.query<SurveyExportDbRow>(SURVEY_EXPORT_ROWS_SQL, [
+          tenantId,
+          surveyKey,
+          chunk,
+        ]);
+        return res.rows.map((row) => toExportRow(row, surveyKey));
+      },
       readOptions,
     );
-    if (page.rows.length > 0) {
-      await sinkCall(() =>
-        sink.writePage({ tenantId, exportId, surveyKey, pageIndex, rows: page.rows }),
-      );
-      pageIndex++;
-    }
-    delivered += page.rows.length;
-    cursor = page.next;
-  } while (cursor !== null);
+    if (rows.length === 0) continue;
+    await sinkCall(() => sink.writePage({ tenantId, exportId, surveyKey, pageIndex, rows }));
+    pageIndex++;
+    delivered += rows.length;
+  }
+  await withTenantTransaction(deps.pool, tenantId, requireActive, readOptions);
   const done = await sinkCall(() =>
     sink.complete({ tenantId, exportId, surveyKey, rowCount: delivered, pageCount: pageIndex }),
   );

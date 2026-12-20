@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import {
@@ -25,6 +26,7 @@ import {
 } from "@archwayai/host-kit";
 import type pg from "pg";
 import type { ConvertHostPort } from "./host-port.ts";
+import { losslessOrdersToRedact } from "./lossless-order-ids.ts";
 import { normalizeOrderId } from "./order-id.ts";
 import { backgroundCopurchaseRefresh, createOrdersCreateTopicHandler } from "./orders-consumer.ts";
 
@@ -190,15 +192,25 @@ async function tenantStatus(pool: pg.Pool, tenantId: string): Promise<string | u
 /** `convert.redact_customer_orders` takes at most this many order keys per call. */
 const REDACT_ORDER_KEYS_PER_CALL = 1_000;
 
-/** The keys an order may be stored under: the canonical GID, and the raw form legacy rows used. */
+const ORDER_GID_DIGITS_RE = /^gid:\/\/(?:shopify|archway)\/Order\/([1-9]\d{0,19})$/;
+const UNSAFE_ORDER_ID_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+
+/**
+ * The keys an order may be stored under, for both ways a host names it. A numeric id `123`, a
+ * `gid://shopify/Order/123` and Thank-You's `gid://shopify/OrderIdentity/123` all give the canonical
+ * `gid://shopify/Order/123` and the bare `123` legacy rows used; `gid://archway/Order/<id>` gives itself, plus the bare
+ * digits when numeric. Anything else (blank, control or bidi characters, or not an order id) is dropped: Convert never
+ * stores an order under any other key.
+ */
 export function customerRedactOrderKeys(ordersToRedact: readonly string[]): string[] {
   const keys = new Set<string>();
   for (const raw of ordersToRedact) {
-    const trimmed = raw.trim();
-    if (trimmed === "") continue;
-    const canonical = normalizeOrderId(trimmed);
-    if (canonical !== undefined) keys.add(canonical);
-    keys.add(trimmed);
+    if (UNSAFE_ORDER_ID_CHARS.test(raw)) continue;
+    const canonical = normalizeOrderId(raw.trim());
+    if (canonical === undefined) continue;
+    keys.add(canonical);
+    const digits = ORDER_GID_DIGITS_RE.exec(canonical)?.[1];
+    if (digits !== undefined) keys.add(digits);
   }
   return [...keys];
 }
@@ -290,13 +302,21 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
     pool: deps.pool,
     resolveTenantId: (key) => lifecycleTenantId(deps, key),
   });
+  // The body of the delivery being handled. The kit hands `erase` only its parsed request, whose numeric order ids
+  // went through JSON.parse; the signature-verified raw text keeps their exact digits.
+  const deliveryBody = new AsyncLocalStorage<string | undefined>();
   const erase: ErasureHandler = async (request) => {
     // Order-linked surveys can contain free text. A host integration must resolve the actual records.
     if (request.kind === "customer_data_request") {
       if (!deps.onDataRequest) throw new Error("Data request handler unavailable");
       return deps.onDataRequest(request);
     }
-    await redactCustomer(request);
+    const rawBody = deliveryBody.getStore();
+    if (rawBody === undefined) throw new Error("customers/redact body unavailable");
+    await redactCustomer({
+      ...request,
+      ordersToRedact: losslessOrdersToRedact(rawBody, request.ordersToRedact),
+    });
     await deps.onCustomerRedact?.(request);
   };
 
@@ -350,7 +370,7 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
     await report({ kind: "applied" });
   };
 
-  return createWebhookReceiver({
+  const receiver = createWebhookReceiver({
     host: deps.host,
     app: CONVERT_APP,
     tenants: deps.tenants,
@@ -372,6 +392,19 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
     onLifecycleRefused: deps.onLifecycleRefused,
     ...(deps.now ? { now: deps.now } : {}),
   });
+  return {
+    receive: (input) => deliveryBody.run(decodeBody(input.rawBody), () => receiver.receive(input)),
+  };
+}
+
+/** The receiver's own decoding: a string as is, bytes as strict UTF-8, and `undefined` (refused 400) otherwise. */
+function decodeBody(raw: string | Uint8Array): string | undefined {
+  if (typeof raw === "string") return raw;
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
+  } catch {
+    return undefined;
+  }
 }
 
 export interface ConvertOAuthHandler {

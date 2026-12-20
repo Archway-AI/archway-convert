@@ -1,6 +1,25 @@
 -- Security wave S4: tenant RLS on the workflow tables, complete shop and per-order customer redaction, and a
 -- dedicated role for the one cross-tenant shop lookup.
 
+-- L-3. The two shop lookups below read FORCE RLS tables with row_security = off, so their owner must bypass RLS.
+-- Accepted migration roles: SUPERUSER (hands them to a new NOLOGIN BYPASSRLS convert_shop_lookup_owner), a member of
+-- a pre-provisioned BYPASSRLS convert_shop_lookup_owner (hands them to it), or a managed role with BYPASSRLS (keeps
+-- them). Any other role is refused here, before anything changes, instead of installing lookups that cannot answer.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND (rolsuper OR rolbypassrls)) THEN
+    RETURN;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+              WHERE r.rolname = 'convert_shop_lookup_owner' AND r.rolbypassrls
+                AND pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER')) THEN
+    RETURN;
+  END IF;
+  RAISE EXCEPTION '0015_security_wave_s4: the migration role must be SUPERUSER, have BYPASSRLS, or be a member of a BYPASSRLS convert_shop_lookup_owner role'
+    USING ERRCODE = '42501';
+END
+$$;
+
 -- H-10. The @archwayai/workflow-kit@0.1.0 tables, created here when the worker has not created them yet.
 CREATE TABLE IF NOT EXISTS public.workflow_runs (
   run_id           UUID PRIMARY KEY,
@@ -152,8 +171,19 @@ CREATE INDEX IF NOT EXISTS idx_convert_survey_responses_tenant_order
 CREATE INDEX IF NOT EXISTS idx_convert_survey_impressions_tenant_order
   ON convert.survey_impressions (tenant_id, order_id);
 
--- convert_app cannot delete config apply receipts (migration 0010). shop/redact purges them, and the tenant's
--- workflow runs with their steps and signals, here, only for the caller's own uninstalled tenant.
+-- Post-purchase rows are keyed by Shopify's checkout reference, but customers/redact names orders. The API records
+-- the canonical order id beside the reference whenever the caller supplies one.
+ALTER TABLE convert.post_purchase_changeset_ledger ADD COLUMN IF NOT EXISTS order_id pg_catalog.text;
+ALTER TABLE convert.post_purchase_funnel_state ADD COLUMN IF NOT EXISTS order_id pg_catalog.text;
+CREATE INDEX IF NOT EXISTS idx_convert_pp_ledger_tenant_order
+  ON convert.post_purchase_changeset_ledger (tenant_id, order_id) WHERE order_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_convert_pp_funnel_tenant_order
+  ON convert.post_purchase_funnel_state (tenant_id, order_id) WHERE order_id IS NOT NULL;
+
+-- convert_app cannot delete config apply receipts (migration 0010) or change the append-only config audit log
+-- (migration 0001). shop/redact purges the receipts and the tenant's workflow runs with their steps and signals, and
+-- scrubs the merchant's actor, profile digest and change summary from every audit row, here, only for the caller's
+-- own uninstalled tenant. Each audit row keeps its id, tenant, versions and time as evidence that a change happened.
 CREATE OR REPLACE FUNCTION convert.redact_tenant_shop_data(p_tenant_id pg_catalog.uuid)
 RETURNS pg_catalog.int4
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, convert, pg_temp AS $$
@@ -178,6 +208,14 @@ BEGIN
     GET DIAGNOSTICS v_count = ROW_COUNT;
     v_total := v_total + v_count;
   END IF;
+  UPDATE convert.config_audit_log
+     SET actor = 'redacted', profile_digest = 'redacted', summary_json = '{"redacted": true}'::pg_catalog.jsonb
+   WHERE tenant_id = p_tenant_id
+     AND (actor IS DISTINCT FROM 'redacted'
+          OR profile_digest IS DISTINCT FROM 'redacted'
+          OR summary_json IS DISTINCT FROM '{"redacted": true}'::pg_catalog.jsonb);
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
   RETURN v_total;
 END
 $$;
@@ -187,6 +225,10 @@ GRANT EXECUTE ON FUNCTION convert.redact_tenant_shop_data(pg_catalog.uuid) TO co
 
 -- customers/redact arrives while a shop is installed, so any existing tenant may erase its own orders. Returns the
 -- total rows deleted across every order-linked table; the audit row records the receipts deleted.
+-- Post-purchase rows match on the recorded order id or on a reference equal to an order key, and every row sharing a
+-- matched reference goes too, so a funnel state and its ledger leave together even when only one recorded the order.
+-- Deleted receipts come off the tenant order counter, and the co-purchase counts and edges built from them are
+-- dropped and rebuilt by the next order's full refresh, under the same tenant lock order ingestion takes.
 CREATE OR REPLACE FUNCTION convert.redact_customer_orders(
   p_tenant_id pg_catalog.uuid,
   p_order_ids pg_catalog.text[]
@@ -195,6 +237,7 @@ RETURNS pg_catalog.int4
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, convert, pg_temp AS $$
 DECLARE
   v_order_ids pg_catalog.text[];
+  v_references pg_catalog.text[];
   v_count pg_catalog.int4;
   v_receipts pg_catalog.int4;
   v_total pg_catalog.int4 := 0;
@@ -220,6 +263,10 @@ BEGIN
     RETURN 0;
   END IF;
 
+  -- The co-purchase lock order ingestion, rebuilds and metric refreshes take (packages/host/src/copurchase.ts).
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('convert.copurchase:' || p_tenant_id::pg_catalog.text, 0));
+
   DELETE FROM convert.survey_responses
    WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_count = ROW_COUNT;
@@ -236,14 +283,40 @@ BEGIN
    WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_receipts = ROW_COUNT;
   v_total := v_total + v_receipts;
-  DELETE FROM convert.post_purchase_changeset_ledger
-   WHERE tenant_id = p_tenant_id AND reference_id = ANY (v_order_ids);
-  GET DIAGNOSTICS v_count = ROW_COUNT;
-  v_total := v_total + v_count;
-  DELETE FROM convert.post_purchase_funnel_state
-   WHERE tenant_id = p_tenant_id AND reference_id = ANY (v_order_ids);
-  GET DIAGNOSTICS v_count = ROW_COUNT;
-  v_total := v_total + v_count;
+
+  SELECT pg_catalog.array_agg(DISTINCT m.reference_id)
+    INTO v_references
+    FROM (
+      SELECT l.reference_id FROM convert.post_purchase_changeset_ledger l
+       WHERE l.tenant_id = p_tenant_id
+         AND (l.order_id = ANY (v_order_ids) OR l.reference_id = ANY (v_order_ids))
+      UNION ALL
+      SELECT f.reference_id FROM convert.post_purchase_funnel_state f
+       WHERE f.tenant_id = p_tenant_id
+         AND (f.order_id = ANY (v_order_ids) OR f.reference_id = ANY (v_order_ids))
+    ) m;
+  IF v_references IS NOT NULL THEN
+    DELETE FROM convert.post_purchase_changeset_ledger
+     WHERE tenant_id = p_tenant_id AND reference_id = ANY (v_references);
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    v_total := v_total + v_count;
+    DELETE FROM convert.post_purchase_funnel_state
+     WHERE tenant_id = p_tenant_id AND reference_id = ANY (v_references);
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    v_total := v_total + v_count;
+  END IF;
+
+  IF v_receipts > 0 THEN
+    UPDATE convert.tenant_order_counters
+       SET order_count = GREATEST(0, order_count - v_receipts),
+           next_copurchase_refresh_at_order =
+             GREATEST(0, order_count - v_receipts) + 1,
+           updated_at = pg_catalog.now()
+     WHERE tenant_id = p_tenant_id;
+    DELETE FROM convert.copurchase_edges WHERE tenant_id = p_tenant_id;
+    DELETE FROM convert.copurchase_product_counts WHERE tenant_id = p_tenant_id;
+    DELETE FROM convert.copurchase_variant_counts WHERE tenant_id = p_tenant_id;
+  END IF;
 
   INSERT INTO convert.gdpr_redaction_audit (tenant_id, deleted_receipt_count, redaction_kind)
   VALUES (p_tenant_id, v_receipts, 'customer');
@@ -302,24 +375,51 @@ REVOKE ALL ON FUNCTION convert.is_shopify_shop_claimed_by_other_tenant(pg_catalo
 GRANT EXECUTE ON FUNCTION convert.is_shopify_shop_claimed_by_other_tenant(pg_catalog.uuid, pg_catalog.text)
   TO convert_app;
 
--- A superuser migration hands both lookups to an owner that can read only the two tables they need. A managed
--- PostgreSQL migration role with BYPASSRLS but no SUPERUSER cannot create a BYPASSRLS role, so it keeps ownership.
+-- Ownership of both lookups, by the migration role the preflight at the top accepted. A SUPERUSER creates
+-- convert_shop_lookup_owner, a NOLOGIN BYPASSRLS role that can read only the two tables the lookups need, and hands
+-- both lookups to it. A member of a pre-provisioned BYPASSRLS convert_shop_lookup_owner hands them to that role (it
+-- briefly holds CREATE on schema convert, which ALTER ... OWNER requires of a non-superuser's new owner). A managed
+-- BYPASSRLS role that cannot create BYPASSRLS roles keeps them.
 DO $$
+DECLARE
+  v_super pg_catalog.bool;
+  v_bypass pg_catalog.bool;
+  v_member pg_catalog.bool;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND rolsuper) THEN
-    RETURN;
+  SELECT rolsuper, rolbypassrls INTO v_super, v_bypass
+    FROM pg_catalog.pg_roles WHERE rolname = current_user;
+  v_member := EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+                      WHERE r.rolname = 'convert_shop_lookup_owner' AND r.rolbypassrls
+                        AND pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER'));
+  IF NOT v_super AND NOT v_member THEN
+    IF v_bypass THEN
+      RETURN;
+    END IF;
+    RAISE EXCEPTION '0015_security_wave_s4: the migration role cannot own the shop lookups'
+      USING ERRCODE = '42501';
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'convert_shop_lookup_owner') THEN
+  IF v_super AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'convert_shop_lookup_owner') THEN
     CREATE ROLE convert_shop_lookup_owner NOLOGIN NOSUPERUSER BYPASSRLS NOREPLICATION;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles
+                  WHERE rolname = 'convert_shop_lookup_owner' AND rolbypassrls AND NOT rolsuper) THEN
+    RAISE EXCEPTION '0015_security_wave_s4: convert_shop_lookup_owner must be NOSUPERUSER BYPASSRLS'
+      USING ERRCODE = '42501';
   END IF;
   EXECUTE pg_catalog.format('REVOKE TEMP ON DATABASE %I FROM convert_shop_lookup_owner',
                             pg_catalog.current_database());
   GRANT USAGE ON SCHEMA convert TO convert_shop_lookup_owner;
   GRANT SELECT ON convert.tenants, convert.host_connections TO convert_shop_lookup_owner;
   GRANT EXECUTE ON FUNCTION convert.current_tenant_id() TO convert_shop_lookup_owner;
+  IF NOT v_super THEN
+    GRANT CREATE ON SCHEMA convert TO convert_shop_lookup_owner;
+  END IF;
   ALTER FUNCTION convert.resolve_active_shopify_tenant(pg_catalog.text)
     OWNER TO convert_shop_lookup_owner;
   ALTER FUNCTION convert.is_shopify_shop_claimed_by_other_tenant(pg_catalog.uuid, pg_catalog.text)
     OWNER TO convert_shop_lookup_owner;
+  IF NOT v_super THEN
+    REVOKE CREATE ON SCHEMA convert FROM convert_shop_lookup_owner;
+  END IF;
 END
 $$;

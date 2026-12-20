@@ -1,4 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { copyFileSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
@@ -207,6 +211,18 @@ describe("security wave S4 (migration 0015)", () => {
         "idx_convert_survey_impressions_tenant_order",
         "idx_convert_survey_responses_tenant_order",
       ]);
+      const partial = await db.pool.query<{ indexname: string; indexdef: string }>(
+        `select indexname, indexdef from pg_indexes where schemaname = 'convert'
+            and indexname in ('idx_convert_pp_ledger_tenant_order', 'idx_convert_pp_funnel_tenant_order')
+          order by indexname`,
+      );
+      expect(partial.rows.map((r) => r.indexname)).toEqual([
+        "idx_convert_pp_funnel_tenant_order",
+        "idx_convert_pp_ledger_tenant_order",
+      ]);
+      for (const row of partial.rows) {
+        expect(row.indexdef).toContain("(tenant_id, order_id) WHERE (order_id IS NOT NULL)");
+      }
       const t = await tenant();
       await expect(
         db.pool.query(
@@ -396,6 +412,241 @@ describe("security wave S4 (migration 0015)", () => {
     });
   });
 
+  describe("H-10: post-purchase rows, order counters, co-purchase signals and the config audit log", () => {
+    const redactOrders = (tenantId: string, ids: string[]) =>
+      withTenantTransaction(
+        db.pool,
+        tenantId,
+        async (client) =>
+          (
+            await client.query<{ n: number }>(
+              "select convert.redact_customer_orders($1, $2) as n",
+              [tenantId, ids],
+            )
+          ).rows[0]!.n,
+      );
+
+    async function ledger(tenantId: string, ref: string, step: string, orderId: string | null) {
+      await db.pool.query(
+        `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key, order_id)
+         values ($1, $2, 'f', $3, $4)`,
+        [tenantId, ref, step, orderId],
+      );
+    }
+
+    async function funnelState(tenantId: string, ref: string, orderId: string | null) {
+      await db.pool.query(
+        `insert into convert.post_purchase_funnel_state
+           (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id)
+         values ($1, $2, 'f', 's', now(), $3)`,
+        [tenantId, ref, orderId],
+      );
+    }
+
+    async function postPurchaseRows(tenantId: string, ref: string): Promise<[number, number]> {
+      const res = await db.pool.query<{ ledger: number; funnel: number }>(
+        `select (select count(*)::int from convert.post_purchase_changeset_ledger
+                  where tenant_id = $1 and reference_id = $2) as ledger,
+                (select count(*)::int from convert.post_purchase_funnel_state
+                  where tenant_id = $1 and reference_id = $2) as funnel`,
+        [tenantId, ref],
+      );
+      return [res.rows[0]!.ledger, res.rows[0]!.funnel];
+    }
+
+    it("adds a nullable order_id to both post-purchase tables", async () => {
+      const cols = await db.pool.query<{
+        table_name: string;
+        is_nullable: string;
+        data_type: string;
+      }>(
+        `select table_name, is_nullable, data_type from information_schema.columns
+          where table_schema = 'convert' and column_name = 'order_id'
+            and table_name in ('post_purchase_changeset_ledger', 'post_purchase_funnel_state')
+          order by table_name`,
+      );
+      expect(cols.rows).toEqual([
+        { table_name: "post_purchase_changeset_ledger", is_nullable: "YES", data_type: "text" },
+        { table_name: "post_purchase_funnel_state", is_nullable: "YES", data_type: "text" },
+      ]);
+    });
+
+    it("erases post-purchase rows keyed by a checkout reference, by order id or by a shared reference", async () => {
+      const a = await tenant();
+      const b = await tenant();
+      // A checkout UUID reference, distinct from the order: only the ledger's first row recorded the order.
+      const ref = randomUUID();
+      await ledger(a, ref, "s1", "gid://shopify/Order/123");
+      await ledger(a, ref, "s2", null);
+      await funnelState(a, ref, null);
+      // A legacy row that recorded the bare numeric id.
+      const legacy = randomUUID();
+      await ledger(a, legacy, "s1", "123");
+      await funnelState(a, legacy, "123");
+      // Only the funnel state recorded this order.
+      const funnelOnly = randomUUID();
+      await ledger(a, funnelOnly, "s1", null);
+      await funnelState(a, funnelOnly, "gid://shopify/Order/125");
+      // Unrelated orders, and the same order id in another tenant.
+      const unrelated = randomUUID();
+      await ledger(a, unrelated, "s1", "gid://shopify/Order/124");
+      await funnelState(a, unrelated, "gid://shopify/Order/124");
+      const otherTenant = randomUUID();
+      await ledger(b, otherTenant, "s1", "gid://shopify/Order/123");
+      await funnelState(b, otherTenant, "gid://shopify/Order/123");
+
+      expect(await redactOrders(a, ["gid://shopify/Order/123", "123"])).toBe(5);
+      expect(await postPurchaseRows(a, ref)).toEqual([0, 0]);
+      expect(await postPurchaseRows(a, legacy)).toEqual([0, 0]);
+      expect(await postPurchaseRows(a, funnelOnly)).toEqual([1, 1]);
+      expect(await redactOrders(a, ["gid://shopify/Order/125"])).toBe(2);
+      expect(await postPurchaseRows(a, funnelOnly)).toEqual([0, 0]);
+      expect(await postPurchaseRows(a, unrelated)).toEqual([1, 1]);
+      expect(await postPurchaseRows(b, otherTenant)).toEqual([1, 1]);
+    });
+
+    it("takes erased receipts off the order counter and drops co-purchase signals built from them", async () => {
+      const a = await tenant();
+      const b = await tenant();
+      for (const t of [a, b]) {
+        for (const order of ["gid://shopify/Order/1", "gid://shopify/Order/2"]) {
+          await db.pool.query(
+            `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+             values ($1, $2, '[]', 100, 'USD', now())`,
+            [t, order],
+          );
+        }
+        await db.pool.query(
+          `insert into convert.tenant_order_counters (tenant_id, order_count, next_copurchase_refresh_at_order)
+           values ($1, 2, 100)
+           on conflict (tenant_id) do update set order_count = 2, next_copurchase_refresh_at_order = 100`,
+          [t],
+        );
+        await db.pool.query(
+          `insert into convert.copurchase_edges
+             (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
+           values ($1, 'p1', 'p2', 'v2', 2)`,
+          [t],
+        );
+        await db.pool.query(
+          "insert into convert.copurchase_product_counts (tenant_id, product_id, order_count) values ($1, 'p1', 2)",
+          [t],
+        );
+        await db.pool.query(
+          "insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count) values ($1, 'v2', 2)",
+          [t],
+        );
+      }
+      const state = async (t: string) =>
+        (
+          await db.pool.query(
+            `select c.order_count::int as orders, c.next_copurchase_refresh_at_order::int as next_refresh,
+                    (select count(*)::int from convert.copurchase_edges e where e.tenant_id = c.tenant_id) as edges,
+                    (select count(*)::int from convert.copurchase_product_counts p where p.tenant_id = c.tenant_id) as products,
+                    (select count(*)::int from convert.copurchase_variant_counts v where v.tenant_id = c.tenant_id) as variants
+               from convert.tenant_order_counters c where c.tenant_id = $1`,
+            [t],
+          )
+        ).rows[0];
+
+      expect(await redactOrders(a, ["gid://shopify/Order/1", "1"])).toBe(1);
+      // The next order's counter bump reaches the refresh point and rebuilds the matrix from what remains.
+      expect(await state(a)).toEqual({
+        orders: 1,
+        next_refresh: 2,
+        edges: 0,
+        products: 0,
+        variants: 0,
+      });
+      expect(await state(b)).toEqual({
+        orders: 2,
+        next_refresh: 100,
+        edges: 1,
+        products: 1,
+        variants: 1,
+      });
+      // An order without a receipt changes neither.
+      expect(await redactOrders(a, ["gid://shopify/Order/999"])).toBe(0);
+      expect(await state(a)).toEqual({
+        orders: 1,
+        next_refresh: 2,
+        edges: 0,
+        products: 0,
+        variants: 0,
+      });
+    });
+
+    it("scrubs the actor, digest and summary of an uninstalled tenant's audit rows and nothing else", async () => {
+      const a = await tenant();
+      const b = await tenant();
+      for (const t of [a, b]) {
+        await db.pool.query(
+          `insert into convert.config_audit_log (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
+           values ($1, 0, 1, 'sha256:merchant-digest', 'merchant-operator',
+                   '{"action":"promote_winner","experimentKey":"exp_secret","winnerVariantKey":"variant_secret"}')`,
+          [t],
+        );
+      }
+      const before = await db.pool.query(
+        "select audit_id, from_version, to_version, applied_at from convert.config_audit_log where tenant_id = $1",
+        [a],
+      );
+      for (const sql of [
+        "update convert.config_audit_log set actor = 'x'",
+        "delete from convert.config_audit_log",
+      ]) {
+        await expect(
+          withTenantTransaction(db.pool, a, (client) => client.query(sql)),
+        ).rejects.toMatchObject({ code: "42501" });
+      }
+      await db.pool.query(
+        "update convert.tenants set status = 'uninstalled' where tenant_id = $1",
+        [a],
+      );
+      const scrub = () =>
+        withTenantTransaction(
+          db.pool,
+          a,
+          async (client) =>
+            (
+              await client.query<{ n: number }>("select convert.redact_tenant_shop_data($1) as n", [
+                a,
+              ])
+            ).rows[0]!.n,
+        );
+      expect(await scrub()).toBe(1);
+      expect(await scrub()).toBe(0);
+      const after = await db.pool.query(
+        `select audit_id, from_version, to_version, applied_at, actor, profile_digest, summary_json
+           from convert.config_audit_log where tenant_id = $1`,
+        [a],
+      );
+      expect(after.rows).toEqual(
+        before.rows.map((row) => ({
+          ...row,
+          actor: "redacted",
+          profile_digest: "redacted",
+          summary_json: { redacted: true },
+        })),
+      );
+      const untouched = await db.pool.query(
+        "select actor, profile_digest from convert.config_audit_log where tenant_id = $1",
+        [b],
+      );
+      expect(untouched.rows).toEqual([
+        { actor: "merchant-operator", profile_digest: "sha256:merchant-digest" },
+      ]);
+      for (const sql of [
+        "update convert.config_audit_log set actor = 'x'",
+        "delete from convert.config_audit_log",
+      ]) {
+        await expect(
+          withTenantTransaction(db.pool, a, (client) => client.query(sql)),
+        ).rejects.toMatchObject({ code: "42501" });
+      }
+    });
+  });
+
   describe("L-3: narrow shop ownership check for tenant-scoped config writes", () => {
     const connect = (tenantId: string, shopDomain: string) =>
       withTenantTransaction(db.pool, tenantId, (client) =>
@@ -500,5 +751,168 @@ describe("security wave S4 on a freshly migrated database", () => {
       { rolname: "convert_shop_lookup_owner", temp: false },
       { rolname: "convert_workflow_worker", temp: false },
     ]);
+  });
+});
+
+describe("migration 0015 role contract (L-3)", () => {
+  const MIGRATIONS = fileURLToPath(new URL("../migrations/", import.meta.url));
+  const LOOKUPS = [
+    "convert.resolve_active_shopify_tenant(text)",
+    "convert.is_shopify_shop_claimed_by_other_tenant(uuid,text)",
+  ];
+  let admin: pg.Client;
+  const cleanups: (() => Promise<void>)[] = [];
+
+  beforeAll(async () => {
+    admin = new pg.Client({ connectionString: inject("pgAdminUrl") });
+    await admin.connect();
+  });
+
+  afterAll(async () => {
+    for (const cleanup of cleanups.toReversed()) await cleanup().catch(() => {});
+    await admin.end();
+  });
+
+  function urlFor(database: string, user?: { name: string; password: string }): string {
+    const url = new URL(inject("pgAdminUrl"));
+    url.pathname = `/${database}`;
+    if (user) {
+      url.username = user.name;
+      url.password = user.password;
+    }
+    return url.toString();
+  }
+
+  /** A login role with the given attributes that owns a new, empty database. */
+  async function roleWithDatabase(attributes: string) {
+    const suffix = randomBytes(5).toString("hex");
+    const user = { name: `mig_${suffix}`, password: randomBytes(12).toString("hex") };
+    const database = `s4_role_${suffix}`;
+    await admin.query(
+      `create role ${user.name} login nosuperuser ${attributes} password '${user.password}'`,
+    );
+    await admin.query(`create database ${database} owner ${user.name}`);
+    const asRole = new pg.Pool({ connectionString: urlFor(database, user), max: 1 });
+    const asAdmin = new pg.Pool({ connectionString: urlFor(database), max: 2 });
+    cleanups.push(async () => {
+      await asRole.end();
+      await asAdmin.end();
+      await admin.query(`drop database if exists ${database} with (force)`);
+      await admin.query(`drop role if exists ${user.name}`);
+    });
+    return { user, database, asRole, asAdmin };
+  }
+
+  /** Migrations 0001 through 0014 only, as an existing deployment has them before this upgrade. */
+  function migrationsBefore0015(): string {
+    const dir = mkdtempSync(join(tmpdir(), "convert-pre-0015-"));
+    for (const file of readdirSync(MIGRATIONS)) {
+      if (file.endsWith(".sql") && file < "0015")
+        copyFileSync(join(MIGRATIONS, file), join(dir, file));
+    }
+    cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+
+  async function owners(pool: pg.Pool): Promise<string[]> {
+    const res = await pool.query<{ owner: string }>(
+      `select distinct proowner::regrole::text as owner from pg_proc where oid = any($1::regprocedure[])`,
+      [LOOKUPS],
+    );
+    return res.rows.map((r) => r.owner);
+  }
+
+  /** Both lookups answer through FORCE RLS as their callers: convert_shop_lookup and convert_app. */
+  async function exerciseLookups(asAdmin: pg.Pool): Promise<void> {
+    const domain = `shop-${randomUUID().slice(0, 8)}.myshopify.com`;
+    const { tenantId: owner } = await provisionTenant(asAdmin, {
+      tenantKey: `shop:shopify:shopify:${randomUUID()}`,
+      host: "shopify",
+      deployment: "shopify",
+    });
+    const { tenantId: other } = await provisionTenant(asAdmin, {
+      tenantKey: `shop:shopify:shopify:${randomUUID()}`,
+      host: "shopify",
+      deployment: "shopify",
+    });
+    await withTenantTransaction(asAdmin, owner, (client) =>
+      client.query(
+        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+         values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
+        [owner, domain],
+      ),
+    );
+    const client = await asAdmin.connect();
+    try {
+      await client.query("begin; set local role convert_shop_lookup");
+      const resolved = await client.query<{ id: string | null }>(
+        "select convert.resolve_active_shopify_tenant($1) as id",
+        [domain.toUpperCase()],
+      );
+      expect(resolved.rows).toEqual([{ id: owner }]);
+    } finally {
+      await client.query("rollback").catch(() => {});
+      client.release();
+    }
+    const claimed = await withTenantTransaction(
+      asAdmin,
+      other,
+      async (tx) =>
+        (
+          await tx.query<{ taken: boolean }>(
+            "select convert.is_shopify_shop_claimed_by_other_tenant($1, $2) as taken",
+            [other, domain],
+          )
+        ).rows[0]!.taken,
+    );
+    expect(claimed).toBe(true);
+  }
+
+  it("as SUPERUSER hands both lookups to convert_shop_lookup_owner, and they answer", async () => {
+    const database = `s4_super_${randomBytes(5).toString("hex")}`;
+    await admin.query(`create database ${database}`);
+    const pool = new pg.Pool({ connectionString: urlFor(database), max: 2 });
+    cleanups.push(async () => {
+      await pool.end();
+      await admin.query(`drop database if exists ${database} with (force)`);
+    });
+    await migrate(pool);
+    expect(await owners(pool)).toEqual(["convert_shop_lookup_owner"]);
+    await exerciseLookups(pool);
+  });
+
+  it("as a NOSUPERUSER BYPASSRLS managed role keeps both lookups, and they answer through FORCE RLS", async () => {
+    const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
+    expect((await migrate(asRole)).applied).toContain("0015_security_wave_s4.sql");
+    expect(await owners(asAdmin)).toEqual([user.name]);
+    await exerciseLookups(asAdmin);
+  });
+
+  it("refuses with 42501 a role with neither BYPASSRLS nor convert_shop_lookup_owner, then upgrades as its member", async () => {
+    const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
+    await migrate(asRole, migrationsBefore0015());
+    await admin.query(`alter role ${user.name} nobypassrls`);
+    await expect(migrate(asRole)).rejects.toMatchObject({
+      code: "42501",
+      message: expect.stringContaining("0015_security_wave_s4: the migration role must be"),
+    });
+    // Nothing of 0015 remains: it ran in one transaction.
+    const partial = await asAdmin.query(
+      `select (select count(*)::int from public.convert_schema_migrations where name like '0015%') as recorded,
+              (select count(*)::int from information_schema.columns
+                where table_schema = 'convert' and table_name = 'post_purchase_funnel_state'
+                  and column_name = 'order_id') as columns`,
+    );
+    expect(partial.rows).toEqual([{ recorded: 0, columns: 0 }]);
+
+    // A pre-provisioned NOLOGIN BYPASSRLS owner the migration role is a member of.
+    await admin.query(`grant convert_shop_lookup_owner to ${user.name}`);
+    expect((await migrate(asRole)).applied).toEqual(["0015_security_wave_s4.sql"]);
+    expect(await owners(asAdmin)).toEqual(["convert_shop_lookup_owner"]);
+    const schema = await asAdmin.query<{ create: boolean }>(
+      "select has_schema_privilege('convert_shop_lookup_owner', 'convert', 'CREATE') as create",
+    );
+    expect(schema.rows).toEqual([{ create: false }]);
+    await exerciseLookups(asAdmin);
   });
 });

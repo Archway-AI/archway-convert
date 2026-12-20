@@ -350,6 +350,129 @@ describe("workflow security (H-10, M-13)", () => {
       expect(sent).toEqual([SURVEY_EXPORT_MAX_ROWS]);
       expect(pages).toEqual([]);
     }, 60_000);
+
+    async function seedResponses(
+      tenantId: string,
+      surveyKey: string,
+      count: number,
+    ): Promise<void> {
+      await withTenantTransaction(db.pool, tenantId, (client) =>
+        client.query(
+          `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key, submitted_at)
+           select $1, $2, 'o' || lpad(g::text, 7, '0'), 'a',
+                  timestamptz '2026-01-01 00:00:00+00' + ((g / 7) * interval '1 millisecond')
+             from generate_series(1, $3::int) g`,
+          [tenantId, surveyKey, count],
+        ),
+      );
+    }
+
+    async function pagedExport(
+      tenantId: string,
+      surveyKey: string,
+      onPage: (page: SurveyExportPage) => Promise<void>,
+    ) {
+      const pages: SurveyExportPage[] = [];
+      const completions: unknown[] = [];
+      const runner = runnerWith({
+        surveyExportPageSink: {
+          writePage: async (page) => {
+            pages.push(page);
+            await onPage(page);
+          },
+          complete: async (summary) => {
+            completions.push(summary);
+            return { exportRef: "paged_ref" };
+          },
+        },
+      });
+      const { runId } = await startExportSurveyResponses(runner, {
+        tenantId,
+        surveyKey,
+        exportId: `exp-${randomUUID().slice(0, 8)}`,
+      });
+      await runner.runUntilIdle("test-worker");
+      return { run: await runner.getRun(runId), pages, completions };
+    }
+
+    it("fixes a paged export's rows up front, so a row committed mid-export neither breaks the cap nor shifts pages", async () => {
+      const tenant = (await provisionPilotTenant(db.pool, "7105")).tenantId;
+      await seedResponses(tenant, "srv_race", SURVEY_EXPORT_MAX_ROWS);
+      let late = 0;
+      const { run, pages, completions } = await pagedExport(tenant, "srv_race", async (page) => {
+        if (page.pageIndex > 1) return;
+        // Committed while the export runs, inside the exported window and past the pages already sent, where a
+        // keyset page read would pick it up and push the export over the cap after pages had gone out.
+        late++;
+        await withTenantTransaction(db.pool, tenant, (client) =>
+          client.query(
+            `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key, submitted_at)
+             values ($1, 'srv_race', $2, 'a', timestamptz '2026-01-01 00:00:07+00')`,
+            [tenant, `late-${late}`],
+          ),
+        );
+      });
+      expect(run).toMatchObject({
+        status: "completed",
+        output: { exported: SURVEY_EXPORT_MAX_ROWS, exportRef: "paged_ref" },
+      });
+      expect(late).toBe(2);
+      expect(pages.map((p) => p.rows.length)).toEqual(Array(20).fill(5_000));
+      const orderIds = pages.flatMap((p) => p.rows.map((r) => r.orderId));
+      expect(new Set(orderIds).size).toBe(SURVEY_EXPORT_MAX_ROWS);
+      expect(orderIds.some((id) => id.startsWith("late-"))).toBe(false);
+      expect(completions).toMatchObject([{ rowCount: SURVEY_EXPORT_MAX_ROWS, pageCount: 20 }]);
+
+      // Now over the cap: refused before the first page, however the rows arrived.
+      const over = await pagedExport(tenant, "srv_race", async () => {});
+      expect(over.run).toMatchObject({
+        status: "failed",
+        errorMessage: `Survey export exceeds ${SURVEY_EXPORT_MAX_ROWS} rows; narrow the export`,
+      });
+      expect(over.pages).toEqual([]);
+      expect(over.completions).toEqual([]);
+    }, 60_000);
+
+    it.each([
+      ["between pages", 5_001, 1],
+      ["after the last page", 3, 1],
+    ])(
+      "stops a paged export when the tenant stops being active %s",
+      async (_label, rows, pagesSent) => {
+        const tenant = (await provisionPilotTenant(db.pool, `71${rows === 3 ? "06" : "07"}`))
+          .tenantId;
+        await seedResponses(tenant, "srv_stop", rows);
+        const { run, pages, completions } = await pagedExport(tenant, "srv_stop", async () => {
+          await withTenantTransaction(db.pool, tenant, (client) =>
+            client.query("update convert.tenants set status = 'uninstalled' where tenant_id = $1", [
+              tenant,
+            ]),
+          );
+        });
+        expect(run).toMatchObject({
+          status: "failed",
+          errorMessage: "Survey export refused: tenant is not active",
+        });
+        expect(pages.map((p) => p.pageIndex)).toEqual([...Array(pagesSent).keys()]);
+        expect(completions).toEqual([]);
+      },
+      30_000,
+    );
+
+    it("leaves out a row erased mid-export", async () => {
+      const tenant = (await provisionPilotTenant(db.pool, "7108")).tenantId;
+      await seedResponses(tenant, "srv_erase", 5_002);
+      const { run, pages, completions } = await pagedExport(tenant, "srv_erase", async (page) => {
+        if (page.pageIndex !== 0) return;
+        await withTenantTransaction(db.pool, tenant, (client) =>
+          client.query("select convert.redact_customer_orders($1, $2)", [tenant, ["o0005002"]]),
+        );
+      });
+      expect(run).toMatchObject({ status: "completed", output: { exported: 5_001 } });
+      expect(pages.map((p) => p.rows.length)).toEqual([5_000, 1]);
+      expect(pages[1]!.rows[0]!.orderId).toBe("o0005001");
+      expect(completions).toMatchObject([{ rowCount: 5_001, pageCount: 2 }]);
+    }, 30_000);
   });
 });
 
@@ -406,5 +529,20 @@ describe("migration 0015 over workflow tables a worker created first", () => {
     await expect(ensureWorkflowSchema(workerPool)).resolves.toBeUndefined();
     const seen = await workerPool.query("select run_id from workflow_runs");
     expect(seen.rows).toEqual([{ run_id: runId }]);
+  });
+
+  it("skips the kit's DDL only when all three tables exist with RLS enabled and forced", async () => {
+    for (const change of [
+      "alter table public.workflow_signals no force row level security",
+      "alter table public.workflow_steps disable row level security",
+    ]) {
+      await pool.query(change);
+      // Not ready: the kit's DDL runs, and the worker role, which does not own the tables, fails loudly.
+      await expect(ensureWorkflowSchema(workerPool)).rejects.toMatchObject({ code: "42501" });
+      await pool.query(
+        "alter table public.workflow_signals force row level security; alter table public.workflow_steps enable row level security",
+      );
+      await expect(ensureWorkflowSchema(workerPool)).resolves.toBeUndefined();
+    }
   });
 });

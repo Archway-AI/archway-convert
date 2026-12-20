@@ -16,7 +16,7 @@ export interface ConvertWorkerDeps extends ConvertWorkflowDeps {
    * Live claims one workspace may hold before every other workspace's due run is claimed first. Default: half of
    * `concurrency`, at least 1. A workspace over its share still gets idle slots when no other workspace has work.
    */
-  readonly maxPerTenantConcurrency?: number;
+  readonly maxPerTenantConcurrency?: number | undefined;
 }
 
 export interface ConvertWorkerHandle {
@@ -28,14 +28,63 @@ export interface ConvertWorkerHandle {
 
 // Advisory lock key that serializes workflow claims, so each claim counts the claims committed before it.
 const WORKFLOW_CLAIM_LOCK_KEY = 7_918_450_318;
+/** How long a claim waits for the claim lock before giving up this poll (it claims nothing and retries later). */
+const DEFAULT_CLAIM_LOCK_TIMEOUT_MS = 5_000;
 
-/** The start of `PostgresWorkflowRunner.claimAndProcessOne`'s claim in @archwayai/workflow-kit@0.1.0. */
-const KIT_CLAIM_PREFIX =
-  "WITH candidate AS ( SELECT run_id FROM workflow_runs WHERE workflow_name = ANY($5::text[])";
+const squash = (sql: string): string => sql.replace(/\s+/g, " ").trim();
 
 /**
- * The kit's claim with the same parameters ($1 now, $2 worker, $3 claim token, $4 lease expiry, $5 workflow names),
- * plus $6, the per-workspace share. Runs under one workspace's share come first, oldest first; then the rest.
+ * `PostgresWorkflowRunner.claimAndProcessOne`'s claim in @archwayai/workflow-kit@0.1.0, whitespace collapsed. Its
+ * parameters: $1 now, $2 worker, $3 claim token, $4 lease expiry, $5 workflow names.
+ */
+export const KIT_CLAIM_SQL = squash(`WITH candidate AS (
+         SELECT run_id FROM workflow_runs
+         WHERE workflow_name = ANY($5::text[])
+           AND (
+             status = 'queued'
+             OR (status = 'sleeping' AND wake_at IS NOT NULL AND wake_at <= $1)
+             OR (status = 'waiting_signal' AND wake_at IS NOT NULL AND wake_at <= $1)
+           )
+         ORDER BY created_at ASC
+         FOR UPDATE SKIP LOCKED
+         LIMIT 1
+       )
+       UPDATE workflow_runs r
+       SET status = 'running', lease_owner = $2, claim_token = $3, lease_expires_at = $4, updated_at = $1
+       FROM candidate
+       WHERE r.run_id = candidate.run_id
+       RETURNING r.*`);
+
+/** Any statement that could be a claim: it moves a run to `running`. */
+const CLAIM_LIKE_RE = /\bUPDATE\s+(?:public\.)?workflow_runs\b[\s\S]*\bstatus\s*=\s*'running'/i;
+
+/** Thrown when the installed workflow kit's claim is not the one the fair claim replaces. */
+export class WorkflowKitClaimMismatchError extends Error {
+  constructor() {
+    super(
+      "Unrecognized @archwayai/workflow-kit claim query; the per-workspace fair claim must be updated for this kit version",
+    );
+    this.name = "WorkflowKitClaimMismatchError";
+  }
+}
+
+/**
+ * Checks that the installed kit's `claimAndProcessOne` still issues `KIT_CLAIM_SQL`, so a kit upgrade that changes its
+ * claim fails the worker at start instead of silently claiming oldest-first.
+ */
+export function assertWorkflowKitClaimCompatible(
+  runner: { claimAndProcessOne: unknown } = PostgresWorkflowRunner.prototype,
+): void {
+  const source =
+    typeof runner.claimAndProcessOne === "function" ? runner.claimAndProcessOne.toString() : "";
+  if (!squash(source).includes(KIT_CLAIM_SQL)) throw new WorkflowKitClaimMismatchError();
+}
+
+/**
+ * The kit's claim with the same parameters, plus $6, the per-workspace share. A workspace holding fewer live claims
+ * than its share competes oldest-first with every other such workspace; a workspace at or over its share takes a run
+ * only when no workspace under its share has one due. The lease runs from when the claim lock was granted: the kit's
+ * expiry ($4) is computed before the wait, so the same lease length ($4 - $1) is added to the post-wait clock.
  */
 const FAIR_CLAIM_SQL = `WITH live AS MATERIALIZED (
    SELECT workspace_id, count(*)::int AS n
@@ -54,36 +103,62 @@ const FAIR_CLAIM_SQL = `WITH live AS MATERIALIZED (
         OR (r.status = 'sleeping' AND r.wake_at IS NOT NULL AND r.wake_at <= $1::timestamptz)
         OR (r.status = 'waiting_signal' AND r.wake_at IS NOT NULL AND r.wake_at <= $1::timestamptz)
       )
-    ORDER BY (coalesce(l.n, 0) >= $6::int) ASC, coalesce(l.n, 0) ASC, r.created_at ASC
+    ORDER BY (coalesce(l.n, 0) >= $6::int) ASC, r.created_at ASC, r.run_id ASC
     FOR UPDATE OF r SKIP LOCKED
     LIMIT 1
  )
  UPDATE workflow_runs r
     SET status = 'running', lease_owner = $2, claim_token = $3,
-        lease_expires_at = $4::timestamptz, updated_at = $1::timestamptz
+        lease_expires_at = GREATEST($4::timestamptz,
+                                    clock_timestamp() + ($4::timestamptz - $1::timestamptz)),
+        updated_at = $1::timestamptz
    FROM candidate
   WHERE r.run_id = candidate.run_id
  RETURNING r.*`;
 
+export interface FairClaimOptions {
+  /** Live claims one workspace may hold before other workspaces' due runs go first. */
+  readonly maxPerTenantConcurrency: number;
+  /** Longest wait for the claim lock; past it the poll claims nothing. Default 5000. */
+  readonly claimLockTimeoutMs?: number | undefined;
+}
+
+const NO_CLAIM = { rows: [], rowCount: 0, command: "UPDATE", fields: [], oid: 0 };
+
 /**
  * A `SqlClient` for the queue poller that replaces the kit's oldest-first claim with a per-workspace fair claim, so
- * one flooding tenant cannot hold every worker slot. Every other runner query passes through unchanged.
+ * one flooding tenant cannot hold every worker slot. Every other runner query passes through unchanged; a statement
+ * that looks like a claim but is not the pinned kit claim is refused rather than run unfairly.
  */
 export function createFairClaimSqlClient(
   pool: pg.Pool,
-  maxPerTenantConcurrency: number,
+  options: FairClaimOptions | number,
 ): SqlClient {
+  const { maxPerTenantConcurrency, claimLockTimeoutMs = DEFAULT_CLAIM_LOCK_TIMEOUT_MS } =
+    typeof options === "number" ? { maxPerTenantConcurrency: options } : options;
+  const lockTimeout = `${z.int().min(1).max(60_000).parse(claimLockTimeoutMs)}ms`;
   return {
     async query(sql, params) {
-      if (!sql.replace(/\s+/g, " ").trim().startsWith(KIT_CLAIM_PREFIX)) {
+      const shape = squash(sql);
+      if (shape !== KIT_CLAIM_SQL) {
+        if (CLAIM_LIKE_RE.test(shape) && /\bSKIP\s+LOCKED\b/i.test(shape)) {
+          throw new WorkflowKitClaimMismatchError();
+        }
         return pool.query(sql, params ? [...params] : undefined);
       }
-      if (params?.length !== 5) throw new Error("Unrecognized workflow-kit claim query");
+      if (params?.length !== 5) throw new WorkflowKitClaimMismatchError();
       const client = await pool.connect();
       let destroyClient = false;
       try {
         await client.query("begin");
-        await client.query("select pg_advisory_xact_lock($1)", [WORKFLOW_CLAIM_LOCK_KEY]);
+        await client.query(`set local lock_timeout = '${lockTimeout}'`);
+        try {
+          await client.query("select pg_advisory_xact_lock($1)", [WORKFLOW_CLAIM_LOCK_KEY]);
+        } catch (error) {
+          if ((error as { code?: unknown }).code !== "55P03") throw error;
+          await client.query("rollback");
+          return NO_CLAIM;
+        }
         const claimed = await client.query(FAIR_CLAIM_SQL, [...params, maxPerTenantConcurrency]);
         await client.query("commit");
         return claimed;
@@ -109,8 +184,9 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
     .max(32)
     .default(Math.max(1, Math.floor(concurrency / 2)))
     .parse(deps.maxPerTenantConcurrency);
+  assertWorkflowKitClaimCompatible();
   const runner = new PostgresWorkflowRunner({
-    sql: createFairClaimSqlClient(deps.pool, maxPerTenantConcurrency),
+    sql: createFairClaimSqlClient(deps.pool, { maxPerTenantConcurrency }),
   });
   registerConvertWorkflows(runner, deps);
 

@@ -2,6 +2,7 @@ import { pathToFileURL } from "node:url";
 import {
   createConvertWorker,
   type ConvertHostPort,
+  type SurveyExportPageSink,
   type SurveyExportSink,
 } from "@archwayai/convert-host";
 import { parseRuntimeEnv } from "./env.ts";
@@ -9,7 +10,12 @@ import { runService, withRuntimePool } from "./serve.ts";
 
 export async function bootConvertWorker(
   env: Record<string, string | undefined>,
-  overrides: { hostPort?: ConvertHostPort; surveyExportSink?: SurveyExportSink } = {},
+  overrides: {
+    hostPort?: ConvertHostPort;
+    surveyExportSink?: SurveyExportSink;
+    surveyExportPageSink?: SurveyExportPageSink;
+    maxPerTenantConcurrency?: number;
+  } = {},
 ) {
   const config = parseRuntimeEnv(env);
   const runtime = await withRuntimePool(config, async (pool) => {
@@ -21,7 +27,10 @@ export async function bootConvertWorker(
         (async () => {
           throw new Error("Survey export sink is not configured");
         }),
+      surveyExportPageSink: overrides.surveyExportPageSink,
       concurrency: config.workerConcurrency,
+      maxPerTenantConcurrency:
+        overrides.maxPerTenantConcurrency ?? config.workerMaxPerTenantConcurrency,
       pollMs: config.workerPollMs,
     });
     await handle.start();
