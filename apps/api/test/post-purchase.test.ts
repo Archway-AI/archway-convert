@@ -625,7 +625,10 @@ describe("post-purchase funnel state (H-5)", () => {
         step(ref, { stepKey: "downsell" }).then((d) => d.offer?.stepKey ?? "complete"),
       ),
     ]);
-    const signedCount = results.filter((r) => r === 200).length;
+    const signStatuses = results.slice(0, 4);
+    const signedCount = signStatuses.filter((r) => r === 200).length;
+    // Every losing signer is a 409: already signed, or its step is no longer the active one.
+    expect(signStatuses.filter((r) => r !== 200)).toEqual(Array(4 - signedCount).fill(409));
     const after = await state(ref);
     expect(signedCount).toBeLessThanOrEqual(1);
     if (signedCount === 1) {
@@ -655,6 +658,61 @@ describe("post-purchase funnel state (H-5)", () => {
     );
     expect(statuses.filter((status) => status === 200)).toHaveLength(1);
     expect(statuses.filter((status) => status === 409)).toHaveLength(7);
+    expect(await ledgerRows(ref)).toBe(POST_PURCHASE_MAX_DEPTH);
+  });
+
+  it("admits exactly one of several distinct ledger entries racing for the final slot", async () => {
+    const ref = randomUUID();
+    const signFor = (funnelKey: string, offer: unknown) =>
+      h.signedPost(signPath, {
+        tenantId,
+        referenceId: ref,
+        funnelKey,
+        offer,
+        shopifyToken: shopifyJwt(clock, ref),
+      });
+    const clearState = () =>
+      withTenantTransaction(h.db.pool, tenantId, (client) =>
+        client.query(
+          "delete from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2",
+          [tenantId, ref],
+        ),
+      );
+    // Four distinct (funnel, step) offers for one purchase, each minted while its step was active.
+    const offers: { funnelKey: string; offer: Decision["offer"] }[] = [];
+    for (const funnelKey of ["branching", "recommend"]) {
+      offers.push({ funnelKey, offer: (await step(ref, { funnelKey })).offer });
+      offers.push({
+        funnelKey,
+        offer: (await step(ref, { funnelKey, stepKey: "downsell" })).offer,
+      });
+      await clearState();
+    }
+    expect(offers.map(({ funnelKey, offer }) => `${funnelKey}/${offer?.stepKey}`)).toEqual([
+      "branching/first",
+      "branching/downsell",
+      "recommend/first",
+      "recommend/downsell",
+    ]);
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      for (let i = 0; i < POST_PURCHASE_MAX_DEPTH - 1; i++)
+        await client.query(
+          `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+           values ($1, $2, 'legacy', $3)`,
+          [tenantId, ref, `l${i}`],
+        );
+    });
+    const results = await Promise.all(
+      offers.map(async ({ funnelKey, offer }) => {
+        const res = await signFor(funnelKey, offer);
+        return { status: res.status, body: JSON.parse(await readSigned(res)) as unknown };
+      }),
+    );
+    expect(results.filter((r) => r.status === 200)).toHaveLength(1);
+    const refused = results.filter((r) => r.status !== 200);
+    expect(refused).toEqual(
+      Array(offers.length - 1).fill({ status: 409, body: { error: "max_depth_reached" } }),
+    );
     expect(await ledgerRows(ref)).toBe(POST_PURCHASE_MAX_DEPTH);
   });
 

@@ -227,37 +227,29 @@ function minorUnits(money: ShopifyMoney | undefined) {
  * A Shopify bearer caller's cart is the purchase Shopify signed into its token, rebuilt exactly as the extension
  * does (`extensions/shopify-post-purchase/src/shopify-runtime.ts`): every line priced in shop money, the subtotal the
  * exact sum of the lines' merchandise totals (never `initialPurchase.totalPriceSet`, which includes shipping and tax).
- * Host catalog prices are in shop currency, so presentment money is used only when the token carries no shop money at
- * all. Body lines contribute only the descriptive fields the token lacks, matched by variant; caller inventory
- * signals are dropped. Undefined when the signed purchase is unusable (an unpriced line or mixed currencies).
- * Exported for the shop-money regression tests.
+ * Host catalog prices are in shop currency, so presentment money is never used. Body lines contribute only the
+ * descriptive fields the token lacks, matched by variant; caller inventory signals are dropped. Undefined, so the
+ * offer declines, when the token signs no purchase lines, any line lacks shop money, the lines mix currencies, or a
+ * signed order total disagrees with the lines' shop currency. Exported for the shop-money regression tests.
  */
 export function shopifySessionContext(
   raw: RawContext,
   claims: ShopifyPostPurchaseClaims,
 ): RawContext | undefined {
   const purchase = claims.initialPurchase;
+  const items = purchase?.lineItems;
+  if (purchase === undefined || items === undefined || items.length === 0) return undefined;
   const { countryCode: _ignored, ...rest } = raw;
-  const country = purchase?.destinationCountryCode !== undefined && {
+  const country = purchase.destinationCountryCode !== undefined && {
     countryCode: purchase.destinationCountryCode,
   };
-  const items = purchase?.lineItems;
-  if (items === undefined) {
-    const lines = raw.cart.lines.map(({ inventoryQuantity: _dropped, ...line }) => line);
-    return { ...rest, cart: { ...raw.cart, lines }, ...country };
-  }
-  if (items.length === 0) return undefined;
-  const orderShopMoney = purchase?.totalPriceSet?.shopMoney;
   const bodyLines = new Map(raw.cart.lines.map((line) => [line.variantId, line]));
   const lines: CartLine[] = [];
   let currencyCode: string | undefined;
   let subtotalCents = 0;
   for (const [index, item] of items.entries()) {
-    const set = item.totalPriceSet;
-    const total = minorUnits(
-      set?.shopMoney ?? (orderShopMoney === undefined ? set?.presentmentMoney : undefined),
-    );
-    if (total === undefined) return undefined;
+    const total = minorUnits(item.totalPriceSet?.shopMoney);
+    if (total === undefined || total.cents < 0) return undefined;
     if (currencyCode !== undefined && total.currencyCode !== currencyCode) return undefined;
     currencyCode = total.currencyCode;
     subtotalCents += total.cents;
@@ -276,7 +268,10 @@ export function shopifySessionContext(
     });
   }
   if (currencyCode === undefined) return undefined;
-  if (orderShopMoney !== undefined && orderShopMoney.currencyCode !== currencyCode)
+  if (
+    purchase.totalPriceSet !== undefined &&
+    purchase.totalPriceSet.shopMoney?.currencyCode !== currencyCode
+  )
     return undefined;
   return { ...rest, cart: { currencyCode, subtotalCents, lines }, ...country };
 }

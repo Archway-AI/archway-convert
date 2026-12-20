@@ -122,16 +122,38 @@ describe("shopifySessionContext (shop-money cart reconstruction)", () => {
     expect(cart?.lines[0]?.unitPriceCents).toBe(333);
   });
 
-  it("uses presentment money only when the token carries no shop money at all", () => {
-    const cart = reconstruct({ lineItems: [line(1, 1, { presentmentMoney: cad("12.00") })] })?.cart;
-    expect(cart).toMatchObject({ currencyCode: "CAD", subtotalCents: 1200 });
-    // With an order-level shop total present, a line lacking shop money is unusable rather than mixed in.
-    expect(
-      reconstruct({
+  it("never prices a line in presentment money: presentment-only or mixed lines decline", () => {
+    for (const purchase of [
+      { lineItems: [line(1, 1, { presentmentMoney: cad("12.00") })] },
+      {
+        totalPriceSet: { presentmentMoney: cad("12.00") },
+        lineItems: [line(1, 1, { presentmentMoney: cad("12.00") })],
+      },
+      {
         totalPriceSet: { shopMoney: usd("12.00") },
         lineItems: [line(1, 1, { presentmentMoney: cad("12.00") })],
-      }),
+      },
+      {
+        lineItems: [
+          line(1, 1, { shopMoney: usd("10.00") }),
+          line(5, 1, { presentmentMoney: usd("2.00") }),
+        ],
+      },
+    ])
+      expect(reconstruct(purchase), JSON.stringify(purchase)).toBeUndefined();
+  });
+
+  it("requires a supplied order totalPriceSet to carry shop money in the lines' currency", () => {
+    const lineItems = [line(1, 1, { shopMoney: usd("10.00") })];
+    expect(
+      reconstruct({ totalPriceSet: { presentmentMoney: usd("12.00") }, lineItems }),
     ).toBeUndefined();
+    expect(reconstruct({ totalPriceSet: { shopMoney: cad("12.00") }, lineItems })).toBeUndefined();
+    expect(
+      reconstruct({ totalPriceSet: { shopMoney: usd("12.00") }, lineItems })?.cart,
+    ).toMatchObject({ currencyCode: "USD", subtotalCents: 1000 });
+    // An order total is optional; the lines alone price the cart.
+    expect(reconstruct({ lineItems })?.cart).toMatchObject({ subtotalCents: 1000 });
   });
 
   it("fails closed on an unpriced line, mixed line currencies, a disagreeing order currency or no lines", () => {
@@ -147,33 +169,18 @@ describe("shopifySessionContext (shop-money cart reconstruction)", () => {
       expect(reconstruct(purchase), JSON.stringify(purchase)).toBeUndefined();
   });
 
-  it("keeps the body cart, minus caller inventory, when the token lists no lines", () => {
+  it("declines, never falling back to the caller's body cart, when the token signs no lines", () => {
     const raw = {
       cart: {
         currencyCode: "USD",
         subtotalCents: 1500,
         lines: [
-          {
-            lineId: "l1",
-            productId: P(1),
-            variantId: V(1),
-            quantity: 1,
-            unitPriceCents: 1500,
-            inventoryQuantity: 0,
-          },
+          { lineId: "l1", productId: P(1), variantId: V(1), quantity: 1, unitPriceCents: 1500 },
         ],
       },
-      countryCode: "FR",
     };
-    const context = reconstruct({ destinationCountryCode: "CA" }, raw);
-    expect(context?.cart).toEqual({
-      currencyCode: "USD",
-      subtotalCents: 1500,
-      lines: [
-        { lineId: "l1", productId: P(1), variantId: V(1), quantity: 1, unitPriceCents: 1500 },
-      ],
-    });
-    expect(context?.countryCode).toBe("CA");
+    expect(reconstruct({ destinationCountryCode: "CA" }, raw)).toBeUndefined();
+    expect(reconstruct({ totalPriceSet: { shopMoney: usd("15.00") } }, raw)).toBeUndefined();
   });
 });
 
@@ -266,6 +273,43 @@ describe("post-purchase bearer offers on shop-money merchandise subtotals", () =
   it("drops catalog variants priced in another currency instead of relabelling them", async () => {
     const cadShop = { lineItems: [line(1, 1, { shopMoney: cad("50.00") })] };
     expect(await offer(1000, cadShop)).toEqual(complete);
+  });
+
+  it("declines a purchase whose token signs no lines, trusting no body cart", async () => {
+    const inflated = {
+      cart: {
+        currencyCode: "USD",
+        subtotalCents: 900_000,
+        lines: [
+          { lineId: "l1", productId: P(1), variantId: V(1), quantity: 1, unitPriceCents: 900_000 },
+        ],
+      },
+    };
+    expect(await offer(1000, {}, {}, inflated)).toEqual(complete);
+    expect(
+      await offer(1000, { totalPriceSet: { shopMoney: usd("9000.00") } }, {}, inflated),
+    ).toEqual(complete);
+  });
+
+  it("declines presentment-only lines, mixed shop/presentment lines and an order total without shop money", async () => {
+    for (const purchase of [
+      { lineItems: [line(1, 1, { presentmentMoney: usd("20.00") })] },
+      {
+        lineItems: [
+          line(1, 1, { shopMoney: usd("20.00") }),
+          line(5, 1, { presentmentMoney: usd("20.00") }),
+        ],
+      },
+      {
+        totalPriceSet: { presentmentMoney: usd("20.00") },
+        lineItems: [line(1, 1, { shopMoney: usd("20.00") })],
+      },
+    ])
+      expect(await offer(1000, purchase), JSON.stringify(purchase)).toEqual(complete);
+    // Control: the same signed line with shop money shows.
+    expect(
+      await offer(1000, { lineItems: [line(1, 1, { shopMoney: usd("20.00") })] }),
+    ).toMatchObject({ decision: "show" });
   });
 
   it("fails closed on a purchase with an unpriced line or mixed currencies", async () => {

@@ -584,6 +584,22 @@ describe("Shopify extension session-token auth", () => {
       redirectTo: "/orders/thanks",
     });
 
+    // A token that signs no purchase lines declines; the caller's body cart is never trusted in their place.
+    const unsigned = randomUUID();
+    const noLines = postPurchaseToken(clock, unsigned, SHOP_A, {
+      input_data: {
+        shop: { domain: SHOP_A },
+        initialPurchase: {
+          referenceId: unsigned,
+          totalPriceSet: { shopMoney: { amount: "9000.00", currencyCode: "USD" } },
+        },
+      },
+    });
+    expect(await offer(unsigned, noLines, inflated)).toEqual({
+      decision: "complete",
+      redirectTo: "/orders/thanks",
+    });
+
     const control = randomUUID();
     expect(await offer(control, postPurchaseToken(clock, control), inflated)).toMatchObject({
       decision: "show",
