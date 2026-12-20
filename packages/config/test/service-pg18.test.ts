@@ -340,6 +340,8 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
     profile.host = {
       ...profile.host,
       shopId,
+      // One active Shopify tenant per shop domain.
+      shopDomain: `demo-merchant-${shopId}.myshopify.com`,
       ...(binding.clientId === undefined ? {} : { clientId: binding.clientId }),
     };
     const applied = await applyProfile(db.pool, tenant.tenantId, profile, {
@@ -792,7 +794,7 @@ describe("config v1 apply on PostgreSQL 18", () => {
     });
     const profile = makeSampleProfile();
     const { secretSlotRef: _dropped, ...host } = profile.host;
-    profile.host = { ...host, shopId };
+    profile.host = { ...host, shopId, shopDomain: `demo-merchant-${shopId}.myshopify.com` };
     await applyProfile(db.pool, tenant.tenantId, profile, { expectedVersion: 0, actor });
     const before = await exportConfigV1(db.pool, tenant.tenantId);
     expect(before.config.resources.host.secret_slot_ref).toBeNull();
@@ -844,16 +846,17 @@ describe("config v1 apply on PostgreSQL 18", () => {
       shopId,
     });
     const profile = makeSampleProfile();
-    profile.host = { ...profile.host, shopId };
+    profile.host = { ...profile.host, shopId, shopDomain: `demo-merchant-${shopId}.myshopify.com` };
     await applyProfile(db.pool, tenant.tenantId, profile, { expectedVersion: 0, actor });
     const before = await exportConfigV1(db.pool, tenant.tenantId);
-    expect(before.config.resources.host.secret_slot_ref).not.toBeNull();
+    expect(before.config.resources.host.apiVersion).toBe("2026-10");
 
+    // A bound secret ref can no longer be cleared, so the host change here is the API version.
     const patch = {
       schema: "archway.convert.config.v1",
       schema_version: "1",
       resources: {
-        host: { adapter: "shopify", deployment: "shopify", shopId, secret_slot_ref: null },
+        host: { adapter: "shopify", deployment: "shopify", shopId, apiVersion: "2027-01" },
       },
     };
     const plan = await diffConfigV1(db.pool, tenant.tenantId, patch, {});
@@ -877,7 +880,7 @@ describe("config v1 apply on PostgreSQL 18", () => {
 
     const after = await exportConfigV1(db.pool, tenant.tenantId);
     expect(after.config).toEqual(plan.effective_desired);
-    expect(after.config.resources.host.secret_slot_ref).toBeNull();
+    expect(after.config.resources.host.apiVersion).toBe("2027-01");
     const check = await diffConfigV1(db.pool, tenant.tenantId, plan.effective_desired, {
       prune: true,
     });

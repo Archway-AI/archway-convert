@@ -40,9 +40,15 @@ export async function readSigned(res: Response, secret: Secret = PROVIDER_SECRET
 export const V = (n: number): string => `gid://shopify/ProductVariant/${1_000_000_000 + n}`;
 export const P = (n: number): string => `gid://shopify/Product/${2_000_000_000 + n}`;
 
-export function loadPilotProfile(): Record<string, unknown> {
+/**
+ * The merchant pilot profile. Many tenants in one test database share it, and a shop domain may belong to only one
+ * active Shopify tenant, so the domain is dropped unless a test names one.
+ */
+export function loadPilotProfile(shopDomain?: string): Record<string, unknown> {
   const url = new URL("../../../../examples/merchant-pilot.convert-profile.json", import.meta.url);
-  return JSON.parse(readFileSync(url, "utf8")) as Record<string, unknown>;
+  const pilot = JSON.parse(readFileSync(url, "utf8")) as { host: Record<string, unknown> };
+  const { shopDomain: _shared, ...host } = pilot.host;
+  return { ...pilot, host: shopDomain === undefined ? host : { ...host, shopDomain } };
 }
 
 export interface Harness {

@@ -19,6 +19,15 @@ const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
 export const SECRET_SLOT_REF_RE =
   /^(?:doppler|vault|kms|aws-sm|gcp-sm|env|slot|custody|connect):(?!.*\.\.)[A-Za-z0-9._:/-]+$/;
 
+/**
+ * A lowercase public DNS hostname: two or more labels, a TLD that starts with a letter (so no IPv4 literal), and no
+ * scheme, port, path, userinfo or whitespace. Each label ends at a literal dot, so matching is linear.
+ */
+const PUBLIC_HOSTNAME_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const NON_PUBLIC_TLDS = new Set(["localhost", "local", "internal"]);
+const SHOPIFY_SHOP_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
+
 const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 const BINDING_KEY_UNSAFE_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
 
@@ -514,7 +523,15 @@ export const HostBindingSchema = z
     deployment: z.string().min(1).max(260),
     shopId: z.string().regex(SHOP_ID_RE).optional(),
     clientId: z.string().regex(CLIENT_ID_RE).optional(),
-    shopDomain: z.string().min(1).max(253).optional(),
+    shopDomain: z
+      .string()
+      .max(253)
+      .regex(PUBLIC_HOSTNAME_RE, "shopDomain must be a lowercase public hostname")
+      .refine(
+        (domain) => !NON_PUBLIC_TLDS.has(domain.slice(domain.lastIndexOf(".") + 1)),
+        "shopDomain must be a lowercase public hostname",
+      )
+      .optional(),
     apiVersion: z.string().min(1).max(32).default("2026-10"),
     scopes: z.array(z.string().min(1).max(128)).default([]),
     secretSlotRef: z
@@ -542,6 +559,17 @@ export const HostBindingSchema = z
         code: "custom",
         path: ["deployment"],
         message: 'shopify adapter requires deployment to be "shopify"',
+      });
+    }
+    if (
+      host.adapter === "shopify" &&
+      host.shopDomain !== undefined &&
+      !SHOPIFY_SHOP_DOMAIN_RE.test(host.shopDomain)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["shopDomain"],
+        message: "shopify adapter requires shopDomain to be a <shop>.myshopify.com domain",
       });
     }
   });

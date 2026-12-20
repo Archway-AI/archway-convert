@@ -21,7 +21,7 @@ import { scanForSecretsOrPii, type ConvertProfile } from "./schema.ts";
 import {
   ConfigValidationError,
   exportProfile,
-  hostBindingErrors,
+  hostBindingErrorsInTx,
   persistProfileInTx,
   readCurrentStateInTx,
   TenantNotFoundError,
@@ -83,21 +83,21 @@ export interface ConfigApplyReceiptV1 {
 type CurrentState = Awaited<ReturnType<typeof readCurrentStateInTx>>;
 
 /**
- * The pre-image, plus any `shopId`/`clientId` this apply binds for the first time. `convert.tenants` only ever
- * fills those columns once (`coalesce`), so a snapshot without them could never be re-applied.
+ * The pre-image, plus any host identity this apply binds for the first time (`shopId`, `clientId`, `shopDomain` and
+ * the secret refs). Once bound they can never be cleared, so a snapshot without them could never be re-applied.
  */
 function rollbackSnapshotOf(state: CurrentState, desired: ConvertProfile): ConvertConfigDocumentV1 {
-  const { shopId, clientId } = desired.host;
-  const bindsShop = state.tenant.shop_id === null && shopId !== undefined;
-  const bindsClient = state.tenant.client_id === null && clientId !== undefined;
+  const current = state.profile.host;
+  const firstBound = (
+    ["shopId", "clientId", "shopDomain", "secretSlotRef", "webhookSecretSlotRef"] as const
+  ).filter((field) => current[field] === undefined && desired.host[field] !== undefined);
   return toConvertConfigV1(
-    bindsShop || bindsClient
+    firstBound.length > 0
       ? {
           ...state.profile,
           host: {
-            ...state.profile.host,
-            ...(bindsShop ? { shopId } : {}),
-            ...(bindsClient ? { clientId } : {}),
+            ...current,
+            ...Object.fromEntries(firstBound.map((field) => [field, desired.host[field]])),
           },
         }
       : state.profile,
@@ -154,8 +154,9 @@ export async function diffConfigV1(
       async (client) => {
         const state = await readCurrentStateInTx(client, tenantId, false);
         const plan = diffConvertConfigV1(toConvertConfigV1(state.profile), desiredInput, options);
-        const bindingErrors = hostBindingErrors(
-          state.tenant,
+        const bindingErrors = await hostBindingErrorsInTx(
+          client,
+          state,
           fromConvertConfigV1(plan.effective_desired),
         );
         if (bindingErrors.length > 0) throw new ConfigValidationError(bindingErrors);
