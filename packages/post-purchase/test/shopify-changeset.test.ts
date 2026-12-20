@@ -310,6 +310,42 @@ describe("Shopify post-purchase tokens", () => {
       appSecret,
       strict,
     );
-    expect(claims.initialPurchase).toEqual({ referenceId });
+    // A supplied but unparseable order total stays visibly present (as `{}`) so callers decline on it.
+    expect(claims.initialPurchase).toEqual({ referenceId, totalPriceSet: {} });
+  });
+  it("keeps a supplied but unusable totalPriceSet distinct from an omitted one", () => {
+    const parse = (initialPurchase: Record<string, unknown>) =>
+      verifyShopifyPostPurchaseToken(
+        jwt({
+          ...strictPayload,
+          input_data: { ...strictPayload.input_data, initialPurchase },
+        }),
+        appSecret,
+        strict,
+      ).initialPurchase;
+    const priced = {
+      product: { id: 10, variant: { id: 20 } },
+      quantity: 1,
+      totalPriceSet: { shopMoney: { amount: "10.00", currencyCode: "USD" } },
+    };
+    for (const totalPriceSet of [
+      {},
+      null,
+      "bad",
+      { shopMoney: { amount: "bad", currencyCode: "USD" } },
+      { shopMoney: null, presentmentMoney: { amount: "1", currencyCode: "cad" } },
+    ]) {
+      const label = JSON.stringify(totalPriceSet);
+      const purchase = parse({ referenceId, totalPriceSet, lineItems: [priced] });
+      expect(purchase?.totalPriceSet, label).toEqual({});
+      expect(purchase && "totalPriceSet" in purchase, label).toBe(true);
+      const line = parse({ referenceId, lineItems: [{ ...priced, totalPriceSet }] })
+        ?.lineItems?.[0];
+      expect(line?.totalPriceSet, label).toEqual({});
+    }
+    const omitted = parse({ referenceId, lineItems: [{ ...priced, totalPriceSet: undefined }] });
+    expect(omitted?.totalPriceSet).toBeUndefined();
+    expect(omitted && "totalPriceSet" in omitted).toBe(false);
+    expect(omitted?.lineItems?.[0]?.totalPriceSet).toBeUndefined();
   });
 });

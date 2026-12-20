@@ -152,6 +152,11 @@ describe("shopifySessionContext (shop-money cart reconstruction)", () => {
     expect(
       reconstruct({ totalPriceSet: { shopMoney: usd("12.00") }, lineItems })?.cart,
     ).toMatchObject({ currencyCode: "USD", subtotalCents: 1000 });
+    for (const totalPriceSet of [{}, null, { shopMoney: { amount: "bad", currencyCode: "USD" } }])
+      expect(
+        reconstruct({ totalPriceSet, lineItems }),
+        JSON.stringify(totalPriceSet),
+      ).toBeUndefined();
     // An order total is optional; the lines alone price the cart.
     expect(reconstruct({ lineItems })?.cart).toMatchObject({ subtotalCents: 1000 });
   });
@@ -310,6 +315,25 @@ describe("post-purchase bearer offers on shop-money merchandise subtotals", () =
     expect(
       await offer(1000, { lineItems: [line(1, 1, { shopMoney: usd("20.00") })] }),
     ).toMatchObject({ decision: "show" });
+  });
+
+  it("declines a supplied but unusable order totalPriceSet, unlike an omitted one", async () => {
+    const lineItems = [line(1, 1, { shopMoney: usd("20.00") })];
+    for (const totalPriceSet of [
+      {},
+      null,
+      "bad",
+      { shopMoney: { amount: "bad", currencyCode: "USD" } },
+    ])
+      expect(
+        await offer(1000, { totalPriceSet, lineItems }),
+        JSON.stringify(totalPriceSet),
+      ).toEqual(complete);
+    // Control: the same signed lines with the order total omitted show.
+    expect(await offer(1000, { lineItems })).toMatchObject({
+      decision: "show",
+      offer: { variantId: V(4) },
+    });
   });
 
   it("fails closed on a purchase with an unpriced line or mixed currencies", async () => {

@@ -140,6 +140,14 @@ function moneySet(value: unknown): ShopifyMoneySet | undefined {
   return { ...(shopMoney && { shopMoney }), ...(presentmentMoney && { presentmentMoney }) };
 }
 
+/**
+ * An omitted money set stays `undefined`; a supplied one that does not parse becomes `{}` so callers that check
+ * `totalPriceSet !== undefined` still see it was present and decline, rather than treating it as omitted.
+ */
+function suppliedMoneySet(value: unknown): ShopifyMoneySet | undefined {
+  return value === undefined ? undefined : (moneySet(value) ?? {});
+}
+
 function lineItem(value: unknown): ShopifyInitialPurchaseLine | undefined {
   if (!isObject(value) || !isObject(value.product)) return undefined;
   const productId = shopifyGid("Product", value.product.id);
@@ -155,7 +163,7 @@ function lineItem(value: unknown): ShopifyInitialPurchaseLine | undefined {
     quantity > MAX_QUANTITY
   )
     return undefined;
-  const totalPriceSet = moneySet(value.totalPriceSet);
+  const totalPriceSet = suppliedMoneySet(value.totalPriceSet);
   return { productId, variantId, quantity, ...(totalPriceSet && { totalPriceSet }) };
 }
 
@@ -169,7 +177,7 @@ function initialPurchase(inputData: unknown): ShopifyInitialPurchase | undefined
   const country = purchase.destinationCountryCode;
   const destinationCountryCode =
     typeof country === "string" && COUNTRY_RE.test(country) ? country : undefined;
-  const totalPriceSet = moneySet(purchase.totalPriceSet);
+  const totalPriceSet = suppliedMoneySet(purchase.totalPriceSet);
   let lineItems: ShopifyInitialPurchaseLine[] | undefined;
   if (purchase.lineItems !== undefined) {
     if (!Array.isArray(purchase.lineItems) || purchase.lineItems.length > MAX_LINE_ITEMS)
