@@ -73,24 +73,56 @@ function isExperimentMap(value: unknown): value is Record<string, string> {
   );
 }
 
-function parseExperiments(value: string): Record<string, string> {
+const JSON_STRING = String.raw`"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"`;
+const JSON_PAIR = new RegExp(String.raw`\s*(${JSON_STRING})\s*:\s*(${JSON_STRING})\s*([,}])`, "y");
+
+/**
+ * Entries of a `checkout_experiments` map in wire order. Objects enumerate integer-like keys such
+ * as "33" in ascending numeric order, so order comes from the raw JSON, not the parsed object.
+ */
+function parseExperimentEntries(raw: string): [string, string][] | undefined {
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(value);
-    return isExperimentMap(parsed) ? Object.assign(Object.create(null), parsed) : {};
+    parsed = JSON.parse(raw);
   } catch {
-    return {};
+    return undefined;
   }
+  if (!isExperimentMap(parsed)) return undefined;
+  const body = raw.trim();
+  if (!body.startsWith("{")) return undefined;
+  const entries = new Map<string, string>();
+  if (!/^\{\s*\}$/.test(body)) {
+    JSON_PAIR.lastIndex = 1;
+    for (;;) {
+      const match = JSON_PAIR.exec(body);
+      if (!match) return undefined;
+      const key: string = JSON.parse(match[1]!);
+      if (entries.has(key)) return undefined;
+      entries.set(key, JSON.parse(match[2]!));
+      if (match[3] === "}") break;
+    }
+    if (JSON_PAIR.lastIndex !== body.length) return undefined;
+  }
+  const keys = Object.keys(parsed);
+  if (keys.length !== entries.size || keys.some((key) => entries.get(key) !== parsed[key]))
+    return undefined;
+  return [...entries];
 }
+
+/** Serializes entries in the given order; `JSON.stringify` on an object would sort numeric keys. */
+const serializeExperimentEntries = (entries: readonly (readonly [string, string])[]) =>
+  `{${entries.map(([key, variant]) => `${JSON.stringify(key)}:${JSON.stringify(variant)}`).join(",")}}`;
 
 export function mergeCheckoutAttributionAttributes(
   existingAttributes: readonly LineAttribute[],
   attribution: CheckoutAttribution,
 ): LineAttribute[] {
-  const existing: Record<string, string> = Object.create(null);
+  const existing = new Map<string, string>();
   const attributes: LineAttribute[] = [];
   for (const attribute of existingAttributes) {
     if (attribute.key === "checkout_experiments") {
-      Object.assign(existing, parseExperiments(attribute.value));
+      for (const [key, variant] of parseExperimentEntries(attribute.value) ?? [])
+        existing.set(key, variant);
     } else if (!/^_archway_(lp|exp|utm)_/.test(attribute.key)) {
       attributes.push(attribute);
     }
@@ -103,13 +135,15 @@ export function mergeCheckoutAttributionAttributes(
     .filter((entry): entry is [string, string] => validEntry(entry[0], entry[1]))
     .slice(0, MAX_CHECKOUT_EXPERIMENTS);
   const overridden = new Set(currentKept.map(([key]) => key));
-  const existingKept = Object.entries(existing)
+  const existingKept = [...existing]
     .filter(([key, variant]) => !overridden.has(key) && validEntry(key, variant))
     .slice(0, MAX_CHECKOUT_EXPERIMENTS - currentKept.length);
-  const experiments: Record<string, string> = Object.create(null);
-  for (const [key, variant] of [...existingKept, ...currentKept]) experiments[key] = variant;
-  const size = existingKept.length + currentKept.length;
-  if (size) attributes.push({ key: "checkout_experiments", value: JSON.stringify(experiments) });
+  const experiments = [...existingKept, ...currentKept];
+  if (experiments.length)
+    attributes.push({
+      key: "checkout_experiments",
+      value: serializeExperimentEntries(experiments),
+    });
   return attributes;
 }
 

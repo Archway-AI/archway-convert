@@ -220,6 +220,37 @@ it("keeps the oldest assignments across 33 sequential single-experiment merges",
   ]);
 });
 
+const wireKeysOf = (attributes: readonly { key: string; value: string }[]) =>
+  [
+    ...attributes.find(({ key }) => key === "checkout_experiments")!.value.matchAll(/"([^"]+)":/g),
+  ].map(([, key]) => key);
+
+it("keeps chronological order for numeric experiment IDs across 33 descending merges", () => {
+  let attributes: { key: string; value: string }[] = [];
+  for (let id = 33; id >= 1; id--) {
+    attributes = mergeCheckoutAttributionAttributes(attributes, {
+      ...buildCheckoutAttribution(page),
+      checkout_experiments: { [String(id)]: "v" },
+    });
+  }
+  const expected = [...Array.from({ length: 31 }, (_, i) => String(33 - i)), "1"];
+  expect(expected).toHaveLength(32);
+  expect(wireKeysOf(attributes)).toEqual(expected);
+  const replayed = mergeCheckoutAttributionAttributes(attributes, withExperiments(0));
+  expect(wireKeysOf(replayed)).toEqual(expected);
+  expect(replayed).toEqual(attributes);
+});
+
+it.each(['{"a":"x","a":"y"}', '{"a":"x","\\u0061":"y"}', '{"a":"x",}'])(
+  "discards experiment data whose wire entries do not match the parsed map: %s",
+  (value) => {
+    const attribution = buildCheckoutAttribution(page);
+    expect(
+      mergeCheckoutAttributionAttributes([{ key: "checkout_experiments", value }], attribution),
+    ).toEqual(attribution.attributes);
+  },
+);
+
 it.each([
   [{ variantId: "v1", sellingPlanId: "plan\n" }],
   [{ variantId: "v1", sellingPlanId: "plan\u202e" }],
