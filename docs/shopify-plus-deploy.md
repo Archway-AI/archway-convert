@@ -298,13 +298,19 @@ Still required before a live Plus deployment:
      `convert.tenants` and `convert.host_connections`, and hands both
      functions to it.
    - A role holding `SET` on a pre-provisioned `NOSUPERUSER BYPASSRLS`
-     `convert_shop_lookup_owner` (`GRANT convert_shop_lookup_owner TO
-<role> WITH SET TRUE`) hands both to it. PostgreSQL 16 and later need
-     `SET`, not just membership, for `ALTER FUNCTION ... OWNER TO`, so a
-     grant made `WITH SET FALSE` is refused.
-   - A managed `NOSUPERUSER BYPASSRLS` migration role without that `SET`
-     keeps ownership itself, and the lookups still read through
-     `FORCE ROW LEVEL SECURITY`.
+     `convert_shop_lookup_owner` hands both to it. Grant that with:
+
+     ```sql
+     GRANT convert_shop_lookup_owner TO migration_role WITH SET TRUE;
+     ```
+
+     PostgreSQL 16 and later need `SET`, not just membership, for
+     `ALTER FUNCTION ... OWNER TO`. A role that has neither `SET` nor its own
+     `BYPASSRLS`, such as one granted `WITH SET FALSE`, is refused.
+
+   - A `NOSUPERUSER` migration role with its own `BYPASSRLS` attribute and no
+     `SET` on `convert_shop_lookup_owner` keeps ownership of both lookups
+     itself. They still read through `FORCE ROW LEVEL SECURITY`.
    - Any other role is refused with `42501` before `0015` changes anything.
 
    A `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global

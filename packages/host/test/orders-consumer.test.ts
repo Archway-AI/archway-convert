@@ -1270,6 +1270,63 @@ describe("co-purchase rebuild after customers/redact", () => {
     expect(await matrix(tenantId)).toEqual(ingested);
   });
 
+  it("rebuilds the matrix on a duplicate redelivery, counting the redelivered order once", async () => {
+    const { tenantId } = await provisionPilotTenant(db.pool, "4003");
+    const deps = { pool: db.pool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY };
+    const ingest = (id: number, products: string[]) =>
+      consumeOrderCreated(
+        deps,
+        tenantId,
+        order({
+          orderId: `gid://shopify/Order/${id}`,
+          lines: products.map((p) => ({ productId: P(p), variantId: V(p), quantity: 1 })),
+        }),
+      );
+    await ingest(1, ["P1", "P2"]);
+    await ingest(2, ["P1", "P3"]);
+    await ingest(3, ["P1", "P2", "P4"]);
+
+    const redact = createConvertCustomerRedactHandler({
+      pool: db.pool,
+      resolveTenantId: async () => tenantId,
+    });
+    await redact({
+      kind: "customer_redact",
+      tenant: { kind: "shop", host: "shopify", deployment: "shopify", shopId: "4003" },
+      webhookId: "w-3",
+      receivedAt: new Date(),
+      customerId: "9001",
+      ordersToRedact: ["2"],
+    } as unknown as Parameters<typeof redact>[0]);
+    expect((await matrix(tenantId)).counter[0]).toMatchObject({
+      copurchase_rebuild_required: true,
+    });
+
+    expect(await ingest(1, ["P1", "P2"])).toEqual({ status: "duplicate" });
+    const redelivered = await matrix(tenantId);
+    expect(redelivered.counter).toEqual([
+      { order_count: 2, next_copurchase_refresh_at_order: 3, copurchase_rebuild_required: false },
+    ]);
+    // Receipts A and C only: A counted once, nothing of the erased B.
+    expect(redelivered.products).toEqual([
+      { product_id: P("P1"), order_count: 2 },
+      { product_id: P("P2"), order_count: 2 },
+      { product_id: P("P4"), order_count: 1 },
+    ]);
+    expect(JSON.stringify(redelivered)).not.toContain("P3");
+    expect(
+      redelivered.edges.find(
+        (e) => e.source_product_id === P("P1") && e.target_variant_id === V("P2"),
+      ),
+    ).toMatchObject({ cooccurrence_count: 2 });
+
+    // Row for row what a fresh rebuild from the surviving receipts gives.
+    await withTenantTransaction(db.pool, tenantId, (client) =>
+      rebuildCopurchaseMatrix(client, tenantId),
+    );
+    expect(await matrix(tenantId)).toEqual(redelivered);
+  });
+
   it("clears the flag on an explicit rebuild", async () => {
     const { tenantId } = await provisionPilotTenant(db.pool, "4002");
     const deps = { pool: db.pool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY };

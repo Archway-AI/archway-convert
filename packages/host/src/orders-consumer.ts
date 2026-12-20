@@ -676,14 +676,18 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
       );
       const insertedIds = new Set(receipts.rows.map((row) => row.order_id));
       const fresh = pending.filter(({ queued }) => insertedIds.has(queued.order.orderId));
+      const rebuildRequired = await copurchaseRebuildRequired(client, tenantId);
       if (fresh.length === 0) {
-        return { orders, refresh: undefined };
+        if (!rebuildRequired) return { orders, refresh: undefined };
+        // A redelivery after customers/redact still rebuilds the dropped matrix; its order is already counted there.
+        const rebuilt = await rebuildCopurchaseFromReceipts(client, tenantId);
+        return { orders, refresh: { orderCount: rebuilt.orderCount, fullRefreshNeeded: false } };
       }
 
       const freshItems = fresh.map(({ queued }) => queued.items);
       let edgesUpdated: number[];
       let refresh: RefreshCopurchaseForOrderResult;
-      if (await copurchaseRebuildRequired(client, tenantId)) {
+      if (rebuildRequired) {
         // customers/redact dropped the matrix; rebuild it from every surviving receipt, these orders included.
         const rebuilt = await rebuildCopurchaseFromReceipts(client, tenantId);
         edgesUpdated = copurchaseEdgeCounts(freshItems);

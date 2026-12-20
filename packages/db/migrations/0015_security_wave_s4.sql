@@ -176,6 +176,21 @@ CREATE INDEX IF NOT EXISTS idx_convert_survey_impressions_tenant_order
 -- whose checkout_token or token equals the reference (looked up by the API, or linked by the webhook below).
 ALTER TABLE convert.post_purchase_changeset_ledger ADD COLUMN IF NOT EXISTS order_id pg_catalog.text;
 ALTER TABLE convert.post_purchase_funnel_state ADD COLUMN IF NOT EXISTS order_id pg_catalog.text;
+-- A blank order id would count as linked and block the real one, so the column holds an order id or nothing.
+UPDATE convert.post_purchase_changeset_ledger SET order_id = NULL
+ WHERE order_id IS NOT NULL AND pg_catalog.btrim(order_id) = '';
+UPDATE convert.post_purchase_funnel_state SET order_id = NULL
+ WHERE order_id IS NOT NULL AND pg_catalog.btrim(order_id) = '';
+ALTER TABLE convert.post_purchase_changeset_ledger
+  DROP CONSTRAINT IF EXISTS post_purchase_changeset_ledger_order_id_not_blank;
+ALTER TABLE convert.post_purchase_changeset_ledger
+  ADD CONSTRAINT post_purchase_changeset_ledger_order_id_not_blank
+  CHECK (order_id IS NULL OR pg_catalog.btrim(order_id) <> '');
+ALTER TABLE convert.post_purchase_funnel_state
+  DROP CONSTRAINT IF EXISTS post_purchase_funnel_state_order_id_not_blank;
+ALTER TABLE convert.post_purchase_funnel_state
+  ADD CONSTRAINT post_purchase_funnel_state_order_id_not_blank
+  CHECK (order_id IS NULL OR pg_catalog.btrim(order_id) <> '');
 CREATE INDEX IF NOT EXISTS idx_convert_pp_ledger_tenant_order
   ON convert.post_purchase_changeset_ledger (tenant_id, order_id) WHERE order_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_convert_pp_funnel_tenant_order
@@ -232,23 +247,25 @@ BEGIN
     RETURN 0;
   END IF;
   PERFORM convert.lock_post_purchase_references(p_tenant_id, p_reference_ids);
-  -- One order per reference: the first given wins, so a repeated token never links two orders at once.
+  -- One order per reference: the first non-blank pair wins, so a repeated token never links two orders at once.
   UPDATE convert.post_purchase_changeset_ledger l
      SET order_id = k.order_id
-    FROM (SELECT DISTINCT ON (u.reference_id) u.reference_id, u.order_id
+    FROM (SELECT DISTINCT ON (u.reference_id) u.reference_id, pg_catalog.btrim(u.order_id) AS order_id
             FROM unnest(p_reference_ids, p_order_ids) WITH ORDINALITY AS u(reference_id, order_id, n)
-           WHERE u.reference_id IS NOT NULL AND u.order_id IS NOT NULL
+           WHERE pg_catalog.btrim(u.reference_id) <> '' AND pg_catalog.btrim(u.order_id) <> ''
            ORDER BY u.reference_id, u.n) k
-   WHERE l.tenant_id = p_tenant_id AND l.reference_id = k.reference_id AND l.order_id IS NULL;
+   WHERE l.tenant_id = p_tenant_id AND l.reference_id = k.reference_id
+     AND (l.order_id IS NULL OR pg_catalog.btrim(l.order_id) = '');
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
   UPDATE convert.post_purchase_funnel_state f
      SET order_id = k.order_id, updated_at = pg_catalog.now()
-    FROM (SELECT DISTINCT ON (u.reference_id) u.reference_id, u.order_id
+    FROM (SELECT DISTINCT ON (u.reference_id) u.reference_id, pg_catalog.btrim(u.order_id) AS order_id
             FROM unnest(p_reference_ids, p_order_ids) WITH ORDINALITY AS u(reference_id, order_id, n)
-           WHERE u.reference_id IS NOT NULL AND u.order_id IS NOT NULL
+           WHERE pg_catalog.btrim(u.reference_id) <> '' AND pg_catalog.btrim(u.order_id) <> ''
            ORDER BY u.reference_id, u.n) k
-   WHERE f.tenant_id = p_tenant_id AND f.reference_id = k.reference_id AND f.order_id IS NULL;
+   WHERE f.tenant_id = p_tenant_id AND f.reference_id = k.reference_id
+     AND (f.order_id IS NULL OR pg_catalog.btrim(f.order_id) = '');
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
   RETURN v_total;

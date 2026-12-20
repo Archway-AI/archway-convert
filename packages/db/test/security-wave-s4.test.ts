@@ -560,6 +560,36 @@ describe("security wave S4 (migration 0015)", () => {
       expect(await orderIds(b, ref)).toEqual([null]);
     });
 
+    it("link_post_purchase_orders skips blank references and order ids, and a blank order id is never stored", async () => {
+      const a = await tenant();
+      const ref = randomUUID();
+      await ledger(a, ref, "s1", null);
+      await funnelState(a, ref, null);
+      const orderIds = async (reference: string) =>
+        (
+          await db.pool.query<{ order_id: string | null }>(
+            `select order_id from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = $2
+             union all
+             select order_id from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2`,
+            [a, reference],
+          )
+        ).rows.map((r) => r.order_id);
+
+      // Blank references link nothing; blank order ids for a real reference do not claim it before the valid one.
+      expect(
+        await link(
+          a,
+          ["", "   ", ref, ref, ref],
+          ["gid://shopify/Order/5", "gid://shopify/Order/6", "", "   ", " gid://shopify/Order/77 "],
+        ),
+      ).toBe(2);
+      expect(await orderIds(ref)).toEqual(["gid://shopify/Order/77", "gid://shopify/Order/77"]);
+
+      const blank = randomUUID();
+      await expect(ledger(a, blank, "s1", "   ")).rejects.toMatchObject({ code: "23514" });
+      await expect(funnelState(a, blank, "")).rejects.toMatchObject({ code: "23514" });
+    });
+
     it("erases post-purchase rows an erased receipt names by checkout token or order token", async () => {
       const a = await tenant();
       const checkout = randomUUID();
