@@ -39,7 +39,7 @@ Signed requests are also replay-protected: an identical timestamp and signature 
 
 With `NODE_ENV=production` (set by the image):
 
-- `CONVERT_SUBJECT_HASH_KEY`, every provider secret, `CONVERT_STOREFRONT_SESSION_SECRET`, `CONVERT_POST_PURCHASE_SIGNING_KEY` and every admin token must be at least 32 bytes.
+- `CONVERT_SUBJECT_HASH_KEY`, every provider secret, `CONVERT_STOREFRONT_SESSION_SECRET`, `CONVERT_POST_PURCHASE_SIGNING_KEY`, `CONVERT_APPROVAL_SIGNING_KEY` and every admin token must be at least 32 bytes.
 - A `DATABASE_URL` host other than `localhost`, `127.0.0.1` or `::1` must carry `sslmode=require`, `verify-ca` or `verify-full`. Set `CONVERT_DATABASE_SSL_OPTIONAL=true` only for a private network that terminates TLS elsewhere.
 - `bootConvertApiServer` refuses to start without an injected `hostPort`. The standalone `serve.js` has none, so set `CONVERT_ALLOW_UNBOUND_HOST=true` only for an API that deliberately has no host grant.
 - Pooled connections carry `statement_timeout` of 30 s and `idle_in_transaction_session_timeout` of 15 s.
@@ -50,7 +50,15 @@ With `NODE_ENV=production` (set by the image):
 Choose exactly one admin mode. Each bearer token must be unique, contain no whitespace and have at least 16 bytes.
 
 - Set `CONVERT_ADMIN_TOKEN` and `CONVERT_ADMIN_TENANT_IDS` (comma-separated tenant UUIDs or `all`). `CONVERT_ADMIN_ACTOR` defaults to `admin`.
-- Set `CONVERT_ADMIN_TOKENS_JSON` to a nonempty JSON array of objects with `token`, `actor` and `allowedTenantIds` (a nonempty UUID array or the string `"all"`).
+- Set `CONVERT_ADMIN_TOKENS_JSON` to a nonempty JSON array of objects with `token`, `actor` and `allowedTenantIds` (a nonempty UUID array or the string `"all"`). Each entry may also set `actorKind` (`"person"`, the default, or `"agent"`) and `scopes`, a nonempty list of unique `config:read`, `config:write`, `experiments:promote` and `breakglass:force`. Without `scopes` a token keeps every scope. With `scopes` the list is enforced exactly. Config, debug and MCP reads need `config:read`. Live config applies need `config:write`, promotion needs `experiments:promote`, and `force: true` needs `breakglass:force`.
+
+### Agent principals and human approval
+
+An `agent` principal can never use `force: true`. Its live writes (`convert_config_apply` with `dry_run: false`, `POST` or `PUT /v1/config/apply` without a dry run, and both promote-winner paths) also need a single-use human approval token. A person mints it with `mintHumanApprovalToken` from `@archwayai/convert-api`. The token is bound to one tenant and the exact change. For a config apply that is `expectedRevision`, `planHash` and `prune`. A legacy `PUT` is approved as its v1 plan with `prune: true`. For a promotion it is the experiment, the winner and the given precondition. The token lasts at most 900 seconds and is refused if `approvedBy` equals the agent's actor. Agents present it as `approval_token` in MCP arguments or as the `X-Archway-Approval-Token` header. Set `CONVERT_APPROVAL_SIGNING_KEY` (at least 16 bytes, or 32 in production) to verify tokens. Without it every agent write fails with 403 `human_approval_required`. Consumed token IDs are kept per process, so route a token's writes to one replica or keep warrant TTLs short.
+
+### Remote MCP origins
+
+`POST /v1/mcp` refuses any request whose `Origin` header is not listed in `CONVERT_MCP_ALLOWED_ORIGINS` (comma-separated exact `https:` origins, default none) with 403 `forbidden_origin`. It requires `Content-Type: application/json` (415 otherwise) and, when `Accept` is sent, a range that admits `application/json` (406 otherwise).
 
 For a single Commerce binding, set all four of `COMMERCE_ORG_ID` (the provisioned Convert tenant UUID), `COMMERCE_CLIENT_ID`, `COMMERCE_CLIENT_SECRET` (at least 16 bytes) and `COMMERCE_SHOP_DOMAIN` (hostname only). The client secret verifies Commerce renders and webhooks. Use a distinct secret per shop.
 

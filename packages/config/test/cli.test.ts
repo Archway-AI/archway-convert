@@ -28,10 +28,14 @@ describe("archway-convert-config CLI", () => {
   let tmpDir: string;
   let db: TestDb;
   let tenantId: string;
+  const savedDatabaseUrl = process.env["DATABASE_URL"];
 
   beforeAll(async () => {
     tmpDir = mkdtempSync(join(tmpdir(), "convert-cli-test-"));
     db = await createTestDb();
+    // A connection string on argv is readable by any other process on the host, so the CLI takes it from the
+    // environment only. The test database is on loopback, so it needs no sslmode.
+    process.env["DATABASE_URL"] = db.connectionString;
     const tenant = await provisionTenant(db.pool, {
       tenantKey: "shop:shopify:shopify:987654321",
       host: "shopify",
@@ -43,6 +47,8 @@ describe("archway-convert-config CLI", () => {
   });
 
   afterAll(async () => {
+    if (savedDatabaseUrl === undefined) delete process.env["DATABASE_URL"];
+    else process.env["DATABASE_URL"] = savedDatabaseUrl;
     await db.drop();
     rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -84,14 +90,7 @@ describe("archway-convert-config CLI", () => {
     const dryBuf = createBuffers();
     expect(
       await runCli(
-        [
-          "apply",
-          file,
-          `--database-url=${db.connectionString}`,
-          `--tenant-id=${tenantId}`,
-          "--expected-version=0",
-          "--dry-run",
-        ],
+        ["apply", file, `--tenant-id=${tenantId}`, "--expected-version=0", "--dry-run"],
         dryBuf.io,
       ),
     ).toBe(0);
@@ -103,14 +102,13 @@ describe("archway-convert-config CLI", () => {
         [
           "apply",
           file,
-          "--database-url",
-          db.connectionString,
           "--tenant-id",
           tenantId,
           "--expected-version",
           "0",
           "--actor",
           "cli-test",
+          "--confirm",
         ],
         applyBuf.io,
       ),
@@ -122,34 +120,16 @@ describe("archway-convert-config CLI", () => {
     expect(applyBuf.stdout.join("") + applyBuf.stderr.join("")).not.toContain("postgres://");
 
     const exportBuf = createBuffers();
-    expect(
-      await runCli(
-        [
-          "export",
-          "--database-url",
-          db.connectionString,
-          "--tenant-id",
-          tenantId,
-          "--profile-only",
-        ],
-        exportBuf.io,
-      ),
-    ).toBe(0);
+    expect(await runCli(["export", "--tenant-id", tenantId, "--profile-only"], exportBuf.io)).toBe(
+      0,
+    );
     expect(JSON.parse(exportBuf.stdout.join("")).schemaVersion).toBe("1.0.0");
 
     // Stale version fails with exit code 2.
     const conflictBuf = createBuffers();
     expect(
       await runCli(
-        [
-          "apply",
-          file,
-          "--database-url",
-          db.connectionString,
-          "--tenant-id",
-          tenantId,
-          "--expected-version=0",
-        ],
+        ["apply", file, "--tenant-id", tenantId, "--expected-version=0", "--confirm"],
         conflictBuf.io,
       ),
     ).toBe(2);
@@ -157,18 +137,50 @@ describe("archway-convert-config CLI", () => {
     // Empty expected-version must be rejected (not coerced to 0).
     const emptyVerBuf = createBuffers();
     expect(
-      await runCli(
-        [
-          "apply",
-          file,
-          "--database-url",
-          db.connectionString,
-          "--tenant-id",
-          tenantId,
-          "--expected-version=",
-        ],
-        emptyVerBuf.io,
-      ),
+      await runCli(["apply", file, "--tenant-id", tenantId, "--expected-version="], emptyVerBuf.io),
     ).toBe(1);
+  });
+
+  it("defaults apply to a dry run and gates --force behind --confirm (M-11)", async () => {
+    const file = join(tmpDir, "legacy-apply.json");
+    const profile = makeSampleProfile();
+    profile.surveys[0]!.prompt = "What almost stopped you from ordering?";
+    writeFileSync(file, JSON.stringify(profile, null, 2));
+
+    const before = createBuffers();
+    expect(await runCli(["export", "--tenant-id", tenantId], before.io)).toBe(0);
+    const startVersion = JSON.parse(before.stdout.join("")).version as number;
+    const version = (n: number) => `--expected-version=${n}`;
+
+    // No --confirm: a plan, never a write, even though every concurrency precondition is satisfied.
+    const plan = createBuffers();
+    expect(
+      await runCli(["apply", file, "--tenant-id", tenantId, version(startVersion)], plan.io),
+    ).toBe(0);
+    expect(JSON.parse(plan.stdout.join("")).dryRun).toBe(true);
+
+    const after = createBuffers();
+    expect(await runCli(["export", "--tenant-id", tenantId], after.io)).toBe(0);
+    expect(JSON.parse(after.stdout.join("")).version).toBe(startVersion);
+
+    const forced = createBuffers();
+    expect(await runCli(["apply", file, "--tenant-id", tenantId, "--force"], forced.io)).toBe(1);
+    expect(JSON.parse(forced.stderr.join("")).message).toMatch(/--force .*--confirm/);
+
+    const bothBuf = createBuffers();
+    expect(
+      await runCli(["apply", file, "--tenant-id", tenantId, "--confirm", "--dry-run"], bothBuf.io),
+    ).toBe(1);
+    expect(JSON.parse(bothBuf.stderr.join("")).message).toMatch(/mutually exclusive/);
+
+    const live = createBuffers();
+    expect(
+      await runCli(
+        ["apply", file, "--tenant-id", tenantId, version(startVersion), "--confirm"],
+        live.io,
+      ),
+    ).toBe(0);
+    expect(JSON.parse(live.stdout.join("")).applied).toBe(true);
+    expect(JSON.parse(live.stdout.join("")).version).toBe(startVersion + 1);
   });
 });

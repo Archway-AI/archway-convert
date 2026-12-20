@@ -9,6 +9,8 @@ import {
   diffConfigV1,
   exportConfigV1,
   generateConvertConfigV1JsonSchema,
+  jsonShapeErrors,
+  parseConvertProfile,
   parseExpectedRevisionValue,
   toConvertConfigV1,
   validateConvertConfigV1,
@@ -30,6 +32,13 @@ import { Hono, type Context } from "hono";
 import type pg from "pg";
 import { z } from "zod";
 import { canAdminTenant, type AdminEnv } from "../admin-auth.ts";
+import {
+  APPROVAL_TOKEN_HEADER,
+  authorizeMutation,
+  type HumanApprovalVerifier,
+  type MutationDenial,
+  type MutationRequest,
+} from "../approval.ts";
 import { KeySchema, TenantIdSchema, zodIssues } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
 
@@ -96,6 +105,27 @@ function promotionError(c: AdminContext, error: unknown): Response {
 
 const forbidden = (c: AdminContext): Response => c.json({ error: "forbidden_tenant" }, 403);
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** Applies the shared write gate (scope, force, human warrant) and maps a denial to 403. */
+function denyMutation(
+  c: AdminContext,
+  approvals: HumanApprovalVerifier | undefined,
+  request: Omit<MutationRequest, "approval"> & {
+    readonly approval?: Omit<NonNullable<MutationRequest["approval"]>, "token"> | undefined;
+  },
+): Response | null {
+  const denial: MutationDenial | null = authorizeMutation(c.var.admin, approvals, {
+    ...request,
+    approval:
+      request.approval === undefined
+        ? undefined
+        : { ...request.approval, token: c.req.header(APPROVAL_TOKEN_HEADER) },
+  });
+  return denial === null ? null : c.json(denial, 403);
+}
+
 async function readBody<T extends { readonly tenantId: string }>(
   c: AdminContext,
   schema: z.ZodType<T, unknown>,
@@ -120,7 +150,21 @@ async function readBody<T extends { readonly tenantId: string }>(
   return { ok: true, value: parsed.data };
 }
 
-const JsonObjectSchema = z.record(z.string(), z.unknown());
+/**
+ * A JSON object overlay checked as parsed, never re-built: `z.record` would silently drop an own `__proto__` key,
+ * so forbidden keys, depth and node limits are refused here instead of stripped.
+ */
+export const OverlayObjectSchema = z
+  .unknown()
+  .refine(
+    (value) =>
+      isRecord(value) &&
+      Object.getPrototypeOf(value) === Object.prototype &&
+      jsonShapeErrors(value, "$overlay").length === 0,
+    "overlay must be a plain JSON object without __proto__, constructor or prototype keys",
+  )
+  .transform((value) => value as Record<string, unknown>);
+const JsonObjectSchema = OverlayObjectSchema;
 const RequiredConfig = z.unknown().refine((v) => v !== undefined, "config is required");
 const ValidateBodySchema = z.strictObject({
   config: RequiredConfig,
@@ -141,9 +185,6 @@ const V1ApplyBodySchema = z.strictObject({
   plan_hash: z.string().max(256).optional(),
   idempotency_key: z.string().max(256).optional(),
 });
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
 
 function revisionHeaders(revision: string, contentSha256: string): Record<string, string> {
   return { etag: `"${revision}"`, "x-archway-config-sha256": contentSha256 };
@@ -222,6 +263,8 @@ export interface ConfigRouteOptions {
   readonly snapshotCache?: TenantSnapshotCache<WorkspaceSnapshot> | false | undefined;
   /** Honor dry runs and reconcile idempotently. A retry may see partial host changes. */
   readonly reconcileFunctions?: ((input: ReconcileFunctionsInput) => Promise<unknown>) | undefined;
+  /** Verifies human approval warrants for agent principals; without it every agent write is refused. */
+  readonly approvals?: HumanApprovalVerifier | undefined;
 }
 
 export class FunctionSyncError extends Error {}
@@ -371,14 +414,36 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
       );
     }
     const idempotencyKey = keyHeader ?? value.idempotency_key;
+    const dryRun = value.dry_run ?? true;
+    const prune = value.prune === true;
+    const denied = denyMutation(c, options?.approvals, {
+      scope: dryRun ? "config:read" : "config:write",
+      tenantId,
+      approval: dryRun
+        ? undefined
+        : {
+            subject: {
+              action: "config_apply",
+              binding: {
+                expectedRevision:
+                  (expectedRevision && parseExpectedRevisionValue(expectedRevision)) ??
+                  expectedRevision ??
+                  "",
+                planHash: value.plan_hash ?? "",
+                prune,
+              },
+            },
+          },
+    });
+    if (denied) return denied;
 
     try {
       const reconcile = options?.reconcileFunctions;
       const hook = reconcileHook(reconcile);
       const receipt = await applyConfigV1(pool, tenantId, value.config, {
         actor: c.var.admin.actor,
-        dryRun: value.dry_run ?? true,
-        prune: value.prune === true,
+        dryRun,
+        prune,
         overlay: value.overlay ?? null,
         expectedRevision,
         planHash: value.plan_hash,
@@ -416,8 +481,50 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
   app.put("/apply", async (c) => {
     const body = await readBody(c, ApplyBodySchema);
     if (!body.ok) return body.response;
-    const { tenantId, profile, expectedVersion, expectedDigest, force, dryRun } = body.value;
+    const { tenantId, profile, force, dryRun } = body.value;
+    let { expectedVersion, expectedDigest } = body.value;
+    const live = dryRun !== true;
+    const gate = { scope: live ? "config:write" : "config:read", tenantId, force } as const;
+    const denied = denyMutation(c, options?.approvals, gate);
+    if (denied) return denied;
     try {
+      if (live && c.var.admin.actorKind === "agent") {
+        // An agent's whole-profile replace is warranted like a v1 apply with prune: the human approves the exact
+        // v1 plan of this profile against the current revision, and the write is pinned to that revision's digest.
+        const parsed = parseConvertProfile(profile);
+        if (!parsed.ok) return c.json({ error: "invalid_profile", errors: parsed.errors }, 400);
+        const current = await exportProfile(pool, tenantId);
+        const plan = await diffConfigV1(pool, tenantId, toConvertConfigV1(parsed.value), {
+          overlay: null,
+          prune: true,
+        });
+        if (
+          plan.base_revision !== configRevision(toConvertConfigV1(current.profile)) ||
+          (expectedVersion !== undefined && expectedVersion !== current.version) ||
+          (expectedDigest !== undefined && expectedDigest !== current.digest)
+        ) {
+          return c.json(
+            { error: "conflict", actualVersion: current.version, actualDigest: current.digest },
+            409,
+          );
+        }
+        const warrant = denyMutation(c, options?.approvals, {
+          ...gate,
+          approval: {
+            subject: {
+              action: "config_apply",
+              binding: {
+                expectedRevision: plan.base_revision,
+                planHash: plan.plan_hash,
+                prune: true,
+              },
+            },
+          },
+        });
+        if (warrant) return warrant;
+        expectedVersion = current.version;
+        expectedDigest = current.digest;
+      }
       const reconcile = options?.reconcileFunctions;
       const hook = reconcileHook(reconcile);
       const result = await applyProfile(pool, tenantId, profile, {
@@ -454,7 +561,7 @@ const PromoteSchema = z.strictObject({
 
 export function experimentRoutes(
   pool: pg.Pool,
-  options?: Pick<ConfigRouteOptions, "snapshotCache">,
+  options?: Pick<ConfigRouteOptions, "snapshotCache" | "approvals">,
 ) {
   const app = new Hono<AdminEnv>();
   app.post("/promote-winner", async (c) => {
@@ -469,6 +576,23 @@ export function experimentRoutes(
       scanForSecretsOrPii({ actor, experimentKey, winnerVariantKey }).length
     )
       return forbidden(c);
+    const denied = denyMutation(c, options?.approvals, {
+      scope: "experiments:promote",
+      tenantId,
+      force,
+      approval: {
+        subject: {
+          action: "promote_winner",
+          binding: {
+            experimentKey,
+            winnerVariantKey,
+            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+            ...(expectedDigest !== undefined ? { expectedDigest } : {}),
+          },
+        },
+      },
+    });
+    if (denied) return denied;
     try {
       const result = await promoteExperimentWinner(pool, tenantId, {
         actor,

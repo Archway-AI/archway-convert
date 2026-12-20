@@ -18,6 +18,7 @@ async function serve(input: Iterable<string | Buffer>, maxLineBytes?: number) {
   const lines: Array<Record<string, unknown>> = [];
   await runConvertConfigMcpStdio({
     actor: "test",
+    allowedTenantIds: [TENANT],
     input: Readable.from(input),
     write: (line) => lines.push(JSON.parse(line) as Record<string, unknown>),
     maxLineBytes,
@@ -34,7 +35,7 @@ async function cli(...argv: string[]) {
 }
 
 describe("MCP JSON-RPC 2.0 envelope validation", () => {
-  const handler = createConvertConfigMcpHandler({ actor: "test" });
+  const handler = createConvertConfigMcpHandler({ actor: "test", allowedTenantIds: [TENANT] });
 
   it.each([
     ["an empty object", {}],
@@ -332,7 +333,7 @@ describe("config CLI --url safety", () => {
 });
 
 describe("MCP stdio proxy to a remote /v1/mcp", () => {
-  const backend = createConvertConfigMcpHandler({ actor: "test" });
+  const backend = createConvertConfigMcpHandler({ actor: "test", allowedTenantIds: [TENANT] });
   let server: Server | undefined;
   afterEach(async () => {
     if (server) await new Promise((resolve) => server!.close(resolve));
@@ -388,7 +389,12 @@ describe("MCP stdio proxy to a remote /v1/mcp", () => {
     return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   }
 
-  async function proxy(baseUrl: string, messages: unknown[], maxResponseBytes: number) {
+  async function proxy(
+    baseUrl: string,
+    messages: unknown[],
+    maxResponseBytes: number,
+    allowedTenantIds?: readonly string[],
+  ) {
     const lines: Array<Record<string, unknown>> = [];
     await runConvertMcpHttpProxy({
       baseUrl,
@@ -398,9 +404,31 @@ describe("MCP stdio proxy to a remote /v1/mcp", () => {
       ),
       write: (line) => lines.push(JSON.parse(line) as Record<string, unknown>),
       maxResponseBytes,
+      ...(allowedTenantIds === undefined ? {} : { allowedTenantIds }),
     });
     return lines;
   }
+
+  it("refuses a tenant outside a local allowlist before the request leaves the host", async () => {
+    const base = await remote(1024);
+    const other = "00000000-0000-4000-8000-0000000000ff";
+    const call = (tenantId: string) => ({
+      jsonrpc: "2.0",
+      id: tenantId,
+      method: "tools/call",
+      params: { name: "convert_config_export", arguments: { tenant_id: tenantId } },
+    });
+    const lines = await proxy(
+      base,
+      [call(other), { jsonrpc: "2.0", id: 1, method: "ping" }],
+      1024 * 1024,
+      [TENANT],
+    );
+    expect(lines).toEqual([
+      { jsonrpc: "2.0", id: other, error: { code: -32003, message: "forbidden_tenant" } },
+      { jsonrpc: "2.0", id: 1, result: {} },
+    ]);
+  });
 
   it("bounds the response body, reports the oversize request and keeps serving", async () => {
     const limit = 4096;

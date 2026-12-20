@@ -685,7 +685,7 @@ function bind(
   if (!tenantId) return deny(403, "forbidden");
   const actor = `console:${sub}`;
   if (scanForSecretsOrPii({ actor }).length > 0) return deny(403, "forbidden");
-  return { actor, allowedTenantIds: [tenantId] } as const;
+  return { actor, allowedTenantIds: [tenantId], actorKind: "person" } as const;
 }
 
 /**

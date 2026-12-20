@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import pg from "pg";
 import {
   ConfigV1Error,
@@ -10,6 +10,7 @@ import {
 import type { Readable } from "node:stream";
 import {
   boundedLines,
+  CANONICAL_TENANT_UUID,
   MAX_MCP_LINE_BYTES,
   MCP_PROTOCOL_VERSION,
   runConvertConfigMcpStdio,
@@ -30,9 +31,9 @@ const BOOLEAN_FLAGS = new Set([
   "partial",
   "config-only",
   "no-switch-role",
+  "allow-all-tenants",
 ]);
 const VALUE_FLAGS = new Set([
-  "database-url",
   "url",
   "tenant-id",
   "overlay",
@@ -41,7 +42,15 @@ const VALUE_FLAGS = new Set([
   "plan-hash",
   "idempotency-key",
   "actor",
+  "allowed-tenant-ids",
 ]);
+
+/**
+ * A connection string on argv is readable by every other process on the host through `/proc` or `ps`, and it is
+ * kept in shell history. Both CLIs refuse it with the same sentence so the fix is unambiguous.
+ */
+export const DATABASE_URL_ARGV_REFUSAL =
+  "Pass DATABASE_URL via environment variable, not --database-url argv";
 
 type Flags = ReadonlyMap<string, string | true>;
 
@@ -57,6 +66,7 @@ function parseArgs(argv: readonly string[]): { positionals: string[]; flags: Fla
     const raw = token.slice(2);
     const eq = raw.indexOf("=");
     const name = eq === -1 ? raw : raw.slice(0, eq);
+    if (name === "database-url") throw new Error(DATABASE_URL_ARGV_REFUSAL);
     if (BOOLEAN_FLAGS.has(name)) {
       if (eq !== -1) throw new Error(`Flag --${name} does not accept a value`);
       flags.set(name, true);
@@ -78,8 +88,63 @@ const str = (flags: Flags, name: string): string | undefined => {
   return typeof value === "string" ? value : undefined;
 };
 
+/**
+ * The largest user-supplied config or overlay file read from disk, in bytes. Mirrors the API's request-body limit
+ * (`MAX_CONFIG_BODY_BYTES` in `apps/api`), which this package cannot import across the app boundary.
+ */
+export const MAX_CONFIG_BODY_BYTES = 1024 * 1024;
+
+/**
+ * Reads a path the caller named. A FIFO, device or socket would block or stream without end, and a symlink must
+ * still resolve to a regular file, so both the link and its target are stat'd before a byte is read.
+ */
+export function readUserFile(
+  path: string,
+  label: string,
+  maxBytes: number = MAX_CONFIG_BODY_BYTES,
+): string {
+  const link = lstatSync(path);
+  const stat = link.isSymbolicLink() ? statSync(path) : link;
+  if (!stat.isFile()) throw new Error(`The ${label} path must be a regular file: ${path}`);
+  if (stat.size > maxBytes) {
+    throw new Error(`The ${label} file exceeds the ${maxBytes}-byte limit: ${path}`);
+  }
+  return readFileSync(path, "utf8");
+}
+
+/** Loopback and unix-socket targets never leave the host, so they are exempt from the TLS requirement. */
+const LOOPBACK_DB_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|::1)$/i;
+const TLS_SSL_MODES = new Set(["require", "verify-ca", "verify-full"]);
+
+/**
+ * A database URL that leaves the host must negotiate TLS. `CONVERT_DATABASE_SSL_OPTIONAL=true` is an explicit
+ * operator override for a trusted private network. The error never echoes the URL, which carries credentials.
+ */
+export function requireDatabaseTls(databaseUrl: string): string {
+  if (process.env["CONVERT_DATABASE_SSL_OPTIONAL"] === "true") return databaseUrl;
+  let url: URL;
+  try {
+    url = new URL(databaseUrl);
+  } catch {
+    throw new Error("DATABASE_URL must be an absolute postgres:// or postgresql:// URL");
+  }
+  const host = url.hostname;
+  const unixSocket =
+    host === "" ||
+    host.startsWith("/") ||
+    host.toLowerCase().startsWith("%2f") ||
+    (url.searchParams.get("host") ?? "").startsWith("/");
+  if (unixSocket || LOOPBACK_DB_HOST.test(host)) return databaseUrl;
+  if (!TLS_SSL_MODES.has(url.searchParams.get("sslmode") ?? "")) {
+    throw new Error(
+      "DATABASE_URL must set sslmode=require, verify-ca or verify-full for a non-loopback host (or set CONVERT_DATABASE_SSL_OPTIONAL=true)",
+    );
+  }
+  return databaseUrl;
+}
+
 function readJson(path: string, label: string): unknown {
-  const text = readFileSync(path, "utf8");
+  const text = readUserFile(path, label);
   try {
     return JSON.parse(text) as unknown;
   } catch {
@@ -132,6 +197,12 @@ export function parseAdminBaseUrl(raw: string): string {
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
+/** The secrets both CLIs hold in the environment, so every error path can strip them by value. */
+export const secretsFromEnv = (): readonly string[] =>
+  [process.env["CONVERT_ADMIN_TOKEN"], process.env["DATABASE_URL"]].filter(
+    (value): value is string => typeof value === "string" && value.length > 0,
+  );
+
 /** Strips bearer tokens, credential-bearing URLs, database URLs and the known admin token from `text`. */
 export function redactSensitive(text: string, secrets: readonly string[] = []): string {
   let out = text;
@@ -152,26 +223,27 @@ function requireTarget(flags: Flags): Target {
   const tenantId = str(flags, "tenant-id");
   if (!tenantId) throw new Error("Missing required --tenant-id <uuid>");
   const url = str(flags, "url");
-  const databaseUrl = str(flags, "database-url");
-  if (url !== undefined && databaseUrl !== undefined) {
-    throw new Error("Use either --url or --database-url, not both");
-  }
   if (url !== undefined) {
     const token = process.env["CONVERT_ADMIN_TOKEN"];
     if (!token) throw new Error("HTTP mode reads the bearer token from CONVERT_ADMIN_TOKEN");
     return { kind: "http", baseUrl: parseAdminBaseUrl(url), tenantId, token };
   }
-  const resolvedDb = databaseUrl ?? process.env["DATABASE_URL"];
+  const resolvedDb = process.env["DATABASE_URL"];
   if (!resolvedDb) {
-    throw new Error("Missing --database-url (or DATABASE_URL), or --url for the HTTP API");
+    throw new Error("Missing DATABASE_URL, or --url for the HTTP API");
   }
   return {
     kind: "db",
-    databaseUrl: resolvedDb,
+    databaseUrl: requireDatabaseTls(resolvedDb),
     tenantId,
     switchRole: flags.get("no-switch-role") !== true,
   };
 }
+
+/** A hung admin API must not hang the CLI, nor an MCP client waiting on a proxied tool call. */
+const HTTP_TIMEOUT_MS = 30_000;
+/** The largest admin API response body read for one command. */
+export const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 class HttpFailure extends Error {
   readonly status: number;
@@ -189,11 +261,13 @@ async function http(
   path: string,
   body?: unknown,
 ): Promise<unknown> {
+  const origin = new URL(target.baseUrl).origin;
   let res: Response;
   try {
     res = await fetch(`${target.baseUrl}${path}`, {
       method,
       redirect: "error",
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       headers: {
         authorization: `Bearer ${target.token}`,
         ...(body === undefined ? {} : { "content-type": "application/json" }),
@@ -201,10 +275,22 @@ async function http(
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch {
-    // Transport errors can quote the URL or request headers; report only the origin.
-    throw new Error(`HTTP request to ${new URL(target.baseUrl).origin} failed`);
+    // Transport errors and timeouts can quote the URL or request headers; report only the origin.
+    throw new Error(`HTTP request to ${origin} failed`);
   }
-  const redacted = redactResponse(await res.text(), [target.token]);
+  let text: string;
+  try {
+    text = await readBoundedText(res, MAX_HTTP_RESPONSE_BYTES);
+  } catch (error) {
+    // Only the message reaches stdout or stderr, and it names the origin alone.
+    throw new Error(
+      error instanceof ResponseTooLargeError
+        ? `HTTP response from ${origin} exceeds the maximum size`
+        : `HTTP request to ${origin} failed`,
+      { cause: error },
+    );
+  }
+  const redacted = redactResponse(text, [target.token]);
   if (!res.ok) throw new HttpFailure(res.status, redacted);
   return redacted;
 }
@@ -357,12 +443,12 @@ async function applyCommand(file: string, flags: Flags): Promise<unknown> {
 
 export const CONFIG_CLI_USAGE = [
   "  config schema                                   Print the archway.convert.config.v1 JSON Schema",
-  "  config export --tenant-id <uuid> [--config-only] Export the tenant config (--database-url or --url + CONVERT_ADMIN_TOKEN)",
+  "  config export --tenant-id <uuid> [--config-only] Export the tenant config (DATABASE_URL, or --url + CONVERT_ADMIN_TOKEN)",
   "  config validate <file> [--overlay <file>] [--partial]",
   "  config diff <file> [--overlay <file>] [--prune] (--current <file> | --tenant-id <uuid>)",
   "  config drift <file> [--overlay <file>] [--prune] --tenant-id <uuid>   Exit 0 in sync, 2 on drift",
   "  config apply <file> [--overlay <file>] [--prune] --tenant-id <uuid> [--dry-run | --confirm --expected-revision <rev> --plan-hash <hash> [--idempotency-key <key>]]",
-  "  mcp [--database-url <url>] [--actor <name>]      Serve the config tools over stdio JSON-RPC (MCP)",
+  "  mcp (--allowed-tenant-ids <csv> | --allow-all-tenants) [--actor <name>]   Serve the config tools over stdio JSON-RPC (MCP) against DATABASE_URL",
   "  mcp --url <base> (or CONVERT_URL) + CONVERT_ADMIN_TOKEN   Proxy every Convert MCP tool to <base>/v1/mcp",
 ].join("\n");
 
@@ -407,8 +493,17 @@ export async function runConfigCli(argv: readonly string[], io: ConfigCliIo): Pr
     }
   } catch (error) {
     if (error instanceof ConfigV1Error) {
+      // Validation details quote the offending document, which can hold a connection string or a bearer token.
+      const secrets = secretsFromEnv();
       io.stderr(
-        `${JSON.stringify({ error: error.code.toLowerCase(), message: error.message, ...error.details }, null, 2)}\n`,
+        `${JSON.stringify(
+          redactDeep(
+            { error: error.code.toLowerCase(), message: error.message, ...error.details },
+            secrets,
+          ),
+          null,
+          2,
+        )}\n`,
       );
       return error.status === 409 ? 2 : 1;
     }
@@ -416,9 +511,8 @@ export async function runConfigCli(argv: readonly string[], io: ConfigCliIo): Pr
       io.stderr(`${JSON.stringify({ status: error.status, body: error.body }, null, 2)}\n`);
       return error.status === 409 ? 2 : 1;
     }
-    const token = process.env["CONVERT_ADMIN_TOKEN"];
     if (error instanceof Error) {
-      error.message = redactSensitive(error.message, token ? [token] : []);
+      error.message = redactSensitive(error.message, secretsFromEnv());
     }
     throw error;
   }
@@ -432,29 +526,45 @@ export interface McpHttpProxyOptions {
   readonly maxLineBytes?: number | undefined;
   /** The largest HTTP response body read for one message. Defaults to `MAX_MCP_LINE_BYTES`. */
   readonly maxResponseBytes?: number | undefined;
+  /**
+   * Optional. The remote API pins tenants itself; when an operator also names an allowlist here, a `tools/call`
+   * for any other tenant is refused locally and never leaves the host.
+   */
+  readonly allowedTenantIds?: readonly string[] | undefined;
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
 /** Only a valid JSON-RPC 2.0 notification goes unanswered; anything malformed still gets the remote's error. */
-function classify(line: string): { id: JsonRpcId; notification: boolean } {
+function classify(line: string): {
+  id: JsonRpcId;
+  notification: boolean;
+  tenantId: string | undefined;
+} {
   let message: unknown;
   try {
     message = JSON.parse(line) as unknown;
   } catch {
-    return { id: null, notification: false };
+    return { id: null, notification: false, tenantId: undefined };
   }
-  if (!isObject(message)) return { id: null, notification: false };
+  if (!isObject(message)) return { id: null, notification: false, tenantId: undefined };
   const notification =
     message["jsonrpc"] === "2.0" &&
     typeof message["method"] === "string" &&
     message["method"].length > 0 &&
     !Object.hasOwn(message, "id");
   const id = message["id"];
+  const params = message["params"];
+  const args = isObject(params) ? params["arguments"] : undefined;
+  const tenantId =
+    message["method"] === "tools/call" && isObject(args) && typeof args["tenant_id"] === "string"
+      ? args["tenant_id"].toLowerCase()
+      : undefined;
   return {
     id: typeof id === "string" || (typeof id === "number" && Number.isFinite(id)) ? id : null,
     notification,
+    tenantId,
   };
 }
 
@@ -494,6 +604,10 @@ export async function runConvertMcpHttpProxy(options: McpHttpProxyOptions): Prom
   const origin = new URL(options.baseUrl).origin;
   const secrets = [options.token];
   const maxResponseBytes = options.maxResponseBytes ?? MAX_MCP_LINE_BYTES;
+  const allowed =
+    options.allowedTenantIds === undefined
+      ? undefined
+      : new Set(options.allowedTenantIds.map((id) => id.toLowerCase()));
   const send = (value: unknown) => options.write(`${JSON.stringify(value)}\n`);
   const fail = (id: JsonRpcId, code: number, message: string, data?: unknown) =>
     send({ jsonrpc: "2.0", id, error: { code, message, ...(data === undefined ? {} : { data }) } });
@@ -503,13 +617,18 @@ export async function runConvertMcpHttpProxy(options: McpHttpProxyOptions): Prom
       continue;
     }
     if (item.line.trim() === "") continue;
-    const { id, notification } = classify(item.line);
+    const { id, notification, tenantId } = classify(item.line);
+    if (allowed !== undefined && tenantId !== undefined && !allowed.has(tenantId)) {
+      if (!notification) fail(id, -32003, "forbidden_tenant");
+      continue;
+    }
     let status: number;
     let text: string;
     try {
       const res = await fetch(endpoint, {
         method: "POST",
         redirect: "error",
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
         headers: {
           authorization: `Bearer ${options.token}`,
           "content-type": "application/json",
@@ -547,13 +666,12 @@ export async function runConvertMcpHttpProxy(options: McpHttpProxyOptions): Prom
  */
 export async function runMcpCli(argv: readonly string[], io: ConfigCliIo): Promise<number> {
   const { positionals, flags } = parseArgs(argv);
-  const usage = "Usage: mcp [--database-url <url>] [--actor <name>] | mcp --url <base>";
+  const usage =
+    "Usage: mcp (--allowed-tenant-ids <csv> | --allow-all-tenants) [--actor <name>] | mcp --url <base>";
   if (positionals.length > 0) throw new Error(usage);
-  const databaseUrl = str(flags, "database-url");
-  const url =
-    str(flags, "url") ?? (databaseUrl === undefined ? process.env["CONVERT_URL"] : undefined);
+  const allowedTenantIds = parseAllowedTenantIds(flags);
+  const url = str(flags, "url") ?? process.env["CONVERT_URL"];
   if (url !== undefined) {
-    if (databaseUrl !== undefined) throw new Error("Use either --url or --database-url, not both");
     const token = process.env["CONVERT_ADMIN_TOKEN"];
     if (!token) throw new Error("Remote MCP reads the bearer token from CONVERT_ADMIN_TOKEN");
     await runConvertMcpHttpProxy({
@@ -561,15 +679,49 @@ export async function runMcpCli(argv: readonly string[], io: ConfigCliIo): Promi
       token,
       input: process.stdin,
       write: io.stdout,
+      // The remote API pins tenants against the admin principal. An allowlist is therefore optional here, but
+      // when an operator gives one it is also enforced locally, before a request leaves the host.
+      ...(allowedTenantIds === undefined || allowedTenantIds === "all" ? {} : { allowedTenantIds }),
     });
     return 0;
   }
+  const databaseUrl = process.env["DATABASE_URL"];
+  if (!databaseUrl) throw new Error("Direct-database MCP needs DATABASE_URL, or --url for the API");
+  if (allowedTenantIds === undefined) {
+    throw new Error(
+      "Direct-database MCP needs --allowed-tenant-ids <csv> (or CONVERT_ALLOWED_TENANT_IDS), or --allow-all-tenants to opt in to every tenant",
+    );
+  }
   await runConvertConfigMcpStdio({
-    databaseUrl: databaseUrl ?? process.env["DATABASE_URL"],
+    databaseUrl: requireDatabaseTls(databaseUrl),
     actor: str(flags, "actor") ?? "mcp",
     switchRole: flags.get("no-switch-role") !== true,
+    allowedTenantIds,
     input: process.stdin,
     write: io.stdout,
   });
   return 0;
+}
+
+/**
+ * The operator's tenant allowlist: a CSV flag, `CONVERT_ALLOWED_TENANT_IDS`, or the explicit `--allow-all-tenants`
+ * opt-in. `undefined` means none was given, which the direct-database mode refuses. Entries are checked here so a
+ * typo fails at startup rather than on the first tool call.
+ */
+function parseAllowedTenantIds(flags: Flags): readonly string[] | "all" | undefined {
+  const raw = str(flags, "allowed-tenant-ids") ?? process.env["CONVERT_ALLOWED_TENANT_IDS"];
+  const allowAll = flags.get("allow-all-tenants") === true;
+  if (allowAll && raw !== undefined) {
+    throw new Error("Use either --allowed-tenant-ids or --allow-all-tenants, not both");
+  }
+  if (allowAll) return "all";
+  if (raw === undefined) return undefined;
+  const ids = raw
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => id !== "");
+  if (ids.length === 0 || !ids.every((id) => CANONICAL_TENANT_UUID.test(id))) {
+    throw new Error("Every allowed tenant id must be a canonical UUID");
+  }
+  return ids;
 }

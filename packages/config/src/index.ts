@@ -99,6 +99,7 @@ export {
   diffConvertConfigV1,
   fromConvertConfigV1,
   generateConvertConfigV1JsonSchema,
+  jsonShapeErrors,
   LEGACY_CONVERT_PROFILE_ADAPTER,
   MAX_CONFIG_JSON_DEPTH,
   MAX_CONFIG_JSON_NODES,

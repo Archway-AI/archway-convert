@@ -8,12 +8,25 @@ export {
   S2S_HEADER_NONCE,
   S2S_HEADER_SIGNATURE,
   S2S_HEADER_TIMESTAMP,
+  ADMIN_SCOPES,
+  hasAdminScope,
+  type AdminActorKind,
   type AdminDenial,
   type AdminPrincipal,
+  type AdminScope,
   type AdminSessionResolver,
   type AdminSessionResult,
   type HeaderMap,
 } from "./admin-auth.ts";
+export {
+  APPROVAL_TOKEN_HEADER,
+  MAX_APPROVAL_TTL_SECONDS,
+  mintHumanApprovalToken,
+  verifyHumanApprovalToken,
+  type ApprovalClaims,
+  type ApprovalSubject,
+  type MintApprovalInput,
+} from "./approval.ts";
 export {
   APP_SLUG_RE,
   CONSOLE_ACTOR_KINDS,

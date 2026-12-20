@@ -57,9 +57,82 @@ describe("standalone runtime configuration", () => {
       workerConcurrency: 4,
       runMigrations: false,
       providerKeyMode: "shared",
+      approvalSigningEnabled: false,
+      mcpAllowedOrigins: 0,
       commerceEnabled: false,
       shopifyEnabled: false,
     });
+  });
+
+  it("parses agent actor kinds and exact scopes fail-closed", async () => {
+    const tenantId = randomUUID();
+    const agent = {
+      token: randomUUID(),
+      actor: "agent:claude",
+      allowedTenantIds: [tenantId],
+      actorKind: "agent",
+      scopes: ["config:read"],
+    };
+    const config = parseAdmins([agent]);
+    expect(await config.resolveAdminSession(agent.token)).toEqual({
+      actor: "agent:claude",
+      allowedTenantIds: [tenantId],
+      actorKind: "agent",
+      scopes: ["config:read"],
+    });
+    for (const bad of [
+      { actorKind: "robot" },
+      { scopes: ["config:admin"] },
+      { scopes: [] },
+      { scopes: ["config:read", "config:read"] },
+      { scopes: "config:read" },
+    ]) {
+      expect(() => parseAdmins([{ ...agent, ...bad }]), JSON.stringify(bad)).toThrow(
+        /CONVERT_ADMIN_TOKENS_JSON/,
+      );
+    }
+  });
+
+  it("validates the approval signing key and MCP allowed origins", () => {
+    const strong = "approval-signing-key-0123456789abcdef";
+    const config = parseRuntimeEnv({
+      ...env,
+      CONVERT_APPROVAL_SIGNING_KEY: strong,
+      CONVERT_MCP_ALLOWED_ORIGINS: "https://console.archway.example, https://admin.example:8443",
+    });
+    expect(config.approvalSigningKey).toBeInstanceOf(Secret);
+    expect(config.approvalSigningKey!.reveal()).toBe(strong);
+    expect(config.mcpAllowedOrigins).toEqual([
+      "https://console.archway.example",
+      "https://admin.example:8443",
+    ]);
+    expect(parseRuntimeEnv(env).mcpAllowedOrigins).toEqual([]);
+    expect(() => parseRuntimeEnv({ ...env, CONVERT_APPROVAL_SIGNING_KEY: "short" })).toThrow(
+      /CONVERT_APPROVAL_SIGNING_KEY/,
+    );
+    for (const origins of [
+      "http://console.archway.example",
+      "https://console.archway.example/",
+      "https://console.archway.example/path",
+      "*",
+      "null",
+    ]) {
+      expect(
+        () => parseRuntimeEnv({ ...env, CONVERT_MCP_ALLOWED_ORIGINS: origins }),
+        origins,
+      ).toThrow(/CONVERT_MCP_ALLOWED_ORIGINS/);
+    }
+    expect(() =>
+      parseRuntimeEnv({
+        ...env,
+        NODE_ENV: "production",
+        DATABASE_URL: "postgresql://localhost/test",
+        CONVERT_SUBJECT_HASH_KEY: "s".repeat(32),
+        CONVERT_PROVIDER_SECRET: "p".repeat(32),
+        CONVERT_ADMIN_TOKEN: "a".repeat(32),
+        CONVERT_APPROVAL_SIGNING_KEY: "k".repeat(20),
+      }),
+    ).toThrow(/CONVERT_APPROVAL_SIGNING_KEY/);
   });
 
   it("validates all JSON principals before accepting a token", async () => {

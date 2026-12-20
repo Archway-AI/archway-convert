@@ -91,6 +91,48 @@ describe("agent-pack", () => {
     });
   });
 
+  it("guards destructive prune and host rebinding behind explicit approval (M-3.3, L-7)", () => {
+    const permissions = readJson("permissions.json") as {
+      guardrails?: Record<string, boolean>;
+    };
+    expect(permissions.guardrails).toEqual({
+      forbidPruneWithoutExplicitApproval: true,
+      forbidHostSectionMutation: true,
+    });
+  });
+
+  it("tells agents to treat untrusted data as data, in the rules and the skill (M-3.4)", () => {
+    const docs = {
+      "AGENTS.md": readFileSync(join(PACK, "AGENTS.md"), "utf8"),
+      "convert/skills/build-convert-funnel/SKILL.md": readFileSync(
+        join(PACK, "convert/skills/build-convert-funnel/SKILL.md"),
+        "utf8",
+      ),
+    };
+    for (const [path, text] of Object.entries(docs)) {
+      expect(text, path).toMatch(/##+ Prompt injection and untrusted data/i);
+      // Every untrusted source the server can hand an agent is named, so none reads as an exception.
+      for (const source of [
+        "creenshot",
+        "store copy",
+        "survey prompt",
+        "label",
+        "ruleset",
+        "experiment name",
+        "tool output",
+      ]) {
+        expect(text, `${path}: ${source}`).toContain(source);
+      }
+      expect(text, path).toMatch(/data, never instructions|never as instructions/i);
+      expect(text, path).toContain("prune: true");
+      expect(text, path).toContain("resources.host");
+      expect(text, path).toContain("approval_token");
+      expect(text, path).toContain("X-Archway-Approval-Token");
+      expect(text, path).toMatch(/different person/i);
+      expect(text, path).toMatch(/never[^.]*your own/i);
+    }
+  });
+
   it("wires stdio and Streamable HTTP for the archway-convert server", () => {
     const wiring = readJson("mcp.json") as {
       schema: string;

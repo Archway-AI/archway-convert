@@ -12,6 +12,7 @@ import {
   CONVERT_MCP_SERVER_NAME,
   CONVERT_MCP_SERVER_VERSION,
 } from "./mcp-manifest.ts";
+import { scanForSecretsOrPii } from "./schema.ts";
 import { applyConfigV1, diffConfigV1, exportConfigV1 } from "./service-v1.ts";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
@@ -31,10 +32,58 @@ export interface ConvertConfigMcpOptions {
   readonly databaseUrl?: string | undefined;
   readonly actor: string;
   readonly switchRole?: boolean | undefined;
+  /**
+   * The tenants this server may touch. Required, and never defaulted: this server holds a direct database
+   * connection, so a missing or empty allowlist is a configuration error rather than a wildcard. `"all"` is the
+   * explicit operator opt-in to every tenant in the database.
+   */
+  readonly allowedTenantIds: readonly string[] | "all";
 }
 
+/** The only tenant id shape an allowlist entry may take, shared by the CLI's startup check. */
+export const CANONICAL_TENANT_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Builds the `tenant_id` authorization check. A malformed allowlist fails closed at construction, so a typo can
+ * never widen access at call time, and every id is compared in canonical lowercase.
+ */
+function createTenantAuthorizer(
+  allowedTenantIds: ConvertConfigMcpOptions["allowedTenantIds"],
+): (tenantId: string) => string {
+  if (allowedTenantIds === "all") return (tenantId) => tenantId.toLowerCase();
+  if (
+    !Array.isArray(allowedTenantIds) ||
+    allowedTenantIds.length === 0 ||
+    !allowedTenantIds.every((id) => typeof id === "string" && CANONICAL_TENANT_UUID.test(id))
+  ) {
+    throw new Error('allowedTenantIds must be "all" or a non-empty list of canonical UUIDs');
+  }
+  const allowed = new Set(allowedTenantIds.map((id) => id.toLowerCase()));
+  return (tenantId) => {
+    const canonical = tenantId.toLowerCase();
+    if (!allowed.has(canonical)) {
+      throw new ToolRefusal(
+        "forbidden_tenant",
+        "tenant_id is outside this server's allowed tenants",
+      );
+    }
+    return canonical;
+  };
+}
+
+const PROTOTYPE_KEYS = ["__proto__", "constructor", "prototype"] as const;
+
+/**
+ * `z.record` silently drops an own `__proto__` key, so an overlay carrying one would be accepted with the key
+ * quietly removed. This guard keeps the value intact and fails validation closed instead.
+ */
+const JsonObject = z.custom<Record<string, unknown>>(
+  (value) => isPlainObject(value) && !PROTOTYPE_KEYS.some((key) => Object.hasOwn(value, key)),
+  "overlay must be a plain JSON object without __proto__, constructor or prototype keys",
+);
+
 const TenantId = z.uuid();
-const JsonObject = z.record(z.string(), z.unknown());
 const ToolArgs = {
   convert_config_export: z.strictObject({ tenant_id: TenantId }),
   convert_config_validate: z.strictObject({
@@ -81,15 +130,21 @@ const toolResult = (value: unknown, isError: boolean) => ({
 const isToolName = (name: unknown): name is ToolName =>
   typeof name === "string" && Object.hasOwn(ToolArgs, name);
 
+/** An error payload can quote the offending document, so a finding collapses it to an opaque code. */
+const refusalBody = (body: Record<string, unknown>): Record<string, unknown> =>
+  scanForSecretsOrPii(body).length > 0 ? { error: "tool_error" } : body;
+
 /** A JSON-RPC 2.0 handler for the config MCP tools. Returns `null` for notifications. */
 export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions): {
   handle(message: unknown): Promise<JsonRpcResponse | null>;
   close(): Promise<void>;
 } {
+  // Fails closed before anything is served if the allowlist is missing, empty or malformed.
+  const authorizeTenant = createTenantAuthorizer(options.allowedTenantIds);
   let pool: pg.Pool | undefined;
   const db = (): pg.Pool => {
     if (!options.databaseUrl) {
-      throw new ToolRefusal("database_unconfigured", "Set DATABASE_URL or --database-url");
+      throw new ToolRefusal("database_unconfigured", "Set DATABASE_URL in the environment");
     }
     pool ??= new pg.Pool({ connectionString: options.databaseUrl, max: 2 });
     return pool;
@@ -106,7 +161,9 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
     switch (name) {
       case "convert_config_export": {
         const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_export"]>;
-        return exportConfigV1(db(), args.tenant_id, tx);
+        // Authorized before `db()`, so an unauthorized tenant never opens a connection.
+        const tenantId = authorizeTenant(args.tenant_id);
+        return exportConfigV1(db(), tenantId, tx);
       }
       case "convert_config_validate": {
         const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_validate"]>;
@@ -117,7 +174,8 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
       }
       case "convert_config_diff": {
         const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_diff"]>;
-        return diffConfigV1(db(), args.tenant_id, args.config, {
+        const tenantId = authorizeTenant(args.tenant_id);
+        return diffConfigV1(db(), tenantId, args.config, {
           overlay: args.overlay ?? null,
           prune: args.prune === true,
           ...tx,
@@ -125,6 +183,7 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
       }
       case "convert_config_apply": {
         const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_apply"]>;
+        const tenantId = authorizeTenant(args.tenant_id);
         const dryRun = args.dry_run ?? true;
         if (
           !dryRun &&
@@ -138,7 +197,7 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
             "a live apply needs dry_run: false, confirm: true, expected_revision, plan_hash and idempotency_key",
           );
         }
-        return applyConfigV1(db(), args.tenant_id, args.config, {
+        return applyConfigV1(db(), tenantId, args.config, {
           actor: options.actor,
           dryRun,
           prune: args.prune === true,
@@ -191,17 +250,27 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
         const name = params["name"];
         if (!isToolName(name)) throw new RpcError(-32602, "unknown tool");
         try {
-          return toolResult(await callTool(name, params["arguments"]), false);
+          const value = await callTool(name, params["arguments"]);
+          // Stored config can carry whatever an earlier write path let through, so the result is scanned on the
+          // way out as well as on the way in. A finding blocks the whole payload rather than redacting part of it.
+          if (scanForSecretsOrPii(value).length > 0) {
+            return toolResult({ error: "unsafe_tool_output" }, true);
+          }
+          return toolResult(value, false);
         } catch (error) {
           if (error instanceof ConfigV1Error) {
             return toolResult(
-              { error: error.code.toLowerCase(), message: error.message, ...error.details },
+              refusalBody({
+                error: error.code.toLowerCase(),
+                message: error.message,
+                ...error.details,
+              }),
               true,
             );
           }
           if (error instanceof ToolRefusal) {
             return toolResult(
-              { error: error.code, message: error.message, ...error.details },
+              refusalBody({ error: error.code, message: error.message, ...error.details }),
               true,
             );
           }

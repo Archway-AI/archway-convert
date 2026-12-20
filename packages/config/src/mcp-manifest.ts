@@ -109,6 +109,13 @@ const subjectToken = {
   description: "Opaque visitor or cart token used only to compute a read-only bucket assignment.",
 } as const;
 const object = (description: string) => ({ type: "object", description }) as const;
+const approvalToken = {
+  type: "string",
+  minLength: 1,
+  maxLength: 4096,
+  description:
+    "Single-use human approval warrant minted by a different person for exactly this tenant and change. Required when the caller is an agent principal; an agent can never approve its own write.",
+} as const;
 const tenantTool = (properties: Record<string, unknown>, required: readonly string[] = []) => ({
   type: "object",
   properties: { tenant_id: tenantId, ...properties },
@@ -258,6 +265,7 @@ export const CONVERT_GROWTH_MCP_TOOLS = [
         expected_revision: { type: "string", pattern: "^cfg_[0-9a-f]{16}$" },
         expected_version: { type: "integer", minimum: 0 },
         expected_digest: { type: "string", minLength: 1 },
+        approval_token: approvalToken,
       },
       ["experiment_key", "winner_variant_key", "confirm"],
     ),
@@ -267,7 +275,17 @@ export const CONVERT_GROWTH_MCP_TOOLS = [
 
 /** Every tool the remote `POST /v1/mcp` server exposes. `CONVERT_CONFIG_MCP_TOOLS` stays the stdio direct-DB subset. */
 export const CONVERT_MCP_TOOLS = [
-  ...CONVERT_CONFIG_MCP_TOOLS,
+  ...CONVERT_CONFIG_MCP_TOOLS.map((tool) =>
+    tool.name === "convert_config_apply"
+      ? {
+          ...tool,
+          inputSchema: {
+            ...tool.inputSchema,
+            properties: { ...tool.inputSchema.properties, approval_token: approvalToken },
+          },
+        }
+      : tool,
+  ),
   ...CONVERT_GROWTH_MCP_TOOLS,
 ] as const;
 

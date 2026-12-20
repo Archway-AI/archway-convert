@@ -5,6 +5,7 @@ import {
   RulesetSchema,
   scanForSecretsOrPii,
   type ProfileBlock,
+  jsonShapeErrors,
 } from "@archwayai/convert-config";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import type { ConvertHostPort, Secret } from "@archwayai/convert-host";
@@ -69,6 +70,25 @@ export const TracePromoBodySchema = z.strictObject({
   subjectToken: SubjectToken,
 });
 export type TracePromoBody = z.output<typeof TracePromoBodySchema>;
+
+/** Longest trace string echoed verbatim; metafield-derived reference values can be up to 4,096 characters. */
+const MAX_TRACE_STRING = 256;
+
+/** Replaces any over-long string (a raw metafield payload copied into an id or drop detail) with its length only. */
+function capTraceStrings<T>(value: T): T {
+  if (typeof value === "string") {
+    return (
+      value.length > MAX_TRACE_STRING ? `[redacted: ${value.length} characters]` : value
+    ) as T;
+  }
+  if (Array.isArray(value)) return value.map(capTraceStrings) as T;
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [key, capTraceStrings(entry)]),
+    ) as T;
+  }
+  return value;
+}
 
 /** Fails closed: a trace that would carry a secret or PII is withheld entirely, and the findings are not echoed. */
 function safe(body: Record<string, unknown>): TraceOutcome {
@@ -201,6 +221,9 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
   const { tenantId, context, rulesetId, blockKey, subjectToken } = input;
   let inline: Ruleset | undefined;
   if (input.ruleset !== undefined) {
+    // Depth, size and prototype keys are checked iteratively first, so deep nesting never reaches the recursive parser.
+    const shape = jsonShapeErrors(input.ruleset, "$ruleset");
+    if (shape.length > 0) return { status: 400, body: { error: "invalid_ruleset", issues: shape } };
     const parsed = RulesetSchema.safeParse(input.ruleset);
     if (!parsed.success)
       return { status: 400, body: { error: "invalid_ruleset", issues: zodIssues(parsed.error) } };
@@ -321,7 +344,7 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
     catalogSource: suppliedCatalog === undefined ? "host" : "synthetic",
     catalogSize: catalog.length,
     edgeSource: suppliedEdges === undefined ? "live" : "synthetic",
-    trace: {
+    trace: capTraceStrings({
       ...explained,
       candidates: trace.candidates.map(({ variantId, sourceRuleId, actionType, score }) => ({
         variantId,
@@ -329,9 +352,9 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
         actionType,
         score,
       })),
-    },
-    bindingDrops,
-    offers,
+    }),
+    bindingDrops: capTraceStrings(bindingDrops),
+    offers: capTraceStrings(offers),
     wouldServe: offers.length > 0,
     ...(blockKey === undefined
       ? {}

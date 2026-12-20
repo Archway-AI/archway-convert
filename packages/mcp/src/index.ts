@@ -12,6 +12,7 @@ import {
   SampleSizeSchema,
   promotionPlan,
   applyProfile,
+  canonicalCompactJson,
   ConfigConflictError,
   ConfigValidationError,
   ConvertProfileSchema,
@@ -37,6 +38,7 @@ import {
   type EvaluationContext,
   type EvaluationResult,
 } from "@archwayai/convert-rules-engine";
+import { createHash } from "node:crypto";
 import type pg from "pg";
 import { z } from "zod";
 
@@ -54,6 +56,10 @@ type VersionOrDigest =
   | { expectedVersion?: number | undefined; expectedDigest: string };
 /** Legacy `convert_config_apply` guard: a version and/or digest, never a config.v1 revision. */
 type Precondition = VersionOrDigest & { expectedRevision?: undefined };
+/** A live apply carries `confirm: true` and the `planHash` that `convert_config_plan` returned for the reviewed plan. */
+type Confirmation =
+  | { dryRun: true; confirm?: boolean | undefined; planHash?: string | undefined }
+  | { dryRun?: false | undefined; confirm: true; planHash: string };
 /** `convert_promote_winner` also accepts a config.v1 revision, checked under the tenant lock. */
 type PromotionPrecondition =
   | (VersionOrDigest & { expectedRevision?: string | undefined })
@@ -88,8 +94,14 @@ interface Tools {
     NonNullable<Awaited<ReturnType<typeof promotionPlan>>>,
   ];
   convert_config_export: [Tenant, ExportProfileResult];
-  convert_config_plan: [Tenant & { profile: ConvertProfile }, PlanProfileResult];
-  convert_config_apply: [Tenant & { profile: ConvertProfile } & Precondition, ApplyProfileResult];
+  convert_config_plan: [
+    Tenant & { profile: ConvertProfile },
+    PlanProfileResult & { planHash: string },
+  ];
+  convert_config_apply: [
+    Tenant & { profile: ConvertProfile } & Precondition & Confirmation,
+    ApplyProfileResult,
+  ];
   convert_rules_preview: [Tenant & EvaluationContext & Preview, EvaluationResult];
   convert_survey_summary: [Tenant & { surveyKey: string }, SurveySummary];
 }
@@ -108,6 +120,7 @@ export type ToolErrorDetails =
       "guardrailReasons" | "srmWarning" | "srmPValue" | "bayesianWinProbability"
     >)
   | { error: "config_conflict"; actualVersion: number; actualDigest: string }
+  | { error: "plan_hash_mismatch" }
   | { error: "invalid_profile"; issues: ProfileIssue[] };
 
 export class ToolError extends Error {
@@ -307,6 +320,29 @@ const promoteGuard = {
 const promoteGuarded = (
   a: { expectedRevision?: string | undefined } & Parameters<typeof guarded>[0],
 ) => a.expectedRevision !== undefined || guarded(a);
+const PlanHash = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const confirmation = {
+  dryRun: z.boolean().optional(),
+  confirm: z.boolean().optional(),
+  planHash: PlanHash.optional(),
+};
+const confirmed = (a: {
+  dryRun?: boolean | undefined;
+  confirm?: boolean | undefined;
+  planHash?: string | undefined;
+}) => a.dryRun === true || (a.confirm === true && a.planHash !== undefined);
+/** Binds the reviewed plan to the exact base it was computed against, so a changed config never matches. */
+function planHashOf(plan: PlanProfileResult): string {
+  const { tenantId, currentVersion, currentDigest, plan: changes } = plan;
+  const canonical = canonicalCompactJson({
+    tenantId,
+    currentVersion,
+    currentDigest,
+    plan: changes,
+  });
+  return `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+}
+
 function validProfile(profile: unknown) {
   const parsed = parseConvertProfile(profile);
   if (!parsed.ok) throw new ConfigValidationError(parsed.errors);
@@ -529,20 +565,54 @@ export function createConvertMcpServer({
     convert_config_plan: tool(
       "Preview profile changes without writing.",
       desired,
-      ({ tenantId, profile }) => planProfile(pool, tenantId, validProfile(profile), tx),
+      async ({ tenantId, profile }) => {
+        const plan = await planProfile(pool, tenantId, validProfile(profile), tx);
+        return { ...plan, planHash: planHashOf(plan) };
+      },
       advertised,
     ),
     convert_config_apply: tool(
-      "Apply a profile with an expected version or digest.",
-      desired.extend(guard).refine(guarded),
-      ({ tenantId, profile, expectedVersion, expectedDigest }) =>
-        applyProfile(pool, tenantId, validProfile(profile), {
-          ...tx,
-          actor: trimmed,
-          expectedVersion,
-          expectedDigest,
-        }),
-      advertised.extend(guard).refine(guarded),
+      "Apply a profile with an expected version or digest. A live apply needs confirm: true and the planHash from convert_config_plan; dryRun: true only previews.",
+      desired
+        .extend({ ...guard, ...confirmation })
+        .refine(guarded)
+        .refine(confirmed),
+      async ({ tenantId, profile, expectedVersion, expectedDigest, dryRun, planHash }) => {
+        const valid = validProfile(profile);
+        const options = { ...tx, actor: trimmed };
+        if (dryRun === true) {
+          return applyProfile(pool, tenantId, valid, {
+            ...options,
+            expectedVersion,
+            expectedDigest,
+            dryRun: true,
+          });
+        }
+        const plan = await planProfile(pool, tenantId, valid, tx);
+        if (
+          (expectedVersion !== undefined && expectedVersion !== plan.currentVersion) ||
+          (expectedDigest !== undefined && expectedDigest !== plan.currentDigest)
+        ) {
+          throw new ConfigConflictError({
+            message: "Configuration changed",
+            actualVersion: plan.currentVersion,
+            actualDigest: plan.currentDigest,
+          });
+        }
+        if (planHashOf(plan) !== planHash) {
+          throw new ToolError(409, "Plan hash mismatch", { error: "plan_hash_mismatch" });
+        }
+        // Pinned to the reviewed base: a concurrent change between plan and write is a conflict, never applied.
+        return applyProfile(pool, tenantId, valid, {
+          ...options,
+          expectedVersion: plan.currentVersion,
+          expectedDigest: plan.currentDigest,
+        });
+      },
+      advertised
+        .extend({ ...guard, ...confirmation })
+        .refine(guarded)
+        .refine(confirmed),
     ),
     convert_rules_preview: tool(
       "Evaluate a stored rulesetKey or draft ruleset against a synthetic cart and optional context.",

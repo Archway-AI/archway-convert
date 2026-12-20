@@ -21,7 +21,14 @@ beforeAll(async () => {
     allowedTenantIds: [tenantId],
     actor: "  draft-agent  ",
   });
-  await server.callTool("convert_config_apply", { tenantId, profile, expectedVersion: 0 });
+  const { planHash } = await server.callTool("convert_config_plan", { tenantId, profile });
+  await server.callTool("convert_config_apply", {
+    tenantId,
+    profile,
+    expectedVersion: 0,
+    confirm: true,
+    planHash,
+  });
 });
 afterAll(async () => {
   await db.drop();
