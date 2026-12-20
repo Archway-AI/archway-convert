@@ -633,6 +633,18 @@ const Cents = z.int().nonnegative();
 const PositiveCents = z.int().min(1);
 const Percent = z.int().min(0).max(100);
 const PositivePercent = z.int().min(1).max(100);
+/** Exclusions are forwarded onto discount Function rules, so they obey the manifest's identifier rule. */
+const ExclusionId = (max: number) =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    .refine((v) => v.trim() === v, "Identifiers must not have surrounding whitespace")
+    // `isWellFormed` is ES2024 (Node 20+); the workspace lib stops at ES2023.
+    .refine(
+      (v) => (v as string & { isWellFormed(): boolean }).isWellFormed(),
+      "Identifiers must be well-formed Unicode",
+    );
 const BundleId = z
   .string()
   .min(1)
@@ -799,8 +811,8 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_progress_bar"),
-      excludedVariantIds: z.array(z.string().min(1).max(256)).max(200).optional(),
-      excludedTags: z.array(z.string().min(1).max(128)).max(200).optional(),
+      excludedVariantIds: z.array(ExclusionId(256)).max(200).optional(),
+      excludedTags: z.array(ExclusionId(128)).max(200).optional(),
       currencyCode: z.string().regex(ISO_CURRENCY_RE),
       tiers: z.array(ProgressBarTierSchema).min(1).max(5),
     })

@@ -700,6 +700,24 @@ describe("progress bar exclusions reach every emitted rule (C-4)", () => {
     };
   }
 
+  it("refuses at profile validation every exclusion the function manifest would refuse at sync", () => {
+    for (const bad of [" card", "card ", "\t", "\ud800"]) {
+      for (const field of ["excludedVariantIds", "excludedTags"] as const) {
+        const parsed = BlockSchema.safeParse({ ...block, [field]: [bad] });
+        expect(parsed.success, `${field} ${JSON.stringify(bad)}`).toBe(false);
+      }
+    }
+    // What the profile accepts, the manifest compiles.
+    const unicode = BlockSchema.parse({
+      ...block,
+      excludedTags: ["ÉTÉ 😀"],
+      excludedVariantIds: ["a b"],
+    });
+    for (const target of ["commerce_wasm", "shopify_function"] as const) {
+      expect(() => compile(profileDiscountRules([unicode]), target), target).not.toThrow();
+    }
+  });
+
   it("forwards excludedVariantIds and excludedTags onto free_shipping, free_gwp and tiered_spend", () => {
     expect(rules.map((r) => r.type).toSorted()).toEqual(
       ["free_gwp", "free_shipping", "tiered_spend"].toSorted(),
