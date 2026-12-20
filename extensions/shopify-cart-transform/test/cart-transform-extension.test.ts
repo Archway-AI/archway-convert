@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   compileCartTransformManifest as compile,
   formatMinorUnits,
+  hasMonetaryAmountRules,
   type CartTransformRule,
 } from "@archwayai/convert-functions-bridge";
 import { runCartTransform } from "../src/reference.ts";
@@ -415,7 +416,18 @@ describe("compiled WASM matches the TypeScript Shopify cart transform", () => {
     for (const [name, cases] of scenarios(currency)) {
       it(`${currency.code}: ${name}`, () => {
         for (const [rules, lines] of cases) {
-          for (const extra of [{}, { currencyCode: currency.code }, { attributeKey: "bundle" }]) {
+          // Minor-unit amounts are bound to one currency, so those manifests must name it.
+          const scoped = hasMonetaryAmountRules(rules as CartTransformRule[])
+            ? { currencyCode: currency.code }
+            : {};
+          if ("currencyCode" in scoped) {
+            expect(() => compile({ rules: rules as CartTransformRule[] })).toThrow(/currencyCode/);
+          }
+          for (const extra of [
+            scoped,
+            { currencyCode: currency.code },
+            { ...scoped, attributeKey: "bundle" },
+          ]) {
             const manifest = compile({ rules: rules as CartTransformRule[], ...extra });
             const payload = wrap(manifest, lines);
             const expected = runCartTransform(payload);
@@ -572,8 +584,10 @@ describe("compiled WASM enforces the full strict cart transform schema", () => {
     ...patch,
     pricing,
   });
-  const wasm = (rule: unknown) => wasmRun(wrap(signed([rule]), cartLines()));
-  const ts = (rule: unknown) => runCartTransform(wrap(signed([rule]), cartLines()) as never);
+  const wasm = (rule: unknown, extra?: Record<string, unknown>) =>
+    wasmRun(wrap(signed([rule], extra), cartLines()));
+  const ts = (rule: unknown, extra?: Record<string, unknown>) =>
+    runCartTransform(wrap(signed([rule], extra), cartLines()) as never);
 
   it("accepts the valid control shapes", () => {
     for (const rule of [
@@ -587,8 +601,11 @@ describe("compiled WASM enforces the full strict cart transform schema", () => {
         ],
       }),
     ]) {
-      expect(ts(rule).operations, JSON.stringify(rule)).not.toEqual([]);
-      expect(wasm(rule), JSON.stringify(rule)).toEqual(ts(rule));
+      const usdScope = hasMonetaryAmountRules([rule as CartTransformRule])
+        ? { currencyCode: "USD" }
+        : {};
+      expect(ts(rule, usdScope).operations, JSON.stringify(rule)).not.toEqual([]);
+      expect(wasm(rule, usdScope), JSON.stringify(rule)).toEqual(ts(rule, usdScope));
     }
   });
   it("rejects what Zod rejects, whatever the digest says", () => {
@@ -684,13 +701,16 @@ describe("compiled WASM matches the TypeScript on equivalent JSON and Unicode", 
     ] as [string, string][]) {
       expect(spelled(payload, [edit]), edit[1]).toEqual(expected);
     }
-    const free = compile([
-      {
-        type: "line_update",
-        variantId: "protection",
-        pricing: { tiers: [{ minSubtotalCents: 0, priceCents: 100 }] },
-      },
-    ]);
+    const free = compile({
+      rules: [
+        {
+          type: "line_update",
+          variantId: "protection",
+          pricing: { tiers: [{ minSubtotalCents: 0, priceCents: 100 }] },
+        },
+      ],
+      currencyCode: "USD",
+    });
     const freePayload = wrap(free, lines());
     expect(spelled(freePayload, [['"minSubtotalCents":0', '"minSubtotalCents":-0.0']])).toEqual(
       runCartTransform(freePayload),

@@ -21,9 +21,19 @@ export async function provisionPilotTenant(pool: pg.Pool, shopId: string): Promi
     deployment: "shopify",
     shopId: (pilot.host as { shopId: string }).shopId,
   });
-  await applyProfile(pool, tenant.tenantId, pilot, {
-    expectedVersion: 0,
-    actor: "test-operator",
-  });
+  // One active Shopify tenant per shop domain, so each provisioned tenant binds its own.
+  const host = {
+    ...(pilot.host as Record<string, unknown>),
+    shopDomain: `pilot-${shopId}.myshopify.com`,
+  };
+  await applyProfile(
+    pool,
+    tenant.tenantId,
+    { ...pilot, host },
+    {
+      expectedVersion: 0,
+      actor: "test-operator",
+    },
+  );
   return tenant;
 }

@@ -26,7 +26,7 @@ const profile = {
     adapter: "shopify" as const,
     deployment: "shopify" as const,
     apiVersion: "2026-10",
-    shopDomain: "smoke-merchant.example.com",
+    shopDomain: "smoke-merchant.myshopify.com",
     scopes: ["read_products"],
   },
   rulesets: [
@@ -158,7 +158,7 @@ it("renders live data on every configured page with no preview content", async (
     Surveys: ["Smoke survey prompt?", "Smoke option"],
     Blocks: ["Smoke Thank-You Upsell", "Version 7"],
     Rulesets: ["Smoke Ruleset", "smoke-variant-1", "Version 7"],
-    "Landing Pages": ["Smoke Landing Page", "smoke-merchant.example.com/smoke-landing"],
+    "Landing Pages": ["Smoke Landing Page", "smoke-merchant.myshopify.com/smoke-landing"],
   } as const;
   for (const [name, Page] of pages) {
     const html = render(await Page());
