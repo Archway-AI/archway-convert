@@ -81,9 +81,32 @@ const toolResult = (value: unknown, isError: boolean) => ({
   isError,
 });
 
+const SNAKE_KEY = /^[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)*$/;
 const camel = (key: string) => key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
-const camelKeys = (args: Record<string, unknown>) =>
-  Object.fromEntries(Object.entries(args).map(([key, value]) => [camel(key), value]));
+
+/**
+ * Maps snake_case tool arguments onto the camelCase growth schemas, then pins the tenant authorized in `callTool`.
+ * Fails closed on any key that is not snake_case, so no caller key can alias `tenantId` or another field.
+ */
+function growthArgs(raw: Record<string, unknown>, tenantId: string): Record<string, unknown> {
+  const out = new Map<string, unknown>();
+  const invalid: string[] = [];
+  for (const [key, value] of Object.entries(raw)) {
+    const name = camel(key);
+    if (!SNAKE_KEY.test(key) || out.has(name)) invalid.push(key);
+    else out.set(name, value);
+  }
+  if (invalid.length > 0) {
+    throw new ToolRefusal({
+      error: "invalid_arguments",
+      issues: invalid.map(
+        (key) => `${JSON.stringify(key)}: argument keys must be unique snake_case`,
+      ),
+    });
+  }
+  out.set("tenantId", tenantId);
+  return Object.fromEntries(out);
+}
 
 function parseArgs<S extends z.ZodType>(schema: S, args: unknown): z.output<S> {
   const parsed = schema.safeParse(args);
@@ -180,14 +203,28 @@ function configError(error: unknown): never {
 }
 
 function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincipal) {
+  const authorize = (tenantId: string) => {
+    if (!canAdminTenant(admin, tenantId)) {
+      throw new RpcError(-32003, "forbidden_tenant", { error: "forbidden_tenant" });
+    }
+    return tenantId;
+  };
   const delegate = (tenantId: string) =>
-    createConvertMcpServer({ pool, actor: admin.actor, allowedTenantIds: [tenantId] });
+    createConvertMcpServer({
+      pool,
+      actor: admin.actor,
+      allowedTenantIds: [authorize(tenantId)],
+    });
 
-  async function configTool(name: keyof typeof ConfigArgs, raw: unknown): Promise<unknown> {
+  async function configTool(
+    name: keyof typeof ConfigArgs,
+    raw: unknown,
+    tenantId: string,
+  ): Promise<unknown> {
     switch (name) {
       case "convert_config_export": {
-        const args = parseArgs(ConfigArgs[name], raw);
-        return exportConfigV1(pool, args.tenant_id).catch(configError);
+        parseArgs(ConfigArgs[name], raw);
+        return exportConfigV1(pool, authorize(tenantId)).catch(configError);
       }
       case "convert_config_validate": {
         const args = parseArgs(ConfigArgs[name], raw);
@@ -198,7 +235,7 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
       }
       case "convert_config_diff": {
         const args = parseArgs(ConfigArgs[name], raw);
-        return diffConfigV1(pool, args.tenant_id, args.config, {
+        return diffConfigV1(pool, authorize(tenantId), args.config, {
           overlay: args.overlay ?? null,
           prune: args.prune === true,
         }).catch(configError);
@@ -221,7 +258,7 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
         }
         // The same governed path as `POST /v1/config/apply`, including host function reconciliation.
         const hook = reconcileHook(deps.reconcileFunctions);
-        const receipt = await applyConfigV1(pool, args.tenant_id, args.config, {
+        const receipt = await applyConfigV1(pool, authorize(tenantId), args.config, {
           actor: admin.actor,
           dryRun,
           prune: args.prune === true,
@@ -232,7 +269,7 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
           beforeCommit: hook.beforeCommit,
         }).catch(configError);
         if (!receipt.dry_run && receipt.applied && !receipt.idempotent_replay) {
-          invalidateTenant(deps.snapshotCache, args.tenant_id);
+          invalidateTenant(deps.snapshotCache, tenantId);
         }
         return deps.reconcileFunctions && !receipt.idempotent_replay
           ? { ...receipt, functionSync: hook.functionSync() }
@@ -241,8 +278,8 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
     }
   }
 
-  async function promoteWinner(raw: Record<string, unknown>): Promise<unknown> {
-    const args = parseArgs(PromoteWinner, camelKeys(raw));
+  async function promoteWinner(raw: Record<string, unknown>, tenantId: string): Promise<unknown> {
+    const args = parseArgs(PromoteWinner, growthArgs(raw, tenantId));
     if (args.confirm !== true) {
       throw new ToolRefusal({
         error: "confirmation_required",
@@ -265,16 +302,16 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
       });
     }
     // Every precondition, including the config.v1 revision, is checked inside the locked promotion transaction.
-    const result = await delegate(args.tenantId)
+    const result = await delegate(tenantId)
       .callTool("convert_promote_winner", {
-        tenantId: args.tenantId,
+        tenantId,
         experimentKey: args.experimentKey,
         winnerVariantKey: args.winnerVariantKey,
         ...precondition,
       })
       .catch(delegatedError);
     if (result.noOp) throw new ToolRefusal({ error: "inactive_experiment" });
-    invalidateTenant(deps.snapshotCache, args.tenantId);
+    invalidateTenant(deps.snapshotCache, tenantId);
     return {
       experimentKey: args.experimentKey,
       winnerVariantKey: args.winnerVariantKey,
@@ -284,11 +321,14 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
     };
   }
 
-  async function growthTool(name: ConvertMcpToolName, raw: Record<string, unknown>) {
-    const args = camelKeys(raw);
+  async function growthTool(
+    name: ConvertMcpToolName,
+    raw: Record<string, unknown>,
+    tenantId: string,
+  ) {
+    const args = growthArgs(raw, tenantId);
     const delegated = DELEGATED[name];
     if (delegated !== undefined) {
-      const tenantId = String(args["tenantId"]);
       return delegate(tenantId)
         .callTool(delegated, args as never)
         .catch(delegatedError);
@@ -309,7 +349,7 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
         const kernel = await getSharedConvertKernelWasm();
         return withTenantTransaction(
           pool,
-          query.tenantId,
+          authorize(tenantId),
           (client) => getAnalyticsOverview(client, kernel, query),
           ANALYTICS_TX,
         );
@@ -318,7 +358,7 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
         const query = parseArgs(Window, args);
         return withTenantTransaction(
           pool,
-          query.tenantId,
+          authorize(tenantId),
           (client) => getSurveysSummary(client, query),
           ANALYTICS_TX,
         );
@@ -327,13 +367,13 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
         const query = parseArgs(Copurchase, args);
         return withTenantTransaction(
           pool,
-          query.tenantId,
+          authorize(tenantId),
           (client) => getCopurchaseOpportunities(client, query),
           ANALYTICS_TX,
         );
       }
       case "convert_experiment_promote_winner":
-        return promoteWinner(raw);
+        return promoteWinner(raw, tenantId);
       default:
         throw new RpcError(-32602, "unknown tool");
     }
@@ -346,6 +386,8 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
       throw new RpcError(-32602, "tool arguments must be an object");
     }
     const record = args as Record<string, unknown>;
+    // The single tenant authorized here is threaded into every handler; no handler re-reads it from arguments.
+    let tenantId = "";
     if (name !== "convert_config_validate") {
       // Authorize before validating anything else, and answer an unknown tenant exactly like a foreign one.
       const tenant = TenantIdSchema.safeParse(record["tenant_id"]);
@@ -355,9 +397,7 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
           true,
         );
       }
-      if (!canAdminTenant(admin, tenant.data)) {
-        throw new RpcError(-32003, "forbidden_tenant", { error: "forbidden_tenant" });
-      }
+      tenantId = authorize(tenant.data);
     }
     const isConfigTool = Object.hasOwn(ConfigArgs, name);
     // Config documents are scanned by their own validators; everything else is refused up front.
@@ -372,8 +412,8 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
     }
     try {
       const value = isConfigTool
-        ? await configTool(name as keyof typeof ConfigArgs, record)
-        : await growthTool(name as ConvertMcpToolName, record);
+        ? await configTool(name as keyof typeof ConfigArgs, record, tenantId)
+        : await growthTool(name as ConvertMcpToolName, record, tenantId);
       if (!isConfigTool && scanForSecretsOrPii(value).length > 0) {
         return toolResult({ error: "unsafe_tool_output" }, true);
       }
