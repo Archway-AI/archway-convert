@@ -1295,7 +1295,28 @@ fn invalid_operator(c: &Condition) -> Option<&str> {
     (!valid.contains(&op)).then_some(op)
 }
 
-fn validate_metafield(namespace: &str, key: &str, path: &str, errors: &mut Vec<String>) {
+#[derive(Clone, Copy)]
+enum AstPath<'a> {
+    Static(&'a str),
+    RuleConditions(usize),
+    RuleAction(usize),
+    Index(&'a AstPath<'a>, usize),
+    GroupConditions(&'a AstPath<'a>),
+}
+
+impl std::fmt::Display for AstPath<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(s) => f.write_str(s),
+            Self::RuleConditions(i) => write!(f, "rules[{i}].conditions"),
+            Self::RuleAction(i) => write!(f, "rules[{i}].action"),
+            Self::Index(parent, i) => write!(f, "{parent}[{i}]"),
+            Self::GroupConditions(parent) => write!(f, "{parent}.conditions"),
+        }
+    }
+}
+
+fn validate_metafield(namespace: &str, key: &str, path: AstPath<'_>, errors: &mut Vec<String>) {
     if blank(namespace) {
         errors.push(format!("{path}: namespace must be non-empty"));
     }
@@ -1307,7 +1328,7 @@ fn validate_metafield(namespace: &str, key: &str, path: &str, errors: &mut Vec<S
 fn validate_conditions(
     conditions: &[Condition],
     depth: usize,
-    path: &str,
+    path: AstPath<'_>,
     errors: &mut Vec<String>,
     nodes: &mut usize,
 ) {
@@ -1318,7 +1339,7 @@ fn validate_conditions(
         return;
     }
     for (i, c) in conditions.iter().enumerate() {
-        let at = format!("{path}[{i}]");
+        let at = AstPath::Index(&path, i);
         *nodes += 1;
         if *nodes > MAX_AST_NODES {
             errors.push(format!(
@@ -1330,7 +1351,7 @@ fn validate_conditions(
             errors.push(format!("{at}: invalid operator \"{op}\""));
         }
         if let Condition::ProductMetafield { namespace, key, .. } = c {
-            validate_metafield(namespace, key, &at, errors);
+            validate_metafield(namespace, key, at, errors);
         }
         match c {
             Condition::InventoryLevel {
@@ -1385,7 +1406,7 @@ fn validate_conditions(
                 validate_conditions(
                     conditions,
                     depth + 1,
-                    &format!("{at}.conditions"),
+                    AstPath::GroupConditions(&at),
                     errors,
                     nodes,
                 )
@@ -1537,7 +1558,7 @@ fn invalid_non_neg_int(value: Option<f64>) -> bool {
 }
 
 impl Offer {
-    fn validate(&self, path: &str, errors: &mut Vec<String>) {
+    fn validate(&self, path: AstPath<'_>, errors: &mut Vec<String>) {
         if let Self::MetafieldReferences { namespace, key, .. } = self {
             validate_metafield(namespace, key, path, errors);
         }
@@ -1594,7 +1615,7 @@ impl Offer {
 impl Ruleset {
     fn validate(&self) -> Result<(), String> {
         let mut errors = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(self.rules.len());
         if blank(&self.id) {
             errors.push("ruleset.id must be non-empty".into());
         }
@@ -1622,16 +1643,16 @@ impl Ruleset {
             validate_conditions(
                 &r.conditions,
                 1,
-                &format!("rules[{i}].conditions"),
+                AstPath::RuleConditions(i),
                 &mut errors,
                 &mut nodes,
             );
-            r.action
-                .kind
-                .validate(&format!("rules[{i}].action"), &mut errors);
+            r.action.kind.validate(AstPath::RuleAction(i), &mut errors);
         }
         if let Some(action) = &self.fallback_action {
-            action.kind.validate("fallbackAction", &mut errors);
+            action
+                .kind
+                .validate(AstPath::Static("fallbackAction"), &mut errors);
         }
         if errors.is_empty() {
             Ok(())
