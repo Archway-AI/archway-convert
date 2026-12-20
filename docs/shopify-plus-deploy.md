@@ -288,7 +288,11 @@ Still required before a live Plus deployment:
    `SUPERUSER` or `BYPASSRLS` migration role and keep that role as the
    function's owner: the migration refuses a restricted role (`42501`), and
    an owner that later loses `BYPASSRLS` makes the lookup fail with an RLS
-   error rather than silently resolve no shop. A
+   error rather than silently resolve no shop. Since migration `0015` only
+   the `NOLOGIN` role `convert_shop_lookup` may call it, so grant that role
+   to the API's database login. A superuser migration also hands the
+   function to `convert_shop_lookup_owner`, a `NOLOGIN BYPASSRLS` role that
+   can read only `convert.tenants` and `convert.host_connections`. A
    `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
    (`{ apiBaseUrl, tenantId?, funnelKey? }`) or a per-call
    `inputData.extension.config` may add a `tenantId` and `funnelKey`, but when

@@ -45,9 +45,12 @@ export {
   type ShopifyFunctionsReconcilerDeps,
 } from "./shopify-functions-admin.ts";
 export {
+  createConvertCustomerRedactHandler,
   createConvertWebhookBridge,
   createConvertOAuthHandler,
   createNoPiiPrivacyHandlers,
+  customerRedactOrderKeys,
+  type ConvertCustomerRedactDeps,
   type ConvertOAuthHandler,
   type ConvertOAuthHandlerDeps,
   type ConvertWebhookBridgeDeps,
@@ -88,6 +91,7 @@ export {
   consumeOrderCreated,
   createOrdersCreateTopicHandler,
   MAX_ORDER_BATCH_SIZE,
+  MAX_ORDER_NOTE_ATTRIBUTES,
   OrderOwnershipUnavailableError,
   OrderPayloadError,
   parseOrderWebhook,
@@ -100,9 +104,15 @@ export {
 } from "./orders-consumer.ts";
 export {
   BackfillSurveyMetafieldsInputSchema,
+  cancelTenantWorkflowRun,
   CONVERT_WORKFLOW_NAMES,
   ensureWorkflowSchema,
+  getTenantWorkflowRun,
   registerConvertWorkflows,
+  safeWorkflowErrorMessage,
+  signalTenantWorkflowRun,
+  SURVEY_EXPORT_MAX_ROWS,
+  WorkflowFailure,
   startBackfillSurveyOrderMetafields,
   startExportSurveyResponses,
   startRebuildCopurchaseMatrix,
@@ -113,6 +123,8 @@ export {
   type ExportSurveyResponsesInput,
   type RebuildCopurchaseMatrixInput,
   type RollupExperimentLiftDailyInput,
+  type SurveyExportPage,
+  type SurveyExportPageSink,
   type SurveyExportRow,
   type SurveyExportSink,
 } from "./workflows.ts";
@@ -133,6 +145,7 @@ export {
 export { ADMIN_API_VERSION as SHOPIFY_ADMIN_API_VERSION } from "@archwayai/host-kit/hosts";
 export {
   createConvertWorker,
+  createFairClaimSqlClient,
   startConvertWorker,
   type ConvertWorkerDeps,
   type ConvertWorkerHandle,

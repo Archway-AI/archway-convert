@@ -2,6 +2,7 @@ export { migrate, MigrationChecksumError, type MigrateResult } from "./migrate.t
 export {
   assertValidTenantId,
   CONVERT_APP_ROLE,
+  CONVERT_SHOP_LOOKUP_ROLE,
   isPgError,
   isValidUuid,
   provisionTenant,

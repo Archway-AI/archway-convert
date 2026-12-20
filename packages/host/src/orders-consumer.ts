@@ -67,14 +67,36 @@ function isValidLineGidSuffix(namespace: string, suffix: string): boolean {
 /** Shopify caps a cart at 250 lines; anything larger is refused before it reaches co-purchase expansion. */
 export const MAX_ORDER_LINE_ITEMS = 250;
 
+/** Shopify sends far fewer; a body with more is refused before any attribute is read. */
+export const MAX_ORDER_NOTE_ATTRIBUTES = 100;
+
+// PostgreSQL refuses NUL in text: refuse such a body as malformed here, not as a 500 the host retries forever.
+const UNSAFE_TEXT_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+/** A calendar date PostgreSQL accepts: year 0001 or later, and a day that exists in its month. */
+function isStorableTimestamp(iso: string): boolean {
+  const year = Number(iso.slice(0, 4));
+  const month = Number(iso.slice(5, 7));
+  const day = Number(iso.slice(8, 10));
+  if (year < 1) return false;
+  const date = new Date(Date.UTC(2000, month - 1, day));
+  date.setUTCFullYear(year);
+  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
 const OrderWebhookSchema = z.object({
   // An unsafe JSON integer id is ignored; admin_graphql_api_id is preferred anyway.
   id: numericId.optional().catch(undefined),
   admin_graphql_api_id: z.string().optional(),
-  cart_token: z.string().min(1).max(256).nullish(),
+  cart_token: z
+    .string()
+    .min(1)
+    .max(256)
+    .refine((v) => v.trim() !== "" && !UNSAFE_TEXT_RE.test(v))
+    .nullish(),
   subtotal_price: z.string().regex(DECIMAL_MONEY_RE),
   currency: z.string().regex(/^[A-Za-z]{3}$/),
-  created_at: z.iso.datetime({ offset: true }),
+  created_at: z.iso.datetime({ offset: true }).refine(isStorableTimestamp),
   line_items: z
     .array(
       z.object({
@@ -86,7 +108,10 @@ const OrderWebhookSchema = z.object({
     )
     .max(MAX_ORDER_LINE_ITEMS),
   // Merchants and apps write arbitrary values here; only `checkout_experiments` is read, and only as a string.
-  note_attributes: z.array(z.object({ name: z.string(), value: z.unknown().optional() })).nullish(),
+  note_attributes: z
+    .array(z.object({ name: z.string(), value: z.unknown().optional() }))
+    .max(MAX_ORDER_NOTE_ATTRIBUTES)
+    .nullish(),
 });
 
 // Experiment and variant keys follow convert-profile key slugs.

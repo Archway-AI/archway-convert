@@ -25,6 +25,7 @@ import {
 } from "@archwayai/host-kit";
 import type pg from "pg";
 import type { ConvertHostPort } from "./host-port.ts";
+import { normalizeOrderId } from "./order-id.ts";
 import { backgroundCopurchaseRefresh, createOrdersCreateTopicHandler } from "./orders-consumer.ts";
 
 export const CONVERT_APP = "convert";
@@ -71,9 +72,10 @@ export interface ConvertWebhookBridgeDeps {
 }
 
 /**
- * Explicit opt-in handlers for deployments that store no customer-linked PII (no free-text, order-linked survey
- * answers). Nothing is wired by default: omitting the handlers still makes the receiver refuse to acknowledge
- * `customers/redact` and `customers/data_request`. `onRecord` lets the host audit each acknowledged request.
+ * Acknowledging handlers for hosts that keep no customer-linked records of their own. The bridge always erases
+ * Convert's order-linked rows for `customers/redact` before it calls `onCustomerRedact`, so this redact handler only
+ * records the request. `customers/data_request` is still refused unless the host wires `onDataRequest`.
+ * `onRecord` lets the host audit each acknowledged request.
  */
 export function createNoPiiPrivacyHandlers(
   onRecord?: (request: Parameters<ErasureHandler>[0]) => void | Promise<void>,
@@ -164,6 +166,83 @@ async function lifecycleTenantId(
   );
 }
 
+/** Host answers that say nothing about the grant, yet are expected once a shop has been uninstalled for a while. */
+const UNANSWERABLE_AFTER_UNINSTALL: ReadonlySet<string> = new Set([
+  "no_token",
+  "access_token_expired",
+]);
+
+async function tenantStatus(pool: pg.Pool, tenantId: string): Promise<string | undefined> {
+  return withTenantTransaction(
+    pool,
+    tenantId,
+    async (client) =>
+      (
+        await client.query<{ status: string }>(
+          "select status from convert.tenants where tenant_id = $1",
+          [tenantId],
+        )
+      ).rows[0]?.status,
+    { readOnly: true },
+  );
+}
+
+/** `convert.redact_customer_orders` takes at most this many order keys per call. */
+const REDACT_ORDER_KEYS_PER_CALL = 1_000;
+
+/** The keys an order may be stored under: the canonical GID, and the raw form legacy rows used. */
+export function customerRedactOrderKeys(ordersToRedact: readonly string[]): string[] {
+  const keys = new Set<string>();
+  for (const raw of ordersToRedact) {
+    const trimmed = raw.trim();
+    if (trimmed === "") continue;
+    const canonical = normalizeOrderId(trimmed);
+    if (canonical !== undefined) keys.add(canonical);
+    keys.add(trimmed);
+  }
+  return [...keys];
+}
+
+export interface ConvertCustomerRedactDeps {
+  readonly pool: pg.Pool;
+  /** Maps the host's tenant key to Convert's tenant id, or `undefined` when the shop never installed Convert. */
+  readonly resolveTenantId: (key: TenantKey) => Promise<string | undefined>;
+}
+
+/**
+ * Erases every order-linked row Convert holds for a `customers/redact` request (survey responses and impressions,
+ * exposures, order receipts and post-purchase state) through the audited `convert.redact_customer_orders` function,
+ * inside the tenant's own transaction. A shop Convert does not know deletes nothing. Repeating a request is safe.
+ */
+export function createConvertCustomerRedactHandler(
+  deps: ConvertCustomerRedactDeps,
+): (request: Parameters<ErasureHandler>[0]) => Promise<{ readonly deletedRows: number }> {
+  return async (request) => {
+    if (request.kind !== "customer_redact") throw new Error("Not a customer redaction request");
+    const keys = customerRedactOrderKeys(request.ordersToRedact);
+    if (keys.length === 0) return { deletedRows: 0 };
+    const tenantId = await deps.resolveTenantId(request.tenant);
+    if (tenantId === undefined) return { deletedRows: 0 };
+    const deletedRows = await withTenantTransaction(
+      deps.pool,
+      tenantId,
+      async (client) => {
+        let total = 0;
+        for (let start = 0; start < keys.length; start += REDACT_ORDER_KEYS_PER_CALL) {
+          const res = await client.query<{ n: number }>(
+            "select convert.redact_customer_orders($1, $2) as n",
+            [tenantId, keys.slice(start, start + REDACT_ORDER_KEYS_PER_CALL)],
+          );
+          total += res.rows[0]?.n ?? 0;
+        }
+        return total;
+      },
+      { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000 },
+    );
+    return { deletedRows };
+  };
+}
+
 async function markUninstalled(client: DbClient, tenantId: string): Promise<void> {
   await client.query(
     "update convert.tenants set status = 'uninstalled', updated_at = now() where tenant_id = $1",
@@ -183,9 +262,17 @@ async function purgeShop(client: DbClient, tenantId: string): Promise<readonly s
   for (const table of SHOP_REDACT_TABLES) {
     await client.query(`delete from convert.${table} where tenant_id = $1`, [tenantId]);
   }
-  // Receipts are append-only for convert_app (migration 0002); the audited SECURITY DEFINER function is the only
-  // path that deletes them, and only for this uninstalled tenant.
+  // Receipts, config apply receipts and workflow runs are not deletable by convert_app; the audited SECURITY DEFINER
+  // functions are the only path, and only for this uninstalled tenant.
   await client.query("select convert.redact_tenant_order_receipts($1)", [tenantId]);
+  await client.query("select convert.redact_tenant_shop_data($1)", [tenantId]);
+  // The tenant key stays so a redelivered redact and a reinstall still find this tenant.
+  await client.query(
+    `update convert.tenants
+        set display_name = '', shop_id = null, config_digest = null, status = 'uninstalled', updated_at = now()
+      where tenant_id = $1`,
+    [tenantId],
+  );
   const receipts = await client.query(
     "select 1 from convert.order_receipts where tenant_id = $1 limit 1",
     [tenantId],
@@ -199,14 +286,18 @@ async function purgeShop(client: DbClient, tenantId: string): Promise<readonly s
  * host repeats a delivery.
  */
 export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): WebhookReceiver {
+  const redactCustomer = createConvertCustomerRedactHandler({
+    pool: deps.pool,
+    resolveTenantId: (key) => lifecycleTenantId(deps, key),
+  });
   const erase: ErasureHandler = async (request) => {
     // Order-linked surveys can contain free text. A host integration must resolve the actual records.
     if (request.kind === "customer_data_request") {
       if (!deps.onDataRequest) throw new Error("Data request handler unavailable");
       return deps.onDataRequest(request);
     }
-    if (!deps.onCustomerRedact) throw new Error("Customer redaction handler unavailable");
-    await deps.onCustomerRedact(request);
+    await redactCustomer(request);
+    await deps.onCustomerRedact?.(request);
   };
 
   const onShopLifecycle = async (event: ShopLifecycleEvent): Promise<void> => {
@@ -221,20 +312,33 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
       await report({ kind: "skipped_install_live" });
       return;
     }
-    if (!event.tokenHeld || event.hostAnswer.status !== "not_live") {
+    const confirmedGone = event.tokenHeld && event.hostAnswer.status === "not_live";
+    // Shopify sends shop/redact 48 hours after an uninstall, when the token may be released or expired and the host
+    // can no longer answer. An already uninstalled tenant with an explicit approval may still be purged.
+    const releasedAfterUninstall =
+      event.topic === "shop/redact" &&
+      UNANSWERABLE_AFTER_UNINSTALL.has(event.hostAnswer.reason) &&
+      (await tenantStatus(deps.pool, tenantId)) === "uninstalled";
+    if (!confirmedGone && !releasedAfterUninstall) {
       throw new Error("Unconfirmed lifecycle event");
     }
     if (event.topic === "shop/redact") {
       // A rotated credential can also cause a 401. Only an independently approved grant can be purged.
       const approval = await deps.shopRedactionApproval?.(tenantId);
-      if (approval?.tenantId !== tenantId || approval.grantId !== event.grantId) {
+      const approvedGrant = event.tokenHeld
+        ? approval?.grantId === event.grantId
+        : typeof approval?.grantId === "string" && approval.grantId.length > 0;
+      if (approval?.tenantId !== tenantId || !approvedGrant) {
         throw new Error("Shop redaction is not authorized for this grant");
       }
     }
     const retainedTables = await withTenantTransaction(deps.pool, tenantId, async (client) => {
-      await lockTenantBinding(client, tenantId, event.tenant);
+      const status = await lockTenantBinding(client, tenantId, event.tenant);
       const held = await deps.custody.get({ tenant: event.tenant, app: CONVERT_APP });
       if (held?.grantId !== event.grantId) throw new Error("Grant changed during lifecycle check");
+      if (!confirmedGone && status !== "uninstalled") {
+        throw new Error("Grant changed during lifecycle check");
+      }
       if (event.topic === "shop/redact") return purgeShop(client, tenantId);
       await markUninstalled(client, tenantId);
       return [];
@@ -360,12 +464,15 @@ async function requireReinstallAllowed(
 async function activateTenant(
   client: DbClient,
   tenantId: string,
+  key: TenantKey,
   record: TokenRecord,
   apiVersion: string,
 ): Promise<void> {
+  // shop/redact clears shop_id; a reinstall restores it from the verified key.
   await client.query(
-    "update convert.tenants set status = 'active', updated_at = now() where tenant_id = $1",
-    [tenantId],
+    `update convert.tenants set status = 'active', shop_id = coalesce(shop_id, $2), updated_at = now()
+      where tenant_id = $1`,
+    [tenantId, key.kind === "shop" ? key.shopId : null],
   );
   await client.query(
     `insert into convert.host_connections
@@ -420,7 +527,7 @@ function installCustody(
           }
           const status = await lockTenantBinding(client, tenantId, key);
           if (status === "uninstalled") await requireReinstallAllowed(client, tenantId, key);
-          if (activate) await activateTenant(client, tenantId, record, deps.apiVersion);
+          if (activate) await activateTenant(client, tenantId, key, record, deps.apiVersion);
           stored = await custody.put(grant, record, expect);
           if (!stored) throw missed;
         });

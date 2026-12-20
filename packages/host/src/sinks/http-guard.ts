@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { promises as dns } from "node:dns";
 import type { IncomingMessage, ClientRequest } from "node:http";
 import { request as httpsRequest, type RequestOptions } from "node:https";
@@ -29,7 +29,8 @@ function parseIPv4(text: string): number | null {
   }
   let value = 0;
   for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part) || Number(part) > 255) {
+    // A leading zero means octal to inet_aton and many resolvers (`010` is 8), so refuse it rather than guess.
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255) {
       return null;
     }
     value = value * 256 + Number(part);
@@ -206,6 +207,8 @@ export interface PinnedSinkClientOptions {
   readonly sink: string;
   readonly url: string;
   readonly signingSecret: Secret;
+  /** A fresh `x-archway-nonce` per delivery: 32 lowercase hex characters. Defaults to 16 random bytes. */
+  readonly nonce?: (() => string) | undefined;
   /** Total deadline for DNS plus the request. Defaults to 2000 ms and is capped at 5000 ms. */
   readonly timeoutMs?: number | undefined;
   readonly resolve?: HostResolver | undefined;
@@ -279,12 +282,77 @@ function parseSinkUrl(raw: string): URL | null {
   }
 }
 
+const NONCE_RE = /^[0-9a-f]{32}$/;
+const SIGNATURE_V2_RE = /^v2=([0-9a-f]{64})$/;
+/** How far a v2 timestamp may differ from the verifier's clock. */
+export const SINK_SIGNATURE_TOLERANCE_SECONDS = 300;
+
+/**
+ * The `x-archway-signature-v2` input: the method, the exact target URL (origin, path and query), the timestamp, the
+ * per-delivery nonce and the body, joined by `\n`. A signature for one URL or delivery never verifies for another.
+ */
+export function sinkSignatureV2Input(
+  target: URL,
+  timestamp: string,
+  nonce: string,
+  body: string,
+): string {
+  return `POST\n${target.origin}${target.pathname}${target.search}\n${timestamp}\n${nonce}\n${body}`;
+}
+
+function signV2(secret: string, target: URL, timestamp: string, nonce: string, body: string) {
+  return createHmac("sha256", secret)
+    .update(sinkSignatureV2Input(target, timestamp, nonce, body))
+    .digest("hex");
+}
+
+export interface SinkSignatureV2 {
+  /** The sink URL the receiver is served at, exactly as Convert was configured to post to it. */
+  readonly url: string;
+  readonly timestamp: string;
+  readonly nonce: string;
+  readonly body: string;
+  /** The `x-archway-signature-v2` header value, `v2=<hex>`. */
+  readonly signature: string;
+}
+
+/**
+ * Verifies `x-archway-signature-v2` for a receiver. False for a malformed header, a nonce that is not 32 hex
+ * characters, a timestamp more than 300 seconds from `nowMs`, or any other URL, nonce, timestamp or body. Receivers
+ * should also refuse a nonce they have already accepted within the tolerance window.
+ */
+export function verifySinkSignatureV2(
+  secret: Secret | string,
+  input: SinkSignatureV2,
+  nowMs: number = Date.now(),
+): boolean {
+  const key = typeof secret === "string" ? secret : secret.reveal();
+  const given = SIGNATURE_V2_RE.exec(input.signature)?.[1];
+  if (given === undefined || !NONCE_RE.test(input.nonce) || !/^\d{1,12}$/.test(input.timestamp)) {
+    return false;
+  }
+  if (Math.abs(nowMs / 1000 - Number(input.timestamp)) > SINK_SIGNATURE_TOLERANCE_SECONDS) {
+    return false;
+  }
+  let target: URL;
+  try {
+    target = new URL(input.url);
+  } catch {
+    return false;
+  }
+  const expected = signV2(key, target, input.timestamp, input.nonce, input.body);
+  return timingSafeEqual(Buffer.from(given, "hex"), Buffer.from(expected, "hex"));
+}
+
+const randomNonce = (): string => randomBytes(16).toString("hex");
+
 export function createPinnedSinkClient(options: PinnedSinkClientOptions): PinnedSinkClient {
   const { sink } = options;
   const secret = options.signingSecret.reveal();
-  if (Buffer.byteLength(secret, "utf8") < MIN_SIGNING_KEY_BYTES) {
+  if (Buffer.byteLength(secret.trim(), "utf8") < MIN_SIGNING_KEY_BYTES) {
     throw new RangeError(`Sink "${sink}" signing secret must be at least 32 bytes`);
   }
+  const nextNonce = options.nonce ?? randomNonce;
   const resolveHost = options.resolve ?? defaultResolver;
   const send: HttpsRequestFn = options.request ?? httpsRequest;
   const nowMs = options.nowMs ?? Date.now;
@@ -315,8 +383,17 @@ export function createPinnedSinkClient(options: PinnedSinkClientOptions): Pinned
       }
       const body = JSON.stringify(payload);
       const timestamp = Math.floor(nowMs() / 1000).toString();
-      const signature = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
-      return await post(target, host, literal !== 0, addresses, body, timestamp, signature, signal);
+      const nonce = nextNonce();
+      if (!NONCE_RE.test(nonce)) {
+        return fail(sink, "invalid_nonce");
+      }
+      const headers = {
+        "x-archway-timestamp": timestamp,
+        "x-archway-signature": `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`,
+        "x-archway-nonce": nonce,
+        "x-archway-signature-v2": `v2=${signV2(secret, target, timestamp, nonce, body)}`,
+      };
+      return await post(target, host, literal !== 0, addresses, body, headers, signal);
     } catch (error) {
       return signal.aborted || (error instanceof Error && error.name === "AbortError")
         ? fail(sink, "timeout")
@@ -332,8 +409,7 @@ export function createPinnedSinkClient(options: PinnedSinkClientOptions): Pinned
     isLiteral: boolean,
     addresses: readonly ResolvedAddress[],
     body: string,
-    timestamp: string,
-    signature: string,
+    signed: Readonly<Record<string, string>>,
     signal: AbortSignal,
   ): Promise<SinkDispatchResult> {
     return new Promise<SinkDispatchResult>((resolve) => {
@@ -365,8 +441,7 @@ export function createPinnedSinkClient(options: PinnedSinkClientOptions): Pinned
               "content-type": "application/json",
               "content-length": Buffer.byteLength(body),
               "user-agent": "archway-convert-sink",
-              "x-archway-timestamp": timestamp,
-              "x-archway-signature": `sha256=${signature}`,
+              ...signed,
             },
           },
           (res) => {

@@ -11,6 +11,7 @@ import {
   normalizeOrderId,
   OrderPayloadError,
   MAX_COPURCHASE_PRODUCTS,
+  MAX_ORDER_NOTE_ATTRIBUTES,
   parseOrderWebhook,
   rebuildCopurchaseMatrix,
   recordExposure,
@@ -831,6 +832,51 @@ describe("orders/create through the host-kit webhook receiver", () => {
       expect(res.rows).toEqual([]);
     });
   });
+
+  it.each([
+    ["a NUL cart_token", "3405", { cart_token: "tok\u0000en" }],
+    ["a year-0000 created_at", "3406", { created_at: "0000-01-01T00:00:00Z" }],
+    [
+      "oversized note_attributes",
+      "3407",
+      {
+        note_attributes: Array.from({ length: 101 }, (_, i) => ({ name: `n${i}`, value: "v" })),
+      },
+    ],
+  ])(
+    "drops a signed delivery with %s instead of failing it for a retry",
+    async (_label, shopId, extra) => {
+      const world = createFakeWorld("shopify");
+      const installed = await world.installShop(0);
+      const tenant = await provisionPilotTenant(db.pool, shopId);
+      const receiver = createWebhookReceiver({
+        ...world.webhooks,
+        topics: {
+          "orders/create": createOrdersCreateTopicHandler({
+            pool: db.pool,
+            hostPort: createInMemoryHostPort(),
+            subjectHashKey: SUBJECT_KEY,
+            resolveTenantId: async () => tenant.tenantId,
+          }),
+        },
+      });
+      const signed = world.fake.sign(installed.shop, "orders/create", {
+        admin_graphql_api_id: "gid://shopify/Order/889",
+        subtotal_price: "20.00",
+        currency: "USD",
+        created_at: "2026-12-16T10:00:00Z",
+        line_items: [{ product_id: 1, variant_id: 11, quantity: 1 }],
+        ...extra,
+      });
+      expect(
+        await receiver.receive({ rawBody: signed.body, headers: signed.headers }),
+      ).toMatchObject({ status: 200, outcome: "processed" });
+      await withTenantTransaction(db.pool, tenant.tenantId, async (client) => {
+        const res = await client.query("select 1 from convert.order_receipts");
+        expect(res.rows).toEqual([]);
+      });
+    },
+  );
 });
 
 describe("normalizeOrderId (Shopify wire boundary vs Archway-native)", () => {
@@ -1062,5 +1108,53 @@ describe("order webhook line-item and co-purchase bounds", () => {
       );
       expect(await snapshot()).toEqual(ingested);
     });
+  });
+});
+
+describe("orders/create poison pills are 400s, not retried 500s", () => {
+  const base = {
+    admin_graphql_api_id: "gid://shopify/Order/9",
+    subtotal_price: "1.00",
+    currency: "USD",
+    created_at: "2026-12-16T10:00:00Z",
+    line_items: [],
+  };
+  const parse = (extra: Record<string, unknown>) =>
+    parseOrderWebhook(JSON.stringify({ ...base, ...extra }));
+
+  it.each([
+    ["a NUL byte in cart_token", { cart_token: "abc\u0000def" }],
+    ["a control character in cart_token", { cart_token: "abc\u0007" }],
+    ["a bidi override in cart_token", { cart_token: "abc\u202edef" }],
+    ["a line separator in cart_token", { cart_token: "abc\u2028" }],
+    ["a whitespace-only cart_token", { cart_token: "   " }],
+    ["year 0000 in created_at", { created_at: "0000-06-01T00:00:00Z" }],
+    ["a day that does not exist", { created_at: "2026-02-30T10:00:00Z" }],
+    [
+      "too many note_attributes",
+      {
+        note_attributes: Array.from({ length: MAX_ORDER_NOTE_ATTRIBUTES + 1 }, (_, i) => ({
+          name: `n${i}`,
+          value: "v",
+        })),
+      },
+    ],
+  ])("refuses %s", (_label, extra) => {
+    expect(() => parse(extra)).toThrow(OrderPayloadError);
+  });
+
+  it("accepts the boundaries", () => {
+    expect(parse({ cart_token: "c1-token" }).cartToken).toBe("c1-token");
+    expect(parse({ created_at: "2028-02-29T10:00:00+14:00" }).orderId).toBe(
+      "gid://shopify/Order/9",
+    );
+    expect(
+      parse({
+        note_attributes: Array.from({ length: MAX_ORDER_NOTE_ATTRIBUTES }, (_, i) => ({
+          name: `n${i}`,
+          value: "v",
+        })),
+      }).orderId,
+    ).toBe("gid://shopify/Order/9");
   });
 });
