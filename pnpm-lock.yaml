@@ -22,7 +22,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   apps/admin:
     dependencies:
@@ -74,7 +74,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   apps/api:
     dependencies:
@@ -123,7 +123,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   extensions/shopify-cart-transform:
     dependencies:
@@ -139,7 +139,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   extensions/shopify-checkout-ui:
     dependencies:
@@ -161,7 +161,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   extensions/shopify-post-purchase: {}
 
@@ -191,7 +191,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   packages/db:
     dependencies:
@@ -210,7 +210,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   packages/functions-bridge:
     dependencies:
@@ -232,7 +232,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   packages/host:
     dependencies:
@@ -272,7 +272,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   packages/landing-pages:
     dependencies:
@@ -300,7 +300,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   packages/mcp:
     dependencies:
@@ -331,7 +331,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   packages/post-purchase:
     dependencies:
@@ -353,7 +353,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   packages/rules-engine:
     devDependencies:
@@ -365,7 +365,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
   packages/sdk:
     dependencies:
@@ -383,8 +383,8 @@ importers:
         specifier: ^19.2.0
         version: 19.3.0(@types/react@19.3.4)
       happy-dom:
-        specifier: ^20.0.0
-        version: 20.14.6
+        specifier: ^21.0.4
+        version: 21.0.4
       react:
         specifier: ^19.2.0
         version: 19.3.1
@@ -396,7 +396,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
+        version: 5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
 
 packages:
 
@@ -1911,8 +1911,8 @@ packages:
   github-slugger@2.0.0:
     resolution: {integrity: sha512-IaOQ9puYtjrkq7Y0Ygl9KDZnrf/aiUJYUpVf89y8kyaxbRG7Y1SrX/jaumrv81vc61+kiMempujsM3Yw7w5qcw==}
 
-  happy-dom@20.14.6:
-    resolution: {integrity: sha512-5DDsf4QmEIlRL6NkCv/fxSjYHHkZceL/IaYQdJc2h3G7DRTEai++VTjbfL0LB9geW2VrA3+vrjF3Efx+OTtX0Q==}
+  happy-dom@21.0.4:
+    resolution: {integrity: sha512-tFm+GaLBgo6o0awHnvHaNoraVo27qJ+2tZEtZ+cIa08hXbeitrxAJajLI05hsUy/2/YTKcUjQYzHe5mCcraLBw==}
     engines: {node: '>=20.0.0'}
 
   hast-util-from-html@2.1.0:
@@ -4142,7 +4142,7 @@ snapshots:
 
   github-slugger@2.0.0: {}
 
-  happy-dom@20.14.6:
+  happy-dom@21.0.4:
     dependencies:
       '@types/node': 24.19.2
       '@types/whatwg-mimetype': 3.0.2
@@ -5340,7 +5340,7 @@ snapshots:
       napi-windows-process-start-time: 0.1.0
       yaml: 2.8.4
 
-  vitest@5.0.5(@types/node@24.19.2)(happy-dom@20.14.6)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4)):
+  vitest@5.0.5(@types/node@24.19.2)(happy-dom@21.0.4)(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4)):
     dependencies:
       '@types/chai': 5.2.3
       '@vitest/mocker': 5.0.5(vite@8.4.4(@types/node@24.19.2)(yaml@2.8.4))
@@ -5358,7 +5358,7 @@ snapshots:
       why-is-node-running: 3.2.1
     optionalDependencies:
       '@types/node': 24.19.2
-      happy-dom: 20.14.6
+      happy-dom: 21.0.4
     transitivePeerDependencies:
       - msw
 
