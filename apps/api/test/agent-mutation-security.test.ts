@@ -639,6 +639,14 @@ describe("M-1: /v1/mcp Streamable HTTP transport rules", () => {
       'application/json;profile="https://example.org/v2"',
       "application/json;charset=latin1",
       "application/json;version",
+      "application/json;q=1;charset=latin1",
+      "application/json;q=1;ext=1",
+      "application/json;q=0.5;ext=1",
+      "application/json;=x;q=1",
+      "application/json;charset=utf-8;charset=utf-8;q=1",
+      "application/json;q=1;q=1",
+      'application/json;q="1"',
+      'application/json;charset=utf-8"',
     ]) {
       const refused = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
       expect(refused.status, accept).toBe(406);
@@ -647,7 +655,48 @@ describe("M-1: /v1/mcp Streamable HTTP transport rules", () => {
     for (const accept of [
       'application/json;profile="https://example.org/v2";q=1, */*;q=0.5',
       'application/json; charset="UTF-8"',
-      "application/json;q=0.5;ext=1",
+      'application/json;charset="utf\\-8"',
+      "application/json;q=0.8;charset=utf-8",
+    ]) {
+      const ok = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
+      expect(ok.status, accept).toBe(200);
+    }
+  });
+
+  it("ranks a range with matching media parameters above the same range without them", async () => {
+    for (const accept of [
+      "application/json;charset=utf-8;q=0, application/json;q=1",
+      "application/json;q=1, application/json;charset=utf-8;q=0",
+    ]) {
+      const refused = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
+      expect(refused.status, accept).toBe(406);
+      expect(await refused.json()).toEqual({ error: "not_acceptable" });
+    }
+    for (const accept of [
+      'application/json;q=0;profile="v2", application/json;q=1',
+      "*/*;charset=utf-8;q=0, application/json;q=1",
+      "application/*;charset=utf-8;q=0, application/json;q=0.2",
+    ]) {
+      const ok = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
+      expect(ok.status, accept).toBe(200);
+    }
+  });
+
+  it("splits Accept only on separators outside quoted strings", async () => {
+    for (const accept of [
+      'text/plain;note="x,application/json,y"',
+      'text/plain;note="a\\"b,application/json"',
+      'text/plain;note="x;q=0", application/json;q=0',
+      'application/json;charset="utf-8',
+      'application/json, text/plain;note="unterminated',
+    ]) {
+      const refused = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
+      expect(refused.status, accept).toBe(406);
+      expect(await refused.json()).toEqual({ error: "not_acceptable" });
+    }
+    for (const accept of [
+      'application/json;charset="utf-8";q=1',
+      'text/plain;note="x,y;z", application/json;q=0.3',
     ]) {
       const ok = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
       expect(ok.status, accept).toBe(200);

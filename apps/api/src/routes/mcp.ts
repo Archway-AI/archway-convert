@@ -535,34 +535,80 @@ const JSON_RANGE_SPECIFICITY = new Map([
 /** RFC 9110 §12.4.2 qvalue: 0 to 1 with at most three decimals. */
 const QVALUE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 
-function isCharsetUtf8(name: string, value: string): boolean {
-  return name === "charset" && value.replace(/^"(.*)"$/, "$1").toLowerCase() === "utf-8";
+function splitHeaderTokens(header: string): string[][] | null {
+  const entries: string[][] = [];
+  let segments: string[] = [];
+  let start = 0;
+  let inQuotes = false;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (inQuotes) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inQuotes = false;
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ";" || ch === ",") {
+      segments.push(header.slice(start, i));
+      start = i + 1;
+      if (ch === ",") {
+        entries.push(segments);
+        segments = [];
+      }
+    }
+  }
+  if (inQuotes) return null;
+  segments.push(header.slice(start));
+  entries.push(segments);
+  return entries;
 }
 
-function rangeWeight(params: readonly string[]): number | null {
+/** RFC 9110 §5.6.6 parameter value: a token, or a quoted-string with its quoted-pairs unescaped. */
+function parameterValue(raw: string): string | null {
+  if (!raw.startsWith('"')) return raw.includes('"') ? null : raw;
+  const quoted = /^"((?:[^"\\]|\\.)*)"$/s.exec(raw);
+  return quoted ? quoted[1]!.replace(/\\(.)/gs, "$1") : null;
+}
+
+/** RFC 9110 §12.5.1: `q` may sit anywhere among the parameters; any media parameter the JSON reply lacks voids the range. */
+function rangeParameters(params: readonly string[]): { q: number; paramCount: number } | null {
+  const seen = new Set<string>();
+  let q = 1;
+  let paramCount = 0;
   for (const param of params) {
     if (param.trim() === "") continue;
     const eq = param.indexOf("=");
     if (eq === -1) return null;
     const name = param.slice(0, eq).trim().toLowerCase();
-    const value = param.slice(eq + 1).trim();
-    if (name === "q") return QVALUE.test(value) ? Number(value) : null;
-    if (!isCharsetUtf8(name, value)) return null;
+    const raw = param.slice(eq + 1).trim();
+    if (name === "" || seen.has(name)) return null;
+    seen.add(name);
+    if (name === "q") {
+      if (!QVALUE.test(raw)) return null;
+      q = Number(raw);
+    } else if (name === "charset" && parameterValue(raw)?.toLowerCase() === "utf-8") {
+      paramCount++;
+    } else {
+      return null;
+    }
   }
-  return 1;
+  return { q, paramCount };
 }
 
 function jsonQuality(accept: string): number {
-  let specificity = 0;
+  const entries = splitHeaderTokens(accept);
+  if (entries === null) return 0;
+  let rank = 0;
+  let paramCount = 0;
   let quality = 0;
-  for (const entry of accept.split(",")) {
-    const [range, ...params] = entry.split(";");
-    const rank = JSON_RANGE_SPECIFICITY.get(range!.trim().toLowerCase());
-    if (rank === undefined || rank < specificity) continue;
-    const q = rangeWeight(params);
-    if (q === null) continue;
-    quality = rank > specificity ? q : Math.max(quality, q);
-    specificity = rank;
+  for (const [range = "", ...params] of entries) {
+    const baseRank = JSON_RANGE_SPECIFICITY.get(range.trim().toLowerCase());
+    if (baseRank === undefined || baseRank < rank) continue;
+    const parsed = rangeParameters(params);
+    if (parsed === null || (baseRank === rank && parsed.paramCount < paramCount)) continue;
+    const tie = baseRank === rank && parsed.paramCount === paramCount;
+    quality = tie ? Math.max(quality, parsed.q) : parsed.q;
+    rank = baseRank;
+    paramCount = parsed.paramCount;
   }
   return quality;
 }

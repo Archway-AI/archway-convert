@@ -114,7 +114,7 @@ const approvalToken = {
   minLength: 1,
   maxLength: 4096,
   description:
-    "Single-use human approval warrant minted by a different person for exactly this tenant and change. Required when the caller is an agent principal; an agent can never approve its own write.",
+    "Single-use approval token minted by a different person for exactly this tenant and change. Required when the caller is an agent principal; an agent can never approve its own write.",
 } as const;
 const tenantTool = (properties: Record<string, unknown>, required: readonly string[] = []) => ({
   type: "object",
