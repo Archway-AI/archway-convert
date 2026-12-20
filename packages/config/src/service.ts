@@ -108,6 +108,12 @@ interface TenantRow {
   config_digest: string | null;
 }
 
+function canonicalShopDomain(domain: string): string;
+function canonicalShopDomain(domain: string | undefined): string | undefined;
+function canonicalShopDomain(domain: string | undefined): string | undefined {
+  return domain?.trim().toLowerCase();
+}
+
 export async function readCurrentStateInTx(
   client: DbClient,
   tenantId: string,
@@ -153,7 +159,8 @@ export async function readCurrentStateInTx(
     deployment: hostRow?.deployment ?? tenant.deployment,
     ...(tenant.shop_id !== null ? { shopId: tenant.shop_id } : {}),
     ...(tenant.client_id !== null ? { clientId: tenant.client_id } : {}),
-    ...(hostRow?.shop_domain ? { shopDomain: hostRow.shop_domain } : {}),
+    // Rows bound before C-2 may hold a padded or mixed-case domain; the profile only ever carries the canonical form.
+    ...(hostRow?.shop_domain ? { shopDomain: canonicalShopDomain(hostRow.shop_domain) } : {}),
     apiVersion: hostRow?.api_version ?? "2026-10",
     scopes: hostRow?.scopes ?? [],
     ...(hostRow?.secret_slot_ref ? { secretSlotRef: hostRow.secret_slot_ref } : {}),
@@ -386,8 +393,18 @@ export async function exportProfile(
   );
 }
 
-/** The tenant's host, deployment, shop and client are fixed at provisioning; a profile may only restate them. */
-export function hostBindingErrors(tenant: TenantRow, desired: ConvertProfile): string[] {
+const SHOP_DOMAIN_TAKEN = "host.shopDomain is already bound to another active Shopify tenant";
+const SHOP_DOMAIN_UNIQUE_INDEX = "uq_convert_host_connections_shopify_active_shop";
+
+/**
+ * The tenant's host, deployment, shop and client are fixed at provisioning, and its shop domain and secret refs are
+ * fixed once first bound. A profile may bind an unset value once, then only restate it.
+ */
+export function hostBindingErrors(
+  tenant: TenantRow,
+  current: HostBinding,
+  desired: ConvertProfile,
+): string[] {
   const errors: string[] = [];
   if (desired.host.adapter !== tenant.host) {
     errors.push("host.adapter cannot be changed after tenant provisioning");
@@ -400,6 +417,36 @@ export function hostBindingErrors(tenant: TenantRow, desired: ConvertProfile): s
   }
   if (tenant.client_id !== null && (desired.host.clientId ?? null) !== tenant.client_id) {
     errors.push("host.clientId cannot be changed after tenant provisioning");
+  }
+  if (
+    current.shopDomain !== undefined &&
+    canonicalShopDomain(desired.host.shopDomain) !== canonicalShopDomain(current.shopDomain)
+  ) {
+    errors.push("host.shopDomain cannot be changed or cleared once bound");
+  }
+  for (const field of ["secretSlotRef", "webhookSecretSlotRef"] as const) {
+    if (current[field] !== undefined && desired.host[field] !== current[field]) {
+      errors.push(`host.${field} cannot be changed or cleared once bound`);
+    }
+  }
+  return errors;
+}
+
+/** `hostBindingErrors`, plus a refusal when another active Shopify tenant already owns the desired shop domain. */
+export async function hostBindingErrorsInTx(
+  client: DbClient,
+  state: { readonly tenant: TenantRow; readonly profile: ConvertProfile },
+  desired: ConvertProfile,
+): Promise<string[]> {
+  const errors = hostBindingErrors(state.tenant, state.profile.host, desired);
+  const domain = desired.host.adapter === "shopify" ? desired.host.shopDomain : undefined;
+  if (errors.length === 0 && domain !== undefined) {
+    const owner = await client.query<{ tenant_id: string | null }>(
+      "select convert.resolve_active_shopify_tenant($1) as tenant_id",
+      [domain],
+    );
+    const ownerId = owner.rows[0]?.tenant_id ?? null;
+    if (ownerId !== null && ownerId !== state.tenant.tenant_id) errors.push(SHOP_DOMAIN_TAKEN);
   }
   return errors;
 }
@@ -417,7 +464,9 @@ export async function planProfile(
       const { tenant, profile, digest } = await readCurrentStateInTx(client, tenantId, false);
       const diff = planProfileDiff(profile, desiredInput);
       const parsed = parseConvertProfile(desiredInput);
-      const bindingErrors = parsed.ok ? hostBindingErrors(tenant, parsed.value) : [];
+      const bindingErrors = parsed.ok
+        ? await hostBindingErrorsInTx(client, { tenant, profile }, parsed.value)
+        : [];
       const plan =
         bindingErrors.length === 0
           ? diff
@@ -452,8 +501,9 @@ async function reconcileTenantProfileInTx(
      where tenant_id = $1 and (host <> $2 or deployment <> $3)`,
     [tenantId, profile.host.adapter, profile.host.deployment],
   );
-  await client.query(
-    `insert into convert.host_connections
+  await client
+    .query(
+      `insert into convert.host_connections
       (tenant_id, host, deployment, shop_domain, api_version, scopes, secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id, status)
      values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active')
      on conflict (tenant_id, host, deployment) do update set
@@ -464,18 +514,26 @@ async function reconcileTenantProfileInTx(
        webhook_secret_slot_ref = excluded.webhook_secret_slot_ref,
        checkout_block_provider_id = excluded.checkout_block_provider_id,
        updated_at = now()`,
-    [
-      tenantId,
-      profile.host.adapter,
-      profile.host.deployment,
-      profile.host.shopDomain ?? null,
-      profile.host.apiVersion,
-      profile.host.scopes,
-      profile.host.secretSlotRef ?? null,
-      profile.host.webhookSecretSlotRef ?? null,
-      profile.host.checkoutBlockProviderId ?? null,
-    ],
-  );
+      [
+        tenantId,
+        profile.host.adapter,
+        profile.host.deployment,
+        profile.host.shopDomain ?? null,
+        profile.host.apiVersion,
+        profile.host.scopes,
+        profile.host.secretSlotRef ?? null,
+        profile.host.webhookSecretSlotRef ?? null,
+        profile.host.checkoutBlockProviderId ?? null,
+      ],
+    )
+    .catch((error: unknown) => {
+      // A concurrent claim that slipped past the pre-check still fails as a validation error, never a 500.
+      const pgError = error as { code?: string; constraint?: string };
+      if (pgError.code === "23505" && pgError.constraint === SHOP_DOMAIN_UNIQUE_INDEX) {
+        throw new ConfigValidationError([SHOP_DOMAIN_TAKEN]);
+      }
+      throw error;
+    });
 
   // 2. Rulesets
   const rulesetKeys = profile.rulesets.map((r) => r.id);
@@ -762,7 +820,7 @@ export async function persistProfileInTx(
   },
 ): Promise<ApplyProfileResult> {
   const { tenant, profile: currentProfile, digest: currentDigest } = state;
-  const bindingErrors = hostBindingErrors(tenant, canonicalDesired);
+  const bindingErrors = await hostBindingErrorsInTx(client, state, canonicalDesired);
   if (bindingErrors.length > 0) throw new ConfigValidationError(bindingErrors);
   options.verify?.();
   const desiredDigest = computeProfileDigest(canonicalDesired);

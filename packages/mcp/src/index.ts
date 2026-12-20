@@ -338,6 +338,10 @@ const draftBundle = z
     bundleType: z.enum(["quantity_break", "lines_merge", "line_expand"]),
     quantityBreakTiers: QuantityBreakTiers.min(1).optional(),
     cartTransformBundle: CartTransformBundle.optional(),
+    currencyCode: z
+      .string()
+      .regex(/^[A-Z]{3}$/)
+      .optional(),
     rulesetKey: key.optional(),
     variantIds: ids(24).min(1).optional(),
     attributeBinding: AttributeBindingSchema.optional(),
@@ -346,6 +350,12 @@ const draftBundle = z
     bundleType === "quantity_break"
       ? quantityBreakTiers !== undefined && cartTransformBundle === undefined
       : !quantityBreakTiers && cartTransformBundle?.type === bundleType,
+  )
+  // Cart Transform never runs on a post-purchase changeset, so post-purchase drafts take quantity breaks only.
+  .refine(
+    ({ surface, bundleType, currencyCode }) =>
+      surface !== "post_purchase" ||
+      (bundleType === "quantity_break" && currencyCode === undefined),
   )
   .refine(({ surface, variantIds, rulesetKey }) => {
     if (surface === "checkout" && variantIds && variantIds.length > 3) return false;
@@ -368,6 +378,7 @@ function bundleProfile(
     rulesetKey,
     quantityBreakTiers,
     cartTransformBundle,
+    currencyCode,
     attributeBinding,
   } = input;
   const targetBlockType =
@@ -407,6 +418,7 @@ function bundleProfile(
     ...(attributeBinding && { attributeBinding }),
     ...(quantityBreakTiers && { quantityBreakTiers }),
     ...(cartTransformBundle && { cartTransformBundles: [cartTransformBundle] }),
+    ...(currencyCode && { currencyCode }),
   };
   let rulesets = profile.rulesets;
   let block;

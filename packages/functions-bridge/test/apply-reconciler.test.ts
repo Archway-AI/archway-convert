@@ -295,3 +295,87 @@ describe("reconcileProfileFunctions", () => {
     ).resolves.toMatchObject({ discounts: { created: ["bar.shipping.5000"] } });
   });
 });
+
+describe("cart transform currency (H-1)", () => {
+  const fixedPrice = (cents: number): CartTransformBundle => {
+    const { discountPercent: _percent, ...rest } = bundle(0) as Extract<
+      CartTransformBundle,
+      { type: "lines_merge" }
+    >;
+    return { ...rest, fixedBundlePriceCents: cents };
+  };
+  const priced = (key: string, currencyCode: string | undefined, bundles: CartTransformBundle[]) =>
+    ({
+      ...addon(key, bundles),
+      ...(currencyCode === undefined ? {} : { currencyCode }),
+    }) as Blocks[number];
+  function capturing() {
+    const port = fakePort();
+    const manifests: CartTransformManifest[] = [];
+    const create = port.createCartTransform;
+    port.createCartTransform = (manifest) => {
+      manifests.push(manifest);
+      return create(manifest);
+    };
+    return { port, manifests };
+  }
+
+  it("propagates the transform blocks' currencyCode onto the compiled manifest", async () => {
+    const { port, manifests } = capturing();
+    await reconcileProfileFunctions({
+      profile: { blocks: [priced("a", "USD", [fixedPrice(500)]), priced("b", "USD", [bundle(5)])] },
+      hostPort: port,
+    });
+    expect(manifests).toHaveLength(1);
+    expect(manifests[0]!.currencyCode).toBe("USD");
+  });
+
+  it("ignores the currencyCode of an enabled block with no bundles, as profile validation does", async () => {
+    const { port, manifests } = capturing();
+    await reconcileProfileFunctions({
+      profile: { blocks: [priced("a", "USD", [fixedPrice(500)]), priced("b", "EUR", [])] },
+      hostPort: port,
+    });
+    expect(manifests).toHaveLength(1);
+    expect(manifests[0]!.currencyCode).toBe("USD");
+  });
+
+  it("takes an explicit currencyCode when no block names one", async () => {
+    const { port, manifests } = capturing();
+    await reconcileProfileFunctions({
+      profile: { blocks: [priced("a", undefined, [fixedPrice(500)])] },
+      hostPort: port,
+      currencyCode: "EUR",
+    });
+    expect(manifests[0]!.currencyCode).toBe("EUR");
+  });
+
+  it("leaves percentage-only transforms currency-free", async () => {
+    const { port, manifests } = capturing();
+    await reconcileProfileFunctions({
+      profile: { blocks: [priced("a", undefined, [bundle(10)])] },
+      hostPort: port,
+    });
+    expect(manifests[0]!.currencyCode).toBeUndefined();
+  });
+
+  it.each([
+    [
+      "conflicting block currencies",
+      [priced("a", "USD", [fixedPrice(1)]), priced("b", "EUR", [bundle(5)])],
+      undefined,
+    ],
+    ["an input currency that conflicts with a block", [priced("a", "USD", [fixedPrice(1)])], "KRW"],
+    ["monetary bundles without any currency", [priced("a", undefined, [fixedPrice(1)])], undefined],
+  ] as const)("fails loudly before any write on %s", async (_label, blocks, currencyCode) => {
+    const { port } = capturing();
+    await expect(
+      reconcileProfileFunctions({
+        profile: { blocks: [...blocks] },
+        hostPort: port,
+        ...(currencyCode === undefined ? {} : { currencyCode }),
+      }),
+    ).rejects.toThrow(/currenc/i);
+    expect(port.writes).toEqual([]);
+  });
+});

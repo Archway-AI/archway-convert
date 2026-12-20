@@ -181,7 +181,10 @@ export function verifyShopifyCheckoutSessionToken(
   return { shopDomain, aud, jti };
 }
 
-/** True only for an active Shopify tenant whose active host connection is this shop. Read-only, under RLS. */
+/**
+ * True only for an active Shopify tenant whose active host connection is this shop. Read-only, under RLS. The domain
+ * match is the one `0013`'s unique index and `resolve_active_shopify_tenant` use.
+ */
 export async function verifyShopifyTenantConnection(
   pool: pg.Pool,
   tenantId: string,
@@ -200,9 +203,9 @@ export async function verifyShopifyTenantConnection(
            and t.status = 'active'
            and t.host = 'shopify'
            and hc.status = 'active'
-           and lower(hc.shop_domain) = $2
+           and lower(btrim(hc.shop_domain, E' \\t\\n\\r\\f\\x0B')) = lower(btrim($2, E' \\t\\n\\r\\f\\x0B'))
          limit 1`,
-        [tenantId, shopDomain.toLowerCase()],
+        [tenantId, shopDomain],
       );
       return res.rowCount === 1;
     },

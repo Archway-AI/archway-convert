@@ -46,8 +46,9 @@ jobs:
           mkdir -p extensions/shopify-cart-transform/target/wasm32-wasip1/release
           cp target/wasm32-wasip1/release/convert_kernel.wasm extensions/shopify-cart-transform/target/wasm32-wasip1/release/
       - run: node scripts/check-shopify-app.mjs --check-wasm
-      - run: crates/convert-kernel/build-wasm.sh
-      - run: node crates/convert-kernel/wasm-manifest.mjs --check
+      # Rebuild into target/ only and require the committed WASM to be byte-identical to that clean build.
+      - run: crates/convert-kernel/build-wasm.sh --check
+      - run: git diff --exit-code -- packages/rules-engine/wasm/
       - run: pnpm install --frozen-lockfile --ignore-scripts --filter @archwayai/convert-rules-engine...
       - run: pnpm --filter @archwayai/convert-rules-engine test
 
@@ -57,7 +58,8 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:18
+        # postgres:18 multi-arch OCI index digest (Docker Hub, 2026-12-20).
+        image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
         env:
           POSTGRES_PASSWORD: postgres
         ports:

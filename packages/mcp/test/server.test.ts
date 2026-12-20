@@ -190,7 +190,11 @@ it("previews draft and stored rules without changing config", async () => {
       method: "tools/call",
       params: { name: "convert_rules_preview", arguments: args },
     });
-  const desired = { ...profile, host: { ...profile.host, shopId: "123" } };
+  // One active Shopify tenant per shop domain.
+  const desired = {
+    ...profile,
+    host: { ...profile.host, shopId: "123", shopDomain: "preview-123.myshopify.com" },
+  };
   await preview.callTool("convert_config_apply", {
     tenantId: other,
     profile: desired,

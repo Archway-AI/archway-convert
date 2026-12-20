@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1.20
-FROM node:24-slim AS workspace
+# node:24-slim pinned to its multi-arch OCI index digest (Docker Hub, 2026-12-20). Bump tag and digest together.
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS workspace
 WORKDIR /app
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -14,9 +15,9 @@ RUN pnpm --filter @archwayai/convert-api... build
 FROM workspace AS dependencies
 RUN pnpm --filter @archwayai/convert-api... install --prod --frozen-lockfile --ignore-scripts
 
-FROM node:24-slim AS runtime
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 WORKDIR /app
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=4420
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=4420 NODE_OPTIONS="--disable-proto=throw"
 COPY --from=dependencies /app/ ./
 COPY --from=build --parents /app/./apps/api/dist /app/./packages/*/dist ./
 COPY --parents packages/db/migrations packages/rules-engine/wasm ./

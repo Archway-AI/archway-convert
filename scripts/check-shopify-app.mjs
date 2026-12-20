@@ -658,8 +658,9 @@ const spend = (tier) =>
 const shipping = '{"type":"free_shipping","key":"s","currencyCode":"USD","thresholdCents":1000}';
 const percent = '"rewardType":"percent_discount","discountPercent":';
 
-function transformInput(rules) {
-  const body = '{"rules":' + rules + ',"schemaVersion":1,"tags":[]}';
+function transformInput(rules, currencyCode) {
+  const currency = currencyCode === undefined ? "" : ',"currencyCode":"' + currencyCode + '"';
+  const body = '{"rules":' + rules + currency + ',"schemaVersion":1,"tags":[]}';
   const money = (amount) => '{"amount":"' + amount + '","currencyCode":"USD"}';
   const line = (id, variant, amount) =>
     '{"id":"' +
@@ -678,6 +679,7 @@ function transformInput(rules) {
     line("L2", "item", "100.20") +
     ']},"cartTransform":{"metafield":{"jsonValue":{"rules":' +
     rules +
+    currency +
     ',"schemaVersion":1,"tags":[],"digest":"' +
     sha256(body) +
     '"}}}}'
@@ -734,10 +736,27 @@ const SMOKE = {
       ],
       [
         "valid merge",
-        transformInput(merge("")),
+        transformInput(merge(""), "USD"),
         '{"operations":[{"linesMerge":{"attributes":[],"cartLines":[{"cartLineId":"L1","quantity":1},{"cartLineId":"L2","quantity":1}],"parentVariantId":"p","price":{"percentageDecrease":{"value":"95.378927911275416"}},"title":"Pair"}}]}',
       ],
-      ["maxBundlesPerOrder 2001", transformInput(merge(',"maxBundlesPerOrder":2001')), EMPTY],
+      // Minor-unit prices without a manifest currency never transform a cart.
+      ["fixed-price merge without currency", transformInput(merge("")), EMPTY],
+      ["merge in another currency", transformInput(merge(""), "KRW"), EMPTY],
+      [
+        // A parent priced below its fixed components is skipped; the protection update still runs.
+        "failing line expand",
+        transformInput(
+          '[{"type":"line_expand","parentVariantId":"item","components":[{"merchandiseId":"a","quantity":1,"fixedUnitPriceCents":20000}]},' +
+            update.slice(1),
+          "USD",
+        ),
+        '{"operations":[{"lineUpdate":{"cartLineId":"L1","price":{"adjustment":{"fixedPricePerUnit":{"amount":"2.51"}}}}}]}',
+      ],
+      [
+        "maxBundlesPerOrder 2001",
+        transformInput(merge(',"maxBundlesPerOrder":2001'), "USD"),
+        EMPTY,
+      ],
     ],
   },
 };

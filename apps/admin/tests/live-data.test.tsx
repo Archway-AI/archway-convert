@@ -318,7 +318,7 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
       adapter: "shopify" as const,
       deployment: "shopify" as const,
       apiVersion: "2026-10",
-      shopDomain: "live-merchant.example.com",
+      shopDomain: "live-merchant.myshopify.com",
       scopes: ["read_products"],
     },
     rulesets: [
@@ -406,7 +406,7 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
 
   const landingHtml = render(await Landing());
   expect(landingHtml).toContain("Live Holiday Landing");
-  expect(landingHtml).toContain("live-merchant.example.com/live-campaign");
+  expect(landingHtml).toContain("live-merchant.myshopify.com/live-campaign");
   expect(landingHtml).toContain("Version 4");
   expect(landingHtml).not.toMatch(/Preview data|studio\/tableware|The studio collection/);
 

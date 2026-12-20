@@ -26,6 +26,7 @@ async function tenant(
     tenantId,
     {
       ...profile,
+      host: { ...profile.host, shopDomain: `parity-${shop}.myshopify.com` },
       experiments: profile.experiments.map((e) => ({ ...e, guardrails })),
     },
     { actor: "setup", force: true },

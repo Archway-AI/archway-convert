@@ -176,7 +176,13 @@ export function profileDiscountRules(blocks: readonly ProfileBlock[]): DiscountR
   const rules: DiscountRule[] = [];
   for (const block of blocks) {
     if (!block.enabled || block.blockType !== "smart_cart_progress_bar") continue;
-    const { key, currencyCode } = block;
+    const { key } = block;
+    // Exclusions bound every reward: excluded lines never count toward a threshold or receive a discount.
+    const scope = {
+      currencyCode: block.currencyCode,
+      ...(block.excludedVariantIds?.length ? { excludedVariantIds: block.excludedVariantIds } : {}),
+      ...(block.excludedTags?.length ? { excludedTags: block.excludedTags } : {}),
+    };
     const tiers: z.input<typeof tier>[] = [];
     for (const t of block.tiers) {
       const { thresholdCents, label } = t;
@@ -185,7 +191,7 @@ export function profileDiscountRules(blocks: readonly ProfileBlock[]): DiscountR
           rules.push({
             type: "free_shipping",
             key: key + ".shipping." + thresholdCents,
-            currencyCode,
+            ...scope,
             thresholdCents,
             message: label,
           });
@@ -194,7 +200,7 @@ export function profileDiscountRules(blocks: readonly ProfileBlock[]): DiscountR
           rules.push({
             type: "free_gwp",
             key: key + ".gift." + thresholdCents,
-            currencyCode,
+            ...scope,
             thresholdCents,
             message: label,
             giftVariantId: t.giftVariantId!,
@@ -218,7 +224,7 @@ export function profileDiscountRules(blocks: readonly ProfileBlock[]): DiscountR
           break;
       }
     }
-    if (tiers.length) rules.push({ type: "tiered_spend", key, currencyCode, tiers });
+    if (tiers.length) rules.push({ type: "tiered_spend", key, ...scope, tiers });
   }
   return rules;
 }

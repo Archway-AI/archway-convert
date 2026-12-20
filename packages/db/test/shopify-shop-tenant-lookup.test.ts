@@ -135,15 +135,17 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
     expect(await resolveActiveShopifyTenant(db.pool, domain)).toBeNull();
   });
 
-  it("fails closed when two active Shopify tenants claim the same shop", async () => {
+  it("refuses a second active Shopify tenant claiming the same shop, so the first keeps resolving", async () => {
     const domain = shop();
     const first = await tenant("shopify", "shopify");
     await connect(first, domain);
     expect(await resolveActiveShopifyTenant(db.pool, domain)).toBe(first);
-    await connect(await tenant("shopify", "shopify-eu"), domain.toUpperCase(), {
-      deployment: "shopify-eu",
-    });
-    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBeNull();
+    await expect(
+      connect(await tenant("shopify", "shopify-eu"), domain.toUpperCase(), {
+        deployment: "shopify-eu",
+      }),
+    ).rejects.toMatchObject({ code: "23505" });
+    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBe(first);
   });
 
   it("validates options and refuses switchRole=false on a superuser connection", async () => {
@@ -166,7 +168,7 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
     expect(fn.rows[0]).toEqual({
       prosecdef: true,
       provolatile: "s",
-      proconfig: ["search_path=pg_catalog, convert", "row_security=off"],
+      proconfig: ["search_path=pg_catalog, convert, pg_temp", "row_security=off"],
     });
     const acl = await db.pool.query<{ grantee: string; privilege_type: string }>(
       `select case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end as grantee,
@@ -252,12 +254,12 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
     }
   });
 
-  it("adds the partial expression index on active Shopify shop domains", async () => {
+  it("indexes active Shopify shop domains with the unique partial expression index from 0013", async () => {
     const res = await db.pool.query<{ indexdef: string }>(
       `select indexdef from pg_indexes
-        where schemaname = 'convert' and indexname = 'idx_convert_host_connections_shopify_active_shop'`,
+        where schemaname = 'convert' and indexname = 'uq_convert_host_connections_shopify_active_shop'`,
     );
-    expect(res.rows[0]?.indexdef).toMatch(/\(lower\(shop_domain\)\)/);
+    expect(res.rows[0]?.indexdef).toMatch(/^CREATE UNIQUE INDEX .*\(lower\(btrim\(shop_domain/);
     expect(res.rows[0]?.indexdef).toMatch(/WHERE/);
   });
 });

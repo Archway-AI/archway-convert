@@ -7,7 +7,7 @@ const variants = [
 
 const profile = parseConvertProfile({
   schemaVersion: "1.0.0",
-  host: { adapter: "shopify", deployment: "shopify", shopDomain: "example.com" },
+  host: { adapter: "shopify", deployment: "shopify", shopDomain: "example.myshopify.com" },
   rulesets: [
     {
       id: "pairings",

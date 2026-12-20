@@ -1,5 +1,9 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
+import {
+  provisionTenant,
+  resolveActiveShopifyTenant,
+  withTenantTransaction,
+} from "@archwayai/convert-db";
 import { Secret } from "@archwayai/convert-host";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -432,6 +436,31 @@ describe("Shopify extension session-token auth", () => {
     }
   });
 
+  it("matches a padded mixed-case stored shop domain exactly as the shop resolver does", async () => {
+    const legacy = `\t ${SHOP_B.toUpperCase()} \n`;
+    await h.db.pool.query("update convert.host_connections set shop_domain=$2 where tenant_id=$1", [
+      tenantB,
+      legacy,
+    ]);
+    try {
+      expect(await resolveActiveShopifyTenant(h.db.pool, SHOP_B)).toBe(tenantB);
+      expect(
+        (
+          await bearer(
+            "/v1/checkout-blocks/render",
+            renderBody(tenantB),
+            sessionToken(clock, { dest: SHOP_B, iss: `https://${SHOP_B}/admin` }),
+          )
+        ).status,
+      ).toBe(200);
+    } finally {
+      await h.db.pool.query(
+        "update convert.host_connections set shop_domain=$2 where tenant_id=$1",
+        [tenantB, SHOP_B],
+      );
+    }
+  });
+
   it("checks X-Archway-Tenant-Id and the body tenant", async () => {
     await expectRefused(
       await bearer("/v1/checkout-blocks/render", renderBody(tenantA), sessionToken(clock), {
@@ -691,7 +720,7 @@ describe("Shopify extension session-token auth", () => {
       const uninstalled = await h.provisionTenant("8012", false);
       await connect(h, uninstalled, "shopify", SHOP_UNINSTALLED);
       await setStatus(uninstalled, "uninstalled");
-      // Two active Shopify tenants (different deployments) claiming one shop: ambiguous, never guessed.
+      // A second active Shopify tenant (another deployment) can never claim a bound shop, so no shop is ambiguous.
       const first = await h.provisionTenant("8013", false);
       await connect(h, first, "shopify", SHOP_DUPLICATE);
       const second = (
@@ -701,13 +730,16 @@ describe("Shopify extension session-token auth", () => {
           deployment: "shopify-eu",
         })
       ).tenantId;
-      await withTenantTransaction(h.db.pool, second, (client) =>
-        client.query(
-          `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
-           values ($1, 'shopify', 'shopify-eu', $2, '2026-10', 'active')`,
-          [second, SHOP_DUPLICATE],
+      await expect(
+        withTenantTransaction(h.db.pool, second, (client) =>
+          client.query(
+            `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+             values ($1, 'shopify', 'shopify-eu', $2, '2026-10', 'active')`,
+            [second, SHOP_DUPLICATE.toUpperCase()],
+          ),
         ),
-      );
+      ).rejects.toMatchObject({ code: "23505" });
+      expect(await resolveActiveShopifyTenant(h.db.pool, SHOP_DUPLICATE)).toBe(first);
     });
 
     it("resolves the tenant from the token's shop and signs one changeset per purchase", async () => {
@@ -851,7 +883,6 @@ describe("Shopify extension session-token auth", () => {
       ["a commerce-only shop", SHOP_D],
       ["a paused tenant", SHOP_PAUSED],
       ["an uninstalled tenant", SHOP_UNINSTALLED],
-      ["an ambiguous shop", SHOP_DUPLICATE],
     ])("fails closed for %s", async (_label, shop) => {
       for (const path of ["/v1/post-purchase/offer", "/v1/post-purchase/sign-changeset"]) {
         const referenceId = randomUUID();

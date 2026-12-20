@@ -459,3 +459,95 @@ describe("storewide placements and survey incentives", () => {
     expect(parseConvertProfile(piiCompleted).ok).toBe(false);
   });
 });
+
+describe("cart transform bundle currency (H-1)", () => {
+  const addon = (
+    extra: Record<string, unknown>,
+    bundle: Record<string, unknown>,
+    key = "addon",
+  ) => ({
+    key,
+    surface: "cart",
+    slot: "cart_items",
+    blockType: "smart_cart_addon",
+    heading: "Add on",
+    variantId: "gid://shopify/ProductVariant/9",
+    cartTransformBundles: [bundle],
+    ...extra,
+  });
+  const merge = {
+    type: "lines_merge",
+    parentVariantId: "gid://shopify/ProductVariant/100",
+    title: "Set",
+    components: [{ variantId: "gid://shopify/ProductVariant/1", quantity: 2 }],
+  };
+  const expand = {
+    type: "line_expand",
+    parentVariantId: "gid://shopify/ProductVariant/100",
+    components: [
+      { merchandiseId: "gid://shopify/ProductVariant/1", quantity: 1, fixedUnitPriceCents: 100 },
+      { merchandiseId: "gid://shopify/ProductVariant/2", quantity: 1, weightBps: 10000 },
+    ],
+  };
+  const profileWith = (...blocks: unknown[]) => {
+    const base = makeSampleProfile();
+    return { ...base, blocks: [...base.blocks, ...blocks] };
+  };
+
+  it("requires a currencyCode on a block whose bundles carry minor-unit amounts", () => {
+    for (const bundle of [{ ...merge, fixedBundlePriceCents: 500 }, expand]) {
+      const missing = parseConvertProfile(profileWith(addon({}, bundle)));
+      expect(missing.ok).toBe(false);
+      if (!missing.ok) expect(missing.errors.join("\n")).toMatch(/currencyCode/);
+      expect(parseConvertProfile(profileWith(addon({ currencyCode: "USD" }, bundle))).ok).toBe(
+        true,
+      );
+    }
+    expect(parseConvertProfile(profileWith(addon({}, { ...merge, discountPercent: 10 }))).ok).toBe(
+      true,
+    );
+  });
+
+  it("refuses enabled transform blocks in different currencies sharing the one Cart Transform", () => {
+    const usd = addon({ currencyCode: "USD" }, { ...merge, fixedBundlePriceCents: 500 }, "a");
+    const eur = addon({ currencyCode: "EUR" }, { ...merge, discountPercent: 10 }, "b");
+    const conflict = parseConvertProfile(profileWith(usd, eur));
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) expect(conflict.errors.join("\n")).toMatch(/currenc/);
+    expect(parseConvertProfile(profileWith(usd, { ...eur, enabled: false })).ok).toBe(true);
+  });
+
+  it("ignores the currencyCode of an enabled block whose bundle list is empty", () => {
+    const usd = addon({ currencyCode: "USD" }, { ...merge, fixedBundlePriceCents: 500 }, "a");
+    const empty = { ...addon({ currencyCode: "EUR" }, merge, "b"), cartTransformBundles: [] };
+    const parsed = parseConvertProfile(profileWith(usd, empty));
+    expect(parsed.ok, parsed.ok ? "" : parsed.errors.join("\n")).toBe(true);
+  });
+
+  it("rejects cartTransformBundles and currencyCode on post-purchase steps, which no Cart Transform runs on", () => {
+    const funnel = (step: Record<string, unknown>) => ({
+      key: "pp_funnel",
+      surface: "post_purchase",
+      slot: "post_purchase_offer",
+      blockType: "post_purchase_funnel",
+      steps: [
+        {
+          stepKey: "pp_step",
+          heading: "One more",
+          variantId: "gid://shopify/ProductVariant/7",
+          ...step,
+        },
+      ],
+    });
+    expect(parseConvertProfile(profileWith(funnel({}))).ok).toBe(true);
+    for (const step of [
+      { cartTransformBundles: [{ ...merge, discountPercent: 10 }] },
+      { cartTransformBundles: [expand], currencyCode: "USD" },
+      { currencyCode: "USD" },
+    ]) {
+      const parsed = parseConvertProfile(profileWith(funnel(step)));
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) expect(parsed.errors.join("\n")).toMatch(/cartTransformBundles|currencyCode/);
+    }
+  });
+});

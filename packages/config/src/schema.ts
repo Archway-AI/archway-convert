@@ -19,6 +19,15 @@ const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
 export const SECRET_SLOT_REF_RE =
   /^(?:doppler|vault|kms|aws-sm|gcp-sm|env|slot|custody|connect):(?!.*\.\.)[A-Za-z0-9._:/-]+$/;
 
+/**
+ * A lowercase public DNS hostname: two or more labels, a TLD that starts with a letter (so no IPv4 literal), and no
+ * scheme, port, path, userinfo or whitespace. Each label ends at a literal dot, so matching is linear.
+ */
+const PUBLIC_HOSTNAME_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const NON_PUBLIC_TLDS = new Set(["localhost", "local", "internal"]);
+const SHOPIFY_SHOP_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
+
 const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 const BINDING_KEY_UNSAFE_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
 
@@ -514,7 +523,15 @@ export const HostBindingSchema = z
     deployment: z.string().min(1).max(260),
     shopId: z.string().regex(SHOP_ID_RE).optional(),
     clientId: z.string().regex(CLIENT_ID_RE).optional(),
-    shopDomain: z.string().min(1).max(253).optional(),
+    shopDomain: z
+      .string()
+      .max(253)
+      .regex(PUBLIC_HOSTNAME_RE, "shopDomain must be a lowercase public hostname")
+      .refine(
+        (domain) => !NON_PUBLIC_TLDS.has(domain.slice(domain.lastIndexOf(".") + 1)),
+        "shopDomain must be a lowercase public hostname",
+      )
+      .optional(),
     apiVersion: z.string().min(1).max(32).default("2026-10"),
     scopes: z.array(z.string().min(1).max(128)).default([]),
     secretSlotRef: z
@@ -542,6 +559,17 @@ export const HostBindingSchema = z
         code: "custom",
         path: ["deployment"],
         message: 'shopify adapter requires deployment to be "shopify"',
+      });
+    }
+    if (
+      host.adapter === "shopify" &&
+      host.shopDomain !== undefined &&
+      !SHOPIFY_SHOP_DOMAIN_RE.test(host.shopDomain)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["shopDomain"],
+        message: "shopify adapter requires shopDomain to be a <shop>.myshopify.com domain",
       });
     }
   });
@@ -605,6 +633,18 @@ const Cents = z.int().nonnegative();
 const PositiveCents = z.int().min(1);
 const Percent = z.int().min(0).max(100);
 const PositivePercent = z.int().min(1).max(100);
+/** Exclusions are forwarded onto discount Function rules, so they obey the manifest's identifier rule. */
+const ExclusionId = (max: number) =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    .refine((v) => v.trim() === v, "Identifiers must not have surrounding whitespace")
+    // `isWellFormed` is ES2024 (Node 20+); the workspace lib stops at ES2023.
+    .refine(
+      (v) => (v as string & { isWellFormed(): boolean }).isWellFormed(),
+      "Identifiers must be well-formed Unicode",
+    );
 const BundleId = z
   .string()
   .min(1)
@@ -687,16 +727,36 @@ export const CartTransformBundle = z.discriminatedUnion("type", [
       }, "Bundle weights must add up to 10000 basis points"),
   }),
 ]);
-const OfferFields = {
+const PostPurchaseOfferFields = {
   ...BindingFields,
   quantityBreakTiers: QuantityBreakTiers.optional(),
-  cartTransformBundles: z.array(CartTransformBundle).optional(),
 };
+/**
+ * Cart Transform runs on carts and checkouts only; a post-purchase changeset adds variants through `applyChangeset`,
+ * so post-purchase steps take `PostPurchaseOfferFields` and never carry bundles.
+ */
+const CartOfferFields = {
+  ...PostPurchaseOfferFields,
+  cartTransformBundles: z.array(CartTransformBundle).optional(),
+  /** The currency of every minor-unit amount in `cartTransformBundles`; required when any bundle has one. */
+  currencyCode: z.string().regex(ISO_CURRENCY_RE).optional(),
+};
+
+/** True when a bundle prices in minor units, which only mean something in one currency. */
+export function cartTransformBundlesHaveAmounts(
+  bundles: readonly z.output<typeof CartTransformBundle>[] | undefined,
+): boolean {
+  return (bundles ?? []).some((bundle) =>
+    bundle.type === "lines_merge"
+      ? bundle.fixedBundlePriceCents !== undefined
+      : bundle.components.some((part) => "fixedUnitPriceCents" in part),
+  );
+}
 
 const PostPurchaseStepSchema = z
   .object({
     stepKey: z.string().regex(KEY_SLUG_RE),
-    ...OfferFields,
+    ...PostPurchaseOfferFields,
     heading: z.string().min(1).max(140),
     subheading: z.string().max(240).optional(),
     rulesetKey: z.string().regex(KEY_SLUG_RE).optional(),
@@ -721,7 +781,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("upsell_offer"),
-      ...OfferFields,
+      ...CartOfferFields,
       heading: z.string().min(1).max(120),
       variantIds: z.array(z.string().min(1)).max(3).optional(),
       maxItems: z.number().int().min(1).max(3).default(3),
@@ -758,8 +818,8 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_progress_bar"),
-      excludedVariantIds: z.array(z.string().min(1).max(256)).max(200).optional(),
-      excludedTags: z.array(z.string().min(1).max(128)).max(200).optional(),
+      excludedVariantIds: z.array(ExclusionId(256)).max(200).optional(),
+      excludedTags: z.array(ExclusionId(128)).max(200).optional(),
       currencyCode: z.string().regex(ISO_CURRENCY_RE),
       tiers: z.array(ProgressBarTierSchema).min(1).max(5),
     })
@@ -768,7 +828,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_cross_sell"),
-      ...OfferFields,
+      ...CartOfferFields,
       heading: z.string().min(1).max(120),
       maxItems: z.number().int().min(1).max(6).default(3),
       ctaLabel: z.string().min(1).max(40),
@@ -780,7 +840,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_addon"),
-      ...OfferFields,
+      ...CartOfferFields,
       requiredProductIds: z.array(z.string().min(1).max(256)).max(200).optional(),
       requiredVariantIds: z.array(z.string().min(1).max(256)).max(200).optional(),
       requiredTags: z.array(z.string().min(1).max(128)).max(200).optional(),
@@ -1561,7 +1621,40 @@ export const ConvertProfileSchema = z
       ctx.addIssue({ code: "custom", message: finding });
     }
 
-    // 2. Uniqueness checks
+    // 2. Cart Transform currency: minor-unit bundle amounts name their currency, and one Shopify Cart Transform
+    //    serves every enabled block, so those blocks share one currency.
+    const transformCurrencies = new Set<string>();
+    profile.blocks.forEach((block, i) => {
+      if (!("cartTransformBundles" in block)) return;
+      if (
+        block.currencyCode === undefined &&
+        cartTransformBundlesHaveAmounts(block.cartTransformBundles)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocks", i, "currencyCode"],
+          message: "currencyCode is required when cartTransformBundles carry minor-unit amounts",
+        });
+      }
+      // Keep this condition identical to the functions-bridge apply reconciler's.
+      if (
+        block.enabled &&
+        block.cartTransformBundles &&
+        block.cartTransformBundles.length > 0 &&
+        block.currencyCode !== undefined
+      ) {
+        transformCurrencies.add(block.currencyCode);
+      }
+    });
+    if (transformCurrencies.size > 1) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["blocks"],
+        message: `enabled blocks with cartTransformBundles share one Cart Transform and must use one currencyCode, not ${[...transformCurrencies].toSorted().join(", ")}`,
+      });
+    }
+
+    // 3. Uniqueness checks
     const rulesetIds = new Set<string>();
     for (let i = 0; i < profile.rulesets.length; i++) {
       const id = profile.rulesets[i]!.id;

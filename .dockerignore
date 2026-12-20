@@ -1,0 +1,22 @@
+# Only what the Dockerfile copies may enter the build context: no VCS, secrets, local builds or test code.
+.git
+.github
+.env*
+**/.env*
+*.dev.toml
+**/*.dev.toml
+node_modules
+**/node_modules
+target
+**/dist
+coverage
+**/coverage
+extensions
+apps/admin
+docs
+examples
+*.md
+**/*.md
+**/*.test.*
+**/test
+**/tests

@@ -28,10 +28,12 @@ const invalidated: string[] = [];
 
 const guardrails = { minExposuresPerArm: 1, minConversionsPerArm: 0 };
 
-function profile() {
+/** The sample profile, claiming a shop domain of its own (one active Shopify tenant per shop). */
+function profile(shop: string) {
   const base = makeSampleProfile();
   return {
     ...base,
+    host: { ...base.host, shopDomain: `mcp-${shop}.myshopify.com` },
     experiments: base.experiments.map((e) => ({ ...e, guardrails })),
     promoPlacements: [
       { key: "free_ship_bar", kind: "promo_bar", messages: ["Free shipping over $50"] },
@@ -133,7 +135,7 @@ beforeAll(async () => {
   tenantA = await h.provisionTenant("8101", false);
   tenantB = await h.provisionTenant("8102", false);
   for (const tenantId of [tenantA, tenantB]) {
-    const applied = await applyProfile(h.db.pool, tenantId, profile(), {
+    const applied = await applyProfile(h.db.pool, tenantId, profile(tenantId), {
       actor: "seed",
       force: true,
     });
@@ -534,7 +536,7 @@ describe("convert_experiment_promote_winner expected_revision", () => {
     ).rows[0]!.status;
   const freshTenant = async (shopId: string) => {
     const tenantId = await h.provisionTenant(shopId, false);
-    await applyProfile(h.db.pool, tenantId, profile(), { actor: "seed", force: true });
+    await applyProfile(h.db.pool, tenantId, profile(tenantId), { actor: "seed", force: true });
     await seedExposures(tenantId, "control", 200, 20);
     await seedExposures(tenantId, "upsell_v1", 800, 560);
     return tenantId;
@@ -643,7 +645,7 @@ describe("POST /v1/debug", () => {
 
   it("resolves a concluded experiment from its winner with or without a subject token", async () => {
     const tenantId = await h.provisionTenant("8104", false);
-    await applyProfile(h.db.pool, tenantId, profile(), { actor: "seed", force: true });
+    await applyProfile(h.db.pool, tenantId, profile(tenantId), { actor: "seed", force: true });
     const trace = async (blockKey: string, subjectToken?: string) => {
       const res = await post("/v1/debug/trace-offer", {
         tenantId,
@@ -860,5 +862,106 @@ describe("archway-convert-config mcp --url (stdio proxy to /v1/mcp)", () => {
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+});
+
+describe("C-1: tool arguments cannot smuggle a second tenant past authorization", () => {
+  const scopedCall = async (name: string, args: string) => {
+    const res = await post(
+      "/v1/mcp",
+      `{"jsonrpc":"2.0","id":${++rpcId},"method":"tools/call","params":{"name":"${name}","arguments":${args}}}`,
+      SCOPED_TOKEN.reveal(),
+    );
+    return ((await res.json()) as RpcBody).result as { isError: boolean; structuredContent: Row };
+  };
+  const victimState = async () => ({
+    revision: (await exportConfigV1(h.db.pool, tenantB)).revision,
+    status: (
+      await withTenantTransaction(h.db.pool, tenantB, (client) =>
+        client.query<{ status: string }>(
+          "select status from convert.experiments where key = 'exp_ty_monetize'",
+        ),
+      )
+    ).rows[0]!.status,
+  });
+
+  const READ_TOOLS: Record<string, Record<string, unknown>> = {
+    convert_analytics_overview: { days: 30 },
+    convert_surveys_summary: {},
+    convert_copurchase_opportunities: {},
+    convert_draft_bundle: {
+      block_key: "blk_cart_bundle",
+      surface: "cart",
+      slot: "cart_drawer_footer",
+      heading: "Complete the set",
+      bundle_type: "quantity_break",
+      quantity_break_tiers: [{ minQuantity: 2, percentOff: 10 }],
+      variant_ids: [V(4)],
+    },
+    convert_trace_offer: {
+      ruleset_id: "rs_ty_upsell",
+      context: { cart },
+      block_key: "blk_ty_upsell",
+      subject_token: "cart-token-123",
+    },
+    convert_trace_promo: { subject_token: "cart-token-123" },
+    convert_experiment_promote_plan: { experiment_key: "exp_ty_monetize" },
+  };
+
+  it("refuses tenant_id plus tenantId in either key order on read tools", async () => {
+    for (const [name, extra] of Object.entries(READ_TOOLS)) {
+      const body = JSON.stringify(extra).slice(1, -1);
+      const tail = body.length > 0 ? `,${body}` : "";
+      for (const args of [
+        `{"tenant_id":"${tenantA}","tenantId":"${tenantB}"${tail}}`,
+        `{"tenantId":"${tenantB}","tenant_id":"${tenantA}"${tail}}`,
+      ]) {
+        const result = await scopedCall(name, args);
+        expect(result.isError, `${name} ${args}`).toBe(true);
+        expect(result.structuredContent, name).toMatchObject({ error: "invalid_arguments" });
+        expect(JSON.stringify(result.structuredContent)).not.toContain(tenantB);
+      }
+    }
+  });
+
+  it("refuses the collision on convert_experiment_promote_winner and never mutates the victim", async () => {
+    await seedExposures(tenantB, "control", 200, 20);
+    await seedExposures(tenantB, "upsell_v1", 800, 560);
+    const before = await victimState();
+    expect(before.status).toBe("running");
+    for (const order of ["ab", "ba"]) {
+      const a = `"tenant_id":"${tenantA}"`;
+      const b = `"tenantId":"${tenantB}"`;
+      const keys = order === "ab" ? `${a},${b}` : `${b},${a}`;
+      const result = await scopedCall(
+        "convert_experiment_promote_winner",
+        `{${keys},"experiment_key":"exp_ty_monetize","winner_variant_key":"upsell_v1","confirm":true,"expected_revision":"${before.revision}"}`,
+      );
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { error: "invalid_arguments" },
+      });
+    }
+    expect(await victimState()).toEqual(before);
+  });
+
+  it("refuses camelCase, colliding and prototype keys", async () => {
+    for (const args of [
+      `{"tenant_id":"${tenantA}","expectedVersion":1}`,
+      `{"tenant_id":"${tenantA}","days":30,"__proto__":{"tenantId":"${tenantB}"}}`,
+      `{"tenant_id":"${tenantA}","constructor":{}}`,
+      `{"tenant_id":"${tenantA}","prototype":{}}`,
+      `{"tenant_id":"${tenantA}","Days":30}`,
+      `{"tenant_id":"${tenantA}","days_":30}`,
+    ]) {
+      const result = await scopedCall("convert_analytics_overview", args);
+      expect(result, args).toMatchObject({
+        isError: true,
+        structuredContent: { error: "invalid_arguments" },
+      });
+    }
+    const ok = await scopedCall("convert_analytics_overview", `{"tenant_id":"${tenantA}"}`);
+    expect(ok.isError).toBe(false);
+    expect(ok.structuredContent).toMatchObject({ tenantId: tenantA });
   });
 });
