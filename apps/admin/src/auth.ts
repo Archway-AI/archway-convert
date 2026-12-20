@@ -143,6 +143,7 @@ const deny = (status: 401 | 403 | 503, error: string): AdminAuthorization => ({
 const unconfigured = () => deny(503, "console_oidc_unconfigured");
 
 function loopbackAllowed(env: Env) {
+  if (env.NODE_ENV === "production") return false;
   return env.NODE_ENV === "test" || env.CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP === "true";
 }
 
@@ -686,9 +687,11 @@ export async function authorizeAdminRequest(
   const dual = rejectDualCredentials(request.headers);
   if (!dual.ok) return deny(dual.status, dual.error);
   if (mode === "off") return { kind: "disabled" };
+  const authorization = gatewayAuthorization(request.headers);
+  if (!authorization) return deny(401, "unauthorized");
   if (crossOrigin(request)) return deny(403, "cross_origin");
   const query = new URL(request.url).searchParams;
-  return authorizeAdminAuthorization(gatewayAuthorization(request.headers), {
+  return authorizeAdminAuthorization(authorization, {
     ...options,
     requestedTenantId: query.has("tenantId") ? query.get("tenantId") || "" : null,
   });

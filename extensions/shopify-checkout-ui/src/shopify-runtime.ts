@@ -1,5 +1,6 @@
 // Shopify 2026-10 checkout UI extension binding: the global `shopify` runtime object in, Polaris web components out.
 // Web APIs only. The extension holds no provider key: requests carry Shopify's own session token.
+import { parseApiOrigin } from "./api-origin.ts";
 import { TIMEOUT_MS, type CheckoutClient } from "./client.ts";
 import type { CartLine, RenderRequest, Surface, SurveyAnswer, SurveyOption } from "./contract.ts";
 import {
@@ -84,10 +85,10 @@ export interface ShopifySessionClientOptions {
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.-]{1,8192}$/;
 
 function apiUrl(path: string, apiBaseUrl: string): URL {
-  const url = new URL(path, apiBaseUrl);
-  if (url.protocol !== "https:" || url.username || url.password) {
-    throw new Error("Invalid API origin");
-  }
+  const origin = parseApiOrigin(apiBaseUrl);
+  if (origin === undefined) throw new Error("Invalid API origin");
+  const url = new URL(path, origin);
+  if (url.origin !== origin) throw new Error("Invalid API origin");
   return url;
 }
 
@@ -211,10 +212,28 @@ function setting(settings: Record<string, unknown>, key: string): string | undef
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-function httpsBase(value: string | undefined): string | undefined {
-  if (value === undefined || !URL.canParse(value)) return undefined;
-  const url = new URL(value);
-  return url.protocol === "https:" && !url.username && !url.password ? url.origin : undefined;
+const TENANT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SLOT_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+
+// Shopify CLI bundles with esbuild and `define`s `process.env.<NAME>` for the variables in the app's `.env` and
+// environment, replacing that exact member expression with a string literal. This module-local declaration types
+// the expression without pulling in Node typings; in the worker, where nothing was inlined and `process` does not
+// exist, the ReferenceError is caught.
+declare const process: {
+  readonly env: { readonly ARCHWAY_CONVERT_API_BASE_URL?: string | undefined };
+};
+
+/**
+ * The API origin inlined at build time from `ARCHWAY_CONVERT_API_BASE_URL`, if any. Never throws. Merchants cannot
+ * edit it: the extension exposes no API origin setting, so a merchant cannot point session tokens at another host.
+ */
+export function readBuildTimeApiBaseUrl(): string | undefined {
+  try {
+    const value: unknown = process.env.ARCHWAY_CONVERT_API_BASE_URL;
+    return typeof value === "string" ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -310,13 +329,15 @@ function firstLineCurrency(lines: readonly unknown[]): unknown {
 export function readShopifyRenderRequest(
   surface: Surface,
   api: ShopifyCheckoutRuntimeApi,
+  buildTimeApiBaseUrl: string | undefined = readBuildTimeApiBaseUrl(),
 ): ShopifyRenderInput | null {
+  const apiBaseUrl = parseApiOrigin(buildTimeApiBaseUrl);
+  if (!apiBaseUrl) return null;
   const settings = readSignal(api.settings);
   if (!isRecord(settings)) return null;
-  const apiBaseUrl = httpsBase(setting(settings, "api_base_url"));
   const tenantId = setting(settings, "tenant_id");
   const slot = setting(settings, "slot");
-  if (!apiBaseUrl || !tenantId || !slot) return null;
+  if (!tenantId || !TENANT_ID_RE.test(tenantId) || !slot || !SLOT_RE.test(slot)) return null;
 
   // Checkout always knows the buyer's country. After checkout Shopify may report none: the request then omits it
   // and the API fails country-targeted content closed. A malformed country fails closed everywhere.
@@ -381,12 +402,12 @@ export function readShopifyRenderRequest(
   };
 }
 
-const BANNER_TONE = {
-  info: "info",
-  success: "success",
-  warning: "warning",
-  neutral: "auto",
-} as const;
+const BANNER_TONE: ReadonlyMap<string, string> = new Map([
+  ["info", "info"],
+  ["success", "success"],
+  ["warning", "warning"],
+  ["neutral", "auto"],
+]);
 
 function el(
   doc: RuntimeDocument,
@@ -560,7 +581,10 @@ export function renderBlocksToPolarisRoot(
         append(
           stack,
           append(
-            el(doc, "s-banner", { heading: block.title, tone: BANNER_TONE[block.tone] ?? "auto" }),
+            el(doc, "s-banner", {
+              heading: block.title,
+              tone: BANNER_TONE.get(block.tone) ?? "auto",
+            }),
             el(doc, "s-text", {}, block.body),
             dismiss(block.blockKey),
           ),

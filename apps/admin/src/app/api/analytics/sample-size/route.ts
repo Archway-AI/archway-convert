@@ -5,6 +5,7 @@ import {
   crossOrigin,
   gatewayAuthorization,
   readJsonBodyWithLimit,
+  readJsonRequest,
   trustedEndpoint,
   UUID,
 } from "../../../../http";
@@ -146,7 +147,7 @@ export async function POST(request: Request) {
   const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (live && !authorization) return fail(401, "unauthorized");
   if (!granted && crossOrigin(request)) return fail(403, "cross_origin");
-  const body = await readJsonBodyWithLimit(request, MAX_BODY_BYTES, NO_STORE);
+  const body = await readJsonRequest(request, MAX_BODY_BYTES, NO_STORE);
   if (!body.ok) return body.response;
   const input = parseInput(body.value);
   if (!input) return fail(400, "invalid_request");

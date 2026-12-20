@@ -21,6 +21,16 @@ export function interpolateMessageMatch(template: string, context: MessageMatchC
   return Array.from(plainText(copy)).slice(0, 200).join("");
 }
 
+const RESERVED_PROP = /^(?:__proto__|constructor|prototype)$/;
+const URL_PROPS = new Set(["href", "src", "url", "action", "formaction", "poster", "cite", "data"]);
+const URL_PROP_SUFFIX = /(?:Href|Url|URL|Src)$/;
+const TEMPLATE = /\{\{/;
+
+/** Props that a host may render as a URL. Message-match values never reach them. */
+export function isUrlProp(name: string): boolean {
+  return URL_PROPS.has(name.toLowerCase()) || URL_PROP_SUFFIX.test(name);
+}
+
 export interface SectionVariantBinding {
   readonly cmsBlockRef: string;
   /** Plain-text copy and scalar presentation options for the named CMS block. */
@@ -36,6 +46,25 @@ export interface SectionExperimentPage {
 
 export type SectionAssignments = Readonly<Record<string, string | BucketAssignment>>;
 export type ResolvedSectionVariant = SectionVariantBinding & { readonly variantKey: string };
+
+/**
+ * Interpolates UTM and geo values into plain-text props only. A URL-typed prop (`href`, `src`, `url`, `action`,
+ * `formAction`, `poster`, `cite`, `data`, or any `*Href`, `*Url`, `*Src`) carrying a message-match template is
+ * skipped, and other URL props pass through verbatim. Prototype keys throw.
+ */
+function resolveProps(
+  props: Readonly<Record<string, string | boolean | number>>,
+  context: MessageMatchContext,
+): Record<string, string | boolean | number> {
+  const out: Record<string, string | boolean | number> = {};
+  for (const [name, value] of Object.entries(props)) {
+    if (RESERVED_PROP.test(name)) throw new Error(`Reserved prop name ${name}`);
+    if (typeof value !== "string") out[name] = value;
+    else if (!isUrlProp(name)) out[name] = interpolateMessageMatch(value, context);
+    else if (!TEMPLATE.test(value)) out[name] = value;
+  }
+  return out;
+}
 
 /** Only assigned treatments override base sections. Keys in both maps are section keys. */
 export function resolveSectionVariants(
@@ -59,17 +88,7 @@ export function resolveSectionVariants(
     resolved.set(sectionKey, {
       ...block,
       variantKey,
-      ...(propsOverrides && {
-        propsOverrides: Object.fromEntries(
-          Object.entries(propsOverrides).map(
-            ([name, value]) =>
-              [
-                name,
-                typeof value === "string" ? interpolateMessageMatch(value, context) : value,
-              ] as const,
-          ),
-        ),
-      }),
+      ...(propsOverrides && { propsOverrides: resolveProps(propsOverrides, context) }),
     });
   }
   return Object.fromEntries(resolved);

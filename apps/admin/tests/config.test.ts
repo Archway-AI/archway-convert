@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeProfileDigest } from "@archwayai/convert-config";
+import { crossOrigin, expectedOrigin } from "../src/http";
 import { applyEndpoint, loadConfigBaseline, review } from "../src/plan";
 import { sample } from "../src/sample";
 import { GET as health } from "../src/app/api/health/route";
@@ -71,7 +72,12 @@ it("canonicalizes reordered resources and plans additions, removals and edits", 
 });
 
 it("rejects malformed JSON and invalid profiles without echoing sensitive input", async () => {
-  expect((await plan(new Request(endpoint, { method: "POST", body: "{" }))).status).toBe(400);
+  const malformed = new Request(endpoint, {
+    method: "POST",
+    headers: { "content-type": "application/json", "sec-fetch-site": "same-origin" },
+    body: "{",
+  });
+  expect((await plan(malformed)).status).toBe(400);
   const rejected = await plan(
     request({ ...sample, host: { ...sample.host, clientId: "user@example.com" } }),
   );
@@ -80,6 +86,213 @@ it("rejects malformed JSON and invalid profiles without echoing sensitive input"
   expect(await (await plan(request(sample))).json()).toMatchObject({
     valid: true,
     hasChanges: false,
+  });
+});
+
+/** A plan request whose body records whether the route ever pulled from it. */
+function untouchedPlan(headers: Record<string, string>) {
+  const access = { pulled: false };
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        access.pulled = true;
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(sample)));
+        controller.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const planRequest = new Request("https://admin.example.com/api/config/plan", {
+    method: "POST",
+    headers,
+    body,
+    duplex: "half",
+  } as RequestInit);
+  return { planRequest, access };
+}
+
+describe("plan refuses before reading the body", () => {
+  const json = { "content-type": "application/json" };
+
+  it("in preview without browser headers or a credential, and for any cross-origin caller", async () => {
+    const send = upstream();
+    for (const live of [false, true]) {
+      if (live) configure();
+      for (const headers of [
+        { ...json, authorization: auth, origin: "https://evil.example" },
+        { ...json, authorization: auth, "sec-fetch-site": "cross-site" },
+        { ...json, authorization: auth, "sec-fetch-site": "same-site" },
+        { ...json, authorization: auth, origin: "null" },
+        ...(live ? [] : [json, { ...json, "sec-fetch-site": "cross-site" }]),
+      ]) {
+        const { planRequest, access } = untouchedPlan(headers);
+        const response = await plan(planRequest);
+        expect(response.status, JSON.stringify(headers)).toBe(403);
+        expect(await response.json()).toEqual({ error: "Cross-origin request rejected." });
+        expect(response.headers.get("cache-control")).toBe("private, no-store");
+        expect(access.pulled).toBe(false);
+      }
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("with 415 unless the body is application/json", async () => {
+    for (const type of [
+      undefined,
+      "text/plain",
+      "application/x-www-form-urlencoded",
+      "multipart/form-data; boundary=x",
+      "application/jsonx",
+    ]) {
+      const { planRequest, access } = untouchedPlan({
+        "sec-fetch-site": "same-origin",
+        ...(type ? { "content-type": type } : {}),
+      });
+      const response = await plan(planRequest);
+      expect(response.status, type).toBe(415);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(access.pulled).toBe(false);
+    }
+    const { planRequest } = untouchedPlan({
+      "content-type": "Application/JSON; charset=utf-8",
+      "sec-fetch-site": "same-origin",
+    });
+    expect((await plan(planRequest)).status).toBe(200);
+  });
+
+  it("with 401 for a live gateway call without a bearer token, instead of the sample", async () => {
+    configure();
+    const send = upstream();
+    for (const authorization of [undefined, "", "Basic abc", "Bearer a b"]) {
+      const { planRequest, access } = untouchedPlan({
+        ...json,
+        "sec-fetch-site": "same-origin",
+        ...(authorization === undefined ? {} : { authorization }),
+      });
+      const response = await plan(planRequest);
+      expect(response.status, authorization).toBe(401);
+      expect(await response.json()).toEqual({ error: "Sign in to review changes." });
+      expect(access.pulled).toBe(false);
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("but still plans against the sample in preview for same-origin and gateway callers", async () => {
+    const send = upstream();
+    for (const headers of [
+      { ...json, "sec-fetch-site": "same-origin" },
+      { ...json, origin: "https://admin.example.com", "sec-fetch-site": "same-origin" },
+      { ...json, authorization: auth },
+    ]) {
+      const { planRequest, access } = untouchedPlan(headers);
+      const response = await plan(planRequest);
+      expect(response.status, JSON.stringify(headers)).toBe(200);
+      expect(await response.json()).toMatchObject({ valid: true, hasChanges: false });
+      expect(access.pulled).toBe(true);
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+const at = (headers: Record<string, string> = {}) =>
+  new Request("https://admin.example.com/api/config/apply", { method: "POST", headers });
+
+describe("expectedOrigin and crossOrigin", () => {
+  it("uses CONVERT_ADMIN_ORIGIN over forwarded headers and fails closed when it is not a web origin", () => {
+    const forwarded = at({ "x-forwarded-host": "proxy.example.com", "x-forwarded-proto": "https" });
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", "https://console.example.com/convert");
+    expect(expectedOrigin(forwarded)).toBe("https://console.example.com");
+    for (const value of ["not a url", "javascript:alert(1)", "data:text/plain,x"]) {
+      vi.stubEnv("CONVERT_ADMIN_ORIGIN", value);
+      expect(expectedOrigin(forwarded), value).toBeNull();
+      expect(crossOrigin(at({ origin: "null" })), value).toBe(true);
+    }
+  });
+
+  it("fails closed in production without CONVERT_ADMIN_ORIGIN instead of trusting X-Forwarded-Host", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", undefined);
+    const spoofable = {
+      origin: "https://evil.example",
+      "x-forwarded-host": "evil.example",
+      "x-forwarded-proto": "https",
+    };
+    expect(expectedOrigin(at(spoofable))).toBeNull();
+    expect(crossOrigin(at(spoofable))).toBe(true);
+    expect(crossOrigin(at({ origin: "https://admin.example.com" }))).toBe(true);
+    expect(crossOrigin(at({ "sec-fetch-site": "same-origin" }))).toBe(false);
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", "https://admin.example.com");
+    expect(crossOrigin(at({ origin: "https://admin.example.com" }))).toBe(false);
+  });
+
+  it("serves the production preview dry-run only when CONVERT_ADMIN_ORIGIN matches the browser Origin", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", undefined);
+    vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
+    vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
+    const preview = "http://127.0.0.1:3197";
+    const browser = () =>
+      new Request(`${preview}/api/config/plan`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: preview,
+          "sec-fetch-site": "same-origin",
+        },
+        body: JSON.stringify(sample),
+      });
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", undefined);
+    const refused = await plan(browser());
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toEqual({ error: "Cross-origin request rejected." });
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", preview);
+    const accepted = await plan(browser());
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ valid: true, hasChanges: false });
+  });
+
+  it("rejects a malformed X-Forwarded-Host or X-Forwarded-Proto outside production", () => {
+    for (const headers of [
+      { "x-forwarded-host": "admin.example.com, evil.example" },
+      { "x-forwarded-host": "admin.example.com/evil" },
+      { "x-forwarded-host": "user@admin.example.com" },
+      { "x-forwarded-host": "admin example.com" },
+      { "x-forwarded-host": "admin.example.com:99999" },
+      { "x-forwarded-host": "admin.example.com", "x-forwarded-proto": "https, http" },
+      { "x-forwarded-host": "admin.example.com", "x-forwarded-proto": "javascript" },
+    ]) {
+      expect(expectedOrigin(at(headers)), JSON.stringify(headers)).toBeNull();
+      const browser = { ...headers, origin: "https://admin.example.com" };
+      expect(crossOrigin(at(browser)), JSON.stringify(headers)).toBe(true);
+    }
+    expect(expectedOrigin(at({ "x-forwarded-host": "Console.Example.com:8443" }))).toBe(
+      "https://console.example.com:8443",
+    );
+  });
+
+  it("requires a same-origin fetch site, or a cookieless bearer call when the browser sent neither header", () => {
+    const allowed = [
+      { origin: "https://admin.example.com" },
+      { origin: "https://admin.example.com", "sec-fetch-site": "same-origin" },
+      { "sec-fetch-site": "same-origin" },
+      { "sec-fetch-site": "none" },
+      { authorization: auth },
+    ];
+    const refused = [
+      { origin: "https://admin.example.com", "sec-fetch-site": "same-site" },
+      { "sec-fetch-site": "same-site" },
+      { "sec-fetch-site": "cross-site" },
+      { origin: "https://evil.example", authorization: auth },
+      {},
+      { authorization: "Basic abc" },
+      { authorization: "Bearer a b" },
+      { authorization: auth, cookie: "session=1" },
+      { cookie: "session=1" },
+    ];
+    for (const headers of allowed)
+      expect(crossOrigin(at(headers)), JSON.stringify(headers)).toBe(false);
+    for (const headers of refused)
+      expect(crossOrigin(at(headers)), JSON.stringify(headers)).toBe(true);
   });
 });
 
@@ -375,14 +588,15 @@ describe("config routes cap request bodies at 1 MiB", () => {
     it(`rejects oversized ${name} bodies with and without Content-Length`, async () => {
       configure();
       const send = upstream();
+      const headers = { authorization: auth, "content-type": "application/json" };
       const declared = new Request("https://admin.example.com" + path, {
         method: "POST",
-        headers: { authorization: auth, "content-length": String(limit + 1) },
+        headers: { ...headers, "content-length": String(limit + 1) },
         body: "{}",
       });
       const undeclared = new Request("https://admin.example.com" + path, {
         method: "POST",
-        headers: { authorization: auth },
+        headers,
         body: oversized,
       });
       const counter = { pulls: 0 };

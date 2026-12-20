@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import checkoutEntry from "../src/checkout.ts";
 import orderStatusEntry from "../src/order-status.ts";
 import thankYouEntry from "../src/thank-you.ts";
@@ -9,6 +9,7 @@ import {
   createShopifySessionClient,
   ISO_CURRENCY_DIGITS,
   mountThankYou,
+  readBuildTimeApiBaseUrl,
   readShopifyRenderRequest,
   renderBlocksToPolarisRoot,
   runCheckoutExtension,
@@ -18,6 +19,7 @@ import {
   TIMEOUT_MS,
   type CheckoutBlock,
   type CheckoutClient,
+  type CheckoutController,
   type RuntimeDocument,
   type RuntimeElement,
   type ShopifyCartLine,
@@ -96,7 +98,7 @@ function cartLine(overrides: Record<string, unknown> = {}) {
 
 function shopifyApi(overrides: Partial<ShopifyCheckoutRuntimeApi> = {}): ShopifyCheckoutRuntimeApi {
   return {
-    settings: { value: { api_base_url: apiBaseUrl, tenant_id: tenantId, slot: "after_details" } },
+    settings: { value: { tenant_id: tenantId, slot: "after_details" } },
     lines: {
       value: [
         {
@@ -158,9 +160,13 @@ function serverFetch(
   return { fetch, requests };
 }
 
+beforeEach(() => {
+  vi.stubEnv("ARCHWAY_CONVERT_API_BASE_URL", apiBaseUrl);
+});
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe("createShopifySessionClient", () => {
@@ -215,21 +221,25 @@ describe("createShopifySessionClient", () => {
     ).toEqual({ surveyKey: "k", orderId: "1", status: "recorded", metafield: "written" });
   });
 
-  it.each(["http://api.example.com", "https://user:pw@api.example.com"])(
-    "refuses the origin %s before asking for a token",
-    async (base) => {
-      const getSessionToken = vi.fn(async () => "a.b.c");
-      const client = createShopifySessionClient({
-        apiBaseUrl: base,
-        getSessionToken,
-        fetch: vi.fn(),
-      });
-      await expect(
-        client.clarifySurvey({ tenantId, surveyKey: "k", orderId: "1", freeText: "x" }),
-      ).rejects.toThrow(/origin/);
-      expect(getSessionToken).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    "http://api.example.com",
+    "https://user:pw@api.example.com",
+    "https://127.0.0.1",
+    "https://localhost",
+    "https://[::1]",
+    "https://169.254.169.254",
+  ])("refuses the origin %s before asking for a token", async (base) => {
+    const getSessionToken = vi.fn(async () => "a.b.c");
+    const client = createShopifySessionClient({
+      apiBaseUrl: base,
+      getSessionToken,
+      fetch: vi.fn(),
+    });
+    await expect(
+      client.clarifySurvey({ tenantId, surveyKey: "k", orderId: "1", freeText: "x" }),
+    ).rejects.toThrow(/origin/);
+    expect(getSessionToken).not.toHaveBeenCalled();
+  });
 
   it("refuses a token with header-breaking characters and a failed response", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("no", { status: 401 }));
@@ -419,7 +429,7 @@ describe("readShopifyRenderRequest", () => {
       "checkout",
       shopifyApi({
         settings: {
-          current: { api_base_url: apiBaseUrl + "/ignored", tenant_id: tenantId, slot: "s" },
+          current: { tenant_id: tenantId, slot: "s" },
         },
         cost: { subtotalAmount: { current: { amount: 3000, currencyCode: "JPY" } } },
         lines: {
@@ -632,31 +642,8 @@ describe("readShopifyRenderRequest", () => {
 
   it.each([
     ["no settings", { settings: undefined }],
-    [
-      "a blank tenant",
-      { settings: { value: { api_base_url: apiBaseUrl, tenant_id: " ", slot: "s" } } },
-    ],
-    ["no slot", { settings: { value: { api_base_url: apiBaseUrl, tenant_id: tenantId } } }],
-    [
-      "an http API",
-      {
-        settings: {
-          value: { api_base_url: "http://api.example.com", tenant_id: tenantId, slot: "s" },
-        },
-      },
-    ],
-    [
-      "an API with userinfo",
-      {
-        settings: {
-          value: { api_base_url: "https://u:p@api.example.com", tenant_id: tenantId, slot: "s" },
-        },
-      },
-    ],
-    [
-      "an unparsable API",
-      { settings: { value: { api_base_url: "not a url", tenant_id: tenantId, slot: "s" } } },
-    ],
+    ["a blank tenant", { settings: { value: { tenant_id: " ", slot: "s" } } }],
+    ["no slot", { settings: { value: { tenant_id: tenantId } } }],
     ["no subtotal", { cost: {} }],
     ["no country", { localization: { currency: { value: { isoCode: "USD" } } } }],
     ["no checkout token", { checkoutToken: { value: undefined } }],
@@ -895,7 +882,155 @@ async function mounted(blocks: CheckoutBlock[], submitAnswer?: unknown) {
   return { doc, root: doc.body, api, controller, requests };
 }
 
+describe("build-time API origin (ARCHWAY_CONVERT_API_BASE_URL)", () => {
+  const attacker = "https://attacker.example.net";
+
+  it("sends every request to the build-time origin and ignores a merchant api_base_url setting", async () => {
+    const { fetch } = serverFetch([survey()]);
+    const doc = fakeDocument();
+    const api = shopifyApi({
+      settings: { value: { api_base_url: attacker, tenant_id: tenantId, slot: "after_details" } },
+    });
+    expect(readShopifyRenderRequest("thank_you", api)?.apiBaseUrl).toBe(apiBaseUrl);
+    const controller = await runThankYouExtension({ shopify: api, document: doc, fetch });
+    await controller!.submit("question", { selectedOptionKey: "social" });
+    await flush();
+    const urls = fetch.mock.calls.map((call) => String(call[0]));
+    expect(urls).toHaveLength(3);
+    for (const url of urls) expect(new URL(url).origin).toBe(apiBaseUrl);
+  });
+
+  it("renders nothing and sends nothing without a build-time origin", async () => {
+    vi.stubEnv("ARCHWAY_CONVERT_API_BASE_URL", undefined);
+    const api = shopifyApi({
+      settings: { value: { api_base_url: apiBaseUrl, tenant_id: tenantId, slot: "after_details" } },
+    });
+    expect(readShopifyRenderRequest("checkout", api)).toBeNull();
+    const doc = fakeDocument();
+    doc.body.appendChild(new FakeElement("s-text"));
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    expect(await runCheckoutExtension({ shopify: api, document: doc, fetch })).toBeUndefined();
+    expect(doc.body.children).toHaveLength(0);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["https://API.Example.com:443/v1/?q#h", "https://api.example.com"],
+    ["https://api.example.com:8443/base", "https://api.example.com:8443"],
+  ])("normalizes the build-time origin %s to %s", (raw, origin) => {
+    expect(readShopifyRenderRequest("checkout", shopifyApi(), raw)?.apiBaseUrl).toBe(origin);
+  });
+
+  it.each([
+    "http://api.example.com",
+    "https://user:pass@api.example.com",
+    "https://user@api.example.com",
+    "https://localhost",
+    "https://LOCALHOST.",
+    "https://api.localhost",
+    "https://printer.local",
+    "https://metadata.google.internal",
+    "https://box.localdomain",
+    "https://router.home.arpa",
+    "https://metadata",
+    "https://api.example.com.",
+    "https://127.0.0.1",
+    "https://2130706433",
+    "https://0x7f.0.0.1",
+    "https://0",
+    "https://0.0.0.0",
+    "https://10.0.0.1",
+    "https://100.64.0.1",
+    "https://172.16.0.1",
+    "https://192.168.1.1",
+    "https://169.254.169.254",
+    "https://8.8.8.8",
+    "https://[::1]",
+    "https://[::]",
+    "https://[::ffff:127.0.0.1]",
+    "https://[::ffff:169.254.169.254]",
+    "https://[fd00::1]",
+    "https://[fe80::1]",
+    "https://[2001:4860:4860::8888]",
+    "not a url",
+    "",
+  ])("refuses the build-time origin %s", (raw) => {
+    expect(readShopifyRenderRequest("checkout", shopifyApi(), raw)).toBeNull();
+  });
+
+  it("returns undefined where process does not exist, as in Shopify's worker", () => {
+    vi.stubGlobal("process", undefined);
+    let value: string | undefined = "unset";
+    try {
+      value = readBuildTimeApiBaseUrl();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(value).toBeUndefined();
+  });
+
+  it("keeps the exact member chain esbuild's define replaces", () => {
+    const source = readFileSync(resolve(import.meta.dirname, "../src/shopify-runtime.ts"), "utf8");
+    expect(source).toMatch(/[^?.\w]process\.env\.ARCHWAY_CONVERT_API_BASE_URL[^!?\w]/);
+    expect(source).not.toMatch(
+      /process\?\.|env\?\.ARCHWAY|ARCHWAY_CONVERT_API_BASE_URL!|api_base_url/,
+    );
+  });
+
+  it("keeps the origin check byte-identical in both Shopify extensions", () => {
+    const copy = (dir: string) =>
+      readFileSync(resolve(import.meta.dirname, "../..", dir, "src/api-origin.ts"), "utf8");
+    expect(copy("shopify-checkout-ui")).toBe(copy("shopify-post-purchase"));
+  });
+});
+
+describe("tenant_id and slot settings", () => {
+  it.each([
+    ["a non-UUID tenant", { tenant_id: "tenant", slot: "after_details" }],
+    ["a short UUID tenant", { tenant_id: tenantId.slice(0, -1), slot: "after_details" }],
+    ["a braced UUID tenant", { tenant_id: `{${tenantId}}`, slot: "after_details" }],
+    ["a header-injecting tenant", { tenant_id: tenantId + "\r\nX-Evil: 1", slot: "after_details" }],
+    ["a numeric tenant", { tenant_id: 1, slot: "after_details" }],
+    ["an uppercase slot", { tenant_id: tenantId, slot: "After_details" }],
+    ["a slot with spaces", { tenant_id: tenantId, slot: "after details" }],
+    ["a path slot", { tenant_id: tenantId, slot: "../after_details" }],
+    ["a slot starting with a dash", { tenant_id: tenantId, slot: "-after" }],
+    ["a 129-character slot", { tenant_id: tenantId, slot: "a".repeat(129) }],
+    ["a header-injecting slot", { tenant_id: tenantId, slot: "s\r\nX-Evil: 1" }],
+  ])("renders nothing and sends nothing with %s", async (_label, settings) => {
+    const api = shopifyApi({ settings: { value: settings } });
+    expect(readShopifyRenderRequest("checkout", api)).toBeNull();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    expect(
+      await runCheckoutExtension({ shopify: api, document: fakeDocument(), fetch }),
+    ).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("accepts an uppercase UUID, a 128-character slot and surrounding whitespace", () => {
+    const upper = tenantId.toUpperCase();
+    const slot = "a".repeat(128);
+    const api = shopifyApi({ settings: { value: { tenant_id: ` ${upper} `, slot: ` ${slot} ` } } });
+    expect(readShopifyRenderRequest("checkout", api)?.request).toMatchObject({
+      tenantId: upper,
+      slot,
+    });
+  });
+});
+
 describe("renderBlocksToPolarisRoot", () => {
+  it.each(["constructor", "toString", "__proto__", "hasOwnProperty", "valueOf"])(
+    "renders a banner with the inherited Object key %s as the auto tone",
+    (tone) => {
+      const doc = fakeDocument();
+      const controller = {
+        view: { kind: "blocks", blocks: [{ ...callout, tone }] },
+      } as unknown as CheckoutController;
+      renderBlocksToPolarisRoot(doc, doc.body, controller);
+      expect(doc.body.all("s-banner")[0]!.attributes.get("tone")).toBe("auto");
+    },
+  );
+
   it("renders banners and offers with Polaris components and text-only content", async () => {
     const { root } = await mounted([callout, upsell]);
     const [stack] = root.children;
@@ -1219,7 +1354,7 @@ describe("runShopifyCheckoutExtension signal hydration", () => {
     expect(doc.body.children).toHaveLength(0);
     expect(fetch).not.toHaveBeenCalled();
 
-    settings.set({ api_base_url: apiBaseUrl, tenant_id: tenantId, slot: "after_details" });
+    settings.set({ tenant_id: tenantId, slot: "after_details" });
     order.set({ id: "gid://shopify/Order/99" });
     await flush();
     expect(fetch).not.toHaveBeenCalled();
@@ -1317,7 +1452,6 @@ describe("runShopifyCheckoutExtension signal hydration", () => {
     const order = signal<{ id: string } | undefined>(undefined);
     const lines = signal<readonly ShopifyCartLine[] | undefined>(undefined);
     const settings = signal<Record<string, unknown>>({
-      api_base_url: apiBaseUrl,
       tenant_id: tenantId,
       slot: "after_details",
     });
@@ -1349,7 +1483,6 @@ describe("runShopifyCheckoutExtension signal hydration", () => {
     const { fetch, requests } = serverFetch([callout]);
     const doc = fakeDocument();
     const settings = signal<Record<string, unknown>>({
-      api_base_url: apiBaseUrl,
       tenant_id: tenantId,
       slot: "after_details",
     });

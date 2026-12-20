@@ -3,6 +3,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { applyProfile } from "@archwayai/convert-config";
 import { Secret } from "@archwayai/convert-host";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { submitLeadCapture } from "../../../packages/sdk/dist/core/index.js";
 import {
   createPinnedHttpsSender,
   defaultPinnedDispatch,
@@ -46,6 +47,9 @@ const overlay = (key: string, extra: Record<string, unknown> = {}): Record<strin
   triggers: [{ type: "dwell_seconds", minSeconds: 5 }],
   ...extra,
 });
+
+const REWARD = { couponCode: "GATED15", label: "15% off your first order", autoApply: true };
+const OPEN_REWARD = { couponCode: "OPEN10" };
 
 const leadCapture = (slotRef: string, channels: string[] = ["email"]): Record<string, unknown> => ({
   channels,
@@ -740,6 +744,8 @@ describe("storefront session auth + POST /v1/promos/leads on PG18 FORCE RLS", ()
       overlay("overlay_weak", { leadCapture: leadCapture(SLOT_WEAK) }),
       overlay("overlay_disabled", { enabled: false, leadCapture: leadCapture(SLOT_OK) }),
       overlay("overlay_no_capture"),
+      overlay("overlay_reward", { leadCapture: leadCapture(SLOT_OK), incentive: REWARD }),
+      overlay("overlay_open_reward", { incentive: OPEN_REWARD }),
       {
         key: "bar_free_ship",
         kind: "promo_bar",
@@ -803,6 +809,61 @@ describe("storefront session auth + POST /v1/promos/leads on PG18 FORCE RLS", ()
       }
     });
   }
+
+  it("withholds a lead-gated coupon from POST /v1/promos and delivers it after a relayed lead", async () => {
+    const auth = { authorization: `Bearer ${mint(tenantA)}`, "x-archway-tenant-id": tenantA };
+    const promos = await post("/v1/promos", auth, {});
+    expect(promos.status).toBe(200);
+    const text = await promos.text();
+    expect(text).not.toContain("GATED15");
+    const byKey = new Map(
+      (JSON.parse(text) as { promos: { config: Record<string, unknown> }[] }).promos.map((p) => [
+        p.config["key"],
+        p.config,
+      ]),
+    );
+    expect(byKey.get("overlay_reward")).toMatchObject({ leadCapture: expect.any(Object) });
+    expect(byKey.get("overlay_reward")).not.toHaveProperty("incentive");
+    expect(byKey.get("overlay_open_reward")).toMatchObject({ incentive: OPEN_REWARD });
+
+    nextResult = { ok: false, reason: "upstream_status", status: 500 } as PinnedHttpsResult;
+    const failed = await post("/v1/promos/leads", auth, lead({ promoKey: "overlay_reward" }));
+    expect(failed.status).toBe(502);
+    expect(await failed.text()).not.toContain("GATED15");
+
+    nextResult = { ok: true, status: 202 };
+    const accepted = await post("/v1/promos/leads", auth, lead({ promoKey: "overlay_reward" }));
+    expect(accepted.status).toBe(202);
+    expect(await accepted.json()).toEqual({
+      accepted: true,
+      promoKey: "overlay_reward",
+      incentive: REWARD,
+    });
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.body).not.toContain("GATED15");
+
+    // The response is what @archwayai/convert-sdk's submitLeadCapture reveals as the reward.
+    const reward = await submitLeadCapture(
+      {
+        channels: ["email"],
+        consentRequired: true,
+        consentText: "I agree to receive marketing messages.",
+      },
+      {
+        tenantId: tenantA,
+        overlayKey: "overlay_reward",
+        channel: "email",
+        email: EMAIL,
+        pagePath: "/",
+        consentGranted: true,
+        onLeadCaptured: async () => {
+          const res = await post("/v1/promos/leads", auth, lead({ promoKey: "overlay_reward" }));
+          return (await res.json()) as { incentive?: typeof REWARD };
+        },
+      },
+    );
+    expect(reward).toEqual({ ok: true, incentive: REWARD });
+  });
 
   it("relays a consented lead as a signed ARCHWAY_CONVERT_LEAD_V1 webhook and stores no PII", async () => {
     const before = Date.now();

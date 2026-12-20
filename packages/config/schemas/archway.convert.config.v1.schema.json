@@ -225,6 +225,7 @@
                               "type": "boolean"
                             },
                             "customAttributes": {
+                              "maxItems": 64,
                               "type": "array",
                               "items": {
                                 "type": "object",
@@ -526,6 +527,7 @@
                               "type": "boolean"
                             },
                             "customAttributes": {
+                              "maxItems": 64,
                               "type": "array",
                               "items": {
                                 "type": "object",
@@ -693,6 +695,7 @@
                               "type": "boolean"
                             },
                             "customAttributes": {
+                              "maxItems": 64,
                               "type": "array",
                               "items": {
                                 "type": "object",
@@ -846,6 +849,7 @@
                               "type": "boolean"
                             },
                             "customAttributes": {
+                              "maxItems": 64,
                               "type": "array",
                               "items": {
                                 "type": "object",
@@ -1011,6 +1015,7 @@
                               "type": "boolean"
                             },
                             "customAttributes": {
+                              "maxItems": 64,
                               "type": "array",
                               "items": {
                                 "type": "object",
@@ -1099,6 +1104,7 @@
                         "type": "boolean"
                       },
                       "customAttributes": {
+                        "maxItems": 64,
                         "type": "array",
                         "items": {
                           "type": "object",
@@ -1400,6 +1406,7 @@
                         "type": "boolean"
                       },
                       "customAttributes": {
+                        "maxItems": 64,
                         "type": "array",
                         "items": {
                           "type": "object",
@@ -1567,6 +1574,7 @@
                         "type": "boolean"
                       },
                       "customAttributes": {
+                        "maxItems": 64,
                         "type": "array",
                         "items": {
                           "type": "object",
@@ -1720,6 +1728,7 @@
                         "type": "boolean"
                       },
                       "customAttributes": {
+                        "maxItems": 64,
                         "type": "array",
                         "items": {
                           "type": "object",
@@ -1885,6 +1894,7 @@
                         "type": "boolean"
                       },
                       "customAttributes": {
+                        "maxItems": 64,
                         "type": "array",
                         "items": {
                           "type": "object",
@@ -2340,6 +2350,7 @@
                     "maxLength": 40
                   },
                   "customAttributes": {
+                    "maxItems": 64,
                     "type": "array",
                     "items": {
                       "type": "object",
@@ -3551,6 +3562,7 @@
                   },
                   "customAttributes": {
                     "default": [],
+                    "maxItems": 64,
                     "type": "array",
                     "items": {
                       "type": "object",
@@ -4958,6 +4970,7 @@
                       "maxLength": 60
                     },
                     "customAttributes": {
+                      "maxItems": 64,
                       "type": "array",
                       "items": {
                         "type": "object",

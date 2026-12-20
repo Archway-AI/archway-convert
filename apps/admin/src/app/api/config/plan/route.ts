@@ -1,8 +1,9 @@
 import { consoleOidcMode } from "../../../../auth";
 import {
   ADMIN_RESPONSE_HEADERS,
+  crossOrigin,
   gatewayAuthorization,
-  readJsonBodyWithLimit,
+  readJsonRequest,
   rejectDualCredentials,
 } from "../../../../http";
 import { configExportApi, loadConfigBaseline, review } from "../../../../plan";
@@ -20,12 +21,15 @@ export async function POST(request: Request) {
   } else {
     const dual = rejectDualCredentials(request.headers);
     if (!dual.ok) return json({ error: dual.error }, dual.status);
+    if (configExportApi() && !authorization)
+      return json({ error: "Sign in to review changes." }, 401);
+    if (crossOrigin(request)) return json({ error: "Cross-origin request rejected." }, 403);
   }
-  const body = await readJsonBodyWithLimit(request, undefined, NO_STORE);
+  const body = await readJsonRequest(request, undefined, NO_STORE);
   if (!body.ok) return body.response;
   baseline ??= await loadConfigBaseline(authorization, request);
   if (baseline.source === "unavailable") return json({ error: baseline.error }, baseline.status);
-  if (configExportApi() && authorization && baseline.source !== "live") {
+  if (configExportApi() && baseline.source !== "live") {
     return json({ error: "Configuration API is unavailable." }, 502);
   }
   const plan = review(body.value, baseline.profile);

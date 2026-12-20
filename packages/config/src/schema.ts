@@ -76,6 +76,10 @@ export const LineAttributeSchema = z
   })
   .strict();
 
+/** Most line attributes one offer may carry; the checkout extension enforces the same bound. */
+export const MAX_LINE_ATTRIBUTES = 64;
+const LineAttributes = z.array(LineAttributeSchema).max(MAX_LINE_ATTRIBUTES);
+
 const SetOperatorSchema = z.enum(["any", "all", "none"]);
 const StringOperatorSchema = z.enum([
   "exists",
@@ -447,7 +451,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
     limit: z.int().min(1).max(24).optional(),
     excludeInCart: z.boolean().optional(),
     includeUnavailable: z.boolean().optional(),
-    customAttributes: z.array(LineAttributeSchema).optional(),
+    customAttributes: LineAttributes.optional(),
     attributeBinding: AttributeBindingSchema.optional(),
     copyOverride: CopyOverrideSchema.optional(),
     badge: safeText(60).optional(),
@@ -463,7 +467,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
       attributeBinding: AttributeBindingSchema.optional(),
       variantIds: z.array(z.string().min(1)).min(1),
       excludeInCart: z.boolean().optional(),
-      customAttributes: z.array(LineAttributeSchema).optional(),
+      customAttributes: LineAttributes.optional(),
       badge: safeText(60).optional(),
       discountPercent: z.number().min(0).max(100).optional(),
     })
@@ -480,7 +484,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
       limit: z.number().int().min(1).max(24).optional(),
       excludeInCart: z.boolean().optional(),
       includeUnavailable: z.boolean().optional(),
-      customAttributes: z.array(LineAttributeSchema).optional(),
+      customAttributes: LineAttributes.optional(),
       badge: safeText(60).optional(),
     })
     .strict(),
@@ -494,7 +498,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
       minSupport: z.number().min(0).max(1).optional(),
       limit: z.number().int().min(1).max(24).optional(),
       excludeInCart: z.boolean().optional(),
-      customAttributes: z.array(LineAttributeSchema).optional(),
+      customAttributes: LineAttributes.optional(),
       badge: safeText(60).optional(),
     })
     .strict(),
@@ -517,7 +521,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
         )
         .min(1),
       excludeInCart: z.boolean().optional(),
-      customAttributes: z.array(LineAttributeSchema).optional(),
+      customAttributes: LineAttributes.optional(),
     })
     .strict(),
 ]);
@@ -821,7 +825,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
       variantIds: z.array(z.string().min(1)).max(3).optional(),
       maxItems: z.number().int().min(1).max(3).default(3),
       ctaLabel: safeText(40),
-      customAttributes: z.array(LineAttributeSchema).optional(),
+      customAttributes: LineAttributes.optional(),
       experimentKey: z.string().regex(KEY_SLUG_RE).optional(),
     })
     .strict(),
@@ -885,7 +889,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
       variantId: z.string().min(1),
       ctaLabel: safeText(40).optional(),
       defaultEnabled: z.boolean().default(false),
-      customAttributes: z.array(LineAttributeSchema).default([]),
+      customAttributes: LineAttributes.default([]),
       allowSubscriptionUpgrade: z.boolean().optional(),
       sellingPlanId: z.string().min(1).optional(),
     })
@@ -1261,7 +1265,7 @@ export const LandingPageSchema = z
             variantId: z.string().min(1).max(512),
             sellingPlanId: z.string().min(1).max(512).optional(),
             badge: safeText(60).optional(),
-            customAttributes: z.array(LineAttributeSchema).optional(),
+            customAttributes: LineAttributes.optional(),
           })
           .strict(),
       )

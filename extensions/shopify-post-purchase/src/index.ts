@@ -5,9 +5,11 @@
 // (falling back to a top-level `globalThis.extend`).
 // The same handlers are also exported by name, so explicit target exports work too. Configuration comes from the
 // per-call `inputData.extension.config`, else the `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global, else the API
-// origin Shopify CLI inlines from `ARCHWAY_CONVERT_API_BASE_URL` at build time. A `checkout_post_purchase` extension
-// has no merchant settings, so the bundle normally carries no tenant: the API resolves it from the shop in Shopify's
-// signed input token. Anything missing or unsafe declines to render (`{ render: false }`) or finishes (`done()`).
+// origin Shopify CLI inlines from `ARCHWAY_CONVERT_API_BASE_URL` at build time. That build-time origin, when set, pins
+// every request: a config naming any other origin declines. A `checkout_post_purchase` extension has no merchant
+// settings, so the bundle normally carries no tenant: the API resolves it from the shop in Shopify's signed input
+// token. Anything missing or unsafe declines to render (`{ render: false }`) or finishes (`done()`).
+import { parseApiOrigin } from "./api-origin.ts";
 import {
   createPostPurchaseHandlers,
   registerPostPurchaseExtension,
@@ -40,15 +42,15 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
- * `{ apiBaseUrl, tenantId?, funnelKey? }` with an `https:` API and no credentials in it, or undefined. A `tenantId`
- * that is present must be a UUID.
+ * `{ apiBaseUrl, tenantId?, funnelKey? }` with `apiBaseUrl` normalized to its exact `https:` origin on a public DNS
+ * name (no credentials, IP literal or `localhost`, `.local` or `.internal` host), or undefined. A `tenantId` that is
+ * present must be a UUID.
  */
 export function parsePostPurchaseConfig(raw: unknown): ShopifyPostPurchaseConfig | undefined {
   if (!isRecord(raw)) return undefined;
-  const { apiBaseUrl, tenantId, funnelKey } = raw;
-  if (typeof apiBaseUrl !== "string" || !URL.canParse(apiBaseUrl)) return undefined;
-  const url = new URL(apiBaseUrl);
-  if (url.protocol !== "https:" || url.username || url.password) return undefined;
+  const { tenantId, funnelKey } = raw;
+  const apiBaseUrl = parseApiOrigin(raw["apiBaseUrl"]);
+  if (apiBaseUrl === undefined) return undefined;
   if (tenantId !== undefined && (typeof tenantId !== "string" || !UUID_RE.test(tenantId))) {
     return undefined;
   }
@@ -83,7 +85,9 @@ export function readBuildTimeApiBaseUrl(): string | undefined {
 /**
  * The config for one call. A per-call `inputData.extension.config` wins, then the runtime global, then the
  * build-time API origin. A per-call or global config that is present must be valid on its own and never falls
- * through to the next source. Never throws; undefined means decline.
+ * through to the next source. A build-time origin, when set, pins the API: an unsafe one declines every call, and a
+ * per-call or global config may add a tenant and funnel but declines if it names any other origin. Never throws;
+ * undefined means decline.
  */
 export function resolvePostPurchaseRuntimeConfig(
   inputData: unknown,
@@ -91,15 +95,20 @@ export function resolvePostPurchaseRuntimeConfig(
   buildTimeApiBaseUrl: string | undefined = readBuildTimeApiBaseUrl(),
 ): ShopifyPostPurchaseConfig | undefined {
   try {
+    const pinned = parseApiOrigin(buildTimeApiBaseUrl);
+    if (buildTimeApiBaseUrl !== undefined && pinned === undefined) return undefined;
     const extension = isRecord(inputData) ? inputData["extension"] : undefined;
     const perCall = isRecord(extension) ? extension["config"] : undefined;
-    if (perCall !== undefined) return parsePostPurchaseConfig(perCall);
     const global = runtime[POST_PURCHASE_CONFIG_GLOBAL];
-    if (global !== undefined) return parsePostPurchaseConfig(global);
-    if (buildTimeApiBaseUrl !== undefined) {
-      return parsePostPurchaseConfig({ apiBaseUrl: buildTimeApiBaseUrl });
-    }
-    return undefined;
+    const config =
+      perCall !== undefined
+        ? parsePostPurchaseConfig(perCall)
+        : global !== undefined
+          ? parsePostPurchaseConfig(global)
+          : pinned === undefined
+            ? undefined
+            : { apiBaseUrl: pinned };
+    return config && (pinned === undefined || config.apiBaseUrl === pinned) ? config : undefined;
   } catch {
     return undefined;
   }

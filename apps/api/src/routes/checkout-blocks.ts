@@ -52,6 +52,7 @@ import {
   CommerceRenderRequestSchema,
   KeySchema,
   MAX_RENDER_BUDGET_MS,
+  MAX_OFFER_TITLE,
   MAX_UPSELL_OFFERS,
   parseDecimalMoneyToMinorUnits,
   RenderRequestSchema,
@@ -617,6 +618,11 @@ async function resolveCatalog(
   }
 }
 
+/** Long catalog titles are cut, not rejected, so one title never costs the shopper the whole block. */
+function boundedTitle(title: string): string {
+  return title.length <= MAX_OFFER_TITLE ? title : [...title].slice(0, MAX_OFFER_TITLE).join("");
+}
+
 function upsellBlock(
   upsell: UpsellPlan,
   catalog: ReadonlyMap<string, CatalogVariant> | undefined,
@@ -636,7 +642,7 @@ function upsellBlock(
         ...(variant
           ? {
               productId: variant.productId,
-              title: variant.title,
+              title: boundedTitle(variant.title),
               priceCents: variant.priceCents,
               currencyCode: variant.currencyCode,
             }

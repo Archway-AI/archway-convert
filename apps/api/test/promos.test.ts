@@ -210,6 +210,8 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
     const rawText = await rawRes.text();
     expect(rawText).not.toContain("campaignsWebhookSlotRef");
     expect(rawText).not.toContain("doppler:");
+    // A lead-gated coupon is revealed only after a relayed lead submission.
+    expect(rawText).not.toContain("WELCOME15");
     expect(rawText).not.toContain("bar_disabled");
     expect(rawText).not.toContain("bar_tenant_b");
 

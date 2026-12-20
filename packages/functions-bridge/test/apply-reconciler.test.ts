@@ -1,6 +1,9 @@
 import type { ConvertProfile } from "@archwayai/convert-config";
 import { describe, expect, it } from "vitest";
 import {
+  FunctionConfigurationTooLargeError,
+  functionMetafieldJson,
+  MAX_FUNCTION_METAFIELD_BYTES,
   MissingHostScopesError,
   reconcileProfileFunctions,
   type HostCartTransformNode,
@@ -376,6 +379,63 @@ describe("cart transform currency (H-1)", () => {
         ...(currencyCode === undefined ? {} : { currencyCode }),
       }),
     ).rejects.toThrow(/currenc/i);
+    expect(port.writes).toEqual([]);
+  });
+});
+
+describe("reconcile input guards", () => {
+  const big = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      ...bundle(10),
+      parentVariantId: `gid://shopify/ProductVariant/${1000 + i}`,
+      title: `Starter bundle ${i} `.padEnd(120, "x"),
+    }));
+
+  it("measures metafield JSON in UTF-8 bytes against Shopify's 10,000-byte limit", () => {
+    expect(functionMetafieldJson("a".repeat(9_998))).toHaveLength(10_000);
+    expect(() => functionMetafieldJson("a".repeat(9_999))).toThrow(
+      FunctionConfigurationTooLargeError,
+    );
+    // 3,333 three-byte characters plus two quotes is 10,001 bytes but only 3,335 UTF-16 units.
+    expect(() => functionMetafieldJson("€".repeat(3_333))).toThrow(/10001 bytes/);
+    expect(MAX_FUNCTION_METAFIELD_BYTES).toBe(10_000);
+  });
+
+  it("refuses an oversized cart transform configuration before any read or write", async () => {
+    const port = fakePort();
+    let listed = false;
+    const guarded = {
+      ...port,
+      listCartTransforms: () => ((listed = true), port.listCartTransforms()),
+    };
+    await expect(
+      reconcileProfileFunctions({
+        profile: { blocks: [addon("addon", big(80))] },
+        hostPort: guarded,
+      }),
+    ).rejects.toThrow(FunctionConfigurationTooLargeError);
+    expect(listed).toBe(false);
+    expect(port.writes).toEqual([]);
+  });
+
+  it.each([
+    ["a blank", [{ id: " ", configDigest: "x" }]],
+    [
+      "a duplicate",
+      [
+        { id: "t1", configDigest: "x" },
+        { id: "t1", configDigest: "y" },
+      ],
+    ],
+  ])("refuses %s existing cart transform ID before any write", async (_label, transforms) => {
+    const port = fakePort();
+    port.listCartTransforms = () => Promise.resolve(transforms);
+    await expect(
+      reconcileProfileFunctions({
+        profile: { blocks: [addon("addon", [bundle(10)])] },
+        hostPort: port,
+      }),
+    ).rejects.toThrow(/Cart transform node ID|Duplicate cart transform/);
     expect(port.writes).toEqual([]);
   });
 });

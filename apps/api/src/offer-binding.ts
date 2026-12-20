@@ -1,4 +1,8 @@
-import { AttributeBindingSchema, scanForSecretsOrPii } from "@archwayai/convert-config";
+import {
+  AttributeBindingSchema,
+  MAX_LINE_ATTRIBUTES,
+  scanForSecretsOrPii,
+} from "@archwayai/convert-config";
 import type {
   AttributeBinding,
   CartLine,
@@ -109,14 +113,30 @@ function sourceLines(
   return triggerLineId === undefined ? undefined : selected;
 }
 
-/** Rule attributes override block defaults. Only explicitly named values from one line may fill gaps. */
+type Binding = Pick<UpsellOffer, "customAttributes" | "attributeBinding" | "configuratorFlowKey">;
+
+/**
+ * Rule attributes override block defaults. Only explicitly named values from one line may fill gaps. An offer whose
+ * merged attributes exceed `MAX_LINE_ATTRIBUTES` is dropped, since the checkout extension would refuse it anyway.
+ */
 export function resolveOfferBinding(
   lines: readonly CartLine[],
   candidate?: RankedCandidate,
   defaults?: BindingSource,
   ruleset?: Ruleset,
   triggerLineId?: string,
-): Pick<UpsellOffer, "customAttributes" | "attributeBinding" | "configuratorFlowKey"> | null {
+): Binding | null {
+  const binding = bindOffer(lines, candidate, defaults, ruleset, triggerLineId);
+  return binding && binding.customAttributes.length <= MAX_LINE_ATTRIBUTES ? binding : null;
+}
+
+function bindOffer(
+  lines: readonly CartLine[],
+  candidate?: RankedCandidate,
+  defaults?: BindingSource,
+  ruleset?: Ruleset,
+  triggerLineId?: string,
+): Binding | null {
   const policy = candidate?.attributeBinding ?? defaults?.attributeBinding;
   const fixed = new Map<string, string>();
   for (const attr of [
@@ -208,13 +228,28 @@ export type BindingDropReason =
   | "invalid_binding_policy"
   | "missing_configurator_flow"
   | "missing_required_keys"
+  | "too_many_attributes"
   | "unsafe_attribute_key_or_value";
 
-/** Why `resolveOfferBinding` returned `null` for this candidate. Call it only after a `null`. */
+/**
+ * Why `resolveOfferBinding` returned `null` for these same arguments. Call it only after a `null`. The attribute cap
+ * is judged on the merged list, inherited cart values included, exactly as `resolveOfferBinding` judged it.
+ */
 export function bindingDropReason(
+  lines: readonly CartLine[],
   candidate: RankedCandidate,
   defaults?: BindingSource,
+  ruleset?: Ruleset,
+  triggerLineId?: string,
 ): BindingDropReason {
+  const merged = bindOffer(lines, candidate, defaults, ruleset, triggerLineId);
+  if (merged && merged.customAttributes.length > MAX_LINE_ATTRIBUTES) return "too_many_attributes";
+  const keys = new Set(
+    [...(defaults?.customAttributes ?? []), ...(candidate.customAttributes ?? [])].map(
+      (attr) => attr.key,
+    ),
+  );
+  if (keys.size > MAX_LINE_ATTRIBUTES) return "too_many_attributes";
   const parsed = AttributeBindingSchema.safeParse(
     candidate.attributeBinding ?? defaults?.attributeBinding,
   );

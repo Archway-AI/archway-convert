@@ -8,6 +8,9 @@ import type {
   Surface,
   SurveyAnswer,
   SurveyIncentive,
+  SurveyOption,
+  SurveyQuestionType,
+  UpsellOffer,
 } from "./contract.ts";
 
 export type CartChange =
@@ -28,6 +31,9 @@ export type CheckoutView = { kind: "empty" } | { kind: "blocks"; blocks: readonl
 
 const UNSAFE_TEXT_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
 
+/** Length in Unicode code points, so an astral emoji counts once as it does in the producer schemas. */
+const codePoints = (value: string) => [...value].length;
+
 function parseIncentive(raw: unknown): SurveyIncentive | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const record = raw as Record<string, unknown>;
@@ -37,7 +43,7 @@ function parseIncentive(raw: unknown): SurveyIncentive | undefined {
   const { couponCode, label, autoApply } = record;
   if (
     typeof couponCode !== "string" ||
-    couponCode.length > 64 ||
+    codePoints(couponCode) > 64 ||
     couponCode.trim().length === 0 ||
     UNSAFE_TEXT_RE.test(couponCode)
   ) {
@@ -46,7 +52,7 @@ function parseIncentive(raw: unknown): SurveyIncentive | undefined {
   if (
     label !== undefined &&
     (typeof label !== "string" ||
-      label.length > 160 ||
+      codePoints(label) > 160 ||
       label.trim().length === 0 ||
       UNSAFE_TEXT_RE.test(label))
   ) {
@@ -60,6 +66,189 @@ function parseIncentive(raw: unknown): SurveyIncentive | undefined {
     ...(label !== undefined ? { label: label.trim() } : {}),
     ...(autoApply !== undefined ? { autoApply } : {}),
   };
+}
+
+const CONTROL_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+const BLOCK_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const CURRENCY_RE = /^[A-Z]{3}$/;
+const MAX_BLOCKS = 16;
+const MAX_OFFERS = 10;
+const MAX_OPTIONS = 32;
+// Bounds mirror `packages/config` and `apps/api/src/contract.ts` so no valid server block is dropped.
+const MAX_ATTRIBUTES = 64;
+const MAX_ATTRIBUTE_KEY = 128;
+const MAX_ATTRIBUTE_VALUE = 512;
+const MAX_COPY = 200;
+const MAX_ID = 256;
+// Host catalog titles join a product title and its variant option values, each up to 255 characters.
+const MAX_OFFER_TITLE = 2048;
+const BANNER_TONES: ReadonlySet<string> = new Set(["info", "success", "warning", "neutral"]);
+const QUESTION_TYPES: ReadonlySet<string> = new Set([
+  "single_choice",
+  "multi_response",
+  "nps",
+  "open_ended",
+  "date",
+]);
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** A non-blank string of at most `max` code points, free of control, format and line-separator characters. */
+function text(value: unknown, max: number): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= max * 2 &&
+    codePoints(value) <= max &&
+    value.trim().length > 0 &&
+    !CONTROL_RE.test(value)
+  );
+}
+const optionalText = (value: unknown, max: number) => value === undefined || text(value, max);
+const isBlockKey = (value: unknown): value is string =>
+  typeof value === "string" && BLOCK_KEY_RE.test(value);
+const nonNegInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const safeInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value);
+
+function parseList<T>(raw: unknown, max: number, item: (value: unknown) => T | undefined) {
+  if (!Array.isArray(raw) || raw.length > max) return undefined;
+  const parsed: T[] = [];
+  for (const value of raw) {
+    const result = item(value);
+    if (result === undefined) return undefined;
+    parsed.push(result);
+  }
+  return parsed;
+}
+
+function parseAttribute(raw: unknown): Attribute | undefined {
+  if (!isObject(raw) || !text(raw["key"], MAX_ATTRIBUTE_KEY) || typeof raw["value"] !== "string")
+    return undefined;
+  const value = raw["value"];
+  if (value.length > MAX_ATTRIBUTE_VALUE * 2 || codePoints(value) > MAX_ATTRIBUTE_VALUE)
+    return undefined;
+  if (CONTROL_RE.test(value)) return undefined;
+  return { key: raw["key"], value };
+}
+
+function parseOption(raw: unknown): SurveyOption | undefined {
+  if (!isObject(raw) || !isBlockKey(raw["key"]) || !text(raw["label"], 160)) return undefined;
+  return { key: raw["key"], label: raw["label"] };
+}
+
+function parseOffer(raw: unknown): UpsellOffer | undefined {
+  if (!isObject(raw) || !text(raw["variantId"], MAX_ID)) return undefined;
+  const { productId, title, priceCents, currencyCode, badge, discountPercent } = raw;
+  const { upgradeFromVariantId, priceDeltaCents } = raw;
+  const customAttributes = parseList(raw["customAttributes"] ?? [], MAX_ATTRIBUTES, parseAttribute);
+  if (
+    !customAttributes ||
+    !optionalText(productId, MAX_ID) ||
+    !optionalText(title, MAX_OFFER_TITLE) ||
+    !optionalText(badge, MAX_COPY) ||
+    !optionalText(upgradeFromVariantId, MAX_ID) ||
+    (priceCents !== undefined && !nonNegInt(priceCents)) ||
+    (priceDeltaCents !== undefined && !safeInt(priceDeltaCents)) ||
+    (currencyCode !== undefined &&
+      (typeof currencyCode !== "string" || !CURRENCY_RE.test(currencyCode))) ||
+    (discountPercent !== undefined &&
+      (typeof discountPercent !== "number" ||
+        !Number.isFinite(discountPercent) ||
+        discountPercent < 0 ||
+        discountPercent > 100))
+  ) {
+    return undefined;
+  }
+  return {
+    variantId: raw["variantId"] as string,
+    ...(productId !== undefined ? { productId: productId as string } : {}),
+    ...(title !== undefined ? { title: title as string } : {}),
+    ...(priceCents !== undefined ? { priceCents: priceCents as number } : {}),
+    ...(currencyCode !== undefined ? { currencyCode: currencyCode as string } : {}),
+    ...(badge !== undefined ? { badge: badge as string } : {}),
+    ...(discountPercent !== undefined ? { discountPercent: discountPercent as number } : {}),
+    ...(upgradeFromVariantId !== undefined
+      ? { upgradeFromVariantId: upgradeFromVariantId as string }
+      : {}),
+    ...(priceDeltaCents !== undefined ? { priceDeltaCents: priceDeltaCents as number } : {}),
+    customAttributes,
+  };
+}
+
+/**
+ * One server-returned block rebuilt from an allowlist of bounded, control-character-free fields, or undefined. Unknown
+ * fields are dropped; a malformed block is skipped rather than rendered.
+ */
+export function parseCheckoutBlock(raw: unknown): CheckoutBlock | undefined {
+  if (!isObject(raw) || !isBlockKey(raw["blockKey"])) return undefined;
+  const key = raw["blockKey"];
+  switch (raw["type"]) {
+    case "control_holdout":
+      return isObject(raw["experiment"])
+        ? { type: "control_holdout", blockKey: key, experiment: raw["experiment"] as never }
+        : undefined;
+    case "callout_banner": {
+      const { title, body, tone } = raw;
+      if (!text(title, 160) || !text(body, 1000) || typeof tone !== "string") return undefined;
+      if (!BANNER_TONES.has(tone)) return undefined;
+      return { type: "callout_banner", blockKey: key, title, body, tone: tone as never };
+    }
+    case "upsell_offer": {
+      const { heading, ctaLabel } = raw;
+      const offers = parseList(raw["offers"], MAX_OFFERS, parseOffer);
+      if (!text(heading, MAX_COPY) || !text(ctaLabel, MAX_COPY) || !offers) return undefined;
+      return { type: "upsell_offer", blockKey: key, heading, ctaLabel, offers };
+    }
+    case "survey_card": {
+      const { surveyKey, prompt, questionType, maxSelections, allowOther, otherLabel } = raw;
+      const options = parseList(raw["options"], MAX_OPTIONS, parseOption);
+      if (
+        !isBlockKey(surveyKey) ||
+        !text(prompt, 500) ||
+        !options ||
+        typeof allowOther !== "boolean" ||
+        !optionalText(otherLabel, 160) ||
+        (questionType !== undefined &&
+          (typeof questionType !== "string" || !QUESTION_TYPES.has(questionType))) ||
+        (maxSelections !== undefined &&
+          (!nonNegInt(maxSelections) || maxSelections < 1 || maxSelections > MAX_OPTIONS))
+      ) {
+        return undefined;
+      }
+      return {
+        type: "survey_card",
+        blockKey: key,
+        surveyKey,
+        prompt,
+        ...(questionType !== undefined ? { questionType: questionType as SurveyQuestionType } : {}),
+        ...(maxSelections !== undefined ? { maxSelections } : {}),
+        options,
+        allowOther,
+        ...(otherLabel !== undefined ? { otherLabel: otherLabel as string } : {}),
+      };
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** A server-returned survey follow-up rebuilt from bounded fields, or undefined. */
+export function parseFollowUp(raw: unknown): FollowUp | undefined {
+  if (!isObject(raw)) return undefined;
+  const { parentOptionKey, prompt, allowFreeText } = raw;
+  const options =
+    raw["options"] === undefined ? undefined : parseList(raw["options"], MAX_OPTIONS, parseOption);
+  if (
+    !isBlockKey(parentOptionKey) ||
+    !text(prompt, 500) ||
+    typeof allowFreeText !== "boolean" ||
+    (raw["options"] !== undefined && !options)
+  ) {
+    return undefined;
+  }
+  return { parentOptionKey, prompt, ...(options ? { options } : {}), allowFreeText };
 }
 
 // One client per checkout session. Remounts share impressions without retaining old sessions.
@@ -102,9 +291,12 @@ export async function mountCheckoutBlocks(surface: Surface, options: MountOption
       response.contract === "CHECKOUTBLOCKS1" &&
       response.tenantId === tenantId.toLowerCase() &&
       response.slot === slot &&
-      response.failOpen === false
+      response.failOpen === false &&
+      Array.isArray(response.blocks)
     ) {
-      for (const block of response.blocks) {
+      for (const raw of response.blocks.slice(0, MAX_BLOCKS)) {
+        const block = parseCheckoutBlock(raw);
+        if (!block) continue;
         switch (block.type) {
           case "control_holdout":
             // The render endpoint commits both arms' exposures, including the holdout.
@@ -197,11 +389,14 @@ export async function mountCheckoutBlocks(surface: Surface, options: MountOption
           return;
         }
         const incentive = parseIncentive(response.incentive);
-        if (response.followUp) {
+        const followUp =
+          response.followUp === undefined ? undefined : parseFollowUp(response.followUp);
+        if (response.followUp !== undefined && !followUp) return;
+        if (followUp) {
           if (incentive && blocks.get(blockKey)?.type === "pending") {
             earnedIncentives.set(blockKey, incentive);
           }
-          return { type: "clarification", blockKey, surveyKey, followUp: response.followUp };
+          return { type: "clarification", blockKey, surveyKey, followUp };
         }
         if (incentive) {
           return { type: "incentive", blockKey, surveyKey, incentive };

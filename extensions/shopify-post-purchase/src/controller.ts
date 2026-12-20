@@ -1,4 +1,6 @@
 // Pure post-purchase controller and API client. Web APIs only: no Node, database or server import.
+import { parseApiOrigin } from "./api-origin.ts";
+
 export interface PostPurchaseOffer {
   readonly stepKey: string;
   readonly variantId: string;
@@ -91,9 +93,9 @@ export function createPostPurchaseClient(
   send: typeof fetch = fetch,
 ): PostPurchaseClient {
   async function post<T>(path: string, payload: Purchase, signal: AbortSignal): Promise<T> {
-    const url = new URL("/v1/post-purchase/" + path, apiBaseUrl);
-    if (url.protocol !== "https:" || url.username || url.password)
-      throw new Error("Invalid API origin");
+    const origin = parseApiOrigin(apiBaseUrl);
+    if (origin === undefined) throw new Error("Invalid API origin");
+    const url = new URL("/v1/post-purchase/" + path, origin);
     const body = JSON.stringify(payload);
     const headers = new Headers(await authenticate(body, signal));
     signal.throwIfAborted();
@@ -161,12 +163,19 @@ function purchase({ tenantId, orderId, funnelKey, initialPurchase }: InputData):
   };
 }
 
+const STEP_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+const MAX_HEADING_LENGTH = 140;
+
 function active(step: ShowOffer) {
   const { offer } = step;
   return (
     step.decision === "show" &&
     typeof step.heading === "string" &&
+    step.heading.length <= MAX_HEADING_LENGTH &&
+    !CONTROL_CHARS_RE.test(step.heading) &&
     typeof offer.stepKey === "string" &&
+    STEP_KEY_RE.test(offer.stepKey) &&
     typeof offer.variantId === "string" &&
     typeof offer.offerToken === "string" &&
     /^[a-f0-9]{64}$/.test(offer.offerToken) &&
@@ -275,7 +284,10 @@ export function createPostPurchaseController<Preview>(deps: ControllerDependenci
       if ((step.depth !== 1 && step.depth !== 2) || !active(step)) return finish();
       state = { kind: "calculating", step };
       clearTimeout(expiry);
-      expiry = setTimeout(finish, step.offer.expiresAt - Date.now());
+      expiry = setTimeout(
+        finish,
+        Math.min(Math.max(step.offer.expiresAt - Date.now(), 0), MAX_NETWORK_TIMEOUT_MS),
+      );
       const result = await deps.calculateChangeset({ changes: previewChanges(step) });
       if (!current() || result.status !== "processed" || result.calculatedPurchase == null)
         return finish();

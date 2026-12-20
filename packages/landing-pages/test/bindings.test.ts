@@ -53,7 +53,11 @@ function request(attributeBinding: AttributeBinding) {
   return {
     profile,
     slug: "offers",
-    identity: { tenantId: "tenant", tenantSecret: "test-only", subjectToken: "visitor" },
+    identity: {
+      tenantId: "tenant",
+      tenantSecret: "test-only-tenant-secret",
+      subjectToken: "visitor",
+    },
     context: {
       utm: { utm_campaign: "summer", utm_term: "unapproved" },
       cart: {

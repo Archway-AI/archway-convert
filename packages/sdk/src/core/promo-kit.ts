@@ -83,6 +83,9 @@ interface Incentive {
   label?: string | undefined;
   autoApply?: boolean | undefined;
 }
+interface LeadReward {
+  incentive?: Incentive | undefined;
+}
 export interface PromoOverlayConfig extends Promotion {
   heading: string;
   body?: string | undefined;
@@ -126,9 +129,15 @@ export interface LeadCapturedPayload extends Contact, Partial<Experiment> {
 export interface LeadCaptureInput extends Contact {
   consentGranted?: boolean | undefined;
   experiment?: Experiment | undefined;
-  incentive?: Incentive | undefined;
   endpointUrl?: string | undefined;
-  onLeadCaptured?: ((payload: LeadCapturedPayload) => void | Promise<void>) | undefined;
+  /**
+   * Resolve with `{ incentive }` to reveal a server-issued reward after delivery. Convert's
+   * `POST /v1/promos/leads` answers 202 with `{ accepted: true, promoKey, incentive? }`, where
+   * `incentive` is `{ couponCode, label?, autoApply? }` and appears only when the overlay configures
+   * one. `POST /v1/promos` never sends that incentive for an overlay with `leadCapture`.
+   */
+  onLeadCaptured?:
+    ((payload: LeadCapturedPayload) => void | LeadReward | Promise<void | LeadReward>) | undefined;
   timeoutMs?: number | undefined;
 }
 
@@ -139,6 +148,10 @@ const BAD_C = /[\p{Cc}\u061C\u200B\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF]/
 const BAD_D = /[\p{Cc}\p{Cf}\u2028\u2029\\]/u;
 const BAD_U = /\s|%(?:0[0-9a-f]|1[0-9a-f]|7f)/i;
 const PROTO = /^(?:__proto__|constructor|prototype)$/;
+const PUBLIC_HOST =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const LOCAL_HOST = /(?:^|\.)(?:localhost|local|internal|localdomain|home\.arpa)$/;
+const DOT_SEG = /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i;
 const isRec = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === "object" && !isArray(v);
 const isInt = (n: unknown, lo = 0, hi = MAX): n is number =>
@@ -164,13 +177,14 @@ function copy(...vals: (string | undefined)[]) {
 function url(s?: string) {
   if (s === undefined) return;
   ok(typeof s === "string" && s && s === s.trim() && !badUrl(s));
+  const b = s.split(/[?#]/, 1)[0]!;
+  ok(!DOT_SEG.test(b));
   if (s.startsWith("/")) {
-    const b = s.split(/[?#]/, 1)[0]!;
     ok(!b.includes("//") && !/%(?:2f|5c)/i.test(b));
   } else {
     ok(/^https:\/\/[^/@?#]+(?:[/?#]|$)/i.test(s));
-    const u = new URL(s);
-    ok(u.protocol === "https:" && !/^\.+$/.test(u.hostname));
+    const h = new URL(s).hostname;
+    ok(PUBLIC_HOST.test(h) && !LOCAL_HOST.test(h));
   }
 }
 function safePath(raw: string, lit = false) {
@@ -194,7 +208,11 @@ function utmMap(m?: Utm) {
   if (m === undefined) return undefined;
   ok(isRec(m));
   const out: Record<string, string> = {};
-  for (const [k, v] of entries(m)) out[clean(k)] = clean(v);
+  for (const [k, v] of entries(m)) {
+    const key = clean(k),
+      val = clean(v);
+    if (!PROTO.test(key)) out[key] = val;
+  }
   return out;
 }
 function expVal(e?: Experiment) {
@@ -265,15 +283,15 @@ export function evaluateSmartBar(
   } else if (g !== undefined && cart) {
     int(cart.subtotalCents);
     const total = computeEligibleSubtotalCents(cart.lines, config);
-    remainingCents = Math.max(0, g - total);
-    unlocked = !remainingCents;
+    const rem = Math.max(0, g - total);
+    remainingCents = rem;
+    unlocked = !rem;
     progressPercent = unlocked ? 100 : Number((BigInt(total) * 100n) / BigInt(g));
     message =
       unlocked && d !== undefined
         ? d.trim()
-        : message.replaceAll(
-            "{remaining}",
-            formatMoneyCents(remainingCents, c ?? cart.currencyCode, locale ?? "en-US"),
+        : message.replaceAll("{remaining}", () =>
+            formatMoneyCents(rem, c ?? cart.currencyCode, locale ?? "en-US"),
           );
   } else if (message.includes("{remaining}")) {
     visible = false;
@@ -531,6 +549,17 @@ export function writeOverlayState(
 }
 
 type LeadResult = { ok: true; incentive?: Incentive | undefined } | { ok: false; error: string };
+function rewardOf(r: unknown): Incentive | undefined {
+  try {
+    const i = isRec(r) && r.incentive;
+    if (!isRec(i)) return;
+    return {
+      couponCode: clean(i.couponCode as string),
+      ...(i.label !== undefined && { label: clean(i.label as string) }),
+      ...(typeof i.autoApply === "boolean" && { autoApply: i.autoApply }),
+    };
+  } catch {}
+}
 export async function submitLeadCapture(
   config: LeadCaptureConfig,
   input: LeadCaptureInput,
@@ -538,13 +567,7 @@ export async function submitLeadCapture(
   if (!isRec(input) || input.consentGranted !== true)
     return { ok: false, error: "consent_required" };
   try {
-    const {
-      onLeadCaptured: cb,
-      endpointUrl: ep,
-      timeoutMs: ms = 5000,
-      channel: ch,
-      incentive: inc,
-    } = input;
+    const { onLeadCaptured: cb, endpointUrl: ep, timeoutMs: ms = 5000, channel: ch } = input;
     const { channels } = config;
     const consentText = validateLead(config),
       tenantId = clean(input.tenantId),
@@ -553,11 +576,6 @@ export async function submitLeadCapture(
       utm = utmMap(input.utm),
       e = expVal(input.experiment);
     ok(validKey(overlayKey) && channels.includes(ch));
-    const incentive = inc && {
-      couponCode: clean(inc.couponCode),
-      ...(inc.label !== undefined && { label: clean(inc.label) }),
-      ...(inc.autoApply !== undefined && { autoApply: inc.autoApply }),
-    };
     url(ep);
     int(ms, 1, 2147483647);
     const opt = (v?: string) => (v === undefined ? undefined : clean(v));
@@ -590,7 +608,8 @@ export async function submitLeadCapture(
       ...(e && { experimentId: e.experimentId, variantKey: e.variantKey }),
       capturedAtIso: new Date().toISOString(),
     };
-    if (cb) await cb(payload);
+    let reward: unknown;
+    if (cb) reward = await cb(payload);
     else {
       ok(ep);
       const ac = new AbortController(),
@@ -602,13 +621,18 @@ export async function submitLeadCapture(
           body: JSON.stringify(payload),
           signal: ac.signal,
           redirect: "error",
+          credentials: "omit",
         });
-        await res.body?.cancel().catch(() => {});
-        if (!res.ok) return { ok: false, error: "delivery_failed" };
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return { ok: false, error: "delivery_failed" };
+        }
+        reward = await res.json().catch(() => {});
       } finally {
         clearTimeout(timer);
       }
     }
+    const incentive = rewardOf(reward);
     return { ok: true, ...(incentive && { incentive }) };
   } catch {
     return { ok: false, error: "capture_failed" };

@@ -313,7 +313,7 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
       bindingDrops.push({
         variantId: candidate.variantId,
         sourceRuleId: candidate.sourceRuleId,
-        reason: bindingDropReason(candidate),
+        reason: bindingDropReason(lines, candidate, undefined, ruleset, triggerLineId),
       });
       continue;
     }

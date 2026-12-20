@@ -4,6 +4,8 @@ import {
   mountCheckout,
   mountThankYou,
   mountOrderStatus,
+  parseCheckoutBlock,
+  parseFollowUp,
   type CheckoutBlock,
   type RenderRequest,
   type FollowUp,
@@ -412,5 +414,141 @@ describe("Fail-open behavior", () => {
     deps.fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
     await controller.submit("question", { selectedOptionKey: "friend" });
     expect(controller.view.kind).toBe("empty");
+  });
+});
+
+describe("server block validation", () => {
+  it.each([
+    ["an unknown type", { ...callout, type: "html" }],
+    ["a missing blockKey", { ...callout, blockKey: undefined }],
+    ["a path blockKey", { ...callout, blockKey: "../x" }],
+    ["an inherited tone", { ...callout, tone: "constructor" }],
+    ["a control character in a title", { ...callout, title: "Ship\u0000ping" }],
+    ["a bidi override in a body", { ...callout, body: "Free \u202edelivery" }],
+    ["a line separator in a body", { ...callout, body: "Free\u2028delivery" }],
+    ["an oversized body", { ...callout, body: "x".repeat(1001) }],
+    ["a blank heading", { ...upsell, heading: " " }],
+    ["non-array offers", { ...upsell, offers: {} }],
+    ["too many offers", { ...upsell, offers: Array.from({ length: 11 }, () => upsell.offers[0]) }],
+    ["a negative price", { ...upsell, offers: [{ ...upsell.offers[0], priceCents: -1 }] }],
+    ["a fractional price", { ...upsell, offers: [{ ...upsell.offers[0], priceCents: 1.5 }] }],
+    [
+      "an infinite discount",
+      { ...upsell, offers: [{ ...upsell.offers[0], discountPercent: Infinity }] },
+    ],
+    ["a lowercase currency", { ...upsell, offers: [{ ...upsell.offers[0], currencyCode: "usd" }] }],
+    [
+      "a control character in an attribute",
+      { ...upsell, offers: [{ variantId: "bag", customAttributes: [{ key: "k", value: "\n" }] }] },
+    ],
+    ["a non-boolean allowOther", { ...survey, allowOther: "yes" }],
+    ["an unknown question type", { ...survey, questionType: "essay" }],
+    ["a zero maxSelections", { ...survey, maxSelections: 0 }],
+    ["an option with a bad key", { ...survey, options: [{ key: "a b", label: "A" }] }],
+    [
+      "too many options",
+      { ...survey, options: Array.from({ length: 33 }, (_, i) => ({ key: "o" + i, label: "O" })) },
+    ],
+  ])("drops a block with %s", async (_label, block) => {
+    expect(parseCheckoutBlock(block)).toBeUndefined();
+    const deps = setup([block as CheckoutBlock, callout]);
+    expect((await mountCheckout(deps)).view).toEqual({ kind: "blocks", blocks: [callout] });
+  });
+
+  it("strips unknown fields from accepted blocks", () => {
+    expect(parseCheckoutBlock({ ...callout, onclick: "x", __proto__: { evil: 1 } })).toEqual(
+      callout,
+    );
+    expect(
+      parseCheckoutBlock({ ...upsell, offers: [{ ...upsell.offers[0], href: "javascript:x" }] }),
+    ).toEqual(upsell);
+  });
+
+  describe("accepts every producer-valid block at its maximum length", () => {
+    // Astral emoji are two UTF-16 code units but one code point, as the producer schemas count them.
+    const astral = (length: number) => "🛍".repeat(length);
+    const mixed = (length: number) => "é😀".repeat(length / 2);
+    const attributes = (count: number, keyLength = 128, valueLength = 512) =>
+      Array.from({ length: count }, (_, i) => ({
+        key: String(i).padStart(3, "0") + "k".repeat(keyLength - 3),
+        value: astral(valueLength),
+      }));
+    const maxUpsell = {
+      ...upsell,
+      heading: astral(200),
+      ctaLabel: mixed(200),
+      offers: [
+        {
+          variantId: "gid://shopify/ProductVariant/1",
+          productId: "gid://shopify/Product/1",
+          title: "T".repeat(255) + " - " + Array(3).fill("V".repeat(255)).join(" / "),
+          priceCents: 1200,
+          currencyCode: "USD",
+          badge: astral(200),
+          customAttributes: attributes(64),
+        },
+      ],
+    };
+    const maxBanner = {
+      ...callout,
+      title: astral(100),
+      body: mixed(280),
+    };
+    const maxSurvey = {
+      ...survey,
+      prompt: astral(200),
+      questionType: "multi_response",
+      maxSelections: 20,
+      options: Array.from({ length: 20 }, (_, i) => ({ key: "o" + i, label: astral(80) })),
+      otherLabel: astral(60),
+    };
+
+    it.each([
+      ["upsell", maxUpsell],
+      ["banner", maxBanner],
+      ["survey", maxSurvey],
+    ])("keeps a maximal %s block", (_label, block) => {
+      expect(parseCheckoutBlock(block)).toEqual(block);
+    });
+
+    const offer = maxUpsell.offers[0]!;
+    it.each([
+      ["a 201 code point heading", { ...maxUpsell, heading: astral(201) }],
+      ["a 201 code point CTA", { ...maxUpsell, ctaLabel: astral(201) }],
+      ["65 attributes", { ...maxUpsell, offers: [{ ...offer, customAttributes: attributes(65) }] }],
+      [
+        "a 129 code point attribute key",
+        { ...maxUpsell, offers: [{ ...offer, customAttributes: attributes(1, 129) }] },
+      ],
+      [
+        "a 513 code point attribute value",
+        { ...maxUpsell, offers: [{ ...offer, customAttributes: attributes(1, 128, 513) }] },
+      ],
+    ])("drops an upsell with %s", (_label, block) => {
+      expect(parseCheckoutBlock(block)).toBeUndefined();
+    });
+  });
+
+  it("renders nothing when blocks is not an array and caps the block count", async () => {
+    expect((await mountCheckout(setup({} as never))).view).toEqual({ kind: "empty" });
+    const many = Array.from({ length: 20 }, (_, i) => ({ ...callout, blockKey: "b" + i }));
+    const view = (await mountCheckout(setup(many))).view;
+    expect(view.kind === "blocks" && view.blocks.length).toBe(16);
+  });
+
+  it.each([
+    { ...followUp, prompt: "\u0007" },
+    { ...followUp, parentOptionKey: "" },
+    { ...followUp, allowFreeText: 1 },
+    { ...followUp, options: [{ key: "video" }] },
+    "string",
+  ])("ignores a malformed follow-up %#", async (bad) => {
+    expect(parseFollowUp(bad)).toBeUndefined();
+    const deps = setup([survey], { status: "recorded", metafield: "written", followUp: bad });
+    const controller = await mountThankYou(deps);
+    await controller.submit("question", { selectedOptionKey: "social" });
+    expect(controller.view.kind === "blocks" && controller.view.blocks[0]?.type).not.toBe(
+      "clarification",
+    );
   });
 });

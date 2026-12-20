@@ -12,6 +12,19 @@ export interface CheckoutAttribution {
   checkout_experiments: Record<string, string>;
 }
 
+/** Experiment and variant keys carried in `checkout_experiments`. */
+const EXPERIMENT_SLUG = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const RESERVED_KEY = /^(?:__proto__|constructor|prototype)$/;
+/** Most experiments one cart may carry in `checkout_experiments`. */
+export const MAX_CHECKOUT_EXPERIMENTS = 32;
+const CONTROL = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+const validEntry = (key: string, value: unknown): value is string =>
+  typeof value === "string" &&
+  EXPERIMENT_SLUG.test(key) &&
+  !RESERVED_KEY.test(key) &&
+  EXPERIMENT_SLUG.test(value);
+
 export function buildCheckoutAttribution(
   page: Pick<ProfileLandingPage, "key" | "slug" | "targeting">,
   utm?: UtmContext,
@@ -23,11 +36,15 @@ export function buildCheckoutAttribution(
     { key: "_archway_lp_slug", value: page.slug },
   ];
   const checkout_experiments: Record<string, string> = Object.create(null);
-  if (assignment?.assigned) {
-    checkout_experiments[assignment.experimentId] = assignment.variantKey;
+  const assigned =
+    assignment?.assigned && validEntry(assignment.experimentId, assignment.variantKey)
+      ? assignment
+      : undefined;
+  if (assigned) {
+    checkout_experiments[assigned.experimentId] = assigned.variantKey;
     attributes.push(
-      { key: "_archway_exp_id", value: assignment.experimentId },
-      { key: "_archway_exp_variant", value: assignment.variantKey },
+      { key: "_archway_exp_id", value: assigned.experimentId },
+      { key: "_archway_exp_variant", value: assigned.variantKey },
     );
   }
   for (const [key, value, allowed] of [
@@ -41,46 +58,92 @@ export function buildCheckoutAttribution(
     if (value && allowed?.includes(value) && /^[a-z0-9_-]{1,128}$/i.test(value))
       attributes.push({ key, value });
   }
-  if (assignment?.assigned)
+  if (assigned)
     attributes.push({ key: "checkout_experiments", value: JSON.stringify(checkout_experiments) });
   return { attributes, checkout_experiments };
 }
 
+/** A plain map of at most 32 slug keys to slug values, none of them reserved prototype names. */
 function isExperimentMap(value: unknown): value is Record<string, string> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
   return (
-    value !== null &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    Object.values(value).every((variant) => typeof variant === "string")
+    entries.length <= MAX_CHECKOUT_EXPERIMENTS &&
+    entries.every(([key, variant]) => validEntry(key, variant))
   );
 }
 
-function parseExperiments(value: string): Record<string, string> {
+const JSON_STRING = String.raw`"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"`;
+const JSON_PAIR = new RegExp(String.raw`\s*(${JSON_STRING})\s*:\s*(${JSON_STRING})\s*([,}])`, "y");
+
+/**
+ * Entries of a `checkout_experiments` map in wire order. Objects enumerate integer-like keys such
+ * as "33" in ascending numeric order, so order comes from the raw JSON, not the parsed object.
+ */
+function parseExperimentEntries(raw: string): [string, string][] | undefined {
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(value);
-    return isExperimentMap(parsed) ? parsed : {};
+    parsed = JSON.parse(raw);
   } catch {
-    return {};
+    return undefined;
   }
+  if (!isExperimentMap(parsed)) return undefined;
+  const body = raw.trim();
+  if (!body.startsWith("{")) return undefined;
+  const entries = new Map<string, string>();
+  if (!/^\{\s*\}$/.test(body)) {
+    JSON_PAIR.lastIndex = 1;
+    for (;;) {
+      const match = JSON_PAIR.exec(body);
+      if (!match) return undefined;
+      const key: string = JSON.parse(match[1]!);
+      if (entries.has(key)) return undefined;
+      entries.set(key, JSON.parse(match[2]!));
+      if (match[3] === "}") break;
+    }
+    if (JSON_PAIR.lastIndex !== body.length) return undefined;
+  }
+  const keys = Object.keys(parsed);
+  if (keys.length !== entries.size || keys.some((key) => entries.get(key) !== parsed[key]))
+    return undefined;
+  return [...entries];
 }
+
+/** Serializes entries in the given order; `JSON.stringify` on an object would sort numeric keys. */
+const serializeExperimentEntries = (entries: readonly (readonly [string, string])[]) =>
+  `{${entries.map(([key, variant]) => `${JSON.stringify(key)}:${JSON.stringify(variant)}`).join(",")}}`;
 
 export function mergeCheckoutAttributionAttributes(
   existingAttributes: readonly LineAttribute[],
   attribution: CheckoutAttribution,
 ): LineAttribute[] {
-  const experiments: Record<string, string> = Object.create(null);
+  const existing = new Map<string, string>();
   const attributes: LineAttribute[] = [];
   for (const attribute of existingAttributes) {
     if (attribute.key === "checkout_experiments") {
-      Object.assign(experiments, parseExperiments(attribute.value));
+      for (const [key, variant] of parseExperimentEntries(attribute.value) ?? [])
+        existing.set(key, variant);
     } else if (!/^_archway_(lp|exp|utm)_/.test(attribute.key)) {
       attributes.push(attribute);
     }
   }
   attributes.push(...attribution.attributes.filter(({ key }) => key !== "checkout_experiments"));
-  Object.assign(experiments, attribution.checkout_experiments);
-  if (Object.keys(experiments).length)
-    attributes.push({ key: "checkout_experiments", value: JSON.stringify(experiments) });
+  // Current assignments claim capacity first; earlier ones fill what is left, oldest first. Earlier
+  // entries serialize before current ones so the map stays in chronological order, and the total
+  // never exceeds the cap, so the serialized map always parses back on the next merge.
+  const currentKept = Object.entries(attribution.checkout_experiments)
+    .filter((entry): entry is [string, string] => validEntry(entry[0], entry[1]))
+    .slice(0, MAX_CHECKOUT_EXPERIMENTS);
+  const overridden = new Set(currentKept.map(([key]) => key));
+  const existingKept = [...existing]
+    .filter(([key, variant]) => !overridden.has(key) && validEntry(key, variant))
+    .slice(0, MAX_CHECKOUT_EXPERIMENTS - currentKept.length);
+  const experiments = [...existingKept, ...currentKept];
+  if (experiments.length)
+    attributes.push({
+      key: "checkout_experiments",
+      value: serializeExperimentEntries(experiments),
+    });
   return attributes;
 }
 
@@ -124,6 +187,20 @@ export function cartLinesAdd(cartId: string, selections: readonly CartLineSelect
     if (offer.action?.type === "configure" || (offer.attributeBinding && !offer.action))
       throw new Error("Resolve offer configuration before adding to cart");
     requireId(offer.variantId, "variantId");
+    if (
+      offer.sellingPlanId !== undefined &&
+      (typeof offer.sellingPlanId !== "string" || CONTROL.test(offer.sellingPlanId))
+    )
+      throw new RangeError("Expected a sellingPlanId without control characters");
+    for (const attribute of offer.customAttributes ?? []) {
+      if (
+        typeof attribute?.key !== "string" ||
+        typeof attribute.value !== "string" ||
+        CONTROL.test(attribute.key) ||
+        CONTROL.test(attribute.value)
+      )
+        throw new RangeError("Expected cart line attributes without control characters");
+    }
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 2147483647)
       throw new RangeError("Expected a positive GraphQL Int quantity");
     return {

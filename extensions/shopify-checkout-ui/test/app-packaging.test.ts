@@ -82,6 +82,18 @@ it.each([
     "missing export mountCheckout",
   ],
   [
+    "extensions/shopify-checkout-ui/shopify.extension.toml",
+    '[[extensions.settings.fields]]\nkey = "tenant_id"',
+    '[[extensions.settings.fields]]\nkey = "api_base_url"\ntype = "single_line_text_field"\nname = "API base URL"\n\n[[extensions.settings.fields]]\nkey = "tenant_id"',
+    "extensions.settings.fields expected 2 table(s)",
+  ],
+  [
+    "extensions/shopify-checkout-ui/shopify.extension.toml",
+    'key = "tenant_id"',
+    'key = "api_base_url"',
+    "extensions.settings.fields[0].key expected",
+  ],
+  [
     "extensions/shopify-post-purchase/shopify.extension.toml",
     'module = "./src/index.ts"\nexport = "renderHandler"',
     'module = "./src/entry.ts"\nexport = "renderHandler"',

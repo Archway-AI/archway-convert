@@ -1,5 +1,9 @@
-import { expect, it } from "vitest";
-import { interpolateMessageMatch, resolveSectionVariants } from "../src/section-experiments.ts";
+import { describe, expect, it } from "vitest";
+import {
+  interpolateMessageMatch,
+  isUrlProp,
+  resolveSectionVariants,
+} from "../src/section-experiments.ts";
 
 const context = {
   utm: { utm_campaign: "Winter", utm_term: "boots" },
@@ -102,4 +106,57 @@ it("keeps base content for paused experiments and holdouts", () => {
 it("reports an invalid assignment instead of looking up inherited properties", () => {
   expect(() => resolveSectionVariants(page, context, { missing: "a" })).toThrow(/missing/);
   expect(() => resolveSectionVariants(page, context, { hero: "constructor" })).toThrow(/hero/);
+});
+
+describe("propsOverrides URL and prototype safety", () => {
+  const pageWith = (propsOverrides: Record<string, string | number | boolean>) => ({
+    sectionVariants: { hero: { b: { cmsBlockRef: "hero-alt", propsOverrides } } },
+  });
+  const hostile = { utm: { utm_campaign: "javascript:alert(1)", utm_term: "boots" } };
+
+  it.each([
+    "href",
+    "src",
+    "url",
+    "action",
+    "formAction",
+    "poster",
+    "cite",
+    "data",
+    "ctaHref",
+    "imageUrl",
+    "logoSrc",
+  ])("skips a message-match template in the URL prop %s", (name) => {
+    const resolved = resolveSectionVariants(
+      pageWith({ [name]: "{{utm.campaign|/fallback}}", title: "{{utm.term|All}}" }),
+      hostile,
+      { hero: "b" },
+    );
+    expect(resolved.hero!.propsOverrides).toEqual({ title: "boots" });
+  });
+
+  it("passes a literal URL prop through untouched", () => {
+    const resolved = resolveSectionVariants(
+      pageWith({ href: "/collections/boots?a=1&b=2" }),
+      hostile,
+      {
+        hero: "b",
+      },
+    );
+    expect(resolved.hero!.propsOverrides).toEqual({ href: "/collections/boots?a=1&b=2" });
+  });
+
+  it.each(["__proto__", "constructor", "prototype"])("rejects the reserved prop %s", (name) => {
+    const props = JSON.parse(`{"${name}":"x"}`) as Record<string, string>;
+    expect(() => resolveSectionVariants(pageWith(props), hostile, { hero: "b" })).toThrow(
+      /Reserved/,
+    );
+  });
+
+  it("classifies URL-typed prop names", () => {
+    for (const name of ["href", "HREF", "formAction", "backgroundImageUrl", "iconSrc", "linkHref"])
+      expect(isUrlProp(name)).toBe(true);
+    for (const name of ["title", "subtitle", "hrefLabel", "source", "dataLabel"])
+      expect(isUrlProp(name)).toBe(false);
+  });
 });

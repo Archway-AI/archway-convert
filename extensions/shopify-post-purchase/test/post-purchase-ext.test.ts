@@ -261,15 +261,75 @@ it("abandons signing after the network deadline without applying a late token", 
   expect(deps.done).toHaveBeenCalledOnce();
 });
 
-it("skips an insecure endpoint before signing or transmitting purchase data", async () => {
+it.each([
+  "http://example.test",
+  "https://127.0.0.1",
+  "https://localhost",
+  "https://[::ffff:a9fe:a9fe]",
+  "https://metadata.google.internal",
+])("skips the unsafe endpoint %s before signing or transmitting purchase data", async (origin) => {
   const send = vi.fn<typeof fetch>();
   const authenticate = vi.fn(async () => ({}));
-  const client = createPostPurchaseClient("http://example.test", authenticate, send);
+  const client = createPostPurchaseClient(origin, authenticate, send);
   expect(await handleShouldRender(inputData, { update: vi.fn() }, client)).toEqual({
     render: false,
   });
   expect(authenticate).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
+});
+
+it("keeps a far-future offer open instead of overflowing the 32-bit setTimeout delay", async () => {
+  const deps = setup();
+  const expiresAt = MAX_NETWORK_TIMEOUT_MS + 60_000;
+  const controller = createPostPurchaseController({
+    ...deps,
+    initialData: { ...initialData, offer: { ...offer, expiresAt } },
+  });
+  await controller.ready;
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(controller.state.kind).toBe("ready");
+  expect(deps.done).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(MAX_NETWORK_TIMEOUT_MS - 60_000);
+  expect(deps.done).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ["a step key with spaces", { offer: { ...offer, stepKey: "first step" } }],
+  ["an uppercase step key", { offer: { ...offer, stepKey: "First" } }],
+  ["a path step key", { offer: { ...offer, stepKey: "../first" } }],
+  ["an empty step key", { offer: { ...offer, stepKey: "" } }],
+  ["a 129-character step key", { offer: { ...offer, stepKey: "a".repeat(129) } }],
+  ["a non-string step key", { offer: { ...offer, stepKey: 7 } }],
+  ["a heading with NUL", { heading: "Add\u0000 an extra" }],
+  ["a heading with a bidi override", { heading: "Add ‮artxe na" }],
+  ["a heading with a line separator", { heading: "Add an extra" }],
+  ["a heading with a newline", { heading: "Add\nan extra" }],
+  ["a 141-character heading", { heading: "a".repeat(141) }],
+])("never shows or previews an offer with %s", async (_label, patch) => {
+  const bad = { ...first, ...patch } as ShowOffer;
+  const update = vi.fn(async () => {});
+  const { client } = setup();
+  client.offer.mockResolvedValueOnce(bad);
+  expect(await handleShouldRender(inputData, { update }, client)).toEqual({ render: false });
+  expect(update).not.toHaveBeenCalled();
+
+  const deps = setup();
+  const controller = createPostPurchaseController({ ...deps, initialData: { ...bad, depth: 1 } });
+  await controller.ready;
+  expect(deps.calculateChangeset).not.toHaveBeenCalled();
+  expect(deps.done).toHaveBeenCalledOnce();
+});
+
+it("shows an offer whose step key and heading sit exactly at their limits", async () => {
+  const update = vi.fn(async () => {});
+  const { client } = setup();
+  const edge = {
+    ...first,
+    heading: "a".repeat(140),
+    offer: { ...offer, stepKey: "a".repeat(128) },
+  };
+  client.offer.mockResolvedValueOnce(edge);
+  expect(await handleShouldRender(inputData, { update }, client)).toEqual({ render: true });
 });
 
 it("honors an explicit timeoutMs for ShouldRender and controller requests", async () => {

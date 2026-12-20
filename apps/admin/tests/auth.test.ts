@@ -263,8 +263,9 @@ async function expectDenied(
   expect(upstream).not.toHaveBeenCalled();
 }
 
+const sameOrigin = { "sec-fetch-site": "same-origin" };
 const postSize = (body: unknown, headers: Record<string, string> = {}) =>
-  sampleSize(post("/api/analytics/sample-size", body, headers));
+  sampleSize(post("/api/analytics/sample-size", body, { ...sameOrigin, ...headers }));
 
 describe("flag parsing and config validation", () => {
   it("treats unset and false as off and every other value as malformed", () => {
@@ -339,12 +340,16 @@ describe("flag parsing and config validation", () => {
     });
   });
 
-  it("allows loopback http only for tests or the explicit dev flag", () => {
+  it("allows loopback http only for tests or the explicit dev flag outside production", () => {
     const loopback = { ...good, CONSOLE_OIDC_ISSUER: "http://127.0.0.1:4000" };
+    const devFlag = { ...loopback, CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "true" };
     expect(validateConsoleOidcConfig({ ...loopback, NODE_ENV: "test" }).ok).toBe(true);
-    expect(
-      validateConsoleOidcConfig({ ...loopback, CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "true" }).ok,
-    ).toBe(true);
+    expect(validateConsoleOidcConfig({ ...devFlag, NODE_ENV: "development" }).ok).toBe(true);
+    expect(validateConsoleOidcConfig({ ...devFlag, NODE_ENV: undefined }).ok).toBe(true);
+    expect(validateConsoleOidcConfig(devFlag)).toEqual({
+      ok: false,
+      error: "console_oidc_unconfigured",
+    });
     expect(validateConsoleOidcConfig(loopback).ok).toBe(false);
     expect(
       validateConsoleOidcConfig({
@@ -743,6 +748,7 @@ describe("authorized access (positive)", () => {
       const token = await mint({ org_role: role, store_id: "store-2" });
       const headers = withToken(token, {
         cookie: "console_session=secret",
+        "sec-fetch-site": "same-origin",
         "x-store-id": "store-1",
       });
       for (const [name, call] of routes) {
@@ -1145,8 +1151,8 @@ describe("review fixes: ordering, audience, JWKS cooldown, unavailable view and 
 
     it("keeps flag-off behavior: body errors come first and responses are no-store", async () => {
       vi.unstubAllEnvs();
-      expect((await plan(post("/api/config/plan", "{nope"))).status).toBe(400);
-      const ok = await plan(post("/api/config/plan", sample));
+      expect((await plan(post("/api/config/plan", "{nope", sameOrigin))).status).toBe(400);
+      const ok = await plan(post("/api/config/plan", sample, sameOrigin));
       expect(ok.status).toBe(200);
       expect(ok.headers.get("cache-control")).toBe(NO_STORE);
     });
@@ -1552,6 +1558,26 @@ describe("review fixes: ordering, audience, JWKS cooldown, unavailable view and 
         error: "dual_credentials_rejected",
       });
 
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it("refuses non-JSON bodies with 415 on every POST route in gateway mode", async () => {
+      vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+      vi.stubEnv("CONVERT_API_URL", API);
+      vi.stubEnv("CONVERT_CONFIG_APPLY_URL", APPLY_URL);
+      vi.stubEnv("CONVERT_TENANT_ID", T1);
+      const posts = routes.filter(([name]) => !["overview", "surveys/summary"].includes(name));
+      expect(posts).toHaveLength(4);
+      for (const type of [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+      ])
+        for (const [name, call] of posts) {
+          const res = await call({ authorization: "Bearer gateway-token", "content-type": type });
+          expect(res.status, `${name} ${type}`).toBe(415);
+          expect(res.headers.get("cache-control"), name).toBe(NO_STORE);
+        }
       expect(upstream).not.toHaveBeenCalled();
     });
 

@@ -11,6 +11,7 @@ import {
   type ShopifyDiscountClass,
   type ShopifyDiscountConfig,
   type ShopifyDiscountNode,
+  functionMetafieldJson,
 } from "@archwayai/convert-functions-bridge";
 import {
   adminGraphql,
@@ -287,7 +288,8 @@ const functionConfigMetafield = (key: string, config: unknown) => ({
   namespace: CONVERT_METAFIELD_NAMESPACE,
   key,
   type: "json",
-  value: JSON.stringify(config),
+  // Throws before any GraphQL call when the value exceeds Shopify's 10,000-byte metafield limit.
+  value: functionMetafieldJson(config),
 });
 
 /** A connection's nodes and page info, or a fail-closed error when the shape is not one. */

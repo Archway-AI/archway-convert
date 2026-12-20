@@ -236,3 +236,32 @@ it("fails closed on empty requiredKeys, private keys, phone PII, and unrelated f
     }),
   ).toBeNull();
 });
+
+it("judges the attribute cap on the merged list, inherited cart values included", async () => {
+  const { bindingDropReason, resolveOfferBinding } = await import("../src/offer-binding.ts");
+  const candidate = (staticCount: number) => ({
+    variantId: V(9),
+    sourceRuleId: "rule",
+    actionType: "static_variants" as const,
+    score: 1,
+    customAttributes: Array.from({ length: staticCount }, (_, i) => ({
+      key: `static${String.fromCharCode(97 + (i % 26))}${Math.floor(i / 26)}`,
+      value: "on",
+    })),
+    attributeBinding: {
+      mode: "inherit_from_cart" as const,
+      requiredKeys: ["design"],
+      sourceStrategy: "primary_line" as const,
+      missingPolicy: "hide" as const,
+    },
+  });
+  const cartLines = [line(1, [design])];
+
+  const accepted = resolveOfferBinding(cartLines, candidate(63));
+  expect(accepted?.customAttributes).toHaveLength(64);
+  expect(accepted?.customAttributes).toContainEqual(design);
+
+  const over = candidate(64);
+  expect(resolveOfferBinding(cartLines, over)).toBeNull();
+  expect(bindingDropReason(cartLines, over)).toBe("too_many_attributes");
+});

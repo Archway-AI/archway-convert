@@ -11,7 +11,10 @@ export {
   themePrePaintScript,
 } from "@archwayai/ui/persistence";
 
-/** CSP `'sha256-…'` sources for the two inline pre-paint scripts, so hosts need no `unsafe-inline`. */
+/**
+ * Base64 SHA-256 digests of the two inline pre-paint scripts. List each as a `'sha256-<digest>'`
+ * CSP source so hosts need no `unsafe-inline`.
+ */
 export const CONVERT_ADMIN_THEME_SCRIPT_SHA256 = themePrePaintScriptSha256;
 export const CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256 = sidebarPrePaintScriptSha256;
 

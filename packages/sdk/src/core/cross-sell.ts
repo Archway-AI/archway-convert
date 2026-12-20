@@ -11,7 +11,14 @@ import {
   type OfferActionOptions,
 } from "./context-binding.js";
 import type { Cart, CartLineInput } from "./cart.js";
-import type { PromoOverlayConfig, SmartBarConfig } from "./promo-kit.js";
+import {
+  evaluatePromoCountdown,
+  evaluatePromoOverlay,
+  evaluateSmartBar,
+  type PromoCountdownConfig,
+  type PromoOverlayConfig,
+  type SmartBarConfig,
+} from "./promo-kit.js";
 
 export interface CatalogMetadata {
   readonly title?: string | undefined;
@@ -164,43 +171,85 @@ export interface OffersRequest {
   readonly context: EvaluationContext;
 }
 
+const MAX_API_RESPONSE_BYTES = 1024 * 1024;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function isCandidate(value: unknown): value is RankedCandidate {
-  return (
-    isRecord(value) &&
-    typeof value.variantId === "string" &&
-    value.variantId.trim().length > 0 &&
-    typeof value.sourceRuleId === "string" &&
-    Number.isFinite(value.score) &&
-    (value.actionType === "static_variants" ||
-      value.actionType === "collection_filter" ||
-      value.actionType === "copurchase" ||
-      value.actionType === "variant_upgrade") &&
-    (value.badge === undefined || typeof value.badge === "string") &&
-    (value.discountPercent === undefined ||
-      (typeof value.discountPercent === "number" &&
-        value.discountPercent >= 0 &&
-        value.discountPercent <= 100)) &&
-    (value.priceDeltaCents === undefined || Number.isSafeInteger(value.priceDeltaCents)) &&
-    (value.upgradeFromVariantId === undefined || typeof value.upgradeFromVariantId === "string") &&
-    Array.isArray(value.customAttributes) &&
-    value.customAttributes.every(
-      (attr: unknown) =>
-        isRecord(attr) && typeof attr.key === "string" && typeof attr.value === "string",
-    )
-  );
-}
+type Parse = (value: unknown) => unknown;
+const when =
+  (test: (value: unknown) => boolean): Parse =>
+  (value) =>
+    test(value) ? value : undefined;
+const oneOf = (...values: unknown[]) => when((value) => values.includes(value));
+const str = when((value) => typeof value === "string");
+const text = when(
+  (value) =>
+    typeof value === "string" && !!value.trim() && !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value),
+);
+const flowKey = when((value) => typeof value === "string" && /^\w[\w.-]{0,127}$/.test(value));
+const listOf =
+  (item: Parse): Parse =>
+  (value) => {
+    if (!Array.isArray(value)) return undefined;
+    const items = value.map(item);
+    return items.includes(undefined) ? undefined : items;
+  };
+const shape =
+  (fields: Readonly<Record<string, Parse>>, required: readonly string[] = []): Parse =>
+  (value) => {
+    if (!isRecord(value)) return undefined;
+    const out: Record<string, unknown> = {};
+    for (const [key, parse] of Object.entries(fields)) {
+      if (value[key] == null) {
+        if (required.includes(key)) return undefined;
+        continue;
+      }
+      const parsed = parse(value[key]);
+      if (parsed === undefined) return undefined;
+      out[key] = parsed;
+    }
+    return out;
+  };
+
+const parseCandidate = shape(
+  {
+    variantId: when((value) => typeof value === "string" && !!value.trim()),
+    sourceRuleId: str,
+    actionType: oneOf("static_variants", "collection_filter", "copurchase", "variant_upgrade"),
+    score: when(Number.isFinite),
+    customAttributes: listOf(shape({ key: str, value: str }, ["key", "value"])),
+    badge: str,
+    discountPercent: when((value) => typeof value === "number" && value >= 0 && value <= 100),
+    priceDeltaCents: when(Number.isSafeInteger),
+    upgradeFromVariantId: str,
+    attributeBinding: shape(
+      {
+        mode: oneOf("static", "inherit_from_cart", "requires_configuration"),
+        requiredKeys: listOf(text),
+        optionalKeys: listOf(text),
+        sourceStrategy: oneOf("trigger_line", "primary_line", "any_matching_line"),
+        missingPolicy: oneOf(
+          "hide",
+          "launch_configurator",
+          "fallback_static",
+          "configure",
+          "error",
+        ),
+        configuratorFlowKey: flowKey,
+        presetKey: flowKey,
+      },
+      ["mode"],
+    ),
+    copyOverride: shape({ heading: text, subheading: text, ctaLabel: text, badge: text }),
+  },
+  ["variantId", "sourceRuleId", "actionType", "score", "customAttributes"],
+);
 
 function normalizeCandidate(value: unknown): RankedCandidate[] {
-  if (!isRecord(value)) return [];
-  const candidate = { ...value };
-  for (const key of ["badge", "discountPercent", "priceDeltaCents", "upgradeFromVariantId"]) {
-    if (candidate[key] === null) delete candidate[key];
-  }
-  return isCandidate(candidate) ? [candidate] : [];
+  const candidate = parseCandidate(value);
+  return candidate ? [candidate as RankedCandidate] : [];
 }
 
 export interface PromosRequest {
@@ -238,87 +287,93 @@ export type StorefrontPromo =
       readonly config: PromoOverlayConfig;
     };
 
-function normalizeCountdown(value: unknown): StorefrontPromoCountdown | undefined {
-  if (!isRecord(value)) return undefined;
-  if (value.mode === "fixed" && typeof value.endsAtIso === "string") {
-    return value as unknown as StorefrontPromoCountdown;
-  }
+function normalizeCountdown(value: unknown): StorefrontPromoCountdown {
   if (
-    value.mode === "evergreen" &&
-    typeof value.durationSeconds === "number" &&
-    Number.isSafeInteger(value.durationSeconds) &&
-    value.durationSeconds > 0
-  ) {
-    return value as unknown as StorefrontPromoCountdown;
-  }
-  return undefined;
+    !isRecord(value) ||
+    (value.mode === "fixed" ? typeof value.endsAtIso !== "string" : value.mode !== "evergreen")
+  )
+    throw new RangeError("Invalid countdown");
+  evaluatePromoCountdown({ startedAtMs: 0, ...value } as unknown as PromoCountdownConfig, 0);
+  return value as unknown as StorefrontPromoCountdown;
 }
 
 function normalizePromo(value: unknown): StorefrontPromo[] {
-  if (!isRecord(value) || !isRecord(value.config)) return [];
-  const config = value.config;
-  if (
-    typeof config.key !== "string" ||
-    config.key.trim().length === 0 ||
-    typeof config.enabled !== "boolean"
-  ) {
+  if (!isRecord(value) || !isRecord(value.config) || typeof value.config.enabled !== "boolean")
     return [];
-  }
-  if (value.kind === "promo_bar") {
-    if (
-      !Array.isArray(config.messages) ||
-      config.messages.length === 0 ||
-      !config.messages.every((m: unknown) => typeof m === "string")
-    ) {
-      return [];
+  const context = { pathname: "/" };
+  try {
+    if (value.kind === "promo_bar") {
+      const config = { ...value.config } as unknown as SmartBarConfig;
+      evaluateSmartBar(config, { context });
+      const countdown =
+        value.countdown === undefined ? undefined : normalizeCountdown(value.countdown);
+      return [{ kind: "promo_bar", config, ...(countdown && { countdown }) }];
     }
-    const countdown =
-      value.countdown === undefined ? undefined : normalizeCountdown(value.countdown);
-    if (value.countdown !== undefined && countdown === undefined) return [];
-    return [
-      {
-        kind: "promo_bar",
-        config: { ...config } as unknown as SmartBarConfig,
-        ...(countdown ? { countdown } : {}),
-      },
-    ];
-  }
-  if (value.kind === "promo_overlay") {
-    if (
-      typeof config.heading !== "string" ||
-      config.heading.trim().length === 0 ||
-      !Array.isArray(config.triggers) ||
-      config.triggers.length === 0
-    ) {
-      return [];
+    if (value.kind === "promo_overlay") {
+      const { leadCapture, incentive, ...rest } = value.config;
+      if (leadCapture !== undefined && !isRecord(leadCapture)) return [];
+      let config: Record<string, unknown> = rest;
+      if (leadCapture) {
+        const { campaignsWebhookSlotRef: _stripped, ...safeLead } = leadCapture;
+        config = { ...rest, leadCapture: safeLead };
+      } else if (incentive !== undefined) config = { ...rest, incentive };
+      const overlay = config as unknown as PromoOverlayConfig;
+      evaluatePromoOverlay(overlay, { context, nowMs: 0 });
+      return [{ kind: "promo_overlay", config: overlay }];
     }
-    const safeConfig: Record<string, unknown> = { ...config };
-    if (isRecord(safeConfig.leadCapture)) {
-      const { campaignsWebhookSlotRef: _stripped, ...safeLead } = safeConfig.leadCapture;
-      safeConfig.leadCapture = safeLead;
-    }
-    return [
-      {
-        kind: "promo_overlay",
-        config: safeConfig as unknown as PromoOverlayConfig,
-      },
-    ];
-  }
+  } catch {}
   return [];
 }
 
 export interface ConvertApiClient {
   fetchOffers(request: OffersRequest, signal?: AbortSignal | undefined): Promise<RankedCandidate[]>;
+  /** Drops promos the evaluators reject. Overlays with `leadCapture` never include `incentive`. */
   fetchPromos(
     request?: PromosRequest,
     signal?: AbortSignal | undefined,
   ): Promise<StorefrontPromo[]>;
 }
 
+function apiBaseUrl(raw: string): string {
+  try {
+    const url = new URL(raw.trim());
+    const local =
+      url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
+    if (
+      (url.protocol === "https:" || local) &&
+      !url.username &&
+      !url.password &&
+      url.href === url.origin + url.pathname
+    )
+      return url.href.replace(/\/+$/, "");
+  } catch {}
+  throw new RangeError("baseUrl must be an https:// URL without credentials, query or fragment");
+}
+
+async function readBoundedJson(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader || Number(response.headers.get("content-length")) > MAX_API_RESPONSE_BYTES) {
+    void reader?.cancel().catch(() => {});
+    return null;
+  }
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+    bytes += chunk.value.byteLength;
+    if (bytes > MAX_API_RESPONSE_BYTES) {
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    text += decoder.decode(chunk.value, { stream: true });
+  }
+  return JSON.parse(text + decoder.decode());
+}
+
 export function createConvertApiClient(options: ConvertApiOptions): ConvertApiClient {
-  const baseUrl = options.baseUrl.trim().replace(/\/+$/, "");
+  const baseUrl = apiBaseUrl(options.baseUrl);
   const tenantId = options.tenantId.trim();
-  if (!baseUrl || !tenantId) throw new RangeError("baseUrl and tenantId are required");
+  if (!tenantId) throw new RangeError("tenantId is required");
   const timeout = options.timeoutMs ?? 2000;
   const timeoutMs = Number.isFinite(timeout) ? Math.min(10000, Math.max(1, timeout)) : 2000;
 
@@ -348,22 +403,23 @@ export function createConvertApiClient(options: ConvertApiOptions): ConvertApiCl
     headers: Record<string, string> | undefined,
     signal: AbortSignal,
   ): Promise<unknown> {
+    const merged = new Headers(options.headers);
+    new Headers(headers).forEach((value, name) => merged.set(name, value));
+    merged.set("content-type", "application/json");
+    merged.set("x-tenant-id", tenantId);
     const response = await (options.fetch ?? fetch)(baseUrl + path, {
       method: "POST",
-      headers: {
-        ...options.headers,
-        ...headers,
-        "content-type": "application/json",
-        "x-tenant-id": tenantId,
-      },
+      headers: Object.fromEntries(merged),
       body: JSON.stringify(payload),
       signal,
+      redirect: "error",
+      credentials: "omit",
     });
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       return null;
     }
-    return response.json();
+    return readBoundedJson(response);
   }
 
   return {

@@ -23,10 +23,11 @@ it("ships browser ESM across every entry point", () => {
   }
 });
 
-it("keeps the compiled promo controller below 15 KiB with only local browser helpers", () => {
+// 15.5 KiB after Wave S3B (M-10) added public-host, dot-segment and lead-reward validation; was 15 KiB.
+it("keeps the compiled promo controller below 16 KiB with only local browser helpers", () => {
   const path = join(import.meta.dirname, "../dist/core/promo-kit.js");
   const bytes = readFileSync(path);
-  expect(bytes.byteLength).toBeLessThan(15 * 1024);
+  expect(bytes.byteLength).toBeLessThan(16 * 1024);
   const js = bytes.toString("utf8");
   expect(js).not.toMatch(/\b(?:process|Buffer|crypto|require)\b/);
   for (const { fileName } of ts.preProcessFile(js, true, true).importedFiles)
@@ -46,11 +47,12 @@ function gzippedBytes(dir: string, only?: string): number {
   );
 }
 
-// Measured at 5.1 / 19.2 / 10.4 KiB summed per-module gzipped (level 9) when these budgets were set.
+// Measured at 5.1 / 19.2 / 10.4 KiB summed per-module gzipped (level 9) when these budgets were set. Wave S3B (M-10)
+// API response, URL and candidate allowlist validation brought core to 20.2 KiB, so its budget is now 21 KiB.
 it("keeps gzipped wire size within budget for every entry point", () => {
   const dist = join(import.meta.dirname, "../dist");
   expect(gzippedBytes(join(dist, "core"), "promo-kit.js")).toBeLessThan(6.5 * 1024);
-  expect(gzippedBytes(join(dist, "core"))).toBeLessThan(20 * 1024);
+  expect(gzippedBytes(join(dist, "core"))).toBeLessThan(21 * 1024);
   expect(gzippedBytes(join(dist, "react"))).toBeLessThan(11 * 1024);
   expect(gzippedBytes(dist, "index.js")).toBeLessThan(1024);
 });

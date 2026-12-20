@@ -52,8 +52,12 @@ export interface EdgeMiddlewareOptions extends EdgeTenantIdentity {
   cookieDomain?: string | undefined;
   maxAgeSeconds?: number | undefined;
   allowQaPin?: boolean | undefined;
+  /** At least 16 bytes, and never the same value as `tenantSecret`. */
   qaPreviewSecret?: string | undefined;
-  /** Pin trusted platform geo header to prevent cross-platform header spoofing (e.g. `"cf-ipcountry"`). */
+  /**
+   * The trusted platform geo header (e.g. `"cf-ipcountry"` or `"x-vercel-ip-country"`). Required when any route
+   * targets countries, so a request can never satisfy the list through another platform's spoofable header.
+   */
   countryHeader?: string | undefined;
   timeoutMs?: number | undefined;
   fetchRemoteDecision?:
@@ -83,6 +87,16 @@ const keyPattern = /^[a-zA-Z0-9_.-]+$/;
 
 function validateField(value: string) {
   if (!value.trim() || value.includes("\0")) throw new Error("Invalid HMAC field");
+}
+
+/** Shortest accepted HMAC secret, in UTF-8 bytes. */
+export const MIN_EDGE_SECRET_BYTES = 16;
+
+function validateSecret(secret: string, name: string) {
+  if (typeof secret !== "string") throw new Error(`${name} must be a string`);
+  validateField(secret);
+  if (encoder.encode(secret).byteLength < MIN_EDGE_SECRET_BYTES)
+    throw new Error(`${name} must be at least ${MIN_EDGE_SECRET_BYTES} bytes`);
 }
 
 type HmacKey = Awaited<ReturnType<typeof crypto.subtle.importKey>>;
@@ -122,9 +136,39 @@ function hex(bytes: ArrayBuffer) {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export async function signQaPreview(secret: string, tenantId: string, pin: string) {
-  return hex(await hmac(secret, ["qa", tenantId, pin]));
+/** Default lifetime of a signed QA preview link. */
+export const DEFAULT_QA_PREVIEW_TTL_SECONDS = 3600;
+/** Longest lifetime a QA preview link may carry. */
+export const MAX_QA_PREVIEW_TTL_SECONDS = 7 * 86_400;
+
+export interface SignQaPreviewOptions {
+  /** Seconds until the link expires. Defaults to one hour; at most seven days. */
+  readonly ttlSeconds?: number;
+  /** Epoch milliseconds; defaults to `Date.now()`. */
+  readonly now?: () => number;
 }
+
+/**
+ * The `qaSignature` value for `?experiment=<pin>`: `<exp>.<hex HMAC>`, where `exp` is the Unix second the link expires
+ * and is covered by the signature.
+ */
+export async function signQaPreview(
+  secret: string,
+  tenantId: string,
+  pin: string,
+  options: SignQaPreviewOptions = {},
+) {
+  validateSecret(secret, "qaPreviewSecret");
+  const ttl = options.ttlSeconds ?? DEFAULT_QA_PREVIEW_TTL_SECONDS;
+  if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > MAX_QA_PREVIEW_TTL_SECONDS)
+    throw new RangeError(`ttlSeconds must be an integer from 1 to ${MAX_QA_PREVIEW_TTL_SECONDS}`);
+  const nowMs = (options.now ?? Date.now)();
+  if (!Number.isFinite(nowMs)) throw new RangeError("now must be finite");
+  const exp = String(Math.floor(nowMs / 1000) + ttl);
+  return exp + "." + hex(await hmac(secret, ["qa", tenantId, pin, exp]));
+}
+
+const QA_SIGNATURE = /^(\d{1,12})\.([a-f0-9]{64})$/;
 
 function exposureFrame(tenantId: string, subjectToken: string, payload: string) {
   return ["landing-exposure-v1", tenantId, subjectToken, payload];
@@ -149,7 +193,7 @@ export async function verifyExposureHandoff(
   if (!Number.isFinite(maxAgeSeconds) || maxAgeSeconds < 0) {
     throw new RangeError("maxAgeSeconds must be a finite number >= 0");
   }
-  validateField(identity.tenantSecret);
+  validateSecret(identity.tenantSecret, "tenantSecret");
   validateField(identity.tenantId);
   // Untrusted cookie/subject values return null instead of throwing an uncaught 500.
   if (!identity.subjectToken.trim() || identity.subjectToken.includes("\0")) return null;
@@ -189,9 +233,8 @@ function matches(target: EdgeTargeting, url: URL, headers: Headers, countryHeade
     const value = url.searchParams.get("utm_" + name);
     if (allowed.length && (!value || !allowed.includes(value))) return false;
   }
-  const country = countryHeader
-    ? headers.get(countryHeader)?.trim()
-    : headers.get("x-vercel-ip-country")?.trim() || headers.get("cf-ipcountry")?.trim();
+  // Setup requires `countryHeader` whenever a route lists countries; there is no cross-platform fallback.
+  const country = countryHeader ? headers.get(countryHeader)?.trim() : undefined;
   if (
     target.countries?.length &&
     // An absent or blank caller country never satisfies a configured country list.
@@ -314,12 +357,31 @@ async function previewVariant(
   if (!pin) return undefined;
   const variant = variants.find((v) => pin === experimentKey + ":" + v.variantKey);
   if (!variant || cfg.allowQaPin) return variant;
-  const signature = url.searchParams.get("qaSignature");
-  if (!signature || !cfg.getQaKey) return undefined;
-  return (await hmacWithKey(await cfg.getQaKey(), ["qa", cfg.tenantId, pin], signature))
+  const signed = QA_SIGNATURE.exec(url.searchParams.get("qaSignature") ?? "");
+  if (!signed || !cfg.getQaKey) return undefined;
+  const [, exp, signature] = signed;
+  // A link without a future expiry, or one claiming more than the longest lifetime, never pins.
+  const remaining = Number(exp) - Date.now() / 1000;
+  if (!(remaining > 0) || remaining > MAX_QA_PREVIEW_TTL_SECONDS) return undefined;
+  return (await hmacWithKey(await cfg.getQaKey(), ["qa", cfg.tenantId, pin, exp!], signature!))
     ? variant
     : undefined;
 }
+
+/** A pathname compared as served: percent-decoded where safe, duplicate slashes and trailing slashes collapsed. */
+function canonicalLookupPath(pathname: string) {
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    // Malformed escapes stay literal.
+  }
+  const collapsed = decoded.replace(/\/{2,}/g, "/");
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
+}
+
+/** Visitor cookie values this middleware issues (`crypto.randomUUID()`) or accepts from earlier releases. */
+const SUBJECT_TOKEN = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{7,127}$/;
 
 async function assignLocal(
   tenantKey: HmacKey,
@@ -352,8 +414,17 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
     onExposure,
   } = options;
   validateField(tenantId);
-  validateField(tenantSecret);
-  if (qaPreviewSecret !== undefined) validateField(qaPreviewSecret);
+  validateSecret(tenantSecret, "tenantSecret");
+  if (qaPreviewSecret !== undefined) {
+    validateSecret(qaPreviewSecret, "qaPreviewSecret");
+    if (qaPreviewSecret === tenantSecret)
+      throw new Error("qaPreviewSecret must differ from tenantSecret");
+  }
+  if (
+    countryHeader !== undefined &&
+    (typeof countryHeader !== "string" || !/^[a-z0-9-]{1,64}$/i.test(countryHeader))
+  )
+    throw new Error("Invalid countryHeader");
   if (allowQaPin && qaPreviewSecret !== undefined) {
     throw new Error("Cannot combine unsigned allowQaPin with qaPreviewSecret");
   }
@@ -371,12 +442,14 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
       ? { ...route, variants: route.variants.map((v) => ({ ...v })) }
       : { ...route };
   });
+  if (!countryHeader && routes.some((route) => route.targeting?.countries?.length))
+    throw new Error("countryHeader is required when a route targets countries");
   const nonCanonicalPaths = new Set<string>();
   for (const route of routes) {
     if ("variants" in route && route.variants !== undefined) {
       for (const variant of route.variants) {
         if (variant.variantKey !== route.canonicalVariantKey)
-          nonCanonicalPaths.add(variant.rewritePathname);
+          nonCanonicalPaths.add(canonicalLookupPath(variant.rewritePathname));
       }
     }
   }
@@ -391,7 +464,7 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
       : undefined;
   const varyHeader = countryHeader
     ? `Cookie, ${countryHeader}, User-Agent, Referer`
-    : "Cookie, X-Vercel-IP-Country, CF-IPCountry, User-Agent, Referer";
+    : "Cookie, User-Agent, Referer";
 
   return async (request: Request): Promise<EdgeDecision> => {
     if (request.method !== "GET" && request.method !== "HEAD") return pass();
@@ -404,9 +477,7 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
     if (!route || request.method === "HEAD") {
       const decision = pass();
       if (!route) {
-        const trimmedPath =
-          url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
-        if (nonCanonicalPaths.has(url.pathname) || nonCanonicalPaths.has(trimmedPath))
+        if (nonCanonicalPaths.has(canonicalLookupPath(url.pathname)))
           decision.responseHeaders.set("x-robots-tag", "noindex");
       }
       return decision;
@@ -430,7 +501,7 @@ export function createConvertEdgeMiddleware(options: EdgeMiddlewareOptions) {
       .map((v) => v.trim())
       .find((v) => v.startsWith(prefix))
       ?.slice(prefix.length);
-    const subject = existing && /^[\w.-]{1,256}$/.test(existing) ? existing : crypto.randomUUID();
+    const subject = existing && SUBJECT_TOKEN.test(existing) ? existing : crypto.randomUUID();
     let selected = preview;
     let bucket: number | undefined;
     if (!selected && fetchRemoteDecision) {

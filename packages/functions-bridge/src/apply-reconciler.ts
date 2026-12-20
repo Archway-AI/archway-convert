@@ -108,6 +108,41 @@ function desiredCartTransformManifest(
   });
 }
 
+/** Shopify's limit on a `json` metafield value, which carries each Function's `input_variables`. */
+export const MAX_FUNCTION_METAFIELD_BYTES = 10_000;
+
+/** Thrown before any write when a Function configuration would exceed Shopify's metafield size limit. */
+export class FunctionConfigurationTooLargeError extends Error {
+  readonly bytes: number;
+  constructor(bytes: number) {
+    super(
+      `Function configuration is ${bytes} bytes; Shopify metafields hold at most ${MAX_FUNCTION_METAFIELD_BYTES}`,
+    );
+    this.name = "FunctionConfigurationTooLargeError";
+    this.bytes = bytes;
+  }
+}
+
+/** Throws unless `value` serializes to at most 10,000 UTF-8 bytes of JSON; returns that JSON. */
+export function functionMetafieldJson(value: unknown): string {
+  const json = JSON.stringify(value);
+  const bytes = new TextEncoder().encode(json).byteLength;
+  if (bytes > MAX_FUNCTION_METAFIELD_BYTES) throw new FunctionConfigurationTooLargeError(bytes);
+  return json;
+}
+
+/** Throws on a blank or repeated node ID, which would make the delete and update plan ambiguous. */
+function assertUniqueTransformIds(nodes: readonly HostCartTransformNode[]): void {
+  const seen = new Set<string>();
+  for (const node of nodes) {
+    if (typeof node.id !== "string" || !node.id.trim()) {
+      throw new RangeError("Cart transform node ID must be nonempty");
+    }
+    if (seen.has(node.id)) throw new Error("Duplicate cart transform node ID");
+    seen.add(node.id);
+  }
+}
+
 const byId = (a: HostCartTransformNode, b: HostCartTransformNode): number =>
   a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 
@@ -128,6 +163,8 @@ export async function reconcileProfileFunctions(
       ? []
       : [compileDiscountRulesToFunctionManifest(discountRules, "shopify_function")];
   const desiredTransform = desiredCartTransformManifest(input.profile.blocks, input.currencyCode);
+  for (const manifest of discountManifests) functionMetafieldJson(manifest);
+  if (desiredTransform) functionMetafieldJson(desiredTransform);
 
   const granted = new Set(await hostPort.grantedScopes());
   const [existingDiscounts, existingTransforms] = await Promise.all([
@@ -150,7 +187,11 @@ export async function reconcileProfileFunctions(
   }
   if (missing.length > 0) throw new MissingHostScopesError(missing);
 
+  assertUniqueTransformIds(existingTransforms);
   const discountPlan = planShopifyDiscountSync(discountManifests, existingDiscounts);
+  for (const config of [...discountPlan.update, ...discountPlan.create]) {
+    functionMetafieldJson(config.manifest);
+  }
 
   const sortedTransforms = [...existingTransforms].toSorted(byId);
   const keeper = desiredTransform
@@ -202,6 +243,8 @@ async function upsertDesiredHostFunctions(
   desiredTransform: ReturnType<typeof desiredCartTransformManifest>,
   keeper: HostCartTransformNode | undefined,
 ): Promise<void> {
+  // Removed offers are already expired. Update kept nodes before creating new ones so a retry after a partial failure
+  // finds each key's node again instead of creating a duplicate; both lists are sorted by key.
   for (const config of discountPlan.update) await hostPort.updateDiscount(config);
   for (const config of discountPlan.create) await hostPort.createDiscount(config);
   if (desiredTransform) {

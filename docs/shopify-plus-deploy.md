@@ -241,8 +241,14 @@ Still required before a live Plus deployment:
 
 1. Confirm the bindings load. Each checkout UI target's default export
    (`runCheckoutExtension`, `runThankYouExtension`, `runOrderStatusExtension`)
-   reads `api_base_url`, `tenant_id` and `slot` from the extension settings and
-   renders nothing when any is missing or the API is not `https://`. Every
+   reads `tenant_id` (a UUID) and `slot` (lowercase letters, digits, `_` and
+   `-`) from the extension settings and renders nothing when either is missing
+   or malformed. The API origin is not a merchant setting: Shopify CLI inlines
+   `ARCHWAY_CONVERT_API_BASE_URL` at build time, exactly as for post-purchase,
+   and the extension renders nothing unless it is an `https:` origin on a
+   public DNS name (no credentials, IP literal, `localhost`, `.local` or
+   `.internal` host). `node scripts/check-shopify-app.mjs` fails if an
+   `api_base_url` settings field returns to the TOML. Every
    request carries a fresh `shopify.sessionToken.get()` token as
    `Authorization: Bearer`. The API accepts it only for a tenant whose active
    Shopify connection is the token's shop. Because Shopify's extension worker
@@ -285,8 +291,9 @@ Still required before a live Plus deployment:
    error rather than silently resolve no shop. A
    `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
    (`{ apiBaseUrl, tenantId?, funnelKey? }`) or a per-call
-   `inputData.extension.config` overrides the build-time origin; a present but
-   invalid one never falls back. Without a valid `https:` config the
+   `inputData.extension.config` may add a `tenantId` and `funnelKey`, but when
+   a build-time origin is set it may not name a different one: such a config
+   declines. A present but invalid config never falls back. Without a valid `https:` config the
    extension declines to render. A changeset Shopify cannot price in the
    buyer's presentment currency also ends the offer without acceptance. Verify
    the

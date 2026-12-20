@@ -40,6 +40,7 @@ import { createNextEdgeMiddleware } from "@archwayai/convert-landing-pages/edge-
 const route = createNextEdgeMiddleware({
   tenantId,
   tenantSecret,
+  countryHeader: "x-vercel-ip-country",
   routes: [
     {
       pathname: "/shop",
@@ -62,7 +63,9 @@ Apply an internal rewrite when `rewriteUrl` is present. Merge response headers a
 
 The lower-level `createConvertEdgeMiddleware` returns a decision including `responseHeaders`. On an experiment route, `fetchRemoteDecision(request, signal, route, subjectToken)` may select a configured variant by key or return `null` to bucket locally. Errors, unknown variants and timeouts pass through without exposure. Local assignment uses the experiment key as the engine experiment ID. Supply the same cookie token to server-side bucketing. For pinned or remote overrides, serve the selected document directly to avoid a second assignment.
 
-For QA, sign the exact pin with `signQaPreview(qaPreviewSecret, tenantId, "hero:offer")` on a trusted server. Append the signature as `qaSignature` alongside `?experiment=hero:offer`. Keep signed preview links internal. They remain usable until key rotation. Enable `allowQaPin` only in isolated previews. A valid pin bypasses remote decisions, visitor cookie writes, exposure callbacks and signing.
+`tenantSecret` and `qaPreviewSecret` must each be at least 16 bytes, and the QA secret must differ from the tenant secret. A route that targets `countries` requires `countryHeader`, your platform's trusted geo header; the middleware never falls back to another platform's header.
+
+For QA, sign the exact pin with `signQaPreview(qaPreviewSecret, tenantId, "hero:offer")` on a trusted server. Append the result as `qaSignature` alongside `?experiment=hero:offer`. The value is `<exp>.<signature>`: the signature covers an expiry one hour out by default (`{ ttlSeconds }`, at most seven days), and an expired or unexpiring link never pins. Keep signed preview links internal. Enable `allowQaPin` only in isolated previews. A valid pin bypasses remote decisions, visitor cookie writes, exposure callbacks and signing.
 
 Carry the live `x-convert-exposure` value to checkout. Verify it with `verifyExposureHandoff(token, { tenantId, tenantSecret, subjectToken })` using the visitor cookie. Reject a null result. Apply your attribution window to `issuedAt` in Unix seconds and deduplicate exposures at ingestion. The signature authenticates the assignment but does not enforce expiration or single use.
 

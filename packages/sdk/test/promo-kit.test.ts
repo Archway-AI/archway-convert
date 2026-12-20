@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { formatMoneyCents } from "../src/core/progress-bar.js";
 import {
   createOverlayTriggerController,
   evaluatePromoCountdown,
@@ -13,6 +14,11 @@ import {
   type OverlayTrigger,
   type PromoOverlayConfig,
 } from "../src/core/promo-kit.js";
+
+vi.mock("../src/core/progress-bar.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/core/progress-bar.js")>();
+  return { ...actual, formatMoneyCents: vi.fn(actual.formatMoneyCents) };
+});
 
 afterEach(() => {
   vi.useRealTimers();
@@ -104,6 +110,14 @@ describe("announcement and shipping progress", () => {
       expect(evaluateSmartBar(config, { context: { ...context, ...change } }).visible).toBe(false);
     }
   });
+  it("inserts formatted money verbatim, never expanding replacement patterns", () => {
+    vi.mocked(formatMoneyCents).mockReturnValueOnce("$&$$$'$`");
+    const cart = { currencyCode: "USD", subtotalCents: 0, lines: [] };
+    const config = { ...bar, freeShippingThresholdCents: 1000 };
+    expect(evaluateSmartBar(config, { context, cart, activeIndex: 1 }).message).toBe(
+      "Spend $&$$$'$` more",
+    );
+  });
   it("rejects missing copy, control characters and invalid thresholds", () => {
     for (const patch of [
       { messages: [] },
@@ -175,7 +189,6 @@ const lead: LeadCaptureInput = {
   pagePath: context.pathname,
   utm: context.utm,
   experiment,
-  incentive,
 };
 
 describe("safe links and badges", () => {
@@ -199,6 +212,23 @@ describe("safe links and badges", () => {
     "/\\evil",
     "https://name:pass@example.org",
     "/news\n",
+    "https://127.0.0.1/admin",
+    "https://2130706433/",
+    "https://10.0.0.8/",
+    "https://192.168.1.1/",
+    "https://169.254.169.254/latest/meta-data",
+    "https://[::1]/",
+    "https://[fd00::1]/",
+    "https://localhost/",
+    "https://intranet/",
+    "https://printer.local/",
+    "https://metadata.google.internal/",
+    "/shop/../admin",
+    "/shop/%2e%2e/admin",
+    "/shop/.%2E/admin",
+    "/shop/./item",
+    "https://example.org/shop/../admin",
+    "https://example.org/%2e%2e/admin",
   ])("rejects %j at every URL boundary", async (href) => {
     expect(() => evaluateSmartBar({ ...bar, ctaHref: href }, { context })).toThrow();
     expect(() => evaluatePromoOverlay({ ...overlay, ctaHref: href }, visit)).toThrow();
@@ -410,8 +440,8 @@ describe("lead delivery", () => {
     }
     expect(onLeadCaptured).not.toHaveBeenCalled();
   });
-  it("delivers only the agreed event fields, returning a coupon separately", async () => {
-    const onLeadCaptured = vi.fn();
+  it("delivers only the agreed event fields, returning the bridge's coupon separately", async () => {
+    const onLeadCaptured = vi.fn().mockResolvedValue({ incentive });
     expect(await submitLeadCapture(capture, { ...lead, onLeadCaptured })).toEqual({
       ok: true,
       incentive,
@@ -462,6 +492,37 @@ describe("lead delivery", () => {
     }
     expect(onLeadCaptured).not.toHaveBeenCalled();
   });
+  it("reveals only a valid server-issued reward after delivery", async () => {
+    const reward = { couponCode: "SERVER10", label: "10% off", autoApply: true };
+    const send = vi.fn().mockResolvedValue(Response.json({ accepted: true, incentive: reward }));
+    vi.stubGlobal("fetch", send);
+    const input = { ...lead, endpointUrl: "/leads" };
+    expect(await submitLeadCapture(capture, input)).toEqual({ ok: true, incentive: reward });
+    send.mockResolvedValue(Response.json({ incentive: { couponCode: "BAD\u202e" } }));
+    expect(await submitLeadCapture(capture, input)).toEqual({ ok: true });
+    send.mockResolvedValue(Response.json({ accepted: true }));
+    expect(await submitLeadCapture(capture, input)).toEqual({ ok: true });
+    expect(
+      await submitLeadCapture(capture, {
+        ...lead,
+        onLeadCaptured: vi.fn().mockResolvedValue(undefined),
+      }),
+    ).toEqual({ ok: true });
+  });
+  it("drops prototype keys from campaign attribution", async () => {
+    const onLeadCaptured = vi.fn();
+    const utm = JSON.parse('{"__proto__":"x","constructor":"y","prototype":"z","source":"mail"}');
+    expect((await submitLeadCapture(capture, { ...lead, utm, onLeadCaptured })).ok).toBe(true);
+    const sent = onLeadCaptured.mock.calls[0]?.[0].utm;
+    expect(sent).toEqual({ source: "mail" });
+    expect(Object.getPrototypeOf(sent)).toBe(Object.prototype);
+    expect(
+      evaluateSmartBar(
+        { ...bar, targeting: { utm: JSON.parse('{"constructor":"y","source":"mail"}') } },
+        { context },
+      ).visible,
+    ).toBe(true);
+  });
   it("posts E.164 phone numbers to a relative endpoint", async () => {
     const send = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", send);
@@ -476,7 +537,10 @@ describe("lead delivery", () => {
       endpointUrl: "/leads",
     });
     expect(result).toEqual({ ok: true });
-    expect(send).toHaveBeenCalledWith("/leads", expect.objectContaining({ method: "POST" }));
+    expect(send).toHaveBeenCalledWith(
+      "/leads",
+      expect.objectContaining({ method: "POST", redirect: "error", credentials: "omit" }),
+    );
     const payload = JSON.parse(send.mock.calls[0]?.[1].body);
     expect(payload).toMatchObject({ channel: "sms", phone });
     expect(payload).not.toHaveProperty("email");
@@ -613,7 +677,7 @@ describe("hardened security, normalization, privacy and state resilience", () =>
       ]),
     ).toEqual([{ id: "safe", label: "First" }]);
 
-    // submitLeadCapture: nullish input, invalid overlayKey, untrusted pagePath, trimmed delivery, cancel OK body
+    // submitLeadCapture: nullish input, invalid overlayKey, untrusted pagePath, trimmed delivery
     expect(await submitLeadCapture(capture, null as unknown as LeadCaptureInput)).toEqual({
       ok: false,
       error: "consent_required",
@@ -645,8 +709,7 @@ describe("hardened security, normalization, privacy and state resilience", () =>
       ).ok,
     ).toBe(false);
 
-    const okCancel = vi.fn().mockResolvedValue(undefined);
-    const send = vi.fn().mockResolvedValue({ ok: true, body: { cancel: okCancel } });
+    const send = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", send);
     const trimmedResult = await submitLeadCapture(
       { ...capture, consentText: "  Agree  " },
@@ -659,8 +722,7 @@ describe("hardened security, normalization, privacy and state resilience", () =>
         endpointUrl: "/leads",
       },
     );
-    expect(trimmedResult.ok).toBe(true);
-    expect(okCancel).toHaveBeenCalledOnce();
+    expect(trimmedResult).toEqual({ ok: true });
     const sent = JSON.parse(send.mock.calls[0]?.[1].body);
     expect(sent).toMatchObject({
       tenantId: "t1",
