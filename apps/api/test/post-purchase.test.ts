@@ -1,6 +1,7 @@
 import { Secret } from "@archwayai/convert-host";
 import { createHmac, randomUUID } from "node:crypto";
 import { withTenantTransaction } from "@archwayai/convert-db";
+import { POST_PURCHASE_MAX_DEPTH } from "@archwayai/convert-post-purchase";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHarness, readSigned, V, P, type Harness } from "./support/harness.ts";
 
@@ -577,6 +578,84 @@ describe("post-purchase funnel state (H-5)", () => {
     expect(result.status).toBe(409);
     expect(JSON.parse(await readSigned(result))).toEqual({ error: "max_depth_reached" });
     expect((await state(ref))?.["signed_steps"]).toBe(0);
+  });
+
+  const ledgerRows = async (ref: string): Promise<number> =>
+    Number(
+      (
+        await h.db.pool.query(
+          "select count(*)::int as n from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = $2",
+          [tenantId, ref],
+        )
+      ).rows[0].n,
+    );
+
+  it("serializes concurrent first calls and transitions for one purchase", async () => {
+    const ref = randomUUID();
+    const entries = await Promise.all(Array.from({ length: 8 }, () => step(ref)));
+    expect(entries.map((d) => d.offer?.stepKey)).toEqual(Array(8).fill("first"));
+    expect(await state(ref)).toMatchObject({ current_step_key: "first", step_history: [] });
+
+    const declines = await Promise.all(
+      Array.from({ length: 8 }, () => step(ref, { stepKey: "downsell" })),
+    );
+    expect(declines.map((d) => d.offer?.stepKey)).toEqual(Array(8).fill("downsell"));
+    expect(await state(ref)).toMatchObject({
+      current_step_key: "downsell",
+      step_history: ["first"],
+    });
+
+    // A third step would exceed POST_PURCHASE_MAX_DEPTH: every concurrent attempt is refused.
+    const lasts = await Promise.all(
+      Array.from({ length: 8 }, () => step(ref, { stepKey: "last" })),
+    );
+    expect(lasts).toEqual(Array(8).fill(complete));
+    const final = await state(ref);
+    expect(final).toMatchObject({ current_step_key: "downsell", step_history: ["first"] });
+    const history = (final?.["step_history"] ?? []) as string[];
+    expect(history.length + 1).toBeLessThanOrEqual(POST_PURCHASE_MAX_DEPTH);
+  });
+
+  it("never both signs a step and follows its decline branch under concurrent requests", async () => {
+    const ref = randomUUID();
+    const first = await step(ref);
+    const results = await Promise.all([
+      ...Array.from({ length: 4 }, () => sign(ref, first.offer).then((res) => res.status)),
+      ...Array.from({ length: 4 }, () =>
+        step(ref, { stepKey: "downsell" }).then((d) => d.offer?.stepKey ?? "complete"),
+      ),
+    ]);
+    const signedCount = results.filter((r) => r === 200).length;
+    const after = await state(ref);
+    expect(signedCount).toBeLessThanOrEqual(1);
+    if (signedCount === 1) {
+      expect(after).toMatchObject({ current_step_key: "first", signed_steps: 1 });
+      expect(results.slice(4)).toEqual(Array(4).fill("complete"));
+    } else {
+      expect(after).toMatchObject({ current_step_key: "downsell", signed_steps: 0 });
+      expect(await ledgerRows(ref)).toBe(0);
+    }
+    expect(await ledgerRows(ref)).toBe(signedCount);
+  });
+
+  it("never exceeds the ledger depth under parallel sign-changeset requests", async () => {
+    const ref = randomUUID();
+    const { offer } = await step(ref);
+    const legacy = Array.from({ length: POST_PURCHASE_MAX_DEPTH - 1 }, (_, i) => `l${i}`);
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      for (const key of legacy)
+        await client.query(
+          `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+           values ($1, $2, 'legacy', $3)`,
+          [tenantId, ref, key],
+        );
+    });
+    const statuses = await Promise.all(
+      Array.from({ length: 8 }, () => sign(ref, offer).then((res) => res.status)),
+    );
+    expect(statuses.filter((status) => status === 200)).toHaveLength(1);
+    expect(statuses.filter((status) => status === 409)).toHaveLength(7);
+    expect(await ledgerRows(ref)).toBe(POST_PURCHASE_MAX_DEPTH);
   });
 
   it("verifies HMAC body tokens strictly and binds them to the tenant's Shopify shop", async () => {

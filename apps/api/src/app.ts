@@ -227,9 +227,10 @@ function providerSecrets(deps: ApiDeps): ProviderSecrets {
   return { kind: "shared", secret: deps.providerSecret };
 }
 
-async function probe(pool: pg.Pool, timedOut: () => boolean): Promise<boolean> {
+/** True once the database answered; false when it failed or `connect` returned only after `deadline`. */
+async function probe(pool: pg.Pool, deadline: number): Promise<boolean> {
   const client = await pool.connect();
-  if (timedOut()) {
+  if (Date.now() >= deadline) {
     client.release();
     return false;
   }
@@ -250,43 +251,46 @@ async function probe(pool: pg.Pool, timedOut: () => boolean): Promise<boolean> {
   }
 }
 
-async function databaseReady(pool: pg.Pool): Promise<boolean> {
+/** `promise`'s value, or `"timeout"` once `ms` elapse first. */
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | "timeout"> {
   let timer: NodeJS.Timeout | undefined;
-  let expired = false;
-  const timeout = new Promise<false>((resolve) => {
-    timer = setTimeout(() => {
-      expired = true;
-      resolve(false);
-    }, READY_TIMEOUT_MS);
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ms);
   });
-  const ready = await Promise.race([
-    probe(pool, () => expired).then(
-      () => true,
-      () => false,
-    ),
-    timeout,
-  ]);
-  clearTimeout(timer);
-  return ready;
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-/** One database probe at a time per app, its answer reused briefly so a probe flood costs one round-trip. */
+/**
+ * One database probe at a time per app, its answer reused briefly so a probe flood costs one round-trip. The probe is
+ * tracked until it settles, independently of each request's response deadline: a request that arrives while an
+ * earlier probe is still connecting waits on that probe instead of checking out a second connection.
+ */
 function coalescedReadiness(pool: pg.Pool, ttlMs: number | undefined): () => Promise<boolean> {
   const healthyMs = ttlMs ?? READY_HEALTHY_TTL_MS;
   const unhealthyMs = ttlMs ?? READY_UNHEALTHY_TTL_MS;
   let cached: { readonly ready: boolean; readonly until: number } | undefined;
-  let inFlight: Promise<boolean> | undefined;
-  return () => {
-    if (cached !== undefined && cached.until > Date.now()) return Promise.resolve(cached.ready);
-    inFlight ??= databaseReady(pool)
-      .then((ready) => {
-        cached = { ready, until: Date.now() + (ready ? healthyMs : unhealthyMs) };
-        return ready;
-      })
-      .finally(() => {
-        inFlight = undefined;
+  let inFlightDbProbe: Promise<boolean> | undefined;
+  const remember = (ready: boolean) => {
+    cached = { ready, until: Date.now() + (ready ? healthyMs : unhealthyMs) };
+  };
+  return async () => {
+    if (cached !== undefined && cached.until > Date.now()) return cached.ready;
+    let current = inFlightDbProbe;
+    if (current === undefined) {
+      const started = probe(pool, Date.now() + READY_TIMEOUT_MS).catch(() => false);
+      inFlightDbProbe = current = started;
+      void started.then(remember).finally(() => {
+        if (inFlightDbProbe === started) inFlightDbProbe = undefined;
       });
-    return inFlight;
+    }
+    const ready = await within(current, READY_TIMEOUT_MS);
+    if (ready !== "timeout") return ready;
+    if (inFlightDbProbe === current) remember(false);
+    return false;
   };
 }
 

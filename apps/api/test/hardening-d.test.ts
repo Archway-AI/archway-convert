@@ -146,6 +146,7 @@ describe("signed request replay protection", () => {
     expect(guard.claim("a1", "a", 100_000, 1)).toBe("replay");
     expect(guard.claim("a3", "a", 200_000, 100_000)).toBe("claimed");
     expect(() => createReplayGuard({ maxEntries: 0 })).toThrow(RangeError);
+    expect(() => createReplayGuard({ maxPerTenant: 0 })).toThrow(RangeError);
   });
 
   it("keeps a replay rejected until the signed timestamp itself goes stale", async () => {

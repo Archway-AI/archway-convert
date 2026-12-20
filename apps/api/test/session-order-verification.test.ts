@@ -157,6 +157,24 @@ describe("checkout-session order verification (H-4)", () => {
       expect((await bearer("/v1/surveys/submit", submit(recent))).status).toBe(200);
     });
 
+    it("matches the session customer to the order's whether either side is numeric or a GID", async () => {
+      for (const [sub, orderCustomer, status] of [
+        ["77", "gid://shopify/Customer/77", 200],
+        ["gid://shopify/Customer/77", "77", 200],
+        ["gid://shopify/Customer/77", "gid://shopify/Customer/77", 200],
+        ["77", "gid://shopify/Customer/78", 403],
+      ] as const) {
+        const orderId = nextOrder();
+        owned(orderId, { customerId: orderCustomer });
+        const res = await bearer(
+          "/v1/surveys/submit",
+          submit(orderId),
+          sessionToken(clock, { sub }),
+        );
+        expect([sub, orderCustomer, res.status]).toEqual([sub, orderCustomer, status]);
+      }
+    });
+
     it("lets a guest session (no sub) answer for a verified order", async () => {
       const orderId = nextOrder();
       owned(orderId);

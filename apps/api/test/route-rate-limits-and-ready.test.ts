@@ -103,6 +103,30 @@ describe("GET /ready coalescing (M-2)", () => {
     expect(released).toBe(1);
     expect(queried).toBe(0);
   }, 10_000);
+
+  it("tracks a slow probe past one request's deadline so a later request never connects twice", async () => {
+    let released = 0;
+    const late = {
+      release: () => {
+        released += 1;
+      },
+      query: () => Promise.resolve({ rows: [] }),
+    } as unknown as pg.PoolClient;
+    const { pool, counter } = countingPool(
+      h.db.pool,
+      () => new Promise((resolve) => setTimeout(() => resolve(late), 4_000)),
+    );
+    // A short unhealthy cache: it expires while the first probe's connect is still pending.
+    const app = appWith(pool, { readyCacheTtlMs: 100 });
+    const first = await app.request("/ready");
+    expect(first.status).toBe(503);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(released).toBe(0);
+    const second = await app.request("/ready");
+    expect(second.status).toBe(503);
+    expect(counter.connects).toBe(1);
+    expect(released).toBe(1);
+  }, 10_000);
 });
 
 describe("per-group rate limits (M-2)", () => {

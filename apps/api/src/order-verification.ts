@@ -23,6 +23,15 @@ export interface SessionOrderDeps {
   readonly now?: (() => Date) | undefined;
 }
 
+/**
+ * One customer, however Shopify spelled it: a checkout session `sub` may be the bare numeric id or the Customer GID,
+ * while Admin GraphQL always answers with the GID.
+ */
+export function canonicalCustomerId(raw: string): string {
+  const trimmed = raw.trim();
+  return /^gid:\/\/shopify\/Customer\/(\d+)$/.exec(trimmed)?.[1] ?? trimmed;
+}
+
 const notVerified = { ok: false, status: 403, error: "order_not_verified" } as const;
 const unavailable = { ok: false, status: 503, error: "order_verification_unavailable" } as const;
 
@@ -50,7 +59,12 @@ export async function verifySessionOrder(
     if (read.status === "not_found") return notVerified;
     if (read.status !== "found") return unavailable;
     const { order } = read;
-    if (customerId !== undefined && order.customerId !== customerId) return notVerified;
+    if (
+      customerId !== undefined &&
+      (order.customerId === undefined ||
+        canonicalCustomerId(order.customerId) !== canonicalCustomerId(customerId))
+    )
+      return notVerified;
     const nowMs = (deps.now?.() ?? new Date()).getTime();
     if (nowMs - order.createdAtMs > SESSION_ORDER_MAX_AGE_MS) {
       return { ok: false, status: 403, error: "order_too_old" };

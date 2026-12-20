@@ -8,6 +8,7 @@ import {
   type Ruleset,
 } from "@archwayai/convert-rules-engine";
 import { Hono, type Context } from "hono";
+import type pg from "pg";
 import { z } from "zod";
 import {
   OfferSchema,
@@ -15,7 +16,7 @@ import {
   POST_PURCHASE_MAX_DEPTH,
   ShopifyTokenError,
   evaluatePostPurchaseStep,
-  type ShopifyMoneySet,
+  type ShopifyMoney,
   type ShopifyPostPurchaseClaims,
   signShopifyChangesetJwt,
   verifyOffer,
@@ -192,15 +193,18 @@ async function trustedPostPurchaseContext(
     variantIds,
     signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
   });
+  // Prices are only comparable in the cart's currency; a variant priced in another is dropped, never relabelled.
   return {
     ...baseContext,
-    catalog: resolved.map((v) => ({
-      productId: v.productId,
-      variantId: v.variantId,
-      priceCents: v.priceCents,
-      collectionIds: [],
-      available: v.available,
-    })),
+    catalog: resolved
+      .filter((v) => v.currencyCode === baseContext.cart.currencyCode)
+      .map((v) => ({
+        productId: v.productId,
+        variantId: v.variantId,
+        priceCents: v.priceCents,
+        collectionIds: [],
+        available: v.available,
+      })),
   };
 }
 
@@ -210,12 +214,8 @@ type Funnel = Extract<ProfileBlock, { blockType: "post_purchase_funnel" }>;
 type RawContext = z.output<typeof EvaluationContextSchema>;
 type CartLine = RawContext["cart"]["lines"][number];
 
-/** The purchase money in one currency: presentment (what the buyer paid in) when Shopify sent it, else shop. */
-function pick(set: ShopifyMoneySet | undefined, currencyCode?: string) {
-  const money =
-    currencyCode === undefined
-      ? (set?.presentmentMoney ?? set?.shopMoney)
-      : [set?.presentmentMoney, set?.shopMoney].find((m) => m?.currencyCode === currencyCode);
+/** A Shopify money amount in its currency's minor units, or undefined when it is missing or unparseable. */
+function minorUnits(money: ShopifyMoney | undefined) {
   if (!money) return undefined;
   const cents = parseDecimalMoneyToMinorUnits(money.amount, money.currencyCode, {
     roundHalfUp: true,
@@ -224,40 +224,72 @@ function pick(set: ShopifyMoneySet | undefined, currencyCode?: string) {
 }
 
 /**
- * A Shopify bearer caller's cart is the purchase Shopify signed into its token. Body lines contribute only the
- * descriptive fields the token lacks, matched by variant; quantities, prices, currency and country come from the
- * token, and caller inventory signals are dropped.
+ * A Shopify bearer caller's cart is the purchase Shopify signed into its token, rebuilt exactly as the extension
+ * does (`extensions/shopify-post-purchase/src/shopify-runtime.ts`): every line priced in shop money, the subtotal the
+ * exact sum of the lines' merchandise totals (never `initialPurchase.totalPriceSet`, which includes shipping and tax).
+ * Host catalog prices are in shop currency, so presentment money is used only when the token carries no shop money at
+ * all. Body lines contribute only the descriptive fields the token lacks, matched by variant; caller inventory
+ * signals are dropped. Undefined when the signed purchase is unusable (an unpriced line or mixed currencies).
+ * Exported for the shop-money regression tests.
  */
-function shopifySessionContext(raw: RawContext, claims: ShopifyPostPurchaseClaims): RawContext {
+export function shopifySessionContext(
+  raw: RawContext,
+  claims: ShopifyPostPurchaseClaims,
+): RawContext | undefined {
   const purchase = claims.initialPurchase;
-  const total = pick(purchase?.totalPriceSet);
-  const currencyCode = total?.currencyCode ?? raw.cart.currencyCode;
+  const { countryCode: _ignored, ...rest } = raw;
+  const country = purchase?.destinationCountryCode !== undefined && {
+    countryCode: purchase.destinationCountryCode,
+  };
+  const items = purchase?.lineItems;
+  if (items === undefined) {
+    const lines = raw.cart.lines.map(({ inventoryQuantity: _dropped, ...line }) => line);
+    return { ...rest, cart: { ...raw.cart, lines }, ...country };
+  }
+  if (items.length === 0) return undefined;
+  const orderShopMoney = purchase?.totalPriceSet?.shopMoney;
   const bodyLines = new Map(raw.cart.lines.map((line) => [line.variantId, line]));
-  const lines = (purchase?.lineItems ?? []).map((item, index): CartLine => {
+  const lines: CartLine[] = [];
+  let currencyCode: string | undefined;
+  let subtotalCents = 0;
+  for (const [index, item] of items.entries()) {
+    const set = item.totalPriceSet;
+    const total = minorUnits(
+      set?.shopMoney ?? (orderShopMoney === undefined ? set?.presentmentMoney : undefined),
+    );
+    if (total === undefined) return undefined;
+    if (currencyCode !== undefined && total.currencyCode !== currencyCode) return undefined;
+    currencyCode = total.currencyCode;
+    subtotalCents += total.cents;
+    if (!Number.isSafeInteger(subtotalCents)) return undefined;
     const body = bodyLines.get(item.variantId);
-    const lineTotal = pick(item.totalPriceSet, currencyCode);
-    return {
+    lines.push({
       lineId: body?.lineId ?? `purchase-line-${index}`,
       productId: item.productId,
       variantId: item.variantId,
       quantity: item.quantity,
-      unitPriceCents: lineTotal ? Math.floor(lineTotal.cents / item.quantity) : 0,
+      unitPriceCents: Math.round(total.cents / item.quantity),
       ...(body?.sku !== undefined && { sku: body.sku }),
       ...(body?.collectionIds !== undefined && { collectionIds: body.collectionIds }),
       ...(body?.tags !== undefined && { tags: body.tags }),
       ...(body?.attributes !== undefined && { attributes: body.attributes }),
-    };
-  });
-  const subtotalCents =
-    total?.cents ?? lines.reduce((sum, line) => sum + line.unitPriceCents * line.quantity, 0);
-  const { countryCode: _ignored, ...rest } = raw;
-  return {
-    ...rest,
-    cart: { currencyCode, subtotalCents, lines },
-    ...(purchase?.destinationCountryCode !== undefined && {
-      countryCode: purchase.destinationCountryCode,
-    }),
-  };
+    });
+  }
+  if (currencyCode === undefined) return undefined;
+  if (orderShopMoney !== undefined && orderShopMoney.currencyCode !== currencyCode)
+    return undefined;
+  return { ...rest, cart: { currencyCode, subtotalCents, lines }, ...country };
+}
+
+/**
+ * Serializes every funnel-state and ledger transition for one purchase, including the first, before any state row
+ * exists. Taken first in the tenant transaction and released at commit.
+ */
+async function lockPurchase(client: pg.PoolClient, tenantId: string, referenceId: string) {
+  await client.query("select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2, 0))", [
+    tenantId,
+    referenceId,
+  ]);
 }
 
 interface FunnelState {
@@ -306,6 +338,7 @@ async function advanceFunnelState(
     deps.pool,
     tenantId,
     async (client) => {
+      await lockPurchase(client, tenantId, referenceId);
       const select = async () =>
         (
           await client.query<FunnelStateRow>(
@@ -400,11 +433,12 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     if ("response" in tenant) return tenant.response;
     const claims =
       c.get("authKind") === "shopify_session" ? c.get("shopifyPostPurchaseClaims") : undefined;
-    const request = {
-      ...parsed.data,
-      tenantId: tenant.tenantId,
-      context: claims ? shopifySessionContext(parsed.data.context, claims) : parsed.data.context,
-    };
+    const context = claims
+      ? shopifySessionContext(parsed.data.context, claims)
+      : parsed.data.context;
+    if (context === undefined)
+      return c.json({ decision: "complete", redirectTo: "/orders/thanks" });
+    const request = { ...parsed.data, tenantId: tenant.tenantId, context };
     const scope = await loadFunnel(
       deps,
       request,
@@ -462,7 +496,10 @@ export function postPurchaseRoutes(deps: ApiDeps) {
         },
         stepKey: state.stepKey,
         stepHistory: state.stepHistory,
-        acceptedVariantIds: [...state.acceptedVariantIds, ...(request.acceptedVariantIds ?? [])],
+        // A bearer caller's accepted variants are only the ones its signed changesets recorded.
+        acceptedVariantIds: claims
+          ? state.acceptedVariantIds
+          : [...new Set([...state.acceptedVariantIds, ...(request.acceptedVariantIds ?? [])])],
         stepStartedAt: state.stepStartedAt,
       },
       nowMs,
@@ -562,6 +599,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     // the purchase's active step while its countdown runs. The share lock on the active tenant row serializes against
     // shop/redact, which flips status first, so a concurrent uninstall never gains a ledger row after the redaction.
     const claimed = await withTenantTransaction(deps.pool, tenantId, async (client) => {
+      await lockPurchase(client, tenantId, referenceId);
       const active = await client.query(
         "select 1 from convert.tenants where tenant_id = $1 and status = 'active' for share",
         [tenantId],

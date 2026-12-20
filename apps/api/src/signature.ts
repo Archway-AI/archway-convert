@@ -286,7 +286,12 @@ export interface ReplayGuardOptions {
 export function createReplayGuard(options: ReplayGuardOptions = {}): ReplayGuard {
   const maxEntries = options.maxEntries ?? REPLAY_GUARD_MAX_ENTRIES;
   const maxPerTenant = Math.min(options.maxPerTenant ?? REPLAY_GUARD_MAX_PER_TENANT, maxEntries);
-  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || !Number.isSafeInteger(maxPerTenant)) {
+  if (
+    !Number.isSafeInteger(maxEntries) ||
+    maxEntries < 1 ||
+    !Number.isSafeInteger(maxPerTenant) ||
+    maxPerTenant < 1
+  ) {
     throw new RangeError("Replay guard limits must be positive integers");
   }
   const seen = new Map<string, { readonly tenantId: string; readonly expiresAt: number }>();
