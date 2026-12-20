@@ -84,7 +84,13 @@ function desiredCartTransformManifest(
   const rules: CartTransformRule[] = [];
   const currencies = new Set(currencyCode === undefined ? [] : [currencyCode]);
   for (const block of blocks) {
-    if (block.enabled && "cartTransformBundles" in block && block.cartTransformBundles) {
+    // Keep this condition identical to the profile schema's, so a profile that validates also reconciles.
+    if (
+      block.enabled &&
+      "cartTransformBundles" in block &&
+      block.cartTransformBundles &&
+      block.cartTransformBundles.length > 0
+    ) {
       rules.push(...block.cartTransformBundles);
       if (block.currencyCode !== undefined) currencies.add(block.currencyCode);
     }

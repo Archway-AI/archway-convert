@@ -125,15 +125,25 @@ it("drafts PCI-compatible bundle blocks and validates bundle type without applyi
     parentVariantId: "parent",
     components: [{ merchandiseId: "child", quantity: 2, weightBps: 10000 }],
   };
+  // Cart Transform never runs on a post-purchase changeset, so a post-purchase step cannot carry a bundle.
+  for (const bundle of [
+    { bundleType: "line_expand", cartTransformBundle: expand },
+    { bundleType: "lines_merge", cartTransformBundle: merge, variantIds: ["parent"] },
+  ] as const) {
+    expect(
+      await rpc("convert_draft_bundle", { ...common, surface: "post_purchase", ...bundle }),
+    ).toMatchObject({ error: { data: { status: 400 } } });
+  }
   const post = await server.callTool("convert_draft_bundle", {
     ...common,
     surface: "post_purchase",
-    bundleType: "line_expand",
-    cartTransformBundle: expand,
+    variantIds: ["parent"],
+    bundleType: "quantity_break",
+    quantityBreakTiers: tiers,
   });
   expect(post.draftProfile.blocks.find((b) => b.key === "bundle")).toMatchObject({
     blockType: "post_purchase_funnel",
-    steps: [{ heading: "Bundle", variantId: "parent", cartTransformBundles: [expand] }],
+    steps: [{ heading: "Bundle", variantId: "parent", quantityBreakTiers: tiers }],
   });
   for (const bad of [
     { quantityBreakTiers: undefined },

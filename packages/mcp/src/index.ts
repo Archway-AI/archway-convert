@@ -351,6 +351,12 @@ const draftBundle = z
       ? quantityBreakTiers !== undefined && cartTransformBundle === undefined
       : !quantityBreakTiers && cartTransformBundle?.type === bundleType,
   )
+  // Cart Transform never runs on a post-purchase changeset, so post-purchase drafts take quantity breaks only.
+  .refine(
+    ({ surface, bundleType, currencyCode }) =>
+      surface !== "post_purchase" ||
+      (bundleType === "quantity_break" && currencyCode === undefined),
+  )
   .refine(({ surface, variantIds, rulesetKey }) => {
     if (surface === "checkout" && variantIds && variantIds.length > 3) return false;
     if ((surface === "cart" || surface === "checkout") && !rulesetKey && !variantIds?.length)

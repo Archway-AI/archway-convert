@@ -330,6 +330,16 @@ describe("cart transform currency (H-1)", () => {
     expect(manifests[0]!.currencyCode).toBe("USD");
   });
 
+  it("ignores the currencyCode of an enabled block with no bundles, as profile validation does", async () => {
+    const { port, manifests } = capturing();
+    await reconcileProfileFunctions({
+      profile: { blocks: [priced("a", "USD", [fixedPrice(500)]), priced("b", "EUR", [])] },
+      hostPort: port,
+    });
+    expect(manifests).toHaveLength(1);
+    expect(manifests[0]!.currencyCode).toBe("USD");
+  });
+
   it("takes an explicit currencyCode when no block names one", async () => {
     const { port, manifests } = capturing();
     await reconcileProfileFunctions({

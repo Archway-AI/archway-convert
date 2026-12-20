@@ -727,9 +727,16 @@ export const CartTransformBundle = z.discriminatedUnion("type", [
       }, "Bundle weights must add up to 10000 basis points"),
   }),
 ]);
-const OfferFields = {
+const PostPurchaseOfferFields = {
   ...BindingFields,
   quantityBreakTiers: QuantityBreakTiers.optional(),
+};
+/**
+ * Cart Transform runs on carts and checkouts only; a post-purchase changeset adds variants through `applyChangeset`,
+ * so post-purchase steps take `PostPurchaseOfferFields` and never carry bundles.
+ */
+const CartOfferFields = {
+  ...PostPurchaseOfferFields,
   cartTransformBundles: z.array(CartTransformBundle).optional(),
   /** The currency of every minor-unit amount in `cartTransformBundles`; required when any bundle has one. */
   currencyCode: z.string().regex(ISO_CURRENCY_RE).optional(),
@@ -749,7 +756,7 @@ export function cartTransformBundlesHaveAmounts(
 const PostPurchaseStepSchema = z
   .object({
     stepKey: z.string().regex(KEY_SLUG_RE),
-    ...OfferFields,
+    ...PostPurchaseOfferFields,
     heading: z.string().min(1).max(140),
     subheading: z.string().max(240).optional(),
     rulesetKey: z.string().regex(KEY_SLUG_RE).optional(),
@@ -774,7 +781,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("upsell_offer"),
-      ...OfferFields,
+      ...CartOfferFields,
       heading: z.string().min(1).max(120),
       variantIds: z.array(z.string().min(1)).max(3).optional(),
       maxItems: z.number().int().min(1).max(3).default(3),
@@ -821,7 +828,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_cross_sell"),
-      ...OfferFields,
+      ...CartOfferFields,
       heading: z.string().min(1).max(120),
       maxItems: z.number().int().min(1).max(6).default(3),
       ctaLabel: z.string().min(1).max(40),
@@ -833,7 +840,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
     .object({
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_addon"),
-      ...OfferFields,
+      ...CartOfferFields,
       requiredProductIds: z.array(z.string().min(1).max(256)).max(200).optional(),
       requiredVariantIds: z.array(z.string().min(1).max(256)).max(200).optional(),
       requiredTags: z.array(z.string().min(1).max(128)).max(200).optional(),
@@ -1618,28 +1625,22 @@ export const ConvertProfileSchema = z
     //    serves every enabled block, so those blocks share one currency.
     const transformCurrencies = new Set<string>();
     profile.blocks.forEach((block, i) => {
-      const offers =
-        block.blockType === "post_purchase_funnel"
-          ? block.steps.map((step, j) => ({ offer: step, path: ["blocks", i, "steps", j] }))
-          : "cartTransformBundles" in block
-            ? [{ offer: block, path: ["blocks", i] }]
-            : [];
-      for (const { offer, path } of offers) {
-        if (
-          offer.currencyCode === undefined &&
-          cartTransformBundlesHaveAmounts(offer.cartTransformBundles)
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            path: [...path, "currencyCode"],
-            message: "currencyCode is required when cartTransformBundles carry minor-unit amounts",
-          });
-        }
+      if (!("cartTransformBundles" in block)) return;
+      if (
+        block.currencyCode === undefined &&
+        cartTransformBundlesHaveAmounts(block.cartTransformBundles)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocks", i, "currencyCode"],
+          message: "currencyCode is required when cartTransformBundles carry minor-unit amounts",
+        });
       }
+      // Keep this condition identical to the functions-bridge apply reconciler's.
       if (
         block.enabled &&
-        "cartTransformBundles" in block &&
-        block.cartTransformBundles?.length &&
+        block.cartTransformBundles &&
+        block.cartTransformBundles.length > 0 &&
         block.currencyCode !== undefined
       ) {
         transformCurrencies.add(block.currencyCode);
