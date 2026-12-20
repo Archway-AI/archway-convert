@@ -281,10 +281,29 @@ export function shopifySessionContext(
  * exists. Taken first in the tenant transaction and released at commit.
  */
 async function lockPurchase(client: pg.PoolClient, tenantId: string, referenceId: string) {
-  await client.query("select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2, 0))", [
-    tenantId,
-    referenceId,
-  ]);
+  // The key convert.lock_post_purchase_references takes, so orders/create links under the same lock.
+  await client.query(
+    "select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2, 0))",
+    [tenantId, referenceId],
+  );
+}
+
+/**
+ * The order whose orders/create receipt names this purchase by checkout token or order token, when it arrived first.
+ * Read under `lockPurchase`, so a receipt committing concurrently either is seen here or links the row itself.
+ */
+async function receiptOrderId(
+  client: pg.PoolClient,
+  tenantId: string,
+  referenceId: string,
+): Promise<string | null> {
+  const res = await client.query<{ order_id: string }>(
+    `select order_id from convert.order_receipts
+     where tenant_id = $1 and (checkout_token = $2 or order_token = $2)
+     order by received_at, order_id limit 1`,
+    [tenantId, referenceId],
+  );
+  return res.rows[0]?.order_id ?? null;
 }
 
 interface FunnelState {
@@ -295,6 +314,7 @@ interface FunnelState {
 }
 
 interface FunnelStateRow {
+  order_id: string | null;
   funnel_key: string;
   current_step_key: string;
   step_history: string[];
@@ -302,7 +322,7 @@ interface FunnelStateRow {
   started_ms: string;
 }
 
-const STATE_COLUMNS = `funnel_key, current_step_key, step_history, accepted_variant_ids,
+const STATE_COLUMNS = `order_id, funnel_key, current_step_key, step_history, accepted_variant_ids,
   floor(extract(epoch from step_started_at) * 1000)::bigint as started_ms`;
 const AT_MS = (param: string) =>
   `timestamptz 'epoch' + ${param}::bigint * interval '1 millisecond'`;
@@ -324,6 +344,7 @@ async function advanceFunnelState(
   deps: ApiDeps,
   tenantId: string,
   referenceId: string,
+  orderId: string | null,
   funnel: Funnel,
   requestedStepKey: string | undefined,
   entryStartedAt: number,
@@ -349,15 +370,30 @@ async function advanceFunnelState(
         if (requestedStepKey !== undefined && requestedStepKey !== entry) return null;
         const inserted = await client.query<FunnelStateRow>(
           `insert into convert.post_purchase_funnel_state
-             (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
-           values ($1, $2, $3, $4, ${AT_MS("$5")})
+             (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id)
+           values ($1, $2, $3, $4, ${AT_MS("$5")}, $6)
            on conflict (tenant_id, reference_id) do nothing
            returning ${STATE_COLUMNS}`,
-          [tenantId, referenceId, funnel.key, entry, entryStartedAt],
+          [
+            tenantId,
+            referenceId,
+            funnel.key,
+            entry,
+            entryStartedAt,
+            orderId ?? (await receiptOrderId(client, tenantId, referenceId)),
+          ],
         );
         if (inserted.rows[0] !== undefined) return toState(inserted.rows[0]);
         row = await select();
         if (row === undefined) return null;
+      }
+      if (orderId !== null && row.order_id === null) {
+        // customers/redact names orders, so the first order id a caller reports for this purchase is kept beside it.
+        await client.query(
+          `update convert.post_purchase_funnel_state set order_id = $3
+           where tenant_id = $1 and reference_id = $2 and order_id is null`,
+          [tenantId, referenceId, orderId],
+        );
       }
       if (row.funnel_key !== funnel.key) return null;
       if (requestedStepKey === undefined || requestedStepKey === row.current_step_key)
@@ -446,6 +482,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
       deps,
       scope.tenantId,
       request.referenceId,
+      request.orderId ?? null,
       scope.funnel,
       request.stepKey,
       claims ? nowMs : (request.stepStartedAt ?? nowMs),
@@ -537,6 +574,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
     const appSecret = deps.shopifyAppSecret?.reveal();
     if (!apiKey || !appSecret) return c.json({ error: "shopify_not_configured" }, 503);
     const { referenceId, offer } = parsed.data;
+    const orderId = parsed.data.orderId ?? null;
     // A bearer caller already authenticated with its Shopify input token; that token is authoritative, and a body
     // token, when sent, must be byte-for-byte the same one. HMAC callers keep supplying `shopifyToken` in the body.
     const bearerToken = c.get("shopifyPostPurchaseToken");
@@ -623,21 +661,24 @@ export function postPurchaseRoutes(deps: ApiDeps) {
       )
         return "already_signed" as const;
       if (ledger.rows.length >= POST_PURCHASE_MAX_DEPTH) return "max_depth_reached" as const;
+      const linkedOrderId =
+        orderId ?? state?.order_id ?? (await receiptOrderId(client, tenantId, referenceId));
       const inserted = await client.query(
-        `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
-         values ($1, $2, $3, $4)
+        `insert into convert.post_purchase_changeset_ledger
+           (tenant_id, reference_id, funnel_key, step_key, order_id)
+         values ($1, $2, $3, $4, $5)
          on conflict do nothing
          returning 1`,
-        [tenantId, referenceId, scope.funnel.key, offer.stepKey],
+        [tenantId, referenceId, scope.funnel.key, offer.stepKey, linkedOrderId],
       );
       if (inserted.rowCount !== 1) return "already_signed" as const;
       if (state !== undefined) {
         await client.query(
           `update convert.post_purchase_funnel_state
            set accepted_variant_ids = accepted_variant_ids || jsonb_build_array($3::text),
-               signed_steps = signed_steps + 1, updated_at = now()
+               signed_steps = signed_steps + 1, order_id = coalesce(order_id, $4), updated_at = now()
            where tenant_id = $1 and reference_id = $2`,
-          [tenantId, referenceId, offer.variantId],
+          [tenantId, referenceId, offer.variantId, linkedOrderId],
         );
       }
       return "claimed" as const;

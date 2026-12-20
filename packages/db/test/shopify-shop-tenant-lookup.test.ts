@@ -157,7 +157,7 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
     ).rejects.toThrow(/SUPERUSER or BYPASSRLS/);
   });
 
-  it("grants EXECUTE to convert_app only, as a STABLE SECURITY DEFINER with a pinned search_path", async () => {
+  it("grants EXECUTE to convert_shop_lookup only, as a STABLE SECURITY DEFINER with a pinned search_path", async () => {
     const fn = await db.pool.query<{
       prosecdef: boolean;
       provolatile: string;
@@ -178,16 +178,18 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
       [FUNCTION],
     );
     const grantees = acl.rows.filter((r) => r.privilege_type === "EXECUTE").map((r) => r.grantee);
-    expect(grantees).toContain("convert_app");
+    expect(grantees).toContain("convert_shop_lookup");
+    expect(grantees).not.toContain("convert_app");
     expect(grantees).not.toContain("PUBLIC");
-    const privileges = await db.pool.query<{ app: boolean }>(
-      `select has_function_privilege('convert_app', $1, 'EXECUTE') as app`,
+    const privileges = await db.pool.query<{ app: boolean; lookup: boolean }>(
+      `select has_function_privilege('convert_app', $1, 'EXECUTE') as app,
+              has_function_privilege('convert_shop_lookup', $1, 'EXECUTE') as lookup`,
       [FUNCTION],
     );
-    expect(privileges.rows[0]).toEqual({ app: true });
+    expect(privileges.rows[0]).toEqual({ app: false, lookup: true });
   });
 
-  it("leaves convert_app unable to read tenants or connections directly without a tenant scope", async () => {
+  it("leaves convert_app unable to read tenants, connections or the lookup without a tenant scope", async () => {
     const domain = shop();
     await connect(await tenant(), domain);
     const client = await db.pool.connect();
@@ -197,12 +199,34 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
       const connections = await client.query("select tenant_id from convert.host_connections");
       expect(tenants.rowCount).toBe(0);
       expect(connections.rowCount).toBe(0);
-      // The narrow SECURITY DEFINER function is the only path, and it answers just one shop.
+      await expect(
+        client.query("select convert.resolve_active_shopify_tenant($1) as tenant_id", [domain]),
+      ).rejects.toMatchObject({ code: "42501" });
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
+  });
+
+  it("answers one shop only to convert_shop_lookup, which reads no table directly", async () => {
+    const domain = shop();
+    const owner = await tenant();
+    await connect(owner, domain);
+    const client = await db.pool.connect();
+    try {
+      await client.query("begin read only; set local role convert_shop_lookup");
+      for (const table of ["convert.tenants", "convert.host_connections"]) {
+        await client.query("savepoint probe");
+        await expect(client.query(`select 1 from ${table}`)).rejects.toMatchObject({
+          code: "42501",
+        });
+        await client.query("rollback to savepoint probe");
+      }
       const resolved = await client.query<{ tenant_id: string | null }>(
         "select convert.resolve_active_shopify_tenant($1) as tenant_id",
         [domain],
       );
-      expect(resolved.rows[0]?.tenant_id).not.toBeNull();
+      expect(resolved.rows[0]?.tenant_id).toBe(owner);
     } finally {
       await client.query("rollback");
       client.release();

@@ -42,6 +42,7 @@ const SAFE_TOKEN_RE = /^[A-Za-z0-9_.-]{1,8192}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const KEY_RE = /^[a-z0-9][a-z0-9_.-]{0,127}$/i;
 const DECIMAL_RE = /^(\d{1,15})(?:\.(\d{1,30}))?$/;
+const ORDER_ID_RE = /^(?:[1-9]\d{0,19}|gid:\/\/shopify\/Order\/[1-9]\d{0,19})$/;
 
 /** A client whose every call carries Shopify's signed post-purchase input token. */
 export function createShopifyPostPurchaseClient(
@@ -169,6 +170,24 @@ function purchaseLine(
 }
 
 /**
+ * The order id a caller put on `initialPurchase` as `orderId` or `order_id`: a positive integer or Shopify Order GID.
+ * Shopify itself sends only the checkout `referenceId`; orders/create then links that reference to its order.
+ * Anything else is ignored, never sent.
+ */
+function initialPurchaseOrderId(initialPurchase: Record<string, unknown>): string | undefined {
+  for (const raw of [initialPurchase["orderId"], initialPurchase["order_id"]]) {
+    const text =
+      typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0
+        ? String(raw)
+        : typeof raw === "string"
+          ? raw
+          : undefined;
+    if (text !== undefined && ORDER_ID_RE.test(text)) return text;
+  }
+  return undefined;
+}
+
+/**
  * Shopify's `inputData` plus Convert's optional tenant and funnel, as the `InputData` the controller runs on.
  * Undefined when anything required is missing or a configured tenant is not a UUID, so the extension declines.
  *
@@ -210,8 +229,10 @@ export function mapShopifyPostPurchaseInput(
   if (total !== undefined && shopMoney(total)?.currencyCode !== currencyCode) return undefined;
 
   const country = initialPurchase["destinationCountryCode"];
+  const orderId = initialPurchaseOrderId(initialPurchase);
   return {
     ...(config.tenantId !== undefined ? { tenantId: config.tenantId.toLowerCase() } : {}),
+    ...(orderId !== undefined ? { orderId } : {}),
     ...(config.funnelKey ? { funnelKey: config.funnelKey } : {}),
     initialPurchase: { referenceId },
     token,

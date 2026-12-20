@@ -441,12 +441,11 @@ export async function hostBindingErrorsInTx(
   const errors = hostBindingErrors(state.tenant, state.profile.host, desired);
   const domain = desired.host.adapter === "shopify" ? desired.host.shopDomain : undefined;
   if (errors.length === 0 && domain !== undefined) {
-    const owner = await client.query<{ tenant_id: string | null }>(
-      "select convert.resolve_active_shopify_tenant($1) as tenant_id",
-      [domain],
+    const claimed = await client.query<{ taken: boolean }>(
+      "select convert.is_shopify_shop_claimed_by_other_tenant($1, $2) as taken",
+      [state.tenant.tenant_id, domain],
     );
-    const ownerId = owner.rows[0]?.tenant_id ?? null;
-    if (ownerId !== null && ownerId !== state.tenant.tenant_id) errors.push(SHOP_DOMAIN_TAKEN);
+    if (claimed.rows[0]?.taken === true) errors.push(SHOP_DOMAIN_TAKEN);
   }
   return errors;
 }

@@ -6,6 +6,7 @@ import {
   createFetchRouter,
   Secret,
   SHOPIFY_ADMIN_API_VERSION,
+  startExportSurveyResponses,
   startRebuildCopurchaseMatrix,
 } from "@archwayai/convert-host";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -55,6 +56,7 @@ describe("standalone runtime configuration", () => {
       renderTimeoutMs: undefined,
       workerPollMs: 1000,
       workerConcurrency: 4,
+      workerMaxPerTenantConcurrency: undefined,
       runMigrations: false,
       providerKeyMode: "shared",
       approvalSigningEnabled: false,
@@ -496,6 +498,8 @@ describe("standalone runtime configuration", () => {
     ["PG_POOL_MAX", "0"],
     ["CONVERT_RENDER_TIMEOUT_MS", "801"],
     ["CONVERT_WORKER_CONCURRENCY", "33"],
+    ["CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY", "0"],
+    ["CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY", "33"],
     ["CONVERT_WORKER_POLL_MS", "99"],
     ["CONVERT_RUN_MIGRATIONS", "1"],
     ["COMMERCE_ORG_ID", randomUUID()],
@@ -702,5 +706,69 @@ describe("standalone services on PostgreSQL 18", () => {
       await Promise.all([close(), close()]);
     }
     expect(pool.ended).toBe(true);
+  });
+
+  it("forwards the page sink and the per-tenant share to the worker", async () => {
+    expect(
+      parseRuntimeEnv({ ...env, CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY: "3" })
+        .workerMaxPerTenantConcurrency,
+    ).toBe(3);
+    const completed: unknown[] = [];
+    let wholeExport = false;
+    const { worker, close } = await bootConvertWorker(
+      {
+        ...env,
+        DATABASE_URL: db.connectionString,
+        CONVERT_WORKER_POLL_MS: "100",
+        CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY: "2",
+      },
+      {
+        surveyExportSink: async () => {
+          wholeExport = true;
+          return { exportRef: "whole" };
+        },
+        surveyExportPageSink: {
+          writePage: async () => {},
+          complete: async (summary) => {
+            completed.push(summary);
+            return { exportRef: "paged" };
+          },
+        },
+      },
+    );
+    try {
+      const { runId } = await startExportSurveyResponses(worker.runner, {
+        tenantId,
+        surveyKey: "runtime_srv",
+        exportId: "runtime-export",
+      });
+      await vi.waitFor(
+        async () => {
+          expect(await worker.runner.getRun(runId)).toMatchObject({
+            status: "completed",
+            output: { exported: 0, exportRef: "paged" },
+          });
+        },
+        { timeout: 5000 },
+      );
+    } finally {
+      await close();
+    }
+    expect(wholeExport).toBe(false);
+    expect(completed).toEqual([
+      {
+        tenantId,
+        exportId: "runtime-export",
+        surveyKey: "runtime_srv",
+        rowCount: 0,
+        pageCount: 0,
+      },
+    ]);
+    await expect(
+      bootConvertWorker(
+        { ...env, DATABASE_URL: db.connectionString },
+        { maxPerTenantConcurrency: 0 },
+      ),
+    ).rejects.toThrow();
   });
 });

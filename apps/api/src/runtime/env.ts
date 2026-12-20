@@ -132,6 +132,7 @@ const environment = z.object({
   CONVERT_RENDER_TIMEOUT_MS: integer(1, 800).optional(),
   CONVERT_WORKER_POLL_MS: integer(100, 60000).default(1000),
   CONVERT_WORKER_CONCURRENCY: integer(1, 32).default(4),
+  CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY: integer(1, 32).optional(),
   CONVERT_TRUSTED_PROXY_HOPS: integer(0, 10).default(0),
   CONVERT_RUN_MIGRATIONS: z.enum(["true", "false"]).default("false"),
 });
@@ -476,6 +477,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     renderTimeoutMs: values.CONVERT_RENDER_TIMEOUT_MS,
     workerPollMs: values.CONVERT_WORKER_POLL_MS,
     workerConcurrency: values.CONVERT_WORKER_CONCURRENCY,
+    workerMaxPerTenantConcurrency: values.CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY,
     trustedProxyHops: values.CONVERT_TRUSTED_PROXY_HOPS,
     runMigrations: values.CONVERT_RUN_MIGRATIONS === "true",
     commerce,
@@ -493,6 +495,7 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     renderTimeoutMs: config.renderTimeoutMs,
     workerPollMs: config.workerPollMs,
     workerConcurrency: config.workerConcurrency,
+    workerMaxPerTenantConcurrency: config.workerMaxPerTenantConcurrency,
     runMigrations: config.runMigrations,
     providerKeyMode: config.providerKeyMode,
     approvalSigningEnabled: config.approvalSigningKey !== undefined,

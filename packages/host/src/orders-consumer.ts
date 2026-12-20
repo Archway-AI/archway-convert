@@ -11,7 +11,10 @@ import { z } from "zod";
 import {
   applyOrdersToCopurchaseBatch,
   bumpTenantOrderCounterBatch,
+  copurchaseEdgeCounts,
+  copurchaseRebuildRequired,
   distinctOrderItems,
+  rebuildCopurchaseFromReceipts,
   refreshCopurchaseMetricsForOrderBatch,
   runDeferredCopurchaseRefresh,
   type ProductVariantRef,
@@ -36,6 +39,12 @@ export interface OrderCreated {
   readonly subtotalCents: number;
   readonly currencyCode: string;
   readonly orderedAt: Date;
+  /**
+   * Shopify's `checkout_token` and the order `token`. A post-purchase extension names its purchase by one of them
+   * (`initialPurchase.referenceId`), so they link its post-purchase rows to this order for customers/redact.
+   */
+  readonly checkoutToken?: string | undefined;
+  readonly orderToken?: string | undefined;
   readonly lines: readonly OrderLine[];
   /** Client-reported `experimentKey -> variantKey`; trusted only where a server exposure agrees. */
   readonly checkoutExperiments: Readonly<Record<string, string>>;
@@ -67,14 +76,40 @@ function isValidLineGidSuffix(namespace: string, suffix: string): boolean {
 /** Shopify caps a cart at 250 lines; anything larger is refused before it reaches co-purchase expansion. */
 export const MAX_ORDER_LINE_ITEMS = 250;
 
+/** Shopify sends far fewer; a body with more is refused before any attribute is read. */
+export const MAX_ORDER_NOTE_ATTRIBUTES = 100;
+
+// PostgreSQL refuses NUL in text: refuse such a body as malformed here, not as a 500 the host retries forever.
+const UNSAFE_TEXT_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+/** A calendar date PostgreSQL accepts: year 0001 or later, and a day that exists in its month. */
+function isStorableTimestamp(iso: string): boolean {
+  const year = Number(iso.slice(0, 4));
+  const month = Number(iso.slice(5, 7));
+  const day = Number(iso.slice(8, 10));
+  if (year < 1) return false;
+  const date = new Date(Date.UTC(2000, month - 1, day));
+  date.setUTCFullYear(year);
+  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+/** An opaque token: no NUL, control, format (bidi) or line-separator character, and not blank. */
+const SafeTokenSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine((v) => v.trim() !== "" && !UNSAFE_TEXT_RE.test(v));
+
 const OrderWebhookSchema = z.object({
   // An unsafe JSON integer id is ignored; admin_graphql_api_id is preferred anyway.
   id: numericId.optional().catch(undefined),
   admin_graphql_api_id: z.string().optional(),
-  cart_token: z.string().min(1).max(256).nullish(),
+  cart_token: SafeTokenSchema.nullish(),
+  checkout_token: SafeTokenSchema.nullish(),
+  token: SafeTokenSchema.nullish(),
   subtotal_price: z.string().regex(DECIMAL_MONEY_RE),
   currency: z.string().regex(/^[A-Za-z]{3}$/),
-  created_at: z.iso.datetime({ offset: true }),
+  created_at: z.iso.datetime({ offset: true }).refine(isStorableTimestamp),
   line_items: z
     .array(
       z.object({
@@ -86,7 +121,10 @@ const OrderWebhookSchema = z.object({
     )
     .max(MAX_ORDER_LINE_ITEMS),
   // Merchants and apps write arbitrary values here; only `checkout_experiments` is read, and only as a string.
-  note_attributes: z.array(z.object({ name: z.string(), value: z.unknown().optional() })).nullish(),
+  note_attributes: z
+    .array(z.object({ name: z.string(), value: z.unknown().optional() }))
+    .max(MAX_ORDER_NOTE_ATTRIBUTES)
+    .nullish(),
 });
 
 // Experiment and variant keys follow convert-profile key slugs.
@@ -168,6 +206,8 @@ export function parseOrderWebhook(
     subtotalCents: toMinorUnits(body.subtotal_price, currencyCode),
     currencyCode,
     orderedAt: new Date(body.created_at),
+    checkoutToken: body.checkout_token ?? undefined,
+    orderToken: body.token ?? undefined,
     lines,
     checkoutExperiments: parseCheckoutExperiments(experiments?.value),
   };
@@ -587,8 +627,9 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
           ? await client.query<{ order_id: string }>(
               `${lockCte}
                insert into convert.order_receipts
-                 (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
-               select $1::uuid, $2, $3::jsonb, $4, $5, $6 from locked
+                 (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at,
+                  checkout_token, order_token)
+               select $1::uuid, $2, $3::jsonb, $4, $5, $6, $7, $8 from locked
                on conflict (tenant_id, order_id) do nothing
                returning order_id`,
               [
@@ -598,17 +639,22 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
                 pending[0]!.queued.order.subtotalCents,
                 pending[0]!.queued.order.currencyCode,
                 pending[0]!.queued.order.orderedAt,
+                pending[0]!.queued.order.checkoutToken ?? null,
+                pending[0]!.queued.order.orderToken ?? null,
               ],
             )
           : await client.query<{ order_id: string }>(
               `${lockCte}
                insert into convert.order_receipts
-                 (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+                 (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at,
+                  checkout_token, order_token)
                select $1::uuid, x.order_id, x.lines_json::jsonb, x.subtotal_cents, x.currency_code,
-                      x.ordered_at
+                      x.ordered_at, x.checkout_token, x.order_token
                from locked
-               cross join unnest($2::text[], $3::text[], $4::bigint[], $5::text[], $6::timestamptz[])
-                 as x(order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+               cross join unnest($2::text[], $3::text[], $4::bigint[], $5::text[], $6::timestamptz[],
+                                 $7::text[], $8::text[])
+                 as x(order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token,
+                      order_token)
                order by x.order_id
                on conflict (tenant_id, order_id) do nothing
                returning order_id`,
@@ -619,26 +665,41 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
                 pending.map(({ queued }) => queued.order.subtotalCents),
                 pending.map(({ queued }) => queued.order.currencyCode),
                 pending.map(({ queued }) => queued.order.orderedAt),
+                pending.map(({ queued }) => queued.order.checkoutToken ?? null),
+                pending.map(({ queued }) => queued.order.orderToken ?? null),
               ],
             );
+      await linkPostPurchaseOrders(
+        client,
+        tenantId,
+        pending.map(({ queued }) => queued.order),
+      );
       const insertedIds = new Set(receipts.rows.map((row) => row.order_id));
       const fresh = pending.filter(({ queued }) => insertedIds.has(queued.order.orderId));
+      const rebuildRequired = await copurchaseRebuildRequired(client, tenantId);
       if (fresh.length === 0) {
-        return { orders, refresh: undefined };
+        if (!rebuildRequired) return { orders, refresh: undefined };
+        // A redelivery after customers/redact still rebuilds the dropped matrix; its order is already counted there.
+        const rebuilt = await rebuildCopurchaseFromReceipts(client, tenantId);
+        return { orders, refresh: { orderCount: rebuilt.orderCount, fullRefreshNeeded: false } };
       }
 
-      const edgesUpdated = await applyOrdersToCopurchaseBatch(
-        client,
-        tenantId,
-        fresh.map(({ queued }) => queued.items),
-      );
-      const counter = await bumpTenantOrderCounterBatch(client, tenantId, fresh.length);
-      const refresh = await refreshCopurchaseMetricsForOrderBatch(
-        client,
-        tenantId,
-        fresh.flatMap(({ queued }) => queued.items),
-        { counter, deferFullRefresh: deps.scheduleCopurchaseRefresh !== undefined },
-      );
+      const freshItems = fresh.map(({ queued }) => queued.items);
+      let edgesUpdated: number[];
+      let refresh: RefreshCopurchaseForOrderResult;
+      if (rebuildRequired) {
+        // customers/redact dropped the matrix; rebuild it from every surviving receipt, these orders included.
+        const rebuilt = await rebuildCopurchaseFromReceipts(client, tenantId);
+        edgesUpdated = copurchaseEdgeCounts(freshItems);
+        refresh = { orderCount: rebuilt.orderCount, fullRefreshNeeded: false };
+      } else {
+        edgesUpdated = await applyOrdersToCopurchaseBatch(client, tenantId, freshItems);
+        const counter = await bumpTenantOrderCounterBatch(client, tenantId, fresh.length);
+        refresh = await refreshCopurchaseMetricsForOrderBatch(client, tenantId, freshItems.flat(), {
+          counter,
+          deferFullRefresh: deps.scheduleCopurchaseRefresh !== undefined,
+        });
+      }
       const attribution = await attributeExposuresBatch(
         client,
         tenantId,
@@ -657,6 +718,28 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
     },
     ORDER_TRANSACTION_OPTIONS,
   );
+}
+
+/**
+ * Records each order's id on the post-purchase rows its checkout already wrote (a redelivery repeats harmlessly).
+ * Rows the extension writes later find the receipt instead, under the same per-purchase lock.
+ */
+async function linkPostPurchaseOrders(
+  client: DbClient,
+  tenantId: string,
+  orders: readonly OrderCreated[],
+): Promise<void> {
+  const links = orders.flatMap((order) =>
+    [order.checkoutToken, order.orderToken].flatMap((token) =>
+      token === undefined ? [] : [{ reference: token, orderId: order.orderId }],
+    ),
+  );
+  if (links.length === 0) return;
+  await client.query("select convert.link_post_purchase_orders($1, $2::text[], $3::text[])", [
+    tenantId,
+    links.map((link) => link.reference),
+    links.map((link) => link.orderId),
+  ]);
 }
 
 function consumeResult(result: CommittedOrder): OrderConsumeResult {

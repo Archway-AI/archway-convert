@@ -1,5 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { applyProfile } from "@archwayai/convert-config";
+import {
+  applyConfigV1,
+  applyProfile,
+  diffConfigV1,
+  exportConfigV1,
+  exportProfile,
+  promoteExperimentWinner,
+} from "@archwayai/convert-config";
 import { provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
 import {
   createMemoryDeliveryLog,
@@ -28,7 +36,9 @@ import {
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   CONVERT_APP,
+  createConvertCustomerRedactHandler,
   createConvertOAuthHandler,
+  customerRedactOrderKeys,
   createNoPiiPrivacyHandlers,
   createConvertWebhookBridge,
   SHOP_REDACT_TABLES,
@@ -48,6 +58,8 @@ interface Harness {
   readonly tenantIds: Map<string, string>;
   readonly dataRequests: ConvertDataRequestRecord[];
   readonly redacts: string[];
+  /** The `ordersToRedact` each `onCustomerRedact` call received. */
+  readonly redactedOrders: (readonly string[])[];
   readonly outcomes: ShopLifecycleOutcome[];
   readonly refused: string[];
   /** Installs through Convert's OAuth handler, which also gives the shop its Convert tenant. */
@@ -105,12 +117,14 @@ function harness(
   options: {
     handlePrivacy?: boolean;
     shopRedactionApproval?: () => Promise<RedactionApproval | undefined>;
+    now?: () => Date;
   } = {},
 ): Harness {
   const { handlePrivacy = true } = options;
   const tenantIds = new Map<string, string>();
   const dataRequests: ConvertDataRequestRecord[] = [];
   const redacts: string[] = [];
+  const redactedOrders: (readonly string[])[] = [];
   const outcomes: ShopLifecycleOutcome[] = [];
   const refused: string[] = [];
   const grants = new Map<string, InstallGrant>();
@@ -140,12 +154,14 @@ function harness(
       ? undefined
       : (request) => {
           redacts.push(request.customerId);
+          if (request.kind === "customer_redact") redactedOrders.push(request.ordersToRedact);
           return Promise.resolve();
         },
     onShopLifecycleHandled: (_event, outcome) => {
       outcomes.push(outcome);
       return Promise.resolve();
     },
+    now: options.now,
   });
   return {
     world,
@@ -153,6 +169,7 @@ function harness(
     tenantIds,
     dataRequests,
     redacts,
+    redactedOrders,
     outcomes,
     refused,
     async install(index, withProfile) {
@@ -218,13 +235,45 @@ async function counts(db: TestDb, tenantId: string): Promise<Record<string, numb
   });
 }
 
-async function redactionAudit(db: TestDb, tenantId: string): Promise<number[]> {
+async function redactionAudit(
+  db: TestDb,
+  tenantId: string,
+  kind: "shop" | "customer" = "shop",
+): Promise<number[]> {
   return withTenantTransaction(db.pool, tenantId, async (client) => {
     const res = await client.query<{ deleted_receipt_count: number }>(
-      "select deleted_receipt_count from convert.gdpr_redaction_audit order by redacted_at",
+      `select deleted_receipt_count from convert.gdpr_redaction_audit
+        where redaction_kind = $1 order by redacted_at`,
+      [kind],
     );
     return res.rows.map((r) => r.deleted_receipt_count);
   });
+}
+
+async function seedConfigReceipt(db: TestDb, tenantId: string): Promise<void> {
+  await db.pool.query(
+    `insert into convert.config_apply_receipts
+       (tenant_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
+     values ($1, 'apply-1', repeat('a', 64), 'sha256:' || repeat('b', 64), 'cfg_0000000000000000',
+             'cfg_0000000000000001', 'operator@example.com', '{"shopDomain":"shop.example"}')`,
+    [tenantId],
+  );
+}
+
+async function tenantRecord(db: TestDb, tenantId: string) {
+  const res = await db.pool.query<{
+    display_name: string;
+    shop_id: string | null;
+    config_digest: string | null;
+    tenant_key: string;
+    receipts: number;
+  }>(
+    `select display_name, shop_id, config_digest, tenant_key,
+            (select count(*)::int from convert.config_apply_receipts r where r.tenant_id = t.tenant_id) as receipts
+       from convert.tenants t where tenant_id = $1`,
+    [tenantId],
+  );
+  return res.rows[0];
 }
 
 async function tenantState(db: TestDb, tenantId: string) {
@@ -433,6 +482,19 @@ describe("Convert host-kit webhook bridge", () => {
         tenantId: a.tenantId,
         requestedOn: "2026-12-17",
       });
+      const bQueued = await startRebuildCopurchaseMatrix(runner, {
+        tenantId: b.tenantId,
+        requestedOn: "2026-12-17",
+      });
+      for (const tenantId of [a.tenantId, b.tenantId]) {
+        await seedConfigReceipt(db, tenantId);
+        await db.pool.query(
+          "update convert.tenants set display_name = 'Merchant Name' where tenant_id = $1",
+          [tenantId],
+        );
+      }
+      const bRecord = await tenantRecord(db, b.tenantId);
+      const aKey = (await tenantRecord(db, a.tenantId))!.tenant_key;
       await h.uninstall(0);
       const redact = await deliver(
         h,
@@ -445,12 +507,18 @@ describe("Convert host-kit webhook bridge", () => {
       );
       expect(redact).toMatchObject({ status: 200, outcome: "processed" });
 
-      // A rebuild enqueued before the purge may start after it, with receipts still present.
-      await runner.runUntilIdle("test-worker");
-      expect(await runner.getRun(queued.runId)).toMatchObject({
-        status: "completed",
-        output: { edges: 0 },
+      // The purge removes the tenant's queued runs with their steps and signals, and its config apply receipts.
+      expect(await runner.getRun(queued.runId)).toBeNull();
+      expect(await tenantRecord(db, a.tenantId)).toEqual({
+        display_name: "",
+        shop_id: null,
+        config_digest: null,
+        tenant_key: aKey,
+        receipts: 0,
       });
+      expect(await tenantRecord(db, b.tenantId)).toEqual(bRecord);
+      await runner.runUntilIdle("test-worker");
+      expect(await runner.getRun(bQueued.runId)).toMatchObject({ status: "completed" });
       const aAfter = await counts(db, a.tenantId);
       for (const table of SHOP_REDACT_TABLES) expect(aAfter[table]).toBe(0);
       expect(aAfter["tenant_order_counters"]).toBe(0);
@@ -528,6 +596,348 @@ describe("Convert host-kit webhook bridge", () => {
     },
   );
 
+  describe("customers/redact order keys", () => {
+    async function seedOrderRows(tenantId: string, orderKey: string): Promise<void> {
+      await withTenantTransaction(db.pool, tenantId, async (client) => {
+        await client.query(
+          `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key)
+           values ($1, 'srv', $2, 'opt')`,
+          [tenantId, orderKey],
+        );
+        await client.query(
+          "insert into convert.survey_impressions (tenant_id, survey_key, order_id) values ($1, 'srv', $2)",
+          [tenantId, orderKey],
+        );
+        await client.query(
+          `insert into convert.experiment_exposures
+             (tenant_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
+           values ($1, 'exp', 'a', $2, 'slot', $2)`,
+          [tenantId, orderKey],
+        );
+        await client.query(
+          `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+           values ($1, $2, '[]', 100, 'USD', now())`,
+          [tenantId, orderKey],
+        );
+      });
+    }
+
+    const ORDER_TABLES = [
+      "survey_responses",
+      "survey_impressions",
+      "experiment_exposures",
+      "order_receipts",
+    ] as const;
+
+    async function rowsFor(tenantId: string, orderKey: string): Promise<number> {
+      return withTenantTransaction(db.pool, tenantId, async (client) => {
+        let total = 0;
+        for (const table of ORDER_TABLES) {
+          const res = await client.query<{ n: number }>(
+            `select count(*)::int as n from convert.${table} where order_id = $1`,
+            [orderKey],
+          );
+          total += res.rows[0]!.n;
+        }
+        return total;
+      });
+    }
+
+    /** A customers/redact body as Shopify sends it: `orders_to_redact` written verbatim into the JSON text. */
+    function redactBody(h: Harness, shop: ShopDomain, ordersJson: string): string {
+      const shopId = String(h.world.fake.shops[0]?.shopId);
+      return `{"shop_id":${shopId},"shop_domain":${JSON.stringify(shop)},"customer":{"id":9001},"orders_to_redact":${ordersJson}}`;
+    }
+
+    it("expands numeric ids and order GIDs symmetrically and drops anything else", () => {
+      expect(customerRedactOrderKeys(["123"])).toEqual(["gid://shopify/Order/123", "123"]);
+      expect(customerRedactOrderKeys(["gid://shopify/Order/123"])).toEqual([
+        "gid://shopify/Order/123",
+        "123",
+      ]);
+      expect(customerRedactOrderKeys(["gid://shopify/OrderIdentity/123"])).toEqual([
+        "gid://shopify/Order/123",
+        "123",
+      ]);
+      expect(customerRedactOrderKeys([" 77 ", "gid://shopify/Order/77"])).toEqual([
+        "gid://shopify/Order/77",
+        "77",
+      ]);
+      expect(
+        customerRedactOrderKeys(["gid://archway/Order/88", "gid://archway/Order/ord_x"]),
+      ).toEqual(["gid://archway/Order/88", "88", "gid://archway/Order/ord_x"]);
+      expect(
+        customerRedactOrderKeys([
+          "",
+          "   ",
+          "not-an-order",
+          "0123",
+          "123456789012345678901",
+          "gid://shopify/Order/0",
+          "gid://shopify/Customer/123",
+          "123\u0000",
+          "\u202e123",
+          "1\u200b23",
+          "12\u2028",
+          "gid://shopify/Order/123\n",
+        ]),
+      ).toEqual([]);
+    });
+
+    it.each([
+      ["a GID", '["gid://shopify/Order/31001"]'],
+      ["a numeric id", "[31001]"],
+      ["a numeric string", '["31001"]'],
+    ])(
+      "erases rows stored under both the GID and the legacy numeric id for %s",
+      async (_label, ids) => {
+        const h = harness(db, createFakeWorld("shopify"));
+        const { grant, tenantId } = await h.install(0, false);
+        for (const key of [
+          "gid://shopify/Order/31001",
+          "31001",
+          "gid://shopify/Order/31002",
+          "31002",
+        ]) {
+          await seedOrderRows(tenantId, key);
+        }
+        const body = redactBody(h, grant.shop, ids);
+        expect(await deliver(h, grant.shop, "customers/redact", body)).toMatchObject({
+          status: 200,
+          outcome: "processed",
+        });
+        expect(await rowsFor(tenantId, "gid://shopify/Order/31001")).toBe(0);
+        expect(await rowsFor(tenantId, "31001")).toBe(0);
+        expect(await rowsFor(tenantId, "gid://shopify/Order/31002")).toBe(4);
+        expect(await rowsFor(tenantId, "31002")).toBe(4);
+      },
+    );
+
+    it("erases a mixed list and ignores malformed entries", async () => {
+      const h = harness(db, createFakeWorld("shopify"));
+      const { grant, tenantId } = await h.install(0, false);
+      for (const key of ["gid://shopify/Order/41001", "41002", "gid://shopify/Order/41003"]) {
+        await seedOrderRows(tenantId, key);
+      }
+      const ids =
+        '[41001, "gid://shopify/Order/41002", "not-an-order", "\\u202e41003", null, {"id": 41003}]';
+      expect(
+        await deliver(h, grant.shop, "customers/redact", redactBody(h, grant.shop, ids)),
+      ).toMatchObject({ status: 200, outcome: "processed" });
+      expect(await rowsFor(tenantId, "gid://shopify/Order/41001")).toBe(0);
+      expect(await rowsFor(tenantId, "41002")).toBe(0);
+      expect(await rowsFor(tenantId, "gid://shopify/Order/41003")).toBe(4);
+    });
+
+    it("keeps order ids above Number.MAX_SAFE_INTEGER exact, erasing only the named order", async () => {
+      const h = harness(db, createFakeWorld("shopify"));
+      const { grant, tenantId } = await h.install(0, false);
+      const named = "9007199254740993";
+      const neighbours = ["9007199254740992", "9007199254740994"];
+      // JSON.parse would read all three as the same float.
+      expect(JSON.parse(`[${named}]`)[0]).toBe(Number(neighbours[0]));
+      for (const id of [named, ...neighbours]) {
+        await seedOrderRows(tenantId, `gid://shopify/Order/${id}`);
+        await seedOrderRows(tenantId, id);
+      }
+      const response = await deliver(
+        h,
+        grant.shop,
+        "customers/redact",
+        redactBody(h, grant.shop, `[${named}]`),
+      );
+      expect(response).toMatchObject({ status: 200, outcome: "processed" });
+      expect(await rowsFor(tenantId, `gid://shopify/Order/${named}`)).toBe(0);
+      expect(await rowsFor(tenantId, named)).toBe(0);
+      for (const id of neighbours) {
+        expect(await rowsFor(tenantId, `gid://shopify/Order/${id}`)).toBe(4);
+        expect(await rowsFor(tenantId, id)).toBe(4);
+      }
+      expect(await redactionAudit(db, tenantId, "customer")).toEqual([2]);
+    });
+
+    it("hands onCustomerRedact the same exact order ids Convert erased", async () => {
+      const h = harness(db, createFakeWorld("shopify"));
+      const { grant, tenantId } = await h.install(0, false);
+      const response = await deliver(
+        h,
+        grant.shop,
+        "customers/redact",
+        redactBody(h, grant.shop, "[9007199254740993]"),
+      );
+      expect(response).toMatchObject({ status: 200, outcome: "processed" });
+      expect(h.redactedOrders).toEqual([["9007199254740993"]]);
+      expect(await redactionAudit(db, tenantId, "customer")).toEqual([0]);
+    });
+
+    it("erases no neighbouring order for a decimal, exponent, zero or negative number", async () => {
+      const h = harness(db, createFakeWorld("shopify"));
+      const { grant, tenantId } = await h.install(0, false);
+      // JSON.parse rounds the first four onto exactly these orders.
+      const neighbours = ["9007199254740992", "9007199254740993", "1", "1000"];
+      for (const id of neighbours) {
+        await seedOrderRows(tenantId, `gid://shopify/Order/${id}`);
+        await seedOrderRows(tenantId, id);
+      }
+      const response = await deliver(
+        h,
+        grant.shop,
+        "customers/redact",
+        redactBody(
+          h,
+          grant.shop,
+          "[9007199254740993.0, 9.007199254740993e15, 1.00000000000000001, 1e3, 0, -5]",
+        ),
+      );
+      expect(response).toMatchObject({ status: 200, outcome: "processed" });
+      for (const id of neighbours) {
+        expect(await rowsFor(tenantId, `gid://shopify/Order/${id}`)).toBe(4);
+        expect(await rowsFor(tenantId, id)).toBe(4);
+      }
+      expect(h.redactedOrders).toEqual([[]]);
+      expect(await redactionAudit(db, tenantId, "customer")).toEqual([]);
+    });
+
+    it("erases post-purchase state recorded under a checkout reference distinct from the order", async () => {
+      const h = harness(db, createFakeWorld("shopify"));
+      const { grant, tenantId } = await h.install(0, false);
+      const reference = randomUUID();
+      const unrelated = randomUUID();
+      await withTenantTransaction(db.pool, tenantId, async (client) => {
+        for (const [ref, order] of [
+          [reference, "gid://shopify/Order/123"],
+          [unrelated, "gid://shopify/Order/124"],
+        ] as const) {
+          await client.query(
+            `insert into convert.post_purchase_funnel_state
+               (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id)
+             values ($1, $2, 'recommend', 'first', now(), $3)`,
+            [tenantId, ref, order],
+          );
+          await client.query(
+            `insert into convert.post_purchase_changeset_ledger
+               (tenant_id, reference_id, funnel_key, step_key, order_id)
+             values ($1, $2, 'recommend', 'first', $3)`,
+            [tenantId, ref, order],
+          );
+        }
+      });
+      const left = (ref: string) =>
+        withTenantTransaction(db.pool, tenantId, async (client) => {
+          const res = await client.query<{ ledger: number; funnel: number }>(
+            `select (select count(*)::int from convert.post_purchase_changeset_ledger where reference_id = $1) as ledger,
+                    (select count(*)::int from convert.post_purchase_funnel_state where reference_id = $1) as funnel`,
+            [ref],
+          );
+          return res.rows[0];
+        });
+      const body = redactBody(h, grant.shop, '["123"]');
+      expect(await deliver(h, grant.shop, "customers/redact", body)).toMatchObject({
+        status: 200,
+        outcome: "processed",
+      });
+      expect(await left(reference)).toEqual({ ledger: 0, funnel: 0 });
+      expect(await left(unrelated)).toEqual({ ledger: 1, funnel: 1 });
+    });
+  });
+
+  it("shop/redact keeps only structural config audit rows after a real apply and promotion", async () => {
+    let approval: RedactionApproval | undefined;
+    const h = harness(db, createFakeWorld("shopify"), {
+      shopRedactionApproval: async () => approval,
+    });
+    const { grant, tenantId } = await h.install(0, true);
+    const exported = await exportConfigV1(db.pool, tenantId);
+    const plan = await diffConfigV1(db.pool, tenantId, exported.config);
+    const receipt = await applyConfigV1(db.pool, tenantId, exported.config, {
+      actor: "v1-operator",
+      dryRun: false,
+      expectedRevision: plan.base_revision,
+      planHash: plan.plan_hash,
+      idempotencyKey: "redact-probe-1",
+    });
+    expect(receipt.idempotency_key).toBe("redact-probe-1");
+    const { version } = await exportProfile(db.pool, tenantId);
+    await expect(
+      promoteExperimentWinner(db.pool, tenantId, {
+        actor: "promote-operator",
+        experimentKey: "exp_thank_you_monetize_v1",
+        winnerVariantKey: "monetize_upsell",
+        expectedVersion: version,
+        force: true,
+      }),
+    ).resolves.toMatchObject({ promoted: true });
+    const merchantStrings = [
+      "test-operator",
+      "promote-operator",
+      "exp_thank_you_monetize_v1",
+      "monetize_upsell",
+    ];
+    const audit = async () =>
+      (
+        await db.pool.query<{
+          audit_id: string;
+          from_version: number;
+          to_version: number;
+          applied_at: Date;
+          actor: string;
+          profile_digest: string;
+          summary_json: unknown;
+        }>(
+          `select audit_id, from_version, to_version, applied_at, actor, profile_digest, summary_json
+             from convert.config_audit_log where tenant_id = $1 order by applied_at, audit_id`,
+          [tenantId],
+        )
+      ).rows;
+    const before = await audit();
+    expect(before.length).toBeGreaterThanOrEqual(2);
+    for (const text of merchantStrings) expect(JSON.stringify(before)).toContain(text);
+    expect((await tenantRecord(db, tenantId))?.receipts).toBe(1);
+    const blocked = async () => {
+      for (const sql of [
+        "update convert.config_audit_log set actor = 'x'",
+        "delete from convert.config_audit_log",
+      ]) {
+        await expect(
+          withTenantTransaction(db.pool, tenantId, (client) => client.query(sql)),
+        ).rejects.toMatchObject({ code: "42501" });
+      }
+    };
+    await blocked();
+
+    const held = await h.world.custody.get({ tenant: grant.tenant, app: CONVERT_APP });
+    approval = { tenantId, grantId: held!.grantId };
+    await h.uninstall(0);
+    const redact = await deliver(
+      h,
+      grant.shop,
+      "shop/redact",
+      shopRedactPayload({
+        shopId: String(h.world.fake.shops[0]?.shopId),
+        shopDomain: grant.shop,
+      }),
+    );
+    expect(redact).toMatchObject({ status: 200, outcome: "processed" });
+    expect(h.outcomes.at(-1)).toEqual({ kind: "applied" });
+    expect((await tenantRecord(db, tenantId))?.receipts).toBe(0);
+    const after = await audit();
+    expect(after).toEqual(
+      before.map(({ audit_id, from_version, to_version, applied_at }) => ({
+        audit_id,
+        from_version,
+        to_version,
+        applied_at,
+        actor: "redacted",
+        profile_digest: "redacted",
+        summary_json: { redacted: true },
+      })),
+    );
+    for (const text of [...merchantStrings, "v1-operator"]) {
+      expect(JSON.stringify(after)).not.toContain(text);
+    }
+    await blocked();
+  });
+
   describe("audited SECURITY DEFINER receipt redaction", () => {
     it("never lets convert_app delete receipts directly, nor redact another or an active tenant", async () => {
       const h = harness(db, createFakeWorld("shopify", { shops: 2 }));
@@ -595,24 +1005,193 @@ describe("Convert host-kit webhook bridge", () => {
     expect(seen).toEqual(["customer_redact"]);
   });
 
-  it("refuses to acknowledge privacy requests without a handler", async () => {
+  it("erases Convert's own rows for customers/redact without a host handler, but refuses a data request", async () => {
     const h = harness(db, createFakeWorld("shopify"), { handlePrivacy: false });
-    const { grant } = await h.install(0, false);
+    const { grant, tenantId } = await h.install(0, false);
+    expect((await deliver(h, grant.shop, "orders/create", ORDER(4401))).outcome).toBe("processed");
     const shop = { shopId: String(h.world.fake.shops[0]?.shopId), shopDomain: grant.shop };
-    const redact = await deliver(
-      h,
-      grant.shop,
-      "customers/redact",
-      customersRedactPayload(shop, "9001"),
-    );
+    const redact = await deliver(h, grant.shop, "customers/redact", {
+      ...customersRedactPayload(shop, "9001"),
+      orders_to_redact: [4401],
+    });
     const request = await deliver(
       h,
       grant.shop,
       "customers/data_request",
       customersDataRequestPayload(shop, "9001"),
     );
-    expect(redact.status).toBe(500);
+    expect(redact.status).toBe(200);
+    expect((await counts(db, tenantId))["order_receipts"]).toBe(0);
     expect(request.status).toBe(500);
+  });
+
+  it("customers/redact erases only the named orders of the requesting shop", async () => {
+    const h = harness(db, createFakeWorld("shopify", { shops: 2 }));
+    const a = await h.install(0, false);
+    const b = await h.install(1, false);
+    for (const [shop, id] of [
+      [a.grant.shop, 5501],
+      [a.grant.shop, 5502],
+      [b.grant.shop, 5501],
+    ] as const) {
+      expect((await deliver(h, shop, "orders/create", ORDER(id))).outcome).toBe("processed");
+    }
+    for (const tenantId of [a.tenantId, b.tenantId]) {
+      for (const order of ["gid://shopify/Order/5501", "gid://shopify/Order/5502"]) {
+        await withTenantTransaction(db.pool, tenantId, async (client) => {
+          await client.query(
+            `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key, other_text)
+             values ($1, 'srv', $2, 'other', 'my neighbour told me')`,
+            [tenantId, order],
+          );
+          await client.query(
+            "insert into convert.survey_impressions (tenant_id, survey_key, order_id) values ($1, 'srv', $2)",
+            [tenantId, order],
+          );
+          await client.query(
+            `insert into convert.experiment_exposures
+               (tenant_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
+             values ($1, 'exp', 'a', $2, 'slot', $2)`,
+            [tenantId, order],
+          );
+        });
+      }
+    }
+    const perOrder = (tenantId: string, order: string) =>
+      withTenantTransaction(db.pool, tenantId, async (client) => {
+        const out: Record<string, number> = {};
+        for (const table of [
+          "survey_responses",
+          "survey_impressions",
+          "experiment_exposures",
+          "order_receipts",
+        ]) {
+          const res = await client.query<{ n: number }>(
+            `select count(*)::int as n from convert.${table} where order_id = $1`,
+            [order],
+          );
+          out[table] = res.rows[0]!.n;
+        }
+        return out;
+      });
+    const present = {
+      survey_responses: 1,
+      survey_impressions: 1,
+      experiment_exposures: 1,
+      order_receipts: 1,
+    };
+    const shop = { shopId: String(h.world.fake.shops[0]?.shopId), shopDomain: a.grant.shop };
+    const body = { ...customersRedactPayload(shop, "9001"), orders_to_redact: [5501] };
+    expect(await deliver(h, a.grant.shop, "customers/redact", body)).toMatchObject({
+      status: 200,
+      outcome: "processed",
+    });
+    expect(await perOrder(a.tenantId, "gid://shopify/Order/5501")).toEqual({
+      survey_responses: 0,
+      survey_impressions: 0,
+      experiment_exposures: 0,
+      order_receipts: 0,
+    });
+    expect(await perOrder(a.tenantId, "gid://shopify/Order/5502")).toEqual(present);
+    expect(await perOrder(b.tenantId, "gid://shopify/Order/5501")).toEqual(present);
+    expect(await redactionAudit(db, a.tenantId, "customer")).toEqual([1]);
+    expect(await redactionAudit(db, b.tenantId, "customer")).toEqual([]);
+    expect(h.redacts).toEqual(["9001"]);
+  });
+
+  it("createConvertCustomerRedactHandler reports deleted rows and skips a shop Convert does not know", async () => {
+    const h = harness(db, createFakeWorld("shopify"));
+    const { grant, tenantId } = await h.install(0, false);
+    expect((await deliver(h, grant.shop, "orders/create", ORDER(6601))).outcome).toBe("processed");
+    const request = {
+      kind: "customer_redact" as const,
+      tenant: grant.tenant,
+      webhookId: "w1",
+      receivedAt: new Date(),
+      customerId: "1",
+      ordersToRedact: ["6601", "gid://shopify/Order/6601", " ", "not-an-order"],
+    };
+    const known = createConvertCustomerRedactHandler({
+      pool: db.pool,
+      resolveTenantId: async () => tenantId,
+    });
+    expect(await known(request)).toEqual({ deletedRows: 1 });
+    expect(await known(request)).toEqual({ deletedRows: 0 });
+    const unknown = createConvertCustomerRedactHandler({
+      pool: db.pool,
+      resolveTenantId: async () => undefined,
+    });
+    expect(await unknown(request)).toEqual({ deletedRows: 0 });
+    expect(customerRedactOrderKeys(["6601", "gid://shopify/Order/6601", " ", "x"])).toEqual([
+      "gid://shopify/Order/6601",
+      "6601",
+    ]);
+  });
+
+  it.each(["no_token", "access_token_expired"] as const)(
+    "completes shop/redact for an uninstalled, approved shop whose token is gone (%s)",
+    async (reason) => {
+      let clock = new Date();
+      let approval: RedactionApproval | undefined;
+      const h = harness(db, createFakeWorld("shopify"), {
+        shopRedactionApproval: async () => approval,
+        now: () => clock,
+      });
+      const { grant, tenantId } = await h.install(0, true);
+      const ref = { tenant: grant.tenant, app: CONVERT_APP };
+      const held = await h.world.custody.get(ref);
+      if (!held) throw new Error("missing fixture grant");
+      expect((await deliver(h, grant.shop, "orders/create", ORDER(7701))).outcome).toBe(
+        "processed",
+      );
+      await h.uninstall(0);
+      const shop = grant.shop;
+      const uninstalled = { id: 1, name: "shop", domain: shop, myshopify_domain: shop };
+      expect((await deliver(h, shop, "app/uninstalled", uninstalled)).status).toBe(200);
+      if (reason === "no_token") {
+        expect(await h.world.custody.delete(ref, { grantId: held.grantId })).toBe(true);
+      } else {
+        clock = new Date(clock.getTime() + 48 * 3_600_000);
+      }
+      const body = shopRedactPayload({
+        shopId: String(h.world.fake.shops[0]!.shopId),
+        shopDomain: shop,
+      });
+
+      // Without an approval the shop's data stays.
+      const refused = await deliver(h, shop, "shop/redact", body);
+      expect(refused.status).toBe(500);
+      expect((await counts(db, tenantId))["blocks"]).toBeGreaterThan(0);
+
+      approval = { tenantId, grantId: held.grantId };
+      const done = await deliver(h, shop, "shop/redact", body);
+      expect(done).toMatchObject({ status: 200, outcome: "processed" });
+      expect(h.outcomes.at(-1)).toEqual({ kind: "applied" });
+      const after = await counts(db, tenantId);
+      for (const table of CONSUMER_TABLES) expect(after[table], table).toBe(0);
+      expect(await redactionAudit(db, tenantId)).toEqual([1]);
+      expect((await tenantState(db, tenantId)).status).toBe("uninstalled");
+    },
+  );
+
+  it("still refuses shop/redact without a token while the tenant was never uninstalled", async () => {
+    const h = harness(db, createFakeWorld("shopify"), {
+      shopRedactionApproval: async () => ({ tenantId, grantId: "any-grant" }),
+    });
+    const { grant, tenantId } = await h.install(0, true);
+    const ref = { tenant: grant.tenant, app: CONVERT_APP };
+    const held = await h.world.custody.get(ref);
+    expect(await h.world.custody.delete(ref, { grantId: held!.grantId })).toBe(true);
+    const before = await counts(db, tenantId);
+    const result = await deliver(
+      h,
+      grant.shop,
+      "shop/redact",
+      shopRedactPayload({ shopId: String(h.world.fake.shops[0]!.shopId), shopDomain: grant.shop }),
+    );
+    expect(result.status).toBe(500);
+    expect(await counts(db, tenantId)).toEqual(before);
+    expect((await tenantState(db, tenantId)).status).toBe("active");
   });
 
   it("does not mutate a shop while the host cannot confirm the grant", async () => {

@@ -1,10 +1,16 @@
 import { sanitizeSurveyFreeText, scanForSecretsOrPii } from "@archwayai/convert-config";
-import { isValidUuid, withTenantTransaction } from "@archwayai/convert-db";
 import {
+  assertValidTenantId,
+  isValidUuid,
+  withTenantTransaction,
+  type TenantTransactionOptions,
+} from "@archwayai/convert-db";
+import {
+  PostgresWorkflowRunner,
   WORKFLOW_KIT_MIGRATION_SQL,
-  type PostgresWorkflowRunner,
   type StartWorkflowResult,
   type WorkflowPort,
+  type WorkflowRunRecord,
   type WorkflowStepContext,
 } from "@archwayai/workflow-kit";
 import type pg from "pg";
@@ -14,7 +20,11 @@ import type { ConvertHostPort, MetafieldWriteOutcome } from "./host-port.ts";
 import { lockExperimentRollups, refreshExperimentLift } from "./lift.ts";
 
 const SURVEY_EXPORT_PAGE_SIZE = 5_000;
-const SURVEY_EXPORT_MAX_ROWS = 100_000;
+export const SURVEY_EXPORT_MAX_ROWS = 100_000;
+const EXPORT_REF_MAX_LENGTH = 256;
+
+const SHORT_TX = { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000 } as const;
+const EXPORT_TX = { lockTimeoutMs: 5_000, statementTimeoutMs: 60_000 } as const;
 
 export const CONVERT_WORKFLOW_NAMES = {
   rebuildCopurchaseMatrix: "rebuild_copurchase_matrix",
@@ -29,6 +39,7 @@ const TenantIdSchema = z
   .transform((id) => id.toLowerCase());
 const IsoDateSchema = z.iso.date();
 const KeySchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/);
+const CancelReasonSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 _-]{0,127}$/);
 
 const RebuildInputSchema = z
   .object({ tenantId: TenantIdSchema, requestedOn: IsoDateSchema })
@@ -87,7 +98,10 @@ export interface SurveyExportRow {
   readonly submittedAt: string;
 }
 
-/** Where survey responses go (a merchant warehouse, a file drop). Returns a reference, never the rows. */
+/**
+ * Where survey responses go (a merchant warehouse, a file drop). Returns a reference, never the rows: at most 256
+ * characters, with no control characters, credentials, secrets or PII.
+ */
 export type SurveyExportSink = (input: {
   readonly tenantId: string;
   readonly exportId: string;
@@ -95,21 +109,132 @@ export type SurveyExportSink = (input: {
   readonly rows: readonly SurveyExportRow[];
 }) => Promise<{ readonly exportRef: string }>;
 
+export interface SurveyExportPage {
+  readonly tenantId: string;
+  readonly exportId: string;
+  readonly surveyKey: string;
+  /** Zero-based, in `submittedAt` then `orderId` order. */
+  readonly pageIndex: number;
+  readonly rows: readonly SurveyExportRow[];
+}
+
+/**
+ * Receives an export one bounded page at a time instead of all rows at once. A failed export may have delivered some
+ * pages, and a retried export starts again from page 0, so key stored pages by `exportId` and `pageIndex`.
+ * `complete` returns the same kind of reference as `SurveyExportSink`.
+ */
+export interface SurveyExportPageSink {
+  writePage(page: SurveyExportPage): Promise<void>;
+  complete(summary: {
+    readonly tenantId: string;
+    readonly exportId: string;
+    readonly surveyKey: string;
+    readonly rowCount: number;
+    readonly pageCount: number;
+  }): Promise<{ readonly exportRef: string }>;
+}
+
 export interface ConvertWorkflowDeps {
   readonly pool: pg.Pool;
   readonly hostPort?: ConvertHostPort | undefined;
   readonly surveyExportSink: SurveyExportSink;
+  /** When set, exports stream to it page by page and `surveyExportSink` is not called. */
+  readonly surveyExportPageSink?: SurveyExportPageSink | undefined;
 }
 
-/** Creates the workflow-kit tables. Idempotent. They hold IDs-only payloads, never tenant data. */
+const WORKFLOW_TABLES = [
+  "public.workflow_runs",
+  "public.workflow_steps",
+  "public.workflow_signals",
+];
+
+/**
+ * Creates the workflow-kit tables when migration `0015` has not. Idempotent. They hold IDs-only payloads, never
+ * tenant data. Once `0015` has created all three tables with row-level security enabled and forced, it owns their
+ * schema and this does nothing, so a worker role that does not own them can still start. Any table missing or not
+ * forced runs the kit's DDL, which needs table ownership, so a partial schema fails loudly instead of being used.
+ */
 export async function ensureWorkflowSchema(pool: pg.Pool): Promise<void> {
+  const managed = await pool.query<{ ready: number }>(
+    `select count(*)::int as ready from pg_catalog.pg_class c
+      where c.oid = any (array(select pg_catalog.to_regclass(t) from pg_catalog.unnest($1::text[]) t))
+        and c.relrowsecurity and c.relforcerowsecurity`,
+    [WORKFLOW_TABLES],
+  );
+  if (managed.rows[0]?.ready === WORKFLOW_TABLES.length) return;
   await pool.query(WORKFLOW_KIT_MIGRATION_SQL);
+}
+
+/** A failure whose message is safe to persist in `workflow_runs` and `workflow_steps`. */
+export class WorkflowFailure extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkflowFailure";
+  }
+}
+
+/** Maps any error to a message that names no row, connection string, stack or driver detail. */
+export function safeWorkflowErrorMessage(error: unknown): string {
+  if (error instanceof WorkflowFailure) return error.message;
+  const code = (error as { readonly code?: unknown } | null)?.code;
+  if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) {
+    return `Workflow step failed (database error ${code})`;
+  }
+  return "Workflow step failed";
+}
+
+/** Runs a durable step whose thrown errors reach the runner, and so its tables, only as safe messages. */
+function safeStep<T>(
+  ctx: WorkflowStepContext,
+  stepId: string,
+  fn: () => Promise<T>,
+  options?: { readonly sideEffect?: boolean },
+): Promise<T> {
+  return ctx.step(
+    stepId,
+    async () => {
+      try {
+        return await fn();
+      } catch (error) {
+        throw new WorkflowFailure(safeWorkflowErrorMessage(error));
+      }
+    },
+    options,
+  );
+}
+
+const UNSAFE_REF_CHARS = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+function validExportRef(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    value.trim() === "" ||
+    value.length > EXPORT_REF_MAX_LENGTH ||
+    UNSAFE_REF_CHARS.test(value) ||
+    scanForSecretsOrPii(value).length > 0
+  ) {
+    throw new WorkflowFailure("Survey export returned an invalid export reference");
+  }
+  return value;
+}
+
+/** `lock` holds the tenant row so a concurrent redaction waits; read-only transactions cannot take it. */
+async function isActiveTenant(
+  client: pg.PoolClient,
+  tenantId: string,
+  lock: boolean,
+): Promise<boolean> {
+  const active = await client.query(
+    `select 1 from convert.tenants where tenant_id = $1 and status = 'active'${lock ? " for share" : ""}`,
+    [tenantId],
+  );
+  return (active.rowCount ?? 0) > 0;
 }
 
 function parseInput<T>(schema: z.ZodType<T, unknown>, input: unknown): T {
   const parsed = schema.safeParse(input);
   if (!parsed.success) {
-    throw new Error(
+    throw new WorkflowFailure(
       `Invalid workflow input: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
     );
   }
@@ -124,7 +249,9 @@ function parseTenantInput<T extends { readonly tenantId: string }>(
 ): T {
   const parsed = parseInput(schema, input);
   if (parsed.tenantId !== ctx.workspaceId.toLowerCase()) {
-    throw new Error("Invalid workflow input: tenantId does not match the run's workspace");
+    throw new WorkflowFailure(
+      "Invalid workflow input: tenantId does not match the run's workspace",
+    );
   }
   return parsed;
 }
@@ -270,14 +397,18 @@ async function recordBackfillOutcomeWithRetry(
   const maxRetries = 3;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
-      const saved = await withTenantTransaction(pool, tenantId, (client) =>
-        client.query(sql, [
-          tenantId,
-          responseId,
-          claimedAt,
-          outcome.status,
-          outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null,
-        ]),
+      const saved = await withTenantTransaction(
+        pool,
+        tenantId,
+        (client) =>
+          client.query(sql, [
+            tenantId,
+            responseId,
+            claimedAt,
+            outcome.status,
+            outcome.status === "pending_approval" ? (outcome.requestId ?? null) : null,
+          ]),
+        SHORT_TX,
       );
       return saved.rowCount ?? 0;
     } catch {
@@ -312,7 +443,7 @@ async function backfillSurveyMetafields(
        order by r.metafield_attempts asc, r.submitted_at asc, r.order_id asc, r.response_id asc limit $7`,
         [...filters, limit],
       ),
-    { readOnly: true },
+    { readOnly: true, ...SHORT_TX },
   );
   const followUpBudget = limit - candidates.rows.length;
   const followUpCandidates =
@@ -327,7 +458,7 @@ async function backfillSurveyMetafields(
                limit $7`,
               [...filters, followUpBudget],
             ),
-          { readOnly: true },
+          { readOnly: true, ...SHORT_TX },
         )
       : { rows: [] };
   const counts = {
@@ -340,13 +471,16 @@ async function backfillSurveyMetafields(
     skipped: 0,
   };
   if (dryRun) return counts;
-  if (!hostPort) throw new Error("Live survey metafield backfill requires hostPort");
+  if (!hostPort) throw new WorkflowFailure("Live survey metafield backfill requires hostPort");
 
   for (const { response_id: id } of candidates.rows) {
     // Take one lease at a time so waiting on another host call cannot age this claim.
-    const claim = await withTenantTransaction(pool, tenantId, async (client) => {
-      const result = await client.query<SurveyClaim>(
-        `with candidate as (
+    const claim = await withTenantTransaction(
+      pool,
+      tenantId,
+      async (client) => {
+        const result = await client.query<SurveyClaim>(
+          `with candidate as (
            select r.response_id, q.metafield_namespace, q.metafield_key
            ${ELIGIBLE_SURVEY_RESPONSES}
              and r.response_id = $7 for update of r skip locked
@@ -358,10 +492,12 @@ async function backfillSurveyMetafields(
          from candidate c where r.tenant_id = $1 and r.response_id = c.response_id
          returning r.order_id, r.selected_option_key, c.metafield_namespace, c.metafield_key,
                    r.metafield_claimed_at::text as claimed_at`,
-        [...filters, id],
-      );
-      return result.rows[0];
-    });
+          [...filters, id],
+        );
+        return result.rows[0];
+      },
+      SHORT_TX,
+    );
     if (!claim) {
       counts.skipped++;
       continue;
@@ -380,9 +516,12 @@ async function backfillSurveyMetafields(
   }
 
   for (const { response_id: id } of followUpCandidates.rows) {
-    const claim = await withTenantTransaction(pool, tenantId, async (client) => {
-      const result = await client.query<FollowUpClaim>(
-        `with candidate as (
+    const claim = await withTenantTransaction(
+      pool,
+      tenantId,
+      async (client) => {
+        const result = await client.query<FollowUpClaim>(
+          `with candidate as (
            select r.response_id, q.metafield_namespace, fu.follow_up_key
            ${ELIGIBLE_FOLLOW_UP_RESPONSES}
              and r.response_id = $7 for update of r skip locked
@@ -395,10 +534,12 @@ async function backfillSurveyMetafields(
          returning r.order_id, c.metafield_namespace, c.follow_up_key,
                    coalesce(r.follow_up_option_key, r.follow_up_text) as value,
                    r.follow_up_metafield_claimed_at::text as claimed_at`,
-        [...filters, id],
-      );
-      return result.rows[0];
-    });
+          [...filters, id],
+        );
+        return result.rows[0];
+      },
+      SHORT_TX,
+    );
     if (!claim) {
       counts.skipped++;
       continue;
@@ -419,15 +560,207 @@ async function backfillSurveyMetafields(
   return counts;
 }
 
+interface SurveyExportDbRow {
+  order_id: string;
+  selected_option_key: string;
+  other_text: string | null;
+  selected_option_keys: string[];
+  nps_score: number | null;
+  date_answer: Date | string | null;
+  submitted_at: Date;
+  cursor_at: string;
+}
+
+interface ExportCursor {
+  readonly at: string;
+  readonly orderId: string;
+}
+
+const SURVEY_EXPORT_PAGE_SQL = `select order_id, selected_option_key, other_text, selected_option_keys, nps_score,
+        date_answer::text as date_answer, submitted_at, submitted_at::text as cursor_at
+   from convert.survey_responses
+  where tenant_id = $1 and survey_key = $2
+    and ($3::timestamptz is null or (submitted_at, order_id) > ($3::timestamptz, $4::text))
+  order by submitted_at asc, order_id asc
+  limit $5`;
+
+function toExportRow(row: SurveyExportDbRow, surveyKey: string): SurveyExportRow {
+  return {
+    orderId: row.order_id,
+    surveyKey,
+    selectedOptionKey: row.selected_option_key,
+    otherText: row.other_text,
+    selectedOptionKeys: row.selected_option_keys,
+    npsScore: row.nps_score,
+    dateAnswer:
+      row.date_answer instanceof Date
+        ? row.date_answer.toISOString().slice(0, 10)
+        : row.date_answer,
+    submittedAt: row.submitted_at.toISOString(),
+  };
+}
+
+const EXPORT_TOO_LARGE = `Survey export exceeds ${SURVEY_EXPORT_MAX_ROWS} rows; narrow the export`;
+const TENANT_NOT_ACTIVE = "Survey export refused: tenant is not active";
+
+/**
+ * Reads the next keyset page, asking for at most one row past the remaining budget so an export over
+ * `SURVEY_EXPORT_MAX_ROWS` is refused without reading a whole extra page.
+ */
+async function readExportPage(
+  client: pg.PoolClient,
+  tenantId: string,
+  surveyKey: string,
+  cursor: ExportCursor | null,
+  delivered: number,
+): Promise<{ readonly rows: SurveyExportRow[]; readonly next: ExportCursor | null }> {
+  const limit = Math.min(SURVEY_EXPORT_PAGE_SIZE, SURVEY_EXPORT_MAX_ROWS - delivered + 1);
+  const res = await client.query<SurveyExportDbRow>(SURVEY_EXPORT_PAGE_SQL, [
+    tenantId,
+    surveyKey,
+    cursor?.at ?? null,
+    cursor?.orderId ?? null,
+    limit,
+  ]);
+  if (delivered + res.rows.length > SURVEY_EXPORT_MAX_ROWS) {
+    // Refuse rather than hand the sink a silently partial export.
+    throw new WorkflowFailure(EXPORT_TOO_LARGE);
+  }
+  const last = res.rows.at(-1);
+  return {
+    rows: res.rows.map((row) => toExportRow(row, surveyKey)),
+    next: last && res.rows.length === limit ? { at: last.cursor_at, orderId: last.order_id } : null,
+  };
+}
+
+async function sinkCall<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch {
+    throw new WorkflowFailure("Survey export failed");
+  }
+}
+
+/** All rows in one repeatable-read snapshot, then one sink call. Holds at most `SURVEY_EXPORT_MAX_ROWS` rows. */
+async function exportAllAtOnce(
+  deps: ConvertWorkflowDeps,
+  input: ExportSurveyResponsesInput,
+): Promise<{ readonly exported: number; readonly exportRef: string }> {
+  const { tenantId, surveyKey, exportId } = input;
+  const rows = await withTenantTransaction(
+    deps.pool,
+    tenantId,
+    async (client) => {
+      if (!(await isActiveTenant(client, tenantId, false))) {
+        throw new WorkflowFailure(TENANT_NOT_ACTIVE);
+      }
+      const out: SurveyExportRow[] = [];
+      let cursor: ExportCursor | null = null;
+      do {
+        const page = await readExportPage(client, tenantId, surveyKey, cursor, out.length);
+        for (const row of page.rows) out.push(row);
+        cursor = page.next;
+      } while (cursor !== null);
+      return out;
+    },
+    { readOnly: true, isolationLevel: "repeatable read", ...EXPORT_TX },
+  );
+  const sent = await sinkCall(() => deps.surveyExportSink({ tenantId, exportId, surveyKey, rows }));
+  return { exported: rows.length, exportRef: validExportRef(sent?.exportRef) };
+}
+
+const SURVEY_EXPORT_IDS_SQL = `select response_id from convert.survey_responses
+  where tenant_id = $1 and survey_key = $2
+  order by submitted_at asc, order_id asc, response_id asc
+  limit $3`;
+
+const SURVEY_EXPORT_ROWS_SQL = `select order_id, selected_option_key, other_text, selected_option_keys, nps_score,
+        date_answer::text as date_answer, submitted_at, submitted_at::text as cursor_at
+   from convert.survey_responses
+  where tenant_id = $1 and survey_key = $2 and response_id = any($3::uuid[])
+  order by submitted_at asc, order_id asc, response_id asc`;
+
+/**
+ * Fixes the export's rows up front: one repeatable-read snapshot reads only the ordered response ids, at most one past
+ * the cap, so an export over `SURVEY_EXPORT_MAX_ROWS` is refused before any page goes out, whatever commits later.
+ * Each page then reads only its own ids in a short transaction that first checks the tenant is still active, so no
+ * snapshot stays open while the sink works and an uninstall mid-export stops the next page. A row erased mid-export
+ * (customers/redact) is left out rather than sent.
+ */
+async function exportByPage(
+  deps: ConvertWorkflowDeps,
+  sink: SurveyExportPageSink,
+  input: ExportSurveyResponsesInput,
+): Promise<{ readonly exported: number; readonly exportRef: string }> {
+  const { tenantId, surveyKey, exportId } = input;
+  const ids = await withTenantTransaction(
+    deps.pool,
+    tenantId,
+    async (client) => {
+      if (!(await isActiveTenant(client, tenantId, false))) {
+        throw new WorkflowFailure(TENANT_NOT_ACTIVE);
+      }
+      const res = await client.query<{ response_id: string }>(SURVEY_EXPORT_IDS_SQL, [
+        tenantId,
+        surveyKey,
+        SURVEY_EXPORT_MAX_ROWS + 1,
+      ]);
+      if (res.rows.length > SURVEY_EXPORT_MAX_ROWS) throw new WorkflowFailure(EXPORT_TOO_LARGE);
+      return res.rows.map((row) => row.response_id);
+    },
+    { readOnly: true, isolationLevel: "repeatable read", ...EXPORT_TX },
+  );
+  const readOptions: TenantTransactionOptions = { readOnly: true, ...EXPORT_TX };
+  const requireActive = (client: pg.PoolClient) =>
+    isActiveTenant(client, tenantId, false).then((active) => {
+      if (!active) throw new WorkflowFailure(TENANT_NOT_ACTIVE);
+    });
+  let delivered = 0;
+  let pageIndex = 0;
+  for (let start = 0; start < ids.length; start += SURVEY_EXPORT_PAGE_SIZE) {
+    const chunk = ids.slice(start, start + SURVEY_EXPORT_PAGE_SIZE);
+    const rows = await withTenantTransaction(
+      deps.pool,
+      tenantId,
+      async (client) => {
+        await requireActive(client);
+        const res = await client.query<SurveyExportDbRow>(SURVEY_EXPORT_ROWS_SQL, [
+          tenantId,
+          surveyKey,
+          chunk,
+        ]);
+        return res.rows.map((row) => toExportRow(row, surveyKey));
+      },
+      readOptions,
+    );
+    if (rows.length === 0) continue;
+    await sinkCall(() => sink.writePage({ tenantId, exportId, surveyKey, pageIndex, rows }));
+    pageIndex++;
+    delivered += rows.length;
+  }
+  await withTenantTransaction(deps.pool, tenantId, requireActive, readOptions);
+  const done = await sinkCall(() =>
+    sink.complete({ tenantId, exportId, surveyKey, rowCount: delivered, pageCount: pageIndex }),
+  );
+  return { exported: delivered, exportRef: validExportRef(done?.exportRef) };
+}
+
+/**
+ * Registers Convert's four workflows. Every step reads and writes only its run's own tenant, and any error a step
+ * throws is stored as a safe static message.
+ */
 export function registerConvertWorkflows(
   runner: PostgresWorkflowRunner,
   deps: ConvertWorkflowDeps,
 ): void {
   runner.register(CONVERT_WORKFLOW_NAMES.rebuildCopurchaseMatrix, async (raw, ctx) => {
     const { tenantId } = parseTenantInput(RebuildInputSchema, raw, ctx);
-    const edges = await ctx.step("rebuild", () =>
-      withTenantTransaction(deps.pool, tenantId, (client) =>
-        rebuildCopurchaseMatrix(client, tenantId),
+    const edges = await safeStep(ctx, "rebuild", () =>
+      withTenantTransaction(
+        deps.pool,
+        tenantId,
+        (client) => rebuildCopurchaseMatrix(client, tenantId),
+        SHORT_TX,
       ),
     );
     return { edges };
@@ -435,111 +768,114 @@ export function registerConvertWorkflows(
 
   runner.register(CONVERT_WORKFLOW_NAMES.rollupExperimentLiftDaily, async (raw, ctx) => {
     const { tenantId, rollupDate } = parseTenantInput(LiftInputSchema, raw, ctx);
-    const experimentDays = await ctx.step("refresh_lift", () =>
-      withTenantTransaction(deps.pool, tenantId, async (client) => {
-        const keys = await client.query<{ experiment_key: string; currency_code: string }>(
-          `select distinct experiment_key, currency_code from convert.events_rollup_daily
-           where tenant_id = $1 and rollup_date = $2 and experiment_key <> '' and block_key = ''
-           order by experiment_key, currency_code`,
-          [tenantId, rollupDate],
-        );
-        // Step 2 of the rollup lock hierarchy (`rollupLocksCte`) before any rollup row lock.
-        await lockExperimentRollups(
-          client,
-          tenantId,
-          keys.rows.map((key) => ({ experimentKey: key.experiment_key, rollupDate })),
-        );
-        for (const key of keys.rows) {
-          await refreshExperimentLift(client, tenantId, {
-            rollupDate,
-            experimentKey: key.experiment_key,
-            currencyCode: key.currency_code,
-          });
-        }
-        return keys.rows.length;
-      }),
+    const experimentDays = await safeStep(ctx, "refresh_lift", () =>
+      withTenantTransaction(
+        deps.pool,
+        tenantId,
+        async (client) => {
+          if (!(await isActiveTenant(client, tenantId, true))) return 0;
+          const keys = await client.query<{ experiment_key: string; currency_code: string }>(
+            `select distinct experiment_key, currency_code from convert.events_rollup_daily
+             where tenant_id = $1 and rollup_date = $2 and experiment_key <> '' and block_key = ''
+             order by experiment_key, currency_code`,
+            [tenantId, rollupDate],
+          );
+          // Step 2 of the rollup lock hierarchy (`rollupLocksCte`) before any rollup row lock.
+          await lockExperimentRollups(
+            client,
+            tenantId,
+            keys.rows.map((key) => ({ experimentKey: key.experiment_key, rollupDate })),
+          );
+          for (const key of keys.rows) {
+            await refreshExperimentLift(client, tenantId, {
+              rollupDate,
+              experimentKey: key.experiment_key,
+              currencyCode: key.currency_code,
+            });
+          }
+          return keys.rows.length;
+        },
+        SHORT_TX,
+      ),
     );
     return { experimentDays };
   });
 
   runner.register(CONVERT_WORKFLOW_NAMES.backfillSurveyOrderMetafields, async (raw, ctx) => {
     const input = parseTenantInput(BackfillSurveyMetafieldsInputSchema, raw, ctx);
-    return ctx.step("backfill", () => backfillSurveyMetafields(deps, input), { sideEffect: true });
+    return safeStep(ctx, "backfill", () => backfillSurveyMetafields(deps, input), {
+      sideEffect: true,
+    });
   });
 
   runner.register(CONVERT_WORKFLOW_NAMES.exportSurveyResponses, async (raw, ctx) => {
-    const { tenantId, surveyKey, exportId } = parseTenantInput(ExportInputSchema, raw, ctx);
+    const input = parseTenantInput(ExportInputSchema, raw, ctx);
+    const pageSink = deps.surveyExportPageSink;
     // Reading and sending share one side-effect step so the rows never land in a step checkpoint.
-    return ctx.step(
+    return safeStep(
+      ctx,
       "export",
-      async () => {
-        const rows = await withTenantTransaction(
-          deps.pool,
-          tenantId,
-          async (client) => {
-            const out: SurveyExportRow[] = [];
-            let cursor: { at: string; orderId: string } | null = null;
-            // Keyset pages inside one repeatable-read snapshot: bounded work_mem per query, one consistent view.
-            for (;;) {
-              const res: pg.QueryResult<{
-                order_id: string;
-                selected_option_key: string;
-                other_text: string | null;
-                selected_option_keys: string[];
-                nps_score: number | null;
-                date_answer: Date | string | null;
-                submitted_at: Date;
-                cursor_at: string;
-              }> = await client.query(
-                `select order_id, selected_option_key, other_text, selected_option_keys, nps_score,
-                        date_answer::text as date_answer, submitted_at, submitted_at::text as cursor_at
-                 from convert.survey_responses
-                 where tenant_id = $1 and survey_key = $2
-                   and ($3::timestamptz is null or (submitted_at, order_id) > ($3::timestamptz, $4::text))
-                 order by submitted_at asc, order_id asc
-                 limit $5`,
-                [
-                  tenantId,
-                  surveyKey,
-                  cursor?.at ?? null,
-                  cursor?.orderId ?? null,
-                  SURVEY_EXPORT_PAGE_SIZE,
-                ],
-              );
-              for (const row of res.rows) {
-                out.push({
-                  orderId: row.order_id,
-                  surveyKey,
-                  selectedOptionKey: row.selected_option_key,
-                  otherText: row.other_text,
-                  selectedOptionKeys: row.selected_option_keys,
-                  npsScore: row.nps_score,
-                  dateAnswer:
-                    row.date_answer instanceof Date
-                      ? row.date_answer.toISOString().slice(0, 10)
-                      : row.date_answer,
-                  submittedAt: row.submitted_at.toISOString(),
-                });
-              }
-              if (out.length > SURVEY_EXPORT_MAX_ROWS) {
-                // Refuse rather than hand the sink a silently partial export.
-                throw new Error(
-                  `Survey export exceeds ${SURVEY_EXPORT_MAX_ROWS} rows; narrow the export`,
-                );
-              }
-              const last = res.rows.at(-1);
-              if (res.rows.length < SURVEY_EXPORT_PAGE_SIZE || !last) return out;
-              cursor = { at: last.cursor_at, orderId: last.order_id };
-            }
-          },
-          { readOnly: true, isolationLevel: "repeatable read" },
-        );
-        const { exportRef } = await deps.surveyExportSink({ tenantId, exportId, surveyKey, rows });
-        return { exported: rows.length, exportRef };
-      },
+      () => (pageSink ? exportByPage(deps, pageSink, input) : exportAllAtOnce(deps, input)),
       { sideEffect: true },
     );
   });
+}
+
+/** Reads one of this tenant's workflow runs as `convert_app`; row-level security hides every other tenant's runs. */
+export async function getTenantWorkflowRun(
+  pool: pg.Pool,
+  tenantId: string,
+  runId: string,
+): Promise<WorkflowRunRecord | null> {
+  const tenant = assertValidTenantId(tenantId);
+  if (!isValidUuid(runId)) return null;
+  return withTenantTransaction(
+    pool,
+    tenant,
+    async (client) => {
+      const run = await new PostgresWorkflowRunner({ sql: client }).getRun(runId);
+      return run?.workspaceId === tenant ? run : null;
+    },
+    { readOnly: true, ...SHORT_TX },
+  );
+}
+
+/** Signals one of this tenant's runs. Returns false for a finished run, or for a run of another tenant. */
+export async function signalTenantWorkflowRun(
+  pool: pg.Pool,
+  tenantId: string,
+  runId: string,
+  signalName: string,
+  payload: Record<string, unknown> = {},
+): Promise<boolean> {
+  const tenant = assertValidTenantId(tenantId);
+  if (!isValidUuid(runId)) return false;
+  return withTenantTransaction(
+    pool,
+    tenant,
+    (client) => new PostgresWorkflowRunner({ sql: client }).signal(runId, signalName, payload),
+    SHORT_TX,
+  );
+}
+
+/** Cancels one of this tenant's runs. Returns false for a finished run, or for a run of another tenant. */
+export async function cancelTenantWorkflowRun(
+  pool: pg.Pool,
+  tenantId: string,
+  runId: string,
+  reason = "cancelled",
+): Promise<boolean> {
+  const tenant = assertValidTenantId(tenantId);
+  if (!CancelReasonSchema.safeParse(reason).success) {
+    throw new RangeError("Cancel reason must be 1 to 128 letters, digits, spaces, '_' or '-'");
+  }
+  if (!isValidUuid(runId)) return false;
+  return withTenantTransaction(
+    pool,
+    tenant,
+    (client) => new PostgresWorkflowRunner({ sql: client }).cancel(runId, reason),
+    SHORT_TX,
+  );
 }
 
 export async function startRebuildCopurchaseMatrix(

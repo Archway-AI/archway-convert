@@ -22,6 +22,8 @@ import {
   isBlockedIPv4,
   isBlockedIPv6,
   resolveDeadlineMs,
+  sinkSignatureV2Input,
+  verifySinkSignatureV2,
   type ConvertEventSink,
   type ConvertSinkEvent,
   type HttpsRequestFn,
@@ -879,5 +881,137 @@ describe("assertZeroPiiPayload linear-time email scan", () => {
       hasSinkEmail(text);
       expect(performance.now() - start).toBeLessThan(50);
     }
+  });
+});
+
+describe("L-4: sink address parsing, secrets and per-delivery signatures", () => {
+  it.each(["012.0.0.1", "010.0.0.1", "00.0.0.1", "127.0.0.01", "08.8.8.8", "1.2.3.0001"])(
+    "fails closed on the zero-padded octet %s",
+    (address) => {
+      expect(isBlockedIPv4(address)).toBe(true);
+      expect(isBlockedAddress(address)).toBe(true);
+    },
+  );
+
+  it("still allows a public address with a single zero octet", () => {
+    expect(isBlockedIPv4("93.184.0.34")).toBe(false);
+  });
+
+  it.each([" ".repeat(32), `  short${" ".repeat(25)}`, `\t\n${"x".repeat(31)}\r\n`])(
+    "refuses a signing secret that is under 32 bytes once trimmed (%j)",
+    (padded) => {
+      expect(() =>
+        createPinnedSinkClient({
+          sink: "t",
+          url: "https://sink.example.com/",
+          signingSecret: new Secret(padded),
+        }),
+      ).toThrow(/32 bytes/);
+    },
+  );
+
+  it("sends a fresh nonce and a target-bound v2 signature with every delivery", async () => {
+    const { port, captures } = await startServer((_req, _body, respond) => {
+      respond(202);
+    });
+    const url = "https://sink.example.com./ingest?x=1";
+    const nowMs = 1_800_000_000_999;
+    const client = createPinnedSinkClient({
+      sink: "t",
+      url,
+      signingSecret: secret,
+      resolve: stubResolver(PUBLIC_V4),
+      request: adapterTo(port),
+      nowMs: () => nowMs,
+    });
+    await client.postJson({ n: 1 });
+    await client.postJson({ n: 1 });
+    expect(captures).toHaveLength(2);
+    const nonces = captures.map((c) => c.headers["x-archway-nonce"]);
+    for (const nonce of nonces) expect(nonce).toMatch(/^[0-9a-f]{32}$/);
+    expect(new Set(nonces).size).toBe(2);
+    for (const capture of captures) {
+      const headers = capture.headers;
+      const timestamp = String(headers["x-archway-timestamp"]);
+      const nonce = String(headers["x-archway-nonce"]);
+      const v1 = createHmac("sha256", SECRET_VALUE)
+        .update(`${timestamp}.${capture.body}`)
+        .digest("hex");
+      expect(headers["x-archway-signature"]).toBe(`sha256=${v1}`);
+      const v2 = createHmac("sha256", SECRET_VALUE)
+        .update(
+          `POST\nhttps://sink.example.com./ingest?x=1\n${timestamp}\n${nonce}\n${capture.body}`,
+        )
+        .digest("hex");
+      expect(headers["x-archway-signature-v2"]).toBe(`v2=${v2}`);
+      const signed = {
+        url,
+        timestamp,
+        nonce,
+        body: capture.body,
+        signature: String(headers["x-archway-signature-v2"]),
+      };
+      expect(verifySinkSignatureV2(secret, signed, nowMs)).toBe(true);
+      expect(verifySinkSignatureV2(SECRET_VALUE, signed, nowMs)).toBe(true);
+    }
+  });
+
+  it("uses an injected nonce and refuses one that is not 32 hex characters", async () => {
+    const { port, captures } = await startServer((_req, _body, respond) => {
+      respond(200);
+    });
+    const make = (nonce: string) =>
+      createPinnedSinkClient({
+        sink: "t",
+        url: "https://sink.example.com/hook",
+        signingSecret: secret,
+        resolve: stubResolver(PUBLIC_V4),
+        request: adapterTo(port),
+        nonce: () => nonce,
+      });
+    await expect(make("ab".repeat(16)).postJson({})).resolves.toMatchObject({ ok: true });
+    expect(captures[0]?.headers["x-archway-nonce"]).toBe("ab".repeat(16));
+    await expect(make("not\na-nonce").postJson({})).resolves.toEqual({
+      ok: false,
+      sink: "t",
+      reason: "invalid_nonce",
+    });
+    expect(captures).toHaveLength(1);
+  });
+
+  it("rejects a v2 signature replayed against another URL, nonce, timestamp, body or secret", () => {
+    const nowMs = 1_800_000_000_000;
+    const base = {
+      url: "https://sink.example.com/hook?tenant=a",
+      timestamp: "1800000000",
+      nonce: "0f".repeat(16),
+      body: '{"n":1}',
+    };
+    const signature = `v2=${createHmac("sha256", SECRET_VALUE)
+      .update(sinkSignatureV2Input(new URL(base.url), base.timestamp, base.nonce, base.body))
+      .digest("hex")}`;
+    expect(verifySinkSignatureV2(secret, { ...base, signature }, nowMs)).toBe(true);
+    for (const tampered of [
+      { url: "https://sink.example.com/hook?tenant=b" },
+      { url: "https://other.example.com/hook?tenant=a" },
+      { url: "https://sink.example.com/other?tenant=a" },
+      { nonce: "1f".repeat(16) },
+      { nonce: "short" },
+      { timestamp: "1800000001" },
+      { body: '{"n":2}' },
+      { url: "not a url" },
+    ]) {
+      expect(
+        verifySinkSignatureV2(secret, { ...base, ...tampered, signature }, nowMs),
+        JSON.stringify(tampered),
+      ).toBe(false);
+    }
+    expect(verifySinkSignatureV2(new Secret("t".repeat(40)), { ...base, signature }, nowMs)).toBe(
+      false,
+    );
+    expect(verifySinkSignatureV2(secret, { ...base, signature: signature.slice(3) }, nowMs)).toBe(
+      false,
+    );
+    expect(verifySinkSignatureV2(secret, { ...base, signature }, nowMs + 301_000)).toBe(false);
   });
 });

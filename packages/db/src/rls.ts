@@ -3,6 +3,8 @@ import type pg from "pg";
 export type DbClient = pg.PoolClient;
 
 export const CONVERT_APP_ROLE = "convert_app" as const;
+/** The only role that may map a shop domain to a tenant id across tenants. */
+export const CONVERT_SHOP_LOOKUP_ROLE = "convert_shop_lookup" as const;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -178,9 +180,10 @@ export async function readTenantRevision(
 
 /**
  * The one active Shopify tenant whose active Shopify connection is `shopDomain` (case-insensitive), as a lowercase
- * UUID, or null for an empty domain, no match, or a shop claimed by two or more active tenants. Runs as `convert_app`
- * in a read-only transaction with no tenant scope, so the narrow `convert.resolve_active_shopify_tenant` SECURITY
- * DEFINER function is the only thing that can see across tenants. Callers must already have verified the shop.
+ * UUID, or null for an empty domain, no match, or a shop claimed by two or more active tenants. Runs as
+ * `convert_shop_lookup` in a read-only transaction with no tenant scope, so the narrow
+ * `convert.resolve_active_shopify_tenant` SECURITY DEFINER function is the only thing that can see across tenants.
+ * Callers must already have verified the shop.
  */
 export async function resolveActiveShopifyTenant(
   pool: pg.Pool,
@@ -199,7 +202,7 @@ export async function resolveActiveShopifyTenant(
   let destroyClient = false;
   try {
     if (options.switchRole ?? true) {
-      await client.query(`${beginSql}; set local role ${CONVERT_APP_ROLE}; ${timeoutSql}`);
+      await client.query(`${beginSql}; set local role ${CONVERT_SHOP_LOOKUP_ROLE}; ${timeoutSql}`);
     } else {
       await client.query(beginSql);
       await assertUnprivilegedClient(client);

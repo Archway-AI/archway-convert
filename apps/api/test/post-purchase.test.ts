@@ -1,9 +1,15 @@
-import { Secret } from "@archwayai/convert-host";
+import {
+  consumeOrderCreated,
+  createConvertCustomerRedactHandler,
+  parseOrderWebhook,
+  Secret,
+} from "@archwayai/convert-host";
 import { createHmac, randomUUID } from "node:crypto";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { POST_PURCHASE_MAX_DEPTH } from "@archwayai/convert-post-purchase";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createHarness, readSigned, V, P, type Harness } from "./support/harness.ts";
+import { mapShopifyPostPurchaseInput } from "../../../extensions/shopify-post-purchase/src/shopify-runtime.ts";
+import { createHarness, readSigned, SUBJECT_KEY, V, P, type Harness } from "./support/harness.ts";
 
 const path = "/v1/post-purchase/offer";
 const signPath = "/v1/post-purchase/sign-changeset";
@@ -564,6 +570,70 @@ describe("post-purchase funnel state (H-5)", () => {
     });
   });
 
+  it("records the canonical order id beside the checkout reference, so customers/redact can erase both tables", async () => {
+    const recorded = async (ref: string) =>
+      (
+        await h.db.pool.query(
+          `select (select array_agg(order_id order by step_key) from convert.post_purchase_changeset_ledger
+                    where tenant_id = $1 and reference_id = $2) as ledger,
+                  (select array_agg(order_id) from convert.post_purchase_funnel_state
+                    where tenant_id = $1 and reference_id = $2) as funnel`,
+          [tenantId, ref],
+        )
+      ).rows[0] as { ledger: (string | null)[] | null; funnel: (string | null)[] | null };
+    const purchaseOf = async (ref: string, orderId?: string) => {
+      const patch = orderId === undefined ? {} : { orderId };
+      const first = await step(ref, patch);
+      expect(first.decision).toBe("show");
+      const signed = await h.signedPost(signPath, {
+        tenantId,
+        referenceId: ref,
+        funnelKey: "branching",
+        offer: first.offer,
+        shopifyToken: shopifyJwt(clock, ref),
+        ...patch,
+      });
+      expect(signed.status).toBe(200);
+    };
+    // A UUID checkout reference, distinct from the order it became.
+    const redacted = randomUUID();
+    await purchaseOf(redacted, "123");
+    expect(await recorded(redacted)).toEqual({
+      ledger: ["gid://shopify/Order/123"],
+      funnel: ["gid://shopify/Order/123"],
+    });
+    // An order id reported only after the funnel started is still recorded on the state row.
+    const late = randomUUID();
+    expect((await step(late)).decision).toBe("show");
+    expect(await recorded(late)).toEqual({ ledger: null, funnel: [null] });
+    expect((await step(late, { orderId: "gid://shopify/Order/126" })).decision).toBe("show");
+    expect(await recorded(late)).toEqual({ ledger: null, funnel: ["gid://shopify/Order/126"] });
+    const kept = randomUUID();
+    await purchaseOf(kept, "gid://shopify/Order/124");
+
+    const redact = createConvertCustomerRedactHandler({
+      pool: h.db.pool,
+      resolveTenantId: async () => tenantId,
+    });
+    const request = (ordersToRedact: string[]) =>
+      ({
+        kind: "customer_redact",
+        tenant: { kind: "shop", host: "shopify", deployment: "shopify", shopId: "1" },
+        webhookId: randomUUID(),
+        receivedAt: new Date(),
+        customerId: "9001",
+        ordersToRedact,
+      }) as unknown as Parameters<typeof redact>[0];
+    expect(await redact(request(["123"]))).toEqual({ deletedRows: 2 });
+    expect(await redact(request(["gid://shopify/Order/126"]))).toEqual({ deletedRows: 1 });
+    expect(await recorded(redacted)).toEqual({ ledger: null, funnel: null });
+    expect(await recorded(late)).toEqual({ ledger: null, funnel: null });
+    expect(await recorded(kept)).toEqual({
+      ledger: ["gid://shopify/Order/124"],
+      funnel: ["gid://shopify/Order/124"],
+    });
+  });
+
   it("refuses a third signed changeset for one purchase", async () => {
     const ref = randomUUID();
     const first = await step(ref);
@@ -752,5 +822,197 @@ describe("post-purchase funnel state (H-5)", () => {
       );
     }
     expect((await sign(ref, offer)).status).toBe(200);
+  });
+});
+
+describe("post-purchase rows link to their order through orders/create, for customers/redact", () => {
+  let h: Harness;
+  let clock: number;
+  const REFERENCE = "chk_ref_uuid_123";
+  const ORDER = 987654;
+  const OTHER_REFERENCE = "chk_ref_uuid_456";
+  const OTHER_ORDER = 987655;
+
+  beforeAll(async () => {
+    clock = Date.now();
+    h = await createHarness({
+      shopifyApiKey,
+      shopifyAppSecret: new Secret(shopifyAppSecret),
+      postPurchaseSigningKey: new Secret(randomUUID()),
+      now: () => new Date(clock),
+    });
+  });
+  afterAll(async () => {
+    await h.db.drop();
+  });
+
+  async function configuredTenant(name: string, shop: string): Promise<string> {
+    const tenantId = await h.provisionTenant(name, false);
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query(
+        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+         values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
+        [tenantId, shop],
+      );
+      await client.query(
+        `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
+        [tenantId, ruleset.id, ruleset.name, ruleset],
+      );
+      await client.query(
+        `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json)
+         values ($1,$2,$3,$4,$5,$6)`,
+        [tenantId, funnel.key, funnel.surface, funnel.slot, funnel.blockType, funnel],
+      );
+    });
+    return tenantId;
+  }
+
+  /** The extension's own mapping of Shopify's inputData (no order id, only the checkout reference) to the API calls. */
+  async function postPurchase(tenantId: string, shop: string, reference: string): Promise<void> {
+    const input = mapShopifyPostPurchaseInput(
+      {
+        token: "input.token.sig",
+        initialPurchase: {
+          referenceId: reference,
+          lineItems: [
+            {
+              product: { id: 2_000_000_001, variant: { id: 1_000_000_001 } },
+              quantity: 1,
+              totalPriceSet: { shopMoney: { amount: "15.00", currencyCode: "USD" } },
+            },
+          ],
+        },
+      },
+      { tenantId, funnelKey: funnel.key },
+    );
+    expect(input).toBeDefined();
+    expect(input!.orderId).toBeUndefined();
+    const request = {
+      tenantId,
+      referenceId: input!.initialPurchase.referenceId,
+      funnelKey: input!.funnelKey,
+    };
+    const shown = await h.signedPost(path, { ...request, context: input!.context });
+    expect(shown.status).toBe(200);
+    const { decision, offer } = JSON.parse(await readSigned(shown)) as {
+      decision: string;
+      offer: unknown;
+    };
+    expect(decision).toBe("show");
+    const shopifyToken = shopifyJwt(clock, reference, {
+      input_data: { initialPurchase: { referenceId: reference }, shop: { domain: shop } },
+    });
+    const signed = await h.signedPost(signPath, { ...request, offer, shopifyToken });
+    expect(signed.status).toBe(200);
+  }
+
+  async function ordersCreate(tenantId: string, id: number, checkoutToken: string) {
+    const order = parseOrderWebhook(
+      JSON.stringify({
+        id,
+        checkout_token: checkoutToken,
+        token: `order-token-${id}`,
+        subtotal_price: "15.00",
+        currency: "USD",
+        created_at: "2026-12-20T10:00:00Z",
+        line_items: [{ product_id: 2_000_000_001, variant_id: 1_000_000_001, quantity: 1 }],
+      }),
+    );
+    expect(order).toMatchObject({ orderId: `gid://shopify/Order/${id}`, checkoutToken });
+    const result = await consumeOrderCreated(
+      { pool: h.db.pool, hostPort: h.hostPort, subjectHashKey: SUBJECT_KEY },
+      tenantId,
+      order,
+    );
+    expect(result.status).toBe("processed");
+  }
+
+  const rows = async (tenantId: string, reference: string) =>
+    (
+      await h.db.pool.query(
+        `select (select array_agg(order_id) from convert.post_purchase_changeset_ledger
+                  where tenant_id = $1 and reference_id = $2) as ledger,
+                (select array_agg(order_id) from convert.post_purchase_funnel_state
+                  where tenant_id = $1 and reference_id = $2) as funnel`,
+        [tenantId, reference],
+      )
+    ).rows[0] as { ledger: (string | null)[] | null; funnel: (string | null)[] | null };
+
+  it.each([
+    ["the post-purchase funnel runs before orders/create", "post-purchase-first"],
+    ["orders/create arrives before the post-purchase funnel", "webhook-first"],
+  ] as const)("erases both tables on customers/redact when %s", async (_label, ordering) => {
+    const shop = `${ordering}.myshopify.com`;
+    const tenantId = await configuredTenant(ordering, shop);
+    const linked = (id: number) => [`gid://shopify/Order/${id}`];
+
+    if (ordering === "post-purchase-first") {
+      await postPurchase(tenantId, shop, REFERENCE);
+      await postPurchase(tenantId, shop, OTHER_REFERENCE);
+      expect(await rows(tenantId, REFERENCE)).toEqual({ ledger: [null], funnel: [null] });
+      await ordersCreate(tenantId, ORDER, REFERENCE);
+      await ordersCreate(tenantId, OTHER_ORDER, OTHER_REFERENCE);
+    } else {
+      await ordersCreate(tenantId, ORDER, REFERENCE);
+      await ordersCreate(tenantId, OTHER_ORDER, OTHER_REFERENCE);
+      await postPurchase(tenantId, shop, REFERENCE);
+      await postPurchase(tenantId, shop, OTHER_REFERENCE);
+    }
+    expect(await rows(tenantId, REFERENCE)).toEqual({
+      ledger: linked(ORDER),
+      funnel: linked(ORDER),
+    });
+    expect(await rows(tenantId, OTHER_REFERENCE)).toEqual({
+      ledger: linked(OTHER_ORDER),
+      funnel: linked(OTHER_ORDER),
+    });
+
+    const redact = createConvertCustomerRedactHandler({
+      pool: h.db.pool,
+      resolveTenantId: async () => tenantId,
+    });
+    await redact({
+      kind: "customer_redact",
+      tenant: { kind: "shop", host: "shopify", deployment: "shopify", shopId: "1" },
+      webhookId: randomUUID(),
+      receivedAt: new Date(),
+      customerId: "9001",
+      ordersToRedact: [String(ORDER)],
+    } as unknown as Parameters<typeof redact>[0]);
+
+    expect(await rows(tenantId, REFERENCE)).toEqual({ ledger: null, funnel: null });
+    expect(await rows(tenantId, OTHER_REFERENCE)).toEqual({
+      ledger: linked(OTHER_ORDER),
+      funnel: linked(OTHER_ORDER),
+    });
+  });
+
+  it("erases rows a receipt names by checkout token even when they were never linked", async () => {
+    const shop = "unlinked.myshopify.com";
+    const tenantId = await configuredTenant("unlinked", shop);
+    await ordersCreate(tenantId, ORDER, REFERENCE);
+    // A row written before 0015 linked anything: the receipt's checkout token still names it.
+    await withTenantTransaction(h.db.pool, tenantId, (client) =>
+      client.query(
+        `insert into convert.post_purchase_funnel_state
+           (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+         values ($1, $2, 'recommend', 'first', now())`,
+        [tenantId, REFERENCE],
+      ),
+    );
+    expect(await rows(tenantId, REFERENCE)).toEqual({ ledger: null, funnel: [null] });
+    const redact = createConvertCustomerRedactHandler({
+      pool: h.db.pool,
+      resolveTenantId: async () => tenantId,
+    });
+    await redact({
+      kind: "customer_redact",
+      tenant: { kind: "shop", host: "shopify", deployment: "shopify", shopId: "1" },
+      webhookId: randomUUID(),
+      receivedAt: new Date(),
+      customerId: "9001",
+      ordersToRedact: [`gid://shopify/Order/${ORDER}`],
+    } as unknown as Parameters<typeof redact>[0]);
+    expect(await rows(tenantId, REFERENCE)).toEqual({ ledger: null, funnel: null });
   });
 });
