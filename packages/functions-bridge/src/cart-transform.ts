@@ -135,15 +135,27 @@ export function compileCartTransformManifest(
   const body = { ...parsed, schemaVersion: 1 as const, tags: collectTags(parsed.rules) };
   return { ...body, digest: digest(body) };
 }
-export function parseCartTransformManifest(input: unknown): CartTransformManifest {
+function verifySignedManifest(input: unknown): CartTransformManifest {
   const { digest: expected, ...parsed } = signed.parse(
     typeof input === "string" ? JSON.parse(input) : input,
   );
-  requireCurrency(parsed);
   if (JSON.stringify(parsed.tags) !== JSON.stringify(collectTags(parsed.rules)))
     throw new Error("Invalid transform tag variables");
   if (digest(parsed) !== expected) throw new Error("Invalid cart transform manifest digest");
   return { ...parsed, digest: expected };
+}
+export function parseCartTransformManifest(input: unknown): CartTransformManifest {
+  const manifest = verifySignedManifest(input);
+  requireCurrency(manifest);
+  return manifest;
+}
+/**
+ * The digest of a manifest Convert signed, including one an earlier release wrote before monetary rules
+ * had to name a currency. It only identifies Convert's node so the reconciler rewrites it in place;
+ * such a manifest never evaluates (see `parseCartTransformManifest`).
+ */
+export function signedCartTransformDigest(input: unknown): string {
+  return verifySignedManifest(input).digest;
 }
 
 const text = z.string().refine(wellFormed, WELL_FORMED);

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ConvertProfile } from "@archwayai/convert-config";
 import {
   compileCartTransformManifest,
@@ -1164,6 +1165,72 @@ describe("legacy Function metafield migration", () => {
       { id: "canonical", configDigest: manifest.digest },
       { id: "legacy", configDigest: `legacy:${manifest.digest}` },
     ]);
+  });
+});
+
+describe("H-1: a cart transform deployed before currencies were required", () => {
+  /** Signs a manifest the way the previous release did: fixed prices, no currencyCode. */
+  const legacyManifest = () => {
+    const {
+      digest: _ignored,
+      currencyCode: _dropped,
+      ...body
+    } = compileCartTransformManifest({
+      rules: [
+        {
+          type: "lines_merge",
+          parentVariantId: "gid://shopify/ProductVariant/100",
+          title: "Starter bundle",
+          components: [
+            { variantId: "gid://shopify/ProductVariant/1", quantity: 1 },
+            { variantId: "gid://shopify/ProductVariant/2", quantity: 1 },
+          ],
+          fixedBundlePriceCents: 1500,
+        },
+      ],
+      currencyCode: "USD",
+    });
+    return { ...body, digest: createHash("sha256").update(JSON.stringify(body)).digest("hex") };
+  };
+
+  it("is still listed as Convert's node, so it can be updated in place", async () => {
+    const { port, shopify } = await setup();
+    const legacy = legacyManifest();
+    shopify.transforms.set("old", {
+      id: "old",
+      functionId: "fn",
+      metafield: JSON.stringify(legacy),
+    });
+    shopify.transforms.set("old-wrapped", {
+      id: "old-wrapped",
+      functionId: "fn",
+      metafield: JSON.stringify({ manifest: legacy }),
+    });
+    expect(await port.listCartTransforms()).toEqual([
+      { id: "old", configDigest: legacy.digest },
+      { id: "old-wrapped", configDigest: `legacy:${legacy.digest}` },
+    ]);
+  });
+
+  it("is rewritten in place, not duplicated, on the next apply", async () => {
+    const { reconcile, shopify } = await setup();
+    shopify.transforms.set("old", {
+      id: "old",
+      functionId: "fn-transform",
+      metafield: JSON.stringify(legacyManifest()),
+    });
+    const result = await reconcile({
+      tenantId: TENANT_ID,
+      profile: { blocks: [addon(10)] },
+      dryRun: false,
+    });
+    expect(result).toMatchObject({
+      cartTransforms: { created: [], updated: [expect.any(String)], deleted: [] },
+    });
+    expect([...shopify.transforms.keys()]).toEqual(["old"]);
+    const rewritten = JSON.parse(shopify.transforms.get("old")!.metafield!) as { digest: string };
+    expect(rewritten.digest).not.toBe(legacyManifest().digest);
+    expect("cartTransforms" in result && result.cartTransforms.updated).toEqual([rewritten.digest]);
   });
 });
 

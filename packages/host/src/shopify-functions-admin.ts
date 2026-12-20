@@ -1,5 +1,5 @@
 import {
-  parseCartTransformManifest,
+  signedCartTransformDigest,
   parseFunctionManifest,
   reconcileProfileFunctions,
   type CartTransformManifest,
@@ -276,8 +276,8 @@ function parseCartTransformNode(raw: unknown): HostCartTransformNode | undefined
   if (!config) return undefined;
   try {
     return "manifest" in config
-      ? { id, configDigest: legacyDigest(parseCartTransformManifest(config["manifest"]).digest) }
-      : { id, configDigest: parseCartTransformManifest(config).digest };
+      ? { id, configDigest: legacyDigest(signedCartTransformDigest(config["manifest"])) }
+      : { id, configDigest: signedCartTransformDigest(config) };
   } catch {
     return undefined;
   }

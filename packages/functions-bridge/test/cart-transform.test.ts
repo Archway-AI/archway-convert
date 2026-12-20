@@ -6,6 +6,7 @@ import {
   parseCartTransformManifest as parse,
   evaluateCartTransform,
   runShopifyCartTransformFunction,
+  signedCartTransformDigest,
   type CartTransformRule,
 } from "../src/index.ts";
 
@@ -220,6 +221,24 @@ describe("monetary cart transform rules are bound to one currency (H-1)", () => 
       const { currencyCode: _usd, digest: _digest, ...unsigned } = usd([rule]);
       expect(() => parse(sign(unsigned)), rule.type).toThrow(/currencyCode/);
       expect(parse(usd([rule]))).toEqual(usd([rule]));
+    }
+  });
+
+  it("still recognizes a pre-currency manifest as Convert's own, without ever evaluating it", () => {
+    for (const rule of MONETARY) {
+      const { currencyCode: _usd, digest: _digest, ...unsigned } = usd([rule]);
+      const legacy = sign(unsigned);
+      expect(signedCartTransformDigest(legacy), rule.type).toBe(legacy.digest);
+      expect(signedCartTransformDigest(JSON.stringify(legacy)), rule.type).toBe(legacy.digest);
+      expect(() => signedCartTransformDigest({ ...legacy, digest: "0".repeat(64) })).toThrow();
+      const lines = [
+        line("extra", 700),
+        line("paid", 100000),
+        { ...line("set", 1000), productId: "p" },
+      ];
+      expect(() => evaluateCartTransform(legacy as never, { currencyCode: "USD", lines })).toThrow(
+        /currencyCode/,
+      );
     }
   });
 
