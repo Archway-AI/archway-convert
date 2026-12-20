@@ -32,6 +32,8 @@ export {
   LandingPageSchema,
   LineAttributeSchema,
   parseConvertProfile,
+  parseRuleset,
+  PHONE_VALUE_PATTERNS,
   RuleActionSchema,
   RuleSchema,
   RulesetSchema,
@@ -43,6 +45,7 @@ export {
   type ConvertProfile,
   type HostBinding,
   type ParseProfileResult,
+  type ParseRulesetResult,
   type ProfileBlock,
   type ProfileExperiment,
   type ProfileLandingPage,
@@ -99,10 +102,7 @@ export {
   diffConvertConfigV1,
   fromConvertConfigV1,
   generateConvertConfigV1JsonSchema,
-  jsonShapeErrors,
   LEGACY_CONVERT_PROFILE_ADAPTER,
-  MAX_CONFIG_JSON_DEPTH,
-  MAX_CONFIG_JSON_NODES,
   parseExpectedRevisionValue,
   parsePlanHashValue,
   toConvertConfigV1,
@@ -116,6 +116,12 @@ export {
   type ConvertConfigValidationResult,
   type SecretRef,
 } from "./envelope-v1.ts";
+export {
+  jsonShapeErrors,
+  MAX_CONFIG_BODY_BYTES,
+  MAX_CONFIG_JSON_DEPTH,
+  MAX_CONFIG_JSON_NODES,
+} from "./json-shape.ts";
 export {
   applyConfigV1,
   diffConfigV1,

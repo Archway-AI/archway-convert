@@ -30,7 +30,7 @@ import {
   type AdminEnv,
   type AdminPrincipal,
 } from "../admin-auth.ts";
-import { authorizeMutation, type ApprovalSubject } from "../approval.ts";
+import { authorizeLiveMutation, type ApprovalSubject } from "../approval.ts";
 import { KeySchema, TenantIdSchema } from "../contract.ts";
 import {
   getAnalyticsOverview,
@@ -55,7 +55,6 @@ import {
 
 export type McpRouteDeps = DebugDeps &
   ConfigRouteOptions & {
-    /** Exact browser origins allowed to call this endpoint; a request with any other `Origin` is refused. */
     readonly mcpAllowedOrigins?: readonly string[] | undefined;
   };
 
@@ -93,11 +92,6 @@ const toolResult = (value: unknown, isError: boolean) => ({
   isError,
 });
 
-/**
- * Tools whose output carries stored merchant or storefront text (copy, labels, names, cart values). That text is
- * attacker-influenced data, so the model is told so out of band, both in a leading text block and in annotations,
- * while `structuredContent` and the JSON text block stay exactly the tool's result.
- */
 const UNTRUSTED_OUTPUT_TOOLS = new Set<string>([
   "convert_config_export",
   "convert_config_diff",
@@ -249,6 +243,16 @@ function configError(error: unknown): never {
   throw error;
 }
 
+function scanToolArguments(record: Record<string, unknown>): boolean {
+  const named = Object.fromEntries(
+    Object.entries(record).filter(([key]) => key !== "approval_token" && key !== "subject_token"),
+  );
+  return (
+    scanForSecretsOrPii(named).length === 0 &&
+    scanForSecretsOrPii(record["subject_token"] ?? "").length === 0
+  );
+}
+
 function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincipal) {
   const authorize = (tenantId: string) => {
     if (!canAdminTenant(admin, tenantId)) {
@@ -256,17 +260,17 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
     }
     return tenantId;
   };
-  /** Scope, force and (for agent principals) a single-use human warrant from someone else; refuses otherwise. */
   const authorizeWrite = (
     tenantId: string,
     scope: "config:write" | "experiments:promote",
     token: string | undefined,
     subject: ApprovalSubject,
   ) => {
-    const denial = authorizeMutation(admin, deps.approvals, {
+    const denial = authorizeLiveMutation(admin, deps.approvals, {
       scope,
       tenantId,
-      approval: { token, subject },
+      token,
+      subject,
     });
     if (denial !== null) throw new ToolRefusal({ ...denial });
   };
@@ -482,22 +486,13 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
       tenantId = authorize(tenant.data);
     }
     const isConfigTool = Object.hasOwn(ConfigArgs, name);
-    // Config documents are scanned by their own validators; everything else is refused up front.
-    // `subject_token` is an opaque bucketing input by design, so only its value is scanned, not its key name.
-    // `approval_token` is an HMAC warrant verified by signature; it is never echoed or stored.
-    const { subject_token: subjectToken, approval_token: _approval, ...scanned } = record;
-    if (
-      !isConfigTool &&
-      (scanForSecretsOrPii(scanned).length > 0 ||
-        scanForSecretsOrPii(subjectToken ?? "").length > 0)
-    ) {
+    if (!isConfigTool && !scanToolArguments(record)) {
       return toolResult({ error: "unsafe_arguments" }, true);
     }
     try {
       const value = isConfigTool
         ? await configTool(name as keyof typeof ConfigArgs, record, tenantId)
         : await growthTool(name as ConvertMcpToolName, record, tenantId);
-      // Every output is scanned, config tools included: a secret or PII seeded into stored config never leaves.
       if (scanForSecretsOrPii(value).length > 0) {
         return toolResult({ error: "unsafe_tool_output" }, true);
       }
@@ -540,10 +535,23 @@ const JSON_RANGE_SPECIFICITY = new Map([
 /** RFC 9110 §12.4.2 qvalue: 0 to 1 with at most three decimals. */
 const QVALUE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 
-/**
- * The quality the client assigns to `application/json`: the most specific matching range decides, `q` defaults to 1,
- * and an entry with a malformed `q` is ignored. Zero means JSON is not acceptable.
- */
+function isCharsetUtf8(name: string, value: string): boolean {
+  return name === "charset" && value.replace(/^"(.*)"$/, "$1").toLowerCase() === "utf-8";
+}
+
+function rangeWeight(params: readonly string[]): number | null {
+  for (const param of params) {
+    if (param.trim() === "") continue;
+    const eq = param.indexOf("=");
+    if (eq === -1) return null;
+    const name = param.slice(0, eq).trim().toLowerCase();
+    const value = param.slice(eq + 1).trim();
+    if (name === "q") return QVALUE.test(value) ? Number(value) : null;
+    if (!isCharsetUtf8(name, value)) return null;
+  }
+  return 1;
+}
+
 function jsonQuality(accept: string): number {
   let specificity = 0;
   let quality = 0;
@@ -551,23 +559,14 @@ function jsonQuality(accept: string): number {
     const [range, ...params] = entry.split(";");
     const rank = JSON_RANGE_SPECIFICITY.get(range!.trim().toLowerCase());
     if (rank === undefined || rank < specificity) continue;
-    let q = 1;
-    let valid = true;
-    for (const param of params) {
-      const eq = param.indexOf("=");
-      if (eq === -1 || param.slice(0, eq).trim().toLowerCase() !== "q") continue;
-      const value = param.slice(eq + 1).trim();
-      valid = QVALUE.test(value);
-      q = Number(value);
-    }
-    if (!valid) continue;
+    const q = rangeWeight(params);
+    if (q === null) continue;
     quality = rank > specificity ? q : Math.max(quality, q);
     specificity = rank;
   }
   return quality;
 }
 
-/** Streamable HTTP transport rules: exact-origin allowlist (DNS rebinding), JSON bodies, JSON-acceptable replies. */
 function transportRefusal(
   method: string,
   headers: {

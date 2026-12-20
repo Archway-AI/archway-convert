@@ -34,10 +34,12 @@ import { z } from "zod";
 import { canAdminTenant, type AdminEnv } from "../admin-auth.ts";
 import {
   APPROVAL_TOKEN_HEADER,
-  authorizeMutation,
+  authorizeLiveMutation,
+  authorizeScopeAndForce,
   type HumanApprovalVerifier,
+  type LiveMutationRequest,
   type MutationDenial,
-  type MutationRequest,
+  type ScopeRequest,
 } from "../approval.ts";
 import { KeySchema, TenantIdSchema, zodIssues } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
@@ -108,22 +110,76 @@ const forbidden = (c: AdminContext): Response => c.json({ error: "forbidden_tena
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
-/** Applies the shared write gate (scope, force, human warrant) and maps a denial to 403. */
-function denyMutation(
+const denialResponse = (c: AdminContext, denial: MutationDenial | null): Response | null =>
+  denial === null ? null : c.json(denial, 403);
+
+const denyScope = (c: AdminContext, request: ScopeRequest): Response | null =>
+  denialResponse(c, authorizeScopeAndForce(c.var.admin, request));
+
+const denyLiveMutation = (
   c: AdminContext,
   approvals: HumanApprovalVerifier | undefined,
-  request: Omit<MutationRequest, "approval"> & {
-    readonly approval?: Omit<NonNullable<MutationRequest["approval"]>, "token"> | undefined;
+  request: Omit<LiveMutationRequest, "token">,
+): Response | null =>
+  denialResponse(
+    c,
+    authorizeLiveMutation(c.var.admin, approvals, {
+      ...request,
+      token: c.req.header(APPROVAL_TOKEN_HEADER),
+    }),
+  );
+
+async function verifyAgentWholeProfileWarrant(
+  c: AdminContext,
+  pool: pg.Pool,
+  approvals: HumanApprovalVerifier | undefined,
+  request: {
+    readonly tenantId: string;
+    readonly profile: unknown;
+    readonly expectedVersion: number | undefined;
+    readonly expectedDigest: string | undefined;
   },
-): Response | null {
-  const denial: MutationDenial | null = authorizeMutation(c.var.admin, approvals, {
-    ...request,
-    approval:
-      request.approval === undefined
-        ? undefined
-        : { ...request.approval, token: c.req.header(APPROVAL_TOKEN_HEADER) },
+): Promise<
+  | { readonly ok: true; readonly expectedVersion: number; readonly expectedDigest: string }
+  | { readonly ok: false; readonly response: Response }
+> {
+  const { tenantId, expectedVersion, expectedDigest } = request;
+  const parsed = parseConvertProfile(request.profile);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      response: c.json({ error: "invalid_profile", errors: parsed.errors }, 400),
+    };
+  }
+  const current = await exportProfile(pool, tenantId);
+  const plan = await diffConfigV1(pool, tenantId, toConvertConfigV1(parsed.value), {
+    overlay: null,
+    prune: true,
   });
-  return denial === null ? null : c.json(denial, 403);
+  if (
+    plan.base_revision !== configRevision(toConvertConfigV1(current.profile)) ||
+    (expectedVersion !== undefined && expectedVersion !== current.version) ||
+    (expectedDigest !== undefined && expectedDigest !== current.digest)
+  ) {
+    return {
+      ok: false,
+      response: c.json(
+        { error: "conflict", actualVersion: current.version, actualDigest: current.digest },
+        409,
+      ),
+    };
+  }
+  const denied = denyLiveMutation(c, approvals, {
+    scope: "config:write",
+    tenantId,
+    subject: {
+      action: "config_apply",
+      binding: { expectedRevision: plan.base_revision, planHash: plan.plan_hash, prune: true },
+    },
+  });
+  return denied
+    ? { ok: false, response: denied }
+    : { ok: true, expectedVersion: current.version, expectedDigest: current.digest };
 }
 
 async function readBody<T extends { readonly tenantId: string }>(
@@ -416,25 +472,23 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
     const idempotencyKey = keyHeader ?? value.idempotency_key;
     const dryRun = value.dry_run ?? true;
     const prune = value.prune === true;
-    const denied = denyMutation(c, options?.approvals, {
-      scope: dryRun ? "config:read" : "config:write",
-      tenantId,
-      approval: dryRun
-        ? undefined
-        : {
-            subject: {
-              action: "config_apply",
-              binding: {
-                expectedRevision:
-                  (expectedRevision && parseExpectedRevisionValue(expectedRevision)) ??
-                  expectedRevision ??
-                  "",
-                planHash: value.plan_hash ?? "",
-                prune,
-              },
+    const denied = dryRun
+      ? denyScope(c, { scope: "config:read" })
+      : denyLiveMutation(c, options?.approvals, {
+          scope: "config:write",
+          tenantId,
+          subject: {
+            action: "config_apply",
+            binding: {
+              expectedRevision:
+                (expectedRevision && parseExpectedRevisionValue(expectedRevision)) ??
+                expectedRevision ??
+                "",
+              planHash: value.plan_hash ?? "",
+              prune,
             },
           },
-    });
+        });
     if (denied) return denied;
 
     try {
@@ -484,46 +538,18 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
     const { tenantId, profile, force, dryRun } = body.value;
     let { expectedVersion, expectedDigest } = body.value;
     const live = dryRun !== true;
-    const gate = { scope: live ? "config:write" : "config:read", tenantId, force } as const;
-    const denied = denyMutation(c, options?.approvals, gate);
+    const denied = denyScope(c, { scope: live ? "config:write" : "config:read", force });
     if (denied) return denied;
     try {
       if (live && c.var.admin.actorKind === "agent") {
-        // An agent's whole-profile replace is warranted like a v1 apply with prune: the human approves the exact
-        // v1 plan of this profile against the current revision, and the write is pinned to that revision's digest.
-        const parsed = parseConvertProfile(profile);
-        if (!parsed.ok) return c.json({ error: "invalid_profile", errors: parsed.errors }, 400);
-        const current = await exportProfile(pool, tenantId);
-        const plan = await diffConfigV1(pool, tenantId, toConvertConfigV1(parsed.value), {
-          overlay: null,
-          prune: true,
+        const warrant = await verifyAgentWholeProfileWarrant(c, pool, options?.approvals, {
+          tenantId,
+          profile,
+          expectedVersion,
+          expectedDigest,
         });
-        if (
-          plan.base_revision !== configRevision(toConvertConfigV1(current.profile)) ||
-          (expectedVersion !== undefined && expectedVersion !== current.version) ||
-          (expectedDigest !== undefined && expectedDigest !== current.digest)
-        ) {
-          return c.json(
-            { error: "conflict", actualVersion: current.version, actualDigest: current.digest },
-            409,
-          );
-        }
-        const warrant = denyMutation(c, options?.approvals, {
-          ...gate,
-          approval: {
-            subject: {
-              action: "config_apply",
-              binding: {
-                expectedRevision: plan.base_revision,
-                planHash: plan.plan_hash,
-                prune: true,
-              },
-            },
-          },
-        });
-        if (warrant) return warrant;
-        expectedVersion = current.version;
-        expectedDigest = current.digest;
+        if (!warrant.ok) return warrant.response;
+        ({ expectedVersion, expectedDigest } = warrant);
       }
       const reconcile = options?.reconcileFunctions;
       const hook = reconcileHook(reconcile);
@@ -576,19 +602,17 @@ export function experimentRoutes(
       scanForSecretsOrPii({ actor, experimentKey, winnerVariantKey }).length
     )
       return forbidden(c);
-    const denied = denyMutation(c, options?.approvals, {
+    const denied = denyLiveMutation(c, options?.approvals, {
       scope: "experiments:promote",
       tenantId,
       force,
-      approval: {
-        subject: {
-          action: "promote_winner",
-          binding: {
-            experimentKey,
-            winnerVariantKey,
-            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-            ...(expectedDigest !== undefined ? { expectedDigest } : {}),
-          },
+      subject: {
+        action: "promote_winner",
+        binding: {
+          experimentKey,
+          winnerVariantKey,
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          ...(expectedDigest !== undefined ? { expectedDigest } : {}),
         },
       },
     });

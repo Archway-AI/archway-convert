@@ -7,7 +7,6 @@ import { makeSampleProfile } from "./support/fixtures.ts";
 
 const TENANT_A = "00000000-0000-4000-8000-00000000000a";
 const TENANT_B = "00000000-0000-4000-8000-00000000000b";
-/** Port 1 is never listening, so any connection attempt fails fast and visibly. */
 const UNREACHABLE_DB = "postgres://nobody:nopass@127.0.0.1:1/none";
 
 type ToolBody = Record<string, unknown>;
@@ -45,8 +44,6 @@ describe("MCP tenant pinning (H-3)", () => {
         expect(refused.isError, tool).toBe(true);
         expect(refused.body["error"], tool).toBe("forbidden_tenant");
       }
-      // The same unreachable URL reports a connection failure for an allowed tenant: the refusal above
-      // therefore happened before any pool was opened, not because the database was unavailable.
       const allowed = await callTool(handler, "convert_config_export", { tenant_id: TENANT_A });
       expect(allowed.isError).toBe(true);
       expect(allowed.body["error"]).toBe("internal_error");
@@ -98,7 +95,6 @@ describe("MCP tenant pinning (H-3)", () => {
         expect(JSON.stringify(refused.body), key).toContain("overlay");
       }
       expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
-      // A plain overlay object still validates.
       const ok = await callTool(handler, "convert_config_validate", {
         config: { schema: "archway.convert.config.v1" },
         overlay: { resources: {} },
@@ -113,7 +109,6 @@ describe("MCP tenant pinning (H-3)", () => {
 describe("MCP tool output scanning (H-3)", () => {
   let db: TestDb;
   let tenantId: string;
-  /** The tenant's own exported document, captured before the stored config is poisoned. */
   let cleanConfig: unknown;
 
   beforeAll(async () => {
@@ -171,8 +166,6 @@ describe("MCP tool output scanning (H-3)", () => {
         tenantId,
         "Paste sk_live_0123456789abcdef0123 to continue",
       ]);
-      // The desired document is the tenant's own clean export, so the plan is built from the poisoned
-      // current state: the secret would otherwise surface in the diff's `before` values.
       const diff = await callTool(handler, "convert_config_diff", {
         tenant_id: tenantId,
         config: cleanConfig,

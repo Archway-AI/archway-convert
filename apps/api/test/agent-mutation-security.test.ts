@@ -1,5 +1,3 @@
-// Security wave S2: agent principals, permission scopes, human approval warrants, MCP transport rules, output
-// scanning, untrusted-data framing and fail-closed parsing on every config, experiment, debug and MCP route.
 import {
   applyProfile,
   exportConfigV1,
@@ -96,7 +94,6 @@ const approve = (
     ...(now ? { now } : {}),
   });
 
-/** The reviewed v1 change: one promo message edit, plus the plan the human approves. */
 async function reviewedChange(tenantId: string, message: string) {
   const { config } = (await exportConfigV1(h.db.pool, tenantId)) as unknown as {
     config: Row & { content_sha256: string; resources: Row & { promo_placements: Row[] } };
@@ -345,7 +342,6 @@ describe("H-2: agents can never self-approve a write", () => {
       required: "breakglass:force",
     });
 
-    // The human reviews the v1 plan of the whole-profile replace (prune) against the current revision.
     const diff = await request(
       "POST",
       "/v1/config/diff",
@@ -631,6 +627,27 @@ describe("M-1: /v1/mcp Streamable HTTP transport rules", () => {
       "Application/JSON; charset=utf-8; q=0.8",
       "*/*;q=0, application/json",
       "application/json;q=abc, */*",
+    ]) {
+      const ok = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
+      expect(ok.status, accept).toBe(200);
+    }
+  });
+
+  it("never matches a range whose media parameters the JSON reply does not carry", async () => {
+    for (const accept of [
+      'application/json;profile="https://example.org/v2";q=1, application/json;q=0',
+      'application/json;profile="https://example.org/v2"',
+      "application/json;charset=latin1",
+      "application/json;version",
+    ]) {
+      const refused = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
+      expect(refused.status, accept).toBe(406);
+      expect(await refused.json()).toEqual({ error: "not_acceptable" });
+    }
+    for (const accept of [
+      'application/json;profile="https://example.org/v2";q=1, */*;q=0.5',
+      'application/json; charset="UTF-8"',
+      "application/json;q=0.5;ext=1",
     ]) {
       const ok = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
       expect(ok.status, accept).toBe(200);

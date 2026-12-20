@@ -33,8 +33,6 @@ describe("archway-convert-config CLI", () => {
   beforeAll(async () => {
     tmpDir = mkdtempSync(join(tmpdir(), "convert-cli-test-"));
     db = await createTestDb();
-    // A connection string on argv is readable by any other process on the host, so the CLI takes it from the
-    // environment only. The test database is on loopback, so it needs no sslmode.
     process.env["DATABASE_URL"] = db.connectionString;
     const tenant = await provisionTenant(db.pool, {
       tenantKey: "shop:shopify:shopify:987654321",
@@ -152,7 +150,6 @@ describe("archway-convert-config CLI", () => {
     const startVersion = JSON.parse(before.stdout.join("")).version as number;
     const version = (n: number) => `--expected-version=${n}`;
 
-    // No --confirm: a plan, never a write, even though every concurrency precondition is satisfied.
     const plan = createBuffers();
     expect(
       await runCli(["apply", file, "--tenant-id", tenantId, version(startVersion)], plan.io),

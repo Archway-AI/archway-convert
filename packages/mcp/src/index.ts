@@ -56,7 +56,6 @@ type VersionOrDigest =
   | { expectedVersion?: number | undefined; expectedDigest: string };
 /** Legacy `convert_config_apply` guard: a version and/or digest, never a config.v1 revision. */
 type Precondition = VersionOrDigest & { expectedRevision?: undefined };
-/** A live apply carries `confirm: true` and the `planHash` that `convert_config_plan` returned for the reviewed plan. */
 type Confirmation =
   | { dryRun: true; confirm?: boolean | undefined; planHash?: string | undefined }
   | { dryRun?: false | undefined; confirm: true; planHash: string };
@@ -331,7 +330,6 @@ const confirmed = (a: {
   confirm?: boolean | undefined;
   planHash?: string | undefined;
 }) => a.dryRun === true || (a.confirm === true && a.planHash !== undefined);
-/** Binds the reviewed plan to the exact base it was computed against, so a changed config never matches. */
 function planHashOf(plan: PlanProfileResult): string {
   const { tenantId, currentVersion, currentDigest, plan: changes } = plan;
   const canonical = canonicalCompactJson({
@@ -602,7 +600,6 @@ export function createConvertMcpServer({
         if (planHashOf(plan) !== planHash) {
           throw new ToolError(409, "Plan hash mismatch", { error: "plan_hash_mismatch" });
         }
-        // Pinned to the reviewed base: a concurrent change between plan and write is a conflict, never applied.
         return applyProfile(pool, tenantId, valid, {
           ...options,
           expectedVersion: plan.currentVersion,

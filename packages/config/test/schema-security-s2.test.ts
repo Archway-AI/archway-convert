@@ -12,11 +12,9 @@ import {
 } from "../src/schema.ts";
 import { makeSampleProfile } from "./support/fixtures.ts";
 
-// Built from code points so the source itself stays ASCII: a literal RTL override reorders the text after it.
 const BIDI_OVERRIDE = String.fromCodePoint(0x20_2e);
 const LINE_SEPARATOR = String.fromCodePoint(0x20_28);
 
-/** Values that must never survive a display-copy or label field. */
 const UNSAFE_COPY = [
   "<script>alert(1)</script>",
   "Where <from>?",

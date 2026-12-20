@@ -1,5 +1,3 @@
-// Single-use human approval warrants for agent-initiated writes. A person mints a short-lived HMAC token bound to one
-// tenant and one exact change; an agent principal must present it, and can never present one it approved itself.
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { canonicalCompactJson } from "@archwayai/convert-config";
 import type { Secret } from "@archwayai/convert-host";
@@ -55,7 +53,6 @@ export type ApprovalClaims = z.output<typeof ApprovalClaimsSchema>;
 export type ConfigApplyApproval = z.output<typeof ConfigApplyBinding>;
 export type PromoteWinnerApproval = z.output<typeof PromoteWinnerBinding>;
 
-/** What one approval authorizes: exactly one action on one tenant, with every precondition pinned. */
 export type ApprovalSubject =
   | { readonly action: "config_apply"; readonly binding: ConfigApplyApproval }
   | { readonly action: "promote_winner"; readonly binding: PromoteWinnerApproval };
@@ -122,14 +119,12 @@ function decode(key: Secret, token: string): ApprovalClaims | null {
   }
 }
 
-/** Bounded TTL set of consumed `jti`s. When full of live entries it refuses rather than evicting. */
 export class ApprovalReplayCache {
   readonly #seen = new Map<string, number>();
   readonly #capacity: number;
   constructor(capacity = DEFAULT_REPLAY_CAPACITY) {
     this.#capacity = capacity;
   }
-  /** Returns false when the jti was already consumed or no slot is free. */
   consume(jti: string, exp: number, now: number): boolean {
     if (this.#seen.has(jti)) return false;
     if (this.#seen.size >= this.#capacity) {
@@ -189,7 +184,6 @@ export interface HumanApprovalVerifier {
   verify(token: string | undefined, expected: VerifyApprovalExpectation): ApprovalResult;
 }
 
-/** One verifier per app instance; without a signing key every agent write fails closed. */
 export function createHumanApprovalVerifier(
   key: Secret | undefined,
   options: { readonly now?: (() => Date) | undefined; readonly capacity?: number } = {},
@@ -208,23 +202,20 @@ export type MutationDenial =
   | { readonly error: "forbidden_agent_force" }
   | { readonly error: "human_approval_required"; readonly reason: ApprovalFailure };
 
-export interface MutationRequest {
+export interface ScopeRequest {
   readonly scope: AdminScope;
-  readonly tenantId: string;
   readonly force?: boolean | undefined;
-  /** Omitted for writes that never need a warrant (dry runs). */
-  readonly approval?:
-    { readonly token: string | undefined; readonly subject: ApprovalSubject } | undefined;
 }
 
-/**
- * The one write gate: scope, then break-glass force (never for agents), then a human warrant for agent principals.
- * Returns `null` when the write may proceed.
- */
-export function authorizeMutation(
+export interface LiveMutationRequest extends ScopeRequest {
+  readonly tenantId: string;
+  readonly token: string | undefined;
+  readonly subject: ApprovalSubject;
+}
+
+export function authorizeScopeAndForce(
   admin: AdminPrincipal,
-  verifier: HumanApprovalVerifier | undefined,
-  request: MutationRequest,
+  request: ScopeRequest,
 ): MutationDenial | null {
   if (!hasAdminScope(admin, request.scope)) {
     return { error: "insufficient_scope", required: request.scope };
@@ -235,12 +226,21 @@ export function authorizeMutation(
       return { error: "insufficient_scope", required: "breakglass:force" };
     }
   }
-  if (admin.actorKind !== "agent" || request.approval === undefined) return null;
+  return null;
+}
+
+export function authorizeLiveMutation(
+  admin: AdminPrincipal,
+  verifier: HumanApprovalVerifier | undefined,
+  request: LiveMutationRequest,
+): MutationDenial | null {
+  const denial = authorizeScopeAndForce(admin, request);
+  if (denial !== null || admin.actorKind !== "agent") return denial;
   const result = verifier
-    ? verifier.verify(request.approval.token, {
+    ? verifier.verify(request.token, {
         tenantId: request.tenantId,
         requestingActor: admin.actor,
-        subject: request.approval.subject,
+        subject: request.subject,
       })
     : ({ ok: false, reason: "not_configured" } as const);
   return result.ok ? null : { error: "human_approval_required", reason: result.reason };

@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import pg from "pg";
 import {
   ConfigV1Error,
@@ -7,6 +7,7 @@ import {
   validateConvertConfigV1,
   type ConvertConfigDocumentV1,
 } from "./envelope-v1.ts";
+import { MAX_CONFIG_BODY_BYTES } from "./json-shape.ts";
 import type { Readable } from "node:stream";
 import {
   boundedLines,
@@ -45,10 +46,6 @@ const VALUE_FLAGS = new Set([
   "allowed-tenant-ids",
 ]);
 
-/**
- * A connection string on argv is readable by every other process on the host through `/proc` or `ps`, and it is
- * kept in shell history. Both CLIs refuse it with the same sentence so the fix is unambiguous.
- */
 export const DATABASE_URL_ARGV_REFUSAL =
   "Pass DATABASE_URL via environment variable, not --database-url argv";
 
@@ -88,38 +85,28 @@ const str = (flags: Flags, name: string): string | undefined => {
   return typeof value === "string" ? value : undefined;
 };
 
-/**
- * The largest user-supplied config or overlay file read from disk, in bytes. Mirrors the API's request-body limit
- * (`MAX_CONFIG_BODY_BYTES` in `apps/api`), which this package cannot import across the app boundary.
- */
-export const MAX_CONFIG_BODY_BYTES = 1024 * 1024;
-
-/**
- * Reads a path the caller named. A FIFO, device or socket would block or stream without end, and a symlink must
- * still resolve to a regular file, so both the link and its target are stat'd before a byte is read.
- */
 export function readUserFile(
   path: string,
   label: string,
   maxBytes: number = MAX_CONFIG_BODY_BYTES,
 ): string {
-  const link = lstatSync(path);
-  const stat = link.isSymbolicLink() ? statSync(path) : link;
-  if (!stat.isFile()) throw new Error(`The ${label} path must be a regular file: ${path}`);
-  if (stat.size > maxBytes) {
-    throw new Error(`The ${label} file exceeds the ${maxBytes}-byte limit: ${path}`);
+  const tooLarge = () => new Error(`The ${label} file exceeds the ${maxBytes}-byte limit: ${path}`);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`The ${label} path must be a regular file: ${path}`);
+    if (stat.size > maxBytes) throw tooLarge();
+    const bytes = readFileSync(fd);
+    if (bytes.length > maxBytes) throw tooLarge();
+    return bytes.toString("utf8");
+  } finally {
+    closeSync(fd);
   }
-  return readFileSync(path, "utf8");
 }
 
-/** Loopback and unix-socket targets never leave the host, so they are exempt from the TLS requirement. */
 const LOOPBACK_DB_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|::1)$/i;
 const TLS_SSL_MODES = new Set(["require", "verify-ca", "verify-full"]);
 
-/**
- * A database URL that leaves the host must negotiate TLS. `CONVERT_DATABASE_SSL_OPTIONAL=true` is an explicit
- * operator override for a trusted private network. The error never echoes the URL, which carries credentials.
- */
 export function requireDatabaseTls(databaseUrl: string): string {
   if (process.env["CONVERT_DATABASE_SSL_OPTIONAL"] === "true") return databaseUrl;
   let url: URL;
@@ -197,7 +184,6 @@ export function parseAdminBaseUrl(raw: string): string {
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
-/** The secrets both CLIs hold in the environment, so every error path can strip them by value. */
 export const secretsFromEnv = (): readonly string[] =>
   [process.env["CONVERT_ADMIN_TOKEN"], process.env["DATABASE_URL"]].filter(
     (value): value is string => typeof value === "string" && value.length > 0,
@@ -240,9 +226,7 @@ function requireTarget(flags: Flags): Target {
   };
 }
 
-/** A hung admin API must not hang the CLI, nor an MCP client waiting on a proxied tool call. */
 const HTTP_TIMEOUT_MS = 30_000;
-/** The largest admin API response body read for one command. */
 export const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 class HttpFailure extends Error {
@@ -275,14 +259,12 @@ async function http(
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch {
-    // Transport errors and timeouts can quote the URL or request headers; report only the origin.
     throw new Error(`HTTP request to ${origin} failed`);
   }
   let text: string;
   try {
     text = await readBoundedText(res, MAX_HTTP_RESPONSE_BYTES);
   } catch (error) {
-    // Only the message reaches stdout or stderr, and it names the origin alone.
     throw new Error(
       error instanceof ResponseTooLargeError
         ? `HTTP response from ${origin} exceeds the maximum size`
@@ -493,7 +475,6 @@ export async function runConfigCli(argv: readonly string[], io: ConfigCliIo): Pr
     }
   } catch (error) {
     if (error instanceof ConfigV1Error) {
-      // Validation details quote the offending document, which can hold a connection string or a bearer token.
       const secrets = secretsFromEnv();
       io.stderr(
         `${JSON.stringify(
@@ -526,10 +507,6 @@ export interface McpHttpProxyOptions {
   readonly maxLineBytes?: number | undefined;
   /** The largest HTTP response body read for one message. Defaults to `MAX_MCP_LINE_BYTES`. */
   readonly maxResponseBytes?: number | undefined;
-  /**
-   * Optional. The remote API pins tenants itself; when an operator also names an allowlist here, a `tools/call`
-   * for any other tenant is refused locally and never leaves the host.
-   */
   readonly allowedTenantIds?: readonly string[] | undefined;
 }
 
@@ -679,8 +656,6 @@ export async function runMcpCli(argv: readonly string[], io: ConfigCliIo): Promi
       token,
       input: process.stdin,
       write: io.stdout,
-      // The remote API pins tenants against the admin principal. An allowlist is therefore optional here, but
-      // when an operator gives one it is also enforced locally, before a request leaves the host.
       ...(allowedTenantIds === undefined || allowedTenantIds === "all" ? {} : { allowedTenantIds }),
     });
     return 0;
@@ -703,11 +678,6 @@ export async function runMcpCli(argv: readonly string[], io: ConfigCliIo): Promi
   return 0;
 }
 
-/**
- * The operator's tenant allowlist: a CSV flag, `CONVERT_ALLOWED_TENANT_IDS`, or the explicit `--allow-all-tenants`
- * opt-in. `undefined` means none was given, which the direct-database mode refuses. Entries are checked here so a
- * typo fails at startup rather than on the first tool call.
- */
 function parseAllowedTenantIds(flags: Flags): readonly string[] | "all" | undefined {
   const raw = str(flags, "allowed-tenant-ids") ?? process.env["CONVERT_ALLOWED_TENANT_IDS"];
   const allowAll = flags.get("allow-all-tenants") === true;

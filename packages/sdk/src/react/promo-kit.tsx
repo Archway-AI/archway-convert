@@ -18,10 +18,6 @@ import {
   type TrustBadge,
 } from "../core/promo-kit.js";
 
-/**
- * Off-site links (any scheme or protocol-relative) drop opener and referrer. Relative storefront paths keep the
- * referrer so internal attribution survives.
- */
 function externalLinkRel(href: string): "noopener noreferrer" | undefined {
   return /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href.trim()) ? "noopener noreferrer" : undefined;
 }

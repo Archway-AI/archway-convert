@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { AdminPrincipal } from "../src/admin-auth.ts";
 import {
   ApprovalReplayCache,
-  authorizeMutation,
+  authorizeLiveMutation,
+  authorizeScopeAndForce,
   createHumanApprovalVerifier,
   MAX_APPROVAL_TTL_SECONDS,
   mintHumanApprovalToken,
@@ -112,7 +113,6 @@ describe("human approval warrants", () => {
         reason: "mismatch",
       });
     }
-    // A mismatched attempt does not burn the warrant.
     expect(verify(promotion, promote)).toMatchObject({ ok: true });
   });
 
@@ -152,38 +152,41 @@ describe("human approval warrants", () => {
   });
 });
 
-const withToken = (token: string | undefined, subject: ApprovalSubject = apply) => ({
+const live = (token: string | undefined, subject: ApprovalSubject = apply) => ({
+  scope: "config:write" as const,
+  tenantId: TENANT,
   token,
   subject,
 });
 
-describe("authorizeMutation", () => {
+describe("authorizeLiveMutation", () => {
   it("fails every agent write closed without a signing key", () => {
     const verifier = createHumanApprovalVerifier(undefined);
-    expect(
-      authorizeMutation(agent, verifier, {
-        scope: "config:write",
-        tenantId: TENANT,
-        approval: withToken(mint(apply)),
-      }),
-    ).toEqual({ error: "human_approval_required", reason: "not_configured" });
-    expect(
-      authorizeMutation(agent, undefined, {
-        scope: "config:write",
-        tenantId: TENANT,
-        approval: withToken(mint(apply)),
-      }),
-    ).toEqual({ error: "human_approval_required", reason: "not_configured" });
+    expect(authorizeLiveMutation(agent, verifier, live(mint(apply)))).toEqual({
+      error: "human_approval_required",
+      reason: "not_configured",
+    });
+    expect(authorizeLiveMutation(agent, undefined, live(mint(apply)))).toEqual({
+      error: "human_approval_required",
+      reason: "not_configured",
+    });
+  });
+
+  it("refuses an agent write that carries no approval token", () => {
+    const verifier = createHumanApprovalVerifier(KEY, { now: () => NOW });
+    expect(authorizeLiveMutation(agent, verifier, live(undefined))).toEqual({
+      error: "human_approval_required",
+      reason: "missing",
+    });
   });
 
   it("never lets an agent force, and needs breakglass:force for a scoped person", () => {
     const verifier = createHumanApprovalVerifier(KEY, { now: () => NOW });
     expect(
-      authorizeMutation(agent, verifier, {
+      authorizeLiveMutation(agent, verifier, {
+        ...live(mint(promote), promote),
         scope: "experiments:promote",
-        tenantId: TENANT,
         force: true,
-        approval: withToken(mint(promote), promote),
       }),
     ).toEqual({ error: "forbidden_agent_force" });
     const scoped: AdminPrincipal = {
@@ -191,46 +194,27 @@ describe("authorizeMutation", () => {
       allowedTenantIds: "all",
       scopes: ["config:read", "config:write"],
     };
-    expect(
-      authorizeMutation(scoped, verifier, { scope: "config:write", tenantId: TENANT, force: true }),
-    ).toEqual({
+    expect(authorizeScopeAndForce(scoped, { scope: "config:write", force: true })).toEqual({
       error: "insufficient_scope",
       required: "breakglass:force",
     });
     expect(
-      authorizeMutation({ ...scoped, scopes: [...scoped.scopes!, "breakglass:force"] }, verifier, {
-        scope: "config:write",
-        tenantId: TENANT,
-        force: true,
-      }),
+      authorizeScopeAndForce(
+        { ...scoped, scopes: [...scoped.scopes!, "breakglass:force"] },
+        { scope: "config:write", force: true },
+      ),
     ).toBeNull();
   });
 
   it("enforces explicit scopes and leaves legacy person principals unchanged", () => {
     const verifier = createHumanApprovalVerifier(KEY, { now: () => NOW });
     const readOnly: AdminPrincipal = { ...agent, scopes: ["config:read"] };
-    expect(
-      authorizeMutation(readOnly, verifier, {
-        scope: "config:write",
-        tenantId: TENANT,
-        approval: withToken(mint(apply)),
-      }),
-    ).toEqual({ error: "insufficient_scope", required: "config:write" });
+    expect(authorizeLiveMutation(readOnly, verifier, live(mint(apply)))).toEqual({
+      error: "insufficient_scope",
+      required: "config:write",
+    });
     const legacy: AdminPrincipal = { actor: "ops-bot", allowedTenantIds: "all" };
-    expect(
-      authorizeMutation(legacy, verifier, {
-        scope: "config:write",
-        tenantId: TENANT,
-        force: true,
-        approval: withToken(undefined),
-      }),
-    ).toBeNull();
-    expect(
-      authorizeMutation(agent, verifier, {
-        scope: "config:write",
-        tenantId: TENANT,
-        approval: withToken(mint(apply)),
-      }),
-    ).toBeNull();
+    expect(authorizeLiveMutation(legacy, verifier, { ...live(undefined), force: true })).toBeNull();
+    expect(authorizeLiveMutation(agent, verifier, live(mint(apply)))).toBeNull();
   });
 });

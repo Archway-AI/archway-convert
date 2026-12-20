@@ -40,14 +40,9 @@ export interface ConvertConfigMcpOptions {
   readonly allowedTenantIds: readonly string[] | "all";
 }
 
-/** The only tenant id shape an allowlist entry may take, shared by the CLI's startup check. */
 export const CANONICAL_TENANT_UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * Builds the `tenant_id` authorization check. A malformed allowlist fails closed at construction, so a typo can
- * never widen access at call time, and every id is compared in canonical lowercase.
- */
 function createTenantAuthorizer(
   allowedTenantIds: ConvertConfigMcpOptions["allowedTenantIds"],
 ): (tenantId: string) => string {
@@ -130,7 +125,6 @@ const toolResult = (value: unknown, isError: boolean) => ({
 const isToolName = (name: unknown): name is ToolName =>
   typeof name === "string" && Object.hasOwn(ToolArgs, name);
 
-/** An error payload can quote the offending document, so a finding collapses it to an opaque code. */
 const refusalBody = (body: Record<string, unknown>): Record<string, unknown> =>
   scanForSecretsOrPii(body).length > 0 ? { error: "tool_error" } : body;
 
@@ -139,7 +133,6 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
   handle(message: unknown): Promise<JsonRpcResponse | null>;
   close(): Promise<void>;
 } {
-  // Fails closed before anything is served if the allowlist is missing, empty or malformed.
   const authorizeTenant = createTenantAuthorizer(options.allowedTenantIds);
   let pool: pg.Pool | undefined;
   const db = (): pg.Pool => {
@@ -161,7 +154,6 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
     switch (name) {
       case "convert_config_export": {
         const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_export"]>;
-        // Authorized before `db()`, so an unauthorized tenant never opens a connection.
         const tenantId = authorizeTenant(args.tenant_id);
         return exportConfigV1(db(), tenantId, tx);
       }
@@ -251,8 +243,6 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
         if (!isToolName(name)) throw new RpcError(-32602, "unknown tool");
         try {
           const value = await callTool(name, params["arguments"]);
-          // Stored config can carry whatever an earlier write path let through, so the result is scanned on the
-          // way out as well as on the way in. A finding blocks the whole payload rather than redacting part of it.
           if (scanForSecretsOrPii(value).length > 0) {
             return toolResult({ error: "unsafe_tool_output" }, true);
           }

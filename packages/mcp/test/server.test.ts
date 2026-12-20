@@ -28,7 +28,6 @@ function rpc(name: string, args: unknown) {
     params: { name, arguments: args },
   });
 }
-/** A live legacy apply needs `confirm: true` and the `planHash` of the reviewed plan. */
 async function confirmed(
   target: ReturnType<typeof createConvertMcpServer>,
   tenant: string,

@@ -50,15 +50,29 @@ With `NODE_ENV=production` (set by the image):
 Choose exactly one admin mode. Each bearer token must be unique, contain no whitespace and have at least 16 bytes.
 
 - Set `CONVERT_ADMIN_TOKEN` and `CONVERT_ADMIN_TENANT_IDS` (comma-separated tenant UUIDs or `all`). `CONVERT_ADMIN_ACTOR` defaults to `admin`.
-- Set `CONVERT_ADMIN_TOKENS_JSON` to a nonempty JSON array of objects with `token`, `actor` and `allowedTenantIds` (a nonempty UUID array or the string `"all"`). Each entry may also set `actorKind` (`"person"`, the default, or `"agent"`) and `scopes`, a nonempty list of unique `config:read`, `config:write`, `experiments:promote` and `breakglass:force`. Without `scopes` a token keeps every scope. With `scopes` the list is enforced exactly. Config, debug and MCP reads need `config:read`. Live config applies need `config:write`, promotion needs `experiments:promote`, and `force: true` needs `breakglass:force`.
+- Set `CONVERT_ADMIN_TOKENS_JSON` to a nonempty JSON array of objects with `token`, `actor` and `allowedTenantIds` (a nonempty UUID array or the string `"all"`). Each entry may also set `actorKind` to `"person"` or `"agent"`. The default is `"person"`. Each entry may also set `scopes`, a nonempty list of unique values from `config:read`, `config:write`, `experiments:promote` and `breakglass:force`. A token without `scopes` keeps every scope. The API enforces a `scopes` list exactly. Config, debug and MCP reads need `config:read`. Live config applies need `config:write`. Promotion needs `experiments:promote`. A `force: true` request needs `breakglass:force`.
 
 ### Agent principals and human approval
 
-An `agent` principal can never use `force: true`. Its live writes (`convert_config_apply` with `dry_run: false`, `POST` or `PUT /v1/config/apply` without a dry run, and both promote-winner paths) also need a single-use human approval token. A person mints it with `mintHumanApprovalToken` from `@archwayai/convert-api`. The token is bound to one tenant and the exact change. For a config apply that is `expectedRevision`, `planHash` and `prune`. A legacy `PUT` is approved as its v1 plan with `prune: true`. For a promotion it is the experiment, the winner and the given precondition. The token lasts at most 900 seconds and is refused if `approvedBy` equals the agent's actor. Agents present it as `approval_token` in MCP arguments or as the `X-Archway-Approval-Token` header. Set `CONVERT_APPROVAL_SIGNING_KEY` (at least 16 bytes, or 32 in production) to verify tokens. Without it every agent write fails with 403 `human_approval_required`. Consumed token IDs are kept per process, so route a token's writes to one replica or keep warrant TTLs short.
+An `agent` principal can never use `force: true`. Every live write from an agent also needs a single-use approval token. Live writes are `convert_config_apply` with `dry_run: false`, `POST /v1/config/apply` and `PUT /v1/config/apply` without a dry run, and both promote-winner paths.
+
+A person mints the approval token with `mintHumanApprovalToken` from `@archwayai/convert-api`. The approval token binds one tenant and one exact change:
+
+- A config apply binds `expectedRevision`, `planHash` and `prune`.
+- A legacy `PUT /v1/config/apply` binds its v1 plan with `prune: true`.
+- A promotion binds the experiment, the winner and the given precondition.
+
+An approval token lasts at most 900 seconds. The API refuses it when `approvedBy` equals the agent's actor. Agents send it as `approval_token` in MCP arguments or as the `X-Archway-Approval-Token` header.
+
+Set `CONVERT_APPROVAL_SIGNING_KEY` to verify approval tokens. The key needs at least 16 bytes, and at least 32 bytes in production. Without the key the API refuses every agent write with `human_approval_required`, which the HTTP routes return as 403.
+
+Each process keeps its own set of consumed approval token IDs. Route the writes for one approval token to one replica, or keep approval token lifetimes short.
 
 ### Remote MCP origins
 
-`POST /v1/mcp` refuses any request whose `Origin` header is not listed in `CONVERT_MCP_ALLOWED_ORIGINS` (comma-separated exact `https:` origins, default none) with 403 `forbidden_origin`. It requires `Content-Type: application/json` (415 otherwise) and, when `Accept` is sent, a range that admits `application/json` (406 otherwise).
+Set `CONVERT_MCP_ALLOWED_ORIGINS` to a comma-separated list of exact `https:` origins. The default is an empty list. `POST /v1/mcp` refuses a request whose `Origin` header is not in the list with 403 `forbidden_origin`.
+
+`POST /v1/mcp` refuses a body without `Content-Type: application/json` with 415. When a request sends `Accept`, a range must admit `application/json`, or the API returns 406. A range with a media type parameter other than `charset=utf-8` does not admit `application/json`.
 
 For a single Commerce binding, set all four of `COMMERCE_ORG_ID` (the provisioned Convert tenant UUID), `COMMERCE_CLIENT_ID`, `COMMERCE_CLIENT_SECRET` (at least 16 bytes) and `COMMERCE_SHOP_DOMAIN` (hostname only). The client secret verifies Commerce renders and webhooks. Use a distinct secret per shop.
 

@@ -5,6 +5,7 @@ import {
   type Condition,
   type Ruleset,
 } from "@archwayai/convert-rules-engine";
+import { jsonShapeErrors } from "./json-shape.ts";
 
 export const SCHEMA_VERSION = "1.0.0" as const;
 
@@ -25,20 +26,23 @@ export const SECRET_SLOT_REF_RE =
  */
 const PUBLIC_HOSTNAME_RE =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const NON_PUBLIC_TLDS = new Set(["localhost", "local", "internal"]);
+const NON_PUBLIC_DNS_SUFFIXES = [
+  "localhost",
+  "local",
+  "internal",
+  "localdomain",
+  "home.arpa",
+] as const;
+const isNonPublicHostname = (hostname: string): boolean =>
+  NON_PUBLIC_DNS_SUFFIXES.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`));
 const SHOPIFY_SHOP_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
 
 const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 const BINDING_KEY_UNSAFE_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
 
-/** A `..` path segment, the only dot form that can climb out of its own namespace. */
 const DOT_SEGMENT_RE = /(?:^|\/)\.\.(?:\/|$)/;
 const ROUTE_UNSAFE_RE = /["'<>\\]|%2f/i;
 
-/**
- * An in-app route the storefront navigates to. Quotes and angle brackets would break out of a rendered attribute,
- * `%2f` and `\` smuggle a path separator past the leading-slash check, and `..` climbs above the entry route.
- */
 function isSafeRoutePath(route: string): boolean {
   if (BINDING_KEY_UNSAFE_RE.test(route) || ROUTE_UNSAFE_RE.test(route)) return false;
   let decoded: string;
@@ -559,7 +563,7 @@ export const HostBindingSchema = z
       .max(253)
       .regex(PUBLIC_HOSTNAME_RE, "shopDomain must be a lowercase public hostname")
       .refine(
-        (domain) => !NON_PUBLIC_TLDS.has(domain.slice(domain.lastIndexOf(".") + 1)),
+        (domain) => !isNonPublicHostname(domain),
         "shopDomain must be a lowercase public hostname",
       )
       .optional(),
@@ -926,20 +930,8 @@ export const SurveyIncentiveSchema = z.strictObject({
   autoApply: z.boolean().optional(),
 });
 
-/** Private DNS namespaces. `localhost` needs no suffix entry: it is a single label, which is never a public host. */
-const PRIVATE_HOST_SUFFIXES = [".local", ".internal", ".localdomain", ".home.arpa"] as const;
-
-/**
- * `PUBLIC_HOSTNAME_RE` already rejects every IP literal, so loopback, private, link-local, CGNAT, metadata and
- * reserved addresses need no enumeration: an IPv4 literal's last label starts with a digit and an IPv6 literal keeps
- * its brackets. It also rejects single-label hosts, which covers `localhost` and any intranet short name.
- */
 function isPublicPromoHost(hostname: string): boolean {
-  return (
-    PUBLIC_HOSTNAME_RE.test(hostname) &&
-    !NON_PUBLIC_TLDS.has(hostname.slice(hostname.lastIndexOf(".") + 1)) &&
-    !PRIVATE_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
-  );
+  return PUBLIC_HOSTNAME_RE.test(hostname) && !isNonPublicHostname(hostname);
 }
 
 const PromoHref = z
@@ -954,7 +946,6 @@ const PromoHref = z
       return false;
     }
     if (CONTROL_CHARS_RE.test(decodedAll) || /\\/.test(decodedAll)) return false;
-    // Reject `..` before and after percent-decoding, so `%2e%2e` cannot smuggle a dot segment past the check.
     if (DOT_SEGMENT_RE.test(v) || DOT_SEGMENT_RE.test(decodedAll.split(/[?#]/, 1)[0]!))
       return false;
     if (v.startsWith("/")) {
@@ -1243,11 +1234,6 @@ export const ExperimentSchema = z
     }
   });
 
-/**
- * A content reference the landing-page content bridge resolves: a slug path, optionally prefixed by one of the two
- * reference schemes in use. Every other scheme (`https:`, `file:`, `javascript:`, `data:`), backslash, whitespace,
- * control character and `..` segment is rejected, because no segment may start with a dot.
- */
 const CONTENT_REF_RE =
   /^(?:(?:cms|mdx):\/\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
 const ContentRef = z
@@ -1547,30 +1533,20 @@ export function hasJwtCredential(text: string): boolean {
   }
 }
 
-/**
- * A candidate payment card number: 13-19 digits with optional single space or dash separators. The boundaries keep a
- * digit run that belongs to something else out of the candidate set entirely, which is what makes zero false
- * positives reachable: a path segment (`gid://shopify/Order/820982911946154508`), an identifier
- * (`cfg_0000000000000000`), a UUID group (`11111111-1111-4111-8111-...`) and a decimal literal are all excluded by
- * the leading `[-\w/.]` and trailing `[-\w]` guards.
- */
 const PAN_CANDIDATE_RE = /(?<![-\w/.])\d(?:[ -]?\d){12,18}(?![-\w])/g;
 
-/**
- * Issuer prefixes and lengths of cards in circulation. Luhn alone is not enough: roughly one bare numeric id in ten
- * passes it, and Shopify product, variant and order ids are bare numeric strings that legitimately appear in config.
- */
-const PAN_ISSUER_PATTERNS: readonly RegExp[] = [
-  /^4\d{15}$/, // Visa, 16
-  /^4\d{18}$/, // Visa, 19
-  /^(?:5[1-5]|2[2-7])\d{14}$/, // Mastercard, 16
-  /^3[47]\d{13}$/, // American Express, 15
-  /^(?:6011|65\d{2}|64[4-9]\d)\d{12}$/, // Discover, 16
-  /^(?:6011|65\d{2}|64[4-9]\d)\d{15}$/, // Discover, 19
-  /^35\d{14}$/, // JCB, 16
-  /^3(?:0[0-5]|[68]\d)\d{11}$/, // Diners Club, 14
-  /^62\d{14,17}$/, // UnionPay, 16-19
-];
+const PAN_ISSUER_PATTERNS = {
+  visa16: /^4\d{15}$/,
+  visa19: /^4\d{18}$/,
+  mastercard16: /^(?:5[1-5]|2[2-7])\d{14}$/,
+  amex15: /^3[47]\d{13}$/,
+  discover16: /^(?:6011|65\d{2}|64[4-9]\d)\d{12}$/,
+  discover19: /^(?:6011|65\d{2}|64[4-9]\d)\d{15}$/,
+  jcb16: /^35\d{14}$/,
+  diners14: /^3(?:0[0-5]|[68]\d)\d{11}$/,
+  unionPay: /^62\d{14,17}$/,
+} as const satisfies Record<string, RegExp>;
+const PAN_ISSUERS: readonly RegExp[] = Object.values(PAN_ISSUER_PATTERNS);
 
 function passesLuhn(digits: string): boolean {
   let sum = 0;
@@ -1590,33 +1566,22 @@ function passesLuhn(digits: string): boolean {
 export function hasPaymentCardNumber(text: string): boolean {
   for (const match of text.matchAll(PAN_CANDIDATE_RE)) {
     const digits = match[0].replaceAll(/[ -]/g, "");
-    if (PAN_ISSUER_PATTERNS.some((pattern) => pattern.test(digits)) && passesLuhn(digits)) {
+    if (PAN_ISSUERS.some((pattern) => pattern.test(digits)) && passesLuhn(digits)) {
       return true;
     }
   }
   return false;
 }
 
-/**
- * International (+CC …) and formatted national numbers, the same shapes as the sink scanner in `packages/host` (which
- * stays stricter on egress and does not exempt code tokens). Bare digit runs are deliberately not matched, because
- * Shopify ids are long digit strings; a separator or a `+` is required.
- */
-const PHONE_VALUE_PATTERNS: readonly RegExp[] = [
+export const PHONE_VALUE_PATTERNS: readonly RegExp[] = [
   /(?<![\w+])\+\d[\d\s().-]{7,17}\d(?!\d)/g,
   /(?<![\d])\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}(?!\d)/g,
   /(?<![\d])\d{3}[\s.-]\d{3}[\s.-]\d{4}(?!\d)/g,
 ];
 
-/** The hyphen-joined alphanumeric run that ends exactly where a phone-shaped match begins. */
 const HYPHEN_JOINED_PREFIX = /[A-Za-z0-9-]*$/;
-/** A lone North American trunk prefix (`1-800-555-0199`) still reads as a phone number, not a code segment. */
 const TRUNK_PREFIX = /^1-$/;
 
-/**
- * Merchant codes such as `SKU-123-456-7890-BLK` or `ITEM-212-555-0199` embed phone-shaped digit groups. A match that
- * is hyphen-joined to another alphanumeric segment on either side belongs to that code token, not to free text.
- */
 function isInsideCodeToken(text: string, start: number, end: number): boolean {
   if (/^-[A-Za-z0-9]/.test(text.slice(end, end + 2))) return true;
   const prefix = HYPHEN_JOINED_PREFIX.exec(text.slice(0, start))![0];
@@ -2068,63 +2033,34 @@ export type ParseProfileResult =
   | { readonly ok: true; readonly value: ConvertProfile }
   | { readonly ok: false; readonly errors: readonly string[] };
 
-const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const MAX_PROFILE_JSON_DEPTH = 32;
-const MAX_PROFILE_JSON_NODES = 10_000;
-
-/**
- * Bounds an untrusted document before any recursive consumer sees it. Iterative, so hostile nesting cannot exhaust
- * the stack here, and short-circuiting on the first offending node keeps the cost of a hostile payload linear.
- */
-function jsonShapeIssues(value: unknown): string[] {
-  const stack: Array<{ node: unknown; path: string; depth: number }> = [
-    { node: value, path: "$", depth: 0 },
-  ];
-  let nodes = 0;
-  while (stack.length > 0) {
-    const { node, path, depth } = stack.pop()!;
-    if (++nodes > MAX_PROFILE_JSON_NODES) {
-      return [`$: JSON exceeds ${MAX_PROFILE_JSON_NODES} nodes`];
-    }
-    if (depth > MAX_PROFILE_JSON_DEPTH) {
-      return [`${path}: JSON nesting exceeds ${MAX_PROFILE_JSON_DEPTH} levels`];
-    }
-    if (Array.isArray(node)) {
-      for (let i = node.length - 1; i >= 0; i--) {
-        stack.push({ node: node[i], path: `${path}[${i}]`, depth: depth + 1 });
-      }
-    } else if (node !== null && typeof node === "object") {
-      for (const key of Object.keys(node)) {
-        if (FORBIDDEN_JSON_KEYS.has(key)) return [`${path}: forbidden key "${key}"`];
-        stack.push({
-          node: (node as Record<string, unknown>)[key],
-          path: `${path}.${key}`,
-          depth: depth + 1,
-        });
-      }
-    }
-  }
-  return [];
-}
-
 export function parseConvertProfile(input: unknown): ParseProfileResult {
   // Shape first: hostile nesting must never reach the recursive condition schema, where Zod would raise a RangeError.
-  const shapeIssues = jsonShapeIssues(input);
+  const shapeIssues = jsonShapeErrors(input);
   if (shapeIssues.length > 0) return { ok: false, errors: shapeIssues };
-  // Then the raw secret/PII scan, so unknown keys with secrets get explicit messages and nothing else is reported.
   const rawSecurityIssues = scanForSecretsOrPii(input);
   if (rawSecurityIssues.length > 0) {
     return { ok: false, errors: [...new Set(rawSecurityIssues)] };
   }
   const parsed = ConvertProfileSchema.safeParse(input);
-  if (!parsed.success) {
-    const zodIssues = parsed.error.issues.map((issue) => {
-      const path = issue.path.length > 0 ? issue.path.join(".") : "$";
-      return `${path}: ${issue.message}`;
-    });
-    return { ok: false, errors: [...new Set(zodIssues)] };
-  }
+  if (!parsed.success) return { ok: false, errors: [...new Set(issueMessages(parsed.error))] };
   return { ok: true, value: parsed.data };
+}
+
+function issueMessages(error: z.ZodError): string[] {
+  return error.issues.map((issue) => `${issue.path.join(".") || "$"}: ${issue.message}`);
+}
+
+export type ParseRulesetResult =
+  | { readonly ok: true; readonly value: ProfileRuleset }
+  | { readonly ok: false; readonly issues: readonly string[] };
+
+export function parseRuleset(input: unknown): ParseRulesetResult {
+  const shapeIssues = jsonShapeErrors(input, "$ruleset");
+  if (shapeIssues.length > 0) return { ok: false, issues: shapeIssues };
+  const parsed = RulesetSchema.safeParse(input);
+  return parsed.success
+    ? { ok: true, value: parsed.data }
+    : { ok: false, issues: issueMessages(parsed.error) };
 }
 
 export function generateConvertProfileJsonSchema(): Record<string, unknown> {

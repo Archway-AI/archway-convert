@@ -82,7 +82,6 @@ class McpClient {
 
   constructor(databaseUrl: string) {
     const cliPath = fileURLToPath(new URL("../../../packages/config/dist/cli.js", import.meta.url));
-    // DATABASE_URL travels in the environment, and direct-DB MCP needs an explicit tenant allowlist opt-in.
     this.child = spawn(
       process.execPath,
       [cliPath, "mcp", "--allow-all-tenants", "--actor", "mcp-test"],
@@ -367,7 +366,6 @@ describe("archway.convert.config.v1 across HTTP, CLI and MCP on PostgreSQL 18", 
 
     const docFile = join(tmp, "config.json");
     writeFileSync(docFile, JSON.stringify(sourceDoc));
-    // The CLI refuses `--database-url` on argv (it would leak into `ps` and shell history).
     const argvUrl = await cli(
       "config",
       "drift",

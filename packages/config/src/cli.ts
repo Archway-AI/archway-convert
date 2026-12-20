@@ -250,7 +250,6 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const expectedDigest = getStringFlag(flags, "expected-digest");
       const actor = getStringFlag(flags, "actor") ?? "cli";
-      // A live write is opt-in: without --confirm this is a dry run, whatever else is on the command line.
       const confirm = flags.get("confirm") === true;
       if (confirm && flags.get("dry-run") === true) {
         throw new Error("--confirm and --dry-run are mutually exclusive");
@@ -287,7 +286,6 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       return 2;
     }
     if (error instanceof ConfigValidationError) {
-      // Validation errors quote the offending profile, which can hold a connection string or a bearer token.
       io.stderr(
         `${JSON.stringify({ error: "validation_failed", errors: error.errors.map(sanitizeMessage) }, null, 2)}\n`,
       );

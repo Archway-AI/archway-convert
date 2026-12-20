@@ -315,7 +315,6 @@ export function adminSession(resolve: AdminSessionResolver): MiddlewareHandler<A
   };
 }
 
-/** Runs after `adminSession`: refuses a principal whose explicit scopes lack `scope`, with admin no-store headers. */
 export function requireAdminScope(scope: AdminScope): MiddlewareHandler<AdminEnv> {
   return async (c, next) => {
     if (!hasAdminScope(c.var.admin, scope)) {

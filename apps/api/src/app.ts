@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import type pg from "pg";
+import { MAX_CONFIG_BODY_BYTES } from "@archwayai/convert-config";
 import { adminSession, requireAdminScope, type AdminSessionResolver } from "./admin-auth.ts";
 import { createHumanApprovalVerifier } from "./approval.ts";
 import { createActiveTenantCache, withSnapshotCache } from "./cache.ts";
@@ -149,7 +150,7 @@ const READY_TIMEOUT_MS = 2_000;
 const READY_STATEMENT_TIMEOUT_MS = 1_000;
 /** A 250-line cart is well under this; anything larger is refused before it is buffered or verified. */
 export const MAX_SIGNED_BODY_BYTES = 256 * 1024;
-export const MAX_CONFIG_BODY_BYTES = 1024 * 1024;
+export { MAX_CONFIG_BODY_BYTES };
 export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 
 const NO_STORE_CACHE_CONTROL = "private, no-store";

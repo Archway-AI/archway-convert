@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli.ts";
-import { MAX_CONFIG_BODY_BYTES, requireDatabaseTls } from "../src/config-cli.ts";
+import { requireDatabaseTls } from "../src/config-cli.ts";
+import { MAX_CONFIG_BODY_BYTES } from "../src/json-shape.ts";
 import { makeSampleProfile } from "./support/fixtures.ts";
 
 const TENANT = "00000000-0000-4000-8000-000000000001";
