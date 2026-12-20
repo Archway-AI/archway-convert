@@ -321,17 +321,34 @@ Still required before a live Plus deployment:
      `NOLOGIN NOSUPERUSER BYPASSRLS` role without `TEMP` that can only read
      and delete `convert.post_purchase_funnel_state` and
      `convert.post_purchase_changeset_ledger`, and hands the purge to it.
-   - A role holding `SET` on a pre-provisioned `NOSUPERUSER BYPASSRLS`
-     `convert_retention_owner` hands the purge to it. Grant that with:
+   - A role holding `SET` on a pre-provisioned `convert_retention_owner`
+     hands the purge to it. Provision that role before `0016` runs, as a
+     dedicated role used for nothing else:
 
      ```sql
+     CREATE ROLE convert_retention_owner NOLOGIN NOSUPERUSER BYPASSRLS NOREPLICATION;
+     GRANT USAGE ON SCHEMA convert TO convert_retention_owner;
+     GRANT SELECT, DELETE ON convert.post_purchase_funnel_state,
+       convert.post_purchase_changeset_ledger TO convert_retention_owner;
      GRANT convert_retention_owner TO migration_role WITH SET TRUE;
      ```
+
+     It must be `NOLOGIN`, `NOSUPERUSER` and `BYPASSRLS`. Migration `0016`
+     refuses with `42501`, before it changes anything, a pre-provisioned
+     `convert_retention_owner` that can log in or is a superuser. It needs only
+     `USAGE` on schema `convert` and `SELECT` and `DELETE` on the two
+     post-purchase tables; `0016` grants those again and revokes `TEMP`. Never
+     grant it `UPDATE`, `INSERT` or any other table.
 
    - A `NOSUPERUSER` migration role with its own `BYPASSRLS` attribute and no
      `SET` on `convert_retention_owner` keeps ownership of the purge.
    - Any other role, including one granted `WITH SET FALSE`, is refused with
      `42501` before `0016` changes anything.
+
+   The purge deletes whole purchases only, each under the same per-purchase
+   lock the post-purchase API, the `orders/create` linker and
+   `customers/redact` take, and skips a purchase whose lock is held. It
+   refuses a cutoff less than 24 elapsed hours old.
 
    Only `convert_workflow_worker` may execute the purge; `PUBLIC` and
    `convert_app` may not. Migration `0016` grants it `EXECUTE` and `USAGE` on

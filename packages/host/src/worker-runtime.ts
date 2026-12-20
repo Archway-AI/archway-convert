@@ -178,7 +178,7 @@ export function createFairClaimSqlClient(
   } as SqlClient;
 }
 
-// Bounds for each retention sweep batch, so a sweep never waits long behind a live checkout's row lock.
+// Bounds for each retention sweep batch. A purchase whose lock is held is skipped, never waited on; these cap the rest.
 const RETENTION_SWEEP_LOCK_TIMEOUT = "5000ms";
 const RETENTION_SWEEP_STATEMENT_TIMEOUT = "15000ms";
 
@@ -190,7 +190,10 @@ const SweepIntervalSchema = z
 export interface PostPurchaseRetentionSweepOptions {
   /** 1 to 365. Default 30. The database refuses any cutoff under 24 hours old. */
   readonly retentionDays?: number | undefined;
-  /** Rows deleted per table per batch, 1 to 10000. Default 1000. */
+  /**
+   * Rows deleted per table per batch, 1 to 10000. Default 1000. A batch takes whole purchases only, so its first
+   * purchase is deleted even when it alone has more ledger rows than this.
+   */
   readonly batchLimit?: number | undefined;
   /** 1 to 50. Default 10. */
   readonly maxBatches?: number | undefined;
@@ -207,9 +210,10 @@ export interface PostPurchaseRetentionSweepResult {
 }
 
 /**
- * Deletes expired post-purchase funnel state and changeset ledger rows across every tenant through
- * `convert.purge_expired_post_purchase_rows`, one bounded transaction per batch, until a batch comes back short, another
- * replica holds the sweep, or `maxBatches` run. The pool's role needs `convert_workflow_worker`.
+ * Deletes expired post-purchase purchases, funnel state and changeset ledger rows together, across every tenant through
+ * `convert.purge_expired_post_purchase_rows`, one bounded transaction per batch, until no expired purchase is left
+ * behind, a batch frees nothing, another replica holds the sweep, or `maxBatches` run. The pool's role needs
+ * `convert_workflow_worker`.
  */
 export async function runPostPurchaseRetentionSweep(
   pool: pg.Pool,
@@ -225,14 +229,20 @@ export async function runPostPurchaseRetentionSweep(
   while (batches < maxBatches && !options.signal?.aborted) {
     const client = await pool.connect();
     let destroyClient = false;
-    let row: { deleted_funnel_rows: number; deleted_ledger_rows: number; skipped: boolean };
+    let row: {
+      deleted_funnel_rows: number;
+      deleted_ledger_rows: number;
+      skipped: boolean;
+      has_more: boolean;
+    };
     try {
       await client.query("begin");
       await client.query(`set local lock_timeout = '${RETENTION_SWEEP_LOCK_TIMEOUT}'`);
       await client.query(`set local statement_timeout = '${RETENTION_SWEEP_STATEMENT_TIMEOUT}'`);
       const res = await client.query<typeof row>(
-        `select deleted_funnel_rows, deleted_ledger_rows, skipped
-           from convert.purge_expired_post_purchase_rows(now() - make_interval(days => $1), $2)`,
+        // Elapsed hours, as the database's 24-hour floor counts them, never calendar days.
+        `select deleted_funnel_rows, deleted_ledger_rows, skipped, has_more
+           from convert.purge_expired_post_purchase_rows(now() - make_interval(hours => $1 * 24), $2)`,
         [retentionDays, batchLimit],
       );
       await client.query("commit");
@@ -252,7 +262,8 @@ export async function runPostPurchaseRetentionSweep(
       skipped = true;
       break;
     }
-    if (row.deleted_funnel_rows < batchLimit && row.deleted_ledger_rows < batchLimit) break;
+    // Stop once nothing expired is left behind, or a batch freed nothing (only busy purchases remain).
+    if (!row.has_more || row.deleted_funnel_rows + row.deleted_ledger_rows === 0) break;
   }
   return { deletedFunnelRows, deletedLedgerRows, batches, skipped };
 }

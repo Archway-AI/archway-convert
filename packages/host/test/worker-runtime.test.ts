@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { provisionTenant } from "@archwayai/convert-db";
 import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import pg from "pg";
@@ -6,7 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   createConvertWorker,
-  enqueuePurgeExpiredPostPurchaseState,
+  startPurgeExpiredPostPurchaseState,
   runPostPurchaseRetentionSweep,
   startBackfillSurveyOrderMetafields,
   startConvertWorker,
@@ -53,7 +53,7 @@ describe("Convert PostgreSQL worker", () => {
         startRollupExperimentLiftDaily(runner, { tenantId, rollupDate: "2026-01-01" }),
         startBackfillSurveyOrderMetafields(runner, { tenantId, runKey: "test", dryRun: true }),
         startExportSurveyResponses(runner, { tenantId, surveyKey: "test", exportId: "test" }),
-        enqueuePurgeExpiredPostPurchaseState(runner, { tenantId, runKey: "test", dryRun: true }),
+        startPurgeExpiredPostPurchaseState(runner, { tenantId, runKey: "test", dryRun: true }),
       ]);
       await vi.waitFor(
         async () => {
@@ -597,6 +597,115 @@ describe("post-purchase retention sweep", () => {
       expect(await remaining()).toEqual({ funnel: [expired], ledger: [expired] });
     } finally {
       await handle.stop();
+    }
+  });
+
+  it("sweeps and polls workflows as a real LOGIN NOSUPERUSER NOBYPASSRLS role", async () => {
+    await seed("31 days", false);
+    await seed("31 days", true);
+    const live = await seed("2 hours", false);
+    const user = {
+      name: `wk_${randomBytes(5).toString("hex")}`,
+      password: randomBytes(12).toString("hex"),
+    };
+    await db.pool.query(
+      `create role ${user.name} login nosuperuser nobypassrls password '${user.password}'`,
+    );
+    await db.pool.query(`grant convert_workflow_worker, convert_app to ${user.name}`);
+    const url = new URL(db.connectionString);
+    url.username = user.name;
+    url.password = user.password;
+    const loginPool = new pg.Pool({ connectionString: url.toString(), max: 6 });
+    const handle = createConvertWorker({
+      pool: loginPool,
+      pollMs: 100,
+      postPurchaseSweepIntervalMs: 1_000,
+      surveyExportSink: async () => ({ exportRef: "unused" }),
+    });
+    try {
+      const attrs = await loginPool.query(
+        "select rolsuper, rolbypassrls, rolcanlogin from pg_roles where rolname = current_user",
+      );
+      expect(attrs.rows).toEqual([{ rolsuper: false, rolbypassrls: false, rolcanlogin: true }]);
+      await handle.start();
+      await vi.waitFor(
+        async () => expect(await remaining()).toEqual({ funnel: [live], ledger: [live] }),
+        { timeout: 5_000 },
+      );
+      const runner = new PostgresWorkflowRunner({ sql: db.pool });
+      await seed("40 days", false);
+      const { runId } = await startPurgeExpiredPostPurchaseState(runner, {
+        tenantId,
+        runKey: `login-${user.name}`,
+        dryRun: true,
+      });
+      await vi.waitFor(
+        async () => expect(await runner.getRun(runId)).toMatchObject({ status: "completed" }),
+        { timeout: 5_000 },
+      );
+    } finally {
+      await handle.stop();
+      await loginPool.end();
+      await db.pool.query(`drop owned by ${user.name}`);
+      await db.pool.query(`drop role if exists ${user.name}`);
+    }
+  });
+
+  it("counts retentionDays in elapsed hours across a spring-forward change", async () => {
+    const recent = await seed("23 hours 30 minutes", false);
+    await seed("25 hours", false);
+    // A session zone whose spring-forward was two to three hours ago: one calendar day back is 23 elapsed hours,
+    // which the database's 24-hour floor refuses.
+    const change = new Date(Date.now() - 2 * 3_600_000);
+    const day = Math.floor(
+      (change.getTime() - Date.UTC(change.getUTCFullYear(), 0, 1)) / 86_400_000,
+    );
+    const zone = `XST0XDT,${day}/${change.getUTCHours()},${(day + 180) % 365}/${change.getUTCHours()}`;
+    const zoned = new pg.Pool({
+      connectionString: db.connectionString,
+      max: 2,
+      options: `-c role=convert_workflow_worker -c timezone=${zone}`,
+    });
+    try {
+      await expect(
+        zoned.query(
+          "select * from convert.purge_expired_post_purchase_rows(now() - make_interval(days => 1), 10)",
+        ),
+      ).rejects.toMatchObject({ code: "22023" });
+      expect(await runPostPurchaseRetentionSweep(zoned, { retentionDays: 1 })).toEqual({
+        deletedFunnelRows: 1,
+        deletedLedgerRows: 1,
+        batches: 1,
+        skipped: false,
+      });
+      expect(await remaining()).toEqual({ funnel: [recent], ledger: [recent] });
+    } finally {
+      await zoned.end();
+    }
+  });
+
+  it("skips a purchase another session holds, and stops once a batch frees nothing", async () => {
+    const busy = await seed("31 days", false);
+    await seed("31 days", false);
+    const holder = await db.pool.connect();
+    try {
+      await holder.query("begin");
+      await holder.query("select convert.lock_post_purchase_references($1, array[$2])", [
+        tenantId,
+        busy,
+      ]);
+      const started = Date.now();
+      expect(await runPostPurchaseRetentionSweep(workerPool, { batchLimit: 1 })).toEqual({
+        deletedFunnelRows: 1,
+        deletedLedgerRows: 1,
+        batches: 2,
+        skipped: false,
+      });
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(await remaining()).toEqual({ funnel: [busy], ledger: [busy] });
+    } finally {
+      await holder.query("rollback");
+      holder.release();
     }
   });
 

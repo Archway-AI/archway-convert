@@ -4,14 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { migrate, provisionTenant } from "../src/index.ts";
+import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from "vitest";
+import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
 import { createTestDb, type TestDb } from "./support/db.ts";
 
 const MIGRATIONS = fileURLToPath(new URL("../migrations/", import.meta.url));
 const PURGE = "convert.purge_expired_post_purchase_rows(timestamptz,integer)";
 const PURGE_SQL =
-  "select deleted_funnel_rows, deleted_ledger_rows, skipped from convert.purge_expired_post_purchase_rows($1::timestamptz, $2)";
+  "select deleted_funnel_rows, deleted_ledger_rows, skipped, has_more from convert.purge_expired_post_purchase_rows($1::timestamptz, $2)";
 const SWEEP_LOCK_KEY = 7_918_450_319;
 const NEW_INDEXES = [
   "idx_convert_pp_funnel_tenant_updated",
@@ -85,6 +85,65 @@ async function seedReference(
   }
 }
 
+/** One more ledger step for a purchase, signed `age` ago. */
+async function seedStep(
+  db: Queryable,
+  tenantId: string,
+  referenceId: string,
+  stepKey: string,
+  age: string,
+): Promise<void> {
+  await db.query(
+    `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key, signed_at)
+     values ($1, $2, 'funnel', $3, now() - $4::interval)`,
+    [tenantId, referenceId, stepKey, age],
+  );
+}
+
+/** Ledger rows per reference of a tenant, as "reference:step" pairs. */
+async function ledgerSteps(db: Queryable, tenantId: string): Promise<string[]> {
+  const res = await db.query<{ step: string }>(
+    `select reference_id || ':' || step_key as step from convert.post_purchase_changeset_ledger
+      where tenant_id = $1 order by reference_id, step_key`,
+    [tenantId],
+  );
+  return res.rows.map((r) => r.step);
+}
+
+/**
+ * Holds an open transaction that ran `work`, until the returned `release` commits it. Session 1 of a two-session test.
+ */
+async function holdTransaction(
+  run: (work: (client: pg.PoolClient) => Promise<void>) => Promise<void>,
+  work: (client: pg.PoolClient) => Promise<void>,
+): Promise<{ release: () => Promise<void> }> {
+  let entered!: () => void;
+  let failed!: (error: unknown) => void;
+  const inside = new Promise<void>((resolve, reject) => {
+    entered = resolve;
+    failed = reject;
+  });
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const done = run(async (client) => {
+    await work(client);
+    entered();
+    await gate;
+  }).catch((error: unknown) => {
+    failed(error);
+    throw error;
+  });
+  await inside;
+  return {
+    release: async () => {
+      open();
+      await done;
+    },
+  };
+}
+
 async function references(db: Queryable, tenantId: string) {
   const res = await db.query<{ funnel: string[] | null; ledger: string[] | null }>(
     `select (select array_agg(reference_id order by reference_id)
@@ -102,12 +161,17 @@ async function purgeAs(
   role: string,
   cutoff = "30 days",
   batchLimit = 1000,
-): Promise<{ deleted_funnel_rows: number; deleted_ledger_rows: number; skipped: boolean }> {
+): Promise<{
+  deleted_funnel_rows: number;
+  deleted_ledger_rows: number;
+  skipped: boolean;
+  has_more: boolean;
+}> {
   const client = await pool.connect();
   try {
     await client.query(`begin; set local role ${role}`);
     const res = await client.query(
-      `select deleted_funnel_rows, deleted_ledger_rows, skipped
+      `select deleted_funnel_rows, deleted_ledger_rows, skipped, has_more
          from convert.purge_expired_post_purchase_rows(now() - $1::interval, $2)`,
       [cutoff, batchLimit],
     );
@@ -126,6 +190,12 @@ describe("post-purchase retention purge (migration 0016)", () => {
 
   beforeAll(async () => {
     db = await createTestDb(6);
+  });
+
+  // The purge sweeps every tenant, so each test starts from empty post-purchase tables.
+  beforeEach(async () => {
+    await db.pool.query("delete from convert.post_purchase_changeset_ledger");
+    await db.pool.query("delete from convert.post_purchase_funnel_state");
   });
 
   afterAll(async () => {
@@ -310,7 +380,12 @@ describe("post-purchase retention purge (migration 0016)", () => {
       });
     }
     const result = await purgeAs(db.pool, "convert_workflow_worker");
-    expect(result).toEqual({ deleted_funnel_rows: 6, deleted_ledger_rows: 6, skipped: false });
+    expect(result).toEqual({
+      deleted_funnel_rows: 6,
+      deleted_ledger_rows: 6,
+      skipped: false,
+      has_more: false,
+    });
     for (const tenant of tenants) {
       expect(await references(db.pool, tenant)).toEqual({
         funnel: ["old-funnel-recent-ledger", "old-ledger-recent-funnel", "recent"],
@@ -321,6 +396,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
       deleted_funnel_rows: 0,
       deleted_ledger_rows: 0,
       skipped: false,
+      has_more: false,
     });
   });
 
@@ -336,6 +412,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
       deleted_funnel_rows: 2,
       deleted_ledger_rows: 2,
       skipped: false,
+      has_more: true,
     });
     expect(await references(db.pool, tenant)).toEqual({
       funnel: ["batch-31", "batch-32", "batch-33"],
@@ -344,6 +421,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
     expect(await purgeAs(db.pool, "convert_workflow_worker", "30 days", 10)).toMatchObject({
       deleted_funnel_rows: 3,
       deleted_ledger_rows: 3,
+      has_more: false,
     });
   });
 
@@ -358,6 +436,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
         deleted_funnel_rows: 0,
         deleted_ledger_rows: 0,
         skipped: true,
+        has_more: false,
       });
       expect(Date.now() - started).toBeLessThan(2_000);
       expect(await references(db.pool, tenant)).toEqual({
@@ -370,6 +449,311 @@ describe("post-purchase retention purge (migration 0016)", () => {
     }
     expect(await purgeAs(db.pool, "convert_workflow_worker")).toMatchObject({ skipped: false });
     expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
+  });
+
+  it("lets convert_workflow_worker execute exactly one SECURITY DEFINER function in schema convert", async () => {
+    const res = await db.pool.query<{ proname: string }>(
+      `select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'convert' and p.prosecdef
+          and has_function_privilege('convert_workflow_worker', p.oid, 'EXECUTE')
+        order by p.proname`,
+    );
+    expect(res.rows.map((r) => r.proname)).toEqual(["purge_expired_post_purchase_rows"]);
+  });
+
+  it("keeps a purchase whole: a ledger step signed after the cutoff keeps its expired steps and funnel row", async () => {
+    const tenant = await newTenant(db.pool);
+    await seedReference(db.pool, tenant, "mixed-no-funnel", { funnel: null, ledger: "40 days" });
+    await seedStep(db.pool, tenant, "mixed-no-funnel", "step_2", "2 hours");
+    await seedReference(db.pool, tenant, "mixed-old-funnel", {
+      funnel: "40 days",
+      ledger: "40 days",
+    });
+    await seedStep(db.pool, tenant, "mixed-old-funnel", "step_2", "2 hours");
+    expect(await purgeAs(db.pool, "convert_workflow_worker")).toEqual({
+      deleted_funnel_rows: 0,
+      deleted_ledger_rows: 0,
+      skipped: false,
+      has_more: false,
+    });
+    expect(await ledgerSteps(db.pool, tenant)).toEqual([
+      "mixed-no-funnel:step_1",
+      "mixed-no-funnel:step_2",
+      "mixed-old-funnel:step_1",
+      "mixed-old-funnel:step_2",
+    ]);
+    expect((await references(db.pool, tenant)).funnel).toEqual(["mixed-old-funnel"]);
+  });
+
+  it("never splits a purchase when its funnel row and ledger rows sort differently", async () => {
+    const tenant = await newTenant(db.pool);
+    // A has the oldest funnel row, B the oldest ledger row: a per-table batch of 1 took A's funnel and B's ledger.
+    await seedReference(db.pool, tenant, "a", { funnel: "50 days", ledger: "31 days" });
+    await seedReference(db.pool, tenant, "b", { funnel: "31 days", ledger: "45 days" });
+    expect(await purgeAs(db.pool, "convert_workflow_worker", "30 days", 1)).toEqual({
+      deleted_funnel_rows: 1,
+      deleted_ledger_rows: 1,
+      skipped: false,
+      has_more: true,
+    });
+    expect(await references(db.pool, tenant)).toEqual({ funnel: ["b"], ledger: ["b"] });
+    expect(await purgeAs(db.pool, "convert_workflow_worker", "30 days", 1)).toEqual({
+      deleted_funnel_rows: 1,
+      deleted_ledger_rows: 1,
+      skipped: false,
+      has_more: false,
+    });
+    expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
+  });
+
+  it("stops a batch before a purchase that would overflow it, and always admits the first purchase", async () => {
+    const tenant = await newTenant(db.pool);
+    for (const [ref, days] of [
+      ["a", 40],
+      ["b", 35],
+    ] as const) {
+      await seedReference(db.pool, tenant, ref, { funnel: `${days} days`, ledger: `${days} days` });
+      await seedStep(db.pool, tenant, ref, "step_2", `${days} days`);
+    }
+    expect(await purgeAs(db.pool, "convert_workflow_worker", "30 days", 3)).toEqual({
+      deleted_funnel_rows: 1,
+      deleted_ledger_rows: 2,
+      skipped: false,
+      has_more: true,
+    });
+    expect(await ledgerSteps(db.pool, tenant)).toEqual(["b:step_1", "b:step_2"]);
+    expect((await references(db.pool, tenant)).funnel).toEqual(["b"]);
+    // Two ledger rows exceed a batch of 1, yet the first purchase still goes whole, so the sweep never stalls.
+    expect(await purgeAs(db.pool, "convert_workflow_worker", "30 days", 1)).toEqual({
+      deleted_funnel_rows: 1,
+      deleted_ledger_rows: 2,
+      skipped: false,
+      has_more: false,
+    });
+    expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
+  });
+
+  it("reports has_more = false when a batch exactly empties the expired purchases", async () => {
+    const tenant = await newTenant(db.pool);
+    await seedReference(db.pool, tenant, "x", { funnel: "31 days", ledger: "31 days" });
+    await seedReference(db.pool, tenant, "y", { funnel: "32 days", ledger: "32 days" });
+    await seedReference(db.pool, tenant, "live", { funnel: "1 hour", ledger: "1 hour" });
+    expect(await purgeAs(db.pool, "convert_workflow_worker", "30 days", 2)).toEqual({
+      deleted_funnel_rows: 2,
+      deleted_ledger_rows: 2,
+      skipped: false,
+      has_more: false,
+    });
+  });
+
+  describe("two sessions", () => {
+    /** Session 1: an open tenant transaction as convert_app that ran `work`. */
+    const holdTenant = (tenant: string, work: (client: pg.PoolClient) => Promise<void>) =>
+      holdTransaction(
+        (fn) => withTenantTransaction(db.pool, tenant, fn, { lockTimeoutMs: 5_000 }),
+        work,
+      );
+
+    /** Runs the purge as Session 2 and requires it to finish without waiting on Session 1. */
+    async function purgePromptly() {
+      const started = Date.now();
+      const result = await purgeAs(db.pool, "convert_workflow_worker");
+      expect(Date.now() - started).toBeLessThan(2_000);
+      return result;
+    }
+
+    async function seedPair(tenant: string): Promise<void> {
+      await seedReference(db.pool, tenant, "busy", { funnel: "40 days", ledger: "40 days" });
+      await seedReference(db.pool, tenant, "free", { funnel: "40 days", ledger: "40 days" });
+    }
+
+    it("skips a purchase while orders/create links it, deletes the rest, and keeps it once linking refreshed it", async () => {
+      const tenant = await newTenant(db.pool);
+      await seedPair(tenant);
+      const session = await holdTenant(tenant, async (client) => {
+        await client.query(
+          "select convert.link_post_purchase_orders($1, array['busy'], array['9001'])",
+          [tenant],
+        );
+      });
+      try {
+        expect(await purgePromptly()).toEqual({
+          deleted_funnel_rows: 1,
+          deleted_ledger_rows: 1,
+          skipped: false,
+          has_more: true,
+        });
+        expect(await references(db.pool, tenant)).toEqual({ funnel: ["busy"], ledger: ["busy"] });
+      } finally {
+        await session.release();
+      }
+      // Linking refreshed the funnel row, so the purchase is live again and its old ledger row stays with it.
+      expect(await purgeAs(db.pool, "convert_workflow_worker")).toMatchObject({
+        deleted_funnel_rows: 0,
+        deleted_ledger_rows: 0,
+        has_more: false,
+      });
+      expect(await references(db.pool, tenant)).toEqual({ funnel: ["busy"], ledger: ["busy"] });
+    });
+
+    it("skips a purchase while customers/redact holds it, without a deadlock", async () => {
+      const tenant = await newTenant(db.pool);
+      await seedPair(tenant);
+      await db.pool.query(
+        `insert into convert.order_receipts
+           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token)
+         values ($1, '7001', '[]', 100, 'USD', now(), 'busy')`,
+        [tenant],
+      );
+      const session = await holdTenant(tenant, async (client) => {
+        await client.query("select convert.redact_customer_orders($1, array['7001'])", [tenant]);
+      });
+      try {
+        expect(await purgePromptly()).toEqual({
+          deleted_funnel_rows: 1,
+          deleted_ledger_rows: 1,
+          skipped: false,
+          has_more: true,
+        });
+      } finally {
+        await session.release();
+      }
+      // The redaction, not the purge, removed the busy purchase.
+      expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
+    });
+
+    it("never deletes the ledger of a purchase the API is advancing", async () => {
+      const tenant = await newTenant(db.pool);
+      await seedPair(tenant);
+      // The API's lockPurchase key, then the row lock, a refreshed funnel row and a new step.
+      const session = await holdTenant(tenant, async (client) => {
+        await client.query(
+          "select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2, 0))",
+          [tenant, "busy"],
+        );
+        await client.query(
+          `select 1 from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = 'busy' for update`,
+          [tenant],
+        );
+        await client.query(
+          `update convert.post_purchase_funnel_state set current_step_key = 'step_2', updated_at = now()
+            where tenant_id = $1 and reference_id = 'busy'`,
+          [tenant],
+        );
+        await client.query(
+          `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+           values ($1, 'busy', 'funnel', 'step_2')`,
+          [tenant],
+        );
+      });
+      try {
+        expect(await purgePromptly()).toMatchObject({
+          deleted_funnel_rows: 1,
+          deleted_ledger_rows: 1,
+        });
+      } finally {
+        await session.release();
+      }
+      expect(await purgeAs(db.pool, "convert_workflow_worker")).toMatchObject({
+        deleted_funnel_rows: 0,
+        deleted_ledger_rows: 0,
+      });
+      expect(await ledgerSteps(db.pool, tenant)).toEqual(["busy:step_1", "busy:step_2"]);
+      expect((await references(db.pool, tenant)).funnel).toEqual(["busy"]);
+    });
+
+    it("deletes a purchase once its lock is released", async () => {
+      const tenant = await newTenant(db.pool);
+      await seedPair(tenant);
+      const holder = await db.pool.connect();
+      try {
+        await holder.query("begin");
+        await holder.query("select convert.lock_post_purchase_references($1, array['busy'])", [
+          tenant,
+        ]);
+        expect(await purgePromptly()).toMatchObject({ deleted_funnel_rows: 1, has_more: true });
+        await holder.query("commit");
+      } finally {
+        holder.release();
+      }
+      expect(await purgeAs(db.pool, "convert_workflow_worker")).toEqual({
+        deleted_funnel_rows: 1,
+        deleted_ledger_rows: 1,
+        skipped: false,
+        has_more: false,
+      });
+      expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
+    });
+  });
+
+  describe("24-hour floor across daylight saving time", () => {
+    /**
+     * A POSIX zone, one hour ahead in summer, whose spring-forward change was two to three hours ago. In it, one
+     * calendar day before now is only 23 elapsed hours.
+     */
+    function springForwardJustNow(): string {
+      const change = new Date(Date.now() - 2 * 3_600_000);
+      const startOfYear = Date.UTC(change.getUTCFullYear(), 0, 1);
+      const day = Math.floor((change.getTime() - startOfYear) / 86_400_000);
+      return `XST0XDT,${day}/${change.getUTCHours()},${(day + 180) % 365}/${change.getUTCHours()}`;
+    }
+
+    async function inZone<T>(zone: string, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+      const client = await db.pool.connect();
+      try {
+        await client.query("begin");
+        await client.query(`set local time zone '${zone}'`);
+        await client.query("set local role convert_workflow_worker");
+        return await fn(client);
+      } finally {
+        await client.query("rollback");
+        client.release();
+      }
+    }
+
+    it("counts a calendar day across America/Chicago spring-forward as 23 elapsed hours, and 24 hours as 24", async () => {
+      const res = await inZone(
+        "America/Chicago",
+        async (client) =>
+          (
+            await client.query(
+              `select (extract(epoch from t - (t - make_interval(days => 1))) / 3600)::int as calendar_day,
+                    (extract(epoch from t - (t - make_interval(hours => 24))) / 3600)::int as elapsed_day,
+                    (extract(epoch from t - (t - make_interval(hours => 30 * 24))) / 3600)::int as elapsed_30
+               from (select timestamptz '2026-03-08 12:00:00' as t) s`,
+            )
+          ).rows[0],
+      );
+      expect(res).toEqual({ calendar_day: 23, elapsed_day: 24, elapsed_30: 720 });
+    });
+
+    it("refuses a one-calendar-day cutoff that spans a spring-forward change", async () => {
+      const zone = springForwardJustNow();
+      const span = await inZone(
+        zone,
+        async (client) =>
+          (
+            await client.query<{ hours: number }>(
+              "select (extract(epoch from now() - (now() - make_interval(days => 1))) / 3600)::int as hours",
+            )
+          ).rows[0]!.hours,
+      );
+      expect(span).toBe(23);
+      await expect(
+        inZone(zone, (client) =>
+          client.query(
+            "select * from convert.purge_expired_post_purchase_rows(now() - make_interval(days => 1), 10)",
+          ),
+        ),
+      ).rejects.toMatchObject({ code: "22023" });
+      await expect(
+        inZone(zone, (client) =>
+          client.query(
+            "select * from convert.purge_expired_post_purchase_rows(now() - make_interval(hours => 24), 10)",
+          ),
+        ),
+      ).resolves.toMatchObject({ rows: [{ skipped: false }] });
+    });
   });
 });
 
@@ -456,6 +840,7 @@ describe("migration 0016 role contract", () => {
       deleted_funnel_rows: 1,
       deleted_ledger_rows: 1,
       skipped: false,
+      has_more: false,
     });
     expect(await references(asAdmin, tenant)).toEqual({ funnel: ["recent"], ledger: ["recent"] });
   }
@@ -508,6 +893,7 @@ describe("migration 0016 role contract", () => {
       deleted_funnel_rows: 2,
       deleted_ledger_rows: 2,
       skipped: false,
+      has_more: false,
     });
     expect(await references(pool, tenant)).toEqual({ funnel: ["live"], ledger: ["live"] });
   });
@@ -538,7 +924,9 @@ describe("migration 0016 role contract", () => {
     await admin.query(`grant convert_retention_owner to ${user.name} with inherit true, set false`);
     await expect(migrate(asRole)).rejects.toMatchObject({
       code: "42501",
-      message: expect.stringContaining("hold SET on a BYPASSRLS convert_retention_owner"),
+      message: expect.stringContaining(
+        "hold SET on a NOLOGIN NOSUPERUSER BYPASSRLS convert_retention_owner",
+      ),
     });
     expect(await recorded0016(asAdmin)).toEqual({ recorded: 0, indexes: 0, purge: false });
 
@@ -550,5 +938,24 @@ describe("migration 0016 role contract", () => {
     );
     expect(schema.rows).toEqual([{ create: false }]);
     await exercisePurge(asAdmin);
+  });
+  it("refuses with 42501, before any change, a pre-provisioned convert_retention_owner that can log in", async () => {
+    const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
+    await migrate(asRole, migrationsBefore("0016"));
+    await admin.query(`alter role ${user.name} nobypassrls`);
+    await admin.query(`grant convert_retention_owner to ${user.name} with set true`);
+    // convert_retention_owner is cluster-wide, so the LOGIN window stays as short as the refused migration.
+    await admin.query("alter role convert_retention_owner login");
+    try {
+      await expect(migrate(asRole)).rejects.toMatchObject({
+        code: "42501",
+        message: expect.stringContaining("NOLOGIN NOSUPERUSER BYPASSRLS convert_retention_owner"),
+      });
+    } finally {
+      await admin.query("alter role convert_retention_owner nologin");
+    }
+    expect(await recorded0016(asAdmin)).toEqual({ recorded: 0, indexes: 0, purge: false });
+    expect((await migrate(asRole)).applied).toEqual(["0016_post_purchase_retention.sql"]);
+    expect(await owner(asAdmin)).toBe("convert_retention_owner");
   });
 });
