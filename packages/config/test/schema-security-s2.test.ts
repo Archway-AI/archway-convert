@@ -382,6 +382,49 @@ describe("M-4.2 secret and PII scanner covers payment cards and phone numbers", 
     }
   });
 
+  it("still flags phone numbers in prose, punctuation and tel: links", () => {
+    for (const phone of [
+      "212-555-0199",
+      " 212-555-0199 ",
+      "Call 212-555-0199",
+      "Call us at 212-555-0199.",
+      "(212-555-0199)",
+      "+1-212-555-0199",
+      "+1 (212) 555-0199",
+      "(212) 555-0199",
+      "212.555.0199",
+      "tel:+12125550199",
+      "Questions? 212-555-0199, or email us",
+    ]) {
+      expect(scanForSecretsOrPii(phone), phone).toEqual([expect.stringContaining("phone number")]);
+    }
+  });
+
+  it("never flags hyphenated merchant SKU or item codes as phone numbers", () => {
+    for (const code of [
+      "SKU-123-456-7890-BLK",
+      "PROD-555-123-4567-XL",
+      "ITEM-212-555-0199",
+      "212-555-0199-BLK",
+      "A1-212-555-0199",
+    ]) {
+      expect(scanForSecretsOrPii(code), code).toEqual([]);
+    }
+  });
+
+  it("accepts merchant SKUs with phone-shaped digit runs in cart_contains_sku", () => {
+    const profile = makeSampleProfile();
+    profile.rulesets[0]!.rules[0]!.conditions = [
+      {
+        type: "cart_contains_sku",
+        operator: "any",
+        skus: ["SKU-123-456-7890-BLK", "PROD-555-123-4567-XL"],
+      },
+    ];
+    expect(scanForSecretsOrPii(profile)).toEqual([]);
+    expect(parseConvertProfile(profile).ok).toBe(true);
+  });
+
   it("keeps card and phone findings out of a clean profile", () => {
     expect(scanForSecretsOrPii(makeSampleProfile())).toEqual([]);
   });

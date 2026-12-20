@@ -18,6 +18,14 @@ import {
   type TrustBadge,
 } from "../core/promo-kit.js";
 
+/**
+ * Off-site links (any scheme or protocol-relative) drop opener and referrer. Relative storefront paths keep the
+ * referrer so internal attribution survives.
+ */
+function externalLinkRel(href: string): "noopener noreferrer" | undefined {
+  return /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href.trim()) ? "noopener noreferrer" : undefined;
+}
+
 type BarProps = {
   config: SmartBarConfig;
   input: SmartBarInput;
@@ -42,7 +50,7 @@ function SmartBar({ config, input, onDismiss }: BarProps) {
         )}
       </div>
       {bar.ctaHref && (
-        <a href={bar.ctaHref} rel="noopener noreferrer">
+        <a href={bar.ctaHref} rel={externalLinkRel(bar.ctaHref)}>
           {bar.ctaLabel ?? bar.ctaHref}
         </a>
       )}
@@ -212,7 +220,7 @@ function OfferDialog(props: OverlayProps) {
         <h2 id={title}>{config.heading}</h2>
         {config.body && <p>{config.body}</p>}
         {config.ctaHref && (
-          <a href={config.ctaHref} rel="noopener noreferrer">
+          <a href={config.ctaHref} rel={externalLinkRel(config.ctaHref)}>
             {config.ctaLabel ?? config.ctaHref}
           </a>
         )}
@@ -325,7 +333,7 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
           {lead.consentText}
         </label>
         {lead.privacyPolicyHref && (
-          <a href={lead.privacyPolicyHref} rel="noopener noreferrer">
+          <a href={lead.privacyPolicyHref} rel={externalLinkRel(lead.privacyPolicyHref)}>
             Privacy policy
           </a>
         )}

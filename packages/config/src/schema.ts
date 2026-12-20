@@ -1598,17 +1598,38 @@ export function hasPaymentCardNumber(text: string): boolean {
 }
 
 /**
- * International (+CC …) and formatted national numbers, matching the sink scanner in `packages/host`. Bare digit runs
- * are deliberately not matched, because Shopify ids are long digit strings; a separator or a `+` is required.
+ * International (+CC …) and formatted national numbers, the same shapes as the sink scanner in `packages/host` (which
+ * stays stricter on egress and does not exempt code tokens). Bare digit runs are deliberately not matched, because
+ * Shopify ids are long digit strings; a separator or a `+` is required.
  */
 const PHONE_VALUE_PATTERNS: readonly RegExp[] = [
-  /(?<![\w+])\+\d[\d\s().-]{7,17}\d(?!\d)/,
-  /(?<![\d])\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}(?!\d)/,
-  /(?<![\d])\d{3}[\s.-]\d{3}[\s.-]\d{4}(?!\d)/,
+  /(?<![\w+])\+\d[\d\s().-]{7,17}\d(?!\d)/g,
+  /(?<![\d])\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}(?!\d)/g,
+  /(?<![\d])\d{3}[\s.-]\d{3}[\s.-]\d{4}(?!\d)/g,
 ];
 
+/** The hyphen-joined alphanumeric run that ends exactly where a phone-shaped match begins. */
+const HYPHEN_JOINED_PREFIX = /[A-Za-z0-9-]*$/;
+/** A lone North American trunk prefix (`1-800-555-0199`) still reads as a phone number, not a code segment. */
+const TRUNK_PREFIX = /^1-$/;
+
+/**
+ * Merchant codes such as `SKU-123-456-7890-BLK` or `ITEM-212-555-0199` embed phone-shaped digit groups. A match that
+ * is hyphen-joined to another alphanumeric segment on either side belongs to that code token, not to free text.
+ */
+function isInsideCodeToken(text: string, start: number, end: number): boolean {
+  if (/^-[A-Za-z0-9]/.test(text.slice(end, end + 2))) return true;
+  const prefix = HYPHEN_JOINED_PREFIX.exec(text.slice(0, start))![0];
+  return prefix.endsWith("-") && /[A-Za-z0-9]/.test(prefix) && !TRUNK_PREFIX.test(prefix);
+}
+
 export function hasPhoneNumberPii(text: string): boolean {
-  return PHONE_VALUE_PATTERNS.some((pattern) => pattern.test(text));
+  return PHONE_VALUE_PATTERNS.some((pattern) => {
+    for (const match of text.matchAll(pattern)) {
+      if (!isInsideCodeToken(text, match.index, match.index + match[0].length)) return true;
+    }
+    return false;
+  });
 }
 
 export function scanForSecretsOrPii(value: unknown, path = "$", depth = 0): string[] {

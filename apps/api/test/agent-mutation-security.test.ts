@@ -607,6 +607,35 @@ describe("M-1: /v1/mcp Streamable HTTP transport rules", () => {
       expect(ok.status, JSON.stringify(headers)).toBe(200);
     }
   });
+
+  it("honours Accept quality weights and media-range specificity", async () => {
+    for (const accept of [
+      "application/json;q=0",
+      "application/json; q=0.000",
+      "application/json;q=0, */*;q=1",
+      "application/json;q=0, application/*;q=1",
+      "application/*;q=0, */*;q=1",
+      "*/*;q=0",
+      "text/html, */*;q=0",
+      "application/json;q=abc",
+      "application/json;q=1.5",
+    ]) {
+      const refused = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
+      expect(refused.status, accept).toBe(406);
+      expect(await refused.json()).toEqual({ error: "not_acceptable" });
+    }
+    for (const accept of [
+      "application/json;q=0.5",
+      "application/json;q=1, text/html;q=0",
+      "text/html;q=0.9, application/*;q=0.1",
+      "Application/JSON; charset=utf-8; q=0.8",
+      "*/*;q=0, application/json",
+      "application/json;q=abc, */*",
+    ]) {
+      const ok = await request("POST", "/v1/mcp", list, ADMIN_TOKEN, { accept });
+      expect(ok.status, accept).toBe(200);
+    }
+  });
 });
 
 describe("M-3 / M-4: MCP output framing and scanning", () => {

@@ -85,3 +85,46 @@ it("M-5.2 renders every promo link with rel=noopener noreferrer", () => {
   expect(anchors).toHaveLength(3);
   for (const anchor of anchors) expect(anchor).toContain('rel="noopener noreferrer"');
 });
+
+it("M-5.2 keeps relative storefront links free of noreferrer so internal attribution survives", () => {
+  const context = { pathname: "/" };
+  const html = renderToString(
+    <>
+      <AnnouncementBar
+        config={{
+          key: "shipping",
+          enabled: true,
+          messages: ["Free delivery"],
+          ctaHref: "/collections/sale",
+          ctaLabel: "Shop now",
+        }}
+        input={{ context }}
+      />
+      <PromoOverlay
+        open
+        config={{
+          key: "offers",
+          enabled: true,
+          triggers: [{ type: "exit_intent" }],
+          heading: "Signup",
+          ctaHref: "/collections/offers",
+          ctaLabel: "See offers",
+          leadCapture: {
+            channels: ["email"],
+            consentRequired: true,
+            consentText: "Accept offers",
+            privacyPolicyHref: "/privacy",
+          },
+        }}
+        input={{ context, nowMs: 0, exitIntent: true }}
+        onDismiss={() => {}}
+      />
+    </>,
+  );
+  const anchors = html.match(/<a\b[^>]*>/g) ?? [];
+  expect(anchors).toHaveLength(3);
+  for (const anchor of anchors) {
+    expect(anchor).not.toContain("noreferrer");
+    expect(anchor).not.toContain("rel=");
+  }
+});

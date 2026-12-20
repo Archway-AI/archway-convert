@@ -531,7 +531,41 @@ const rpcError = (id: JsonRpcId, code: number, message: string, data?: unknown) 
 });
 
 const mediaType = (value: string) => value.split(";", 1)[0]!.trim().toLowerCase();
-const ACCEPTS_JSON = new Set(["application/json", "application/*", "*/*"]);
+/** Media ranges that cover `application/json`, ranked by RFC 9110 §12.5.1 specificity (most specific wins). */
+const JSON_RANGE_SPECIFICITY = new Map([
+  ["application/json", 3],
+  ["application/*", 2],
+  ["*/*", 1],
+]);
+/** RFC 9110 §12.4.2 qvalue: 0 to 1 with at most three decimals. */
+const QVALUE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
+
+/**
+ * The quality the client assigns to `application/json`: the most specific matching range decides, `q` defaults to 1,
+ * and an entry with a malformed `q` is ignored. Zero means JSON is not acceptable.
+ */
+function jsonQuality(accept: string): number {
+  let specificity = 0;
+  let quality = 0;
+  for (const entry of accept.split(",")) {
+    const [range, ...params] = entry.split(";");
+    const rank = JSON_RANGE_SPECIFICITY.get(range!.trim().toLowerCase());
+    if (rank === undefined || rank < specificity) continue;
+    let q = 1;
+    let valid = true;
+    for (const param of params) {
+      const eq = param.indexOf("=");
+      if (eq === -1 || param.slice(0, eq).trim().toLowerCase() !== "q") continue;
+      const value = param.slice(eq + 1).trim();
+      valid = QVALUE.test(value);
+      q = Number(value);
+    }
+    if (!valid) continue;
+    quality = rank > specificity ? q : Math.max(quality, q);
+    specificity = rank;
+  }
+  return quality;
+}
 
 /** Streamable HTTP transport rules: exact-origin allowlist (DNS rebinding), JSON bodies, JSON-acceptable replies. */
 function transportRefusal(
@@ -551,7 +585,7 @@ function transportRefusal(
     return { status: 415, error: "unsupported_media_type" };
   }
   const accept = headers.accept?.trim();
-  if (accept && !accept.split(",").some((range) => ACCEPTS_JSON.has(mediaType(range)))) {
+  if (accept && jsonQuality(accept) === 0) {
     return { status: 406, error: "not_acceptable" };
   }
   return null;
