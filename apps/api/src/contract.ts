@@ -15,6 +15,8 @@ import { z } from "zod";
 export const CHECKOUT_BLOCKS_CONTRACT = "CHECKOUTBLOCKS1" as const;
 export const MAX_RENDER_BUDGET_MS = 800;
 export const MAX_UPSELL_OFFERS = 3;
+/** Most code points in an offer title; mirrors the checkout extension's `MAX_OFFER_TITLE`. */
+export const MAX_OFFER_TITLE = 2_048;
 
 /** A UUID in any case, canonicalized to lower case so one tenant never has two spellings. */
 export const TenantIdSchema = z
@@ -216,7 +218,11 @@ export const UpsellOfferSchema = z
   .object({
     variantId: z.string().min(1),
     productId: z.string().min(1).optional(),
-    title: z.string().optional(),
+    title: z
+      .string()
+      .max(MAX_OFFER_TITLE * 2)
+      .refine((value) => [...value].length <= MAX_OFFER_TITLE, "title too long")
+      .optional(),
     priceCents: z.number().int().min(0).optional(),
     currencyCode: z.string().optional(),
     badge: z.string().optional(),

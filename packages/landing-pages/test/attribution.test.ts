@@ -90,7 +90,7 @@ it("preserves other cart data and replaces stale landing attribution and repeate
     { key: "_archway_lp_slug", value: "gift-guide" },
     { key: "_archway_exp_id", value: "exp_a" },
     { key: "_archway_exp_variant", value: "control" },
-    { key: "checkout_experiments", value: '{"exp_a":"control","exp_b":"blue"}' },
+    { key: "checkout_experiments", value: '{"exp_b":"blue","exp_a":"control"}' },
   ]);
   expect(mergeCheckoutAttributionAttributes(updated, attribution)).toEqual(updated);
 });
@@ -189,10 +189,35 @@ it("fills remaining capacity with earlier assignments in their original order", 
   );
   const experiments = experimentsOf(merged);
   expect(Object.keys(experiments)).toEqual([
-    ...Array.from({ length: 25 }, (_, i) => "c" + i),
     ...Array.from({ length: 7 }, (_, i) => "old" + i),
+    ...Array.from({ length: 25 }, (_, i) => "c" + i),
   ]);
   expect(experiments["c0"]).toBe("v");
+});
+
+it("serializes earlier assignments before the current one", () => {
+  const merged = mergeCheckoutAttributionAttributes(
+    [{ key: "checkout_experiments", value: '{"exp_b":"control"}' }],
+    { ...buildCheckoutAttribution(page), checkout_experiments: { exp_a: "b" } },
+  );
+  expect(merged.find(({ key }) => key === "checkout_experiments")!.value).toBe(
+    '{"exp_b":"control","exp_a":"b"}',
+  );
+});
+
+it("keeps the oldest assignments across 33 sequential single-experiment merges", () => {
+  let attributes: { key: string; value: string }[] = [];
+  for (let i = 0; i <= 32; i++) {
+    attributes = mergeCheckoutAttributionAttributes(attributes, {
+      ...buildCheckoutAttribution(page),
+      checkout_experiments: { ["e" + i]: "v" },
+    });
+    expect(Object.keys(experimentsOf(attributes)).length).toBeLessThanOrEqual(32);
+  }
+  expect(Object.keys(experimentsOf(attributes))).toEqual([
+    ...Array.from({ length: 31 }, (_, i) => "e" + i),
+    "e32",
+  ]);
 });
 
 it.each([

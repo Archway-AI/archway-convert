@@ -96,17 +96,19 @@ export function mergeCheckoutAttributionAttributes(
     }
   }
   attributes.push(...attribution.attributes.filter(({ key }) => key !== "checkout_experiments"));
-  // Current assignments first, then earlier ones oldest first, never more than the cap in total, so
-  // the serialized map always parses back and a later merge keeps every entry.
+  // Current assignments claim capacity first; earlier ones fill what is left, oldest first. Earlier
+  // entries serialize before current ones so the map stays in chronological order, and the total
+  // never exceeds the cap, so the serialized map always parses back on the next merge.
+  const currentKept = Object.entries(attribution.checkout_experiments)
+    .filter((entry): entry is [string, string] => validEntry(entry[0], entry[1]))
+    .slice(0, MAX_CHECKOUT_EXPERIMENTS);
+  const overridden = new Set(currentKept.map(([key]) => key));
+  const existingKept = Object.entries(existing)
+    .filter(([key, variant]) => !overridden.has(key) && validEntry(key, variant))
+    .slice(0, MAX_CHECKOUT_EXPERIMENTS - currentKept.length);
   const experiments: Record<string, string> = Object.create(null);
-  let size = 0;
-  const add = (key: string, variant: unknown) => {
-    if (size >= MAX_CHECKOUT_EXPERIMENTS || key in experiments || !validEntry(key, variant)) return;
-    experiments[key] = variant;
-    size++;
-  };
-  for (const [key, variant] of Object.entries(attribution.checkout_experiments)) add(key, variant);
-  for (const [key, variant] of Object.entries(existing)) add(key, variant);
+  for (const [key, variant] of [...existingKept, ...currentKept]) experiments[key] = variant;
+  const size = existingKept.length + currentKept.length;
   if (size) attributes.push({ key: "checkout_experiments", value: JSON.stringify(experiments) });
   return attributes;
 }

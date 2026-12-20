@@ -3,8 +3,10 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { assignExperimentBucket, computeExposureHash } from "@archwayai/convert-rules-engine";
+import { parseCheckoutBlock } from "../../../extensions/shopify-checkout-ui/src/controller.ts";
 import {
   CheckoutBlocksResponseSchema,
+  UpsellOfferSchema,
   type CheckoutBlock,
   type CheckoutBlocksResponse,
 } from "../src/contract.ts";
@@ -767,6 +769,52 @@ describe("offer selection and experiment lifecycle", () => {
     expect(upsell!.offers.map((o) => [o.variantId, o.customAttributes])).toEqual([
       [V(5), [{ key: "_source", value: "pool" }]],
     ]);
+  });
+
+  it("bounds offer titles at 2,048 code points and cuts a longer catalog title so the extension keeps the block", async () => {
+    const atLimit = "\u{1F4DA}".repeat(2_048);
+    const overLimit = `${atLimit}x`;
+    expect(
+      UpsellOfferSchema.safeParse({ variantId: V(5), title: atLimit, customAttributes: [] })
+        .success,
+    ).toBe(true);
+    expect(
+      UpsellOfferSchema.safeParse({ variantId: V(5), title: overLimit, customAttributes: [] })
+        .success,
+    ).toBe(false);
+
+    await insertBlock(h, tenantId, {
+      key: "blk_long_title",
+      surface: "checkout",
+      slot: "long_title",
+      blockType: "upsell_offer",
+      heading: "More stories",
+      ctaLabel: "Add",
+      maxItems: 1,
+      variantIds: [V(5)],
+      customAttributes: [],
+    });
+    const resolve = h.hostPort.resolveCatalogVariants.bind(h.hostPort);
+    h.hostPort.resolveCatalogVariants = async (input) =>
+      (await resolve(input)).map((variant) => ({ ...variant, title: overLimit }));
+    let res: CheckoutBlocksResponse;
+    try {
+      res = await readRender(
+        await h.signedPost(
+          "/v1/checkout-blocks/render",
+          renderBody(tenantId, "long_title", "cart-long-title", [personalizedLine(1)]),
+        ),
+      );
+    } finally {
+      h.hostPort.resolveCatalogVariants = resolve;
+    }
+    const [upsell] = ofType(res.blocks, "upsell_offer");
+    expect(upsell!.offers[0]!.title).toBe(atLimit);
+    const parsed = parseCheckoutBlock(upsell);
+    expect(parsed).toMatchObject({
+      type: "upsell_offer",
+      offers: [{ variantId: V(5), title: atLimit }],
+    });
   });
 
   it("fails closed for country_code rules, including negated groups, when a post-checkout render omits countryCode", async () => {

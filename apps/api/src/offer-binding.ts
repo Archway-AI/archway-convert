@@ -231,11 +231,19 @@ export type BindingDropReason =
   | "too_many_attributes"
   | "unsafe_attribute_key_or_value";
 
-/** Why `resolveOfferBinding` returned `null` for this candidate. Call it only after a `null`. */
+/**
+ * Why `resolveOfferBinding` returned `null` for these same arguments. Call it only after a `null`. The attribute cap
+ * is judged on the merged list, inherited cart values included, exactly as `resolveOfferBinding` judged it.
+ */
 export function bindingDropReason(
+  lines: readonly CartLine[],
   candidate: RankedCandidate,
   defaults?: BindingSource,
+  ruleset?: Ruleset,
+  triggerLineId?: string,
 ): BindingDropReason {
+  const merged = bindOffer(lines, candidate, defaults, ruleset, triggerLineId);
+  if (merged && merged.customAttributes.length > MAX_LINE_ATTRIBUTES) return "too_many_attributes";
   const keys = new Set(
     [...(defaults?.customAttributes ?? []), ...(candidate.customAttributes ?? [])].map(
       (attr) => attr.key,
