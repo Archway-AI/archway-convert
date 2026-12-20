@@ -1275,7 +1275,14 @@ fn invalid_operator(c: &Condition) -> Option<&str> {
         | Condition::LineAttribute { test, .. }
         | Condition::UtmParam { test, .. } => (
             &test.operator,
-            &["exists", "not_exists", "equals", "not_equals", "contains", "in"],
+            &[
+                "exists",
+                "not_exists",
+                "equals",
+                "not_equals",
+                "contains",
+                "in",
+            ],
         ),
         Condition::DiscountCode { operator, .. } => {
             (operator, &["in", "not_in", "exists", "not_exists"])

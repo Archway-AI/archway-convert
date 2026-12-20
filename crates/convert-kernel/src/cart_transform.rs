@@ -220,7 +220,10 @@ fn attributes(lines: &[Line], taken: &[u32]) -> Vec<Value> {
                 || a.key.starts_with('_')
                 || a.key.len() > 255
                 || a.value.len() > 255
-                || a.key.chars().chain(a.value.chars()).any(crate::unsafe_text_char)
+                || a.key
+                    .chars()
+                    .chain(a.value.chars())
+                    .any(crate::unsafe_text_char)
             {
                 continue;
             }
@@ -675,13 +678,16 @@ mod tests {
     #[test]
     fn partial_merges_prorate_an_externally_discounted_line_total() {
         let decrease = |lines: Value, rules: Value| {
-            run(lines, rules).unwrap()["operations"][0]["linesMerge"]["price"]
-                ["percentageDecrease"]["value"]
+            run(lines, rules).unwrap()["operations"][0]["linesMerge"]["price"]["percentageDecrease"]
+                ["value"]
                 .clone()
         };
         let fixed = |cents: u64| json!({"fixedBundlePriceCents": cents});
         // 2 of 4 units of a line discounted from 40.00 to 20.00 cost 10.00, so 5.00 is 50% off.
-        assert_eq!(decrease(discounted(4, 1000, 2000), bundle(2, fixed(500))), "50");
+        assert_eq!(
+            decrease(discounted(4, 1000, 2000), bundle(2, fixed(500))),
+            "50"
+        );
         // 2 of 3 units of a 10.00 line cost 6.67 (half up), so 6.00 is 67/667 off.
         assert_eq!(
             decrease(discounted(3, 333, 1000), bundle(2, fixed(600))),
@@ -744,8 +750,17 @@ mod tests {
     #[test]
     fn merged_attributes_drop_format_controls_and_stop_at_32() {
         let unsafe_chars = [
-            '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}',
-            '\u{feff}', '\u{ad}', '\u{e0041}', '\u{7}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{e0041}',
+            '\u{7}',
         ];
         let mut attributes: Vec<Value> = unsafe_chars
             .iter()
