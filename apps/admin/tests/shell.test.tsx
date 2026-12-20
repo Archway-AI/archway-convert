@@ -1,0 +1,291 @@
+// @vitest-environment happy-dom
+import { act, useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup as render } from "react-dom/server";
+
+vi.mock("next/navigation", () => ({ usePathname: () => "/promos" }));
+
+import Shell, { AppWorkspace, ConvertShell } from "../src/app/shell";
+import {
+  EmbeddedContext,
+  WorkspaceLink,
+  htmlAttributeStore,
+  readQueryEmbedded,
+  subscribeLocation,
+} from "../src/app/workspace";
+
+const routeCount = (html: string) =>
+  html.match(/<nav aria-label="Primary"[^>]*>(.*?)<\/nav>/)![1]!.match(/<a /g)!.length;
+
+const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
+
+/** A minimal browser window: an EventTarget with a mutable location and a real-ish history. */
+function fakeWindow(search = "") {
+  const target = new EventTarget();
+  const location = { search };
+  const navigate = (url?: string | URL | null) => {
+    if (url != null) location.search = new URL(String(url), "http://127.0.0.1").search;
+  };
+  const history = {
+    pushState: vi.fn((_state: unknown, _unused: string, url?: string | URL | null) =>
+      navigate(url),
+    ),
+    replaceState: vi.fn((_state: unknown, _unused: string, url?: string | URL | null) =>
+      navigate(url),
+    ),
+  };
+  const win = Object.assign(target, { location, history });
+  vi.stubGlobal("window", win);
+  return { win, location, history };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+it("renders the standalone shell with header-only utilities", () => {
+  const html = render(
+    <ConvertShell
+      reportingConfigured={false}
+      workspaceConfigured={false}
+      consoleUrl="https://console.archwayai.com"
+    >
+      <p>page</p>
+    </ConvertShell>,
+  );
+  expect(Shell).toBe(ConvertShell);
+  expect(html).toContain("<aside");
+  expect(routeCount(html)).toBe(7);
+  expect(html).toContain('aria-label="Switch to dark mode"');
+  expect(html).toContain('aria-label="Collapse sidebar"');
+  expect(html).toContain('aria-expanded="true"');
+  expect(html).toContain("Sample workspace");
+  expect(html).toMatch(
+    /<header[^>]*>.*href="https:\/\/console\.archwayai\.com" rel="noopener noreferrer">Archway Console/,
+  );
+  const main = html.slice(html.indexOf("<main"));
+  expect(main).not.toContain("<button");
+  expect(main).not.toContain("Archway Console");
+});
+
+it("omits the console link unless a validated URL is provided", () => {
+  const html = render(
+    <ConvertShell reportingConfigured workspaceConfigured>
+      <p>page</p>
+    </ConvertShell>,
+  );
+  expect(html).not.toContain("Archway Console");
+  expect(html).toContain("Live workspace");
+});
+
+it("renders the env-embedded workspace without a sidebar and with clean links", () => {
+  const html = render(
+    <ConvertShell reportingConfigured={false} workspaceConfigured={false} envEmbedded>
+      <WorkspaceLink href="/rulesets">Inspect offers</WorkspaceLink>
+    </ConvertShell>,
+  );
+  expect(html).not.toContain("<aside");
+  expect(html).toContain('data-embedded="true"');
+  expect(html).toContain('<main id="main-content"');
+  expect(routeCount(html)).toBe(7);
+  expect(html).toContain('<a aria-current="page" href="/promos">');
+  expect(html).toContain('href="/rulesets">Inspect offers</a>');
+  expect(html).not.toContain("embedded=1");
+  const main = html.slice(html.indexOf("<main"));
+  expect(main).not.toContain("<button");
+});
+
+it("server-renders ?embedded=1 with no sidebar and query-preserving links", () => {
+  const html = render(
+    <ConvertShell reportingConfigured={false} workspaceConfigured={false} initialQueryEmbedded>
+      <WorkspaceLink href="/rulesets">Inspect offers</WorkspaceLink>
+      <WorkspaceLink href="/surveys#top">Survey</WorkspaceLink>
+    </ConvertShell>,
+  );
+  expect(html).not.toContain("<aside");
+  expect(html).toContain('data-embedded="true"');
+  expect(html).toContain('<a aria-current="page" href="/promos?embedded=1">');
+  expect(html).toContain('href="/config?embedded=1"');
+  expect(html).toContain('href="/rulesets?embedded=1">Inspect offers</a>');
+  expect(html).toContain('href="/surveys?embedded=1#top">Survey</a>');
+});
+
+describe("standalone <-> embedded toggles", () => {
+  it("keeps the page mounted with its draft state across history-driven toggles", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    window.history.replaceState({}, "", "/promos");
+    let mounts = 0;
+    function Draft() {
+      const [value, setValue] = useState("");
+      useEffect(() => {
+        mounts += 1;
+      }, []);
+      return <input aria-label="Draft" value={value} onChange={(e) => setValue(e.target.value)} />;
+    }
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      act(() =>
+        root.render(
+          <ConvertShell reportingConfigured={false} workspaceConfigured={false}>
+            <Draft />
+          </ConvertShell>,
+        ),
+      );
+      const draft = () => container.querySelector<HTMLInputElement>('input[aria-label="Draft"]')!;
+      const firstInput = draft();
+      act(() => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+        setter.call(firstInput, "edited draft");
+        firstInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(container.querySelectorAll("aside")).toHaveLength(1);
+
+      const go = async (url: string) => {
+        await act(async () => {
+          window.history.pushState({}, "", url);
+          await flush();
+        });
+      };
+      for (const [url, embedded] of [
+        ["/promos?embedded=1", true],
+        ["/promos", false],
+        ["/promos?embedded=1", true],
+      ] as const) {
+        await go(url);
+        expect(container.querySelectorAll("aside")).toHaveLength(embedded ? 0 : 1);
+        expect(container.querySelectorAll('[data-embedded="true"]')).toHaveLength(embedded ? 1 : 0);
+        expect(container.querySelectorAll("main#main-content")).toHaveLength(1);
+        expect(draft()).toBe(firstInput);
+        expect(draft().value).toBe("edited draft");
+        expect(mounts).toBe(1);
+      }
+      expect(container.querySelector("main button, main form")).toBeNull();
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      window.history.replaceState({}, "", "/");
+    }
+  });
+});
+
+describe("WorkspaceLink", () => {
+  it("renders plain hrefs outside an embedded workspace", () => {
+    expect(render(<WorkspaceLink href="/blocks?x=1">Blocks</WorkspaceLink>)).toBe(
+      '<a href="/blocks?x=1">Blocks</a>',
+    );
+  });
+
+  it("preserves the query only when embedding came from the URL", () => {
+    const link = (queryEmbedded: boolean) =>
+      render(
+        <EmbeddedContext.Provider value={{ embedded: true, queryEmbedded }}>
+          <WorkspaceLink href="/rulesets" className="x">
+            Rulesets
+          </WorkspaceLink>
+        </EmbeddedContext.Provider>,
+      );
+    expect(link(true)).toBe('<a class="x" href="/rulesets?embedded=1">Rulesets</a>');
+    expect(link(false)).toBe('<a class="x" href="/rulesets">Rulesets</a>');
+  });
+
+  it("drives the embedded primary nav", () => {
+    const html = render(
+      <EmbeddedContext.Provider value={{ embedded: true, queryEmbedded: true }}>
+        <AppWorkspace pathname="/" live={false}>
+          <p>page</p>
+        </AppWorkspace>
+      </EmbeddedContext.Provider>,
+    );
+    expect(html).toContain('<a aria-current="page" href="/?embedded=1">');
+    expect(html).toContain('href="/config?embedded=1"');
+  });
+});
+
+describe("query embedding store", () => {
+  it("reads ?embedded= from the current location", () => {
+    const { location } = fakeWindow("?embedded=1");
+    expect(readQueryEmbedded()).toBe(true);
+    location.search = "?embedded=0";
+    expect(readQueryEmbedded()).toBe(false);
+  });
+
+  it("notifies on pushState, replaceState and popstate, then restores history", async () => {
+    const { win, location, history } = fakeWindow("?embedded=1");
+    const originalPush = history.pushState;
+    const originalReplace = history.replaceState;
+    const seen: boolean[] = [];
+    const listener = () => seen.push(readQueryEmbedded());
+
+    const unsubscribe = subscribeLocation(listener);
+    expect(win.history.pushState).not.toBe(originalPush);
+
+    win.history.pushState({}, "", "/");
+    expect(originalPush).toHaveBeenCalledOnce();
+    expect(seen).toEqual([]); // deferred out of Next's insertion effects
+    await flush();
+    expect(seen).toEqual([false]);
+
+    win.history.replaceState({}, "", "/rulesets?embedded=1");
+    await flush();
+    expect(seen).toEqual([false, true]);
+
+    location.search = "";
+    win.dispatchEvent(new Event("popstate"));
+    await flush();
+    expect(seen).toEqual([false, true, false]);
+
+    unsubscribe();
+    expect(win.history.pushState).toBe(originalPush);
+    expect(win.history.replaceState).toBe(originalReplace);
+    win.dispatchEvent(new Event("popstate"));
+    await flush();
+    expect(seen).toHaveLength(3);
+  });
+
+  it("keeps the history patch until the last subscriber leaves", async () => {
+    const { win, history } = fakeWindow();
+    const originalPush = history.pushState;
+    const a = vi.fn();
+    const b = vi.fn();
+    const offA = subscribeLocation(a);
+    const offB = subscribeLocation(b);
+    offA();
+    expect(win.history.pushState).not.toBe(originalPush);
+    win.history.pushState({}, "", "/?embedded=1");
+    await flush();
+    expect(a).not.toHaveBeenCalled();
+    expect(b).toHaveBeenCalledOnce();
+    offB();
+    expect(win.history.pushState).toBe(originalPush);
+  });
+
+  it("leaves a later wrapper in place on cleanup", () => {
+    const { win } = fakeWindow();
+    const off = subscribeLocation(() => {});
+    const later = vi.fn();
+    win.history.pushState = later;
+    off();
+    expect(win.history.pushState).toBe(later);
+  });
+});
+
+describe("htmlAttributeStore", () => {
+  it("shares one storage listener across subscribers", () => {
+    const { win } = fakeWindow();
+    const add = vi.spyOn(win, "addEventListener");
+    const remove = vi.spyOn(win, "removeEventListener");
+    const store = htmlAttributeStore("data-test", "test-key");
+    const offA = store.subscribe(() => {});
+    const offB = store.subscribe(() => {});
+    expect(add.mock.calls.filter(([type]) => type === "storage")).toHaveLength(1);
+    offA();
+    expect(remove).not.toHaveBeenCalled();
+    offB();
+    expect(remove.mock.calls.filter(([type]) => type === "storage")).toHaveLength(1);
+    const handler = add.mock.calls[0]![1];
+    expect(remove.mock.calls[0]![1]).toBe(handler);
+  });
+});
