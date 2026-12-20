@@ -31,6 +31,7 @@ export {
   HostBindingSchema,
   LandingPageSchema,
   LineAttributeSchema,
+  MAX_LINE_ATTRIBUTES,
   parseConvertProfile,
   parseRuleset,
   PHONE_VALUE_PATTERNS,

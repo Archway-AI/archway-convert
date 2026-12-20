@@ -504,7 +504,15 @@ export function promoLeadsRoutes(deps: PromoLeadsDeps) {
         result = { ok: false, reason: "network_error" };
       }
       if (!result.ok) return c.json({ error: "lead_sink_failed" }, 502, NO_STORE);
-      return c.json({ accepted: true, promoKey: lead.promoKey }, 202, NO_STORE);
+      const incentive =
+        placement?.success && placement.data.kind === "promo_overlay"
+          ? placement.data.incentive
+          : undefined;
+      return c.json(
+        { accepted: true, promoKey: lead.promoKey, ...(incentive ? { incentive } : {}) },
+        202,
+        NO_STORE,
+      );
     },
   );
   return app;

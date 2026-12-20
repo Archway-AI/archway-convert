@@ -171,7 +171,7 @@ export function projectPromoPlacement(
       ...(countdown ? { countdown } : {}),
     };
   } else {
-    const { kind: _kind, experimentKey: _ek, leadCapture, ...rest } = placement;
+    const { kind: _kind, experimentKey: _ek, leadCapture, incentive, ...rest } = placement;
     let publicLeadCapture: StorefrontPromoOverlayLeadCapture | undefined;
     if (leadCapture) {
       const { campaignsWebhookSlotRef: _secretRef, ...safeLead } = leadCapture;
@@ -181,7 +181,12 @@ export function projectPromoPlacement(
       kind: "promo_overlay",
       config: {
         ...rest,
-        ...(publicLeadCapture ? { leadCapture: publicLeadCapture } : {}),
+        // A lead-gated reward is revealed only by `POST /v1/promos/leads` after a relayed submission.
+        ...(publicLeadCapture
+          ? { leadCapture: publicLeadCapture }
+          : incentive
+            ? { incentive }
+            : {}),
         ...(expDecision.experiment ? { experiment: expDecision.experiment } : {}),
       },
     };

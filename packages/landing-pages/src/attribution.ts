@@ -86,29 +86,28 @@ export function mergeCheckoutAttributionAttributes(
   existingAttributes: readonly LineAttribute[],
   attribution: CheckoutAttribution,
 ): LineAttribute[] {
-  const experiments: Record<string, string> = Object.create(null);
+  const existing: Record<string, string> = Object.create(null);
   const attributes: LineAttribute[] = [];
   for (const attribute of existingAttributes) {
     if (attribute.key === "checkout_experiments") {
-      Object.assign(experiments, parseExperiments(attribute.value));
+      Object.assign(existing, parseExperiments(attribute.value));
     } else if (!/^_archway_(lp|exp|utm)_/.test(attribute.key)) {
       attributes.push(attribute);
     }
   }
   attributes.push(...attribution.attributes.filter(({ key }) => key !== "checkout_experiments"));
-  const current = Object.entries(attribution.checkout_experiments).filter(([key, variant]) =>
-    validEntry(key, variant),
-  );
-  for (const [key, variant] of current) experiments[key] = variant;
-  // Keep every current assignment and as many earlier ones, oldest first, as fit under the cap.
-  const keep = new Set(current.map(([key]) => key));
-  for (const key of Object.keys(experiments)) {
-    if (keep.size >= MAX_CHECKOUT_EXPERIMENTS) break;
-    keep.add(key);
-  }
-  for (const key of Object.keys(experiments)) if (!keep.has(key)) delete experiments[key];
-  if (Object.keys(experiments).length)
-    attributes.push({ key: "checkout_experiments", value: JSON.stringify(experiments) });
+  // Current assignments first, then earlier ones oldest first, never more than the cap in total, so
+  // the serialized map always parses back and a later merge keeps every entry.
+  const experiments: Record<string, string> = Object.create(null);
+  let size = 0;
+  const add = (key: string, variant: unknown) => {
+    if (size >= MAX_CHECKOUT_EXPERIMENTS || key in experiments || !validEntry(key, variant)) return;
+    experiments[key] = variant;
+    size++;
+  };
+  for (const [key, variant] of Object.entries(attribution.checkout_experiments)) add(key, variant);
+  for (const [key, variant] of Object.entries(existing)) add(key, variant);
+  if (size) attributes.push({ key: "checkout_experiments", value: JSON.stringify(experiments) });
   return attributes;
 }
 

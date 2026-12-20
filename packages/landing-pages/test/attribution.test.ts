@@ -90,7 +90,7 @@ it("preserves other cart data and replaces stale landing attribution and repeate
     { key: "_archway_lp_slug", value: "gift-guide" },
     { key: "_archway_exp_id", value: "exp_a" },
     { key: "_archway_exp_variant", value: "control" },
-    { key: "checkout_experiments", value: '{"exp_b":"blue","exp_a":"control"}' },
+    { key: "checkout_experiments", value: '{"exp_a":"control","exp_b":"blue"}' },
   ]);
   expect(mergeCheckoutAttributionAttributes(updated, attribution)).toEqual(updated);
 });
@@ -151,6 +151,48 @@ it("caps merged experiments at 32, keeping the current assignment", () => {
   expect(Object.keys(experiments)).toHaveLength(32);
   expect(experiments).toMatchObject({ exp_a: "control", e0: "v", e30: "v" });
   expect(experiments).not.toHaveProperty("e31");
+});
+
+const experimentsOf = (attributes: readonly { key: string; value: string }[]) =>
+  JSON.parse(attributes.find(({ key }) => key === "checkout_experiments")!.value) as Record<
+    string,
+    string
+  >;
+const withExperiments = (count: number, prefix = "c") => ({
+  ...buildCheckoutAttribution(page),
+  checkout_experiments: Object.fromEntries(
+    Array.from({ length: count }, (_, i) => [prefix + i, "v"]),
+  ),
+});
+
+it.each([32, 33])(
+  "caps %i current assignments at 32 and keeps all of them across a second merge",
+  (count) => {
+    const prior = Object.fromEntries(Array.from({ length: 5 }, (_, i) => ["old" + i, "v"]));
+    const first = mergeCheckoutAttributionAttributes(
+      [{ key: "checkout_experiments", value: JSON.stringify(prior) }],
+      withExperiments(count),
+    );
+    const kept = experimentsOf(first);
+    expect(Object.keys(kept)).toEqual(Array.from({ length: 32 }, (_, i) => "c" + i));
+    const second = mergeCheckoutAttributionAttributes(first, withExperiments(0));
+    expect(experimentsOf(second)).toEqual(kept);
+    expect(mergeCheckoutAttributionAttributes(second, withExperiments(0))).toEqual(second);
+  },
+);
+
+it("fills remaining capacity with earlier assignments in their original order", () => {
+  const prior = Object.fromEntries(Array.from({ length: 10 }, (_, i) => ["old" + i, "v"]));
+  const merged = mergeCheckoutAttributionAttributes(
+    [{ key: "checkout_experiments", value: JSON.stringify({ ...prior, c0: "stale" }) }],
+    withExperiments(25),
+  );
+  const experiments = experimentsOf(merged);
+  expect(Object.keys(experiments)).toEqual([
+    ...Array.from({ length: 25 }, (_, i) => "c" + i),
+    ...Array.from({ length: 7 }, (_, i) => "old" + i),
+  ]);
+  expect(experiments["c0"]).toBe("v");
 });
 
 it.each([

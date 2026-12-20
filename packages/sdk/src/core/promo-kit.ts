@@ -130,7 +130,12 @@ export interface LeadCaptureInput extends Contact {
   consentGranted?: boolean | undefined;
   experiment?: Experiment | undefined;
   endpointUrl?: string | undefined;
-  /** Resolve with `{ incentive }` to reveal a server-issued reward after delivery. */
+  /**
+   * Resolve with `{ incentive }` to reveal a server-issued reward after delivery. Convert's
+   * `POST /v1/promos/leads` answers 202 with `{ accepted: true, promoKey, incentive? }`, where
+   * `incentive` is `{ couponCode, label?, autoApply? }` and appears only when the overlay configures
+   * one. `POST /v1/promos` never sends that incentive for an overlay with `leadCapture`.
+   */
   onLeadCaptured?:
     ((payload: LeadCapturedPayload) => void | LeadReward | Promise<void | LeadReward>) | undefined;
   timeoutMs?: number | undefined;

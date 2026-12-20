@@ -225,6 +225,32 @@ describe("expectedOrigin and crossOrigin", () => {
     expect(crossOrigin(at({ origin: "https://admin.example.com" }))).toBe(false);
   });
 
+  it("serves the production preview dry-run only when CONVERT_ADMIN_ORIGIN matches the browser Origin", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", undefined);
+    vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
+    vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
+    const preview = "http://127.0.0.1:3197";
+    const browser = () =>
+      new Request(`${preview}/api/config/plan`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: preview,
+          "sec-fetch-site": "same-origin",
+        },
+        body: JSON.stringify(sample),
+      });
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", undefined);
+    const refused = await plan(browser());
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toEqual({ error: "Cross-origin request rejected." });
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", preview);
+    const accepted = await plan(browser());
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ valid: true, hasChanges: false });
+  });
+
   it("rejects a malformed X-Forwarded-Host or X-Forwarded-Proto outside production", () => {
     for (const headers of [
       { "x-forwarded-host": "admin.example.com, evil.example" },

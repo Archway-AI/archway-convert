@@ -3,6 +3,7 @@ import {
   CopyOverrideSchema,
   FlowBindingsSchema,
   EvaluationMetadataSchema,
+  MAX_LINE_ATTRIBUTES,
   ProductSignalFields,
 } from "@archwayai/convert-config";
 import { parseDecimalMoneyToMinorUnits as parseMoney } from "@archwayai/convert-config";
@@ -223,7 +224,7 @@ export const UpsellOfferSchema = z
     discountPercent: z.number().min(0).max(100).optional(),
     upgradeFromVariantId: z.string().optional(),
     priceDeltaCents: z.number().int().optional(),
-    customAttributes: z.array(LineAttributeSchema),
+    customAttributes: z.array(LineAttributeSchema).max(MAX_LINE_ATTRIBUTES),
     attributeBinding: AttributeBindingSchema.optional(),
     configuratorFlowKey: AttributeBindingSchema.shape.configuratorFlowKey,
   })

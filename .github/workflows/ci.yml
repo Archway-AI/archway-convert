@@ -108,7 +108,7 @@ jobs:
               exit 1
             fi
           done
-          clean=(env -i PATH="$PATH" HOME="$HOME" NEXT_TELEMETRY_DISABLED=1)
+          clean=(env -i PATH="$PATH" HOME="$HOME" NEXT_TELEMETRY_DISABLED=1 CONVERT_ADMIN_ORIGIN="$origin")
           "${clean[@]}" node node_modules/next/dist/bin/next start -H 127.0.0.1 -p "$port" >"$output/server.log" 2>&1 &
           server=$!
           children=("$server")

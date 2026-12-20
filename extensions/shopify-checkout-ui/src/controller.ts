@@ -31,6 +31,9 @@ export type CheckoutView = { kind: "empty" } | { kind: "blocks"; blocks: readonl
 
 const UNSAFE_TEXT_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
 
+/** Length in Unicode code points, so an astral emoji counts once as it does in the producer schemas. */
+const codePoints = (value: string) => [...value].length;
+
 function parseIncentive(raw: unknown): SurveyIncentive | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const record = raw as Record<string, unknown>;
@@ -40,7 +43,7 @@ function parseIncentive(raw: unknown): SurveyIncentive | undefined {
   const { couponCode, label, autoApply } = record;
   if (
     typeof couponCode !== "string" ||
-    couponCode.length > 64 ||
+    codePoints(couponCode) > 64 ||
     couponCode.trim().length === 0 ||
     UNSAFE_TEXT_RE.test(couponCode)
   ) {
@@ -49,7 +52,7 @@ function parseIncentive(raw: unknown): SurveyIncentive | undefined {
   if (
     label !== undefined &&
     (typeof label !== "string" ||
-      label.length > 160 ||
+      codePoints(label) > 160 ||
       label.trim().length === 0 ||
       UNSAFE_TEXT_RE.test(label))
   ) {
@@ -71,7 +74,14 @@ const CURRENCY_RE = /^[A-Z]{3}$/;
 const MAX_BLOCKS = 16;
 const MAX_OFFERS = 10;
 const MAX_OPTIONS = 32;
-const MAX_ATTRIBUTES = 16;
+// Bounds mirror `packages/config` and `apps/api/src/contract.ts` so no valid server block is dropped.
+const MAX_ATTRIBUTES = 64;
+const MAX_ATTRIBUTE_KEY = 128;
+const MAX_ATTRIBUTE_VALUE = 512;
+const MAX_COPY = 200;
+const MAX_ID = 256;
+// Host catalog titles join a product title and its variant option values, each up to 255 characters.
+const MAX_OFFER_TITLE = 2048;
 const BANNER_TONES: ReadonlySet<string> = new Set(["info", "success", "warning", "neutral"]);
 const QUESTION_TYPES: ReadonlySet<string> = new Set([
   "single_choice",
@@ -84,11 +94,12 @@ const QUESTION_TYPES: ReadonlySet<string> = new Set([
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** A non-blank, bounded string free of control, format and line-separator characters. */
+/** A non-blank string of at most `max` code points, free of control, format and line-separator characters. */
 function text(value: unknown, max: number): value is string {
   return (
     typeof value === "string" &&
-    value.length <= max &&
+    value.length <= max * 2 &&
+    codePoints(value) <= max &&
     value.trim().length > 0 &&
     !CONTROL_RE.test(value)
   );
@@ -113,9 +124,12 @@ function parseList<T>(raw: unknown, max: number, item: (value: unknown) => T | u
 }
 
 function parseAttribute(raw: unknown): Attribute | undefined {
-  if (!isObject(raw) || !text(raw["key"], 64) || typeof raw["value"] !== "string") return undefined;
+  if (!isObject(raw) || !text(raw["key"], MAX_ATTRIBUTE_KEY) || typeof raw["value"] !== "string")
+    return undefined;
   const value = raw["value"];
-  if (value.length > 256 || CONTROL_RE.test(value)) return undefined;
+  if (value.length > MAX_ATTRIBUTE_VALUE * 2 || codePoints(value) > MAX_ATTRIBUTE_VALUE)
+    return undefined;
+  if (CONTROL_RE.test(value)) return undefined;
   return { key: raw["key"], value };
 }
 
@@ -125,16 +139,16 @@ function parseOption(raw: unknown): SurveyOption | undefined {
 }
 
 function parseOffer(raw: unknown): UpsellOffer | undefined {
-  if (!isObject(raw) || !text(raw["variantId"], 256)) return undefined;
+  if (!isObject(raw) || !text(raw["variantId"], MAX_ID)) return undefined;
   const { productId, title, priceCents, currencyCode, badge, discountPercent } = raw;
   const { upgradeFromVariantId, priceDeltaCents } = raw;
   const customAttributes = parseList(raw["customAttributes"] ?? [], MAX_ATTRIBUTES, parseAttribute);
   if (
     !customAttributes ||
-    !optionalText(productId, 256) ||
-    !optionalText(title, 160) ||
-    !optionalText(badge, 64) ||
-    !optionalText(upgradeFromVariantId, 256) ||
+    !optionalText(productId, MAX_ID) ||
+    !optionalText(title, MAX_OFFER_TITLE) ||
+    !optionalText(badge, MAX_COPY) ||
+    !optionalText(upgradeFromVariantId, MAX_ID) ||
     (priceCents !== undefined && !nonNegInt(priceCents)) ||
     (priceDeltaCents !== undefined && !safeInt(priceDeltaCents)) ||
     (currencyCode !== undefined &&
@@ -184,7 +198,7 @@ export function parseCheckoutBlock(raw: unknown): CheckoutBlock | undefined {
     case "upsell_offer": {
       const { heading, ctaLabel } = raw;
       const offers = parseList(raw["offers"], MAX_OFFERS, parseOffer);
-      if (!text(heading, 160) || !text(ctaLabel, 64) || !offers) return undefined;
+      if (!text(heading, MAX_COPY) || !text(ctaLabel, MAX_COPY) || !offers) return undefined;
       return { type: "upsell_offer", blockKey: key, heading, ctaLabel, offers };
     }
     case "survey_card": {

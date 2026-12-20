@@ -83,6 +83,12 @@ Set `CONVERT_MCP_ALLOWED_ORIGINS` to a comma-separated list of exact `https:` or
 
 `POST /v1/mcp` refuses a body without `Content-Type: application/json` with 415. When a request sends `Accept`, a range must admit `application/json`, or the API returns 406. A range with a media type parameter other than `charset=utf-8` does not admit `application/json`.
 
+### Admin console origin and framing
+
+Set `CONVERT_ADMIN_ORIGIN` to the exact `http:` or `https:` origin that browsers use to reach the admin console, such as `https://admin.example.com`. Production requires it. Without it, the admin refuses every browser `POST` that sends an `Origin` header, including `/api/config/plan` and `/api/config/apply`, with 403. The admin never derives the origin from `X-Forwarded-Host` in production. Outside production it falls back to the request host.
+
+Set `CONVERT_ADMIN_FRAME_ANCESTORS` to a comma-separated or space-separated list of `https:` origins that may embed the admin in a frame. Loopback `http:` origins also work outside production. The admin drops invalid entries. In embedded mode the admin also allows the `CONVERT_CONSOLE_URL` origin. When the list is empty, the admin allows no framing.
+
 For a single Commerce binding, set all four of `COMMERCE_ORG_ID` (the provisioned Convert tenant UUID), `COMMERCE_CLIENT_ID`, `COMMERCE_CLIENT_SECRET` (at least 16 bytes) and `COMMERCE_SHOP_DOMAIN` (hostname only). The client secret verifies Commerce renders and webhooks. Use a distinct secret per shop.
 
 Standalone processes have no outbound host grant or survey destination. For live host operations, inject an authorized `hostPort` into the boot functions. For exports, inject a `surveyExportSink` into `bootConvertWorker` that returns an opaque reference. Keep live backfills and exports off queues consumed by unconfigured workers, which will fail those jobs.

@@ -464,6 +464,71 @@ describe("server block validation", () => {
     ).toEqual(upsell);
   });
 
+  describe("accepts every producer-valid block at its maximum length", () => {
+    // Astral emoji are two UTF-16 code units but one code point, as the producer schemas count them.
+    const astral = (length: number) => "🛍".repeat(length);
+    const mixed = (length: number) => "é😀".repeat(length / 2);
+    const attributes = (count: number, keyLength = 128, valueLength = 512) =>
+      Array.from({ length: count }, (_, i) => ({
+        key: String(i).padStart(3, "0") + "k".repeat(keyLength - 3),
+        value: astral(valueLength),
+      }));
+    const maxUpsell = {
+      ...upsell,
+      heading: astral(200),
+      ctaLabel: mixed(200),
+      offers: [
+        {
+          variantId: "gid://shopify/ProductVariant/1",
+          productId: "gid://shopify/Product/1",
+          title: "T".repeat(255) + " - " + Array(3).fill("V".repeat(255)).join(" / "),
+          priceCents: 1200,
+          currencyCode: "USD",
+          badge: astral(200),
+          customAttributes: attributes(64),
+        },
+      ],
+    };
+    const maxBanner = {
+      ...callout,
+      title: astral(100),
+      body: mixed(280),
+    };
+    const maxSurvey = {
+      ...survey,
+      prompt: astral(200),
+      questionType: "multi_response",
+      maxSelections: 20,
+      options: Array.from({ length: 20 }, (_, i) => ({ key: "o" + i, label: astral(80) })),
+      otherLabel: astral(60),
+    };
+
+    it.each([
+      ["upsell", maxUpsell],
+      ["banner", maxBanner],
+      ["survey", maxSurvey],
+    ])("keeps a maximal %s block", (_label, block) => {
+      expect(parseCheckoutBlock(block)).toEqual(block);
+    });
+
+    const offer = maxUpsell.offers[0]!;
+    it.each([
+      ["a 201 code point heading", { ...maxUpsell, heading: astral(201) }],
+      ["a 201 code point CTA", { ...maxUpsell, ctaLabel: astral(201) }],
+      ["65 attributes", { ...maxUpsell, offers: [{ ...offer, customAttributes: attributes(65) }] }],
+      [
+        "a 129 code point attribute key",
+        { ...maxUpsell, offers: [{ ...offer, customAttributes: attributes(1, 129) }] },
+      ],
+      [
+        "a 513 code point attribute value",
+        { ...maxUpsell, offers: [{ ...offer, customAttributes: attributes(1, 128, 513) }] },
+      ],
+    ])("drops an upsell with %s", (_label, block) => {
+      expect(parseCheckoutBlock(block)).toBeUndefined();
+    });
+  });
+
   it("renders nothing when blocks is not an array and caps the block count", async () => {
     expect((await mountCheckout(setup({} as never))).view).toEqual({ kind: "empty" });
     const many = Array.from({ length: 20 }, (_, i) => ({ ...callout, blockKey: "b" + i }));
