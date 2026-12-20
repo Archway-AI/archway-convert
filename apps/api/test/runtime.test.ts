@@ -57,6 +57,8 @@ describe("standalone runtime configuration", () => {
       workerPollMs: 1000,
       workerConcurrency: 4,
       workerMaxPerTenantConcurrency: undefined,
+      postPurchaseRetentionDays: 30,
+      postPurchaseSweepIntervalMs: 3_600_000,
       runMigrations: false,
       providerKeyMode: "shared",
       approvalSigningEnabled: false,
@@ -488,6 +490,24 @@ describe("standalone runtime configuration", () => {
     });
   });
 
+  it("parses the post-purchase retention settings and reports them in the summary", () => {
+    for (const [days, interval] of [
+      ["1", "0"],
+      ["365", "60000"],
+      ["7", "86400000"],
+    ] as const) {
+      const config = parseRuntimeEnv({
+        ...env,
+        CONVERT_POST_PURCHASE_RETENTION_DAYS: days,
+        CONVERT_POST_PURCHASE_SWEEP_INTERVAL_MS: interval,
+      });
+      expect(summarizeRuntimeConfig(config)).toMatchObject({
+        postPurchaseRetentionDays: Number(days),
+        postPurchaseSweepIntervalMs: Number(interval),
+      });
+    }
+  });
+
   it.each([
     ["DATABASE_URL", "https://localhost/test"],
     ["CONVERT_STOREFRONT_SESSION_SECRET", "weak-canary"],
@@ -501,6 +521,13 @@ describe("standalone runtime configuration", () => {
     ["CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY", "0"],
     ["CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY", "33"],
     ["CONVERT_WORKER_POLL_MS", "99"],
+    ["CONVERT_POST_PURCHASE_RETENTION_DAYS", "0"],
+    ["CONVERT_POST_PURCHASE_RETENTION_DAYS", "366"],
+    ["CONVERT_POST_PURCHASE_RETENTION_DAYS", "7.5"],
+    ["CONVERT_POST_PURCHASE_SWEEP_INTERVAL_MS", "1"],
+    ["CONVERT_POST_PURCHASE_SWEEP_INTERVAL_MS", "59999"],
+    ["CONVERT_POST_PURCHASE_SWEEP_INTERVAL_MS", "86400001"],
+    ["CONVERT_POST_PURCHASE_SWEEP_INTERVAL_MS", "-1"],
     ["CONVERT_RUN_MIGRATIONS", "1"],
     ["COMMERCE_ORG_ID", randomUUID()],
   ])("rejects invalid or conflicting %s", (key, value) => {
@@ -770,5 +797,52 @@ describe("standalone services on PostgreSQL 18", () => {
         { maxPerTenantConcurrency: 0 },
       ),
     ).rejects.toThrow();
+  });
+
+  it("forwards the post-purchase retention settings to the worker's sweep", async () => {
+    const referenceId = `retention-${randomUUID()}`;
+    await db.pool.query(
+      `insert into convert.post_purchase_funnel_state
+         (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, updated_at)
+       values ($1, $2, 'funnel', 'step_1', now() - interval '10 days', now() - interval '10 days')`,
+      [tenantId, referenceId],
+    );
+    const present = async () =>
+      (
+        await db.pool.query(
+          "select 1 from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2",
+          [tenantId, referenceId],
+        )
+      ).rowCount === 1;
+    const boot = (extra: Record<string, string>, overrides = {}) =>
+      bootConvertWorker(
+        { ...env, DATABASE_URL: db.connectionString, CONVERT_WORKER_POLL_MS: "100", ...extra },
+        overrides,
+      );
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 500));
+
+    // Disabled by the environment, and kept by an override's longer retention.
+    for (const [extra, overrides] of [
+      [
+        { CONVERT_POST_PURCHASE_RETENTION_DAYS: "7", CONVERT_POST_PURCHASE_SWEEP_INTERVAL_MS: "0" },
+        {},
+      ],
+      [{ CONVERT_POST_PURCHASE_RETENTION_DAYS: "7" }, { postPurchaseRetentionDays: 30 }],
+      [{ CONVERT_POST_PURCHASE_RETENTION_DAYS: "7" }, { postPurchaseSweepIntervalMs: 0 }],
+    ] as const) {
+      const { close } = await boot(extra, overrides);
+      await settle();
+      await close();
+      expect(await present()).toBe(true);
+    }
+
+    const { close } = await boot({ CONVERT_POST_PURCHASE_RETENTION_DAYS: "7" });
+    try {
+      await vi.waitFor(async () => expect(await present()).toBe(false), { timeout: 5000 });
+    } finally {
+      await close();
+    }
+    await expect(boot({}, { postPurchaseSweepIntervalMs: 999 })).rejects.toThrow();
+    await expect(boot({}, { postPurchaseRetentionDays: 0 })).rejects.toThrow();
   });
 });

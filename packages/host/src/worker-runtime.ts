@@ -17,6 +17,10 @@ export interface ConvertWorkerDeps extends ConvertWorkflowDeps {
    * `concurrency`, at least 1. A workspace over its share still gets idle slots when no other workspace has work.
    */
   readonly maxPerTenantConcurrency?: number | undefined;
+  /** Days an expired post-purchase row is kept, 1 to 365. Default 30. */
+  readonly postPurchaseRetentionDays?: number | undefined;
+  /** Milliseconds between post-purchase retention sweeps: 0 disables them, else 1000 to 86400000. Default 3600000. */
+  readonly postPurchaseSweepIntervalMs?: number | undefined;
 }
 
 export interface ConvertWorkerHandle {
@@ -174,6 +178,85 @@ export function createFairClaimSqlClient(
   } as SqlClient;
 }
 
+// Bounds for each retention sweep batch, so a sweep never waits long behind a live checkout's row lock.
+const RETENTION_SWEEP_LOCK_TIMEOUT = "5000ms";
+const RETENTION_SWEEP_STATEMENT_TIMEOUT = "15000ms";
+
+const RetentionDaysSchema = z.int().min(1).max(365).default(30);
+const SweepIntervalSchema = z
+  .union([z.literal(0), z.int().min(1_000).max(86_400_000)])
+  .default(3_600_000);
+
+export interface PostPurchaseRetentionSweepOptions {
+  /** 1 to 365. Default 30. The database refuses any cutoff under 24 hours old. */
+  readonly retentionDays?: number | undefined;
+  /** Rows deleted per table per batch, 1 to 10000. Default 1000. */
+  readonly batchLimit?: number | undefined;
+  /** 1 to 50. Default 10. */
+  readonly maxBatches?: number | undefined;
+  /** Stops before the next batch once aborted. */
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface PostPurchaseRetentionSweepResult {
+  readonly deletedFunnelRows: number;
+  readonly deletedLedgerRows: number;
+  readonly batches: number;
+  /** Another sweep held the sweep lock, so this one deleted nothing more. */
+  readonly skipped: boolean;
+}
+
+/**
+ * Deletes expired post-purchase funnel state and changeset ledger rows across every tenant through
+ * `convert.purge_expired_post_purchase_rows`, one bounded transaction per batch, until a batch comes back short, another
+ * replica holds the sweep, or `maxBatches` run. The pool's role needs `convert_workflow_worker`.
+ */
+export async function runPostPurchaseRetentionSweep(
+  pool: pg.Pool,
+  options: PostPurchaseRetentionSweepOptions = {},
+): Promise<PostPurchaseRetentionSweepResult> {
+  const retentionDays = RetentionDaysSchema.parse(options.retentionDays);
+  const batchLimit = z.int().min(1).max(10_000).default(1_000).parse(options.batchLimit);
+  const maxBatches = z.int().min(1).max(50).default(10).parse(options.maxBatches);
+  let deletedFunnelRows = 0;
+  let deletedLedgerRows = 0;
+  let batches = 0;
+  let skipped = false;
+  while (batches < maxBatches && !options.signal?.aborted) {
+    const client = await pool.connect();
+    let destroyClient = false;
+    let row: { deleted_funnel_rows: number; deleted_ledger_rows: number; skipped: boolean };
+    try {
+      await client.query("begin");
+      await client.query(`set local lock_timeout = '${RETENTION_SWEEP_LOCK_TIMEOUT}'`);
+      await client.query(`set local statement_timeout = '${RETENTION_SWEEP_STATEMENT_TIMEOUT}'`);
+      const res = await client.query<typeof row>(
+        `select deleted_funnel_rows, deleted_ledger_rows, skipped
+           from convert.purge_expired_post_purchase_rows(now() - make_interval(days => $1), $2)`,
+        [retentionDays, batchLimit],
+      );
+      await client.query("commit");
+      row = res.rows[0]!;
+    } catch (error) {
+      await client.query("rollback").catch(() => {
+        destroyClient = true;
+      });
+      throw error;
+    } finally {
+      client.release(destroyClient);
+    }
+    batches++;
+    deletedFunnelRows += row.deleted_funnel_rows;
+    deletedLedgerRows += row.deleted_ledger_rows;
+    if (row.skipped) {
+      skipped = true;
+      break;
+    }
+    if (row.deleted_funnel_rows < batchLimit && row.deleted_ledger_rows < batchLimit) break;
+  }
+  return { deletedFunnelRows, deletedLedgerRows, batches, skipped };
+}
+
 /** A single-use worker. Each polling slot owns at most one active claim. */
 export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandle {
   const concurrency = z.int().min(1).max(32).default(4).parse(deps.concurrency);
@@ -184,6 +267,8 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
     .max(32)
     .default(Math.max(1, Math.floor(concurrency / 2)))
     .parse(deps.maxPerTenantConcurrency);
+  const retentionDays = RetentionDaysSchema.parse(deps.postPurchaseRetentionDays);
+  const sweepIntervalMs = SweepIntervalSchema.parse(deps.postPurchaseSweepIntervalMs);
   assertWorkflowKitClaimCompatible();
   const runner = new PostgresWorkflowRunner({
     sql: createFairClaimSqlClient(deps.pool, { maxPerTenantConcurrency }),
@@ -206,6 +291,20 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
     }
   }
 
+  /** Sweeps once at start, then every `sweepIntervalMs`, until stop. */
+  async function sweepPostPurchaseRetention(): Promise<void> {
+    while (!signal.aborted) {
+      try {
+        await runPostPurchaseRetentionSweep(deps.pool, { retentionDays, signal });
+      } catch {
+        console.error(
+          JSON.stringify({ service: "convert-worker", error: "retention_sweep_failed" }),
+        );
+      }
+      await sleep(sweepIntervalMs, undefined, { signal }).catch(() => {});
+    }
+  }
+
   async function launch(): Promise<void> {
     await ensureWorkflowSchema(deps.pool);
     tasks.push(
@@ -214,6 +313,7 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
         return false;
       }),
     );
+    if (sweepIntervalMs > 0) tasks.push(sweepPostPurchaseRetention());
     for (let slot = 0; slot < concurrency; slot++) {
       const workerId = randomUUID();
       tasks.push(poll(async () => (await runner.claimAndProcessOne(workerId)) !== null));

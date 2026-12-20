@@ -313,6 +313,31 @@ Still required before a live Plus deployment:
      itself. They still read through `FORCE ROW LEVEL SECURITY`.
    - Any other role is refused with `42501` before `0015` changes anything.
 
+   Migration `0016_post_purchase_retention.sql` adds
+   `convert.purge_expired_post_purchase_rows`, the cross-tenant post-purchase
+   retention purge. It is also `SECURITY DEFINER` with
+   `SET row_security = off`, and its ownership follows the same rules:
+   - A `SUPERUSER` creates `convert_retention_owner`, a
+     `NOLOGIN NOSUPERUSER BYPASSRLS` role without `TEMP` that can only read
+     and delete `convert.post_purchase_funnel_state` and
+     `convert.post_purchase_changeset_ledger`, and hands the purge to it.
+   - A role holding `SET` on a pre-provisioned `NOSUPERUSER BYPASSRLS`
+     `convert_retention_owner` hands the purge to it. Grant that with:
+
+     ```sql
+     GRANT convert_retention_owner TO migration_role WITH SET TRUE;
+     ```
+
+   - A `NOSUPERUSER` migration role with its own `BYPASSRLS` attribute and no
+     `SET` on `convert_retention_owner` keeps ownership of the purge.
+   - Any other role, including one granted `WITH SET FALSE`, is refused with
+     `42501` before `0016` changes anything.
+
+   Only `convert_workflow_worker` may execute the purge; `PUBLIC` and
+   `convert_app` may not. Migration `0016` grants it `EXECUTE` and `USAGE` on
+   schema `convert`, so a worker login that already holds
+   `convert_workflow_worker` needs no new grant.
+
    A `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
    (`{ apiBaseUrl, tenantId?, funnelKey? }`) or a per-call
    `inputData.extension.config` may add a `tenantId` and `funnelKey`, but when

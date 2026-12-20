@@ -15,6 +15,8 @@ export async function bootConvertWorker(
     surveyExportSink?: SurveyExportSink;
     surveyExportPageSink?: SurveyExportPageSink;
     maxPerTenantConcurrency?: number;
+    postPurchaseRetentionDays?: number;
+    postPurchaseSweepIntervalMs?: number;
   } = {},
 ) {
   const config = parseRuntimeEnv(env);
@@ -32,6 +34,10 @@ export async function bootConvertWorker(
       maxPerTenantConcurrency:
         overrides.maxPerTenantConcurrency ?? config.workerMaxPerTenantConcurrency,
       pollMs: config.workerPollMs,
+      postPurchaseRetentionDays:
+        overrides.postPurchaseRetentionDays ?? config.postPurchaseRetentionDays,
+      postPurchaseSweepIntervalMs:
+        overrides.postPurchaseSweepIntervalMs ?? config.postPurchaseSweepIntervalMs,
     });
     await handle.start();
     return { handle, drain: () => handle.stop() };

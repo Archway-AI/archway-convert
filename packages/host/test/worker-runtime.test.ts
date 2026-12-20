@@ -6,11 +6,14 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   createConvertWorker,
+  enqueuePurgeExpiredPostPurchaseState,
+  runPostPurchaseRetentionSweep,
   startBackfillSurveyOrderMetafields,
   startConvertWorker,
   startExportSurveyResponses,
   startRebuildCopurchaseMatrix,
   startRollupExperimentLiftDaily,
+  type ConvertWorkerDeps,
 } from "../src/index.ts";
 import {
   assertWorkflowKitClaimCompatible,
@@ -37,7 +40,7 @@ describe("Convert PostgreSQL worker", () => {
     await db.drop();
   });
 
-  it("creates its schema and polls all four registered workflows", async () => {
+  it("creates its schema and polls all five registered workflows", async () => {
     const worker = await startConvertWorker({
       pool: db.pool,
       pollMs: 100,
@@ -50,6 +53,7 @@ describe("Convert PostgreSQL worker", () => {
         startRollupExperimentLiftDaily(runner, { tenantId, rollupDate: "2026-01-01" }),
         startBackfillSurveyOrderMetafields(runner, { tenantId, runKey: "test", dryRun: true }),
         startExportSurveyResponses(runner, { tenantId, surveyKey: "test", exportId: "test" }),
+        enqueuePurgeExpiredPostPurchaseState(runner, { tenantId, runKey: "test", dryRun: true }),
       ]);
       await vi.waitFor(
         async () => {
@@ -59,6 +63,7 @@ describe("Convert PostgreSQL worker", () => {
             ["rollup_experiment_lift_daily", "completed"],
             ["backfill_survey_order_metafields", "completed"],
             ["export_survey_responses", "completed"],
+            ["purge_expired_post_purchase_state", "completed"],
           ]);
           expect(records[3]?.output).toEqual({ exported: 0, exportRef: "test-export" });
         },
@@ -414,6 +419,212 @@ describe("Convert worker fairness under FORCE RLS", () => {
           surveyExportSink: async () => ({ exportRef: "unused" }),
         }),
       ).toThrow();
+    }
+  });
+});
+
+describe("post-purchase retention sweep", () => {
+  const SWEEP_LOCK_KEY = 7_918_450_319;
+  let db: TestDb;
+  let workerPool: pg.Pool;
+  let tenantId: string;
+  let ref = 0;
+
+  beforeAll(async () => {
+    db = await createTestDb();
+    // The worker logs in as a member of convert_workflow_worker: subject to RLS, never BYPASSRLS.
+    workerPool = new pg.Pool({
+      connectionString: db.connectionString,
+      max: 4,
+      options: "-c role=convert_workflow_worker",
+    });
+    ({ tenantId } = await provisionTenant(db.pool, {
+      tenantKey: "shop:shopify:shopify:9101",
+      host: "shopify",
+      deployment: "shopify",
+      shopId: "9101",
+    }));
+  });
+
+  beforeEach(async () => {
+    await db.pool.query("delete from convert.post_purchase_funnel_state");
+    await db.pool.query("delete from convert.post_purchase_changeset_ledger");
+  });
+
+  afterAll(async () => {
+    await workerPool.end();
+    await db.drop();
+  });
+
+  /** One reference in both tables at the given age; linked references carry an order id (written after 0015). */
+  async function seed(age: string, linked: boolean): Promise<string> {
+    const referenceId = `ref-${ref++}`;
+    const orderId = linked ? `order-${ref}` : null;
+    await db.pool.query(
+      `insert into convert.post_purchase_funnel_state
+         (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id, updated_at)
+       values ($1, $2, 'funnel', 'step_1', now() - $3::interval, $4, now() - $3::interval)`,
+      [tenantId, referenceId, age, orderId],
+    );
+    await db.pool.query(
+      `insert into convert.post_purchase_changeset_ledger
+         (tenant_id, reference_id, funnel_key, step_key, order_id, signed_at)
+       values ($1, $2, 'funnel', 'step_1', $4, now() - $3::interval)`,
+      [tenantId, referenceId, age, orderId],
+    );
+    return referenceId;
+  }
+
+  async function remaining(): Promise<{ funnel: string[]; ledger: string[] }> {
+    const res = await db.pool.query<{ funnel: string[] | null; ledger: string[] | null }>(
+      `select (select array_agg(reference_id order by reference_id) from convert.post_purchase_funnel_state) as funnel,
+              (select array_agg(reference_id order by reference_id) from convert.post_purchase_changeset_ledger) as ledger`,
+    );
+    return { funnel: res.rows[0]!.funnel ?? [], ledger: res.rows[0]!.ledger ?? [] };
+  }
+
+  const worker = (overrides: Partial<ConvertWorkerDeps>) =>
+    createConvertWorker({
+      pool: workerPool,
+      pollMs: 100,
+      surveyExportSink: async () => ({ exportRef: "unused" }),
+      ...overrides,
+    });
+
+  it("loops bounded batches until one comes back short, as convert_workflow_worker", async () => {
+    for (let i = 0; i < 5; i++) await seed(`${31 + i} days`, i % 2 === 0);
+    const live = await seed("2 hours", true);
+    expect(await runPostPurchaseRetentionSweep(workerPool, { batchLimit: 2 })).toEqual({
+      deletedFunnelRows: 5,
+      deletedLedgerRows: 5,
+      batches: 3,
+      skipped: false,
+    });
+    expect(await remaining()).toEqual({ funnel: [live], ledger: [live] });
+
+    for (let i = 0; i < 3; i++) await seed("40 days", false);
+    expect(
+      await runPostPurchaseRetentionSweep(workerPool, { batchLimit: 1, maxBatches: 2 }),
+    ).toEqual({ deletedFunnelRows: 2, deletedLedgerRows: 2, batches: 2, skipped: false });
+  });
+
+  it("stops at once when another replica holds the sweep", async () => {
+    await seed("31 days", false);
+    const holder = await db.pool.connect();
+    try {
+      await holder.query("select pg_advisory_lock($1)", [SWEEP_LOCK_KEY]);
+      expect(await runPostPurchaseRetentionSweep(workerPool)).toEqual({
+        deletedFunnelRows: 0,
+        deletedLedgerRows: 0,
+        batches: 1,
+        skipped: true,
+      });
+    } finally {
+      await holder.query("select pg_advisory_unlock($1)", [SWEEP_LOCK_KEY]);
+      holder.release();
+    }
+    expect((await remaining()).funnel).toHaveLength(1);
+  });
+
+  it("validates its bounds", async () => {
+    for (const options of [
+      { retentionDays: 0 },
+      { retentionDays: 366 },
+      { retentionDays: 1.5 },
+      { batchLimit: 0 },
+      { batchLimit: 10_001 },
+      { maxBatches: 0 },
+      { maxBatches: 51 },
+    ]) {
+      await expect(runPostPurchaseRetentionSweep(workerPool, options)).rejects.toThrow();
+    }
+    for (const overrides of [
+      { postPurchaseRetentionDays: 0 },
+      { postPurchaseRetentionDays: 366 },
+      { postPurchaseSweepIntervalMs: -1 },
+      { postPurchaseSweepIntervalMs: 999 },
+      { postPurchaseSweepIntervalMs: 1_500.5 },
+      { postPurchaseSweepIntervalMs: 86_400_001 },
+    ]) {
+      expect(() => worker(overrides)).toThrow();
+    }
+  });
+
+  it("sweeps expired unlinked and linked rows at start and on every interval, and stops promptly", async () => {
+    await seed("31 days", false);
+    await seed("31 days", true);
+    const live = await seed("2 hours", false);
+    const handle = worker({ postPurchaseSweepIntervalMs: 1_000 });
+    await handle.start();
+    try {
+      await vi.waitFor(
+        async () => expect(await remaining()).toEqual({ funnel: [live], ledger: [live] }),
+        {
+          timeout: 5_000,
+        },
+      );
+      // The next interval sweeps rows that expired since.
+      const later = [await seed("45 days", true), await seed("45 days", false)];
+      expect((await remaining()).funnel).toEqual(expect.arrayContaining(later));
+      await vi.waitFor(
+        async () => expect(await remaining()).toEqual({ funnel: [live], ledger: [live] }),
+        {
+          timeout: 5_000,
+        },
+      );
+    } finally {
+      const started = Date.now();
+      await handle.stop();
+      expect(Date.now() - started).toBeLessThan(1_000);
+    }
+  });
+
+  it("aborts a long sweep interval at once on stop", async () => {
+    const handle = worker({ postPurchaseSweepIntervalMs: 86_400_000 });
+    await handle.start();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const started = Date.now();
+    await handle.stop();
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("never sweeps when postPurchaseSweepIntervalMs is 0", async () => {
+    const expired = await seed("31 days", false);
+    const handle = worker({ postPurchaseSweepIntervalMs: 0 });
+    await handle.start();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(await remaining()).toEqual({ funnel: [expired], ledger: [expired] });
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it("logs only a static error when a sweep fails", async () => {
+    const appPool = new pg.Pool({
+      connectionString: db.connectionString,
+      max: 4,
+      options: "-c role=convert_app",
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const handle = createConvertWorker({
+      pool: appPool,
+      pollMs: 100,
+      postPurchaseSweepIntervalMs: 1_000,
+      surveyExportSink: async () => ({ exportRef: "unused" }),
+    });
+    try {
+      await handle.start();
+      await vi.waitFor(() => expect(logged).toHaveBeenCalled(), { timeout: 5_000 });
+      const lines = logged.mock.calls.map((call) => call.join(" "));
+      expect(lines).toContain(
+        JSON.stringify({ service: "convert-worker", error: "retention_sweep_failed" }),
+      );
+      expect(lines.join("\n")).not.toMatch(/permission|purge_expired|postgres/i);
+    } finally {
+      await handle.stop();
+      logged.mockRestore();
+      await appPool.end();
     }
   });
 });

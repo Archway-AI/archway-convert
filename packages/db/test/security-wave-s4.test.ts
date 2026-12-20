@@ -937,16 +937,19 @@ describe("migration 0015 role contract (L-3)", () => {
     return { user, database, asRole, asAdmin };
   }
 
-  /** Migrations 0001 through 0014 only, as an existing deployment has them before this upgrade. */
-  function migrationsBefore0015(): string {
-    const dir = mkdtempSync(join(tmpdir(), "convert-pre-0015-"));
+  /** Migrations before `bound` only, as an existing deployment has them before an upgrade. */
+  function migrationsBefore(bound: string): string {
+    const dir = mkdtempSync(join(tmpdir(), `convert-pre-${bound}-`));
     for (const file of readdirSync(MIGRATIONS)) {
-      if (file.endsWith(".sql") && file < "0015")
+      if (file.endsWith(".sql") && file < bound)
         copyFileSync(join(MIGRATIONS, file), join(dir, file));
     }
     cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
     return dir;
   }
+  const migrationsBefore0015 = () => migrationsBefore("0015");
+  // 0016 has its own role contract (post-purchase-retention.test.ts); these upgrades stop at 0015.
+  const migrationsThrough0015 = () => migrationsBefore("0016");
 
   async function owners(pool: pg.Pool): Promise<string[]> {
     const res = await pool.query<{ owner: string }>(
@@ -1037,7 +1040,7 @@ describe("migration 0015 role contract (L-3)", () => {
     await admin.query(
       `grant convert_shop_lookup_owner to ${user.name} with inherit true, set false`,
     );
-    await expect(migrate(asRole)).rejects.toMatchObject({
+    await expect(migrate(asRole, migrationsThrough0015())).rejects.toMatchObject({
       code: "42501",
       message: expect.stringContaining("hold SET on a BYPASSRLS convert_shop_lookup_owner"),
     });
@@ -1047,7 +1050,9 @@ describe("migration 0015 role contract (L-3)", () => {
     expect(recorded.rows).toEqual([{ n: 0 }]);
 
     await admin.query(`grant convert_shop_lookup_owner to ${user.name} with set true`);
-    expect((await migrate(asRole)).applied).toEqual(["0015_security_wave_s4.sql"]);
+    expect((await migrate(asRole, migrationsThrough0015())).applied).toEqual([
+      "0015_security_wave_s4.sql",
+    ]);
     expect(await owners(asAdmin)).toEqual(["convert_shop_lookup_owner"]);
     await exerciseLookups(asAdmin);
   });
@@ -1056,7 +1061,7 @@ describe("migration 0015 role contract (L-3)", () => {
     const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
     await migrate(asRole, migrationsBefore0015());
     await admin.query(`alter role ${user.name} nobypassrls`);
-    await expect(migrate(asRole)).rejects.toMatchObject({
+    await expect(migrate(asRole, migrationsThrough0015())).rejects.toMatchObject({
       code: "42501",
       message: expect.stringContaining("0015_security_wave_s4: the migration role must be"),
     });
@@ -1071,7 +1076,9 @@ describe("migration 0015 role contract (L-3)", () => {
 
     // A pre-provisioned NOLOGIN BYPASSRLS owner the migration role is a member of.
     await admin.query(`grant convert_shop_lookup_owner to ${user.name}`);
-    expect((await migrate(asRole)).applied).toEqual(["0015_security_wave_s4.sql"]);
+    expect((await migrate(asRole, migrationsThrough0015())).applied).toEqual([
+      "0015_security_wave_s4.sql",
+    ]);
     expect(await owners(asAdmin)).toEqual(["convert_shop_lookup_owner"]);
     const schema = await asAdmin.query<{ create: boolean }>(
       "select has_schema_privilege('convert_shop_lookup_owner', 'convert', 'CREATE') as create",

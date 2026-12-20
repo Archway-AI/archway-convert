@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   cancelTenantWorkflowRun,
+  CONVERT_WORKFLOW_NAMES,
+  enqueuePurgeExpiredPostPurchaseState,
   ensureWorkflowSchema,
   getTenantWorkflowRun,
   registerConvertWorkflows,
@@ -145,6 +147,7 @@ describe("workflow security (H-10, M-13)", () => {
           surveyKey: "srv",
           exportId: "leaky",
         }),
+        enqueuePurgeExpiredPostPurchaseState(runner, { tenantId: tenantA, runKey: "leaky" }),
       ]);
       await runner.runUntilIdle("test-worker");
       for (const { runId } of runs) {
@@ -473,6 +476,225 @@ describe("workflow security (H-10, M-13)", () => {
       expect(pages[1]!.rows[0]!.orderId).toBe("o0005001");
       expect(completions).toMatchObject([{ rowCount: 5_001, pageCount: 2 }]);
     }, 30_000);
+  });
+});
+
+describe("post-purchase retention workflow", () => {
+  let db: TestDb;
+  let runner: PostgresWorkflowRunner;
+  let shop = 7200;
+
+  beforeAll(async () => {
+    db = await createTestDb(6);
+    runner = new PostgresWorkflowRunner({ sql: db.pool });
+    registerConvertWorkflows(runner, {
+      pool: db.pool,
+      surveyExportSink: async () => ({ exportRef: "unused" }),
+    });
+  });
+
+  afterAll(async () => {
+    await db.drop();
+  });
+
+  async function tenant(status: "active" | "paused" | "uninstalled" = "active"): Promise<string> {
+    const { tenantId } = await provisionPilotTenant(db.pool, String(shop++));
+    if (status !== "active") {
+      await db.pool.query("update convert.tenants set status = $2 where tenant_id = $1", [
+        tenantId,
+        status,
+      ]);
+    }
+    return tenantId;
+  }
+
+  /** Seeds one purchase reference (the admin connection bypasses RLS). Ages are SQL intervals or null. */
+  async function seed(
+    tenantId: string,
+    referenceId: string,
+    funnelAge: string | null,
+    ledgerAge: string | null,
+    orderId: string | null = null,
+  ): Promise<void> {
+    if (funnelAge !== null) {
+      await db.pool.query(
+        `insert into convert.post_purchase_funnel_state
+           (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id, created_at, updated_at)
+         values ($1, $2, 'funnel', 'step_1', now() - $3::interval, $4, now() - $3::interval, now() - $3::interval)`,
+        [tenantId, referenceId, funnelAge, orderId],
+      );
+    }
+    if (ledgerAge !== null) {
+      await db.pool.query(
+        `insert into convert.post_purchase_changeset_ledger
+           (tenant_id, reference_id, funnel_key, step_key, order_id, signed_at)
+         values ($1, $2, 'funnel', 'step_1', $4, now() - $3::interval)`,
+        [tenantId, referenceId, ledgerAge, orderId],
+      );
+    }
+  }
+
+  /** The five references every isolation test starts from: two expire, three keep a recent row. */
+  async function seedMixed(tenantId: string): Promise<void> {
+    await seed(tenantId, "expired-unlinked", "31 days", "31 days");
+    await seed(tenantId, "expired-linked", "31 days", "31 days", "1001");
+    await seed(tenantId, "recent", "2 hours", "2 hours");
+    await seed(tenantId, "old-ledger-recent-funnel", "2 hours", "31 days");
+    await seed(tenantId, "old-funnel-recent-ledger", "31 days", "2 hours");
+  }
+
+  async function refs(tenantId: string) {
+    const res = await db.pool.query<{ funnel: string[] | null; ledger: string[] | null }>(
+      `select (select array_agg(reference_id order by reference_id)
+                 from convert.post_purchase_funnel_state where tenant_id = $1) as funnel,
+              (select array_agg(reference_id order by reference_id)
+                 from convert.post_purchase_changeset_ledger where tenant_id = $1) as ledger`,
+      [tenantId],
+    );
+    return { funnel: res.rows[0]!.funnel ?? [], ledger: res.rows[0]!.ledger ?? [] };
+  }
+
+  const KEPT = ["old-funnel-recent-ledger", "old-ledger-recent-funnel", "recent"];
+  const ALL = ["expired-linked", "expired-unlinked", ...KEPT];
+
+  async function purge(input: Parameters<typeof enqueuePurgeExpiredPostPurchaseState>[1]) {
+    const { runId } = await enqueuePurgeExpiredPostPurchaseState(runner, input);
+    await runner.runUntilIdle("test-worker");
+    return runner.getRun(runId);
+  }
+
+  it("deletes only the caller's expired unlinked and linked rows, keeping recent references and other tenants", async () => {
+    const [a, b] = [await tenant(), await tenant()];
+    await seedMixed(a);
+    await seedMixed(b);
+    const before = Date.now();
+    const run = await purge({ tenantId: a, runKey: "isolation" });
+    expect(run).toMatchObject({
+      workflowName: CONVERT_WORKFLOW_NAMES.purgeExpiredPostPurchaseState,
+      status: "completed",
+      output: {
+        dryRun: false,
+        retentionDays: 30,
+        deletedFunnelRows: 2,
+        deletedLedgerRows: 2,
+        hasMore: false,
+      },
+    });
+    const cutoff = Date.parse((run!.output as { cutoffIso: string }).cutoffIso);
+    expect(Math.abs(cutoff - (before - 30 * 86_400_000))).toBeLessThan(60_000);
+    expect(await refs(a)).toEqual({ funnel: KEPT, ledger: KEPT });
+    expect(await refs(b)).toEqual({ funnel: ALL, ledger: ALL });
+  });
+
+  it("counts without deleting on a dry run", async () => {
+    const t = await tenant();
+    await seedMixed(t);
+    expect(await purge({ tenantId: t, runKey: "dry", dryRun: true })).toMatchObject({
+      status: "completed",
+      output: { dryRun: true, deletedFunnelRows: 2, deletedLedgerRows: 2, hasMore: false },
+    });
+    expect(await refs(t)).toEqual({ funnel: ALL, ledger: ALL });
+  });
+
+  it("cleans up paused and uninstalled tenants too", async () => {
+    for (const status of ["paused", "uninstalled"] as const) {
+      const t = await tenant(status);
+      await seedMixed(t);
+      expect(await purge({ tenantId: t, runKey: `status-${status}` })).toMatchObject({
+        status: "completed",
+        output: { deletedFunnelRows: 2, deletedLedgerRows: 2 },
+      });
+      expect(await refs(t)).toEqual({ funnel: KEPT, ledger: KEPT });
+    }
+  });
+
+  it("deletes at most batchLimit per table, oldest first, and reports hasMore", async () => {
+    const t = await tenant();
+    for (const days of [31, 32, 33]) await seed(t, `batch-${days}`, `${days} days`, `${days} days`);
+    expect(
+      await purge({ tenantId: t, runKey: "batch-dry", batchLimit: 2, dryRun: true }),
+    ).toMatchObject({ output: { deletedFunnelRows: 2, deletedLedgerRows: 2, hasMore: true } });
+    expect(await purge({ tenantId: t, runKey: "batch-1", batchLimit: 2 })).toMatchObject({
+      output: { deletedFunnelRows: 2, deletedLedgerRows: 2, hasMore: true },
+    });
+    expect(await refs(t)).toEqual({ funnel: ["batch-31"], ledger: ["batch-31"] });
+    expect(await purge({ tenantId: t, runKey: "batch-2", batchLimit: 2 })).toMatchObject({
+      output: { deletedFunnelRows: 1, deletedLedgerRows: 1, hasMore: false },
+    });
+    expect(await refs(t)).toEqual({ funnel: [], ledger: [] });
+  });
+
+  it("honors retentionDays from the database clock", async () => {
+    const t = await tenant();
+    await seed(t, "ten-days", "10 days", "10 days");
+    expect(await purge({ tenantId: t, runKey: "keep-10", retentionDays: 30 })).toMatchObject({
+      output: { deletedFunnelRows: 0, deletedLedgerRows: 0 },
+    });
+    expect(await purge({ tenantId: t, runKey: "drop-10", retentionDays: 7 })).toMatchObject({
+      output: { retentionDays: 7, deletedFunnelRows: 1, deletedLedgerRows: 1 },
+    });
+  });
+
+  it("skips a funnel row a live API transaction holds locked", async () => {
+    const t = await tenant();
+    await seed(t, "locked", "31 days", null);
+    await seed(t, "free", "31 days", null);
+    const holder = await db.pool.connect();
+    try {
+      await holder.query("begin");
+      await holder.query(
+        "select 1 from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = 'locked' for update",
+        [t],
+      );
+      const started = Date.now();
+      expect(await purge({ tenantId: t, runKey: "locked" })).toMatchObject({
+        status: "completed",
+        output: { deletedFunnelRows: 1, hasMore: true },
+      });
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      await holder.query("rollback");
+      holder.release();
+    }
+    expect((await refs(t)).funnel).toEqual(["locked"]);
+  });
+
+  it("refuses invalid input, another tenant's rows and an unknown tenant with static messages", async () => {
+    for (const bad of [
+      { retentionDays: 0 },
+      { retentionDays: 366 },
+      { batchLimit: 0 },
+      { batchLimit: 10_001 },
+      { runKey: "Not A Key" },
+    ]) {
+      await expect(
+        enqueuePurgeExpiredPostPurchaseState(runner, {
+          tenantId: randomUUID(),
+          runKey: "k",
+          ...bad,
+        }),
+      ).rejects.toBeInstanceOf(WorkflowFailure);
+    }
+
+    const [a, b] = [await tenant(), await tenant()];
+    await seedMixed(b);
+    const { runId } = await runner.start({
+      workspaceId: a,
+      workflowName: CONVERT_WORKFLOW_NAMES.purgeExpiredPostPurchaseState,
+      idempotencyKey: "cross-tenant",
+      input: { tenantId: b, runKey: "cross" },
+    });
+    await runner.runUntilIdle("test-worker");
+    expect(await runner.getRun(runId)).toMatchObject({
+      status: "failed",
+      errorMessage: "Invalid workflow input: tenantId does not match the run's workspace",
+    });
+    expect(await refs(b)).toEqual({ funnel: ALL, ledger: ALL });
+
+    expect(await purge({ tenantId: randomUUID(), runKey: "ghost" })).toMatchObject({
+      status: "failed",
+      errorMessage: "Post-purchase retention refused: unknown tenant",
+    });
   });
 });
 
