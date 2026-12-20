@@ -212,6 +212,12 @@ export const CONVERT_GROWTH_MCP_TOOLS = [
         bundle_type: { type: "string", enum: ["quantity_break", "lines_merge", "line_expand"] },
         quantity_break_tiers: { type: "array", items: { type: "object" } },
         cart_transform_bundle: object("Cart transform bundle definition."),
+        currency_code: {
+          type: "string",
+          pattern: "^[A-Z]{3}$",
+          description:
+            "ISO 4217 currency of the bundle's minor-unit prices. Required for fixed prices.",
+        },
         ruleset_key: key,
         variant_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 24 },
         attribute_binding: object("Attribute binding policy for the offered lines."),

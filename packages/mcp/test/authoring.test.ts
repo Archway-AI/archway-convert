@@ -156,6 +156,28 @@ it("drafts PCI-compatible bundle blocks and validates bundle type without applyi
       error: { data: { status: 400 } },
     });
   }
+  // A fixed-price bundle is minor units of one currency, so the draft must name it (H-1).
+  const fixedPrice: ToolInput<"convert_draft_bundle"> = {
+    ...common,
+    blockKey: "blk_fixed_bundle",
+    surface: "checkout",
+    variantIds: ["parent"],
+    bundleType: "lines_merge",
+    cartTransformBundle: { ...merge, fixedBundlePriceCents: 1500 },
+  };
+  expect(await rpc("convert_draft_bundle", fixedPrice)).toHaveProperty("error");
+  expect(await rpc("convert_draft_bundle", { ...fixedPrice, currencyCode: "usd" })).toMatchObject({
+    error: { data: { status: 400 } },
+  });
+  const priced = await server.callTool("convert_draft_bundle", {
+    ...fixedPrice,
+    currencyCode: "USD",
+  });
+  expect(priced.draftProfile.blocks.find((b) => b.key === "blk_fixed_bundle")).toMatchObject({
+    blockType: "upsell_offer",
+    currencyCode: "USD",
+    cartTransformBundles: [{ fixedBundlePriceCents: 1500 }],
+  });
   expect(await current()).toEqual(before);
   expect(await audit()).toEqual(log);
 });

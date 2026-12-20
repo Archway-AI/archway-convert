@@ -338,6 +338,10 @@ const draftBundle = z
     bundleType: z.enum(["quantity_break", "lines_merge", "line_expand"]),
     quantityBreakTiers: QuantityBreakTiers.min(1).optional(),
     cartTransformBundle: CartTransformBundle.optional(),
+    currencyCode: z
+      .string()
+      .regex(/^[A-Z]{3}$/)
+      .optional(),
     rulesetKey: key.optional(),
     variantIds: ids(24).min(1).optional(),
     attributeBinding: AttributeBindingSchema.optional(),
@@ -368,6 +372,7 @@ function bundleProfile(
     rulesetKey,
     quantityBreakTiers,
     cartTransformBundle,
+    currencyCode,
     attributeBinding,
   } = input;
   const targetBlockType =
@@ -407,6 +412,7 @@ function bundleProfile(
     ...(attributeBinding && { attributeBinding }),
     ...(quantityBreakTiers && { quantityBreakTiers }),
     ...(cartTransformBundle && { cartTransformBundles: [cartTransformBundle] }),
+    ...(currencyCode && { currencyCode }),
   };
   let rulesets = profile.rulesets;
   let block;

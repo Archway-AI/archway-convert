@@ -92,6 +92,28 @@ function digest(value: z.output<typeof payload>) {
 export type CartTransformRule = z.input<typeof rule>;
 export type CartTransformManifest = z.output<typeof signed>;
 
+/** True when a rule prices in minor units, which only mean something in one currency. */
+export function hasMonetaryAmountRules(rules: readonly CartTransformRule[]): boolean {
+  return rules.some((r) =>
+    r.type === "lines_merge"
+      ? r.fixedBundlePriceCents !== undefined
+      : r.type === "line_expand"
+        ? r.components.some((c) => "fixedUnitPriceCents" in c)
+        : "tiers" in r.pricing ||
+          r.pricing.minCents !== undefined ||
+          r.pricing.maxCents !== undefined,
+  );
+}
+
+function requireCurrency(manifest: {
+  readonly rules: readonly CartTransformRule[];
+  readonly currencyCode?: string | undefined;
+}) {
+  if (manifest.currencyCode === undefined && hasMonetaryAmountRules(manifest.rules)) {
+    throw new Error("currencyCode is required when cart transform rules carry minor-unit amounts");
+  }
+}
+
 function collectTags(rules: readonly CartTransformRule[]) {
   return [
     ...new Set(
@@ -109,6 +131,7 @@ export function compileCartTransformManifest(
   input: z.input<typeof config> | readonly CartTransformRule[],
 ): CartTransformManifest {
   const parsed = config.parse(Array.isArray(input) ? { rules: input } : input);
+  requireCurrency(parsed);
   const body = { ...parsed, schemaVersion: 1 as const, tags: collectTags(parsed.rules) };
   return { ...body, digest: digest(body) };
 }
@@ -116,6 +139,7 @@ export function parseCartTransformManifest(input: unknown): CartTransformManifes
   const { digest: expected, ...parsed } = signed.parse(
     typeof input === "string" ? JSON.parse(input) : input,
   );
+  requireCurrency(parsed);
   if (JSON.stringify(parsed.tags) !== JSON.stringify(collectTags(parsed.rules)))
     throw new Error("Invalid transform tag variables");
   if (digest(parsed) !== expected) throw new Error("Invalid cart transform manifest digest");
@@ -185,8 +209,10 @@ export function evaluateCartTransform(
 ): CartTransformResult {
   const parsed = parseCartTransformManifest(manifest);
   const data = cartSchema.parse(cart);
-  if (parsed.currencyCode !== undefined && parsed.currencyCode !== data.currencyCode)
-    throw new Error("Cart transform currency mismatch");
+  // Minor-unit amounts from another currency would misprice the cart (100 USD cents as 100 KRW), so fail closed.
+  if (parsed.currencyCode !== undefined && parsed.currencyCode !== data.currencyCode) {
+    return { operations: [] };
+  }
   return output.parse(
     evaluateCartTransformWasm(kernel ?? wasm, {
       cart: {

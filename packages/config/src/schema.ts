@@ -719,7 +719,20 @@ const OfferFields = {
   ...BindingFields,
   quantityBreakTiers: QuantityBreakTiers.optional(),
   cartTransformBundles: z.array(CartTransformBundle).optional(),
+  /** The currency of every minor-unit amount in `cartTransformBundles`; required when any bundle has one. */
+  currencyCode: z.string().regex(ISO_CURRENCY_RE).optional(),
 };
+
+/** True when a bundle prices in minor units, which only mean something in one currency. */
+export function cartTransformBundlesHaveAmounts(
+  bundles: readonly z.output<typeof CartTransformBundle>[] | undefined,
+): boolean {
+  return (bundles ?? []).some((bundle) =>
+    bundle.type === "lines_merge"
+      ? bundle.fixedBundlePriceCents !== undefined
+      : bundle.components.some((part) => "fixedUnitPriceCents" in part),
+  );
+}
 
 const PostPurchaseStepSchema = z
   .object({
@@ -1589,7 +1602,46 @@ export const ConvertProfileSchema = z
       ctx.addIssue({ code: "custom", message: finding });
     }
 
-    // 2. Uniqueness checks
+    // 2. Cart Transform currency: minor-unit bundle amounts name their currency, and one Shopify Cart Transform
+    //    serves every enabled block, so those blocks share one currency.
+    const transformCurrencies = new Set<string>();
+    profile.blocks.forEach((block, i) => {
+      const offers =
+        block.blockType === "post_purchase_funnel"
+          ? block.steps.map((step, j) => ({ offer: step, path: ["blocks", i, "steps", j] }))
+          : "cartTransformBundles" in block
+            ? [{ offer: block, path: ["blocks", i] }]
+            : [];
+      for (const { offer, path } of offers) {
+        if (
+          offer.currencyCode === undefined &&
+          cartTransformBundlesHaveAmounts(offer.cartTransformBundles)
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            path: [...path, "currencyCode"],
+            message: "currencyCode is required when cartTransformBundles carry minor-unit amounts",
+          });
+        }
+      }
+      if (
+        block.enabled &&
+        "cartTransformBundles" in block &&
+        block.cartTransformBundles?.length &&
+        block.currencyCode !== undefined
+      ) {
+        transformCurrencies.add(block.currencyCode);
+      }
+    });
+    if (transformCurrencies.size > 1) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["blocks"],
+        message: `enabled blocks with cartTransformBundles share one Cart Transform and must use one currencyCode, not ${[...transformCurrencies].toSorted().join(", ")}`,
+      });
+    }
+
+    // 3. Uniqueness checks
     const rulesetIds = new Set<string>();
     for (let i = 0; i < profile.rulesets.length; i++) {
       const id = profile.rulesets[i]!.id;

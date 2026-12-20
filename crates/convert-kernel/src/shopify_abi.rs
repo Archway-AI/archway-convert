@@ -1547,7 +1547,7 @@ mod transform {
             .get("currencyCode")?
             .as_str()?;
         let digits = currency_digits(currency)?;
-        if manifest_currency.is_some_and(|c| c != currency) {
+        if manifest_currency.as_ref().is_some_and(|c| c != currency) {
             return None;
         }
         let mut lines = Vec::new();
@@ -1610,12 +1610,18 @@ mod transform {
                 has_selling_plan: !matches!(at(line, "sellingPlanAllocation"), Value::Null),
             });
         }
+        let rules = typed_rules(&rules)?;
+        // Minor-unit amounts without a manifest currency could be read in any presentment
+        // currency (100 USD cents as 100 KRW), so such a manifest never transforms a cart.
+        if manifest_currency.is_none() && crate::cart_transform::has_monetary_amounts(&rules) {
+            return None;
+        }
         let request = Request {
             cart: Cart {
                 digits: Some(digits),
                 lines,
             },
-            rules: typed_rules(&rules)?,
+            rules,
         };
         // The shared evaluator takes the typed request directly: no JSON text round trip.
         let out = crate::cart_transform::evaluate(request).ok()?;
@@ -2271,15 +2277,73 @@ mod tests {
 
     #[cfg(feature = "cart-transform")]
     fn transform_with(rules: &str) -> String {
-        let body = format!(r#"{{"rules":{rules},"schemaVersion":1,"tags":[]}}"#);
+        transform_in(rules, Some("USD"), "USD")
+    }
+
+    /// A signed manifest (with an optional currency) against the fixture cart priced in `cart`.
+    #[cfg(feature = "cart-transform")]
+    fn transform_in(rules: &str, currency: Option<&str>, cart: &str) -> String {
+        let currency = currency.map_or(String::new(), |c| format!(r#","currencyCode":"{c}""#));
+        let body = format!(r#"{{"rules":{rules}{currency},"schemaVersion":1,"tags":[]}}"#);
         let digest = sha256_hex(body.as_bytes());
-        let config =
-            format!(r#"{{"rules":{rules},"schemaVersion":1,"tags":[],"digest":"{digest}"}}"#);
+        let config = format!(
+            r#"{{"rules":{rules}{currency},"schemaVersion":1,"tags":[],"digest":"{digest}"}}"#
+        );
         let start = TRANSFORM_IN.find(r#""cartTransform""#).expect("fixture");
-        format!(
-            r#"{}"cartTransform":{{"metafield":{{"jsonValue":{config}}}}}}}"#,
-            &TRANSFORM_IN[..start]
-        )
+        // Whole amounts stay valid in zero-decimal currencies.
+        let head = TRANSFORM_IN[..start]
+            .replace(
+                r#""currencyCode":"USD""#,
+                &format!(r#""currencyCode":"{cart}""#),
+            )
+            .replace(r#""amount":"8.00""#, r#""amount":"8""#)
+            .replace(r#""amount":"100.20""#, r#""amount":"100""#);
+        format!(r#"{head}"cartTransform":{{"metafield":{{"jsonValue":{config}}}}}}}"#)
+    }
+
+    #[cfg(feature = "cart-transform")]
+    #[test]
+    fn monetary_cart_transform_rules_require_the_cart_currency() {
+        let monetary = [
+            r#"[{"type":"lines_merge","parentVariantId":"p","title":"Pair","components":[{"variantId":"prot","quantity":1},{"variantId":"item","quantity":1}],"fixedBundlePriceCents":500}]"#,
+            r#"[{"type":"line_expand","parentVariantId":"item","components":[{"merchandiseId":"a","quantity":1,"fixedUnitPriceCents":100},{"merchandiseId":"b","quantity":1,"weightBps":10000}]}]"#,
+            r#"[{"type":"line_update","variantId":"prot","pricing":{"percentOfEligibleSubtotalBps":250,"minCents":1,"maxCents":900}}]"#,
+            r#"[{"type":"line_update","variantId":"prot","pricing":{"tiers":[{"minSubtotalCents":0,"priceCents":100}]}}]"#,
+        ];
+        let operations = |input: String| run_cart_transform(input.as_bytes());
+        for rules in monetary {
+            assert_ne!(
+                operations(transform_in(rules, Some("USD"), "USD")),
+                EMPTY_OPERATIONS,
+                "{rules}"
+            );
+            assert_eq!(
+                operations(transform_in(rules, None, "USD")),
+                EMPTY_OPERATIONS,
+                "{rules}"
+            );
+            for cart in ["KRW", "VND", "JPY"] {
+                assert_eq!(
+                    operations(transform_in(rules, Some("USD"), cart)),
+                    EMPTY_OPERATIONS,
+                    "{rules} {cart}"
+                );
+                assert_eq!(
+                    operations(transform_in(rules, None, cart)),
+                    EMPTY_OPERATIONS,
+                    "{rules} {cart}"
+                );
+            }
+        }
+        // Percentage-only rules are currency-invariant and need no manifest currency.
+        let percent = r#"[{"type":"line_update","variantId":"prot","pricing":{"percentOfEligibleSubtotalBps":250}}]"#;
+        for cart in ["USD", "KRW", "VND"] {
+            assert_ne!(
+                operations(transform_in(percent, None, cart)),
+                EMPTY_OPERATIONS,
+                "{cart}"
+            );
+        }
     }
 
     #[cfg(feature = "cart-transform")]

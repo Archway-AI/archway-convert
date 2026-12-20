@@ -459,3 +459,61 @@ describe("storewide placements and survey incentives", () => {
     expect(parseConvertProfile(piiCompleted).ok).toBe(false);
   });
 });
+
+describe("cart transform bundle currency (H-1)", () => {
+  const addon = (
+    extra: Record<string, unknown>,
+    bundle: Record<string, unknown>,
+    key = "addon",
+  ) => ({
+    key,
+    surface: "cart",
+    slot: "cart_items",
+    blockType: "smart_cart_addon",
+    heading: "Add on",
+    variantId: "gid://shopify/ProductVariant/9",
+    cartTransformBundles: [bundle],
+    ...extra,
+  });
+  const merge = {
+    type: "lines_merge",
+    parentVariantId: "gid://shopify/ProductVariant/100",
+    title: "Set",
+    components: [{ variantId: "gid://shopify/ProductVariant/1", quantity: 2 }],
+  };
+  const expand = {
+    type: "line_expand",
+    parentVariantId: "gid://shopify/ProductVariant/100",
+    components: [
+      { merchandiseId: "gid://shopify/ProductVariant/1", quantity: 1, fixedUnitPriceCents: 100 },
+      { merchandiseId: "gid://shopify/ProductVariant/2", quantity: 1, weightBps: 10000 },
+    ],
+  };
+  const profileWith = (...blocks: unknown[]) => {
+    const base = makeSampleProfile();
+    return { ...base, blocks: [...base.blocks, ...blocks] };
+  };
+
+  it("requires a currencyCode on a block whose bundles carry minor-unit amounts", () => {
+    for (const bundle of [{ ...merge, fixedBundlePriceCents: 500 }, expand]) {
+      const missing = parseConvertProfile(profileWith(addon({}, bundle)));
+      expect(missing.ok).toBe(false);
+      if (!missing.ok) expect(missing.errors.join("\n")).toMatch(/currencyCode/);
+      expect(parseConvertProfile(profileWith(addon({ currencyCode: "USD" }, bundle))).ok).toBe(
+        true,
+      );
+    }
+    expect(parseConvertProfile(profileWith(addon({}, { ...merge, discountPercent: 10 }))).ok).toBe(
+      true,
+    );
+  });
+
+  it("refuses enabled transform blocks in different currencies sharing the one Cart Transform", () => {
+    const usd = addon({ currencyCode: "USD" }, { ...merge, fixedBundlePriceCents: 500 }, "a");
+    const eur = addon({ currencyCode: "EUR" }, { ...merge, discountPercent: 10 }, "b");
+    const conflict = parseConvertProfile(profileWith(usd, eur));
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) expect(conflict.errors.join("\n")).toMatch(/currenc/);
+    expect(parseConvertProfile(profileWith(usd, { ...eur, enabled: false })).ok).toBe(true);
+  });
+});

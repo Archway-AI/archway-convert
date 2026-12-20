@@ -69,18 +69,37 @@ export interface ReconcileProfileFunctionsInput {
   readonly profile: Pick<ConvertProfile, "blocks">;
   readonly hostPort: HostFunctionAdminPort;
   readonly dryRun?: boolean | undefined;
+  /** The currency of minor-unit bundle amounts when no transform block names one. */
+  readonly currencyCode?: string | undefined;
 }
 
+/**
+ * One Cart Transform serves every enabled bundle block, so their currencies must agree. Throws before any write on a
+ * conflict, or when minor-unit amounts have no currency at all.
+ */
 function desiredCartTransformManifest(
   blocks: ConvertProfile["blocks"],
+  currencyCode: string | undefined,
 ): CartTransformManifest | undefined {
   const rules: CartTransformRule[] = [];
+  const currencies = new Set(currencyCode === undefined ? [] : [currencyCode]);
   for (const block of blocks) {
     if (block.enabled && "cartTransformBundles" in block && block.cartTransformBundles) {
       rules.push(...block.cartTransformBundles);
+      if (block.currencyCode !== undefined) currencies.add(block.currencyCode);
     }
   }
-  return rules.length === 0 ? undefined : compileCartTransformManifest(rules);
+  if (rules.length === 0) return undefined;
+  if (currencies.size > 1) {
+    throw new Error(
+      `Cart transform blocks name conflicting currencies: ${[...currencies].toSorted().join(", ")}`,
+    );
+  }
+  const [currency] = currencies;
+  return compileCartTransformManifest({
+    rules,
+    ...(currency === undefined ? {} : { currencyCode: currency }),
+  });
 }
 
 const byId = (a: HostCartTransformNode, b: HostCartTransformNode): number =>
@@ -102,7 +121,7 @@ export async function reconcileProfileFunctions(
     discountRules.length === 0
       ? []
       : [compileDiscountRulesToFunctionManifest(discountRules, "shopify_function")];
-  const desiredTransform = desiredCartTransformManifest(input.profile.blocks);
+  const desiredTransform = desiredCartTransformManifest(input.profile.blocks, input.currencyCode);
 
   const granted = new Set(await hostPort.grantedScopes());
   const [existingDiscounts, existingTransforms] = await Promise.all([

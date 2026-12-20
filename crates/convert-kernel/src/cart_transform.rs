@@ -366,8 +366,12 @@ pub(crate) fn evaluate(
                             // this line rather than aborting unrelated cart transforms.
                             continue;
                         }
-                        operations.push(expand(&components, l, digits)?);
-                        available[i] = 0;
+                        // A runtime failure (a parent discounted below its fixed components, or
+                        // too many expanded items) skips only this line, never the whole run.
+                        if let Ok(operation) = expand(&components, l, digits) {
+                            operations.push(operation);
+                            available[i] = 0;
+                        }
                     }
                 }
             }
@@ -471,6 +475,22 @@ pub(crate) fn evaluate(
     Ok(json!({"operations":operations}))
 }
 
+/// True when a rule prices in minor units, which only mean something in one currency.
+pub(crate) fn has_monetary_amounts(rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| match rule {
+        Rule::LinesMerge {
+            fixed_bundle_price_cents,
+            ..
+        } => fixed_bundle_price_cents.is_some(),
+        Rule::LineExpand { components, .. } => components
+            .iter()
+            .any(|c| c.fixed_unit_price_cents.is_some()),
+        Rule::LineUpdate { pricing, .. } => {
+            pricing.min_cents.is_some() || pricing.max_cents.is_some() || pricing.tiers.is_some()
+        }
+    })
+}
+
 pub fn evaluate_cart_transform<'de>(
     input: impl serde::Deserializer<'de, Error = serde_json::Error>,
 ) -> Result<Value, String> {
@@ -538,19 +558,73 @@ mod tests {
             json!({"lineUpdate":{"cartLineId":"protect","price":{"adjustment":{"fixedPricePerUnit":{"amount":"2.25"}}}}})
         );
     }
+    const PROTECTION: &str = r#"{"type":"line_update","variantId":"protect","pricing":{"percentOfEligibleSubtotalBps":1000}}"#;
+    fn protection_only(operations: &Value, amount: &str) {
+        assert_eq!(
+            operations["operations"],
+            json!([{"lineUpdate":{"cartLineId":"protect","price":{"adjustment":{"fixedPricePerUnit":{"amount":amount}}}}}])
+        );
+    }
     #[test]
-    fn enforces_shopify_150_expanded_item_cap() {
+    fn enforces_shopify_150_expanded_item_cap_by_skipping_only_that_line() {
         let components: Vec<Value> = (0..100)
             .map(|i| json!({"merchandiseId":format!("m{i}"),"quantity":2,"weightBps":100}))
             .collect();
-        let lines = json!([{"lineId":"p","variantId":"p","quantity":1,"unitPriceCents":101}]);
-        assert!(
-            run(
-                lines,
-                json!([{"type":"line_expand","parentVariantId":"p","components":components}])
-            )
-            .is_err()
+        let lines = json!([
+            {"lineId":"p","variantId":"p","quantity":1,"unitPriceCents":101},
+            {"lineId":"protect","variantId":"protect","quantity":1,"unitPriceCents":500}
+        ]);
+        let expand = json!({"type":"line_expand","parentVariantId":"p","components":components});
+        let protection: Value = serde_json::from_str(PROTECTION).unwrap();
+        for rules in [json!([expand, protection]), json!([protection, expand])] {
+            // 10% of the eligible 1.01 parent subtotal.
+            protection_only(&run(lines.clone(), rules).unwrap(), "0.10");
+        }
+    }
+    #[test]
+    fn a_parent_discounted_below_its_fixed_components_never_blocks_other_rules() {
+        let lines = json!([
+            {"lineId":"parent","variantId":"bundle","quantity":1,"unitPriceCents":500},
+            {"lineId":"protect","variantId":"protect","quantity":1,"unitPriceCents":500},
+            {"lineId":"a","variantId":"a","quantity":2,"unitPriceCents":1000}
+        ]);
+        let expand = json!({"type":"line_expand","parentVariantId":"bundle","components":[
+            {"merchandiseId":"x","quantity":1,"fixedUnitPriceCents":1000}]});
+        let protection: Value = serde_json::from_str(PROTECTION).unwrap();
+        let merge = json!({"type":"lines_merge","title":"Pair","parentVariantId":"pair",
+            "components":[{"variantId":"a","quantity":2}],"discountPercent":10});
+        let result = run(lines, json!([expand, protection, merge])).unwrap();
+        let operations = result["operations"].as_array().unwrap();
+        assert_eq!(operations.len(), 2);
+        // 10% of parent 5.00 + pair 20.00.
+        assert_eq!(
+            operations[0],
+            json!({"lineUpdate":{"cartLineId":"protect","price":{"adjustment":{"fixedPricePerUnit":{"amount":"2.50"}}}}})
         );
+        assert_eq!(
+            operations[1]["linesMerge"]["cartLines"],
+            json!([{"cartLineId":"a","quantity":2}])
+        );
+    }
+    #[test]
+    fn monetary_rules_are_detected_by_their_minor_unit_amounts() {
+        let typed = |rules: Value| -> Vec<Rule> { serde_json::from_value(rules).unwrap() };
+        for rules in [
+            json!([{"type":"lines_merge","title":"S","parentVariantId":"p","components":[{"variantId":"a","quantity":1}],"fixedBundlePriceCents":1}]),
+            json!([{"type":"line_expand","parentVariantId":"p","components":[{"merchandiseId":"a","quantity":1,"fixedUnitPriceCents":0}]}]),
+            json!([{"type":"line_update","variantId":"v","pricing":{"percentOfEligibleSubtotalBps":1,"minCents":0}}]),
+            json!([{"type":"line_update","variantId":"v","pricing":{"percentOfEligibleSubtotalBps":1,"maxCents":9}}]),
+            json!([{"type":"line_update","variantId":"v","pricing":{"tiers":[{"minSubtotalCents":0,"priceCents":1}]}}]),
+        ] {
+            assert!(has_monetary_amounts(&typed(rules.clone())), "{rules}");
+        }
+        for rules in [
+            json!([{"type":"lines_merge","title":"S","parentVariantId":"p","components":[{"variantId":"a","quantity":1}],"discountPercent":10}]),
+            json!([{"type":"line_expand","parentVariantId":"p","components":[{"merchandiseId":"a","quantity":1,"weightBps":10000}]}]),
+            json!([{"type":"line_update","variantId":"v","pricing":{"percentOfEligibleSubtotalBps":250}}]),
+        ] {
+            assert!(!has_monetary_amounts(&typed(rules.clone())), "{rules}");
+        }
     }
     #[test]
     fn expansion_conserves_minor_units_including_zero() {
@@ -582,7 +656,11 @@ mod tests {
     fn invalid_prices_and_duplicate_ids_fail_closed() {
         let line = json!({"lineId":"id","variantId":"v","quantity":1,"unitPriceCents":100});
         assert!(run(json!([line, line]), json!([])).is_err());
-        assert!(run(json!([line]),json!([{"type":"line_expand","parentVariantId":"v","components":[{"merchandiseId":"a","quantity":2,"fixedUnitPriceCents":45}]}])).is_err());
+        // A fixed remainder that cannot be placed skips the line instead of failing the run.
+        assert_eq!(
+            run(json!([line]),json!([{"type":"line_expand","parentVariantId":"v","components":[{"merchandiseId":"a","quantity":2,"fixedUnitPriceCents":45}]}])).unwrap(),
+            json!({"operations":[]})
+        );
         assert!(run(json!([line]),json!([{"type":"line_update","variantId":"v","pricing":{"tiers":[],"percentOfEligibleSubtotalBps":300}}])).is_err());
     }
 }

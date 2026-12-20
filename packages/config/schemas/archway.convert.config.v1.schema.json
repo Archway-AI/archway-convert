@@ -2300,6 +2300,10 @@
                       ]
                     }
                   },
+                  "currencyCode": {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
+                  },
                   "heading": {
                     "type": "string",
                     "minLength": 1,
@@ -3054,6 +3058,10 @@
                       ]
                     }
                   },
+                  "currencyCode": {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
+                  },
                   "heading": {
                     "type": "string",
                     "minLength": 1,
@@ -3471,6 +3479,10 @@
                         }
                       ]
                     }
+                  },
+                  "currencyCode": {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
                   },
                   "requiredProductIds": {
                     "maxItems": 200,
@@ -3957,6 +3969,10 @@
                               }
                             ]
                           }
+                        },
+                        "currencyCode": {
+                          "type": "string",
+                          "pattern": "^[A-Z]{3}$"
                         },
                         "heading": {
                           "type": "string",
