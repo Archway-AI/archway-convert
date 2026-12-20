@@ -677,3 +677,71 @@ it("agrees with live WASM on group and gift exclusions", () => {
     expect(wasmDiscount(request).allocations).toEqual([]);
   }
 });
+
+describe("progress bar exclusions reach every emitted rule (C-4)", () => {
+  const block = BlockSchema.parse({
+    ...progress,
+    excludedVariantIds: ["gift-card"],
+    excludedTags: ["card"],
+    tiers: [
+      { thresholdCents: 100, label: "Delivery", rewardType: "free_shipping" },
+      { thresholdCents: 150, label: "Save", rewardType: "percent_discount", discountPercent: 50 },
+      { thresholdCents: 200, label: "Gift", rewardType: "free_gift", giftVariantId: "gift" },
+      { thresholdCents: 250, label: "Fixed", rewardType: "fixed_discount", discountCents: 40 },
+    ],
+  });
+  const rules = profileDiscountRules([block]);
+  // A $500 gift card and a $500 tagged card would each cross every tier; only the $0.50 line is eligible.
+  function excludedOnly(paidCents: number): CartContext {
+    const c = cart(["gift-card", 1, 500, "gc"], ["tagged", 1, 500, "tagged"], ["a", 1, paidCents]);
+    return {
+      ...c,
+      lines: c.lines.map((l) => ({ ...l, tags: l.lineId === "tagged" ? ["card"] : [] })),
+    };
+  }
+
+  it("forwards excludedVariantIds and excludedTags onto free_shipping, free_gwp and tiered_spend", () => {
+    expect(rules.map((r) => r.type).toSorted()).toEqual(
+      ["free_gwp", "free_shipping", "tiered_spend"].toSorted(),
+    );
+    for (const rule of rules) {
+      expect(rule, rule.type).toMatchObject({
+        excludedVariantIds: ["gift-card"],
+        excludedTags: ["card"],
+      });
+    }
+    for (const target of ["commerce_wasm", "shopify_function"] as const) {
+      for (const rule of compile(rules, target).rules) {
+        expect(rule, `${target} ${rule.type}`).toMatchObject({
+          excludedVariantIds: ["gift-card"],
+          excludedTags: ["card"],
+        });
+      }
+    }
+  });
+
+  it("never lets excluded lines unlock or receive a discount, gift or free shipping", () => {
+    const c = excludedOnly(50);
+    expect(commerce(rules, c)).toMatchObject({
+      totalDiscountCents: 0,
+      allocations: [],
+      autoAddGifts: [],
+      freeShippingUnlocked: false,
+    });
+    expect(shopifyTotal(shopify(rules, c))).toBe(0);
+    const manifest = compile(rules, "shopify_function");
+    expect(runShopifyDeliveryFunction(manifest, c, ["g"])).toEqual({ operations: [] });
+    for (const rule of manifest.rules) {
+      const request = toKernelDiscountInput(rule, c);
+      expect(wasmDiscount(request), rule.type).toEqual(evaluateKernelDiscount(request));
+      expect(wasmDiscount(request).allocations, rule.type).toEqual([]);
+    }
+  });
+
+  it("rewards only the eligible line once it alone crosses a tier", () => {
+    const out = commerce(rules, excludedOnly(160));
+    expect(out.allocations).toEqual([{ lineId: "line-2", discountCents: 80, messages: ["Save"] }]);
+    expect(out.freeShippingUnlocked).toBe(true);
+    expect(out.autoAddGifts).toEqual([]);
+  });
+});
