@@ -84,9 +84,10 @@ class McpClient {
     const cliPath = fileURLToPath(new URL("../../../packages/config/dist/cli.js", import.meta.url));
     this.child = spawn(
       process.execPath,
-      [cliPath, "mcp", "--database-url", databaseUrl, "--actor", "mcp-test"],
+      [cliPath, "mcp", "--allow-all-tenants", "--actor", "mcp-test"],
       {
         stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, DATABASE_URL: databaseUrl },
       },
     );
     createInterface({ input: this.child.stdout }).on("line", (line) => {
@@ -365,34 +366,58 @@ describe("archway.convert.config.v1 across HTTP, CLI and MCP on PostgreSQL 18", 
 
     const docFile = join(tmp, "config.json");
     writeFileSync(docFile, JSON.stringify(sourceDoc));
-    const db = ["--tenant-id", freshId, "--database-url", h.db.connectionString];
-    const inSync = await cli("config", "drift", docFile, ...db);
-    expect(inSync.code).toBe(0);
-    expect(JSON.parse(inSync.stdout)).toMatchObject({ in_sync: true, plan_hash: second.plan_hash });
+    const argvUrl = await cli(
+      "config",
+      "drift",
+      docFile,
+      "--tenant-id",
+      freshId,
+      "--database-url",
+      h.db.connectionString,
+    );
+    expect(argvUrl.code).toBe(1);
+    expect(argvUrl.stderr).toContain(
+      "Pass DATABASE_URL via environment variable, not --database-url argv",
+    );
+    expect(argvUrl.stderr).not.toContain(h.db.connectionString);
+    const previousUrl = process.env["DATABASE_URL"];
+    process.env["DATABASE_URL"] = h.db.connectionString;
+    try {
+      const db = ["--tenant-id", freshId];
+      const inSync = await cli("config", "drift", docFile, ...db);
+      expect(inSync.code).toBe(0);
+      expect(JSON.parse(inSync.stdout)).toMatchObject({
+        in_sync: true,
+        plan_hash: second.plan_hash,
+      });
 
-    const drifted = structuredClone(sourceDoc) as unknown as {
-      content_sha256?: string;
-      resources: { surveys: Array<{ prompt: string }> };
-    };
-    delete drifted.content_sha256;
-    drifted.resources.surveys[0]!.prompt = "Who recommended us?";
-    const driftFile = join(tmp, "drifted.json");
-    writeFileSync(driftFile, JSON.stringify(drifted));
-    const drift = await cli("config", "drift", driftFile, ...db);
-    expect(drift.code).toBe(2);
-    expect(JSON.parse(drift.stdout)).toMatchObject({ in_sync: false, summary: { update: 1 } });
+      const drifted = structuredClone(sourceDoc) as unknown as {
+        content_sha256?: string;
+        resources: { surveys: Array<{ prompt: string }> };
+      };
+      delete drifted.content_sha256;
+      drifted.resources.surveys[0]!.prompt = "Who recommended us?";
+      const driftFile = join(tmp, "drifted.json");
+      writeFileSync(driftFile, JSON.stringify(drifted));
+      const drift = await cli("config", "drift", driftFile, ...db);
+      expect(drift.code).toBe(2);
+      expect(JSON.parse(drift.stdout)).toMatchObject({ in_sync: false, summary: { update: 1 } });
 
-    const offline = await cli("config", "diff", driftFile, "--current", docFile);
-    expect(offline.code).toBe(0);
-    expect(JSON.parse(offline.stdout).plan_hash).toBe(JSON.parse(drift.stdout).plan_hash);
+      const offline = await cli("config", "diff", driftFile, "--current", docFile);
+      expect(offline.code).toBe(0);
+      expect(JSON.parse(offline.stdout).plan_hash).toBe(JSON.parse(drift.stdout).plan_hash);
 
-    const refused = await cli("config", "apply", driftFile, "--confirm", ...db);
-    expect(refused.code).toBe(1);
-    expect(refused.stderr).toMatch(/--expected-revision and --plan-hash/);
-    const dry = await cli("config", "apply", driftFile, ...db);
-    expect(dry.code).toBe(0);
-    expect(JSON.parse(dry.stdout)).toMatchObject({ dry_run: true, applied: false });
-    expect((await exportV1(freshId)).content_sha256).toBe(sourceDoc.content_sha256);
+      const refused = await cli("config", "apply", driftFile, "--confirm", ...db);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toMatch(/--expected-revision and --plan-hash/);
+      const dry = await cli("config", "apply", driftFile, ...db);
+      expect(dry.code).toBe(0);
+      expect(JSON.parse(dry.stdout)).toMatchObject({ dry_run: true, applied: false });
+      expect((await exportV1(freshId)).content_sha256).toBe(sourceDoc.content_sha256);
+    } finally {
+      if (previousUrl === undefined) delete process.env["DATABASE_URL"];
+      else process.env["DATABASE_URL"] = previousUrl;
+    }
 
     const valid = await cli("config", "validate", docFile);
     expect(valid.code).toBe(0);

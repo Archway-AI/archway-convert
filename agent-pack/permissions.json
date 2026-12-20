@@ -22,5 +22,9 @@
     "requirePlanHashOnConfigApply": true,
     "requireConfirmOnLiveWrites": true,
     "forbidForcePromotion": true
+  },
+  "guardrails": {
+    "forbidPruneWithoutExplicitApproval": true,
+    "forbidHostSectionMutation": true
   }
 }

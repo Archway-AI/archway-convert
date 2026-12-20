@@ -91,6 +91,8 @@ export async function bootConvertApiServer(
       ...(config.postPurchaseSigningKey
         ? { postPurchaseSigningKey: config.postPurchaseSigningKey }
         : {}),
+      ...(config.approvalSigningKey ? { approvalSigningKey: config.approvalSigningKey } : {}),
+      mcpAllowedOrigins: config.mcpAllowedOrigins,
       ...(config.shopify
         ? { shopifyApiKey: config.shopify.apiKey, shopifyAppSecret: config.shopify.appSecret }
         : {}),

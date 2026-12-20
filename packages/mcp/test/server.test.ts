@@ -28,6 +28,17 @@ function rpc(name: string, args: unknown) {
     params: { name, arguments: args },
   });
 }
+async function confirmed(
+  target: ReturnType<typeof createConvertMcpServer>,
+  tenant: string,
+  desired: unknown,
+) {
+  const reviewed = await target.callTool("convert_config_plan", {
+    tenantId: tenant,
+    profile: desired as typeof profile,
+  });
+  return { confirm: true as const, planHash: reviewed.planHash };
+}
 beforeAll(async () => {
   db = await createTestDb();
   async function tenant(shopId: string) {
@@ -132,11 +143,69 @@ it("rejects impersonation, bypasses, unguarded writes and sensitive data", async
     const result = await rpc(name, {
       tenantId,
       profile: { ...profile, host: { ...profile.host, shopDomain: "private@example.test" } },
-      ...(name === "convert_config_apply" ? { expectedVersion: 0 } : {}),
+      ...(name === "convert_config_apply"
+        ? { expectedVersion: 0, confirm: true, planHash: `sha256:${"0".repeat(64)}` }
+        : {}),
     });
     expect(result).toMatchObject({ error: { code: -32602 } });
     expect(JSON.stringify(result)).not.toContain("private");
   }
+});
+it("refuses a live legacy apply without confirm and the reviewed plan hash", async () => {
+  const agent = createConvertMcpServer({
+    pool: db.pool,
+    actor: "confirm-agent",
+    allowedTenantIds: [other],
+  });
+  const desired = {
+    ...profile,
+    host: { ...profile.host, shopId: "123", shopDomain: "confirm-123.myshopify.com" },
+  };
+  const before = await agent.callTool("convert_config_export", { tenantId: other });
+  const reviewed = await agent.callTool("convert_config_plan", {
+    tenantId: other,
+    profile: desired,
+  });
+  expect(reviewed.planHash).toMatch(/^sha256:[0-9a-f]{64}$/);
+  const guard = { expectedVersion: before.version };
+  for (const extra of [
+    {},
+    { confirm: true },
+    { planHash: reviewed.planHash },
+    { confirm: false, planHash: reviewed.planHash },
+  ]) {
+    const response = await agent.dispatch({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "convert_config_apply",
+        arguments: { tenantId: other, profile: desired, ...guard, ...extra },
+      },
+    });
+    expect(response).toMatchObject({ error: { code: -32602 } });
+  }
+  await expect(
+    agent.callTool("convert_config_apply", {
+      tenantId: other,
+      profile: {
+        ...desired,
+        rulesets: desired.rulesets.map((ruleset) => ({ ...ruleset, name: "Changed after review" })),
+      },
+      ...guard,
+      confirm: true,
+      planHash: reviewed.planHash,
+    }),
+  ).rejects.toMatchObject({ status: 409, data: { error: "plan_hash_mismatch" } });
+  expect(
+    await agent.callTool("convert_config_apply", {
+      tenantId: other,
+      profile: desired,
+      ...guard,
+      dryRun: true,
+    }),
+  ).toMatchObject({ dryRun: true, applied: false });
+  expect(await agent.callTool("convert_config_export", { tenantId: other })).toEqual(before);
 });
 it("plans without writing, applies once under the session actor and reports conflicts", async () => {
   const initial = await server.callTool("convert_config_export", {
@@ -147,8 +216,14 @@ it("plans without writing, applies once under the session actor and reports conf
     result: { structuredContent: { plan: { hasChanges: true } } },
   });
   expect(await server.callTool("convert_config_export", { tenantId })).toEqual(initial);
+  const review = await confirmed(server, tenantId, profile);
   expect(
-    await rpc("convert_config_apply", { tenantId, profile, expectedDigest: initial.digest }),
+    await rpc("convert_config_apply", {
+      tenantId,
+      profile,
+      expectedDigest: initial.digest,
+      ...review,
+    }),
   ).toMatchObject({ result: { structuredContent: { applied: true, version: 1 } } });
   const current = await server.callTool("convert_config_export", { tenantId });
   const conflict = {
@@ -158,13 +233,23 @@ it("plans without writing, applies once under the session actor and reports conf
     actualDigest: current.digest,
   };
   expect(
-    await rpc("convert_config_apply", { tenantId, profile, expectedVersion: 0 }),
+    await rpc("convert_config_apply", { tenantId, profile, expectedVersion: 0, ...review }),
   ).toMatchObject({ error: { code: -32009, data: conflict } });
   await expect(
-    server.callTool("convert_config_apply", { tenantId, profile, expectedDigest: initial.digest }),
+    server.callTool("convert_config_apply", {
+      tenantId,
+      profile,
+      expectedDigest: initial.digest,
+      ...review,
+    }),
   ).rejects.toMatchObject({ status: 409, data: conflict });
   expect(
-    await server.callTool("convert_config_apply", { tenantId, profile, expectedVersion: 1 }),
+    await server.callTool("convert_config_apply", {
+      tenantId,
+      profile,
+      expectedVersion: 1,
+      ...(await confirmed(server, tenantId, profile)),
+    }),
   ).toMatchObject({ noOp: true });
   const audit = await withTenantTransaction(
     db.pool,
@@ -198,6 +283,7 @@ it("previews draft and stored rules without changing config", async () => {
   await preview.callTool("convert_config_apply", {
     tenantId: other,
     profile: desired,
+    ...(await confirmed(preview, other, desired)),
     expectedVersion: 0,
   });
   const stored = { tenantId: other, cart, rulesetKey: "rs_ty_upsell" };
@@ -410,7 +496,9 @@ it("returns redacted profile validation issues without echoing raw values", asyn
     const response = await rpc(name, {
       tenantId,
       profile: leaky,
-      ...(name === "convert_config_apply" ? { expectedVersion: 1 } : {}),
+      ...(name === "convert_config_apply"
+        ? { expectedVersion: 1, confirm: true, planHash: `sha256:${"0".repeat(64)}` }
+        : {}),
     });
     expect(response).toMatchObject({
       error: {
@@ -433,6 +521,8 @@ it("returns redacted profile validation issues without echoing raw values", asyn
       tenantId,
       profile: leaky as unknown as typeof profile,
       expectedVersion: 1,
+      confirm: true,
+      planHash: `sha256:${"0".repeat(64)}`,
     }),
   ).rejects.toMatchObject({ status: 400, data: { error: "invalid_profile" } });
 });
@@ -451,6 +541,7 @@ it("plans a sample and reports guardrails without changing configuration", async
     tenantId,
     profile,
     expectedVersion: baseline.version,
+    ...(await confirmed(server, tenantId, profile)),
   });
   const before = await server.callTool("convert_config_export", { tenantId });
   const plan = await server.callTool("convert_promote_winner_plan", {

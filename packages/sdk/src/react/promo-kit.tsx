@@ -18,6 +18,10 @@ import {
   type TrustBadge,
 } from "../core/promo-kit.js";
 
+function externalLinkRel(href: string): "noopener noreferrer" | undefined {
+  return /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href.trim()) ? "noopener noreferrer" : undefined;
+}
+
 type BarProps = {
   config: SmartBarConfig;
   input: SmartBarInput;
@@ -41,7 +45,11 @@ function SmartBar({ config, input, onDismiss }: BarProps) {
           <progress aria-label="Free shipping" max={100} value={bar.progressPercent} />
         )}
       </div>
-      {bar.ctaHref && <a href={bar.ctaHref}>{bar.ctaLabel ?? bar.ctaHref}</a>}
+      {bar.ctaHref && (
+        <a href={bar.ctaHref} rel={externalLinkRel(bar.ctaHref)}>
+          {bar.ctaLabel ?? bar.ctaHref}
+        </a>
+      )}
       {bar.dismissible && (
         <button
           type="button"
@@ -207,7 +215,11 @@ function OfferDialog(props: OverlayProps) {
         {config.badge && <span>{config.badge}</span>}
         <h2 id={title}>{config.heading}</h2>
         {config.body && <p>{config.body}</p>}
-        {config.ctaHref && <a href={config.ctaHref}>{config.ctaLabel ?? config.ctaHref}</a>}
+        {config.ctaHref && (
+          <a href={config.ctaHref} rel={externalLinkRel(config.ctaHref)}>
+            {config.ctaLabel ?? config.ctaHref}
+          </a>
+        )}
         {config.leadCapture ? (
           <CaptureForm {...props} lead={config.leadCapture} />
         ) : (
@@ -316,7 +328,11 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
           />
           {lead.consentText}
         </label>
-        {lead.privacyPolicyHref && <a href={lead.privacyPolicyHref}>Privacy policy</a>}
+        {lead.privacyPolicyHref && (
+          <a href={lead.privacyPolicyHref} rel={externalLinkRel(lead.privacyPolicyHref)}>
+            Privacy policy
+          </a>
+        )}
         <button disabled={!consent || pending} type="submit">
           {pending ? "Submitting…" : (lead.submitLabel ?? "Submit")}
         </button>

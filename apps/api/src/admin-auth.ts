@@ -5,11 +5,28 @@ import type { MiddlewareHandler } from "hono";
 import { MIN_SECRET_BYTES, SIGNATURE_HEADER, TIMESTAMP_HEADER } from "./signature.ts";
 import { STOREFRONT_TOKEN_HEADER } from "./storefront-auth.ts";
 
+export const ADMIN_SCOPES = [
+  "config:read",
+  "config:write",
+  "experiments:promote",
+  "breakglass:force",
+] as const;
+export type AdminScope = (typeof ADMIN_SCOPES)[number];
+export type AdminActorKind = "person" | "agent";
+
 /** Who an admin bearer token authenticates, and which tenants it may read or change. */
 export interface AdminPrincipal {
   /** Recorded as the config audit actor; never taken from the request body. */
   readonly actor: string;
   readonly allowedTenantIds: "all" | readonly string[];
+  /** Omitted means `"person"`. An agent's live writes need a human approval warrant and never break-glass force. */
+  readonly actorKind?: AdminActorKind | undefined;
+  /** Omitted means every scope (legacy person tokens). When present it is enforced exactly. */
+  readonly scopes?: readonly AdminScope[] | undefined;
+}
+
+export function hasAdminScope(principal: AdminPrincipal, scope: AdminScope): boolean {
+  return principal.scopes === undefined || principal.scopes.includes(scope);
 }
 
 /** A structured refusal that the middleware maps to its exact status, never to another credential path. */
@@ -205,12 +222,27 @@ export function adminTokenMap(
     if (principal.allowedTenantIds !== "all" && !principal.allowedTenantIds.every(isValidUuid)) {
       throw new Error("Admin principal tenant ids must be UUIDs");
     }
+    if (
+      principal.actorKind !== undefined &&
+      principal.actorKind !== "person" &&
+      principal.actorKind !== "agent"
+    ) {
+      throw new Error("Admin principal actorKind must be person or agent");
+    }
+    if (
+      principal.scopes !== undefined &&
+      !principal.scopes.every((scope) => (ADMIN_SCOPES as readonly string[]).includes(scope))
+    ) {
+      throw new Error("Admin principal scopes must be known admin scopes");
+    }
     const normalized: AdminPrincipal = {
       actor: principal.actor,
       allowedTenantIds:
         principal.allowedTenantIds === "all"
           ? "all"
           : principal.allowedTenantIds.map((id) => id.toLowerCase()),
+      ...(principal.actorKind === undefined ? {} : { actorKind: principal.actorKind }),
+      ...(principal.scopes === undefined ? {} : { scopes: [...new Set(principal.scopes)] }),
     };
     return { digest: digest(token.reveal()), principal: normalized };
   });
@@ -280,5 +312,14 @@ export function adminSession(resolve: AdminSessionResolver): MiddlewareHandler<A
         headers,
       });
     }
+  };
+}
+
+export function requireAdminScope(scope: AdminScope): MiddlewareHandler<AdminEnv> {
+  return async (c, next) => {
+    if (!hasAdminScope(c.var.admin, scope)) {
+      return c.json({ error: "insufficient_scope", required: scope }, 403, ADMIN_ERROR_HEADERS);
+    }
+    await next();
   };
 }

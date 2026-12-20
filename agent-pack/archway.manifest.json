@@ -11,8 +11,8 @@
   "files": [
     {
       "path": "AGENTS.md",
-      "sha256": "05db21afe974223430c280e5601957f9761e98d0c95761c12085412961b20d6e",
-      "bytes": 2570,
+      "sha256": "5f1f648f4af5bff34ab064ef05bf85b5c90acb7030991248d05a7810fbfa9631",
+      "bytes": 2845,
       "mediaType": "text/markdown"
     },
     {
@@ -35,8 +35,8 @@
     },
     {
       "path": "convert/skills/build-convert-funnel/SKILL.md",
-      "sha256": "7b91a6f6c7c3eb128a1bbba455aa0f7e49cc8b18c77a543d6d63c64cc4664df5",
-      "bytes": 3838,
+      "sha256": "c2777f3345702978c8d828eddbecdd657c4ea06d7991645570900ed6fe33445c",
+      "bytes": 3830,
       "mediaType": "text/markdown"
     },
     {
@@ -47,8 +47,8 @@
     },
     {
       "path": "permissions.json",
-      "sha256": "051222621abd8d33c06f376a4e6c9342259e180efe3a24b8034a66ff275f4d45",
-      "bytes": 748,
+      "sha256": "e32bcc34c425d6bd741ec87e3fe0f3a984d8fa87c36a5c380568f7bcd4c6217e",
+      "bytes": 857,
       "mediaType": "application/json"
     }
   ]

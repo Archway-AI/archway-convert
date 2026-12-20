@@ -1,8 +1,8 @@
 // Admin-only, read-only explanations of what a storefront would be served. Nothing here records exposures or
 // writes: tenant reads run in read-only transactions and bucket assignments are computed, never persisted.
 import {
+  parseRuleset,
   PromoPlacementSchema,
-  RulesetSchema,
   scanForSecretsOrPii,
   type ProfileBlock,
 } from "@archwayai/convert-config";
@@ -69,6 +69,23 @@ export const TracePromoBodySchema = z.strictObject({
   subjectToken: SubjectToken,
 });
 export type TracePromoBody = z.output<typeof TracePromoBodySchema>;
+
+const MAX_TRACE_STRING = 256;
+
+function truncateTraceOutput<T>(value: T): T {
+  if (typeof value === "string") {
+    return (
+      value.length > MAX_TRACE_STRING ? `[redacted: ${value.length} characters]` : value
+    ) as T;
+  }
+  if (Array.isArray(value)) return value.map(truncateTraceOutput) as T;
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [key, truncateTraceOutput(entry)]),
+    ) as T;
+  }
+  return value;
+}
 
 /** Fails closed: a trace that would carry a secret or PII is withheld entirely, and the findings are not echoed. */
 function safe(body: Record<string, unknown>): TraceOutcome {
@@ -201,10 +218,10 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
   const { tenantId, context, rulesetId, blockKey, subjectToken } = input;
   let inline: Ruleset | undefined;
   if (input.ruleset !== undefined) {
-    const parsed = RulesetSchema.safeParse(input.ruleset);
-    if (!parsed.success)
-      return { status: 400, body: { error: "invalid_ruleset", issues: zodIssues(parsed.error) } };
-    inline = parsed.data as Ruleset;
+    const parsed = parseRuleset(input.ruleset);
+    if (!parsed.ok)
+      return { status: 400, body: { error: "invalid_ruleset", issues: parsed.issues } };
+    inline = parsed.value as Ruleset;
   }
   const { catalog: suppliedCatalog, copurchaseEdges: suppliedEdges, triggerLineId } = context;
   const productIds = [...new Set(context.cart.lines.map((line) => line.productId))];
@@ -321,7 +338,7 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
     catalogSource: suppliedCatalog === undefined ? "host" : "synthetic",
     catalogSize: catalog.length,
     edgeSource: suppliedEdges === undefined ? "live" : "synthetic",
-    trace: {
+    trace: truncateTraceOutput({
       ...explained,
       candidates: trace.candidates.map(({ variantId, sourceRuleId, actionType, score }) => ({
         variantId,
@@ -329,9 +346,9 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
         actionType,
         score,
       })),
-    },
-    bindingDrops,
-    offers,
+    }),
+    bindingDrops: truncateTraceOutput(bindingDrops),
+    offers: truncateTraceOutput(offers),
     wouldServe: offers.length > 0,
     ...(blockKey === undefined
       ? {}

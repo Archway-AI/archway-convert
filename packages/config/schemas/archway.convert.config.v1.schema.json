@@ -159,6 +159,7 @@
                     },
                     "name": {
                       "type": "string",
+                      "minLength": 1,
                       "maxLength": 120
                     },
                     "priority": {
@@ -334,6 +335,7 @@
                             },
                             "badge": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 60
                             }
                           },
@@ -547,6 +549,7 @@
                             },
                             "badge": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 60
                             },
                             "discountPercent": {
@@ -713,6 +716,7 @@
                             },
                             "badge": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 60
                             }
                           },
@@ -865,6 +869,7 @@
                             },
                             "badge": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 60
                             }
                           },
@@ -992,6 +997,7 @@
                                   },
                                   "label": {
                                     "type": "string",
+                                    "minLength": 1,
                                     "maxLength": 80
                                   }
                                 },
@@ -1203,6 +1209,7 @@
                       },
                       "badge": {
                         "type": "string",
+                        "minLength": 1,
                         "maxLength": 60
                       }
                     },
@@ -1416,6 +1423,7 @@
                       },
                       "badge": {
                         "type": "string",
+                        "minLength": 1,
                         "maxLength": 60
                       },
                       "discountPercent": {
@@ -1582,6 +1590,7 @@
                       },
                       "badge": {
                         "type": "string",
+                        "minLength": 1,
                         "maxLength": 60
                       }
                     },
@@ -1734,6 +1743,7 @@
                       },
                       "badge": {
                         "type": "string",
+                        "minLength": 1,
                         "maxLength": 60
                       }
                     },
@@ -1861,6 +1871,7 @@
                             },
                             "label": {
                               "type": "string",
+                              "minLength": 1,
                               "maxLength": 80
                             }
                           },
@@ -2536,6 +2547,7 @@
                   },
                   "label": {
                     "type": "string",
+                    "minLength": 1,
                     "maxLength": 120
                   }
                 },
@@ -3521,6 +3533,7 @@
                   },
                   "description": {
                     "type": "string",
+                    "minLength": 1,
                     "maxLength": 240
                   },
                   "variantId": {
@@ -3529,6 +3542,7 @@
                   },
                   "ctaLabel": {
                     "type": "string",
+                    "minLength": 1,
                     "maxLength": 40
                   },
                   "defaultEnabled": {
@@ -3795,6 +3809,7 @@
                         },
                         "subheading": {
                           "type": "string",
+                          "minLength": 1,
                           "maxLength": 240
                         },
                         "rulesetKey": {
@@ -4524,6 +4539,7 @@
               },
               "otherLabel": {
                 "type": "string",
+                "minLength": 1,
                 "maxLength": 60
               },
               "skipReturningCustomers": {
@@ -4806,12 +4822,14 @@
               "cmsDocumentRef": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 256
+                "maxLength": 256,
+                "pattern": "^(?:(?:cms|mdx):\\/\\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:\\/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
               },
               "mdxBlocksRef": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 256
+                "maxLength": 256,
+                "pattern": "^(?:(?:cms|mdx):\\/\\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:\\/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
               },
               "rulesetKey": {
                 "type": "string",
@@ -4822,7 +4840,6 @@
                 "pattern": "^[a-z0-9][a-z0-9_-]{0,127}$"
               },
               "offerBindings": {
-                "default": [],
                 "type": "array",
                 "items": {
                   "type": "object",
@@ -4937,6 +4954,7 @@
                     },
                     "badge": {
                       "type": "string",
+                      "minLength": 1,
                       "maxLength": 60
                     },
                     "customAttributes": {

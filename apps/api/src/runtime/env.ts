@@ -1,7 +1,7 @@
 import { isValidUuid } from "@archwayai/convert-db";
 import { Secret } from "@archwayai/convert-host";
 import { z } from "zod";
-import { adminTokenMap, type AdminSessionResolver } from "../admin-auth.ts";
+import { ADMIN_SCOPES, adminTokenMap, type AdminSessionResolver } from "../admin-auth.ts";
 import {
   assertUnambiguousAdminAuthMode,
   createConsoleOidcResolver,
@@ -47,6 +47,13 @@ function adminEntriesFor(isProd: boolean) {
         token: strongToken.regex(/^\S+$/),
         actor: z.string().trim().min(1),
         allowedTenantIds: z.union([z.literal("all"), z.array(uuid).min(1)]),
+        actorKind: z.enum(["person", "agent"]).optional(),
+        scopes: z
+          .array(z.enum(ADMIN_SCOPES))
+          .min(1)
+          .max(ADMIN_SCOPES.length)
+          .refine((scopes) => new Set(scopes).size === scopes.length)
+          .optional(),
       }),
     )
     .min(1)
@@ -117,6 +124,8 @@ const environment = z.object({
   CONVERT_DATABASE_SSL_OPTIONAL: z.enum(["true", "false"]).default("false"),
   CONVERT_STOREFRONT_SESSION_SECRET: secret.optional(),
   CONVERT_POST_PURCHASE_SIGNING_KEY: secret.optional(),
+  CONVERT_APPROVAL_SIGNING_KEY: secret.optional(),
+  CONVERT_MCP_ALLOWED_ORIGINS: z.string().optional(),
   HOST: z.union([z.hostname(), z.ipv4(), z.ipv6()]).default("127.0.0.1"),
   PORT: integer(0, 65535).default(4420),
   PG_POOL_MAX: integer(1, 100).default(10),
@@ -276,6 +285,21 @@ function parseLeadTargets(
 
 const previousStorefrontSecretsSchema = z.array(secret).min(1).max(8);
 
+/** Comma-separated exact `https:` origins (scheme + host + optional port, nothing else). Empty means none. */
+export function parseMcpAllowedOrigins(raw: string | undefined): readonly string[] {
+  if (raw === undefined || raw.trim() === "") return [];
+  const origins = raw.split(",").map((value) => value.trim());
+  for (const origin of origins) {
+    const url = URL.canParse(origin) ? new URL(origin) : null;
+    if (url === null || url.protocol !== "https:" || url.origin !== origin) {
+      throw new Error(
+        "Invalid CONVERT_MCP_ALLOWED_ORIGINS: each entry must be an exact https origin",
+      );
+    }
+  }
+  return [...new Set(origins)];
+}
+
 function parsePreviousStorefrontSecrets(
   json: string | undefined,
   primary: Secret | undefined,
@@ -419,6 +443,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     values.CONVERT_STOREFRONT_SESSION_SECRET,
   );
   const leadTargets = parseLeadTargets(env.CONVERT_LEAD_TARGETS_JSON);
+  const mcpAllowedOrigins = parseMcpAllowedOrigins(values.CONVERT_MCP_ALLOWED_ORIGINS);
   const commerce = parseCommerce(env);
   const shopify = parseShopify(env);
   assertProductionHardening(env, {
@@ -427,6 +452,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     CONVERT_STOREFRONT_SESSION_SECRET: [values.CONVERT_STOREFRONT_SESSION_SECRET],
     CONVERT_STOREFRONT_SESSION_PREVIOUS_SECRETS_JSON: storefrontSessionPreviousSecrets ?? [],
     CONVERT_POST_PURCHASE_SIGNING_KEY: [values.CONVERT_POST_PURCHASE_SIGNING_KEY],
+    CONVERT_APPROVAL_SIGNING_KEY: [values.CONVERT_APPROVAL_SIGNING_KEY],
     COMMERCE_CLIENT_SECRET: [commerce?.clientSecret],
     SHOPIFY_APP_SECRET: [shopify?.appSecret],
     CONVERT_LEAD_TARGETS_JSON: leadTargets?.secrets ?? [],
@@ -435,6 +461,8 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     databaseUrl: values.DATABASE_URL,
     subjectHashKey: values.CONVERT_SUBJECT_HASH_KEY,
     postPurchaseSigningKey: values.CONVERT_POST_PURCHASE_SIGNING_KEY,
+    approvalSigningKey: values.CONVERT_APPROVAL_SIGNING_KEY,
+    mcpAllowedOrigins,
     providerKeyMode: providerKeys.mode,
     providerSecret: providerKeys.providerSecret,
     resolveProviderSecret: providerKeys.resolveProviderSecret,
@@ -467,6 +495,8 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     workerConcurrency: config.workerConcurrency,
     runMigrations: config.runMigrations,
     providerKeyMode: config.providerKeyMode,
+    approvalSigningEnabled: config.approvalSigningKey !== undefined,
+    mcpAllowedOrigins: config.mcpAllowedOrigins.length,
     commerceEnabled: config.commerce !== undefined,
     shopifyEnabled: config.shopify !== undefined,
   };

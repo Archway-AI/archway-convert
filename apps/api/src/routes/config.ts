@@ -9,6 +9,8 @@ import {
   diffConfigV1,
   exportConfigV1,
   generateConvertConfigV1JsonSchema,
+  jsonShapeErrors,
+  parseConvertProfile,
   parseExpectedRevisionValue,
   toConvertConfigV1,
   validateConvertConfigV1,
@@ -30,6 +32,15 @@ import { Hono, type Context } from "hono";
 import type pg from "pg";
 import { z } from "zod";
 import { canAdminTenant, type AdminEnv } from "../admin-auth.ts";
+import {
+  APPROVAL_TOKEN_HEADER,
+  authorizeLiveMutation,
+  authorizeScopeAndForce,
+  type HumanApprovalVerifier,
+  type LiveMutationRequest,
+  type MutationDenial,
+  type ScopeRequest,
+} from "../approval.ts";
 import { KeySchema, TenantIdSchema, zodIssues } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
 
@@ -96,6 +107,81 @@ function promotionError(c: AdminContext, error: unknown): Response {
 
 const forbidden = (c: AdminContext): Response => c.json({ error: "forbidden_tenant" }, 403);
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const denialResponse = (c: AdminContext, denial: MutationDenial | null): Response | null =>
+  denial === null ? null : c.json(denial, 403);
+
+const denyScope = (c: AdminContext, request: ScopeRequest): Response | null =>
+  denialResponse(c, authorizeScopeAndForce(c.var.admin, request));
+
+const denyLiveMutation = (
+  c: AdminContext,
+  approvals: HumanApprovalVerifier | undefined,
+  request: Omit<LiveMutationRequest, "token">,
+): Response | null =>
+  denialResponse(
+    c,
+    authorizeLiveMutation(c.var.admin, approvals, {
+      ...request,
+      token: c.req.header(APPROVAL_TOKEN_HEADER),
+    }),
+  );
+
+async function verifyAgentWholeProfileWarrant(
+  c: AdminContext,
+  pool: pg.Pool,
+  approvals: HumanApprovalVerifier | undefined,
+  request: {
+    readonly tenantId: string;
+    readonly profile: unknown;
+    readonly expectedVersion: number | undefined;
+    readonly expectedDigest: string | undefined;
+  },
+): Promise<
+  | { readonly ok: true; readonly expectedVersion: number; readonly expectedDigest: string }
+  | { readonly ok: false; readonly response: Response }
+> {
+  const { tenantId, expectedVersion, expectedDigest } = request;
+  const parsed = parseConvertProfile(request.profile);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      response: c.json({ error: "invalid_profile", errors: parsed.errors }, 400),
+    };
+  }
+  const current = await exportProfile(pool, tenantId);
+  const plan = await diffConfigV1(pool, tenantId, toConvertConfigV1(parsed.value), {
+    overlay: null,
+    prune: true,
+  });
+  if (
+    plan.base_revision !== configRevision(toConvertConfigV1(current.profile)) ||
+    (expectedVersion !== undefined && expectedVersion !== current.version) ||
+    (expectedDigest !== undefined && expectedDigest !== current.digest)
+  ) {
+    return {
+      ok: false,
+      response: c.json(
+        { error: "conflict", actualVersion: current.version, actualDigest: current.digest },
+        409,
+      ),
+    };
+  }
+  const denied = denyLiveMutation(c, approvals, {
+    scope: "config:write",
+    tenantId,
+    subject: {
+      action: "config_apply",
+      binding: { expectedRevision: plan.base_revision, planHash: plan.plan_hash, prune: true },
+    },
+  });
+  return denied
+    ? { ok: false, response: denied }
+    : { ok: true, expectedVersion: current.version, expectedDigest: current.digest };
+}
+
 async function readBody<T extends { readonly tenantId: string }>(
   c: AdminContext,
   schema: z.ZodType<T, unknown>,
@@ -120,7 +206,21 @@ async function readBody<T extends { readonly tenantId: string }>(
   return { ok: true, value: parsed.data };
 }
 
-const JsonObjectSchema = z.record(z.string(), z.unknown());
+/**
+ * A JSON object overlay checked as parsed, never re-built: `z.record` would silently drop an own `__proto__` key,
+ * so forbidden keys, depth and node limits are refused here instead of stripped.
+ */
+export const OverlayObjectSchema = z
+  .unknown()
+  .refine(
+    (value) =>
+      isRecord(value) &&
+      Object.getPrototypeOf(value) === Object.prototype &&
+      jsonShapeErrors(value, "$overlay").length === 0,
+    "overlay must be a plain JSON object without __proto__, constructor or prototype keys",
+  )
+  .transform((value) => value as Record<string, unknown>);
+const JsonObjectSchema = OverlayObjectSchema;
 const RequiredConfig = z.unknown().refine((v) => v !== undefined, "config is required");
 const ValidateBodySchema = z.strictObject({
   config: RequiredConfig,
@@ -141,9 +241,6 @@ const V1ApplyBodySchema = z.strictObject({
   plan_hash: z.string().max(256).optional(),
   idempotency_key: z.string().max(256).optional(),
 });
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
 
 function revisionHeaders(revision: string, contentSha256: string): Record<string, string> {
   return { etag: `"${revision}"`, "x-archway-config-sha256": contentSha256 };
@@ -222,6 +319,8 @@ export interface ConfigRouteOptions {
   readonly snapshotCache?: TenantSnapshotCache<WorkspaceSnapshot> | false | undefined;
   /** Honor dry runs and reconcile idempotently. A retry may see partial host changes. */
   readonly reconcileFunctions?: ((input: ReconcileFunctionsInput) => Promise<unknown>) | undefined;
+  /** Verifies human approval warrants for agent principals; without it every agent write is refused. */
+  readonly approvals?: HumanApprovalVerifier | undefined;
 }
 
 export class FunctionSyncError extends Error {}
@@ -371,14 +470,34 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
       );
     }
     const idempotencyKey = keyHeader ?? value.idempotency_key;
+    const dryRun = value.dry_run ?? true;
+    const prune = value.prune === true;
+    const denied = dryRun
+      ? denyScope(c, { scope: "config:read" })
+      : denyLiveMutation(c, options?.approvals, {
+          scope: "config:write",
+          tenantId,
+          subject: {
+            action: "config_apply",
+            binding: {
+              expectedRevision:
+                (expectedRevision && parseExpectedRevisionValue(expectedRevision)) ??
+                expectedRevision ??
+                "",
+              planHash: value.plan_hash ?? "",
+              prune,
+            },
+          },
+        });
+    if (denied) return denied;
 
     try {
       const reconcile = options?.reconcileFunctions;
       const hook = reconcileHook(reconcile);
       const receipt = await applyConfigV1(pool, tenantId, value.config, {
         actor: c.var.admin.actor,
-        dryRun: value.dry_run ?? true,
-        prune: value.prune === true,
+        dryRun,
+        prune,
         overlay: value.overlay ?? null,
         expectedRevision,
         planHash: value.plan_hash,
@@ -416,8 +535,22 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
   app.put("/apply", async (c) => {
     const body = await readBody(c, ApplyBodySchema);
     if (!body.ok) return body.response;
-    const { tenantId, profile, expectedVersion, expectedDigest, force, dryRun } = body.value;
+    const { tenantId, profile, force, dryRun } = body.value;
+    let { expectedVersion, expectedDigest } = body.value;
+    const live = dryRun !== true;
+    const denied = denyScope(c, { scope: live ? "config:write" : "config:read", force });
+    if (denied) return denied;
     try {
+      if (live && c.var.admin.actorKind === "agent") {
+        const warrant = await verifyAgentWholeProfileWarrant(c, pool, options?.approvals, {
+          tenantId,
+          profile,
+          expectedVersion,
+          expectedDigest,
+        });
+        if (!warrant.ok) return warrant.response;
+        ({ expectedVersion, expectedDigest } = warrant);
+      }
       const reconcile = options?.reconcileFunctions;
       const hook = reconcileHook(reconcile);
       const result = await applyProfile(pool, tenantId, profile, {
@@ -454,7 +587,7 @@ const PromoteSchema = z.strictObject({
 
 export function experimentRoutes(
   pool: pg.Pool,
-  options?: Pick<ConfigRouteOptions, "snapshotCache">,
+  options?: Pick<ConfigRouteOptions, "snapshotCache" | "approvals">,
 ) {
   const app = new Hono<AdminEnv>();
   app.post("/promote-winner", async (c) => {
@@ -469,6 +602,21 @@ export function experimentRoutes(
       scanForSecretsOrPii({ actor, experimentKey, winnerVariantKey }).length
     )
       return forbidden(c);
+    const denied = denyLiveMutation(c, options?.approvals, {
+      scope: "experiments:promote",
+      tenantId,
+      force,
+      subject: {
+        action: "promote_winner",
+        binding: {
+          experimentKey,
+          winnerVariantKey,
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          ...(expectedDigest !== undefined ? { expectedDigest } : {}),
+        },
+      },
+    });
+    if (denied) return denied;
     try {
       const result = await promoteExperimentWinner(pool, tenantId, {
         actor,

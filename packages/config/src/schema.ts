@@ -5,6 +5,7 @@ import {
   type Condition,
   type Ruleset,
 } from "@archwayai/convert-rules-engine";
+import { jsonShapeErrors } from "./json-shape.ts";
 
 export const SCHEMA_VERSION = "1.0.0" as const;
 
@@ -25,11 +26,38 @@ export const SECRET_SLOT_REF_RE =
  */
 const PUBLIC_HOSTNAME_RE =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const NON_PUBLIC_TLDS = new Set(["localhost", "local", "internal"]);
+const NON_PUBLIC_DNS_SUFFIXES = [
+  "localhost",
+  "local",
+  "internal",
+  "localdomain",
+  "home.arpa",
+] as const;
+const isNonPublicHostname = (hostname: string): boolean =>
+  NON_PUBLIC_DNS_SUFFIXES.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`));
 const SHOPIFY_SHOP_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
 
 const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 const BINDING_KEY_UNSAFE_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+const DOT_SEGMENT_RE = /(?:^|\/)\.\.(?:\/|$)/;
+const ROUTE_UNSAFE_RE = /["'<>\\]|%2f/i;
+
+function isSafeRoutePath(route: string): boolean {
+  if (BINDING_KEY_UNSAFE_RE.test(route) || ROUTE_UNSAFE_RE.test(route)) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(route);
+  } catch {
+    return false;
+  }
+  return (
+    !BINDING_KEY_UNSAFE_RE.test(decoded) &&
+    !ROUTE_UNSAFE_RE.test(decoded) &&
+    !DOT_SEGMENT_RE.test(route) &&
+    !DOT_SEGMENT_RE.test(decoded)
+  );
+}
 
 export const LineAttributeSchema = z
   .object({
@@ -103,24 +131,31 @@ export const ProductSignalFields = {
   inventoryQuantity: z.int().nonnegative().nullable().optional(),
 };
 
-// Check raw keys first because z.record drops __proto__ during parsing.
+const MAX_RECORD_ENTRIES = 50;
+
+/**
+ * Check raw keys first because z.record drops __proto__ during parsing. `prototype` is named explicitly because it is
+ * the one dangerous key that is not an own property of `Object.prototype`.
+ */
+function guardRawRecordKeys(raw: unknown, ctx: z.RefinementCtx): unknown {
+  if (raw && typeof raw === "object") {
+    const keys = Object.keys(raw);
+    if (
+      keys.length > MAX_RECORD_ENTRIES ||
+      keys.some((k) => k === "prototype" || Object.hasOwn(Object.prototype, k))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Expected at most ${MAX_RECORD_ENTRIES} entries without prototype keys`,
+      });
+    }
+  }
+  return raw;
+}
+
 function boundedRecord(value: z.ZodString) {
   return z.preprocess(
-    (raw, ctx) => {
-      if (raw && typeof raw === "object") {
-        const keys = Object.keys(raw);
-        if (
-          keys.length > 50 ||
-          keys.some((k) => k === "prototype" || Object.hasOwn(Object.prototype, k))
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            message: "Expected at most 50 entries without prototype keys",
-          });
-        }
-      }
-      return raw;
-    },
+    guardRawRecordKeys,
     z.record(z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/), value),
   );
 }
@@ -235,7 +270,7 @@ const LeafConditionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("line_attribute"),
-      key: z.string().min(1).max(128),
+      key: safeText(128),
       operator: StringOperatorSchema,
       value: z.string().optional(),
       values: z.array(z.string()).optional(),
@@ -356,22 +391,22 @@ export const AttributeBindingSchema = z
     }
   });
 
-export const FlowBindingsSchema = z.record(
-  z
-    .string()
-    .min(1)
-    .max(256)
-    .refine((key) => key !== "__proto__"),
-  z.strictObject({
-    configuratorFlowKey: FlowKey,
-    presetKey: FlowKey.optional(),
-    entryRoute: z
-      .string()
-      .max(512)
-      .regex(/^\/(?!\/)[^\\\s]*$/)
-      .optional(),
-    returnToCart: z.boolean().optional(),
-  }),
+export const FlowBindingsSchema = z.preprocess(
+  guardRawRecordKeys,
+  z.record(
+    z.string().min(1).max(256),
+    z.strictObject({
+      configuratorFlowKey: FlowKey,
+      presetKey: FlowKey.optional(),
+      entryRoute: z
+        .string()
+        .max(512)
+        .regex(/^\/(?!\/)[^\\\s]*$/)
+        .refine(isSafeRoutePath, "entryRoute must be a safe absolute path")
+        .optional(),
+      returnToCart: z.boolean().optional(),
+    }),
+  ),
 );
 const BindingFields = {
   attributeBinding: AttributeBindingSchema.optional(),
@@ -415,7 +450,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
     customAttributes: z.array(LineAttributeSchema).optional(),
     attributeBinding: AttributeBindingSchema.optional(),
     copyOverride: CopyOverrideSchema.optional(),
-    badge: z.string().max(60).optional(),
+    badge: safeText(60).optional(),
   }),
   z.strictObject({
     type: z.literal("no_products"),
@@ -429,7 +464,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
       variantIds: z.array(z.string().min(1)).min(1),
       excludeInCart: z.boolean().optional(),
       customAttributes: z.array(LineAttributeSchema).optional(),
-      badge: z.string().max(60).optional(),
+      badge: safeText(60).optional(),
       discountPercent: z.number().min(0).max(100).optional(),
     })
     .strict(),
@@ -446,7 +481,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
       excludeInCart: z.boolean().optional(),
       includeUnavailable: z.boolean().optional(),
       customAttributes: z.array(LineAttributeSchema).optional(),
-      badge: z.string().max(60).optional(),
+      badge: safeText(60).optional(),
     })
     .strict(),
   z
@@ -460,7 +495,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
       limit: z.number().int().min(1).max(24).optional(),
       excludeInCart: z.boolean().optional(),
       customAttributes: z.array(LineAttributeSchema).optional(),
-      badge: z.string().max(60).optional(),
+      badge: safeText(60).optional(),
     })
     .strict(),
   z
@@ -476,7 +511,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
               fromProductTag: z.string().min(1).optional(),
               toVariantId: z.string().min(1),
               priceDeltaCents: z.number().int().optional(),
-              label: z.string().max(80).optional(),
+              label: safeText(80).optional(),
             })
             .strict(),
         )
@@ -490,7 +525,7 @@ export const RuleActionSchema = z.discriminatedUnion("type", [
 export const RuleSchema = z
   .object({
     id: z.string().regex(KEY_SLUG_RE),
-    name: z.string().max(120).optional(),
+    name: safeText(120).optional(),
     priority: z.number().int().min(-1000).max(10000).optional(),
     match: z.enum(["all", "any"]),
     conditions: z.array(ConditionSchema),
@@ -502,7 +537,7 @@ export const RuleSchema = z
 export const RulesetSchema = z
   .object({
     id: z.string().regex(KEY_SLUG_RE),
-    name: z.string().min(1).max(120),
+    name: safeText(120),
     version: z.number().int().min(1).default(1),
     enabled: z.boolean().default(true),
     maxResults: z.number().int().min(1).max(24).optional(),
@@ -528,7 +563,7 @@ export const HostBindingSchema = z
       .max(253)
       .regex(PUBLIC_HOSTNAME_RE, "shopDomain must be a lowercase public hostname")
       .refine(
-        (domain) => !NON_PUBLIC_TLDS.has(domain.slice(domain.lastIndexOf(".") + 1)),
+        (domain) => !isNonPublicHostname(domain),
         "shopDomain must be a lowercase public hostname",
       )
       .optional(),
@@ -595,8 +630,8 @@ const ProgressBarTierSchema = z
   .object({
     thresholdCents: z.number().int().positive(),
     rewardType: z.enum(["free_shipping", "free_gift", "percent_discount", "fixed_discount"]),
-    label: z.string().min(1).max(80),
-    completedLabel: z.string().min(1).max(80).optional(),
+    label: safeText(80),
+    completedLabel: safeText(80).optional(),
     giftVariantId: z.string().min(1).optional(),
     discountPercent: z.number().min(1).max(100).optional(),
     discountCents: z.number().int().positive().optional(),
@@ -757,8 +792,8 @@ const PostPurchaseStepSchema = z
   .object({
     stepKey: z.string().regex(KEY_SLUG_RE),
     ...PostPurchaseOfferFields,
-    heading: z.string().min(1).max(140),
-    subheading: z.string().max(240).optional(),
+    heading: safeText(140),
+    subheading: safeText(240).optional(),
     rulesetKey: z.string().regex(KEY_SLUG_RE).optional(),
     variantId: z.string().min(1).optional(),
     discountPercent: z.number().min(0).max(100).optional(),
@@ -782,10 +817,10 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
       ...BaseBlockFields,
       blockType: z.literal("upsell_offer"),
       ...CartOfferFields,
-      heading: z.string().min(1).max(120),
+      heading: safeText(120),
       variantIds: z.array(z.string().min(1)).max(3).optional(),
       maxItems: z.number().int().min(1).max(3).default(3),
-      ctaLabel: z.string().min(1).max(40),
+      ctaLabel: safeText(40),
       customAttributes: z.array(LineAttributeSchema).optional(),
       experimentKey: z.string().regex(KEY_SLUG_RE).optional(),
     })
@@ -795,8 +830,8 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
       ...BaseBlockFields,
       blockType: z.literal("callout_banner"),
       tone: z.enum(["info", "success", "warning", "neutral"]),
-      title: z.string().min(1).max(100),
-      body: z.string().min(1).max(280),
+      title: safeText(100),
+      body: safeText(280),
     })
     .strict(),
   z
@@ -811,7 +846,7 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
       ...BaseBlockFields,
       blockType: z.literal("control_holdout"),
       experimentKey: z.string().regex(KEY_SLUG_RE),
-      label: z.string().max(120).optional(),
+      label: safeText(120).optional(),
     })
     .strict(),
   z
@@ -829,9 +864,9 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
       ...BaseBlockFields,
       blockType: z.literal("smart_cart_cross_sell"),
       ...CartOfferFields,
-      heading: z.string().min(1).max(120),
+      heading: safeText(120),
       maxItems: z.number().int().min(1).max(6).default(3),
-      ctaLabel: z.string().min(1).max(40),
+      ctaLabel: safeText(40),
       showSubscriptionToggle: z.boolean().optional(),
       sellingPlanGroupKey: z.string().min(1).max(128).optional(),
     })
@@ -845,10 +880,10 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
       requiredVariantIds: z.array(z.string().min(1).max(256)).max(200).optional(),
       requiredTags: z.array(z.string().min(1).max(128)).max(200).optional(),
       autoRemoveOrphan: z.boolean().optional(),
-      heading: z.string().min(1).max(120),
-      description: z.string().max(240).optional(),
+      heading: safeText(120),
+      description: safeText(240).optional(),
       variantId: z.string().min(1),
-      ctaLabel: z.string().max(40).optional(),
+      ctaLabel: safeText(40).optional(),
       defaultEnabled: z.boolean().default(false),
       customAttributes: z.array(LineAttributeSchema).default([]),
       allowSubscriptionUpgrade: z.boolean().optional(),
@@ -867,17 +902,17 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
 const SurveyOptionSchema = z
   .object({
     key: z.string().regex(KEY_SLUG_RE),
-    label: z.string().min(1).max(80),
+    label: safeText(80),
   })
   .strict();
 
 const FollowUpQuestionSchema = z
   .object({
     parentOptionKey: z.string().regex(KEY_SLUG_RE),
-    prompt: z.string().min(1).max(200),
+    prompt: safeText(200),
     options: z.array(SurveyOptionSchema).max(20).optional(),
     allowFreeText: z.boolean().default(true),
-    metafieldKey: z.string().min(1).max(64).optional(),
+    metafieldKey: MetafieldName.max(64).optional(),
   })
   .strict();
 
@@ -895,25 +930,32 @@ export const SurveyIncentiveSchema = z.strictObject({
   autoApply: z.boolean().optional(),
 });
 
+function isPublicPromoHost(hostname: string): boolean {
+  return PUBLIC_HOSTNAME_RE.test(hostname) && !isNonPublicHostname(hostname);
+}
+
 const PromoHref = z
   .string()
   .max(2048)
   .refine((v) => {
     if (/[<>"'\s\\\p{Cc}\p{Cf}]|%(?:0[\da-f]|1[\da-f]|7f|5c)/iu.test(v)) return false;
+    let decodedAll: string;
     try {
-      const decodedAll = decodeURIComponent(v);
-      if (CONTROL_CHARS_RE.test(decodedAll) || /\\/.test(decodedAll)) return false;
+      decodedAll = decodeURIComponent(v);
     } catch {
       return false;
     }
+    if (CONTROL_CHARS_RE.test(decodedAll) || /\\/.test(decodedAll)) return false;
+    if (DOT_SEGMENT_RE.test(v) || DOT_SEGMENT_RE.test(decodedAll.split(/[?#]/, 1)[0]!))
+      return false;
     if (v.startsWith("/")) {
       const path = v.split(/[?#]/, 1)[0]!;
       return !path.includes("//") && !/%2f/i.test(path);
     }
     if (!/^https:\/\/[^/@?#]+(?:[/?#]|$)/i.test(v) || !URL.canParse(v)) return false;
     const url = new URL(v);
-    return !url.username && !url.password && !/^\.+$/.test(url.hostname);
-  }, "Expected a safe relative path or HTTPS URL");
+    return !url.username && !url.password && isPublicPromoHost(url.hostname);
+  }, "Expected a safe relative path or public HTTPS URL");
 const Paths = z
   .array(PromoHref.refine((v) => v.startsWith("/") && !/[?#]/.test(v)))
   .max(100)
@@ -1021,7 +1063,7 @@ export const SurveySchema = z
     slot: z
       .enum(["thank_you_after_details", "order_status_after_details"])
       .default("thank_you_after_details"),
-    prompt: z.string().min(1).max(200),
+    prompt: safeText(200),
     questionType: z
       .enum(["single_choice", "multi_response", "nps", "open_ended", "date"])
       .optional(),
@@ -1033,10 +1075,10 @@ export const SurveySchema = z
     followUpQuestions: z.array(FollowUpQuestionSchema).max(20).optional(),
     randomizeOptions: z.boolean().default(true),
     allowOther: z.boolean().default(true),
-    otherLabel: z.string().max(60).optional(),
+    otherLabel: safeText(60).optional(),
     skipReturningCustomers: z.boolean().default(true),
-    metafieldNamespace: z.string().min(1).max(64).default("archway_convert"),
-    metafieldKey: z.string().min(1).max(64).default("attribution_source"),
+    metafieldNamespace: MetafieldName.max(64).default("archway_convert"),
+    metafieldKey: MetafieldName.max(64).default("attribution_source"),
     enabled: z.boolean().default(true),
   })
   .strict()
@@ -1140,7 +1182,7 @@ export const GuardrailsSchema = z.strictObject({
 export const ExperimentSchema = z
   .object({
     key: z.string().regex(KEY_SLUG_RE),
-    name: z.string().min(1).max(120),
+    name: safeText(120),
     surface: z.enum([
       "checkout",
       "thank_you",
@@ -1192,14 +1234,22 @@ export const ExperimentSchema = z
     }
   });
 
+const CONTENT_REF_RE =
+  /^(?:(?:cms|mdx):\/\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
+const ContentRef = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(CONTENT_REF_RE, "Expected a cms:// or mdx:// reference, or a safe slug path");
+
 export const LandingPageSchema = z
   .object({
     key: z.string().regex(KEY_SLUG_RE),
     ...BindingFields,
     slug: z.string().max(128).regex(PAGE_SLUG_RE),
-    title: z.string().min(1).max(160),
-    cmsDocumentRef: z.string().min(1).max(256),
-    mdxBlocksRef: z.string().min(1).max(256).optional(),
+    title: safeText(160),
+    cmsDocumentRef: ContentRef,
+    mdxBlocksRef: ContentRef.optional(),
     rulesetKey: z.string().regex(KEY_SLUG_RE).optional(),
     experimentKey: z.string().regex(KEY_SLUG_RE).optional(),
     offerBindings: z
@@ -1210,7 +1260,7 @@ export const LandingPageSchema = z
             slotKey: z.string().regex(KEY_SLUG_RE),
             variantId: z.string().min(1).max(512),
             sellingPlanId: z.string().min(1).max(512).optional(),
-            badge: z.string().max(60).optional(),
+            badge: safeText(60).optional(),
             customAttributes: z.array(LineAttributeSchema).optional(),
           })
           .strict(),
@@ -1483,6 +1533,70 @@ export function hasJwtCredential(text: string): boolean {
   }
 }
 
+const PAN_CANDIDATE_RE = /(?<![-\w/.])\d(?:[ -]?\d){12,18}(?![-\w])/g;
+
+const PAN_ISSUER_PATTERNS = {
+  visa16: /^4\d{15}$/,
+  visa19: /^4\d{18}$/,
+  mastercard16: /^(?:5[1-5]|2[2-7])\d{14}$/,
+  amex15: /^3[47]\d{13}$/,
+  discover16: /^(?:6011|65\d{2}|64[4-9]\d)\d{12}$/,
+  discover19: /^(?:6011|65\d{2}|64[4-9]\d)\d{15}$/,
+  jcb16: /^35\d{14}$/,
+  diners14: /^3(?:0[0-5]|[68]\d)\d{11}$/,
+  unionPay: /^62\d{14,17}$/,
+} as const satisfies Record<string, RegExp>;
+const PAN_ISSUERS: readonly RegExp[] = Object.values(PAN_ISSUER_PATTERNS);
+
+function passesLuhn(digits: string): boolean {
+  let sum = 0;
+  let double = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let digit = digits.charCodeAt(i) - 48;
+    if (double) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    double = !double;
+  }
+  return sum % 10 === 0;
+}
+
+export function hasPaymentCardNumber(text: string): boolean {
+  for (const match of text.matchAll(PAN_CANDIDATE_RE)) {
+    const digits = match[0].replaceAll(/[ -]/g, "");
+    if (PAN_ISSUERS.some((pattern) => pattern.test(digits)) && passesLuhn(digits)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export const PHONE_VALUE_PATTERNS: readonly RegExp[] = [
+  /(?<![\w+])\+\d[\d\s().-]{7,17}\d(?!\d)/g,
+  /(?<![\d])\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}(?!\d)/g,
+  /(?<![\d])\d{3}[\s.-]\d{3}[\s.-]\d{4}(?!\d)/g,
+];
+
+const HYPHEN_JOINED_PREFIX = /[A-Za-z0-9-]*$/;
+const TRUNK_PREFIX = /^1-$/;
+
+function isInsideCodeToken(text: string, start: number, end: number): boolean {
+  if (/^-[A-Za-z0-9]/.test(text.slice(end, end + 2))) return true;
+  const prefix = HYPHEN_JOINED_PREFIX.exec(text.slice(0, start))![0];
+  return prefix.endsWith("-") && /[A-Za-z0-9]/.test(prefix) && !TRUNK_PREFIX.test(prefix);
+}
+
+export function hasPhoneNumberPii(text: string): boolean {
+  return PHONE_VALUE_PATTERNS.some((pattern) => {
+    for (const match of text.matchAll(pattern)) {
+      if (!isInsideCodeToken(text, match.index, match.index + match[0].length)) return true;
+    }
+    return false;
+  });
+}
+
 export function scanForSecretsOrPii(value: unknown, path = "$", depth = 0): string[] {
   const issues: string[] = [];
   if (depth > MAX_SCAN_DEPTH) {
@@ -1517,6 +1631,12 @@ export function scanForSecretsOrPii(value: unknown, path = "$", depth = 0): stri
     }
     if (hasEmailPii(value)) {
       issues.push(`${path}: PII detected (email address PII)`);
+    }
+    if (hasPaymentCardNumber(value)) {
+      issues.push(`${path}: PII detected (payment card number)`);
+    }
+    if (hasPhoneNumberPii(value)) {
+      issues.push(`${path}: PII detected (phone number)`);
     }
     return issues;
   }
@@ -1914,18 +2034,33 @@ export type ParseProfileResult =
   | { readonly ok: false; readonly errors: readonly string[] };
 
 export function parseConvertProfile(input: unknown): ParseProfileResult {
-  // Always run the raw secret/PII scan up front so unknown keys with secrets get explicit messages.
+  // Shape first: hostile nesting must never reach the recursive condition schema, where Zod would raise a RangeError.
+  const shapeIssues = jsonShapeErrors(input);
+  if (shapeIssues.length > 0) return { ok: false, errors: shapeIssues };
   const rawSecurityIssues = scanForSecretsOrPii(input);
-  const parsed = ConvertProfileSchema.safeParse(input);
-  if (!parsed.success) {
-    const zodIssues = parsed.error.issues.map((issue) => {
-      const path = issue.path.length > 0 ? issue.path.join(".") : "$";
-      return `${path}: ${issue.message}`;
-    });
-    const combined = [...new Set([...rawSecurityIssues, ...zodIssues])];
-    return { ok: false, errors: combined };
+  if (rawSecurityIssues.length > 0) {
+    return { ok: false, errors: [...new Set(rawSecurityIssues)] };
   }
+  const parsed = ConvertProfileSchema.safeParse(input);
+  if (!parsed.success) return { ok: false, errors: [...new Set(issueMessages(parsed.error))] };
   return { ok: true, value: parsed.data };
+}
+
+function issueMessages(error: z.ZodError): string[] {
+  return error.issues.map((issue) => `${issue.path.join(".") || "$"}: ${issue.message}`);
+}
+
+export type ParseRulesetResult =
+  | { readonly ok: true; readonly value: ProfileRuleset }
+  | { readonly ok: false; readonly issues: readonly string[] };
+
+export function parseRuleset(input: unknown): ParseRulesetResult {
+  const shapeIssues = jsonShapeErrors(input, "$ruleset");
+  if (shapeIssues.length > 0) return { ok: false, issues: shapeIssues };
+  const parsed = RulesetSchema.safeParse(input);
+  return parsed.success
+    ? { ok: true, value: parsed.data }
+    : { ok: false, issues: issueMessages(parsed.error) };
 }
 
 export function generateConvertProfileJsonSchema(): Record<string, unknown> {

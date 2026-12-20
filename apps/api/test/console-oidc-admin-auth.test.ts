@@ -453,7 +453,11 @@ describe("Console OIDC resolver positives", () => {
   it("binds a valid token to exactly its mapped tenant", async () => {
     const result = await status(resolver(), sign(valid()));
     expect(result.status).toBe(200);
-    expect(result.body).toStrictEqual({ actor: "console:user_42", allowedTenantIds: [TENANT] });
+    expect(result.body).toStrictEqual({
+      actor: "console:user_42",
+      allowedTenantIds: [TENANT],
+      actorKind: "person",
+    });
     const second = await status(
       resolver(),
       sign(valid({ store_id: "store_2", org_role: "admin" })),

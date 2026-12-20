@@ -1,9 +1,18 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { computeProfileDigest, serializeCanonicalProfile } from "./canonical.ts";
-import { CONFIG_CLI_USAGE, redactSensitive, runConfigCli, runMcpCli } from "./config-cli.ts";
+import {
+  CONFIG_CLI_USAGE,
+  DATABASE_URL_ARGV_REFUSAL,
+  readUserFile,
+  redactSensitive,
+  requireDatabaseTls,
+  runConfigCli,
+  runMcpCli,
+  secretsFromEnv,
+} from "./config-cli.ts";
 import { planProfileDiff } from "./diff.ts";
 import { parseConvertProfile } from "./schema.ts";
 import {
@@ -24,14 +33,15 @@ const DEFAULT_IO: CliIo = {
   stderr: (chunk) => process.stderr.write(chunk),
 };
 
-const BOOLEAN_FLAGS = new Set(["dry-run", "no-switch-role", "force", "profile-only", "help"]);
-const VALUE_FLAGS = new Set([
-  "database-url",
-  "tenant-id",
-  "expected-version",
-  "expected-digest",
-  "actor",
+const BOOLEAN_FLAGS = new Set([
+  "dry-run",
+  "confirm",
+  "no-switch-role",
+  "force",
+  "profile-only",
+  "help",
 ]);
+const VALUE_FLAGS = new Set(["tenant-id", "expected-version", "expected-digest", "actor"]);
 
 interface ParsedArgs {
   readonly command: string | undefined;
@@ -52,6 +62,7 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
       const name = eqIdx === -1 ? raw : raw.slice(0, eqIdx);
       const inlineValue = eqIdx === -1 ? undefined : raw.slice(eqIdx + 1);
 
+      if (name === "database-url") throw new Error(DATABASE_URL_ARGV_REFUSAL);
       if (BOOLEAN_FLAGS.has(name)) {
         if (inlineValue !== undefined) {
           throw new Error(`Flag --${name} does not accept a value`);
@@ -80,12 +91,11 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
 }
 
 function sanitizeMessage(message: string): string {
-  const token = process.env["CONVERT_ADMIN_TOKEN"];
-  return redactSensitive(message, token ? [token] : []);
+  return redactSensitive(message, secretsFromEnv());
 }
 
 function readJsonFile(filePath: string): unknown {
-  const text = readFileSync(filePath, "utf8");
+  const text = readUserFile(filePath, "profile");
   try {
     return JSON.parse(text) as unknown;
   } catch {
@@ -106,16 +116,16 @@ function requireDbConnection(flags: ReadonlyMap<string, string | boolean>): {
   tenantId: string;
   switchRole: boolean;
 } {
-  const databaseUrl = getStringFlag(flags, "database-url") ?? process.env["DATABASE_URL"];
+  const databaseUrl = process.env["DATABASE_URL"];
   const tenantId = getStringFlag(flags, "tenant-id");
   if (!databaseUrl) {
-    throw new Error("Missing --database-url (or DATABASE_URL environment variable)");
+    throw new Error("Missing DATABASE_URL environment variable");
   }
   if (!tenantId) {
     throw new Error("Missing required --tenant-id <uuid>");
   }
   return {
-    databaseUrl,
+    databaseUrl: requireDatabaseTls(databaseUrl),
     tenantId,
     switchRole: flags.get("no-switch-role") !== true,
   };
@@ -137,7 +147,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           "  diff <currentFile> <desiredFile>                Offline dry-run diff between two profile files",
           "  diff <desiredFile> --tenant-id <uuid>           Live dry-run diff against PostgreSQL 18 tenant",
           "  export --tenant-id <uuid> [--profile-only]      Export canonical profile from PostgreSQL 18",
-          "  apply <file> --tenant-id <uuid> [flags]         Idempotent transactional apply (--expected-version, --expected-digest, --dry-run, --force, --actor)",
+          "  apply <file> --tenant-id <uuid> [flags]         Idempotent transactional apply; dry-run unless --confirm (--expected-version, --expected-digest, --force, --actor)",
           CONFIG_CLI_USAGE,
           "",
         ].join("\n"),
@@ -226,7 +236,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const file = positionals[0];
       if (!file || positionals.length !== 1) {
         throw new Error(
-          "Usage: apply <file> --tenant-id <uuid> [--expected-version N] [--expected-digest HEX] [--dry-run]",
+          "Usage: apply <file> --tenant-id <uuid> [--expected-version N] [--expected-digest HEX] [--confirm]",
         );
       }
       const { databaseUrl, tenantId, switchRole } = requireDbConnection(flags);
@@ -240,8 +250,15 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const expectedDigest = getStringFlag(flags, "expected-digest");
       const actor = getStringFlag(flags, "actor") ?? "cli";
-      const dryRun = flags.get("dry-run") === true;
+      const confirm = flags.get("confirm") === true;
+      if (confirm && flags.get("dry-run") === true) {
+        throw new Error("--confirm and --dry-run are mutually exclusive");
+      }
       const force = flags.get("force") === true;
+      if (force && !confirm) {
+        throw new Error("--force overrides a safety check, so it also requires --confirm");
+      }
+      const dryRun = !confirm;
 
       const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 });
       try {
@@ -270,7 +287,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     }
     if (error instanceof ConfigValidationError) {
       io.stderr(
-        `${JSON.stringify({ error: "validation_failed", errors: error.errors }, null, 2)}\n`,
+        `${JSON.stringify({ error: "validation_failed", errors: error.errors.map(sanitizeMessage) }, null, 2)}\n`,
       );
       return 1;
     }

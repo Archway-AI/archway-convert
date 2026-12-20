@@ -3,7 +3,9 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import type pg from "pg";
-import { adminSession, type AdminSessionResolver } from "./admin-auth.ts";
+import { MAX_CONFIG_BODY_BYTES } from "@archwayai/convert-config";
+import { adminSession, requireAdminScope, type AdminSessionResolver } from "./admin-auth.ts";
+import { createHumanApprovalVerifier } from "./approval.ts";
 import { createActiveTenantCache, withSnapshotCache } from "./cache.ts";
 import type { Context, MiddlewareHandler } from "hono";
 import {
@@ -83,6 +85,10 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   readonly shopifyAppSecret?: Secret;
   readonly shopifyApiKey?: string;
   readonly postPurchaseSigningKey?: Secret;
+  /** Verifies the human approval warrants agent principals must present for live writes; unset = agents cannot write. */
+  readonly approvalSigningKey?: Secret | undefined;
+  /** Exact origins allowed to call `/v1/mcp` from a browser; any other request carrying `Origin` is refused. */
+  readonly mcpAllowedOrigins?: readonly string[] | undefined;
   /**
    * Internal: set by `createApp` for route modules. Applies the per-verified-tenant bucket after authentication
    * and returns a 429 response when the bucket is empty.
@@ -144,7 +150,7 @@ const READY_TIMEOUT_MS = 2_000;
 const READY_STATEMENT_TIMEOUT_MS = 1_000;
 /** A 250-line cart is well under this; anything larger is refused before it is buffered or verified. */
 export const MAX_SIGNED_BODY_BYTES = 256 * 1024;
-export const MAX_CONFIG_BODY_BYTES = 1024 * 1024;
+export { MAX_CONFIG_BODY_BYTES };
 export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 
 const NO_STORE_CACHE_CONTROL = "private, no-store";
@@ -236,6 +242,9 @@ export function createApp(deps: ApiDeps): Hono {
   if (deps.postPurchaseSigningKey && !isStrongSecret(deps.postPurchaseSigningKey)) {
     throw new Error(`postPurchaseSigningKey must be at least ${MIN_SECRET_BYTES} bytes`);
   }
+  if (deps.approvalSigningKey && !isStrongSecret(deps.approvalSigningKey)) {
+    throw new Error(`approvalSigningKey must be at least ${MIN_SECRET_BYTES} bytes`);
+  }
   if (deps.shopifyAppSecret && !isStrongSecret(deps.shopifyAppSecret)) {
     throw new Error(`shopifyAppSecret must be at least ${MIN_SECRET_BYTES} bytes`);
   }
@@ -258,7 +267,9 @@ export function createApp(deps: ApiDeps): Hono {
   const telemetry = deps.telemetry ?? new ConvertTelemetry();
   // Snapshot invalidations and tenant lifecycle events (below) clear this at once instead of waiting out its TTL.
   const activeTenants = createActiveTenantCache({ snapshotCache });
-  const cachedDeps = { ...deps, snapshotCache, telemetry, activeTenants };
+  const approvals =
+    deps.approvals ?? createHumanApprovalVerifier(deps.approvalSigningKey, { now: deps.now });
+  const cachedDeps = { ...deps, snapshotCache, telemetry, activeTenants, approvals };
   app.use(
     "*",
     createTelemetryMiddleware(
@@ -441,6 +452,7 @@ export function createApp(deps: ApiDeps): Hono {
   app.use(
     "/v1/config/*",
     adminSession(deps.resolveAdminSession),
+    requireAdminScope("config:read"),
     bodyLimit({
       maxSize: MAX_CONFIG_BODY_BYTES,
       onError: (c) => c.json({ error: "payload_too_large" }, 413, storefrontNoStore(c.req.path)),
@@ -452,6 +464,7 @@ export function createApp(deps: ApiDeps): Hono {
     app.use(
       path,
       adminSession(deps.resolveAdminSession),
+      requireAdminScope("config:read"),
       bodyLimit({
         maxSize: MAX_CONFIG_BODY_BYTES,
         onError: (c) => c.json({ error: "payload_too_large" }, 413, storefrontNoStore(c.req.path)),

@@ -1,4 +1,4 @@
-import { scanForSecretsOrPii } from "@archwayai/convert-config";
+import { PHONE_VALUE_PATTERNS, scanForSecretsOrPii } from "@archwayai/convert-config";
 import { z } from "zod";
 
 /**
@@ -192,13 +192,6 @@ export function hasSinkEmail(text: string): boolean {
   return false;
 }
 const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/;
-// International (+CC ...) and formatted national numbers (including `(415)555-0132`). Bare digit runs are
-// deliberately not matched, because Shopify order ids are long digit strings.
-const PHONE_PATTERNS: readonly RegExp[] = [
-  /(?<![\w+])\+\d[\d\s().-]{7,17}\d(?!\d)/,
-  /(?<![\d])\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}(?!\d)/,
-  /(?<![\d])\d{3}[\s.-]\d{3}[\s.-]\d{4}(?!\d)/,
-];
 
 const MAX_DEPTH = 8;
 
@@ -223,7 +216,7 @@ function scan(value: unknown, path: string, depth: number): void {
     if (SSN_RE.test(value)) {
       throw new PiiViolationError(path, "ssn");
     }
-    if (PHONE_PATTERNS.some((pattern) => pattern.test(value))) {
+    if (PHONE_VALUE_PATTERNS.some((pattern) => value.search(pattern) !== -1)) {
       throw new PiiViolationError(path, "phone number");
     }
     if (scanForSecretsOrPii(value, path).length > 0) {
