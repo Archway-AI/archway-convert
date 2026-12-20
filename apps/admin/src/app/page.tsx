@@ -7,7 +7,7 @@ import {
   Banknote,
 } from "lucide-react";
 import { headers } from "next/headers";
-import Link from "next/link";
+import { WorkspaceLink } from "./workspace";
 import { consoleOidcMode } from "../auth";
 import { gatewayAuthorization } from "../http";
 import { formatMinorUnitsMoney } from "../money";
@@ -142,7 +142,7 @@ export default async function Dashboard() {
       <Card className="panel experiments">
         <div className="between">
           <h2>{live ? "Experiments" : "Active experiments"}</h2>
-          <Link href="/rulesets">Inspect offers →</Link>
+          <WorkspaceLink href="/rulesets">Inspect offers →</WorkspaceLink>
         </div>
         <p className="muted">
           Completion rate by variant

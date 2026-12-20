@@ -11,6 +11,7 @@ import {
   parseEmbeddedMode,
   sidebarPrePaintScript,
   themePrePaintScript,
+  withEmbeddedQuery,
 } from "../src/chrome";
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("base64");
@@ -48,6 +49,39 @@ describe("parseEmbeddedMode", () => {
     [{ searchEmbedded: "1;admin" }],
   ])("keeps standalone chrome for %j", (input) => {
     expect(parseEmbeddedMode(input)).toBe(false);
+  });
+});
+
+describe("withEmbeddedQuery", () => {
+  it.each([
+    ["/rulesets", "/rulesets?embedded=1"],
+    ["/", "/?embedded=1"],
+    ["/blocks?foo=1", "/blocks?foo=1&embedded=1"],
+    ["/blocks?foo=1#bar", "/blocks?foo=1&embedded=1#bar"],
+    ["/surveys#top", "/surveys?embedded=1#top"],
+    ["/config?", "/config?embedded=1"],
+    ["/promos?embedded=1", "/promos?embedded=1"],
+    ["/promos?a=b&embedded=true#x", "/promos?a=b&embedded=true#x"],
+    ["/promos?embedded=0&a=b", "/promos?a=b&embedded=1"],
+  ])("appends embedded=1 to %j", (href, expected) => {
+    expect(withEmbeddedQuery(href, true)).toBe(expected);
+  });
+
+  it.each([
+    "https://console.archwayai.com/apps",
+    "//evil.example/rulesets",
+    "mailto:ops@example.com",
+    "#main-content",
+    "rulesets",
+    "",
+  ])("leaves non root-relative %j untouched", (href) => {
+    expect(withEmbeddedQuery(href, true)).toBe(href);
+  });
+
+  it("passes every href through when not preserving", () => {
+    for (const href of ["/rulesets", "/blocks?foo=1#bar", "https://x.example/"]) {
+      expect(withEmbeddedQuery(href, false)).toBe(href);
+    }
   });
 });
 
@@ -130,5 +164,14 @@ describe("favicon", () => {
     expect(svg).toMatch(/^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
     expect(svg).toContain("@media (prefers-color-scheme: dark)");
     expect(svg.trim().endsWith("</svg>")).toBe(true);
+  });
+
+  it("paints the dark-scheme mark Obsidian, never Stone-900", () => {
+    const svg = readFileSync(new URL("../src/app/icon.svg", import.meta.url), "utf8");
+    const dark = svg.match(/@media \(prefers-color-scheme: dark\)\s*\{([\s\S]*?)\n\s*\}/)![1]!;
+    expect(dark.toLowerCase()).toContain("#09090b");
+    for (const banned of ["#0c0a09", "#141210", "#1c1917", "#24211f", "#292524"]) {
+      expect(dark.toLowerCase(), banned).not.toContain(banned);
+    }
   });
 });

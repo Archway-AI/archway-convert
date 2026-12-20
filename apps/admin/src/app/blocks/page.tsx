@@ -1,6 +1,6 @@
 import { Badge, Card } from "@archwayai/ui/ui";
 import { headers } from "next/headers";
-import Link from "next/link";
+import { WorkspaceLink } from "../workspace";
 import { gatewayAuthorization } from "../../http";
 import { hasLiveConfigSource, loadWorkspaceProfile } from "../../plan";
 import { ReportError } from "../../report-error";
@@ -72,7 +72,7 @@ export default async function Blocks() {
                   ) : "tiers" in b ? (
                     `${b.tiers.length} ${b.tiers.length === 1 ? "tier" : "tiers"}`
                   ) : "surveyKey" in b ? (
-                    <Link href="/surveys">Attribution survey</Link>
+                    <WorkspaceLink href="/surveys">Attribution survey</WorkspaceLink>
                   ) : "label" in b && b.label ? (
                     b.label
                   ) : (
@@ -80,11 +80,11 @@ export default async function Blocks() {
                   )}
                   {b.rulesetKey && (
                     <p>
-                      <Link href="/rulesets">
+                      <WorkspaceLink href="/rulesets">
                         Inspect ruleset
                         <Sep />
                         {b.rulesetKey}
-                      </Link>
+                      </WorkspaceLink>
                     </p>
                   )}
                 </div>

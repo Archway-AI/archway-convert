@@ -1,5 +1,5 @@
 import { TriangleAlert } from "lucide-react";
-import Link from "next/link";
+import { WorkspaceLink } from "./app/workspace";
 
 export function Metric({
   value,
@@ -13,7 +13,9 @@ export function Metric({
       <strong className="kpi" data-kpi="">
         {value ?? "—"}
       </strong>
-      {value === null && emptyAction && <Link href={emptyAction.href}>{emptyAction.label}</Link>}
+      {value === null && emptyAction && (
+        <WorkspaceLink href={emptyAction.href}>{emptyAction.label}</WorkspaceLink>
+      )}
     </>
   );
 }

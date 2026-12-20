@@ -331,8 +331,25 @@ try {
   const icon = await fetch(origin + "/icon.svg");
   assert.equal(icon.status, 200, "icon.svg status");
   assert.match(icon.headers.get("content-type") ?? "", /^image\/svg\+xml/);
-  assert.match(await icon.text(), /prefers-color-scheme: dark/);
+  const iconDark = (await icon.text()).match(
+    /@media \(prefers-color-scheme: dark\)\s*\{([\s\S]*?)\n\s*\}/,
+  )?.[1];
+  assert(iconDark, "icon.svg dark media query");
+  assert(iconDark.toLowerCase().includes("#09090b"), "icon.svg dark mark is Obsidian");
+  for (const banned of ["#0c0a09", "#141210", "#1c1917", "#24211f", "#292524"])
+    assert(!iconDark.toLowerCase().includes(banned), "icon.svg dark Stone-900 " + banned);
   console.log("icon.svg ok");
+
+  // The proxy resolves ?embedded=1 before render, so no sidebar is ever served; a caller cannot
+  // fake the forwarded header.
+  const rawEmbedded = await (await fetch(origin + "/?embedded=1")).text();
+  assert(!/<aside\b/i.test(rawEmbedded), "SSR sidebar for ?embedded=1");
+  assert(rawEmbedded.includes('data-embedded="true"'), "SSR embedded workspace");
+  const spoofed = await (
+    await fetch(origin + "/", { headers: { "x-archway-convert-embed-query": "1" } })
+  ).text();
+  assert(/<aside\b/i.test(spoofed), "Spoofed embed header must be ignored");
+  console.log("embedded SSR ok");
 
   let darkPassed = 0;
   for (const [width, height] of viewports.slice(0, 2)) {
@@ -397,18 +414,37 @@ try {
   }
   console.log(`${darkPassed}/4 dark route checks passed`);
 
+  const embeddedRoutes = ["/", "/promos", "/blocks", "/config"];
+  const asideCount = (page) => page.locator("aside").count();
+  /** Every in-app link on the page must carry ?embedded=1. */
+  const unsuffixedLinks = (page) =>
+    page
+      .locator('a[href^="/"]')
+      .evaluateAll((links) =>
+        links
+          .map((a) => a.getAttribute("href"))
+          .filter((href) => new URL(href, location.origin).searchParams.get("embedded") !== "1"),
+      );
+  async function expectEmbedded(page, label) {
+    await page.locator('[data-embedded="true"] h1').first().waitFor();
+    assert.equal(await asideCount(page), 0, "Sidebar " + label);
+    assert.deepEqual(await unsuffixedLinks(page), [], "Link drops ?embedded=1 " + label);
+  }
+
   let embeddedPassed = 0;
-  for (const [width, height] of viewports.slice(0, 2)) {
+  for (const [width, height] of viewports) {
     const { context, page } = await openContext(width, height);
-    for (const route of ["/", "/config"]) {
+    for (const route of embeddedRoutes) {
       console.log("Checking embedded", width, route);
       const response = await page.goto(origin + route + "?embedded=1", {
         waitUntil: "networkidle",
       });
       assert.equal(response.status(), 200);
-      await page.locator('[data-embedded="true"] h1').first().waitFor();
-      assert(await page.locator('[data-embedded="true"]').isVisible(), "Embedded workspace");
-      assert.equal(await page.locator("aside").count(), 0, "Nested sidebar in embedded mode");
+      assert(!/<aside\b/i.test(await response.text()), `SSR sidebar on ${route} at ${width}`);
+      await expectEmbedded(page, route);
+      const body = await page.locator("body").innerText();
+      assert(body.includes(routes.find(([path]) => path === route)[1]), route);
+      assert(body.includes("Sample workspace"), "Expected preview workspace");
       await checkAccessibility(page);
       assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font");
       assert(
@@ -419,21 +455,63 @@ try {
         path: join(folder, "embedded-" + (route.slice(1) || "overview") + "-" + width + ".png"),
         fullPage: true,
       });
+      if (route === "/promos") {
+        assert.equal(
+          await page.locator("main form, main button").count(),
+          0,
+          "Embedded promos is read-only",
+        );
+      }
       if (route === "/") {
-        // Client navigation keeps the host-provided embedded mode.
+        // Primary nav keeps the host-provided embedded mode.
         await page
           .getByRole("navigation", { name: "Primary" })
           .getByRole("link", { name: "Rulesets", exact: true })
           .click();
-        await page.waitForURL("**/rulesets?embedded=1");
-        await page.getByRole("heading", { level: 1 }).waitFor();
-        assert.equal(await page.locator("aside").count(), 0, "Sidebar after navigation");
+        await page.waitForURL(origin + "/rulesets?embedded=1");
+        await expectEmbedded(page, "after primary nav");
+
+        // So do page content links, across a full reload.
+        await page.goto(origin + "/?embedded=1", { waitUntil: "networkidle" });
+        await page.getByRole("link", { name: /Inspect offers/ }).click();
+        await page.waitForURL(origin + "/rulesets?embedded=1");
+        await expectEmbedded(page, "after Inspect offers");
+        await page.reload({ waitUntil: "networkidle" });
+        await expectEmbedded(page, "after reload");
+
+        // Dropping the query client-side restores the standalone shell without a reload.
+        await page.goto(origin + "/?embedded=1", { waitUntil: "networkidle" });
+        await expectEmbedded(page, "before pushState");
+        await page.evaluate(() => history.pushState({}, "", "/"));
+        await page.locator("aside").waitFor({ timeout: 2000 });
+        assert.equal(await asideCount(page), 1, "Standalone sidebar after pushState");
+        assert.equal(await page.locator('[data-embedded="true"]').count(), 0);
+        assert((await page.evaluate(horizontalOverflow)) <= 0, `pushState overflow at ${width}`);
+      }
+      if (route === "/blocks") {
+        const hrefs = [
+          ...new Set(
+            await page
+              .locator('main a[href^="/"]')
+              .evaluateAll((links) => links.map((a) => a.getAttribute("href"))),
+          ),
+        ];
+        assert(hrefs.length >= 2, "Blocks content links " + JSON.stringify(hrefs));
+        for (const href of hrefs) {
+          await page.goto(origin + "/blocks?embedded=1", { waitUntil: "networkidle" });
+          await page.locator(`main a[href="${href}"]`).first().click();
+          await page.waitForURL(origin + href);
+          assert.equal(new URL(page.url()).searchParams.get("embedded"), "1", href);
+          await expectEmbedded(page, "after " + href);
+        }
       }
       embeddedPassed++;
     }
     await context.close();
   }
-  console.log(`${embeddedPassed}/4 embedded route checks passed`);
+  const embeddedExpected = viewports.length * embeddedRoutes.length;
+  assert.equal(embeddedPassed, embeddedExpected);
+  console.log(`${embeddedPassed}/${embeddedExpected} embedded route checks passed`);
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

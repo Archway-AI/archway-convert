@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { headers } from "next/headers";
 import "@fontsource-variable/instrument-sans";
 import "@fontsource-variable/geist-mono";
 import {
@@ -7,6 +8,7 @@ import {
   sidebarPrePaintScript,
   themePrePaintScript,
 } from "../chrome";
+import { EMBED_QUERY_HEADER } from "../embed-header";
 import { hasLiveConfigSource } from "../plan";
 import Shell from "./shell";
 import "./admin.css";
@@ -18,7 +20,12 @@ export const metadata = {
   description: "Experiment and survey reporting",
 };
 
-export default function Layout({ children }: { children: ReactNode }) {
+export default async function Layout({ children }: { children: ReactNode }) {
+  const requestHeaders = await headers();
+  const envEmbedded = parseEmbeddedMode({ envEmbedded: process.env.CONVERT_ADMIN_EMBEDDED });
+  const initialQueryEmbedded = parseEmbeddedMode({
+    searchEmbedded: requestHeaders.get(EMBED_QUERY_HEADER),
+  });
   return (
     <html
       lang="en"
@@ -37,7 +44,8 @@ export default function Layout({ children }: { children: ReactNode }) {
         <Shell
           reportingConfigured={Boolean(process.env.CONVERT_API_URL)}
           workspaceConfigured={hasLiveConfigSource()}
-          serverEmbedded={parseEmbeddedMode({ envEmbedded: process.env.CONVERT_ADMIN_EMBEDDED })}
+          envEmbedded={envEmbedded}
+          initialQueryEmbedded={initialQueryEmbedded}
           consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
         >
           {children}

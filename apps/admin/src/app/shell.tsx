@@ -6,6 +6,7 @@ import { ArchwayAppShell, type ArchwayShellLinkProps } from "@archwayai/ui/shell
 import { ChartSpline, ExternalLink, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import {
   AppWorkspace,
+  EmbeddedContext,
   ThemeToggle,
   WorkspaceStatus,
   routes,
@@ -51,8 +52,10 @@ export interface ShellProps {
   children: ReactNode;
   reportingConfigured: boolean;
   workspaceConfigured: boolean;
-  /** Server-resolved `CONVERT_ADMIN_EMBEDDED`; `?embedded=1` also enables it on the client. */
-  serverEmbedded?: boolean;
+  /** Server-resolved `CONVERT_ADMIN_EMBEDDED`: links stay clean because the host always embeds. */
+  envEmbedded?: boolean;
+  /** Request-time `?embedded=1` from the proxy; the client then tracks history changes. */
+  initialQueryEmbedded?: boolean;
   /** Pre-validated by `parseConsoleReturnUrl`. */
   consoleUrl?: string | undefined;
 }
@@ -61,20 +64,23 @@ export function ConvertShell({
   children,
   reportingConfigured,
   workspaceConfigured,
-  serverEmbedded = false,
+  envEmbedded = false,
+  initialQueryEmbedded = false,
   consoleUrl,
 }: ShellProps) {
   const pathname = usePathname();
-  const queryEmbedded = useQueryEmbedded();
+  const queryEmbedded = useQueryEmbedded(initialQueryEmbedded);
   const [mode] = useThemeMode();
   const isReportingRoute = pathname === "/" || pathname === "/surveys";
   const live = isReportingRoute ? reportingConfigured : workspaceConfigured;
 
-  if (serverEmbedded || queryEmbedded) {
+  if (envEmbedded || queryEmbedded) {
     return (
-      <AppWorkspace pathname={pathname} live={live} preserveQuery={!serverEmbedded}>
-        {children}
-      </AppWorkspace>
+      <EmbeddedContext.Provider value={{ embedded: true, queryEmbedded: !envEmbedded }}>
+        <AppWorkspace pathname={pathname} live={live}>
+          {children}
+        </AppWorkspace>
+      </EmbeddedContext.Provider>
     );
   }
   return (

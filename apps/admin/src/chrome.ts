@@ -49,3 +49,24 @@ export function parseConsoleReturnUrl(raw: string | undefined): string | undefin
   if (url.protocol !== "https:" || url.username || url.password || !url.hostname) return undefined;
   return url.origin + url.pathname.replace(/\/+$/, "");
 }
+
+/**
+ * Carries `embedded=1` onto a root-relative in-app href when embedding came from the URL, keeping
+ * any other query parameters and the hash. External, protocol-relative and relative hrefs, and
+ * hrefs that already enable embedding, are returned unchanged.
+ */
+export function withEmbeddedQuery(href: string, preserveEmbedded: boolean): string {
+  if (!preserveEmbedded || !href.startsWith("/") || href.startsWith("//")) return href;
+  const hashAt = href.indexOf("#");
+  const hash = hashAt === -1 ? "" : href.slice(hashAt);
+  const beforeHash = hashAt === -1 ? href : href.slice(0, hashAt);
+  const queryAt = beforeHash.indexOf("?");
+  const path = queryAt === -1 ? beforeHash : beforeHash.slice(0, queryAt);
+  const query = queryAt === -1 ? "" : beforeHash.slice(queryAt + 1);
+  const params = new URLSearchParams(query);
+  if (parseEmbeddedMode({ searchEmbedded: params.get("embedded") })) return href;
+  if (!params.has("embedded")) return `${path}?${query ? `${query}&` : ""}embedded=1${hash}`;
+  params.delete("embedded");
+  params.append("embedded", "1");
+  return `${path}?${params}${hash}`;
+}

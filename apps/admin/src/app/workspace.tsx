@@ -1,5 +1,11 @@
 "use client";
-import { useSyncExternalStore, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useSyncExternalStore,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import Link from "next/link";
 import {
   Blocks,
@@ -13,7 +19,12 @@ import {
   Sun,
   Workflow,
 } from "lucide-react";
-import { SIDEBAR_STORAGE_KEY, THEME_STORAGE_KEY, parseEmbeddedMode } from "../chrome";
+import {
+  SIDEBAR_STORAGE_KEY,
+  THEME_STORAGE_KEY,
+  parseEmbeddedMode,
+  withEmbeddedQuery,
+} from "../chrome";
 
 export type Mode = "light" | "dark";
 
@@ -31,7 +42,7 @@ export const routes = [
  * A tiny store over one <html> attribute. The CSP-hashed pre-paint scripts set the initial value,
  * so the client snapshot reads the DOM; the server snapshot is the static default.
  */
-function htmlAttributeStore(attribute: string, storageKey: string) {
+export function htmlAttributeStore(attribute: string, storageKey: string) {
   const listeners = new Set<() => void>();
   const notify = () => listeners.forEach((listener) => listener());
   // Another tab changed the choice: mirror it onto this document too.
@@ -42,11 +53,12 @@ function htmlAttributeStore(attribute: string, storageKey: string) {
   };
   return {
     subscribe(listener: () => void) {
-      listeners.add(listener);
-      window.addEventListener("storage", onStorage);
+      const own = () => listener();
+      listeners.add(own);
+      if (listeners.size === 1) window.addEventListener("storage", onStorage);
       return () => {
-        listeners.delete(listener);
-        window.removeEventListener("storage", onStorage);
+        if (!listeners.delete(own)) return;
+        if (listeners.size === 0) window.removeEventListener("storage", onStorage);
       };
     },
     read: () => document.documentElement.getAttribute(attribute),
@@ -83,18 +95,98 @@ export function useSidebarCollapsed(): [boolean, () => void] {
   return [collapsed, () => sidebar.write(collapsed ? "expanded" : "collapsed")];
 }
 
-const noSubscription = () => () => {};
+/** `?embedded=1` on the current URL. */
+export function readQueryEmbedded(): boolean {
+  return parseEmbeddedMode({
+    searchEmbedded: new URLSearchParams(window.location.search).get("embedded"),
+  });
+}
 
-/** `?embedded=1` on the current URL. Hosts that can should prefer `CONVERT_ADMIN_EMBEDDED`. */
-export function useQueryEmbedded(): boolean {
-  return useSyncExternalStore(
-    noSubscription,
-    () =>
-      parseEmbeddedMode({
-        searchEmbedded: new URLSearchParams(window.location.search).get("embedded"),
-      }),
-    () => false,
-  );
+type HistoryMethod = History["pushState"];
+const locationListeners = new Set<() => void>();
+let historyPatch:
+  | {
+      push: HistoryMethod;
+      replace: HistoryMethod;
+      originalPush: HistoryMethod;
+      originalReplace: HistoryMethod;
+    }
+  | undefined;
+let notifyQueued = false;
+
+/**
+ * Next's router writes history from `useInsertionEffect`, where React forbids scheduling updates,
+ * so listeners run on the next microtask.
+ */
+function notifyLocation() {
+  if (notifyQueued) return;
+  notifyQueued = true;
+  queueMicrotask(() => {
+    notifyQueued = false;
+    locationListeners.forEach((listener) => listener());
+  });
+}
+
+/**
+ * Subscribes to URL changes from `popstate` and from `history.pushState` / `replaceState`, which
+ * fire no event. The history methods are wrapped while anyone listens and restored after the last
+ * subscriber leaves, unless something else has wrapped them since.
+ */
+export function subscribeLocation(listener: () => void): () => void {
+  const own = () => listener();
+  locationListeners.add(own);
+  if (locationListeners.size === 1) {
+    const { history } = window;
+    const originalPush = history.pushState;
+    const originalReplace = history.replaceState;
+    const push: HistoryMethod = function (this: History, ...args) {
+      originalPush.apply(this, args);
+      notifyLocation();
+    };
+    const replace: HistoryMethod = function (this: History, ...args) {
+      originalReplace.apply(this, args);
+      notifyLocation();
+    };
+    history.pushState = push;
+    history.replaceState = replace;
+    historyPatch = { push, replace, originalPush, originalReplace };
+    window.addEventListener("popstate", notifyLocation);
+  }
+  return () => {
+    if (!locationListeners.delete(own) || locationListeners.size > 0) return;
+    window.removeEventListener("popstate", notifyLocation);
+    const { history } = window;
+    if (historyPatch?.push === history.pushState) history.pushState = historyPatch.originalPush;
+    if (historyPatch?.replace === history.replaceState)
+      history.replaceState = historyPatch.originalReplace;
+    historyPatch = undefined;
+  };
+}
+
+/**
+ * `?embedded=1` on the current URL, tracking client-side history changes. `initial` is the
+ * request-time value from the proxy, so hydration matches the server-rendered chrome.
+ */
+export function useQueryEmbedded(initial: boolean): boolean {
+  return useSyncExternalStore(subscribeLocation, readQueryEmbedded, () => initial);
+}
+
+export interface EmbeddedState {
+  /** The Tier-1 shell-free workspace is showing. */
+  embedded: boolean;
+  /** Embedding came from `?embedded=1`, so in-app links must carry it. */
+  queryEmbedded: boolean;
+}
+
+export const EmbeddedContext = createContext<EmbeddedState>({
+  embedded: false,
+  queryEmbedded: false,
+});
+
+/** `next/link` for in-app routes that keeps `?embedded=1` when the URL enabled embedding. */
+export function WorkspaceLink({ href, ...props }: ComponentProps<typeof Link> & { href: string }) {
+  const { queryEmbedded } = useContext(EmbeddedContext);
+  return <Link {...props} href={withEmbeddedQuery(href, queryEmbedded)} />;
 }
 
 export function ThemeToggle() {
@@ -128,13 +220,10 @@ export function WorkspaceStatus({ live }: { live: boolean }) {
 export function AppWorkspace({
   pathname,
   live,
-  preserveQuery = false,
   children,
 }: {
   pathname: string;
   live: boolean;
-  /** Carry `?embedded=1` across client navigation when the mode came from the URL. */
-  preserveQuery?: boolean;
   children: ReactNode;
 }) {
   const [mode] = useThemeMode();
@@ -153,14 +242,14 @@ export function AppWorkspace({
       <header>
         <nav aria-label="Primary" className="embedded-nav">
           {routes.map(([href, label, Icon]) => (
-            <Link
+            <WorkspaceLink
               key={href}
-              href={preserveQuery ? `${href}?embedded=1` : href}
+              href={href}
               aria-current={pathname === href ? "page" : undefined}
             >
               <Icon size={16} aria-hidden="true" />
               {label}
-            </Link>
+            </WorkspaceLink>
           ))}
         </nav>
         <div className="shell-utilities">
