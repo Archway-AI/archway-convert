@@ -190,6 +190,66 @@ describe("C-2: bound host identity is immutable through Config-as-Code (PG18)", 
     expect((await exportConfigV1(db.pool, tenantId)).config.resources.host.shopDomain).toBe(domain);
   });
 
+  it("maps a concurrent claim that slips past the pre-check (23505) to the same validation error", async () => {
+    const domain = shop();
+    const claimant = async () => {
+      seq += 1;
+      const shopId = `99${seq}${Date.now() % 100000}`;
+      const { tenantId } = await provisionTenant(db.pool, {
+        tenantKey: `shop:shopify:shopify:${shopId}`,
+        host: "shopify",
+        deployment: "shopify",
+        shopId,
+      });
+      return { tenantId, profile: withHost({ shopId, shopDomain: domain }) };
+    };
+    const first = await claimant();
+    const second = await claimant();
+
+    // Hold the first claim uncommitted, so the second passes the resolver pre-check and then waits on the index.
+    let entered!: () => void;
+    let release!: () => void;
+    const inFirst = new Promise<void>((resolve) => (entered = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const firstApply = applyProfile(db.pool, first.tenantId, first.profile, {
+      actor,
+      force: true,
+      beforeCommit: async () => {
+        entered();
+        await held;
+      },
+    });
+    await inFirst;
+    const secondApply = applyProfile(db.pool, second.tenantId, second.profile, {
+      actor,
+      force: true,
+    });
+    const secondSettled = secondApply.then(
+      () => undefined,
+      () => undefined,
+    );
+    try {
+      for (let waiting = 0; waiting === 0;) {
+        const res = await db.pool.query<{ n: number }>(
+          `select count(*)::int as n from pg_stat_activity
+           where datname = current_database() and wait_event_type = 'Lock'`,
+        );
+        waiting = res.rows[0]!.n;
+        if (waiting === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      release();
+    }
+
+    await expect(firstApply).resolves.toMatchObject({ applied: true });
+    await expect(secondApply).rejects.toMatchObject({
+      errors: ["host.shopDomain is already bound to another active Shopify tenant"],
+    });
+    await expect(secondApply).rejects.toBeInstanceOf(ConfigValidationError);
+    await secondSettled;
+    expect(await resolveActiveShopifyTenant(db.pool, domain)).toBe(first.tenantId);
+  });
+
   it("applies over a legacy pre-image and returns a rollback snapshot that validates and re-applies", async () => {
     const { tenantId, profile } = await boundTenant();
     const domain = profile.host.shopDomain!;

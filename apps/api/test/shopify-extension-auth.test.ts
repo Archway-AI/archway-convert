@@ -436,6 +436,31 @@ describe("Shopify extension session-token auth", () => {
     }
   });
 
+  it("matches a padded mixed-case stored shop domain exactly as the shop resolver does", async () => {
+    const legacy = `\t ${SHOP_B.toUpperCase()} \n`;
+    await h.db.pool.query("update convert.host_connections set shop_domain=$2 where tenant_id=$1", [
+      tenantB,
+      legacy,
+    ]);
+    try {
+      expect(await resolveActiveShopifyTenant(h.db.pool, SHOP_B)).toBe(tenantB);
+      expect(
+        (
+          await bearer(
+            "/v1/checkout-blocks/render",
+            renderBody(tenantB),
+            sessionToken(clock, { dest: SHOP_B, iss: `https://${SHOP_B}/admin` }),
+          )
+        ).status,
+      ).toBe(200);
+    } finally {
+      await h.db.pool.query(
+        "update convert.host_connections set shop_domain=$2 where tenant_id=$1",
+        [tenantB, SHOP_B],
+      );
+    }
+  });
+
   it("checks X-Archway-Tenant-Id and the body tenant", async () => {
     await expectRefused(
       await bearer("/v1/checkout-blocks/render", renderBody(tenantA), sessionToken(clock), {
