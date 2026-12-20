@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 
 const MAX: u64 = 9_007_199_254_740_991;
 const MAX_EXPANDED_ITEMS: usize = 150;
+const MAX_OPERATIONS: usize = 2000;
+const MAX_MERGED_ATTRIBUTES: usize = 32;
 const INVALID: &str = "invalid_cart_transform";
 
 #[derive(Deserialize)]
@@ -42,6 +44,11 @@ impl Line {
     fn total(&self) -> u64 {
         self.total_cents
             .unwrap_or_else(|| self.unit_price_cents.saturating_mul(self.quantity.into()))
+    }
+    /// The line total prorated to `n` units, rounded half up, so `cost(quantity) == total()`.
+    fn cost(&self, n: u32) -> u64 {
+        let quantity = u128::from(self.quantity);
+        ((u128::from(self.total()) * u128::from(n) + quantity / 2) / quantity) as u64
     }
 }
 #[derive(Deserialize)]
@@ -213,7 +220,7 @@ fn attributes(lines: &[Line], taken: &[u32]) -> Vec<Value> {
                 || a.key.starts_with('_')
                 || a.key.len() > 255
                 || a.value.len() > 255
-                || a.key.chars().chain(a.value.chars()).any(char::is_control)
+                || a.key.chars().chain(a.value.chars()).any(crate::unsafe_text_char)
             {
                 continue;
             }
@@ -221,7 +228,7 @@ fn attributes(lines: &[Line], taken: &[u32]) -> Vec<Value> {
                 if *v != Some(&a.value) {
                     *v = None
                 }
-            } else {
+            } else if attrs.len() < MAX_MERGED_ATTRIBUTES {
                 attrs.push((&a.key, Some(&a.value)))
             }
         }
@@ -230,6 +237,14 @@ fn attributes(lines: &[Line], taken: &[u32]) -> Vec<Value> {
         .into_iter()
         .filter_map(|(k, v)| v.map(|s| json!({"key":k,"value":s})))
         .collect()
+}
+
+fn push(operations: &mut Vec<Value>, operation: Value) -> Result<(), String> {
+    if operations.len() >= MAX_OPERATIONS {
+        return Err("too_many_operations".into());
+    }
+    operations.push(operation);
+    Ok(())
 }
 
 fn take(
@@ -327,9 +342,10 @@ pub(crate) fn evaluate(
                 if let Some(unit) = pricing.calculate(subtotal)? {
                     for (i, l) in lines.iter().enumerate() {
                         if l.variant_id == variant_id && available[i] == l.quantity {
-                            operations.push(
+                            push(
+                                &mut operations,
                                 json!({"lineUpdate":{"cartLineId":l.line_id,"price":price(unit,digits)}}),
-                            );
+                            )?;
                             available[i] = 0;
                         }
                     }
@@ -369,7 +385,7 @@ pub(crate) fn evaluate(
                         // A runtime failure (a parent discounted below its fixed components, or
                         // too many expanded items) skips only this line, never the whole run.
                         if let Ok(operation) = expand(&components, l, digits) {
-                            operations.push(operation);
+                            push(&mut operations, operation)?;
                             available[i] = 0;
                         }
                     }
@@ -400,6 +416,7 @@ pub(crate) fn evaluate(
                     || discount_percent
                         .is_some_and(|p| p > 100 || fixed_bundle_price_cents.is_some())
                     || fixed_bundle_price_cents.is_some_and(|v| v > MAX)
+                    || max_bundles_per_order.is_some_and(|m| !(1..=2000).contains(&m))
                 {
                     return Err(INVALID.into());
                 }
@@ -431,12 +448,7 @@ pub(crate) fn evaluate(
                         if n > 2000 {
                             return Err(INVALID.into());
                         }
-                        let cost = if n == lines[i].quantity {
-                            lines[i].total()
-                        } else {
-                            lines[i].unit_price_cents.saturating_mul(u64::from(n))
-                        };
-                        total = total.saturating_add(cost);
+                        total = total.saturating_add(lines[i].cost(n));
                         parts.push(json!({"cartLineId":lines[i].line_id,"quantity":n}));
                     }
                     if total > MAX {
@@ -453,9 +465,6 @@ pub(crate) fn evaluate(
                     } else {
                         discount_percent.map(|p| p.to_string())
                     };
-                    if operations.len() >= 2000 {
-                        return Err("too_many_operations".into());
-                    }
                     // Shopify executes at most one linesMerge per cartLineId and discards later
                     // operations referencing the same cartLineId; retire every touched line now.
                     for (i, &n) in taken.iter().enumerate() {
@@ -467,7 +476,7 @@ pub(crate) fn evaluate(
                     if let Some(value) = pct {
                         merge["price"] = json!({"percentageDecrease":{"value":value}})
                     }
-                    operations.push(json!({"linesMerge":merge}));
+                    push(&mut operations, json!({"linesMerge":merge}))?;
                 }
             }
         }
@@ -651,6 +660,113 @@ mod tests {
                 .sum::<u64>();
             assert_eq!(sum, amount);
         }
+    }
+    fn bundle(quantity: u32, extra: Value) -> Value {
+        let mut rule = json!({"type":"lines_merge","title":"Set","parentVariantId":"p",
+            "components":[{"variantId":"v","quantity":quantity}]});
+        rule.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!([rule])
+    }
+    fn discounted(quantity: u32, unit: u64, total: u64) -> Value {
+        json!([{"lineId":"l","variantId":"v","quantity":quantity,"unitPriceCents":unit,"totalCents":total}])
+    }
+    #[test]
+    fn partial_merges_prorate_an_externally_discounted_line_total() {
+        let decrease = |lines: Value, rules: Value| {
+            run(lines, rules).unwrap()["operations"][0]["linesMerge"]["price"]
+                ["percentageDecrease"]["value"]
+                .clone()
+        };
+        let fixed = |cents: u64| json!({"fixedBundlePriceCents": cents});
+        // 2 of 4 units of a line discounted from 40.00 to 20.00 cost 10.00, so 5.00 is 50% off.
+        assert_eq!(decrease(discounted(4, 1000, 2000), bundle(2, fixed(500))), "50");
+        // 2 of 3 units of a 10.00 line cost 6.67 (half up), so 6.00 is 67/667 off.
+        assert_eq!(
+            decrease(discounted(3, 333, 1000), bundle(2, fixed(600))),
+            "10.044977511244378"
+        );
+        // Priced above the prorated 10.00, the bundle would be a markup, so nothing merges.
+        assert_eq!(
+            run(discounted(4, 1000, 2000), bundle(2, fixed(1500))).unwrap(),
+            json!({"operations":[]})
+        );
+    }
+    #[test]
+    fn a_whole_line_costs_exactly_its_total() {
+        for quantity in 1..=60u32 {
+            for total in [0, 1, 7, 999, 1001, MAX] {
+                let lines = discounted(quantity, total / u64::from(quantity), total);
+                let rules = bundle(quantity, json!({"fixedBundlePriceCents": total}));
+                let merge = &run(lines, rules).unwrap()["operations"][0]["linesMerge"];
+                assert!(
+                    merge.is_object() && merge.get("price").is_none(),
+                    "{quantity} {total}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn every_rule_kind_stops_at_the_operation_cap() {
+        let lines = |n: usize| {
+            Value::Array(
+                (0..n)
+                    .map(|i| json!({"lineId":format!("l{i:04}"),"variantId":"v","quantity":1,"unitPriceCents":100}))
+                    .collect(),
+            )
+        };
+        for rule in [
+            json!({"type":"line_update","variantId":"v","pricing":{"percentOfEligibleSubtotalBps":100}}),
+            json!({"type":"line_expand","parentVariantId":"v","components":[{"merchandiseId":"a","quantity":1,"weightBps":10000}]}),
+            bundle(1, json!({"discountPercent":10}))[0].clone(),
+        ] {
+            let capped = run(lines(2000), json!([rule])).unwrap();
+            assert_eq!(capped["operations"].as_array().unwrap().len(), 2000);
+            assert_eq!(
+                run(lines(2001), json!([rule])),
+                Err("too_many_operations".into())
+            );
+        }
+    }
+    #[test]
+    fn max_bundles_per_order_is_between_1_and_2000() {
+        let lines = discounted(3, 100, 300);
+        for max in [0, 2001, u64::from(u32::MAX)] {
+            let rules = bundle(1, json!({"discountPercent":10,"maxBundlesPerOrder":max}));
+            assert_eq!(run(lines.clone(), rules), Err(INVALID.into()), "{max}");
+        }
+        for max in [1, 2000] {
+            let rules = bundle(1, json!({"discountPercent":10,"maxBundlesPerOrder":max}));
+            assert!(run(lines.clone(), rules).is_ok(), "{max}");
+        }
+    }
+    #[test]
+    fn merged_attributes_drop_format_controls_and_stop_at_32() {
+        let unsafe_chars = [
+            '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}',
+            '\u{feff}', '\u{ad}', '\u{e0041}', '\u{7}',
+        ];
+        let mut attributes: Vec<Value> = unsafe_chars
+            .iter()
+            .flat_map(|c| {
+                [
+                    json!({"key":format!("k{c}"),"value":"v"}),
+                    json!({"key":"k","value":format!("v{c}")}),
+                ]
+            })
+            .collect();
+        attributes.extend((0..40).map(|i| json!({"key":format!("a{i:02}"),"value":"v"})));
+        let lines = json!([{"lineId":"l","variantId":"v","quantity":1,"unitPriceCents":100,
+            "attributes":attributes}]);
+        let result = run(lines, bundle(1, json!({"discountPercent":10}))).unwrap();
+        let expected: Vec<Value> = (0..32)
+            .map(|i| json!({"key":format!("a{i:02}"),"value":"v"}))
+            .collect();
+        assert_eq!(
+            result["operations"][0]["linesMerge"]["attributes"],
+            json!(expected)
+        );
     }
     #[test]
     fn invalid_prices_and_duplicate_ids_fail_closed() {

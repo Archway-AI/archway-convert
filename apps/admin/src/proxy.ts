@@ -1,14 +1,87 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { parseEmbeddedMode } from "./chrome";
+import {
+  CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256,
+  CONVERT_ADMIN_THEME_SCRIPT_SHA256,
+  parseConsoleReturnUrl,
+  parseEmbeddedMode,
+} from "./chrome";
 import { EMBED_QUERY_HEADER } from "./embed-header";
 
-/** Forwards `?embedded=1` to the root layout as a trusted header; presentation only. */
+const HTTPS_ORIGIN =
+  /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::\d{1,5})?\/?$/;
+const LOOPBACK_ORIGIN = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?\/?$/;
+
+const RESPONSE_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
+  "cache-control": "private, no-store",
+  vary: "Authorization",
+} as const;
+
+function frameAncestor(entry: string, production: boolean) {
+  const valid = HTTPS_ORIGIN.test(entry) || (!production && LOOPBACK_ORIGIN.test(entry));
+  return valid && URL.canParse(entry) ? new URL(entry).origin : null;
+}
+
+/**
+ * Origins allowed to frame the admin: every valid `CONVERT_ADMIN_FRAME_ANCESTORS` entry, plus the
+ * `CONVERT_CONSOLE_URL` origin in embedded mode. Invalid entries are dropped.
+ */
+function frameAncestors(embedded: boolean, production: boolean) {
+  const entries = (process.env.CONVERT_ADMIN_FRAME_ANCESTORS ?? "").split(/[\s,]+/);
+  const consoleUrl = embedded ? parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL) : undefined;
+  if (consoleUrl) entries.push(new URL(consoleUrl).origin);
+  const origins = entries.map((entry) => frameAncestor(entry, production));
+  return [...new Set(origins.filter((origin) => origin !== null))];
+}
+
+function contentSecurityPolicy(nonce: string, ancestors: readonly string[]) {
+  // React and webpack evaluate code in development builds only.
+  const devEval = process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : "";
+  return [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "object-src 'none'",
+    `script-src 'self' 'nonce-${nonce}' 'sha256-${CONVERT_ADMIN_THEME_SCRIPT_SHA256}' 'sha256-${CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256}'${devEval}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: https:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    `frame-ancestors ${ancestors.length ? ancestors.join(" ") : "'none'"}`,
+  ].join("; ");
+}
+
+/**
+ * Sets the per-request CSP and security headers, and forwards `?embedded=1` to the root layout as
+ * a trusted header (presentation only). Next reads the script nonce from the forwarded
+ * `content-security-policy` request header and attaches it to its own inline scripts.
+ */
 export function proxy(request: NextRequest) {
+  const production = process.env.NODE_ENV === "production";
+  const queryEmbedded = parseEmbeddedMode({
+    searchEmbedded: request.nextUrl.searchParams.get("embedded"),
+  });
+  const embedded =
+    queryEmbedded || parseEmbeddedMode({ envEmbedded: process.env.CONVERT_ADMIN_EMBEDDED });
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  const ancestors = frameAncestors(embedded, production);
+  const csp = contentSecurityPolicy(nonce, ancestors);
+
   const headers = new Headers(request.headers);
   headers.delete(EMBED_QUERY_HEADER);
-  if (parseEmbeddedMode({ searchEmbedded: request.nextUrl.searchParams.get("embedded") }))
-    headers.set(EMBED_QUERY_HEADER, "1");
-  return NextResponse.next({ request: { headers } });
+  if (queryEmbedded) headers.set(EMBED_QUERY_HEADER, "1");
+  headers.set("x-nonce", nonce);
+  headers.set("content-security-policy", csp);
+  const response = NextResponse.next({ request: { headers } });
+
+  response.headers.set("content-security-policy", csp);
+  for (const [name, value] of Object.entries(RESPONSE_HEADERS)) response.headers.set(name, value);
+  if (!ancestors.length) response.headers.set("x-frame-options", "DENY");
+  if (production || request.nextUrl.protocol === "https:")
+    response.headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
+  return response;
 }
 
 export const config = {

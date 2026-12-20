@@ -80,7 +80,7 @@ it("preserves other cart data and replaces stale landing attribution and repeate
     { key: "_archway_lp_slug", value: "old" },
     { key: "_archway_utm_campaign", value: "winter" },
     { key: "_archway_exp_old", value: "discard" },
-    { key: "checkout_experiments", value: '{"exp_b":"blue","exp_a":"prior","__proto__":"kept"}' },
+    { key: "checkout_experiments", value: '{"exp_b":"blue","exp_a":"prior"}' },
   ] as const;
   const attribution = buildCheckoutAttribution(page, undefined, assignment);
   const updated = cartAttributesUpdate("cart", attribution, existing).variables.attributes;
@@ -90,7 +90,7 @@ it("preserves other cart data and replaces stale landing attribution and repeate
     { key: "_archway_lp_slug", value: "gift-guide" },
     { key: "_archway_exp_id", value: "exp_a" },
     { key: "_archway_exp_variant", value: "control" },
-    { key: "checkout_experiments", value: '{"exp_b":"blue","exp_a":"control","__proto__":"kept"}' },
+    { key: "checkout_experiments", value: '{"exp_b":"blue","exp_a":"control"}' },
   ]);
   expect(mergeCheckoutAttributionAttributes(updated, attribution)).toEqual(updated);
 });
@@ -114,15 +114,52 @@ it.each(["{", "null", '"text"', '["a"]', '{"valid":"a","invalid":1}', "{}"])(
   },
 );
 
-it("serializes a reserved experiment key as ordinary data", () => {
-  const result = buildCheckoutAttribution(page, undefined, {
-    ...assignment,
-    experimentId: "__proto__",
-  });
-  expect(result.attributes).toContainEqual({
-    key: "checkout_experiments",
-    value: '{"__proto__":"control"}',
-  });
+it.each(["__proto__", "constructor", "prototype", "has space", "a".repeat(129), ""])(
+  "never serializes the unsafe experiment key %j",
+  (experimentId) => {
+    const result = buildCheckoutAttribution(page, undefined, { ...assignment, experimentId });
+    expect(result.checkout_experiments).toEqual({});
+    expect(result.attributes.map(({ key }) => key)).toEqual([
+      "_archway_lp_key",
+      "_archway_lp_slug",
+    ]);
+  },
+);
+
+it.each([
+  '{"__proto__":"kept","exp_b":"blue"}',
+  '{"constructor":"x"}',
+  '{"prototype":"x"}',
+  '{"exp b":"blue"}',
+  '{"exp_b":"blue\\u0000"}',
+  '{"exp_b":"<script>"}',
+  JSON.stringify(Object.fromEntries(Array.from({ length: 33 }, (_, i) => ["e" + i, "v"]))),
+])("discards an existing experiment map with unsafe or too many entries: %s", (value) => {
+  const attribution = buildCheckoutAttribution(page);
+  expect(
+    mergeCheckoutAttributionAttributes([{ key: "checkout_experiments", value }], attribution),
+  ).toEqual(attribution.attributes);
+});
+
+it("caps merged experiments at 32, keeping the current assignment", () => {
+  const prior = Object.fromEntries(Array.from({ length: 32 }, (_, i) => ["e" + i, "v"]));
+  const merged = mergeCheckoutAttributionAttributes(
+    [{ key: "checkout_experiments", value: JSON.stringify(prior) }],
+    buildCheckoutAttribution(page, undefined, assignment),
+  );
+  const experiments = JSON.parse(merged.find(({ key }) => key === "checkout_experiments")!.value);
+  expect(Object.keys(experiments)).toHaveLength(32);
+  expect(experiments).toMatchObject({ exp_a: "control", e0: "v", e30: "v" });
+  expect(experiments).not.toHaveProperty("e31");
+});
+
+it.each([
+  [{ variantId: "v1", sellingPlanId: "plan\n" }],
+  [{ variantId: "v1", sellingPlanId: "plan\u202e" }],
+  [{ variantId: "v1", customAttributes: [{ key: "gift\u0000", value: "yes" }] }],
+  [{ variantId: "v1", customAttributes: [{ key: "gift", value: "line\u2028break" }] }],
+])("refuses control characters in cart line input %#", (offer) => {
+  expect(() => cartLinesAdd("cart", [{ offer }])).toThrow(/control characters/);
 });
 
 it("rejects blank cart and variant IDs", () => {

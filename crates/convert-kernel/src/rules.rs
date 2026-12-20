@@ -797,16 +797,8 @@ struct CopyOverride {
     badge: Option<String>,
 }
 
-// Unicode General_Category=Cf, matching the JS evaluator's \p{Cf}.
 fn safe_copy_char(c: &char) -> bool {
-    !c.is_control()
-        && !matches!(*c as u32,
-        0x3c | 0x3e | 0x2028 | 0x2029 |
-        0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 |
-        0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 |
-        0x2066..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0x110bd | 0x110cd |
-        0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a |
-        0xe0001 | 0xe0020..=0xe007f)
+    !matches!(*c, '<' | '>') && !crate::unsafe_text_char(*c)
 }
 
 fn valid_metadata_key(key: &str) -> bool {
@@ -1271,6 +1263,30 @@ impl<'a> Results<'a> {
 }
 
 const MAX_AST_DEPTH: usize = 6;
+const MAX_RULES: usize = 256;
+const MAX_AST_NODES: usize = 2048;
+
+/// The operator a condition carries as a free string, if it is not one that condition accepts.
+/// Set operators and `match` modes are enums, so deserialization already rejects them.
+fn invalid_operator(c: &Condition) -> Option<&str> {
+    let (op, valid): (&str, &[&str]) = match c {
+        Condition::CartAttribute { test, .. }
+        | Condition::ProductMetafield { test, .. }
+        | Condition::LineAttribute { test, .. }
+        | Condition::UtmParam { test, .. } => (
+            &test.operator,
+            &["exists", "not_exists", "equals", "not_equals", "contains", "in"],
+        ),
+        Condition::DiscountCode { operator, .. } => {
+            (operator, &["in", "not_in", "exists", "not_exists"])
+        }
+        Condition::CountryCode { operator, .. } | Condition::CurrencyCode { operator, .. } => {
+            (operator, &["in", "not_in"])
+        }
+        _ => return None,
+    };
+    (!valid.contains(&op)).then_some(op)
+}
 
 fn validate_metafield(namespace: &str, key: &str, path: &str, errors: &mut Vec<String>) {
     if blank(namespace) {
@@ -1286,6 +1302,7 @@ fn validate_conditions(
     depth: usize,
     path: &str,
     errors: &mut Vec<String>,
+    nodes: &mut usize,
 ) {
     if depth > MAX_AST_DEPTH {
         errors.push(format!(
@@ -1295,6 +1312,16 @@ fn validate_conditions(
     }
     for (i, c) in conditions.iter().enumerate() {
         let at = format!("{path}[{i}]");
+        *nodes += 1;
+        if *nodes > MAX_AST_NODES {
+            errors.push(format!(
+                "{at}: ruleset exceeds max AST node count ({MAX_AST_NODES})"
+            ));
+            return;
+        }
+        if let Some(op) = invalid_operator(c) {
+            errors.push(format!("{at}: invalid operator \"{op}\""));
+        }
         if let Condition::ProductMetafield { namespace, key, .. } = c {
             validate_metafield(namespace, key, &at, errors);
         }
@@ -1329,8 +1356,32 @@ fn validate_conditions(
                     errors.push(format!("{at}: invalid scope \"{s}\""));
                 }
             }
+            Condition::DateWindow {
+                after_iso,
+                before_iso,
+            } => {
+                if after_iso.as_deref().is_some_and(|v| instant(v).is_none()) {
+                    errors.push(format!(
+                        "{at}: afterIso must be an ISO date or zoned timestamp"
+                    ));
+                }
+                if before_iso.as_deref().is_some_and(|v| instant(v).is_none()) {
+                    errors.push(format!(
+                        "{at}: beforeIso must be an ISO date or zoned timestamp"
+                    ));
+                }
+            }
             Condition::Group { conditions, .. } => {
-                validate_conditions(conditions, depth + 1, &format!("{at}.conditions"), errors)
+                if conditions.is_empty() {
+                    errors.push(format!("{at}: group conditions must be non-empty"));
+                }
+                validate_conditions(
+                    conditions,
+                    depth + 1,
+                    &format!("{at}.conditions"),
+                    errors,
+                    nodes,
+                )
             }
             Condition::DiscountCode { operator, codes }
                 if matches!(operator.as_str(), "in" | "not_in") && codes.is_empty() =>
@@ -1393,17 +1444,42 @@ fn validate_conditions(
             Condition::CartSubtotal {
                 min_cents,
                 max_cents,
-            } => match (min_cents, max_cents) {
-                (None, None) => errors.push(format!(
-                    "{at}: cart_subtotal requires minCents and/or maxCents"
-                )),
-                (Some(lo), Some(hi)) if lo > hi => errors.push(format!(
-                    "{at}: minCents ({lo}) cannot exceed maxCents ({hi})"
-                )),
-                _ => {}
-            },
+            } => {
+                if invalid_non_neg_int(*min_cents) {
+                    errors.push(format!(
+                        "{at}: minCents must be a non-negative safe integer"
+                    ));
+                }
+                if invalid_non_neg_int(*max_cents) {
+                    errors.push(format!(
+                        "{at}: maxCents must be a non-negative safe integer"
+                    ));
+                }
+                match (min_cents, max_cents) {
+                    (None, None) => errors.push(format!(
+                        "{at}: cart_subtotal requires minCents and/or maxCents"
+                    )),
+                    (Some(lo), Some(hi)) if lo > hi => errors.push(format!(
+                        "{at}: minCents ({lo}) cannot exceed maxCents ({hi})"
+                    )),
+                    _ => {}
+                }
+            }
             Condition::CustomerOrderCount { min, max }
             | Condition::CartLineCount { min, max, .. } => match (min, max) {
+                _ if invalid_non_neg_int(*min) || invalid_non_neg_int(*max) => {
+                    if invalid_non_neg_int(*min) {
+                        errors.push(format!("{at}: min must be a non-negative safe integer"));
+                    }
+                    if invalid_non_neg_int(*max) {
+                        errors.push(format!("{at}: max must be a non-negative safe integer"));
+                    }
+                    if let (Some(lo), Some(hi)) = (min, max)
+                        && lo > hi
+                    {
+                        errors.push(format!("{at}: min ({lo}) cannot exceed max ({hi})"))
+                    }
+                }
                 (None, None) => {
                     let kind = if matches!(c, Condition::CartLineCount { .. }) {
                         "cart_line_count"
@@ -1518,7 +1594,19 @@ impl Ruleset {
         if invalid_limit(self.max_results) {
             errors.push("ruleset.maxResults must be a positive integer".into());
         }
+        if self.rules.len() > MAX_RULES {
+            errors.push(format!("ruleset exceeds max rule count ({MAX_RULES})"));
+            return Err(format!(
+                "Invalid ruleset AST ({}): {}",
+                self.id,
+                errors.join("; ")
+            ));
+        }
+        let mut nodes = 0;
         for (i, r) in self.rules.iter().enumerate() {
+            if matches!(r.r#match, Mode::Not) {
+                errors.push(format!("rules[{i}].match must be \"all\" or \"any\""));
+            }
             if blank(&r.id) {
                 errors.push(format!("rules[{i}].id must be non-empty"));
             } else if !seen.insert(&r.id) {
@@ -1529,6 +1617,7 @@ impl Ruleset {
                 1,
                 &format!("rules[{i}].conditions"),
                 &mut errors,
+                &mut nodes,
             );
             r.action
                 .kind
@@ -1593,6 +1682,12 @@ pub fn evaluate_ruleset<'de>(
     let mut fallback = false;
     let mut copy_override = None;
     if ruleset.enabled {
+        if invalid_non_neg_int(Some(context.cart.subtotal_cents)) {
+            return Err("Invalid cart.subtotalCents".into());
+        }
+        if invalid_non_neg_int(Some(context.customer.order_count)) {
+            return Err("Invalid customer.orderCount".into());
+        }
         let index = IndexedContext::new(&context);
         let mut copy_cache = CopyCache::new(index.total_quantity);
         ruleset

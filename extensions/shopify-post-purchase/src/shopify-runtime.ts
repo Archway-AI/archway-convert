@@ -1,5 +1,6 @@
 // Shopify post-purchase binding: `extend` registration, Shopify `inputData` mapping, and a Remote UI render.
 // Web APIs only. Requests carry Shopify's signed `inputData.token` as the bearer; the extension holds no secret.
+import { parseApiOrigin } from "./api-origin.ts";
 import {
   createPostPurchaseClient,
   createPostPurchaseController,
@@ -256,9 +257,7 @@ export interface ShopifyShouldRenderApi {
 export type ShopifyExtend = (target: string, handler: (...args: never[]) => unknown) => unknown;
 
 function validConfig(config: ShopifyPostPurchaseConfig): boolean {
-  if (!URL.canParse(config.apiBaseUrl)) return false;
-  const url = new URL(config.apiBaseUrl);
-  return url.protocol === "https:" && !url.username && !url.password;
+  return parseApiOrigin(config.apiBaseUrl) !== undefined;
 }
 
 /**

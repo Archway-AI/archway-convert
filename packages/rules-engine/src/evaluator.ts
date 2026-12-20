@@ -26,9 +26,50 @@ function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function isNonNegSafeInt(value: number): boolean {
-  return Number.isSafeInteger(value) && value >= 0;
+function isNonNegSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
+
+/** Most rules one ruleset may hold. */
+export const MAX_RULES = 256;
+/** Most condition nodes, groups included, across every rule of one ruleset. */
+export const MAX_AST_NODES = 2048;
+
+const RULE_MATCHES: ReadonlySet<string> = new Set(["all", "any"]);
+const GROUP_MATCHES: ReadonlySet<string> = new Set(["all", "any", "not"]);
+const SET_OPERATORS: ReadonlySet<string> = new Set(["any", "all", "none"]);
+const STRING_OPERATORS: ReadonlySet<string> = new Set([
+  "exists",
+  "not_exists",
+  "equals",
+  "not_equals",
+  "contains",
+  "in",
+]);
+const IN_OPERATORS: ReadonlySet<string> = new Set(["in", "not_in"]);
+const DISCOUNT_CODE_OPERATORS: ReadonlySet<string> = new Set([
+  "in",
+  "not_in",
+  "exists",
+  "not_exists",
+]);
+
+/** The operators each condition type accepts; types without an operator are absent. */
+const CONDITION_OPERATORS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["cart_contains_product", SET_OPERATORS],
+  ["cart_contains_variant", SET_OPERATORS],
+  ["cart_contains_collection", SET_OPERATORS],
+  ["cart_contains_tag", SET_OPERATORS],
+  ["cart_contains_sku", SET_OPERATORS],
+  ["customer_tag", SET_OPERATORS],
+  ["cart_attribute", STRING_OPERATORS],
+  ["line_attribute", STRING_OPERATORS],
+  ["product_metafield", STRING_OPERATORS],
+  ["utm_param", STRING_OPERATORS],
+  ["discount_code", DISCOUNT_CODE_OPERATORS],
+  ["country_code", IN_OPERATORS],
+  ["currency_code", IN_OPERATORS],
+]);
 
 function cloneAttributeBinding(binding: AttributeBinding): AttributeBinding {
   return {
@@ -122,15 +163,31 @@ function validateConditions(
   depth: number,
   path: string,
   errors: string[],
+  budget: { nodes: number },
 ): void {
   if (depth > MAX_AST_DEPTH) {
     errors.push(`${path}: condition nesting exceeds max AST depth (${MAX_AST_DEPTH})`);
+    return;
+  }
+  if (!Array.isArray(conditions)) {
+    errors.push(`${path}: conditions must be an array`);
     return;
   }
 
   for (let i = 0; i < conditions.length; i++) {
     const cond = conditions[i]!;
     const condPath = `${path}[${i}]`;
+    budget.nodes += 1;
+    if (budget.nodes > MAX_AST_NODES) {
+      errors.push(`${condPath}: ruleset exceeds max AST node count (${MAX_AST_NODES})`);
+      return;
+    }
+    const operators = CONDITION_OPERATORS.get(cond.type);
+    if (operators && !operators.has((cond as { operator?: unknown }).operator as string)) {
+      errors.push(
+        `${condPath}: invalid operator "${String((cond as { operator?: unknown }).operator)}"`,
+      );
+    }
     switch (cond.type) {
       case "customer_total_spent":
       case "scoped_cart_subtotal":
@@ -154,6 +211,12 @@ function validateConditions(
         }
         break;
       case "cart_subtotal":
+        if (cond.minCents !== undefined && !isNonNegSafeInt(cond.minCents)) {
+          errors.push(`${condPath}: minCents must be a non-negative safe integer`);
+        }
+        if (cond.maxCents !== undefined && !isNonNegSafeInt(cond.maxCents)) {
+          errors.push(`${condPath}: maxCents must be a non-negative safe integer`);
+        }
         if (cond.minCents === undefined && cond.maxCents === undefined) {
           errors.push(`${condPath}: ${cond.type} requires minCents and/or maxCents`);
         }
@@ -202,6 +265,12 @@ function validateConditions(
         break;
       case "cart_line_count":
       case "customer_order_count":
+        if (cond.min !== undefined && !isNonNegSafeInt(cond.min)) {
+          errors.push(`${condPath}: min must be a non-negative safe integer`);
+        }
+        if (cond.max !== undefined && !isNonNegSafeInt(cond.max)) {
+          errors.push(`${condPath}: max must be a non-negative safe integer`);
+        }
         if (cond.min === undefined && cond.max === undefined) {
           errors.push(`${condPath}: ${cond.type} requires min and/or max`);
         }
@@ -230,8 +299,25 @@ function validateConditions(
         }
         validateStringCondition(cond.operator, cond.value, cond.values, condPath, errors);
         break;
+      case "date_window": {
+        const after = instant(cond.afterIso);
+        const before = instant(cond.beforeIso);
+        if (cond.afterIso !== undefined && after === undefined) {
+          errors.push(`${condPath}: afterIso must be an ISO date or zoned timestamp`);
+        }
+        if (cond.beforeIso !== undefined && before === undefined) {
+          errors.push(`${condPath}: beforeIso must be an ISO date or zoned timestamp`);
+        }
+        break;
+      }
       case "group":
-        validateConditions(cond.conditions, depth + 1, `${condPath}.conditions`, errors);
+        if (!GROUP_MATCHES.has(cond.match)) {
+          errors.push(`${condPath}: invalid match "${String(cond.match)}"`);
+        }
+        if (Array.isArray(cond.conditions) && cond.conditions.length === 0) {
+          errors.push(`${condPath}: group conditions must be non-empty`);
+        }
+        validateConditions(cond.conditions, depth + 1, `${condPath}.conditions`, errors, budget);
         break;
       default:
         break;
@@ -250,9 +336,17 @@ export function validateRulesetAst(ruleset: Ruleset): readonly string[] {
   ) {
     errors.push("ruleset.maxResults must be a positive integer");
   }
+  if (ruleset.rules.length > MAX_RULES) {
+    errors.push(`ruleset exceeds max rule count (${MAX_RULES})`);
+    return errors;
+  }
   const seenRuleIds = new Set<string>();
+  const budget = { nodes: 0 };
   for (let i = 0; i < ruleset.rules.length; i++) {
     const rule = ruleset.rules[i]!;
+    if (!RULE_MATCHES.has(rule.match)) {
+      errors.push(`rules[${i}].match must be "all" or "any"`);
+    }
     if (!rule.id.trim()) {
       errors.push(`rules[${i}].id must be non-empty`);
     } else if (seenRuleIds.has(rule.id)) {
@@ -260,7 +354,7 @@ export function validateRulesetAst(ruleset: Ruleset): readonly string[] {
     } else {
       seenRuleIds.add(rule.id);
     }
-    validateConditions(rule.conditions, 1, `rules[${i}].conditions`, errors);
+    validateConditions(rule.conditions, 1, `rules[${i}].conditions`, errors, budget);
     validateAction(rule.action, `rules[${i}].action`, errors);
   }
   if (ruleset.fallbackAction) {
@@ -367,6 +461,7 @@ export function buildIndexedContext(context: EvaluationContext): IndexedContext 
     productIds.add(line.productId);
     variantIds.add(line.variantId);
     totalQuantity += line.quantity;
+    if (!isNonNegSafeInt(totalQuantity)) throw new Error("Invalid cart total quantity");
     if (line.sku !== undefined && line.sku.length > 0) {
       skus.add(line.sku);
     }
@@ -382,6 +477,12 @@ export function buildIndexedContext(context: EvaluationContext): IndexedContext 
     }
   }
 
+  if (!isNonNegSafeInt(context.cart.subtotalCents)) {
+    throw new Error("Invalid cart.subtotalCents");
+  }
+  if (context.customer?.orderCount !== undefined && !isNonNegSafeInt(context.customer.orderCount)) {
+    throw new Error("Invalid customer.orderCount");
+  }
   if (
     context.customer?.totalSpentCents !== undefined &&
     !isNonNegSafeInt(context.customer.totalSpentCents)
@@ -606,7 +707,8 @@ export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: n
       return cond.operator === "in" ? allowed : !allowed;
     }
     case "utm_param": {
-      const actual = idx.raw.utm?.[cond.param];
+      const utm = idx.raw.utm;
+      const actual = utm && Object.hasOwn(utm, cond.param) ? utm[cond.param] : undefined;
       return matchStringOperator(actual, cond.operator, cond.value, cond.values);
     }
     case "group":
@@ -959,12 +1061,20 @@ export function executeAction(
       const bestByVariant = new Map<string, number>();
       for (const edge of edges) {
         if (!sourceProducts.has(edge.sourceProductId)) continue;
+        // NaN or Infinity would make the comparator below inconsistent and the ranking order-dependent.
+        if (
+          !Number.isFinite(edge.confidence) ||
+          !Number.isFinite(edge.support) ||
+          !Number.isFinite(edge.cooccurrenceCount)
+        )
+          continue;
         if (edge.confidence < minConfidence || edge.support < minSupport) continue;
         if (excludeInCart && idx.variantIds.has(edge.targetVariantId)) continue;
         if (alreadySeen.has(edge.targetVariantId)) continue;
 
         const safeCount = Math.max(0, edge.cooccurrenceCount);
         const score = edge.confidence * (1 + Math.log1p(safeCount) * 0.01);
+        if (!Number.isFinite(score)) continue;
         const prev = bestByVariant.get(edge.targetVariantId);
         if (prev === undefined || score > prev) {
           bestByVariant.set(edge.targetVariantId, score);
@@ -1048,14 +1158,24 @@ interface RulesetPlan {
 // freezes every ruleset it serves) is planned once instead of on every render.
 const rulesetPlans = new WeakMap<Ruleset, RulesetPlan>();
 
-/** True only when every reachable object and array is frozen; a frozen graph can never change, so a proof is final. */
-function isDeeplyFrozen(value: unknown, seen = new WeakSet<object>()): boolean {
-  if (value === null || typeof value !== "object") return true;
-  if (seen.has(value)) return true;
-  seen.add(value);
-  if (!Object.isFrozen(value)) return false;
-  for (const child of Array.isArray(value) ? value : Object.values(value)) {
-    if (!isDeeplyFrozen(child, seen)) return false;
+/** Most objects `isDeeplyFrozen` visits before it gives up and treats the graph as mutable (uncached). */
+const MAX_FROZEN_CHECK_NODES = 65_536;
+
+/**
+ * True only when every reachable object and array is frozen; a frozen graph can never change, so a proof is final.
+ * Walks an explicit stack, so a deeply nested graph cannot overflow the call stack, and answers false past
+ * `MAX_FROZEN_CHECK_NODES` objects, which only skips the plan cache.
+ */
+function isDeeplyFrozen(root: unknown): boolean {
+  const seen = new WeakSet<object>();
+  const stack: unknown[] = [root];
+  let visited = 0;
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (value === null || typeof value !== "object" || seen.has(value)) continue;
+    if (++visited > MAX_FROZEN_CHECK_NODES || !Object.isFrozen(value)) return false;
+    seen.add(value);
+    for (const child of Array.isArray(value) ? value : Object.values(value)) stack.push(child);
   }
   return true;
 }

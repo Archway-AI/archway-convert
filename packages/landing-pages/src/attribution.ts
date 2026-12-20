@@ -12,6 +12,19 @@ export interface CheckoutAttribution {
   checkout_experiments: Record<string, string>;
 }
 
+/** Experiment and variant keys carried in `checkout_experiments`. */
+const EXPERIMENT_SLUG = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const RESERVED_KEY = /^(?:__proto__|constructor|prototype)$/;
+/** Most experiments one cart may carry in `checkout_experiments`. */
+export const MAX_CHECKOUT_EXPERIMENTS = 32;
+const CONTROL = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+const validEntry = (key: string, value: unknown): value is string =>
+  typeof value === "string" &&
+  EXPERIMENT_SLUG.test(key) &&
+  !RESERVED_KEY.test(key) &&
+  EXPERIMENT_SLUG.test(value);
+
 export function buildCheckoutAttribution(
   page: Pick<ProfileLandingPage, "key" | "slug" | "targeting">,
   utm?: UtmContext,
@@ -23,11 +36,15 @@ export function buildCheckoutAttribution(
     { key: "_archway_lp_slug", value: page.slug },
   ];
   const checkout_experiments: Record<string, string> = Object.create(null);
-  if (assignment?.assigned) {
-    checkout_experiments[assignment.experimentId] = assignment.variantKey;
+  const assigned =
+    assignment?.assigned && validEntry(assignment.experimentId, assignment.variantKey)
+      ? assignment
+      : undefined;
+  if (assigned) {
+    checkout_experiments[assigned.experimentId] = assigned.variantKey;
     attributes.push(
-      { key: "_archway_exp_id", value: assignment.experimentId },
-      { key: "_archway_exp_variant", value: assignment.variantKey },
+      { key: "_archway_exp_id", value: assigned.experimentId },
+      { key: "_archway_exp_variant", value: assigned.variantKey },
     );
   }
   for (const [key, value, allowed] of [
@@ -41,24 +58,25 @@ export function buildCheckoutAttribution(
     if (value && allowed?.includes(value) && /^[a-z0-9_-]{1,128}$/i.test(value))
       attributes.push({ key, value });
   }
-  if (assignment?.assigned)
+  if (assigned)
     attributes.push({ key: "checkout_experiments", value: JSON.stringify(checkout_experiments) });
   return { attributes, checkout_experiments };
 }
 
+/** A plain map of at most 32 slug keys to slug values, none of them reserved prototype names. */
 function isExperimentMap(value: unknown): value is Record<string, string> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
   return (
-    value !== null &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    Object.values(value).every((variant) => typeof variant === "string")
+    entries.length <= MAX_CHECKOUT_EXPERIMENTS &&
+    entries.every(([key, variant]) => validEntry(key, variant))
   );
 }
 
 function parseExperiments(value: string): Record<string, string> {
   try {
     const parsed: unknown = JSON.parse(value);
-    return isExperimentMap(parsed) ? parsed : {};
+    return isExperimentMap(parsed) ? Object.assign(Object.create(null), parsed) : {};
   } catch {
     return {};
   }
@@ -78,7 +96,17 @@ export function mergeCheckoutAttributionAttributes(
     }
   }
   attributes.push(...attribution.attributes.filter(({ key }) => key !== "checkout_experiments"));
-  Object.assign(experiments, attribution.checkout_experiments);
+  const current = Object.entries(attribution.checkout_experiments).filter(([key, variant]) =>
+    validEntry(key, variant),
+  );
+  for (const [key, variant] of current) experiments[key] = variant;
+  // Keep every current assignment and as many earlier ones, oldest first, as fit under the cap.
+  const keep = new Set(current.map(([key]) => key));
+  for (const key of Object.keys(experiments)) {
+    if (keep.size >= MAX_CHECKOUT_EXPERIMENTS) break;
+    keep.add(key);
+  }
+  for (const key of Object.keys(experiments)) if (!keep.has(key)) delete experiments[key];
   if (Object.keys(experiments).length)
     attributes.push({ key: "checkout_experiments", value: JSON.stringify(experiments) });
   return attributes;
@@ -124,6 +152,20 @@ export function cartLinesAdd(cartId: string, selections: readonly CartLineSelect
     if (offer.action?.type === "configure" || (offer.attributeBinding && !offer.action))
       throw new Error("Resolve offer configuration before adding to cart");
     requireId(offer.variantId, "variantId");
+    if (
+      offer.sellingPlanId !== undefined &&
+      (typeof offer.sellingPlanId !== "string" || CONTROL.test(offer.sellingPlanId))
+    )
+      throw new RangeError("Expected a sellingPlanId without control characters");
+    for (const attribute of offer.customAttributes ?? []) {
+      if (
+        typeof attribute?.key !== "string" ||
+        typeof attribute.value !== "string" ||
+        CONTROL.test(attribute.key) ||
+        CONTROL.test(attribute.value)
+      )
+        throw new RangeError("Expected cart line attributes without control characters");
+    }
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 2147483647)
       throw new RangeError("Expected a positive GraphQL Int quantity");
     return {

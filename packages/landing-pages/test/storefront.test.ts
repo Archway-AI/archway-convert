@@ -254,17 +254,29 @@ test("cancels failed response bodies and preserves the HTTP error if cancellatio
   expect(cancelled).toBe(true);
 });
 
-test.each([undefined, null])("reports all GraphQL errors when data is %s", async (data) => {
-  const resolver = createStorefrontResolver({
-    origin,
-    fetch: async () =>
-      Response.json({ errors: [{ message: "First" }, { message: "Second" }], data }),
-  });
-  await expect(resolver.resolve([binding])).rejects.toMatchObject({
-    name: "StorefrontGraphqlError",
-    message: expect.stringMatching(/First.*Second/),
-  });
-});
+test.each([undefined, null])(
+  "reports GraphQL errors by count and code, never upstream text, when data is %s",
+  async (data) => {
+    const resolver = createStorefrontResolver({
+      origin,
+      fetch: async () =>
+        Response.json({
+          errors: [
+            { message: "First <script>secret-token</script>", extensions: { code: "THROTTLED" } },
+            { message: "Second", extensions: { code: "not a code\n" } },
+            { message: "Third", extensions: { code: "ACCESS_DENIED" } },
+          ],
+          data,
+        }),
+    });
+    const error = await resolver.resolve([binding]).catch((e: unknown) => e);
+    expect(error).toMatchObject({
+      name: "StorefrontGraphqlError",
+      message: "Storefront GraphQL errors: 3 (ACCESS_DENIED, THROTTLED)",
+    });
+    expect(String((error as Error).message)).not.toMatch(/First|Second|Third|secret|script/);
+  },
+);
 
 test("skips unrelated nodes while resolving valid variants without selling plans", async () => {
   const resolver = createStorefrontResolver({
@@ -338,3 +350,91 @@ test.each([
     expect(requests).toBe(limit);
   },
 );
+
+test.each([
+  "http://shop.example.com",
+  "https://user:pass@shop.example.com",
+  "https://127.0.0.1",
+  "https://169.254.169.254",
+  "https://[::1]",
+  "https://10.0.0.1",
+  "https://localhost",
+  "https://shop.local",
+  "https://metadata.google.internal",
+  "https://shop",
+  "javascript:alert(1)",
+  "not a url",
+])("refuses the Storefront origin %s", (bad) => {
+  expect(() =>
+    createStorefrontResolver({ origin: bad, fetch: async () => Response.json({}) }),
+  ).toThrow(RangeError);
+});
+
+test("posts only to the exact origin without credentials or redirects", async () => {
+  let seen: { url: string; init: RequestInit | undefined } | undefined;
+  const resolver = createStorefrontResolver({
+    origin: "https://shop.example.com/some/path?x=1#y",
+    fetch: async (input, init) => {
+      seen = { url: String(input), init };
+      return Response.json({ data: { nodes: [variant] } });
+    },
+  });
+  await resolver.resolve([binding]);
+  expect(seen?.url).toBe("https://shop.example.com/api/2026-10/graphql.json");
+  expect(seen?.init).toMatchObject({ redirect: "error", credentials: "omit" });
+});
+
+test("refuses a Storefront body over 2 MiB, declared or streamed", async () => {
+  const big = "x".repeat(2 * 1024 * 1024);
+  for (const response of [
+    () => new Response("{}", { headers: { "content-length": String(2 * 1024 * 1024 + 1) } }),
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"pad":"' + big));
+            controller.enqueue(new TextEncoder().encode('"}'));
+            controller.close();
+          },
+        }),
+      ),
+  ]) {
+    const resolver = createStorefrontResolver({ origin, fetch: async () => response() });
+    await expect(resolver.resolve([binding])).rejects.toThrow(/too large/);
+  }
+});
+
+test.each([
+  "http://cdn.example.com/a.png",
+  "javascript:alert(1)",
+  "data:image/png;base64,AAAA",
+  "https://127.0.0.1/a.png",
+  "https://user@cdn.example.com/a.png",
+  "//cdn.example.com/a.png",
+])("drops the unsafe image URL %s", async (url) => {
+  const resolver = createMemoryStorefrontResolver([{ ...variant, image: { url, altText: "alt" } }]);
+  expect(await resolver.resolve([binding])).toMatchObject([{ image: null }]);
+});
+
+test.each([
+  ["IDR", "15000.50", 1500050],
+  ["HUF", "1200.25", 120025],
+  ["COP", "4000.10", 400010],
+  ["IQD", "1.125", 1125],
+  ["AFN", "70.75", 7075],
+  ["ALL", "90.05", 9005],
+  ["KWD", "0.305", 305],
+  ["CLP", "990", 990],
+] as const)("uses ISO 4217 minor units for %s", async (currencyCode, amount, expected) => {
+  const resolver = createMemoryStorefrontResolver([
+    { ...variant, price: { amount, currencyCode }, compareAtPrice: null },
+  ]);
+  expect(await resolver.resolve([binding])).toMatchObject([{ priceCents: expected }]);
+});
+
+test.each(["ZZZ", "XAU", "XTS"])("rejects the non-currency code %s", async (currencyCode) => {
+  const resolver = createMemoryStorefrontResolver([
+    { ...variant, price: { amount: "1", currencyCode }, compareAtPrice: null },
+  ]);
+  await expect(resolver.resolve([binding])).rejects.toThrow(/ISO 4217/);
+});

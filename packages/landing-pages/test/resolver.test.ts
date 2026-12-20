@@ -104,7 +104,11 @@ function split(changes: Partial<ProfileExperiment> = {}) {
       landingPages: [{ ...page, experimentKey: "split" }],
       experiments: [{ ...experiment, ...changes }],
     },
-    identity: { tenantId: "tenant", tenantSecret: "test-only", subjectToken: "session" },
+    identity: {
+      tenantId: "tenant",
+      tenantSecret: "test-only-tenant-secret",
+      subjectToken: "session",
+    },
   };
 }
 it("routes repeat visits to the same variant and attributes it", async () => {

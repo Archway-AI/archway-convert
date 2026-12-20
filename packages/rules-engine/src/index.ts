@@ -71,6 +71,8 @@ export type {
 export {
   loadConvertKernelWasm,
   getSharedConvertKernelWasm,
+  compileConvertKernelModule,
+  instantiateConvertKernelSync,
   evaluateCartTransformWasm,
   computeSampleSizeWasm,
   evaluateRulesetWasm,

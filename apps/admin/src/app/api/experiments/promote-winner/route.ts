@@ -4,6 +4,7 @@ import {
   crossOrigin,
   gatewayAuthorization,
   readJsonBodyWithLimit,
+  readJsonRequest,
   trustedEndpoint,
   UUID,
 } from "../../../../http";
@@ -25,7 +26,7 @@ export async function POST(request: Request) {
   const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (!authorization) return fail(401, "unauthorized");
   if (!granted && crossOrigin(request)) return fail(403, "cross_origin");
-  const body = await readJsonBodyWithLimit(request, MAX_PROMOTE_BODY_BYTES, NO_STORE);
+  const body = await readJsonRequest(request, MAX_PROMOTE_BODY_BYTES, NO_STORE);
   if (!body.ok) return body.response;
   const draft = body.value;
   // The dashboard cannot override the tenant or force a decision.

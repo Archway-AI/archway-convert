@@ -1,5 +1,30 @@
+import { currencyDigitsOrUndefined } from "@archwayai/convert-config/currency";
 import type { LineAttribute, UtmContext } from "@archwayai/convert-rules-engine";
 import { z } from "zod";
+
+const PUBLIC_HOSTNAME =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const NON_PUBLIC_SUFFIX = /(?:^|\.)(?:localhost|local|internal|localdomain|home\.arpa)$/;
+
+/**
+ * The parsed `https:` URL when it names a public DNS host without credentials, or undefined. IP literals (every
+ * IPv4 encoding and all IPv6), single-label names and `localhost`, `.local`, `.internal`, `.localdomain` and
+ * `.home.arpa` hosts are refused, so loopback, private, link-local and metadata addresses are unreachable.
+ */
+function publicHttpsUrl(value: string): URL | undefined {
+  if (typeof value !== "string" || !URL.canParse(value)) return undefined;
+  const url = new URL(value);
+  return url.protocol === "https:" &&
+    !url.username &&
+    !url.password &&
+    PUBLIC_HOSTNAME.test(url.hostname) &&
+    !NON_PUBLIC_SUFFIX.test(url.hostname)
+    ? url
+    : undefined;
+}
+
+/** Largest Storefront API response body read, in bytes. */
+export const MAX_STOREFRONT_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 const attributeKeys = z
   .array(
@@ -66,7 +91,11 @@ const variantSchema = prices.extend({
   id: z.string().min(1),
   title: z.string(),
   availableForSale: z.boolean(),
-  image: z.object({ url: z.string(), altText: z.string().nullable() }).nullish(),
+  // An image that is not a public `https:` URL is dropped rather than rendered.
+  image: z
+    .object({ url: z.string(), altText: z.string().nullable() })
+    .nullish()
+    .transform((image) => (image && publicHttpsUrl(image.url) ? image : null)),
   product: z.object({
     id: z.string(),
     handle: z.string(),
@@ -83,7 +112,7 @@ const variantSchema = prices.extend({
     })
     .optional(),
 });
-export type StorefrontVariant = z.infer<typeof variantSchema>;
+export type StorefrontVariant = z.input<typeof variantSchema>;
 
 export interface HydratedOffer extends OfferBinding {
   readonly action?: OfferAction | undefined;
@@ -103,17 +132,10 @@ export interface StorefrontOfferResolver {
   ): Promise<HydratedOffer[]>;
 }
 
-const digitsByCurrency = new Map<string, number>();
-
+/** ISO 4217 minor-unit digits. Never ICU's display digits, which are 0 for IDR, HUF, COP, AFN and ALL. */
 function currencyDigits(currency: string): number {
-  const cached = digitsByCurrency.get(currency);
-  if (cached !== undefined) return cached;
-  const digits = new Intl.NumberFormat("en", {
-    style: "currency",
-    currency,
-  }).resolvedOptions().maximumFractionDigits;
-  if (digits === undefined) throw new RangeError("Missing currency precision");
-  digitsByCurrency.set(currency, digits);
+  const digits = currencyDigitsOrUndefined(currency);
+  if (digits === undefined) throw new RangeError("Unknown ISO 4217 currency");
   return digits;
 }
 
@@ -197,7 +219,7 @@ const query = `query LandingPageOffers($variantIds: [ID!]!, $after: String, $inc
 }`;
 
 const envelopeSchema = z.object({
-  errors: z.array(z.object({ message: z.string() })).optional(),
+  errors: z.array(z.object({ extensions: z.unknown().optional() })).optional(),
   data: z.unknown().optional(),
 });
 const dataSchema = z.object({
@@ -208,8 +230,52 @@ const dataSchema = z.object({
   ),
 });
 
+/** Storefront GraphQL failure. The message never carries upstream error text, only a count and known codes. */
 export class StorefrontGraphqlError extends Error {
   override name = "StorefrontGraphqlError";
+}
+
+const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+function graphqlError(errors: readonly { readonly extensions?: unknown }[]) {
+  const codes = new Set<string>();
+  for (const error of errors) {
+    const extensions = error.extensions;
+    const code =
+      extensions && typeof extensions === "object" && "code" in extensions
+        ? extensions.code
+        : undefined;
+    if (typeof code === "string" && ERROR_CODE.test(code)) codes.add(code);
+  }
+  const detail = codes.size ? ` (${[...codes].toSorted().join(", ")})` : "";
+  return new StorefrontGraphqlError(`Storefront GraphQL errors: ${errors.length}${detail}`);
+}
+
+async function readBoundedJson(response: Response): Promise<unknown> {
+  const declared = response.headers.get("content-length");
+  if (declared !== null && !(Number(declared) <= MAX_STOREFRONT_RESPONSE_BYTES)) {
+    await response.body?.cancel().catch(() => {});
+    throw new RangeError("Storefront response too large");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new SyntaxError("Empty Storefront response");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (let read = await reader.read(); !read.done; read = await reader.read()) {
+    size += read.value.byteLength;
+    if (size > MAX_STOREFRONT_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new RangeError("Storefront response too large");
+    }
+    chunks.push(read.value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
 }
 
 export interface StorefrontResolverOptions {
@@ -228,7 +294,10 @@ export function createStorefrontResolver(
     throw new RangeError("Expected finite positive timeoutMs");
   if (!Number.isInteger(maxSellingPlanPages) || maxSellingPlanPages <= 0)
     throw new RangeError("Expected positive integer maxSellingPlanPages");
-  const endpoint = new URL("/api/2026-10/graphql.json", options.origin);
+  const origin = publicHttpsUrl(options.origin);
+  if (!origin)
+    throw new RangeError("Expected a public https: Storefront origin without credentials");
+  const endpoint = new URL("/api/2026-10/graphql.json", origin.origin);
   const request = options.fetch ?? fetch;
   const headers = new Headers(options.headers);
   headers.set("Content-Type", "application/json");
@@ -244,17 +313,16 @@ export function createStorefrontResolver(
       method: "POST",
       headers,
       signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      redirect: "error",
+      credentials: "omit",
       body: JSON.stringify({ query, variables: { variantIds, after, includeSellingPlans } }),
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       throw new Error(`Storefront HTTP ${response.status}`);
     }
-    const { errors, data } = envelopeSchema.parse(await response.json());
-    if (errors?.length)
-      throw new StorefrontGraphqlError(
-        `Storefront GraphQL errors: ${errors.map((e) => e.message).join("; ")}`,
-      );
+    const { errors, data } = envelopeSchema.parse(await readBoundedJson(response));
+    if (errors?.length) throw graphqlError(errors);
     return dataSchema.parse(data).nodes.map((node) => {
       if (node?.["__typename"] !== "ProductVariant" || node.availableForSale === false) return null;
       return variantSchema.parse(node);

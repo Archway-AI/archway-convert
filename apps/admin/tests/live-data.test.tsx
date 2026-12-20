@@ -289,7 +289,7 @@ it("pins the tenant and disallows browser overrides, oversized and cross-origin 
     POST(
       new Request("https://admin.example.org/api/experiments/promote-winner", {
         method: "POST",
-        headers: authed(headers),
+        headers: authed({ "content-type": "application/json", ...headers }),
         body: JSON.stringify({ ...draft, ...extra }),
       }),
     );
@@ -298,6 +298,7 @@ it("pins the tenant and disallows browser overrides, oversized and cross-origin 
   expect((await send({}, { authorization: "" })).status).toBe(401);
   expect((await send({}, { origin: "https://wrong.invalid" })).status).toBe(403);
   expect((await send({}, { "content-length": "1048577" })).status).toBe(413);
+  expect((await send({}, { "content-type": "text/plain" })).status).toBe(415);
   expect(fetchMock).not.toHaveBeenCalled();
   fetchMock.mockResolvedValueOnce(Response.json({ ...draft, status: "concluded", extra: token }));
   expect(await (await send()).json()).toEqual({ ...draft, status: "concluded" });

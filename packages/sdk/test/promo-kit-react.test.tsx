@@ -111,22 +111,23 @@ const overlay = {
       consentRequired: true,
       consentText: "I agree to receive offers",
     },
-    incentive: { couponCode: "SAVE" },
+    incentive: { couponCode: "CONFIG" },
   },
   input: { context, nowMs: 0, exitIntent: true },
   open: true,
   onDismiss: vi.fn(),
 } as const;
-function renderOverlay(onLeadCaptured: () => Promise<void>) {
+type Reward = { incentive: { couponCode: string } } | void;
+function renderOverlay(onLeadCaptured: () => Promise<Reward>) {
   act(() =>
     root.render(<PromoOverlay {...overlay} bridge={{ tenantId: "store", onLeadCaptured }} />),
   );
 }
 const submit = () => container.querySelector<HTMLButtonElement>("button[type=submit]")!;
 const consent = () => container.querySelector<HTMLInputElement>("input[type=checkbox]")!;
-it("requires consent, prevents duplicate submissions and reveals a copyable coupon after delivery", async () => {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
+it("requires consent, prevents duplicate submissions and reveals the bridge's coupon after delivery", async () => {
+  let resolve!: (reward: Reward) => void;
+  const promise = new Promise<Reward>((done) => {
     resolve = done;
   });
   const captured = vi.fn(() => promise);
@@ -155,12 +156,24 @@ it("requires consent, prevents duplicate submissions and reveals a copyable coup
     }),
   );
   expect(container.textContent).not.toContain("SAVE");
-  await act(async () => resolve());
+  await act(async () => resolve({ incentive: { couponCode: "SAVE" } }));
   expect(container.querySelector("code")?.textContent).toBe("SAVE");
+  expect(container.textContent).not.toContain("CONFIG");
   const copy = vi.fn();
   vi.stubGlobal("navigator", { clipboard: { writeText: copy } });
   await act(async () => container.querySelector<HTMLButtonElement>("code + button")!.click());
   expect(copy).toHaveBeenCalledWith("SAVE");
+});
+it("never reveals a gated overlay's configured coupon when the bridge issues none", async () => {
+  const captured = vi.fn(async () => {});
+  renderOverlay(captured);
+  container.querySelector<HTMLInputElement>("input[type=email]")!.value = "visitor@example.org";
+  act(() => consent().click());
+  await act(async () => submit().click());
+  expect(captured).toHaveBeenCalledOnce();
+  expect(container.querySelector('[role="status"]')?.textContent).toBe("Thank you!");
+  expect(container.querySelector("code")).toBeNull();
+  expect(container.textContent).not.toContain("CONFIG");
 });
 it("resets consent on channel changes and keeps the incentive hidden on failure", async () => {
   const captured = vi.fn(async () => {
@@ -177,7 +190,7 @@ it("resets consent on channel changes and keeps the incentive hidden on failure"
     expect.objectContaining({ channel: "sms", phone: "+12025550123" }),
   );
   expect(container.querySelector('[role="alert"]')).toBeTruthy();
-  expect(container.textContent).not.toContain("SAVE");
+  expect(container.textContent).not.toContain("CONFIG");
   expect(submit().disabled).toBe(false);
 });
 it("requests dismissal on Escape and backdrop clicks, leaving inner clicks alone", () => {
@@ -215,7 +228,7 @@ it("suppresses checkout and falls back to a focused dialog when modal methods th
   act(() => root.render(<PromoOverlay {...overlay} config={config} />));
   expect(container.querySelector("dialog")?.open).toBe(true);
   expect(document.activeElement).toBe(container.querySelector("button"));
-  expect(container.querySelector("code")?.textContent).toBe("SAVE");
+  expect(container.querySelector("code")?.textContent).toBe("CONFIG");
   act(() => root.render(<PromoOverlay {...overlay} config={config} open={false} />));
   expect(container.querySelector("dialog")).toBeNull();
 });

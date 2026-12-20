@@ -438,12 +438,16 @@ it("compares exclusive ISO windows by instant and rejects malformed dates or mis
       checkRules(withConditions([{ type: "date_window" }]), { ...context, nowIso }).matchedRuleIds,
     ).toEqual([]);
   }
-  expect(
-    checkRules(withConditions([{ type: "date_window", afterIso: "bad" }]), {
-      ...context,
-      nowIso: "2024-01-01",
-    }).matchedRuleIds,
-  ).toEqual([]);
+  // A malformed bound is a configuration error in both backends, never a silent non-match.
+  for (const window of [{ afterIso: "bad" }, { beforeIso: "2024-02-30" }]) {
+    const ruleset = withConditions([{ type: "date_window", ...window }]);
+    expect(validateRulesetAst(ruleset)).toEqual([
+      `rules[0].conditions[0]: ${Object.keys(window)[0]} must be an ISO date or zoned timestamp`,
+    ]);
+    checkError((kernel) =>
+      evaluateRulesetWasm(kernel, ruleset, { ...context, nowIso: "2024-01-01" }),
+    );
+  }
 });
 
 it("matches cart attributes, scoped totals and customer spend, then filters price before limiting", () => {
@@ -983,4 +987,92 @@ it("matches TS and WASM on null inventoryQuantity and unsupported metafield JSON
     });
     expect(res.candidates).toEqual([]);
   }
+});
+
+it("reports the same L-5 AST limits and operator errors in either backend", () => {
+  const rule = (id: string, conditions: readonly Condition[] = []) => ({
+    id,
+    match: "all" as const,
+    conditions,
+    action: offer,
+  });
+  const many: Ruleset = {
+    ...withConditions([]),
+    rules: Array.from({ length: 257 }, (_, i) => rule(`r${i}`)),
+  };
+  expect(validateRulesetAst(many)).toEqual(["ruleset exceeds max rule count (256)"]);
+  checkError((kernel) => evaluateRulesetWasm(kernel, many, context));
+  const atLimit: Ruleset = { ...many, rules: many.rules.slice(0, 256) };
+  expect(validateRulesetAst(atLimit)).toEqual([]);
+  checkRules(atLimit, context);
+
+  const subtotal: Condition = { type: "cart_subtotal", minCents: 1 };
+  const wide: Ruleset = {
+    ...withConditions([]),
+    rules: [
+      rule(
+        "a",
+        Array.from({ length: 2048 }, () => subtotal),
+      ),
+      rule("b", [subtotal]),
+      rule("c", [subtotal]),
+    ],
+  };
+  expect(validateRulesetAst(wide)).toEqual([
+    "rules[1].conditions[0]: ruleset exceeds max AST node count (2048)",
+    "rules[2].conditions[0]: ruleset exceeds max AST node count (2048)",
+  ]);
+  checkError((kernel) => evaluateRulesetWasm(kernel, wide, context));
+  checkRules({ ...wide, rules: wide.rules.slice(0, 1) }, context);
+
+  const invalid = withConditions([
+    { type: "cart_attribute", key: "gift", operator: "matches" as "in", values: ["x"] },
+    { type: "discount_code", operator: "any" as "in", codes: ["x"] },
+    { type: "country_code", operator: "all" as "in", countries: ["US"] },
+    { type: "group", match: "any", conditions: [] },
+    { type: "cart_subtotal", minCents: -1, maxCents: 1.5 },
+    { type: "cart_line_count", min: Number.MAX_SAFE_INTEGER + 2 },
+    { type: "customer_order_count", min: 0.5, max: -1 },
+  ]);
+  expect(validateRulesetAst(invalid)).toEqual([
+    'rules[0].conditions[0]: invalid operator "matches"',
+    'rules[0].conditions[1]: invalid operator "any"',
+    'rules[0].conditions[2]: invalid operator "all"',
+    "rules[0].conditions[3]: group conditions must be non-empty",
+    "rules[0].conditions[4]: minCents must be a non-negative safe integer",
+    "rules[0].conditions[4]: maxCents must be a non-negative safe integer",
+    "rules[0].conditions[5]: min must be a non-negative safe integer",
+    "rules[0].conditions[6]: min must be a non-negative safe integer",
+    "rules[0].conditions[6]: max must be a non-negative safe integer",
+    "rules[0].conditions[6]: min (0.5) cannot exceed max (-1)",
+  ]);
+  checkError((kernel) => evaluateRulesetWasm(kernel, invalid, context));
+});
+
+it.each([
+  ["a negative subtotal", { cart: { ...cart, subtotalCents: -1 } }, "Invalid cart.subtotalCents"],
+  [
+    "a fractional subtotal",
+    { cart: { ...cart, subtotalCents: 1.5 } },
+    "Invalid cart.subtotalCents",
+  ],
+  [
+    "an unsafe subtotal",
+    { cart: { ...cart, subtotalCents: Number.MAX_SAFE_INTEGER + 2 } },
+    "Invalid cart.subtotalCents",
+  ],
+  [
+    "a negative order count",
+    { ...context, customer: { orderCount: -1 } },
+    "Invalid customer.orderCount",
+  ],
+  [
+    "a fractional order count",
+    { ...context, customer: { orderCount: 0.5 } },
+    "Invalid customer.orderCount",
+  ],
+] as const)("fails closed on %s in either backend", (_label, bad, message) => {
+  const ruleset = withConditions([{ type: "cart_subtotal", minCents: 0 }]);
+  expect(() => evaluateRulesetWasm(ts, ruleset, bad as EvaluationContext)).toThrow(message);
+  checkError((kernel) => evaluateRulesetWasm(kernel, ruleset, bad as EvaluationContext));
 });

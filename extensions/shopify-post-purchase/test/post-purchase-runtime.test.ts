@@ -5,6 +5,7 @@ import {
   createShopifyPostPurchaseClient,
   mapShopifyPostPurchaseInput,
   parseOutstandingCharge,
+  parsePostPurchaseConfig,
   registerPostPurchaseExtension,
   SHOPIFY_WORKER_NETWORK_TIMEOUT_MS,
   VALID_ISO_CURRENCIES,
@@ -550,6 +551,8 @@ describe("registerPostPurchaseExtension", () => {
   it.each([
     ["an http API", { apiBaseUrl: "http://api.example.com" }, shopifyInput()],
     ["an API with userinfo", { apiBaseUrl: "https://u:p@api.example.com" }, shopifyInput()],
+    ["a loopback API", { apiBaseUrl: "https://127.0.0.1" }, shopifyInput()],
+    ["a metadata API", { apiBaseUrl: "https://169.254.169.254" }, shopifyInput()],
     ["unusable input", {}, { token }],
   ])("declines to render with %s, without a request", async (_label, config, inputData) => {
     const { fetch } = api({ "/v1/post-purchase/offer": showOffer() });
@@ -1159,15 +1162,74 @@ describe("build-time API origin (ARCHWAY_CONVERT_API_BASE_URL)", () => {
   it("falls back to the build-time origin only when no per-call or global config is present", async () => {
     const { resolvePostPurchaseRuntimeConfig: resolve } = await import("../src/index.ts");
     expect(resolve({}, {}, buildOrigin)).toEqual({ apiBaseUrl: buildOrigin });
+    expect(resolve({}, {}, buildOrigin + "/base/?q#h")).toEqual({ apiBaseUrl: buildOrigin });
     expect(resolve({}, {}, undefined)).toBeUndefined();
-    // Per-call and global configs win, even over a valid build-time origin.
-    expect(resolve({ extension: { config: { apiBaseUrl } } }, {}, buildOrigin)).toEqual({
+    expect(resolve({ extension: { config: { apiBaseUrl } } }, {}, undefined)).toEqual({
       apiBaseUrl,
     });
-    expect(resolve({}, { [CONFIG_GLOBAL]: { apiBaseUrl, tenantId } }, buildOrigin)).toEqual({
+    expect(resolve({}, { [CONFIG_GLOBAL]: { apiBaseUrl, tenantId } }, undefined)).toEqual({
       apiBaseUrl,
       tenantId,
     });
+  });
+
+  it("lets a per-call or global config add a tenant and funnel only on the pinned origin", async () => {
+    const { resolvePostPurchaseRuntimeConfig: resolve } = await import("../src/index.ts");
+    const sameOrigin = { apiBaseUrl: buildOrigin + "/", tenantId, funnelKey: "recommend" };
+    const pinned = { apiBaseUrl: buildOrigin, tenantId, funnelKey: "recommend" };
+    expect(resolve({ extension: { config: sameOrigin } }, {}, buildOrigin)).toEqual(pinned);
+    expect(resolve({}, { [CONFIG_GLOBAL]: sameOrigin }, buildOrigin)).toEqual(pinned);
+  });
+
+  it.each([
+    ["a per-call config", { extension: { config: { apiBaseUrl, tenantId } } }, {}],
+    ["a global config", {}, { [CONFIG_GLOBAL]: { apiBaseUrl, tenantId } }],
+    [
+      "a per-call config over a pinned global",
+      { extension: { config: { apiBaseUrl: "https://attacker.example.net" } } },
+      { [CONFIG_GLOBAL]: { apiBaseUrl: "https://convert.example.com" } },
+    ],
+    [
+      "a per-call config on another port",
+      { extension: { config: { apiBaseUrl: "https://convert.example.com:8443" } } },
+      {},
+    ],
+  ])("never lets %s redirect a pinned build-time origin", async (_label, input, runtime) => {
+    const { resolvePostPurchaseRuntimeConfig: resolve } = await import("../src/index.ts");
+    expect(resolve(input, runtime, buildOrigin)).toBeUndefined();
+  });
+
+  it("declines everything when the pinned build-time origin is unsafe", async () => {
+    const { resolvePostPurchaseRuntimeConfig: resolve } = await import("../src/index.ts");
+    for (const pin of ["https://127.0.0.1", "http://convert.example.com", ""]) {
+      expect(resolve({ extension: { config: { apiBaseUrl } } }, {}, pin), pin).toBeUndefined();
+      expect(resolve({}, { [CONFIG_GLOBAL]: { apiBaseUrl } }, pin), pin).toBeUndefined();
+    }
+  });
+
+  it("sends no request to a per-call origin when the bundle pins ARCHWAY_CONVERT_API_BASE_URL", async () => {
+    vi.stubEnv("ARCHWAY_CONVERT_API_BASE_URL", buildOrigin);
+    const { fetch } = api({ "/v1/post-purchase/offer": showOffer() });
+    vi.stubGlobal("fetch", fetch);
+    const entry = await import("../src/index.ts");
+    const redirected = {
+      ...shopifyInput(),
+      extension: { config: { apiBaseUrl: "https://attacker.example.net" } },
+    };
+    expect(
+      await entry.shouldRenderHandler({ inputData: redirected, storage: { update: vi.fn() } }),
+    ).toEqual({ render: false });
+    expect(fetch).not.toHaveBeenCalled();
+
+    expect(
+      await entry.shouldRenderHandler({
+        inputData: { ...shopifyInput(), extension: { config: { apiBaseUrl: buildOrigin } } },
+        storage: { update: vi.fn(async () => {}) },
+      }),
+    ).toEqual({ render: true });
+    expect(fetch.mock.calls.map((call) => String(call[0]))).toEqual([
+      buildOrigin + "/v1/post-purchase/offer",
+    ]);
   });
 
   it.each([
@@ -1229,6 +1291,56 @@ describe("build-time API origin (ARCHWAY_CONVERT_API_BASE_URL)", () => {
       const text = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
       expect(text, file).not.toMatch(/from "node:|require\(|from "(pg|@archwayai\/)/);
     }
+  });
+});
+
+describe("parsePostPurchaseConfig API origin", () => {
+  it.each([
+    ["https://API.Example.com:443/v1/?q#h", "https://api.example.com"],
+    ["https://api.example.com:8443/base", "https://api.example.com:8443"],
+    ["https://xn--bcher-kva.example", "https://xn--bcher-kva.example"],
+  ])("normalizes %s to its exact origin", (raw, origin) => {
+    expect(parsePostPurchaseConfig({ apiBaseUrl: raw, tenantId })).toEqual({
+      apiBaseUrl: origin,
+      tenantId,
+    });
+  });
+
+  it.each([
+    "http://api.example.com",
+    "https://user:pass@api.example.com",
+    "https://user@api.example.com",
+    "https://localhost",
+    "https://LOCALHOST.",
+    "https://api.localhost",
+    "https://printer.local",
+    "https://metadata.google.internal",
+    "https://box.localdomain",
+    "https://router.home.arpa",
+    "https://metadata",
+    "https://api.example.com.",
+    "https://127.0.0.1",
+    "https://2130706433",
+    "https://0x7f.0.0.1",
+    "https://0",
+    "https://0.0.0.0",
+    "https://10.0.0.1",
+    "https://100.64.0.1",
+    "https://172.16.0.1",
+    "https://192.168.1.1",
+    "https://169.254.169.254",
+    "https://8.8.8.8",
+    "https://[::1]",
+    "https://[::]",
+    "https://[::ffff:127.0.0.1]",
+    "https://[::ffff:169.254.169.254]",
+    "https://[fd00::1]",
+    "https://[fe80::1]",
+    "https://[2001:4860:4860::8888]",
+    "not a url",
+    "",
+  ])("refuses %s", (raw) => {
+    expect(parsePostPurchaseConfig({ apiBaseUrl: raw })).toBeUndefined();
   });
 });
 

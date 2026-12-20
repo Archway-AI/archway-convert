@@ -90,7 +90,6 @@ const contracts = {
     "extensions.capabilities": [{ network_access: true }],
     "extensions.settings": [{}],
     "extensions.settings.fields": [
-      ["api_base_url", "API base URL"],
       ["tenant_id", "Tenant ID"],
       ["slot", "Block slot"],
     ].map(([key, name]) => ({ key, name, type: "single_line_text_field" })),

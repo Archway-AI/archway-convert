@@ -170,6 +170,14 @@ async function compileDefaultModule(): Promise<WebAssembly.Module> {
   return defaultModulePromise;
 }
 
+/**
+ * The validated full kernel compiled once per process. Pair it with `instantiateConvertKernelSync` to replace a
+ * poisoned instance synchronously.
+ */
+export function compileConvertKernelModule(): Promise<WebAssembly.Module> {
+  return compileDefaultModule();
+}
+
 async function instantiate(bytes?: Uint8Array | ArrayBuffer) {
   let instance: WebAssembly.Instance;
   if (bytes === undefined) {
@@ -182,6 +190,10 @@ async function instantiate(bytes?: Uint8Array | ArrayBuffer) {
         : bytes;
     ({ instance } = await WebAssembly.instantiate(buffer as BufferSource));
   }
+  return bindAbi(instance);
+}
+
+function bindAbi(instance: WebAssembly.Instance) {
   const exports = instance.exports;
   if (!(exports.memory instanceof WebAssembly.Memory))
     throw new Error("Invalid kernel export memory");
@@ -200,7 +212,6 @@ export async function loadConvertKernelWasm(
 ): Promise<ConvertKernel> {
   let loaded: Awaited<ReturnType<typeof instantiate>> | undefined;
   let loadError: unknown;
-  let poisoned = false;
   if (mode !== "ts") {
     try {
       loaded = await instantiate(bytes);
@@ -209,6 +220,22 @@ export async function loadConvertKernelWasm(
       loadError = error;
     }
   }
+  return createKernel(loaded, loadError);
+}
+
+/**
+ * A fresh WASM kernel instantiated synchronously from a compiled module (see `compileConvertKernelModule`). Throws
+ * if the module does not export the kernel ABI.
+ */
+export function instantiateConvertKernelSync(module: WebAssembly.Module): ConvertKernel {
+  return createKernel(bindAbi(new WebAssembly.Instance(module)), undefined);
+}
+
+function createKernel(
+  loaded: ReturnType<typeof bindAbi> | undefined,
+  loadError: unknown,
+): ConvertKernel {
+  let poisoned = false;
   const abi = loaded?.abi;
   const telemetry = { wasmEntries: 0, wasmSuccesses: 0, fallbackCalls: 0 };
   return {

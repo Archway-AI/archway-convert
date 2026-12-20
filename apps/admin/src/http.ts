@@ -1,7 +1,6 @@
 import type { LookupAddress } from "node:dns";
 import { isIP, type LookupFunction } from "node:net";
-
-export const MAX_CONFIG_BODY_BYTES = 1024 * 1024;
+import { MAX_CONFIG_BODY_BYTES } from "@archwayai/convert-config";
 
 const STRICT_ASCII_URL_RE = /^[\x21-\x7e]+$/;
 const STRICT_HTTPS_AUTHORITY_RE = /^https:\/\/[^/:@]+(?:\/|$)/;
@@ -57,27 +56,23 @@ export const tooLarge = (limit = MAX_CONFIG_BODY_BYTES, headers?: HeadersInit) =
 
 type Body = { ok: true; value: unknown } | { ok: false; response: Response };
 
-/**
- * Reads at most `limit` bytes, so neither a declared nor a chunked body can exhaust memory.
- * `headers` are attached to the 400/413 error responses (for example `cache-control`).
- */
-export async function readJsonBodyWithLimit(
-  request: Request | Response,
-  limit = MAX_CONFIG_BODY_BYTES,
-  headers?: HeadersInit,
+async function readLimitedJson(
+  message: Request | Response,
+  limit: number,
+  headers: HeadersInit | undefined,
 ): Promise<Body> {
-  const rawLength = request.headers.get("content-length");
+  const rawLength = message.headers.get("content-length");
   if (rawLength !== null) {
     const trimmed = rawLength.trim();
     if (!/^\d+$/.test(trimmed) || Number(trimmed) > limit) {
-      await request.body?.cancel().catch(() => {});
+      await message.body?.cancel().catch(() => {});
       return { ok: false, response: tooLarge(limit, headers) };
     }
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
-  if (request.body) {
-    const reader = request.body.getReader();
+  if (message.body) {
+    const reader = message.body.getReader();
     for (let read = await reader.read(); !read.done; read = await reader.read()) {
       size += read.value.byteLength;
       if (size > limit) {
@@ -100,25 +95,73 @@ export async function readJsonBodyWithLimit(
   }
 }
 
-/** The origin the browser sees, behind the Archway Console gateway or any reverse proxy. */
-function expectedOrigin(request: Request) {
-  const configured = process.env.CONVERT_ADMIN_ORIGIN;
-  if (configured && URL.canParse(configured)) return new URL(configured).origin;
-  const url = new URL(request.url);
-  const rawHost = request.headers.get("x-forwarded-host") ?? request.headers.get("host");
-  const host = rawHost?.split(",")[0]?.trim();
-  if (!host) return url.origin;
-  const rawProto = request.headers.get("x-forwarded-proto") ?? url.protocol.slice(0, -1);
-  const proto = rawProto.split(",")[0]?.trim() || url.protocol.slice(0, -1);
-  return `${proto}://${host}`;
+/**
+ * Reads an upstream JSON response body of at most `limit` bytes, so neither a declared nor a
+ * chunked body can exhaust memory. `headers` are attached to the 400/413 error responses.
+ */
+export const readJsonBodyWithLimit = (
+  response: Response,
+  limit = MAX_CONFIG_BODY_BYTES,
+  headers?: HeadersInit,
+) => readLimitedJson(response, limit, headers);
+
+/**
+ * Reads a JSON request body within `limit` bytes, first refusing any media type other than
+ * `application/json` with 415 so a form post cannot skip CORS preflight.
+ */
+export async function readJsonRequest(
+  request: Request,
+  limit = MAX_CONFIG_BODY_BYTES,
+  headers?: HeadersInit,
+): Promise<Body> {
+  const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+  if (mediaType === "application/json") return readLimitedJson(request, limit, headers);
+  return {
+    ok: false,
+    response: Response.json(
+      { error: "Send the request body as application/json." },
+      { status: 415, ...(headers ? { headers } : {}) },
+    ),
+  };
 }
 
+const FORWARDED_HOST = /^(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::\d{1,5})?$/i;
+
+function webOrigin(raw: string) {
+  if (!URL.canParse(raw)) return null;
+  const url = new URL(raw);
+  return url.protocol === "https:" || url.protocol === "http:" ? url.origin : null;
+}
+
+/**
+ * The origin the browser sees, behind the Archway Console gateway or any reverse proxy, or null
+ * when it cannot be trusted. `CONVERT_ADMIN_ORIGIN` always wins. Production never infers it from
+ * forwarded headers; elsewhere `x-forwarded-host` must be one bare host[:port] and
+ * `x-forwarded-proto` exactly `http` or `https`.
+ */
+export function expectedOrigin(request: Request): string | null {
+  const configured = process.env.CONVERT_ADMIN_ORIGIN;
+  if (configured) return webOrigin(configured);
+  if (process.env.NODE_ENV === "production") return null;
+  const url = new URL(request.url);
+  const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? url.host;
+  const proto = request.headers.get("x-forwarded-proto") ?? url.protocol.slice(0, -1);
+  if (!FORWARDED_HOST.test(host) || (proto !== "http" && proto !== "https")) return null;
+  return webOrigin(`${proto}://${host}`);
+}
+
+/**
+ * Whether to refuse a state-changing or credentialed call as cross-origin. `Sec-Fetch-Site` must
+ * be `same-origin` or `none` and `Origin` must equal `expectedOrigin` whenever either is sent. A
+ * call with neither passes only as a cookieless request carrying one explicit bearer credential.
+ */
 export function crossOrigin(request: Request) {
+  const site = request.headers.get("sec-fetch-site");
   const origin = request.headers.get("origin");
-  return (
-    request.headers.get("sec-fetch-site") === "cross-site" ||
-    (origin !== null && origin !== expectedOrigin(request))
-  );
+  if (site !== null && site !== "same-origin" && site !== "none") return true;
+  if (origin !== null) return origin !== expectedOrigin(request);
+  if (site !== null) return false;
+  return request.headers.has("cookie") || gatewayAuthorization(request.headers) === null;
 }
 
 export const ADMIN_RESPONSE_HEADERS = {

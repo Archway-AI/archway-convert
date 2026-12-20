@@ -285,7 +285,6 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
           pagePath: context.pathname,
           ...(context.utm && { utm: context.utm }),
           ...(config.experiment && { experiment: config.experiment }),
-          ...(config.incentive && { incentive: config.incentive }),
         });
         busy.current = false;
         setSubmission(result.ok ? { phase: "success", result } : { phase: "failed" });

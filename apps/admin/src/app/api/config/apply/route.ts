@@ -5,6 +5,7 @@ import {
   crossOrigin,
   gatewayAuthorization,
   readJsonBodyWithLimit,
+  readJsonRequest,
 } from "../../../../http";
 import { configApi, DIGEST } from "../../../../plan";
 
@@ -99,7 +100,7 @@ export async function POST(request: Request) {
   const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (!authorization) return fail(401, "Sign in to apply changes.");
   if (!granted && crossOrigin(request)) return fail(403, "Cross-origin request rejected.");
-  const body = await readJsonBodyWithLimit(request, undefined, NO_STORE);
+  const body = await readJsonRequest(request, undefined, NO_STORE);
   if (!body.ok) return body.response;
   const draft = parseDraft(body.value);
   if (!draft) return fail(400, "Supply a valid profile, expected version and SHA-256 digest.");
