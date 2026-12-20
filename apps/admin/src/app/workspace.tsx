@@ -213,6 +213,79 @@ export function WorkspaceStatus({ live }: { live: boolean }) {
   );
 }
 
+/** The compact horizontal primary nav the Tier-1 workspace shows in place of the rail. */
+export function EmbeddedNav({ pathname }: { pathname: string }) {
+  return (
+    <nav aria-label="Primary" className="embedded-nav">
+      {routes.map(([href, label, Icon]) => (
+        <WorkspaceLink key={href} href={href} aria-current={pathname === href ? "page" : undefined}>
+          <Icon size={16} aria-hidden="true" />
+          {label}
+        </WorkspaceLink>
+      ))}
+    </nav>
+  );
+}
+
+/**
+ * The one layout tree behind both the standalone shell and the Tier-1 embedded workspace. Every
+ * slot keeps its position whichever mode is showing, so toggling `?embedded=1` never remounts the
+ * page and its local state (drafts, open panels) survives. Controls live in the header, never in
+ * `<main>`, so read-only pages stay read-only.
+ */
+export function WorkspaceLayout({
+  embedded,
+  rail,
+  header,
+  children,
+}: {
+  embedded: boolean;
+  /** Standalone navigation rail; never rendered when embedded. */
+  rail?: ReactNode;
+  header: ReactNode;
+  children: ReactNode;
+}) {
+  const [mode] = useThemeMode();
+  return (
+    <div
+      className={embedded ? "convert-embedded-workspace" : "aui-shell"}
+      data-embedded={embedded ? "true" : undefined}
+      data-ds-theme="archway"
+      data-ds-surface="app"
+      data-ds-preset="teal"
+      data-ds-mode={mode}
+    >
+      <a className="aui-shell__skip" href="#main-content">
+        Skip to main content
+      </a>
+      {embedded ? null : rail}
+      <div className="aui-shell__body">
+        <header className={embedded ? "embedded-header" : "aui-shell__header"}>{header}</header>
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className={embedded ? "embedded-main" : "aui-shell__main"}
+        >
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+/** Header content for the embedded workspace: compact nav plus status and theme controls. */
+export function EmbeddedHeader({ pathname, live }: { pathname: string; live: boolean }) {
+  return (
+    <>
+      <EmbeddedNav pathname={pathname} />
+      <div className="shell-utilities">
+        <WorkspaceStatus live={live} />
+        <ThemeToggle />
+      </div>
+    </>
+  );
+}
+
 /**
  * Tier-1 shell-free workspace for hosts that draw their own chrome (Commerce GR-16, Shopify App
  * Bridge): a horizontal primary nav and the page, with no rail and no nested sidebar.
@@ -226,40 +299,9 @@ export function AppWorkspace({
   live: boolean;
   children: ReactNode;
 }) {
-  const [mode] = useThemeMode();
   return (
-    <div
-      className="convert-embedded-workspace"
-      data-embedded="true"
-      data-ds-theme="archway"
-      data-ds-surface="app"
-      data-ds-preset="teal"
-      data-ds-mode={mode}
-    >
-      <a className="aui-shell__skip" href="#main-content">
-        Skip to main content
-      </a>
-      <header>
-        <nav aria-label="Primary" className="embedded-nav">
-          {routes.map(([href, label, Icon]) => (
-            <WorkspaceLink
-              key={href}
-              href={href}
-              aria-current={pathname === href ? "page" : undefined}
-            >
-              <Icon size={16} aria-hidden="true" />
-              {label}
-            </WorkspaceLink>
-          ))}
-        </nav>
-        <div className="shell-utilities">
-          <WorkspaceStatus live={live} />
-          <ThemeToggle />
-        </div>
-      </header>
-      <main id="main-content" tabIndex={-1}>
-        {children}
-      </main>
-    </div>
+    <WorkspaceLayout embedded header={<EmbeddedHeader pathname={pathname} live={live} />}>
+      {children}
+    </WorkspaceLayout>
   );
 }

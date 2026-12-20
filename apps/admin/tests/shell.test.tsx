@@ -1,3 +1,6 @@
+// @vitest-environment happy-dom
+import { act, useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup as render } from "react-dom/server";
 
@@ -106,6 +109,66 @@ it("server-renders ?embedded=1 with no sidebar and query-preserving links", () =
   expect(html).toContain('href="/config?embedded=1"');
   expect(html).toContain('href="/rulesets?embedded=1">Inspect offers</a>');
   expect(html).toContain('href="/surveys?embedded=1#top">Survey</a>');
+});
+
+describe("standalone <-> embedded toggles", () => {
+  it("keeps the page mounted with its draft state across history-driven toggles", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    window.history.replaceState({}, "", "/promos");
+    let mounts = 0;
+    function Draft() {
+      const [value, setValue] = useState("");
+      useEffect(() => {
+        mounts += 1;
+      }, []);
+      return <input aria-label="Draft" value={value} onChange={(e) => setValue(e.target.value)} />;
+    }
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      act(() =>
+        root.render(
+          <ConvertShell reportingConfigured={false} workspaceConfigured={false}>
+            <Draft />
+          </ConvertShell>,
+        ),
+      );
+      const draft = () => container.querySelector<HTMLInputElement>('input[aria-label="Draft"]')!;
+      const firstInput = draft();
+      act(() => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+        setter.call(firstInput, "edited draft");
+        firstInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(container.querySelectorAll("aside")).toHaveLength(1);
+
+      const go = async (url: string) => {
+        await act(async () => {
+          window.history.pushState({}, "", url);
+          await flush();
+        });
+      };
+      for (const [url, embedded] of [
+        ["/promos?embedded=1", true],
+        ["/promos", false],
+        ["/promos?embedded=1", true],
+      ] as const) {
+        await go(url);
+        expect(container.querySelectorAll("aside")).toHaveLength(embedded ? 0 : 1);
+        expect(container.querySelectorAll('[data-embedded="true"]')).toHaveLength(embedded ? 1 : 0);
+        expect(container.querySelectorAll("main#main-content")).toHaveLength(1);
+        expect(draft()).toBe(firstInput);
+        expect(draft().value).toBe("edited draft");
+        expect(mounts).toBe(1);
+      }
+      expect(container.querySelector("main button, main form")).toBeNull();
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      window.history.replaceState({}, "", "/");
+    }
+  });
 });
 
 describe("WorkspaceLink", () => {

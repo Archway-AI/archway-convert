@@ -654,7 +654,7 @@ button.shell-utility-btn:hover {
 .convert-embedded-workspace {
   min-height: 100vh;
 }
-.convert-embedded-workspace > header {
+.embedded-header {
   flex-wrap: wrap;
   gap: 12px;
   padding-block: 12px;
