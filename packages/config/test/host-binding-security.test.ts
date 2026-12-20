@@ -5,7 +5,11 @@ import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import { ConfigValidationError, applyProfile, planProfile } from "../src/service.ts";
 import { parseConvertProfile, type ConvertProfile } from "../src/schema.ts";
 import { applyConfigV1, diffConfigV1, exportConfigV1 } from "../src/service-v1.ts";
-import { diffConvertConfigV1, toConvertConfigV1 } from "../src/envelope-v1.ts";
+import {
+  diffConvertConfigV1,
+  toConvertConfigV1,
+  validateConvertConfigV1,
+} from "../src/envelope-v1.ts";
 import { makeSampleProfile } from "./support/fixtures.ts";
 
 const actor = "security-wave-s1";
@@ -184,6 +188,116 @@ describe("C-2: bound host identity is immutable through Config-as-Code (PG18)", 
     });
     expect(rolledBack.applied).toBe(true);
     expect((await exportConfigV1(db.pool, tenantId)).config.resources.host.shopDomain).toBe(domain);
+  });
+
+  it("applies over a legacy pre-image and returns a rollback snapshot that validates and re-applies", async () => {
+    const { tenantId, profile } = await boundTenant();
+    const domain = profile.host.shopDomain!;
+    const fixedPrice = {
+      type: "lines_merge",
+      parentVariantId: "gid://shopify/ProductVariant/100",
+      title: "Set",
+      components: [{ variantId: "gid://shopify/ProductVariant/1", quantity: 2 }],
+      fixedBundlePriceCents: 1500,
+    } as const;
+    const withBundle = {
+      ...profile,
+      blocks: [
+        ...profile.blocks,
+        {
+          key: "blk_bundle",
+          surface: "cart",
+          slot: "cart_items",
+          displayOrder: 5,
+          enabled: true,
+          blockType: "smart_cart_addon",
+          heading: "Make it a set",
+          variantId: "gid://shopify/ProductVariant/9",
+          defaultEnabled: false,
+          customAttributes: [],
+          currencyCode: "USD",
+          cartTransformBundles: [fixedPrice],
+        },
+        {
+          key: "blk_pp",
+          surface: "post_purchase",
+          slot: "post_purchase_primary",
+          displayOrder: 1,
+          enabled: true,
+          blockType: "post_purchase_funnel",
+          steps: [
+            { stepKey: "pp_one", heading: "One more", variantId: "gid://shopify/ProductVariant/7" },
+          ],
+        },
+      ],
+    } as ConvertProfile;
+    await applyProfile(db.pool, tenantId, withBundle, { actor, force: true });
+
+    // Rows written before H-1 and C-2: a monetary bundle with no currency, a post-purchase step bundle no Cart
+    // Transform ever ran, and a padded mixed-case shop domain.
+    await db.pool.query(
+      `update convert.blocks set config_json = config_json - 'currencyCode'
+       where tenant_id = $1 and key = 'blk_bundle'`,
+      [tenantId],
+    );
+    await db.pool.query(
+      `update convert.blocks
+         set config_json = jsonb_set(jsonb_set(config_json, '{steps,0,cartTransformBundles}', $2::jsonb),
+                                     '{steps,0,currencyCode}', '"USD"')
+       where tenant_id = $1 and key = 'blk_pp'`,
+      [tenantId, JSON.stringify([fixedPrice])],
+    );
+    const legacyDomain = `  ${domain.toUpperCase().replace(".MYSHOPIFY.COM", ".MyShopify.com")}  `;
+    await db.pool.query(
+      "update convert.host_connections set shop_domain = $2 where tenant_id = $1",
+      [tenantId, legacyDomain],
+    );
+
+    const desired = toConvertConfigV1({
+      ...withBundle,
+      blocks: withBundle.blocks.map((block) =>
+        block.key === "blk_bundle" ? { ...block, heading: "Complete the set" } : block,
+      ),
+    });
+    const plan = await diffConfigV1(db.pool, tenantId, desired, { prune: true });
+    const receipt = await applyConfigV1(db.pool, tenantId, desired, {
+      actor,
+      dryRun: false,
+      prune: true,
+      expectedRevision: plan.base_revision,
+      planHash: plan.plan_hash,
+    });
+    expect(receipt.applied).toBe(true);
+
+    const snapshot = receipt.rollback_snapshot;
+    const validation = validateConvertConfigV1(snapshot);
+    expect(validation.valid, JSON.stringify(validation.valid ? [] : validation.errors)).toBe(true);
+    expect(snapshot.resources.host.shopDomain).toBe(domain);
+    expect(snapshot.resources.blocks.find((b) => b.key === "blk_bundle")).toMatchObject({
+      heading: "Make it a set",
+      currencyCode: "USD",
+      cartTransformBundles: [fixedPrice],
+    });
+    const legacyStep = snapshot.resources.blocks.find((b) => b.key === "blk_pp");
+    expect(legacyStep).toMatchObject({ steps: [{ stepKey: "pp_one" }] });
+    expect(legacyStep).not.toHaveProperty("steps.0.cartTransformBundles");
+    expect(legacyStep).not.toHaveProperty("steps.0.currencyCode");
+
+    const rollbackPlan = await diffConfigV1(db.pool, tenantId, snapshot, { prune: true });
+    const rolledBack = await applyConfigV1(db.pool, tenantId, snapshot, {
+      actor,
+      dryRun: false,
+      prune: true,
+      expectedRevision: rollbackPlan.base_revision,
+      planHash: rollbackPlan.plan_hash,
+    });
+    expect(rolledBack.applied).toBe(true);
+    const restored = await exportConfigV1(db.pool, tenantId);
+    expect(restored.config.resources.host.shopDomain).toBe(domain);
+    expect(restored.config.resources.blocks.find((b) => b.key === "blk_bundle")).toMatchObject({
+      heading: "Make it a set",
+      currencyCode: "USD",
+    });
   });
 
   it("refuses a second active Shopify tenant claiming a bound shop domain with a validation error", async () => {

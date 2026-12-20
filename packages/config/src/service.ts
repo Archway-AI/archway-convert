@@ -108,6 +108,12 @@ interface TenantRow {
   config_digest: string | null;
 }
 
+function canonicalShopDomain(domain: string): string;
+function canonicalShopDomain(domain: string | undefined): string | undefined;
+function canonicalShopDomain(domain: string | undefined): string | undefined {
+  return domain?.trim().toLowerCase();
+}
+
 export async function readCurrentStateInTx(
   client: DbClient,
   tenantId: string,
@@ -153,7 +159,8 @@ export async function readCurrentStateInTx(
     deployment: hostRow?.deployment ?? tenant.deployment,
     ...(tenant.shop_id !== null ? { shopId: tenant.shop_id } : {}),
     ...(tenant.client_id !== null ? { clientId: tenant.client_id } : {}),
-    ...(hostRow?.shop_domain ? { shopDomain: hostRow.shop_domain } : {}),
+    // Rows bound before C-2 may hold a padded or mixed-case domain; the profile only ever carries the canonical form.
+    ...(hostRow?.shop_domain ? { shopDomain: canonicalShopDomain(hostRow.shop_domain) } : {}),
     apiVersion: hostRow?.api_version ?? "2026-10",
     scopes: hostRow?.scopes ?? [],
     ...(hostRow?.secret_slot_ref ? { secretSlotRef: hostRow.secret_slot_ref } : {}),
@@ -388,7 +395,6 @@ export async function exportProfile(
 
 const SHOP_DOMAIN_TAKEN = "host.shopDomain is already bound to another active Shopify tenant";
 const SHOP_DOMAIN_UNIQUE_INDEX = "uq_convert_host_connections_shopify_active_shop";
-const canonicalShopDomain = (domain: string | undefined) => domain?.trim().toLowerCase();
 
 /**
  * The tenant's host, deployment, shop and client are fixed at provisioning, and its shop domain and secret refs are

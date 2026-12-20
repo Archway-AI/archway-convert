@@ -17,7 +17,12 @@ import {
   type ConvertConfigDiffPlan,
   type ConvertConfigDocumentV1,
 } from "./envelope-v1.ts";
-import { scanForSecretsOrPii, type ConvertProfile } from "./schema.ts";
+import {
+  cartTransformBundlesHaveAmounts,
+  scanForSecretsOrPii,
+  type ConvertProfile,
+  type ProfileBlock,
+} from "./schema.ts";
 import {
   ConfigValidationError,
   exportProfile,
@@ -82,26 +87,82 @@ export interface ConfigApplyReceiptV1 {
 
 type CurrentState = Awaited<ReturnType<typeof readCurrentStateInTx>>;
 
+/** The currency of the desired profile's one Cart Transform, if any enabled bundle block names it. */
+function desiredTransformCurrency(desired: ConvertProfile): string | undefined {
+  for (const block of desired.blocks) {
+    if (
+      block.enabled &&
+      "cartTransformBundles" in block &&
+      block.cartTransformBundles &&
+      block.cartTransformBundles.length > 0 &&
+      block.currencyCode !== undefined
+    ) {
+      return block.currencyCode;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Brings a block stored before H-1 up to the current schema so the snapshot validates: a monetary bundle block with
+ * no currency takes the desired block's (else the desired Cart Transform's) currency, and a post-purchase step drops
+ * the bundles and currency no Cart Transform ever ran on.
+ */
+function upgradeLegacyBlock(
+  block: ProfileBlock,
+  desired: ConvertProfile,
+  transformCurrency: string | undefined,
+): ProfileBlock {
+  if (block.blockType === "post_purchase_funnel") {
+    if (!block.steps.some((step) => "cartTransformBundles" in step || "currencyCode" in step)) {
+      return block;
+    }
+    return {
+      ...block,
+      steps: block.steps.map((step) => {
+        const {
+          cartTransformBundles: _bundles,
+          currencyCode: _currency,
+          ...rest
+        } = step as typeof step & { cartTransformBundles?: unknown; currencyCode?: unknown };
+        return rest;
+      }),
+    };
+  }
+  if (
+    !("cartTransformBundles" in block) ||
+    block.currencyCode !== undefined ||
+    !cartTransformBundlesHaveAmounts(block.cartTransformBundles)
+  ) {
+    return block;
+  }
+  const match = desired.blocks.find((candidate) => candidate.key === block.key);
+  const currencyCode =
+    (match && "currencyCode" in match ? match.currencyCode : undefined) ?? transformCurrency;
+  return currencyCode === undefined ? block : { ...block, currencyCode };
+}
+
 /**
  * The pre-image, plus any host identity this apply binds for the first time (`shopId`, `clientId`, `shopDomain` and
  * the secret refs). Once bound they can never be cleared, so a snapshot without them could never be re-applied.
+ * Legacy blocks are upgraded so the snapshot passes validation and can be re-applied.
  */
 function rollbackSnapshotOf(state: CurrentState, desired: ConvertProfile): ConvertConfigDocumentV1 {
   const current = state.profile.host;
   const firstBound = (
     ["shopId", "clientId", "shopDomain", "secretSlotRef", "webhookSecretSlotRef"] as const
   ).filter((field) => current[field] === undefined && desired.host[field] !== undefined);
-  return toConvertConfigV1(
-    firstBound.length > 0
-      ? {
-          ...state.profile,
-          host: {
-            ...current,
-            ...Object.fromEntries(firstBound.map((field) => [field, desired.host[field]])),
-          },
-        }
-      : state.profile,
-  );
+  const transformCurrency = desiredTransformCurrency(desired);
+  return toConvertConfigV1({
+    ...state.profile,
+    host: {
+      ...current,
+      ...Object.fromEntries(firstBound.map((field) => [field, desired.host[field]])),
+    },
+    blocks: state.profile.blocks.map((block) =>
+      upgradeLegacyBlock(block, desired, transformCurrency),
+    ),
+  });
 }
 
 /** Maps the legacy service errors onto typed `ConfigV1Error`s; anything else propagates unchanged. */
