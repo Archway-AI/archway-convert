@@ -1,7 +1,8 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { isValidUuid } from "@archwayai/convert-db";
 import { Secret as SecretCtor, type Secret } from "@archwayai/convert-host";
-import type { MiddlewareHandler } from "hono";
+import type { ShopifyPostPurchaseClaims } from "@archwayai/convert-post-purchase";
+import type { Context, MiddlewareHandler } from "hono";
 import { parseJsonBody, type JsonBody } from "./json.ts";
 
 export const SIGNATURE_HEADER = "x-archway-signature";
@@ -13,7 +14,7 @@ export const DEFAULT_TIMESTAMP_TOLERANCE_SECONDS = 300;
 /** HMAC-SHA256 keys shorter than this are refused at startup and at resolution. */
 export const MIN_SECRET_BYTES = 16;
 
-const SIGNATURE_RE = /^v1=([0-9a-f]{64})$/;
+const SIGNATURE_RE = /^(v1|v2)=([0-9a-f]{64})$/;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
 
 export function isStrongSecret(secret: Secret): boolean {
@@ -33,6 +34,43 @@ export function signPayload(
   return `v1=${hmac.update(payload).digest("hex")}`;
 }
 
+export type SignatureVersion = "v1" | "v2";
+export type SignatureDirection = "request" | "response";
+
+/** What a `v2=` signature binds besides the timestamp and body. */
+export interface SignatureBinding {
+  readonly method: string;
+  /** The URL path exactly as requested, without the query string. */
+  readonly path: string;
+  /** The lower-case tenant (CHECKOUTBLOCKS1) or org (CHECKOUTBLOCKS1B) UUID the request is scoped to. */
+  readonly tenantScope: string;
+}
+
+/**
+ * `v2=<hex>` HMAC-SHA256 over `<direction>\n<METHOD>\n<path>\n<tenantScope>\n<timestamp>\n<body>`. Binding the
+ * direction, method, path and tenant means a signature is valid for exactly one request (or one response) shape.
+ */
+export function signPayloadV2(
+  secret: Secret,
+  payload: string | Uint8Array,
+  timestamp: string,
+  binding: SignatureBinding,
+  direction: SignatureDirection = "request",
+): string {
+  const hmac = createHmac("sha256", secret.reveal());
+  hmac.update(
+    [
+      direction,
+      binding.method.toUpperCase(),
+      binding.path,
+      binding.tenantScope,
+      timestamp,
+      "",
+    ].join("\n"),
+  );
+  return `v2=${hmac.update(payload).digest("hex")}`;
+}
+
 export type SignatureFailure =
   | "missing_signature"
   | "malformed_signature"
@@ -42,7 +80,8 @@ export type SignatureFailure =
   | "stale_timestamp";
 
 export type SignatureCheck =
-  { readonly ok: true } | { readonly ok: false; readonly reason: SignatureFailure };
+  | { readonly ok: true; readonly version: SignatureVersion }
+  | { readonly ok: false; readonly reason: SignatureFailure };
 
 export interface VerifySignatureInput {
   readonly secret: Secret;
@@ -53,8 +92,13 @@ export interface VerifySignatureInput {
   readonly requireTimestamp?: boolean | undefined;
   readonly toleranceSeconds?: number | undefined;
   readonly now: Date;
+  /** Required to accept `v2=`; a `v2=` signature without it never verifies. */
+  readonly binding?: SignatureBinding | undefined;
+  /** The response direction is only ever verified by clients; servers verify requests. */
+  readonly direction?: SignatureDirection | undefined;
 }
 
+/** Verifies `v1=` (`<timestamp>.<body>`) or, given a binding, `v2=`. `v2=` always requires a timestamp. */
 export function verifySignature(input: VerifySignatureInput): SignatureCheck {
   if (input.signature === undefined || input.signature.length === 0) {
     return { ok: false, reason: "missing_signature" };
@@ -63,8 +107,9 @@ export function verifySignature(input: VerifySignatureInput): SignatureCheck {
   if (!match) {
     return { ok: false, reason: "malformed_signature" };
   }
+  const version = match[1] as SignatureVersion;
   if (input.timestamp === undefined) {
-    if (input.requireTimestamp ?? true) {
+    if (version === "v2" || (input.requireTimestamp ?? true)) {
       return { ok: false, reason: "missing_timestamp" };
     }
   } else {
@@ -80,14 +125,47 @@ export function verifySignature(input: VerifySignatureInput): SignatureCheck {
       return { ok: false, reason: "stale_timestamp" };
     }
   }
-  const expected = Buffer.from(
-    signPayload(input.secret, input.rawBody, input.timestamp).slice(3),
-    "hex",
-  );
-  const provided = Buffer.from(match[1]!, "hex");
+  if (version === "v2" && input.binding === undefined) {
+    return { ok: false, reason: "invalid_signature" };
+  }
+  const expectedSignature =
+    version === "v2"
+      ? signPayloadV2(
+          input.secret,
+          input.rawBody,
+          input.timestamp!,
+          input.binding!,
+          input.direction,
+        )
+      : signPayload(input.secret, input.rawBody, input.timestamp);
+  const expected = Buffer.from(expectedSignature.slice(3), "hex");
+  const provided = Buffer.from(match[2]!, "hex");
   return timingSafeEqual(expected, provided)
-    ? { ok: true }
+    ? { ok: true, version }
     : { ok: false, reason: "invalid_signature" };
+}
+
+/** `verifySignature` restricted to `v2=` signatures. */
+export function verifySignatureV2(
+  input: VerifySignatureInput & { readonly binding: SignatureBinding },
+): SignatureCheck {
+  if (input.signature !== undefined && !input.signature.trim().startsWith("v2=")) {
+    return { ok: false, reason: "malformed_signature" };
+  }
+  return verifySignature(input);
+}
+
+/** Signs a response in the version the request verified under, binding `v2=` to the same request shape. */
+function signResponse(
+  secret: Secret,
+  body: string,
+  timestamp: string,
+  version: SignatureVersion,
+  binding: SignatureBinding,
+): string {
+  return version === "v2"
+    ? signPayloadV2(secret, body, timestamp, binding, "response")
+    : signPayload(secret, body, timestamp);
 }
 
 /** Per-tenant provider secrets. `null` (or a secret under 16 bytes) refuses the request. */
@@ -177,49 +255,72 @@ export interface SignedRequestOptions {
 }
 
 export const REPLAY_GUARD_MAX_ENTRIES = 50_000;
+export const REPLAY_GUARD_MAX_PER_TENANT = 4_096;
 /** Entries examined from the oldest end of the map on every claim. */
 const REPLAY_PURGE_WINDOW = 64;
+/** Seconds a client should wait before retrying a request refused because the replay window is full. */
+export const REPLAY_GUARD_RETRY_AFTER_SECONDS = 5;
+
+export type ReplayClaim = "claimed" | "replay" | "capacity";
 
 export interface ReplayGuard {
   /**
-   * `true` the first time `key` is claimed before `expiresAtMs`, `false` for a replay. `expiresAtMs` must be
-   * the instant the signed timestamp stops verifying, so an entry never expires while its signature is valid.
+   * `claimed` the first time `key` is seen before `expiresAtMs`, `replay` for a live duplicate, and `capacity` when
+   * the tenant's or the global window is full of live entries. `expiresAtMs` must be the instant the signed
+   * timestamp stops verifying, so an entry never expires while its signature is valid.
    */
-  claim(key: string, expiresAtMs: number, nowMs: number): boolean;
+  claim(key: string, tenantId: string, expiresAtMs: number, nowMs: number): ReplayClaim;
+}
+
+export interface ReplayGuardOptions {
+  readonly maxEntries?: number | undefined;
+  readonly maxPerTenant?: number | undefined;
 }
 
 /**
- * An in-memory, per-process replay window holding at most `maxEntries` keys (default 50,000). Expired entries are
- * purged from the oldest end on every claim, and fully swept when the map is full before any live entry is
- * evicted. Under sustained pressure beyond `maxEntries` unexpired requests the oldest live entry is evicted, so
- * the guarantee is bounded; multi-process deployments need a shared store for cross-instance replay protection.
+ * An in-memory, per-process replay window: at most `maxEntries` live keys overall and `maxPerTenant` per tenant.
+ * Expired entries are purged from the oldest end on every claim and fully swept before a full window refuses a
+ * claim. A live entry is never evicted, so a full window fails closed instead of forgetting a signature that still
+ * verifies. Multi-process deployments need a shared store for cross-instance replay protection.
  */
-export function createReplayGuard(maxEntries: number = REPLAY_GUARD_MAX_ENTRIES): ReplayGuard {
-  const seen = new Map<string, number>();
+export function createReplayGuard(options: ReplayGuardOptions = {}): ReplayGuard {
+  const maxEntries = options.maxEntries ?? REPLAY_GUARD_MAX_ENTRIES;
+  const maxPerTenant = Math.min(options.maxPerTenant ?? REPLAY_GUARD_MAX_PER_TENANT, maxEntries);
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || !Number.isSafeInteger(maxPerTenant)) {
+    throw new RangeError("Replay guard limits must be positive integers");
+  }
+  const seen = new Map<string, { readonly tenantId: string; readonly expiresAt: number }>();
+  const perTenant = new Map<string, number>();
+  const forget = (key: string, tenantId: string): void => {
+    seen.delete(key);
+    const remaining = (perTenant.get(tenantId) ?? 1) - 1;
+    if (remaining > 0) perTenant.set(tenantId, remaining);
+    else perTenant.delete(tenantId);
+  };
+  const sweep = (nowMs: number, limit: number): void => {
+    let scanned = 0;
+    for (const [entry, value] of seen) {
+      if (scanned++ >= limit) break;
+      if (value.expiresAt <= nowMs) forget(entry, value.tenantId);
+    }
+  };
   return {
-    claim(key, expiresAtMs, nowMs) {
-      // Timestamps arrive up to the tolerance out of order, so expiry is not monotonic in insertion order:
-      // look past live entries at the head instead of stopping at the first one.
-      let scanned = 0;
-      for (const [entry, expiresAt] of seen) {
-        if (scanned++ >= REPLAY_PURGE_WINDOW) break;
-        if (expiresAt <= nowMs) seen.delete(entry);
-      }
+    claim(key, tenantId, expiresAtMs, nowMs) {
+      sweep(nowMs, REPLAY_PURGE_WINDOW);
       const existing = seen.get(key);
-      if (existing !== undefined && existing > nowMs) return false;
-      seen.delete(key);
-      if (seen.size >= maxEntries) {
-        for (const [entry, expiresAt] of seen) {
-          if (expiresAt <= nowMs) seen.delete(entry);
-        }
+      if (existing !== undefined) {
+        if (existing.expiresAt > nowMs) return "replay";
+        forget(key, existing.tenantId);
       }
-      while (seen.size >= maxEntries) {
-        const oldest = seen.keys().next();
-        if (oldest.done) break;
-        seen.delete(oldest.value);
+      const full = (): boolean =>
+        seen.size >= maxEntries || (perTenant.get(tenantId) ?? 0) >= maxPerTenant;
+      if (full()) {
+        sweep(nowMs, Number.POSITIVE_INFINITY);
+        if (full()) return "capacity";
       }
-      seen.set(key, expiresAtMs);
-      return true;
+      seen.set(key, { tenantId, expiresAt: expiresAtMs });
+      perTenant.set(tenantId, (perTenant.get(tenantId) ?? 0) + 1);
+      return "claimed";
     },
   };
 }
@@ -233,40 +334,37 @@ function replayGuardFor(
 }
 
 /**
- * Claims the exact signed request. The key binds method, path, verified tenant (or `shared`), timestamp and
- * signature, so identical signed bytes on another endpoint or tenant never collide while a resend always does.
- * Call only after every authentication and tenant check has passed.
+ * Claims the exact signed request. The key binds the verified tenant (or `shared`), timestamp and signature, never
+ * the method or path: a `v1=` signature does not cover the path, so the same signature on any signed route is one
+ * request. Call only after every authentication and tenant check has passed.
  */
 function claimReplay(
   guard: ReplayGuard | undefined,
   request: {
-    readonly method: string;
-    readonly path: string;
     readonly tenantId: string;
     readonly timestamp: string | undefined;
     readonly signature: string | undefined;
   },
   toleranceSeconds: number | undefined,
   nowMs: number,
-): boolean {
+): ReplayClaim {
   if (guard === undefined || request.timestamp === undefined || request.signature === undefined) {
-    return true;
+    return "claimed";
   }
   const tolerance = toleranceSeconds ?? DEFAULT_TIMESTAMP_TOLERANCE_SECONDS;
   // verifySignature accepts |now - ts| <= tolerance, so the request replays until one millisecond past that.
   const expiresAtMs = (Number(request.timestamp) + tolerance) * 1000 + 1;
   const key = createHash("sha256")
-    .update(
-      [
-        request.method,
-        request.path,
-        request.tenantId,
-        request.timestamp,
-        request.signature.trim(),
-      ].join("\0"),
-    )
+    .update([request.tenantId, request.timestamp, request.signature.trim()].join("\0"))
     .digest("hex");
-  return guard.claim(key, expiresAtMs, nowMs);
+  return guard.claim(key, request.tenantId, expiresAtMs, nowMs);
+}
+
+function replayRefusal(c: Context, claim: Exclude<ReplayClaim, "claimed">): Response {
+  if (claim === "replay") return c.json({ error: "replayed_request" }, 401);
+  return c.json({ error: "replay_guard_saturated" }, 503, {
+    "retry-after": String(REPLAY_GUARD_RETRY_AFTER_SECONDS),
+  });
 }
 
 export interface SignedEnv {
@@ -278,6 +376,14 @@ export interface SignedEnv {
     shopifyPostPurchaseToken?: string | undefined;
     /** The tenant UUID the Shopify bearer middleware verified or resolved for this request; unset on the HMAC path. */
     resolvedTenantId?: string | undefined;
+    /** How the request authenticated: a provider HMAC signature or a Shopify session token. */
+    authKind?: "hmac" | "shopify_session" | undefined;
+    /** The verified checkout session token's `jti`; set only for `shopify_session`. */
+    shopifySessionJti?: string | undefined;
+    /** The verified checkout session token's customer `sub`, when Shopify sent one; guest checkouts omit it. */
+    shopifySessionSub?: string | undefined;
+    /** The verified post-purchase input token claims; set only for `shopify_session` post-purchase requests. */
+    shopifyPostPurchaseClaims?: ShopifyPostPurchaseClaims | undefined;
   };
 }
 
@@ -323,6 +429,10 @@ export function assertSignedRequestOptions(options: SignedRequestOptions): void 
   }
 }
 
+function requestPath(c: Context): string {
+  return new URL(c.req.url).pathname;
+}
+
 function bodyTenantId(rawBody: string): string | undefined {
   const parsed = parseJsonBody(rawBody);
   if (!parsed.ok || typeof parsed.value !== "object" || parsed.value === null) {
@@ -333,9 +443,9 @@ function bodyTenantId(rawBody: string): string | undefined {
 }
 
 /**
- * Fails closed with 401 unless `X-Archway-Signature` matches the raw request bytes under a fresh signed
- * `X-Archway-Timestamp`. With per-tenant secrets the key is chosen by `X-Archway-Tenant-Id`, and a body naming any
- * other tenant is refused with 403. Every response is signed with the same key over `<timestamp>.<body>`.
+ * Fails closed with 401 unless `X-Archway-Signature` (`v1=` or `v2=`) matches the raw request bytes under a fresh
+ * signed `X-Archway-Timestamp`. With per-tenant secrets the key is chosen by `X-Archway-Tenant-Id`, and a body naming
+ * any other tenant is refused with 403. Every response is signed with the same key in the request's version.
  */
 export function signedRequests(options: SignedRequestOptions): MiddlewareHandler<SignedEnv> {
   assertSignedRequestOptions(options);
@@ -360,58 +470,69 @@ export function signedRequests(options: SignedRequestOptions): MiddlewareHandler
         secret = null;
       }
     }
+    let rawBody: string | undefined;
+    try {
+      rawBody = UTF8.decode(bytes);
+    } catch {
+      rawBody = undefined;
+    }
+    const signature = c.req.header(SIGNATURE_HEADER);
+    // Parse the unauthenticated body only when a v2 signature needs its tenant to build the signing input.
+    let bodyTenant =
+      headerTenant === undefined && rawBody !== undefined && signature?.trim().startsWith("v2=")
+        ? bodyTenantId(rawBody)
+        : undefined;
+    const binding: SignatureBinding = {
+      method: c.req.method,
+      path: requestPath(c),
+      tenantScope: headerTenant?.toLowerCase() ?? bodyTenant ?? "",
+    };
     const check =
       secret === null
         ? ({ ok: false, reason: "invalid_signature" } as const)
         : verifySignature({
             secret,
             rawBody: bytes,
-            signature: c.req.header(SIGNATURE_HEADER),
+            signature,
             timestamp: c.req.header(TIMESTAMP_HEADER),
             requireTimestamp: options.requireTimestamp,
             toleranceSeconds: options.toleranceSeconds,
             now: now(),
+            binding,
           });
     if (!check.ok || secret === null) {
       return c.json({ error: "invalid_signature" }, 401);
     }
-    let rawBody: string;
-    try {
-      rawBody = UTF8.decode(bytes);
-    } catch {
+    if (rawBody === undefined) {
       return c.json({ error: "invalid_request", issues: ["$: body is not UTF-8"] }, 400);
     }
-    const bodyTenant = bodyTenantId(rawBody);
+    bodyTenant ??= bodyTenantId(rawBody);
     if (headerTenant !== undefined && bodyTenant !== headerTenant.toLowerCase()) {
       return c.json({ error: "tenant_mismatch" }, 403);
     }
     // One canonical identity so a request with and without a matching X-Archway-Tenant-Id shares a replay key.
     const canonicalTenant = headerTenant?.toLowerCase() ?? bodyTenant ?? "shared";
     // Last gate: only a fully authenticated, tenant-consistent request consumes a replay claim.
-    if (
-      !claimReplay(
-        replays,
-        {
-          method: c.req.method,
-          path: c.req.path,
-          tenantId: canonicalTenant,
-          timestamp: c.req.header(TIMESTAMP_HEADER),
-          signature: c.req.header(SIGNATURE_HEADER),
-        },
-        options.toleranceSeconds,
-        now().getTime(),
-      )
-    ) {
-      return c.json({ error: "replayed_request" }, 401);
-    }
+    const claim = claimReplay(
+      replays,
+      {
+        tenantId: canonicalTenant,
+        timestamp: c.req.header(TIMESTAMP_HEADER),
+        signature: c.req.header(SIGNATURE_HEADER),
+      },
+      options.toleranceSeconds,
+      now().getTime(),
+    );
+    if (claim !== "claimed") return replayRefusal(c, claim);
 
     c.set("rawBody", rawBody);
+    c.set("authKind", "hmac");
     await next();
     const body = await c.res.text();
     const timestamp = String(Math.floor(now().getTime() / 1000));
     const headers = new Headers(c.res.headers);
     headers.set(TIMESTAMP_HEADER, timestamp);
-    headers.set(SIGNATURE_HEADER, signPayload(secret, body, timestamp));
+    headers.set(SIGNATURE_HEADER, signResponse(secret, body, timestamp, check.version, binding));
     c.res = new Response(body, { status: c.res.status, headers });
   };
 }
@@ -436,7 +557,8 @@ function isValidClientId(value: string): boolean {
 /**
  * Verifies CHECKOUTBLOCKS1B requests from Archway Commerce before trusting the JSON body.
  * Resolves tenant + HMAC secret from `X-Archway-Client-Id` / `X-Archway-Org-Id` (or `X-Archway-Tenant-Id`),
- * enforces replay-protected `X-Archway-Timestamp` + `X-Archway-Signature` (`<ts>.<body>`), and signs the response.
+ * enforces replay-protected `X-Archway-Timestamp` + `X-Archway-Signature` (`v1=` or `v2=`), and signs the response
+ * in the request's version.
  */
 export function commerceSignedRequests(
   options: CommerceSignedOptions,
@@ -516,6 +638,11 @@ export function commerceSignedRequests(
       }
     }
 
+    const binding: SignatureBinding = {
+      method: c.req.method,
+      path: requestPath(c),
+      tenantScope: headerOrg ?? resolvedTenantId,
+    };
     const check =
       secret === null
         ? ({ ok: false, reason: "invalid_signature" } as const)
@@ -527,6 +654,7 @@ export function commerceSignedRequests(
             requireTimestamp: options.requireTimestamp ?? true,
             toleranceSeconds: options.toleranceSeconds,
             now: now(),
+            binding,
           });
     if (!check.ok || secret === null) {
       return c.json({ error: "invalid_signature" }, 401);
@@ -558,22 +686,17 @@ export function commerceSignedRequests(
         return c.json({ error: "tenant_mismatch" }, 403);
       }
     }
-    if (
-      !claimReplay(
-        replays,
-        {
-          method: c.req.method,
-          path: c.req.path,
-          tenantId: resolvedTenantId,
-          timestamp: c.req.header(TIMESTAMP_HEADER),
-          signature: c.req.header(SIGNATURE_HEADER),
-        },
-        options.toleranceSeconds,
-        now().getTime(),
-      )
-    ) {
-      return c.json({ error: "replayed_request" }, 401);
-    }
+    const claim = claimReplay(
+      replays,
+      {
+        tenantId: resolvedTenantId,
+        timestamp: c.req.header(TIMESTAMP_HEADER),
+        signature: c.req.header(SIGNATURE_HEADER),
+      },
+      options.toleranceSeconds,
+      now().getTime(),
+    );
+    if (claim !== "claimed") return replayRefusal(c, claim);
 
     c.set("rawBody", rawBody);
     c.set("parsedBody", parsedBody);
@@ -587,7 +710,7 @@ export function commerceSignedRequests(
     const timestamp = String(Math.floor(now().getTime() / 1000));
     const headers = new Headers(c.res.headers);
     headers.set(TIMESTAMP_HEADER, timestamp);
-    headers.set(SIGNATURE_HEADER, signPayload(secret, body, timestamp));
+    headers.set(SIGNATURE_HEADER, signResponse(secret, body, timestamp, check.version, binding));
     c.res = new Response(status === 204 ? null : body, { status, headers });
   };
 }

@@ -170,7 +170,7 @@ describe("POST /v1/checkout-blocks/commerce-render (CHECKOUTBLOCKS1B wire parity
         timestamp: res.headers.get(TIMESTAMP_HEADER) ?? undefined,
         now: new Date(),
       }),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, version: "v1" });
 
     const block = JSON.parse(raw) as Record<string, unknown>;
     for (const forbidden of FORBIDDEN_PLACEMENT_KEYS) {
@@ -553,7 +553,7 @@ describe("POST /v1/checkout-blocks/commerce-render (CHECKOUTBLOCKS1B wire parity
         timestamp: emptySlot.headers.get(TIMESTAMP_HEADER) ?? undefined,
         now: new Date(),
       }),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, version: "v1" });
 
     // Pure mapping filter verification against Commerce PR #182 blocks.ts rules.
     const mapped = selectCommerceContentBlock(
@@ -860,7 +860,7 @@ async function expectSigned204(res: Response): Promise<void> {
       timestamp: res.headers.get(TIMESTAMP_HEADER) ?? undefined,
       now: new Date(),
     }),
-  ).toEqual({ ok: true });
+  ).toEqual({ ok: true, version: "v1" });
 }
 
 describe("CHECKOUTBLOCKS1B v1.1 survey_card projection (selectCommerceContentBlock)", () => {
@@ -1414,7 +1414,7 @@ describe("CHECKOUTBLOCKS1B v1.1 survey placements over signed HTTP (PG18)", () =
           timestamp: res.headers.get(TIMESTAMP_HEADER) ?? undefined,
           now: new Date(),
         }),
-      ).toEqual({ ok: true });
+      ).toEqual({ ok: true, version: "v1" });
       const block = JSON.parse(raw) as Record<string, unknown>;
       for (const forbidden of [...FORBIDDEN_PLACEMENT_KEYS, "experiment", "placementId"]) {
         expect(Object.hasOwn(block, forbidden)).toBe(false);

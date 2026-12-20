@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { routePath } from "hono/route";
 import { describe, expect, it } from "vitest";
 import {
+  canonicalClientIp,
   clientRateLimitKey,
   createRateLimitMiddleware,
   createStorefrontRateLimitKey,
@@ -264,7 +265,7 @@ describe("trusted proxy hops and key builders", () => {
     expect(key).not.toBe(`c:${hashRateLimitPart("1.2.3.4")}`);
   });
 
-  it("walks hops from the right and clamps to the leftmost entry", async () => {
+  it("walks hops from the right and fails closed to the socket when the header is too short", async () => {
     const results: Record<string, string> = {};
     const app = new Hono();
     app.get("/", (c) => {
@@ -279,13 +280,13 @@ describe("trusted proxy hops and key builders", () => {
       headers: { "x-forwarded-for": "9.9.9.9, 1.2.3.4, , 198.51.100.7", "x-real-ip": "7.7.7.7" },
     });
     expect(results["2"]).toBe(`c:${hashRateLimitPart("1.2.3.4")}`);
-    expect(results["5"]).toBe(`c:${hashRateLimitPart("9.9.9.9")}`);
+    expect(results["5"]).toBe(`c:${hashRateLimitPart("unknown")}`);
     expect(results["legacy"]).toBe(`c:${hashRateLimitPart("198.51.100.7")}`);
     expect(results["0"]).toBe(results["off"]);
     expect(results["off"]).toBe(`c:${hashRateLimitPart("unknown")}`);
   });
 
-  it("falls back to x-real-ip only when hops > 0 and x-forwarded-for is absent", async () => {
+  it("never reads x-real-ip, with or without x-forwarded-for", async () => {
     const results: string[] = [];
     const app = new Hono();
     app.get("/", (c) => {
@@ -294,8 +295,73 @@ describe("trusted proxy hops and key builders", () => {
     });
     await app.request("/", { headers: { "x-real-ip": "7.7.7.7" } });
     await app.request("/", { headers: { "x-real-ip": "7.7.7.7", "x-forwarded-for": "5.5.5.5" } });
-    expect(results[0]).toBe(`c:${hashRateLimitPart("7.7.7.7")}`);
+    expect(results[0]).toBe(`c:${hashRateLimitPart("unknown")}`);
     expect(results[1]).toBe(`c:${hashRateLimitPart("5.5.5.5")}`);
+  });
+
+  it("refuses non-IP tokens in the trusted suffix and uses the socket peer instead", async () => {
+    const results: string[] = [];
+    const app = new Hono();
+    app.get("/", (c) => {
+      results.push(clientRateLimitKey(c, { trustedProxyHops: 2 }));
+      return c.text("ok");
+    });
+    for (const xff of [
+      "attacker-chosen-bucket, 10.0.0.1",
+      "1.2.3.4, not-an-ip",
+      "1.2.3.4:8080, 10.0.0.1",
+      "fe80::1%eth0, 10.0.0.1",
+      "1.2.3.400, 10.0.0.1",
+    ]) {
+      await app.request("/", { headers: { "x-forwarded-for": xff } });
+    }
+    for (const key of results) expect(key).toBe(`c:${hashRateLimitPart("unknown")}`);
+  });
+
+  it("collapses IPv4-mapped IPv6 to IPv4 and masks IPv6 to its /64", () => {
+    expect(canonicalClientIp("::ffff:203.0.113.9")).toBe("203.0.113.9");
+    expect(canonicalClientIp("::FFFF:cb00:7109")).toBe("203.0.113.9");
+    expect(canonicalClientIp("[2001:db8:abcd:1234::1]")).toBe("2001:db8:abcd:1234::/64");
+    expect(canonicalClientIp("2001:0DB8:ABCD:1234:ffff:ffff:ffff:fffe")).toBe(
+      "2001:db8:abcd:1234::/64",
+    );
+    expect(canonicalClientIp("::1")).toBe("0:0:0:0::/64");
+    expect(canonicalClientIp("64:ff9b::192.0.2.33")).toBe("64:ff9b:0:0::/64");
+    expect(canonicalClientIp("198.51.100.7")).toBe("198.51.100.7");
+    for (const bad of ["", "unknown", "1.2.3", "::ffff:1.2.3.256", "2001:db8::g", "fe80::1%en0"]) {
+      expect(canonicalClientIp(bad)).toBeUndefined();
+    }
+  });
+
+  it("canonicalizes the socket peer the same way when no proxy is trusted", async () => {
+    const keys: string[] = [];
+    const app = new Hono();
+    app.get("/", (c) => {
+      keys.push(clientRateLimitKey(c), clientRateLimitKey(c, { trustedProxyHops: 1 }));
+      return c.text("ok");
+    });
+    const socket = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress } } });
+    await app.request("/", {}, socket("::ffff:203.0.113.9"));
+    await app.request("/", { headers: { "x-forwarded-for": "garbage" } }, socket("203.0.113.9"));
+    await app.request("/", {}, socket("2001:db8:abcd:1234::99"));
+    expect(keys.slice(0, 4)).toEqual(Array(4).fill(`c:${hashRateLimitPart("203.0.113.9")}`));
+    expect(keys[4]).toBe(`c:${hashRateLimitPart("2001:db8:abcd:1234::/64")}`);
+  });
+
+  it("puts every /128 rotated inside one /64 into a single bucket", async () => {
+    const { app, limiter } = build([], true);
+    const statuses: number[] = [];
+    for (const address of [
+      "2001:db8:abcd:1234::1",
+      "2001:db8:abcd:1234::2",
+      "2001:db8:abcd:1234:dead:beef:0:1",
+      "2001:DB8:ABCD:1234:ffff:ffff:ffff:ffff",
+    ]) {
+      const res = await call(app, { "x-forwarded-for": address });
+      statuses.push(res.status);
+    }
+    expect(statuses).toEqual([200, 200, 429, 429]);
+    expect(limiter.size()).toBe(1);
   });
 
   it("never reads unauthenticated tenant headers in the pre-auth key", async () => {

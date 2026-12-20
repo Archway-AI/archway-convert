@@ -55,10 +55,23 @@ const ruleset = {
   ],
 };
 
-function shopifyJwt(nowMs: number, ref: string = referenceId): string {
+const SHOP = "post-purchase.myshopify.com";
+
+function shopifyJwt(
+  nowMs: number,
+  ref: string = referenceId,
+  claims: Record<string, unknown> = {},
+): string {
   const input = [
     { alg: "HS256" },
-    { iat: Math.floor(nowMs / 1000), input_data: { initialPurchase: { referenceId: ref } } },
+    {
+      iss: "shopify",
+      sub: ref,
+      jti: randomUUID(),
+      iat: Math.floor(nowMs / 1000),
+      input_data: { initialPurchase: { referenceId: ref }, shop: { domain: SHOP } },
+      ...claims,
+    },
   ]
     .map((value) => Buffer.from(JSON.stringify(value)).toString("base64url"))
     .join(".");
@@ -82,6 +95,11 @@ describe("signed post-purchase API", () => {
     other = await h.provisionTenant("unconfigured", false);
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
+        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+         values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
+        [tenantId, SHOP],
+      );
+      await client.query(
         `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
         [tenantId, ruleset.id, ruleset.name, ruleset],
       );
@@ -96,8 +114,8 @@ describe("signed post-purchase API", () => {
     await h.db.drop();
   });
 
-  async function show() {
-    const result = await h.signedPost(path, { tenantId, ...purchase, context });
+  async function show(ref: string = purchase.referenceId) {
+    const result = await h.signedPost(path, { tenantId, ...purchase, referenceId: ref, context });
     expect(result.status).toBe(200);
     const data = JSON.parse(await readSigned(result)) as { offer: Record<string, unknown> };
     expect(data).toMatchObject({
@@ -147,7 +165,7 @@ describe("signed post-purchase API", () => {
     expect(JSON.parse(await readSigned(replay))).toEqual({ error: "changeset_already_signed" });
   });
   it("refuses to sign without a Shopify input token", async () => {
-    const offer = await show();
+    const offer = await show(randomUUID());
     const result = await h.signedPost(signPath, {
       tenantId,
       ...purchase,
@@ -184,15 +202,28 @@ describe("signed post-purchase API", () => {
       { stepStartedAt: clock - 60000 },
       { acceptedVariantIds: [V(4)] },
     ]) {
-      const result = await h.signedPost(path, { tenantId, ...purchase, context, ...patch });
+      const result = await h.signedPost(path, {
+        tenantId,
+        ...purchase,
+        referenceId: randomUUID(),
+        context,
+        ...patch,
+      });
       expect(await result.json()).toEqual({ decision: "complete", redirectTo: "/orders/thanks" });
     }
   });
   it("rejects unsigned calls, changed terms, missing scope, invalid Shopify tokens and stale offers", async () => {
     for (const url of [path, signPath])
       expect((await h.app.request(url, { method: "POST" })).status).toBe(401);
-    const offer = await show();
-    const request = { tenantId, ...purchase, offer, shopifyToken: shopifyJwt(clock) };
+    const ref = randomUUID();
+    const offer = await show(ref);
+    const request = {
+      tenantId,
+      ...purchase,
+      referenceId: ref,
+      offer,
+      shopifyToken: shopifyJwt(clock, ref),
+    };
     for (const patch of [
       { tenantId: other },
       { referenceId: randomUUID() },
@@ -233,6 +264,11 @@ describe("post-purchase changeset claim hardening", () => {
     });
     tenantId = await h.provisionTenant("post-purchase-claims", false);
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query(
+        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+         values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
+        [tenantId, SHOP],
+      );
       await client.query(
         `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
         [tenantId, ruleset.id, ruleset.name, ruleset],
@@ -312,5 +348,272 @@ describe("post-purchase changeset claim hardening", () => {
         tenantId,
       ]);
     }
+  });
+});
+
+describe("post-purchase funnel state (H-5)", () => {
+  let h: Harness;
+  let tenantId: string;
+  let clock: number;
+  const branching = {
+    ...funnel,
+    key: "branching",
+    displayOrder: 1,
+    steps: [
+      {
+        stepKey: "first",
+        heading: "One more item",
+        rulesetKey: "items",
+        timerSeconds: 60,
+        acceptNextStepKey: "bonus",
+        declineNextStepKey: "downsell",
+      },
+      { stepKey: "bonus", heading: "Bonus", variantId: V(5), timerSeconds: 60 },
+      {
+        stepKey: "downsell",
+        heading: "Downsell",
+        variantId: V(6),
+        timerSeconds: 60,
+        declineNextStepKey: "last",
+      },
+      { stepKey: "last", heading: "Last", variantId: V(3), timerSeconds: 60 },
+    ],
+  };
+
+  beforeAll(async () => {
+    clock = Date.now();
+    h = await createHarness({
+      shopifyApiKey,
+      shopifyAppSecret: new Secret(shopifyAppSecret),
+      postPurchaseSigningKey: new Secret(randomUUID()),
+      now: () => new Date(clock),
+    });
+    tenantId = await h.provisionTenant("funnel-state", false);
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query(
+        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+         values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
+        [tenantId, SHOP],
+      );
+      await client.query(
+        `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
+        [tenantId, ruleset.id, ruleset.name, ruleset],
+      );
+      for (const block of [funnel, branching])
+        await client.query(
+          `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json,display_order)
+           values ($1,$2,$3,$4,$5,$6,$7)`,
+          [
+            tenantId,
+            block.key,
+            block.surface,
+            block.slot,
+            block.blockType,
+            block,
+            block.displayOrder,
+          ],
+        );
+    });
+  });
+  afterAll(async () => {
+    await h.db.drop();
+  });
+
+  type Decision = {
+    decision: "show" | "complete";
+    offer?: Record<string, unknown> & { stepKey: string; variantId: string };
+    timerSeconds?: number;
+  };
+  async function step(ref: string, patch: Record<string, unknown> = {}): Promise<Decision> {
+    const result = await h.signedPost(path, {
+      tenantId,
+      referenceId: ref,
+      funnelKey: "branching",
+      context,
+      ...patch,
+    });
+    expect(result.status).toBe(200);
+    return JSON.parse(await readSigned(result)) as Decision;
+  }
+  const sign = (ref: string, offer: unknown, token: string = shopifyJwt(clock, ref)) =>
+    h.signedPost(signPath, {
+      tenantId,
+      referenceId: ref,
+      funnelKey: "branching",
+      offer,
+      shopifyToken: token,
+    });
+  const state = async (ref: string) =>
+    (
+      await h.db.pool.query(
+        `select funnel_key, current_step_key, step_history, accepted_variant_ids, signed_steps,
+                floor(extract(epoch from step_started_at) * 1000)::bigint as started_ms
+         from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2`,
+        [tenantId, ref],
+      )
+    ).rows[0] as Record<string, unknown> | undefined;
+  const complete = { decision: "complete", redirectTo: "/orders/thanks" };
+
+  it("persists the entry step and never resets its countdown on refresh", async () => {
+    const ref = randomUUID();
+    expect(await step(ref)).toMatchObject({ decision: "show", timerSeconds: 60 });
+    expect(await state(ref)).toEqual({
+      funnel_key: "branching",
+      current_step_key: "first",
+      step_history: [],
+      accepted_variant_ids: [],
+      signed_steps: 0,
+      started_ms: String(clock),
+    });
+    clock += 25_000;
+    try {
+      for (const patch of [{}, { stepKey: "first" }, { stepStartedAt: clock }])
+        expect(await step(ref, patch)).toMatchObject({ decision: "show", timerSeconds: 35 });
+      clock += 35_000;
+      expect(await step(ref)).toEqual(complete);
+    } finally {
+      clock -= 60_000;
+    }
+  });
+
+  it("bounds the catalog lookup with an abort signal", async () => {
+    const original = h.hostPort.resolveCatalogVariants.bind(h.hostPort);
+    const signals: (AbortSignal | undefined)[] = [];
+    h.hostPort.resolveCatalogVariants = (input) => {
+      signals.push(input.signal);
+      return original(input);
+    };
+    try {
+      expect((await step(randomUUID())).decision).toBe("show");
+    } finally {
+      h.hostPort.resolveCatalogVariants = original;
+    }
+    expect(signals).toHaveLength(1);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[0]?.aborted).toBe(false);
+  });
+
+  it("enters only at the funnel's first step", async () => {
+    const ref = randomUUID();
+    for (const patch of [
+      { stepKey: "downsell" },
+      { stepKey: "downsell", stepHistory: ["first"] },
+      { stepKey: "bonus" },
+    ])
+      expect(await step(ref, patch)).toEqual(complete);
+    expect(await state(ref)).toBeUndefined();
+  });
+
+  it("locks the purchase to the funnel it entered", async () => {
+    const ref = randomUUID();
+    expect((await step(ref)).decision).toBe("show");
+    expect(await step(ref, { funnelKey: "recommend" })).toEqual(complete);
+    expect(await step(ref, { funnelKey: "recommend", stepKey: "downsell" })).toEqual(complete);
+    expect((await state(ref))?.["funnel_key"]).toBe("branching");
+  });
+
+  it("follows the decline branch only while the step is unsigned, and restarts its timer", async () => {
+    const ref = randomUUID();
+    const first = await step(ref);
+    expect(first.offer?.stepKey).toBe("first");
+    expect(await step(ref, { stepKey: "bonus" })).toEqual(complete);
+    clock += 30_000;
+    try {
+      const downsell = await step(ref, { stepKey: "downsell", stepStartedAt: clock - 50_000 });
+      expect(downsell).toMatchObject({
+        decision: "show",
+        timerSeconds: 60,
+        offer: { stepKey: "downsell", variantId: V(6) },
+      });
+      expect(await state(ref)).toMatchObject({
+        current_step_key: "downsell",
+        step_history: ["first"],
+        started_ms: String(clock),
+      });
+      expect(await step(ref, { stepKey: "first" })).toEqual(complete);
+      const stale = await sign(ref, first.offer);
+      expect(stale.status).toBe(409);
+      expect(JSON.parse(await readSigned(stale))).toEqual({ error: "step_not_active" });
+      expect(await step(ref, { stepKey: "last" })).toEqual(complete);
+      expect((await state(ref))?.["current_step_key"]).toBe("downsell");
+    } finally {
+      clock -= 30_000;
+    }
+  });
+
+  it("follows the accept branch only once the step is signed and records the accepted variant", async () => {
+    const ref = randomUUID();
+    const first = await step(ref);
+    expect((await sign(ref, first.offer)).status).toBe(200);
+    expect(await state(ref)).toMatchObject({
+      current_step_key: "first",
+      accepted_variant_ids: [V(4)],
+      signed_steps: 1,
+    });
+    expect(await step(ref)).toEqual(complete);
+    expect(await step(ref, { stepKey: "downsell" })).toEqual(complete);
+    const bonus = await step(ref, { stepKey: "bonus" });
+    expect(bonus).toMatchObject({ decision: "show", offer: { stepKey: "bonus", variantId: V(5) } });
+    expect((await sign(ref, bonus.offer)).status).toBe(200);
+    expect(await state(ref)).toMatchObject({
+      current_step_key: "bonus",
+      step_history: ["first"],
+      accepted_variant_ids: [V(4), V(5)],
+      signed_steps: 2,
+    });
+  });
+
+  it("refuses a third signed changeset for one purchase", async () => {
+    const ref = randomUUID();
+    const first = await step(ref);
+    await withTenantTransaction(h.db.pool, tenantId, (client) =>
+      client.query(
+        `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+         values ($1, $2, 'legacy', 'a'), ($1, $2, 'legacy', 'b')`,
+        [tenantId, ref],
+      ),
+    );
+    const result = await sign(ref, first.offer);
+    expect(result.status).toBe(409);
+    expect(JSON.parse(await readSigned(result))).toEqual({ error: "max_depth_reached" });
+    expect((await state(ref))?.["signed_steps"]).toBe(0);
+  });
+
+  it("verifies HMAC body tokens strictly and binds them to the tenant's Shopify shop", async () => {
+    const ref = randomUUID();
+    const { offer } = await step(ref);
+    for (const claims of [
+      { iss: randomUUID() },
+      { iss: undefined },
+      { sub: randomUUID() },
+      { sub: undefined },
+      { jti: undefined },
+      { jti: "" },
+      { changes: [] },
+      { input_data: { initialPurchase: { referenceId: ref } } },
+      {
+        input_data: {
+          initialPurchase: { referenceId: ref },
+          shop: { domain: "other.myshopify.com" },
+        },
+      },
+    ]) {
+      const result = await sign(ref, offer, shopifyJwt(clock, ref, claims));
+      expect(result.status, JSON.stringify(claims)).toBe(401);
+      expect(JSON.parse(await readSigned(result))).toEqual({ error: "invalid_shopify_token" });
+    }
+    await h.db.pool.query(
+      "update convert.host_connections set status = 'disconnected' where tenant_id = $1",
+      [tenantId],
+    );
+    try {
+      expect((await sign(ref, offer)).status).toBe(401);
+    } finally {
+      await h.db.pool.query(
+        "update convert.host_connections set status = 'active' where tenant_id = $1",
+        [tenantId],
+      );
+    }
+    expect((await sign(ref, offer)).status).toBe(200);
   });
 });

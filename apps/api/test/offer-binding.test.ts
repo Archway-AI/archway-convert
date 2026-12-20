@@ -47,6 +47,11 @@ beforeAll(async () => {
   });
   tenantId = await h.provisionTenant("bindings", false);
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+    await client.query(
+      `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+       values ($1, 'shopify', 'shopify', 'bindings.myshopify.com', '2026-10', 'active')`,
+      [tenantId],
+    );
     const definition = {
       id: "bound",
       name: "Bound",
@@ -183,8 +188,14 @@ it("signs the inherited values and rejects tampering before a changeset is issue
   const encoded = [
     { alg: "HS256" },
     {
+      iss: "shopify",
+      sub: purchase.referenceId,
+      jti: randomUUID(),
       iat: Math.floor(Date.now() / 1000),
-      input_data: { initialPurchase: { referenceId: purchase.referenceId } },
+      input_data: {
+        initialPurchase: { referenceId: purchase.referenceId },
+        shop: { domain: "bindings.myshopify.com" },
+      },
     },
   ]
     .map((value) => Buffer.from(JSON.stringify(value)).toString("base64url"))

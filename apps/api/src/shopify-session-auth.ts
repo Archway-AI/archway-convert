@@ -4,6 +4,7 @@ import type { Secret } from "@archwayai/convert-host";
 import {
   ShopifyTokenError,
   verifyShopifyPostPurchaseToken,
+  type ShopifyPostPurchaseClaims,
 } from "@archwayai/convert-post-purchase";
 import type { Context, MiddlewareHandler } from "hono";
 import type pg from "pg";
@@ -49,6 +50,8 @@ export interface VerifiedCheckoutSession {
   readonly shopDomain: string;
   readonly aud: string;
   readonly jti: string;
+  /** The customer GID; Shopify omits `sub` for guest checkouts. */
+  readonly sub?: string | undefined;
 }
 
 export interface CheckoutSessionTokenOptions {
@@ -121,8 +124,8 @@ function issuerMatchesShop(iss: unknown, shopDomain: string): boolean {
 
 /**
  * Verifies a Shopify checkout UI or customer account extension session token (HS256, signed with the app secret).
- * `iss` is optional (Shopify omits it on these surfaces) but must match `dest` when present. Returns only the shop,
- * audience and token id; the raw token and the customer `sub` never leave this function.
+ * `iss` is optional (Shopify omits it on these surfaces) but must match `dest` when present. Returns the shop,
+ * audience, token id and, when Shopify sent one, the customer `sub`; the raw token never leaves this function.
  */
 export function verifyShopifyCheckoutSessionToken(
   token: string,
@@ -155,7 +158,7 @@ export function verifyShopifyCheckoutSessionToken(
   }
   const claims = decodeJson(body);
 
-  const { aud, exp, nbf, iat, jti, dest, iss } = claims;
+  const { aud, exp, nbf, iat, jti, dest, iss, sub } = claims;
   if (aud !== options.apiKey) throw new ShopifySessionTokenError("Invalid audience");
   const now = Math.floor(nowMs / 1000);
   if (
@@ -178,7 +181,8 @@ export function verifyShopifyCheckoutSessionToken(
   if (iss !== undefined && !issuerMatchesShop(iss, shopDomain)) {
     throw new ShopifySessionTokenError("Invalid issuer");
   }
-  return { shopDomain, aud, jti };
+  if (sub !== undefined && !isJti(sub)) throw new ShopifySessionTokenError("Invalid subject");
+  return sub === undefined ? { shopDomain, aud, jti } : { shopDomain, aud, jti, sub };
 }
 
 /**
@@ -346,22 +350,18 @@ export function shopifyCheckoutOrSignedRequests(
     if (!(await verifyShopifyTenantConnection(options.pool, body.tenantId, session.shopDomain))) {
       return request.fail(401, "invalid_session_token");
     }
+    c.set("authKind", "shopify_session");
+    c.set("resolvedTenantId", body.tenantId);
+    c.set("shopifySessionJti", session.jti);
+    c.set("shopifySessionSub", session.sub);
     await proceed(c, next, body.rawBody, body.parsed);
   };
 }
 
-/** The shop a verified post-purchase input token names, from `input_data.shop.domain`. */
-function postPurchaseShop(payload: Record<string, unknown>): string | undefined {
-  const inputData = payload["input_data"];
-  if (typeof inputData !== "object" || inputData === null) return undefined;
-  const shop = (inputData as Record<string, unknown>)["shop"];
-  if (typeof shop !== "object" || shop === null) return undefined;
-  return parseShopDomainClaim((shop as Record<string, unknown>)["domain"]);
-}
-
 /**
  * Post-purchase offer and changeset signing: Shopify's signed `inputData.token` as a bearer token, bound to the
- * purchase reference in the body and to the tenant's active Shopify connection, or the existing HMAC.
+ * purchase reference in the body (`sub` and `initialPurchase.referenceId`) and to the tenant's active Shopify
+ * connection for `input_data.shop.domain`, or the existing HMAC. An outbound changeset token is never accepted.
  *
  * A `checkout_post_purchase` extension has no merchant settings, so one bundle serves every shop and may omit
  * `tenantId`. The tenant is then resolved from the verified token's shop, and only when exactly one active Shopify
@@ -384,33 +384,23 @@ export function shopifyPostPurchaseOrSignedRequests(
     if (typeof referenceId !== "string" || referenceId.length === 0) {
       return request.fail(400, "invalid_request");
     }
-    let payload: Record<string, unknown>;
+    let claims: ShopifyPostPurchaseClaims;
     try {
-      payload = verifyShopifyPostPurchaseToken(request.token, shopify.appSecret.reveal(), {
+      // Shopify's post-purchase JWT always sets `iss: "shopify"`, `sub` to the purchase reference and a `jti`
+      // (https://shopify.dev/docs/api/checkout-extensions/post-purchase/jwt-specification).
+      claims = verifyShopifyPostPurchaseToken(request.token, shopify.appSecret.reveal(), {
         expectedReferenceId: referenceId,
+        requireShopifyIssuer: true,
+        requireSubject: true,
+        requireJti: true,
         nowMs: (options.now?.() ?? new Date()).getTime(),
       });
     } catch (error) {
       if (error instanceof ShopifyTokenError) return request.fail(401, "invalid_session_token");
       throw error;
     }
-    const shopDomain = postPurchaseShop(payload);
-    const { iss, sub } = payload;
-    // Shopify's post-purchase JWT specification always sets `iss: "shopify"` and `sub` to the purchase reference
-    // (https://shopify.dev/docs/api/checkout-extensions/post-purchase/jwt-specification). Resolving a tenant from
-    // the shop alone requires exactly those claims. An explicit body tenant keeps the legacy leniency (omitted
-    // claims, or `iss` as the API key or shop URL) because the body already names the tenant being bound.
-    const claimsOk =
-      body.tenantId === undefined
-        ? iss === "shopify" && sub === referenceId
-        : (iss === undefined ||
-            iss === "shopify" ||
-            iss === shopify.apiKey ||
-            (shopDomain !== undefined && issuerMatchesShop(iss, shopDomain))) &&
-          (sub === undefined || sub === referenceId);
-    if (shopDomain === undefined || !claimsOk) {
-      return request.fail(401, "invalid_session_token");
-    }
+    const shopDomain = parseShopDomainClaim(claims.shopDomain);
+    if (shopDomain === undefined) return request.fail(401, "invalid_session_token");
     const mismatched = (tenantId: string) =>
       request.headerTenant !== undefined && request.headerTenant.toLowerCase() !== tenantId;
     let tenantId: string;
@@ -427,6 +417,8 @@ export function shopifyPostPurchaseOrSignedRequests(
       tenantId = resolved;
     }
     c.set("shopifyPostPurchaseToken", request.token);
+    c.set("shopifyPostPurchaseClaims", claims);
+    c.set("authKind", "shopify_session");
     c.set("resolvedTenantId", tenantId);
     await proceed(c, next, body.rawBody, body.parsed);
   };

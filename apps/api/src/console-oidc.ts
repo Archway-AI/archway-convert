@@ -229,6 +229,7 @@ const deny = (status: AdminDenial["status"], error: string): AdminDenial => ({
 });
 
 function loopbackAllowed(env: Env): boolean {
+  if (env.NODE_ENV === "production") return false;
   return env.NODE_ENV === "test" || env.CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP === "true";
 }
 

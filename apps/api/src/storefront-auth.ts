@@ -1,8 +1,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { isValidUuid } from "@archwayai/convert-db";
 import type { Secret } from "@archwayai/convert-host";
-import type { ApiDeps } from "./app.ts";
-import { isStrongSecret, MIN_SECRET_BYTES } from "./signature.ts";
+import type { ApiDeps, StorefrontSession } from "./app.ts";
+import { isStrongSecret, MIN_SECRET_BYTES, SIGNATURE_HEADER } from "./signature.ts";
 
 export const STOREFRONT_TOKEN_HEADER = "x-archway-storefront-token";
 export const MAX_STOREFRONT_TOKEN_TTL_SECONDS = 86_400;
@@ -14,7 +14,9 @@ const TOKEN_VERSION = "v1";
 const MAX_TOKEN_LENGTH = 2_048;
 const MAX_SUBJECT_LENGTH = 256;
 const TOKEN_RE = /^v1\.([A-Za-z0-9_-]{1,1900})\.([0-9a-f]{64})$/;
-const BEARER_RE = /^Bearer[ \t]+([^\s]+)[ \t]*$/i;
+const BEARER_RE = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/;
+const STOREFRONT_SCOPE = "storefront";
+const CLAIM_KEYS = ["tenantId", "iat", "exp", "sub", "scope", "purpose"];
 const CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
 
@@ -27,6 +29,10 @@ export interface StorefrontSessionClaims {
   readonly exp: number;
   /** Optional opaque visitor/cart subject token. */
   readonly sub?: string | undefined;
+  /** When present, always `"storefront"`. */
+  readonly scope?: typeof STOREFRONT_SCOPE | undefined;
+  /** When present, always `"storefront"`. */
+  readonly purpose?: typeof STOREFRONT_SCOPE | undefined;
 }
 
 export type StorefrontTokenFailure = "malformed" | "invalid_signature" | "expired";
@@ -39,6 +45,8 @@ export interface SignStorefrontSessionTokenInput {
   readonly tenantId: string;
   readonly ttlSeconds?: number | undefined;
   readonly subjectToken?: string | undefined;
+  /** Stamps `scope: "storefront"` so the token cannot be mistaken for another audience. */
+  readonly scoped?: boolean | undefined;
   readonly now?: Date | undefined;
 }
 
@@ -61,6 +69,8 @@ function canonicalClaims(claims: StorefrontSessionClaims): string {
     iat: claims.iat,
     exp: claims.exp,
     ...(claims.sub !== undefined ? { sub: claims.sub } : {}),
+    ...(claims.scope !== undefined ? { scope: claims.scope } : {}),
+    ...(claims.purpose !== undefined ? { purpose: claims.purpose } : {}),
   });
 }
 
@@ -102,6 +112,7 @@ export function signStorefrontSessionToken(
       iat,
       exp: iat + ttl,
       sub: input.subjectToken,
+      ...(input.scoped === true ? { scope: STOREFRONT_SCOPE } : {}),
     }),
     "utf8",
   ).toString("base64url");
@@ -123,10 +134,12 @@ function parseClaims(payload: string): StorefrontSessionClaims | null {
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
-  const { tenantId, iat, exp, sub } = record;
-  if (Object.keys(record).some((key) => !["tenantId", "iat", "exp", "sub"].includes(key))) {
+  const { tenantId, iat, exp, sub, scope, purpose } = record;
+  if (Object.keys(record).some((key) => !CLAIM_KEYS.includes(key))) {
     return null;
   }
+  if (scope !== undefined && scope !== STOREFRONT_SCOPE) return null;
+  if (purpose !== undefined && purpose !== STOREFRONT_SCOPE) return null;
   if (typeof tenantId !== "string" || !isValidUuid(tenantId) || tenantId !== tenantId.toLowerCase())
     return null;
   if (!isEpochSeconds(iat) || !isEpochSeconds(exp) || exp <= iat) return null;
@@ -137,6 +150,8 @@ function parseClaims(payload: string): StorefrontSessionClaims | null {
     iat,
     exp,
     ...(sub !== undefined ? { sub } : {}),
+    ...(scope !== undefined ? { scope: STOREFRONT_SCOPE } : {}),
+    ...(purpose !== undefined ? { purpose: STOREFRONT_SCOPE } : {}),
   };
   return canonicalClaims(claims) === json ? claims : null;
 }
@@ -189,6 +204,7 @@ type StorefrontSessionResolver = NonNullable<ApiDeps["resolveStorefrontSession"]
 
 function presentedToken(request: Request): string | null {
   const authorization = request.headers.get("authorization");
+  if (authorization !== null && request.headers.get(SIGNATURE_HEADER) !== null) return null;
   const bearer =
     authorization === null ? undefined : (BEARER_RE.exec(authorization)?.[1] ?? undefined);
   if (authorization !== null && bearer === undefined) return null;
@@ -201,8 +217,9 @@ function presentedToken(request: Request): string | null {
 
 /**
  * An `ApiDeps["resolveStorefrontSession"]` that authenticates signed storefront session tokens without a
- * database round-trip. Fails closed (`null`) on a missing, malformed, forged or expired token, and when the
- * `Authorization` bearer and `X-Archway-Storefront-Token` header both appear but disagree.
+ * database round-trip. Fails closed (`null`) on a missing, malformed, forged or expired token, when the
+ * `Authorization` bearer and `X-Archway-Storefront-Token` header both appear but disagree, and when a bearer
+ * arrives alongside `X-Archway-Signature`. The verified `sub` is returned as `subject`.
  */
 export function createSignedStorefrontSessionResolver(
   options: SignedStorefrontSessionResolverOptions,
@@ -210,10 +227,12 @@ export function createSignedStorefrontSessionResolver(
   const keys: readonly Secret[] = [options.secret, ...(options.previousSecrets ?? [])];
   for (const key of keys) assertStrongSecret(key);
   const now = (): Date => options.now?.() ?? new Date();
-  return (request: Request): { tenantId: string } | null => {
+  return (request: Request): StorefrontSession | null => {
     const token = presentedToken(request);
     if (token === null) return null;
     const check = verifyStorefrontSessionToken(keys, token, now());
-    return check.ok ? { tenantId: check.claims.tenantId } : null;
+    if (!check.ok) return null;
+    const { tenantId, sub } = check.claims;
+    return sub === undefined ? { tenantId } : { tenantId, subject: sub };
   };
 }

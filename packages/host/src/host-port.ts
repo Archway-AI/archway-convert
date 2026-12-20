@@ -60,6 +60,22 @@ export interface CatalogVariant {
  */
 export type OrderOwnership = "confirmed" | "not_found" | "unavailable";
 
+/** The facts about one of the tenant's orders that a checkout caller cannot be trusted to state. */
+export interface HostOrderSummary {
+  readonly orderId: string;
+  /** Unix ms. */
+  readonly createdAtMs: number;
+  /** Current subtotal in the shop currency's minor units, when the host reported a parseable one. */
+  readonly subtotalCents?: number | undefined;
+  readonly currencyCode?: string | undefined;
+  /** The ordering customer's GID; absent for a guest order. */
+  readonly customerId?: string | undefined;
+}
+
+export type OrderSummaryResult =
+  | { readonly status: "found"; readonly order: HostOrderSummary }
+  | { readonly status: "not_found" | "unavailable" };
+
 /** Everything Archway Convert needs from Shopify Plus or Archway Commerce, whichever hosts the tenant. */
 export interface ConvertHostPort {
   writeOrderMetafield(input: OrderMetafieldWrite): Promise<MetafieldWriteOutcome>;
@@ -98,7 +114,17 @@ export interface ConvertHostPort {
   confirmOrderOwnership(input: {
     readonly tenantId: string;
     readonly orderId: string;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<OrderOwnership>;
+  /**
+   * Reads the order through the tenant's own grant. `not_found` is final; `unavailable` (including an aborted
+   * `signal`) says nothing about the order. Optional so external stubs stay compatible.
+   */
+  getOrderSummary?(input: {
+    readonly tenantId: string;
+    readonly orderId: string;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<OrderSummaryResult>;
 }
 
 export class HostPortError extends Error {
@@ -229,6 +255,7 @@ const COLLECTIONS_PER_QUERY = 2;
 const PRODUCTS_PER_QUERY = 15;
 
 const CONFIRM_ORDER = `query ConvertConfirmOrder($id: ID!) { order(id: $id) { id } }`;
+const ORDER_SUMMARY = `query ConvertOrderSummary($id: ID!) { order(id: $id) { id createdAt currentSubtotalPriceSet { shopMoney { amount currencyCode } } customer { id } } }`;
 
 /** Shopify's title for the only variant of a product without options; it adds nothing to the product title. */
 const DEFAULT_VARIANT_TITLE = "Default Title";
@@ -487,6 +514,35 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
     }
     return admin(grant.host, grant.shop, token.accessToken, query, variables);
   };
+
+  /** A missing grant or token, a 429/5xx, a network failure or an abort says nothing about the order. */
+  async function readOrder(
+    tenantId: string,
+    orderId: string,
+    query: string,
+    signal: AbortSignal | undefined,
+  ): Promise<
+    | { status: "found"; id: string; order: Record<string, unknown> }
+    | { status: "not_found" | "unavailable" }
+  > {
+    const id = normalizeOrderId(orderId);
+    if (!id) return { status: "not_found" };
+    let res: Awaited<ReturnType<typeof call>>;
+    try {
+      res = await abortable(call(tenantId, query, { id }), signal);
+    } catch {
+      return { status: "unavailable" };
+    }
+    if (typeof res === "string" || !res.ok) return { status: "unavailable" };
+    if (Array.isArray(res.value.errors) && res.value.errors.length > 0)
+      return { status: "unavailable" };
+    const data = asRecord(res.value.data);
+    if (data === undefined || !("order" in data)) return { status: "unavailable" };
+    const order = data["order"];
+    if (order === null) return { status: "not_found" };
+    const record = asRecord(order);
+    return record?.["id"] === id ? { status: "found", id, order: record } : { status: "not_found" };
+  }
 
   async function fetchNodes(
     tenantId: string,
@@ -866,27 +922,32 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
     },
 
     async confirmOrderOwnership(input) {
-      const id = normalizeOrderId(input.orderId);
-      if (!id) {
-        return "not_found";
-      }
-      // A missing grant or token, a 429/5xx, or a network failure says nothing about the order: retry later.
-      const res = await call(input.tenantId, CONFIRM_ORDER, { id });
-      if (typeof res === "string" || !res.ok) {
-        return "unavailable";
-      }
-      if (Array.isArray(res.value.errors) && res.value.errors.length > 0) {
-        return "unavailable";
-      }
-      const data = asRecord(res.value.data);
-      if (data === undefined || !("order" in data)) {
-        return "unavailable";
-      }
-      const order = data["order"];
-      if (order === null) {
-        return "not_found";
-      }
-      return asRecord(order)?.["id"] === id ? "confirmed" : "not_found";
+      const read = await readOrder(input.tenantId, input.orderId, CONFIRM_ORDER, input.signal);
+      return read.status === "found" ? "confirmed" : read.status;
+    },
+
+    async getOrderSummary(input) {
+      const read = await readOrder(input.tenantId, input.orderId, ORDER_SUMMARY, input.signal);
+      if (read.status !== "found") return read;
+      const { id, order } = read;
+      const createdAtMs =
+        typeof order["createdAt"] === "string" ? Date.parse(order["createdAt"]) : NaN;
+      if (!Number.isFinite(createdAtMs)) return { status: "unavailable" };
+      const money = asRecord(asRecord(order["currentSubtotalPriceSet"])?.["shopMoney"]);
+      const currencyCode =
+        typeof money?.["currencyCode"] === "string" ? money["currencyCode"] : undefined;
+      const subtotalCents =
+        currencyCode === undefined ? undefined : priceToCents(money?.["amount"], currencyCode);
+      const customerId = asRecord(order["customer"])?.["id"];
+      return {
+        status: "found",
+        order: {
+          orderId: id,
+          createdAtMs,
+          ...(subtotalCents !== undefined && { subtotalCents, currencyCode }),
+          ...(typeof customerId === "string" && customerId && { customerId }),
+        },
+      };
     },
   };
 }

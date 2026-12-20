@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isIP } from "node:net";
 import type { Context, MiddlewareHandler } from "hono";
 
 export interface TokenBucketConfig {
@@ -199,26 +200,77 @@ function proxyHops(options: StorefrontRateLimitKeyOptions): number {
   return options.trustProxy === true ? 1 : 0;
 }
 
-function clientAddress(c: Context, options: StorefrontRateLimitKeyOptions): string {
-  const hops = proxyHops(options);
-  if (hops > 0) {
-    const forwarded = c.req.header("x-forwarded-for");
-    if (forwarded !== undefined) {
-      const parts = forwarded
-        .split(",")
-        .map((part) => part.trim())
-        .filter((part) => part !== "");
-      const chosen = parts[Math.max(0, parts.length - hops)];
-      if (chosen) return chosen;
+function ipv6Hextets(address: string): number[] | undefined {
+  const halves = address.split("::");
+  if (halves.length > 2) return undefined;
+  const parse = (part: string): number[] | undefined => {
+    if (part === "") return [];
+    const out: number[] = [];
+    for (const group of part.split(":")) {
+      if (group.includes(".")) {
+        const octets = group.split(".").map(Number);
+        out.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!);
+      } else {
+        out.push(Number.parseInt(group, 16));
+      }
     }
-    const real = c.req.header("x-real-ip")?.trim();
-    if (forwarded === undefined && real) return real;
-  }
-  return socketRemoteAddress(c.env) ?? "unknown";
+    return out;
+  };
+  const head = parse(halves[0]!);
+  const tail = halves.length === 2 ? parse(halves[1]!) : [];
+  if (head === undefined || tail === undefined) return undefined;
+  const fill = 8 - head.length - tail.length;
+  if (fill < 0 || (halves.length === 1 && fill !== 0)) return undefined;
+  return [...head, ...Array<number>(fill).fill(0), ...tail];
 }
 
-function canonicalClient(c: Context, options: StorefrontRateLimitKeyOptions): string {
-  return clientAddress(c, options).trim().toLowerCase();
+/**
+ * A canonical rate-limit identity for one address token, or `undefined` for anything that is not an IP literal.
+ * IPv4-mapped IPv6 collapses to its IPv4 address, and IPv6 is masked to its /64 so rotating host bits inside one
+ * allocation cannot mint fresh buckets.
+ */
+export function canonicalClientIp(raw: string): string | undefined {
+  let value = raw.trim();
+  if (value.startsWith("[") && value.endsWith("]")) value = value.slice(1, -1);
+  if (value.includes("%")) return undefined;
+  const family = isIP(value);
+  if (family === 4) return value;
+  if (family !== 6) return undefined;
+  const hextets = ipv6Hextets(value.toLowerCase());
+  if (hextets === undefined) return undefined;
+  if (hextets.slice(0, 5).every((h) => h === 0) && hextets[5] === 0xffff) {
+    const [hi, lo] = [hextets[6]!, hextets[7]!];
+    return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+  }
+  return `${hextets
+    .slice(0, 4)
+    .map((h) => h.toString(16))
+    .join(":")}::/64`;
+}
+
+function socketClient(c: Context): string {
+  const address = socketRemoteAddress(c.env);
+  return (address === undefined ? undefined : canonicalClientIp(address)) ?? "unknown";
+}
+
+/**
+ * With trusted proxies, the client is the entry `hops` positions from the right of `X-Forwarded-For`. A header
+ * that is absent, shorter than `hops`, or carries a non-IP token anywhere in the trusted suffix falls back to the
+ * socket peer; `X-Real-IP` is never read.
+ */
+function clientAddress(c: Context, options: StorefrontRateLimitKeyOptions): string {
+  const hops = proxyHops(options);
+  if (hops === 0) return socketClient(c);
+  const forwarded = c.req.header("x-forwarded-for");
+  if (forwarded === undefined) return socketClient(c);
+  const parts = forwarded
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part !== "");
+  if (parts.length < hops) return socketClient(c);
+  const trusted = parts.slice(parts.length - hops).map(canonicalClientIp);
+  if (trusted.some((ip) => ip === undefined)) return socketClient(c);
+  return trusted[0]!;
 }
 
 /**
@@ -230,7 +282,7 @@ export function clientRateLimitKey(
   c: Context,
   options: StorefrontRateLimitKeyOptions = {},
 ): string {
-  return `c:${hashRateLimitPart(canonicalClient(c, options))}`;
+  return `c:${hashRateLimitPart(clientAddress(c, options))}`;
 }
 
 /** Post-auth key: `t:<tenant hash>:c:<client hash>`. Only call with a tenant id an authenticator has verified. */
@@ -239,7 +291,7 @@ export function verifiedTenantRateLimitKey(
   tenantId: string,
   options: StorefrontRateLimitKeyOptions = {},
 ): string {
-  return `t:${hashRateLimitPart(tenantId.trim().toLowerCase())}:c:${hashRateLimitPart(canonicalClient(c, options))}`;
+  return `t:${hashRateLimitPart(tenantId.trim().toLowerCase())}:c:${hashRateLimitPart(clientAddress(c, options))}`;
 }
 
 /**
@@ -254,7 +306,7 @@ export function storefrontRateLimitKey(
   const tenant = (c.req.header("x-archway-tenant-id") ?? c.req.header("x-tenant-id") ?? "")
     .trim()
     .toLowerCase();
-  return `t:${hashRateLimitPart(tenant)}:c:${hashRateLimitPart(canonicalClient(c, options))}`;
+  return `t:${hashRateLimitPart(tenant)}:c:${hashRateLimitPart(clientAddress(c, options))}`;
 }
 
 export function createStorefrontRateLimitKey(
@@ -270,3 +322,44 @@ export const STOREFRONT_OFFERS_LIMIT: TokenBucketConfig = { capacity: 60, refill
 export const STOREFRONT_PROMOS_LIMIT: TokenBucketConfig = { capacity: 120, refillPerSecond: 60 };
 export const STOREFRONT_LEADS_LIMIT: TokenBucketConfig = { capacity: 10, refillPerSecond: 1 / 6 };
 export const STOREFRONT_SURVEYS_LIMIT: TokenBucketConfig = { capacity: 30, refillPerSecond: 3 };
+
+/** Per-IP pre-auth buckets for the routes outside the storefront set, and per-principal buckets for admin routes. */
+export interface RouteRateLimits {
+  /** `GET /ready`: generous so orchestrator probes never trip while a probe flood is shed. */
+  readonly ready?: TokenBucketConfig | undefined;
+  /** `POST /v1/checkout-blocks/render` and `/event`, per client IP. */
+  readonly checkoutBlocks?: TokenBucketConfig | undefined;
+  /** `POST /v1/checkout-blocks/commerce-render` and `/blocks/:blockKey`, per client IP (Commerce servers). */
+  readonly commerceRender?: TokenBucketConfig | undefined;
+  /** `POST /v1/post-purchase/offer` and `/sign-changeset`, per client IP. */
+  readonly postPurchase?: TokenBucketConfig | undefined;
+  /** `/oauth/*` and `/v1/host/oauth/*`, per client IP. */
+  readonly oauth?: TokenBucketConfig | undefined;
+  /** `/v1/webhooks/*`, per client IP. */
+  readonly webhooks?: TokenBucketConfig | undefined;
+  /** Admin, MCP, debug, analytics, experiment and metrics routes: per client IP before auth. */
+  readonly adminPreAuth?: TokenBucketConfig | undefined;
+  /** The same admin routes per authenticated principal. */
+  readonly adminPrincipal?: TokenBucketConfig | undefined;
+  /** `POST /v1/debug/trace-offer` per authenticated principal: it can hydrate live host catalogs. */
+  readonly debugTrace?: TokenBucketConfig | undefined;
+}
+
+export const DEFAULT_ROUTE_RATE_LIMITS: Required<{
+  readonly [K in keyof RouteRateLimits]: TokenBucketConfig;
+}> = {
+  ready: { capacity: 120, refillPerSecond: 2 },
+  checkoutBlocks: { capacity: 1_200, refillPerSecond: 600 },
+  commerceRender: { capacity: 6_000, refillPerSecond: 3_000 },
+  postPurchase: { capacity: 600, refillPerSecond: 100 },
+  oauth: { capacity: 60, refillPerSecond: 1 },
+  webhooks: { capacity: 3_000, refillPerSecond: 1_000 },
+  adminPreAuth: { capacity: 1_200, refillPerSecond: 200 },
+  adminPrincipal: { capacity: 600, refillPerSecond: 100 },
+  debugTrace: { capacity: 30, refillPerSecond: 0.5 },
+};
+
+/** Post-auth admin key: `p:<principal hash>`. Only call with an actor an authenticator has verified. */
+export function principalRateLimitKey(actor: string): string {
+  return `p:${hashRateLimitPart(actor)}`;
+}

@@ -116,23 +116,36 @@ describe("signed request replay protection", () => {
     expect(next.status).toBe(200);
   });
 
-  it("bounds memory and sweeps expired entries before evicting live ones", () => {
-    const guard = createReplayGuard(3);
-    expect(guard.claim("a", 1_000, 0)).toBe(true);
-    expect(guard.claim("a", 1_000, 1)).toBe(false);
-    expect(guard.claim("a", 2_000, 1_000)).toBe(true);
+  it("bounds memory, sweeps expired entries and never evicts a live one", () => {
+    const guard = createReplayGuard({ maxEntries: 3 });
+    expect(guard.claim("a", "t1", 1_000, 0)).toBe("claimed");
+    expect(guard.claim("a", "t1", 1_000, 1)).toBe("replay");
+    expect(guard.claim("a", "t1", 2_000, 1_000)).toBe("claimed");
     // A late-expiring head must not shield expired entries behind it from the full sweep.
-    const full = createReplayGuard(3);
-    expect(full.claim("late", 100_000, 0)).toBe(true);
-    expect(full.claim("x", 10, 0)).toBe(true);
-    expect(full.claim("y", 10, 0)).toBe(true);
-    expect(full.claim("z", 100_000, 50)).toBe(true);
-    expect(full.claim("late", 100_000, 51)).toBe(false);
-    // With only live entries the oldest is evicted, so the cap holds.
-    const live = createReplayGuard(2);
-    for (const key of ["a", "b", "c"]) expect(live.claim(key, 100_000, 0)).toBe(true);
-    expect(live.claim("a", 100_000, 1)).toBe(true);
-    expect(live.claim("c", 100_000, 2)).toBe(false);
+    const full = createReplayGuard({ maxEntries: 3 });
+    expect(full.claim("late", "t1", 100_000, 0)).toBe("claimed");
+    expect(full.claim("x", "t1", 10, 0)).toBe("claimed");
+    expect(full.claim("y", "t1", 10, 0)).toBe("claimed");
+    expect(full.claim("z", "t1", 100_000, 50)).toBe("claimed");
+    expect(full.claim("late", "t1", 100_000, 51)).toBe("replay");
+    // With only live entries a full window refuses new claims and still remembers every live one.
+    const live = createReplayGuard({ maxEntries: 2 });
+    for (const key of ["a", "b"]) expect(live.claim(key, "t1", 100_000, 0)).toBe("claimed");
+    expect(live.claim("c", "t2", 100_000, 1)).toBe("capacity");
+    expect(live.claim("a", "t1", 100_000, 2)).toBe("replay");
+    expect(live.claim("b", "t1", 100_000, 3)).toBe("replay");
+    expect(live.claim("c", "t2", 100_001, 100_000)).toBe("claimed");
+  });
+
+  it("caps each tenant inside the global window so one tenant cannot exhaust it", () => {
+    const guard = createReplayGuard({ maxEntries: 10, maxPerTenant: 2 });
+    expect(guard.claim("a1", "a", 100_000, 0)).toBe("claimed");
+    expect(guard.claim("a2", "a", 100_000, 0)).toBe("claimed");
+    expect(guard.claim("a3", "a", 100_000, 0)).toBe("capacity");
+    expect(guard.claim("b1", "b", 100_000, 0)).toBe("claimed");
+    expect(guard.claim("a1", "a", 100_000, 1)).toBe("replay");
+    expect(guard.claim("a3", "a", 200_000, 100_000)).toBe("claimed");
+    expect(() => createReplayGuard({ maxEntries: 0 })).toThrow(RangeError);
   });
 
   it("keeps a replay rejected until the signed timestamp itself goes stale", async () => {
@@ -213,7 +226,7 @@ describe("signed request replay protection", () => {
     }
   });
 
-  it("does not consume a claim on tenant mismatch and scopes claims by endpoint", async () => {
+  it("does not consume a claim on tenant mismatch and refuses the same signature on another endpoint", async () => {
     const payload = body(tenantA);
     const timestamp = String(Math.floor(Date.now() / 1000) + 7);
     const mismatch = await h.signedPost(offerPath, payload, {
@@ -223,9 +236,10 @@ describe("signed request replay protection", () => {
     expect(mismatch.status).toBe(403);
     const spent = await h.signedPost(offerPath, payload, { timestamp });
     expect(spent.status).toBe(200);
-    // Same bytes, timestamp and signature on another path are a distinct request.
+    // A v1 signature does not cover the path, so the same signature on another signed route is a replay.
     const other = await h.signedPost("/v1/post-purchase/sign-changeset", payload, { timestamp });
-    expect(other.status).not.toBe(401);
+    expect(other.status).toBe(401);
+    expect(await other.json()).toEqual({ error: "replayed_request" });
   });
 });
 

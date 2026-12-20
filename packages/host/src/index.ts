@@ -18,10 +18,12 @@ export {
   type ConvertHostPort,
   type HostFailureReason,
   type HostKitPortDeps,
+  type HostOrderSummary,
   type MetafieldType,
   type MetafieldWriteOutcome,
   type OrderMetafieldWrite,
   type OrderOwnership,
+  type OrderSummaryResult,
   type TenantGrant,
 } from "./host-port.ts";
 export { normalizeOrderId } from "./order-id.ts";

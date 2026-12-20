@@ -25,13 +25,17 @@ import {
 import { parseJsonBody } from "../json.ts";
 import type { ApiDeps } from "../app.ts";
 import type { CommerceSignedEnv, SignedEnv } from "../signature.ts";
+import { verifySessionOrder, type SessionOrderCheck } from "../order-verification.ts";
 
 export interface SurveyDeps {
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
   readonly checkTenantRateLimit?: ApiDeps["checkTenantRateLimit"];
   readonly telemetry?: ApiDeps["telemetry"];
+  readonly now?: ApiDeps["now"];
 }
+
+const SESSION_ORDER_TIMEOUT_MS = 3_000;
 
 export const OTHER_OPTION_KEY = "other";
 
@@ -618,10 +622,13 @@ async function handleSurveyClarify(
   c: Context,
   deps: SurveyDeps,
   req: ClarifyRequest,
+  verifyOrder?: () => Promise<SessionOrderCheck>,
 ): Promise<Response> {
   const { tenantId, orderId, surveyKey } = req;
   const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", tenantId);
   if (limited) return limited;
+  const verified = await verifyOrder?.();
+  if (verified?.ok === false) return c.json({ error: verified.error }, verified.status);
   const claim = await claimClarification(deps, req);
   switch (claim.kind) {
     case "tenant_inactive":
@@ -685,10 +692,24 @@ async function handleSurveyClarify(
 async function handleSurveySubmit(
   c: Context,
   deps: SurveyDeps,
-  req: SurveySubmitRequest,
+  caller: SurveySubmitRequest,
+  verifyOrder?: () => Promise<SessionOrderCheck>,
 ): Promise<Response> {
-  const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", req.tenantId);
+  const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", caller.tenantId);
   if (limited) return limited;
+  let req = caller;
+  if (verifyOrder !== undefined) {
+    const verified = await verifyOrder();
+    if (!verified.ok) return c.json({ error: verified.error }, verified.status);
+    const { orderSubtotalCents: _untrusted, ...rest } = caller;
+    req = verified.subtotal
+      ? {
+          ...rest,
+          orderSubtotalCents: verified.subtotal.cents,
+          currencyCode: verified.subtotal.currencyCode,
+        }
+      : rest;
+  }
   const claim = await claimSubmission(deps, req);
   switch (claim.kind) {
     case "tenant_inactive":
@@ -738,6 +759,20 @@ async function handleSurveySubmit(
 
 export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
   const app = new Hono<SignedEnv>();
+  /**
+   * A Shopify checkout session proves the shop, not the order: its `orderId` is re-read from the host before any
+   * write. HMAC callers are trusted servers and are not re-checked.
+   */
+  const sessionOrder = (c: Context<SignedEnv>, order: SurveyOrder) =>
+    c.get("authKind") === "shopify_session"
+      ? () =>
+          verifySessionOrder(deps, {
+            tenantId: order.tenantId,
+            orderId: order.orderId,
+            customerId: c.get("shopifySessionSub"),
+            timeoutMs: SESSION_ORDER_TIMEOUT_MS,
+          })
+      : undefined;
   app.post("/impression", async (c) => {
     const body = parseJsonBody(c.var.rawBody);
     const parsed = ImpressionSchema.safeParse(body.ok ? body.value : undefined);
@@ -745,6 +780,8 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     const req = parsed.data;
     const limited = deps.checkTenantRateLimit?.(c, "/v1/surveys/*", req.tenantId);
     if (limited) return limited;
+    const verified = await sessionOrder(c, req)?.();
+    if (verified?.ok === false) return c.json({ error: verified.error }, verified.status);
     const result = await withTenantTransaction(deps.pool, req.tenantId, async (client) => {
       if (!(await isActive(client, req.tenantId))) return "tenant_inactive";
       return recordImpression(client, req);
@@ -758,7 +795,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
     const body = parseJsonBody(c.var.rawBody);
     const parsed = ClarifySchema.safeParse(body.ok ? body.value : undefined);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
-    return handleSurveyClarify(c, deps, parsed.data);
+    return handleSurveyClarify(c, deps, parsed.data, sessionOrder(c, parsed.data));
   });
 
   app.post("/submit", async (c) => {
@@ -773,7 +810,7 @@ export function surveyRoutes(deps: SurveyDeps): Hono<SignedEnv> {
         400,
       );
     }
-    return handleSurveySubmit(c, deps, parsed.data);
+    return handleSurveySubmit(c, deps, parsed.data, sessionOrder(c, parsed.data));
   });
   return app;
 }
