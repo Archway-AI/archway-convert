@@ -23,7 +23,7 @@ describe("readOrdersToRedactLossless", () => {
     ]);
   });
 
-  it("mirrors the kit's list for strings, escapes, non-integers and skipped values", () => {
+  it("keeps each number token as written and each string decoded, skipping other values", () => {
     const body = ` {
       "customer": {"orders_to_redact": [1]},
       "orders_to_redact" : [ "gid://shopify/Order/5", "\\u0031\\u0032", 1.5e3, -0, 2.0, true, null, {"id": 3}, [4] ]
@@ -31,11 +31,43 @@ describe("readOrdersToRedactLossless", () => {
     expect(readOrdersToRedactLossless(body)).toEqual([
       { value: "gid://shopify/Order/5", numeric: false },
       { value: "12", numeric: false },
-      { value: "1500", numeric: true },
-      { value: "0", numeric: true },
-      { value: "2", numeric: true },
+      { value: "1.5e3", numeric: true },
+      { value: "-0", numeric: true },
+      { value: "2.0", numeric: true },
     ]);
-    expect(losslessOrdersToRedact(body, kitIds(body))).toEqual(kitIds(body));
+    // Agrees with the kit's list, then keeps only the elements that name an order.
+    expect(losslessOrdersToRedact(body, kitIds(body))).toEqual(["gid://shopify/Order/5", "12"]);
+  });
+
+  it("drops decimal, exponent, zero and negative numbers instead of rounding them onto another order", () => {
+    const body =
+      '{"orders_to_redact":[9007199254740993.0,9.007199254740993e15,1.00000000000000001,1e3,0,-5,7]}';
+    // What JSON.parse makes of them: every one but the last is some other, real-looking order id.
+    expect(kitIds(body)).toEqual([
+      "9007199254740992",
+      "9007199254740992",
+      "1",
+      "1000",
+      "0",
+      "-5",
+      "7",
+    ]);
+    expect(losslessOrdersToRedact(body, kitIds(body))).toEqual(["7"]);
+  });
+
+  it.each([
+    ["zero", "0"],
+    ["a negative id", "-1"],
+    ["a decimal", "1.0"],
+    ["an exponent", "1e3"],
+    ["a leading zero", "01"],
+    ["a control character", "12\\u0000"],
+    ["a bidi override", "\\u202e12"],
+    ["opaque text", "order-12"],
+    ["a non-order GID", "gid://shopify/Customer/12"],
+  ])("drops a string that is %s", (_label, text) => {
+    const body = `{"orders_to_redact":["${text}","gid://shopify/Order/12"]}`;
+    expect(losslessOrdersToRedact(body, kitIds(body))).toEqual(["gid://shopify/Order/12"]);
   });
 
   it("takes the last of duplicate keys, as JSON.parse does, including an escaped key", () => {

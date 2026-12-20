@@ -2,9 +2,9 @@
 -- dedicated role for the one cross-tenant shop lookup.
 
 -- L-3. The two shop lookups below read FORCE RLS tables with row_security = off, so their owner must bypass RLS.
--- Accepted migration roles: SUPERUSER (hands them to a new NOLOGIN BYPASSRLS convert_shop_lookup_owner), a member of
--- a pre-provisioned BYPASSRLS convert_shop_lookup_owner (hands them to it), or a managed role with BYPASSRLS (keeps
--- them). Any other role is refused here, before anything changes, instead of installing lookups that cannot answer.
+-- Accepted migration roles: SUPERUSER (hands them to a new NOLOGIN BYPASSRLS convert_shop_lookup_owner), a role
+-- with SET on a pre-provisioned BYPASSRLS convert_shop_lookup_owner (hands them to it; ALTER ... OWNER TO needs SET,
+-- not just membership), or a managed role with BYPASSRLS (keeps them). Any other role is refused here, before anything changes, instead of installing lookups that cannot answer.
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND (rolsuper OR rolbypassrls)) THEN
@@ -12,10 +12,10 @@ BEGIN
   END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
               WHERE r.rolname = 'convert_shop_lookup_owner' AND r.rolbypassrls
-                AND pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER')) THEN
+                AND pg_catalog.pg_has_role(current_user, r.oid, 'SET')) THEN
     RETURN;
   END IF;
-  RAISE EXCEPTION '0015_security_wave_s4: the migration role must be SUPERUSER, have BYPASSRLS, or be a member of a BYPASSRLS convert_shop_lookup_owner role'
+  RAISE EXCEPTION '0015_security_wave_s4: the migration role must be SUPERUSER, have BYPASSRLS, or hold SET on a BYPASSRLS convert_shop_lookup_owner role'
     USING ERRCODE = '42501';
 END
 $$;
@@ -171,14 +171,99 @@ CREATE INDEX IF NOT EXISTS idx_convert_survey_responses_tenant_order
 CREATE INDEX IF NOT EXISTS idx_convert_survey_impressions_tenant_order
   ON convert.survey_impressions (tenant_id, order_id);
 
--- Post-purchase rows are keyed by Shopify's checkout reference, but customers/redact names orders. The API records
--- the canonical order id beside the reference whenever the caller supplies one.
+-- Post-purchase rows are keyed by Shopify's checkout reference, but customers/redact names orders. The order id is
+-- recorded beside the reference from whichever arrives second: the caller's orderId, or the orders/create receipt
+-- whose checkout_token or token equals the reference (looked up by the API, or linked by the webhook below).
 ALTER TABLE convert.post_purchase_changeset_ledger ADD COLUMN IF NOT EXISTS order_id pg_catalog.text;
 ALTER TABLE convert.post_purchase_funnel_state ADD COLUMN IF NOT EXISTS order_id pg_catalog.text;
 CREATE INDEX IF NOT EXISTS idx_convert_pp_ledger_tenant_order
   ON convert.post_purchase_changeset_ledger (tenant_id, order_id) WHERE order_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_convert_pp_funnel_tenant_order
   ON convert.post_purchase_funnel_state (tenant_id, order_id) WHERE order_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_convert_pp_ledger_tenant_reference
+  ON convert.post_purchase_changeset_ledger (tenant_id, reference_id);
+
+ALTER TABLE convert.order_receipts ADD COLUMN IF NOT EXISTS checkout_token pg_catalog.text;
+ALTER TABLE convert.order_receipts ADD COLUMN IF NOT EXISTS order_token pg_catalog.text;
+CREATE INDEX IF NOT EXISTS idx_convert_order_receipts_tenant_checkout_token
+  ON convert.order_receipts (tenant_id, checkout_token) WHERE checkout_token IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_convert_order_receipts_tenant_order_token
+  ON convert.order_receipts (tenant_id, order_token) WHERE order_token IS NOT NULL;
+
+-- Takes the per-purchase lock the post-purchase API takes (apps/api/src/routes/post-purchase.ts lockPurchase) for
+-- each reference, in a fixed order. The API looks up the receipt under the same lock, so a purchase and its
+-- orders/create link whichever commits first.
+CREATE OR REPLACE FUNCTION convert.lock_post_purchase_references(
+  p_tenant_id pg_catalog.uuid,
+  p_reference_ids pg_catalog.text[]
+)
+RETURNS void
+LANGUAGE sql SET search_path = pg_catalog, convert, pg_temp AS $$
+  SELECT pg_catalog.count(pg_catalog.pg_advisory_xact_lock(
+           pg_catalog.hashtextextended(p_tenant_id::pg_catalog.text || ':' || r.id, 0)))
+    FROM (SELECT DISTINCT u.id FROM pg_catalog.unnest(p_reference_ids) AS u(id)
+           WHERE u.id IS NOT NULL ORDER BY u.id) r;
+$$;
+
+REVOKE ALL ON FUNCTION convert.lock_post_purchase_references(pg_catalog.uuid, pg_catalog.text[]) FROM PUBLIC;
+
+-- orders/create records the order id on the post-purchase rows of its checkout. convert_app cannot update the
+-- append-only ledger, so this runs as the owner, for the caller's own tenant, and only fills an empty order id.
+CREATE OR REPLACE FUNCTION convert.link_post_purchase_orders(
+  p_tenant_id pg_catalog.uuid,
+  p_reference_ids pg_catalog.text[],
+  p_order_ids pg_catalog.text[]
+)
+RETURNS pg_catalog.int4
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, convert, pg_temp AS $$
+DECLARE
+  v_count pg_catalog.int4;
+  v_total pg_catalog.int4 := 0;
+BEGIN
+  IF p_tenant_id IS NULL OR p_tenant_id IS DISTINCT FROM convert.current_tenant_id() THEN
+    RAISE EXCEPTION 'link_post_purchase_orders: tenant does not match the current tenant scope'
+      USING ERRCODE = '42501';
+  END IF;
+  IF coalesce(pg_catalog.cardinality(p_reference_ids), 0) <> coalesce(pg_catalog.cardinality(p_order_ids), 0) THEN
+    RAISE EXCEPTION 'link_post_purchase_orders: one order id per reference'
+      USING ERRCODE = '22023';
+  END IF;
+  IF coalesce(pg_catalog.cardinality(p_reference_ids), 0) = 0 THEN
+    RETURN 0;
+  END IF;
+  PERFORM convert.lock_post_purchase_references(p_tenant_id, p_reference_ids);
+  -- One order per reference: the first given wins, so a repeated token never links two orders at once.
+  UPDATE convert.post_purchase_changeset_ledger l
+     SET order_id = k.order_id
+    FROM (SELECT DISTINCT ON (u.reference_id) u.reference_id, u.order_id
+            FROM unnest(p_reference_ids, p_order_ids) WITH ORDINALITY AS u(reference_id, order_id, n)
+           WHERE u.reference_id IS NOT NULL AND u.order_id IS NOT NULL
+           ORDER BY u.reference_id, u.n) k
+   WHERE l.tenant_id = p_tenant_id AND l.reference_id = k.reference_id AND l.order_id IS NULL;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
+  UPDATE convert.post_purchase_funnel_state f
+     SET order_id = k.order_id, updated_at = pg_catalog.now()
+    FROM (SELECT DISTINCT ON (u.reference_id) u.reference_id, u.order_id
+            FROM unnest(p_reference_ids, p_order_ids) WITH ORDINALITY AS u(reference_id, order_id, n)
+           WHERE u.reference_id IS NOT NULL AND u.order_id IS NOT NULL
+           ORDER BY u.reference_id, u.n) k
+   WHERE f.tenant_id = p_tenant_id AND f.reference_id = k.reference_id AND f.order_id IS NULL;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
+  RETURN v_total;
+END
+$$;
+
+REVOKE ALL ON FUNCTION convert.link_post_purchase_orders(pg_catalog.uuid, pg_catalog.text[], pg_catalog.text[])
+  FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION convert.link_post_purchase_orders(pg_catalog.uuid, pg_catalog.text[], pg_catalog.text[])
+  TO convert_app;
+
+-- customers/redact dropped the co-purchase matrix built from the erased receipts; the next order ingestion, or an
+-- explicit rebuild, rebuilds it from the surviving receipts and clears this.
+ALTER TABLE convert.tenant_order_counters
+  ADD COLUMN IF NOT EXISTS copurchase_rebuild_required pg_catalog.bool NOT NULL DEFAULT false;
 
 -- convert_app cannot delete config apply receipts (migration 0010) or change the append-only config audit log
 -- (migration 0001). shop/redact purges the receipts and the tenant's workflow runs with their steps and signals, and
@@ -225,10 +310,12 @@ GRANT EXECUTE ON FUNCTION convert.redact_tenant_shop_data(pg_catalog.uuid) TO co
 
 -- customers/redact arrives while a shop is installed, so any existing tenant may erase its own orders. Returns the
 -- total rows deleted across every order-linked table; the audit row records the receipts deleted.
--- Post-purchase rows match on the recorded order id or on a reference equal to an order key, and every row sharing a
--- matched reference goes too, so a funnel state and its ledger leave together even when only one recorded the order.
--- Deleted receipts come off the tenant order counter, and the co-purchase counts and edges built from them are
--- dropped and rebuilt by the next order's full refresh, under the same tenant lock order ingestion takes.
+-- Post-purchase rows match on the recorded order id, on a reference equal to an order key, or on a reference equal to
+-- an erased receipt's checkout_token or token, and every row sharing a matched reference goes too, so a funnel state
+-- and its ledger leave together even when only one recorded the order. The order counter is reset to the surviving
+-- receipts, and the co-purchase counts and edges built from the erased ones are dropped and marked
+-- copurchase_rebuild_required: the next order ingestion (or rebuildCopurchaseMatrix) rebuilds them from the surviving
+-- receipts, under the same tenant lock order ingestion takes.
 CREATE OR REPLACE FUNCTION convert.redact_customer_orders(
   p_tenant_id pg_catalog.uuid,
   p_order_ids pg_catalog.text[]
@@ -238,6 +325,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, convert, pg_temp
 DECLARE
   v_order_ids pg_catalog.text[];
   v_references pg_catalog.text[];
+  v_tokens pg_catalog.text[];
   v_count pg_catalog.int4;
   v_receipts pg_catalog.int4;
   v_total pg_catalog.int4 := 0;
@@ -279,6 +367,17 @@ BEGIN
    WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
+  -- A receipt's checkout tokens name the purchase references of its post-purchase rows, linked or not. Read before
+  -- the receipts go, and locked as the post-purchase API locks a purchase, so none is linked to these orders after.
+  SELECT pg_catalog.array_agg(DISTINCT t.token)
+    INTO v_tokens
+    FROM convert.order_receipts r
+   CROSS JOIN LATERAL (VALUES (r.checkout_token), (r.order_token)) AS t(token)
+   WHERE r.tenant_id = p_tenant_id AND r.order_id = ANY (v_order_ids) AND t.token IS NOT NULL;
+  IF v_tokens IS NOT NULL THEN
+    PERFORM convert.lock_post_purchase_references(p_tenant_id, v_tokens);
+  END IF;
+
   DELETE FROM convert.order_receipts
    WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_receipts = ROW_COUNT;
@@ -289,11 +388,13 @@ BEGIN
     FROM (
       SELECT l.reference_id FROM convert.post_purchase_changeset_ledger l
        WHERE l.tenant_id = p_tenant_id
-         AND (l.order_id = ANY (v_order_ids) OR l.reference_id = ANY (v_order_ids))
+         AND (l.order_id = ANY (v_order_ids) OR l.reference_id = ANY (v_order_ids)
+              OR l.reference_id = ANY (coalesce(v_tokens, '{}')))
       UNION ALL
       SELECT f.reference_id FROM convert.post_purchase_funnel_state f
        WHERE f.tenant_id = p_tenant_id
-         AND (f.order_id = ANY (v_order_ids) OR f.reference_id = ANY (v_order_ids))
+         AND (f.order_id = ANY (v_order_ids) OR f.reference_id = ANY (v_order_ids)
+              OR f.reference_id = ANY (coalesce(v_tokens, '{}')))
     ) m;
   IF v_references IS NOT NULL THEN
     DELETE FROM convert.post_purchase_changeset_ledger
@@ -307,12 +408,15 @@ BEGIN
   END IF;
 
   IF v_receipts > 0 THEN
-    UPDATE convert.tenant_order_counters
-       SET order_count = GREATEST(0, order_count - v_receipts),
-           next_copurchase_refresh_at_order =
-             GREATEST(0, order_count - v_receipts) + 1,
-           updated_at = pg_catalog.now()
-     WHERE tenant_id = p_tenant_id;
+    INSERT INTO convert.tenant_order_counters AS c
+      (tenant_id, order_count, next_copurchase_refresh_at_order, copurchase_rebuild_required)
+    SELECT p_tenant_id, n, n + 1, true
+      FROM (SELECT pg_catalog.count(*) AS n FROM convert.order_receipts WHERE tenant_id = p_tenant_id) remaining
+    ON CONFLICT (tenant_id) DO UPDATE
+       SET order_count = excluded.order_count,
+           next_copurchase_refresh_at_order = excluded.next_copurchase_refresh_at_order,
+           copurchase_rebuild_required = true,
+           updated_at = pg_catalog.now();
     DELETE FROM convert.copurchase_edges WHERE tenant_id = p_tenant_id;
     DELETE FROM convert.copurchase_product_counts WHERE tenant_id = p_tenant_id;
     DELETE FROM convert.copurchase_variant_counts WHERE tenant_id = p_tenant_id;
@@ -377,21 +481,21 @@ GRANT EXECUTE ON FUNCTION convert.is_shopify_shop_claimed_by_other_tenant(pg_cat
 
 -- Ownership of both lookups, by the migration role the preflight at the top accepted. A SUPERUSER creates
 -- convert_shop_lookup_owner, a NOLOGIN BYPASSRLS role that can read only the two tables the lookups need, and hands
--- both lookups to it. A member of a pre-provisioned BYPASSRLS convert_shop_lookup_owner hands them to that role (it
+-- both lookups to it. A role with SET on a pre-provisioned BYPASSRLS convert_shop_lookup_owner hands them to that role (it
 -- briefly holds CREATE on schema convert, which ALTER ... OWNER requires of a non-superuser's new owner). A managed
 -- BYPASSRLS role that cannot create BYPASSRLS roles keeps them.
 DO $$
 DECLARE
   v_super pg_catalog.bool;
   v_bypass pg_catalog.bool;
-  v_member pg_catalog.bool;
+  v_can_set pg_catalog.bool;
 BEGIN
   SELECT rolsuper, rolbypassrls INTO v_super, v_bypass
     FROM pg_catalog.pg_roles WHERE rolname = current_user;
-  v_member := EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+  v_can_set := EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
                       WHERE r.rolname = 'convert_shop_lookup_owner' AND r.rolbypassrls
-                        AND pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER'));
-  IF NOT v_super AND NOT v_member THEN
+                        AND pg_catalog.pg_has_role(current_user, r.oid, 'SET'));
+  IF NOT v_super AND NOT v_can_set THEN
     IF v_bypass THEN
       RETURN;
     END IF;

@@ -58,6 +58,8 @@ interface Harness {
   readonly tenantIds: Map<string, string>;
   readonly dataRequests: ConvertDataRequestRecord[];
   readonly redacts: string[];
+  /** The `ordersToRedact` each `onCustomerRedact` call received. */
+  readonly redactedOrders: (readonly string[])[];
   readonly outcomes: ShopLifecycleOutcome[];
   readonly refused: string[];
   /** Installs through Convert's OAuth handler, which also gives the shop its Convert tenant. */
@@ -122,6 +124,7 @@ function harness(
   const tenantIds = new Map<string, string>();
   const dataRequests: ConvertDataRequestRecord[] = [];
   const redacts: string[] = [];
+  const redactedOrders: (readonly string[])[] = [];
   const outcomes: ShopLifecycleOutcome[] = [];
   const refused: string[] = [];
   const grants = new Map<string, InstallGrant>();
@@ -151,6 +154,7 @@ function harness(
       ? undefined
       : (request) => {
           redacts.push(request.customerId);
+          if (request.kind === "customer_redact") redactedOrders.push(request.ordersToRedact);
           return Promise.resolve();
         },
     onShopLifecycleHandled: (_event, outcome) => {
@@ -165,6 +169,7 @@ function harness(
     tenantIds,
     dataRequests,
     redacts,
+    redactedOrders,
     outcomes,
     refused,
     async install(index, withProfile) {
@@ -749,6 +754,48 @@ describe("Convert host-kit webhook bridge", () => {
         expect(await rowsFor(tenantId, id)).toBe(4);
       }
       expect(await redactionAudit(db, tenantId, "customer")).toEqual([2]);
+    });
+
+    it("hands onCustomerRedact the same exact order ids Convert erased", async () => {
+      const h = harness(db, createFakeWorld("shopify"));
+      const { grant, tenantId } = await h.install(0, false);
+      const response = await deliver(
+        h,
+        grant.shop,
+        "customers/redact",
+        redactBody(h, grant.shop, "[9007199254740993]"),
+      );
+      expect(response).toMatchObject({ status: 200, outcome: "processed" });
+      expect(h.redactedOrders).toEqual([["9007199254740993"]]);
+      expect(await redactionAudit(db, tenantId, "customer")).toEqual([0]);
+    });
+
+    it("erases no neighbouring order for a decimal, exponent, zero or negative number", async () => {
+      const h = harness(db, createFakeWorld("shopify"));
+      const { grant, tenantId } = await h.install(0, false);
+      // JSON.parse rounds the first four onto exactly these orders.
+      const neighbours = ["9007199254740992", "9007199254740993", "1", "1000"];
+      for (const id of neighbours) {
+        await seedOrderRows(tenantId, `gid://shopify/Order/${id}`);
+        await seedOrderRows(tenantId, id);
+      }
+      const response = await deliver(
+        h,
+        grant.shop,
+        "customers/redact",
+        redactBody(
+          h,
+          grant.shop,
+          "[9007199254740993.0, 9.007199254740993e15, 1.00000000000000001, 1e3, 0, -5]",
+        ),
+      );
+      expect(response).toMatchObject({ status: 200, outcome: "processed" });
+      for (const id of neighbours) {
+        expect(await rowsFor(tenantId, `gid://shopify/Order/${id}`)).toBe(4);
+        expect(await rowsFor(tenantId, id)).toBe(4);
+      }
+      expect(h.redactedOrders).toEqual([[]]);
+      expect(await redactionAudit(db, tenantId, "customer")).toEqual([]);
     });
 
     it("erases post-purchase state recorded under a checkout reference distinct from the order", async () => {

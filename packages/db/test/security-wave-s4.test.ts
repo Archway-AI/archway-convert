@@ -12,6 +12,8 @@ const WORKFLOW_TABLES = ["workflow_runs", "workflow_steps", "workflow_signals"] 
 const NEW_FUNCTIONS = {
   "convert.redact_tenant_shop_data(uuid)": "search_path=pg_catalog, convert, pg_temp",
   "convert.redact_customer_orders(uuid,text[])": "search_path=pg_catalog, convert, pg_temp",
+  "convert.link_post_purchase_orders(uuid,text[],text[])":
+    "search_path=pg_catalog, convert, pg_temp",
   "convert.is_shopify_shop_claimed_by_other_tenant(uuid,text)":
     "search_path=pg_catalog, convert, pg_temp",
 } as const;
@@ -505,6 +507,80 @@ describe("security wave S4 (migration 0015)", () => {
       expect(await postPurchaseRows(b, otherTenant)).toEqual([1, 1]);
     });
 
+    const link = (tenantId: string, refs: string[], orders: string[], scope = tenantId) =>
+      withTenantTransaction(
+        db.pool,
+        scope,
+        async (client) =>
+          (
+            await client.query<{ n: number }>(
+              "select convert.link_post_purchase_orders($1, $2, $3) as n",
+              [tenantId, refs, orders],
+            )
+          ).rows[0]!.n,
+      );
+
+    it("link_post_purchase_orders fills only empty order ids, only in the caller's tenant", async () => {
+      const a = await tenant();
+      const b = await tenant();
+      const ref = randomUUID();
+      const linkedAlready = randomUUID();
+      await ledger(a, ref, "s1", null);
+      await funnelState(a, ref, null);
+      await ledger(a, linkedAlready, "s1", "gid://shopify/Order/1");
+      await ledger(b, ref, "s1", null);
+      const orderIds = async (tenantId: string, reference: string) =>
+        (
+          await db.pool.query<{ order_id: string | null }>(
+            `select order_id from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = $2
+             union all
+             select order_id from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2`,
+            [tenantId, reference],
+          )
+        ).rows.map((r) => r.order_id);
+
+      // A repeated reference links the first order given.
+      expect(
+        await link(
+          a,
+          [ref, ref, linkedAlready],
+          ["gid://shopify/Order/7", "gid://shopify/Order/8", "gid://shopify/Order/9"],
+        ),
+      ).toBe(2);
+      expect(await orderIds(a, ref)).toEqual(["gid://shopify/Order/7", "gid://shopify/Order/7"]);
+      expect(await orderIds(a, linkedAlready)).toEqual(["gid://shopify/Order/1"]);
+      expect(await orderIds(b, ref)).toEqual([null]);
+      expect(await link(a, [ref], ["gid://shopify/Order/8"])).toBe(0);
+      expect(await link(a, [], [])).toBe(0);
+
+      await expect(link(b, [ref], ["gid://shopify/Order/7"], a)).rejects.toMatchObject({
+        code: "42501",
+      });
+      await expect(link(a, [ref], [])).rejects.toMatchObject({ code: "22023" });
+      expect(await orderIds(b, ref)).toEqual([null]);
+    });
+
+    it("erases post-purchase rows an erased receipt names by checkout token or order token", async () => {
+      const a = await tenant();
+      const checkout = randomUUID();
+      const token = randomUUID();
+      const other = randomUUID();
+      await db.pool.query(
+        `insert into convert.order_receipts
+           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token, order_token)
+         values ($1, 'gid://shopify/Order/31', '[]', 100, 'USD', now(), $2, $3),
+                ($1, 'gid://shopify/Order/32', '[]', 100, 'USD', now(), $4, null)`,
+        [a, checkout, token, other],
+      );
+      await funnelState(a, checkout, null);
+      await ledger(a, token, "s1", null);
+      await funnelState(a, other, null);
+      expect(await redactOrders(a, ["gid://shopify/Order/31", "31"])).toBe(3);
+      expect(await postPurchaseRows(a, checkout)).toEqual([0, 0]);
+      expect(await postPurchaseRows(a, token)).toEqual([0, 0]);
+      expect(await postPurchaseRows(a, other)).toEqual([0, 1]);
+    });
+
     it("takes erased receipts off the order counter and drops co-purchase signals built from them", async () => {
       const a = await tenant();
       const b = await tenant();
@@ -541,6 +617,7 @@ describe("security wave S4 (migration 0015)", () => {
         (
           await db.pool.query(
             `select c.order_count::int as orders, c.next_copurchase_refresh_at_order::int as next_refresh,
+                    c.copurchase_rebuild_required as rebuild,
                     (select count(*)::int from convert.copurchase_edges e where e.tenant_id = c.tenant_id) as edges,
                     (select count(*)::int from convert.copurchase_product_counts p where p.tenant_id = c.tenant_id) as products,
                     (select count(*)::int from convert.copurchase_variant_counts v where v.tenant_id = c.tenant_id) as variants
@@ -550,10 +627,11 @@ describe("security wave S4 (migration 0015)", () => {
         ).rows[0];
 
       expect(await redactOrders(a, ["gid://shopify/Order/1", "1"])).toBe(1);
-      // The next order's counter bump reaches the refresh point and rebuilds the matrix from what remains.
+      // The next order ingestion, or an explicit rebuild, rebuilds the matrix from what remains.
       expect(await state(a)).toEqual({
         orders: 1,
         next_refresh: 2,
+        rebuild: true,
         edges: 0,
         products: 0,
         variants: 0,
@@ -561,6 +639,7 @@ describe("security wave S4 (migration 0015)", () => {
       expect(await state(b)).toEqual({
         orders: 2,
         next_refresh: 100,
+        rebuild: false,
         edges: 1,
         products: 1,
         variants: 1,
@@ -570,6 +649,7 @@ describe("security wave S4 (migration 0015)", () => {
       expect(await state(a)).toEqual({
         orders: 1,
         next_refresh: 2,
+        rebuild: true,
         edges: 0,
         products: 0,
         variants: 0,
@@ -885,6 +965,36 @@ describe("migration 0015 role contract (L-3)", () => {
     const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
     expect((await migrate(asRole)).applied).toContain("0015_security_wave_s4.sql");
     expect(await owners(asAdmin)).toEqual([user.name]);
+    await exerciseLookups(asAdmin);
+  });
+
+  it("refuses a member of convert_shop_lookup_owner WITH SET FALSE, and hands the lookups over WITH SET TRUE", async () => {
+    const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
+    await migrate(asRole, migrationsBefore0015());
+    await admin.query(`alter role ${user.name} nobypassrls`);
+    await admin.query(
+      `do $$ begin
+         if not exists (select 1 from pg_roles where rolname = 'convert_shop_lookup_owner') then
+           create role convert_shop_lookup_owner nologin nosuperuser bypassrls noreplication;
+         end if;
+       end $$`,
+    );
+    // Membership that inherits privileges but cannot SET ROLE, so ALTER ... OWNER TO would fail.
+    await admin.query(
+      `grant convert_shop_lookup_owner to ${user.name} with inherit true, set false`,
+    );
+    await expect(migrate(asRole)).rejects.toMatchObject({
+      code: "42501",
+      message: expect.stringContaining("hold SET on a BYPASSRLS convert_shop_lookup_owner"),
+    });
+    const recorded = await asAdmin.query(
+      "select count(*)::int as n from public.convert_schema_migrations where name like '0015%'",
+    );
+    expect(recorded.rows).toEqual([{ n: 0 }]);
+
+    await admin.query(`grant convert_shop_lookup_owner to ${user.name} with set true`);
+    expect((await migrate(asRole)).applied).toEqual(["0015_security_wave_s4.sql"]);
+    expect(await owners(asAdmin)).toEqual(["convert_shop_lookup_owner"]);
     await exerciseLookups(asAdmin);
   });
 

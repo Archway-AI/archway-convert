@@ -313,11 +313,13 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
     }
     const rawBody = deliveryBody.getStore();
     if (rawBody === undefined) throw new Error("customers/redact body unavailable");
-    await redactCustomer({
+    // Convert and the host integration erase the same exact orders.
+    const correctedRequest = {
       ...request,
       ordersToRedact: losslessOrdersToRedact(rawBody, request.ordersToRedact),
-    });
-    await deps.onCustomerRedact?.(request);
+    };
+    await redactCustomer(correctedRequest);
+    await deps.onCustomerRedact?.(correctedRequest);
   };
 
   const onShopLifecycle = async (event: ShopLifecycleEvent): Promise<void> => {

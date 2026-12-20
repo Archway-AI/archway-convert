@@ -284,24 +284,30 @@ Still required before a live Plus deployment:
    `referenceId` or with an invalid `body.tenantId` is rejected first with
    `400 invalid_request`, before token verification. The lookup is
    `convert.resolve_active_shopify_tenant`, created by migration `0012` as
-   `SECURITY DEFINER` with `SET row_security = off`. Apply `0012` with a
-   `SUPERUSER` or `BYPASSRLS` migration role and keep that role as the
-   function's owner: the migration refuses a restricted role (`42501`), and
+   `SECURITY DEFINER` with `SET row_security = off`. Migration `0012`
+   creates it owned by the migration role, so apply `0012` with a
+   `SUPERUSER` or `BYPASSRLS` role: it refuses any other role (`42501`), and
    an owner that later loses `BYPASSRLS` makes the lookup fail with an RLS
    error rather than silently resolve no shop. Since migration `0015` only
    the `NOLOGIN` role `convert_shop_lookup` may call it, so grant that role
-   to the API's database login. Migration `0015` decides who owns this
-   lookup and `convert.is_shopify_shop_claimed_by_other_tenant` from the
-   migration role. A `SUPERUSER` creates `convert_shop_lookup_owner`, a
-   `NOLOGIN BYPASSRLS` role that can read only `convert.tenants` and
-   `convert.host_connections`, and hands both functions to it. A role that is
-   a member of a pre-provisioned `NOSUPERUSER BYPASSRLS`
-   `convert_shop_lookup_owner` also hands both to it. A managed
-   `NOSUPERUSER BYPASSRLS` migration role that is not such a member keeps
-   ownership itself, which still reads through `FORCE ROW LEVEL SECURITY`.
-   Any other role, with neither `SUPERUSER` nor `BYPASSRLS` nor that
-   membership, is refused with `42501` before `0015` changes anything. A
-   `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
+   to the API's database login. Migration `0015` then moves ownership of
+   this lookup and `convert.is_shopify_shop_claimed_by_other_tenant`, by
+   migration role:
+   - A `SUPERUSER` creates `convert_shop_lookup_owner`, a
+     `NOLOGIN NOSUPERUSER BYPASSRLS` role that can read only
+     `convert.tenants` and `convert.host_connections`, and hands both
+     functions to it.
+   - A role holding `SET` on a pre-provisioned `NOSUPERUSER BYPASSRLS`
+     `convert_shop_lookup_owner` (`GRANT convert_shop_lookup_owner TO
+<role> WITH SET TRUE`) hands both to it. PostgreSQL 16 and later need
+     `SET`, not just membership, for `ALTER FUNCTION ... OWNER TO`, so a
+     grant made `WITH SET FALSE` is refused.
+   - A managed `NOSUPERUSER BYPASSRLS` migration role without that `SET`
+     keeps ownership itself, and the lookups still read through
+     `FORCE ROW LEVEL SECURITY`.
+   - Any other role is refused with `42501` before `0015` changes anything.
+
+   A `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
    (`{ apiBaseUrl, tenantId?, funnelKey? }`) or a per-call
    `inputData.extension.config` may add a `tenantId` and `funnelKey`, but when
    a build-time origin is set it may not name a different one: such a config
@@ -313,6 +319,7 @@ Still required before a live Plus deployment:
    against the selected CLI. Wire `createShopifyRuntimeAdapters` into
    `bootConvertApiServer(env, adapters)` with production stores for token
    custody, OAuth state, webhook deliveries and replays.
+
 2. Run `shopify app build` and `shopify app dev` against the development store.
    Resolve schema errors and verify all four extensions load. Confirm the
    HTTPS API receives requests since automatic URL updates are disabled.

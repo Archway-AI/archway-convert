@@ -1,3 +1,5 @@
+import { normalizeOrderId } from "./order-id.ts";
+
 /**
  * Reads the top-level `orders_to_redact` array of a `customers/redact` body without turning its numbers into
  * JavaScript floats. `JSON.parse` maps the distinct order ids 9007199254740992 and 9007199254740993 to the same
@@ -8,14 +10,16 @@
  * numbers and drops everything else.
  */
 export interface LosslessOrderId {
-  /** Exact digits for an integer, the decoded text for a string, and `String(Number(raw))` for any other number. */
+  /** A number token exactly as written (`1e3` stays `1e3`), or a string's decoded text. */
   readonly value: string;
   readonly numeric: boolean;
 }
 
 const WHITESPACE = new Set([" ", "\t", "\n", "\r"]);
 const NUMBER_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
-const INTEGER_RE = /^-?(?:0|[1-9]\d*)$/;
+/** The only number tokens that name an order: no sign, zero, leading zero, fraction or exponent. */
+const ORDER_NUMBER_RE = /^[1-9]\d*$/;
+const UNSAFE_TEXT_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const LITERALS = ["true", "false", "null"] as const;
 const MAX_DEPTH = 256;
 
@@ -119,9 +123,7 @@ class Scanner {
     const match = NUMBER_RE.exec(this.text);
     if (!match) throw new Malformed();
     this.pos += match[0].length;
-    const raw = match[0];
-    const exact = INTEGER_RE.test(raw) && raw !== "-0";
-    return { value: exact ? raw : String(Number(raw)), numeric: true };
+    return { value: match[0], numeric: true };
   }
 
   /** One string token, decoded by `JSON.parse`, which also refuses raw control characters and bad escapes. */
@@ -160,9 +162,25 @@ export function readOrdersToRedactLossless(
   }
 }
 
+/** What the host kit's parsed list holds for an element: `JSON.parse` then `String()`. */
+const hostKitText = (id: LosslessOrderId): string =>
+  id.numeric ? String(Number(id.value)) : id.value;
+
 /**
- * The verified body's exact order ids in place of the host kit's parsed list, after checking the two agree element by
- * element (a number agrees when the kit's float text is what its exact digits parse to). Throws when they disagree.
+ * The order an element names, or `undefined` for anything that does not name one. A number counts only as a plain
+ * positive integer token, kept digit for digit: `9007199254740993.0`, `1e3`, `0` and `-5` would otherwise round or
+ * coerce into some other order's id. A string must be an order id or order GID with no control or format character.
+ */
+function deletableOrderId(id: LosslessOrderId): string | undefined {
+  if (id.numeric) return ORDER_NUMBER_RE.test(id.value) ? id.value : undefined;
+  if (UNSAFE_TEXT_RE.test(id.value)) return undefined;
+  return normalizeOrderId(id.value) === undefined ? undefined : id.value;
+}
+
+/**
+ * The verified body's exact order ids in place of the host kit's parsed list. The two must first agree element by
+ * element (a number agrees when the kit's float text is what its token parses to), or this throws. Elements that do
+ * not name an order are then dropped.
  */
 export function losslessOrdersToRedact(
   rawBody: string,
@@ -172,9 +190,9 @@ export function losslessOrdersToRedact(
   if (
     exact === undefined ||
     exact.length !== parsed.length ||
-    exact.some((id, i) => (id.numeric ? String(Number(id.value)) : id.value) !== parsed[i])
+    exact.some((id, i) => hostKitText(id) !== parsed[i])
   ) {
     throw new Error("customers/redact orders_to_redact could not be read losslessly");
   }
-  return exact.map((id) => id.value);
+  return exact.flatMap((id) => deletableOrderId(id) ?? []);
 }

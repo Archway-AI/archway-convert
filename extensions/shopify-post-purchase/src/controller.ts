@@ -89,7 +89,10 @@ export interface PostPurchaseClient {
 /** Inject a trusted signing adapter. No provider secret belongs in the extension. */
 export function createPostPurchaseClient(
   apiBaseUrl: string,
-  authenticate: (body: string, signal: AbortSignal) => Promise<HeadersInit>,
+  authenticate: (
+    body: string,
+    signal: AbortSignal,
+  ) => Promise<ConstructorParameters<typeof Headers>[0]>,
   send: typeof fetch = fetch,
 ): PostPurchaseClient {
   async function post<T>(path: string, payload: Purchase, signal: AbortSignal): Promise<T> {

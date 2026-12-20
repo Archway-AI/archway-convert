@@ -6,6 +6,7 @@ import { createFakeWorld } from "@archwayai/host-kit/testing";
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   consumeOrderCreated,
+  createConvertCustomerRedactHandler,
   createOrdersCreateTopicHandler,
   hashCartToken,
   normalizeOrderId,
@@ -1128,6 +1129,11 @@ describe("orders/create poison pills are 400s, not retried 500s", () => {
     ["a bidi override in cart_token", { cart_token: "abc\u202edef" }],
     ["a line separator in cart_token", { cart_token: "abc\u2028" }],
     ["a whitespace-only cart_token", { cart_token: "   " }],
+    ["a NUL byte in checkout_token", { checkout_token: "chk\u0000ref" }],
+    ["a bidi override in checkout_token", { checkout_token: "chk\u202eref" }],
+    ["a control character in token", { token: "tok\u0007" }],
+    ["an empty token", { token: "" }],
+    ["a numeric checkout_token", { checkout_token: 42 }],
     ["year 0000 in created_at", { created_at: "0000-06-01T00:00:00Z" }],
     ["a day that does not exist", { created_at: "2026-02-30T10:00:00Z" }],
     [
@@ -1145,6 +1151,14 @@ describe("orders/create poison pills are 400s, not retried 500s", () => {
 
   it("accepts the boundaries", () => {
     expect(parse({ cart_token: "c1-token" }).cartToken).toBe("c1-token");
+    expect(parse({ checkout_token: "chk_ref_uuid_123", token: "ord-tok" })).toMatchObject({
+      checkoutToken: "chk_ref_uuid_123",
+      orderToken: "ord-tok",
+    });
+    expect(parse({ checkout_token: null, token: null })).toMatchObject({
+      checkoutToken: undefined,
+      orderToken: undefined,
+    });
     expect(parse({ created_at: "2028-02-29T10:00:00+14:00" }).orderId).toBe(
       "gid://shopify/Order/9",
     );
@@ -1156,5 +1170,147 @@ describe("orders/create poison pills are 400s, not retried 500s", () => {
         })),
       }).orderId,
     ).toBe("gid://shopify/Order/9");
+  });
+});
+
+describe("co-purchase rebuild after customers/redact", () => {
+  let db: TestDb;
+
+  beforeAll(async () => {
+    db = await createTestDb();
+  });
+
+  afterAll(async () => {
+    await db.drop();
+  });
+
+  const matrix = (tenantId: string) =>
+    withTenantTransaction(db.pool, tenantId, async (client) => ({
+      products: (
+        await client.query(
+          "select product_id, order_count::int from convert.copurchase_product_counts order by 1",
+        )
+      ).rows,
+      variants: (
+        await client.query(
+          "select variant_id, order_count::int from convert.copurchase_variant_counts order by 1",
+        )
+      ).rows,
+      edges: (
+        await client.query(
+          `select source_product_id, target_product_id, target_variant_id, cooccurrence_count::int,
+                  support, confidence, lift
+             from convert.copurchase_edges order by 1, 3`,
+        )
+      ).rows,
+      counter: (
+        await client.query(
+          `select order_count::int, next_copurchase_refresh_at_order::int, copurchase_rebuild_required
+             from convert.tenant_order_counters`,
+        )
+      ).rows,
+    }));
+
+  it("rebuilds the matrix from the surviving receipts on the next order, with no trace of the erased one", async () => {
+    const { tenantId } = await provisionPilotTenant(db.pool, "4001");
+    const deps = { pool: db.pool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY };
+    const ingest = (id: number, products: string[]) =>
+      consumeOrderCreated(
+        deps,
+        tenantId,
+        order({
+          orderId: `gid://shopify/Order/${id}`,
+          lines: products.map((p) => ({ productId: P(p), variantId: V(p), quantity: 1 })),
+        }),
+      );
+    await ingest(1, ["P1", "P2"]);
+    await ingest(2, ["P1", "P3"]);
+    await ingest(3, ["P1", "P2", "P4"]);
+
+    const redact = createConvertCustomerRedactHandler({
+      pool: db.pool,
+      resolveTenantId: async () => tenantId,
+    });
+    await redact({
+      kind: "customer_redact",
+      tenant: { kind: "shop", host: "shopify", deployment: "shopify", shopId: "4001" },
+      webhookId: "w-1",
+      receivedAt: new Date(),
+      customerId: "9001",
+      ordersToRedact: ["2"],
+    } as unknown as Parameters<typeof redact>[0]);
+    const redacted = await matrix(tenantId);
+    expect(redacted).toMatchObject({ products: [], variants: [], edges: [] });
+    expect(redacted.counter).toEqual([
+      { order_count: 2, next_copurchase_refresh_at_order: 3, copurchase_rebuild_required: true },
+    ]);
+
+    expect(await ingest(4, ["P2", "P4"])).toMatchObject({ status: "processed", edgesUpdated: 2 });
+    const ingested = await matrix(tenantId);
+    expect(ingested.counter).toEqual([
+      { order_count: 3, next_copurchase_refresh_at_order: 4, copurchase_rebuild_required: false },
+    ]);
+    // Receipts A, C and D: P1 twice, P2 three times, P4 twice, and nothing of P3.
+    expect(ingested.products).toEqual([
+      { product_id: P("P1"), order_count: 2 },
+      { product_id: P("P2"), order_count: 3 },
+      { product_id: P("P4"), order_count: 2 },
+    ]);
+    expect(JSON.stringify(ingested)).not.toContain("P3");
+    const pair = (s: string, t: string) =>
+      ingested.edges.find((e) => e.source_product_id === P(s) && e.target_variant_id === V(t));
+    // A and C both pair P1 with P2.
+    expect(pair("P1", "P2")).toMatchObject({ cooccurrence_count: 2 });
+    expect(pair("P2", "P4")).toMatchObject({ cooccurrence_count: 2 });
+
+    // Row for row what a fresh rebuild from the same receipts gives.
+    await withTenantTransaction(db.pool, tenantId, (client) =>
+      rebuildCopurchaseMatrix(client, tenantId),
+    );
+    expect(await matrix(tenantId)).toEqual(ingested);
+  });
+
+  it("clears the flag on an explicit rebuild", async () => {
+    const { tenantId } = await provisionPilotTenant(db.pool, "4002");
+    const deps = { pool: db.pool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY };
+    for (const id of [1, 2]) {
+      await consumeOrderCreated(
+        deps,
+        tenantId,
+        order({
+          orderId: `gid://shopify/Order/${id}`,
+          lines: [
+            { productId: P("X"), variantId: V("x"), quantity: 1 },
+            { productId: P(`Y${id}`), variantId: V(`y${id}`), quantity: 1 },
+          ],
+        }),
+      );
+    }
+    const redact = createConvertCustomerRedactHandler({
+      pool: db.pool,
+      resolveTenantId: async () => tenantId,
+    });
+    await redact({
+      kind: "customer_redact",
+      tenant: { kind: "shop", host: "shopify", deployment: "shopify", shopId: "4002" },
+      webhookId: "w-2",
+      receivedAt: new Date(),
+      customerId: "9001",
+      ordersToRedact: ["gid://shopify/Order/1"],
+    } as unknown as Parameters<typeof redact>[0]);
+    expect((await matrix(tenantId)).counter[0]).toMatchObject({
+      copurchase_rebuild_required: true,
+    });
+    await withTenantTransaction(db.pool, tenantId, (client) =>
+      rebuildCopurchaseMatrix(client, tenantId),
+    );
+    const rebuilt = await matrix(tenantId);
+    expect(rebuilt.counter).toEqual([
+      { order_count: 1, next_copurchase_refresh_at_order: 2, copurchase_rebuild_required: false },
+    ]);
+    expect(rebuilt.products).toEqual([
+      { product_id: P("X"), order_count: 1 },
+      { product_id: P("Y2"), order_count: 1 },
+    ]);
   });
 });

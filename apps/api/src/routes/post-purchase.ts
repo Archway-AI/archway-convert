@@ -281,10 +281,29 @@ export function shopifySessionContext(
  * exists. Taken first in the tenant transaction and released at commit.
  */
 async function lockPurchase(client: pg.PoolClient, tenantId: string, referenceId: string) {
-  await client.query("select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2, 0))", [
-    tenantId,
-    referenceId,
-  ]);
+  // The key convert.lock_post_purchase_references takes, so orders/create links under the same lock.
+  await client.query(
+    "select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2, 0))",
+    [tenantId, referenceId],
+  );
+}
+
+/**
+ * The order whose orders/create receipt names this purchase by checkout token or order token, when it arrived first.
+ * Read under `lockPurchase`, so a receipt committing concurrently either is seen here or links the row itself.
+ */
+async function receiptOrderId(
+  client: pg.PoolClient,
+  tenantId: string,
+  referenceId: string,
+): Promise<string | null> {
+  const res = await client.query<{ order_id: string }>(
+    `select order_id from convert.order_receipts
+     where tenant_id = $1 and (checkout_token = $2 or order_token = $2)
+     order by received_at, order_id limit 1`,
+    [tenantId, referenceId],
+  );
+  return res.rows[0]?.order_id ?? null;
 }
 
 interface FunnelState {
@@ -355,7 +374,14 @@ async function advanceFunnelState(
            values ($1, $2, $3, $4, ${AT_MS("$5")}, $6)
            on conflict (tenant_id, reference_id) do nothing
            returning ${STATE_COLUMNS}`,
-          [tenantId, referenceId, funnel.key, entry, entryStartedAt, orderId],
+          [
+            tenantId,
+            referenceId,
+            funnel.key,
+            entry,
+            entryStartedAt,
+            orderId ?? (await receiptOrderId(client, tenantId, referenceId)),
+          ],
         );
         if (inserted.rows[0] !== undefined) return toState(inserted.rows[0]);
         row = await select();
@@ -635,19 +661,15 @@ export function postPurchaseRoutes(deps: ApiDeps) {
       )
         return "already_signed" as const;
       if (ledger.rows.length >= POST_PURCHASE_MAX_DEPTH) return "max_depth_reached" as const;
+      const linkedOrderId =
+        orderId ?? state?.order_id ?? (await receiptOrderId(client, tenantId, referenceId));
       const inserted = await client.query(
         `insert into convert.post_purchase_changeset_ledger
            (tenant_id, reference_id, funnel_key, step_key, order_id)
          values ($1, $2, $3, $4, $5)
          on conflict do nothing
          returning 1`,
-        [
-          tenantId,
-          referenceId,
-          scope.funnel.key,
-          offer.stepKey,
-          orderId ?? state?.order_id ?? null,
-        ],
+        [tenantId, referenceId, scope.funnel.key, offer.stepKey, linkedOrderId],
       );
       if (inserted.rowCount !== 1) return "already_signed" as const;
       if (state !== undefined) {
@@ -656,7 +678,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
            set accepted_variant_ids = accepted_variant_ids || jsonb_build_array($3::text),
                signed_steps = signed_steps + 1, order_id = coalesce(order_id, $4), updated_at = now()
            where tenant_id = $1 and reference_id = $2`,
-          [tenantId, referenceId, offer.variantId, orderId],
+          [tenantId, referenceId, offer.variantId, linkedOrderId],
         );
       }
       return "claimed" as const;

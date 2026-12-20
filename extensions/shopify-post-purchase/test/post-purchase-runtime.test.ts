@@ -480,6 +480,21 @@ describe("mapShopifyPostPurchaseInput", () => {
     },
   );
 
+  it("forwards an order id the purchase carries, and sends none for only a referenceId", () => {
+    const orderOf = (overrides: Record<string, unknown>) =>
+      mapShopifyPostPurchaseInput(shopifyInput(overrides), { tenantId })?.orderId;
+    expect(orderOf({})).toBeUndefined();
+    expect(orderOf({ orderId: "987654" })).toBe("987654");
+    expect(orderOf({ orderId: 987654 })).toBe("987654");
+    expect(orderOf({ order_id: "gid://shopify/Order/987654" })).toBe("gid://shopify/Order/987654");
+    expect(orderOf({ order_id: 987654 })).toBe("987654");
+    for (const bad of [0, -1, 1.5, 2 ** 60, "0", "1e3", "12\u0000", "\u202e12", "abc", null]) {
+      expect(orderOf({ orderId: bad })).toBeUndefined();
+    }
+    const mapped = mapShopifyPostPurchaseInput(shopifyInput({ orderId: 987654 }), { tenantId });
+    expect(mapped?.initialPurchase).toEqual({ referenceId: "ref-1" });
+  });
+
   it("normalizes numeric, numeric-string and complete GID ids to Admin GIDs", () => {
     const mapped = mapShopifyPostPurchaseInput(
       shopifyInput({

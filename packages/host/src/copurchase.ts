@@ -458,6 +458,39 @@ export async function rebuildCopurchaseMatrix(client: DbClient, tenantId: string
   );
   if (!active.rowCount) return 0;
   await lockTenantCopurchase(client, tenantId);
+  return (await rebuildCopurchaseFromReceipts(client, tenantId)).edges;
+}
+
+/**
+ * True when `customers/redact` erased receipts and dropped the counts and edges built from them, so the matrix must
+ * be rebuilt from the surviving receipts. The caller holds the tenant co-purchase lock.
+ */
+export async function copurchaseRebuildRequired(
+  client: DbClient,
+  tenantId: string,
+): Promise<boolean> {
+  const res = await client.query<{ required: boolean }>(
+    "select copurchase_rebuild_required as required from convert.tenant_order_counters where tenant_id = $1",
+    [tenantId],
+  );
+  return res.rows[0]?.required === true;
+}
+
+/** Each order's edge count, as `applyOrdersToCopurchaseBatch` would report it. */
+export function copurchaseEdgeCounts(
+  orderItemsList: readonly (readonly ProductVariantRef[])[],
+): number[] {
+  return orderItemsList.map((items) => expandOrder(items).pairs.length);
+}
+
+/**
+ * Replaces the tenant's counts, edges and order counter with what its surviving receipts give, recomputes every
+ * metric, and clears `copurchase_rebuild_required`. The caller holds the tenant co-purchase lock.
+ */
+export async function rebuildCopurchaseFromReceipts(
+  client: DbClient,
+  tenantId: string,
+): Promise<{ readonly edges: number; readonly orderCount: number }> {
   await client.query("delete from convert.copurchase_edges where tenant_id = $1", [tenantId]);
   await client.query("delete from convert.copurchase_product_counts where tenant_id = $1", [
     tenantId,
@@ -515,14 +548,15 @@ export async function rebuildCopurchaseMatrix(client: DbClient, tenantId: string
   const orderCount = Number(total.rows[0]?.n ?? 0);
   await client.query(
     `insert into convert.tenant_order_counters as c
-       (tenant_id, order_count, next_copurchase_refresh_at_order)
-     values ($1, $2::bigint, $3::bigint)
+       (tenant_id, order_count, next_copurchase_refresh_at_order, copurchase_rebuild_required)
+     values ($1, $2::bigint, $3::bigint, false)
      on conflict (tenant_id) do update set
        order_count = excluded.order_count,
        next_copurchase_refresh_at_order = excluded.next_copurchase_refresh_at_order,
+       copurchase_rebuild_required = false,
        updated_at = now()`,
     [tenantId, orderCount, Math.max(1, computeNextCopurchaseRefreshAtOrder(orderCount))],
   );
   await refreshCopurchaseMetrics(client, tenantId, orderCount);
-  return res.rowCount ?? 0;
+  return { edges: res.rowCount ?? 0, orderCount };
 }
