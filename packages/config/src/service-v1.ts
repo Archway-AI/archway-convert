@@ -103,15 +103,28 @@ function desiredTransformCurrency(desired: ConvertProfile): string | undefined {
   return undefined;
 }
 
+/** The one currency every current and desired progress bar shares, or undefined when there is none or several. */
+function soleProgressBarCurrency(
+  current: ConvertProfile,
+  desired: ConvertProfile,
+): string | undefined {
+  const currencies = new Set(
+    [...current.blocks, ...desired.blocks].flatMap((block) =>
+      block.blockType === "smart_cart_progress_bar" ? [block.currencyCode] : [],
+    ),
+  );
+  return currencies.size === 1 ? [...currencies][0] : undefined;
+}
+
 /**
  * Brings a block stored before H-1 up to the current schema so the snapshot validates: a monetary bundle block with
- * no currency takes the desired block's (else the desired Cart Transform's) currency, and a post-purchase step drops
- * the bundles and currency no Cart Transform ever ran on.
+ * no currency takes the desired block's (else the fallback) currency, and a post-purchase step drops the bundles and
+ * currency no Cart Transform ever ran on.
  */
 function upgradeLegacyBlock(
   block: ProfileBlock,
   desired: ConvertProfile,
-  transformCurrency: string | undefined,
+  fallbackCurrency: string | undefined,
 ): ProfileBlock {
   if (block.blockType === "post_purchase_funnel") {
     if (!block.steps.some((step) => "cartTransformBundles" in step || "currencyCode" in step)) {
@@ -138,31 +151,43 @@ function upgradeLegacyBlock(
   }
   const match = desired.blocks.find((candidate) => candidate.key === block.key);
   const currencyCode =
-    (match && "currencyCode" in match ? match.currencyCode : undefined) ?? transformCurrency;
+    (match && "currencyCode" in match ? match.currencyCode : undefined) ?? fallbackCurrency;
   return currencyCode === undefined ? block : { ...block, currencyCode };
 }
 
 /**
  * The pre-image, plus any host identity this apply binds for the first time (`shopId`, `clientId`, `shopDomain` and
  * the secret refs). Once bound they can never be cleared, so a snapshot without them could never be re-applied.
- * Legacy blocks are upgraded so the snapshot passes validation and can be re-applied.
+ * Legacy blocks are upgraded so the snapshot passes validation and can be re-applied; when they cannot be, the apply
+ * fails closed with a `ConfigValidationError` rather than persist or return a snapshot that could never be applied.
  */
 function rollbackSnapshotOf(state: CurrentState, desired: ConvertProfile): ConvertConfigDocumentV1 {
   const current = state.profile.host;
   const firstBound = (
     ["shopId", "clientId", "shopDomain", "secretSlotRef", "webhookSecretSlotRef"] as const
   ).filter((field) => current[field] === undefined && desired.host[field] !== undefined);
-  const transformCurrency = desiredTransformCurrency(desired);
-  return toConvertConfigV1({
+  const fallbackCurrency =
+    desiredTransformCurrency(desired) ?? soleProgressBarCurrency(state.profile, desired);
+  const snapshot = toConvertConfigV1({
     ...state.profile,
     host: {
       ...current,
       ...Object.fromEntries(firstBound.map((field) => [field, desired.host[field]])),
     },
     blocks: state.profile.blocks.map((block) =>
-      upgradeLegacyBlock(block, desired, transformCurrency),
+      upgradeLegacyBlock(block, desired, fallbackCurrency),
     ),
   });
+  const check = validateConvertConfigV1(snapshot);
+  if (!check.valid) {
+    throw new ConfigValidationError([
+      "the current config cannot produce a valid rollback snapshot, so this apply would not be reversible: " +
+        "give every legacy bundle block with fixed or capped bundle prices a currencyCode (or migrate its " +
+        "non-conforming fields) in a separate apply first, then retry",
+      ...check.errors.map((error) => `rollback snapshot ${error}`),
+    ]);
+  }
+  return snapshot;
 }
 
 /** Maps the legacy service errors onto typed `ConfigV1Error`s; anything else propagates unchanged. */
@@ -344,12 +369,13 @@ export async function applyConfigV1(
         }
 
         const desiredProfile = fromConvertConfigV1(plan.effective_desired);
+        // Before any write or host reconciliation: an apply that cannot be rolled back must not happen.
+        const rollbackSnapshot = rollbackSnapshotOf(state, desiredProfile);
         const result = await persistProfileInTx(client, state, desiredProfile, {
           actor,
           dryRun,
           beforeCommit: options.beforeCommit,
         });
-        const rollbackSnapshot = rollbackSnapshotOf(state, desiredProfile);
         const receipt: ConfigApplyReceiptV1 = {
           schema: CONVERT_CONFIG_SCHEMA_ID,
           schema_version: CONVERT_CONFIG_SCHEMA_VERSION,

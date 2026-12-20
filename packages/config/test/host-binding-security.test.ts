@@ -360,6 +360,133 @@ describe("C-2: bound host identity is immutable through Config-as-Code (PG18)", 
     });
   });
 
+  /** A bound tenant whose only monetary bundle block was stored before H-1, without a currency. */
+  async function legacyBundleTenant(keepProgressBar: boolean) {
+    const { tenantId, profile } = await boundTenant();
+    const base = {
+      ...profile,
+      blocks: profile.blocks.filter(
+        (block) => keepProgressBar || block.blockType !== "smart_cart_progress_bar",
+      ),
+    } as ConvertProfile;
+    const withBundle = {
+      ...base,
+      blocks: [
+        ...base.blocks,
+        {
+          key: "blk_bundle",
+          surface: "cart",
+          slot: "cart_items",
+          displayOrder: 5,
+          enabled: true,
+          blockType: "smart_cart_addon",
+          heading: "Make it a set",
+          variantId: "gid://shopify/ProductVariant/9",
+          defaultEnabled: false,
+          customAttributes: [],
+          currencyCode: "USD",
+          cartTransformBundles: [
+            {
+              type: "lines_merge",
+              parentVariantId: "gid://shopify/ProductVariant/100",
+              title: "Set",
+              components: [{ variantId: "gid://shopify/ProductVariant/1", quantity: 2 }],
+              fixedBundlePriceCents: 1500,
+            },
+          ],
+        },
+      ],
+    } as ConvertProfile;
+    await applyProfile(db.pool, tenantId, withBundle, { actor, force: true });
+    await db.pool.query(
+      `update convert.blocks set config_json = config_json - 'currencyCode'
+       where tenant_id = $1 and key = 'blk_bundle'`,
+      [tenantId],
+    );
+    return { tenantId, desired: toConvertConfigV1(base) };
+  }
+
+  const receiptCount = async (tenantId: string) =>
+    Number(
+      (
+        await db.pool.query<{ n: string }>(
+          "select count(*) as n from convert.config_apply_receipts where tenant_id = $1",
+          [tenantId],
+        )
+      ).rows[0]!.n,
+    );
+
+  it("refuses to prune the last legacy monetary bundle when no currency can make the rollback snapshot valid", async () => {
+    const { tenantId, desired } = await legacyBundleTenant(false);
+    const before = await exportConfigV1(db.pool, tenantId);
+    const plan = await diffConfigV1(db.pool, tenantId, desired, { prune: true });
+    expect(plan.base_revision).toBe(before.revision);
+
+    for (const dryRun of [true, false]) {
+      await expect(
+        applyConfigV1(db.pool, tenantId, desired, {
+          actor,
+          dryRun,
+          prune: true,
+          expectedRevision: plan.base_revision,
+          planHash: plan.plan_hash,
+          idempotencyKey: `prune-legacy-${dryRun}`,
+          beforeCommit: () => {
+            throw new Error("beforeCommit must not run for an unusable rollback snapshot");
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "VALIDATION_FAILED",
+        details: {
+          errors: expect.arrayContaining([expect.stringContaining("rollback snapshot")]),
+        },
+      });
+    }
+
+    const after = await exportConfigV1(db.pool, tenantId);
+    expect(after.revision).toBe(before.revision);
+    expect(after.version).toBe(before.version);
+    expect(after.config.resources.blocks.find((b) => b.key === "blk_bundle")).toBeDefined();
+    expect(await receiptCount(tenantId)).toBe(0);
+  });
+
+  it("prunes the last legacy monetary bundle with a rollback snapshot stamped from the one progress bar currency", async () => {
+    const { tenantId, desired } = await legacyBundleTenant(true);
+    const plan = await diffConfigV1(db.pool, tenantId, desired, { prune: true });
+    const receipt = await applyConfigV1(db.pool, tenantId, desired, {
+      actor,
+      dryRun: false,
+      prune: true,
+      expectedRevision: plan.base_revision,
+      planHash: plan.plan_hash,
+      idempotencyKey: "prune-legacy-with-bar",
+    });
+    expect(receipt.applied).toBe(true);
+    expect(await receiptCount(tenantId)).toBe(1);
+
+    const snapshot = receipt.rollback_snapshot;
+    const validation = validateConvertConfigV1(snapshot);
+    expect(validation.valid, JSON.stringify(validation.valid ? [] : validation.errors)).toBe(true);
+    expect(snapshot.resources.blocks.find((b) => b.key === "blk_bundle")).toMatchObject({
+      currencyCode: "USD",
+    });
+
+    const rollbackPlan = await diffConfigV1(db.pool, tenantId, snapshot, { prune: true });
+    const rolledBack = await applyConfigV1(db.pool, tenantId, snapshot, {
+      actor,
+      dryRun: false,
+      prune: true,
+      expectedRevision: rollbackPlan.base_revision,
+      planHash: rollbackPlan.plan_hash,
+    });
+    expect(rolledBack.applied).toBe(true);
+    const restored = await exportConfigV1(db.pool, tenantId);
+    expect(restored.config.resources.blocks.find((b) => b.key === "blk_bundle")).toMatchObject({
+      heading: "Make it a set",
+      currencyCode: "USD",
+    });
+  });
+
   it("refuses a second active Shopify tenant claiming a bound shop domain with a validation error", async () => {
     const victim = await boundTenant();
     const domain = victim.profile.host.shopDomain!;
