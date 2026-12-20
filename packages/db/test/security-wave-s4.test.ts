@@ -575,19 +575,43 @@ describe("security wave S4 (migration 0015)", () => {
           )
         ).rows.map((r) => r.order_id);
 
+      // Rows stored under whitespace references exist, so a refused link is proven by the filter, not a missing row.
+      const blankRefs = ["   ", "\t", "\n", " \t\r\n "];
+      for (const blankRef of blankRefs) {
+        await ledger(a, blankRef, "s1", null);
+        await funnelState(a, blankRef, null);
+      }
+
       // Blank references link nothing; blank order ids for a real reference do not claim it before the valid one.
       expect(
         await link(
           a,
-          ["", "   ", ref, ref, ref],
-          ["gid://shopify/Order/5", "gid://shopify/Order/6", "", "   ", " gid://shopify/Order/77 "],
+          ["", ...blankRefs, ref, ref, ref, ref, ref, ref],
+          [
+            "gid://shopify/Order/4",
+            "gid://shopify/Order/5",
+            "gid://shopify/Order/6",
+            "gid://shopify/Order/7",
+            "gid://shopify/Order/8",
+            "",
+            "   ",
+            "\t",
+            "\n",
+            " \t\r\n ",
+            "\t gid://shopify/Order/77 \n",
+          ],
         ),
       ).toBe(2);
       expect(await orderIds(ref)).toEqual(["gid://shopify/Order/77", "gid://shopify/Order/77"]);
+      for (const blankRef of blankRefs) {
+        expect(await orderIds(blankRef)).toEqual([null, null]);
+      }
 
       const blank = randomUUID();
-      await expect(ledger(a, blank, "s1", "   ")).rejects.toMatchObject({ code: "23514" });
-      await expect(funnelState(a, blank, "")).rejects.toMatchObject({ code: "23514" });
+      for (const blankOrderId of ["", "   ", "\t", "\n", " \t\r\n "]) {
+        await expect(ledger(a, blank, "s1", blankOrderId)).rejects.toMatchObject({ code: "23514" });
+        await expect(funnelState(a, blank, blankOrderId)).rejects.toMatchObject({ code: "23514" });
+      }
     });
 
     it("erases post-purchase rows an erased receipt names by checkout token or order token", async () => {
