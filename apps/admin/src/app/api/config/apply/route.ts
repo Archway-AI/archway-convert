@@ -1,4 +1,4 @@
-import { authorizeAdminRequest } from "../../../../auth";
+import { authorizeAdminRequest, gatewayTenantMismatch } from "../../../../auth";
 import { canonicalizeProfile, parseConvertProfile } from "@archwayai/convert-config";
 import {
   ADMIN_RESPONSE_HEADERS,
@@ -39,6 +39,12 @@ const deniedMessages = {
   403: "You do not have permission to modify this tenant.",
   503: "Apply is unavailable.",
 } as const;
+/** Denials the editor turns into a specific next step. */
+const passthrough = new Set([
+  "store_selection_required",
+  "dual_credentials_rejected",
+  "tenant_mismatch",
+]);
 const unavailable = () => fail(502, "Configuration API is unavailable.");
 const allowed = new Set(["profile", "expectedVersion", "expectedDigest", "dryRun"]);
 
@@ -91,15 +97,15 @@ function parseResult(data: unknown) {
 export async function POST(request: Request) {
   const oidc = await authorizeAdminRequest(request);
   if (oidc.kind === "denied") {
-    if (oidc.error === "store_selection_required" || oidc.error === "dual_credentials_rejected") {
-      return fail(oidc.status, oidc.error);
-    }
+    if (passthrough.has(oidc.error)) return fail(oidc.status, oidc.error);
     return fail(oidc.status, deniedMessages[oidc.status]);
   }
   const granted = oidc.kind === "granted" ? oidc.principal : null;
+  const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
+  if (!granted && authorization && gatewayTenantMismatch(request))
+    return fail(403, "tenant_mismatch");
   const api = configApi(granted?.tenantId);
   if (!api) return fail(503, "Apply is unavailable.");
-  const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (!authorization) return fail(401, "Sign in to apply changes.");
   if (!granted && crossOrigin(request)) return fail(403, "Cross-origin request rejected.");
   const body = await readJsonRequest(request, undefined, NO_STORE);

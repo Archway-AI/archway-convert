@@ -322,6 +322,30 @@ it("pins the tenant and disallows browser overrides, oversized and cross-origin 
   );
 });
 
+it("refuses configuration calls pinned to another tenant in gateway mode", async () => {
+  const other = "7d1a3b1e-4c53-4b0a-9d0e-0b1f7a0c9a11";
+  vi.stubEnv("CONVERT_CONFIG_APPLY_URL", base + "/v1/config/apply");
+  const { GET: baseline } = await import("../src/app/api/config/baseline/route");
+  const { POST: plan } = await import("../src/app/api/config/plan/route");
+  const { POST: apply } = await import("../src/app/api/config/apply/route");
+  const url = (name: string) => `https://admin.example.org/api/config/${name}?tenantId=${other}`;
+  const post = (name: string) =>
+    new Request(url(name), {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: "{}",
+    });
+  for (const response of [
+    await baseline(new Request(url("baseline"), { headers: authed() })),
+    await plan(post("plan")),
+    await apply(post("apply")),
+  ]) {
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "tenant_mismatch" });
+  }
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
 it("passes the verified shop domain through surveys/summary and rejects a malformed one", async () => {
   const withStore = { ...surveys, shopDomain: "live-merchant.myshopify.com" };
   fetchMock.mockResolvedValueOnce(Response.json(withStore));
@@ -451,7 +475,7 @@ it("describes what shoppers see for thresholds, targeting and lead capture", asy
   fetchMock.mockResolvedValueOnce(
     Response.json({ tenantId, version: 3, digest: computeProfileDigest(profile), profile }),
   );
-  const html = render(await Promos());
+  const html = render(await Promos({}));
   expect(html).toContain("<h2>Free shipping in Japan</h2>");
   expect(html).toContain("<h2>Join the list</h2>");
   const text = html.replace(/<[^>]+>/g, "");
@@ -466,8 +490,11 @@ it("describes what shoppers see for thresholds, targeting and lead capture", asy
   ])
     expect(text).toContain(value);
   expect(text.match(/Targeting · /g)).toHaveLength(2);
-  expect(html.match(/href="\/config"/g)).toHaveLength(3);
-  expect(html).not.toMatch(/<button|<form/);
+  for (const key of ["yen-shipping", "default-currency", "join-list"]) {
+    expect(html).toContain(`href="/promos?edit=${key}"`);
+    expect(html).toContain(`aria-label="Duplicate ${key}"`);
+  }
+  expect(html).not.toMatch(/<form|Unsaved draft/);
 });
 
 it("explains empty block surfaces and landing pages without a fake creator", async () => {
@@ -670,7 +697,7 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
   expect(landingHtml).toContain("Version 4");
   expect(landingHtml).not.toMatch(/Sample data|studio\/tableware|The studio collection/);
 
-  const promosHtml = render(await Promos());
+  const promosHtml = render(await Promos({}));
   expect(promosHtml).toContain("Version 4");
   expect(promosHtml).toContain("No promos configured");
   expect(promosHtml).not.toMatch(/Sample data|studio-weekend-shipping/);
@@ -744,7 +771,7 @@ it("keeps sample fallback when no live API or config export URL is configured", 
   vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
   vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
   expect(sample.blocks.length).toBeGreaterThan(0);
-  for (const Page of [Blocks, Rulesets, Landing, Promos]) {
+  for (const Page of [Blocks, Rulesets, Landing, () => Promos({})]) {
     expect(render(await Page())).toContain("Sample data");
   }
 });
@@ -782,7 +809,7 @@ it("keeps placement, countdown and experiment states separate on a live export",
   fetchMock.mockResolvedValueOnce(
     Response.json({ tenantId, version: 8, digest: computeProfileDigest(profile), profile }),
   );
-  const html = render(await Promos());
+  const html = render(await Promos({}));
   expect(html).toContain("Version 8");
   expect(html).not.toMatch(/Sample data|slot:synthetic|Send collection updates|gateway-user/);
   const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
@@ -800,7 +827,7 @@ it("keeps placement, countdown and experiment states separate on a live export",
 it("never substitutes preview promos for an unavailable live workspace", async () => {
   headerMock.mockResolvedValueOnce(new Headers());
   fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
-  for (const page of [await Promos(), await Promos()]) {
+  for (const page of [await Promos({}), await Promos({})]) {
     const html = render(page);
     expect(html).toContain('role="alert"');
     expect(html).not.toMatch(/Sample data|studio-weekend-shipping|No promos configured/);
@@ -828,7 +855,7 @@ it("shows each cart value trigger bound in cents, including zero", async () => {
   fetchMock.mockResolvedValueOnce(
     Response.json({ tenantId, version: 9, digest: computeProfileDigest(profile), profile }),
   );
-  const html = render(await Promos());
+  const html = render(await Promos({}));
   expect(html).toContain(
     "Cart value at least 0 cents, Cart value at most 0 cents, Cart value at least 1 cent and at most 750 cents",
   );
@@ -845,7 +872,14 @@ describe("multi-store Console OIDC", () => {
     keys: [{ ...publicKey.export({ format: "jwk" }), kid: "console-1", alg: "RS256", use: "sig" }],
   };
   const upstream = vi.fn<(url: string) => Response>();
-  const pages = { Dashboard, Surveys, Blocks, Promos, Rulesets, Landing };
+  const pages = {
+    Dashboard,
+    Surveys,
+    Blocks,
+    Promos: () => Promos({}),
+    Rulesets,
+    Landing,
+  };
 
   async function signIn(store: Record<string, string> = {}) {
     const issued = Math.floor(Date.now() / 1000);

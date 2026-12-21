@@ -13,6 +13,7 @@
     "audit:ui": "node audit.mjs"
   },
   "dependencies": {
+    "@archway/convert-sdk": "workspace:^",
     "@archwayai/convert-config": "workspace:^",
     "@archwayai/convert-rules-engine": "workspace:^",
     "@archwayai/ui": "0.11.5",

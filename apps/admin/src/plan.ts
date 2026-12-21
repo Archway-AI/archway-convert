@@ -4,7 +4,12 @@ import {
   planProfileDiff,
   type ConvertProfile,
 } from "@archwayai/convert-config";
-import { authorizeAdminAuthorization, authorizeAdminRequest, consoleOidcMode } from "./auth";
+import {
+  authorizeAdminAuthorization,
+  authorizeAdminRequest,
+  consoleOidcMode,
+  gatewayTenantMismatch,
+} from "./auth";
 import { sample } from "./sample";
 import {
   DIGEST,
@@ -69,7 +74,12 @@ type BaselineContent = {
 };
 
 export type ConfigBaseline =
-  | (BaselineContent & { readonly source: "live"; readonly applyEnabled: boolean })
+  | (BaselineContent & {
+      readonly source: "live";
+      readonly applyEnabled: boolean;
+      /** The verified tenant, so browser drafts never cross stores. */
+      readonly tenantId?: string;
+    })
   | (BaselineContent & {
       readonly source: "sample";
       readonly applyEnabled: false;
@@ -110,7 +120,8 @@ const unavailable = (status: 401 | 403 | 502 | 503, error: string): ConfigBaseli
 /**
  * The tenant's current profile from GET /v1/config/export, or the sample in preview.
  * With Console OIDC enabled the bound tenant comes only from the verified token and the sample
- * is never returned; pass `request` to apply cross-origin and `?tenantId=` narrowing checks.
+ * is never returned; pass `request` to apply cross-origin and `?tenantId=` narrowing checks. The
+ * gateway narrows against the configured tenant instead.
  */
 export async function loadConfigBaseline(
   authorization: string | null,
@@ -131,6 +142,8 @@ export async function loadConfigBaseline(
     : authorizeAdminAuthorization(authorization));
   if (oidc.kind === "denied") return unavailable(oidc.status, oidc.error);
   const granted = oidc.kind === "granted" ? oidc.principal : null;
+  if (!granted && request && gatewayTenantMismatch(request))
+    return unavailable(403, "tenant_mismatch");
   const api = configExportApi(granted?.tenantId);
   if (!api) return granted ? unavailable(503, "api_unconfigured") : preview();
   const token = granted
@@ -160,7 +173,7 @@ export async function loadConfigBaseline(
       throw new Error();
     }
     const { tenantId, version, digest, profile } = parsedBody.value as Record<string, unknown>;
-    if (typeof tenantId === "string" && tenantId.toLowerCase() !== api.tenantId) {
+    if (typeof tenantId !== "string" || tenantId.toLowerCase() !== api.tenantId) {
       throw new Error();
     }
     const parsed = parseConvertProfile(profile);
@@ -178,6 +191,7 @@ export async function loadConfigBaseline(
         digest,
         profile: parsed.value,
         applyEnabled: api.applyEnabled,
+        tenantId: api.tenantId,
       };
     }
   } catch {

@@ -1,7 +1,8 @@
 # Convert rules engine
 
 Browser clients can import the TypeScript evaluator from
-`@archwayai/convert-rules-engine/evaluator`. Use the package root on Node 24.
+`@archwayai/convert-rules-engine/evaluator` and the experiment variant check from
+`@archwayai/convert-rules-engine/experiment-variants`. Use the package root on Node 24.
 
 ```ts
 import { evaluateRulesetWasm, loadConvertKernelWasm } from "@archwayai/convert-rules-engine";

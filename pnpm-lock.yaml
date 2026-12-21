@@ -26,6 +26,9 @@ importers:
 
   apps/admin:
     dependencies:
+      '@archway/convert-sdk':
+        specifier: workspace:^
+        version: link:../../packages/sdk
       '@archwayai/convert-config':
         specifier: workspace:^
         version: link:../../packages/config
