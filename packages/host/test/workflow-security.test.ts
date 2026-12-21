@@ -823,6 +823,172 @@ describe("post-purchase retention workflow", () => {
     expect(await steps(t)).toEqual(["raced:step_1", "raced:step_2"]);
   });
 
+  /**
+   * A runner whose purge transaction calls `beforeLock(reference)` just before it tries each purchase's lock, after
+   * the scan read the purchase as expired.
+   */
+  function racingRunner(
+    beforeLock: (referenceId: string) => Promise<void>,
+  ): PostgresWorkflowRunner {
+    const racingPool = new Proxy(db.pool, {
+      get(target, prop) {
+        if (prop === "connect") {
+          return async () => {
+            const client = await target.connect();
+            const query = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+            return new Proxy(client, {
+              get(inner, key) {
+                if (key === "query") {
+                  return async (...args: unknown[]) => {
+                    if (String(args[0]).includes("pg_try_advisory_xact_lock")) {
+                      await beforeLock(String((args[1] as unknown[])[1]));
+                    }
+                    return query(...args);
+                  };
+                }
+                const value: unknown = Reflect.get(inner, key);
+                return typeof value === "function" ? value.bind(inner) : value;
+              },
+            });
+          };
+        }
+        const value: unknown = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const racing = new PostgresWorkflowRunner({ sql: db.pool });
+    registerConvertWorkflows(racing, {
+      pool: racingPool,
+      surveyExportSink: async () => ({ exportRef: "unused" }),
+    });
+    return racing;
+  }
+
+  /** Commits a refresh of `refreshed` the first time the purge reaches it, as the API would after the scan. */
+  async function purgeRacing(
+    t: string,
+    refreshed: string,
+    input: { runKey: string; batchLimit: number; dryRun: boolean },
+  ) {
+    let fired = false;
+    const racing = racingRunner(async (referenceId) => {
+      if (fired || referenceId !== refreshed) return;
+      fired = true;
+      await db.pool.query(
+        `update convert.post_purchase_funnel_state set updated_at = now()
+          where tenant_id = $1 and reference_id = $2`,
+        [t, refreshed],
+      );
+    });
+    const { runId } = await startPurgeExpiredPostPurchaseState(racing, { tenantId: t, ...input });
+    await racing.runUntilIdle("test-worker");
+    expect(fired).toBe(true);
+    return racing.getRun(runId);
+  }
+
+  for (const dryRun of [true, false]) {
+    it(`with batchLimit 1 takes A and reports hasMore = false when B is refreshed after the scan (dryRun ${dryRun})`, async () => {
+      const t = await tenant();
+      await seed(t, "a", "40 days", "40 days");
+      await seed(t, "b", "35 days", "35 days");
+      expect(
+        await purgeRacing(t, "b", { runKey: `refresh-1-${dryRun}`, batchLimit: 1, dryRun }),
+      ).toMatchObject({
+        status: "completed",
+        output: { dryRun, deletedFunnelRows: 1, deletedLedgerRows: 1, hasMore: false },
+      });
+      expect(await refs(t)).toEqual(
+        dryRun ? { funnel: ["a", "b"], ledger: ["a", "b"] } : { funnel: ["b"], ledger: ["b"] },
+      );
+    });
+
+    it(`with batchLimit 2 takes A and C together when B, which would overflow, is refreshed after the scan (dryRun ${dryRun})`, async () => {
+      const t = await tenant();
+      await seed(t, "a", "40 days", "40 days");
+      // B's two ledger steps would end a batch of 2 after A, had the scanned counts decided the boundary.
+      await seed(t, "b", "35 days", "35 days");
+      await seedStep(t, "b", "step_2", "35 days");
+      await seed(t, "c", "32 days", "32 days");
+      expect(
+        await purgeRacing(t, "b", { runKey: `refresh-2-${dryRun}`, batchLimit: 2, dryRun }),
+      ).toMatchObject({
+        status: "completed",
+        output: { dryRun, deletedFunnelRows: 2, deletedLedgerRows: 2, hasMore: false },
+      });
+      expect(await steps(t)).toEqual(
+        dryRun ? ["a:step_1", "b:step_1", "b:step_2", "c:step_1"] : ["b:step_1", "b:step_2"],
+      );
+    });
+  }
+
+  it("skips a purchase customers/redact holds by its order id alone, with no receipt, dry run or not", async () => {
+    const t = await tenant();
+    await seed(t, "by-order", "31 days", "31 days", "7001");
+    await seed(t, "7001", "31 days", "31 days");
+    await seed(t, "free", "31 days", "31 days");
+    const redacting = await holdTenant(t, async (client) => {
+      await client.query("select convert.redact_customer_orders($1, array['7001'])", [t]);
+    });
+    try {
+      const started = Date.now();
+      for (const dryRun of [true, false]) {
+        expect(await purge({ tenantId: t, runKey: `order-only-${dryRun}`, dryRun })).toMatchObject({
+          status: "completed",
+          output: { dryRun, deletedFunnelRows: 1, deletedLedgerRows: 1, hasMore: true },
+        });
+      }
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(await refs(t)).toEqual({ funnel: ["7001", "by-order"], ledger: ["7001", "by-order"] });
+    } finally {
+      await redacting.release();
+    }
+    expect(await refs(t)).toEqual({ funnel: [], ledger: [] });
+  });
+
+  it("runs alongside overlapping customers/redact calls without a deadlock and erases each purchase once", async () => {
+    const t = await tenant();
+    await db.pool.query(
+      `insert into convert.order_receipts
+         (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token, order_token)
+       values ($1, '7001', '[]', 100, 'USD', now(), 'tok-1', 'otok-1'),
+              ($1, '7002', '[]', 100, 'USD', now(), 'tok-2', null)`,
+      [t],
+    );
+    await seed(t, "tok-1", "40 days", "40 days");
+    await seed(t, "otok-1", null, "40 days");
+    await seed(t, "tok-2", "40 days", "40 days", "7001");
+    await seed(t, "7002", "40 days", "40 days");
+    await seed(t, "by-7003", "40 days", "40 days", "7003");
+    await seed(t, "free", "40 days", "40 days");
+    await seed(t, "live", "1 hour", "1 hour");
+    const first = await holdTenant(t, async (client) => {
+      await client.query("select convert.redact_customer_orders($1, array['7001', '7002'])", [t]);
+    });
+    const second = withTenantTransaction(
+      db.pool,
+      t,
+      (client) =>
+        client.query("select convert.redact_customer_orders($1, array['7002', '7003'])", [t]),
+      { lockTimeoutMs: 10_000 },
+    );
+    try {
+      const started = Date.now();
+      // The second redaction still waits behind the first, so only by-7003 and free are free to purge.
+      expect(await purge({ tenantId: t, runKey: "overlap" })).toMatchObject({
+        status: "completed",
+        output: { deletedFunnelRows: 2, deletedLedgerRows: 2, hasMore: true },
+      });
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      await first.release();
+    }
+    await second;
+    expect(await refs(t)).toEqual({ funnel: ["live"], ledger: ["live"] });
+    expect(await purge({ tenantId: t, runKey: "overlap-after" })).toMatchObject({
+      output: { deletedFunnelRows: 0, deletedLedgerRows: 0, hasMore: false },
+    });
+  });
+
   it("keeps a purchase whole when one of its ledger steps is recent", async () => {
     const t = await tenant();
     await seed(t, "no-funnel", null, "40 days");

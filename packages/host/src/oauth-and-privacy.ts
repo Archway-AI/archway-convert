@@ -268,9 +268,38 @@ async function markUninstalled(client: DbClient, tenantId: string): Promise<void
   );
 }
 
-/** Deletes inside the tenant's own transaction; FORCE RLS keeps every statement to this tenant's rows. */
+/**
+ * Takes the per-purchase lock of every purchase this tenant holds, the lock the post-purchase API, orders/create
+ * linking, customers/redact and the retention purge take, so none of them is mid-way through a purchase this redaction
+ * erases. `convert.lock_post_purchase_references` locks each set in sorted order. The set is read again under those
+ * locks and any purchase started meanwhile is locked too, until no new one appears.
+ */
+async function lockShopPurchases(client: DbClient, tenantId: string): Promise<void> {
+  const locked = new Set<string>();
+  for (;;) {
+    const res = await client.query<{ reference_id: string }>(
+      `select reference_id from convert.post_purchase_changeset_ledger where tenant_id = $1
+       union
+       select reference_id from convert.post_purchase_funnel_state where tenant_id = $1`,
+      [tenantId],
+    );
+    const fresh = res.rows.map((r) => r.reference_id).filter((ref) => !locked.has(ref));
+    if (fresh.length === 0) return;
+    await client.query("select convert.lock_post_purchase_references($1, $2::text[])", [
+      tenantId,
+      fresh,
+    ]);
+    for (const ref of fresh) locked.add(ref);
+  }
+}
+
+/**
+ * Deletes inside the tenant's own transaction; FORCE RLS keeps every statement to this tenant's rows. Post-purchase
+ * rows go under their per-purchase locks, ledger rows before funnel rows.
+ */
 async function purgeShop(client: DbClient, tenantId: string): Promise<readonly string[]> {
   await markUninstalled(client, tenantId);
+  await lockShopPurchases(client, tenantId);
   for (const table of SHOP_REDACT_TABLES) {
     await client.query(`delete from convert.${table} where tenant_id = $1`, [tenantId]);
   }

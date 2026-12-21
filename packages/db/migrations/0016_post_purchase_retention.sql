@@ -2,18 +2,24 @@
 -- never received an order id, and expired rows written after it.
 
 -- The retention purge reads FORCE RLS tables with row_security = off, so its owner must bypass RLS. Accepted
--- migration roles: SUPERUSER (hands the purge to a new NOLOGIN BYPASSRLS convert_retention_owner), a role with SET on
--- a pre-provisioned NOLOGIN NOSUPERUSER BYPASSRLS convert_retention_owner (hands it to that role), or a managed role
--- with BYPASSRLS (keeps it). This check refuses any other role before anything changes, and the ownership step below
--- refuses a pre-provisioned convert_retention_owner that can log in or is a superuser.
+-- migration roles: SUPERUSER (hands the purge to convert_retention_owner, creating that NOLOGIN BYPASSRLS role when it
+-- is absent), a role with SET on a pre-provisioned NOLOGIN NOSUPERUSER BYPASSRLS convert_retention_owner (hands it to
+-- that role), or a managed role with BYPASSRLS (keeps it). These checks run before anything changes. An existing
+-- convert_retention_owner that can log in, is a superuser or lacks BYPASSRLS is refused for every migration role,
+-- a superuser included: 0016 never alters an existing role's attributes.
 DO $$
 BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+              WHERE r.rolname = 'convert_retention_owner'
+                AND NOT (NOT r.rolsuper AND NOT r.rolcanlogin AND r.rolbypassrls)) THEN
+    RAISE EXCEPTION '0016_post_purchase_retention: the existing convert_retention_owner role must be NOLOGIN NOSUPERUSER BYPASSRLS'
+      USING ERRCODE = '42501';
+  END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND (rolsuper OR rolbypassrls)) THEN
     RETURN;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
-              WHERE r.rolname = 'convert_retention_owner' AND r.rolbypassrls
-                AND NOT r.rolsuper AND NOT r.rolcanlogin
+              WHERE r.rolname = 'convert_retention_owner'
                 AND pg_catalog.pg_has_role(current_user, r.oid, 'SET')) THEN
     RETURN;
   END IF;
@@ -38,15 +44,18 @@ CREATE INDEX IF NOT EXISTS idx_convert_pp_ledger_tenant_signed
 -- Candidates go oldest first by (oldest row, tenant_id, reference_id). A batch admits purchases in that order while
 -- its funnel rows and its ledger rows each stay within p_batch_limit. The first purchase it can lock is always
 -- admitted, even with more ledger rows than the limit, so a long funnel never stalls the sweep.
--- Each purchase is taken with the per-purchase lock the post-purchase API, orders/create linking and customers/redact
--- take (convert.lock_post_purchase_references in 0015), with pg_try_advisory_xact_lock: a busy purchase is skipped,
--- never waited on, and the scan moves on. Under that lock the purchase is checked again, so a step the API committed
--- just before the lock keeps it. Ledger rows go first, then funnel rows, the order linking and redaction use.
+-- Each purchase is taken with the per-purchase lock the post-purchase API, orders/create linking, customers/redact and
+-- shop/redact take (convert.lock_post_purchase_references), with pg_try_advisory_xact_lock: a busy purchase is skipped,
+-- never waited on, and the scan moves on. Under that lock the purchase is checked again and its rows counted, so a step
+-- the API committed after the scan keeps it, and only those live counts decide the batch boundary: a purchase that was
+-- refreshed or already deleted neither ends the batch nor counts as left behind. Ledger rows go first, then funnel
+-- rows, the order linking and redaction use.
 -- The database enforces its own bounds whatever the caller asks for. The cutoff must be at least 24 elapsed hours old
 -- (make_interval(hours => 24), not a calendar day, which lasts 23 hours across a spring-forward change), so a live
 -- checkout's ledger row can never be purged to reopen a replay window. One sweep batch runs at a time: a concurrent
 -- call returns skipped = true at once instead of waiting.
--- has_more reports an expired purchase this batch left behind: one past the batch limit, or one skipped while busy.
+-- has_more reports an expired purchase this batch left behind: one checked under its lock that would overflow the
+-- batch, or one skipped while busy.
 CREATE OR REPLACE FUNCTION convert.purge_expired_post_purchase_rows(
   p_cutoff pg_catalog.timestamptz,
   p_batch_limit pg_catalog.int4 DEFAULT 1000
@@ -69,6 +78,7 @@ DECLARE
   v_funnel pg_catalog.int4;
   v_ledger pg_catalog.int4;
   v_has_more pg_catalog.bool := false;
+  v_skipped_busy pg_catalog.bool := false;
   v_deleted_funnel pg_catalog.int4 := 0;
   v_deleted_ledger pg_catalog.int4 := 0;
   c record;
@@ -87,36 +97,31 @@ BEGIN
   END IF;
 
   FOR c IN
-    SELECT e.tenant_id, e.reference_id, f.n AS funnel_rows, l.n AS ledger_rows
+    SELECT e.tenant_id, e.reference_id
       FROM (SELECT x.tenant_id, x.reference_id FROM convert.post_purchase_funnel_state x
              WHERE x.updated_at < p_cutoff
             UNION
             SELECT x.tenant_id, x.reference_id FROM convert.post_purchase_changeset_ledger x
              WHERE x.signed_at < p_cutoff) e
      CROSS JOIN LATERAL (
-       SELECT pg_catalog.count(*)::pg_catalog.int4 AS n, pg_catalog.min(x.updated_at) AS oldest,
+       SELECT pg_catalog.min(x.updated_at) AS oldest,
               coalesce(pg_catalog.bool_or(x.updated_at >= p_cutoff), false) AS recent
          FROM convert.post_purchase_funnel_state x
         WHERE x.tenant_id = e.tenant_id AND x.reference_id = e.reference_id) f
      CROSS JOIN LATERAL (
-       SELECT pg_catalog.count(*)::pg_catalog.int4 AS n, pg_catalog.min(x.signed_at) AS oldest,
+       SELECT pg_catalog.min(x.signed_at) AS oldest,
               coalesce(pg_catalog.bool_or(x.signed_at >= p_cutoff), false) AS recent
          FROM convert.post_purchase_changeset_ledger x
         WHERE x.tenant_id = e.tenant_id AND x.reference_id = e.reference_id) l
      WHERE NOT f.recent AND NOT l.recent
      ORDER BY LEAST(f.oldest, l.oldest), e.tenant_id, e.reference_id
   LOOP
-    IF pg_catalog.cardinality(v_references) > 0
-       AND (v_funnel_rows + c.funnel_rows > p_batch_limit OR v_ledger_rows + c.ledger_rows > p_batch_limit) THEN
-      v_has_more := true;
-      EXIT;
-    END IF;
     IF NOT pg_catalog.pg_try_advisory_xact_lock(
              pg_catalog.hashtextextended(c.tenant_id::pg_catalog.text || ':' || c.reference_id, 0)) THEN
-      v_has_more := true;
+      v_skipped_busy := true;
       CONTINUE;
     END IF;
-    -- A fresh snapshot, taken under the lock: a step committed before the lock was granted keeps the purchase.
+    -- A fresh snapshot, taken under the lock: a step committed after the scan keeps the purchase.
     CONTINUE WHEN EXISTS (SELECT 1 FROM convert.post_purchase_funnel_state x
                            WHERE x.tenant_id = c.tenant_id AND x.reference_id = c.reference_id
                              AND x.updated_at >= p_cutoff)
@@ -128,6 +133,11 @@ BEGIN
     SELECT pg_catalog.count(*)::pg_catalog.int4 INTO v_ledger FROM convert.post_purchase_changeset_ledger x
      WHERE x.tenant_id = c.tenant_id AND x.reference_id = c.reference_id;
     CONTINUE WHEN v_funnel + v_ledger = 0;
+    IF pg_catalog.cardinality(v_references) > 0
+       AND (v_funnel_rows + v_funnel > p_batch_limit OR v_ledger_rows + v_ledger > p_batch_limit) THEN
+      v_has_more := true;
+      EXIT;
+    END IF;
     v_tenants := v_tenants || c.tenant_id;
     v_references := v_references || c.reference_id;
     v_funnel_rows := v_funnel_rows + v_funnel;
@@ -147,7 +157,7 @@ BEGIN
     GET DIAGNOSTICS v_deleted_funnel = ROW_COUNT;
   END IF;
 
-  RETURN QUERY SELECT v_deleted_funnel, v_deleted_ledger, false, v_has_more;
+  RETURN QUERY SELECT v_deleted_funnel, v_deleted_ledger, false, v_has_more OR v_skipped_busy;
 END
 $$;
 
@@ -159,12 +169,140 @@ GRANT USAGE ON SCHEMA convert TO convert_workflow_worker;
 GRANT EXECUTE ON FUNCTION convert.purge_expired_post_purchase_rows(pg_catalog.timestamptz, pg_catalog.int4)
   TO convert_workflow_worker;
 
--- Ownership of the purge, by the migration role the check at the top accepted. A SUPERUSER creates
--- convert_retention_owner, a NOLOGIN BYPASSRLS role that can only read and delete the two post-purchase tables, and
--- hands the purge to it. A role with SET on a pre-provisioned NOLOGIN NOSUPERUSER BYPASSRLS convert_retention_owner
--- hands the purge to that role, and refuses one that can log in or is a superuser. That role briefly holds CREATE on
--- schema convert, because ALTER ... OWNER requires it of a non-superuser's new owner. A managed BYPASSRLS role without
--- SET on convert_retention_owner keeps the purge.
+-- customers/redact (0015's convert.redact_customer_orders, same signature, owner and grants) now takes the per-purchase
+-- lock of every purchase it erases, including one matched only by its order id or by a listed order id used as its
+-- reference, with no receipt. Everything else it does is unchanged.
+CREATE OR REPLACE FUNCTION convert.redact_customer_orders(
+  p_tenant_id pg_catalog.uuid,
+  p_order_ids pg_catalog.text[]
+)
+RETURNS pg_catalog.int4
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, convert, pg_temp AS $$
+DECLARE
+  v_order_ids pg_catalog.text[];
+  v_references pg_catalog.text[];
+  v_tokens pg_catalog.text[];
+  v_locked pg_catalog.text[];
+  v_count pg_catalog.int4;
+  v_receipts pg_catalog.int4;
+  v_total pg_catalog.int4 := 0;
+BEGIN
+  IF p_tenant_id IS NULL OR p_tenant_id IS DISTINCT FROM convert.current_tenant_id() THEN
+    RAISE EXCEPTION 'redact_customer_orders: tenant does not match the current tenant scope'
+      USING ERRCODE = '42501';
+  END IF;
+  PERFORM 1 FROM convert.tenants WHERE tenant_id = p_tenant_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'redact_customer_orders: unknown tenant'
+      USING ERRCODE = '42501';
+  END IF;
+  IF coalesce(pg_catalog.cardinality(p_order_ids), 0) > 1000 THEN
+    RAISE EXCEPTION 'redact_customer_orders: at most 1000 order ids per call'
+      USING ERRCODE = '22023';
+  END IF;
+  SELECT pg_catalog.array_agg(DISTINCT o.id)
+    INTO v_order_ids
+    FROM pg_catalog.unnest(p_order_ids) AS o(id)
+   WHERE o.id IS NOT NULL AND pg_catalog.btrim(o.id, E' \t\n\r\f\x0B') <> '';
+  IF v_order_ids IS NULL THEN
+    RETURN 0;
+  END IF;
+
+  -- The co-purchase lock order ingestion, rebuilds and metric refreshes take (packages/host/src/copurchase.ts).
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('convert.copurchase:' || p_tenant_id::pg_catalog.text, 0));
+
+  DELETE FROM convert.survey_responses
+   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
+  DELETE FROM convert.survey_impressions
+   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
+  DELETE FROM convert.experiment_exposures
+   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
+  -- Every purchase these orders touch is taken with the per-purchase lock the post-purchase API, orders/create
+  -- linking, shop/redact and the retention purge take, before any post-purchase row goes: a listed order id used as a
+  -- reference, the checkout and order tokens of its receipts, and the reference of every row recorded under it, with
+  -- or without a receipt. convert.lock_post_purchase_references sorts each set it locks. The set is read again under
+  -- those locks and any reference linked to these orders meanwhile is locked too, until no new one appears.
+  v_locked := '{}';
+  LOOP
+    SELECT pg_catalog.array_agg(DISTINCT t.token)
+      INTO v_tokens
+      FROM convert.order_receipts r
+     CROSS JOIN LATERAL (VALUES (r.checkout_token), (r.order_token)) AS t(token)
+     WHERE r.tenant_id = p_tenant_id AND r.order_id = ANY (v_order_ids) AND t.token IS NOT NULL;
+    SELECT pg_catalog.array_agg(DISTINCT m.id)
+      INTO v_references
+      FROM (
+        SELECT o.id FROM pg_catalog.unnest(v_order_ids) AS o(id)
+        UNION ALL
+        SELECT t.id FROM pg_catalog.unnest(coalesce(v_tokens, '{}')) AS t(id)
+        UNION ALL
+        SELECT l.reference_id FROM convert.post_purchase_changeset_ledger l
+         WHERE l.tenant_id = p_tenant_id AND l.order_id = ANY (v_order_ids)
+        UNION ALL
+        SELECT f.reference_id FROM convert.post_purchase_funnel_state f
+         WHERE f.tenant_id = p_tenant_id AND f.order_id = ANY (v_order_ids)
+      ) m(id);
+    EXIT WHEN v_references <@ v_locked;
+    PERFORM convert.lock_post_purchase_references(p_tenant_id, v_references);
+    v_locked := v_locked || v_references;
+  END LOOP;
+
+  DELETE FROM convert.order_receipts
+   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+  GET DIAGNOSTICS v_receipts = ROW_COUNT;
+  v_total := v_total + v_receipts;
+
+  -- Ledger rows first, then funnel rows, the order every post-purchase writer and the retention purge use.
+  DELETE FROM convert.post_purchase_changeset_ledger
+   WHERE tenant_id = p_tenant_id AND reference_id = ANY (v_references);
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
+  DELETE FROM convert.post_purchase_funnel_state
+   WHERE tenant_id = p_tenant_id AND reference_id = ANY (v_references);
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
+
+  IF v_receipts > 0 THEN
+    INSERT INTO convert.tenant_order_counters AS c
+      (tenant_id, order_count, next_copurchase_refresh_at_order, copurchase_rebuild_required)
+    SELECT p_tenant_id, n, n + 1, true
+      FROM (SELECT pg_catalog.count(*) AS n FROM convert.order_receipts WHERE tenant_id = p_tenant_id) remaining
+    ON CONFLICT (tenant_id) DO UPDATE
+       SET order_count = excluded.order_count,
+           next_copurchase_refresh_at_order = excluded.next_copurchase_refresh_at_order,
+           copurchase_rebuild_required = true,
+           updated_at = pg_catalog.now();
+    DELETE FROM convert.copurchase_edges WHERE tenant_id = p_tenant_id;
+    DELETE FROM convert.copurchase_product_counts WHERE tenant_id = p_tenant_id;
+    DELETE FROM convert.copurchase_variant_counts WHERE tenant_id = p_tenant_id;
+  END IF;
+
+  INSERT INTO convert.gdpr_redaction_audit (tenant_id, deleted_receipt_count, redaction_kind)
+  VALUES (p_tenant_id, v_receipts, 'customer');
+  RETURN v_total;
+END
+$$;
+
+REVOKE ALL ON FUNCTION convert.redact_customer_orders(pg_catalog.uuid, pg_catalog.text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION convert.redact_customer_orders(pg_catalog.uuid, pg_catalog.text[]) TO convert_app;
+
+-- shop/redact (packages/host/src/oauth-and-privacy.ts) takes the same per-purchase locks as convert_app before it
+-- erases a tenant's post-purchase rows. The function runs as its caller and only takes advisory locks.
+GRANT EXECUTE ON FUNCTION convert.lock_post_purchase_references(pg_catalog.uuid, pg_catalog.text[]) TO convert_app;
+
+-- Ownership of the purge, by the migration role the checks at the top accepted. A SUPERUSER creates
+-- convert_retention_owner when it is absent, a NOLOGIN BYPASSRLS role that can only read and delete the two
+-- post-purchase tables, and hands the purge to it; an existing one was validated at the top and is never altered. A
+-- role with SET on a pre-provisioned NOLOGIN NOSUPERUSER BYPASSRLS convert_retention_owner hands the purge to that role,
+-- which briefly holds CREATE on schema convert, because ALTER ... OWNER requires it of a non-superuser's new owner. A
+-- managed BYPASSRLS role without SET on convert_retention_owner keeps the purge.
 DO $$
 DECLARE
   v_super pg_catalog.bool;
@@ -183,11 +321,8 @@ BEGIN
     RAISE EXCEPTION '0016_post_purchase_retention: the migration role cannot own the retention purge'
       USING ERRCODE = '42501';
   END IF;
-  IF v_super THEN
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'convert_retention_owner') THEN
-      CREATE ROLE convert_retention_owner NOLOGIN NOSUPERUSER BYPASSRLS NOREPLICATION;
-    END IF;
-    ALTER ROLE convert_retention_owner NOSUPERUSER BYPASSRLS NOREPLICATION NOLOGIN;
+  IF v_super AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'convert_retention_owner') THEN
+    CREATE ROLE convert_retention_owner NOLOGIN NOSUPERUSER BYPASSRLS NOREPLICATION;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles
                   WHERE rolname = 'convert_retention_owner' AND rolbypassrls AND NOT rolsuper AND NOT rolcanlogin) THEN

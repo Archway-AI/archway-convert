@@ -1174,6 +1174,77 @@ describe("Convert host-kit webhook bridge", () => {
     },
   );
 
+  it("shop/redact erases post-purchase rows ledger first, under each purchase's lock, waiting for one the API holds", async () => {
+    expect(SHOP_REDACT_TABLES.indexOf("post_purchase_changeset_ledger")).toBeLessThan(
+      SHOP_REDACT_TABLES.indexOf("post_purchase_funnel_state"),
+    );
+    let approval: RedactionApproval | undefined;
+    const h = harness(db, createFakeWorld("shopify"), {
+      shopRedactionApproval: async () => approval,
+    });
+    const { grant, tenantId } = await h.install(0, true);
+    const ref = { tenant: grant.tenant, app: CONVERT_APP };
+    const held = await h.world.custody.get(ref);
+    if (!held) throw new Error("missing fixture grant");
+    await h.uninstall(0);
+    const shop = grant.shop;
+    const uninstalled = { id: 1, name: "shop", domain: shop, myshopify_domain: shop };
+    expect((await deliver(h, shop, "app/uninstalled", uninstalled)).status).toBe(200);
+    expect(await h.world.custody.delete(ref, { grantId: held.grantId })).toBe(true);
+    approval = { tenantId, grantId: held.grantId };
+    await withTenantTransaction(db.pool, tenantId, async (client) => {
+      for (const reference of ["held", "idle"]) {
+        await client.query(
+          `insert into convert.post_purchase_funnel_state
+             (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+           values ($1, $2, 'recommend', 'upsell', now())`,
+          [tenantId, reference],
+        );
+        await client.query(
+          `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+           values ($1, $2, 'recommend', 'upsell')`,
+          [tenantId, reference],
+        );
+      }
+    });
+
+    // The post-purchase API is mid-way through purchase "held": it holds that purchase's lock.
+    const api = await db.pool.connect();
+    try {
+      await api.query("begin");
+      await api.query(
+        "select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2, 0))",
+        [tenantId, "held"],
+      );
+      const redact = deliver(
+        h,
+        shop,
+        "shop/redact",
+        shopRedactPayload({ shopId: String(h.world.fake.shops[0]!.shopId), shopDomain: shop }),
+      );
+      for (let waited = 0; ; waited += 20) {
+        const waiting = await db.pool.query(
+          `select 1 from pg_locks l join pg_database d on d.oid = l.database
+            where l.locktype = 'advisory' and not l.granted and d.datname = current_database()`,
+        );
+        if (waiting.rowCount) break;
+        if (waited > 5_000) throw new Error("shop/redact never waited on the purchase lock");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const during = await counts(db, tenantId);
+      expect(during["post_purchase_funnel_state"]).toBe(2);
+      expect(during["post_purchase_changeset_ledger"]).toBe(2);
+      await api.query("commit");
+      expect(await redact).toMatchObject({ status: 200, outcome: "processed" });
+    } finally {
+      await api.query("rollback").catch(() => {});
+      api.release();
+    }
+    const after = await counts(db, tenantId);
+    expect(after["post_purchase_funnel_state"]).toBe(0);
+    expect(after["post_purchase_changeset_ledger"]).toBe(0);
+  });
+
   it("still refuses shop/redact without a token while the tenant was never uninstalled", async () => {
     const h = harness(db, createFakeWorld("shopify"), {
       shopRedactionApproval: async () => ({ tenantId, grantId: "any-grant" }),

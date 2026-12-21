@@ -684,6 +684,225 @@ describe("post-purchase retention purge (migration 0016)", () => {
       });
       expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
     });
+
+    it("skips a purchase customers/redact holds by its order id alone, with no receipt, without blocking", async () => {
+      const tenant = await newTenant(db.pool);
+      // Recorded under order 7001 with no receipt, and one whose reference is the listed order id itself.
+      await seedReference(db.pool, tenant, "by-order", {
+        funnel: "40 days",
+        ledger: "40 days",
+        orderId: "7001",
+      });
+      await seedReference(db.pool, tenant, "7001", { funnel: "40 days", ledger: "40 days" });
+      await seedReference(db.pool, tenant, "free", { funnel: "40 days", ledger: "40 days" });
+      const session = await holdTenant(tenant, async (client) => {
+        await client.query("select convert.redact_customer_orders($1, array['7001'])", [tenant]);
+      });
+      try {
+        expect(await purgePromptly()).toEqual({
+          deleted_funnel_rows: 1,
+          deleted_ledger_rows: 1,
+          skipped: false,
+          has_more: true,
+        });
+        expect(await references(db.pool, tenant)).toEqual({
+          funnel: ["7001", "by-order"],
+          ledger: ["7001", "by-order"],
+        });
+      } finally {
+        await session.release();
+      }
+      expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
+      expect(await purgeAs(db.pool, "convert_workflow_worker")).toEqual({
+        deleted_funnel_rows: 0,
+        deleted_ledger_rows: 0,
+        skipped: false,
+        has_more: false,
+      });
+    });
+
+    it("runs alongside overlapping customers/redact calls without a deadlock and erases each purchase once", async () => {
+      const tenant = await newTenant(db.pool);
+      await db.pool.query(
+        `insert into convert.order_receipts
+           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token, order_token)
+         values ($1, '7001', '[]', 100, 'USD', now(), 'tok-1', 'otok-1'),
+                ($1, '7002', '[]', 100, 'USD', now(), 'tok-2', null)`,
+        [tenant],
+      );
+      await seedReference(db.pool, tenant, "tok-1", { funnel: "40 days", ledger: "40 days" });
+      await seedReference(db.pool, tenant, "otok-1", { funnel: null, ledger: "40 days" });
+      await seedReference(db.pool, tenant, "tok-2", {
+        funnel: "40 days",
+        ledger: "40 days",
+        orderId: "7001",
+      });
+      await seedReference(db.pool, tenant, "7002", { funnel: "40 days", ledger: "40 days" });
+      await seedReference(db.pool, tenant, "by-7003", {
+        funnel: "40 days",
+        ledger: "40 days",
+        orderId: "7003",
+      });
+      await seedReference(db.pool, tenant, "free", { funnel: "40 days", ledger: "40 days" });
+      await seedReference(db.pool, tenant, "live", { funnel: "1 hour", ledger: "1 hour" });
+
+      const first = await holdTenant(tenant, async (client) => {
+        await client.query("select convert.redact_customer_orders($1, array['7001', '7002'])", [
+          tenant,
+        ]);
+      });
+      // A second redaction overlapping the first (7002) waits on the shared purchase locks, never deadlocks.
+      const second = withTenantTransaction(
+        db.pool,
+        tenant,
+        (client) =>
+          client.query("select convert.redact_customer_orders($1, array['7002', '7003'])", [
+            tenant,
+          ]),
+        { lockTimeoutMs: 10_000 },
+      );
+      try {
+        // The second redaction still waits behind the first, so only by-7003 and free are free to purge.
+        expect(await purgePromptly()).toEqual({
+          deleted_funnel_rows: 2,
+          deleted_ledger_rows: 2,
+          skipped: false,
+          has_more: true,
+        });
+        expect(await references(db.pool, tenant)).toEqual({
+          funnel: ["7002", "live", "tok-1", "tok-2"],
+          ledger: ["7002", "live", "otok-1", "tok-1", "tok-2"],
+        });
+      } finally {
+        await first.release();
+      }
+      await second;
+      expect(await references(db.pool, tenant)).toEqual({ funnel: ["live"], ledger: ["live"] });
+      expect(await purgeAs(db.pool, "convert_workflow_worker")).toMatchObject({
+        deleted_funnel_rows: 0,
+        deleted_ledger_rows: 0,
+        has_more: false,
+      });
+    });
+  });
+
+  describe("a purchase refreshed after the scan", () => {
+    const PAUSE_KEY = 7_918_450_320;
+    const PAUSED = "convert.purge_paused_for_test(timestamptz,integer)";
+
+    // The deployed purge, copied from its live definition with one statement added at the top of its loop: it waits
+    // on a test-held advisory lock, after the scan's snapshot is taken and before any purchase is locked or checked.
+    beforeAll(async () => {
+      const def = await db.pool.query<{ def: string }>(
+        "select pg_get_functiondef($1::regprocedure) as def",
+        [PURGE],
+      );
+      const source = def.rows[0]!.def;
+      const loopStart = /\n  LOOP\n/;
+      expect(source.match(new RegExp(loopStart, "g"))).toHaveLength(1);
+      const paused = source
+        .replace("convert.purge_expired_post_purchase_rows(", "convert.purge_paused_for_test(")
+        .replace(
+          loopStart,
+          `\n  LOOP\n    PERFORM pg_catalog.pg_advisory_xact_lock(${PAUSE_KEY});\n`,
+        );
+      await db.pool.query(paused);
+    });
+
+    afterAll(async () => {
+      await db.pool.query(`drop function if exists ${PAUSED}`);
+    });
+
+    /** Runs the paused purge, commits `refresh` once it is waiting mid-scan, and returns its result. */
+    async function purgeRefreshingMidScan(batchLimit: number, refresh: () => Promise<void>) {
+      const holder = await db.pool.connect();
+      try {
+        await holder.query("select pg_advisory_lock($1)", [PAUSE_KEY]);
+        const run = db.pool.query(
+          `select deleted_funnel_rows, deleted_ledger_rows, skipped, has_more
+             from convert.purge_paused_for_test(now() - interval '30 days', $1)`,
+          [batchLimit],
+        );
+        for (let waited = 0; ; waited += 20) {
+          const waiting = await db.pool.query(
+            `select 1 from pg_locks
+              where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())
+                and ((classid::bigint << 32) | objid::bigint) = $1`,
+            [PAUSE_KEY],
+          );
+          if (waiting.rowCount) break;
+          if (waited > 5_000) throw new Error("the paused purge never reached its loop");
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        await refresh();
+        await holder.query("select pg_advisory_unlock($1)", [PAUSE_KEY]);
+        return (await run).rows[0];
+      } finally {
+        holder.release();
+      }
+    }
+
+    const touch = (tenant: string, ref: string) => async () => {
+      await db.pool.query(
+        `update convert.post_purchase_funnel_state set updated_at = now()
+          where tenant_id = $1 and reference_id = $2`,
+        [tenant, ref],
+      );
+    };
+
+    it("with a batch of 1 deletes A and reports has_more = false when B was refreshed after the scan", async () => {
+      const tenant = await newTenant(db.pool);
+      await seedReference(db.pool, tenant, "a", { funnel: "40 days", ledger: "40 days" });
+      await seedReference(db.pool, tenant, "b", { funnel: "35 days", ledger: "35 days" });
+      expect(await purgeRefreshingMidScan(1, touch(tenant, "b"))).toEqual({
+        deleted_funnel_rows: 1,
+        deleted_ledger_rows: 1,
+        skipped: false,
+        has_more: false,
+      });
+      expect(await references(db.pool, tenant)).toEqual({ funnel: ["b"], ledger: ["b"] });
+    });
+
+    it("with a batch of 2 deletes A and C together when B, which would overflow, was refreshed after the scan", async () => {
+      const tenant = await newTenant(db.pool);
+      await seedReference(db.pool, tenant, "a", { funnel: "40 days", ledger: "40 days" });
+      // B's two ledger steps alone would end a batch of 2 after A, had its scanned rows decided the boundary.
+      await seedReference(db.pool, tenant, "b", { funnel: "35 days", ledger: "35 days" });
+      await seedStep(db.pool, tenant, "b", "step_2", "35 days");
+      await seedReference(db.pool, tenant, "c", { funnel: "32 days", ledger: "32 days" });
+      expect(await purgeRefreshingMidScan(2, touch(tenant, "b"))).toEqual({
+        deleted_funnel_rows: 2,
+        deleted_ledger_rows: 2,
+        skipped: false,
+        has_more: false,
+      });
+      expect(await references(db.pool, tenant)).toEqual({ funnel: ["b"], ledger: ["b", "b"] });
+    });
+
+    it("does not end a batch at a purchase deleted after the scan", async () => {
+      const tenant = await newTenant(db.pool);
+      await seedReference(db.pool, tenant, "a", { funnel: "40 days", ledger: "40 days" });
+      await seedReference(db.pool, tenant, "b", { funnel: "35 days", ledger: "35 days" });
+      await seedStep(db.pool, tenant, "b", "step_2", "35 days");
+      await seedReference(db.pool, tenant, "c", { funnel: "32 days", ledger: "32 days" });
+      const erase = async () => {
+        await db.pool.query(
+          "delete from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = 'b'",
+          [tenant],
+        );
+        await db.pool.query(
+          "delete from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = 'b'",
+          [tenant],
+        );
+      };
+      expect(await purgeRefreshingMidScan(2, erase)).toEqual({
+        deleted_funnel_rows: 2,
+        deleted_ledger_rows: 2,
+        skipped: false,
+        has_more: false,
+      });
+      expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
+    });
   });
 
   describe("24-hour floor across daylight saving time", () => {
@@ -949,7 +1168,9 @@ describe("migration 0016 role contract", () => {
     try {
       await expect(migrate(asRole)).rejects.toMatchObject({
         code: "42501",
-        message: expect.stringContaining("NOLOGIN NOSUPERUSER BYPASSRLS convert_retention_owner"),
+        message: expect.stringContaining(
+          "the existing convert_retention_owner role must be NOLOGIN NOSUPERUSER BYPASSRLS",
+        ),
       });
     } finally {
       await admin.query("alter role convert_retention_owner nologin");
@@ -957,5 +1178,82 @@ describe("migration 0016 role contract", () => {
     expect(await recorded0016(asAdmin)).toEqual({ recorded: 0, indexes: 0, purge: false });
     expect((await migrate(asRole)).applied).toEqual(["0016_post_purchase_retention.sql"]);
     expect(await owner(asAdmin)).toBe("convert_retention_owner");
+  });
+
+  it("never alters an existing role", () => {
+    const sql = readFileSync(join(MIGRATIONS, "0016_post_purchase_retention.sql"), "utf8");
+    expect(sql).not.toMatch(/\bALTER\s+ROLE\b/i);
+  });
+
+  describe.each([
+    ["SUPERUSER", null],
+    ["managed NOSUPERUSER BYPASSRLS", "bypassrls"],
+  ] as const)("as a %s migration role", (_label, managedAttributes) => {
+    it.each(["login", "superuser", "nobypassrls"])(
+      "refuses with 42501, before any DDL, an existing convert_retention_owner altered to %s, and leaves it as it was",
+      async (attribute) => {
+        let pool: pg.Pool;
+        let runAs: string | null = null;
+        if (managedAttributes === null) {
+          pool = await freshDatabase();
+          await migrate(pool, migrationsBefore("0016"));
+        } else {
+          const managed = await roleWithDatabase(managedAttributes);
+          await migrate(managed.asRole, migrationsBefore("0016"));
+          pool = managed.asAdmin;
+          runAs = managed.user.name;
+        }
+        const sql = readFileSync(join(MIGRATIONS, "0016_post_purchase_retention.sql"), "utf8");
+        // convert_retention_owner is cluster-wide: the altered role lives only in this uncommitted transaction, so no
+        // other test's migration ever sees it.
+        const client = await pool.connect();
+        try {
+          await client.query("begin");
+          await client.query(`do $$ begin
+            if not exists (select 1 from pg_roles where rolname = 'convert_retention_owner') then
+              create role convert_retention_owner nologin nosuperuser bypassrls noreplication;
+            end if; end $$`);
+          await client.query(`alter role convert_retention_owner ${attribute}`);
+          const attributes = async () =>
+            (
+              await client.query(
+                `select rolcanlogin, rolsuper, rolbypassrls from pg_roles
+                  where rolname = 'convert_retention_owner'`,
+              )
+            ).rows[0];
+          const before = await attributes();
+          await client.query("savepoint migration");
+          if (runAs) await client.query(`set local role ${runAs}`);
+          const error: unknown = await client.query(sql).then(
+            () => null,
+            (failure: unknown) => failure,
+          );
+          await client.query("rollback to savepoint migration");
+          expect(error).toMatchObject({
+            code: "42501",
+            message: expect.stringContaining(
+              "0016_post_purchase_retention: the existing convert_retention_owner role must be NOLOGIN NOSUPERUSER BYPASSRLS",
+            ),
+          });
+          expect(await attributes()).toEqual(before);
+          const left = await client.query(
+            `select (select count(*)::int from pg_indexes where schemaname = 'convert' and indexname = any($1)) as indexes,
+                    to_regprocedure($2) is not null as purge`,
+            [NEW_INDEXES, PURGE],
+          );
+          expect(left.rows).toEqual([{ indexes: 0, purge: false }]);
+        } finally {
+          await client.query("rollback");
+          client.release();
+        }
+        expect(await recorded0016(pool)).toEqual({ recorded: 0, indexes: 0, purge: false });
+        const restored = await pool.query(
+          `select rolcanlogin, rolsuper, rolbypassrls from pg_roles where rolname = 'convert_retention_owner'`,
+        );
+        expect(restored.rows).toEqual([
+          { rolcanlogin: false, rolsuper: false, rolbypassrls: true },
+        ]);
+      },
+    );
   });
 });

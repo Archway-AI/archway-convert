@@ -770,23 +770,23 @@ async function exportByPage(
 }
 
 /**
- * This tenant's expired purchases, oldest first by (oldest row, reference_id), with their row counts. A purchase is
- * expired only while every funnel row is older than the cutoff by `updated_at` and every ledger row by `signed_at`.
- * $1 tenant, $2 cutoff. The same rule as `convert.purge_expired_post_purchase_rows` (migration 0016).
+ * This tenant's expired purchases, oldest first by (oldest row, reference_id). A purchase is expired only while every
+ * funnel row is older than the cutoff by `updated_at` and every ledger row by `signed_at`. $1 tenant, $2 cutoff. The
+ * same rule as `convert.purge_expired_post_purchase_rows` (migration 0016).
  */
-const EXPIRED_PURCHASES_SQL = `select e.reference_id, f.n as funnel_rows, l.n as ledger_rows
+const EXPIRED_PURCHASES_SQL = `select e.reference_id
    from (select x.reference_id from convert.post_purchase_funnel_state x
           where x.tenant_id = $1 and x.updated_at < $2::timestamptz
          union
          select x.reference_id from convert.post_purchase_changeset_ledger x
           where x.tenant_id = $1 and x.signed_at < $2::timestamptz) e
   cross join lateral (
-    select count(*)::int as n, min(x.updated_at) as oldest,
+    select min(x.updated_at) as oldest,
            coalesce(bool_or(x.updated_at >= $2::timestamptz), false) as recent
       from convert.post_purchase_funnel_state x
      where x.tenant_id = $1 and x.reference_id = e.reference_id) f
   cross join lateral (
-    select count(*)::int as n, min(x.signed_at) as oldest,
+    select min(x.signed_at) as oldest,
            coalesce(bool_or(x.signed_at >= $2::timestamptz), false) as recent
       from convert.post_purchase_changeset_ledger x
      where x.tenant_id = $1 and x.reference_id = e.reference_id) l
@@ -812,8 +812,6 @@ const EXPIRED_PURCHASES_PAGE = 200;
 
 interface ExpiredPurchase {
   readonly reference_id: string;
-  readonly funnel_rows: number;
-  readonly ledger_rows: number;
 }
 
 /**
@@ -821,10 +819,12 @@ interface ExpiredPurchase {
  * every statement to the tenant, and the cutoff comes from the database clock in elapsed hours. A purchase leaves both
  * tables together or not at all, so a batch never splits one: purchases are admitted oldest first while their funnel
  * rows and their ledger rows each stay within `batchLimit`, and the first one is always admitted.
- * Each purchase is taken with the per-purchase lock the post-purchase API, orders/create linking and customers/redact
- * take, without waiting: a busy purchase is skipped and the scan moves on. A dry run takes the same locks, so it counts
- * exactly what a run would delete. Under the lock the purchase is read again, so a step the API committed just before
- * keeps it. Ledger rows go before funnel rows, the order linking and redaction use.
+ * Each purchase is taken with the per-purchase lock the post-purchase API, orders/create linking, customers/redact and
+ * shop/redact take, without waiting: a busy purchase is skipped and the scan moves on. A dry run takes the same locks,
+ * so it counts exactly what a run would delete. Under the lock the purchase is read again, so a step the API committed
+ * after the scan keeps it, and only those live counts decide the batch boundary: a purchase refreshed or deleted since
+ * the scan neither ends the batch nor sets `hasMore`. Ledger rows go before funnel rows, the order linking and
+ * redaction use.
  */
 async function purgeExpiredPostPurchaseState(
   { pool }: ConvertWorkflowDeps,
@@ -857,7 +857,8 @@ async function purgeExpiredPostPurchaseState(
       const selected: string[] = [];
       let funnelRows = 0;
       let ledgerRows = 0;
-      let hasMore = false;
+      let overflow = false;
+      let skippedBusy = false;
       await client.query(
         `declare expired_purchases no scroll cursor for ${EXPIRED_PURCHASES_SQL}`,
         [tenantId, cutoff],
@@ -867,20 +868,12 @@ async function purgeExpiredPostPurchaseState(
           `fetch ${EXPIRED_PURCHASES_PAGE} from expired_purchases`,
         );
         for (const candidate of page.rows) {
-          if (
-            selected.length > 0 &&
-            (funnelRows + candidate.funnel_rows > batchLimit ||
-              ledgerRows + candidate.ledger_rows > batchLimit)
-          ) {
-            hasMore = true;
-            break scan;
-          }
           const lock = await client.query<{ locked: boolean }>(TRY_LOCK_PURCHASE_SQL, [
             tenantId,
             candidate.reference_id,
           ]);
           if (!lock.rows[0]!.locked) {
-            hasMore = true;
+            skippedBusy = true;
             continue;
           }
           const current = await client.query<{
@@ -890,6 +883,13 @@ async function purgeExpiredPostPurchaseState(
           }>(PURCHASE_UNDER_LOCK_SQL, [tenantId, candidate.reference_id, cutoff]);
           const row = current.rows[0]!;
           if (row.recent || row.funnel_rows + row.ledger_rows === 0) continue;
+          if (
+            selected.length > 0 &&
+            (funnelRows + row.funnel_rows > batchLimit || ledgerRows + row.ledger_rows > batchLimit)
+          ) {
+            overflow = true;
+            break scan;
+          }
           selected.push(candidate.reference_id);
           funnelRows += row.funnel_rows;
           ledgerRows += row.ledger_rows;
@@ -917,7 +917,7 @@ async function purgeExpiredPostPurchaseState(
         cutoffIso,
         deletedFunnelRows: funnelRows,
         deletedLedgerRows: ledgerRows,
-        hasMore,
+        hasMore: overflow || skippedBusy,
       };
     },
     SHORT_TX,

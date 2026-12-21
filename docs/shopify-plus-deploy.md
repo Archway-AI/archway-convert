@@ -317,9 +317,13 @@ Still required before a live Plus deployment:
    `convert.purge_expired_post_purchase_rows`, the cross-tenant post-purchase
    retention purge. It is also `SECURITY DEFINER` with
    `SET row_security = off`, and its ownership follows the same rules:
-   - A `SUPERUSER` creates `convert_retention_owner`, a
-     `NOLOGIN NOSUPERUSER BYPASSRLS` role without `TEMP` that can only read
-     and delete `convert.post_purchase_funnel_state` and
+   - Before any other change, `0016` validates an existing
+     `convert_retention_owner` for every migration role, a `SUPERUSER`
+     included: one that can log in, is a superuser or lacks `BYPASSRLS` is
+     refused with `42501`. `0016` never alters an existing role's attributes.
+   - A `SUPERUSER` creates `convert_retention_owner` only when it is absent,
+     as a `NOLOGIN NOSUPERUSER BYPASSRLS` role without `TEMP` that can only
+     read and delete `convert.post_purchase_funnel_state` and
      `convert.post_purchase_changeset_ledger`, and hands the purge to it.
    - A role holding `SET` on a pre-provisioned `convert_retention_owner`
      hands the purge to it. Provision that role before `0016` runs, as a
@@ -335,7 +339,8 @@ Still required before a live Plus deployment:
 
      It must be `NOLOGIN`, `NOSUPERUSER` and `BYPASSRLS`. Migration `0016`
      refuses with `42501`, before it changes anything, a pre-provisioned
-     `convert_retention_owner` that can log in or is a superuser. It needs only
+     `convert_retention_owner` that can log in, is a superuser or lacks
+     `BYPASSRLS`, whichever role runs the migration. It needs only
      `USAGE` on schema `convert` and `SELECT` and `DELETE` on the two
      post-purchase tables; `0016` grants those again and revokes `TEMP`. Never
      grant it `UPDATE`, `INSERT` or any other table.
@@ -346,9 +351,14 @@ Still required before a live Plus deployment:
      `42501` before `0016` changes anything.
 
    The purge deletes whole purchases only, each under the same per-purchase
-   lock the post-purchase API, the `orders/create` linker and
-   `customers/redact` take, and skips a purchase whose lock is held. It
-   refuses a cutoff less than 24 elapsed hours old.
+   lock the post-purchase API, the `orders/create` linker,
+   `customers/redact` and `shop/redact` take, and skips a purchase whose
+   lock is held. It refuses a cutoff less than 24 elapsed hours old.
+   Migration `0016` also replaces `convert.redact_customer_orders` (same
+   signature, owner and grants) so that it locks every purchase it erases,
+   including one matched only by order ID with no receipt, and grants
+   `convert_app` `EXECUTE` on `convert.lock_post_purchase_references`, which
+   `shop/redact` uses to take the same locks.
 
    Only `convert_workflow_worker` may execute the purge; `PUBLIC` and
    `convert_app` may not. Migration `0016` grants it `EXECUTE` and `USAGE` on
