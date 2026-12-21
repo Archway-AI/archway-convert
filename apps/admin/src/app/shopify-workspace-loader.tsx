@@ -60,11 +60,9 @@ type Loaded = {
   readonly canonicalProfile?: string | undefined;
 };
 
-/** A settled load, tagged with the selection it answers so a newer selection never renders it. */
-type LoadState = { readonly requestKey: string } & (
+type LoadState =
   | { readonly kind: "failed"; readonly failure: Failure }
-  | { readonly kind: "ready"; readonly loaded: Loaded }
-);
+  | { readonly kind: "ready"; readonly loaded: Loaded };
 
 export interface ShopifyWorkspaceLoaderProps {
   readonly page: ShopifyWorkspacePage;
@@ -163,12 +161,12 @@ async function load(props: ShopifyWorkspaceLoaderProps, signal: AbortSignal): Pr
     const canonicalProfile = rawBaseline["canonicalProfile"];
     if (typeof canonicalProfile !== "string")
       throw new LoadFailure({ status: 502, error: "api_unavailable" });
-    // The server plans that exact text against the live profile, pinned to the store just loaded,
-    // so a canonical text that does not match the baseline fails closed here.
+    // The plan is pinned to the store just loaded. Its body is compact JSON: the indented canonical
+    // text of a profile near the request limit could exceed it while the profile itself fits.
     const plan = await getJson(forTenant("/api/config/plan", baseline.tenantId), signal, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: canonicalProfile,
+      body: JSON.stringify(baseline.profile),
     });
     if (plan["valid"] !== true || plan["hasChanges"] !== false || !Array.isArray(plan["changes"]))
       throw new LoadFailure({ status: 502, error: "api_unavailable" });
@@ -237,7 +235,7 @@ function render(props: ShopifyWorkspaceLoaderProps, loaded: Loaded): ReactNode {
   }
 }
 
-/** Identifies the data a selection needs, so a settled load is only rendered for its own selection. */
+/** Identifies the data a selection needs; each selection gets its own loader instance. */
 function loadKey(props: ShopifyWorkspaceLoaderProps): string {
   return JSON.stringify([
     props.page,
@@ -255,32 +253,34 @@ function loadKey(props: ShopifyWorkspaceLoaderProps): string {
  * an error and never sample data.
  */
 export function ShopifyWorkspaceLoader(props: ShopifyWorkspaceLoaderProps) {
+  // A new selection remounts the loader, so it starts loading and never shows another selection's data,
+  // even when navigation returns to an earlier selection while a later one is still pending.
+  return <ShopifyWorkspaceLoaderInner key={loadKey(props)} {...props} />;
+}
+
+function ShopifyWorkspaceLoaderInner(props: ShopifyWorkspaceLoaderProps) {
   const [state, setState] = useState<LoadState | undefined>(undefined);
   const { page, initialEditKey, initialNew, days, configView } = props;
-  const requestKey = loadKey(props);
 
   useEffect(() => {
     const controller = new AbortController();
     load({ page, initialEditKey, initialNew, days, configView }, controller.signal).then(
       (loaded) => {
-        if (!controller.signal.aborted) setState({ requestKey, kind: "ready", loaded });
+        if (!controller.signal.aborted) setState({ kind: "ready", loaded });
       },
       (error: unknown) => {
         if (controller.signal.aborted) return;
         setState({
-          requestKey,
           kind: "failed",
           failure: error instanceof LoadFailure ? error.failure : { error: "api_unavailable" },
         });
       },
     );
     return () => controller.abort();
-  }, [requestKey, page, initialEditKey, initialNew, days, configView]);
+  }, [page, initialEditKey, initialNew, days, configView]);
 
-  // A result for an earlier selection is never shown under the current one.
-  if (state?.requestKey === requestKey && state.kind === "ready")
-    return render(props, state.loaded);
-  if (state?.requestKey === requestKey && state.kind === "failed")
+  if (state?.kind === "ready") return render(props, state.loaded);
+  if (state?.kind === "failed")
     return (
       <ReportError
         title={TITLES[page]}

@@ -30,6 +30,7 @@ import Promos from "../src/app/promos/page";
 import Rulesets from "../src/app/rulesets/page";
 import Shell from "../src/app/shell";
 import { ShopifyWorkspaceLoader } from "../src/app/shopify-workspace-loader";
+import { recoveryMessage } from "../src/report-error";
 import Surveys from "../src/app/surveys/page";
 import { sample } from "../src/sample";
 
@@ -230,6 +231,23 @@ describe("ShopifyWorkspaceLoader", () => {
       expect(html).not.toContain(sampleText);
   });
 
+  it("names the Shopify dual-credential recovery for a 401 dual_credentials_rejected", async () => {
+    expect(recoveryMessage("dual_credentials_rejected", 401, "shopify")).toBe(
+      "Your session sent conflicting credentials. Reload Convert from Shopify Admin and try again.",
+    );
+    serve({
+      "/api/config/baseline": refuse(401, "dual_credentials_rejected"),
+      "/api/analytics/overview": ok(overviewBody),
+    });
+    const html = await mount(<ShopifyWorkspaceLoader page="overview" initialNew={false} />);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(
+      "Your session sent conflicting credentials. Reload Convert from Shopify Admin and try again.",
+    );
+    expect(html).not.toContain("Your Shopify session could not be verified");
+    expect(html).not.toContain("Live tea pairing test");
+  });
+
   it("refuses an answer about another store", async () => {
     serve({
       "/api/config/baseline": ok(baselineBody),
@@ -402,6 +420,42 @@ describe("ShopifyWorkspaceLoader across navigation", () => {
     view.unmount();
   });
 
+  it("never flashes an earlier result when navigation returns to it while another is pending", async () => {
+    const { answer } = hold();
+    const view = mounted();
+    view.show(<ShopifyWorkspaceLoader page="overview" initialNew={false} days={7} />);
+    await answer("/api/config/baseline", named("Seven day test"));
+    await answer("/api/analytics/overview?days=7", { ...overviewBody, days: 7 });
+    expect(view.container.textContent).toContain("Seven day test");
+
+    // A -> B: the 30-day load is still pending.
+    const toB = view.show(<ShopifyWorkspaceLoader page="overview" initialNew={false} days={30} />);
+    expect(toB).toContain("Loading store workspace");
+    await settle();
+
+    // B -> A before B answers: a fresh 7-day load, never the retained 7-day result.
+    const backToA = view.show(
+      <ShopifyWorkspaceLoader page="overview" initialNew={false} days={7} />,
+    );
+    expect(backToA).toContain("Loading store workspace");
+    expect(backToA).not.toContain("Seven day test");
+    await settle();
+    expect(view.container.textContent).toContain("Loading store workspace");
+    expect(view.container.textContent).not.toContain("Seven day test");
+
+    // The abandoned 30-day answers land late and are ignored.
+    await answer("/api/config/baseline", named("Thirty day test"));
+    await answer("/api/analytics/overview?days=30", overviewBody);
+    expect(view.container.textContent).toContain("Loading store workspace");
+    expect(view.container.textContent).not.toMatch(/Seven day test|Thirty day test/);
+
+    await answer("/api/config/baseline", named("Fresh seven day test"));
+    await answer("/api/analytics/overview?days=7", { ...overviewBody, days: 7 });
+    expect(view.container.textContent).toContain("Fresh seven day test");
+    expect(view.container.textContent).not.toContain("Thirty day test");
+    view.unmount();
+  });
+
   it("never renders Configuration review without its plan after visiting Activity", async () => {
     const { answer } = hold();
     const view = mounted();
@@ -480,6 +534,34 @@ describe("ShopifyWorkspaceLoader query hydration", () => {
     expect(container.querySelector("textarea")?.value).toBe(baselineBody.canonicalProfile);
     act(() => root.unmount());
   });
+
+  it("plans compact JSON while Source JSON shows the indented canonical text", async () => {
+    serve({
+      "/api/config/baseline": ok(baselineBody),
+      "/api/config/plan": ok(plan),
+    });
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () =>
+      root.render(<ShopifyWorkspaceLoader page="config" configView="source" />),
+    );
+    for (let i = 0; i < 20 && container.querySelector("textarea") === null; i++)
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(container.querySelector("textarea")?.value).toBe(baselineBody.canonicalProfile);
+    expect(baselineBody.canonicalProfile).toContain('\n  "');
+
+    const [url, init] = fetchMock.mock.calls[1]!;
+    expect(String(url)).toBe(`/api/config/plan?tenantId=${TENANT}`);
+    const body = String(init!.body);
+    // No pretty-printing, so a profile whose indented text tops the request limit still fits.
+    expect(body).not.toMatch(/\n|": |, "|\{ |^\s/);
+    const parsed = parseConvertProfile(liveProfile);
+    if (!parsed.ok) throw new Error("the live profile must parse");
+    expect(body).toBe(JSON.stringify(parsed.value));
+    expect(body.length).toBeLessThan(baselineBody.canonicalProfile.length);
+    act(() => root.unmount());
+  });
 });
 
 /** The same profile with every object's keys reversed, so it is not in canonical order. */
@@ -556,8 +638,10 @@ describe("Source JSON parity with server rendering", () => {
     for (let i = 0; i < 20 && container.querySelector("textarea") === null; i++)
       await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
     expect(container.querySelector("textarea")?.value).toBe(ssr);
-    // The server plans exactly that text, so a mismatched canonical copy would fail closed.
-    expect(String(fetchMock.mock.calls[1]![1]!.body)).toBe(ssr);
+    // The plan carries the same profile as compact JSON, not the indented canonical text.
+    const planned = String(fetchMock.mock.calls[1]![1]!.body);
+    expect(planned).not.toContain("\n");
+    expect(JSON.parse(planned)).toEqual(parsed.value);
     act(() => root.unmount());
   });
 

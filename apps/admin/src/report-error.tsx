@@ -10,10 +10,11 @@ export function recoveryMessage(
     return "Open Convert from Shopify Admin to load this workspace.";
   if (error === "shopify_admin_auth_unconfigured")
     return "Shopify Admin sign-in is not configured for this workspace.";
-  if (surface === "shopify" && (error === "unauthorized" || status === 401))
-    return "Your Shopify session could not be verified. Reload Convert from Shopify Admin.";
+  // Checked before any status: this code arrives as a 401 but needs its own recovery step.
   if (surface === "shopify" && error === "dual_credentials_rejected")
     return "Your session sent conflicting credentials. Reload Convert from Shopify Admin and try again.";
+  if (surface === "shopify" && (error === "unauthorized" || status === 401))
+    return "Your Shopify session could not be verified. Reload Convert from Shopify Admin.";
   if (surface === "shopify" && (error === "forbidden" || status === 403))
     return "This store is not connected to Convert, or your account cannot view it.";
   if (error === "store_selection_required")
