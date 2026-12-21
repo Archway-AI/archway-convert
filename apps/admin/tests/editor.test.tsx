@@ -1,13 +1,19 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { computeProfileDigest, serializeCanonicalProfile } from "@archwayai/convert-config";
 import Page from "../src/app/config/page";
 import { ConfigView } from "../src/app/config/view";
 import { PlanChanges, changeLines } from "../src/app/config/plan-changes";
-import { isLocked, submitApply, submitPlan } from "../src/app/config/model";
+import {
+  fetchBaseline,
+  isLocked,
+  publishProfile,
+  submitApply,
+  submitPlan,
+} from "../src/app/config/model";
 import { review } from "../src/plan";
 import { sample } from "../src/sample";
 
@@ -423,4 +429,59 @@ it("drops local edits and the reviewed plan when the store changes", async () =>
   expect(editor.source().value).toBe(text);
   expect(editor.button("Apply").disabled).toBe(true);
   await editor.unmount();
+});
+
+/** Runs as if inside Shopify Admin, where App Bridge mints session tokens. */
+function inShopify() {
+  (window as unknown as { shopify?: unknown }).shopify = {
+    idToken: async () => "header.payload.signature",
+  };
+}
+
+describe("auth recovery copy inside and outside Shopify Admin", () => {
+  const SHOPIFY_RELOAD =
+    "Your Shopify session could not be verified. Reload Convert from Shopify Admin.";
+  const SHOPIFY_DUAL =
+    "Your session sent conflicting credentials. Reload Convert from Shopify Admin and try again.";
+  const CONSOLE_DUAL =
+    "Your session sent conflicting credentials. Reload from Archway Console and try again.";
+  const tracked = { version: 7, digest };
+  const calls = {
+    submitPlan: async () => submitPlan(text, new AbortController().signal),
+    publishProfile: async () => (await publishProfile(text, tracked)).outcome,
+    fetchBaseline: async () => fetchBaseline(new AbortController().signal),
+  };
+  const consoleCopy = {
+    submitPlan: "Sign in through Archway Console to review changes.",
+    publishProfile: "Sign in through Archway Console to apply changes.",
+    fetchBaseline: "Sign in through Archway Console to load the latest version.",
+  };
+  afterEach(() => {
+    delete (window as unknown as { shopify?: unknown }).shopify;
+  });
+
+  for (const name of ["submitPlan", "publishProfile", "fetchBaseline"] as const) {
+    it(`${name}: a 401 inside Shopify Admin says to reload from Shopify Admin`, async () => {
+      inShopify();
+      const send = respond({ error: "unauthorized" }, 401);
+      expect(await calls[name]()).toEqual({ ok: false, message: SHOPIFY_RELOAD });
+      expect(new Headers(send.mock.calls[0]![1]?.headers).get("authorization")).toBe(
+        "Bearer header.payload.signature",
+      );
+    });
+
+    it(`${name}: a 401 outside Shopify Admin keeps the Console wording`, async () => {
+      respond({ error: "unauthorized" }, 401);
+      expect(await calls[name]()).toEqual({ ok: false, message: consoleCopy[name] });
+    });
+
+    it(`${name}: conflicting credentials name the surface the merchant opened`, async () => {
+      inShopify();
+      respond({ error: "dual_credentials_rejected" }, 401);
+      expect(await calls[name]()).toEqual({ ok: false, message: SHOPIFY_DUAL });
+      delete (window as unknown as { shopify?: unknown }).shopify;
+      respond({ error: "dual_credentials_rejected" }, 401);
+      expect(await calls[name]()).toEqual({ ok: false, message: CONSOLE_DUAL });
+    });
+  }
 });

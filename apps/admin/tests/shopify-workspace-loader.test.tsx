@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, type ReactNode } from "react";
+import { act, useLayoutEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,7 +13,15 @@ vi.mock("next/navigation", () => ({
 // The config package loads the database migrator, which cannot start in a browser environment.
 vi.mock("../../../packages/db/dist/migrate.js", () => ({}));
 
-import { computeProfileDigest } from "@archwayai/convert-config";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  computeProfileDigest,
+  serializeCanonicalProfile,
+  type ConvertProfile,
+} from "@archwayai/convert-config";
+import { parseConvertProfile } from "@archwayai/convert-config/schema";
+import { GET as baselineRoute } from "../src/app/api/config/baseline/route";
 import Blocks from "../src/app/blocks/page";
 import ConfigPage from "../src/app/config/page";
 import Landing from "../src/app/landing-pages/page";
@@ -42,6 +50,7 @@ const baselineBody = {
   version: 4,
   digest,
   profile: liveProfile,
+  canonicalProfile: serializeCanonicalProfile(liveProfile as ConvertProfile),
   applyEnabled: true,
   shopDomain: SHOP,
   tenantId: TENANT,
@@ -56,6 +65,15 @@ const overviewBody = {
   surveyResponses: 0,
   surveyResponseRate: null,
   experiments: [],
+};
+const plan = {
+  valid: true,
+  validationErrors: [],
+  hasChanges: false,
+  currentDigest: digest,
+  desiredDigest: digest,
+  summary: { added: 0, updated: 0, removed: 0 },
+  changes: [],
 };
 const auditBody = {
   tenantId: TENANT,
@@ -179,15 +197,6 @@ describe("ShopifyWorkspaceLoader", () => {
   });
 
   it("hydrates Configuration review with the server's plan for the loaded store", async () => {
-    const plan = {
-      valid: true,
-      validationErrors: [],
-      hasChanges: false,
-      currentDigest: digest,
-      desiredDigest: digest,
-      summary: { added: 0, updated: 0, removed: 0 },
-      changes: [],
-    };
     serve({
       "/api/config/baseline": ok(baselineBody),
       "/api/config/plan": ok(plan),
@@ -289,5 +298,326 @@ describe("server pages on a Shopify Admin document load", () => {
     const preview = render(await Blocks({ searchParams: Promise.resolve({}) }));
     expect(preview).not.toContain("Loading store workspace");
     expect(preview).toContain("Complete the set");
+  });
+});
+
+/** Lets pending promises and the effects they trigger run. */
+async function settle() {
+  for (let i = 0; i < 5; i++)
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+}
+
+/** Holds every request open until the test answers it, in any order. */
+function hold() {
+  const pending: { url: string; answer: (body: unknown) => void }[] = [];
+  fetchMock.mockImplementation(
+    (input) =>
+      new Promise<Response>((resolve) =>
+        pending.push({ url: String(input), answer: (body) => resolve(Response.json(body)) }),
+      ),
+  );
+  /** Answers the oldest open request whose URL starts with `prefix`. */
+  const answer = async (prefix: string, body: unknown) => {
+    await settle();
+    const index = pending.findIndex((request) => request.url.startsWith(prefix));
+    expect(index, `an open ${prefix} request`).toBeGreaterThanOrEqual(0);
+    pending.splice(index, 1)[0]!.answer(body);
+    await settle();
+  };
+  return { answer };
+}
+
+/** Records the DOM as committed with the props, before any effect of that commit can correct it. */
+function Probe({ onCommit }: { onCommit: () => void }) {
+  useLayoutEffect(onCommit);
+  return null;
+}
+
+/**
+ * A root whose `show` rerenders the same loader instance and returns the text committed in that very
+ * frame: what the merchant sees before the loader's own effects run.
+ */
+function mounted() {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  let frame = "";
+  const record = () => {
+    frame = container.textContent ?? "";
+  };
+  return {
+    container,
+    show: (node: ReactNode) => {
+      act(() =>
+        root.render(
+          <>
+            {node}
+            <Probe onCommit={record} />
+          </>,
+        ),
+      );
+      return frame;
+    },
+    unmount: () => act(() => root.unmount()),
+  };
+}
+
+const named = (name: string) => ({
+  ...baselineBody,
+  profile: {
+    ...liveProfile,
+    experiments: [{ ...firstExperiment!, name }, ...restExperiments],
+  },
+});
+
+describe("ShopifyWorkspaceLoader across navigation", () => {
+  it("never shows an earlier reporting window under a new one", async () => {
+    const { answer } = hold();
+    const view = mounted();
+    view.show(<ShopifyWorkspaceLoader page="overview" initialNew={false} days={7} />);
+    await answer("/api/config/baseline", named("Seven day test"));
+    await answer("/api/analytics/overview?days=7", { ...overviewBody, days: 7 });
+    expect(view.container.textContent).toContain("Seven day test");
+
+    // Same component instance, new selection: the 7-day result must disappear at once.
+    const frame = view.show(
+      <ShopifyWorkspaceLoader page="overview" initialNew={false} days={30} />,
+    );
+    expect(frame).toContain("Loading store workspace");
+    expect(frame).not.toContain("Seven day test");
+    expect(view.container.textContent).not.toContain("Seven day test");
+
+    // Switching again before the 30-day answer lands, then answering the abandoned request late.
+    view.show(<ShopifyWorkspaceLoader page="overview" initialNew={false} days={90} />);
+    await answer("/api/config/baseline", named("Thirty day test"));
+    await answer("/api/analytics/overview?days=30", overviewBody);
+    expect(view.container.textContent).toContain("Loading store workspace");
+    expect(view.container.textContent).not.toContain("Thirty day test");
+
+    await answer("/api/config/baseline", named("Ninety day test"));
+    await answer("/api/analytics/overview?days=90", { ...overviewBody, days: 90 });
+    await settle();
+    expect(view.container.textContent).toContain("Ninety day test");
+    expect(view.container.textContent).not.toMatch(/Seven day test|Thirty day test/);
+    view.unmount();
+  });
+
+  it("never renders Configuration review without its plan after visiting Activity", async () => {
+    const { answer } = hold();
+    const view = mounted();
+    view.show(<ShopifyWorkspaceLoader page="config" configView="review" />);
+    await answer("/api/config/baseline", baselineBody);
+    await answer("/api/config/plan", plan);
+    expect(view.container.textContent).toContain("Review and publish changes to version 4");
+
+    // What /config?view=activity passes: the page changes, configView stays "review".
+    const toActivity = view.show(
+      <ShopifyWorkspaceLoader page="config-activity" configView="review" />,
+    );
+    expect(toActivity).toContain("Loading store workspace");
+    expect(toActivity).not.toContain("Review and publish");
+    await answer("/api/config/baseline", baselineBody);
+    await answer("/api/config/audit", auditBody);
+    expect(view.container.textContent).toContain("shopify:70123");
+
+    // Back to Review: the activity result (which has no plan) must not reach ConfigReviewView.
+    const toReview = view.show(<ShopifyWorkspaceLoader page="config" configView="review" />);
+    expect(toReview).toContain("Loading store workspace");
+    expect(toReview).not.toContain("shopify:70123");
+    await answer("/api/config/baseline", baselineBody);
+    await answer("/api/config/plan", plan);
+    expect(view.container.textContent).toContain("Review and publish changes to version 4");
+
+    // Review to Source reloads too, rather than reusing a result for another selection.
+    expect(view.show(<ShopifyWorkspaceLoader page="config" configView="source" />)).toContain(
+      "Loading store workspace",
+    );
+    view.unmount();
+  });
+});
+
+describe("ShopifyWorkspaceLoader query hydration", () => {
+  it("opens the editor for ?edit=", async () => {
+    serve({ "/api/config/baseline": ok(baselineBody) });
+    const html = await mount(
+      <ShopifyWorkspaceLoader page="blocks" initialEditKey={firstBlock!.key} />,
+    );
+    expect(html).not.toContain("Loading store workspace");
+    expect(html).toContain('value="Live matching cups"');
+  });
+
+  it("opens a blank editor for ?new=1", async () => {
+    serve({ "/api/config/baseline": ok(baselineBody) });
+    const html = await mount(<ShopifyWorkspaceLoader page="blocks" initialNew />);
+    expect(html).toContain("<h1>New block</h1>");
+    expect(html).not.toContain('value="Live matching cups"');
+  });
+
+  it("skips the report while editing on Overview", async () => {
+    serve({
+      "/api/config/baseline": ok(baselineBody),
+      "/api/analytics/overview": ok(overviewBody),
+    });
+    await mount(
+      <ShopifyWorkspaceLoader page="overview" initialEditKey={firstExperiment!.key} days={30} />,
+    );
+    expect(requested().map((call) => call.url)).toEqual(["/api/config/baseline"]);
+  });
+
+  it("opens Source JSON for ?view=source", async () => {
+    serve({
+      "/api/config/baseline": ok(baselineBody),
+      "/api/config/plan": ok(plan),
+    });
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () =>
+      root.render(<ShopifyWorkspaceLoader page="config" configView="source" />),
+    );
+    for (let i = 0; i < 20 && container.querySelector("textarea") === null; i++)
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(container.querySelector("textarea")?.value).toBe(baselineBody.canonicalProfile);
+    act(() => root.unmount());
+  });
+});
+
+/** The same profile with every object's keys reversed, so it is not in canonical order. */
+const reversed = (value: unknown): unknown =>
+  Array.isArray(value)
+    ? value.toReversed().map(reversed)
+    : value && typeof value === "object"
+      ? Object.fromEntries(
+          Object.entries(value)
+            .toReversed()
+            .map(([key, item]) => [key, reversed(item)]),
+        )
+      : value;
+
+describe("Source JSON parity with server rendering", () => {
+  const pilot = JSON.parse(
+    readFileSync(
+      join(import.meta.dirname, "../../../examples/merchant-pilot.convert-profile.json"),
+      "utf8",
+    ),
+  ) as Record<string, unknown>;
+  const stored = {
+    schemaVersion: pilot["schemaVersion"],
+    ...(reversed(pilot) as Record<string, unknown>),
+  };
+
+  it("loads byte-for-byte the canonical text the server renders", async () => {
+    const parsed = parseConvertProfile(stored);
+    if (!parsed.ok) throw new Error("the pilot profile must parse");
+    const ssr = serializeCanonicalProfile(parsed.value);
+    // The fixture really is out of canonical order, so a client re-serialization would differ.
+    expect(Object.keys(stored)[0]).toBe("schemaVersion");
+    expect(`${JSON.stringify(parsed.value, null, 2)}\n`).not.toBe(ssr);
+
+    // The real baseline route, answering for a gateway tenant from a stored, out-of-order profile.
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    vi.stubEnv("CONVERT_SHOPIFY_ADMIN_AUTH_ENABLED", "false");
+    vi.stubEnv("CONVERT_API_URL", "https://api.example.org");
+    vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
+    vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
+    vi.stubEnv("CONVERT_TENANT_ID", TENANT);
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        tenantId: TENANT,
+        version: 9,
+        digest: computeProfileDigest(parsed.value),
+        profile: stored,
+      }),
+    );
+    const response = await baselineRoute(
+      new Request("https://admin.example.org/api/config/baseline", {
+        headers: { authorization: "Bearer gateway-token" },
+      }),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body["canonicalProfile"]).toBe(ssr);
+
+    fetchMock.mockReset();
+    serve({
+      "/api/config/baseline": ok(body),
+      "/api/config/plan": ok({
+        ...plan,
+        currentDigest: body["digest"],
+        desiredDigest: body["digest"],
+      }),
+    });
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () =>
+      root.render(<ShopifyWorkspaceLoader page="config" configView="source" />),
+    );
+    for (let i = 0; i < 20 && container.querySelector("textarea") === null; i++)
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(container.querySelector("textarea")?.value).toBe(ssr);
+    // The server plans exactly that text, so a mismatched canonical copy would fail closed.
+    expect(String(fetchMock.mock.calls[1]![1]!.body)).toBe(ssr);
+    act(() => root.unmount());
+  });
+
+  it("fails closed when the baseline omits the canonical text", async () => {
+    const { canonicalProfile: _omitted, ...withoutCanonical } = baselineBody;
+    serve({
+      "/api/config/baseline": ok(withoutCanonical),
+      "/api/config/plan": ok(plan),
+    });
+    const html = await mount(<ShopifyWorkspaceLoader page="config" configView="review" />);
+    expect(html).toContain('role="alert"');
+    expect(html).not.toContain("Review and publish");
+    expect(requested().map((call) => call.url)).toEqual(["/api/config/baseline"]);
+  });
+});
+
+/** Console OIDC and Shopify Admin session auth both enabled. */
+function bothOn() {
+  vi.stubEnv("CONSOLE_OIDC_ENABLED", "true");
+  vi.stubEnv("CONSOLE_OIDC_ISSUER", "http://127.0.0.1:9");
+  vi.stubEnv("CONSOLE_OIDC_AUDIENCE", "https://console.example.org/api");
+  vi.stubEnv("CONSOLE_OIDC_CLIENT_ID", "archway-console");
+  vi.stubEnv(
+    "CONSOLE_OIDC_STORE_BINDINGS_JSON",
+    JSON.stringify([{ orgId: "org-1", storeId: "store-1", tenantId: TENANT }]),
+  );
+  vi.stubEnv("CONVERT_SHOPIFY_ADMIN_AUTH_ENABLED", "true");
+  vi.stubEnv("CONVERT_SHOPIFY_API_KEY", "0123456789abcdef0123456789abcdef");
+  vi.stubEnv("CONVERT_SHOPIFY_API_SECRET", "shopify-app-secret-" + "s".repeat(24));
+  vi.stubEnv("CONVERT_API_URL", "https://api.example.org");
+}
+
+describe("Console OIDC and Shopify Admin auth together on a document load", () => {
+  it("hands a headerless Shopify navigation to the client loader", async () => {
+    bothOn();
+    headerMock.mockResolvedValue(new Headers());
+    for (const page of [
+      () => Blocks({ searchParams: Promise.resolve({}) }),
+      () => ConfigPage({ searchParams: Promise.resolve({}) }),
+    ]) {
+      const html = render(await page());
+      expect(html).toContain("Loading store workspace...");
+      expect(html).not.toContain('role="alert"');
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("server-renders a Console navigation that carries a bearer token", async () => {
+    bothOn();
+    headerMock.mockResolvedValue(new Headers({ authorization: "Bearer console.token.value" }));
+    for (const page of [
+      () => Blocks({ searchParams: Promise.resolve({}) }),
+      () => ConfigPage({ searchParams: Promise.resolve({}) }),
+    ]) {
+      const html = render(await page());
+      expect(html).not.toContain("Loading store workspace");
+      // The unverifiable Console token is refused, and never answered with sample data.
+      expect(html).toMatch(/role="alert"|The live profile is unavailable/);
+      for (const sampleText of ["Complete the set", "Checkout pairings"])
+        expect(html).not.toContain(sampleText);
+    }
   });
 });

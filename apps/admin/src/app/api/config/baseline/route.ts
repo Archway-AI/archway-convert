@@ -1,3 +1,4 @@
+import { serializeCanonicalProfile } from "@archwayai/convert-config";
 import { adminAuthMode } from "../../../../auth";
 import {
   ADMIN_RESPONSE_HEADERS,
@@ -31,6 +32,8 @@ export async function GET(request: Request) {
     version,
     digest,
     profile,
+    // The exact Source JSON server rendering shows, so a client-loaded editor matches it byte for byte.
+    canonicalProfile: serializeCanonicalProfile(profile),
     applyEnabled,
     shopDomain: profile.host.shopDomain ?? null,
     ...(baseline.source === "live" && baseline.tenantId ? { tenantId: baseline.tenantId } : {}),
