@@ -9,27 +9,57 @@ import { list, objects, type Json } from "./promo-builder";
 /** An ISO-4217 code, or null when nothing says which currency amounts are in. */
 export type RulesetCurrency = string | null;
 
+const CURRENCY_CODE_RE = /^[A-Z]{3}$/;
+
 interface RuleScope {
   readonly match?: unknown;
   readonly conditions?: unknown;
 }
 
+const MAX_DEPTH = 64;
+
 /**
- * The currency that a rule's own conditions limit it to. Undefined means they do not limit it. Null
- * means they do, but to several currencies, to none or to one without known minor units, so its
- * amounts stay in minor units. A rule that matches on any condition can also match carts in other
- * currencies, so its currency condition says nothing about its amounts.
+ * The currencies a cart can be in when a condition matches. Undefined means any currency. Codes
+ * without known minor units count too, so a condition for one still limits the cart. "All" keeps
+ * the currencies its limited conditions share. "Any" has a limit only when each condition has one.
+ */
+function allowedCurrencies(condition: Json, depth = 0): ReadonlySet<string> | undefined {
+  if (depth > MAX_DEPTH) return undefined;
+  const { type, operator, match } = condition;
+  if (type === "currency_code" && operator === "in") {
+    return new Set(
+      list(condition["currencies"]).filter(
+        (code): code is string => typeof code === "string" && CURRENCY_CODE_RE.test(code),
+      ),
+    );
+  }
+  if (type !== "group" || (match !== "all" && match !== "any")) return undefined;
+  const children = objects(condition["conditions"]).map((child) =>
+    allowedCurrencies(child, depth + 1),
+  );
+  const limits = children.filter((codes) => codes !== undefined);
+  if (!limits.length || (match === "any" && limits.length < children.length)) return undefined;
+  return limits.reduce((left, right) =>
+    match === "any"
+      ? new Set([...left, ...right])
+      : new Set([...left].filter((code) => right.has(code))),
+  );
+}
+
+/**
+ * The currency that a rule's own conditions limit it to, at any depth. Undefined means they do not
+ * limit it. Null means they do, but to several currencies, to none or to one without known minor
+ * units, so its amounts stay in minor units.
  */
 export function pinnedCurrency(rule: RuleScope): RulesetCurrency | undefined {
-  if (rule.match === "any") return undefined;
-  const pins = objects(rule.conditions)
-    .filter(({ type, operator }) => type === "currency_code" && operator === "in")
-    .map(({ currencies }) => [...new Set(list(currencies))]);
-  if (!pins.length) return undefined;
-  const [code, ...others] = pins.reduce((left, right) =>
-    left.filter((item) => right.includes(item)),
-  );
-  return !others.length && typeof code === "string" && isKnownCurrencyCode(code) ? code : null;
+  const allowed = allowedCurrencies({
+    type: "group",
+    match: rule.match === "any" ? "any" : "all",
+    conditions: rule.conditions,
+  });
+  if (allowed === undefined) return undefined;
+  const [only] = allowed;
+  return allowed.size === 1 && only !== undefined && isKnownCurrencyCode(only) ? only : null;
 }
 
 /** What a rule's amounts are in. Only a rule that its conditions do not limit uses the store's. */
@@ -53,7 +83,7 @@ export function resolveRulesetCurrency(
   const codes = new Set(
     [...objects(profile?.["blocks"]), ...objects(profile?.["promoPlacements"])].flatMap(
       ({ currencyCode }) =>
-        typeof currencyCode === "string" && /^[A-Z]{3}$/.test(currencyCode) ? currencyCode : [],
+        typeof currencyCode === "string" && CURRENCY_CODE_RE.test(currencyCode) ? currencyCode : [],
     ),
   );
   const [only = null] = codes;

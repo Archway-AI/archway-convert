@@ -42,7 +42,11 @@ import {
   type ConditionRow,
   type RulesetForm,
 } from "../src/app/config/ruleset-builder";
-import { resolveRulesetCurrency } from "../src/app/config/ruleset-currency";
+import {
+  pinnedCurrency,
+  resolveRulesetCurrency,
+  ruleCurrency,
+} from "../src/app/config/ruleset-currency";
 import {
   applyStagedDraft,
   createDomainEdit,
@@ -462,6 +466,14 @@ const pinTo = (...currencies: string[]): Json => ({
   operator: "in",
   currencies,
 });
+const groupOf = (match: "all" | "any" | "not", ...conditions: Json[]): Json => ({
+  type: "group",
+  match,
+  conditions,
+});
+/** A JPY limit inside this many groups. */
+const nest = (levels: number) =>
+  Array.from({ length: levels }).reduce<Json>((inner) => groupOf("all", inner), pinTo("JPY"));
 const subtotalOf = (minCents: number): Json => ({ type: "cart_subtotal", minCents });
 /** A store in one currency with a ruleset `test` that asks for a subtotal. */
 const storeWithTest = (code: string, minCents: number): Json => ({
@@ -557,6 +569,36 @@ describe("ruleset currency", () => {
     ],
   ])("resolves %s", (_name, store, from, isSample, expected) => {
     expect(resolveRulesetCurrency(store, from, isSample)).toBe(expected);
+  });
+
+  const inUs: Json = { type: "country_code", operator: "in", countries: ["US"] };
+  it.each<[string, Json, string | null | undefined]>([
+    ["all of an unknown code", groupOf("all", pinTo("QQQ")), null],
+    ["all of one code and a country", groupOf("all", inUs, pinTo("CHF")), "CHF"],
+    ["all of two codes", groupOf("all", pinTo("JPY"), pinTo("CHF")), null],
+    ["any of the same code", groupOf("any", pinTo("JPY"), pinTo("JPY")), "JPY"],
+    ["any of a known and an unknown code", groupOf("any", pinTo("JPY"), pinTo("QQQ")), null],
+    ["any of a code and a country", groupOf("any", pinTo("JPY"), inUs), undefined],
+    ["any of nothing", groupOf("any"), undefined],
+    ["not an unknown code", groupOf("not", pinTo("QQQ")), undefined],
+    ["a group within a group", groupOf("all", groupOf("any", pinTo("JPY"))), "JPY"],
+  ])("limits a rule to the currency of a group: %s", (_name, group, pin) => {
+    const nestedRule = { match: "all", conditions: [subtotalOf(5000), group] };
+    expect(pinnedCurrency(nestedRule)).toBe(pin);
+    expect(ruleCurrency(nestedRule, "USD")).toBe(pin === undefined ? "USD" : pin);
+  });
+
+  it("combines the conditions of a rule like those of a group", () => {
+    const pins = [groupOf("all", pinTo("JPY", "CHF")), pinTo("CHF")];
+    expect(pinnedCurrency({ conditions: pins })).toBe("CHF");
+    expect(pinnedCurrency({ match: "any", conditions: pins })).toBeNull();
+    expect(pinnedCurrency({ match: "any", conditions: [pinTo("JPY"), pinTo("JPY")] })).toBe("JPY");
+    expect(pinnedCurrency({ match: "all", conditions: [] })).toBeUndefined();
+  });
+
+  it("stops looking for currencies in groups nested too deep", () => {
+    expect(pinnedCurrency({ conditions: [nest(63)] })).toBe("JPY");
+    expect(pinnedCurrency({ conditions: [nest(64)] })).toBeUndefined();
   });
 
   it.each<[string | null, string, number, string, string]>([
@@ -1124,8 +1166,11 @@ describe("rulesets workspace", () => {
     expect((rulesOf(edit!.entry)[0]!["conditions"] as Json[])[0]).toEqual(subtotalOf(5000));
   });
 
-  it("keeps amounts of a rule for an unknown currency in minor units", async () => {
-    const limited = ruleset([rule("one", { conditions: [subtotalOf(5000), pinTo("QQQ")] })]);
+  it.each([
+    ["an unknown currency", pinTo("QQQ")],
+    ["a group with an unknown currency", groupOf("all", pinTo("QQQ"))],
+  ])("keeps amounts of a rule for %s in minor units", async (_name, pin) => {
+    const limited = ruleset([rule("one", { conditions: [subtotalOf(5000), pin] })]);
     const rulesets = [...sample.rulesets, limited];
     const store = parseConvertProfile({ ...storeIn("USD"), rulesets });
     if (!store.ok) throw new Error(store.errors.join("\n"));
@@ -1148,27 +1193,34 @@ describe("rulesets workspace", () => {
     }
   });
 
-  it("lists the published currency that a live check starts in", async () => {
-    const [published, drafted] = [pairingsIn("CHF"), pairingsIn("JPY")];
-    const draft = stageDomainEdit(
-      null,
-      "rulesets",
-      base,
-      createDomainEdit("rulesets", drafted, published),
-    );
-    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
-    const bodies = traceBodies();
-    await mount(page({ profile: { ...unpriced, rulesets: [published] } as never }));
-    expect(shown("#ruleset-pairings")).toContain("currency is JPY");
-    const select = field("Cart currency") as HTMLSelectElement;
-    expect([...select.options].map(({ value }) => value)).toEqual(
-      expect.arrayContaining(["CHF", "JPY"]),
-    );
-    expect(select.value).toBe("CHF");
-    expect(select.selectedOptions[0]!.textContent).toBe("CHF");
-    await click("Run live check");
-    expect(bodies).toMatchObject([{ context: { cart: { currencyCode: "CHF" } } }]);
-  });
+  it.each([
+    ["a condition", pinTo("CHF")],
+    ["a group", groupOf("all", pinTo("CHF"))],
+  ])(
+    "lists the currency that %s of a published rule starts a live check in",
+    async (_name, pin) => {
+      const published = { ...pairings, rules: [rule("any", { conditions: [pin] })] };
+      const drafted = pairingsIn("JPY");
+      const draft = stageDomainEdit(
+        null,
+        "rulesets",
+        base,
+        createDomainEdit("rulesets", drafted, published),
+      );
+      sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
+      const bodies = traceBodies();
+      await mount(page({ profile: { ...unpriced, rulesets: [published] } as never }));
+      expect(shown("#ruleset-pairings")).toContain("currency is JPY");
+      const select = field("Cart currency") as HTMLSelectElement;
+      expect([...select.options].map(({ value }) => value)).toEqual(
+        expect.arrayContaining(["CHF", "JPY"]),
+      );
+      expect(select.value).toBe("CHF");
+      expect(select.selectedOptions[0]!.textContent).toBe("CHF");
+      await click("Run live check");
+      expect(bodies).toMatchObject([{ context: { cart: { currencyCode: "CHF" } } }]);
+    },
+  );
 
   it("runs live checks only in a currency someone chose or the store spells out", async () => {
     const bodies = traceBodies();
