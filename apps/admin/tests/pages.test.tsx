@@ -22,7 +22,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-const pages = { Dashboard, Blocks, Promos, Surveys, Landing, Rulesets };
+const pages = { Dashboard, Blocks, Promos: () => Promos({}), Surveys, Landing, Rulesets };
 const text = (html: string) => html.replace(/<[^>]+>/g, "");
 
 it("compares each active experiment with a holdout", async () => {
@@ -201,7 +201,7 @@ it("spaces every interpunct", async () => {
 it("shows the fixed countdown ending at its deadline without disabling the bar", async () => {
   const deadline = Date.parse("2027-01-11T00:00:00Z");
   using clock = vi.spyOn(Date, "now").mockReturnValue(deadline - 1);
-  const preview = render(await Promos())
+  const preview = render(await Promos({}))
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
   expect(preview).toContain("Smart Bar Enabled studio-weekend-shipping");
@@ -212,7 +212,24 @@ it("shows the fixed countdown ending at its deadline without disabling the bar",
   expect(preview).toContain("Overlay Disabled tableware-restock");
   expect(preview).toContain("Get the next restock announcement Overlay");
   clock.mockReturnValue(deadline);
-  const ended = text(render(await Promos()));
+  const ended = text(render(await Promos({})));
   expect(ended).toContain("Countdown · Fixed (Ended)");
   expect(ended).toContain("Enabled");
+});
+
+it("offers in-place editing on every sample promo and a focused editor by URL", async () => {
+  const index = render(await Promos({}));
+  for (const key of ["studio-weekend-shipping", "tableware-restock"]) {
+    expect(index).toContain(`href="/promos?edit=${key}"`);
+    expect(index).toContain(`aria-label="Duplicate ${key}"`);
+  }
+  expect(index).toMatch(/href="\/promos\?new=1"[^>]*>\+ New promo<\/a>/);
+
+  const open = async (query: { edit?: string | string[]; new?: string }) =>
+    text(render(await Promos({ searchParams: Promise.resolve(query) })));
+  expect(await open({ edit: "tableware-restock" })).toMatch(
+    /Promos.*Edit promo.*tableware-restock/,
+  );
+  expect(await open({ new: "1" })).toContain("New promo");
+  expect(await open({ edit: ["a", "b"] })).toContain("Get the next restock announcement");
 });

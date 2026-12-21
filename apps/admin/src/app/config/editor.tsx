@@ -2,6 +2,14 @@
 import { Button } from "@archwayai/ui/ui";
 import type { ProfileDiffPlan } from "@archwayai/convert-config";
 import { useEffect, useState } from "react";
+import {
+  applyStagedPromos,
+  reconcileDraftWithBaseline,
+  stagedEdits,
+  useWorkspaceDraft,
+  withoutPublished,
+  type LoadedBaseline,
+} from "../draft-store";
 import { GuidedBuilders, readDraft } from "./guided-builders";
 import { isLocked, submitApply, submitPlan, type EditorState } from "./model";
 import { PlanChanges } from "./plan-changes";
@@ -9,12 +17,22 @@ import { Sep } from "../../sep";
 
 export type EditorView = "review" | "source";
 
+/** Without a loaded workspace there is no scope, so no draft can be read. */
+const UNKNOWN_WORKSPACE: LoadedBaseline = {
+  source: "live",
+  version: 0,
+  digest: "",
+  profile: {},
+  applyEnabled: false,
+};
+
 export default function Editor({
   initialProfile,
   baselinePlan,
   currentVersion,
   currentDigest,
   applyEnabled,
+  workspace,
   initialView = "review",
 }: {
   initialProfile: string;
@@ -22,6 +40,8 @@ export default function Editor({
   currentVersion: number;
   currentDigest: string;
   applyEnabled: boolean;
+  /** The loaded workspace, which decides whose staged promo changes this page may offer. */
+  workspace?: LoadedBaseline;
   initialView?: EditorView;
 }) {
   const [text, setText] = useState(initialProfile);
@@ -32,6 +52,9 @@ export default function Editor({
     plan: baselinePlan,
     reviewed: true,
   });
+  const drafts = useWorkspaceDraft(workspace ?? UNKNOWN_WORKSPACE, false);
+  const [handoff, setHandoff] = useState<"offered" | "loaded" | "invalid" | "conflict">("offered");
+  const staged = stagedEdits(drafts.draft).length;
   useEffect(() => {
     if (state.status !== "checking") return;
     const controller = new AbortController();
@@ -74,13 +97,32 @@ export default function Editor({
     if (!applyEnabled || !plan?.hasChanges) return;
     setState({ status: "applying" });
     const outcome = await submitApply(text, tracked);
-    if (outcome.ok) setTracked(outcome.tracked);
+    if (outcome.ok) {
+      const profile = readDraft(text);
+      setTracked(outcome.tracked);
+      if (profile)
+        drafts.advance({ ...outcome.tracked, profile }, (draft) =>
+          withoutPublished(draft, profile),
+        );
+    }
     setState({ status: outcome.ok ? "applied" : "error", message: outcome.message });
   }
 
   function edit(next: string, mode: "live" | "plan") {
     setText(next);
     setState({ status: "checking", mode });
+  }
+
+  function loadStaged() {
+    const { draft } = drafts;
+    const profile = readDraft(text);
+    if (!draft) return;
+    if (!profile) return setHandoff("invalid");
+    // The editor text stands in for the live profile, so edits made here count as changes too.
+    const reconciled = reconcileDraftWithBaseline(draft, { ...tracked, profile });
+    if (reconciled.status === "conflict") return setHandoff("conflict");
+    setHandoff("loaded");
+    edit(JSON.stringify(applyStagedPromos(profile, reconciled.draft), null, 2), "plan");
   }
 
   function showSource(open: boolean) {
@@ -94,6 +136,44 @@ export default function Editor({
 
   return (
     <>
+      {staged > 0 && (
+        <section className="panel staged-banner" aria-label="Staged promo changes">
+          <p role="status">
+            {handoff === "loaded"
+              ? "Staged promo changes loaded. Review the change plan before applying."
+              : `You have ${staged} staged promo ${staged === 1 ? "change" : "changes"} from Promos.`}
+          </p>
+          {handoff === "invalid" && (
+            <p className="warning" role="alert">
+              Source JSON has a syntax error. Fix or revert it, then load your staged changes. Your
+              text was not changed.
+            </p>
+          )}
+          {handoff === "conflict" && (
+            <p className="warning" role="alert">
+              Source JSON has different values for the same settings. Review the conflict from
+              Promos, or revert those settings here first. Your text was not changed.
+            </p>
+          )}
+          <div className="actions">
+            {handoff !== "loaded" && (
+              <Button variant="secondary" disabled={locked} onClick={loadStaged}>
+                Load staged changes
+              </Button>
+            )}
+            <Button
+              variant="secondary"
+              disabled={locked}
+              onClick={() => {
+                setHandoff("offered");
+                drafts.update(() => null);
+              }}
+            >
+              Discard
+            </Button>
+          </div>
+        </section>
+      )}
       <section className="panel">
         <div className="between">
           <h2>Change plan</h2>

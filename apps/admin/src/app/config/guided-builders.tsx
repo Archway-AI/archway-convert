@@ -1,344 +1,45 @@
 "use client";
 
-import { currencyDigitsOrUndefined } from "@archwayai/convert-config/currency";
 import { Badge, Button } from "@archwayai/ui/ui";
 import { useId, useState } from "react";
+import { Choice, placementKinds, PromoFields, Text, Toggle } from "./form-fields";
+import {
+  buildPromo,
+  entries,
+  fail,
+  failed,
+  findEntry,
+  isObject,
+  KEY_RE,
+  list,
+  MALFORMED_MESSAGE,
+  numeric,
+  objects,
+  plain,
+  promoDefaults,
+  promoFormFromEntry,
+  readDraft,
+  slug,
+  splitList,
+  str,
+  upsert,
+  wholeNumber,
+  type Built,
+  type Failure,
+  type Json,
+} from "./promo-builder";
 
-type Json = { [key: string]: unknown };
-export type Built = { readonly ok: true; readonly profile: Json } | Failure;
-type Failure = { readonly ok: false; readonly message: string };
+export {
+  buildPromo,
+  MALFORMED_MESSAGE,
+  promoDefaults,
+  promoFormFromEntry,
+  readDraft,
+  type Built,
+  type PromoForm,
+} from "./promo-builder";
 
-export const MALFORMED_MESSAGE =
-  "Fix JSON syntax in convert-profile.json before using guided builders.";
-const KEY_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
-const OVERLAY_KEY_RE = /^[a-z_][a-z0-9_.-]{0,127}$/;
-const SLOT_REF_RE = /^(?:doppler|vault|kms|aws-sm|gcp-sm|env|slot):[A-Za-z0-9._:/-]+$/;
-const UNSAFE_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
 const OFFER_BLOCK_TYPES = new Set(["upsell_offer", "smart_cart_cross_sell", "smart_cart_addon"]);
-
-const isObject = (value: unknown): value is Json =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-const entries = (profile: Json, collection: string): readonly unknown[] => {
-  const value = profile[collection];
-  return Array.isArray(value) ? value : [];
-};
-const fail = (message: string): Failure => ({ ok: false, message });
-
-export function readDraft(text: string): Json | null {
-  try {
-    const value: unknown = JSON.parse(text);
-    return isObject(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-function upsert(profile: Json, collection: string, entry: Json, field = "key"): Json {
-  const current = entries(profile, collection);
-  const index = current.findIndex((item) => isObject(item) && item[field] === entry[field]);
-  return {
-    ...profile,
-    [collection]: index === -1 ? [...current, entry] : current.with(index, entry),
-  };
-}
-
-const findEntry = (profile: Json | null, collection: string, key: string): Json | undefined =>
-  profile
-    ? entries(profile, collection).find(
-        (item): item is Json => isObject(item) && item["key"] === key,
-      )
-    : undefined;
-
-const str = (value: unknown, fallback = "") => (typeof value === "string" ? value : fallback);
-const numeric = (value: unknown, fallback = "") =>
-  typeof value === "number" ? String(value) : fallback;
-const list = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : []);
-const objects = (value: unknown): readonly Json[] => list(value).filter(isObject);
-
-function plain(value: string, label: string, max: number): string | Failure {
-  const text = value.trim();
-  if (!text) return fail(`Enter ${label}.`);
-  if (text.length > max) return fail(`Keep ${label} to ${max} characters.`);
-  if (UNSAFE_RE.test(text))
-    return fail(`Remove angle brackets and control characters from ${label}.`);
-  return text;
-}
-const failed = (value: unknown): value is Failure => isObject(value) && value["ok"] === false;
-
-function wholeNumber(value: string, label: string, min: number, max: number): number | Failure {
-  const number = Number(value);
-  if (value.trim() === "" || !Number.isInteger(number) || number < min || number > max)
-    return fail(`Enter ${label} as a whole number from ${min} to ${max}.`);
-  return number;
-}
-
-const slug = (label: string) =>
-  label
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 128);
-
-const splitList = (value: string) =>
-  value
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean);
-
-/** `cart_value` triggers have no guided fields, so an edit can only keep the existing one. */
-type PromoTrigger = "exit_intent" | "scroll_percent" | "dwell_seconds" | "cart_value";
-
-export interface PromoForm {
-  readonly kind: "promo_bar" | "promo_overlay";
-  readonly enabled?: boolean;
-  readonly key: string;
-  readonly message: string;
-  readonly secondMessage: string;
-  readonly completedMessage: string;
-  readonly freeShippingThreshold: string;
-  readonly countdown: "none" | "fixed" | "evergreen";
-  readonly endsAt: string;
-  readonly durationHours: string;
-  readonly heading: string;
-  readonly trigger: PromoTrigger;
-  readonly triggerValue: string;
-  readonly leadCapture: boolean;
-  readonly email: boolean;
-  readonly sms: boolean;
-  readonly consentText: string;
-  readonly submitLabel: string;
-  readonly slotRef: string;
-}
-
-export const promoDefaults: PromoForm = {
-  kind: "promo_bar",
-  enabled: true,
-  key: "new-promo",
-  message: "Free shipping on orders over $50",
-  secondMessage: "",
-  completedMessage: "You unlocked free shipping",
-  freeShippingThreshold: "50",
-  countdown: "none",
-  endsAt: "",
-  durationHours: "48",
-  heading: "Get early access to the next drop",
-  trigger: "exit_intent",
-  triggerValue: "50",
-  leadCapture: false,
-  email: true,
-  sms: false,
-  consentText: "I agree to receive marketing messages. Unsubscribe anytime.",
-  submitLabel: "Notify me",
-  slotRef: "",
-};
-
-/** `datetime-local` value for an ISO instant, in the browser's time zone. */
-function localDateTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  const pad = (value: number, width = 2) => String(value).padStart(width, "0");
-  return (
-    [pad(date.getFullYear(), 4), pad(date.getMonth() + 1), pad(date.getDate())].join("-") +
-    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
-  );
-}
-
-/** Minor units per major unit of a placement's currency. */
-const minorUnits = (entry: Json | undefined) =>
-  10 ** (currencyDigitsOrUndefined(str(entry?.["currencyCode"], "USD")) ?? 2);
-
-/** Keeps countdown copy when the mode changes, and everything else when it does not. */
-function countdownBase(existing: Json | undefined, mode: string): Json {
-  const countdown = existing?.["countdown"];
-  if (!isObject(countdown)) return { mode };
-  if (countdown["mode"] === mode) return { ...countdown };
-  const {
-    endsAtIso: _ends,
-    durationSeconds: _duration,
-    startedAtMs: _started,
-    ...copy
-  } = countdown;
-  return { ...copy, mode };
-}
-
-function promoBar(form: PromoForm, existing: Json | undefined): Json | Failure {
-  if (!KEY_RE.test(form.key))
-    return fail("Use a key of lowercase letters, numbers, hyphens or underscores.");
-  const messages: unknown[] = [];
-  for (const [value, label] of [
-    [form.message, "a message"],
-    [form.secondMessage, "the second message"],
-  ] as const) {
-    if (!value.trim() && messages.length) continue;
-    const text = plain(value, label, 500);
-    if (failed(text)) return text;
-    messages.push(text);
-  }
-  messages.push(...list(existing?.["messages"]).slice(2));
-  const entry: Json = { ...existing, kind: "promo_bar", key: form.key, messages };
-  if (form.completedMessage.trim()) {
-    const text = plain(form.completedMessage, "the completed message", 500);
-    if (failed(text)) return text;
-    entry["completedMessage"] = text;
-  } else delete entry["completedMessage"];
-  if (form.freeShippingThreshold.trim()) {
-    const cents = Math.round(Number(form.freeShippingThreshold) * minorUnits(existing));
-    if (!Number.isSafeInteger(cents) || cents < 0)
-      return fail("Enter the free shipping threshold as an amount of 0 or more.");
-    entry["freeShippingThresholdCents"] = cents;
-  } else delete entry["freeShippingThresholdCents"];
-  if (form.countdown === "fixed") {
-    const ends = new Date(form.endsAt);
-    if (!form.endsAt || Number.isNaN(ends.getTime()))
-      return fail("Choose when the countdown ends.");
-    const countdown = countdownBase(existing, "fixed");
-    // The input has minute precision, so an untouched value keeps the exact saved instant.
-    if (localDateTime(str(countdown["endsAtIso"])) !== form.endsAt)
-      countdown["endsAtIso"] = ends.toISOString();
-    entry["countdown"] = countdown;
-  } else if (form.countdown === "evergreen") {
-    const seconds = Math.round(Number(form.durationHours) * 3600);
-    if (!form.durationHours.trim() || !(seconds >= 1 && seconds <= 604800))
-      return fail("Enter an evergreen duration from 1 second up to 168 hours.");
-    entry["countdown"] = { ...countdownBase(existing, "evergreen"), durationSeconds: seconds };
-  } else delete entry["countdown"];
-  return entry;
-}
-
-function overlayTrigger(form: PromoForm, current: unknown): Json | Failure {
-  if (form.trigger === "cart_value")
-    return isObject(current) && current["type"] === "cart_value"
-      ? current
-      : fail("Add cart value triggers in Source JSON.");
-  if (form.trigger === "scroll_percent") {
-    const minPercent = wholeNumber(form.triggerValue, "the scroll depth", 1, 100);
-    return failed(minPercent) ? minPercent : { type: "scroll_percent", minPercent };
-  }
-  if (form.trigger === "dwell_seconds") {
-    const minSeconds = wholeNumber(form.triggerValue, "the dwell time", 0, 3600);
-    return failed(minSeconds) ? minSeconds : { type: "dwell_seconds", minSeconds };
-  }
-  return { type: "exit_intent" };
-}
-
-function leadCapture(form: PromoForm, current: Json | undefined): Json | Failure {
-  const chosen = [form.email && "email", form.sms && "sms"].filter(Boolean);
-  if (!chosen.length) return fail("Choose email, SMS or both for lead capture.");
-  const saved = list(current?.["channels"]);
-  const channels =
-    saved.length === chosen.length && chosen.every((channel) => saved.includes(channel))
-      ? saved
-      : chosen;
-  const consentText = plain(form.consentText, "consent text", 2000);
-  if (failed(consentText)) return consentText;
-  const capture: Json = { ...current, channels, consentRequired: true, consentText };
-  // The label is optional in the schema, so an entry saved without one stays editable.
-  if (current && !form.submitLabel.trim()) delete capture["submitLabel"];
-  else {
-    const submitLabel = plain(form.submitLabel, "a submit label", 200);
-    if (failed(submitLabel)) return submitLabel;
-    capture["submitLabel"] = submitLabel;
-  }
-  const ref = form.slotRef.trim();
-  if (!ref) delete capture["campaignsWebhookSlotRef"];
-  else if (ref !== current?.["campaignsWebhookSlotRef"]) {
-    if (!SLOT_REF_RE.test(ref) || ref.length > 256)
-      return fail(
-        "Use a secret slot reference such as doppler:convert/campaigns-webhook, never a URL or raw secret.",
-      );
-    capture["campaignsWebhookSlotRef"] = ref;
-  }
-  return capture;
-}
-
-function promoOverlay(form: PromoForm, existing: Json | undefined): Json | Failure {
-  if (!OVERLAY_KEY_RE.test(form.key))
-    return fail("Use an overlay key that starts with a lowercase letter or underscore.");
-  const heading = plain(form.heading, "a heading", 200);
-  if (failed(heading)) return heading;
-  const [current, ...otherTriggers] = list(existing?.["triggers"]);
-  const trigger = overlayTrigger(form, current);
-  if (failed(trigger)) return trigger;
-  const entry: Json = {
-    ...existing,
-    kind: "promo_overlay",
-    key: form.key,
-    heading,
-    triggers: [trigger, ...otherTriggers],
-  };
-  if (form.leadCapture) {
-    const saved = existing?.["leadCapture"];
-    const capture = leadCapture(form, isObject(saved) ? saved : undefined);
-    if (failed(capture)) return capture;
-    entry["leadCapture"] = capture;
-  } else delete entry["leadCapture"];
-  return entry;
-}
-
-const promoKind = (kind: unknown) => (kind === "promo_bar" ? "promo bar" : "promo overlay");
-
-export function buildPromo(profile: Json, form: PromoForm): Built {
-  const existing = findEntry(profile, "promoPlacements", form.key);
-  if (existing && existing["kind"] !== form.kind)
-    return fail(
-      `Key ${form.key} already exists as a ${promoKind(existing["kind"])}. Pick a new key or edit the existing placement.`,
-    );
-  const entry = form.kind === "promo_bar" ? promoBar(form, existing) : promoOverlay(form, existing);
-  if (failed(entry)) return entry;
-  if (typeof form.enabled === "boolean") entry["enabled"] = form.enabled;
-  return { ok: true, profile: upsert(profile, "promoPlacements", entry) };
-}
-
-/** The saved values of a placement. Fields it does not set are blank, never the create defaults. */
-export function promoFormFromEntry(entry: Json): PromoForm {
-  const shared = { ...promoDefaults, key: str(entry["key"]), enabled: entry["enabled"] !== false };
-  if (entry["kind"] !== "promo_overlay") {
-    const messages = list(entry["messages"]);
-    const cents = entry["freeShippingThresholdCents"];
-    const countdown = isObject(entry["countdown"]) ? entry["countdown"] : {};
-    const mode = countdown["mode"];
-    const seconds = countdown["durationSeconds"];
-    return {
-      ...shared,
-      kind: "promo_bar",
-      message: str(messages[0]),
-      secondMessage: str(messages[1]),
-      completedMessage: str(entry["completedMessage"]),
-      freeShippingThreshold: typeof cents === "number" ? String(cents / minorUnits(entry)) : "",
-      countdown: mode === "fixed" || mode === "evergreen" ? mode : "none",
-      endsAt: localDateTime(str(countdown["endsAtIso"])),
-      durationHours:
-        typeof seconds === "number" ? String(seconds / 3600) : promoDefaults.durationHours,
-    };
-  }
-  const trigger = objects(entry["triggers"])[0] ?? {};
-  const type = trigger["type"];
-  const capture = isObject(entry["leadCapture"]) ? entry["leadCapture"] : null;
-  const channels = list(capture?.["channels"]);
-  return {
-    ...shared,
-    kind: "promo_overlay",
-    heading: str(entry["heading"]),
-    trigger:
-      type === "scroll_percent" || type === "dwell_seconds" || type === "cart_value"
-        ? type
-        : "exit_intent",
-    triggerValue: numeric(
-      trigger["minPercent"] ?? trigger["minSeconds"],
-      promoDefaults.triggerValue,
-    ),
-    leadCapture: capture !== null,
-    ...(capture
-      ? {
-          email: channels.includes("email"),
-          sms: channels.includes("sms"),
-          consentText: str(capture["consentText"]),
-          submitLabel: str(capture["submitLabel"]),
-          slotRef: str(capture["campaignsWebhookSlotRef"]),
-        }
-      : {}),
-  };
-}
 
 export const questionTypes = [
   ["single_choice", "Single choice"],
@@ -817,85 +518,6 @@ function useEntryForm<T extends { readonly key: string }>(
   };
 }
 
-function Text({
-  label,
-  value,
-  onChange,
-  type = "text",
-  placeholder,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  type?: "text" | "number" | "datetime-local";
-  placeholder?: string;
-}) {
-  return (
-    <label>
-      {label}
-      <input
-        type={type}
-        spellCheck={false}
-        value={value}
-        placeholder={placeholder}
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </label>
-  );
-}
-
-function Choice<T extends string>({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  value: T;
-  options: readonly (readonly [T, string])[];
-  onChange: (value: T) => void;
-}) {
-  return (
-    <label>
-      {label}
-      <select
-        value={value}
-        onChange={(event) => {
-          const match = options.find(([option]) => option === event.target.value);
-          if (match) onChange(match[0]);
-        }}
-      >
-        {options.map(([option, text]) => (
-          <option key={option} value={option}>
-            {text}
-          </option>
-        ))}
-      </select>
-    </label>
-  );
-}
-
-function Toggle({
-  label,
-  checked,
-  onChange,
-}: {
-  label: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-}) {
-  return (
-    <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(event) => onChange(event.target.checked)}
-      />
-      {label}
-    </label>
-  );
-}
-
 function ModePicker({
   mode,
   keys,
@@ -1033,7 +655,6 @@ function PromoBuilder({ profile, disabled, onCommit }: BuilderProps) {
   const editor = useEntryForm(profile, "promoPlacements", promoDefaults, promoFormFromEntry);
   const { form, set, mode } = editor;
   const built = editor.guard((current) => buildPromo(current, form));
-  const bar = form.kind === "promo_bar";
   const hasCartTrigger = objects(editor.entry?.["triggers"])[0]?.["type"] === "cart_value";
   return (
     <>
@@ -1051,10 +672,7 @@ function PromoBuilder({ profile, disabled, onCommit }: BuilderProps) {
             <Choice
               label="Placement"
               value={form.kind}
-              options={[
-                ["promo_bar", "Promo bar"],
-                ["promo_overlay", "Overlay"],
-              ]}
+              options={placementKinds}
               onChange={set("kind")}
             />
             <Text label="Placement key" value={form.key} onChange={set("key")} />
@@ -1062,101 +680,7 @@ function PromoBuilder({ profile, disabled, onCommit }: BuilderProps) {
         )}
         <Toggle label="Enabled" checked={form.enabled ?? true} onChange={set("enabled")} />
       </div>
-      {bar ? (
-        <>
-          <div className="row">
-            <Text label="Message" value={form.message} onChange={set("message")} />
-            <Text
-              label="Second message (optional)"
-              value={form.secondMessage}
-              onChange={set("secondMessage")}
-            />
-            <Text
-              label="Completed message (optional)"
-              value={form.completedMessage}
-              onChange={set("completedMessage")}
-            />
-            <Text
-              label="Free shipping threshold (optional)"
-              type="number"
-              value={form.freeShippingThreshold}
-              onChange={set("freeShippingThreshold")}
-            />
-          </div>
-          <div className="row">
-            <Choice
-              label="Countdown"
-              value={form.countdown}
-              options={[
-                ["none", "None"],
-                ["fixed", "Fixed end time"],
-                ["evergreen", "Evergreen"],
-              ]}
-              onChange={set("countdown")}
-            />
-            {form.countdown === "fixed" && (
-              <Text
-                label="Ends at"
-                type="datetime-local"
-                value={form.endsAt}
-                onChange={set("endsAt")}
-              />
-            )}
-            {form.countdown === "evergreen" && (
-              <Text
-                label="Duration (hours)"
-                type="number"
-                value={form.durationHours}
-                onChange={set("durationHours")}
-              />
-            )}
-          </div>
-        </>
-      ) : (
-        <>
-          <div className="row">
-            <Text label="Heading" value={form.heading} onChange={set("heading")} />
-            <Choice
-              label="Trigger"
-              value={form.trigger}
-              options={[
-                ["exit_intent", "Exit intent"],
-                ["scroll_percent", "Scroll depth"],
-                ["dwell_seconds", "Time on page"],
-                ...(hasCartTrigger ? [["cart_value", "Cart value (saved)"] as const] : []),
-              ]}
-              onChange={set("trigger")}
-            />
-            {(form.trigger === "scroll_percent" || form.trigger === "dwell_seconds") && (
-              <Text
-                label={form.trigger === "scroll_percent" ? "Scroll depth (%)" : "Seconds on page"}
-                type="number"
-                value={form.triggerValue}
-                onChange={set("triggerValue")}
-              />
-            )}
-          </div>
-          <Toggle
-            label="Capture leads with consent"
-            checked={form.leadCapture}
-            onChange={set("leadCapture")}
-          />
-          {form.leadCapture && (
-            <div className="row">
-              <Toggle label="Email" checked={form.email} onChange={set("email")} />
-              <Toggle label="SMS" checked={form.sms} onChange={set("sms")} />
-              <Text label="Consent text" value={form.consentText} onChange={set("consentText")} />
-              <Text label="Submit label" value={form.submitLabel} onChange={set("submitLabel")} />
-              <Text
-                label="Webhook secret slot (optional)"
-                placeholder="doppler:convert/campaigns-webhook"
-                value={form.slotRef}
-                onChange={set("slotRef")}
-              />
-            </div>
-          )}
-        </>
-      )}
+      <PromoFields form={form} set={set} cartTrigger={hasCartTrigger} />
       <Submit
         built={built}
         disabled={disabled}

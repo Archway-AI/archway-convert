@@ -3,10 +3,13 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ChartSpline, ExternalLink, Menu, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
+import { DraftBar } from "./draft-bar";
+import { DraftProvider } from "./draft-store";
 import {
   AppWorkspace,
   EmbeddedContext,
   EmbeddedHeader,
+  FocusModeContext,
   ThemeToggle,
   WorkspaceLayout,
   WorkspaceStateContext,
@@ -132,6 +135,7 @@ export function ConvertShell({
   const isReportingRoute = pathname === "/" || pathname === "/surveys";
   const configured = isReportingRoute ? reportingConfigured : workspaceConfigured;
   const [state, reportState] = useWorkspaceState(configured);
+  const [focusMode, setFocusMode] = useState(false);
   const embedded = envEmbedded || queryEmbedded;
   const context = useMemo(
     () => ({ embedded, queryEmbedded: embedded && !envEmbedded }),
@@ -141,34 +145,40 @@ export function ConvertShell({
   return (
     <EmbeddedContext.Provider value={context}>
       <WorkspaceStateContext.Provider value={reportState}>
-        <WorkspaceLayout
-          embedded={embedded}
-          rail={<Rail pathname={pathname} />}
-          header={
-            embedded ? (
-              <EmbeddedHeader pathname={pathname} state={state} />
-            ) : (
-              <>
-                <span className="row">
-                  <SidebarToggle />
-                  <Breadcrumb pathname={pathname} />
-                </span>
-                <span className="shell-utilities">
-                  <WorkspaceStatus state={state} />
-                  {consoleUrl ? (
-                    <a className="console-link" href={consoleUrl} rel="noopener noreferrer">
-                      Archway Console
-                      <ExternalLink size={14} aria-hidden="true" />
-                    </a>
-                  ) : null}
-                  <ThemeToggle />
-                </span>
-              </>
-            )
-          }
-        >
-          {children}
-        </WorkspaceLayout>
+        <FocusModeContext.Provider value={setFocusMode}>
+          <DraftProvider>
+            <WorkspaceLayout
+              embedded={embedded}
+              focusMode={focusMode}
+              footer={<DraftBar />}
+              rail={<Rail pathname={pathname} />}
+              header={
+                embedded ? (
+                  <EmbeddedHeader pathname={pathname} state={state} />
+                ) : (
+                  <>
+                    <span className="row">
+                      <SidebarToggle />
+                      <Breadcrumb pathname={pathname} />
+                    </span>
+                    <span className="shell-utilities">
+                      <WorkspaceStatus state={state} />
+                      {consoleUrl ? (
+                        <a className="console-link" href={consoleUrl} rel="noopener noreferrer">
+                          Archway Console
+                          <ExternalLink size={14} aria-hidden="true" />
+                        </a>
+                      ) : null}
+                      <ThemeToggle />
+                    </span>
+                  </>
+                )
+              }
+            >
+              {children}
+            </WorkspaceLayout>
+          </DraftProvider>
+        </FocusModeContext.Provider>
       </WorkspaceStateContext.Provider>
     </EmbeddedContext.Provider>
   );

@@ -33,7 +33,8 @@ const withMoney = (field: string, value: unknown, currency: string): unknown =>
     ? formatMinorUnitsMoney(value as number, currency)
     : value;
 
-function display(field: string, value: unknown, currency: string): string {
+/** A setting as merchants read it: money at its currency, on or off, or plain text. */
+export function display(field: string, value: unknown, currency: string): string {
   if (value === undefined || value === null) return "not set";
   if (typeof value === "boolean") return value ? "on" : "off";
   if (typeof value === "number") return String(withMoney(field, value, currency));

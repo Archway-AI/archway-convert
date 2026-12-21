@@ -69,7 +69,12 @@ type BaselineContent = {
 };
 
 export type ConfigBaseline =
-  | (BaselineContent & { readonly source: "live"; readonly applyEnabled: boolean })
+  | (BaselineContent & {
+      readonly source: "live";
+      readonly applyEnabled: boolean;
+      /** The verified tenant, so browser drafts never cross stores. */
+      readonly tenantId?: string;
+    })
   | (BaselineContent & {
       readonly source: "sample";
       readonly applyEnabled: false;
@@ -178,6 +183,7 @@ export async function loadConfigBaseline(
         digest,
         profile: parsed.value,
         applyEnabled: api.applyEnabled,
+        tenantId: api.tenantId,
       };
     }
   } catch {

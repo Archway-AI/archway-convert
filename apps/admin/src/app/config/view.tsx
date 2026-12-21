@@ -46,6 +46,15 @@ export function ConfigView({
         currentVersion={baseline.version}
         currentDigest={baseline.digest}
         applyEnabled={baseline.applyEnabled}
+        workspace={{
+          source: baseline.source,
+          version: baseline.version,
+          digest: baseline.digest,
+          profile: baseline.profile,
+          applyEnabled: baseline.applyEnabled,
+          tenantId: baseline.source === "live" ? baseline.tenantId : undefined,
+          shopDomain: baseline.profile.host.shopDomain,
+        }}
         initialView={initialView}
       />
     </>

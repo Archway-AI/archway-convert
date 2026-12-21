@@ -3,6 +3,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useLayoutEffect,
   useState,
   useSyncExternalStore,
   type ComponentProps,
@@ -242,6 +243,21 @@ export function WorkspaceStateSync({ state }: { state: LoadedWorkspaceState }) {
   return null;
 }
 
+export const FocusModeContext = createContext<(active: boolean) => void>(() => {});
+
+/**
+ * Collapses the standalone rail while a focused editor is open. Like `WorkspaceStateSync`, it runs
+ * after mount, so hydration markup stays identical.
+ */
+export function FocusModeSync({ active }: { active: boolean }) {
+  const report = useContext(FocusModeContext);
+  useLayoutEffect(() => {
+    report(active);
+    return () => report(false);
+  }, [report, active]);
+  return null;
+}
+
 export function WorkspaceStatus({ state }: { state: WorkspaceState }) {
   return (
     <span className="row workspace-status" data-state={state}>
@@ -275,12 +291,18 @@ export function WorkspaceLayout({
   embedded,
   rail,
   header,
+  footer,
+  focusMode = false,
   children,
 }: {
   embedded: boolean;
   /** Standalone navigation rail; never rendered when embedded. */
   rail?: ReactNode;
   header: ReactNode;
+  /** Workspace actions such as the save bar, kept out of `<main>` like the header controls. */
+  footer?: ReactNode;
+  /** A focused editor is open, so the rail gives up its space. */
+  focusMode?: boolean;
   children: ReactNode;
 }) {
   const [mode] = useThemeMode();
@@ -288,6 +310,7 @@ export function WorkspaceLayout({
     <div
       className={embedded ? "convert-embedded-workspace" : "aui-shell"}
       data-embedded={embedded ? "true" : undefined}
+      data-focus-mode={focusMode ? "true" : undefined}
       data-ds-theme="archway"
       data-ds-surface="app"
       data-ds-preset="teal"
@@ -306,6 +329,7 @@ export function WorkspaceLayout({
         >
           {children}
         </main>
+        {footer}
       </div>
     </div>
   );

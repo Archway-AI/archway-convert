@@ -26,7 +26,11 @@ const errorMessages: Readonly<Record<string, string>> = {
     "Your session sent conflicting credentials. Reload from Archway Console and try again.",
   forbidden: "Your account does not have permission to edit this store's configuration.",
   api_unavailable: "Configuration API is unavailable. Retry in a moment.",
+  tenant_mismatch: "The active store changed. Refresh to verify the store before publishing.",
 };
+/** Pins a request to the reviewed store, so the server refuses it after a store switch. */
+const forTenant = (url: string, tenantId: string | undefined) =>
+  tenantId ? `${url}?${new URLSearchParams({ tenantId })}` : url;
 /** Routes send either readable copy or one of the codes above. */
 const errorMessage = (error: unknown, fallback: string) => {
   const text = String(error ?? fallback);
@@ -40,8 +44,9 @@ async function json(response: Response): Promise<Record<string, unknown>> {
 export async function submitPlan(
   text: string,
   signal: AbortSignal,
+  tenantId?: string,
 ): Promise<{ ok: true; plan: ProfileDiffPlan } | { ok: false; message: string }> {
-  const response = await post("/api/config/plan", text, signal);
+  const response = await post(forTenant("/api/config/plan", tenantId), text, signal);
   const data = await json(response);
   if (
     data.error === "unauthorized" ||
@@ -62,10 +67,16 @@ export async function submitPlan(
 export type ApplyOutcome =
   { ok: true; tracked: Tracked; message: string } | { ok: false; message: string };
 
-export async function submitApply(text: string, tracked: Tracked): Promise<ApplyOutcome> {
+/** Applies a profile and reports a version conflict separately from other failures. */
+export async function publishProfile(
+  text: string,
+  tracked: Tracked,
+  tenantId?: string,
+): Promise<{ outcome: ApplyOutcome; conflict: boolean }> {
+  const settled = (outcome: ApplyOutcome, conflict = false) => ({ outcome, conflict });
   try {
     const response = await post(
-      "/api/config/apply",
+      forTenant("/api/config/apply", tenantId),
       JSON.stringify({
         profile: JSON.parse(text),
         expectedVersion: tracked.version,
@@ -74,25 +85,70 @@ export async function submitApply(text: string, tracked: Tracked): Promise<Apply
     );
     const data = await json(response);
     if (response.status === 401 && data.error !== "dual_credentials_rejected")
-      return {
+      return settled({
         ok: false,
         message: "Sign in through the Archway Console gateway to apply changes.",
-      };
+      });
     if (response.ok && (data.applied === true || data.noOp === true)) {
       const next = { version: Number(data.version), digest: String(data.digest) };
-      return {
+      return settled({
         ok: true,
         tracked: next,
         message: data.applied
           ? `Changes applied. Version ${next.version} is live.`
           : `No changes to apply. Version ${next.version} is current.`,
-      };
+      });
     }
-    return { ok: false, message: errorMessage(data.error, "Review the plan and retry.") };
+    return settled(
+      { ok: false, message: errorMessage(data.error, "Review the plan and retry.") },
+      response.status === 409,
+    );
   } catch {
-    return {
+    return settled({
       ok: false,
       message: "Unable to confirm changes. Check the current profile before retrying.",
-    };
+    });
   }
+}
+
+export const submitApply = async (text: string, tracked: Tracked): Promise<ApplyOutcome> =>
+  (await publishProfile(text, tracked)).outcome;
+
+export type FreshBaseline = Tracked & {
+  readonly source: "live" | "sample";
+  readonly profile: { readonly [key: string]: unknown };
+  readonly applyEnabled: boolean;
+  readonly shopDomain: string | null;
+};
+
+/** The current baseline, for rebasing a draft after the store changed underneath it. */
+export async function fetchBaseline(
+  signal: AbortSignal,
+  tenantId?: string,
+): Promise<{ ok: true; baseline: FreshBaseline } | { ok: false; message: string }> {
+  const response = await fetch(forTenant("/api/config/baseline", tenantId), {
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+  });
+  const data = await json(response);
+  if (response.status === 401 && data.error !== "dual_credentials_rejected")
+    return {
+      ok: false,
+      message: "Sign in through the Archway Console gateway to load the latest version.",
+    };
+  const complete =
+    Number.isSafeInteger(data.version) &&
+    typeof data.digest === "string" &&
+    typeof data.profile === "object" &&
+    data.profile !== null;
+  return response.ok && complete
+    ? { ok: true, baseline: data as unknown as FreshBaseline }
+    : {
+        ok: false,
+        message: errorMessage(
+          data.error,
+          "The latest version is unavailable. Your edits are still saved in this tab.",
+        ),
+      };
 }

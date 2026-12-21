@@ -30,6 +30,7 @@ import { loadConfigBaseline, loadWorkspaceProfile } from "../src/plan";
 import { sample } from "../src/sample";
 import { ConfigView } from "../src/app/config/view";
 import { GET as overview } from "../src/app/api/analytics/overview/route";
+import { GET as baselineRoute } from "../src/app/api/config/baseline/route";
 import { GET as summary } from "../src/app/api/surveys/summary/route";
 import { POST as apply } from "../src/app/api/config/apply/route";
 import { POST as plan } from "../src/app/api/config/plan/route";
@@ -247,6 +248,7 @@ const routes: [string, (headers: Record<string, string>) => Promise<Response>][]
   ["overview", async (h) => overview(get("/api/analytics/overview", h))],
   ["surveys/summary", async (h) => summary(get("/api/surveys/summary", h))],
   ["config/apply", (h) => apply(post("/api/config/apply", applyBody, h))],
+  ["config/baseline", (h) => baselineRoute(get("/api/config/baseline", h))],
   ["config/plan", (h) => plan(post("/api/config/plan", sample, h))],
   ["promote-winner", (h) => promote(post("/api/experiments/promote-winner", promoteBody, h))],
   ["sample-size", (h) => sampleSize(post("/api/analytics/sample-size", sizeBody, h))],
@@ -1033,7 +1035,7 @@ describe("upstream 403 store_selection_required passthrough", () => {
     upstream.mockImplementation(async () => new Response(body(), { status: 403 }));
     for (const [name, call] of routes) {
       const response = await call(withToken(token));
-      if (name === "config/plan") {
+      if (name === "config/plan" || name === "config/baseline") {
         expect(response.status, name).toBe(502);
         expect(await response.json(), name).toEqual({ error: "api_unavailable" });
       } else {
@@ -1092,6 +1094,85 @@ describe("flag off preserves existing behavior", () => {
       expect(jwksHits).toBe(0);
     });
   }
+});
+
+describe("GET /api/config/baseline", () => {
+  const secret = "gateway-user-credential";
+  const call = (headers: Record<string, string>, query = "") =>
+    baselineRoute(get("/api/config/baseline" + query, headers));
+  const gateway = () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    vi.stubEnv("CONVERT_API_URL", API);
+    vi.stubEnv("CONVERT_CONFIG_APPLY_URL", APPLY_URL);
+    vi.stubEnv("CONVERT_TENANT_ID", T1);
+  };
+
+  it("returns the live profile without echoing the caller's credential", async () => {
+    gateway();
+    upstream.mockImplementation(async () =>
+      Response.json({ tenantId: T1, version: 7, digest, profile: sample }),
+    );
+    const response = await call(withToken(secret));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    const text = await response.text();
+    expect(text).not.toContain(secret);
+    expect(JSON.parse(text)).toEqual({
+      source: "live",
+      version: 7,
+      digest,
+      profile: JSON.parse(JSON.stringify(sample)),
+      applyEnabled: true,
+      shopDomain: "example.myshopify.com",
+    });
+  });
+
+  it("refuses anonymous and cross-origin callers before calling upstream", async () => {
+    gateway();
+    const anonymous = await call(sameOrigin);
+    expect(anonymous.status).toBe(401);
+    expect(await anonymous.json()).toEqual({ error: "unauthorized" });
+    const foreign = await call(withToken(secret, { origin: "https://evil.example.org" }));
+    expect(foreign.status).toBe(403);
+    expect(await foreign.json()).toEqual({ error: "cross_origin" });
+    expect(foreign.headers.get("cache-control")).toBe("private, no-store");
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("never answers a configured store with the sample profile", async () => {
+    gateway();
+    upstream.mockImplementation(async () => new Response(null, { status: 500 }));
+    const down = await call(withToken(secret));
+    expect(down.status).toBe(502);
+    expect(await down.json()).toEqual({ error: "api_unavailable" });
+    // Half-configured: an API URL without a tenant still counts as live.
+    vi.stubEnv("CONVERT_TENANT_ID", undefined);
+    expect((await call(withToken(secret))).status).toBe(502);
+  });
+
+  it("refuses a baseline request pinned to another store", async () => {
+    oidcEnv();
+    const token = await mint();
+    const other = await call(withToken(token), `?tenantId=${T2}`);
+    expect(other.status).toBe(403);
+    expect(await other.json()).toEqual({ error: "tenant_mismatch" });
+    expect(upstream).not.toHaveBeenCalled();
+    expect((await call(withToken(token), `?tenantId=${T1}`)).status).toBe(200);
+  });
+
+  it("serves the read-only sample in preview", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", undefined);
+    for (const name of [
+      "CONVERT_API_URL",
+      "CONVERT_CONFIG_APPLY_URL",
+      "CONVERT_CONFIG_EXPORT_URL",
+      "CONVERT_TENANT_ID",
+    ])
+      vi.stubEnv(name, undefined);
+    const response = await call(sameOrigin);
+    expect(await response.json()).toMatchObject({ source: "sample", applyEnabled: false, digest });
+    expect(upstream).not.toHaveBeenCalled();
+  });
 });
 
 describe("POST /api/analytics/sample-size", () => {
@@ -1739,7 +1820,9 @@ describe("review fixes: ordering, audience, JWKS cooldown, unavailable view and 
       vi.stubEnv("CONVERT_API_URL", API);
       vi.stubEnv("CONVERT_CONFIG_APPLY_URL", APPLY_URL);
       vi.stubEnv("CONVERT_TENANT_ID", T1);
-      const posts = routes.filter(([name]) => !["overview", "surveys/summary"].includes(name));
+      const posts = routes.filter(
+        ([name]) => !["overview", "surveys/summary", "config/baseline"].includes(name),
+      );
       expect(posts).toHaveLength(4);
       for (const type of [
         "text/plain",

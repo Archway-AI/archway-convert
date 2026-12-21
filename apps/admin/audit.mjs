@@ -267,6 +267,91 @@ async function expectEnvEmbedded(page, label) {
   assert.deepEqual(await suffixedLinks(page), [], "Link carries embedded= " + label);
 }
 
+/** Both sample promos can be edited and duplicated in place, and nothing is staged yet. */
+async function checkPromoControls(page, label) {
+  const main = page.getByRole("main");
+  for (const key of ["studio-weekend-shipping", "tableware-restock"]) {
+    assert(await main.getByText(key, { exact: true }).isVisible(), `Missing ${key} ${label}`);
+    assert(await main.getByRole("link", { name: "Edit " + key }).isVisible(), "Edit " + label);
+    const duplicate = main.getByRole("button", { name: "Duplicate " + key });
+    assert(await duplicate.isVisible(), "Duplicate " + label);
+  }
+  assert(await main.getByRole("link", { name: "+ New promo" }).isVisible(), "New promo " + label);
+  assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
+}
+
+/** Edit, preview, stage, review and discard one promo, ending back on a clean /promos. */
+async function auditPromoEditor(page, width, prefix) {
+  const noOverflow = async (state) => {
+    const overflow = await page.evaluate(horizontalOverflow);
+    assert(overflow <= 0, `Promo editor overflows by ${overflow}px ${state} at ${width}`);
+  };
+  const shot = (name) =>
+    page.screenshot({ path: join(folder, `${prefix}-${name}-${width}.png`), fullPage: true });
+  const start = page.url();
+  const message = "Free shipping ends Sunday";
+
+  await page.getByRole("link", { name: "Edit studio-weekend-shipping" }).click();
+  await page.getByRole("heading", { level: 1, name: "Edit promo" }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("edit"), "studio-weekend-shipping");
+  const back = page.getByRole("main").getByRole("link", { name: "Promos", exact: true });
+  assert(await back.isVisible(), "Missing back link");
+  assert.equal(await back.locator("svg").count(), 1, "Back link icon");
+  assert.equal(await page.locator("aside").isVisible(), false, "Rail visible while editing");
+  await page.getByRole("heading", { name: "Simulated storefront preview" }).waitFor();
+  await noOverflow("on open");
+
+  await page.getByLabel("Message", { exact: true }).fill(message);
+  const frames = page.locator(".preview-frame");
+  await frames.getByText(message).waitFor();
+  await page.getByLabel("Free shipping threshold (optional)").fill("80");
+  await page.getByLabel("Message", { exact: true }).fill("Spend {remaining} more");
+  await frames.getByText("Spend $40.00 more").waitFor();
+  assert.equal(await frames.locator("progress").getAttribute("value"), "50");
+  await page.getByRole("button", { name: "Compare devices" }).click();
+  assert.equal(await frames.count(), 2, "Compare devices shows both frames");
+  const [desktop, mobile] = await Promise.all([0, 1].map((i) => frames.nth(i).boundingBox()));
+  if (width >= 1200) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
+  else assert(mobile.y >= desktop.y + desktop.height, "Devices stacked");
+  assert(mobile.width <= 390, "Phone frame width " + mobile.width);
+  await noOverflow("comparing devices");
+  await page.getByLabel("Free shipping threshold (optional)").fill("");
+  await page.getByLabel("Message", { exact: true }).fill(message);
+
+  await page.getByRole("button", { name: "Stage changes" }).click();
+  const bar = page.locator(".save-bar");
+  await bar.getByText("1 unsaved change", { exact: true }).waitFor();
+  assert.equal(await page.locator("main .save-bar").count(), 0, "Save bar inside main");
+  await noOverflow("with the save bar");
+  await shot("staged");
+  assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font in promo editor");
+  for (const role of ["button", "link", "textbox", "combobox", "checkbox"])
+    assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
+
+  await bar.getByRole("button", { name: "Review & publish" }).click();
+  const dialog = page.getByRole("dialog", { name: "Review and publish" });
+  await dialog
+    .getByText(`messages[1]: Free shipping on the studio collection -> ${message}`)
+    .waitFor({ timeout: 5000 });
+  assert(
+    await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
+    "Preview apply",
+  );
+  assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
+  await noOverflow("reviewing");
+  await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+
+  await bar.getByRole("button", { name: "Discard" }).click();
+  await page.waitForURL(start);
+  await page.getByRole("heading", { level: 1, name: "Promos" }).waitFor();
+  await bar.waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => sessionStorage.length), 0, "Draft left in storage");
+  await checkPromoControls(page, "after Discard at " + width);
+  await noOverflow("after Discard");
+}
+
 const htmlMode = (page) => page.locator("html").getAttribute("data-ds-mode");
 const background = (page, selector) =>
   page
@@ -415,11 +500,17 @@ async function auditDefault() {
         assert(body.includes("tableware-restock"), "Missing preview overlay");
         const current = page.locator('nav[aria-label="Primary"] a[aria-current="page"]');
         assert.equal(await current.textContent(), "Promos");
+        await checkPromoControls(page, "at " + width);
+        await checkOverflow("rendering promo controls");
+        await auditPromoEditor(page, width, "promo-editor");
+      }
+      if (["/blocks", "/surveys", "/landing-pages"].includes(route)) {
         assert.equal(
           await page.locator("main form, main button").count(),
           0,
-          "Promos is read-only",
+          route + " is read-only",
         );
+        assert.equal(await page.locator(".save-bar").count(), 0, "Save bar on " + route);
       }
       if (route === "/") {
         const calculator = page.getByLabel("Baseline conversion rate (%)");
@@ -636,11 +727,8 @@ async function auditDefault() {
         fullPage: true,
       });
       if (route === "/promos") {
-        assert.equal(
-          await page.locator("main form, main button").count(),
-          0,
-          "Embedded promos is read-only",
-        );
+        await checkPromoControls(page, "embedded at " + width);
+        await auditPromoEditor(page, width, "embedded-promo-editor");
       }
       if (route === "/") {
         // Primary nav keeps the host-provided embedded mode.
@@ -743,11 +831,8 @@ async function auditEnvEmbedded() {
         fullPage: true,
       });
       if (route === "/promos") {
-        assert.equal(
-          await page.locator("main form, main button").count(),
-          0,
-          "Env-embedded promos is read-only",
-        );
+        await checkPromoControls(page, "env-embedded at " + width);
+        await auditPromoEditor(page, width, "env-promo-editor");
       }
       if (route === "/") {
         await page.getByRole("link", { name: /Inspect offers/ }).click();
