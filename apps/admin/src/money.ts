@@ -21,3 +21,9 @@ export function formatMinorUnitsMoney(minor: number, currency: string, signed = 
     signDisplay: signed ? "exceptZero" : "auto",
   }).format(toDecimal(minor, digits));
 }
+
+const count = new Intl.NumberFormat("en-US");
+
+/** An amount whose currency is unknown, such as "5,000 minor units". */
+export const formatMinorUnits = (minor: number): string =>
+  `${count.format(minor)} minor ${minor === 1 ? "unit" : "units"}`;

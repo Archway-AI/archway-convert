@@ -1,5 +1,5 @@
 import type { ConfigDomain, ProfileChange } from "@archwayai/convert-config";
-import { formatMinorUnitsMoney } from "../../money";
+import { formatMinorUnits, formatMinorUnitsMoney } from "../../money";
 
 const headings: Record<ConfigDomain, string> = {
   promoPlacements: "Promo placement",
@@ -28,13 +28,14 @@ function identity(items: readonly unknown[]): string | undefined {
 }
 
 /** Formats an integer in a minor-unit field, such as `fixedCentsOff`, and returns anything else as is. */
-const withMoney = (field: string, value: unknown, currency: string): unknown =>
-  /(?:Cents|CentsOff)$/.test(field) && Number.isInteger(value)
-    ? formatMinorUnitsMoney(value as number, currency)
-    : value;
+function withMoney(field: string, value: unknown, currency: string | undefined): unknown {
+  if (!/(?:Cents|CentsOff)$/.test(field) || !Number.isInteger(value)) return value;
+  const minor = value as number;
+  return currency ? formatMinorUnitsMoney(minor, currency) : formatMinorUnits(minor);
+}
 
-/** A setting as merchants read it: money at its currency, on or off, or plain text. */
-export function display(field: string, value: unknown, currency: string): string {
+/** A setting as merchants read it: money at its currency if known, on or off, or plain text. */
+export function display(field: string, value: unknown, currency?: string): string {
   if (value === undefined || value === null) return "not set";
   if (typeof value === "boolean") return value ? "on" : "off";
   if (typeof value === "number") return String(withMoney(field, value, currency));
@@ -64,7 +65,7 @@ function describe(
   field: string,
   before: unknown,
   after: unknown,
-  currencies: readonly [string, string],
+  currencies: readonly [string | undefined, string | undefined],
 ): Line[] {
   if (JSON.stringify(before) === JSON.stringify(after)) return [];
   const nested = (keys: Iterable<string>, a: Json, b: Json) =>
@@ -102,21 +103,31 @@ function describe(
   return [{ path, before: was, after: is }];
 }
 
+/**
+ * The currency an entry's amounts are in, or undefined when the entry does not say.
+ * Only promo bars have a default, because the storefront SDK reads their threshold as USD.
+ */
+export function entryCurrency(entry: unknown): string | undefined {
+  if (!isObject(entry)) return undefined;
+  const code = entry["currencyCode"];
+  if (typeof code === "string" && /^[A-Z]{3}$/.test(code)) return code;
+  return entry["kind"] === "promo_bar" ? "USD" : undefined;
+}
+
 /** The draft entry a change refers to, which carries the currency its amounts are in. */
-function draftCurrency(draft: unknown, { domain, key }: ProfileChange): string {
+function draftEntry(draft: unknown, { domain, key }: ProfileChange): Json {
   const items = isObject(draft) ? draft[domain] : undefined;
   const entry = Array.isArray(items)
     ? items.find((item) => isObject(item) && item["key"] === key)
     : undefined;
-  return currencyOr(isObject(entry) ? entry["currencyCode"] : undefined, "USD");
+  return isObject(entry) ? entry : {};
 }
-const currencyOr = (value: unknown, fallback: string) =>
-  typeof value === "string" && /^[A-Z]{3}$/.test(value) ? value : fallback;
 
 export function changeLines(change: ProfileChange, draft?: unknown): readonly Line[] {
-  const after = draftCurrency(draft, change);
-  const moved = change.fieldChanges?.find(({ field }) => field === "currencyCode");
-  const before = moved ? currencyOr(moved.before, "USD") : after;
+  const entry = draftEntry(draft, change);
+  const replaced = (change.fieldChanges ?? []).map((item) => [item.field, item.before]);
+  const before = entryCurrency({ ...entry, ...Object.fromEntries(replaced) });
+  const after = entryCurrency(entry);
   return (change.fieldChanges ?? []).flatMap((item) =>
     describe(item.field, item.field, item.before, item.after, [before, after]),
   );

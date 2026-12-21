@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { formatMinorUnitsMoney } from "../src/money";
+import { formatMinorUnits, formatMinorUnitsMoney } from "../src/money";
+
+it("names minor units when the currency is unknown", () => {
+  expect([0, 1, 5000].map(formatMinorUnits)).toEqual([
+    "0 minor units",
+    "1 minor unit",
+    "5,000 minor units",
+  ]);
+});
 
 describe("formatMinorUnitsMoney", () => {
   it.each([

@@ -641,6 +641,47 @@ describe("promos workspace", () => {
     );
   });
 
+  describe("amounts in conflicts", () => {
+    const cartValue = (minCents: number) => [{ type: "cart_value", minCents }];
+    const { currencyCode: _currency, ...plainBar } = bar;
+
+    /** Opens the review of a staged edit after the live entry moved. */
+    async function conflict(entry: Json, mine: Json, live: Json) {
+      const from = { ...base, profile: parsed([entry]) as Json };
+      const draft = stageEdit(null, from, edited(entry, mine));
+      sessionStorage.setItem(draftStorageKey(`live:${STORE_A}`), JSON.stringify(draft));
+      fakeApi({ version: 8, digest: D2, profile: parsed([{ ...entry, ...live }]) as Json });
+      await mount(page({ profile: parsed([entry]) }));
+      await click("Review and publish");
+      return shown("dialog .conflict-values");
+    }
+
+    it("keeps an overlay cart value in minor units", async () => {
+      const values = await conflict(
+        { ...overlay, key: "winter-bar", triggers: cartValue(2500) },
+        { triggers: cartValue(7500) },
+        { triggers: cartValue(5000) },
+      );
+      expect(values).toMatch(
+        /Live store value.*5,000 minor units.*Your draft value.*7,500 minor units/,
+      );
+      expect(shown("dialog")).not.toContain("$");
+    });
+
+    it.each([
+      ["the USD default", plainBar, "$50.00", "$75.00"],
+      ["its own currency", bar, "€50.00", "€75.00"],
+    ])("shows a bar threshold in %s", async (_name, entry, live, mine) => {
+      const values = await conflict(
+        entry,
+        { freeShippingThresholdCents: 7500 },
+        { freeShippingThresholdCents: 5000 },
+      );
+      expect(values).toContain(live);
+      expect(values).toContain(mine);
+    });
+  });
+
   it("shows every difference when the whole promo conflicts", async () => {
     const replaced = { ...overlay, key: "winter-bar" };
     await stageMessage("Edited");

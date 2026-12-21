@@ -1,5 +1,5 @@
 import type { ConvertProfile } from "@archwayai/convert-config";
-import { formatMinorUnitsMoney } from "../../money";
+import { formatMinorUnits, formatMinorUnitsMoney } from "../../money";
 
 export type Placement = NonNullable<ConvertProfile["promoPlacements"]>[number];
 type Countdown = NonNullable<Extract<Placement, { kind: "promo_bar" }>["countdown"]>;
@@ -24,13 +24,11 @@ const day = new Intl.DateTimeFormat("en-US", {
   timeZone: "UTC",
 });
 
-const count = new Intl.NumberFormat("en-US");
-
 /** Overlays have no currency setting, so an amount without one stays in minor units. */
 const amount = (minor: number, currency?: string) =>
   currency && /^[A-Z]{3}$/.test(currency)
     ? formatMinorUnitsMoney(minor, currency)
-    : `${count.format(minor)} minor ${minor === 1 ? "unit" : "units"}`;
+    : formatMinorUnits(minor);
 
 export function triggerLabel(
   trigger: Extract<Placement, { kind: "promo_overlay" }>["triggers"][number],

@@ -231,7 +231,7 @@ it("shows amounts in the entry currency, reorders, and differences past the leng
     { path: "freeShippingThresholdCents", before: "¥5,000", after: "not set" },
   ]);
   expect(changeLines(change("fixedCentsOff", 500, 750))).toEqual([
-    { path: "fixedCentsOff", before: "$5.00", after: "$7.50" },
+    { path: "fixedCentsOff", before: "500 minor units", after: "750 minor units" },
   ]);
   expect(changeLines(change("quantityBreakTiers", [tier(500)], [tier(750)]), draft)).toEqual([
     { path: "quantityBreakTiers[1].fixedCentsOff", before: "¥500", after: "¥750" },
@@ -241,7 +241,7 @@ it("shows amounts in the entry currency, reorders, and differences past the leng
     {
       path: "quantityBreakTiers",
       before: "not set",
-      after: '[{"minQuantity":2,"fixedCentsOff":"$7.50"}]',
+      after: '[{"minQuantity":2,"fixedCentsOff":"750 minor units"}]',
     },
   ]);
   const [a, b] = [{ key: "a" }, { key: "b" }];
@@ -251,6 +251,47 @@ it("shows amounts in the entry currency, reorders, and differences past the leng
   const [long] = changeLines(change("body", "x".repeat(400) + "1", "x".repeat(400) + "2"));
   expect(long!.before).not.toBe(long!.after);
   expect(long!.before.length).toBeLessThan(200);
+});
+
+it("never shows an overlay cart value in a currency the store did not set", () => {
+  const [overlay] = sample.promoPlacements!.filter(({ kind }) => kind === "promo_overlay");
+  const withMinimum = (minCents: number) =>
+    ({
+      ...sample,
+      promoPlacements: [{ ...overlay!, triggers: [{ type: "cart_value", minCents }] }],
+    }) as typeof sample;
+  const desired = withMinimum(7500);
+  const { changes } = review(desired, withMinimum(5000));
+  const markup = renderToStaticMarkup(<PlanChanges changes={changes} draft={desired} />);
+  expect(markup).toContain(
+    changed("triggers[1].minCents", "5,000 minor units", "7,500 minor units"),
+  );
+  expect(markup).not.toContain("$");
+});
+
+it("reads each side in its own currency when the currency or the promo type changes", () => {
+  const threshold = { field: "freeShippingThresholdCents", before: 5000, after: 7500 };
+  const lines = (entry: object, ...others: { field: string; before: unknown; after: unknown }[]) =>
+    changeLines(
+      { ...change("", 0, 0), fieldChanges: [threshold, ...others] },
+      { promoPlacements: [{ key: "bar", ...entry }] },
+    )[0];
+  expect(lines({ kind: "promo_bar" })).toMatchObject({ before: "$50.00", after: "$75.00" });
+  expect(
+    lines(
+      { kind: "promo_bar", currencyCode: "EUR" },
+      { field: "currencyCode", before: undefined, after: "EUR" },
+    ),
+  ).toMatchObject({ before: "$50.00", after: "€75.00" });
+  expect(
+    lines({ currencyCode: "JPY" }, { field: "currencyCode", before: undefined, after: "JPY" }),
+  ).toMatchObject({ before: "5,000 minor units", after: "¥7,500" });
+  expect(
+    lines(
+      { kind: "promo_overlay" },
+      { field: "kind", before: "promo_bar", after: "promo_overlay" },
+    ),
+  ).toMatchObject({ before: "$50.00", after: "7,500 minor units" });
 });
 
 it("keeps sentences that contain the word to apart", () => {
