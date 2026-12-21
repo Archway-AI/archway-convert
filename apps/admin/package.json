@@ -15,7 +15,7 @@
   "dependencies": {
     "@archwayai/convert-config": "workspace:^",
     "@archwayai/convert-rules-engine": "workspace:^",
-    "@archwayai/ui": "0.11.4",
+    "@archwayai/ui": "0.11.5",
     "@fontsource-variable/instrument-sans": "^5",
     "@fontsource-variable/geist-mono": "^5",
     "next": "16.4.x",
