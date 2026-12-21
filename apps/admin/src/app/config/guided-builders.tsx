@@ -2,6 +2,7 @@
 
 import { Button } from "@archwayai/ui/ui";
 import { useId, useState } from "react";
+import { breakTiers, isSimpleBundle, OFFER_BLOCK_TYPES } from "./block-builder";
 import { Choice, OptionRows, placementKinds, PromoFields, Text, Toggle } from "./form-fields";
 import {
   buildPromo,
@@ -11,7 +12,6 @@ import {
   findEntry,
   isObject,
   KEY_RE,
-  list,
   MALFORMED_MESSAGE,
   numeric,
   objects,
@@ -59,8 +59,6 @@ export {
   type SurveyForm,
 } from "./survey-builder";
 
-const OFFER_BLOCK_TYPES = new Set(["upsell_offer", "smart_cart_cross_sell", "smart_cart_addon"]);
-
 export interface OfferForm {
   readonly blockKey: string;
   readonly mode: "bundle" | "breaks";
@@ -98,34 +96,6 @@ function bundleId(value: string, label: string): string | Failure {
   if (!id || id.length > 256) return fail(`Enter ${label}.`);
   return id;
 }
-
-function breakTiers(value: string): Json[] | Failure {
-  const tiers: Json[] = [];
-  for (const part of splitList(value)) {
-    const [min = "", percent = ""] = part.split(":").map((s) => s.trim());
-    const minQuantity = wholeNumber(min, "each minimum quantity", 2, 2000);
-    if (failed(minQuantity)) return minQuantity;
-    const percentOff = wholeNumber(percent, "each percent off", 1, 100);
-    if (failed(percentOff)) return percentOff;
-    const previous = tiers.at(-1)?.["minQuantity"];
-    if (typeof previous === "number" && previous >= minQuantity)
-      return fail("List tiers in ascending order of minimum quantity.");
-    tiers.push({ minQuantity, percentOff });
-  }
-  return tiers.length ? tiers : fail("Add at least one tier, such as 2:10.");
-}
-
-/** True when the form can express every price and component of a saved bundle. */
-const isSimpleBundle = (bundle: Json) =>
-  bundle["type"] === "lines_merge" &&
-  bundle["fixedBundlePriceCents"] === undefined &&
-  bundle["mixAndMatch"] === undefined &&
-  list(bundle["components"]).every(
-    (part) =>
-      isObject(part) &&
-      part["quantity"] === 1 &&
-      Object.keys(part).every((field) => field === "variantId" || field === "quantity"),
-  );
 
 export function buildOffer(profile: Json, form: OfferForm): Built {
   const blocks = entries(profile, "blocks");

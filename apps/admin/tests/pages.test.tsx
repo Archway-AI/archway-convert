@@ -86,12 +86,11 @@ it("leads blocks with merchant copy and links straight to their ruleset", async 
 const tabs = (html: string) =>
   html.match(/<nav aria-label="Offers views" class="peer-tabs">(.*?)<\/nav>/)?.[1];
 
-it("links placements and rulesets as peer views and keeps placements read-only", async () => {
+it("links placements and rulesets as peer views", async () => {
   const blocks = render(await Blocks());
   expect(tabs(blocks)).toBe(
     '<a aria-current="page" href="/blocks">Placements</a><a href="/rulesets">Rulesets</a>',
   );
-  expect(blocks).not.toMatch(/<button|<form/);
   const rulesets = render(await Rulesets());
   expect(tabs(rulesets)).toBe(
     '<a href="/blocks">Placements</a><a aria-current="page" href="/rulesets">Rulesets</a>',
@@ -271,4 +270,36 @@ it("offers in-place editing on the sample survey and a focused editor by URL", a
   expect(await openSurveys({ edit: "discovery" })).toMatch(/Surveys.*Edit survey.*discovery/);
   expect(await openSurveys({ new: "1" })).toContain("New survey");
   expect(await openSurveys({ edit: ["a", "b"] })).toContain("How did you first hear about");
+});
+
+const openPage = async (
+  Page: typeof Blocks | typeof Landing,
+  searchParams: { edit?: string | string[]; new?: string },
+) => text(render(await Page({ searchParams: Promise.resolve(searchParams) })));
+
+it("offers in-place editing on every sample block and a focused editor by URL", async () => {
+  const index = render(await Blocks());
+  for (const { key } of sample.blocks) {
+    expect(index).toContain(`href="/blocks?edit=${key}"`);
+    expect(index).toContain(`aria-label="Edit ${key}"`);
+    expect(index).toContain(`aria-label="Duplicate ${key}"`);
+  }
+  expect(index).toMatch(/href="\/blocks\?new=1"[^>]*>\+ New block<\/a>/);
+
+  expect(await openPage(Blocks, { edit: "pair" })).toMatch(/Blocks.*Edit block.*pair/);
+  expect(await openPage(Blocks, { new: "1" })).toContain("New block");
+  expect(await openPage(Blocks, { edit: ["a", "b"] })).toContain("Complete the set");
+});
+
+it("offers in-place editing on the sample landing page and a focused editor by URL", async () => {
+  const index = render(await Landing());
+  expect(index).toContain('href="/landing-pages?edit=studio"');
+  expect(index).toContain('aria-label="Duplicate studio"');
+  expect(index).toMatch(/href="\/landing-pages\?new=1"[^>]*>\+ New landing page<\/a>/);
+
+  expect(await openPage(Landing, { edit: "studio" })).toMatch(
+    /Landing pages.*Edit landing page.*studio/,
+  );
+  expect(await openPage(Landing, { new: "1" })).toContain("New landing page");
+  expect(await openPage(Landing, { edit: ["a", "b"] })).toContain("The studio collection");
 });

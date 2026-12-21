@@ -518,7 +518,7 @@ it("describes what shoppers see for thresholds, targeting and lead capture", asy
   expect(html).not.toMatch(/<form|Draft changes/);
 });
 
-it("explains empty block surfaces and landing pages without a fake creator", async () => {
+it("starts a new entry from an empty block location or landing page list", async () => {
   const profile = {
     ...sample,
     blocks: [],
@@ -537,10 +537,10 @@ it("explains empty block surfaces and landing pages without a fake creator", asy
     "Post-purchase",
   ])
     expect(blocks).toContain(`No blocks on ${surface} yet.`);
-  expect(blocks.match(/href="\/config"/g)).toHaveLength(5);
+  expect(blocks.match(/href="\/blocks\?new=1">Add a block<\/a>/g)).toHaveLength(5);
   const landing = render(await Landing());
   expect(landing).toContain("No landing pages yet");
-  expect(landing).toContain('href="/config?view=source">Open Source JSON</a>');
+  expect(landing).toContain('href="/landing-pages?new=1">Create a landing page</a>');
   expect(landing).not.toContain("<button");
   expect(render(await Rulesets())).toContain("Not used in any placement");
 });

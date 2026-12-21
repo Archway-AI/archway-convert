@@ -152,7 +152,7 @@ export function PlanChanges({
           <ul className="changes">
             {lines.map((line) => (
               <li key={line.path}>
-                <strong>{line.path}</strong>
+                <strong>{line.path === "surface" ? "location" : line.path}</strong>
                 <dl className="change-values">
                   <div>
                     <dt>Before</dt>

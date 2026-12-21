@@ -1,5 +1,10 @@
 "use client";
-import { PromoPlacementSchema, SurveySchema } from "@archwayai/convert-config/schema";
+import {
+  BlockSchema,
+  LandingPageSchema,
+  PromoPlacementSchema,
+  SurveySchema,
+} from "@archwayai/convert-config/schema";
 import {
   createContext,
   useCallback,
@@ -10,6 +15,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { bundleCurrencyMissing, hasBlockList } from "./config/block-builder";
+import { hasLandingPageList } from "./config/landing-page-builder";
 import { entries, findEntry, hasPromoList, isObject, str, type Json } from "./config/promo-builder";
 import {
   hasReservedOption,
@@ -19,14 +26,14 @@ import {
 } from "./config/survey-builder";
 import { draftScope } from "./draft-scope";
 
-/* Draft model: pure functions over field-level patches of promos and surveys. */
+/* Draft model: pure functions over field-level patches of profile entries. */
 
 /** The parts of the profile that have a focused editor. */
-export type DraftDomain = "promos" | "surveys";
+export type DraftDomain = "promos" | "surveys" | "blocks" | "landingPages";
 
 interface DomainRules {
   /** The profile list that holds the entries. */
-  readonly collection: "promoPlacements" | "surveys";
+  readonly collection: "promoPlacements" | "surveys" | "blocks" | "landingPages";
   readonly hasList: (profile: Json) => boolean;
   /** What decides which fields an entry has. Edits made for one type never merge into another. */
   readonly typeOf: (entry: Json) => unknown;
@@ -58,8 +65,31 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
       SurveySchema.safeParse(merged).success &&
       surveyProblems.every((has) => !has(merged) || has(live) || has(draft)),
   },
+  blocks: {
+    collection: "blocks",
+    hasList: hasBlockList,
+    typeOf: (entry) => entry["blockType"],
+    isValid: (entry) => BlockSchema.safeParse(entry).success,
+    canMerge: (merged, live, draft) =>
+      BlockSchema.safeParse(merged).success &&
+      (!bundleCurrencyMissing(merged) ||
+        bundleCurrencyMissing(live) ||
+        bundleCurrencyMissing(draft)),
+  },
+  landingPages: {
+    collection: "landingPages",
+    hasList: hasLandingPageList,
+    typeOf: () => "landing_page",
+    isValid: (entry) => LandingPageSchema.safeParse(entry).success,
+    canMerge: (merged) => LandingPageSchema.safeParse(merged).success,
+  },
 };
-const DOMAINS = ["promos", "surveys"] as const satisfies readonly DraftDomain[];
+const DOMAINS = [
+  "promos",
+  "surveys",
+  "blocks",
+  "landingPages",
+] as const satisfies readonly DraftDomain[];
 
 export interface StagedEdit {
   readonly mode: "create" | "edit";
@@ -80,6 +110,8 @@ export interface WorkspaceDraft {
   readonly baseDigest: string;
   readonly promos: StagedEdits;
   readonly surveys: StagedEdits;
+  readonly blocks: StagedEdits;
+  readonly landingPages: StagedEdits;
 }
 export type PromoDraft = WorkspaceDraft;
 
@@ -103,7 +135,7 @@ export interface FieldConflict {
 }
 
 export type ConflictChoice = "draft" | "live";
-/** Names the domain, because a promo and a survey can share a key. */
+/** Names the domain, because entries of different kinds can share a key. */
 export const conflictId = ({
   domain,
   key,
@@ -142,6 +174,10 @@ export const promosOf = (profile: Json) => entriesOf(profile, "promos");
 export const findPromo = (profile: Json, key: string) => findIn(profile, "promos", key);
 export const surveysOf = (profile: Json) => entriesOf(profile, "surveys");
 export const findSurvey = (profile: Json, key: string) => findIn(profile, "surveys", key);
+export const blocksOf = (profile: Json) => entriesOf(profile, "blocks");
+export const findBlock = (profile: Json, key: string) => findIn(profile, "blocks", key);
+export const landingPagesOf = (profile: Json) => entriesOf(profile, "landingPages");
+export const findLandingPage = (profile: Json, key: string) => findIn(profile, "landingPages", key);
 
 export const stagedDomainEdits = (
   draft: WorkspaceDraft | null,
@@ -198,6 +234,8 @@ function withDomainEdits(
   const next: WorkspaceDraft = {
     promos: {},
     surveys: {},
+    blocks: {},
+    landingPages: {},
     ...draft,
     baseVersion: version,
     baseDigest: digest,
@@ -349,7 +387,11 @@ export function revertStagedDraft(profile: Json, draft: WorkspaceDraft, before: 
 }
 
 /** Fields whose meaning depends on another one: an amount in cents depends on its currency. */
-const dependsOn: Readonly<Record<string, string>> = { freeShippingThresholdCents: "currencyCode" };
+const dependsOn: Readonly<Record<string, string>> = {
+  freeShippingThresholdCents: "currencyCode",
+  tiers: "currencyCode",
+  cartTransformBundles: "currencyCode",
+};
 
 function rebaseEdit(
   domain: DraftDomain,
@@ -383,16 +425,20 @@ function rebaseEdit(
   if (!intact) return wholeEntry();
   if (!base || !fresh) return { conflicts: [], edit };
 
+  const touched = new Set([...Object.keys(edit.changedFields), ...edit.removedFields]);
+  /** Whether the merged entry takes its live value for a field that live changed. */
+  const takesLiveChange = (field: string) =>
+    (!touched.has(field) || choiceFor(field) === "live") &&
+    !sameJson(own(base, field), own(fresh, field));
   const conflicts: FieldConflict[] = [];
   const keepLive = new Set<string>();
-  for (const field of [...Object.keys(edit.changedFields), ...edit.removedFields]) {
+  for (const field of touched) {
     const [baseValue, liveValue, draftValue] = [base, fresh, entry].map((from) => own(from, field));
-    const linked = dependsOn[field];
-    const moved =
-      !sameJson(baseValue, liveValue) ||
-      (linked !== undefined &&
-        !Object.hasOwn(edit.changedFields, linked) &&
-        !sameJson(own(base, linked), own(fresh, linked)));
+    // Checked both ways: a drafted currency must not silently reprice amounts that live changed.
+    const linked = Object.entries(dependsOn).flatMap(([amount, currency]) =>
+      field === amount ? [currency] : field === currency ? [amount] : [],
+    );
+    const moved = !sameJson(baseValue, liveValue) || linked.some(takesLiveChange);
     const agreed = sameJson(liveValue, draftValue) && !sameJson(baseValue, liveValue);
     if (!moved || agreed) continue;
     const choice = choiceFor(field);
@@ -433,13 +479,17 @@ export function reconcileDraftWithBaseline(
         return result.edit ? [result.edit] : [];
       }),
     );
-  const [promos, surveys] = [rebase("promos"), rebase("surveys")];
+  const rebased: WorkspaceDraft = {
+    baseVersion: version,
+    baseDigest: digest,
+    promos: rebase("promos"),
+    surveys: rebase("surveys"),
+    blocks: rebase("blocks"),
+    landingPages: rebase("landingPages"),
+  };
   return conflicts.length
     ? { status: "conflict", conflicts }
-    : {
-        status: "reapplicable",
-        draft: { baseVersion: version, baseDigest: digest, promos, surveys },
-      };
+    : { status: "reapplicable", draft: rebased };
 }
 
 /** The draft left after `profile` was published: edits it already contains are done. */
@@ -496,7 +546,7 @@ function parseEdits(domain: DraftDomain, value: unknown): StagedEdits | null {
   return byKey(edits);
 }
 
-/** Reads a stored draft, or null when it is not one. Drafts from before surveys hold only promos. */
+/** Reads a stored draft, or null when it is not one. Older drafts lack the parts added since. */
 export function parseDraft(text: string | null): WorkspaceDraft | null {
   if (!text) return null;
   let value: unknown;
@@ -511,9 +561,15 @@ export function parseDraft(text: string | null): WorkspaceDraft | null {
     return null;
   if (typeof baseDigest !== "string" || !/^[a-f0-9]{64}$/.test(baseDigest)) return null;
   const promos = parseEdits("promos", value["promos"]);
-  const surveys = parseEdits("surveys", value["surveys"] === undefined ? {} : value["surveys"]);
-  if (!promos || !surveys) return null;
-  const draft = { baseVersion, baseDigest, promos, surveys };
+  const added = (domain: DraftDomain) =>
+    parseEdits(domain, value[domain] === undefined ? {} : value[domain]);
+  const [surveys, blocks, landingPages] = [
+    added("surveys"),
+    added("blocks"),
+    added("landingPages"),
+  ];
+  if (!promos || !surveys || !blocks || !landingPages) return null;
+  const draft = { baseVersion, baseDigest, promos, surveys, blocks, landingPages };
   return allStagedEdits(draft).length ? draft : null;
 }
 

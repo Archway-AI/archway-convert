@@ -94,14 +94,17 @@ async function checkAccessibility(page) {
   ]) {
     assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
   }
-  if (axePath) {
-    await page.addScriptTag({ path: axePath });
-    const violations = await page.evaluate(async () =>
-      (await window.axe.run()).violations.map(({ id, nodes }) => [id, nodes.map((n) => n.target)]),
-    );
-    assert.deepEqual(violations, []);
-  }
+  await checkAxe(page);
   if (mobileMenu) await mobileMenu.close();
+}
+
+async function checkAxe(page) {
+  if (!axePath) return;
+  await page.addScriptTag({ path: axePath });
+  const violations = await page.evaluate(async () =>
+    (await window.axe.run()).violations.map(({ id, nodes }) => [id, nodes.map((n) => n.target)]),
+  );
+  assert.deepEqual(violations, []);
 }
 
 /**
@@ -522,6 +525,204 @@ async function auditSurveyEditor(page, width, prefix) {
   await noOverflow("after Discard");
 }
 
+/** Every entry of a list can be edited and duplicated in place, and there is no draft yet. */
+async function checkEntryControls(page, { keys, codes, create }, label) {
+  const main = page.getByRole("main");
+  for (const key of keys) {
+    const edit = main.getByRole("link", { name: "Edit " + key, exact: true });
+    assert(await edit.isVisible(), `Edit ${key} ${label}`);
+    const duplicate = main.getByRole("button", { name: "Duplicate " + key, exact: true });
+    assert(await duplicate.isVisible(), `Duplicate ${key} ${label}`);
+  }
+  await checkTechnicalDetails(page, codes, label);
+  assert(await main.getByRole("link", { name: create }).isVisible(), create + " " + label);
+  assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
+}
+const checkBlockControls = (page, label) =>
+  checkEntryControls(
+    page,
+    {
+      keys: ["pair", "baseline", "source", "care", "cart-offer", "final-offer"],
+      codes: ["pair", "survey_card"],
+      create: "+ New block",
+    },
+    label,
+  );
+const checkLandingPageControls = (page, label) =>
+  checkEntryControls(
+    page,
+    { keys: ["studio"], codes: ["studio/tableware"], create: "+ New landing page" },
+    label,
+  );
+
+/** Edit, preview, stage, review, discard and duplicate one entry, ending back on a clean list. */
+async function auditEntryEditor(page, width, prefix, editor) {
+  const { key, list, noun, preview, change, reviewed, checkControls } = editor;
+  const noOverflow = async (state) => {
+    const overflow = await page.evaluate(horizontalOverflow);
+    assert(overflow <= 0, `${noun} editor overflows by ${overflow}px ${state} at ${width}`);
+  };
+  const shot = (name) =>
+    page.screenshot({ path: join(folder, `${prefix}-${name}-${width}.png`), fullPage: true });
+  const start = page.url();
+  const main = page.getByRole("main");
+
+  await main.getByRole("link", { name: "Edit " + key, exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Edit " + noun }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("edit"), key);
+  const back = main.getByRole("link", { name: list, exact: true });
+  assert(await back.isVisible(), "Missing back link");
+  assert.equal(await back.locator("svg").count(), 1, "Back link icon");
+  assert.equal(await page.locator("aside").isVisible(), false, "Rail visible while editing");
+  await page.getByRole("heading", { name: preview }).waitFor();
+  await noOverflow("on open");
+
+  const frames = page.locator(".preview-frame");
+  await change(page, frames);
+  await page.getByRole("button", { name: "Compare devices" }).click();
+  assert.equal(await frames.count(), 2, "Compare devices shows both frames");
+  const [desktop, mobile] = await Promise.all([0, 1].map((i) => frames.nth(i).boundingBox()));
+  if (width >= 1200) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
+  else assert(mobile.y >= desktop.y + desktop.height, "Devices stacked");
+  assert(mobile.width <= 390, "Phone frame width " + mobile.width);
+  // The frame clips its content, so page overflow does not cover it.
+  const clipped = await frames.evaluateAll((nodes) =>
+    nodes.map((n) => n.scrollWidth - n.clientWidth),
+  );
+  assert(Math.max(...clipped) <= 0, `${noun} preview clips its content by ${clipped} at ${width}`);
+  await noOverflow("comparing devices");
+
+  await page.getByRole("button", { name: "Save draft" }).click();
+  const bar = page.locator(".save-bar");
+  await bar.getByText("1 draft change", { exact: true }).waitFor();
+  assert.equal(await page.locator("main .save-bar").count(), 0, "Save bar inside main");
+  await noOverflow("with the save bar");
+  await shot("staged");
+  assert.deepEqual(await page.evaluate(bannedFonts), [], `Banned font in ${noun} editor`);
+  for (const role of ["button", "link", "textbox", "spinbutton", "combobox", "checkbox"])
+    assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
+  await checkAxe(page);
+
+  await bar.getByRole("button", { name: "Review and publish" }).click();
+  const dialog = page.getByRole("dialog", { name: "Review and publish" });
+  for (const [path, before, after] of reviewed)
+    await checkChange(page, dialog, path, before, after);
+  assert(
+    await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
+    "Preview apply",
+  );
+  assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
+  await noOverflow("reviewing");
+  await checkDialogOverflow(dialog, width);
+  await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+
+  await bar.getByRole("button", { name: "Discard" }).click();
+  await page.waitForURL(start);
+  await page.getByRole("heading", { level: 1, name: list }).waitFor();
+  await bar.waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => sessionStorage.length), 0, "Draft left in storage");
+
+  // A duplicate opens in the editor, and going back lists it without opening it again.
+  const copy = key + "-copy";
+  await page.getByRole("button", { name: "Duplicate " + key, exact: true }).click();
+  await page.waitForURL((url) => url.searchParams.get("edit") === copy);
+  await page.getByRole("heading", { level: 1, name: "Edit " + noun }).waitFor();
+  await back.click();
+  await page.waitForURL(start);
+  await page.getByRole("button", { name: "Remove draft of " + copy }).waitFor();
+  await noOverflow("listing a draft");
+  await shot("list-draft");
+  await bar.getByRole("button", { name: "Discard" }).click();
+  await bar.waitFor({ state: "detached" });
+  await checkControls(page, "after Discard at " + width);
+  await noOverflow("after Discard");
+}
+
+const auditBlockEditor = (page, width, prefix) =>
+  auditEntryEditor(page, width, prefix, {
+    key: "pair",
+    list: "Blocks",
+    noun: "block",
+    preview: "Block preview",
+    async change(editor, frames) {
+      await editor.getByLabel("Heading", { exact: true }).fill("Finish the table");
+      await frames.getByText("Finish the table").waitFor();
+      await editor.getByLabel("Quantity breaks (optional)").fill("2:10, 4:15");
+      await frames.getByText("Buy 4+: 15% off").waitFor();
+      await editor.getByLabel("Maximum items").fill("3");
+      await frames.getByText("Sample product 3").waitFor();
+    },
+    reviewed: [
+      ["heading", "Complete the set", "Finish the table"],
+      ["maxItems", "1", "3"],
+    ],
+    checkControls: checkBlockControls,
+  });
+
+const auditLandingPageEditor = (page, width, prefix) =>
+  auditEntryEditor(page, width, prefix, {
+    key: "studio",
+    list: "Landing pages",
+    noun: "landing page",
+    preview: "Landing page preview",
+    async change(editor, frames) {
+      await editor.getByLabel("Title", { exact: true }).fill("The winter studio");
+      await frames.getByText("The winter studio").waitFor();
+      await editor.getByLabel("Page path", { exact: true }).fill("winter-studio");
+      await frames.getByText("example.myshopify.com/winter-studio").waitFor();
+      await editor.getByLabel("Badge (optional)").first().fill("New");
+      await frames.getByText("New", { exact: true }).waitFor();
+    },
+    reviewed: [
+      ["title", "The studio collection", "The winter studio"],
+      ["slug", "studio-collection", "winter-studio"],
+      ["offerBindings.featured.badge", "not set", "New"],
+    ],
+    checkControls: checkLandingPageControls,
+  });
+
+/** Every type of new block fits the page while its settings are filled in. */
+async function auditNewBlock(page, width, prefix) {
+  const frames = page.locator(".preview-frame");
+  await page.getByRole("main").getByRole("link", { name: "+ New block" }).click();
+  await page.getByRole("heading", { level: 1, name: "New block" }).waitFor();
+  const type = page.getByLabel("Block type");
+  const steps = [
+    ["callout_banner", [], "Good to know"],
+    ["survey_card", [["Survey", "discovery"]], "How did you first hear about"],
+    ["control_holdout", [["Experiment", "checkout-pair"]], "Control holdout (no offer)"],
+    ["smart_cart_progress_bar", [["Currency code", "EUR"]], "\u20ac25.00 away from Free shipping"],
+    ["smart_cart_cross_sell", [], "Sample product 3"],
+    ["smart_cart_addon", [["Variant ID", "gift-wrap"]], "gift-wrap"],
+    ["post_purchase_funnel", [["Variant ID", "teapot"]], "Accept offer"],
+    ["upsell_offer", [], "Sample product 3"],
+  ];
+  for (const [value, fields, expected] of steps) {
+    await type.selectOption(value);
+    for (const [label, entry] of fields) {
+      // A select's label also holds its option text, so only its role gives an exact name.
+      const select = page.getByRole("combobox", { name: label, exact: true });
+      if (await select.count()) await select.selectOption(entry);
+      else await page.getByLabel(label, { exact: true }).fill(entry);
+    }
+    await frames.getByText(expected).first().waitFor();
+    if (value === "smart_cart_progress_bar") {
+      await page.getByLabel("Sample cart subtotal (EUR)").fill("60");
+      await frames.getByText("All rewards unlocked").waitFor();
+    }
+    const overflow = await page.evaluate(horizontalOverflow);
+    assert(overflow <= 0, `New ${value} overflows by ${overflow}px at ${width}`);
+    await page.screenshot({
+      path: join(folder, `${prefix}-${value}-${width}.png`),
+      fullPage: true,
+    });
+  }
+  await page.getByRole("main").getByRole("link", { name: "Blocks", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Blocks" }).waitFor();
+}
+
 /** One group of peer tabs, with exactly one marked current. */
 async function expectPeerTab(page, name, labels, current) {
   const nav = page.getByRole("main").getByRole("navigation", { name, exact: true });
@@ -545,11 +746,8 @@ async function expectPeerTab(page, name, labels, current) {
 /** Placements and Rulesets link to each other. `query` is the embedded query the URL must keep. */
 async function checkOffersTabs(page, query = "") {
   const labels = ["Placements", "Rulesets"];
-  const readOnly = async () =>
-    assert.equal(await page.locator("main form, main button").count(), 0, "/blocks is read-only");
   await page.goto(origin + "/blocks" + query, { waitUntil: "networkidle" });
   const placements = await expectPeerTab(page, "Offers views", labels, "Placements");
-  await readOnly();
   await placements.getByRole("link", { name: "Rulesets" }).click();
   await page.waitForURL(origin + "/rulesets" + query);
   const rulesets = await expectPeerTab(page, "Offers views", labels, "Rulesets");
@@ -558,7 +756,6 @@ async function checkOffersTabs(page, query = "") {
   await rulesets.getByRole("link", { name: "Placements" }).click();
   await page.waitForURL(origin + "/blocks" + query);
   await expectPeerTab(page, "Offers views", labels, "Placements");
-  await readOnly();
 }
 
 /** The activity log is its own view, and leaving it restores the default configuration page. */
@@ -752,15 +949,14 @@ async function auditDefault() {
         await checkSurveyControls(page, "at " + width);
         await auditSurveyEditor(page, width, "survey-editor");
       }
-      if (["/blocks", "/landing-pages"].includes(route)) {
-        assert.equal(
-          await page.locator("main form, main button").count(),
-          0,
-          route + " is read-only",
-        );
-        assert.equal(await page.locator(".save-bar").count(), 0, "Save bar on " + route);
-        const raw = route === "/blocks" ? ["pair", "survey_card"] : ["studio/tableware"];
-        await checkTechnicalDetails(page, raw, `on ${route} at ${width}`);
+      if (route === "/blocks") {
+        await checkBlockControls(page, "at " + width);
+        await auditBlockEditor(page, width, "block-editor");
+        await auditNewBlock(page, width, "new-block");
+      }
+      if (route === "/landing-pages") {
+        await checkLandingPageControls(page, "at " + width);
+        await auditLandingPageEditor(page, width, "landing-page-editor");
       }
       if (route === "/") {
         const calculator = page.getByLabel("Baseline conversion rate (%)");
@@ -961,7 +1157,7 @@ async function auditDefault() {
   }
   console.log(`${darkPassed}/6 dark route checks passed`);
 
-  const embeddedRoutes = ["/", "/promos", "/surveys", "/blocks", "/config"];
+  const embeddedRoutes = ["/", "/promos", "/surveys", "/blocks", "/landing-pages", "/config"];
 
   let embeddedPassed = 0;
   for (const [width, height] of viewports) {
@@ -994,6 +1190,10 @@ async function auditDefault() {
       if (route === "/surveys") {
         await checkSurveyControls(page, "embedded at " + width);
         await auditSurveyEditor(page, width, "embedded-survey-editor");
+      }
+      if (route === "/landing-pages") {
+        await checkLandingPageControls(page, "embedded at " + width);
+        await auditLandingPageEditor(page, width, "embedded-landing-page-editor");
       }
       if (route === "/") {
         // Primary nav keeps the host-provided embedded mode.
@@ -1039,6 +1239,8 @@ async function auditDefault() {
         await checkConfigActivity(page, width, "embedded-", true);
       }
       if (route === "/blocks") {
+        await checkBlockControls(page, "embedded at " + width);
+        await auditBlockEditor(page, width, "embedded-block-editor");
         const hrefs = [
           ...new Set(
             await page
@@ -1046,7 +1248,12 @@ async function auditDefault() {
               .evaluateAll((links) => links.map((a) => a.getAttribute("href"))),
           ),
         ];
-        assert(hrefs.length >= 2, "Blocks content links " + JSON.stringify(hrefs));
+        const targets = hrefs.map((href) => new URL(href, origin).searchParams);
+        assert(
+          targets.some((query) => query.get("edit") === "pair") &&
+            targets.some((query) => query.get("new") === "1"),
+          "Blocks content links " + JSON.stringify(hrefs),
+        );
         for (const href of hrefs) {
           await page.goto(origin + "/blocks?embedded=1", { waitUntil: "networkidle" });
           await page.locator(`main a[href="${href}"]`).first().click();
@@ -1075,7 +1282,7 @@ async function auditEnvEmbedded() {
   }
   console.log("env-embedded SSR ok");
 
-  const embeddedRoutes = ["/", "/promos", "/surveys", "/blocks", "/config"];
+  const embeddedRoutes = ["/", "/promos", "/surveys", "/blocks", "/landing-pages", "/config"];
 
   let envPassed = 0;
   for (const [width, height] of viewports) {
@@ -1105,6 +1312,10 @@ async function auditEnvEmbedded() {
         await checkSurveyControls(page, "env-embedded at " + width);
         await auditSurveyEditor(page, width, "env-survey-editor");
       }
+      if (route === "/landing-pages") {
+        await checkLandingPageControls(page, "env-embedded at " + width);
+        await auditLandingPageEditor(page, width, "env-landing-page-editor");
+      }
       if (route === "/") {
         await page.getByRole("link", { name: /Inspect offers/ }).click();
         await page.waitForURL(origin + "/rulesets");
@@ -1113,6 +1324,8 @@ async function auditEnvEmbedded() {
         await expectEnvEmbedded(page, "after reload");
       }
       if (route === "/blocks") {
+        await checkBlockControls(page, "env-embedded at " + width);
+        await auditBlockEditor(page, width, "env-block-editor");
         const hrefs = [
           ...new Set(
             await page
@@ -1120,7 +1333,12 @@ async function auditEnvEmbedded() {
               .evaluateAll((links) => links.map((a) => a.getAttribute("href"))),
           ),
         ];
-        assert(hrefs.length >= 2, "Blocks content links " + JSON.stringify(hrefs));
+        const targets = hrefs.map((href) => new URL(href, origin).searchParams);
+        assert(
+          targets.some((query) => query.get("edit") === "pair") &&
+            targets.some((query) => query.get("new") === "1"),
+          "Blocks content links " + JSON.stringify(hrefs),
+        );
         for (const href of hrefs) {
           await page.goto(origin + "/blocks", { waitUntil: "networkidle" });
           await page.locator(`main a[href="${href}"]`).first().click();

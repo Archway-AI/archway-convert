@@ -1,0 +1,870 @@
+// @vitest-environment happy-dom
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { renderToStaticMarkup as render } from "react-dom/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BlockSchema, parseConvertProfile } from "@archwayai/convert-config/schema";
+
+const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }));
+const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
+vi.mock("next/headers", () => ({ headers: headerMock }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/blocks", useRouter: () => router }));
+// The config package loads the database migrator, which cannot start in a browser environment.
+vi.mock("../../../packages/db/dist/migrate.js", () => ({}));
+
+import { BlockPreview } from "../src/app/blocks/block-preview";
+import { BlocksWorkspace } from "../src/app/blocks/blocks-workspace";
+import Blocks from "../src/app/blocks/page";
+import {
+  blockAdvancedSettings,
+  blockDefaults,
+  blockFormFromEntry,
+  blockTypes,
+  buildBlockEntry,
+  defaultSlotForType,
+  defaultSurfaceForType,
+  duplicateBlock,
+  newStep,
+  newTier,
+  typeDefaults,
+  type BlockForm,
+  type BlockType,
+} from "../src/app/config/block-builder";
+import Editor from "../src/app/config/editor";
+import type { Json } from "../src/app/config/promo-builder";
+import {
+  applyStagedDraft,
+  createEdit,
+  draftStorageKey,
+  findBlock,
+  parseDraft,
+  readStoredDraft,
+  reconcileDraftWithBaseline,
+  revertStagedDraft,
+  stageDomainEdit,
+  stagedDomainEdits,
+  type WorkspaceDraft,
+} from "../src/app/draft-store";
+import { ConvertShell } from "../src/app/shell";
+import { review } from "../src/plan";
+import { sample } from "../src/sample";
+
+const D1 = "1".repeat(64);
+const D2 = "2".repeat(64);
+const D3 = "3".repeat(64);
+const STORE = "2addbd77-1599-4bd3-953b-24a2e136b818";
+const SCOPE = `live:${STORE}`;
+
+const attributeBinding = { mode: "inherit_from_cart", requiredKeys: ["Size"] };
+const flowBindings = { teapot: { configuratorFlowKey: "engrave" } };
+const bundles = [
+  {
+    type: "lines_merge",
+    parentVariantId: "set",
+    title: "Tea set",
+    components: [{ variantId: "teapot", quantity: 2 }],
+    fixedBundlePriceCents: 4500,
+  },
+];
+const place = (key: string, blockType: BlockType): Json => ({
+  key,
+  blockType,
+  surface: defaultSurfaceForType(blockType),
+  slot: defaultSlotForType(blockType),
+  displayOrder: 4,
+  enabled: true,
+});
+
+/** Every block type with every setting it can have. */
+const full: Readonly<Record<BlockType, Json>> = {
+  upsell_offer: {
+    ...place("pair", "upsell_offer"),
+    heading: "Complete the set",
+    ctaLabel: "Add to order",
+    maxItems: 2,
+    rulesetKey: "pairings",
+    variantIds: ["teapot", "gid://shopify/ProductVariant/42"],
+    experimentKey: "checkout-pair",
+    quantityBreakTiers: [{ minQuantity: 2, percentOff: 10 }],
+    cartTransformBundles: bundles,
+    currencyCode: "CAD",
+    customAttributes: [{ key: "Gift", value: "Yes" }],
+    attributeBinding,
+    flowBindings,
+  },
+  callout_banner: {
+    ...place("care", "callout_banner"),
+    tone: "warning",
+    title: "Stoneware care",
+    body: "Let pieces cool before rinsing.",
+  },
+  survey_card: { ...place("source", "survey_card"), surveyKey: "discovery" },
+  control_holdout: {
+    ...place("baseline", "control_holdout"),
+    experimentKey: "checkout-pair",
+    label: "Quiet group",
+  },
+  smart_cart_progress_bar: {
+    ...place("progress", "smart_cart_progress_bar"),
+    currencyCode: "EUR",
+    excludedVariantIds: ["gift-card"],
+    excludedTags: ["wholesale"],
+    tiers: [
+      { thresholdCents: 5000, rewardType: "free_shipping", label: "Free shipping" },
+      {
+        thresholdCents: 7550,
+        rewardType: "free_gift",
+        label: "Free mug",
+        completedLabel: "Mug added",
+        giftVariantId: "mug",
+      },
+      { thresholdCents: 10000, rewardType: "percent_discount", label: "10%", discountPercent: 10 },
+      { thresholdCents: 20000, rewardType: "fixed_discount", label: "Save", discountCents: 1599 },
+    ],
+  },
+  smart_cart_cross_sell: {
+    ...place("cart-offer", "smart_cart_cross_sell"),
+    heading: "Pairs well with",
+    ctaLabel: "Add to cart",
+    maxItems: 6,
+    showSubscriptionToggle: true,
+    sellingPlanGroupKey: "monthly",
+    quantityBreakTiers: [{ minQuantity: 3, fixedCentsOff: 250 }],
+    currencyCode: "JPY",
+  },
+  smart_cart_addon: {
+    ...place("protect", "smart_cart_addon"),
+    heading: "Shipping protection",
+    description: "Covers loss and damage.",
+    variantId: "protection",
+    ctaLabel: "Protect it",
+    defaultEnabled: true,
+    allowSubscriptionUpgrade: true,
+    sellingPlanId: "plan-1",
+    requiredProductIds: ["bowl"],
+    requiredVariantIds: ["bowl-1"],
+    requiredTags: ["fragile"],
+    autoRemoveOrphan: true,
+    customAttributes: [{ key: "Type", value: "Protection" }],
+  },
+  post_purchase_funnel: {
+    ...place("final-offer", "post_purchase_funnel"),
+    steps: [
+      {
+        stepKey: "tea",
+        heading: "Add a matching teapot",
+        subheading: "Made in the same studio.",
+        variantId: "teapot",
+        discountPercent: 15,
+        timerSeconds: 90,
+        quantityBreakTiers: [{ minQuantity: 2, percentOff: 5 }],
+        attributeBinding,
+        flowBindings,
+        acceptNextStepKey: "cups",
+      },
+      { stepKey: "cups", heading: "Cups to match", rulesetKey: "pairings" },
+    ],
+  },
+};
+const types = blockTypes.map(([type]) => type);
+
+const parsed = parseConvertProfile({ ...sample, blocks: types.map((type) => full[type]) });
+if (!parsed.ok) throw new Error(parsed.errors.join("\n"));
+const profile = parsed.value;
+const base = { version: 7, digest: D1, profile: profile as Json };
+const saved = (type: BlockType) => findBlock(base.profile, String(full[type]["key"]))!;
+const withBlock = (entry: Json, from = base.profile): Json => ({
+  ...from,
+  blocks: (from["blocks"] as Json[]).map((block) =>
+    block["key"] === entry["key"] ? entry : block,
+  ),
+});
+const moved = (entry: Json) => ({ version: 8, digest: D2, profile: withBlock(entry) });
+
+function build(existing: Json | undefined, form: BlockForm): Json {
+  const result = buildBlockEntry(existing, form);
+  if (!result.ok) throw new Error(result.message);
+  expect(BlockSchema.safeParse(result.entry).error).toBeUndefined();
+  expect(typeof result.entry["enabled"]).toBe("boolean");
+  return result.entry;
+}
+const edited = (type: BlockType, change: Partial<BlockForm>) =>
+  build(saved(type), { ...blockFormFromEntry(saved(type)), ...change });
+function refused(type: BlockType, change: Partial<BlockForm>, entry = saved(type)) {
+  const result = buildBlockEntry(entry, { ...blockFormFromEntry(entry), ...change });
+  return result.ok ? "accepted" : result.message;
+}
+const barRefused = (change: Partial<BlockForm>) => refused("smart_cart_progress_bar", change);
+const fresh = (type: BlockType, change: Partial<BlockForm> = {}): BlockForm => ({
+  ...blockDefaults,
+  ...typeDefaults(type),
+  ...change,
+});
+const draftOf = (...edits: [Json, Json | null][]) =>
+  edits.reduce<WorkspaceDraft | null>(
+    (draft, [entry, from]) => stageDomainEdit(draft, "blocks", base, createEdit(entry, from)),
+    null,
+  )!;
+const conflictsOf = (...args: Parameters<typeof reconcileDraftWithBaseline>) => {
+  const result = reconcileDraftWithBaseline(...args);
+  return result.status === "conflict" ? result.conflicts.map(({ field }) => field) : [];
+};
+
+describe("block entries", () => {
+  it.each(types)("opens and saves %s without inventing a change", (type) => {
+    for (const entry of [full[type], saved(type)])
+      expect(build(entry, blockFormFromEntry(entry))).toEqual(entry);
+    expect(edited(type, { enabled: false, displayOrder: "9" })).toEqual({
+      ...saved(type),
+      enabled: false,
+      displayOrder: 9,
+    });
+  });
+
+  it.each<[BlockType, Partial<BlockForm>, Json]>([
+    [
+      "upsell_offer",
+      { quantityBreaks: "2:10, 4:15", variantIds: "a, b" },
+      { variantIds: ["a", "b"] },
+    ],
+    ["callout_banner", { tone: "success" }, { tone: "success" }],
+    ["survey_card", { surveyKey: "discovery" }, { slot: "thank_you_after_details" }],
+    ["control_holdout", { experimentKey: "checkout-pair" }, { surface: "checkout" }],
+    [
+      "smart_cart_progress_bar",
+      { currencyCode: "usd" },
+      {
+        currencyCode: "USD",
+        tiers: [
+          {
+            thresholdCents: 5000,
+            rewardType: "free_shipping",
+            label: "Free shipping",
+            completedLabel: "You unlocked free shipping",
+          },
+        ],
+      },
+    ],
+    ["smart_cart_cross_sell", { showSubscriptionToggle: true }, { showSubscriptionToggle: true }],
+    ["smart_cart_addon", { variantId: "gift-wrap" }, { variantId: "gift-wrap", surface: "cart" }],
+    [
+      "post_purchase_funnel",
+      { steps: [{ ...newStep, heading: "Add a cup!", variantId: "cup" }] },
+      { steps: [{ stepKey: "add-a-cup", heading: "Add a cup!", variantId: "cup" }] },
+    ],
+  ])("creates a %s", (type, change, expected) => {
+    const entry = build(undefined, fresh(type, change));
+    expect(entry).toMatchObject({ ...expected, blockType: type, enabled: true });
+    expect(parseConvertProfile({ ...sample, blocks: [...sample.blocks, entry] }).ok).toBe(true);
+  });
+
+  it("leaves omitted defaults out of an entry that omitted them", () => {
+    const sparse: Json = {
+      key: "sparse",
+      blockType: "smart_cart_addon",
+      surface: "cart",
+      slot: "before_total",
+      enabled: true,
+      heading: "Gift wrap",
+      variantId: "wrap",
+    };
+    expect(build(sparse, { ...blockFormFromEntry(sparse), heading: "Wrap it" })).toEqual({
+      ...sparse,
+      heading: "Wrap it",
+    });
+    const { enabled: _enabled, ...unset } = sparse;
+    expect(build(unset, blockFormFromEntry(unset))).toEqual(sparse);
+  });
+
+  it("explains what is wrong in plain words", () => {
+    expect(refused("upsell_offer", { blockType: "callout_banner" })).toContain(
+      "Block pair is saved as Upsell offer.",
+    );
+    expect(refused("upsell_offer", { surface: "cart" })).toContain(
+      "cannot appear in this location",
+    );
+    expect(refused("upsell_offer", { maxItems: "4" })).toContain("from 1 to 3.");
+    expect(refused("upsell_offer", { variantIds: "a,b,c,d" })).toContain("up to 3");
+    expect(refused("upsell_offer", { quantityBreaks: "4:10, 2:5" })).toContain("ascending order");
+    expect(refused("upsell_offer", { displayOrder: "-1" })).toContain("from 0 to 1000.");
+    expect(refused("smart_cart_cross_sell", { maxItems: "7" })).toContain("from 1 to 6.");
+    expect(refused("callout_banner", { body: "<b>Hi</b>" })).toContain("angle brackets");
+    expect(refused("control_holdout", { experimentKey: "" })).toContain("Choose the experiment");
+    expect(refused("survey_card", { surveyKey: "" })).toBe("Choose a survey to show.");
+    expect(refused("smart_cart_addon", { variantId: " " })).toBe("Enter a variant ID.");
+    expect(refused("callout_banner", { key: "Bad key" })).toContain("lowercase letters");
+  });
+
+  it("reads tier amounts at the currency's own precision and never guesses a currency", () => {
+    const { tiers } = blockFormFromEntry(saved("smart_cart_progress_bar"));
+    expect(tiers.map((tier) => tier.threshold)).toEqual(["50", "75.5", "100", "200"]);
+    expect(tiers[3]!.discountAmount).toBe("15.99");
+    const [first] = tiers;
+    for (const currencyCode of ["", "US", "ZZZ"])
+      expect(barRefused({ currencyCode })).toBe(
+        "Enter a 3-letter currency code such as USD or EUR.",
+      );
+    expect(barRefused({ tiers: [{ ...first!, threshold: "50.555" }] })).toContain(
+      "up to 2 decimals",
+    );
+    expect(barRefused({ tiers: [{ ...first!, threshold: "0" }] })).toContain("above 0");
+    expect(barRefused({ tiers: [] })).toContain("Add 1 to 5 tiers.");
+    expect(barRefused({ tiers: [first!, { ...first!, label: "Same" }] })).toContain(
+      "different threshold",
+    );
+    for (const [rewardType, message] of [
+      ["free_gift", "gift variant ID"],
+      ["percent_discount", "percent discount"],
+      ["fixed_discount", "fixed discount"],
+    ] as const)
+      expect(
+        barRefused({ tiers: [{ ...newTier, threshold: "5", label: "x", rewardType }] }),
+      ).toContain(message);
+
+    const yen = edited("smart_cart_progress_bar", { currencyCode: "JPY", tiers: [first!] });
+    expect(yen["tiers"]).toEqual([
+      { thresholdCents: 50, rewardType: "free_shipping", label: "Free shipping" },
+    ]);
+    expect(yen["excludedTags"]).toEqual(["wholesale"]);
+  });
+
+  it("requires a currency while saved bundles have fixed prices", () => {
+    expect(refused("upsell_offer", { currencyCode: "" })).toContain(
+      "Keep a 3-letter currency code.",
+    );
+    const percentOnly = {
+      ...saved("upsell_offer"),
+      cartTransformBundles: [
+        {
+          type: "lines_merge",
+          parentVariantId: "set",
+          title: "Set",
+          components: [{ variantId: "a", quantity: 1 }],
+          discountPercent: 5,
+        },
+      ],
+    };
+    expect(refused("upsell_offer", { currencyCode: "" }, percentOnly)).toBe("accepted");
+  });
+
+  it("keeps fixed-amount quantity breaks and every other hidden setting", () => {
+    expect(blockFormFromEntry(saved("smart_cart_cross_sell")).quantityBreaks).toBe("");
+    expect(edited("smart_cart_cross_sell", { heading: "New", quantityBreaks: "2:5" })).toEqual({
+      ...saved("smart_cart_cross_sell"),
+      heading: "New",
+    });
+    expect(edited("upsell_offer", { quantityBreaks: "" })).not.toHaveProperty("quantityBreakTiers");
+    expect(blockAdvancedSettings(saved("upsell_offer"))).toEqual([
+      "bundles",
+      "custom line attributes",
+      "line attribute rules",
+      "configurator links",
+    ]);
+    expect(blockAdvancedSettings(saved("smart_cart_cross_sell"))).toEqual([
+      "fixed-amount quantity breaks",
+      "selling plan group",
+    ]);
+    expect(blockAdvancedSettings(saved("smart_cart_addon"))).toHaveLength(6);
+    expect(blockAdvancedSettings(saved("post_purchase_funnel"))).toContain(
+      "next step after accepting",
+    );
+    expect(blockAdvancedSettings(saved("callout_banner"))).toEqual([]);
+  });
+
+  it("keeps step keys and hidden step settings, and names new steps uniquely", () => {
+    const { steps } = blockFormFromEntry(saved("post_purchase_funnel"));
+    const [tea, cups] = steps;
+    const added = { ...newStep, heading: "Tea", variantId: "leaf" };
+    const entry = edited("post_purchase_funnel", {
+      steps: [
+        { ...tea!, heading: "Renamed", timerSeconds: "" },
+        cups!,
+        added,
+        { ...added, heading: "!!" },
+      ],
+    });
+    const [savedTea, savedCups] = saved("post_purchase_funnel")["steps"] as Json[];
+    const { timerSeconds: _timer, ...kept } = savedTea!;
+    expect(entry["steps"]).toEqual([
+      { ...kept, heading: "Renamed" },
+      savedCups,
+      { stepKey: "tea-2", heading: "Tea", variantId: "leaf" },
+      { stepKey: "step-4", heading: "!!", variantId: "leaf" },
+    ]);
+    expect(refused("post_purchase_funnel", { steps: [tea!] })).toContain(
+      "Step tea leads to step cups. Keep that step",
+    );
+    expect(
+      refused("post_purchase_funnel", { steps: [{ ...tea!, variantId: "" }, cups!] }),
+    ).toContain("Choose a ruleset or enter a variant ID for offer step 1.");
+    // A new step never takes over the hidden settings of the one it replaces.
+    const replaced = edited("post_purchase_funnel", { steps: [cups!, added] });
+    expect((replaced["steps"] as Json[])[1]).toEqual({
+      stepKey: "tea-2",
+      heading: "Tea",
+      variantId: "leaf",
+    });
+  });
+
+  it("duplicates into a disabled copy that cannot join a live test", () => {
+    const original = structuredClone(saved("upsell_offer"));
+    const copy = duplicateBlock(saved("upsell_offer"), ["pair", "pair-copy"]);
+    const { experimentKey: _experiment, ...rest } = original;
+    expect(copy).toEqual({ ...rest, key: "pair-copy-2", enabled: false });
+    expect(saved("upsell_offer")).toEqual(original);
+    for (const type of types) {
+      const duplicate = duplicateBlock(saved(type), []);
+      expect(BlockSchema.safeParse(duplicate).success, type).toBe(true);
+      expect(duplicate["enabled"]).toBe(false);
+    }
+    expect(duplicateBlock(saved("control_holdout"), [])["experimentKey"]).toBe("checkout-pair");
+  });
+});
+
+describe("block drafts", () => {
+  const bar = saved("smart_cart_progress_bar");
+  const tiers = [{ thresholdCents: 6000, rewardType: "free_shipping", label: "Free shipping" }];
+
+  it("stages, applies and takes back out only what changed", () => {
+    const entry = { ...saved("callout_banner"), title: "Edited" };
+    const draft = draftOf([entry, saved("callout_banner")]);
+    const applied = applyStagedDraft(base.profile, draft);
+    expect(applied).toEqual(withBlock(entry));
+    expect(revertStagedDraft(applied, draft, base.profile)).toEqual({
+      ok: true,
+      profile: base.profile,
+    });
+    const renamed = withBlock({ ...entry, key: "care" });
+    (renamed["blocks"] as Json[]).find((block) => block["key"] === "care")!["key"] = "renamed";
+    expect(revertStagedDraft(renamed, draft, base.profile)).toEqual({
+      ok: false,
+      unresolved: [{ domain: "blocks", key: "care", matches: 0 }],
+    });
+  });
+
+  it("asks before reading drafted tier amounts in a new live currency", () => {
+    const draft = draftOf([{ ...bar, tiers }, bar]);
+    const live = moved({ ...bar, currencyCode: "JPY" });
+    expect(conflictsOf(draft, live)).toEqual(["tiers"]);
+    const kept = reconcileDraftWithBaseline(draft, live, { "blocks:progress:tiers": "draft" });
+    if (kept.status !== "reapplicable") throw new Error("Unexpected conflict");
+    expect(findBlock(applyStagedDraft(live.profile, kept.draft), "progress")).toMatchObject({
+      currencyCode: "JPY",
+      tiers,
+    });
+  });
+
+  it("asks before reading live tier amounts in a drafted currency", () => {
+    const live = moved({ ...bar, tiers });
+    const currencyOnly = draftOf([{ ...bar, currencyCode: "GBP" }, bar]);
+    expect(conflictsOf(currencyOnly, live)).toEqual(["currencyCode"]);
+    const both = draftOf([
+      {
+        ...bar,
+        currencyCode: "GBP",
+        tiers: tiers.slice(0, 1).map((t) => ({ ...t, label: "Mine" })),
+      },
+      bar,
+    ]);
+    expect(conflictsOf(both, live)).toEqual(["tiers"]);
+    expect(conflictsOf(both, live, { "blocks:progress:tiers": "live" })).toEqual(["currencyCode"]);
+    expect(conflictsOf(both, live, { "blocks:progress:tiers": "draft" })).toEqual([]);
+  });
+
+  it("refuses a merge that leaves bundle prices without a currency", () => {
+    const {
+      cartTransformBundles: _bundles,
+      currencyCode: _currency,
+      ...plain
+    } = saved("upsell_offer");
+    const priced = { ...plain, currencyCode: "CAD" };
+    const draft = draftOf([plain, priced]);
+    expect(conflictsOf(draft, moved({ ...priced, heading: "Live" }))).toEqual([]);
+    const live = moved({ ...priced, cartTransformBundles: bundles });
+    expect(conflictsOf(draft, live)).toEqual(["currencyCode"]);
+    // Dropping the currency anyway would leave the bundle prices without one.
+    expect(conflictsOf(draft, live, { "blocks:pair:currencyCode": "draft" })).toEqual(["*"]);
+
+    const repriced = [{ ...bundles[0], fixedBundlePriceCents: 4000 }];
+    const amounts = draftOf([
+      { ...saved("upsell_offer"), cartTransformBundles: repriced },
+      saved("upsell_offer"),
+    ]);
+    expect(conflictsOf(amounts, moved({ ...saved("upsell_offer"), currencyCode: "EUR" }))).toEqual([
+      "cartTransformBundles",
+    ]);
+  });
+
+  it("asks about the whole block when its type changed", () => {
+    const care = saved("callout_banner");
+    const draft = draftOf([{ ...care, title: "Mine" }, care]);
+    const holdout = { ...saved("control_holdout"), key: "care" };
+    expect(conflictsOf(draft, moved(holdout))).toEqual(["*"]);
+  });
+
+  it("reads drafts stored before blocks and landing pages, and rejects damaged ones", () => {
+    const promo = (sample.promoPlacements as unknown as Json[])[0]!;
+    const draft = stageDomainEdit(
+      null,
+      "promos",
+      base,
+      createEdit({ ...promo, enabled: false }, promo),
+    )!;
+    const { surveys, blocks: _blocks, landingPages: _pages, ...promosOnly } = draft;
+    expect(parseDraft(JSON.stringify(promosOnly))).toEqual(draft);
+    expect(parseDraft(JSON.stringify({ ...promosOnly, surveys }))).toEqual(draft);
+    for (const damaged of [null, [], "x"])
+      for (const domain of ["blocks", "landingPages"])
+        expect(parseDraft(JSON.stringify({ ...draft, [domain]: damaged }))).toBeNull();
+
+    const valid = draftOf([{ ...bar, tiers }, bar]);
+    expect(parseDraft(JSON.stringify(valid))).toEqual(valid);
+    const { enabled: _enabled, ...noStatus } = bar;
+    for (const entry of [noStatus, { ...bar, tiers: [] }, { ...bar, key: "other" }]) {
+      const edit = { ...valid.blocks["progress"], entry };
+      expect(parseDraft(JSON.stringify({ ...valid, blocks: { progress: edit } }))).toBeNull();
+    }
+  });
+});
+
+let container: HTMLDivElement;
+let root: Root;
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  sessionStorage.clear();
+  for (const mock of Object.values(router)) mock.mockReset();
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+const mount = (node: ReactNode) => act(async () => root.render(node));
+const shown = (selector?: string) =>
+  ((selector ? container.querySelector(selector) : container)?.textContent ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+function button(name: string) {
+  const match = [...container.querySelectorAll("button")].find(
+    (b) => b.textContent === name || b.getAttribute("aria-label") === name,
+  );
+  if (!match) throw new Error("No button " + name);
+  return match;
+}
+const click = (name: string) => act(async () => button(name).click());
+const field = (label: string) =>
+  [...container.querySelectorAll("label")]
+    .find((node) => node.textContent?.startsWith(label))
+    ?.querySelector<HTMLInputElement | HTMLSelectElement>("input, select");
+function enter(label: string, value: string) {
+  const node = field(label);
+  if (!node) throw new Error("No field " + label);
+  const select = node instanceof HTMLSelectElement;
+  const proto = select ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  return act(async () => {
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(node, value);
+    node.dispatchEvent(new Event(select ? "change" : "input", { bubbles: true }));
+  });
+}
+
+const frame = ".preview-frame";
+const preview = (entry: Json, from: Json = base.profile) =>
+  mount(<BlockPreview entry={entry} profile={from} />);
+
+describe("block preview", () => {
+  it("draws every block type", async () => {
+    await preview(saved("upsell_offer"));
+    expect(shown()).toContain("Block preview");
+    expect(shown(frame)).toContain("Complete the set");
+    expect(shown(frame)).toContain("Variant #42");
+    expect(shown(frame)).toContain("Buy 2+: 10% off");
+    expect(container.querySelectorAll(".preview-offer-card")).toHaveLength(2);
+
+    await preview({ ...saved("smart_cart_cross_sell"), rulesetKey: "pairings" });
+    expect(container.querySelectorAll(".preview-offer-card")).toHaveLength(6);
+    expect(shown(frame)).toContain("Products chosen by Tableware pairings.");
+    expect(shown(frame)).toContain("¥250 off each");
+    expect(shown(frame)).toContain("Subscribe for repeat delivery");
+
+    await preview(saved("callout_banner"));
+    expect(shown(frame)).toContain("WarningStoneware care");
+    await preview(saved("survey_card"));
+    expect(shown(frame)).toContain("How did you first hear about Fieldwork Goods?");
+    await preview({ ...saved("survey_card"), surveyKey: "gone" });
+    expect(shown(frame)).toContain("No survey uses the key gone.");
+    await preview(saved("control_holdout"));
+    expect(shown(frame)).toContain("Quiet group");
+    expect(shown(frame)).toContain("Checkout pairings see no offer.");
+    await preview(saved("smart_cart_addon"));
+    expect(container.querySelector<HTMLInputElement>(`${frame} [type=checkbox]`)!.checked).toBe(
+      true,
+    );
+    expect(shown(frame)).toContain("Shoppers can upgrade this to a subscription.");
+
+    await preview(saved("post_purchase_funnel"));
+    expect(shown(frame)).toContain("15% offTimer: 1:30");
+    expect(button("Accept offer").disabled).toBe(true);
+    await enter("Offer step", "cups");
+    expect(shown(frame)).toContain("Cups to match");
+    expect(shown(frame)).toContain("Product chosen by Tableware pairings");
+
+    await preview({});
+    expect(shown(frame)).toContain("Fix the highlighted settings to see a preview.");
+  });
+
+  it("moves the progress bar with the subtotal, in the block's own currency", async () => {
+    await preview(saved("smart_cart_progress_bar"));
+    expect(field("Sample cart subtotal (EUR)")!.value).toBe("25");
+    expect(shown(frame)).toContain("€25.00 away from Free shipping");
+    expect(container.querySelector("progress")!.getAttribute("value")).toBe("2500");
+    await enter("Sample cart subtotal", "80");
+    expect(shown(frame)).toContain("Mug added");
+    expect(shown(frame)).toContain("€20.00 away from 10%");
+    await enter("Sample cart subtotal", "500");
+    expect(shown(frame)).toContain("All rewards unlocked");
+    await enter("Sample cart subtotal", "");
+    expect(shown(frame)).toContain("€50.00 away from Free shipping");
+    expect(shown()).not.toContain("$");
+  });
+
+  it("never invents a currency for amounts without one", async () => {
+    const { currencyCode: _currency, ...unpriced } = saved("smart_cart_cross_sell");
+    await preview(unpriced);
+    expect(shown(frame)).toContain("250 minor units off each");
+    expect(shown()).not.toContain("$");
+  });
+
+  it("compares devices and says when a block is disabled", async () => {
+    await preview({ ...saved("callout_banner"), enabled: false });
+    expect(shown()).toContain("Shoppers will not see this block until you enable it.");
+    await click("Compare devices");
+    expect(
+      [...container.querySelectorAll<HTMLElement>(frame)].map((node) => node.dataset["device"]),
+    ).toEqual(["desktop", "mobile"]);
+  });
+});
+
+const page = (over: Partial<Parameters<typeof BlocksWorkspace>[0]> = {}) => (
+  <ConvertShell reportingConfigured workspaceConfigured>
+    <BlocksWorkspace
+      source="live"
+      version={7}
+      digest={D1}
+      profile={profile}
+      applyEnabled
+      tenantId={STORE}
+      initialNew={false}
+      {...over}
+    />
+  </ConvertShell>
+);
+
+function fakeApi(live: { version: number; digest: string; profile: Json }) {
+  const applied: Json[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/api/config/baseline"))
+        return Response.json({ source: "live", applyEnabled: true, shopDomain: null, ...live });
+      const body = JSON.parse(String(init?.body)) as Json;
+      if (url.startsWith("/api/config/plan")) {
+        const plan = review(body, live.profile as never);
+        return plan.valid
+          ? Response.json({ ...plan, currentDigest: live.digest })
+          : Response.json({ error: "Check the profile." }, { status: 422 });
+      }
+      applied.push(body);
+      return Response.json({ applied: true, noOp: false, version: live.version + 1, digest: D3 });
+    }),
+  );
+  return applied;
+}
+
+describe("blocks workspace", () => {
+  it("edits, previews, stages and publishes without touching advanced settings", async () => {
+    const applied = fakeApi(base);
+    await mount(page({ initialEditKey: "pair" }));
+    expect(shown("h1")).toBe("Edit block");
+    expect(container.querySelector('.back-link[href="/blocks"] svg')).not.toBeNull();
+    expect(shown()).toContain("Unchanged advanced settings: bundles, custom line attributes");
+    expect(button("Save draft").disabled).toBe(true);
+    expect(button("Reset edits").disabled).toBe(true);
+    await enter("Heading", "Finish the table");
+    expect(shown(frame)).toContain("Finish the table");
+    await enter("Currency code", "");
+    expect(shown('[role="alert"]')).toContain("Keep a 3-letter currency code.");
+    expect(button("Save draft").disabled).toBe(true);
+    await click("Reset edits");
+    await enter("Location", "thank_you");
+    expect(field("Placement slot")!.value).toBe("thank_you_after_details");
+    await click("Save draft");
+    expect(shown(".save-bar")).toContain("1 draft change");
+    await click("Review and publish");
+    expect(
+      [...container.querySelectorAll("dialog .changes strong")].map((node) => node.textContent),
+    ).toEqual(expect.arrayContaining(["location", "slot"]));
+    expect(shown("dialog")).not.toContain("surface");
+    await click("Apply 1 change");
+    expect(findBlock(applied[0]!["profile"] as Json, "pair")).toEqual({
+      ...saved("upsell_offer"),
+      surface: "thank_you",
+      slot: "thank_you_after_details",
+    });
+    expect(sessionStorage).toHaveLength(0);
+  });
+
+  it("shows conflicting amounts in each side's currency", async () => {
+    const bar = saved("smart_cart_progress_bar");
+    fakeApi(moved({ ...bar, currencyCode: "JPY" }));
+    await mount(page({ initialEditKey: "progress" }));
+    await enter("Cart threshold", "60");
+    await click("Save draft");
+    await click("Review and publish");
+    expect(shown("dialog h3")).toBe("Progress bar tiers");
+    expect(shown("dialog")).toContain("Free shipping at ¥5,000 (Free shipping)");
+    expect(shown("dialog")).toContain("Free shipping at ¥6,000 (Free shipping)");
+    expect(shown("dialog")).not.toContain("$");
+    await click("Keep my edit");
+    expect(button("Apply 1 change").disabled).toBe(false);
+  });
+
+  it("names every difference when the whole block conflicts", async () => {
+    fakeApi({
+      version: 8,
+      digest: D2,
+      profile: withBlock({ ...saved("control_holdout"), key: "care" }),
+    });
+    await mount(page({ initialEditKey: "care" }));
+    await enter("Title", "Mine");
+    await click("Save draft");
+    await click("Review and publish");
+    expect(shown("dialog h3")).toBe("Whole block");
+    expect(shown('dialog [aria-label="Block type difference"]')).toContain(
+      "Control holdoutYour draft valueCallout banner",
+    );
+    expect(shown('dialog [aria-label="Location difference"]')).toContain(
+      "CheckoutYour draft valueOrder status page",
+    );
+    await click("Keep live value");
+    expect(shown(".save-bar")).toContain("Nothing left to publish.");
+  });
+
+  it("starts each new type in its own location and refuses a taken key", async () => {
+    await mount(page({ initialNew: true }));
+    expect(shown("h1")).toBe("New block");
+    await enter("Placement slot", "custom");
+    await enter("Block type", "smart_cart_progress_bar");
+    expect(field("Location")!.value).toBe("cart");
+    expect(field("Placement slot")!.value).toBe("before_total");
+    // No currency is guessed, and the old type's preview does not linger.
+    expect(shown('[role="alert"]')).toContain("Enter a 3-letter currency code");
+    expect(shown(frame)).toContain("Fix the highlighted settings");
+    await enter("Currency code", "gbp");
+    expect(shown(frame)).toContain("£25.00 away from Free shipping");
+    await click("+ Add tier");
+    expect(container.querySelectorAll('[role="group"][aria-label^="Tier"]')).toHaveLength(2);
+    await click("Remove tier 2");
+    await enter("Block key", "pair");
+    expect(shown()).toContain("Key pair already exists. Choose another key.");
+    await enter("Block key", "shipping-goal");
+    await click("Save draft");
+    expect(router.replace).toHaveBeenCalledWith("/blocks?edit=shipping-goal");
+    expect(stagedDomainEdits(readStoredDraft(SCOPE), "blocks")[0]).toMatchObject({
+      mode: "create",
+      entry: { currencyCode: "GBP", enabled: true, tiers: [{ thresholdCents: 5000 }] },
+    });
+  });
+
+  it("duplicates into the list without reopening the copy", async () => {
+    await mount(page());
+    await click("Duplicate pair");
+    expect(router.push).toHaveBeenCalledWith("/blocks?edit=pair-copy");
+    const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "blocks");
+    expect(edit).toMatchObject({ mode: "create", entry: { enabled: false } });
+    expect(edit!.entry).not.toHaveProperty("experimentKey");
+    await mount(page({ initialEditKey: "pair-copy" }));
+    expect(shown("h1")).toBe("Edit block");
+    await mount(page());
+    expect(router.push).toHaveBeenCalledOnce();
+    expect(shown("main")).toContain("DisabledDraft changes");
+    await click("Remove draft of pair-copy");
+    expect(container.querySelector(".save-bar")).toBeNull();
+    expect(container.querySelector('[aria-label="Edit pair-copy"]')).toBeNull();
+  });
+
+  it("explains an unknown key and links back", async () => {
+    await mount(page({ initialEditKey: "nope" }));
+    expect(shown("main")).toContain("No block uses the key nope.");
+    expect(container.querySelector('.warning a[href="/blocks"]')).not.toBeNull();
+  });
+});
+
+const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));
+const source = () => container.querySelector<HTMLTextAreaElement>("#profile")!;
+describe("configuration handoff for blocks", () => {
+  it("keeps Apply off when a loaded block was renamed before Discard", async () => {
+    fakeApi(base);
+    const care = saved("callout_banner");
+    sessionStorage.setItem(
+      draftStorageKey(SCOPE),
+      JSON.stringify(draftOf([{ ...care, title: "Edited title" }, care])),
+    );
+    await mount(
+      <ConvertShell reportingConfigured workspaceConfigured>
+        <Editor
+          initialProfile={JSON.stringify(profile)}
+          baselinePlan={review(profile, profile)}
+          currentVersion={7}
+          currentDigest={D1}
+          applyEnabled
+          workspace={{ ...base, source: "live", applyEnabled: true, tenantId: STORE }}
+          initialView="source"
+        />
+      </ConvertShell>,
+    );
+    expect(shown(".staged-banner")).toContain("You have 1 draft change from Blocks.");
+    const before = source().value;
+    await click("Load draft changes");
+    await settle();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        source(),
+        source().value.replace('"key": "care"', '"key": "renamed"'),
+      );
+      source().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("Discard");
+    expect(shown('[role="alert"]')).toContain("Source JSON no longer has block care.");
+    await click("Review changes");
+    await settle();
+    expect(shown()).toContain("Apply is off until the discarded block changes are removed.");
+    expect(button("Apply").disabled).toBe(true);
+    await click("Restore Source JSON to before load");
+    await settle();
+    expect(source().value).toBe(before);
+    expect(container.querySelector(".staged-banner")).toBeNull();
+  });
+});
+
+it("never offers an editable sample when a configured store cannot be loaded", async () => {
+  vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", "https://export.example.org/v1/config/export");
+  vi.stubEnv("CONVERT_TENANT_ID", STORE);
+  headerMock.mockResolvedValue(new Headers({ authorization: "Bearer gateway-user-credential" }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async () => Response.json({ error: "down" }, { status: 503 })),
+  );
+  for (const query of [{}, { edit: "pair" }, { new: "1" }]) {
+    const html = render(await Blocks({ searchParams: Promise.resolve(query) }));
+    expect(html).toContain('role="alert"');
+    expect(html).not.toMatch(/Sample data|Complete the set|New block|<form/);
+  }
+});
