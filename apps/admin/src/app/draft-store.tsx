@@ -1,6 +1,7 @@
 "use client";
 import {
   BlockSchema,
+  ExperimentSchema,
   LandingPageSchema,
   PromoPlacementSchema,
   RulesetSchema,
@@ -17,6 +18,11 @@ import {
   type ReactNode,
 } from "react";
 import { bundleCurrencyMissing, hasBlockList } from "./config/block-builder";
+import {
+  CONCLUDED_MESSAGE,
+  hasExperimentList,
+  hasRequiredBlock,
+} from "./config/experiment-builder";
 import { hasLandingPageList } from "./config/landing-page-builder";
 import {
   entries,
@@ -39,19 +45,23 @@ import { draftScope } from "./draft-scope";
 /* Draft model: pure functions over field-level patches of profile entries. */
 
 /** The parts of the profile that have a focused editor. */
-export type DraftDomain = "promos" | "surveys" | "blocks" | "landingPages" | "rulesets";
+export type DraftDomain =
+  "promos" | "surveys" | "blocks" | "landingPages" | "rulesets" | "experiments";
 
 type IdField = "key" | "id";
 
 interface DomainRules {
   /** The profile list that holds the entries. */
-  readonly collection: "promoPlacements" | "surveys" | "blocks" | "landingPages" | "rulesets";
+  readonly collection:
+    "promoPlacements" | "surveys" | "blocks" | "landingPages" | "rulesets" | "experiments";
   /** The field that names an entry. */
   readonly idField: IdField;
   readonly hasList: (profile: Json) => boolean;
   /** What decides which fields an entry has. Edits made for one type never merge into another. */
   readonly typeOf: (entry: Json) => unknown;
   readonly isValid: (entry: unknown) => boolean;
+  /** Whether a stored entry says if it is on. The schema fills that in, but entries are used as is. */
+  readonly isStoredEntry: (entry: Json) => boolean;
   /** Whether a field-level merge produced a usable entry, given the two entries it came from. */
   readonly canMerge: (merged: Json, live: Json, draft: Json) => boolean;
 }
@@ -62,6 +72,8 @@ const surveyProblems: readonly ((survey: Json) => boolean)[] = [
   hasReservedOption,
 ];
 
+const hasEnabled = (entry: Json) => typeof entry["enabled"] === "boolean";
+
 const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
   promos: {
     collection: "promoPlacements",
@@ -69,6 +81,7 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
     hasList: hasPromoList,
     typeOf: (entry) => entry["kind"],
     isValid: (entry) => PromoPlacementSchema.safeParse(entry).success,
+    isStoredEntry: hasEnabled,
     canMerge: () => true,
   },
   surveys: {
@@ -77,6 +90,7 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
     hasList: hasSurveyList,
     typeOf: questionTypeOf,
     isValid: (entry) => SurveySchema.safeParse(entry).success,
+    isStoredEntry: hasEnabled,
     canMerge: (merged, live, draft) =>
       SurveySchema.safeParse(merged).success &&
       surveyProblems.every((has) => !has(merged) || has(live) || has(draft)),
@@ -87,6 +101,7 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
     hasList: hasBlockList,
     typeOf: (entry) => entry["blockType"],
     isValid: (entry) => BlockSchema.safeParse(entry).success,
+    isStoredEntry: hasEnabled,
     canMerge: (merged, live, draft) =>
       BlockSchema.safeParse(merged).success &&
       (!bundleCurrencyMissing(merged) ||
@@ -99,6 +114,7 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
     hasList: hasLandingPageList,
     typeOf: () => "landing_page",
     isValid: (entry) => LandingPageSchema.safeParse(entry).success,
+    isStoredEntry: hasEnabled,
     canMerge: (merged) => LandingPageSchema.safeParse(merged).success,
   },
   rulesets: {
@@ -107,7 +123,17 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
     hasList: hasRulesetList,
     typeOf: () => "ruleset",
     isValid: (entry) => RulesetSchema.safeParse(entry).success,
+    isStoredEntry: hasEnabled,
     canMerge: (merged) => RulesetSchema.safeParse(merged).success,
+  },
+  experiments: {
+    collection: "experiments",
+    idField: "key",
+    hasList: hasExperimentList,
+    typeOf: () => "experiment",
+    isValid: (entry) => ExperimentSchema.safeParse(entry).success,
+    isStoredEntry: (entry) => typeof entry["status"] === "string",
+    canMerge: (merged) => ExperimentSchema.safeParse(merged).success,
   },
 };
 const DOMAINS = [
@@ -116,6 +142,7 @@ const DOMAINS = [
   "blocks",
   "landingPages",
   "rulesets",
+  "experiments",
 ] as const satisfies readonly DraftDomain[];
 
 export interface StagedEdit {
@@ -140,6 +167,7 @@ export interface WorkspaceDraft {
   readonly blocks: StagedEdits;
   readonly landingPages: StagedEdits;
   readonly rulesets: StagedEdits;
+  readonly experiments: StagedEdits;
 }
 export type PromoDraft = WorkspaceDraft;
 
@@ -162,6 +190,8 @@ export interface FieldConflict {
   readonly draftValue: unknown;
   /** The other landing page that has the drafted path. The draft value cannot be kept then. */
   readonly collidingKey?: string;
+  /** Why the draft value cannot be kept. It can only be dropped, or edited until it fits. */
+  readonly blocked?: string;
 }
 
 export type ConflictChoice = "draft" | "live";
@@ -221,6 +251,10 @@ export const findLandingPage = (profile: Json, key: string) =>
   findDomainEntry(profile, "landingPages", key);
 export const rulesetsOf = (profile: Json) => entriesOf(profile, "rulesets");
 export const findRuleset = (profile: Json, id: string) => findDomainEntry(profile, "rulesets", id);
+
+export const experimentsOf = (profile: Json) => entriesOf(profile, "experiments");
+export const findExperiment = (profile: Json, key: string) =>
+  findDomainEntry(profile, "experiments", key);
 
 export const stagedDomainEdits = (
   draft: WorkspaceDraft | null,
@@ -287,6 +321,7 @@ function withDomainEdits(
     blocks: {},
     landingPages: {},
     rulesets: {},
+    experiments: {},
     ...draft,
     baseVersion: version,
     baseDigest: digest,
@@ -326,6 +361,93 @@ export function unstageDomainEdit(
     stagedDomainEdits(draft, domain).filter((edit) => edit.key !== key),
   );
 }
+
+/** The parts of a draft whose entries can name an experiment. */
+const EXPERIMENT_USERS = ["promos", "blocks", "landingPages"] as const;
+const OWNER = "experimentKey";
+
+/** The edit with one field taken back, or null when nothing usable is left of it. */
+function withoutField(domain: DraftDomain, edit: StagedEdit, field: string): StagedEdit | null {
+  const { [field]: _dropped, ...rest } = edit.entry;
+  const before = edit.baseEntry?.[field];
+  const entry = before === undefined ? rest : { ...rest, [field]: before };
+  const next = createDomainEdit(domain, entry, edit.baseEntry);
+  return isNoop(next) || !domainRules[domain].isValid(entry) ? null : next;
+}
+
+const replaceEdit = (
+  draft: WorkspaceDraft,
+  domain: DraftDomain,
+  key: string,
+  edit: StagedEdit | null,
+): WorkspaceDraft => ({
+  ...draft,
+  [domain]: byKey([
+    ...stagedDomainEdits(draft, domain).filter((other) => other.key !== key),
+    ...(edit ? [edit] : []),
+  ]),
+});
+const blocksIn = (experiment: Json | null) =>
+  objects(experiment?.["variants"]).map((variant) => variant["blockKey"]);
+const orNull = (draft: WorkspaceDraft) => (allStagedEdits(draft).length ? draft : null);
+
+/**
+ * The draft without one experiment. Nothing drafted may keep pointing to one that was never
+ * published, so a block bound to it goes back to the experiment it had before. So does a block
+ * that only the draft had bound to a published one.
+ */
+function withoutExperiment(draft: WorkspaceDraft, key: string): WorkspaceDraft {
+  const removed = stagedDomainEdit(draft, "experiments", key);
+  let next = replaceEdit(draft, "experiments", key, null);
+  if (!removed) return next;
+  const published = blocksIn(removed.baseEntry);
+  const added = blocksIn(removed.entry).filter((block) => !published.includes(block));
+  for (const domain of EXPERIMENT_USERS)
+    for (const edit of stagedDomainEdits(next, domain))
+      if (
+        edit.changedFields[OWNER] === key &&
+        (removed.mode === "create" || (domain === "blocks" && added.includes(edit.key)))
+      )
+        next = replaceEdit(next, domain, edit.key, withoutField(domain, edit, OWNER));
+  return next;
+}
+/** Takes an experiment out of the draft, with every drafted link to one that is not published. */
+export const unstageExperimentEdit = (draft: WorkspaceDraft | null, key: string) =>
+  draft && orNull(withoutExperiment(draft, key));
+
+/** Binds a block to an experiment, on top of whatever else is drafted for that block. */
+export function stageBlockBinding(
+  draft: WorkspaceDraft | null,
+  base: Baseline,
+  blockKey: string,
+  experimentKey: string,
+): WorkspaceDraft | null {
+  const staged = stagedDomainEdit(draft, "blocks", blockKey);
+  const published = staged ? staged.baseEntry : (findBlock(base.profile, blockKey) ?? null);
+  const current = staged?.entry ?? published;
+  if (!current) return draft;
+  const edit = createDomainEdit("blocks", { ...current, [OWNER]: experimentKey }, published);
+  return stageDomainEdit(draft, "blocks", base, edit);
+}
+
+/** Undoes a drafted binding once the experiment uses another block. A published one stays. */
+export function releaseBlockBinding(
+  draft: WorkspaceDraft | null,
+  blockKey: string,
+  experimentKey: string,
+): WorkspaceDraft | null {
+  const edit = stagedDomainEdit(draft, "blocks", blockKey);
+  if (!draft || edit?.changedFields[OWNER] !== experimentKey) return draft;
+  return orNull(replaceEdit(draft, "blocks", blockKey, withoutField("blocks", edit, OWNER)));
+}
+
+/** Whether the draft changes an experiment, or which blocks belong to it. */
+export const hasExperimentChanges = (draft: WorkspaceDraft | null, key: string) =>
+  stagedDomainEdit(draft, "experiments", key) !== undefined ||
+  stagedDomainEdits(draft, "blocks").some(
+    ({ entry, baseEntry }) =>
+      entry[OWNER] !== baseEntry?.[OWNER] && [entry[OWNER], baseEntry?.[OWNER]].includes(key),
+  );
 
 export const stageEdit = (
   draft: WorkspaceDraft | null,
@@ -537,6 +659,22 @@ function rebaseEdit(
     return { conflicts: [conflict], edit: rebased };
   };
 
+  // Concluding is final: a winner was promoted, and a drafted status must not restart the test.
+  if (domain === "experiments" && fresh?.["status"] === "concluded") {
+    const { conflicts, edit: rebased } = wholeEntry();
+    if (!rebased) return { conflicts, edit: null };
+    const conflict = {
+      domain,
+      key,
+      field: WHOLE_ENTRY,
+      baseValue: base,
+      liveValue: fresh,
+      draftValue: entry,
+      blocked: CONCLUDED_MESSAGE,
+    };
+    return { conflicts: [conflict], edit: rebased };
+  }
+
   const intact = base ? fresh !== undefined && typeOf(fresh) === typeOf(base) : !fresh;
   if (!intact) return wholeEntry();
   if (!base || !fresh) return { conflicts: [], edit };
@@ -639,6 +777,98 @@ function settleSlugs(
   return settleSlugs(profile, { ...draft, [domain]: byKey(kept) }, choices);
 }
 
+/** What stops a drafted experiment from working with the rest of `candidate`, if anything. */
+function experimentProblem(edit: StagedEdit, candidate: Json, profile: Json): string | undefined {
+  const { key, changedFields } = edit;
+  const entry = findExperiment(candidate, key);
+  if (!entry) return undefined;
+  const touches = (...fields: string[]) =>
+    fields.some((field) => Object.hasOwn(changedFields, field));
+  if (touches("variants")) {
+    const missing = objects(entry["variants"])
+      .map((variant) => variant["blockKey"])
+      .find((blockKey) => blockKey !== undefined && !findBlock(candidate, str(blockKey)));
+    if (missing !== undefined)
+      return `Block ${str(missing)} is no longer available, and this experiment uses it.`;
+  }
+  const page =
+    entry["surface"] === "landing_page"
+      ? undefined
+      : landingPagesOf(candidate).find((item) => item[OWNER] === key);
+  if (page && touches("surface"))
+    return `Landing page ${str(page["key"])} uses this experiment, so its location has to stay Landing page.`;
+  const live = findExperiment(profile, key);
+  if (
+    touches("status", "surface", "slot", "variants") &&
+    entry["status"] === "running" &&
+    !hasRequiredBlock(candidate, entry) &&
+    // One that already ran without a block in the store is not something the draft broke.
+    (live?.["status"] !== "running" || hasRequiredBlock(profile, live))
+  )
+    return "This running experiment no longer has an enabled checkout upsell block at its slot.";
+  return undefined;
+}
+
+/** Why an entry cannot use the experiment it was drafted with, if it cannot. */
+function ownerProblem(domain: DraftDomain, edit: StagedEdit, candidate: Json): string | undefined {
+  const owner = edit.changedFields[OWNER];
+  if (typeof owner !== "string") return undefined;
+  const experiment = findExperiment(candidate, owner);
+  if (!experiment) return `Experiment ${owner} is no longer available.`;
+  return domain === "landingPages" && experiment["surface"] !== "landing_page"
+    ? `Experiment ${owner} does not run on landing pages.`
+    : undefined;
+}
+
+/**
+ * Finds drafted entries that no longer fit together, such as an experiment whose block was removed
+ * from the store. These can only be dropped or edited, because publishing would refuse them.
+ */
+function settleReferences(
+  profile: Json,
+  draft: WorkspaceDraft,
+  choices: Readonly<Record<string, ConflictChoice>>,
+): { readonly conflicts: readonly FieldConflict[]; readonly draft: WorkspaceDraft } {
+  const candidate = applyStagedDraft(profile, draft);
+  const conflictOf = (
+    domain: DraftDomain,
+    { key, entry, baseEntry }: StagedEdit,
+    field: string,
+    blocked: string | undefined,
+  ): FieldConflict[] => {
+    if (blocked === undefined) return [];
+    const whole = field === WHOLE_ENTRY;
+    const before = whole ? baseEntry : baseEntry?.[field];
+    const draftValue = whole ? entry : entry[field];
+    return [{ domain, key, field, baseValue: before, liveValue: before, draftValue, blocked }];
+  };
+  const conflicts = [
+    ...EXPERIMENT_USERS.flatMap((domain) =>
+      stagedDomainEdits(draft, domain).flatMap((edit) =>
+        conflictOf(domain, edit, OWNER, ownerProblem(domain, edit, candidate)),
+      ),
+    ),
+    ...stagedDomainEdits(draft, "experiments").flatMap((edit) =>
+      conflictOf("experiments", edit, WHOLE_ENTRY, experimentProblem(edit, candidate, profile)),
+    ),
+  ];
+  const dropped = conflicts.find((conflict) => choices[conflictId(conflict)] === "live");
+  if (!dropped) return { conflicts, draft };
+  const { domain, key, field } = dropped;
+  const edit = stagedDomainEdit(draft, domain, key)!;
+  const next =
+    domain === "experiments" && field === WHOLE_ENTRY
+      ? withoutExperiment(draft, key)
+      : replaceEdit(
+          draft,
+          domain,
+          key,
+          field === WHOLE_ENTRY ? null : withoutField(domain, edit, field),
+        );
+  // Dropping one entry can fix or break another, so every reference is checked again.
+  return settleReferences(profile, next, choices);
+}
+
 /**
  * Moves a draft onto a newer baseline. Untouched fields take their live values; a field changed on
  * both sides is reported until `choices` settles it, so no edit is ever dropped silently.
@@ -671,6 +901,7 @@ export function reconcileDraftWithBaseline(
     blocks: rebase("blocks"),
     landingPages: rebase("landingPages"),
     rulesets: rebase("rulesets"),
+    experiments: rebase("experiments"),
   };
   const settled = settleSlugs(profile, rebased, choices);
   // A page that is in question as a whole is settled first. A collision replaces a plain path choice.
@@ -679,10 +910,14 @@ export function reconcileDraftWithBaseline(
     (conflict) => !whole.includes(conflictPage(conflict)),
   );
   const replaced = new Set(collisions.map(conflictId));
-  const open = [...conflicts.filter((item) => !replaced.has(conflictId(item))), ...collisions];
+  const asked = [...conflicts.filter((item) => !replaced.has(conflictId(item))), ...collisions];
+  const linked = settleReferences(profile, settled.draft, choices);
+  // An entry that is already in question is settled first, which can also fix what points to it.
+  const pending = new Set(asked.map(conflictPage));
+  const open = [...asked, ...linked.conflicts.filter((item) => !pending.has(conflictPage(item)))];
   return open.length
-    ? { status: "conflict", conflicts: open, draft: settled.draft }
-    : { status: "reapplicable", draft: settled.draft };
+    ? { status: "conflict", conflicts: open, draft: linked.draft }
+    : { status: "reapplicable", draft: linked.draft };
 }
 
 /** The draft left after `profile` was published: edits it already contains are done. */
@@ -709,14 +944,11 @@ export function withoutPublished(
 
 /* Storage: one sessionStorage entry per workspace scope. */
 
-/**
- * The published schema decides what an entry is, so a restored one cannot break its pages. `enabled`
- * is checked too: the schema fills it in, but the stored entry is used as it is.
- */
+/** The published schema decides what an entry is, so a restored one cannot break its pages. */
 const isStoredEntry = (domain: DraftDomain, value: unknown, key: string): value is Json =>
   isObject(value) &&
   entryIdOf(domain, value) === key &&
-  typeof value["enabled"] === "boolean" &&
+  domainRules[domain].isStoredEntry(value) &&
   domainRules[domain].isValid(value);
 
 /** The stored edits of one domain, or null when any of them is not valid. */
@@ -756,14 +988,24 @@ export function parseDraft(text: string | null): WorkspaceDraft | null {
   const promos = parseEdits("promos", value["promos"]);
   const added = (domain: DraftDomain) =>
     parseEdits(domain, value[domain] === undefined ? {} : value[domain]);
-  const [surveys, blocks, landingPages, rulesets] = [
+  const [surveys, blocks, landingPages, rulesets, experiments] = [
     added("surveys"),
     added("blocks"),
     added("landingPages"),
     added("rulesets"),
+    added("experiments"),
   ];
-  if (!promos || !surveys || !blocks || !landingPages || !rulesets) return null;
-  const draft = { baseVersion, baseDigest, promos, surveys, blocks, landingPages, rulesets };
+  if (!promos || !surveys || !blocks || !landingPages || !rulesets || !experiments) return null;
+  const draft = {
+    baseVersion,
+    baseDigest,
+    promos,
+    surveys,
+    blocks,
+    landingPages,
+    rulesets,
+    experiments,
+  };
   return allStagedEdits(draft).length ? draft : null;
 }
 

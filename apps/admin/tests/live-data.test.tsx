@@ -1108,6 +1108,118 @@ describe("surveys page sources", () => {
   });
 });
 
+const serveOverview = (config: () => Response, body: unknown = report) =>
+  fetchMock.mockImplementation(async (input) =>
+    String(input).includes("/config/export") ? config() : Response.json(body),
+  );
+const unavailable = () => new Response(null, { status: 503 });
+
+describe("overview page sources", () => {
+  const [pair, ...rest] = sample.experiments;
+  const liveProfile = {
+    ...sample,
+    experiments: [{ ...pair!, key: "pair", name: "Saved test" }, ...rest],
+    blocks: sample.blocks.map((block) =>
+      "experimentKey" in block && block.experimentKey === pair!.key
+        ? { ...block, experimentKey: "pair" }
+        : block,
+    ),
+  };
+  const exported = {
+    tenantId,
+    version: 5,
+    digest: computeProfileDigest(liveProfile),
+    profile: liveProfile,
+  };
+  const passing = {
+    ...experiment,
+    srmWarning: false,
+    guardrailsPassed: true,
+    guardrailReasons: [],
+    statusLabel: "Significant",
+  };
+  it("combines the editable configuration with live results", async () => {
+    serveOverview(() => Response.json(exported), { ...report, experiments: [passing] });
+    const html = render(await Dashboard());
+    for (const text of ["Saved test", "Version 5", 'aria-label="Date range"', "10.0%"])
+      expect(html).toContain(text);
+    expect(html).toContain('href="/?edit=pair"');
+    expect(html).toContain('href="/?new=1"');
+    expect(html).toContain('aria-label="Promote winner variant for pair"');
+    // Experiments without results are listed on their own.
+    expect(html).toContain("Draft and other experiments");
+    expect(html).toContain('aria-label="Pause cart-pair"');
+    expect(html).not.toMatch(/Sample data|\$12,480/);
+  });
+
+  it("promotes from the 30-day window only", async () => {
+    serveOverview(() => Response.json(exported), { ...report, days: 7, experiments: [passing] });
+    const html = render(await Dashboard(query({ days: "7" })));
+    expect(html).toContain("Promotion checks use the 30-day window.");
+    expect(html).toContain('aria-label="Edit pair"');
+    expect(html).not.toContain("Promote winner");
+  });
+
+  it("treats an experiment as concluded once either source says so", async () => {
+    const concluded = {
+      ...liveProfile.experiments[0]!,
+      status: "concluded" as const,
+      winnerVariantKey: "treatment",
+    };
+    const profile = { ...liveProfile, experiments: [concluded, ...rest] };
+    serveOverview(
+      () => Response.json({ ...exported, profile, digest: computeProfileDigest(profile) }),
+      { ...report, experiments: [passing] },
+    );
+    const html = render(await Dashboard());
+    expect(html).toContain("<div>Concluded</div>");
+    expect(html).toContain('aria-label="Duplicate pair"');
+    expect(html).not.toMatch(/aria-label="(Edit|Pause|Resume) pair"|Promote winner/);
+  });
+
+  it("stays read-only when the configuration is missing or belongs to another store", async () => {
+    for (const config of [
+      unavailable,
+      () => Response.json({ ...exported, tenantId: "11111111-1111-4111-8111-abcdef123456" }),
+    ]) {
+      serveOverview(config);
+      const html = render(await Dashboard());
+      expect(html).toContain("Checkout test");
+      expect(html).toContain("Editing is unavailable");
+      expect(html.match(/data-kpi=""/g)).toHaveLength(5);
+      expect(html).not.toMatch(/\?edit=|\?new=|Sample data|Duplicate/);
+    }
+  });
+
+  it("edits experiments without a reporting API, and claims no results", async () => {
+    vi.stubEnv("CONVERT_API_URL", undefined);
+    vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", "https://export.example.org/v1/config/export");
+    serveOverview(() => Response.json(exported));
+    const html = render(await Dashboard());
+    expect(html).toContain('href="/?edit=pair"');
+    expect(html).toContain("reporting is not connected");
+    expect(html).toMatch(/data-kpi="">3</);
+    expect(html).not.toMatch(/Date range|Sample data|\$|64\.0%|Promote winner/);
+    serveOverview(unavailable);
+    expect(render(await Dashboard())).toContain('role="alert"');
+  });
+
+  it("opens the editor from the configuration alone and fails closed without it", async () => {
+    serveOverview(() => Response.json(exported));
+    expect(render(await Dashboard(query({ edit: "pair" })))).toContain("Edit experiment");
+    expect(render(await Dashboard(query({ new: "1" })))).toContain("New experiment");
+    expect(fetchMock.mock.calls.every(([url]) => String(url).includes("/config/export"))).toBe(
+      true,
+    );
+    serveOverview(unavailable);
+    for (const params of [{ edit: "checkout-pair" }, { new: "1" }]) {
+      const html = render(await Dashboard(query(params)));
+      expect(html).toContain('role="alert"');
+      expect(html).not.toMatch(/<form|Edit experiment|New experiment|Sample data|Checkout pair/);
+    }
+  });
+});
+
 describe("multi-store Console OIDC", () => {
   const ISSUER = "http://127.0.0.1:4010";
   const AUDIENCE = "https://convert.example.org";
@@ -1213,8 +1325,8 @@ describe("multi-store Console OIDC", () => {
       Response.json({ error: "store_selection_required" }, { status: 403 }),
     );
     await expectSelectStoreOnEveryPage();
-    // Surveys asks for its report and for the configuration it can edit.
-    expect(upstream).toHaveBeenCalledTimes(7);
+    // Overview and Surveys each ask for a report and for the configuration they can edit.
+    expect(upstream).toHaveBeenCalledTimes(8);
   });
 
   it.each(["owner", "admin"])("renders live reports for store_role %s", async (store_role) => {

@@ -776,6 +776,114 @@ async function auditRulesetEditor(page, width, prefix) {
   await checkRulesetControls(page, "after the new ruleset at " + width);
 }
 
+/** Every sample experiment can be edited, paused and duplicated in place, and there is no draft. */
+async function checkOverviewControls(page, label) {
+  const main = page.getByRole("main");
+  for (const key of ["checkout-pair", "cart-pair", "studio-edit"]) {
+    const edit = main.getByRole("link", { name: "Edit " + key, exact: true });
+    assert(await edit.isVisible(), `Edit ${key} ${label}`);
+    for (const action of ["Pause", "Duplicate"]) {
+      const button = main.getByRole("button", { name: `${action} ${key}`, exact: true });
+      assert(await button.isVisible(), `${action} ${key} ${label}`);
+    }
+  }
+  assert(await main.getByRole("link", { name: "+ New experiment" }).isVisible(), "New " + label);
+  assert.equal(await main.getByText("Draft and other experiments").count(), 0, "Drafts " + label);
+  assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
+}
+
+/** The split bar has to be drawn as wide as the weights say. */
+async function checkSplit(page, control, variant) {
+  await page.locator(".split-legend", { hasText: `Variant: ${variant}%` }).waitFor();
+  const widths = await page
+    .locator(".split-bar > span")
+    .evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().width));
+  assert.equal(widths.length, 2, "Split bar arms");
+  const share = (100 * widths[0]) / (widths[0] + widths[1]);
+  assert(Math.abs(share - control) < 1, `Split bar shows ${share}% for control, not ${control}%`);
+}
+
+async function auditExperimentEditor(page, width, prefix) {
+  const main = page.getByRole("main");
+  const bar = page.locator(".save-bar");
+  const start = page.url();
+  const noOverflow = async (state) => {
+    const overflow = await page.evaluate(horizontalOverflow);
+    assert(overflow <= 0, `Experiments overflow by ${overflow}px ${state} at ${width}`);
+  };
+  await auditEntryEditor(page, width, prefix, {
+    key: "checkout-pair",
+    list: "Overview",
+    noun: "experiment",
+    preview: "Experiment summary",
+    devices: false,
+    async change(editor) {
+      await checkSplit(editor, 50, 50);
+      assert(await editor.getByText("Uses store defaults", { exact: true }).isVisible());
+      assert(await editor.getByLabel("Baseline conversion rate (%)").isVisible(), "Calculator");
+      await editor.getByRole("slider", { name: "Variant traffic slider" }).press("ArrowRight");
+      await checkSplit(editor, 49, 51);
+      await editor.getByRole("spinbutton", { name: "Variant traffic (%)" }).fill("70");
+      await checkSplit(editor, 30, 70);
+      await editor.getByLabel("Minimum visitors per arm").fill("1000");
+      await editor.getByLabel("Minimum chance to beat control (%)").fill("95.5");
+      await editor.getByText("At least 95.5% chance to beat control").waitFor();
+    },
+    reviewed: [
+      ["minimum visitors per arm", "not set", "1,000"],
+      ["minimum chance to beat control", "not set", "95.5%"],
+    ],
+    checkControls: checkOverviewControls,
+  });
+
+  // Pausing from the list only drafts the change.
+  await main.getByRole("button", { name: "Pause checkout-pair" }).click();
+  await bar.getByText("1 draft change", { exact: true }).waitFor();
+  await main.getByRole("button", { name: "Resume checkout-pair" }).waitFor();
+  const { changedFields } = (await storedDraft(page)).experiments["checkout-pair"];
+  assert.deepEqual(changedFields, { status: "paused" });
+  await noOverflow("with a paused experiment");
+  await page.screenshot({ path: join(folder, `${prefix}-paused-${width}.png`), fullPage: true });
+  await bar.getByRole("button", { name: "Discard" }).click();
+  await bar.waitFor({ state: "detached" });
+  await checkOverviewControls(page, "after pausing at " + width);
+
+  // A new experiment saves to the draft, reopens with the same settings, and Discard removes it.
+  await main.getByRole("link", { name: "+ New experiment" }).click();
+  await page.getByRole("heading", { level: 1, name: "New experiment" }).waitFor();
+  await page.getByLabel("Experiment key", { exact: true }).fill("audit-test");
+  await page.getByLabel("Name", { exact: true }).fill("Audit test");
+  await page.getByRole("combobox", { name: "Status", exact: true }).selectOption("running");
+  await main.getByRole("alert").filter({ hasText: "checkout upsell block" }).waitFor();
+  await page.getByRole("combobox", { name: "Location", exact: true }).selectOption("cart");
+  assert.equal(await page.getByLabel("Placement slot").inputValue(), "before_total");
+  await page.getByRole("spinbutton", { name: "Variant traffic (%)" }).fill("20");
+  await checkSplit(page, 80, 20);
+  await noOverflow("on a new experiment");
+  await page.screenshot({ path: join(folder, `${prefix}-new-${width}.png`), fullPage: true });
+  await page.getByRole("button", { name: "Save draft" }).click();
+  await page.waitForURL((url) => url.searchParams.get("edit") === "audit-test");
+  const { entry } = (await storedDraft(page)).experiments["audit-test"];
+  assert.deepEqual(
+    [entry.surface, entry.slot, entry.status, entry.variants.map(({ weight }) => weight)],
+    ["cart", "before_total", "running", [80, 20]],
+  );
+  await main.getByRole("link", { name: "Overview", exact: true }).click();
+  await page.waitForURL(start);
+  await main.getByRole("heading", { name: "Draft and other experiments" }).waitFor();
+  await noOverflow("listing a new experiment");
+  await main.getByRole("link", { name: "Edit audit-test", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Edit experiment" }).waitFor();
+  assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "Audit test");
+  await checkSplit(page, 80, 20);
+  assert.equal(await main.getByRole("alert").count(), 0, "Problem on the reopened experiment");
+  await bar.getByRole("button", { name: "Discard" }).click();
+  await page.waitForURL(start);
+  await bar.waitFor({ state: "detached" });
+  assert.equal(await storedDraft(page), null, "Draft left in storage");
+  await checkOverviewControls(page, "after the new experiment at " + width);
+}
+
 /** Every type of new block fits the page while its settings are filled in. */
 async function auditNewBlock(page, width, prefix) {
   const frames = page.locator(".preview-frame");
@@ -1154,6 +1262,8 @@ async function auditDefault() {
         await page.locator("summary", { hasText: /^How results are calculated$/ }).click();
         await method.waitFor({ state: "visible" });
         await checkOverflow("opening How results are calculated");
+        await checkOverviewControls(page, "at " + width);
+        await auditExperimentEditor(page, width, "experiment-editor");
       }
       if (route === "/blocks") {
         const link = page.getByRole("link", { name: "Ruleset: Tableware pairings" }).first();
@@ -1271,7 +1381,13 @@ async function auditDefault() {
   assert(/<aside\b/i.test(spoofed), "Spoofed embed header must be ignored");
   console.log("embedded SSR ok");
 
-  const darkRoutes = ["/", "/surveys", "/rulesets?edit=pairings", "/config"];
+  const darkRoutes = [
+    "/",
+    "/?edit=checkout-pair",
+    "/surveys",
+    "/rulesets?edit=pairings",
+    "/config",
+  ];
   let darkPassed = 0;
   for (const [width, height] of viewports.slice(0, 2)) {
     const { context, page } = await openContext(width, height, { colorScheme: "dark" });
@@ -1292,10 +1408,15 @@ async function auditDefault() {
       assert((await page.evaluate(horizontalOverflow)) <= 0, `${route} dark overflow at ${width}`);
       if (route.includes("?edit=")) {
         // Focused editing hides the navigation and theme switch that the other routes check.
-        await simulated(page, "linen-towel via linen");
+        const noun = route.startsWith("/rulesets") ? "ruleset" : "experiment";
+        if (noun === "ruleset") await simulated(page, "linen-towel via linen");
+        else {
+          await checkSplit(page, 50, 50);
+          assert.equal(await background(page, ".split-treatment"), "rgb(94, 234, 212)");
+        }
         await checkAxe(page);
         await page.screenshot({
-          path: join(folder, `dark-ruleset-editor-${width}.png`),
+          path: join(folder, `dark-${noun}-editor-${width}.png`),
           fullPage: true,
         });
         darkPassed++;
@@ -1398,6 +1519,10 @@ async function auditDefault() {
         await auditLandingPageEditor(page, width, "embedded-landing-page-editor");
       }
       if (route === "/") {
+        await checkOverviewControls(page, "embedded at " + width);
+        await auditExperimentEditor(page, width, "embedded-experiment-editor");
+        await expectEmbedded(page, "after editing an experiment");
+
         // Primary nav keeps the host-provided embedded mode.
         await page
           .getByRole("navigation", { name: "Primary" })
@@ -1531,6 +1656,9 @@ async function auditEnvEmbedded() {
         await auditLandingPageEditor(page, width, "env-landing-page-editor");
       }
       if (route === "/") {
+        await checkOverviewControls(page, "env-embedded at " + width);
+        await auditExperimentEditor(page, width, "env-experiment-editor");
+        await expectEnvEmbedded(page, "after editing an experiment");
         await page.getByRole("link", { name: /Inspect offers/ }).click();
         await page.waitForURL(origin + "/rulesets");
         await expectEnvEmbedded(page, "after Inspect offers");

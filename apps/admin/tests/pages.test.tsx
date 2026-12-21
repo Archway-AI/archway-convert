@@ -241,6 +241,26 @@ it("shows the fixed countdown ending at its deadline without disabling the bar",
   expect(ended).toContain("Enabled");
 });
 
+const openOverview = async (searchParams: { edit?: string | string[]; new?: string }) =>
+  text(render(await Dashboard({ searchParams: Promise.resolve(searchParams) })));
+
+it("offers in-place editing on every sample experiment and a focused editor by URL", async () => {
+  const index = render(await Dashboard());
+  for (const { key } of sample.experiments) {
+    expect(index).toContain(`href="/?edit=${key}"`);
+    for (const action of ["Edit", "Pause", "Duplicate"])
+      expect(index).toContain(`aria-label="${action} ${key}"`);
+  }
+  expect(index).toMatch(/href="\/\?new=1"[^>]*>\+ New experiment<\/a>/);
+  expect(index).not.toMatch(/Draft and other experiments|Remove draft|Draft changes/);
+
+  expect(await openOverview({ edit: "checkout-pair" })).toMatch(
+    /Overview.*Edit experiment.*checkout-pair/,
+  );
+  expect(await openOverview({ new: "1" })).toContain("New experiment");
+  expect(await openOverview({ edit: ["a", "b"] })).toContain("Checkout pairings");
+});
+
 const openPromos = async (query: { edit?: string | string[]; new?: string }) =>
   text(render(await Promos({ searchParams: Promise.resolve(query) })));
 

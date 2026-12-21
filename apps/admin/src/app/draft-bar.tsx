@@ -9,12 +9,13 @@ import { withEmbeddedQuery } from "../chrome";
 import { Sep } from "../sep";
 import { formatSlot } from "../slots";
 import { blockSurfaceLabel, blockTypeLabel, rewardTypeLabel } from "./config/block-builder";
+import { percentText } from "./config/experiment-builder";
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
 import { display, entryCurrency, PlanChanges } from "./config/plan-changes";
 import { isObject, objects, str, type Json } from "./config/promo-builder";
 import { resolveRulesetCurrency, ruleCurrency } from "./config/ruleset-currency";
 import { questionTypeLabel } from "./config/survey-builder";
-import { blockTitle, readBlock } from "./blocks/describe";
+import { blockEditHref, blockTitle, readBlock } from "./blocks/describe";
 import {
   allStagedEdits,
   applyStagedDraft,
@@ -33,8 +34,11 @@ import {
   type FieldConflict,
   type WorkspaceDraft,
 } from "./draft-store";
+import { experimentEditHref, locationLabel, statusLabel } from "./experiments/describe";
 import { landingPageEditHref } from "./landing-pages/describe";
-import { describeAction, describeRule } from "./rulesets/describe";
+import { editHref as promoEditHref } from "./promos/navigate";
+import { describeAction, describeRule, rulesetEditHref } from "./rulesets/describe";
+import { editHref as surveyEditHref } from "./surveys/describe";
 import { EmbeddedContext, WorkspaceLink } from "./workspace";
 
 export const countChanges = (count: number) => `${count} ${count === 1 ? "change" : "changes"}`;
@@ -126,6 +130,10 @@ const fieldLabels: Readonly<Record<string, string>> = {
   rules: "Rules",
   fallbackAction: "Fallback offer",
   version: "Ruleset version",
+  status: "Status",
+  variants: "Traffic split",
+  guardrails: "Promotion checks",
+  winnerVariantKey: "Winning version",
 };
 /** Settings that only appear inside a tier, step, offer slot or targeting rule. */
 const partLabels: Readonly<Record<string, string>> = {
@@ -148,7 +156,16 @@ const wholeLabels = {
   blocks: "Whole block",
   landingPages: "Whole landing page",
   rulesets: "Whole ruleset",
+  experiments: "Whole experiment",
 } as const satisfies Record<DraftDomain, string>;
+const editHrefs = {
+  promos: promoEditHref,
+  surveys: surveyEditHref,
+  blocks: blockEditHref,
+  landingPages: landingPageEditHref,
+  rulesets: rulesetEditHref,
+  experiments: experimentEditHref,
+} as const satisfies Record<DraftDomain, (key: string) => string>;
 
 /** Each option with its key, which stays the same when the label changes. */
 const optionList = (value: unknown) =>
@@ -240,6 +257,32 @@ function fallbackOffer(value: unknown, currency: string | null) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+const armList = (value: unknown) =>
+  objects(value)
+    .map(({ variantKey, weight, isHoldout, blockKey }) => {
+      const notes = [
+        ...(isHoldout === true ? ["holdout"] : []),
+        ...(blockKey === undefined ? [] : [`block: ${str(blockKey)}`]),
+      ];
+      return `${str(variantKey)} ${String(weight)}%${notes.length ? ` (${notes.join(", ")})` : ""}`;
+    })
+    .join(", ");
+
+const wholeCount = new Intl.NumberFormat("en-US");
+const checkList = (checks: Json) =>
+  (
+    [
+      ["minExposuresPerArm", "Min visitors per arm", (n: number) => wholeCount.format(n)],
+      ["minConversionsPerArm", "Min orders per arm", (n: number) => wholeCount.format(n)],
+      ["minWinProbability", "Min chance to beat control", (n: number) => `${percentText(n)}%`],
+    ] as const
+  )
+    .flatMap(([field, label, format]) => {
+      const value = checks[field];
+      return typeof value === "number" ? [`${label}: ${format(value)}`] : [];
+    })
+    .join(", ");
+
 function fieldValue(domain: DraftDomain, field: string, value: unknown, currency?: string) {
   if (domain === "blocks") {
     if (typeof value === "string") {
@@ -263,6 +306,15 @@ function fieldValue(domain: DraftDomain, field: string, value: unknown, currency
     if (field === "fallbackAction" && isObject(value))
       return fallbackOffer(value, currency ?? null);
   }
+  if (domain === "experiments") {
+    if (typeof value === "string") {
+      if (field === "status") return statusLabel(value);
+      if (field === "surface") return locationLabel(value);
+      if (field === "slot") return formatSlot(value);
+    }
+    if (field === "variants" && Array.isArray(value) && value.length) return armList(value);
+    if (field === "guardrails") return (isObject(value) && checkList(value)) || "Store defaults";
+  }
   if (domain === "surveys") {
     if (Array.isArray(value) && value.length) {
       if (field === "options") return optionList(value);
@@ -279,6 +331,7 @@ function entrySummary(domain: DraftDomain, value: unknown) {
   if (!isObject(value)) return "Removed from the store";
   if (domain === "surveys") return str(value["prompt"]) || str(value["key"]);
   if (domain === "rulesets") return str(value["name"]) || str(value["id"]);
+  if (domain === "experiments") return str(value["name"]) || str(value["key"]);
   if (domain === "landingPages")
     return str(value["title"]) || str(value["slug"]) || str(value["key"]);
   if (domain === "blocks") {
@@ -397,7 +450,9 @@ function Conflict({
   /** Leaves the review to edit the entry instead. */
   onEdit: () => void;
 }) {
-  const { domain, key, field, liveValue, draftValue, collidingKey } = conflict;
+  const { domain, key, field, liveValue, draftValue, collidingKey, blocked } = conflict;
+  // There is nothing left to edit once a winner was promoted.
+  const editable = !(domain === "experiments" && isObject(liveValue) && isConcluded(liveValue));
   const whole = field === WHOLE_ENTRY;
   const label = whole ? wholeLabels[domain] : (fieldLabels[field] ?? field);
   return (
@@ -428,7 +483,7 @@ function Conflict({
           draft={JSON.stringify(draftValue, null, 2) ?? "not set"}
         />
       )}
-      {collidingKey === undefined ? (
+      {collidingKey === undefined && blocked === undefined ? (
         <div className="actions">
           <Button variant="secondary" onClick={() => onChoose("draft")}>
             Keep my edit
@@ -439,20 +494,26 @@ function Conflict({
         </div>
       ) : (
         <>
-          <p>
-            Two landing pages cannot share a path. Edit {key} to choose another one.{" "}
-            {typeof liveValue === "string"
-              ? `Dropping this change keeps the path ${liveValue}.`
-              : "Dropping this change removes the new page from your draft."}
-          </p>
+          {blocked === undefined ? (
+            <p>
+              Two landing pages cannot share a path. Edit {key} to choose another one.{" "}
+              {typeof liveValue === "string"
+                ? `Dropping this change keeps the path ${liveValue}.`
+                : "Dropping this change removes the new page from your draft."}
+            </p>
+          ) : (
+            <p>{blocked}</p>
+          )}
           <div className="actions">
-            <WorkspaceLink
-              className="btn-secondary"
-              href={landingPageEditHref(key)}
-              onClick={onEdit}
-            >
-              Edit {key}
-            </WorkspaceLink>
+            {editable && (
+              <WorkspaceLink
+                className="btn-secondary"
+                href={editHrefs[domain](key)}
+                onClick={onEdit}
+              >
+                Edit {key}
+              </WorkspaceLink>
+            )}
             <Button variant="secondary" onClick={() => onChoose("live")}>
               Drop this change
             </Button>
@@ -462,6 +523,8 @@ function Conflict({
     </div>
   );
 }
+
+const isConcluded = (entry: Json) => entry["status"] === "concluded";
 
 const OUTAGE = "Unable to reach Convert. Your edits are still saved in this tab.";
 
@@ -601,7 +664,9 @@ function ReviewDialog({
     if (fresh.version === draft.baseVersion && fresh.digest === draft.baseDigest)
       return conflicts.every(({ collidingKey }) => collidingKey !== undefined)
         ? "Two landing pages use the same page path. Edit the path or drop the conflicting change before publishing."
-        : "Some of your changes conflict with the store. Choose which value to keep for each one.";
+        : conflicts.every(({ blocked }) => blocked !== undefined)
+          ? "Some of your changes no longer fit together. Edit them or drop them before publishing."
+          : "Some of your changes conflict with the store. Choose which value to keep for each one.";
     const changed = `This store changed while you were editing (now at version ${fresh.version}).`;
     return conflicts.length
       ? `${changed} Choose which value to keep for each setting changed in both places.`

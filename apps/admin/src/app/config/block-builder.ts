@@ -92,7 +92,7 @@ export const surfacesForType = (blockType: BlockType) =>
 export const defaultSurfaceForType = (blockType: BlockType): BlockSurface =>
   surfacesByType[blockType][0]!;
 
-const defaultSlots: Readonly<Record<BlockSurface, string>> = {
+export const defaultSlots: Readonly<Record<BlockSurface, string>> = {
   checkout: "after_items",
   thank_you: "thank_you_after_details",
   order_status: "after_details",
@@ -332,12 +332,16 @@ function variantIds(value: string): string[] | Failure {
 }
 
 /** A slot the storefront asks for. Any other one saves fine but never reaches a shopper. */
-function placementSlot(value: string, surface: BlockSurface): string | Failure {
+export function placementSlot(
+  value: string,
+  surface: BlockSurface,
+  noun = "funnels",
+): string | Failure {
   const slot = value.trim();
   if (surface === "post_purchase")
     return slot === POST_PURCHASE_SLOT
       ? slot
-      : fail(`Post-purchase funnels must use slot ${POST_PURCHASE_SLOT}.`);
+      : fail(`Post-purchase ${noun} must use slot ${POST_PURCHASE_SLOT}.`);
   if (surface === "cart") return plain(slot, "a placement slot", 128);
   return KEY_RE.test(slot)
     ? slot

@@ -1,4 +1,5 @@
 import type { ConfigDomain, ProfileChange } from "@archwayai/convert-config";
+import { percentText } from "./experiment-builder";
 import { formatMinorUnits, formatMinorUnitsMoney } from "../../money";
 
 const headings: Record<ConfigDomain, string> = {
@@ -38,6 +39,8 @@ function withMoney(field: string, value: unknown, currency: string | undefined):
 export function display(field: string, value: unknown, currency?: string): string {
   if (value === undefined || value === null) return "not set";
   if (typeof value === "boolean") return value ? "on" : "off";
+  if (field === "minWinProbability" && typeof value === "number") return `${percentText(value)}%`;
+  if (field.endsWith("PerArm") && typeof value === "number") return value.toLocaleString("en-US");
   if (typeof value === "number") return String(withMoney(field, value, currency));
   if (typeof value === "string") return value || "blank";
   if (Array.isArray(value)) {
@@ -133,6 +136,13 @@ export function changeLines(change: ProfileChange, draft?: unknown): readonly Li
   );
 }
 
+const pathLabels: Readonly<Record<string, string>> = {
+  surface: "location",
+  "guardrails.minExposuresPerArm": "minimum visitors per arm",
+  "guardrails.minConversionsPerArm": "minimum orders per arm",
+  "guardrails.minWinProbability": "minimum chance to beat control",
+};
+
 export function PlanChanges({
   changes,
   draft,
@@ -152,7 +162,7 @@ export function PlanChanges({
           <ul className="changes">
             {lines.map((line) => (
               <li key={line.path}>
-                <strong>{line.path === "surface" ? "location" : line.path}</strong>
+                <strong>{pathLabels[line.path] ?? line.path}</strong>
                 <dl className="change-values">
                   <div>
                     <dt>Before</dt>

@@ -1228,6 +1228,66 @@ a.btn-secondary:hover {
     padding: 16px;
   }
 }
+/* Experiment actions share a table cell with the name, so they stay small. */
+.experiment-actions {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.experiment-actions .promo-actions {
+  gap: 6px;
+  margin: 0;
+}
+.experiment-actions .promo-actions > * {
+  padding: 5px 10px;
+  font-size: 13px;
+}
+/* How the traffic of an experiment is shared out. */
+.experiment-preview {
+  display: grid;
+  gap: 24px;
+}
+.experiment-preview > * {
+  min-width: 0;
+}
+.split-bar {
+  display: flex;
+  gap: 2px;
+  height: 14px;
+  overflow: hidden;
+  border-radius: 8px;
+}
+.split-bar > span {
+  flex-basis: 0;
+}
+.split-holdout {
+  background: var(--color-dim);
+}
+.split-treatment {
+  background: var(--color-accent);
+}
+.split-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+}
+.split-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border-radius: 3px;
+}
+input[type="range"] {
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  accent-color: var(--color-accent);
+}
 /* Links between two views of the same area, below the page title. */
 .peer-tabs {
   display: flex;
