@@ -137,7 +137,7 @@ export function SurveysWorkspace({
                   variant="secondary"
                   aria-label={`Duplicate ${key}`}
                   disabled={!workspace.ready}
-                  onClick={() => duplicate(entry)}
+                  onClick={() => duplicate(edit?.entry ?? entry)}
                 >
                   Duplicate
                 </Button>

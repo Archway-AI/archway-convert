@@ -108,7 +108,7 @@ export function LandingPagesWorkspace({
                   href={landingPageEditHref(key)}
                   ready={workspace.ready}
                   staged={edit !== undefined}
-                  onDuplicate={() => duplicate(entry)}
+                  onDuplicate={() => duplicate(edit?.entry ?? entry)}
                   onRemoveDraft={() =>
                     update((current) => unstageDomainEdit(current, "landingPages", key))
                   }

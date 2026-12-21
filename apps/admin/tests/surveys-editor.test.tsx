@@ -758,6 +758,17 @@ describe("surveys workspace", () => {
     expect(edit!.entry).not.toHaveProperty("options");
   });
 
+  it("copies a stale draft as it was drafted", async () => {
+    const mine = { ...saved, prompt: "Mine?" };
+    const draft = draftOf(["surveys", mine, saved]);
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
+    const live = moved({ otherLabel: "Elsewhere" });
+    await mount(page({ ...live, profile: live.profile as unknown as typeof profile }));
+    await click("Duplicate post-delivery");
+    const copy = stagedDomainEdits(readStoredDraft(SCOPE), "surveys").at(-1)!;
+    expect(copy.entry).toEqual({ ...mine, key: "post-delivery-copy", enabled: false });
+  });
+
   it("lists drafts beside live results and keeps results without a survey", async () => {
     const summary = {
       questionType: "multi_response" as const,

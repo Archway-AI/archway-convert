@@ -553,6 +553,19 @@ const reviewedChanges = () =>
     }),
   ]);
 
+const cartValue = (minCents: number) => [{ type: "cart_value", minCents }];
+
+/** Opens the review of a staged edit after the live entry moved. */
+async function conflict(entry: Json, mine: Json, live: Json) {
+  const from = { ...base, profile: parsed([entry]) as Json };
+  const draft = stageEdit(null, from, edited(entry, mine));
+  sessionStorage.setItem(draftStorageKey(`live:${STORE_A}`), JSON.stringify(draft));
+  fakeApi({ version: 8, digest: D2, profile: parsed([{ ...entry, ...live }]) as Json });
+  await mount(page({ profile: parsed([entry]) }));
+  await click("Review and publish");
+  return shown("dialog .conflict-values");
+}
+
 describe("promos workspace", () => {
   it("never shows an overlay cart value in a currency the store did not set", async () => {
     const triggers = [{ type: "cart_value", minCents: 5000 }];
@@ -642,19 +655,7 @@ describe("promos workspace", () => {
   });
 
   describe("amounts in conflicts", () => {
-    const cartValue = (minCents: number) => [{ type: "cart_value", minCents }];
     const { currencyCode: _currency, ...plainBar } = bar;
-
-    /** Opens the review of a staged edit after the live entry moved. */
-    async function conflict(entry: Json, mine: Json, live: Json) {
-      const from = { ...base, profile: parsed([entry]) as Json };
-      const draft = stageEdit(null, from, edited(entry, mine));
-      sessionStorage.setItem(draftStorageKey(`live:${STORE_A}`), JSON.stringify(draft));
-      fakeApi({ version: 8, digest: D2, profile: parsed([{ ...entry, ...live }]) as Json });
-      await mount(page({ profile: parsed([entry]) }));
-      await click("Review and publish");
-      return shown("dialog .conflict-values");
-    }
 
     it("keeps an overlay cart value in minor units", async () => {
       const values = await conflict(
@@ -755,6 +756,20 @@ describe("promos workspace", () => {
     expect(router.push).toHaveBeenCalledOnce();
     await click("Remove draft of winter-bar-copy");
     expect(container.querySelector(".save-bar")).toBeNull();
+  });
+
+  it("copies a stale draft as it was drafted, never with a newer live currency", async () => {
+    const draft = draftOf(edited(bar, { freeShippingThresholdCents: 6000 }));
+    sessionStorage.setItem(draftStorageKey(`live:${STORE_A}`), JSON.stringify(draft));
+    const live = moved("winter-bar", { currencyCode: "JPY", freeShippingThresholdCents: 7000 });
+    await mount(page({ ...live, profile: live.profile as unknown as typeof profile }));
+    await click("Duplicate winter-bar");
+    const copy = stagedEdits(readStoredDraft(`live:${STORE_A}`)).at(-1)!;
+    expect(copy.entry).toMatchObject({
+      key: "winter-bar-copy",
+      currencyCode: "EUR",
+      freeShippingThresholdCents: 6000,
+    });
   });
 
   it("creates a promo and refuses a key that is taken", async () => {

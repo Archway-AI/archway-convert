@@ -437,7 +437,17 @@ function ReviewDialog({
     if (next && !signal.aborted) setPhase(next);
   }
 
+  /** Plans a draft that is based on `baseline`, unless its own edits contradict each other. */
   const plan = async (from: WorkspaceDraft, baseline: Baseline, signal: AbortSignal) => {
+    // Removing one edit can bring back a page path that another edit took.
+    const checked = reconcileDraftWithBaseline(from, baseline);
+    if (checked.status === "conflict")
+      return {
+        step: "drift",
+        fresh: baseline,
+        conflicts: checked.conflicts,
+        choices: {},
+      } as const;
     const candidate = applyStagedDraft(baseline.profile, from);
     const result = await submitPlan(JSON.stringify(candidate), signal, tenantId);
     return result.ok
@@ -526,6 +536,18 @@ function ReviewDialog({
 
   const count = allStagedEdits(draft).length;
   const applying = phase.step === "applying";
+  const driftMessage = () => {
+    if (phase.step !== "drift") return null;
+    const { fresh, conflicts } = phase;
+    if (fresh.version === draft.baseVersion && fresh.digest === draft.baseDigest)
+      return conflicts.every(({ collidingKey }) => collidingKey !== undefined)
+        ? "Two landing pages use the same page path. Edit the path or drop the conflicting change before publishing."
+        : "Some of your changes conflict with the store. Choose which value to keep for each one.";
+    const changed = `This store changed while you were editing (now at version ${fresh.version}).`;
+    return conflicts.length
+      ? `${changed} Choose which value to keep for each setting changed in both places.`
+      : `${changed} Your edits do not conflict with the latest changes.`;
+  };
   const reviewed = phase.step === "ready" || applying ? phase : null;
   const discard = (
     <Button variant="secondary" disabled={applying} onClick={onDiscard}>
@@ -559,13 +581,7 @@ function ReviewDialog({
         {phase.step === "ready" && !phase.plan.hasChanges && (
           <p>Your draft already matches the store.</p>
         )}
-        {phase.step === "drift" && (
-          <p>
-            {phase.conflicts.length
-              ? `This store changed while you were editing (now at version ${phase.fresh.version}). Choose which value to keep for each setting changed in both places.`
-              : `This store changed while you were editing (now at version ${phase.fresh.version}). Your edits do not conflict with the latest changes.`}
-          </p>
-        )}
+        {phase.step === "drift" && <p>{driftMessage()}</p>}
       </div>
       {phase.step === "error" && (
         <p className="warning" role="alert">

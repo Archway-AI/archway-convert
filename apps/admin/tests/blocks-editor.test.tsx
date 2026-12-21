@@ -217,7 +217,7 @@ const conflictsOf = (...args: Parameters<typeof reconcileDraftWithBaseline>) => 
 };
 
 const goal = { thresholdCents: 5000, rewardType: "free_shipping", label: "Free shipping" };
-const offered = (entry: Json) =>
+const offered = (entry: Json, variantId = "cup") =>
   renderPostPurchaseOffer(
     {
       tenantId: "tenant",
@@ -231,7 +231,7 @@ const offered = (entry: Json) =>
         cart: { currencyCode: "USD", subtotalCents: 0, lines: [] },
         catalog: [
           {
-            variantId: "cup",
+            variantId,
             productId: "p",
             collectionIds: [],
             priceCents: 1000,
@@ -242,6 +242,11 @@ const offered = (entry: Json) =>
     },
     1000,
   ).status;
+const createStep = (variantId: string) =>
+  buildBlockEntry(
+    undefined,
+    fresh("post_purchase_funnel", { steps: [{ ...newStep, heading: "Cup", variantId }] }),
+  );
 
 /** A progress bar in euros with one tier, and the store that has it. */
 const euro = { ...saved("smart_cart_progress_bar"), tiers: [goal] };
@@ -543,6 +548,86 @@ describe("block entries", () => {
         defaultSlotForType("callout_banner", surface),
       );
     }
+  });
+
+  it("trims padded slots on a copy, so it reaches shoppers once enabled", () => {
+    const padded = {
+      ...saved("post_purchase_funnel"),
+      slot: ` ${POST_PURCHASE_SLOT}`,
+      steps: [{ stepKey: "cup", heading: "Cup", variantId: "cup" }],
+    };
+    expect(offered(padded)).toBe("complete");
+    const copy = duplicateBlock(padded, []);
+    expect(copy["slot"]).toBe(POST_PURCHASE_SLOT);
+    expect(offered({ ...copy, enabled: true })).toBe("offered");
+    const upsell = { ...saved("upsell_offer"), slot: " after_items " };
+    expect(duplicateBlock(upsell, [])["slot"]).toBe("after_items");
+    // A slot someone chose is not swapped for the usual one.
+    expect(duplicateBlock({ ...upsell, slot: " custom " }, [])["slot"]).toBe("custom");
+  });
+
+  it("repairs steps the runtime refuses on a copy, so enabling it works", () => {
+    const step = { stepKey: "cup", heading: "Cup", variantId: "cup" };
+    const legacy = {
+      ...saved("post_purchase_funnel"),
+      steps: [{ ...step, discountPercent: 1.5, timerSeconds: 10 }],
+    };
+    expect(offered(legacy)).toBe("invalid");
+    const copy = duplicateBlock(legacy, []);
+    expect(copy["steps"]).toEqual([step]);
+    const enabled = buildBlockEntry(copy, { ...blockFormFromEntry(copy), enabled: true }, null);
+    if (!enabled.ok) throw new Error(enabled.message);
+    expect(offered(enabled.entry)).toBe("offered");
+    // Valid values are kept, and the original is left alone.
+    const valid = { ...step, discountPercent: 15, timerSeconds: 90 };
+    expect(duplicateBlock({ ...legacy, steps: [valid] }, [])["steps"]).toEqual([valid]);
+    expect(legacy.steps[0]).toMatchObject({ discountPercent: 1.5, timerSeconds: 10 });
+  });
+
+  it("only keeps unchanged legacy values on a published block", () => {
+    const step = { stepKey: "cup", heading: "Cup", variantId: "cup" };
+    const attempt = (change: Json, stepChange: Json, from: "published" | "draft") => {
+      const entry = {
+        ...saved("post_purchase_funnel"),
+        ...change,
+        steps: [{ ...step, ...stepChange }],
+      };
+      const form = { ...blockFormFromEntry(entry), displayOrder: "9" };
+      const result = buildBlockEntry(entry, form, from === "published" ? entry : null);
+      return result.ok ? "accepted" : result.message;
+    };
+    for (const [change, stepChange, message] of [
+      [{}, { timerSeconds: 10 }, "Enter each timer in seconds as a whole number from 15 to 600."],
+      [{}, { discountPercent: 1.5 }, "Enter each step discount as a whole number from 0 to 100."],
+      [{}, { variantId: "v".repeat(257) }, "Keep a variant ID to 256 characters."],
+      [
+        { slot: "after_payment" },
+        {},
+        "Post-purchase funnels must use slot purchase.checkout.post-purchase.render.",
+      ],
+    ] as const) {
+      expect(attempt(change, stepChange, "published")).toBe("accepted");
+      expect(attempt(change, stepChange, "draft")).toBe(message);
+    }
+  });
+
+  it("limits a step's variant ID to the 256 characters the runtime signs", () => {
+    const [longest, tooLong] = ["v".repeat(256), "v".repeat(257)];
+    const accepted = createStep(longest);
+    if (!accepted.ok) throw new Error(accepted.message);
+    expect(offered(accepted.entry, longest)).toBe("offered");
+    expect(createStep(tooLong)).toEqual({
+      ok: false,
+      message: "Keep a variant ID to 256 characters.",
+    });
+    const [step] = accepted.entry["steps"] as Json[];
+    const long = { ...accepted.entry, steps: [{ ...step, variantId: tooLong }] };
+    expect(offered(long, tooLong)).toBe("complete");
+    // A copy drops the ID when a ruleset can choose the product, and keeps a step's only one.
+    const stepsOf = (change: Json) =>
+      duplicateBlock({ ...long, steps: [{ ...step, variantId: tooLong, ...change }] }, [])["steps"];
+    expect((stepsOf({ rulesetKey: "pairings" }) as Json[])[0]).not.toHaveProperty("variantId");
+    expect(stepsOf({})).toMatchObject([{ variantId: tooLong }]);
   });
 
   it("keeps extra tier settings until the reward changes", () => {
@@ -918,6 +1003,20 @@ describe("block preview", () => {
     expect(shown()).not.toContain("$");
   });
 
+  it("reads the sample subtotal exactly and survives half-typed amounts", async () => {
+    await preview(barIn("EUR", 7036874417766402));
+    await enter("Sample cart subtotal", "70368744177664.01");
+    expect(shown(frame)).toContain("€0.01 away from Free shipping");
+    expect(shown(frame)).not.toContain("All rewards unlocked");
+    await enter("Sample cart subtotal", "70368744177664.02");
+    expect(shown(frame)).toContain("All rewards unlocked");
+    await preview(barIn("EUR", 5000));
+    for (const typed of ["-5", "1e", "99999999999999999999"]) {
+      await enter("Sample cart subtotal", typed);
+      expect(shown(frame)).toContain("€50.00 away from Free shipping");
+    }
+  });
+
   it("never invents a currency for amounts without one", async () => {
     const { currencyCode: _currency, ...unpriced } = saved("smart_cart_cross_sell");
     await preview(unpriced);
@@ -1100,6 +1199,46 @@ describe("blocks workspace", () => {
     await click("Remove draft of pair-copy");
     expect(container.querySelector(".save-bar")).toBeNull();
     expect(container.querySelector('[aria-label="Edit pair-copy"]')).toBeNull();
+  });
+
+  it.each([
+    ["amount", barIn("EUR", 6000), barIn("JPY", 7000)],
+    ["currency", barIn("JPY", 5000), barIn("EUR", 7000)],
+  ])("copies a stale drafted %s as it was drafted", async (_name, mine, live) => {
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(drafted(mine)));
+    const newer = moved(live);
+    await mount(page({ ...newer, profile: newer.profile as unknown as typeof profile }));
+    await click("Duplicate progress");
+    const copy = stagedDomainEdits(readStoredDraft(SCOPE), "blocks").find(
+      ({ key }) => key === "progress-copy",
+    );
+    expect(copy).toMatchObject({ mode: "create", baseEntry: null });
+    expect(copy!.entry).toEqual({ ...mine, key: "progress-copy", enabled: false });
+  });
+
+  it("checks an unpublished block's saved values, but not a published one's", async () => {
+    const legacy = {
+      ...saved("post_purchase_funnel"),
+      steps: [{ stepKey: "cup", heading: "Cup", variantId: "cup", timerSeconds: 10 }],
+    };
+    const store = withBlock(legacy) as unknown as typeof profile;
+    await mount(page({ profile: store, initialEditKey: "final-offer" }));
+    await enter("Step heading", "Mug");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(button("Save draft").disabled).toBe(false);
+
+    const unpublished = draftOf([{ ...legacy, key: "mine", enabled: false }, null]);
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(unpublished));
+    act(() => root.unmount());
+    root = createRoot(container);
+    await mount(page({ initialEditKey: "mine" }));
+    await act(async () =>
+      container.querySelector<HTMLInputElement>("form [type=checkbox]")!.click(),
+    );
+    expect(shown('[role="alert"]')).toContain("Enter each timer in seconds as a whole number");
+    expect(button("Save draft").disabled).toBe(true);
+    await enter("Timer in seconds", "60");
+    expect(button("Save draft").disabled).toBe(false);
   });
 
   it("explains an unknown key and links back", async () => {

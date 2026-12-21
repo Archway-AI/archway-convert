@@ -288,7 +288,7 @@ export const typeDefaults = (blockType: BlockType): Partial<BlockForm> => ({
 
 const CURRENCY_HELP = "Enter a 3-letter currency code such as USD or EUR.";
 /** The currency whose precision applies: an unknown code reads with two decimals, like USD. */
-const precisionOf = (currencyCode: string) =>
+export const precisionOf = (currencyCode: string) =>
   currencyDigitsOrUndefined(currencyCode) === undefined ? "USD" : currencyCode;
 
 function currency(value: string): string | Failure {
@@ -308,7 +308,7 @@ function amount(value: string, label: string, currencyCode: string): number | Fa
 }
 
 /** Saved minor units as typed text, such as "75.5". */
-function major(value: unknown, currencyCode: string): string {
+export function major(value: unknown, currencyCode: string): string {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return "";
   const exact = formatMinorUnits(value, precisionOf(currencyCode));
   return exact.includes(".") ? exact.replace(/\.?0+$/, "") : exact;
@@ -494,12 +494,9 @@ function buildTiers(
     : fail("Give each tier a different threshold.");
 }
 
-/** Whole discounts and timer limits come from the post-purchase signer, which is stricter than the schema. */
-const stepRules: readonly TextRule<FunnelStepRow>[] = [
-  { field: "heading", read: text("a heading for each step", 140) },
-  { field: "subheading", optional: true, read: text("each subheading", 240) },
-  RULESET_RULE,
-  { field: "variantId", optional: true, read: text("a variant ID", 512) },
+/** Limits the post-purchase signer enforces, which are stricter than the schema. */
+const signedStepRules: readonly TextRule<FunnelStepRow>[] = [
+  { field: "variantId", optional: true, read: text("a variant ID", 256) },
   {
     field: "discountPercent",
     optional: true,
@@ -507,11 +504,17 @@ const stepRules: readonly TextRule<FunnelStepRow>[] = [
   },
   { field: "timerSeconds", optional: true, read: whole("each timer in seconds", 15, 600) },
 ];
+const stepRules: readonly TextRule<FunnelStepRow>[] = [
+  { field: "heading", read: text("a heading for each step", 140) },
+  { field: "subheading", optional: true, read: text("each subheading", 240) },
+  RULESET_RULE,
+  ...signedStepRules,
+];
 
 function buildSteps(
   form: BlockForm,
   existing: Json | undefined,
-  initial: BlockForm | undefined,
+  published: BlockForm | undefined,
 ): Json[] | Failure {
   if (!form.steps.length || form.steps.length > MAX_ROWS)
     return fail(`Add 1 to ${MAX_ROWS} offer steps.`);
@@ -527,7 +530,7 @@ function buildSteps(
     const stepKey = row.stepKey || uniqueKey(slug(row.heading) || `step-${index + 1}`, taken);
     taken.push(stepKey);
     const step: Json = { ...before, stepKey };
-    const shown = before && initial?.steps.find((item) => item.stepKey === stepKey);
+    const shown = before && published?.steps.find((item) => item.stepKey === stepKey);
     const problem = applyText(step, stepRules, row, shown);
     if (problem) return problem;
     if (step["rulesetKey"] === undefined && step["variantId"] === undefined)
@@ -551,6 +554,7 @@ function applyStructured(
   form: BlockForm,
   existing: Json | undefined,
   initial: BlockForm | undefined,
+  published: BlockForm | undefined,
 ): Failure | null {
   const { blockType } = form;
   if (blockType === "callout_banner" && form.tone !== initial?.tone) entry["tone"] = form.tone;
@@ -572,7 +576,7 @@ function applyStructured(
     blockType === "smart_cart_progress_bar"
       ? { tiers: buildTiers(form, existing, initial, str(entry["currencyCode"])) }
       : blockType === "post_purchase_funnel"
-        ? { steps: buildSteps(form, existing, initial) }
+        ? { steps: buildSteps(form, existing, published) }
         : {};
   const problem = Object.values(rows).find(failed);
   if (problem) return problem;
@@ -580,8 +584,15 @@ function applyStructured(
   return null;
 }
 
-/** The block the form describes, patched onto `existing` so settings it does not show survive. */
-export function buildBlockEntry(existing: Json | undefined, form: BlockForm): BuiltEntry {
+/**
+ * The block the form describes, patched onto `existing` so settings it does not show survive. `base`
+ * is the published block. Without one, placement and step values must be valid even when unchanged.
+ */
+export function buildBlockEntry(
+  existing: Json | undefined,
+  form: BlockForm,
+  base: Json | null = existing ?? null,
+): BuiltEntry {
   const { blockType, surface } = form;
   if (existing && existing["blockType"] !== blockType)
     return fail(
@@ -598,10 +609,12 @@ export function buildBlockEntry(existing: Json | undefined, form: BlockForm): Bu
         .join(" or ")}.`,
     );
   const initial = existing && blockFormFromEntry(existing);
+  const published = base ? initial : undefined;
   const entry: Json = { ...existing, key: form.key, blockType, surface, enabled: form.enabled };
   const problem =
-    applyText(entry, [...commonRules(surface), ...textRules[blockType]], form, initial) ??
-    applyStructured(entry, form, existing, initial);
+    applyText(entry, commonRules(surface), form, published) ??
+    applyText(entry, textRules[blockType], form, initial) ??
+    applyStructured(entry, form, existing, initial, published);
   if (problem) return problem;
   if (bundleCurrencyMissing(entry))
     return fail(
@@ -669,9 +682,22 @@ export function blockFormFromEntry(entry: Json): BlockForm {
   };
 }
 
+/** A copied step without the values the post-purchase signer refuses. */
+function repairStep(step: Json, row: FunnelStepRow): Json {
+  const copy = { ...step };
+  for (const { field, read } of signedStepRules) {
+    if (copy[field] === undefined) continue;
+    const value = read(row[field] ?? "");
+    if (!failed(value)) copy[field] = value;
+    // A step needs a product, so its only one stays for the editor to point out.
+    else if (field !== "variantId" || copy["rulesetKey"] !== undefined) delete copy[field];
+  }
+  return copy;
+}
+
 /**
  * A disabled copy under a free key. An upsell copy leaves its experiment, so it cannot join a test.
- * A saved slot that never reaches shoppers is replaced, as it would be on any other new block.
+ * Saved values that never reach shoppers are repaired, as they would be on any other new block.
  */
 export function duplicateBlock(entry: Json, taken: readonly string[]): Json {
   const copy: Json = {
@@ -680,8 +706,11 @@ export function duplicateBlock(entry: Json, taken: readonly string[]): Json {
     enabled: false,
   };
   if (entry["blockType"] === "upsell_offer") delete copy["experimentKey"];
-  const { blockType, surface, slot } = blockFormFromEntry(entry);
-  if (failed(placementSlot(slot, surface))) copy["slot"] = defaultSlotForType(blockType, surface);
+  const { blockType, surface, slot, steps } = blockFormFromEntry(entry);
+  const placed = placementSlot(slot, surface);
+  copy["slot"] = failed(placed) ? defaultSlotForType(blockType, surface) : placed;
+  if (blockType === "post_purchase_funnel")
+    copy["steps"] = objects(copy["steps"]).map((step, index) => repairStep(step, steps[index]!));
   return copy;
 }
 

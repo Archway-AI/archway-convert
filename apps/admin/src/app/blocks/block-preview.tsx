@@ -1,11 +1,11 @@
 "use client";
-import { currencyDigitsOrUndefined } from "@archwayai/convert-config/currency";
+import { parseDecimalMoneyToMinorUnits } from "@archwayai/convert-config/currency";
 import { Badge, Button } from "@archwayai/ui/ui";
 import { useId, useState, type ReactNode } from "react";
 import { formatVariantId } from "../../ids";
 import { formatMinorUnits, formatMinorUnitsMoney } from "../../money";
 import { formatSlot } from "../../slots";
-import { blockSurfaceLabel, blockTones } from "../config/block-builder";
+import { blockSurfaceLabel, blockTones, major, precisionOf } from "../config/block-builder";
 import { Choice, Text } from "../config/form-fields";
 import { objects, str, type Json } from "../config/promo-builder";
 import { DevicePreview } from "../device-preview";
@@ -261,14 +261,15 @@ export function BlockPreview({ entry, profile }: { entry: Json; profile: Json })
     steps.findIndex(({ stepKey }) => stepKey === chosenStep),
   );
   const bar = block?.blockType === "smart_cart_progress_bar" ? block : null;
-  const scale = 10 ** (currencyDigitsOrUndefined(bar?.currencyCode ?? "") ?? 2);
+  const currencyCode = bar?.currencyCode ?? "";
   // Starts halfway to the first reward, so the bar shows some progress.
   const halfway = bar
-    ? Math.floor(Math.min(...bar.tiers.map((tier) => tier.thresholdCents)) / 2) / scale
+    ? Math.floor(Math.min(...bar.tiers.map((tier) => tier.thresholdCents)) / 2)
     : 0;
-  const shownSubtotal = typedSubtotal ?? String(halfway);
-  const minor = Math.round(Number(shownSubtotal) * scale);
-  const subtotal = Number.isSafeInteger(minor) && minor > 0 ? minor : 0;
+  const shownSubtotal = typedSubtotal ?? major(halfway, currencyCode);
+  // An amount that is still being typed counts as an empty cart.
+  const subtotal =
+    parseDecimalMoneyToMinorUnits(shownSubtotal.trim(), precisionOf(currencyCode)) ?? 0;
 
   return (
     <DevicePreview

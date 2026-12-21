@@ -122,9 +122,10 @@ export function BlocksWorkspace({
   const blocks = entries.flatMap((entry) => {
     const edit = stagedDomainEdit(draft, "blocks", str(entry["key"]));
     const block = readBlock(entry, edit?.entry);
-    return block ? [{ entry, block, staged: edit !== undefined }] : [];
+    return block ? [{ entry, block, edit }] : [];
   });
   const rulesetNames = new Map(profile.rulesets.map(({ id, name }) => [id, name]));
+  // Takes a staged entry as it was drafted. Merged with newer live values it could mix currencies.
   const duplicate = (entry: Json) => {
     const copy = duplicateBlock(
       entry,
@@ -160,19 +161,19 @@ export function BlocksWorkspace({
                   <WorkspaceLink href="/blocks?new=1">Add a block</WorkspaceLink>
                 </p>
               )}
-              {shown.map(({ entry, block, staged }) => (
+              {shown.map(({ entry, block, edit }) => (
                 <BlockEntry
                   key={block.key}
                   block={block}
                   rulesetNames={rulesetNames}
-                  staged={staged}
+                  staged={edit !== undefined}
                   actions={
                     <EntryActions
                       entryKey={block.key}
                       href={blockEditHref(block.key)}
                       ready={workspace.ready}
-                      staged={staged}
-                      onDuplicate={() => duplicate(entry)}
+                      staged={edit !== undefined}
+                      onDuplicate={() => duplicate(edit?.entry ?? entry)}
                       onRemoveDraft={() =>
                         update((current) => unstageDomainEdit(current, "blocks", block.key))
                       }

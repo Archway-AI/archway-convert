@@ -28,9 +28,10 @@ export interface EntryKind<F extends { readonly key: string }> {
   readonly listHref: string;
   readonly editHref: (key: string) => string;
   readonly entriesOf: (profile: Json) => readonly Json[];
-  readonly build: (existing: Json | undefined, form: F) => BuiltEntry;
+  /** `base` is the published entry, or null when there is none. */
+  readonly build: (existing: Json | undefined, form: F, base: Json | null) => BuiltEntry;
   /** Builds what the preview shows, when it can show more than what is ready to save. */
-  readonly buildPreview?: (existing: Json | undefined, form: F) => BuiltEntry;
+  readonly buildPreview?: EntryKind<F>["build"];
   readonly fromEntry: (entry: Json) => F;
   readonly advanced: (entry: Json) => readonly string[];
   /** The form a new entry starts from, given the entries that exist. */
@@ -111,7 +112,7 @@ function EditorForm<F extends { readonly key: string }>({
     const initial = from.current
       ? kind.fromEntry(from.current)
       : kind.blank([...kind.entriesOf(baseline.profile), ...kind.entriesOf(profile)]);
-    const built = buildPreview(from.current, initial);
+    const built = buildPreview(from.current, initial, from.base);
     return {
       source: from,
       initial,
@@ -135,7 +136,7 @@ function EditorForm<F extends { readonly key: string }>({
   )
     setSession(start(source));
 
-  const built = build(session.source.current, form);
+  const built = build(session.source.current, form, session.source.base);
   const others = kind.entriesOf(profile).filter((entry) => entry["key"] !== form.key);
   const problem =
     creating && !target && takenKeys.includes(form.key)
@@ -147,7 +148,7 @@ function EditorForm<F extends { readonly key: string }>({
   const change = (values: Partial<F>) =>
     setSession((current) => {
       const next = { ...current.form, ...values };
-      const result = buildPreview(current.source.current, next);
+      const result = buildPreview(current.source.current, next, current.source.base);
       return { ...current, form: next, preview: result.ok ? result.entry : current.preview };
     });
   const set: SetField<F> = (field) => (value) =>

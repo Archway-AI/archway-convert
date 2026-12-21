@@ -554,6 +554,46 @@ describe("landing pages workspace", () => {
     expect(shown(".save-bar")).toContain("Nothing left to publish.");
   });
 
+  it("asks before planning when removing a draft brings back a path another draft took", async () => {
+    fakeApi(base);
+    await mount(page({ initialEditKey: "studio" }));
+    await enter("Page path", "other");
+    await click("Save draft");
+    await mount(page({ initialNew: true }));
+    await enter("Variant ID", "mug");
+    await enter("Page key", "second");
+    await enter("Page path", "studio-collection");
+    await click("Save draft");
+    await mount(page());
+    await click("Remove draft of studio");
+    await click("Review and publish");
+    expect(shown('dialog [role="status"]')).toBe(
+      "Two landing pages use the same page path. Edit the path or drop the conflicting change before publishing.",
+    );
+    const conflict = 'dialog [aria-label="Page path of second"]';
+    expect(shown(conflict)).toContain("Used by landing page studio (studio-collection)");
+    expect(container.querySelector(`${conflict} a`)!.textContent).toBe("Edit second");
+    expect(shown("dialog")).not.toContain("Keep my edit");
+    expect(shown("dialog")).not.toContain("Apply");
+    await click("Drop this change");
+    expect(shown(".save-bar")).toContain("Nothing left to publish.");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("copies a stale draft as it was drafted", async () => {
+    const mine = { ...saved, title: "Mine" };
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(staged([mine, saved])));
+    const newer = moved({ cmsDocumentRef: "cms://collections/new" });
+    await mount(page({ ...newer, profile: newer.profile as unknown as typeof profile }));
+    await click("Duplicate studio");
+    const copy = stagedDomainEdits(readStoredDraft(SCOPE), "landingPages").at(-1)!;
+    expect(copy.entry).toMatchObject({
+      key: "studio-copy",
+      title: "Mine",
+      cmsDocumentRef: saved["cmsDocumentRef"],
+    });
+  });
+
   it("shows targeting values with commas without letting them be edited", async () => {
     const targeting = { utmSources: ["newsletter"], utmCampaigns: ["winter,2026"] };
     const commas = parseConvertProfile({
