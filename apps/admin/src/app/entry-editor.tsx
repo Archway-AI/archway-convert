@@ -4,17 +4,20 @@ import { ArrowLeft } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { PageHeader } from "../page-header";
 import type { SetField } from "./config/form-fields";
-import { objects, str, type BuiltEntry, type Json } from "./config/promo-builder";
+import type { BlockPatch } from "./config/experiment-builder";
+import { objects, str, type Failure, type Json } from "./config/promo-builder";
 import {
   applyStagedDraft,
   createDomainEdit,
   entryIdOf,
   findDomainEntry,
   sameJson,
+  stageBlockBinding,
   stagedDomainEdit,
   stagedDomainEdits,
   stageDomainEdit,
   type useWorkspaceDraft,
+  type WorkspaceDraft,
 } from "./draft-store";
 import { Navigate } from "./promos/navigate";
 import { FocusModeSync, WorkspaceLink } from "./workspace";
@@ -23,19 +26,37 @@ export type Workspace = ReturnType<typeof useWorkspaceDraft>;
 
 const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
+/** An entry that is ready to save, with the block that has to be saved together with it. */
+type BuiltDraft =
+  { readonly ok: true; readonly entry: Json; readonly blockPatch?: BlockPatch } | Failure;
+
 /** What sets one kind of entry apart. Everything else about focused editing is the same. */
 export interface EntryKind<F extends { readonly key: string }> {
-  readonly domain: "blocks" | "landingPages" | "rulesets";
+  readonly domain: "blocks" | "landingPages" | "rulesets" | "experiments";
   /** Lowercase, such as "landing page". */
   readonly noun: string;
   /** What names an entry, such as "ID". Defaults to "key". */
   readonly idLabel?: string;
   readonly listLabel: string;
   readonly listHref: string;
+  /** The link back from an entry that does not exist. Defaults to "View all" and the list. */
+  readonly backLabel?: string;
   readonly editHref: (key: string) => string;
   readonly entriesOf: (profile: Json) => readonly Json[];
-  /** `base` is the published entry, or null when there is none. */
-  readonly build: (existing: Json | undefined, form: F, base: Json | null) => BuiltEntry;
+  /** `base` is the published entry, or null when there is none. `profile` includes the draft. */
+  readonly build: (
+    existing: Json | undefined,
+    form: F,
+    base: Json | null,
+    profile: Json,
+  ) => BuiltDraft;
+  /** Drafted links that saving this form gives up. Applied before it is built and staged. */
+  readonly release?: (
+    draft: WorkspaceDraft | null,
+    existing: Json | undefined,
+    form: F,
+    profile: Json,
+  ) => WorkspaceDraft | null;
   /** Builds what the preview shows, when it can show more than what is ready to save. */
   readonly buildPreview?: EntryKind<F>["build"];
   readonly fromEntry: (entry: Json) => F;
@@ -65,6 +86,8 @@ interface EntryEditorProps<F extends { readonly key: string }> {
   readonly shopDomain?: string | undefined;
   readonly renderFields: (props: FieldsProps<F>) => ReactNode;
   readonly renderPreview: (entry: Json, form: F, profile: Json) => ReactNode;
+  /** Replaces the form of an entry that can no longer be edited. */
+  readonly renderLocked?: (entry: Json) => ReactNode;
 }
 
 /** What the form edits, fixed when editing starts so a refresh cannot swap it mid-edit. */
@@ -105,10 +128,22 @@ function EditorForm<F extends { readonly key: string }>({
   workspace,
   renderFields,
   renderPreview,
-}: Omit<EntryEditorProps<F>, "sample" | "shopDomain"> & { source: Source }) {
-  const { domain, noun, idLabel = "key", build, buildPreview = build } = kind;
+}: Omit<EntryEditorProps<F>, "sample" | "shopDomain" | "renderLocked"> & { source: Source }) {
+  const { domain, noun, idLabel = "key", release = (current) => current } = kind;
   const { baseline, draft, update } = workspace;
   const profile = applyStagedDraft(baseline.profile, draft);
+  const buildIn =
+    (build: EntryKind<F>["build"]) => (existing: Json | undefined, form: F, base: Json | null) => {
+      const released = release(draft, existing, form, profile);
+      return build(
+        existing,
+        form,
+        base,
+        released === draft ? profile : applyStagedDraft(baseline.profile, released),
+      );
+    };
+  const build = buildIn(kind.build);
+  const buildPreview = buildIn(kind.buildPreview ?? kind.build);
   const takenKeys = [
     ...kind.entriesOf(baseline.profile).map((entry) => entryIdOf(domain, entry)),
     ...stagedDomainEdits(draft, domain).map(({ key }) => key),
@@ -166,7 +201,18 @@ function EditorForm<F extends { readonly key: string }>({
     // An edit started on an older copy of this entry keeps that version, so publishing rechecks it.
     const { version, digest } = sameJson(base, source.base) ? source : session.source;
     const edit = createDomainEdit(domain, built.entry, base);
-    update((current) => stageDomainEdit(current, domain, { version, digest }, edit));
+    const { blockPatch } = built;
+    const existing = session.source.current;
+    // One update, so an experiment is never staged without the block it needs.
+    update((current) => {
+      const next = stageDomainEdit(
+        release(current, existing, form, profile),
+        domain,
+        { version, digest, profile: baseline.profile },
+        edit,
+      );
+      return blockPatch ? stageBlockBinding(next, baseline, blockPatch.key, form.key) : next;
+    });
     if (creating) setTarget(kind.editHref(form.key));
     else setSession(start({ ...session.source, current: built.entry }));
   }
@@ -230,6 +276,7 @@ function EditorForm<F extends { readonly key: string }>({
 export function EntryEditor<F extends { readonly key: string }>({
   sample,
   shopDomain,
+  renderLocked,
   ...props
 }: EntryEditorProps<F>) {
   const { kind, editKey, workspace } = props;
@@ -238,6 +285,12 @@ export function EntryEditor<F extends { readonly key: string }>({
     editKey !== undefined && stagedDomainEdit(workspace.draft, kind.domain, editKey) !== undefined;
   // Staged edits are only known in the browser.
   const { ready } = workspace;
+  // What is published decides first, because a stale draft can still look editable.
+  const locked =
+    source &&
+    [findDomainEntry(workspace.baseline.profile, kind.domain, editKey ?? ""), source.current]
+      .map((entry) => entry && renderLocked?.(entry))
+      .find(Boolean);
   return (
     <>
       <FocusModeSync active />
@@ -255,6 +308,8 @@ export function EntryEditor<F extends { readonly key: string }>({
       </PageHeader>
       {!ready ? (
         <p role="status">Loading editor...</p>
+      ) : locked ? (
+        locked
       ) : source ? (
         <EditorForm {...props} source={source} />
       ) : (
@@ -264,7 +319,7 @@ export function EntryEditor<F extends { readonly key: string }>({
             removed or renamed.
           </span>
           <WorkspaceLink href={kind.listHref}>
-            View all {kind.listLabel.toLowerCase()}
+            {kind.backLabel ?? `View all ${kind.listLabel.toLowerCase()}`}
           </WorkspaceLink>
         </div>
       )}
@@ -280,19 +335,26 @@ export function EntryActions({
   staged,
   onDuplicate,
   onRemoveDraft,
+  children,
 }: {
   entryKey: string;
-  href: string;
+  /** Left out for an entry that can no longer be edited. */
+  href: string | undefined;
   ready: boolean;
   staged: boolean;
   onDuplicate: () => void;
   onRemoveDraft: () => void;
+  /** More actions, shown after Edit. */
+  children?: ReactNode;
 }) {
   return (
     <div className="actions promo-actions">
-      <WorkspaceLink className="btn-secondary" href={href} aria-label={`Edit ${entryKey}`}>
-        Edit
-      </WorkspaceLink>
+      {href !== undefined && (
+        <WorkspaceLink className="btn-secondary" href={href} aria-label={`Edit ${entryKey}`}>
+          Edit
+        </WorkspaceLink>
+      )}
+      {children}
       <Button
         variant="secondary"
         aria-label={`Duplicate ${entryKey}`}

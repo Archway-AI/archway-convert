@@ -53,6 +53,7 @@ import {
   createEdit,
   draftStorageKey,
   findBlock,
+  findExperiment,
   findLandingPage,
   findPromo,
   findRuleset,
@@ -724,12 +725,14 @@ const edits: Readonly<Record<DraftDomain, readonly [Json, Json]>> = (() => {
   const survey = findSurvey(base.profile, "discovery")!;
   const block = findBlock(base.profile, "care")!;
   const page = findLandingPage(base.profile, "studio")!;
+  const experiment = findExperiment(base.profile, "checkout-pair")!;
   return {
     promos: [{ ...promo, heading: "Edited promo" }, promo],
     surveys: [{ ...survey, prompt: "Edited survey?" }, survey],
     blocks: [{ ...block, title: "Edited block" }, block],
     landingPages: [{ ...page, title: "Edited page" }, page],
     rulesets: [{ ...pairings, name: "Edited ruleset" }, pairings],
+    experiments: [{ ...experiment, name: "Edited experiment" }, experiment],
   };
 })();
 const draftOf = (...domains: DraftDomain[]) =>

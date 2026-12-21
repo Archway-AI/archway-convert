@@ -1073,8 +1073,13 @@ function fakeApi(live: { version: number; digest: string; profile: Json }) {
 
 describe("blocks workspace", () => {
   it("edits, previews, stages and publishes without touching advanced settings", async () => {
-    const applied = fakeApi(base);
-    await mount(page({ initialEditKey: "pair" }));
+    // A running experiment would keep its block at checkout.
+    const paused = {
+      ...profile,
+      experiments: profile.experiments.map((test) => ({ ...test, status: "paused" as const })),
+    };
+    const applied = fakeApi({ ...base, profile: paused as Json });
+    await mount(page({ profile: paused, initialEditKey: "pair" }));
     expect(shown("h1")).toBe("Edit block");
     expect(container.querySelector('.back-link[href="/blocks"] svg')).not.toBeNull();
     expect(shown()).toContain("Unchanged advanced settings: bundles, custom line attributes");

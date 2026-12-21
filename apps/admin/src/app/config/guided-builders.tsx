@@ -3,6 +3,15 @@
 import { Button } from "@archwayai/ui/ui";
 import { useId, useState } from "react";
 import { breakTiers, isSimpleBundle, OFFER_BLOCK_TYPES } from "./block-builder";
+import {
+  blockChoices,
+  buildExperiment,
+  experimentDefaults,
+  experimentFormFromEntry,
+  experimentStatuses,
+  standardArms,
+  surfaces,
+} from "./experiment-builder";
 import { Choice, OptionRows, placementKinds, PromoFields, Text, Toggle } from "./form-fields";
 import {
   buildPromo,
@@ -11,11 +20,8 @@ import {
   failed,
   findEntry,
   isObject,
-  KEY_RE,
   MALFORMED_MESSAGE,
-  numeric,
   objects,
-  plain,
   promoDefaults,
   promoFormFromEntry,
   readDraft,
@@ -35,6 +41,16 @@ import {
   surveyFormFromEntry,
 } from "./survey-builder";
 
+export {
+  buildExperiment,
+  checkoutBindableBlocks,
+  experimentDefaults,
+  experimentFormFromEntry,
+  experimentStatuses,
+  standardArms,
+  surfaces,
+  type ExperimentForm,
+} from "./experiment-builder";
 export {
   buildPromo,
   MALFORMED_MESSAGE,
@@ -140,175 +156,6 @@ export function buildOffer(profile: Json, form: OfferForm): Built {
     next = upsert(block, "cartTransformBundles", bundle, "parentVariantId");
   }
   return { ok: true, profile: { ...profile, blocks: blocks.with(index, next) } };
-}
-
-export const surfaces = [
-  ["checkout", "Checkout"],
-  ["thank_you", "Thank-you page"],
-  ["order_status", "Order status page"],
-  ["cart", "Smart Cart"],
-  ["post_purchase", "Post-purchase"],
-  ["landing_page", "Landing page"],
-] as const;
-
-const experimentStatuses = [
-  ["draft", "Draft"],
-  ["running", "Running"],
-  ["paused", "Paused"],
-  ["concluded", "Concluded"],
-  ["archived", "Archived"],
-] as const;
-
-export interface ExperimentForm {
-  readonly key: string;
-  readonly name: string;
-  readonly surface: (typeof surfaces)[number][0];
-  readonly slot: string;
-  readonly status: (typeof experimentStatuses)[number][0];
-  readonly treatmentWeight: string;
-  /** Blank clears the treatment's block. Leave it out to keep an existing one. */
-  readonly blockKey?: string;
-}
-
-export const experimentDefaults: ExperimentForm = {
-  key: "new-experiment",
-  name: "New experiment",
-  surface: "checkout",
-  slot: "after_items",
-  status: "draft",
-  treatmentWeight: "50",
-  blockKey: "",
-};
-
-function checkoutBindableBlocks(profile: Json, surface: string, slot: string): readonly string[] {
-  if (surface !== "checkout") return [];
-  return entries(profile, "blocks").flatMap((block) =>
-    isObject(block) &&
-    block["surface"] === surface &&
-    block["slot"] === slot &&
-    block["enabled"] !== false &&
-    block["blockType"] === "upsell_offer" &&
-    typeof block["key"] === "string"
-      ? [block["key"]]
-      : [],
-  );
-}
-
-/** The arms of a holdout and treatment test, or null for a custom layout the form cannot express. */
-function standardArms(entry: Json | undefined): { holdout: Json; treatment: Json } | null {
-  const variants = objects(entry?.["variants"]);
-  const holdout = variants.find((variant) => variant["isHoldout"] === true);
-  const treatment = variants.find((variant) => variant["isHoldout"] !== true);
-  return variants.length === 2 && holdout && treatment ? { holdout, treatment } : null;
-}
-
-export function buildExperiment(profile: Json, form: ExperimentForm): Built {
-  if (!KEY_RE.test(form.key))
-    return fail("Use a key of lowercase letters, numbers, hyphens or underscores.");
-  const name = plain(form.name, "a name", 120);
-  if (failed(name)) return name;
-  const slot = plain(form.slot, "a slot", 128);
-  if (failed(slot)) return slot;
-  const existing = findEntry(profile, "experiments", form.key);
-  const arms = standardArms(existing);
-  const custom = existing !== undefined && !arms;
-  const savedWeight = arms?.treatment["weight"];
-  // Custom layouts keep their weights, and a saved 0 or 100 stays valid until it is changed.
-  const weight =
-    custom || (typeof savedWeight === "number" && String(savedWeight) === form.treatmentWeight)
-      ? Number(savedWeight)
-      : wholeNumber(form.treatmentWeight, "the variant weight", 1, 99);
-  if (failed(weight)) return weight;
-
-  const targetBlockKey = form.blockKey?.trim() || "";
-  const keepsBlock =
-    targetBlockKey !== "" &&
-    targetBlockKey === arms?.treatment["blockKey"] &&
-    existing?.["surface"] === form.surface &&
-    existing["slot"] === slot;
-  const blocks = entries(profile, "blocks");
-  let nextBlocks = blocks;
-  let hasBoundCheckoutBlock =
-    form.surface !== "checkout" ||
-    blocks.some(
-      (b) =>
-        isObject(b) &&
-        b["surface"] === "checkout" &&
-        b["slot"] === slot &&
-        b["enabled"] !== false &&
-        b["experimentKey"] === form.key,
-    );
-
-  if (targetBlockKey) {
-    const idx = blocks.findIndex(
-      (b) =>
-        isObject(b) &&
-        b["key"] === targetBlockKey &&
-        b["surface"] === form.surface &&
-        b["slot"] === slot &&
-        b["enabled"] !== false &&
-        b["blockType"] === "upsell_offer",
-    );
-    const targetBlock = blocks[idx];
-    const owner = isObject(targetBlock) ? str(targetBlock["experimentKey"]) : "";
-    if (owner && owner !== form.key) {
-      // An unchanged binding can stay on a shared block, but only the owner may run on it.
-      if (!keepsBlock || form.status === "running")
-        return fail(
-          `Block ${targetBlockKey} is already bound to experiment ${owner}. Choose another block or unbind it first.`,
-        );
-    } else if (isObject(targetBlock)) {
-      nextBlocks = blocks.with(idx, { ...targetBlock, experimentKey: form.key });
-      hasBoundCheckoutBlock = true;
-    } else if (!keepsBlock) {
-      return fail(`Select an enabled upsell block on ${form.surface}/${slot}.`);
-    }
-  }
-
-  if (form.surface === "checkout" && form.status === "running" && !hasBoundCheckoutBlock) {
-    return fail(
-      "Running checkout experiments must bind an enabled checkout upsell block at this slot, or save as Draft first.",
-    );
-  }
-
-  const { blockKey: savedBlockKey, ...treatment } = arms?.treatment ?? { variantKey: "treatment" };
-  const blockKey = form.blockKey === undefined ? savedBlockKey : targetBlockKey;
-  const variants = arms
-    ? objects(existing?.["variants"]).map((variant) =>
-        variant === arms.holdout
-          ? { ...variant, weight: 100 - weight }
-          : { ...treatment, weight, ...(blockKey ? { blockKey } : {}) },
-      )
-    : [
-        { variantKey: "control_holdout", weight: 100 - weight, isHoldout: true },
-        { ...treatment, weight, ...(blockKey ? { blockKey } : {}) },
-      ];
-  const nextProfile = nextBlocks === blocks ? profile : { ...profile, blocks: nextBlocks };
-  return {
-    ok: true,
-    profile: upsert(nextProfile, "experiments", {
-      ...existing,
-      key: form.key,
-      name,
-      surface: form.surface,
-      slot,
-      status: form.status,
-      variants: custom ? existing["variants"] : variants,
-    }),
-  };
-}
-
-export function experimentFormFromEntry(entry: Json): ExperimentForm {
-  const treatment = standardArms(entry)?.treatment;
-  return {
-    key: str(entry["key"]),
-    name: str(entry["name"]),
-    surface: surfaces.find(([surface]) => surface === entry["surface"])?.[0] ?? "checkout",
-    slot: str(entry["slot"]),
-    status: experimentStatuses.find(([status]) => status === entry["status"])?.[0] ?? "draft",
-    treatmentWeight: numeric(treatment?.["weight"], experimentDefaults.treatmentWeight),
-    blockKey: str(treatment?.["blockKey"]),
-  };
 }
 
 function useForm<T extends object>(initial: T) {
@@ -626,13 +473,8 @@ function OfferBuilder({ profile, disabled, onCommit }: BuilderProps) {
 function ExperimentBuilder({ profile, disabled, onCommit }: BuilderProps) {
   const editor = useEntryForm(profile, "experiments", experimentDefaults, experimentFormFromEntry);
   const { form, set, mode, entry } = editor;
-  const bindable = profile ? checkoutBindableBlocks(profile, form.surface, form.slot.trim()) : [];
   const saved = entry && experimentFormFromEntry(entry);
-  // A saved binding stays selectable while the experiment stays where it is.
-  const savedBlockKey =
-    saved?.surface === form.surface && saved.slot === form.slot.trim() ? saved.blockKey : "";
-  const blockKeys = [...new Set([...bindable, ...(savedBlockKey ? [savedBlockKey] : [])])];
-  const effectiveBlockKey = form.blockKey && blockKeys.includes(form.blockKey) ? form.blockKey : "";
+  const { keys: blockKeys, selected: effectiveBlockKey } = blockChoices(profile ?? {}, form, entry);
   const built = editor.guard((current) =>
     buildExperiment(current, { ...form, blockKey: effectiveBlockKey }),
   );

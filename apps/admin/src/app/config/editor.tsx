@@ -50,6 +50,7 @@ const domainNames = {
   blocks: { page: "Blocks", list: "blocks", entry: "block" },
   landingPages: { page: "Landing pages", list: "landingPages", entry: "landing page" },
   rulesets: { page: "Rulesets", list: "rulesets", entry: "ruleset" },
+  experiments: { page: "Overview", list: "experiments", entry: "experiment" },
 } as const satisfies Record<DraftDomain, unknown>;
 
 /** "A", "A and B" or "A, B and C". */
