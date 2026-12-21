@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
-import { createTestDb, type TestDb } from "./support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 
 const MIGRATIONS = fileURLToPath(new URL("../migrations/", import.meta.url));
 const PURGE = "convert.purge_expired_post_purchase_rows(timestamptz,integer)";
@@ -350,7 +350,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
     const url = new URL(db.connectionString);
     url.username = user.name;
     url.password = user.password;
-    const worker = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    const worker = new TestPool({ connectionString: url.toString(), max: 1 });
     try {
       const attrs = await worker.query(
         "select rolsuper, rolbypassrls from pg_roles where rolname = current_user",
@@ -1073,6 +1073,8 @@ describe("migration 0016 role contract", () => {
 
   beforeAll(async () => {
     admin = new pg.Client({ connectionString: inject("pgAdminUrl") });
+    // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+    admin.on("error", () => {});
     await admin.connect();
   });
 
@@ -1094,7 +1096,7 @@ describe("migration 0016 role contract", () => {
   async function freshDatabase(): Promise<pg.Pool> {
     const database = `r16_${randomBytes(5).toString("hex")}`;
     await admin.query(`create database ${database}`);
-    const pool = new pg.Pool({ connectionString: urlFor(database), max: 2 });
+    const pool = new TestPool({ connectionString: urlFor(database), max: 2 });
     cleanups.push(async () => {
       await pool.end();
       await admin.query(`drop database if exists ${database} with (force)`);
@@ -1111,8 +1113,8 @@ describe("migration 0016 role contract", () => {
       `create role ${user.name} login nosuperuser ${attributes} password '${user.password}'`,
     );
     await admin.query(`create database ${database} owner ${user.name}`);
-    const asRole = new pg.Pool({ connectionString: urlFor(database, user), max: 1 });
-    const asAdmin = new pg.Pool({ connectionString: urlFor(database), max: 2 });
+    const asRole = new TestPool({ connectionString: urlFor(database, user), max: 1 });
+    const asAdmin = new TestPool({ connectionString: urlFor(database), max: 2 });
     cleanups.push(async () => {
       await asRole.end();
       await asAdmin.end();

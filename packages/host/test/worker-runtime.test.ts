@@ -3,7 +3,7 @@ import { provisionTenant } from "@archwayai/convert-db";
 import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "../../db/test/support/db.ts";
 import {
   createConvertWorker,
   startPurgeExpiredPostPurchaseState,
@@ -158,7 +158,7 @@ describe("Convert worker fairness under FORCE RLS", () => {
   beforeAll(async () => {
     db = await createTestDb();
     // The worker logs in as a member of convert_workflow_worker: subject to RLS, never BYPASSRLS.
-    workerPool = new pg.Pool({
+    workerPool = new TestPool({
       connectionString: db.connectionString,
       max: 6,
       options: "-c role=convert_workflow_worker",
@@ -433,7 +433,7 @@ describe("post-purchase retention sweep", () => {
   beforeAll(async () => {
     db = await createTestDb();
     // The worker logs in as a member of convert_workflow_worker: subject to RLS, never BYPASSRLS.
-    workerPool = new pg.Pool({
+    workerPool = new TestPool({
       connectionString: db.connectionString,
       max: 4,
       options: "-c role=convert_workflow_worker",
@@ -615,7 +615,7 @@ describe("post-purchase retention sweep", () => {
     const url = new URL(db.connectionString);
     url.username = user.name;
     url.password = user.password;
-    const loginPool = new pg.Pool({ connectionString: url.toString(), max: 6 });
+    const loginPool = new TestPool({ connectionString: url.toString(), max: 6 });
     const handle = createConvertWorker({
       pool: loginPool,
       pollMs: 100,
@@ -661,7 +661,7 @@ describe("post-purchase retention sweep", () => {
       (change.getTime() - Date.UTC(change.getUTCFullYear(), 0, 1)) / 86_400_000,
     );
     const zone = `XST0XDT,${day}/${change.getUTCHours()},${(day + 180) % 365}/${change.getUTCHours()}`;
-    const zoned = new pg.Pool({
+    const zoned = new TestPool({
       connectionString: db.connectionString,
       max: 2,
       options: `-c role=convert_workflow_worker -c timezone=${zone}`,
@@ -710,7 +710,7 @@ describe("post-purchase retention sweep", () => {
   });
 
   it("logs only a static error when a sweep fails", async () => {
-    const appPool = new pg.Pool({
+    const appPool = new TestPool({
       connectionString: db.connectionString,
       max: 4,
       options: "-c role=convert_app",

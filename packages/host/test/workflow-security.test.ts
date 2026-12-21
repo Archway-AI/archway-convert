@@ -3,7 +3,7 @@ import { migrate, withTenantTransaction } from "@archwayai/convert-db";
 import { PostgresWorkflowRunner, WORKFLOW_KIT_MIGRATION_SQL } from "@archwayai/workflow-kit";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "../../db/test/support/db.ts";
 import {
   cancelTenantWorkflowRun,
   CONVERT_WORKFLOW_NAMES,
@@ -1167,7 +1167,7 @@ describe("post-purchase retention workflow", () => {
       (change.getTime() - Date.UTC(change.getUTCFullYear(), 0, 1)) / 86_400_000,
     );
     const zone = `XST0XDT,${day}/${change.getUTCHours()},${(day + 180) % 365}/${change.getUTCHours()}`;
-    const zoned = new pg.Pool({
+    const zoned = new TestPool({
       connectionString: db.connectionString,
       max: 2,
       options: `-c timezone=${zone}`,
@@ -1249,12 +1249,14 @@ describe("migration 0015 over workflow tables a worker created first", () => {
 
   beforeAll(async () => {
     admin = new pg.Client({ connectionString: inject("pgAdminUrl") });
+    // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+    admin.on("error", () => {});
     await admin.connect();
     await admin.query(`create database ${name}`);
     const url = new URL(inject("pgAdminUrl"));
     url.pathname = `/${name}`;
-    pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
-    workerPool = new pg.Pool({
+    pool = new TestPool({ connectionString: url.toString(), max: 2 });
+    workerPool = new TestPool({
       connectionString: url.toString(),
       max: 1,
       options: "-c role=convert_workflow_worker",
