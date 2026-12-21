@@ -204,6 +204,164 @@ describe("Checkout blocks", () => {
   });
 });
 
+describe("Upsell hardening", () => {
+  const offer = (variantId: string, extra: Record<string, unknown> = {}) => ({
+    variantId,
+    customAttributes: [],
+    ...extra,
+  });
+  const apply = () => vi.fn(async () => ({ type: "success" }) as const);
+
+  it("drops offers that require configuration and keeps the block's direct-add offers", () => {
+    const parsed = parseCheckoutBlock({
+      ...upsell,
+      offers: [
+        offer("engraved", { attributeBinding: { mode: "requires_configuration" } }),
+        offer("bag", { attributeBinding: { mode: "static" } }),
+        offer("plain"),
+      ],
+    });
+    expect(parsed).toMatchObject({
+      type: "upsell_offer",
+      offers: [{ variantId: "bag" }, { variantId: "plain" }],
+    });
+    expect(parsed && "offers" in parsed && parsed.offers[0]).not.toHaveProperty("attributeBinding");
+    // A malformed sibling still rejects the whole block.
+    expect(parseCheckoutBlock({ ...upsell, offers: [offer("bag"), { variantId: 7 }] })).toBe(
+      undefined,
+    );
+    // Too many offers rejects before filtering.
+    expect(
+      parseCheckoutBlock({
+        ...upsell,
+        offers: Array.from({ length: 11 }, (_, i) =>
+          offer(`v${i}`, i ? {} : { attributeBinding: { mode: "requires_configuration" } }),
+        ),
+      }),
+    ).toBe(undefined);
+  });
+
+  it("renders no upsell when every offer requires configuration", async () => {
+    const deps = setup([
+      {
+        ...upsell,
+        offers: [
+          offer("engraved", { attributeBinding: { mode: "requires_configuration" } }),
+        ] as never,
+      },
+    ]);
+    expect((await mountCheckout({ ...deps, applyCartLinesChange: apply() })).view).toEqual({
+      kind: "empty",
+    });
+  });
+
+  it("hides upsells when Shopify cannot mutate cart lines", async () => {
+    const deps = setup([upsell, callout]);
+    expect((await mountThankYou(deps)).view).toEqual({ kind: "blocks", blocks: [callout] });
+    const blocked = await mountCheckout({
+      ...setup([upsell]),
+      applyCartLinesChange: apply(),
+      canAddCartLine: () => false,
+    });
+    expect(blocked.view).toEqual({ kind: "empty" });
+  });
+
+  it("filters add and upgrade offers by what Shopify allows", async () => {
+    const mixed = {
+      ...upsell,
+      offers: [offer("bag"), offer("large", { upgradeFromVariantId: "small" })],
+    } as CheckoutBlock;
+    const variants = async (allow: {
+      canAddCartLine?: () => boolean;
+      canUpdateCartLine?: () => boolean;
+    }) => {
+      const view = (
+        await mountCheckout({ ...setup([mixed]), applyCartLinesChange: apply(), ...allow })
+      ).view;
+      return view.kind === "blocks" && view.blocks[0]?.type === "upsell_offer"
+        ? view.blocks[0].offers.map((o) => o.variantId)
+        : [];
+    };
+    expect(await variants({})).toEqual(["bag", "large"]);
+    expect(await variants({ canAddCartLine: () => false })).toEqual(["large"]);
+    expect(await variants({ canUpdateCartLine: () => false })).toEqual(["bag"]);
+    expect(await variants({ canAddCartLine: () => false, canUpdateCartLine: () => false })).toEqual(
+      [],
+    );
+  });
+
+  it("upgrades the live cart line with its current attributes, not the mount-time snapshot", async () => {
+    const deps = setup([
+      {
+        ...upsell,
+        offers: [
+          offer("large", {
+            upgradeFromVariantId: "small",
+            customAttributes: [{ key: "size", value: "large" }],
+          }),
+        ],
+      } as CheckoutBlock,
+    ]);
+    const line = { variantId: "small", productId: "bag", quantity: 1, unitPriceCents: 100 };
+    const stale = [{ ...line, lineId: "stale", attributes: [{ key: "size", value: "small" }] }];
+    const live = [
+      {
+        ...line,
+        lineId: "live",
+        attributes: [
+          { key: "size", value: "small" },
+          { key: "engraving", value: "Ada" },
+        ],
+      },
+    ];
+    const applyCartLinesChange = apply();
+    const controller = await mountCheckout({
+      ...deps,
+      request: { ...request, cartLines: stale },
+      applyCartLinesChange,
+      readCartLines: () => live,
+    });
+    await controller.accept("addon", "large");
+    expect(applyCartLinesChange).toHaveBeenCalledExactlyOnceWith({
+      type: "updateCartLine",
+      id: "live",
+      merchandiseId: "large",
+      attributes: [
+        { key: "size", value: "large" },
+        { key: "engraving", value: "Ada" },
+      ],
+    });
+  });
+
+  it("falls back to request lines when live lines are unavailable and skips a removed source line", async () => {
+    const upgrade = {
+      ...upsell,
+      offers: [offer("large", { upgradeFromVariantId: "small" })],
+    } as CheckoutBlock;
+    const cartLines = [
+      { lineId: "line", variantId: "small", productId: "bag", quantity: 1, unitPriceCents: 100 },
+    ];
+    const fallback = apply();
+    const a = await mountCheckout({
+      ...setup([upgrade]),
+      request: { ...request, cartLines },
+      applyCartLinesChange: fallback,
+      readCartLines: () => undefined,
+    });
+    await a.accept("addon", "large");
+    expect(fallback).toHaveBeenCalledWith(expect.objectContaining({ id: "line" }));
+    const removed = apply();
+    const b = await mountCheckout({
+      ...setup([upgrade]),
+      request: { ...request, cartLines },
+      applyCartLinesChange: removed,
+      readCartLines: () => [],
+    });
+    await b.accept("addon", "large");
+    expect(removed).not.toHaveBeenCalled();
+  });
+});
+
 describe("Survey lifecycle", () => {
   it("deduplicates impressions across remounts for one order and question", async () => {
     const deps = setup([survey]);

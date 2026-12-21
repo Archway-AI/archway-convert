@@ -28,7 +28,7 @@ if (extraPattern !== undefined) {
 
 // The client bundle must carry no excluded brands, server settings or database code.
 const leaks =
-  /CONVERT_API_URL|CONVERT_ADMIN_ORIGIN|CONVERT_ADMIN_EMBEDDED|CONVERT_CONSOLE_URL|CONVERT_CONFIG_APPLY_URL|CONVERT_TENANT_ID|CONVERT_CONFIG_EXPORT_URL|convert-db|pg-protocol|Bearer [A-Za-z0-9._-]{8,}/;
+  /CONVERT_API_URL|CONVERT_ADMIN_ORIGIN|CONVERT_ADMIN_EMBEDDED|CONVERT_CONSOLE_URL|CONVERT_ADMIN_BASE_PATH|CONVERT_SHOPIFY_API_KEY|CONVERT_CONFIG_APPLY_URL|CONVERT_TENANT_ID|CONVERT_CONFIG_EXPORT_URL|convert-db|pg-protocol|Bearer [A-Za-z0-9._-]{8,}/;
 const staticDir = new URL("./dist/static/", import.meta.url);
 for (const file of readdirSync(staticDir, { recursive: true })) {
   if (!/\.(js|css|html|json)$/.test(file)) continue;

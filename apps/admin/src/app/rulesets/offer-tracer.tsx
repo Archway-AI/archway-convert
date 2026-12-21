@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Badge, Button } from "@archwayai/ui/ui";
 import type { Condition, Rule, Ruleset } from "@archwayai/convert-rules-engine/types";
 import { formatVariantId, shortenIds } from "../../ids";
+import { adminFetch } from "../admin-fetch";
 import type {
   OfferTrace,
   TraceBlock,
@@ -343,9 +344,8 @@ async function runCheck(
   signal: AbortSignal,
 ): Promise<Outcome> {
   try {
-    const response = await fetch(forTenant("/api/debug/trace-offer", tenantId), {
+    const response = await adminFetch(forTenant("/api/debug/trace-offer", tenantId), {
       method: "POST",
-      credentials: "same-origin",
       headers: { "content-type": "application/json" },
       body: request,
       signal,

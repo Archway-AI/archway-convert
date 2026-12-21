@@ -1,6 +1,7 @@
 import type { CheckoutClient } from "./client.ts";
 import type {
   Attribute,
+  CartLine,
   CheckoutBlock,
   Clarification,
   FollowUp,
@@ -20,6 +21,12 @@ export interface MountOptions {
   client: CheckoutClient;
   request: RenderRequest;
   applyCartLinesChange?: (change: CartChange) => Promise<{ type: "success" | "error" }>;
+  /** The live cart lines at accept time; falls back to the mount-time `request.cartLines`. */
+  readCartLines?: () => readonly CartLine[] | undefined;
+  /** False when Shopify forbids adding cart lines here (Thank You, Order Status, restricted checkouts). */
+  canAddCartLine?: () => boolean;
+  /** False when Shopify forbids updating cart lines here. */
+  canUpdateCartLine?: () => boolean;
 }
 type SurveyCard = Extract<CheckoutBlock, { type: "survey_card" }>;
 export type BlockView =
@@ -177,6 +184,12 @@ function parseOffer(raw: unknown): UpsellOffer | undefined {
   };
 }
 
+/** An offer that needs a configurator flow before it can be added; checkout upsells are direct-add only. */
+const requiresConfiguration = (raw: unknown) =>
+  isObject(raw) &&
+  isObject(raw["attributeBinding"]) &&
+  raw["attributeBinding"]["mode"] === "requires_configuration";
+
 /**
  * One server-returned block rebuilt from an allowlist of bounded, control-character-free fields, or undefined. Unknown
  * fields are dropped; a malformed block is skipped rather than rendered.
@@ -197,7 +210,15 @@ export function parseCheckoutBlock(raw: unknown): CheckoutBlock | undefined {
     }
     case "upsell_offer": {
       const { heading, ctaLabel } = raw;
-      const offers = parseList(raw["offers"], MAX_OFFERS, parseOffer);
+      const rawOffers = raw["offers"];
+      const offers =
+        Array.isArray(rawOffers) && rawOffers.length <= MAX_OFFERS
+          ? parseList(
+              rawOffers.filter((offer) => !requiresConfiguration(offer)),
+              MAX_OFFERS,
+              parseOffer,
+            )
+          : undefined;
       if (!text(heading, MAX_COPY) || !text(ctaLabel, MAX_COPY) || !offers) return undefined;
       return { type: "upsell_offer", blockKey: key, heading, ctaLabel, offers };
     }
@@ -267,7 +288,12 @@ async function beacon(send: () => Promise<unknown>) {
 }
 
 export async function mountCheckoutBlocks(surface: Surface, options: MountOptions) {
-  const { client, request, applyCartLinesChange } = options;
+  const { client, request, applyCartLinesChange, readCartLines } = options;
+  const canAdd = options.canAddCartLine ?? (() => true);
+  const canUpdate = options.canUpdateCartLine ?? (() => true);
+  // Never show an add or upgrade button the buyer cannot use.
+  const actionable = (offer: UpsellOffer) =>
+    offer.upgradeFromVariantId === undefined ? canAdd() : canUpdate();
   const { tenantId, slot, orderId, cartToken } = request;
   const blocks = new Map<string, BlockView>();
   const earnedIncentives = new Map<string, SurveyIncentive>();
@@ -304,9 +330,12 @@ export async function mountCheckoutBlocks(surface: Surface, options: MountOption
           case "callout_banner":
             blocks.set(block.blockKey, block);
             break;
-          case "upsell_offer":
-            if (block.offers.length) blocks.set(block.blockKey, block);
+          case "upsell_offer": {
+            if (!applyCartLinesChange) break;
+            const offers = block.offers.filter(actionable);
+            if (offers.length) blocks.set(block.blockKey, { ...block, offers });
             break;
+          }
           case "survey_card":
             mountSurvey(block);
             break;
@@ -345,9 +374,9 @@ export async function mountCheckoutBlocks(surface: Surface, options: MountOption
       if (!offer) return;
       await run(blockKey, async () => {
         const from = offer.upgradeFromVariantId;
-        const original = from
-          ? request.cartLines.find((line) => line.variantId === from)
-          : undefined;
+        // Resolve against the live cart: line IDs and attributes may have changed since mount.
+        const lines = readCartLines?.() ?? request.cartLines;
+        const original = from ? lines.find((line) => line.variantId === from) : undefined;
         if (from && !original) return;
         // Updating a cart line replaces its attributes. Keep unrelated customizations.
         const merged = new Map(

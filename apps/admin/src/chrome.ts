@@ -73,3 +73,31 @@ export function withEmbeddedQuery(href: string, preserveEmbedded: boolean): stri
   params.append("embedded", "1");
   return `${path}?${params}${hash}`;
 }
+
+const BASE_PATH = /^\/[a-z0-9-]+(?:\/[a-z0-9-]+)*$/;
+
+/**
+ * Validates the optional subpath mount, such as `/modules/convert`. Unset, empty and `/` mean the
+ * root mount and return `""`. Lowercase slug segments without a trailing slash pass unchanged;
+ * anything else returns null.
+ */
+export function parseBasePath(raw: string | undefined): string | null {
+  if (raw === undefined || raw === "" || raw === "/") return "";
+  return BASE_PATH.test(raw) ? raw : null;
+}
+
+/** {@link parseBasePath}, but throws on a malformed value so a misconfigured mount fails the build. */
+export function requireBasePath(raw: string | undefined): string {
+  const basePath = parseBasePath(raw);
+  if (basePath === null)
+    throw new Error(
+      "The admin base path must be empty or lowercase segments like /modules/convert",
+    );
+  return basePath;
+}
+
+/** The Shopify app client ID for App Bridge: exactly 32 hex characters, lowercased, or undefined. */
+export function parseShopifyApiKey(raw: string | undefined): string | undefined {
+  const value = raw?.trim();
+  return value && /^[0-9a-f]{32}$/i.test(value) ? value.toLowerCase() : undefined;
+}

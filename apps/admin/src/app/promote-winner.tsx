@@ -1,6 +1,7 @@
 "use client";
 import { Button } from "@archwayai/ui/ui";
 import { useState } from "react";
+import { adminFetch } from "./admin-fetch";
 
 const CONFLICT =
   "The experiment or store configuration changed. Refresh to review before promoting.";
@@ -46,7 +47,7 @@ export function PromoteWinner({
   async function promote() {
     setState({ status: "pending" });
     try {
-      const response = await fetch("/api/experiments/promote-winner", {
+      const response = await adminFetch("/api/experiments/promote-winner", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({

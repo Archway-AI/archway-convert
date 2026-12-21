@@ -6,6 +6,7 @@ import { consoleOidcMode } from "../auth";
 import {
   parseConsoleReturnUrl,
   parseEmbeddedMode,
+  parseShopifyApiKey,
   sidebarPrePaintScript,
   themePrePaintScript,
 } from "../chrome";
@@ -27,6 +28,7 @@ export default async function Layout({ children }: { children: ReactNode }) {
   const initialQueryEmbedded = parseEmbeddedMode({
     searchEmbedded: requestHeaders.get(EMBED_QUERY_HEADER),
   });
+  const shopifyApiKey = parseShopifyApiKey(process.env.CONVERT_SHOPIFY_API_KEY);
   return (
     <html
       lang="en"
@@ -37,6 +39,16 @@ export default async function Layout({ children }: { children: ReactNode }) {
       suppressHydrationWarning
     >
       <head>
+        {shopifyApiKey && (
+          <>
+            {/* Shopify requires App Bridge as a synchronous script ahead of the app scripts. */}
+            <meta name="shopify-api-key" content={shopifyApiKey} />
+            <script
+              src="https://cdn.shopify.com/shopifycloud/app-bridge.js"
+              nonce={requestHeaders.get("x-nonce") ?? undefined}
+            />
+          </>
+        )}
         {/* Static package constants with pinned CSP hashes (see CONVERT_ADMIN_*_SCRIPT_SHA256). */}
         <script dangerouslySetInnerHTML={{ __html: themePrePaintScript }} />
         <script dangerouslySetInnerHTML={{ __html: sidebarPrePaintScript }} />

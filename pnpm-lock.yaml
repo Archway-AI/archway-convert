@@ -252,8 +252,8 @@ importers:
         specifier: workspace:^
         version: link:../rules-engine
       '@archwayai/host-kit':
-        specifier: 0.1.0
-        version: 0.1.0
+        specifier: 0.2.1
+        version: 0.2.1
       '@archwayai/workflow-kit':
         specifier: 0.1.0
         version: 0.1.0
@@ -420,6 +420,10 @@ packages:
 
   '@archwayai/host-kit@0.1.0':
     resolution: {integrity: sha512-FrcNcP2eCdbi3f8V2pd7MricB4K2jfZJn/y7Tj7KPjzC8+SpOEibj/0hZORiBqN20adQ8+f8Ib38j2U6uyiFhQ==}
+    engines: {node: '>=24.11.0'}
+
+  '@archwayai/host-kit@0.2.1':
+    resolution: {integrity: sha512-qacofFgHN9ktKy/HPFhInyomiIgLLf+1IvP2cx5P7IruOsz8l3cph9f7jtTFkmGt3SK3jyhfG5m8dte/k9EB8A==}
     engines: {node: '>=24.11.0'}
 
   '@archwayai/mdx-blocks@1.0.0':
@@ -2780,6 +2784,10 @@ snapshots:
       - supports-color
 
   '@archwayai/host-kit@0.1.0':
+    dependencies:
+      '@shopify/shopify-api': 15.1.4
+
+  '@archwayai/host-kit@0.2.1':
     dependencies:
       '@shopify/shopify-api': 15.1.4
 

@@ -4,6 +4,7 @@ import {
   CONVERT_ADMIN_THEME_SCRIPT_SHA256,
   parseConsoleReturnUrl,
   parseEmbeddedMode,
+  parseShopifyApiKey,
 } from "./chrome";
 import { EMBED_QUERY_HEADER } from "./embed-header";
 
@@ -39,16 +40,17 @@ function frameAncestors(embedded: boolean, production: boolean) {
 function contentSecurityPolicy(nonce: string, ancestors: readonly string[]) {
   // React and webpack evaluate code in development builds only.
   const devEval = process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : "";
+  const appBridge = parseShopifyApiKey(process.env.CONVERT_SHOPIFY_API_KEY) !== undefined;
   return [
     "default-src 'self'",
     "base-uri 'self'",
     "form-action 'self'",
     "object-src 'none'",
-    `script-src 'self' 'nonce-${nonce}' 'sha256-${CONVERT_ADMIN_THEME_SCRIPT_SHA256}' 'sha256-${CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256}'${devEval}`,
+    `script-src 'self' 'nonce-${nonce}' 'sha256-${CONVERT_ADMIN_THEME_SCRIPT_SHA256}' 'sha256-${CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256}'${devEval}${appBridge ? " https://cdn.shopify.com" : ""}`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: https:",
     "font-src 'self' data:",
-    "connect-src 'self'",
+    `connect-src 'self'${appBridge ? " https://*.shopify.com" : ""}`,
     `frame-ancestors ${ancestors.length ? ancestors.join(" ") : "'none'"}`,
   ].join("; ");
 }
@@ -85,5 +87,6 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|icon\\.svg|favicon\\.ico).*)"],
+  // Next requires a segment after a basePath for the pattern entry, so "/" covers the mount root.
+  matcher: ["/((?!_next/static|_next/image|icon\\.svg|favicon\\.ico).*)", "/"],
 };

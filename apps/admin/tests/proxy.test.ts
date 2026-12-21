@@ -42,6 +42,7 @@ describe("proxy", () => {
     for (const path of ["/", "/promos", "/rulesets", "/api/config"]) expect(path).toMatch(matcher);
     for (const path of ["/_next/static/chunk.js", "/_next/image", "/icon.svg"])
       expect(path).not.toMatch(matcher);
+    expect(config.matcher).toContain("/");
   });
 });
 
@@ -161,5 +162,23 @@ describe("proxy security headers", () => {
     expect(page("https://admin.example.com/").headers.get("strict-transport-security")).toBe(hsts);
     vi.stubEnv("NODE_ENV", "production");
     expect(page().headers.get("strict-transport-security")).toBe(hsts);
+  });
+
+  it("leaves Shopify out of the policy without a valid App Bridge API key", () => {
+    for (const value of [undefined, "", "not-a-key", "0123456789abcdef"]) {
+      vi.stubEnv("CONVERT_SHOPIFY_API_KEY", value);
+      const csp = page().headers.get("content-security-policy")!;
+      expect(csp).not.toContain("shopify");
+      expect(policy(page())["connect-src"]).toEqual(["'self'"]);
+    }
+  });
+
+  it("allows the App Bridge script and Shopify APIs with a valid API key", () => {
+    vi.stubEnv("CONVERT_SHOPIFY_API_KEY", "0123456789abcdef0123456789abcdef");
+    const directives = policy(page());
+    expect(directives["script-src"]!.at(-1)).toBe("https://cdn.shopify.com");
+    expect(directives["script-src"]!.filter((s) => s.includes("shopify"))).toHaveLength(1);
+    expect(directives["connect-src"]).toEqual(["'self'", "https://*.shopify.com"]);
+    expect(directives["default-src"]).toEqual(["'self'"]);
   });
 });
