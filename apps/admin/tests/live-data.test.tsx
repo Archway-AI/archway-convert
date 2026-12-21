@@ -1,12 +1,17 @@
 import { generateKeyPairSync } from "node:crypto";
+import type { ReactNode } from "react";
 import { SignJWT } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { builtinEnvironments } from "vitest/runtime";
 import { renderToStaticMarkup as render } from "react-dom/server";
 
 const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
 const pathnameMock = vi.hoisted(() => vi.fn<() => string>(() => "/"));
 vi.mock("next/headers", () => ({ headers: headerMock }));
-vi.mock("next/navigation", () => ({ usePathname: pathnameMock }));
+vi.mock("next/navigation", () => ({
+  usePathname: pathnameMock,
+  useRouter: () => ({ push() {}, replace() {}, refresh() {} }),
+}));
 
 import { computeProfileDigest } from "@archwayai/convert-config";
 import { resetConsoleOidcKeyCache } from "../src/auth";
@@ -102,6 +107,52 @@ const authed = (extra?: Record<string, string>) => ({
 });
 const request = (query = "", headers: Record<string, string> | null = authed()) =>
   new Request("https://admin.example.org/api" + query, headers ? { headers } : undefined);
+/** The page once the browser has loaded its workspace, including any draft kept in the tab. */
+async function mounted(node: ReactNode): Promise<string> {
+  const browser = await builtinEnvironments["happy-dom"].setup(globalThis, {});
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  try {
+    const [{ act }, { createRoot }] = await Promise.all([
+      import("react"),
+      import("react-dom/client"),
+    ]);
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () =>
+      root.render(
+        <Shell reportingConfigured workspaceConfigured>
+          {node}
+        </Shell>,
+      ),
+    );
+    const html = container.innerHTML;
+    act(() => root.unmount());
+    return html;
+  } finally {
+    await browser.teardown(globalThis);
+  }
+}
+/** A verified configuration in which experiment pair is the sample's checkout test. */
+const [samplePair, ...otherTests] = sample.experiments;
+const pairProfile = {
+  ...sample,
+  experiments: [{ ...samplePair!, key: "pair", name: "Saved test" }, ...otherTests],
+  blocks: sample.blocks.map((block) =>
+    "experimentKey" in block && block.experimentKey === samplePair!.key
+      ? { ...block, experimentKey: "pair" }
+      : block,
+  ),
+};
+const pairExport = {
+  tenantId,
+  version: 5,
+  digest: computeProfileDigest(pairProfile),
+  profile: pairProfile,
+};
+const exportPair = () => Response.json(pairExport);
+const UNVERIFIED = "Load the store configuration to promote a winner.";
+
 beforeEach(() => {
   vi.stubEnv("CONVERT_API_URL", base + "/");
   vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
@@ -266,15 +317,15 @@ it("maps upstream errors to safe fixed codes and rejects malformed or mismatched
   }
 });
 it("shows the selected treatment action only when ready and summarizes NPS", async () => {
-  fetchMock.mockResolvedValueOnce(
-    Response.json({
-      ...report,
-      experiments: [
-        { ...experiment, srmWarning: false, guardrailsPassed: true, guardrailReasons: [] },
-      ],
-    }),
-  );
-  expect(render(await Dashboard())).toContain("Promote winner variant for pair");
+  const promote = "Promote winner variant for pair";
+  const ready = { srmWarning: false, guardrailsPassed: true, guardrailReasons: [] };
+  serveOverview(exportPair, {
+    ...report,
+    experiments: [{ ...experiment, ...ready }],
+  });
+  expect(await mounted(await Dashboard())).toContain(promote);
+  serveOverview(exportPair);
+  expect(await mounted(await Dashboard())).not.toContain(promote);
   fetchMock.mockResolvedValueOnce(
     Response.json({
       ...surveys,
@@ -893,12 +944,15 @@ const query = <T extends object>(searchParams: T) => ({
 });
 const plainText = (html: string) => html.replace(/<[^>]+>/g, "").replace(/\s+/g, " ");
 
-/** Reports for whichever window was asked for, and no configuration export. */
-const mockReports = (body: LiveOverviewResponse | LiveSurveysSummaryResponse) =>
+/** Reports for whichever window was asked for, with no configuration export unless one is given. */
+const mockReports = (
+  body: LiveOverviewResponse | LiveSurveysSummaryResponse,
+  config: () => Response = () => new Response(null, { status: 503 }),
+) =>
   fetchMock.mockImplementation(async (input) => {
     const url = new URL(String(input));
     return url.pathname.endsWith("/export")
-      ? new Response(null, { status: 503 })
+      ? config()
       : Response.json({ ...body, days: Number(url.searchParams.get("days")) });
   });
 const reportUrls = () =>
@@ -957,20 +1011,20 @@ describe("date windows", () => {
       guardrailReasons: [],
       statusLabel: "Significant",
     };
-    mockReports({
-      ...report,
-      surveyImpressions: 0,
-      surveyResponseRate: null,
-      experiments: [ready],
-    });
-    const decision = render(await Dashboard());
+    mockReports(
+      { ...report, surveyImpressions: 0, surveyResponseRate: null, experiments: [ready] },
+      exportPair,
+    );
+    // Drafts are only known in the browser, so the server never offers a promotion.
+    expect(render(await Dashboard())).not.toContain("Promote winner");
+    const decision = await mounted(await Dashboard());
     expect(decision).toMatch(/>Ready to promote</);
     expect(decision).toContain("Promote winner variant for pair");
     expect(decision).not.toContain("30-day window");
     expect(decision).toContain('href="/surveys">View surveys');
 
     for (const days of ["7", "45", "90"]) {
-      const html = render(await Dashboard(query({ days })));
+      const html = await mounted(await Dashboard(query({ days })));
       expect(html).not.toMatch(/Ready to promote|Promote winner|All checks passed|Waiting on/);
       expect(html).toContain("Promotion checks use the 30-day window.");
       expect(html).toContain('<a href="/">Switch to 30 days</a>');
@@ -979,7 +1033,7 @@ describe("date windows", () => {
       expect(html).toContain(`href="/surveys?days=${days}">View surveys`);
     }
 
-    mockReports({ ...report, experiments: [{ ...ready, status: "concluded" }] });
+    mockReports({ ...report, experiments: [{ ...ready, status: "concluded" }] }, exportPair);
     const concluded = render(await Dashboard(query({ days: "7" })));
     expect(concluded).toContain("<div>Concluded</div>");
     expect(concluded).not.toContain("30-day window");
@@ -1115,22 +1169,9 @@ const serveOverview = (config: () => Response, body: unknown = report) =>
 const unavailable = () => new Response(null, { status: 503 });
 
 describe("overview page sources", () => {
-  const [pair, ...rest] = sample.experiments;
-  const liveProfile = {
-    ...sample,
-    experiments: [{ ...pair!, key: "pair", name: "Saved test" }, ...rest],
-    blocks: sample.blocks.map((block) =>
-      "experimentKey" in block && block.experimentKey === pair!.key
-        ? { ...block, experimentKey: "pair" }
-        : block,
-    ),
-  };
-  const exported = {
-    tenantId,
-    version: 5,
-    digest: computeProfileDigest(liveProfile),
-    profile: liveProfile,
-  };
+  const rest = otherTests;
+  const liveProfile = pairProfile;
+  const exported = pairExport;
   const passing = {
     ...experiment,
     srmWarning: false,
@@ -1140,7 +1181,7 @@ describe("overview page sources", () => {
   };
   it("combines the editable configuration with live results", async () => {
     serveOverview(() => Response.json(exported), { ...report, experiments: [passing] });
-    const html = render(await Dashboard());
+    const html = await mounted(await Dashboard());
     for (const text of ["Saved test", "Version 5", 'aria-label="Date range"', "10.0%"])
       expect(html).toContain(text);
     expect(html).toContain('href="/?edit=pair"');
@@ -1171,10 +1212,22 @@ describe("overview page sources", () => {
       () => Response.json({ ...exported, profile, digest: computeProfileDigest(profile) }),
       { ...report, experiments: [passing] },
     );
-    const html = render(await Dashboard());
+    const html = await mounted(await Dashboard());
     expect(html).toContain("<div>Concluded</div>");
     expect(html).toContain('aria-label="Duplicate pair"');
     expect(html).not.toMatch(/aria-label="(Edit|Pause|Resume) pair"|Promote winner/);
+  });
+
+  it("offers only Duplicate when just the report says an experiment has concluded", async () => {
+    serveOverview(() => Response.json(exported), {
+      ...report,
+      experiments: [{ ...passing, status: "concluded" }],
+    });
+    const html = await mounted(await Dashboard());
+    expect(html).toContain("<div>Concluded</div>");
+    expect(html).toContain('aria-label="Duplicate pair"');
+    expect(html).not.toMatch(/aria-label="(Edit|Pause|Resume) pair"|Promote winner/);
+    expect(html).toContain('aria-label="Pause cart-pair"');
   });
 
   it("stays read-only when the configuration is missing or belongs to another store", async () => {
@@ -1182,9 +1235,12 @@ describe("overview page sources", () => {
       unavailable,
       () => Response.json({ ...exported, tenantId: "11111111-1111-4111-8111-abcdef123456" }),
     ]) {
-      serveOverview(config);
-      const html = render(await Dashboard());
+      serveOverview(config, { ...report, experiments: [passing] });
+      const html = await mounted(await Dashboard());
       expect(html).toContain("Checkout test");
+      expect(html).toContain("Ready to promote");
+      expect(html).toContain(UNVERIFIED);
+      expect(html).not.toContain("Promote winner");
       expect(html).toContain("Editing is unavailable");
       expect(html.match(/data-kpi=""/g)).toHaveLength(5);
       expect(html).not.toMatch(/\?edit=|\?new=|Sample data|Duplicate/);

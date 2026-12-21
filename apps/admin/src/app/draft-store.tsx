@@ -19,9 +19,10 @@ import {
 } from "react";
 import { bundleCurrencyMissing, hasBlockList } from "./config/block-builder";
 import {
+  checkoutBindingProblem,
   CONCLUDED_MESSAGE,
   hasExperimentList,
-  hasRequiredBlock,
+  leftBehindProblem,
 } from "./config/experiment-builder";
 import { hasLandingPageList } from "./config/landing-page-builder";
 import {
@@ -29,6 +30,7 @@ import {
   findEntry,
   hasPromoList,
   isObject,
+  KEY_RE,
   objects,
   str,
   type Json,
@@ -145,6 +147,13 @@ const DOMAINS = [
   "experiments",
 ] as const satisfies readonly DraftDomain[];
 
+/** A block that saving an experiment bound to it, and what taking that back restores. */
+export interface AutoBinding {
+  readonly blockKey: string;
+  /** The experiment the block belonged to right before, or null when it had none. */
+  readonly previousExperimentKey: string | null;
+}
+
 export interface StagedEdit {
   readonly mode: "create" | "edit";
   readonly key: string;
@@ -154,6 +163,8 @@ export interface StagedEdit {
   readonly baseEntry: Json | null;
   readonly changedFields: Json;
   readonly removedFields: readonly string[];
+  /** Only on experiments. Blocks bound by hand are never listed here, so they are never released. */
+  readonly autoBound?: AutoBinding;
 }
 export type StagedPromoEdit = StagedEdit;
 
@@ -330,6 +341,9 @@ function withDomainEdits(
   return allStagedEdits(next).length ? next : null;
 }
 
+/** What an edit was made against. The profile is only needed to undo what an experiment bound. */
+type EditBase = Pick<Baseline, "version" | "digest"> & Partial<Pick<Baseline, "profile">>;
+
 /**
  * Adds an edit made against `base`, or drops the entry when nothing differs. A draft keeps its
  * oldest base, so publishing always checks each edit against changes made since.
@@ -337,15 +351,26 @@ function withDomainEdits(
 export function stageDomainEdit(
   draft: WorkspaceDraft | null,
   domain: DraftDomain,
-  base: Pick<Baseline, "version" | "digest">,
+  base: EditBase,
   edit: StagedEdit,
 ): WorkspaceDraft | null {
-  const others = stagedDomainEdits(draft, domain).filter(({ key }) => key !== edit.key);
   const from =
     draft && draft.baseVersion <= base.version
       ? { version: draft.baseVersion, digest: draft.baseDigest }
       : base;
-  return withDomainEdits(draft, from, domain, isNoop(edit) ? others : [...others, edit]);
+  const others = (current: WorkspaceDraft | null) =>
+    stagedDomainEdits(current, domain).filter(({ key }) => key !== edit.key);
+  if (isNoop(edit)) {
+    const rest =
+      draft && domain === "experiments" ? withoutExperiment(draft, edit.key, base.profile) : draft;
+    return withDomainEdits(rest, from, domain, others(rest));
+  }
+  // Saving an experiment again does not change which block its first save bound.
+  const autoBound = edit.autoBound ?? stagedDomainEdit(draft, domain, edit.key)?.autoBound;
+  return withDomainEdits(draft, from, domain, [
+    ...others(draft),
+    autoBound ? { ...edit, autoBound } : edit,
+  ]);
 }
 
 export function unstageDomainEdit(
@@ -354,8 +379,9 @@ export function unstageDomainEdit(
   key: string,
 ): WorkspaceDraft | null {
   if (!draft) return null;
+  const rest = domain === "blocks" ? forgetBinding(draft, key) : draft;
   return withDomainEdits(
-    draft,
+    rest,
     { version: draft.baseVersion, digest: draft.baseDigest },
     domain,
     stagedDomainEdits(draft, domain).filter((edit) => edit.key !== key),
@@ -391,31 +417,60 @@ const blocksIn = (experiment: Json | null) =>
   objects(experiment?.["variants"]).map((variant) => variant["blockKey"]);
 const orNull = (draft: WorkspaceDraft) => (allStagedEdits(draft).length ? draft : null);
 
-/**
- * The draft without one experiment. Nothing drafted may keep pointing to one that was never
- * published, so a block bound to it goes back to the experiment it had before. So does a block
- * that only the draft had bound to a published one.
- */
-function withoutExperiment(draft: WorkspaceDraft, key: string): WorkspaceDraft {
-  const removed = stagedDomainEdit(draft, "experiments", key);
-  let next = replaceEdit(draft, "experiments", key, null);
-  if (!removed) return next;
-  const published = blocksIn(removed.baseEntry);
-  const added = blocksIn(removed.entry).filter((block) => !published.includes(block));
-  for (const domain of EXPERIMENT_USERS)
-    for (const edit of stagedDomainEdits(next, domain))
-      if (
-        edit.changedFields[OWNER] === key &&
-        (removed.mode === "create" || (domain === "blocks" && added.includes(edit.key)))
-      )
-        next = replaceEdit(next, domain, edit.key, withoutField(domain, edit, OWNER));
-  return next;
-}
-/** Takes an experiment out of the draft, with every drafted link to one that is not published. */
-export const unstageExperimentEdit = (draft: WorkspaceDraft | null, key: string) =>
-  draft && orNull(withoutExperiment(draft, key));
+const withoutAutoBound = ({ autoBound: _released, ...edit }: StagedEdit): StagedEdit => edit;
 
-/** Binds a block to an experiment, on top of whatever else is drafted for that block. */
+/**
+ * Forgets what a block had before an experiment bound it. Whoever drops the block's draft has
+ * settled that, so removing the experiment later must not bring it back.
+ */
+const forgetBinding = (draft: WorkspaceDraft, blockKey: string) =>
+  stagedDomainEdits(draft, "experiments")
+    .filter(({ autoBound }) => autoBound?.blockKey === blockKey)
+    .reduce(
+      (next, edit) => replaceEdit(next, "experiments", edit.key, withoutAutoBound(edit)),
+      draft,
+    );
+
+/**
+ * Gives the block that saving an experiment bound back to the experiment it had before. Its other
+ * edits stay. A block that has since been assigned elsewhere, or that was bound by hand, is left
+ * alone. `profile` is the store, for a block with no edit of its own.
+ */
+function releaseAutoBound(
+  draft: WorkspaceDraft,
+  experimentKey: string,
+  profile: Json | undefined,
+): WorkspaceDraft {
+  const experiment = stagedDomainEdit(draft, "experiments", experimentKey);
+  if (!experiment?.autoBound) return draft;
+  const { blockKey, previousExperimentKey } = experiment.autoBound;
+  const next = replaceEdit(draft, "experiments", experimentKey, withoutAutoBound(experiment));
+  const staged = stagedDomainEdit(draft, "blocks", blockKey);
+  // Binding a block again can match the store exactly, which leaves no edit to undo.
+  const published = staged ? staged.baseEntry : ((profile && findBlock(profile, blockKey)) ?? null);
+  const current = staged?.entry ?? published;
+  if (current?.[OWNER] !== experimentKey) return next;
+  const { [OWNER]: _owner, ...rest } = current;
+  const entry = previousExperimentKey === null ? rest : { ...rest, [OWNER]: previousExperimentKey };
+  if (!domainRules.blocks.isValid(entry)) return next;
+  const edit = createDomainEdit("blocks", entry, published);
+  return replaceEdit(next, "blocks", blockKey, isNoop(edit) ? null : edit);
+}
+
+/**
+ * The draft without one experiment and the binding that came with it. Anything else that was
+ * drafted to use the experiment stays, and Review reports it when the experiment does not exist.
+ */
+const withoutExperiment = (draft: WorkspaceDraft, key: string, profile: Json | undefined) =>
+  replaceEdit(releaseAutoBound(draft, key, profile), "experiments", key, null);
+/** Takes an experiment out of the draft. `profile` is the store the draft is made for. */
+export const unstageExperimentEdit = (draft: WorkspaceDraft | null, key: string, profile: Json) =>
+  draft && orNull(withoutExperiment(draft, key, profile));
+
+/**
+ * Binds a block to a drafted experiment, on top of whatever else is drafted for that block, and
+ * records what the block had before.
+ */
 export function stageBlockBinding(
   draft: WorkspaceDraft | null,
   base: Baseline,
@@ -426,28 +481,61 @@ export function stageBlockBinding(
   const published = staged ? staged.baseEntry : (findBlock(base.profile, blockKey) ?? null);
   const current = staged?.entry ?? published;
   if (!current) return draft;
+  const before = findBlock(applyStagedDraft(base.profile, draft), blockKey)?.[OWNER];
+  const experiment = stagedDomainEdit(draft, "experiments", experimentKey);
+  const recorded =
+    draft && experiment && before !== experimentKey
+      ? replaceEdit(draft, "experiments", experimentKey, {
+          ...experiment,
+          autoBound: { blockKey, previousExperimentKey: str(before) || null },
+        })
+      : draft;
   const edit = createDomainEdit("blocks", { ...current, [OWNER]: experimentKey }, published);
-  return stageDomainEdit(draft, "blocks", base, edit);
+  return stageDomainEdit(recorded, "blocks", base, edit);
 }
 
-/** Undoes a drafted binding once the experiment uses another block. A published one stays. */
+/** Undoes the binding an experiment's last save made, unless it still uses that block. */
 export function releaseBlockBinding(
   draft: WorkspaceDraft | null,
-  blockKey: string,
+  profile: Json,
   experimentKey: string,
+  usedBlockKey: string,
 ): WorkspaceDraft | null {
-  const edit = stagedDomainEdit(draft, "blocks", blockKey);
-  if (!draft || edit?.changedFields[OWNER] !== experimentKey) return draft;
-  return orNull(replaceEdit(draft, "blocks", blockKey, withoutField("blocks", edit, OWNER)));
+  const bound = stagedDomainEdit(draft, "experiments", experimentKey)?.autoBound;
+  return draft && bound && bound.blockKey !== usedBlockKey
+    ? releaseAutoBound(draft, experimentKey, profile)
+    : draft;
 }
 
-/** Whether the draft changes an experiment, or which blocks belong to it. */
-export const hasExperimentChanges = (draft: WorkspaceDraft | null, key: string) =>
-  stagedDomainEdit(draft, "experiments", key) !== undefined ||
-  stagedDomainEdits(draft, "blocks").some(
-    ({ entry, baseEntry }) =>
-      entry[OWNER] !== baseEntry?.[OWNER] && [entry[OWNER], baseEntry?.[OWNER]].includes(key),
+/** The drafted blocks that an experiment uses, or used before the draft. */
+function blockEditsOf(
+  draft: WorkspaceDraft | null,
+  profile: Json,
+  experimentKey: string,
+): readonly StagedEdit[] {
+  const experiment = stagedDomainEdit(draft, "experiments", experimentKey);
+  const named = new Set(
+    [
+      findExperiment(profile, experimentKey) ?? null,
+      experiment?.baseEntry ?? null,
+      experiment?.entry ?? null,
+    ].flatMap(blocksIn),
   );
+  return stagedDomainEdits(draft, "blocks").filter(
+    ({ key, entry, baseEntry }) =>
+      named.has(key) ||
+      [entry, baseEntry, findBlock(profile, key)].some((block) => block?.[OWNER] === experimentKey),
+  );
+}
+
+/** Whether the draft changes an experiment, or any block that belongs to it. */
+export const hasExperimentChanges = (
+  draft: WorkspaceDraft | null,
+  { profile }: Pick<Baseline, "profile">,
+  key: string,
+) =>
+  stagedDomainEdit(draft, "experiments", key) !== undefined ||
+  blockEditsOf(draft, profile, key).length > 0;
 
 export const stageEdit = (
   draft: WorkspaceDraft | null,
@@ -778,8 +866,7 @@ function settleSlugs(
 }
 
 /** What stops a drafted experiment from working with the rest of `candidate`, if anything. */
-function experimentProblem(edit: StagedEdit, candidate: Json, profile: Json): string | undefined {
-  const { key, changedFields } = edit;
+function experimentProblem({ key, changedFields }: StagedEdit, candidate: Json) {
   const entry = findExperiment(candidate, key);
   if (!entry) return undefined;
   const touches = (...fields: string[]) =>
@@ -797,16 +884,48 @@ function experimentProblem(edit: StagedEdit, candidate: Json, profile: Json): st
       : landingPagesOf(candidate).find((item) => item[OWNER] === key);
   if (page && touches("surface"))
     return `Landing page ${str(page["key"])} uses this experiment, so its location has to stay Landing page.`;
-  const live = findExperiment(profile, key);
-  if (
-    touches("status", "surface", "slot", "variants") &&
-    entry["status"] === "running" &&
-    !hasRequiredBlock(candidate, entry) &&
-    // One that already ran without a block in the store is not something the draft broke.
-    (live?.["status"] !== "running" || hasRequiredBlock(profile, live))
-  )
-    return "This running experiment no longer has an enabled checkout upsell block at its slot.";
-  return undefined;
+  return touches("surface", "slot") ? leftBehindProblem(candidate, entry) : undefined;
+}
+
+/** The block settings that decide whether an experiment can show the block. */
+const BINDING_FIELDS = [OWNER, "enabled", "slot", "surface"] as const;
+
+interface BrokenReference {
+  readonly domain: DraftDomain;
+  readonly edit: StagedEdit;
+  readonly field: string;
+  readonly blocked: string;
+}
+
+/**
+ * Running checkout experiments that the draft touches and that could not show their treatments. The
+ * block edit that breaks one is reported when taking it back is enough. Otherwise it is the drafted
+ * experiment, or every drafted block it uses.
+ */
+function brokenBindings(profile: Json, draft: WorkspaceDraft, candidate: Json): BrokenReference[] {
+  return experimentsOf(candidate).flatMap((experiment): BrokenReference[] => {
+    const key = str(experiment["key"]);
+    const blocked = checkoutBindingProblem(candidate, experiment);
+    if (blocked === undefined) return [];
+    const edits = blockEditsOf(draft, profile, key);
+    const isFixedWithout = (edit: StagedEdit, field: string) => {
+      const left = field === WHOLE_ENTRY ? null : withoutField("blocks", edit, field);
+      const next = replaceEdit(draft, "blocks", edit.key, left);
+      return checkoutBindingProblem(applyStagedDraft(profile, next), experiment) === undefined;
+    };
+    const causes = edits.flatMap((edit): BrokenReference[] => {
+      const touched = BINDING_FIELDS.filter(
+        (field) => edit.baseEntry && !sameJson(edit.entry[field], edit.baseEntry[field]),
+      );
+      const field = [...touched, WHOLE_ENTRY].find((name) => isFixedWithout(edit, name));
+      return field === undefined ? [] : [{ domain: "blocks", edit, field, blocked }];
+    });
+    if (causes.length) return causes;
+    const staged = stagedDomainEdit(draft, "experiments", key);
+    return staged
+      ? [{ domain: "experiments", edit: staged, field: WHOLE_ENTRY, blocked }]
+      : edits.map((edit) => ({ domain: "blocks", edit, field: WHOLE_ENTRY, blocked }));
+  });
 }
 
 /** Why an entry cannot use the experiment it was drafted with, if it cannot. */
@@ -830,43 +949,90 @@ function settleReferences(
   choices: Readonly<Record<string, ConflictChoice>>,
 ): { readonly conflicts: readonly FieldConflict[]; readonly draft: WorkspaceDraft } {
   const candidate = applyStagedDraft(profile, draft);
-  const conflictOf = (
-    domain: DraftDomain,
-    { key, entry, baseEntry }: StagedEdit,
-    field: string,
-    blocked: string | undefined,
-  ): FieldConflict[] => {
-    if (blocked === undefined) return [];
+  const broken = [
+    ...EXPERIMENT_USERS.flatMap((domain) =>
+      stagedDomainEdits(draft, domain).flatMap((edit): BrokenReference[] => {
+        const blocked = ownerProblem(domain, edit, candidate);
+        return blocked === undefined ? [] : [{ domain, edit, field: OWNER, blocked }];
+      }),
+    ),
+    ...stagedDomainEdits(draft, "experiments").flatMap((edit): BrokenReference[] => {
+      const blocked = experimentProblem(edit, candidate);
+      return blocked === undefined
+        ? []
+        : [{ domain: "experiments", edit, field: WHOLE_ENTRY, blocked }];
+    }),
+    ...brokenBindings(profile, draft, candidate),
+  ];
+  // Two problems can have the same way out, which is offered once with the first reason.
+  const found = new Map<string, FieldConflict>();
+  for (const { domain, edit, field, blocked } of broken) {
+    const { key, entry, baseEntry } = edit;
     const whole = field === WHOLE_ENTRY;
     const before = whole ? baseEntry : baseEntry?.[field];
     const draftValue = whole ? entry : entry[field];
-    return [{ domain, key, field, baseValue: before, liveValue: before, draftValue, blocked }];
-  };
-  const conflicts = [
-    ...EXPERIMENT_USERS.flatMap((domain) =>
-      stagedDomainEdits(draft, domain).flatMap((edit) =>
-        conflictOf(domain, edit, OWNER, ownerProblem(domain, edit, candidate)),
-      ),
-    ),
-    ...stagedDomainEdits(draft, "experiments").flatMap((edit) =>
-      conflictOf("experiments", edit, WHOLE_ENTRY, experimentProblem(edit, candidate, profile)),
-    ),
-  ];
+    const conflict = { domain, key, field, baseValue: before, liveValue: before, draftValue };
+    const id = conflictId(conflict);
+    if (!found.has(id)) found.set(id, { ...conflict, blocked });
+  }
+  const conflicts = [...found.values()];
   const dropped = conflicts.find((conflict) => choices[conflictId(conflict)] === "live");
   if (!dropped) return { conflicts, draft };
   const { domain, key, field } = dropped;
   const edit = stagedDomainEdit(draft, domain, key)!;
-  const next =
-    domain === "experiments" && field === WHOLE_ENTRY
-      ? withoutExperiment(draft, key)
-      : replaceEdit(
-          draft,
-          domain,
-          key,
-          field === WHOLE_ENTRY ? null : withoutField(domain, edit, field),
-        );
+  const left = field === WHOLE_ENTRY ? null : withoutField(domain, edit, field);
   // Dropping one entry can fix or break another, so every reference is checked again.
-  return settleReferences(profile, next, choices);
+  const from = domain === "blocks" && !left ? forgetBinding(draft, key) : draft;
+  return settleReferences(profile, replaceEdit(from, domain, key, left), choices);
+}
+
+/**
+ * Rebases the drafted experiments first, because giving one up also gives up the block it bound.
+ * `draft` comes back with those blocks released, before their own changes are compared.
+ */
+function rebaseExperiments(
+  loaded: WorkspaceDraft,
+  profile: Json,
+  choices: Readonly<Record<string, ConflictChoice>>,
+): {
+  readonly conflicts: readonly FieldConflict[];
+  readonly experiments: StagedEdits;
+  readonly draft: WorkspaceDraft;
+} {
+  const domain = "experiments";
+  const takesLive = (key: string, field: string) =>
+    own(choices, conflictId({ domain, key, field })) === "live";
+  let draft = loaded;
+  const conflicts: FieldConflict[] = [];
+  const kept: StagedEdit[] = [];
+  for (const staged of stagedDomainEdits(loaded, domain)) {
+    const { key, autoBound } = staged;
+    if (takesLive(key, WHOLE_ENTRY)) {
+      draft = withoutExperiment(draft, key, profile);
+      continue;
+    }
+    const fresh = findExperiment(profile, key);
+    const { edit, conflicts: open } = rebaseEdit(domain, staged, fresh, choices);
+    conflicts.push(...open);
+    if (!autoBound) {
+      if (edit) kept.push(edit);
+      continue;
+    }
+    const { blockKey } = autoBound;
+    const dismissed =
+      !edit &&
+      [...Object.keys(staged.changedFields), ...staged.removedFields].some((field) =>
+        takesLive(key, field),
+      );
+    const uses = blocksIn(edit?.entry ?? fresh ?? null).includes(blockKey);
+    if (dismissed || !uses) draft = releaseAutoBound(draft, key, profile);
+    // A binding that the store has made as well is no longer the draft's to take back.
+    const published =
+      stagedDomainEdit(draft, "blocks", blockKey)?.changedFields[OWNER] === key &&
+      findBlock(profile, blockKey)?.[OWNER] === key;
+    if (edit) kept.push(uses && !published ? { ...edit, autoBound } : withoutAutoBound(edit));
+  }
+  return { conflicts, experiments: byKey(kept), draft };
 }
 
 /**
@@ -879,10 +1045,11 @@ export function reconcileDraftWithBaseline(
   choices: Readonly<Record<string, ConflictChoice>> = {},
 ): Reconciliation {
   const { version, digest, profile } = freshBaseline;
+  const tests = rebaseExperiments(draft, profile, choices);
   const conflicts: FieldConflict[] = [];
   const rebase = (domain: DraftDomain) =>
     byKey(
-      stagedDomainEdits(draft, domain).flatMap((staged) => {
+      stagedDomainEdits(tests.draft, domain).flatMap((staged) => {
         const result = rebaseEdit(
           domain,
           staged,
@@ -901,8 +1068,9 @@ export function reconcileDraftWithBaseline(
     blocks: rebase("blocks"),
     landingPages: rebase("landingPages"),
     rulesets: rebase("rulesets"),
-    experiments: rebase("experiments"),
+    experiments: tests.experiments,
   };
+  conflicts.push(...tests.conflicts);
   const settled = settleSlugs(profile, rebased, choices);
   // A page that is in question as a whole is settled first. A collision replaces a plain path choice.
   const whole = conflicts.filter(({ field }) => field === WHOLE_ENTRY).map(conflictPage);
@@ -951,6 +1119,15 @@ const isStoredEntry = (domain: DraftDomain, value: unknown, key: string): value 
   domainRules[domain].isStoredEntry(value) &&
   domainRules[domain].isValid(value);
 
+/** The stored binding of an experiment, or null when it is not one. */
+function parseAutoBound(value: unknown): AutoBinding | null {
+  if (!isObject(value) || Object.keys(value).length !== 2) return null;
+  const { blockKey, previousExperimentKey: previous } = value;
+  if (typeof blockKey !== "string" || !KEY_RE.test(blockKey)) return null;
+  if (previous !== null && (typeof previous !== "string" || !KEY_RE.test(previous))) return null;
+  return { blockKey, previousExperimentKey: previous };
+}
+
 /** The stored edits of one domain, or null when any of them is not valid. */
 function parseEdits(domain: DraftDomain, value: unknown): StagedEdits | null {
   if (!isObject(value)) return null;
@@ -966,7 +1143,14 @@ function parseEdits(domain: DraftDomain, value: unknown): StagedEdits | null {
     )
       return null;
     // Derived again rather than trusted, so the patch always matches the two entries.
-    edits.push(createDomainEdit(domain, edit["entry"], base as Json | null));
+    const parsed = createDomainEdit(domain, edit["entry"], base as Json | null);
+    if (edit["autoBound"] === undefined) {
+      edits.push(parsed);
+      continue;
+    }
+    const autoBound = domain === "experiments" ? parseAutoBound(edit["autoBound"]) : null;
+    if (!autoBound) return null;
+    edits.push({ ...parsed, autoBound });
   }
   return byKey(edits);
 }

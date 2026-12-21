@@ -76,8 +76,10 @@ export function OverviewWorkspace({
     );
 
   const candidate = applyStagedDraft(baseline.profile, draft);
+  // The report and the configuration load separately, so either can be the first to know.
   const isConcluded = (key: string) =>
-    findExperiment(baseline.profile, key)?.["status"] === "concluded";
+    findExperiment(baseline.profile, key)?.["status"] === "concluded" ||
+    rows.some((row) => row.key === key && (row.decision ?? row).status === "concluded");
   const setStatus = (key: string, status: ExperimentStatus) =>
     update((current) => {
       const staged = stagedDomainEdit(current, "experiments", key);
@@ -102,7 +104,9 @@ export function OverviewWorkspace({
         ready={ready}
         staged={edit !== undefined}
         onDuplicate={() => setTarget(stageDuplicate(workspace, edit?.entry ?? entry))}
-        onRemoveDraft={() => update((current) => unstageExperimentEdit(current, key))}
+        onRemoveDraft={() =>
+          update((current) => unstageExperimentEdit(current, key, baseline.profile))
+        }
       >
         {toggle && (
           <Button
@@ -161,6 +165,7 @@ export function OverviewWorkspace({
         shopDomain={shopDomain}
         report={report}
         rows={listed}
+        publishedRows={rows}
         activeCount={report?.activeExperimentsCount ?? (live ? running.length : rows.length)}
         headerActions={
           <>
@@ -171,7 +176,13 @@ export function OverviewWorkspace({
           </>
         }
         rowExtras={rowExtras}
-        promotionBlock={(key) => (hasExperimentChanges(draft, key) ? PROMOTION_BLOCK : undefined)}
+        promotionBlock={(key) =>
+          !ready
+            ? "Checking for draft changes..."
+            : hasExperimentChanges(draft, baseline, key)
+              ? PROMOTION_BLOCK
+              : undefined
+        }
       >
         {others.length > 0 && (
           <Card className="panel">

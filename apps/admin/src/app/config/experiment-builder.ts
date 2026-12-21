@@ -96,11 +96,66 @@ export const checkoutBindableBlocks = (
     : [];
 
 /** Whether a checkout experiment has an enabled upsell block at its slot. Others need none. */
-export const hasRequiredBlock = (profile: Json, { key, surface, slot }: Json) =>
+const hasRequiredBlock = (profile: Json, { key, surface, slot }: Json) =>
   surface !== "checkout" ||
   objects(profile["blocks"]).some(
     (block) => isEnabledUpsell(block, surface, slot) && block["experimentKey"] === key,
   );
+
+/**
+ * What keeps a running checkout experiment from showing its treatments, if anything. Checkout looks
+ * up the exact block a variant names, so another block at the same slot does not make up for it.
+ */
+export function checkoutBindingProblem(profile: Json, experiment: Json): string | undefined {
+  const { key, surface, slot, status } = experiment;
+  if (surface !== "checkout" || status !== "running") return undefined;
+  const named = objects(experiment["variants"]).flatMap(({ isHoldout, blockKey }) =>
+    isHoldout !== true && blockKey !== undefined ? [str(blockKey)] : [],
+  );
+  const needs = `Running experiment ${str(key)} needs`;
+  if (!named.length)
+    return hasRequiredBlock(profile, experiment)
+      ? undefined
+      : `${needs} an enabled checkout upsell block at its slot.`;
+  for (const blockKey of named) {
+    const block = findEntry(profile, "blocks", blockKey);
+    const owner = str(block?.["experimentKey"]);
+    const problem = !block
+      ? "it is no longer available"
+      : block["enabled"] === false
+        ? "it is turned off"
+        : !isEnabledUpsell(block, surface, slot)
+          ? "it is not an upsell block at the checkout slot of this experiment"
+          : owner !== key
+            ? owner
+              ? `it belongs to experiment ${owner}`
+              : "it is not assigned to this experiment"
+            : undefined;
+    if (problem) return `${needs} block ${blockKey}, but ${problem}.`;
+  }
+  return undefined;
+}
+
+/**
+ * Why an experiment cannot be at its location yet, if blocks elsewhere still belong to it. The old
+ * location would keep assigning shoppers. A control holdout always belongs to an experiment, so it
+ * has to be moved, removed or given to another one.
+ */
+export function leftBehindProblem(profile: Json, { key, surface, slot }: Json): string | undefined {
+  const left = objects(profile["blocks"]).filter(
+    (block) =>
+      block["experimentKey"] === key && (block["surface"] !== surface || block["slot"] !== slot),
+  );
+  const [first] = left;
+  if (!first) return undefined;
+  const there = left.filter(
+    (block) => block["surface"] === first["surface"] && block["slot"] === first["slot"],
+  );
+  const keys = there.map((block) => str(block["key"])).join(", ");
+  const place = str(first["surface"]);
+  const location = surfaces.find(([value]) => value === place)?.[1] ?? place;
+  return `Block ${keys} still belongs to this experiment at ${location} (${str(first["slot"])}). Detach or remove that block before moving this experiment.`;
+}
 
 /** The arms of a holdout and treatment test, or null for a custom layout the form cannot express. */
 export function standardArms(entry: Json | undefined): { holdout: Json; treatment: Json } | null {
@@ -258,6 +313,15 @@ export function buildExperimentEntry(
       `Landing page ${str(page["key"])} uses this experiment. Keep Location as Landing page, or detach it from the landing page first.`,
     );
 
+  const movedFrom = (entry: Json | null | undefined) =>
+    entry != null && (entry["surface"] !== surface || entry["slot"] !== slot);
+  const moved = movedFrom(existing);
+  // Compared with the published place too, so a move that is already drafted is checked again.
+  if (moved || movedFrom(base) || !base) {
+    const left = leftBehindProblem(profile, { key: form.key, surface, slot });
+    if (left) return fail(left);
+  }
+
   const arms = standardArms(existing);
   const custom = existing !== undefined && !arms;
   const savedWeight = arms?.treatment["weight"];
@@ -268,8 +332,6 @@ export function buildExperimentEntry(
       : wholeNumber(form.treatmentWeight, "the variant weight", 1, 99);
   if (failed(weight)) return weight;
 
-  const moved =
-    existing !== undefined && (existing["surface"] !== surface || existing["slot"] !== slot);
   const savedBlockKey = str(arms?.treatment["blockKey"]);
   const chosen = custom ? "" : (form.blockKey ?? savedBlockKey).trim();
   const kept = chosen !== "" && chosen === savedBlockKey;
@@ -331,6 +393,11 @@ export function buildExperimentEntry(
   if (failed(guardrails)) return guardrails;
   if (guardrails) entry["guardrails"] = guardrails;
   else delete entry["guardrails"];
+  const unbound = checkoutBindingProblem(
+    blockPatch ? upsert(profile, "blocks", blockPatch.entry) : profile,
+    entry,
+  );
+  if (unbound) return fail(unbound);
 
   const checked = ExperimentSchema.safeParse(entry);
   if (!checked.success)
@@ -399,7 +466,8 @@ export type QuickToggle =
 /** The one-step status change a list can offer. Anything else needs a look at the settings. */
 export function canQuickToggleStatus(profile: Json, experiment: Json): QuickToggle | null {
   if (experiment["status"] === "running") return { action: "pause", targetStatus: "paused" };
-  return experiment["status"] === "paused" && hasRequiredBlock(profile, experiment)
+  return experiment["status"] === "paused" &&
+    !checkoutBindingProblem(profile, { ...experiment, status: "running" })
     ? { action: "resume", targetStatus: "running" }
     : null;
 }

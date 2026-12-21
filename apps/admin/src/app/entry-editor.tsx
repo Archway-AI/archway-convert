@@ -208,7 +208,7 @@ function EditorForm<F extends { readonly key: string }>({
       const next = stageDomainEdit(
         release(current, existing, form, profile),
         domain,
-        { version, digest },
+        { version, digest, profile: baseline.profile },
         edit,
       );
       return blockPatch ? stageBlockBinding(next, baseline, blockPatch.key, form.key) : next;

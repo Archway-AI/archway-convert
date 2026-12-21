@@ -45,6 +45,7 @@ import {
   revertStagedDraft,
   stageBlockBinding,
   stageDomainEdit,
+  unstageDomainEdit,
   unstageExperimentEdit,
   withoutPublished,
   type DraftDomain,
@@ -113,6 +114,14 @@ const custom: Json = {
     { variantKey: "b", weight: 33, blockKey: "cart-offer" },
   ],
 };
+
+/** The sample store once nothing at checkout belongs to checkout-pair any more. */
+const detached = () => {
+  const { experimentKey: _owner, ...free } = findBlock(store, "pair")!;
+  return withEntry(without(store, "blocks", "baseline"), "blocks", free);
+};
+const leftBehind = (keys: string) =>
+  `Block ${keys} still belongs to this experiment at Checkout (after_items). Detach or remove that block before moving this experiment.`;
 
 describe("experiment builder", () => {
   it("creates a valid draft in every location with its usual slot", () => {
@@ -208,9 +217,40 @@ describe("experiment builder", () => {
   });
 
   it("lets go of checkout blocks when the experiment moves", () => {
-    const { entry, blockPatch } = built(saved, { surface: "cart", slot: "before_total" });
+    const { entry, blockPatch } = built(
+      saved,
+      { surface: "cart", slot: "before_total" },
+      detached(),
+    );
     expect(armsOf(entry).every((arm) => !("blockKey" in arm))).toBe(true);
     expect(blockPatch).toBeUndefined();
+  });
+
+  it("stays where it is while a block there still belongs to it", () => {
+    const cart = { surface: "cart", slot: "before_total" } as const;
+    expect(refused(saved, cart)).toBe(leftBehind("pair, baseline"));
+    expect(refused(saved, { slot: "after_shipping", blockKey: "" })).toBe(
+      leftBehind("pair, baseline"),
+    );
+    // Detaching the offer is not enough, because a control holdout always has an experiment.
+    const { experimentKey: _owner, ...free } = findBlock(store, "pair")!;
+    expect(refused(saved, cart, withEntry(store, "blocks", free))).toBe(leftBehind("baseline"));
+    expect(refused(saved, cart, without(store, "blocks", "baseline"))).toBe(leftBehind("pair"));
+    // Moving is fine once the blocks have moved as well.
+    const blocks = objects(store["blocks"]).map((block) =>
+      block["experimentKey"] === "checkout-pair" ? { ...block, slot: "after_shipping" } : block,
+    );
+    const { entry } = built(saved, { slot: "after_shipping" }, { ...store, blocks });
+    expect(armsOf(entry).map(({ blockKey }) => blockKey)).toEqual(["baseline", "pair"]);
+  });
+
+  it("only runs when every treatment can show the block it names", () => {
+    const own = { ...findBlock(store, "spare"), experimentKey: "checkout-pair" };
+    const off = { ...findBlock(store, "pair"), enabled: false };
+    const from = withEntry(withEntry(store, "blocks", own), "blocks", off);
+    // Another enabled block of the same experiment does not replace the one that is named.
+    expect(refused(saved, {}, from)).toContain("needs block pair, but it is turned off");
+    expect(canQuickToggleStatus(from, { ...saved, status: "paused" })).toBeNull();
   });
 
   it("keeps an experiment on landing pages while one uses it", () => {
@@ -330,7 +370,7 @@ describe("experiment drafts", () => {
       "experimentKey",
       "fresh",
     );
-    expect(unstageExperimentEdit(draft, "fresh")).toBeNull();
+    expect(unstageExperimentEdit(draft, "fresh", store)).toBeNull();
 
     // Other changes to the block stay.
     const block = findBlock(store, "spare")!;
@@ -340,7 +380,7 @@ describe("experiment drafts", () => {
       base,
       createDomainEdit("blocks", { ...block, heading: "Mine", experimentKey: "fresh" }, block),
     );
-    const left = unstageExperimentEdit(edited, "fresh")!;
+    const left = unstageExperimentEdit(edited, "fresh", store)!;
     expect(left.experiments).toEqual({});
     expect(left.blocks["spare"]!.entry).toEqual({ ...block, heading: "Mine" });
   });
@@ -348,8 +388,8 @@ describe("experiment drafts", () => {
   it("releases a block that only the draft had bound to a published experiment", () => {
     const { entry } = built(saved, { blockKey: "spare" });
     const draft = stageBlockBinding(stage(entry, saved), base, "spare", "checkout-pair");
-    expect(hasExperimentChanges(draft, "checkout-pair")).toBe(true);
-    expect(unstageExperimentEdit(draft, "checkout-pair")).toBeNull();
+    expect(hasExperimentChanges(draft, base, "checkout-pair")).toBe(true);
+    expect(unstageExperimentEdit(draft, "checkout-pair", store)).toBeNull();
   });
 
   it("merges unrelated live changes and asks about the rest", () => {
@@ -381,8 +421,8 @@ describe("experiment drafts", () => {
     expect(result.conflicts.length).toBeGreaterThan(0);
 
     const studio = findExperiment(store, "studio-edit")!;
-    const detached = without(store, "landingPages", "studio");
-    const { entry } = built(studio, { surface: "cart", slot: "before_total" }, detached);
+    const pageless = without(store, "landingPages", "studio");
+    const { entry } = built(studio, { surface: "cart", slot: "before_total" }, pageless);
     const moved = reconcileDraftWithBaseline(stage(entry, studio), live(store));
     expect(moved).toMatchObject({
       conflicts: [{ key: "studio-edit", blocked: expect.stringContaining("Landing page studio") }],
@@ -438,6 +478,261 @@ describe("experiment drafts", () => {
     const bad = { ...draft.experiments["checkout-pair"], entry: unfinished };
     for (const experiments of [[], "x", { "checkout-pair": bad }])
       expect(parseDraft(JSON.stringify({ ...draft, experiments }))).toBeNull();
+  });
+});
+
+const blockEdit = (key: string, change: Json, draft: WorkspaceDraft | null = null) => {
+  const before = findBlock(store, key) ?? null;
+  const current = draft?.blocks[key]?.entry ?? before;
+  const entry = Object.fromEntries(
+    Object.entries({ ...current, ...change }).filter(([, value]) => value !== undefined),
+  );
+  return stageDomainEdit(draft, "blocks", base, createDomainEdit("blocks", entry, before))!;
+};
+/** checkout-pair switched to the spare block, as saving it in the editor stages it. */
+const switched = (draft: WorkspaceDraft | null = null) =>
+  stageBlockBinding(
+    stage(built(saved, { blockKey: "spare" }).entry, saved, draft),
+    base,
+    "spare",
+    "checkout-pair",
+  )!;
+const conflictsOf = (...args: Parameters<typeof reconcileDraftWithBaseline>) => {
+  const result = reconcileDraftWithBaseline(...args);
+  return result.status === "conflict" ? result.conflicts : [];
+};
+const liveBlock = (key: string, change: Json) =>
+  live(withEntry(store, "blocks", { ...findBlock(store, key), ...change }));
+
+describe("checkout treatment bindings in Review", () => {
+  it("catches a switch whose new block was taken back out of the draft", () => {
+    const draft = unstageDomainEdit(switched(), "blocks", "spare")!;
+    const conflicts = conflictsOf(draft, base);
+    expect(conflicts).toMatchObject([
+      {
+        domain: "experiments",
+        key: "checkout-pair",
+        field: "*",
+        blocked:
+          "Running experiment checkout-pair needs block spare, but it is not assigned to this experiment.",
+      },
+    ]);
+    const id = conflictId(conflicts[0]!);
+    // It can only be dropped, never kept.
+    expect(conflictsOf(draft, base, { [id]: "draft" })).toHaveLength(1);
+    const dropped = reconcileDraftWithBaseline(draft, base, { [id]: "live" });
+    expect(dropped).toMatchObject({ status: "reapplicable", draft: { experiments: {} } });
+  });
+
+  it("catches a block that the store turned off while the split was drafted", () => {
+    const draft = stage(built(saved, { treatmentWeight: "70" }).entry, saved);
+    expect(conflictsOf(draft, liveBlock("pair", { enabled: false }))).toMatchObject([
+      {
+        key: "checkout-pair",
+        blocked: expect.stringContaining("block pair, but it is turned off"),
+      },
+    ]);
+  });
+
+  it("points to the block edit that breaks a renamed experiment, and keeps the name", () => {
+    const draft = blockEdit(
+      "pair",
+      { enabled: false, heading: "Mine" },
+      stage({ ...saved, name: "Renamed" }, saved),
+    );
+    const conflicts = conflictsOf(draft, base);
+    expect(conflicts).toMatchObject([
+      { domain: "blocks", key: "pair", field: "enabled", blocked: expect.any(String) },
+    ]);
+    const id = conflictId(conflicts[0]!);
+    expect(conflictsOf(draft, base, { [id]: "draft" })).toHaveLength(1);
+    const result = reconcileDraftWithBaseline(draft, base, { [id]: "live" });
+    expect(result.status).toBe("reapplicable");
+    expect(result.draft.experiments["checkout-pair"]!.changedFields).toEqual({ name: "Renamed" });
+    expect(result.draft.blocks["pair"]!.changedFields).toEqual({ heading: "Mine" });
+  });
+
+  it("catches a block that the store gave to another experiment", () => {
+    const rival = { ...saved, key: "rival", name: "Rival", status: "draft" };
+    const taken = live(
+      withEntry(liveBlock("spare", { experimentKey: "rival" }).profile, "experiments", rival),
+    );
+    const draft = switched();
+    expect(conflictsOf(draft, taken)).toMatchObject([
+      { domain: "blocks", key: "spare", field: "experimentKey" },
+      // The experiment is reported as soon as the block is settled.
+    ]);
+    const choices = { "blocks:spare:experimentKey": "live" as const };
+    const conflicts = conflictsOf(draft, taken, choices);
+    expect(conflicts).toMatchObject([
+      {
+        domain: "experiments",
+        key: "checkout-pair",
+        blocked: expect.stringContaining("it belongs to experiment rival"),
+      },
+    ]);
+    const all = { ...choices, "experiments:checkout-pair:*": "live" as const };
+    expect(reconcileDraftWithBaseline(draft, taken, all)).toMatchObject({
+      status: "reapplicable",
+      draft: { experiments: {}, blocks: {} },
+    });
+  });
+
+  it("flags a block edit that breaks an experiment nobody edited", () => {
+    for (const [change, setting] of [
+      [{ enabled: false }, "enabled"],
+      [{ experimentKey: undefined }, "experimentKey"],
+      [{ slot: "after_shipping" }, "slot"],
+      [{ enabled: false, slot: "after_shipping" }, "*"],
+    ] as const)
+      expect(conflictsOf(blockEdit("pair", change), base), setting).toMatchObject([
+        {
+          domain: "blocks",
+          key: "pair",
+          field: setting,
+          blocked: expect.stringContaining("checkout-pair"),
+        },
+      ]);
+    const bound = blockEdit("spare", { experimentKey: "checkout-pair" });
+    expect(conflictsOf(bound, base)).toEqual([]);
+    expect(conflictsOf(blockEdit("pair", { heading: "Mine" }), base)).toEqual([]);
+  });
+
+  it("needs an enabled block of its own when no variant names one", () => {
+    const unnamed = { ...saved, variants: armsOf(saved).map(({ blockKey: _key, ...arm }) => arm) };
+    const from = { ...base, profile: withEntry(store, "experiments", unnamed) };
+    expect(conflictsOf(stage({ ...unnamed, name: "Mine" }, unnamed), from)).toEqual([]);
+    expect(conflictsOf(blockEdit("pair", { enabled: false }), from)).toMatchObject([
+      { key: "pair", blocked: expect.stringContaining("an enabled checkout upsell block") },
+    ]);
+  });
+
+  it("refuses to move an experiment while blocks stay behind", () => {
+    const { experimentKey: _owner, ...free } = findBlock(store, "pair")!;
+    const moved = {
+      ...saved,
+      surface: "cart",
+      slot: "before_total",
+      variants: armsOf(saved).map(({ blockKey: _key, ...arm }) => arm),
+    };
+    const draft = stage(moved, saved);
+    for (const [from, keys] of [
+      [store, "pair, baseline"],
+      [withEntry(store, "blocks", free), "baseline"],
+    ] as const)
+      expect(conflictsOf(draft, live(from))).toMatchObject([
+        {
+          key: "checkout-pair",
+          field: "*",
+          blocked: expect.stringContaining(`Block ${keys} still`),
+        },
+      ]);
+    const clear = live(withEntry(without(store, "blocks", "baseline"), "blocks", free));
+    expect(conflictsOf(draft, clear)).toEqual([]);
+  });
+});
+
+describe("blocks that saving an experiment binds", () => {
+  it("are released when a concluded experiment is dropped, with their other edits kept", () => {
+    const draft = blockEdit("spare", { heading: "Mine" }, switched());
+    const done = live(withEntry(store, "experiments", concluded));
+    const result = reconcileDraftWithBaseline(draft, done, {
+      "experiments:checkout-pair:*": "live",
+    });
+    expect(result.status).toBe("reapplicable");
+    expect(result.draft.experiments).toEqual({});
+    expect(result.draft.blocks["spare"]!.changedFields).toEqual({ heading: "Mine" });
+  });
+
+  it("are released when only the drafted split is given up", () => {
+    const draft = switched(stage({ ...saved, name: "Mine" }, saved));
+    const entry = { ...draft.experiments["checkout-pair"]!.entry, name: "Mine" };
+    const other = liveWith({ variants: built(saved, { treatmentWeight: "20" }).entry["variants"] });
+    const result = reconcileDraftWithBaseline(stage(entry, saved, draft), other, {
+      "experiments:checkout-pair:variants": "live",
+    });
+    expect(result.status).toBe("reapplicable");
+    expect(result.draft.blocks).toEqual({});
+    expect(result.draft.experiments["checkout-pair"]).toMatchObject({
+      changedFields: { name: "Mine" },
+    });
+    expect(result.draft.experiments["checkout-pair"]).not.toHaveProperty("autoBound");
+  });
+
+  it("get back an unbinding made on Blocks, also when binding again matched the store", () => {
+    for (const heading of ["Mine", pair["heading"]]) {
+      const unbound = blockEdit("pair", { heading, experimentKey: undefined });
+      // Saving the split binds pair to its own experiment again.
+      const { entry, blockPatch } = built(
+        saved,
+        { treatmentWeight: "70" },
+        applyStagedDraft(store, unbound),
+      );
+      expect(blockPatch).toMatchObject({ key: "pair" });
+      const draft = stageBlockBinding(stage(entry, saved, unbound), base, "pair", "checkout-pair")!;
+      expect(draft.experiments["checkout-pair"]!.autoBound).toEqual({
+        blockKey: "pair",
+        previousExperimentKey: null,
+      });
+      expect(conflictsOf(draft, base)).toEqual([]);
+      expect(unstageExperimentEdit(draft, "checkout-pair", store)!.blocks).toEqual(unbound.blocks);
+      // Undoing the edit itself has the same effect as removing the draft.
+      const undone = stageDomainEdit(
+        draft,
+        "experiments",
+        base,
+        createDomainEdit("experiments", saved, saved),
+      );
+      expect(undone!.blocks).toEqual(unbound.blocks);
+    }
+  });
+
+  it("are forgotten once the whole block edit is dropped", () => {
+    const unbound = blockEdit("pair", { heading: "Mine", experimentKey: undefined });
+    const weighted = stage(built(saved, { treatmentWeight: "70" }).entry, saved, unbound);
+    const bound = stageBlockBinding(weighted, base, "pair", "checkout-pair")!;
+    const viaBlocks = unstageDomainEdit(bound, "blocks", "pair")!;
+    const broken = blockEdit("pair", { enabled: false, slot: "after_shipping" }, bound);
+    const viaReview = reconcileDraftWithBaseline(broken, base, { "blocks:pair:*": "live" });
+    expect(viaReview.status).toBe("reapplicable");
+    for (const draft of [viaBlocks, viaReview.draft]) {
+      expect(draft.blocks).toEqual({});
+      expect(unstageExperimentEdit(draft, "checkout-pair", store)).toBeNull();
+    }
+  });
+
+  it("are left to the store once it made the same binding", () => {
+    const newer = liveBlock("spare", { experimentKey: "checkout-pair" });
+    const { status, draft } = reconcileDraftWithBaseline(switched(), newer);
+    expect(status).toBe("reapplicable");
+    expect(unstageExperimentEdit(draft, "checkout-pair", newer.profile)).toBeNull();
+  });
+
+  it("survive another save and storage, and reject malformed records", () => {
+    const draft = switched();
+    const again = stage(
+      { ...draft.experiments["checkout-pair"]!.entry, status: "paused" },
+      saved,
+      draft,
+    );
+    const autoBound = { blockKey: "spare", previousExperimentKey: null };
+    expect(again.experiments["checkout-pair"]!.autoBound).toEqual(autoBound);
+    expect(parseDraft(JSON.stringify(again))).toEqual(again);
+    const edit = again.experiments["checkout-pair"]!;
+    for (const bad of [
+      null,
+      "spare",
+      {},
+      { blockKey: "spare" },
+      { ...autoBound, blockKey: "Not a key" },
+      { ...autoBound, previousExperimentKey: 7 },
+      { ...autoBound, extra: true },
+    ]) {
+      const experiments = { "checkout-pair": { ...edit, autoBound: bad } };
+      expect(parseDraft(JSON.stringify({ ...again, experiments })), JSON.stringify(bad)).toBeNull();
+    }
+    const blocks = { spare: { ...again.blocks["spare"], autoBound } };
+    expect(parseDraft(JSON.stringify({ ...again, blocks }))).toBeNull();
   });
 });
 
@@ -614,6 +909,61 @@ describe("experiments on Overview", () => {
     expect(shown("tbody")).toContain(BLOCKED);
   });
 
+  it.each([
+    ["turned off", { enabled: false }],
+    ["given a new heading", { heading: "Mine" }],
+  ])("holds back promotion while a bound block is %s on Blocks", async (_name, change) => {
+    keep(blockEdit("pair", change));
+    await mount(page(withReport()));
+    expect(shown("tbody")).toContain(BLOCKED);
+    expect(findButton(PROMOTE)).toBeUndefined();
+  });
+
+  it("still promotes while an unrelated block is drafted", async () => {
+    keep(blockEdit("care", { title: "Mine" }));
+    await mount(page(withReport()));
+    button(PROMOTE);
+  });
+
+  it("keeps the published name on the numbers while a new one is drafted", async () => {
+    keep(stage({ ...saved, name: "Renamed" }, saved));
+    const srmWarning = { ...result, srmWarning: true };
+    await mount(page(withReport({ experiments: [srmWarning] })));
+    const scopes = [...container.querySelectorAll(".kpi-scope")].map((node) => node.textContent);
+    expect(scopes).toEqual(["Checkout pairings · treatment", "Checkout pairings · treatment"]);
+    expect(shown("tbody th")).toContain("Renamed");
+    expect(shown("tbody th")).toContain("Draft changes");
+    expect(shown("main")).toContain("Traffic split looks uneven in Checkout pairings");
+  });
+
+  it("keeps an unbinding made on Blocks when the experiment draft is removed", async () => {
+    keep(blockEdit("pair", { heading: "Mine", experimentKey: undefined }));
+    await mount(page({ initialNew: true }));
+    await enter("Experiment key", "fresh");
+    await enter("Checkout upsell block", "pair");
+    await click("Save draft");
+    expect(stored()!.blocks["pair"]!.entry).toMatchObject({ experimentKey: "fresh" });
+    await mount(page());
+    await click("Remove draft of fresh");
+    const { changedFields, removedFields } = stored()!.blocks["pair"]!;
+    expect(changedFields).toEqual({ heading: "Mine" });
+    expect(removedFields).toEqual(["experimentKey"]);
+  });
+
+  it("keeps a holdout drafted by hand when its experiment is removed, and reports it", async () => {
+    const holdout = { ...findBlock(store, "baseline")!, key: "my-holdout", experimentKey: "fresh" };
+    keep(stageDomainEdit(boundDraft(), "blocks", base, createDomainEdit("blocks", holdout, null))!);
+    fakeApi(base);
+    await mount(page());
+    await click("Remove draft of fresh");
+    expect(Object.keys(stored()!.blocks)).toEqual(["my-holdout"]);
+    await click("Review and publish");
+    expect(shown("dialog")).toContain("Experiment fresh is no longer available.");
+    expect(shown('dialog a[href="/blocks?edit=my-holdout"]')).toBe("Edit my-holdout");
+    expect(findButton("Keep my edit")).toBeUndefined();
+    button("Drop this change");
+  });
+
   it("promotes only from the 30-day window", async () => {
     for (const days of [7, 14, 90]) {
       await mount(page(withReport({ days })));
@@ -742,6 +1092,29 @@ describe("experiment editor", () => {
     expect(armsOf(stored()!.experiments["fresh"]!.entry)[1]).not.toHaveProperty("blockKey");
   });
 
+  it("gives a block back when another one is chosen, and records the new one", async () => {
+    keep(boundDraft());
+    const second = { ...findBlock(store, "spare")!, key: "second" };
+    const from = asProfile(withEntry(store, "blocks", second));
+    await mount(page({ profile: from, initialEditKey: "fresh" }));
+    await enter("Checkout upsell block", "second");
+    await click("Save draft");
+    expect(Object.keys(stored()!.blocks)).toEqual(["second"]);
+    expect(stored()!.experiments["fresh"]!.autoBound).toEqual({
+      blockKey: "second",
+      previousExperimentKey: null,
+    });
+  });
+
+  it("does not save a move while blocks at the old location belong to it", async () => {
+    await mount(page({ initialEditKey: "checkout-pair" }));
+    await enter("Location", "cart");
+    expect(shown('[role="alert"]')).toContain(
+      "Block pair, baseline still belongs to this experiment at Checkout (after_items).",
+    );
+    expect(button("Save draft").disabled).toBe(true);
+  });
+
   it("keeps a slot someone chose when the location changes", async () => {
     await mount(page({ initialNew: true }));
     await enter("Placement slot", "my_slot");
@@ -796,6 +1169,20 @@ const conflictValues = (name: string) =>
   );
 
 describe("review dialog", () => {
+  it("offers only Edit and Drop for a block edit that breaks a running experiment", async () => {
+    keep(blockEdit("pair", { enabled: false }));
+    fakeApi(base);
+    await mount(page());
+    await click("Review and publish");
+    expect(shown("dialog")).toContain(
+      "Running experiment checkout-pair needs block pair, but it is turned off.",
+    );
+    expect(shown('dialog a[href="/blocks?edit=pair"]')).toBe("Edit pair");
+    expect(findButton("Keep my edit")).toBeUndefined();
+    await click("Drop this change");
+    expect(stored()).toBeNull();
+  });
+
   it("shows conflicting settings in plain words", async () => {
     const { entry } = built(saved, {
       name: "Mine",

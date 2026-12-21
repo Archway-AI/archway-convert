@@ -62,12 +62,8 @@ const experimentKind: EntryKind<ExperimentForm> = {
     buildExperimentEntry(profile, existing, settled(profile, form, existing), base),
   buildPreview: (existing, form, base, profile) =>
     buildExperimentPreview(profile, existing, settled(profile, form, existing), base),
-  release: (draft, existing, form, profile) => {
-    const before = str(standardArms(existing)?.treatment["blockKey"]);
-    return before && before !== settled(profile, form, existing).blockKey
-      ? releaseBlockBinding(draft, before, form.key)
-      : draft;
-  },
+  release: (draft, existing, form, profile) =>
+    releaseBlockBinding(draft, profile, form.key, settled(profile, form, existing).blockKey),
   fromEntry: experimentFormFromEntry,
   advanced: experimentAdvancedSettings,
   blank: (entries) => ({

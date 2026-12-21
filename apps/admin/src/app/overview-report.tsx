@@ -159,12 +159,15 @@ function Decision({
   );
 }
 
+const UNVERIFIED = "Load the store configuration to promote a winner.";
+
 /** The Overview numbers. Editing is layered on top, so this also works without a configuration. */
 export function OverviewReport({
   sample = false,
   shopDomain,
   report,
   rows,
+  publishedRows = rows,
   activeCount,
   headerActions,
   rowExtras,
@@ -177,16 +180,23 @@ export function OverviewReport({
   /** The live report. Absent on sample pages and when no reporting is connected. */
   report?: LiveOverviewResponse | undefined;
   rows: readonly OverviewRow[];
+  /** The rows as reported. The numbers describe these, so they never take a drafted name. */
+  publishedRows?: readonly OverviewRow[];
   activeCount: number;
   headerActions?: ReactNode;
   /** Shown once per experiment, below its name. */
   rowExtras?: (row: OverviewRow) => ReactNode;
-  /** Why the winner of an experiment cannot be promoted right now. */
+  /**
+   * Why the winner of an experiment cannot be promoted right now. Without this nothing can be
+   * promoted, because only a loaded workspace knows about draft changes.
+   */
   promotionBlock?: (key: string) => string | undefined;
   notice?: ReactNode;
   children?: ReactNode;
 }) {
-  const running = rows.filter((row) => row.surface === "checkout" && row.status === "running");
+  const running = publishedRows.filter(
+    (row) => row.surface === "checkout" && row.status === "running",
+  );
   const checkout = running.find((row) => row.aovLiftCents !== null) ?? running[0];
   const currency = report?.currencyCode ?? "USD";
   const money = (minor: number, signed = false) => formatMinorUnitsMoney(minor, currency, signed);
@@ -334,7 +344,7 @@ export function OverviewReport({
                           decision={decision}
                           status={row.status}
                           windowDays={report.days}
-                          blocked={promotionBlock?.(row.key)}
+                          blocked={promotionBlock ? promotionBlock(row.key) : UNVERIFIED}
                           expectedTenantId={report.tenantId}
                           expectedVersion={report.configVersion}
                           expectedDigest={report.configDigest}
@@ -349,7 +359,7 @@ export function OverviewReport({
           </tbody>
         </table>
         <SrmCallout
-          names={[...new Set(rows.filter((row) => row.srmWarning).map((row) => row.name))]}
+          names={[...new Set(publishedRows.filter((row) => row.srmWarning).map((row) => row.name))]}
         />
         <details className="technical">
           <summary>How results are calculated</summary>

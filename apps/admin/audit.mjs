@@ -573,6 +573,7 @@ const checkRulesetControls = (page, label) =>
 /** Edit, preview, stage, review, discard and duplicate one entry, ending back on a clean list. */
 async function auditEntryEditor(page, width, prefix, editor) {
   const { key, list, noun, preview, change, reviewed, checkControls, devices = true } = editor;
+  const { checkUrl = () => {} } = editor;
   const noOverflow = async (state) => {
     const overflow = await page.evaluate(horizontalOverflow);
     assert(overflow <= 0, `${noun} editor overflows by ${overflow}px ${state} at ${width}`);
@@ -585,6 +586,7 @@ async function auditEntryEditor(page, width, prefix, editor) {
   await main.getByRole("link", { name: "Edit " + key, exact: true }).click();
   await page.getByRole("heading", { level: 1, name: "Edit " + noun }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("edit"), key);
+  checkUrl("editing " + key);
   const back = main.getByRole("link", { name: list, exact: true });
   assert(await back.isVisible(), "Missing back link");
   assert.equal(await back.locator("svg").count(), 1, "Back link icon");
@@ -648,6 +650,7 @@ async function auditEntryEditor(page, width, prefix, editor) {
   await page.getByRole("button", { name: "Duplicate " + key, exact: true }).click();
   await page.waitForURL((url) => url.searchParams.get("edit") === copy);
   await page.getByRole("heading", { level: 1, name: "Edit " + noun }).waitFor();
+  checkUrl("editing " + copy);
   await back.click();
   await page.waitForURL(start);
   await page.getByRole("button", { name: "Remove draft of " + copy }).waitFor();
@@ -803,7 +806,14 @@ async function checkSplit(page, control, variant) {
   assert(Math.abs(share - control) < 1, `Split bar shows ${share}% for control, not ${control}%`);
 }
 
-async function auditExperimentEditor(page, width, prefix) {
+/** `embedded` is the value the embedded query must have at every editor URL, or null for none. */
+async function auditExperimentEditor(page, width, prefix, embedded) {
+  const checkUrl = (state) =>
+    assert.deepEqual(
+      new URL(page.url()).searchParams.getAll("embedded"),
+      embedded === null ? [] : [embedded],
+      `Embedded query ${state} at ${width}: ${page.url()}`,
+    );
   const main = page.getByRole("main");
   const bar = page.locator(".save-bar");
   const start = page.url();
@@ -834,6 +844,7 @@ async function auditExperimentEditor(page, width, prefix) {
       ["minimum chance to beat control", "not set", "95.5%"],
     ],
     checkControls: checkOverviewControls,
+    checkUrl,
   });
 
   // Pausing from the list only drafts the change.
@@ -851,6 +862,8 @@ async function auditExperimentEditor(page, width, prefix) {
   // A new experiment saves to the draft, reopens with the same settings, and Discard removes it.
   await main.getByRole("link", { name: "+ New experiment" }).click();
   await page.getByRole("heading", { level: 1, name: "New experiment" }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("new"), "1");
+  checkUrl("on a new experiment");
   await page.getByLabel("Experiment key", { exact: true }).fill("audit-test");
   await page.getByLabel("Name", { exact: true }).fill("Audit test");
   await page.getByRole("combobox", { name: "Status", exact: true }).selectOption("running");
@@ -863,6 +876,7 @@ async function auditExperimentEditor(page, width, prefix) {
   await page.screenshot({ path: join(folder, `${prefix}-new-${width}.png`), fullPage: true });
   await page.getByRole("button", { name: "Save draft" }).click();
   await page.waitForURL((url) => url.searchParams.get("edit") === "audit-test");
+  checkUrl("after saving a new experiment");
   const { entry } = (await storedDraft(page)).experiments["audit-test"];
   assert.deepEqual(
     [entry.surface, entry.slot, entry.status, entry.variants.map(({ weight }) => weight)],
@@ -874,6 +888,8 @@ async function auditExperimentEditor(page, width, prefix) {
   await noOverflow("listing a new experiment");
   await main.getByRole("link", { name: "Edit audit-test", exact: true }).click();
   await page.getByRole("heading", { level: 1, name: "Edit experiment" }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("edit"), "audit-test");
+  checkUrl("reopening a new experiment");
   assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "Audit test");
   await checkSplit(page, 80, 20);
   assert.equal(await main.getByRole("alert").count(), 0, "Problem on the reopened experiment");
@@ -1263,7 +1279,7 @@ async function auditDefault() {
         await method.waitFor({ state: "visible" });
         await checkOverflow("opening How results are calculated");
         await checkOverviewControls(page, "at " + width);
-        await auditExperimentEditor(page, width, "experiment-editor");
+        await auditExperimentEditor(page, width, "experiment-editor", null);
       }
       if (route === "/blocks") {
         const link = page.getByRole("link", { name: "Ruleset: Tableware pairings" }).first();
@@ -1520,7 +1536,7 @@ async function auditDefault() {
       }
       if (route === "/") {
         await checkOverviewControls(page, "embedded at " + width);
-        await auditExperimentEditor(page, width, "embedded-experiment-editor");
+        await auditExperimentEditor(page, width, "embedded-experiment-editor", "1");
         await expectEmbedded(page, "after editing an experiment");
 
         // Primary nav keeps the host-provided embedded mode.
@@ -1657,7 +1673,7 @@ async function auditEnvEmbedded() {
       }
       if (route === "/") {
         await checkOverviewControls(page, "env-embedded at " + width);
-        await auditExperimentEditor(page, width, "env-experiment-editor");
+        await auditExperimentEditor(page, width, "env-experiment-editor", null);
         await expectEnvEmbedded(page, "after editing an experiment");
         await page.getByRole("link", { name: /Inspect offers/ }).click();
         await page.waitForURL(origin + "/rulesets");
