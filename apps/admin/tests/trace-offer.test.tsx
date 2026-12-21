@@ -5,16 +5,23 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // The config package loads the database migrator, which cannot start in a browser environment.
 vi.mock("../../../packages/db/dist/migrate.js", () => ({}));
+vi.mock("next/headers", () => ({
+  headers: async () => new Headers({ authorization: "Bearer gateway-token" }),
+}));
 
 import { traceRuleset } from "@archwayai/convert-rules-engine/trace";
 import type { Ruleset } from "@archwayai/convert-rules-engine/types";
 import { POST } from "../src/app/api/debug/trace-offer/route";
+import { OfferTracer } from "../src/app/rulesets/offer-tracer";
+import Rulesets from "../src/app/rulesets/page";
 import Sandbox from "../src/app/rulesets/sandbox";
 import type { OfferTrace, TraceBlock, TraceRequest } from "../src/offer-trace";
 import { sample } from "../src/sample";
 
 const T1 = "2addbd77-1599-4bd3-953b-24a2e136b818";
 const T2 = "7d1a3b1e-4c53-4b0a-9d0e-0b1f7a0c9a11";
+const DIGEST_A = "a".repeat(64);
+const DIGEST_B = "b".repeat(64);
 const VARIANT = "gid://shopify/ProductVariant/123";
 const fetchMock = vi.fn<typeof fetch>();
 const DASHES_OR_ARROWS = /[–—‘’“”→]|->/;
@@ -55,6 +62,7 @@ function apiTrace(over: Record<string, unknown> = {}, ruleset: Ruleset = sample.
     tenantActive: true,
     rulesetId: ruleset.id,
     rulesetSource: "stored",
+    configDigest: DIGEST_A,
     catalogSource: "host",
     catalogSize: 4,
     edgeSource: "live",
@@ -73,6 +81,63 @@ function apiTrace(over: Record<string, unknown> = {}, ruleset: Ruleset = sample.
     ...over,
   };
 }
+
+/** What the Convert API answers for a paused or uninstalled store. */
+const inactive = {
+  tenantId: T1,
+  tenantActive: false,
+  tenantStatus: "paused",
+  wouldServe: false,
+  reasons: ["tenant_not_active"],
+};
+
+/** For a $50.00 cart in the US, the engine skips the second `any` child and the whole last group. */
+const skipping = {
+  match: "all",
+  conditions: [
+    {
+      type: "group",
+      match: "any",
+      conditions: [
+        { type: "cart_subtotal", minCents: 5000 },
+        { type: "customer_subscriber", isSubscriber: true },
+      ],
+    },
+    { type: "cart_subtotal", minCents: 9900 },
+    {
+      type: "group",
+      match: "all",
+      conditions: [
+        { type: "country_code", operator: "in", countries: ["US"] },
+        {
+          type: "group",
+          match: "any",
+          conditions: [{ type: "cart_subtotal", minCents: 1000 }],
+        },
+      ],
+    },
+  ],
+} satisfies Pick<Ruleset["rules"][number], "match" | "conditions">;
+const skippedTraces = [
+  {
+    type: "group",
+    passed: true,
+    conditions: [
+      { type: "cart_subtotal", passed: true },
+      { type: "customer_subscriber", passed: false, shortCircuited: true },
+    ],
+  },
+  { type: "cart_subtotal", passed: false },
+  {
+    type: "group",
+    passed: true,
+    shortCircuited: true,
+    conditions: [
+      { type: "country_code", passed: true },
+      { type: "group", passed: true, conditions: [{ type: "cart_subtotal", passed: true }] },
+    ],
+  },
+];
 
 const send = (body: unknown) =>
   POST(
@@ -200,6 +265,7 @@ describe("POST /api/debug/trace-offer", () => {
     expect(text).not.toMatch(/leaky|internal|tenantId|detail|evaluationTimeMs/);
     expect(JSON.parse(text)).toEqual({
       rulesetId: "pairings",
+      configDigest: DIGEST_A,
       wouldServe: true,
       catalogSource: "host",
       catalogSize: 4,
@@ -277,7 +343,25 @@ describe("POST /api/debug/trace-offer", () => {
     ["another ruleset", apiTrace({ rulesetId: "wrapping" })],
     ["no store", apiTrace({ tenantId: undefined })],
     ["no trace", apiTrace({ trace: undefined })],
-    ["an inactive store", { tenantId: T1, tenantActive: false, wouldServe: false }],
+    ["an inactive store of someone else", { ...inactive, tenantId: T2 }],
+    ["a store of unknown status", apiTrace({ tenantActive: undefined })],
+    ["an inactive store that still serves", apiTrace({ tenantActive: false })],
+    ["a malformed configuration", apiTrace({ configDigest: "abc" })],
+    [
+      "a malformed skipped condition",
+      apiTrace({
+        trace: {
+          rules: [
+            {
+              ruleId: "linen",
+              match: "all",
+              status: "not_matched",
+              conditions: [{ type: "cart_subtotal", passed: false, shortCircuited: "yes" }],
+            },
+          ],
+        },
+      }),
+    ],
     [
       "a malformed reason",
       apiTrace({ bindingDrops: [{ variantId: "a", sourceRuleId: "b", reason: "Raw text!" }] }),
@@ -289,6 +373,22 @@ describe("POST /api/debug/trace-offer", () => {
     const response = await send(request);
     expect(response.status).toBe(502);
     expect(await response.json()).toEqual({ error: "api_unavailable" });
+  });
+
+  it("says when the store is inactive instead of reporting an outage", async () => {
+    fetchMock.mockImplementation(async () => Response.json(inactive));
+    const response = await send(request);
+    expect(response.status).toBe(409);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(await response.json()).toEqual({ error: "tenant_inactive" });
+  });
+
+  it("keeps which conditions the engine skipped, at every depth", async () => {
+    const [rule] = sample.rulesets[0]!.rules;
+    const body = apiTrace({}, { ...sample.rulesets[0]!, rules: [{ ...rule!, ...skipping }] });
+    fetchMock.mockImplementation(async () => Response.json(body));
+    const { trace: clean } = (await (await send(request)).json()) as OfferTrace;
+    expect(clean.rules[0]!.conditions).toEqual(skippedTraces);
   });
 
   it.each([
@@ -319,6 +419,7 @@ describe("POST /api/debug/trace-offer", () => {
 
 const trace = (over: Partial<OfferTrace> = {}): OfferTrace => ({
   rulesetId: "pairings",
+  configDigest: DIGEST_A,
   wouldServe: true,
   catalogSource: "host",
   catalogSize: 4,
@@ -390,9 +491,37 @@ describe("live check on Rulesets", () => {
   const mount = (rulesets: readonly Ruleset[] = sample.rulesets) =>
     act(() =>
       root.render(
-        <Sandbox rulesets={rulesets} blocks={sample.blocks} tenantId={T1} isPreview={false} />,
+        <Sandbox
+          rulesets={rulesets}
+          blocks={sample.blocks}
+          tenantId={T1}
+          configDigest={DIGEST_A}
+          isPreview={false}
+        />,
       ),
     );
+  /** Rerenders the check alone, without the page's per-store remount. */
+  const show = (tenantId: string) =>
+    act(async () =>
+      root.render(
+        <OfferTracer
+          rulesets={sample.rulesets}
+          blocks={sample.blocks}
+          cart={request.context}
+          tenantId={tenantId}
+          configDigest={DIGEST_A}
+        />,
+      ),
+    );
+  /** The whole Rulesets page, loaded for one live store. */
+  const openPage = async (tenantId: string) => {
+    vi.stubEnv("CONVERT_TENANT_ID", tenantId);
+    fetchMock.mockImplementation(async () =>
+      Response.json({ tenantId, version: 1, digest: DIGEST_A, profile: sample }),
+    );
+    const page = await Rulesets();
+    await act(async () => root.render(page));
+  };
   const field = (name: string) =>
     [...container.querySelectorAll("label")]
       .find((label) => label.textContent!.startsWith(name))!
@@ -496,6 +625,48 @@ describe("live check on Rulesets", () => {
     await press();
     expect(region().textContent).toContain("Customer tag");
     expect(region().textContent).not.toContain("Subtotal is at least");
+  });
+
+  it("never puts this page's thresholds beside a verdict on newer rules", async () => {
+    mount();
+    answer({ configDigest: DIGEST_B });
+    await press();
+    const text = region().textContent!;
+    expect(badges()).toContainEqual(["Did not pass", "neutral"]);
+    expect(text).toContain("Cart subtotal");
+    expect(text).not.toContain("$50.00");
+    expect(text).toContain(
+      "Your store rules changed since this page loaded. Refresh to see the updated rule settings.",
+    );
+    expect(text).not.toMatch(DASHES_OR_ARROWS);
+  });
+
+  it("hides thresholds it cannot verify without claiming the rules changed", async () => {
+    mount();
+    const { configDigest: _digest, ...unverified } = trace();
+    fetchMock.mockImplementation(async () => Response.json(unverified));
+    await press();
+    expect(region().textContent).toContain("Cart subtotal");
+    expect(region().textContent).not.toContain("$50.00");
+    expect(region().textContent).not.toContain("Your store rules changed");
+  });
+
+  it("marks skipped conditions, and everything inside a skipped group, as not checked", async () => {
+    const [rule] = sample.rulesets[0]!.rules;
+    mount([{ ...sample.rulesets[0]!, rules: [{ ...rule!, ...skipping }] }]);
+    const [first] = trace().trace.rules;
+    answer({ trace: { rules: [{ ...first!, conditions: skippedTraces }] } });
+    await press();
+    expect(badges().slice(2)).toEqual([
+      ["Passed", "ok"], // any group
+      ["Passed", "ok"],
+      ["Not checked", "neutral"],
+      ["Did not pass", "neutral"],
+      ["Not checked", "neutral"], // all group, skipped whole
+      ["Not checked", "neutral"],
+      ["Not checked", "neutral"],
+      ["Not checked", "neutral"],
+    ]);
   });
 
   it("shows nested groups, rules it did not check and rules that hide offers", async () => {
@@ -639,6 +810,7 @@ describe("live check on Rulesets", () => {
     ["store_selection_required", 403, "Select a store in Archway Console"],
     ["tenant_mismatch", 403, "The active store changed."],
     ["ruleset_not_found", 404, "This ruleset is not live."],
+    ["tenant_inactive", 409, "This store is inactive, so live offers are paused."],
     ["unsafe_trace_output", 422, "may contain private data"],
     ["rate_limited", 429, "You ran too many checks."],
     ["constructor", 502, "Could not reach Convert right now."],
@@ -667,6 +839,46 @@ describe("live check on Rulesets", () => {
     await change("Quantity", "6");
     await act(async () => late.resolve(Response.json(trace())));
     expect(region().textContent).toBe("");
+  });
+
+  it("never shows one store's result under another", async () => {
+    const late = Promise.withResolvers<Response>();
+    fetchMock.mockImplementation(() => late.promise);
+    await show(T1);
+    await press();
+    expect(region().textContent).toContain("Checking your live store");
+    const signal = fetchMock.mock.calls[0]![1]!.signal!;
+    expect(signal.aborted).toBe(false);
+
+    await show(T2);
+    expect(signal.aborted).toBe(true);
+    expect(region().textContent).toBe("");
+    expect(run().disabled).toBe(false);
+    await act(async () => late.resolve(Response.json(trace())));
+    expect(region().textContent).toBe("");
+
+    // A finished result does not come back with its store either.
+    answer();
+    await press();
+    expect(region().textContent).toContain("Offer would show");
+    await show(T1);
+    expect(region().textContent).toBe("");
+    await show(T2);
+    expect(region().textContent).toBe("");
+  });
+
+  it("gives the check the loaded configuration and starts over for another store", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    vi.stubEnv("CONVERT_API_URL", "https://api.example.org/base/");
+    await openPage(T1);
+    await change("Cart item", "stoneware-mug");
+    await change("Quantity", "7");
+    answer();
+    await press();
+    expect(region().textContent).toContain("Subtotal is at least $50.00");
+    await openPage(T2);
+    expect(region().textContent).toBe("");
+    expect(field("Quantity").value).toBe("2");
   });
 
   it("cannot run while the simulated cart is not valid", async () => {

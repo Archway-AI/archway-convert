@@ -38,10 +38,12 @@ export default async function Rulesets() {
       <OffersTabs active="rulesets" />
       <p className="muted">Rules run in priority order. The first eligible offer wins.</p>
       <Sandbox
+        key={workspace.source === "live" ? workspace.tenantId : "preview"}
         rulesets={workspace.profile.rulesets}
         usedBy={placementsByRuleset(workspace.profile.blocks, workspace.profile.landingPages)}
         blocks={workspace.profile.blocks}
         tenantId={workspace.source === "live" ? workspace.tenantId : undefined}
+        configDigest={workspace.source === "live" ? workspace.digest : undefined}
         isPreview={workspace.source === "preview"}
         catalogItems={collectCatalogItems([
           workspace.profile.rulesets,

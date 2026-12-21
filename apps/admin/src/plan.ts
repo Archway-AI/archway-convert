@@ -18,6 +18,7 @@ import {
   isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
   rejectDualCredentials,
+  SLUG,
   trustedEndpoint,
   UUID,
 } from "./http";
@@ -207,6 +208,8 @@ export type WorkspaceProfileResult =
       readonly source: "live";
       readonly profile: ConvertProfile;
       readonly version: number;
+      /** Tells whether a later live answer was about this same configuration. */
+      readonly digest: string;
       /** The verified tenant, so checks run from this page stay pinned to its store. */
       readonly tenantId?: string;
     }
@@ -229,8 +232,8 @@ export async function loadWorkspaceProfile(
   if (!hasLiveConfigSource()) return { source: "preview", profile: sample };
   const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
   if (baseline.source === "live") {
-    const { profile, version, tenantId } = baseline;
-    return { source: "live", profile, version, ...(tenantId ? { tenantId } : {}) };
+    const { profile, version, digest, tenantId } = baseline;
+    return { source: "live", profile, version, digest, ...(tenantId ? { tenantId } : {}) };
   }
   if (baseline.source === "unavailable")
     return { source: "error", status: baseline.status, error: baseline.error };
@@ -281,6 +284,13 @@ const isCount = (value: unknown): value is number =>
   Number.isSafeInteger(value) && (value as number) >= 0;
 const isText = (value: unknown, max: number): value is string =>
   typeof value === "string" && value !== "" && value.length <= max;
+const isSlug = (value: unknown): value is string => typeof value === "string" && SLUG.test(value);
+/** `Date.parse` rolls February 30 into March, so only a time that prints back unchanged is real. */
+const isInstant = (value: unknown): value is string => {
+  if (typeof value !== "string" || !ISO_INSTANT.test(value)) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value;
+};
 
 const failure = (status: number, error: string) => ({ status, body: { error } });
 
@@ -296,8 +306,8 @@ function readAuditSummary(raw: unknown): ConfigAuditSummary | null {
     }
     case "promote_winner": {
       const { experimentKey, winnerVariantKey, force, days } = summary;
-      return isText(experimentKey, 128) &&
-        isText(winnerVariantKey, 128) &&
+      return isSlug(experimentKey) &&
+        isSlug(winnerVariantKey) &&
         typeof force === "boolean" &&
         isCount(days)
         ? { kind: "promote_winner", experimentKey, winnerVariantKey, force, days }
@@ -325,9 +335,7 @@ function readAuditEntry(raw: unknown): ConfigAuditEntry | null {
     // Uninstalling a store replaces the digest with this word.
     (profileDigest === "redacted" || DIGEST.test(profileDigest)) &&
     isText(actor, 512) &&
-    typeof appliedAt === "string" &&
-    ISO_INSTANT.test(appliedAt) &&
-    !Number.isNaN(Date.parse(appliedAt))
+    isInstant(appliedAt)
     ? { auditId, fromVersion, toVersion, profileDigest, actor, appliedAt, summary: clean }
     : null;
 }

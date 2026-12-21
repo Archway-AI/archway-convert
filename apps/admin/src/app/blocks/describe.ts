@@ -35,7 +35,7 @@ export interface Placement {
   readonly href: "/blocks" | "/landing-pages";
 }
 
-/** Ruleset id -> the blocks, then the landing pages, that use it. */
+/** Maps a ruleset ID to its blocks and landing pages. */
 export function placementsByRuleset(
   blocks: readonly Block[],
   landingPages: readonly LandingPage[],

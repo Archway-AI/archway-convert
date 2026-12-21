@@ -152,6 +152,15 @@ describe("GET /api/config/audit", () => {
     ["an unknown kind", () => live([entry({ summary: { kind: "other" } })])],
     ["a malformed digest", () => live([entry({ profileDigest: "abc" })])],
     ["a malformed time", () => live([entry({ appliedAt: "yesterday" })])],
+    ["an impossible date", () => live([entry({ appliedAt: "2026-02-30T00:00:00.000Z" })])],
+    [
+      "a malformed experiment",
+      () => live([entry({ summary: { ...promotion, experimentKey: "Bad Key!" } })]),
+    ],
+    [
+      "a malformed winner",
+      () => live([entry({ summary: { ...promotion, winnerVariantKey: "../x" } })]),
+    ],
     ["no list", () => (audit = () => Response.json({ tenantId: T1 }))],
     ["an outage", () => (audit = () => Response.json({ error: "leaky" }, { status: 500 }))],
     ["a network failure", () => (audit = () => Promise.reject(new Error("leaky")))],

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Badge, Button } from "@archwayai/ui/ui";
 import type { Condition, Ruleset } from "@archwayai/convert-rules-engine/types";
 import { formatVariantId, shortenIds } from "../../ids";
@@ -26,6 +26,7 @@ const errorMessages: Readonly<Record<string, string>> = {
   forbidden: "Your account does not have permission to check this store.",
   invalid_request: "Convert could not check this cart. Review the cart details and try again.",
   ruleset_not_found: "This ruleset is not live. Enable and publish it, then run the check again.",
+  tenant_inactive: "This store is inactive, so live offers are paused.",
   unsafe_trace_output: "Convert hid this result because it may contain private data.",
   rate_limited: "You ran too many checks. Wait a minute and try again.",
   api_unconfigured: "This workspace is not connected to a live store yet.",
@@ -84,16 +85,19 @@ const groupLabels = {
   not: "None of these may pass",
 };
 
-/** The page's copy of a condition, unless the store published a different one since. */
+/** The page's copy of a condition, unless it is not the one that was checked. */
 const sameKind = (condition: Condition | undefined, trace: TraceCondition) =>
   condition?.type === trace.type ? condition : undefined;
 
 function ConditionList({
   traces,
   conditions,
+  skipped = false,
 }: {
   traces: readonly TraceCondition[];
   conditions: readonly Condition[];
+  /** The group around these conditions was never checked, so none of them were. */
+  skipped?: boolean;
 }) {
   const known = conditions.length === traces.length ? conditions : [];
   return (
@@ -104,16 +108,22 @@ function ConditionList({
         const text = group
           ? groupLabels[group.match]
           : sentence(condition ? describeCondition(condition) : trace.type.replaceAll("_", " "));
+        const unchecked = skipped || trace.shortCircuited === true;
+        const verdict = trace.passed ? "Passed" : "Did not pass";
         return (
           <li key={index}>
             <span className="row">
-              <Badge tone={trace.passed ? "ok" : "neutral"}>
-                {trace.passed ? "Passed" : "Did not pass"}
+              <Badge tone={trace.passed && !unchecked ? "ok" : "neutral"}>
+                {unchecked ? "Not checked" : verdict}
               </Badge>
               <span title={text}>{shortenIds(text)}</span>
             </span>
             {trace.conditions && (
-              <ConditionList traces={trace.conditions} conditions={group?.conditions ?? []} />
+              <ConditionList
+                traces={trace.conditions}
+                conditions={group?.conditions ?? []}
+                skipped={unchecked}
+              />
             )}
           </li>
         );
@@ -184,12 +194,25 @@ function blockNotes({ reasons, assignment }: TraceBlock): string[] {
   return notes;
 }
 
-function TraceResult({ trace, ruleset }: { trace: OfferTrace; ruleset: Ruleset | undefined }) {
+function TraceResult({
+  trace,
+  ruleset,
+  configDigest,
+}: {
+  trace: OfferTrace;
+  ruleset: Ruleset | undefined;
+  configDigest: string | undefined;
+}) {
   const { block, offers, bindingDrops, wouldServe } = trace;
   const { rules, fallbackSkipped } = trace.trace;
   // Rules can pick an offer that no shopper sees because its placement is hidden.
   const shows = wouldServe && block?.wouldShow !== false;
-  const conditions = new Map(ruleset?.rules.map((rule) => [rule.id, rule.conditions]));
+  // The page's rule settings may be shown only when they are the ones that were checked.
+  const comparable = trace.configDigest !== undefined && configDigest !== undefined;
+  const sameConfig = comparable && trace.configDigest === configDigest;
+  const conditions = new Map(
+    sameConfig ? ruleset?.rules.map((rule) => [rule.id, rule.conditions]) : [],
+  );
   const positions = new Map(rules.map(({ ruleId }, index) => [ruleId, index + 1]));
   const notes = block ? blockNotes(block) : [];
   const variantIds = new Set(
@@ -245,6 +268,11 @@ function TraceResult({ trace, ruleset }: { trace: OfferTrace; ruleset: Ruleset |
       ))}
       {fallbackSkipped && <Skipped skipped={fallbackSkipped} />}
       <h3>Rule by rule</h3>
+      {comparable && !sameConfig && (
+        <p className="muted">
+          Your store rules changed since this page loaded. Refresh to see the updated rule settings.
+        </p>
+      )}
       {rules.length === 0 && <p className="muted">This ruleset has no rules.</p>}
       <ol className="trace-conditions">
         {rules.map((rule, index) => (
@@ -288,28 +316,33 @@ function TraceResult({ trace, ruleset }: { trace: OfferTrace; ruleset: Ruleset |
   );
 }
 
-/** A check belongs to the exact request that ran it, so changing any input clears its result. */
-type Check = { readonly request: string } & (
-  | { readonly status: "pending" }
+type Outcome =
   | { readonly status: "failed"; readonly message: string }
-  | { readonly status: "done"; readonly trace: OfferTrace }
-);
+  | { readonly status: "done"; readonly trace: OfferTrace };
 
-async function runCheck(request: string, tenantId: string | undefined): Promise<Check> {
+/** A check belongs to the exact store and request that ran it, so changing either hides its result. */
+type Check = { readonly key: string } & ({ readonly status: "pending" } | Outcome);
+
+async function runCheck(
+  request: string,
+  tenantId: string | undefined,
+  signal: AbortSignal,
+): Promise<Outcome> {
   try {
     const response = await fetch(forTenant("/api/debug/trace-offer", tenantId), {
       method: "POST",
       credentials: "same-origin",
       headers: { "content-type": "application/json" },
       body: request,
+      signal,
     });
     const body = (await response.json()) as OfferTrace | { error?: unknown };
-    if (response.ok) return { request, status: "done", trace: body as OfferTrace };
+    if (response.ok) return { status: "done", trace: body as OfferTrace };
     const code = String((body as { error?: unknown }).error);
     const message = Object.hasOwn(errorMessages, code) ? errorMessages[code]! : UNREACHABLE;
-    return { request, status: "failed", message };
+    return { status: "failed", message };
   } catch {
-    return { request, status: "failed", message: UNREACHABLE };
+    return { status: "failed", message: UNREACHABLE };
   }
 }
 
@@ -330,6 +363,7 @@ export function OfferTracer({
   blocks,
   cart,
   tenantId,
+  configDigest,
 }: {
   rulesets: readonly Ruleset[];
   blocks: readonly Block[];
@@ -337,11 +371,22 @@ export function OfferTracer({
   cart: TraceRequest["context"] | null;
   /** Pins the check to the store this page loaded. */
   tenantId?: string | undefined;
+  /** The published configuration `rulesets` came from. */
+  configDigest?: string | undefined;
 }) {
   const [rulesetId, setRulesetId] = useState(rulesets[0]?.id ?? "");
   const [chosenBlock, setChosenBlock] = useState("");
   const [shopper, setShopper] = useState("");
   const [check, setCheck] = useState<Check | null>(null);
+  const inFlight = useRef<AbortController | null>(null);
+  // Leaving a store stops its check and forgets its result.
+  useEffect(
+    () => () => {
+      inFlight.current?.abort();
+      setCheck(null);
+    },
+    [tenantId],
+  );
   const placements = blocks.filter((block) => blockRulesetKeys(block).includes(rulesetId));
   const blockKey = placements.some(({ key }) => key === chosenBlock) ? chosenBlock : "";
   const subjectToken = shopper.trim();
@@ -353,14 +398,17 @@ export function OfferTracer({
       blockKey: blockKey || undefined,
       subjectToken: subjectToken || undefined,
     } satisfies TraceRequest);
-  const current = check?.request === request ? check : null;
+  const checkKey = JSON.stringify([tenantId, request]);
+  const current = check?.key === checkKey ? check : null;
   const pending = current?.status === "pending";
   async function run() {
     if (!request) return;
-    setCheck({ request, status: "pending" });
-    const settled = await runCheck(request, tenantId);
-    // A check started since then owns the result area.
-    setCheck((latest) => (latest?.request === request ? settled : latest));
+    inFlight.current?.abort();
+    const { signal } = (inFlight.current = new AbortController());
+    setCheck({ key: checkKey, status: "pending" });
+    const outcome = await runCheck(request, tenantId, signal);
+    // Aborted means a newer check, or another store, owns the result area.
+    if (!signal.aborted) setCheck({ key: checkKey, ...outcome });
   }
   return (
     <section className="panel">
@@ -416,6 +464,7 @@ export function OfferTracer({
           <TraceResult
             trace={current.trace}
             ruleset={rulesets.find(({ id }) => id === current.trace.rulesetId)}
+            configDigest={configDigest}
           />
         )}
       </div>

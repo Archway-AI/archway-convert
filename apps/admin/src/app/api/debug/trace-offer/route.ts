@@ -68,9 +68,10 @@ export async function POST(request: Request) {
         rulesetId: trace.rulesetId,
         blockKey: trace["blockKey"],
       });
-    return clean
-      ? Response.json(clean, { headers: ADMIN_RESPONSE_HEADERS })
-      : fail(502, "api_unavailable");
+    if (!clean) return fail(502, "api_unavailable");
+    return clean.kind === "inactive"
+      ? fail(409, "tenant_inactive")
+      : Response.json(clean.data, { headers: ADMIN_RESPONSE_HEADERS });
   } catch {
     return fail(502, "api_unavailable");
   }

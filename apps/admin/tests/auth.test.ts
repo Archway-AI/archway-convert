@@ -175,6 +175,7 @@ const traceBody = {
   },
 };
 const traceResult = {
+  tenantActive: true,
   rulesetId: "pairings",
   wouldServe: false,
   catalogSource: "host",

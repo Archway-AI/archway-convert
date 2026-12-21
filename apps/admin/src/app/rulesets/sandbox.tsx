@@ -115,16 +115,19 @@ export default function Sandbox({
   usedBy = {},
   blocks = [],
   tenantId,
+  configDigest,
   isPreview = true,
 }: {
   rulesets: readonly Ruleset[];
   catalogItems?: readonly CatalogPreviewItem[];
-  /** Ruleset id -> the blocks and landing pages that use it. */
+  /** Maps a ruleset ID to its blocks and landing pages. */
   usedBy?: Readonly<Record<string, readonly Placement[]>>;
   /** The placements a live check can include. */
   blocks?: readonly Block[];
   /** Pins live checks to the store this page loaded. Absent in preview. */
   tenantId?: string | undefined;
+  /** The published configuration these rulesets came from. Absent in preview. */
+  configDigest?: string | undefined;
   isPreview?: boolean;
 }) {
   // Client-side navigation uses pushState, which never updates the CSS :target element.
@@ -250,6 +253,7 @@ export default function Sandbox({
           rulesets={rulesets}
           blocks={blocks}
           tenantId={tenantId}
+          configDigest={configDigest}
           cart={
             valid && item
               ? {

@@ -2,11 +2,15 @@
  * The offer check's wire format: what the browser may send to `/api/debug/trace-offer`, and which
  * fields of the Convert API's trace it gets back. Everything not named here is dropped.
  */
+import { DIGEST, SLUG } from "./http";
+
 type Json = Readonly<Record<string, unknown>>;
 
 export interface TraceCondition {
   readonly type: string;
   readonly passed: boolean;
+  /** The engine skipped this condition, and everything inside it, because its parent was decided. */
+  readonly shortCircuited?: boolean;
   /** The conditions inside a group. */
   readonly conditions?: readonly TraceCondition[];
 }
@@ -50,6 +54,8 @@ export interface TraceBlock {
 
 export interface OfferTrace {
   readonly rulesetId: string;
+  /** The published configuration that was checked. */
+  readonly configDigest?: string;
   readonly wouldServe: boolean;
   readonly catalogSource: "host" | "synthetic";
   readonly catalogSize: number;
@@ -110,7 +116,6 @@ export interface TraceRequest {
 
 type Guard<T> = (value: unknown) => value is T;
 
-const SLUG = /^[a-z0-9][a-z0-9_-]{0,127}$/;
 const CODE = /^[a-z][a-z0-9_]{0,63}$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
@@ -230,11 +235,18 @@ function mapAll<T>(value: unknown, convert: (item: Json) => T | null): T[] | nul
 }
 
 function readCondition(raw: Json, depth = 1): TraceCondition | null {
-  const { type, passed, conditions } = raw;
-  if (!isCode(type) || !isBoolean(passed) || depth > MAX_CONDITION_DEPTH) return null;
-  if (conditions === undefined) return { type, passed };
+  const { type, passed, shortCircuited, conditions } = raw;
+  if (
+    !isCode(type) ||
+    !isBoolean(passed) ||
+    !optional(isBoolean)(shortCircuited) ||
+    depth > MAX_CONDITION_DEPTH
+  )
+    return null;
+  const condition = { type, passed, ...(shortCircuited === undefined ? {} : { shortCircuited }) };
+  if (conditions === undefined) return condition;
   const children = mapAll(conditions, (child) => readCondition(child, depth + 1));
-  return children && { type, passed, conditions: children };
+  return children && { ...condition, conditions: children };
 }
 
 function readSkipped(action: unknown): TraceSkip[] | null {
@@ -300,14 +312,23 @@ function readBlock(raw: unknown, expectedKey: string | undefined): TraceBlock | 
   };
 }
 
+export type SanitizedTrace =
+  | { readonly kind: "ok"; readonly data: OfferTrace }
+  /** The store is paused or uninstalled, so the API traced nothing. */
+  | { readonly kind: "inactive" };
+
 /** The allowlisted trace, or null when the API's answer is malformed or is about something else. */
 export function sanitizeOfferTrace(
   body: unknown,
   expected: { readonly tenantId: string; readonly rulesetId: string; readonly blockKey?: unknown },
-): OfferTrace | null {
+): SanitizedTrace | null {
   if (!isObject(body) || body["tenantId"] !== expected.tenantId) return null;
   const { rulesetId, wouldServe, catalogSource, catalogSize, edgeSource, trace } = body;
+  const { tenantActive, configDigest } = body;
+  if (tenantActive === false && wouldServe === false) return { kind: "inactive" };
   if (
+    tenantActive !== true ||
+    !optional(matching(DIGEST))(configDigest) ||
     rulesetId !== expected.rulesetId ||
     !isBoolean(wouldServe) ||
     !oneOf(["host", "synthetic"])(catalogSource) ||
@@ -346,14 +367,18 @@ export function sanitizeOfferTrace(
   const block = requestedBlock === undefined ? undefined : readBlock(body["block"], requestedBlock);
   if (!offers || !bindingDrops || !rules || fallbackSkipped === null || block === null) return null;
   return {
-    rulesetId: expected.rulesetId,
-    wouldServe,
-    catalogSource,
-    catalogSize,
-    edgeSource,
-    offers,
-    bindingDrops,
-    trace: { rules, ...(fallbackSkipped === undefined ? {} : { fallbackSkipped }) },
-    ...(block === undefined ? {} : { block }),
+    kind: "ok",
+    data: {
+      rulesetId: expected.rulesetId,
+      ...(configDigest === undefined ? {} : { configDigest }),
+      wouldServe,
+      catalogSource,
+      catalogSize,
+      edgeSource,
+      offers,
+      bindingDrops,
+      trace: { rules, ...(fallbackSkipped === undefined ? {} : { fallbackSkipped }) },
+      ...(block === undefined ? {} : { block }),
+    },
   };
 }
