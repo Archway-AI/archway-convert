@@ -77,7 +77,8 @@ function Answers({ survey }: { survey: ProfileSurvey }) {
   }
 }
 
-function SurveyCard({ survey, state }: { survey: ProfileSurvey; state: ShopperState }) {
+/** The survey itself, as it appears inside a preview frame. */
+export function SurveyCard({ survey, state }: { survey: ProfileSurvey; state: ShopperState }) {
   const { incentive } = survey;
   if (state === "submitted")
     return (

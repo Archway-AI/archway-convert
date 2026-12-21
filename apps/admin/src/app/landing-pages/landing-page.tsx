@@ -1,5 +1,6 @@
 import { Badge, Card } from "@archwayai/ui/ui";
 import type { ProfileExperiment, ProfileLandingPage } from "@archwayai/convert-config";
+import type { ReactNode } from "react";
 import { formatVariantId } from "../../ids";
 import { Sep } from "../../sep";
 
@@ -9,10 +10,14 @@ export function LandingPage({
   page,
   experiments,
   domain,
+  staged = false,
+  actions,
 }: {
   page: ProfileLandingPage;
   experiments: readonly ProfileExperiment[];
   domain: string;
+  staged?: boolean;
+  actions?: ReactNode;
 }) {
   const split = experiments.find((e) => e.key === page.experimentKey);
   return (
@@ -20,6 +25,7 @@ export function LandingPage({
       <div className="row">
         <h2>{page.title}</h2>
         <Badge tone={page.enabled ? "ok" : "neutral"}>{page.enabled ? "Live" : "Draft"}</Badge>
+        {staged && <Badge tone="warn">Draft changes</Badge>}
       </div>
       <p className="muted">
         {domain}/{page.slug}
@@ -71,6 +77,7 @@ export function LandingPage({
           ))}
         </div>
       </div>
+      {actions}
       <details className="technical">
         <summary>Technical details</summary>
         <p>

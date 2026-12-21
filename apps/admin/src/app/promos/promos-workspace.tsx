@@ -5,7 +5,7 @@ import { useState, type ReactNode } from "react";
 import { formatMinorUnitsMoney } from "../../money";
 import { PageHeader } from "../../page-header";
 import { Sep } from "../../sep";
-import { duplicatePromo } from "../config/promo-builder";
+import { duplicatePromo, type Json } from "../config/promo-builder";
 import {
   applyStagedPromos,
   createEdit,
@@ -144,9 +144,10 @@ export function PromosWorkspace({
 
   // Staged entries passed the same builders as saved ones, and the server validates every plan.
   const promos = promosOf(applyStagedPromos(baseline.profile, draft)) as unknown as Placement[];
-  const duplicate = (promo: Placement) => {
+  // Takes a staged entry as it was drafted. Merged with newer live values it could mix currencies.
+  const duplicate = (promo: Json) => {
     const copy = duplicatePromo(
-      promo as unknown as Record<string, unknown>,
+      promo,
       promos.map(({ key }) => key),
     );
     update((current) => stageEdit(current, baseline, createEdit(copy, null)));
@@ -168,14 +169,14 @@ export function PromosWorkspace({
       {promos.length === 0 && <p>No promos configured for this workspace.</p>}
       <div className="columns">
         {promos.map((promo) => {
-          const staged = stagedEdit(draft, promo.key) !== undefined;
+          const edit = stagedEdit(draft, promo.key);
           return (
             <PromoCard
               key={promo.key}
               promo={promo}
               experiments={profile.experiments}
               now={now}
-              staged={staged}
+              staged={edit !== undefined}
               actions={
                 <div className="actions promo-actions">
                   <WorkspaceLink
@@ -189,11 +190,11 @@ export function PromosWorkspace({
                     variant="secondary"
                     aria-label={`Duplicate ${promo.key}`}
                     disabled={!workspace.ready}
-                    onClick={() => duplicate(promo)}
+                    onClick={() => duplicate(edit?.entry ?? (promo as unknown as Json))}
                   >
                     Duplicate
                   </Button>
-                  {staged && (
+                  {edit && (
                     <Button
                       variant="secondary"
                       aria-label={`Remove draft of ${promo.key}`}

@@ -11,6 +11,7 @@ import {
   stagedDomains,
   useWorkspaceDraft,
   withoutPublished,
+  type DraftDomain,
   type LoadedBaseline,
   type UnresolvedEdit,
   type WorkspaceDraft,
@@ -42,21 +43,33 @@ interface LoadedDraft {
 
 type Handoff = "offered" | "loaded" | "stuck" | "invalid" | "malformed" | "conflict";
 
-/** How the banner names the pages and lists a draft comes from. */
+/** How the banner names the page, list and entries of each part of a draft. */
+const domainNames = {
+  promos: { page: "Promos", list: "promoPlacements", entry: "promo" },
+  surveys: { page: "Surveys", list: "surveys", entry: "survey" },
+  blocks: { page: "Blocks", list: "blocks", entry: "block" },
+  landingPages: { page: "Landing pages", list: "landingPages", entry: "landing page" },
+} as const satisfies Record<DraftDomain, unknown>;
+
+/** "A", "A and B" or "A, B and C". */
+const joinList = (items: readonly string[]) =>
+  items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : (items[0] ?? "");
+
 function draftSource(draft: WorkspaceDraft | null) {
-  const [only, second] = stagedDomains(draft);
-  if (only && !second)
-    return only === "promos"
-      ? { kind: "promo ", pages: "Promos", lists: ["promoPlacements"] }
-      : { kind: "survey ", pages: "Surveys", lists: ["surveys"] };
-  return { kind: "", pages: "Promos and Surveys", lists: ["promoPlacements", "surveys"] };
+  const names = stagedDomains(draft).map((domain) => domainNames[domain]);
+  return {
+    kind: names.length === 1 ? `${names[0]!.entry} ` : "",
+    pages: joinList(names.map(({ page }) => page)),
+    lists: names.map(({ list }) => list),
+  };
 }
 
-const entryNames = { promos: "promo", surveys: "survey" } as const;
-const describeUnresolved = ({ domain, key, matches }: UnresolvedEdit) =>
-  matches
-    ? `Source JSON has ${matches} entries for ${entryNames[domain]} ${key}.`
-    : `Source JSON no longer has ${entryNames[domain]} ${key}.`;
+const describeUnresolved = ({ domain, key, matches, reason }: UnresolvedEdit) =>
+  reason === "currency_dependency"
+    ? `Source JSON changed amounts or currency on ${domainNames[domain].entry} ${key} after loading draft changes.`
+    : matches
+      ? `Source JSON has ${matches} entries for ${domainNames[domain].entry} ${key}.`
+      : `Source JSON no longer has ${domainNames[domain].entry} ${key}.`;
 
 function handoffWarning(
   handoff: Handoff,
@@ -68,13 +81,26 @@ function handoffWarning(
     case "invalid":
       return "Source JSON has a syntax error. Fix or revert it, then load your draft changes. Your text was not changed.";
     case "malformed":
-      return `Fix ${malformed.join(" and ")} in convert-profile.json (expected ${malformed.length > 1 ? "lists" : "a list"}) before loading draft changes.`;
+      return `Fix ${joinList(malformed)} in convert-profile.json (expected ${malformed.length > 1 ? "lists" : "a list"}) before loading draft changes.`;
     case "conflict":
       return `Source JSON has different values for the same settings. Review the conflict from ${pages}, or revert those settings here first. Your text was not changed.`;
     case "stuck":
-      if (unresolved.length)
-        return `${unresolved.map(describeUnresolved).join(" ")} The discarded changes may still be there under another key. Apply stays off until this is settled. Make each key name exactly one entry, then select Discard again. You can also restore Source JSON to before load, which drops every edit made here since.`;
-      return `The discarded ${kind}changes are still in Source JSON because it could not be read. Apply stays off until they are removed. Fix the syntax and make ${lists.join(" and ")} ${lists.length > 1 ? "lists" : "a list"}, then select Discard again.`;
+      if (unresolved.length) {
+        const currency = unresolved.some(({ reason }) => reason === "currency_dependency");
+        const keys = unresolved.some(({ reason }) => reason === undefined);
+        return [
+          ...unresolved.map(describeUnresolved),
+          ...(keys ? ["The discarded changes may still be there under another key."] : []),
+          ...(currency ? ["Discarding now would put those amounts in the wrong currency."] : []),
+          "Apply stays off until this is settled.",
+          ...(keys ? ["Make each key name exactly one entry."] : []),
+          ...(currency
+            ? ["Set the currency back to what it was before load and check the amounts."]
+            : []),
+          "Then select Discard again. You can also restore Source JSON to before load, which drops every edit made here since.",
+        ].join(" ");
+      }
+      return `The discarded ${kind}changes are still in Source JSON because it could not be read. Apply stays off until they are removed. Fix the syntax and make ${joinList(lists)} ${lists.length > 1 ? "lists" : "a list"}, then select Discard again.`;
     default:
       return null;
   }

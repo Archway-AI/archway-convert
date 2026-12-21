@@ -22,6 +22,8 @@ export function Text({
       {label}
       <input
         type={type}
+        // Browsers refuse to submit decimals without this. The builders check for whole numbers.
+        step={type === "number" ? "any" : undefined}
         spellCheck={false}
         value={value}
         placeholder={placeholder}

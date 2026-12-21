@@ -6,17 +6,21 @@ import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 
 import { withEmbeddedQuery } from "../chrome";
 import { Sep } from "../sep";
 import { formatSlot } from "../slots";
+import { blockSurfaceLabel, blockTypeLabel, rewardTypeLabel } from "./config/block-builder";
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
 import { display, entryCurrency, PlanChanges } from "./config/plan-changes";
 import { isObject, objects, str, type Json } from "./config/promo-builder";
 import { questionTypeLabel } from "./config/survey-builder";
+import { blockTitle, readBlock } from "./blocks/describe";
 import {
   allStagedEdits,
   applyStagedDraft,
   conflictId,
+  findBlock,
   findPromo,
   reconcileDraftWithBaseline,
   sameJson,
+  stagedDomainEdit,
   useDraftStore,
   WHOLE_ENTRY,
   withoutPublished,
@@ -27,7 +31,8 @@ import {
   type FieldConflict,
   type WorkspaceDraft,
 } from "./draft-store";
-import { EmbeddedContext } from "./workspace";
+import { landingPageEditHref } from "./landing-pages/describe";
+import { EmbeddedContext, WorkspaceLink } from "./workspace";
 
 export const countChanges = (count: number) => `${count} ${count === 1 ? "change" : "changes"}`;
 
@@ -78,8 +83,63 @@ const fieldLabels: Readonly<Record<string, string>> = {
   body: "Body",
   ctaLabel: "Button label",
   ctaHref: "Button link",
+  blockType: "Block type",
+  surface: "Location",
+  displayOrder: "Display order",
+  rulesetKey: "Ruleset",
+  variantIds: "Featured variants",
+  maxItems: "Maximum items",
+  experimentKey: "Experiment",
+  tone: "Tone",
+  title: "Title",
+  surveyKey: "Survey",
+  label: "Label",
+  tiers: "Progress bar tiers",
+  showSubscriptionToggle: "Subscription toggle",
+  description: "Description",
+  variantId: "Variant",
+  defaultEnabled: "Enabled by default",
+  allowSubscriptionUpgrade: "Subscription upgrade",
+  steps: "Funnel steps",
+  quantityBreakTiers: "Quantity breaks",
+  cartTransformBundles: "Bundles",
+  slug: "Page path",
+  cmsDocumentRef: "CMS document",
+  mdxBlocksRef: "MDX blocks",
+  offerBindings: "Offer slots",
+  excludedVariantIds: "Excluded variants",
+  excludedTags: "Excluded tags",
+  requiredProductIds: "Required products",
+  requiredVariantIds: "Required variants",
+  requiredTags: "Required tags",
+  autoRemoveOrphan: "Auto-remove orphan",
+  customAttributes: "Custom line attributes",
+  sellingPlanGroupKey: "Selling plan group",
+  sellingPlanId: "Selling plan",
+  attributeBinding: "Line attribute rules",
+  flowBindings: "Configurator links",
 };
-const wholeLabels = { promos: "Whole promo", surveys: "Whole survey" } as const;
+/** Settings that only appear inside a tier, step, offer slot or targeting rule. */
+const partLabels: Readonly<Record<string, string>> = {
+  ...fieldLabels,
+  completedLabel: "Completed label",
+  giftVariantId: "Gift variant",
+  discountPercent: "Percent off",
+  discountCents: "Amount off",
+  timerSeconds: "Timer in seconds",
+  acceptNextStepKey: "Next step after accepting",
+  declineNextStepKey: "Next step after declining",
+  utmSources: "UTM sources",
+  utmCampaigns: "UTM campaigns",
+  countries: "Countries",
+  customerTags: "Customer tags",
+};
+const wholeLabels = {
+  promos: "Whole promo",
+  surveys: "Whole survey",
+  blocks: "Whole block",
+  landingPages: "Whole landing page",
+} as const satisfies Record<DraftDomain, string>;
 
 /** Each option with its key, which stays the same when the label changes. */
 const optionList = (value: unknown) =>
@@ -101,7 +161,76 @@ const followUpList = (value: unknown) =>
     )
     .join("; ");
 
+/** Every setting in `part` by name, so two versions that differ never read the same. */
+const parts = (part: Json, currency?: string) =>
+  Object.entries(part)
+    .filter(([, value]) => value !== undefined)
+    .map(([field, value]) => `${partLabels[field] ?? field} ${display(field, value, currency)}`);
+
+const breakList = (value: unknown, currency?: string) =>
+  objects(value)
+    .map((tier) => {
+      const { minQuantity, percentOff, fixedCentsOff, fixedUnitPriceCents } = tier;
+      const price =
+        percentOff !== undefined
+          ? `${String(percentOff)}% off`
+          : fixedCentsOff !== undefined
+            ? `${display("fixedCentsOff", fixedCentsOff, currency)} off each`
+            : `${display("fixedUnitPriceCents", fixedUnitPriceCents, currency)} each`;
+      return `${String(minQuantity)} or more: ${price}`;
+    })
+    .join("; ");
+
+const tierList = (value: unknown, currency?: string) =>
+  objects(value)
+    .map(({ thresholdCents, rewardType, label, ...rest }) =>
+      [
+        `${str(label)} at ${display("thresholdCents", thresholdCents, currency)} (${rewardTypeLabel(str(rewardType))})`,
+        ...parts(rest, currency),
+      ].join(", "),
+    )
+    .join("; ");
+
+const stepList = (value: unknown, currency?: string) =>
+  objects(value)
+    .map(({ stepKey, heading, quantityBreakTiers, ...rest }) =>
+      [
+        `${str(heading)} (${str(stepKey)})`,
+        ...parts(rest, currency),
+        ...(quantityBreakTiers === undefined
+          ? []
+          : [`Quantity breaks ${breakList(quantityBreakTiers, currency) || "none"}`]),
+      ].join(", "),
+    )
+    .join("; ");
+
+const slotList = (value: unknown) =>
+  objects(value)
+    .map(({ slotKey, variantId, badge, ...rest }) =>
+      [
+        `${str(slotKey)}: ${str(variantId)}${badge === undefined ? "" : ` (${str(badge)})`}`,
+        ...parts(rest),
+      ].join(", "),
+    )
+    .join("; ");
+
 function fieldValue(domain: DraftDomain, field: string, value: unknown, currency?: string) {
+  if (domain === "blocks") {
+    if (typeof value === "string") {
+      if (field === "blockType") return blockTypeLabel(value);
+      if (field === "surface") return blockSurfaceLabel(value);
+      if (field === "slot") return formatSlot(value);
+    }
+    if (Array.isArray(value) && value.length) {
+      if (field === "tiers") return tierList(value, currency);
+      if (field === "steps") return stepList(value, currency);
+      if (field === "quantityBreakTiers") return breakList(value, currency);
+    }
+  }
+  if (domain === "landingPages") {
+    if (field === "offerBindings" && Array.isArray(value) && value.length) return slotList(value);
+    if (field === "targeting" && isObject(value)) return parts(value).join("; ") || "none";
+  }
   if (domain === "surveys") {
     if (Array.isArray(value) && value.length) {
       if (field === "options") return optionList(value);
@@ -117,13 +246,42 @@ function fieldValue(domain: DraftDomain, field: string, value: unknown, currency
 function entrySummary(domain: DraftDomain, value: unknown) {
   if (!isObject(value)) return "Removed from the store";
   if (domain === "surveys") return str(value["prompt"]) || str(value["key"]);
+  if (domain === "landingPages")
+    return str(value["title"]) || str(value["slug"]) || str(value["key"]);
+  if (domain === "blocks") {
+    const block = readBlock(value);
+    return block
+      ? blockTitle(block)
+      : str(value["title"]) || str(value["heading"]) || str(value["label"]) || str(value["key"]);
+  }
   const [message] = Array.isArray(value["messages"]) ? value["messages"] : [];
   return str(value["heading"]) || str(message) || str(value["key"]);
 }
 
-/** Only promos carry amounts, each in the currency of its own live entry. */
-const conflictCurrency = ({ domain, key }: FieldConflict, live: Json) =>
-  domain === "promos" ? entryCurrency(findPromo(live, key)) : undefined;
+/** Amounts are in the currency of their own live entry. A block without one stays without one. */
+function conflictCurrency({ domain, key }: FieldConflict, live: Json) {
+  if (domain === "promos") return entryCurrency(findPromo(live, key));
+  if (domain === "blocks") return entryCurrency(findBlock(live, key));
+  return undefined;
+}
+
+/** The currency a kept draft amount would be in: the draft's own if it changed it, or the live one. */
+function draftCurrency(
+  conflict: FieldConflict,
+  live: Json,
+  draft: WorkspaceDraft,
+  choices: Readonly<Record<string, ConflictChoice>>,
+) {
+  const { domain, key } = conflict;
+  const edit = stagedDomainEdit(draft, domain, key);
+  const changed =
+    edit !== undefined &&
+    (Object.hasOwn(edit.changedFields, "currencyCode") ||
+      edit.removedFields.includes("currencyCode"));
+  return changed && choices[conflictId({ domain, key, field: "currencyCode" })] !== "live"
+    ? entryCurrency(edit.entry)
+    : conflictCurrency(conflict, live);
+}
 
 function ConflictValues({ live, draft }: { live: string; draft: string }) {
   return (
@@ -179,14 +337,19 @@ function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
 
 function Conflict({
   conflict,
-  currency,
+  liveCurrency,
+  mineCurrency,
   onChoose,
+  onEdit,
 }: {
   conflict: FieldConflict;
-  currency: string | undefined;
+  liveCurrency: string | undefined;
+  mineCurrency: string | undefined;
   onChoose: (choice: ConflictChoice) => void;
+  /** Leaves the review to edit the entry instead. */
+  onEdit: () => void;
 }) {
-  const { domain, key, field, liveValue, draftValue } = conflict;
+  const { domain, key, field, liveValue, draftValue, collidingKey } = conflict;
   const whole = field === WHOLE_ENTRY;
   const label = whole ? wholeLabels[domain] : (fieldLabels[field] ?? field);
   return (
@@ -199,18 +362,45 @@ function Conflict({
         <EntryDifferences {...conflict} />
       ) : (
         <ConflictValues
-          live={fieldValue(domain, field, liveValue, currency)}
-          draft={fieldValue(domain, field, draftValue, currency)}
+          live={
+            collidingKey === undefined
+              ? fieldValue(domain, field, liveValue, liveCurrency)
+              : `Used by landing page ${collidingKey} (${str(draftValue)})`
+          }
+          draft={fieldValue(domain, field, draftValue, mineCurrency)}
         />
       )}
-      <div className="actions">
-        <Button variant="secondary" onClick={() => onChoose("draft")}>
-          Keep my edit
-        </Button>
-        <Button variant="secondary" onClick={() => onChoose("live")}>
-          Keep live value
-        </Button>
-      </div>
+      {collidingKey === undefined ? (
+        <div className="actions">
+          <Button variant="secondary" onClick={() => onChoose("draft")}>
+            Keep my edit
+          </Button>
+          <Button variant="secondary" onClick={() => onChoose("live")}>
+            Keep live value
+          </Button>
+        </div>
+      ) : (
+        <>
+          <p>
+            Two landing pages cannot share a path. Edit {key} to choose another one.{" "}
+            {typeof liveValue === "string"
+              ? `Dropping this change keeps the path ${liveValue}.`
+              : "Dropping this change removes the new page from your draft."}
+          </p>
+          <div className="actions">
+            <WorkspaceLink
+              className="btn-secondary"
+              href={landingPageEditHref(key)}
+              onClick={onEdit}
+            >
+              Edit {key}
+            </WorkspaceLink>
+            <Button variant="secondary" onClick={() => onChoose("live")}>
+              Drop this change
+            </Button>
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -247,7 +437,17 @@ function ReviewDialog({
     if (next && !signal.aborted) setPhase(next);
   }
 
+  /** Plans a draft that is based on `baseline`, unless its own edits contradict each other. */
   const plan = async (from: WorkspaceDraft, baseline: Baseline, signal: AbortSignal) => {
+    // Removing one edit can bring back a page path that another edit took.
+    const checked = reconcileDraftWithBaseline(from, baseline);
+    if (checked.status === "conflict")
+      return {
+        step: "drift",
+        fresh: baseline,
+        conflicts: checked.conflicts,
+        choices: {},
+      } as const;
     const candidate = applyStagedDraft(baseline.profile, from);
     const result = await submitPlan(JSON.stringify(candidate), signal, tenantId);
     return result.ok
@@ -336,6 +536,18 @@ function ReviewDialog({
 
   const count = allStagedEdits(draft).length;
   const applying = phase.step === "applying";
+  const driftMessage = () => {
+    if (phase.step !== "drift") return null;
+    const { fresh, conflicts } = phase;
+    if (fresh.version === draft.baseVersion && fresh.digest === draft.baseDigest)
+      return conflicts.every(({ collidingKey }) => collidingKey !== undefined)
+        ? "Two landing pages use the same page path. Edit the path or drop the conflicting change before publishing."
+        : "Some of your changes conflict with the store. Choose which value to keep for each one.";
+    const changed = `This store changed while you were editing (now at version ${fresh.version}).`;
+    return conflicts.length
+      ? `${changed} Choose which value to keep for each setting changed in both places.`
+      : `${changed} Your edits do not conflict with the latest changes.`;
+  };
   const reviewed = phase.step === "ready" || applying ? phase : null;
   const discard = (
     <Button variant="secondary" disabled={applying} onClick={onDiscard}>
@@ -369,13 +581,7 @@ function ReviewDialog({
         {phase.step === "ready" && !phase.plan.hasChanges && (
           <p>Your draft already matches the store.</p>
         )}
-        {phase.step === "drift" && (
-          <p>
-            {phase.conflicts.length
-              ? `This store changed while you were editing (now at version ${phase.fresh.version}). Choose which value to keep for each setting changed in both places.`
-              : `This store changed while you were editing (now at version ${phase.fresh.version}). Your edits do not conflict with the latest changes.`}
-          </p>
-        )}
+        {phase.step === "drift" && <p>{driftMessage()}</p>}
       </div>
       {phase.step === "error" && (
         <p className="warning" role="alert">
@@ -404,10 +610,16 @@ function ReviewDialog({
           <Conflict
             key={conflictId(conflict)}
             conflict={conflict}
-            currency={conflictCurrency(conflict, phase.fresh.profile)}
+            liveCurrency={conflictCurrency(conflict, phase.fresh.profile)}
+            mineCurrency={draftCurrency(conflict, phase.fresh.profile, draft, phase.choices)}
             onChoose={(choice) =>
               reapply(phase.fresh, { ...phase.choices, [conflictId(conflict)]: choice })
             }
+            onEdit={() => {
+              // The editor then knows about the page that took the path.
+              advance(scope, phase.fresh);
+              onClose();
+            }}
           />
         ))}
       <div className="actions">

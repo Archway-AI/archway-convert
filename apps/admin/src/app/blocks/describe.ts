@@ -1,7 +1,20 @@
 import type { ConvertProfile } from "@archwayai/convert-config";
+import { BlockSchema } from "@archwayai/convert-config/schema";
+import type { Json } from "../config/promo-builder";
 
 type LandingPage = ConvertProfile["landingPages"][number];
 export type Block = ConvertProfile["blocks"][number];
+
+export const blockEditHref = (key: string) => `/blocks?edit=${encodeURIComponent(key)}`;
+
+/** The first candidate that is a complete block, with every setting it leaves out filled in. */
+export function readBlock(...candidates: readonly (Json | undefined)[]): Block | null {
+  for (const candidate of candidates) {
+    const parsed = BlockSchema.safeParse(candidate);
+    if (parsed.success) return parsed.data;
+  }
+  return null;
+}
 
 /** The name a merchant would recognize: shopper-facing copy first, then the kind of block. */
 export function blockTitle(block: Block): string {
