@@ -23,7 +23,6 @@ import {
   findPromo,
   reconcileDraftWithBaseline,
   sameJson,
-  stagedDomainEdit,
   useDraftStore,
   WHOLE_ENTRY,
   withoutPublished,
@@ -293,35 +292,14 @@ function entrySummary(domain: DraftDomain, value: unknown) {
 }
 
 /**
- * Amounts are in the currency of their own live entry. A block without one stays without one, and
- * a ruleset uses the one its store spells out.
+ * Amounts are in the currency of their own entry in `profile`. A block without one stays without
+ * one, and a ruleset uses the one its store spells out.
  */
-function conflictCurrency({ domain, key }: FieldConflict, live: Json, sample: boolean) {
-  if (domain === "rulesets") return resolveRulesetCurrency(live, undefined, sample) ?? undefined;
-  if (domain === "promos") return entryCurrency(findPromo(live, key));
-  if (domain === "blocks") return entryCurrency(findBlock(live, key));
+function conflictCurrency({ domain, key }: FieldConflict, profile: Json, sample: boolean) {
+  if (domain === "rulesets") return resolveRulesetCurrency(profile, undefined, sample) ?? undefined;
+  if (domain === "promos") return entryCurrency(findPromo(profile, key));
+  if (domain === "blocks") return entryCurrency(findBlock(profile, key));
   return undefined;
-}
-
-/** The currency a kept draft amount would be in: the draft's own if it changed it, or the live one. */
-function draftCurrency(
-  conflict: FieldConflict,
-  live: Json,
-  draft: WorkspaceDraft,
-  choices: Readonly<Record<string, ConflictChoice>>,
-  sample: boolean,
-) {
-  const { domain, key } = conflict;
-  if (domain === "rulesets")
-    return conflictCurrency(conflict, applyStagedDraft(live, draft), sample);
-  const edit = stagedDomainEdit(draft, domain, key);
-  const changed =
-    edit !== undefined &&
-    (Object.hasOwn(edit.changedFields, "currencyCode") ||
-      edit.removedFields.includes("currencyCode"));
-  return changed && choices[conflictId({ domain, key, field: "currencyCode" })] !== "live"
-    ? entryCurrency(edit.entry)
-    : conflictCurrency(conflict, live, sample);
 }
 
 function ConflictValues({ live, draft }: { live: string; draft: string }) {
@@ -629,6 +607,15 @@ function ReviewDialog({
       ? `${changed} Choose which value to keep for each setting changed in both places.`
       : `${changed} Your edits do not conflict with the latest changes.`;
   };
+  // What the store would hold with the choices made so far, so a kept draft amount reads in the
+  // currency it would run in.
+  const settled =
+    phase.step === "drift"
+      ? applyStagedDraft(
+          phase.fresh.profile,
+          reconcileDraftWithBaseline(draft, phase.fresh, phase.choices).draft,
+        )
+      : {};
   const reviewed = phase.step === "ready" || applying ? phase : null;
   const discard = (
     <Button variant="secondary" disabled={applying} onClick={onDiscard}>
@@ -692,13 +679,7 @@ function ReviewDialog({
             key={conflictId(conflict)}
             conflict={conflict}
             liveCurrency={conflictCurrency(conflict, phase.fresh.profile, sample)}
-            mineCurrency={draftCurrency(
-              conflict,
-              phase.fresh.profile,
-              draft,
-              phase.choices,
-              sample,
-            )}
+            mineCurrency={conflictCurrency(conflict, settled, sample)}
             onChoose={(choice) =>
               reapply(phase.fresh, { ...phase.choices, [conflictId(conflict)]: choice })
             }

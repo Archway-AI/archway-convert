@@ -109,6 +109,9 @@ function Usage({ placements }: { placements: readonly Placement[] }) {
   });
 }
 
+const pinsOf = (rulesets: readonly Ruleset[]) =>
+  rulesets.flatMap(({ rules }) => rules.map(pinnedCurrency));
+
 export default function Sandbox({
   rulesets,
   catalogItems: candidates = [],
@@ -165,9 +168,11 @@ export default function Sandbox({
   );
   const [customId, setCustomId] = useState("");
   const [productOverride, setProductOverride] = useState("");
+  // A draft rule can offer its currency, but never choose the one a live check runs in.
   const money = useCartMoney(
     liveCurrency,
-    rulesets.flatMap((ruleset) => ruleset.rules.map(pinnedCurrency)),
+    pinsOf(rulesets),
+    pinsOf(isPreview ? rulesets : liveRulesets),
   );
   const isMug = choice === mugItem.variantId;
   const custom = choice === CUSTOM;

@@ -176,7 +176,12 @@ const conflictPage = ({ domain, key }: FieldConflict) => `${domain}:${key}`;
 
 export type Reconciliation =
   | { readonly status: "reapplicable"; readonly draft: WorkspaceDraft }
-  | { readonly status: "conflict"; readonly conflicts: readonly FieldConflict[] };
+  | {
+      readonly status: "conflict";
+      readonly conflicts: readonly FieldConflict[];
+      /** The draft with every settled choice applied. Open conflicts keep their draft values. */
+      readonly draft: WorkspaceDraft;
+    };
 
 const PREFIX = "archway-convert:draft:v1:";
 
@@ -676,7 +681,7 @@ export function reconcileDraftWithBaseline(
   const replaced = new Set(collisions.map(conflictId));
   const open = [...conflicts.filter((item) => !replaced.has(conflictId(item))), ...collisions];
   return open.length
-    ? { status: "conflict", conflicts: open }
+    ? { status: "conflict", conflicts: open, draft: settled.draft }
     : { status: "reapplicable", draft: settled.draft };
 }
 

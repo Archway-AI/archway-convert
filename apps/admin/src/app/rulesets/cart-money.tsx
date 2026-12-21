@@ -45,11 +45,16 @@ export function readAmounts(
 /**
  * The currency and unit price of a simulated cart. `pins` holds, for each rule, the currency it is
  * limited to. The cart can only change currency when the store's is unknown or a rule needs another.
+ * Without a store currency, the cart starts in the one that all of `startingPins` agree on.
  */
-export function useCartMoney(store: RulesetCurrency, pins: readonly RulesetCurrency[]) {
+export function useCartMoney(
+  store: RulesetCurrency,
+  pins: readonly RulesetCurrency[],
+  startingPins = pins,
+) {
   const [choice, setChoice] = useState<string | null>(null);
-  const [first = null] = pins;
-  const initial = store ?? (pins.every((pin) => pin === first) ? first : null);
+  const [first = null] = startingPins;
+  const initial = store ?? (startingPins.every((pin) => pin === first) ? first : null);
   const pinned = pins.filter((pin) => pin !== null);
   const open = store === null || pinned.some((pin) => pin !== store);
   const codes = [...new Set([...(store ? [store] : []), ...pinned, ...commonCurrencies])];

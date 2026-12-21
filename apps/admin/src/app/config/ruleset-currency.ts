@@ -28,7 +28,8 @@ export function pinnedCurrency(rule: {
 
 /**
  * The currency of a rule's amounts, or of the whole store when no rule is given. Only currencies
- * the profile spells out count, so a live store that names none or several resolves to null.
+ * the profile spells out count, so a live store that names none or several resolves to null. A code
+ * without known minor units still counts as one of several.
  */
 export function resolveRulesetCurrency(
   profile: Json | undefined,
@@ -40,12 +41,12 @@ export function resolveRulesetCurrency(
   const codes = new Set(
     [...objects(profile?.["blocks"]), ...objects(profile?.["promoPlacements"])].flatMap(
       ({ currencyCode }) =>
-        typeof currencyCode === "string" && isKnownCurrencyCode(currencyCode) ? currencyCode : [],
+        typeof currencyCode === "string" && /^[A-Z]{3}$/.test(currencyCode) ? currencyCode : [],
     ),
   );
   const [only = null] = codes;
   if (codes.size === 0) return isSample ? "USD" : null;
-  return codes.size === 1 ? only : null;
+  return codes.size === 1 && only !== null && isKnownCurrencyCode(only) ? only : null;
 }
 
 /** The exact minor units of a typed amount. Without a currency, the text is minor units already. */

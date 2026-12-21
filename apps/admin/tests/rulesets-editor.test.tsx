@@ -463,6 +463,11 @@ const pinTo = (code: string): Json => ({
   currencies: [code],
 });
 const subtotalOf = (minCents: number): Json => ({ type: "cart_subtotal", minCents });
+/** A store in one currency with a ruleset `test` that asks for a subtotal. */
+const storeWithTest = (code: string, minCents: number): Json => ({
+  ...(storeIn(code) as Json),
+  rulesets: [...sample.rulesets, ruleset([rule("one", { conditions: [subtotalOf(minCents)] })])],
+});
 
 const pricedIn = (currencyCode?: string): Json => ({ key: "b", currencyCode });
 
@@ -483,6 +488,14 @@ describe("ruleset currency", () => {
       true,
       null,
     ],
+    [
+      "a known and an unknown code",
+      { blocks: [pricedIn("USD"), pricedIn("QQQ")] },
+      undefined,
+      false,
+      null,
+    ],
+    ["only an unknown code in the sample", { blocks: [pricedIn("QQQ")] }, undefined, true, null],
     ["an unknown code", { blocks: [pricedIn("QQQ")] }, undefined, false, null],
     ["no code in a live store", { blocks: [pricedIn()] }, undefined, false, null],
     ["no code in the sample", undefined, undefined, true, "USD"],
@@ -1035,6 +1048,7 @@ describe("rulesets workspace", () => {
   it.each([
     ["no currency", unpriced],
     ["several currencies", storeIn("USD", "EUR")],
+    ["a known and an unknown currency", storeIn("USD", "QQQ")],
   ])("edits subtotals in minor units for a store with %s", async (_name, store) => {
     await mount(page({ profile: store, initialEditKey: "pairings" }));
     expect(shown("main")).toContain(
@@ -1050,6 +1064,25 @@ describe("rulesets workspace", () => {
     expect((rulesOf(edit!.entry)[0]!["conditions"] as Json[])[0]).toEqual(subtotalOf(7000));
   });
 
+  it("saves 5000 as 5000 minor units next to an unknown currency", async () => {
+    const [first, ...rest] = rulesOf(pairings);
+    const [, ...conditions] = first!["conditions"] as Json[];
+    const rulesets = [
+      {
+        ...pairings,
+        rules: [{ ...first, conditions: [subtotalOf(1000), ...conditions] }, ...rest],
+      },
+      ...others,
+    ];
+    const store = parseConvertProfile({ ...storeIn("USD", "QQQ"), rulesets });
+    if (!store.ok) throw new Error(store.errors.join("\n"));
+    await mount(page({ profile: store.value, initialEditKey: "pairings" }));
+    await enter("Minimum subtotal (minor units)", "5000");
+    await click("Save draft");
+    const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "rulesets");
+    expect((rulesOf(edit!.entry)[0]!["conditions"] as Json[])[0]).toEqual(subtotalOf(5000));
+  });
+
   it("runs live checks only in a currency someone chose or the store spells out", async () => {
     const bodies = traceBodies();
     await mount(page({ profile: unpriced }));
@@ -1059,6 +1092,29 @@ describe("rulesets workspace", () => {
     await enter("Cart currency", "JPY");
     await click("Run live check");
     expect(bodies[0]).toMatchObject({ context: { cart: { currencyCode: "JPY" } } });
+  });
+
+  it("never lets a draft rule choose the currency of a live check", async () => {
+    const published = { ...pairings, rules: [rule("any")] };
+    const drafted = { ...pairings, rules: [rule("any", { conditions: [pinTo("JPY")] })] };
+    const yen = ruleset([rule("yen", { conditions: [pinTo("JPY")] })], { id: "yen" });
+    const draft = stageDomainEdit(
+      stageDomainEdit(null, "rulesets", base, createDomainEdit("rulesets", yen, null)),
+      "rulesets",
+      base,
+      createDomainEdit("rulesets", drafted, published),
+    );
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
+    const bodies = traceBodies();
+    // Every rule on the page is limited to JPY, but none of the published ones are.
+    await mount(page({ profile: { ...unpriced, rulesets: [published] } as never }));
+    expect(shown("#ruleset-yen")).toContain("Draft changes");
+    expect(field("Cart currency")!.value).toBe("minor");
+    expect(shown("main")).toContain("Choose a cart currency to run a live check.");
+    expect(button("Run live check").disabled).toBe(true);
+    await enter("Cart currency", "JPY");
+    await click("Run live check");
+    expect(bodies).toMatchObject([{ context: { cart: { currencyCode: "JPY" } } }]);
   });
 
   it("keeps variants that only a draft has out of live checks", async () => {
@@ -1129,10 +1185,43 @@ describe("rulesets workspace", () => {
     }
   });
 
+  it.each([
+    ["Keep live value", "KWD\u00a05.000"],
+    ["Keep my edit", "\u00a55,000"],
+  ])("shows a rule conflict in the currency settled by %s", async (choice, words) => {
+    const [before, mine] = [storeWithTest("USD", 1000), storeWithTest("JPY", 5000)];
+    const draft = (["blocks", "rulesets"] as const).reduce<WorkspaceDraft | null>(
+      (staged, domain) => {
+        const find = domain === "blocks" ? findBlock : findRuleset;
+        const key = domain === "blocks" ? "bar-0" : "test";
+        const edit = createDomainEdit(domain, find(mine, key)!, find(before, key)!);
+        return stageDomainEdit(staged, domain, base, edit);
+      },
+      null,
+    );
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
+    fakeApi({ version: 8, digest: D2, profile: storeWithTest("KWD", 2000) });
+    await mount(page({ profile: before as unknown as typeof profile }));
+    await click("Review and publish");
+    const values = () =>
+      [...container.querySelectorAll('dialog [aria-label="Rules of test"] dd')].map(
+        (node) => /subtotal is at least (.+?), recommend/.exec(node.textContent ?? "")?.[1],
+      );
+    expect(values()).toEqual(["KWD\u00a02.000", "\u00a55,000"]);
+
+    const currency = container.querySelector('dialog [aria-label="Currency of bar-0"]')!;
+    const pick = [...currency.querySelectorAll("button")].find(
+      ({ textContent }) => textContent === choice,
+    )!;
+    await act(async () => pick.click());
+    expect(container.querySelector('dialog [aria-label="Currency of bar-0"]')).toBeNull();
+    expect(values()).toEqual(["KWD\u00a02.000", words]);
+  });
+
   it("says how rules run together", async () => {
     await mount(page());
     expect(shown("main")).toContain(
-      "Rules run in priority order until a rule stops them or the recommendation limit is reached.",
+      "Rules run in priority order until a matching rule stops evaluation. A no-products rule can still clear earlier offers.",
     );
   });
 

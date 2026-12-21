@@ -112,7 +112,8 @@ export function RulesetsWorkspace({
       </PageHeader>
       <OffersTabs active="rulesets" />
       <p className="muted">
-        Rules run in priority order until a rule stops them or the recommendation limit is reached.
+        Rules run in priority order until a matching rule stops evaluation. A no-products rule can
+        still clear earlier offers.
       </p>
       <Sandbox
         key={live ? loaded.tenantId : "preview"}
