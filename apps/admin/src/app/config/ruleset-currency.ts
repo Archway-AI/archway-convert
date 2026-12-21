@@ -9,21 +9,33 @@ import { list, objects, type Json } from "./promo-builder";
 /** An ISO-4217 code, or null when nothing says which currency amounts are in. */
 export type RulesetCurrency = string | null;
 
-/**
- * The currency that a rule's own conditions limit it to. A rule that matches on any condition can
- * also match carts in other currencies, so its currency condition says nothing about its amounts.
- */
-export function pinnedCurrency(rule: {
+interface RuleScope {
   readonly match?: unknown;
   readonly conditions?: unknown;
-}): RulesetCurrency {
-  if (rule.match === "any") return null;
-  for (const { type, operator, currencies } of objects(rule.conditions)) {
-    const [code, ...others] = list(currencies);
-    if (type === "currency_code" && operator === "in" && !others.length)
-      if (typeof code === "string" && isKnownCurrencyCode(code)) return code;
-  }
-  return null;
+}
+
+/**
+ * The currency that a rule's own conditions limit it to. Undefined means they do not limit it. Null
+ * means they do, but to several currencies, to none or to one without known minor units, so its
+ * amounts stay in minor units. A rule that matches on any condition can also match carts in other
+ * currencies, so its currency condition says nothing about its amounts.
+ */
+export function pinnedCurrency(rule: RuleScope): RulesetCurrency | undefined {
+  if (rule.match === "any") return undefined;
+  const pins = objects(rule.conditions)
+    .filter(({ type, operator }) => type === "currency_code" && operator === "in")
+    .map(({ currencies }) => [...new Set(list(currencies))]);
+  if (!pins.length) return undefined;
+  const [code, ...others] = pins.reduce((left, right) =>
+    left.filter((item) => right.includes(item)),
+  );
+  return !others.length && typeof code === "string" && isKnownCurrencyCode(code) ? code : null;
+}
+
+/** What a rule's amounts are in. Only a rule that its conditions do not limit uses the store's. */
+export function ruleCurrency(rule: RuleScope, storeCurrency: RulesetCurrency): RulesetCurrency {
+  const pin = pinnedCurrency(rule);
+  return pin === undefined ? storeCurrency : pin;
 }
 
 /**
@@ -37,7 +49,7 @@ export function resolveRulesetCurrency(
   isSample = false,
 ): RulesetCurrency {
   const pinned = rule && pinnedCurrency(rule);
-  if (pinned) return pinned;
+  if (pinned !== undefined) return pinned;
   const codes = new Set(
     [...objects(profile?.["blocks"]), ...objects(profile?.["promoPlacements"])].flatMap(
       ({ currencyCode }) =>

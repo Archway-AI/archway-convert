@@ -457,10 +457,10 @@ const storeIn = (...codes: string[]) => {
   if (!result.ok) throw new Error(result.errors.join("\n"));
   return result.value;
 };
-const pinTo = (code: string): Json => ({
+const pinTo = (...currencies: string[]): Json => ({
   type: "currency_code",
   operator: "in",
-  currencies: [code],
+  currencies,
 });
 const subtotalOf = (minCents: number): Json => ({ type: "cart_subtotal", minCents });
 /** A store in one currency with a ruleset `test` that asks for a subtotal. */
@@ -511,7 +511,35 @@ describe("ruleset currency", () => {
       { blocks: [pricedIn("USD")] },
       { conditions: [{ ...pinTo("KWD"), currencies: ["KWD", "JPY"] }] },
       false,
-      "USD",
+      null,
+    ],
+    [
+      "a rule for an unknown currency",
+      { blocks: [pricedIn("USD")] },
+      { match: "all", conditions: [pinTo("QQQ")] },
+      false,
+      null,
+    ],
+    [
+      "a rule for a known and an unknown currency",
+      { blocks: [pricedIn("USD")] },
+      { match: "all", conditions: [pinTo("USD", "QQQ")] },
+      false,
+      null,
+    ],
+    [
+      "a rule whose conditions share one currency",
+      { blocks: [pricedIn("USD")] },
+      { match: "all", conditions: [pinTo("KWD", "JPY"), pinTo("JPY", "EUR")] },
+      false,
+      "JPY",
+    ],
+    [
+      "a rule whose conditions share no currency",
+      { blocks: [pricedIn("USD")] },
+      { match: "all", conditions: [pinTo("KWD"), pinTo("JPY")] },
+      false,
+      null,
     ],
     [
       "a rule for every other currency",
@@ -578,6 +606,15 @@ describe("ruleset currency", () => {
     expect(rulesOf(built(entry, { rules: [freed] }))[0]!["conditions"]).toEqual([subtotalOf(5000)]);
   });
 
+  it("moves amounts to minor units and back with an unknown currency", () => {
+    const conditions = [subtotalOf(5000), pinTo("QQQ")];
+    const [row] = formOf(ruleset([rule("one", { conditions })])).rules;
+    expect(row).toMatchObject({ currency: null, conditions: [{ minAmount: "5000" }, {}] });
+    const any = changeRule(row!, { match: "any" }, "USD");
+    expect(any).toMatchObject({ currency: "USD", conditions: [{ minAmount: "50.00" }, {}] });
+    expect(changeRule(any, { match: "all" }, "USD")).toEqual(row);
+  });
+
   it("describes amounts of an action in the same currency", () => {
     const action = {
       type: "collection_filter",
@@ -629,6 +666,10 @@ const profile = storeIn("USD");
 const unpriced = parsed.value;
 const base = { version: 7, digest: D1, profile: profile as Json };
 const pairings = findRuleset(base.profile, "pairings")!;
+const pairingsIn = (code: string): Json => ({
+  ...pairings,
+  rules: [rule("any", { conditions: [pinTo(code)] })],
+});
 const others = (base.profile["rulesets"] as Json[]).filter(({ id }) => id !== "pairings");
 const live = (change: Json, version = 8) => ({
   version,
@@ -1081,6 +1122,52 @@ describe("rulesets workspace", () => {
     await click("Save draft");
     const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "rulesets");
     expect((rulesOf(edit!.entry)[0]!["conditions"] as Json[])[0]).toEqual(subtotalOf(5000));
+  });
+
+  it("keeps amounts of a rule for an unknown currency in minor units", async () => {
+    const limited = ruleset([rule("one", { conditions: [subtotalOf(5000), pinTo("QQQ")] })]);
+    const rulesets = [...sample.rulesets, limited];
+    const store = parseConvertProfile({ ...storeIn("USD"), rulesets });
+    if (!store.ok) throw new Error(store.errors.join("\n"));
+    await mount(page({ profile: store.value }));
+    expect(shown("#ruleset-test")).toContain("subtotal is at least 5,000 minor units");
+    expect(shown("#ruleset-test")).not.toContain("$50.00");
+
+    await mount(page({ profile: store.value, initialEditKey: "test" }));
+    const label = "Minimum subtotal (minor units)";
+    expect(field(label)!.value).toBe("5000");
+    expect(shown(SIMULATOR)).toContain("subtotal is at least 5,000 minor units");
+    for (const minCents of [7000, 5000]) {
+      await enter(label, String(minCents));
+      // Another change keeps the draft from matching the live store again.
+      await enter("Priority", "3");
+      await click("Save draft");
+      expect(field(label)!.value).toBe(String(minCents));
+      const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "rulesets");
+      expect((rulesOf(edit!.entry)[0]!["conditions"] as Json[])[0]).toEqual(subtotalOf(minCents));
+    }
+  });
+
+  it("lists the published currency that a live check starts in", async () => {
+    const [published, drafted] = [pairingsIn("CHF"), pairingsIn("JPY")];
+    const draft = stageDomainEdit(
+      null,
+      "rulesets",
+      base,
+      createDomainEdit("rulesets", drafted, published),
+    );
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
+    const bodies = traceBodies();
+    await mount(page({ profile: { ...unpriced, rulesets: [published] } as never }));
+    expect(shown("#ruleset-pairings")).toContain("currency is JPY");
+    const select = field("Cart currency") as HTMLSelectElement;
+    expect([...select.options].map(({ value }) => value)).toEqual(
+      expect.arrayContaining(["CHF", "JPY"]),
+    );
+    expect(select.value).toBe("CHF");
+    expect(select.selectedOptions[0]!.textContent).toBe("CHF");
+    await click("Run live check");
+    expect(bodies).toMatchObject([{ context: { cart: { currencyCode: "CHF" } } }]);
   });
 
   it("runs live checks only in a currency someone chose or the store spells out", async () => {

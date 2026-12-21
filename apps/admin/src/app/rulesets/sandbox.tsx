@@ -4,7 +4,12 @@ import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { Badge } from "@archwayai/ui/ui";
 import type { Rule, Ruleset } from "@archwayai/convert-rules-engine/types";
 import type { Block, Placement } from "../blocks/describe";
-import { amountText, pinnedCurrency, type RulesetCurrency } from "../config/ruleset-currency";
+import {
+  amountText,
+  pinnedCurrency,
+  ruleCurrency,
+  type RulesetCurrency,
+} from "../config/ruleset-currency";
 import { WorkspaceLink, subscribeLocation } from "../workspace";
 import { readAmounts, useCartMoney } from "./cart-money";
 import { describeCondition } from "./describe";
@@ -50,7 +55,7 @@ export function RuleSentence({
   currency: RulesetCurrency;
 }) {
   const { action, conditions, match } = rule;
-  const currency = pinnedCurrency(rule) ?? storeCurrency;
+  const currency = ruleCurrency(rule, storeCurrency);
   const when = conditions
     .map((condition) => describeCondition(condition, currency))
     .join(match === "all" ? " and " : " or ");

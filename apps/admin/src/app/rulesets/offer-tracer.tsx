@@ -15,7 +15,7 @@ import type {
 import { formatSlot } from "../../slots";
 import { blockRulesetKeys, blockTitle, type Block } from "../blocks/describe";
 import { forTenant } from "../config/model";
-import { pinnedCurrency, type RulesetCurrency } from "../config/ruleset-currency";
+import { ruleCurrency, type RulesetCurrency } from "../config/ruleset-currency";
 import { describeCondition } from "./describe";
 
 const errorMessages: Readonly<Record<string, string>> = {
@@ -186,7 +186,7 @@ function RuleResult({
         <ConditionList
           traces={rule.conditions}
           conditions={saved?.conditions ?? []}
-          currency={(saved && pinnedCurrency(saved)) ?? storeCurrency}
+          currency={saved ? ruleCurrency(saved, storeCurrency) : storeCurrency}
         />
       )}
       {rule.hidesOffers && <p className="muted">This rule turns off offers for this cart.</p>}

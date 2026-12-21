@@ -5,6 +5,7 @@ import {
   parseAmount,
   pinnedCurrency,
   rebaseAmount,
+  ruleCurrency,
   type RulesetCurrency,
 } from "./ruleset-currency";
 import { applyText, text, whole, type TextRule } from "./text-rules";
@@ -446,7 +447,7 @@ export function changeRule(
   const next = { ...row, ...values };
   const pin = pinOf(next);
   if (pin === pinOf(row)) return next;
-  const currency = pin ?? storeCurrency;
+  const currency = pin === undefined ? storeCurrency : pin;
   const rebase = (amount: string) => rebaseAmount(amount, row.currency, currency);
   return {
     ...next,
@@ -471,7 +472,7 @@ export function addRule(rows: readonly RuleRow[], currency: RulesetCurrency): re
 
 function ruleRow(rule: Json, storeCurrency: RulesetCurrency): RuleRow {
   const id = str(rule["id"]);
-  const currency = pinnedCurrency(rule) ?? storeCurrency;
+  const currency = ruleCurrency(rule, storeCurrency);
   return {
     rowId: `saved-${id}`,
     savedId: id,

@@ -12,7 +12,7 @@ import { blockSurfaceLabel, blockTypeLabel, rewardTypeLabel } from "./config/blo
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
 import { display, entryCurrency, PlanChanges } from "./config/plan-changes";
 import { isObject, objects, str, type Json } from "./config/promo-builder";
-import { pinnedCurrency, resolveRulesetCurrency } from "./config/ruleset-currency";
+import { resolveRulesetCurrency, ruleCurrency } from "./config/ruleset-currency";
 import { questionTypeLabel } from "./config/survey-builder";
 import { blockTitle, readBlock } from "./blocks/describe";
 import {
@@ -229,7 +229,7 @@ const ruleList = (value: unknown, currency: string | null) =>
     .toSorted((a, b) => Number(a["priority"] ?? 0) - Number(b["priority"] ?? 0))
     .map((entry, index) => {
       const rule = RuleSchema.safeParse(entry);
-      return `Rule ${index + 1}, ${rule.success ? describeRule(rule.data as Rule, pinnedCurrency(entry) ?? currency) : `${str(entry["id"])}: not valid`}`;
+      return `Rule ${index + 1}, ${rule.success ? describeRule(rule.data as Rule, ruleCurrency(entry, currency)) : `${str(entry["id"])}: not valid`}`;
     })
     .join("; ");
 
