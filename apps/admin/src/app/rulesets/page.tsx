@@ -6,6 +6,7 @@ import { PageHeader } from "../../page-header";
 import { hasLiveConfigSource, loadWorkspaceProfile } from "../../plan";
 import { ReportError } from "../../report-error";
 import { placementsByRuleset } from "../blocks/describe";
+import { OffersTabs } from "../offers-tabs";
 import { collectCatalogItems } from "./preview";
 import Sandbox from "./sandbox";
 
@@ -34,10 +35,13 @@ export default async function Rulesets() {
       >
         {workspace.source === "live" && <Badge>Version {workspace.version}</Badge>}
       </PageHeader>
+      <OffersTabs active="rulesets" />
       <p className="muted">Rules run in priority order. The first eligible offer wins.</p>
       <Sandbox
         rulesets={workspace.profile.rulesets}
         usedBy={placementsByRuleset(workspace.profile.blocks, workspace.profile.landingPages)}
+        blocks={workspace.profile.blocks}
+        tenantId={workspace.source === "live" ? workspace.tenantId : undefined}
         isPreview={workspace.source === "preview"}
         catalogItems={collectCatalogItems([
           workspace.profile.rulesets,

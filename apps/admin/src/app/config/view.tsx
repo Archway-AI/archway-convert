@@ -1,9 +1,52 @@
 import { serializeCanonicalProfile } from "@archwayai/convert-config";
-import { review, type ConfigBaseline } from "../../plan";
+import { review, type ConfigAuditResult, type ConfigBaseline } from "../../plan";
 import { PageHeader } from "../../page-header";
 import { draftScope } from "../draft-scope";
+import { PeerTabs } from "../peer-tabs";
 import { WorkspaceStateSync } from "../workspace";
+import { ConfigActivity } from "./activity";
 import Editor, { type EditorView } from "./editor";
+
+function ConfigTabs({ active }: { active: "review" | "activity" }) {
+  return (
+    <PeerTabs
+      label="Configuration views"
+      tabs={[
+        { href: "/config", label: "Review and publish", active: active === "review" },
+        { href: "/config?view=activity", label: "Activity", active: active === "activity" },
+      ]}
+    />
+  );
+}
+
+/** The read-only history of publishes and promotions. */
+export function ConfigActivityView({
+  audit,
+  shopDomain,
+}: {
+  audit: ConfigAuditResult;
+  /** The verified store. Absent in preview or when the profile did not load. */
+  shopDomain?: string | undefined;
+}) {
+  return (
+    <>
+      {audit.source === "error" ? (
+        <>
+          <WorkspaceStateSync state="unavailable" />
+          <h1>Configuration</h1>
+        </>
+      ) : (
+        <PageHeader
+          title="Configuration"
+          sample={audit.source === "preview"}
+          shopDomain={shopDomain}
+        />
+      )}
+      <ConfigTabs active="activity" />
+      <ConfigActivity audit={audit} />
+    </>
+  );
+}
 
 export function ConfigView({
   baseline,
@@ -17,6 +60,7 @@ export function ConfigView({
       <>
         <WorkspaceStateSync state="unavailable" />
         <h1>Configuration</h1>
+        <ConfigTabs active="review" />
         <p className="warning" role="status">
           {baseline.notice}
         </p>
@@ -32,6 +76,7 @@ export function ConfigView({
         sample={baseline.source === "sample"}
         shopDomain={shopDomain}
       />
+      <ConfigTabs active="review" />
       <p>
         {baseline.source === "live"
           ? baseline.applyEnabled

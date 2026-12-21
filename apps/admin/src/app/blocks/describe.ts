@@ -1,7 +1,7 @@
 import type { ConvertProfile } from "@archwayai/convert-config";
 
 type LandingPage = ConvertProfile["landingPages"][number];
-type Block = ConvertProfile["blocks"][number];
+export type Block = ConvertProfile["blocks"][number];
 
 /** The name a merchant would recognize: shopper-facing copy first, then the kind of block. */
 export function blockTitle(block: Block): string {

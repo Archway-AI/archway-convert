@@ -3,9 +3,10 @@
 import { useState, useSyncExternalStore } from "react";
 import { Badge } from "@archwayai/ui/ui";
 import type { Rule, Ruleset } from "@archwayai/convert-rules-engine/types";
-import type { Placement } from "../blocks/describe";
+import type { Block, Placement } from "../blocks/describe";
 import { WorkspaceLink, subscribeLocation } from "../workspace";
 import { describeCondition } from "./describe";
+import { OfferTracer } from "./offer-tracer";
 import { mugItem, mugPriceCents, previewCart, type CatalogPreviewItem } from "./preview";
 import { formatVariantId, shortenIds } from "../../ids";
 
@@ -112,12 +113,18 @@ export default function Sandbox({
   rulesets,
   catalogItems: candidates = [],
   usedBy = {},
+  blocks = [],
+  tenantId,
   isPreview = true,
 }: {
   rulesets: readonly Ruleset[];
   catalogItems?: readonly CatalogPreviewItem[];
   /** Ruleset id -> the blocks and landing pages that use it. */
   usedBy?: Readonly<Record<string, readonly Placement[]>>;
+  /** The placements a live check can include. */
+  blocks?: readonly Block[];
+  /** Pins live checks to the store this page loaded. Absent in preview. */
+  tenantId?: string | undefined;
   isPreview?: boolean;
 }) {
   // Client-side navigation uses pushState, which never updates the CSS :target element.
@@ -238,6 +245,32 @@ export default function Sandbox({
             : invalidMessage({ quantityValid, priceValid, productValid })}
         </p>
       </section>
+      {!isPreview && rulesets.length > 0 && (
+        <OfferTracer
+          rulesets={rulesets}
+          blocks={blocks}
+          tenantId={tenantId}
+          cart={
+            valid && item
+              ? {
+                  countryCode: country,
+                  cart: {
+                    currencyCode: "USD",
+                    subtotalCents: quantity * unitPriceCents,
+                    lines: [
+                      {
+                        productId: item.productId,
+                        variantId: item.variantId,
+                        quantity,
+                        unitPriceCents,
+                      },
+                    ],
+                  },
+                }
+              : null
+          }
+        />
+      )}
       <div className="columns">
         {rulesets.length === 0 && <p className="muted">No rulesets for this workspace.</p>}
         {rulesets.map((ruleset) => {

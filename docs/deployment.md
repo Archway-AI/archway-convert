@@ -121,7 +121,7 @@ The two URLs differ on purpose. `CONSOLE_OIDC_AUDIENCE` is the OAuth audience: i
 Two optional Convert Studio settings control the configuration endpoints:
 
 - `CONVERT_CONFIG_APPLY_URL` enables config apply. Set it to `https://api.convert.archwayai.com/v1/config/apply`. When it is unset, the Configuration page is read-only.
-- `CONVERT_CONFIG_EXPORT_URL` overrides the endpoint for reading the live profile. By default Convert Studio derives it from `CONVERT_CONFIG_APPLY_URL` when set, or else from `CONVERT_API_URL`, which gives `https://api.convert.archwayai.com/v1/config/export` in this example.
+- `CONVERT_CONFIG_EXPORT_URL` overrides the endpoint for reading the live profile. By default Convert Studio derives it from `CONVERT_CONFIG_APPLY_URL` when set, or else from `CONVERT_API_URL`, which gives `https://api.convert.archwayai.com/v1/config/export` in this example. The activity log reads `/v1/config/audit` next to that endpoint, so an override must end in `/export`.
 
 You can also serve both behind one origin with path routing.
 

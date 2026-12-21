@@ -14,6 +14,7 @@ import {
   WorkspaceLayout,
   WorkspaceStateContext,
   WorkspaceStatus,
+  isRouteActive,
   routes,
   useQueryEmbedded,
   useSidebarCollapsed,
@@ -58,8 +59,8 @@ function Rail({ pathname }: { pathname: string }) {
         Menu
       </button>
       <nav aria-label="Primary" id="primary-nav" data-open={menuOpen ? "true" : undefined}>
-        {routes.map(([href, label, Icon]) => {
-          const active = pathname === href;
+        {routes.map(([href, label, RouteIcon]) => {
+          const active = isRouteActive(pathname, href);
           return (
             <Link
               key={href}
@@ -69,7 +70,7 @@ function Rail({ pathname }: { pathname: string }) {
               aria-current={active ? "page" : undefined}
               onClick={() => setMenuOpen(false)}
             >
-              <Icon size={18} aria-hidden="true" />
+              <RouteIcon size={18} aria-hidden="true" />
               <span>{label}</span>
             </Link>
           );
@@ -96,7 +97,7 @@ function SidebarToggle() {
 }
 
 function Breadcrumb({ pathname }: { pathname: string }) {
-  const label = routes.find(([href]) => href === pathname)?.[1];
+  const label = routes.find(([href]) => isRouteActive(pathname, href))?.[1];
   return (
     <span className="breadcrumb">
       Convert
@@ -132,7 +133,7 @@ export function ConvertShell({
 }: ShellProps) {
   const pathname = usePathname();
   const queryEmbedded = useQueryEmbedded(initialQueryEmbedded);
-  const isReportingRoute = pathname === "/" || pathname === "/surveys";
+  const isReportingRoute = ["/", "/surveys"].some((href) => isRouteActive(pathname, href));
   const configured = isReportingRoute ? reportingConfigured : workspaceConfigured;
   const [state, reportState] = useWorkspaceState(configured);
   const [focusMode, setFocusMode] = useState(false);

@@ -289,8 +289,9 @@ main > .panel,
   border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
   white-space: nowrap;
 }
-/* Merchant-written badges have no length a single line could count on. */
+/* Merchant-written badges and actor names have no length a single line could count on. */
 .option-rows [data-slot="badge"],
+.activity [data-slot="badge"],
 .preview-frame [data-slot="badge"] {
   white-space: normal;
 }
@@ -1070,6 +1071,52 @@ a.btn-secondary:hover {
 }
 .preview-scores button {
   padding: 8px 0;
+}
+/* Links between two views of the same area, below the page title. */
+.peer-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin: 18px 0;
+  border-bottom: 1px solid var(--color-rule);
+}
+.peer-tabs a {
+  flex: 0 1 auto;
+  margin-bottom: -1px;
+  padding: 10px 2px;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  font-size: 15px;
+}
+.peer-tabs a:hover {
+  background: none;
+  color: var(--color-ink);
+}
+.peer-tabs a[aria-current] {
+  border-bottom-color: var(--color-accent);
+  background: none;
+  box-shadow: none;
+}
+.activity {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* What a live offer check found. */
+.trace-conditions {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+.trace-conditions h4 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.trace-conditions .trace-conditions {
+  padding-left: 16px;
 }
 /* Date range links on live reports. */
 .date-window {

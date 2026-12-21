@@ -1,5 +1,6 @@
 import { Badge, Card } from "@archwayai/ui/ui";
 import { headers } from "next/headers";
+import { OffersTabs } from "../offers-tabs";
 import { WorkspaceLink } from "../workspace";
 import { parseConsoleReturnUrl } from "../../chrome";
 import { gatewayAuthorization } from "../../http";
@@ -44,6 +45,7 @@ export default async function Blocks() {
       >
         {workspace.source === "live" && <Badge>Version {workspace.version}</Badge>}
       </PageHeader>
+      <OffersTabs active="blocks" />
       <p className="muted">Where offers and content appear in your store.</p>
       <div className="columns">
         {Object.entries(surfaces).map(([key, label]) => {

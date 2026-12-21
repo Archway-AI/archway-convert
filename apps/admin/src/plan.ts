@@ -12,6 +12,7 @@ import {
 } from "./auth";
 import { sample } from "./sample";
 import {
+  crossOrigin,
   DIGEST,
   gatewayAuthorization,
   isUpstreamStoreSelectionRequired,
@@ -202,7 +203,13 @@ export async function loadConfigBaseline(
 
 export type WorkspaceProfileResult =
   | { readonly source: "preview"; readonly profile: ConvertProfile }
-  | { readonly source: "live"; readonly profile: ConvertProfile; readonly version: number }
+  | {
+      readonly source: "live";
+      readonly profile: ConvertProfile;
+      readonly version: number;
+      /** The verified tenant, so checks run from this page stay pinned to its store. */
+      readonly tenantId?: string;
+    }
   | { readonly source: "error"; readonly status?: number; readonly error?: string };
 
 /** Loads the live tenant profile for workspace views, failing closed when live config is configured but unavailable. */
@@ -222,9 +229,184 @@ export async function loadWorkspaceProfile(
   if (!hasLiveConfigSource()) return { source: "preview", profile: sample };
   const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
   if (baseline.source === "live") {
-    return { source: "live", profile: baseline.profile, version: baseline.version };
+    const { profile, version, tenantId } = baseline;
+    return { source: "live", profile, version, ...(tenantId ? { tenantId } : {}) };
   }
   if (baseline.source === "unavailable")
     return { source: "error", status: baseline.status, error: baseline.error };
   return { source: "error" };
+}
+
+export type ConfigAuditSummary =
+  | {
+      readonly kind: "config_apply";
+      readonly added: number;
+      readonly updated: number;
+      readonly removed: number;
+    }
+  | {
+      readonly kind: "promote_winner";
+      readonly experimentKey: string;
+      readonly winnerVariantKey: string;
+      readonly force: boolean;
+      readonly days: number;
+    }
+  | { readonly kind: "redacted" | "unknown" };
+
+export interface ConfigAuditEntry {
+  readonly auditId: string;
+  readonly fromVersion: number;
+  readonly toVersion: number;
+  readonly profileDigest: string;
+  readonly actor: string;
+  readonly appliedAt: string;
+  readonly summary: ConfigAuditSummary;
+}
+
+export type ConfigAuditResult =
+  | { readonly source: "preview" }
+  | { readonly source: "live"; readonly entries: readonly ConfigAuditEntry[] }
+  | { readonly source: "error"; readonly status: number; readonly error: string };
+
+/** The read endpoint for GET /v1/config/audit, next to whichever export endpoint is configured. */
+export function configAuditApi(verifiedTenantId?: string) {
+  const api = configExportApi(verifiedTenantId);
+  if (!api?.export.endsWith("/export")) return null;
+  return { audit: api.export.replace(/\/export$/, "/audit"), tenantId: api.tenantId };
+}
+
+const AUDIT_LIMIT = /^(?:[1-9]|[1-4]\d|50)$/;
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const isCount = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= 0;
+const isText = (value: unknown, max: number): value is string =>
+  typeof value === "string" && value !== "" && value.length <= max;
+
+const failure = (status: number, error: string) => ({ status, body: { error } });
+
+function readAuditSummary(raw: unknown): ConfigAuditSummary | null {
+  if (!raw || typeof raw !== "object") return null;
+  const summary = raw as Record<string, unknown>;
+  switch (summary["kind"]) {
+    case "config_apply": {
+      const { added, updated, removed } = summary;
+      return isCount(added) && isCount(updated) && isCount(removed)
+        ? { kind: "config_apply", added, updated, removed }
+        : null;
+    }
+    case "promote_winner": {
+      const { experimentKey, winnerVariantKey, force, days } = summary;
+      return isText(experimentKey, 128) &&
+        isText(winnerVariantKey, 128) &&
+        typeof force === "boolean" &&
+        isCount(days)
+        ? { kind: "promote_winner", experimentKey, winnerVariantKey, force, days }
+        : null;
+    }
+    case "redacted":
+    case "unknown":
+      return { kind: summary["kind"] };
+    default:
+      return null;
+  }
+}
+
+function readAuditEntry(raw: unknown): ConfigAuditEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const { auditId, fromVersion, toVersion, profileDigest, actor, appliedAt, summary } =
+    raw as Record<string, unknown>;
+  const clean = readAuditSummary(summary);
+  return clean &&
+    typeof auditId === "string" &&
+    UUID.test(auditId) &&
+    isCount(fromVersion) &&
+    isCount(toVersion) &&
+    typeof profileDigest === "string" &&
+    // Uninstalling a store replaces the digest with this word.
+    (profileDigest === "redacted" || DIGEST.test(profileDigest)) &&
+    isText(actor, 512) &&
+    typeof appliedAt === "string" &&
+    ISO_INSTANT.test(appliedAt) &&
+    !Number.isNaN(Date.parse(appliedAt))
+    ? { auditId, fromVersion, toVersion, profileDigest, actor, appliedAt, summary: clean }
+    : null;
+}
+
+/**
+ * GET /v1/config/audit for the verified store, as an HTTP status and body. Pass `request` from a
+ * route handler to apply the cross-origin and `?tenantId=` narrowing checks. Fields the page does
+ * not use, and any answer about another store, are never passed on.
+ */
+export async function readConfigAudit(
+  authorization: string | null,
+  limit = "20",
+  request?: Request,
+): Promise<{ status: number; body: unknown }> {
+  const oidc = await (request
+    ? authorizeAdminRequest(request)
+    : authorizeAdminAuthorization(authorization));
+  if (oidc.kind === "denied") return failure(oidc.status, oidc.error);
+  const granted = oidc.kind === "granted" ? oidc.principal : null;
+  const token = granted
+    ? granted.authorization
+    : authorization && gatewayAuthorization(new Headers({ authorization }));
+  if (!granted && request && token && gatewayTenantMismatch(request))
+    return failure(403, "tenant_mismatch");
+  const api = configAuditApi(granted?.tenantId);
+  if (!api) return failure(503, "api_unconfigured");
+  if (!token) return failure(401, "unauthorized");
+  if (!granted && request && crossOrigin(request)) return failure(403, "cross_origin");
+  if (!AUDIT_LIMIT.test(limit)) return failure(400, "invalid_request");
+  const outage = failure(502, "api_unavailable");
+  try {
+    const response = await fetch(`${api.audit}?tenantId=${api.tenantId}&limit=${limit}`, {
+      method: "GET",
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+      headers: { authorization: token, accept: "application/json" },
+    });
+    if (!response.ok) {
+      if (response.status === 403)
+        return failure(
+          403,
+          (await isUpstreamStoreSelectionRequired(response))
+            ? "store_selection_required"
+            : "forbidden",
+        );
+      void response.body?.cancel().catch(() => {});
+      if (response.status === 401) return failure(401, "unauthorized");
+      return response.status === 422 ? failure(422, "unsafe_audit_output") : outage;
+    }
+    const parsed = await readJsonBodyWithLimit(response);
+    if (!parsed.ok || !parsed.value || typeof parsed.value !== "object") return outage;
+    const { tenantId, entries } = parsed.value as Record<string, unknown>;
+    if (tenantId !== api.tenantId || !Array.isArray(entries) || entries.length > Number(limit))
+      return outage;
+    const clean = entries.map(readAuditEntry);
+    return clean.includes(null)
+      ? outage
+      : { status: 200, body: { tenantId: api.tenantId, entries: clean } };
+  } catch {
+    return outage;
+  }
+}
+
+/** The activity log for the configuration page. Only an unconfigured workspace is a preview. */
+export async function loadConfigAudit(
+  authorization: string | null,
+  requestHeaders?: Headers,
+  limit = 20,
+): Promise<ConfigAuditResult> {
+  if (consoleOidcMode() !== "invalid") {
+    const dual = rejectDualCredentials(
+      requestHeaders ?? new Headers(authorization ? { authorization } : {}),
+    );
+    if (!dual.ok) return { source: "error", status: dual.status, error: dual.error };
+  }
+  if (!hasLiveConfigSource()) return { source: "preview" };
+  const { status, body } = await readConfigAudit(authorization, String(limit));
+  return status === 200
+    ? { source: "live", entries: (body as { entries: ConfigAuditEntry[] }).entries }
+    : { source: "error", status, error: (body as { error: string }).error };
 }
