@@ -1098,9 +1098,10 @@ export function reconcileDraftWithBaseline(
   // An entry that is already in question is settled first, which can also fix what points to it.
   const pending = new Set(asked.map(conflictPage));
   const open = [...asked, ...linked.conflicts.filter((item) => !pending.has(conflictPage(item)))];
+  const rebasedDraft = pruneStaleBindings(linked.draft);
   return open.length
-    ? { status: "conflict", conflicts: open, draft: linked.draft }
-    : { status: "reapplicable", draft: linked.draft };
+    ? { status: "conflict", conflicts: open, draft: rebasedDraft }
+    : { status: "reapplicable", draft: rebasedDraft };
 }
 
 /** The draft left after `profile` was published: edits it already contains are done. */
@@ -1116,13 +1117,14 @@ export function withoutPublished(
       removedFields.every((field) => own(live, field) === undefined)
     );
   };
-  return DOMAINS.reduce<WorkspaceDraft | null>(
+  const left = DOMAINS.reduce<WorkspaceDraft | null>(
     (rest, domain) =>
       stagedDomainEdits(draft, domain)
         .filter((edit) => isDone(domain, edit))
-        .reduce((left, { key }) => unstageDomainEdit(left, domain, key), rest),
+        .reduce((next, { key }) => unstageDomainEdit(next, domain, key), rest),
     draft,
   );
+  return left && pruneStaleBindings(left);
 }
 
 /* Storage: one sessionStorage entry per workspace scope. */
@@ -1159,6 +1161,21 @@ function bindingFits({ key, entry, autoBound }: StagedEdit, blocks: StagedEdits)
     ) &&
     previousExperimentKey !== key &&
     (!block || block.entry[OWNER] === key)
+  );
+}
+
+/**
+ * The draft without bindings that live changes have made stale, such as a block the store unbound
+ * or moved to the holdout, so a draft rebased onto the store or left after publishing still reads
+ * back from storage.
+ */
+function pruneStaleBindings(draft: WorkspaceDraft): WorkspaceDraft {
+  const stale = stagedDomainEdits(draft, "experiments").filter(
+    (edit) => !bindingFits(edit, draft.blocks),
+  );
+  return stale.reduce(
+    (next, edit) => replaceEdit(next, "experiments", edit.key, withoutAutoBound(edit)),
+    draft,
   );
 }
 

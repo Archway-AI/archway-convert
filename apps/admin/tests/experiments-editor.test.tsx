@@ -816,6 +816,67 @@ describe("Codex R2 binding regressions", () => {
   });
 });
 
+/** `rebound()` with an independent heading edit on the bound block. */
+const reboundWithHeading = () => {
+  const unbound = blockEdit("pair", { heading: "Mine", experimentKey: undefined });
+  const { entry } = built(saved, { name: "Renamed" }, applyStagedDraft(store, unbound));
+  return stageBlockBinding(stage(entry, saved, unbound), base, "pair", "checkout-pair")!;
+};
+const restored = (draft: WorkspaceDraft | null) => parseDraft(JSON.stringify(draft));
+
+describe("Codex R3 binding regressions", () => {
+  it("keeps a rebased draft whose block the store paused and unbound", () => {
+    const draft = reboundWithHeading();
+    expect(draft.experiments["checkout-pair"]!.autoBound).toBeDefined();
+    const paused = withEntry(
+      liveBlock("pair", { experimentKey: undefined }).profile,
+      "experiments",
+      { ...saved, status: "paused" },
+    );
+    const result = reconcileDraftWithBaseline(draft, live(paused));
+    expect(result.status).toBe("reapplicable");
+    expect(result.draft.blocks["pair"]!.changedFields).toEqual({ heading: "Mine" });
+    expect(result.draft.experiments["checkout-pair"]!.changedFields).toEqual({ name: "Renamed" });
+    expect(restored(result.draft)).toEqual(result.draft);
+    expect(result.draft.experiments["checkout-pair"]).not.toHaveProperty("autoBound");
+  });
+
+  it("keeps a rebased draft whose block the store moved to the holdout", () => {
+    const draft = reboundWithHeading();
+    const variants = armsOf(saved).map((variant) => ({
+      ...variant,
+      blockKey: variant["isHoldout"] === true ? "pair" : "spare",
+    }));
+    const moved = withEntry(
+      liveBlock("spare", { experimentKey: "checkout-pair" }).profile,
+      "experiments",
+      { ...saved, variants },
+    );
+    const result = reconcileDraftWithBaseline(draft, live(moved));
+    expect(result.status).toBe("reapplicable");
+    expect(result.draft.experiments["checkout-pair"]!.changedFields).toEqual({ name: "Renamed" });
+    expect(restored(result.draft)).toEqual(result.draft);
+    expect(result.draft.experiments["checkout-pair"]).not.toHaveProperty("autoBound");
+  });
+
+  it("keeps what is left after a partial publish storable", () => {
+    const draft = reboundWithHeading();
+    const applied = applyStagedDraft(store, draft);
+    // Only the block was published.
+    const blockOnly = withEntry(store, "blocks", findBlock(applied, "pair")!);
+    const left = withoutPublished(draft, blockOnly)!;
+    expect(left.blocks).toEqual({});
+    expect(restored(left)).toEqual(left);
+    // The block was published and then given to another experiment.
+    const taken = withEntry(store, "blocks", {
+      ...findBlock(applied, "pair")!,
+      experimentKey: "cart-pair",
+    });
+    const rest = withoutPublished(draft, taken)!;
+    expect(restored(rest)).toEqual(rest);
+  });
+});
+
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
