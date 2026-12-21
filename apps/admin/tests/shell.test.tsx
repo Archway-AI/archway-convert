@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
 import { act, useEffect, useState } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { renderToStaticMarkup as render } from "react-dom/server";
+import { renderToStaticMarkup as render, renderToString } from "react-dom/server";
 
-vi.mock("next/navigation", () => ({ usePathname: () => "/promos" }));
+const pathnameMock = vi.hoisted(() => vi.fn<() => string>(() => "/promos"));
+vi.mock("next/navigation", () => ({ usePathname: pathnameMock }));
 
 import Shell, { AppWorkspace, ConvertShell } from "../src/app/shell";
 import {
@@ -14,6 +15,7 @@ import {
   readQueryEmbedded,
   subscribeLocation,
 } from "../src/app/workspace";
+import { ReportError } from "../src/report-error";
 
 const routeCount = (html: string) =>
   html.match(/<nav aria-label="Primary"[^>]*>(.*?)<\/nav>/)![1]!.match(/<a /g)!.length;
@@ -41,6 +43,7 @@ function fakeWindow(search = "") {
 }
 
 afterEach(() => {
+  pathnameMock.mockImplementation(() => "/promos");
   vi.unstubAllGlobals();
 });
 
@@ -166,6 +169,51 @@ describe("standalone <-> embedded toggles", () => {
     } finally {
       act(() => root.unmount());
       container.remove();
+      window.history.replaceState({}, "", "/");
+    }
+  });
+});
+
+describe("store selection hydration", () => {
+  it.each([
+    ["/", "Overview"],
+    ["/surveys", "Surveys"],
+  ])("hydrates %s without mismatches", async (path, title) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    pathnameMock.mockReturnValue(path);
+    window.history.replaceState({}, "", path);
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const onRecoverableError = vi.fn();
+    const page = (
+      <ConvertShell reportingConfigured={true} workspaceConfigured={true}>
+        <ReportError title={title} error="store_selection_required" />
+      </ConvertShell>
+    );
+    const container = document.createElement("div");
+    document.body.append(container);
+    let root: ReturnType<typeof hydrateRoot> | undefined;
+    try {
+      const browserWindow = window;
+      vi.stubGlobal("window", undefined); // render as the server does
+      const html = renderToString(page);
+      vi.stubGlobal("window", browserWindow);
+      container.innerHTML = html;
+      const serverAlert = container.querySelector('[role="alert"]');
+      expect(serverAlert).not.toBeNull();
+      await act(async () => {
+        root = hydrateRoot(container, page, { onRecoverableError });
+      });
+      expect(onRecoverableError).not.toHaveBeenCalled();
+      expect(consoleError).not.toHaveBeenCalled();
+      expect(container.querySelector("header")!.textContent).toContain("Live workspace");
+      expect(container.querySelector("h1")!.textContent).toBe(title);
+      const alert = container.querySelector('[role="alert"]');
+      expect(alert).toBe(serverAlert); // hydrated in place, not re-rendered on the client
+      expect(alert!.textContent).toBe("Select a store in Archway Console to load this workspace.");
+    } finally {
+      await act(async () => root?.unmount());
+      container.remove();
+      consoleError.mockRestore();
       window.history.replaceState({}, "", "/");
     }
   });

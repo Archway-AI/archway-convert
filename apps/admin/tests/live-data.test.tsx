@@ -676,10 +676,14 @@ describe("multi-store Console OIDC", () => {
     },
   );
 
-  it("marks reporting routes live in the layout without CONVERT_API_URL", async () => {
-    vi.stubEnv("CONVERT_API_URL", undefined);
-    expect(render(await Layout({ children: null }))).toContain("Live workspace");
-    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
-    expect(render(await Layout({ children: null }))).toContain("Sample workspace");
-  });
+  it.each(["/", "/surveys"])(
+    "marks %s live in the layout without CONVERT_API_URL",
+    async (path) => {
+      pathnameMock.mockReturnValue(path);
+      vi.stubEnv("CONVERT_API_URL", undefined);
+      expect(render(await Layout({ children: null }))).toContain("Live workspace");
+      vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+      expect(render(await Layout({ children: null }))).toContain("Sample workspace");
+    },
+  );
 });

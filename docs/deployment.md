@@ -72,7 +72,7 @@ Set the same values on both services:
 
 | Variable                             | Value                                                                                                                                                                                               |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CONSOLE_OIDC_ENABLED`               | `true` or `false` (default). Any other value fails closed.                                                                                                                                          |
+| `CONSOLE_OIDC_ENABLED`               | `true` enables Console OIDC. Unset, empty or `false` leaves it disabled. Any other value is invalid and fails closed.                                                                               |
 | `CONSOLE_OIDC_ISSUER`                | Exact Console origin, with no path or trailing slash.                                                                                                                                               |
 | `CONSOLE_OIDC_AUDIENCE`              | Exact `resourceUri` that Console registers for Convert, with no trailing slash.                                                                                                                     |
 | `CONSOLE_OIDC_CLIENT_ID`             | OAuth client ID that Console issues for Convert.                                                                                                                                                    |
@@ -80,6 +80,8 @@ Set the same values on both services:
 | `CONSOLE_OIDC_MAX_TOKEN_TTL_SECONDS` | Longest accepted token lifetime, integer 60 to 3600, default 3600.                                                                                                                                  |
 | `CONSOLE_OIDC_STORE_BINDINGS_JSON`   | Nonempty JSON array of objects with `orgId`, `storeId` and `tenantId`. Add one entry per store. `storeId` is the Console store UUID and `tenantId` is the Convert tenant UUID. Each pair is unique. |
 | `CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP`   | `true` permits loopback `http:` URLs with an explicit port for local development. Production ignores it.                                                                                            |
+
+`CONSOLE_OIDC_ENABLED` is matched exactly. Unset, an empty string (`""`) and `false` leave Console OIDC disabled, and `true` enables it. Any other value, such as `TRUE`, `1` or `yes`, is invalid: the API refuses to start, and Admin Studio returns 503 from its JSON endpoints and renders an error with no preview or live data on its pages.
 
 Console OIDC and static admin tokens are mutually exclusive. When `CONSOLE_OIDC_ENABLED=true`, unset `CONVERT_ADMIN_TOKEN`, `CONVERT_ADMIN_ACTOR`, `CONVERT_ADMIN_TENANT_IDS` and `CONVERT_ADMIN_TOKENS_JSON`. If any of them has a value, the API refuses to start and the admin returns 503. `convert-worker` validates the same runtime environment as `convert-api`, so apply the same OIDC and static token settings to both.
 
@@ -99,7 +101,9 @@ Console issues `RS256` access tokens with type `at+jwt`. Convert verifies each s
 
 - When an organization has one active installed store, Console emits its `store_id` automatically.
 - When an organization has several active stores, the user must select the active store in Console.
-- When the selection is missing, invalid, expired or not installed, Console omits `store_id`. Convert then returns 403 `store_selection_required` from the API, MCP and Admin Studio. Admin Studio pages ask the user to select a store in Console.
+- When the selection is missing, invalid, expired or not installed, Console omits `store_id`. Convert then refuses the request:
+  - API, MCP and Admin JSON endpoints return HTTP 403 with `{"error":"store_selection_required"}`.
+  - Admin Studio pages render an alert that asks the user to select a store in Archway Console, with no preview or live data. The Configuration page shows the same request as a status message.
 - Other roles, such as `member` and `viewer`, get 403 `forbidden`.
 
 #### Audience and launch URL
@@ -110,6 +114,14 @@ When Convert Studio (`https://convert.archwayai.com`) and Convert API (`https://
 
 1. Set both `resourceUri` and `launchUrl` in Console to `https://convert.archwayai.com`.
 2. Set `CONSOLE_OIDC_AUDIENCE=https://convert.archwayai.com` on both Convert Studio and Convert API.
+3. Set `CONVERT_API_URL=https://api.convert.archwayai.com` on Convert Studio.
+
+The two URLs differ on purpose. `CONSOLE_OIDC_AUDIENCE` is the OAuth audience: it matches Console's `resourceUri` and `launchUrl`, and stays on the Studio origin even for Convert API. `CONVERT_API_URL` is the upstream base URL that Convert Studio calls. It must be a public `https:` URL. Without it, reports return 503 `api_unconfigured`.
+
+Two optional Convert Studio settings control the configuration endpoints:
+
+- `CONVERT_CONFIG_APPLY_URL` enables config apply. Set it to `https://api.convert.archwayai.com/v1/config/apply`. When it is unset, the Configuration page is read-only.
+- `CONVERT_CONFIG_EXPORT_URL` overrides the endpoint for reading the live profile. By default Convert Studio derives it from `CONVERT_CONFIG_APPLY_URL` when set, or else from `CONVERT_API_URL`, which gives `https://api.convert.archwayai.com/v1/config/export` in this example.
 
 You can also serve both behind one origin with path routing.
 
