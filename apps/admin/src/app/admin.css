@@ -1106,9 +1106,17 @@ a.btn-secondary:hover {
 }
 .conflict-values {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   margin: 12px 0;
+}
+.review-dialog h4 {
+  margin: 12px 0 0;
+}
+.review-dialog pre {
+  margin: 4px 0 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .conflict-values dt {
   color: var(--color-muted);
@@ -1116,6 +1124,7 @@ a.btn-secondary:hover {
 }
 .conflict-values dd {
   margin: 4px 0 0;
+  overflow-wrap: anywhere;
 }
 @media (min-width: 1200px) {
   .preview-canvas[data-view="compare"] {

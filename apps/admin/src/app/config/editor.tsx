@@ -12,6 +12,7 @@ import {
   useWorkspaceDraft,
   withoutPublished,
   type LoadedBaseline,
+  type UnresolvedEdit,
   type WorkspaceDraft,
 } from "../draft-store";
 import { GuidedBuilders, readDraft } from "./guided-builders";
@@ -51,10 +52,17 @@ function draftSource(draft: WorkspaceDraft | null) {
   return { kind: "", pages: "Promos and Surveys", lists: ["promoPlacements", "surveys"] };
 }
 
+const entryNames = { promos: "promo", surveys: "survey" } as const;
+const describeUnresolved = ({ domain, key, matches }: UnresolvedEdit) =>
+  matches
+    ? `Source JSON has ${matches} entries for ${entryNames[domain]} ${key}.`
+    : `Source JSON no longer has ${entryNames[domain]} ${key}.`;
+
 function handoffWarning(
   handoff: Handoff,
   { kind, pages, lists }: ReturnType<typeof draftSource>,
   malformed: readonly string[],
+  unresolved: readonly UnresolvedEdit[],
 ) {
   switch (handoff) {
     case "invalid":
@@ -64,6 +72,8 @@ function handoffWarning(
     case "conflict":
       return `Source JSON has different values for the same settings. Review the conflict from ${pages}, or revert those settings here first. Your text was not changed.`;
     case "stuck":
+      if (unresolved.length)
+        return `${unresolved.map(describeUnresolved).join(" ")} The discarded changes may still be there under another key. Apply stays off until this is settled. Make each key name exactly one entry, then select Discard again. You can also restore Source JSON to before load, which drops every edit made here since.`;
       return `The discarded ${kind}changes are still in Source JSON because it could not be read. Apply stays off until they are removed. Fix the syntax and make ${lists.join(" and ")} ${lists.length > 1 ? "lists" : "a list"}, then select Discard again.`;
     default:
       return null;
@@ -102,10 +112,12 @@ export default function Editor({
   const drafts = useWorkspaceDraft(workspace ?? UNKNOWN_WORKSPACE, false);
   const [handoff, setHandoff] = useState<Handoff>("offered");
   const [malformed, setMalformed] = useState<readonly string[]>([]);
+  /** The loaded edits that the last Discard could not find in Source JSON. */
+  const [unresolved, setUnresolved] = useState<readonly UnresolvedEdit[]>([]);
   const [loadedDraft, setLoadedDraft] = useState<LoadedDraft | null>(null);
   // After a stuck Discard only the loaded copy still says what has to come out.
   const source = draftSource(drafts.draft ?? loadedDraft?.draft ?? null);
-  const warning = handoffWarning(handoff, source, malformed);
+  const warning = handoffWarning(handoff, source, malformed, unresolved);
   const staged = allStagedEdits(drafts.draft).length;
   useEffect(() => {
     if (state.status !== "checking") return;
@@ -185,23 +197,30 @@ export default function Editor({
     edit(after, "plan");
   }
 
-  function discardStaged() {
-    drafts.update(() => null);
-    if (loadedDraft) {
-      const { before, beforeProfile, after, draft } = loadedDraft;
-      const profile = readDraft(text);
-      if (!profile || malformedLists(profile, draft).length) {
-        setHandoff("stuck");
-        // Replaces any reviewed plan, so Apply cannot publish the discarded changes.
-        setState({ status: "error", message: "Fix Source JSON, then review changes again." });
-        return;
-      }
-      const reverted = () =>
-        JSON.stringify(revertStagedDraft(profile, draft, beforeProfile), null, 2);
-      edit(text === after ? before : reverted(), "plan");
-    }
+  function finishDiscard(next: string) {
+    edit(next, "plan");
     setLoadedDraft(null);
     setHandoff("offered");
+  }
+
+  /** Keeps the loaded copy, so Discard can be tried again. */
+  function blockDiscard(missing: readonly UnresolvedEdit[]) {
+    setUnresolved(missing);
+    setHandoff("stuck");
+    // Replaces any reviewed plan, so Apply cannot publish the discarded changes.
+    setState({ status: "error", message: "Fix Source JSON, then review changes again." });
+  }
+
+  function discardStaged() {
+    drafts.update(() => null);
+    if (!loadedDraft) return setHandoff("offered");
+    const { before, beforeProfile, after, draft } = loadedDraft;
+    if (text === after) return finishDiscard(before);
+    const profile = readDraft(text);
+    if (!profile || malformedLists(profile, draft).length) return blockDiscard([]);
+    const reverted = revertStagedDraft(profile, draft, beforeProfile);
+    if (!reverted.ok) return blockDiscard(reverted.unresolved);
+    finishDiscard(JSON.stringify(reverted.profile, null, 2));
   }
 
   function showSource(open: boolean) {
@@ -238,6 +257,15 @@ export default function Editor({
             <Button variant="secondary" disabled={locked} onClick={discardStaged}>
               Discard
             </Button>
+            {handoff === "stuck" && loadedDraft && (
+              <Button
+                variant="secondary"
+                disabled={locked}
+                onClick={() => finishDiscard(loadedDraft.before)}
+              >
+                Restore Source JSON to before load
+              </Button>
+            )}
           </div>
         </section>
       )}

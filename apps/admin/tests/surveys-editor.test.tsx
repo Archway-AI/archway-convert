@@ -122,6 +122,15 @@ const draftOf = (...edits: [DraftDomain, Json, Json | null][]) =>
     null,
   )!;
 
+function reverted(...args: Parameters<typeof revertStagedDraft>): Json {
+  const result = revertStagedDraft(...args);
+  if (!result.ok) throw new Error("Unresolved: " + JSON.stringify(result.unresolved));
+  return result.profile;
+}
+const { followUpQuestions: _omitted, ...plain } = saved;
+const other = { key: "other", label: "Something else" };
+const RESERVED = "The key 'other' is reserved when Allow Other is enabled.";
+
 describe("survey entries", () => {
   it("changes only what the form shows and keeps option keys", () => {
     expect(built({})).toEqual(saved);
@@ -173,15 +182,44 @@ describe("survey entries", () => {
   });
 
   it("validates the selection limit against the options offered", () => {
-    for (const maxSelections of ["0", "4", "1.5", "two"])
+    for (const maxSelections of ["0", "5", "1.5", "two"])
       expect(refused({ maxSelections })).toBe(
-        "Enter max selections as a whole number from 1 to 3.",
+        "Enter max selections as a whole number from 1 to 4.",
       );
-    expect(built({ maxSelections: "3" })["maxSelections"]).toBe(3);
+    // The write-in choice counts as one more answer.
+    expect(built({ maxSelections: "4" })["maxSelections"]).toBe(4);
+    expect(refused({ allowOther: false, maxSelections: "4" })).toContain("from 1 to 3.");
+    const twenty = Array.from({ length: 20 }, (_, i) => ({ key: `o${i}`, label: `Option ${i}` }));
+    const many = buildSurveyEntry(plain, { ...form, optionRows: twenty, maxSelections: "21" });
+    expect(many).toMatchObject({ message: expect.stringContaining("from 1 to 20.") });
     expect(built({ maxSelections: " " })).not.toHaveProperty("maxSelections");
     expect(built({ questionType: "single_choice", maxSelections: "99" })).not.toHaveProperty(
       "maxSelections",
     );
+  });
+
+  it("reserves the key other for the write-in choice", () => {
+    const labels = [{ label: "Search" }, { label: "Other" }];
+    expect(refused({ optionRows: labels })).toContain(RESERVED);
+    for (const allowOther of [true, undefined])
+      expect(
+        buildSurveyEntry(undefined, {
+          ...surveyDefaults,
+          options: "Search, Other",
+          ...(allowOther === undefined ? {} : { allowOther }),
+        }),
+      ).toMatchObject({ ok: false, message: expect.stringContaining(RESERVED) });
+
+    const withOther = { ...plain, allowOther: false, options: [rows[0], rows[1], other] };
+    expect(
+      built({ optionRows: [rows[0]!, rows[1]!, other], allowOther: false }, withOther),
+    ).toEqual(withOther);
+    const toggled = { ...surveyFormFromEntry(withOther), allowOther: true };
+    expect(buildSurveyEntry(withOther, toggled)).toMatchObject({
+      ok: false,
+      message: expect.stringContaining(RESERVED),
+    });
+    expect(built({ questionType: "nps" }, withOther)).not.toHaveProperty("options");
   });
 
   it("clears blank labels and drops the whole incentive with its coupon", () => {
@@ -276,16 +314,16 @@ describe("drafts across promos and surveys", () => {
 
   it("takes both parts back out and keeps what was typed since", () => {
     const loaded = applyStagedDraft(base.profile, both);
-    expect(revertStagedDraft(loaded, both, base.profile)).toEqual(base.profile);
+    expect(reverted(loaded, both, base.profile)).toEqual(base.profile);
     const typed = { ...loaded, surveys: [{ ...surveyEdit, targetCountries: ["CA"] }] };
-    expect(revertStagedDraft(typed, both, base.profile)["surveys"]).toEqual([
+    expect(reverted(typed, both, base.profile)["surveys"]).toEqual([
       { ...saved, targetCountries: ["CA"] },
     ]);
     // A type changed by the draft itself is undone field by field too.
     const toSingle = built({ questionType: "single_choice" });
     const retyped = draftOf(["surveys", toSingle, saved]);
     const handEdited = { ...loaded, surveys: [{ ...toSingle, targetCountries: ["CA"] }] };
-    expect(revertStagedDraft(handEdited, retyped, base.profile)["surveys"]).toEqual([
+    expect(reverted(handEdited, retyped, base.profile)["surveys"]).toEqual([
       { ...saved, targetCountries: ["CA"] },
     ]);
   });
@@ -331,7 +369,7 @@ describe("drafts across promos and surveys", () => {
     [
       "live raised the limit above the options the draft kept",
       { options: [rows[0], rows[1]] },
-      { maxSelections: 3 },
+      { maxSelections: 4 },
     ],
   ])("asks about the whole survey when %s", (_name, mine, theirs) => {
     const entry = { ...saved, ...mine };
@@ -349,6 +387,19 @@ describe("drafts across promos and surveys", () => {
     const kept = reconcileDraftWithBaseline(draft, fresh, { [id]: "draft" });
     if (kept.status !== "reapplicable") throw new Error("Unexpected conflict");
     expect(findSurvey(applyStagedDraft(fresh.profile, kept.draft), "post-delivery")).toEqual(entry);
+  });
+
+  it("asks when live turns on the write-in choice under a drafted Other option", () => {
+    const off = { ...plain, allowOther: false };
+    const named = { ...off, options: [...rows, other] };
+    const fresh = moved(off);
+    const draft = draftOf(["surveys", named, off]);
+    expect(reconcileDraftWithBaseline(draft, fresh).status).toBe("reapplicable");
+    const on = { ...fresh, profile: { ...fresh.profile, surveys: [plain] } };
+    expect(reconcileDraftWithBaseline(draft, on)).toMatchObject({
+      status: "conflict",
+      conflicts: [{ field: "*", liveValue: plain, draftValue: named }],
+    });
   });
 
   it("asks before restoring a removed survey, and merges unrelated live changes", () => {
@@ -411,14 +462,14 @@ function enter(label: string, value: string) {
   });
 }
 
+const typed = (questionType: string): Json => {
+  const { maxSelections: _max, followUpQuestions: _followUps, ...rest } = saved;
+  return { ...rest, questionType };
+};
+
 describe("survey preview", () => {
   const frame = ".preview-frame";
   const count = (selector: string) => container.querySelectorAll(`${frame} ${selector}`).length;
-  const typed = (questionType: string): Json => {
-    const { maxSelections: _max, followUpQuestions: _followUps, ...rest } = saved;
-    return { ...rest, questionType };
-  };
-
   it("draws every question type", async () => {
     await mount(<SurveyPreview entry={saved} />);
     expect(shown()).toContain("Simulated checkout survey preview");
@@ -442,6 +493,29 @@ describe("survey preview", () => {
     expect(count("[type=date]")).toBe(1);
   });
 
+  it("lists the write-in choice once, under the label Commerce would use", async () => {
+    const { otherLabel: _label, ...unlabeled } = saved;
+    const options = [rows[0], rows[1], other];
+    await mount(<SurveyPreview entry={{ ...unlabeled, options, maxSelections: 20 }} />);
+    expect(count("[type=checkbox]")).toBe(3);
+    expect(shown(frame)).toContain("Something else");
+    expect(shown(frame)).toContain("Choose up to 3.");
+    expect(shown()).not.toContain("will not show this survey");
+
+    await mount(<SurveyPreview entry={{ ...saved, options }} />);
+    expect(count("[type=checkbox]")).toBe(3);
+    expect(shown(frame)).toContain("Somewhere else");
+    expect(shown(frame)).not.toContain("Something else");
+
+    const two = { ...typed("single_choice"), options: [rows[0], other] };
+    await mount(<SurveyPreview entry={two} />);
+    expect(count("[type=radio]")).toBe(2);
+    expect(shown()).toContain("Archway Commerce will not show this survey.");
+    await mount(<SurveyPreview entry={{ ...two, allowOther: false }} />);
+    expect(count("[type=radio]")).toBe(2);
+    expect(shown()).not.toContain("will not show this survey");
+  });
+
   it("compares devices and shows the coupon only after submitting", async () => {
     await mount(<SurveyPreview entry={{ ...saved, enabled: false }} />);
     expect(shown()).toContain("Shoppers will not see this survey until you enable it.");
@@ -455,8 +529,8 @@ describe("survey preview", () => {
       expect(node.textContent).toContain("Thanks for sharing!");
       expect(node.textContent).toContain("10% offTHANKS10");
     }
-    const { incentive: _incentive, ...plain } = saved;
-    await mount(<SurveyPreview entry={plain} />);
+    const { incentive: _incentive, ...noCoupon } = saved;
+    await mount(<SurveyPreview entry={noCoupon} />);
     expect(shown(frame)).toContain("Thanks for sharing!");
     expect(shown(frame)).not.toContain("THANKS10");
   });
@@ -501,6 +575,8 @@ function fakeApi(live: { version: number; digest: string; profile: Json }) {
   return applied;
 }
 
+const toggleOther = () => act(async () => (field('Allow "Other"') as HTMLInputElement).click());
+
 describe("surveys workspace", () => {
   it("edits, previews, stages and publishes without touching advanced settings", async () => {
     const applied = fakeApi(base);
@@ -541,11 +617,56 @@ describe("surveys workspace", () => {
     await enter("Placement slot", "thank_you_after_details");
     await click("Stage changes");
     await click("Review & publish");
-    expect(shown("dialog")).toMatch(/Live store value ?Search, Social media/);
-    expect(shown("dialog")).toMatch(/Your draft value ?Search, Social media, A friend/);
+    expect(shown("dialog")).toMatch(/Live store value ?Search \(search\), Social media \(social\)/);
+    expect(shown("dialog")).toMatch(
+      /Your draft value ?Search \(search\), Social media \(social\), A friend \(friend\)/,
+    );
     expect(shown("dialog h3")).toBe("Options");
     await click("Keep my edit");
     expect(button("Apply 1 change").disabled).toBe(false);
+  });
+
+  it("shows every difference when the whole survey conflicts", async () => {
+    const followUpQuestions = [
+      { parentOptionKey: "social", prompt: "Which app?", allowFreeText: true },
+      { parentOptionKey: "friend", prompt: "Who told you?", allowFreeText: true },
+    ];
+    fakeApi(moved({ followUpQuestions }));
+    await mount(page(editing));
+    await click("Remove option Friend or family");
+    await click("Stage changes");
+    await click("Review & publish");
+    expect(shown("dialog h3")).toBe("Whole survey");
+    const group = (name: string) => shown(`dialog [aria-label="${name} difference"]`);
+    const kept = "Search (search), Social media (social)";
+    expect(group("Options")).toBe(
+      `OptionsLive store value${kept}, Friend or family (friend)Your draft value${kept}`,
+    );
+    const social = "Which app? (after social), free text on";
+    expect(group("Follow-up questions")).toBe(
+      `Follow-up questionsLive store value${social}; Who told you? (after friend), free text onYour draft value${social}`,
+    );
+    expect(container.querySelectorAll('dialog [aria-label$=" difference"]')).toHaveLength(2);
+    const [live, mine] = [...container.querySelectorAll("dialog details.technical pre")].map(
+      (node) => JSON.parse(node.textContent!) as Json,
+    );
+    expect(live).toEqual({ ...saved, followUpQuestions });
+    expect(mine).toEqual({ ...saved, options: rows.slice(0, 2) });
+    expect(shown("dialog summary")).toBe("View full live and draft values");
+    await click("Keep my edit");
+    expect(button("Apply 1 change").disabled).toBe(false);
+  });
+
+  it("refuses an option named Other while Allow Other is on", async () => {
+    await mount(page({ initialNew: true, summaries: undefined }));
+    await enter("Option 2", "Other");
+    expect(shown('form [role="alert"]')).toContain(RESERVED);
+    expect(button("Stage changes").disabled).toBe(true);
+    await toggleOther();
+    expect(button("Stage changes").disabled).toBe(false);
+    await toggleOther();
+    expect(shown('form [role="alert"]')).toContain(RESERVED);
+    expect(button("Stage changes").disabled).toBe(true);
   });
 
   it("creates a survey and refuses a key that is taken", async () => {
@@ -622,17 +743,18 @@ describe("surveys workspace", () => {
   });
 });
 
+const source = () => container.querySelector<HTMLTextAreaElement>("#profile")!;
+const type = (value: string) =>
+  act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+      source(),
+      value,
+    );
+    source().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));
+
 describe("configuration handoff for surveys", () => {
-  const source = () => container.querySelector<HTMLTextAreaElement>("#profile")!;
-  const type = (value: string) =>
-    act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
-        source(),
-        value,
-      );
-      source().dispatchEvent(new Event("input", { bubbles: true }));
-    });
-  const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));
   const surveyOnly = draftOf(["surveys", { ...saved, prompt: "Edited?" }, saved]);
   const both = stageDomainEdit(
     surveyOnly,
@@ -704,6 +826,56 @@ describe("configuration handoff for surveys", () => {
     await click("Discard");
     await settle();
     expect(JSON.parse(source().value)).toEqual(JSON.parse(JSON.stringify(profile)));
+    expect(container.querySelector(".staged-banner")).toBeNull();
+  });
+
+  const created = draftOf(["surveys", duplicateSurvey(saved, ["post-delivery"]), null]);
+  it.each([
+    ["edit", "post-delivery", surveyOnly],
+    ["create", "post-delivery-copy", created],
+  ])("keeps Apply off when a loaded %s was renamed before Discard", async (_mode, key, draft) => {
+    await open(draft);
+    const before = source().value;
+    await click("Load staged changes");
+    await settle();
+    const loaded = source().value;
+    const list = loaded.indexOf('"surveys"');
+    const rename = () =>
+      type(
+        loaded.slice(0, list) +
+          loaded.slice(list).replace(`"key": "${key}"`, '"key": "renamed-survey"'),
+      );
+    await rename();
+    await click("Dry-run plan");
+    await settle();
+    expect(button("Apply").disabled).toBe(false);
+    await click("Discard");
+    expect(findSurvey(JSON.parse(source().value) as Json, "renamed-survey")).toBeDefined();
+    expect(shown('[role="alert"]')).toContain(`Source JSON no longer has survey ${key}.`);
+    expect(button("Apply").disabled).toBe(true);
+    await click("Dry-run plan");
+    await settle();
+    expect(shown()).toContain("Apply is off until the discarded survey changes are removed.");
+    expect(button("Apply").disabled).toBe(true);
+
+    await type(loaded + "\n");
+    await click("Discard");
+    await settle();
+    expect(JSON.parse(source().value)).toEqual(JSON.parse(before));
+    expect(container.querySelector(".staged-banner")).toBeNull();
+  });
+
+  it("restores the text from before loading when Discard is stuck", async () => {
+    await open(created);
+    const before = source().value;
+    await click("Load staged changes");
+    await settle();
+    await type(source().value.replace("post-delivery-copy", "renamed-survey"));
+    await click("Discard");
+    await click("Restore Source JSON to before load");
+    await settle();
+    expect(source().value).toBe(before);
+    expect(shown()).toContain("Valid profile. No changes.");
     expect(container.querySelector(".staged-banner")).toBeNull();
   });
 });

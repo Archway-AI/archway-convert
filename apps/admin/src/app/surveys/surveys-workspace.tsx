@@ -39,11 +39,12 @@ export interface SurveysWorkspaceProps {
   readonly counts?: readonly number[] | undefined;
 }
 
+const optionKeys = (entry: Json) => objects(entry["options"]).map((option) => str(option["key"]));
+
 /** Follows each saved option by key, so a drafted reorder or removal keeps the right numbers. */
 function previewCounts(survey: Json, saved: Json, counts: readonly number[]) {
-  const keys = (entry: Json) => objects(entry["options"]).map((option) => str(option["key"]));
-  const before = [...keys(saved), "other"];
-  return [...keys(survey), "other"].map((key) => counts[before.indexOf(key)] ?? 0);
+  const before = [...optionKeys(saved), "other"];
+  return [...optionKeys(survey), "other"].map((key) => counts[before.indexOf(key)] ?? 0);
 }
 
 export function SurveysWorkspace({

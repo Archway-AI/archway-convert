@@ -4,8 +4,8 @@ import { Badge, Button } from "@archwayai/ui/ui";
 import { useId, useState } from "react";
 import { Choice } from "../config/form-fields";
 import type { Json } from "../config/promo-builder";
-import { surveySlots } from "../config/survey-builder";
-import { readSurvey } from "./describe";
+import { isChoice, surveySlots } from "../config/survey-builder";
+import { deliveredAnswers, readSurvey } from "./describe";
 
 type Device = "desktop" | "mobile";
 type ShopperState = "before" | "submitted";
@@ -19,20 +19,18 @@ const scores = Array.from({ length: 11 }, (_, score) => score);
 
 function ChoiceAnswers({ survey, multiple }: { survey: ProfileSurvey; multiple: boolean }) {
   const name = useId();
-  const labels = survey.options.map(({ key, label }) => [key, label] as const);
+  const { named, otherLabel, maxSelections } = deliveredAnswers(survey);
   return (
     <>
       {multiple && (
         <p className="muted">
-          {survey.maxSelections
-            ? `Choose up to ${survey.maxSelections}.`
-            : "Choose all that apply."}
+          {maxSelections ? `Choose up to ${maxSelections}.` : "Choose all that apply."}
         </p>
       )}
       {[
-        ...labels,
-        ...(survey.allowOther ? [["preview-other", survey.otherLabel ?? "Other"] as const] : []),
-      ].map(([key, label]) => (
+        ...named,
+        ...(otherLabel === undefined ? [] : [{ key: "preview-other", label: otherLabel }]),
+      ].map(({ key, label }) => (
         <label className="preview-answer" key={key}>
           <input type={multiple ? "checkbox" : "radio"} name={name} />
           {label}
@@ -110,6 +108,10 @@ export function SurveyPreview({ entry }: { entry: Json }) {
   const [state, setState] = useState<ShopperState>("before");
   const survey = readSurvey(entry);
   const devices: readonly Device[] = view === "compare" ? ["desktop", "mobile"] : [view];
+  const undelivered =
+    survey !== null &&
+    isChoice(survey.questionType ?? "single_choice") &&
+    !deliveredAnswers(survey).isDelivered;
   const page = surveySlots.find(([slot]) => slot === survey?.slot)?.[1];
   return (
     <section className="promo-preview" aria-labelledby="preview-title">
@@ -146,6 +148,12 @@ export function SurveyPreview({ entry }: { entry: Json }) {
         <p className="preview-suppressed">
           <Badge>Disabled</Badge>
           <span className="muted">Shoppers will not see this survey until you enable it.</span>
+        </p>
+      )}
+      {undelivered && (
+        <p className="warning" role="status">
+          Archway Commerce will not show this survey. It needs at least 2 named options besides
+          Other.
         </p>
       )}
       <div className="preview-canvas" data-view={view}>

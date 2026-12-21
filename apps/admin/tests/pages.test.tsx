@@ -217,6 +217,9 @@ it("shows the fixed countdown ending at its deadline without disabling the bar",
   expect(ended).toContain("Enabled");
 });
 
+const openPromos = async (query: { edit?: string | string[]; new?: string }) =>
+  text(render(await Promos({ searchParams: Promise.resolve(query) })));
+
 it("offers in-place editing on every sample promo and a focused editor by URL", async () => {
   const index = render(await Promos({}));
   for (const key of ["studio-weekend-shipping", "tableware-restock"]) {
@@ -225,14 +228,15 @@ it("offers in-place editing on every sample promo and a focused editor by URL", 
   }
   expect(index).toMatch(/href="\/promos\?new=1"[^>]*>\+ New promo<\/a>/);
 
-  const open = async (query: { edit?: string | string[]; new?: string }) =>
-    text(render(await Promos({ searchParams: Promise.resolve(query) })));
-  expect(await open({ edit: "tableware-restock" })).toMatch(
+  expect(await openPromos({ edit: "tableware-restock" })).toMatch(
     /Promos.*Edit promo.*tableware-restock/,
   );
-  expect(await open({ new: "1" })).toContain("New promo");
-  expect(await open({ edit: ["a", "b"] })).toContain("Get the next restock announcement");
+  expect(await openPromos({ new: "1" })).toContain("New promo");
+  expect(await openPromos({ edit: ["a", "b"] })).toContain("Get the next restock announcement");
 });
+
+const openSurveys = async (searchParams: { edit?: string | string[]; new?: string }) =>
+  text(render(await Surveys({ searchParams: Promise.resolve(searchParams) })));
 
 it("offers in-place editing on the sample survey and a focused editor by URL", async () => {
   const index = render(await Surveys());
@@ -240,9 +244,7 @@ it("offers in-place editing on the sample survey and a focused editor by URL", a
   expect(index).toContain('aria-label="Duplicate discovery"');
   expect(index).toMatch(/href="\/surveys\?new=1"[^>]*>\+ New survey<\/a>/);
 
-  const open = async (searchParams: { edit?: string | string[]; new?: string }) =>
-    text(render(await Surveys({ searchParams: Promise.resolve(searchParams) })));
-  expect(await open({ edit: "discovery" })).toMatch(/Surveys.*Edit survey.*discovery/);
-  expect(await open({ new: "1" })).toContain("New survey");
-  expect(await open({ edit: ["a", "b"] })).toContain("How did you first hear about");
+  expect(await openSurveys({ edit: "discovery" })).toMatch(/Surveys.*Edit survey.*discovery/);
+  expect(await openSurveys({ new: "1" })).toContain("New survey");
+  expect(await openSurveys({ edit: ["a", "b"] })).toContain("How did you first hear about");
 });

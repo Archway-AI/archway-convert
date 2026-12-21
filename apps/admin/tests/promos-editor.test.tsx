@@ -26,7 +26,7 @@ import {
   findPromo,
   parseDraft,
   readStoredDraft,
-  revertStagedPromos,
+  revertStagedDraft,
   reconcileDraftWithBaseline,
   stagedEdits,
   stageEdit,
@@ -106,6 +106,12 @@ const draftOf = (...edits: Parameters<typeof stageEdit>[2][]) =>
   edits.reduce<PromoDraft | null>((draft, edit) => stageEdit(draft, base, edit), null)!;
 const newMessages = ["Edited", "Two", "Three", "Four"];
 
+function reverted(...args: Parameters<typeof revertStagedDraft>): Json {
+  const result = revertStagedDraft(...args);
+  if (!result.ok) throw new Error("Unresolved: " + JSON.stringify(result.unresolved));
+  return result.profile;
+}
+
 describe("promo patches", () => {
   it("changes only the first message of an agent-authored bar", () => {
     const built = buildPromoEntry(bar, { ...promoFormFromEntry(bar), message: "Edited" });
@@ -163,7 +169,7 @@ describe("promo patches", () => {
     const { completedMessage: _gone, ...cleared }: Json = { ...bar, messages: newMessages };
     const draft = draftOf(createEdit(cleared, bar), createEdit(created, null));
     const loaded = applyStagedPromos(base.profile, draft);
-    expect(revertStagedPromos(loaded, draft, base.profile)).toEqual(base.profile);
+    expect(reverted(loaded, draft, base.profile)).toEqual(base.profile);
 
     // Another setting of a loaded promo, and another promo, were edited by hand.
     const typed = {
@@ -174,21 +180,24 @@ describe("promo patches", () => {
         created,
       ],
     };
-    expect(revertStagedPromos(typed, draft, base.profile)["promoPlacements"]).toEqual([
+    expect(reverted(typed, draft, base.profile)["promoPlacements"]).toEqual([
       { ...bar, targeting: { countries: ["FR"] } },
       { ...overlay, heading: "Typed" },
     ]);
 
     const only = draftOf(createEdit(created, null));
     const none = { schemaVersion: 1 };
-    expect(revertStagedPromos(applyStagedPromos(none, only), only, none)).toEqual(none);
+    expect(reverted(applyStagedPromos(none, only), only, none)).toEqual(none);
   });
 
   it("never replaces a promoPlacements value that is not a list", () => {
     const malformed = { promoPlacements: { manual: true } };
     const draft = draftOf(edited(bar, { messages: newMessages }));
     expect(applyStagedPromos(malformed, draft)).toBe(malformed);
-    expect(revertStagedPromos(malformed, draft, base.profile)).toBe(malformed);
+    expect(revertStagedDraft(malformed, draft, base.profile)).toMatchObject({
+      ok: false,
+      unresolved: [{ domain: "promos", key: "winter-bar", matches: 0 }],
+    });
   });
 
   it("stages promos whose keys shadow object members", () => {
@@ -348,6 +357,19 @@ function enter(label: string, value: string) {
   });
 }
 
+const evergreenBar = (startedAtMs?: number) => ({
+  ...bar,
+  countdown: {
+    mode: "evergreen",
+    durationSeconds: 3600,
+    onExpire: "show_expired_message",
+    expiredMessage: "This offer has ended",
+    ...(startedAtMs === undefined ? {} : { startedAtMs }),
+  },
+});
+const previewDevices = () =>
+  [...container.querySelectorAll<HTMLElement>(".preview-frame")].map((f) => f.dataset.device);
+
 describe("shopper preview", () => {
   const frame = "[data-device=desktop].preview-frame";
 
@@ -384,17 +406,7 @@ describe("shopper preview", () => {
   });
 
   it("reports a saved evergreen countdown that has already run out", async () => {
-    const evergreen = (startedAtMs?: number) => ({
-      ...bar,
-      countdown: {
-        mode: "evergreen",
-        durationSeconds: 3600,
-        onExpire: "show_expired_message",
-        expiredMessage: "This offer has ended",
-        ...(startedAtMs === undefined ? {} : { startedAtMs }),
-      },
-    });
-    const past = evergreen(NOW - 7_200_000);
+    const past = evergreenBar(NOW - 7_200_000);
     expect(simulateCountdown(past, "expired", NOW)).toMatchObject({ ended: true, expired: true });
     // The active state still shows a time within the timer's own duration.
     expect(simulateCountdown(past, "active", NOW)).toMatchObject({
@@ -402,31 +414,29 @@ describe("shopper preview", () => {
       expired: false,
       remainingMs: 3_600_000,
     });
-    expect(simulateCountdown(evergreen(NOW - 600_000), "active", NOW)).toMatchObject({
+    expect(simulateCountdown(evergreenBar(NOW - 600_000), "active", NOW)).toMatchObject({
       ended: false,
       remainingMs: 3_000_000,
     });
-    expect(simulateCountdown(evergreen(), "active", NOW)).toMatchObject({
+    expect(simulateCountdown(evergreenBar(), "active", NOW)).toMatchObject({
       ended: false,
       remainingMs: 3_600_000,
     });
     await mount(<PromoPreview entry={past} now={NOW} />);
     expect(shown()).toContain("This countdown has already ended.");
-    await mount(<PromoPreview entry={evergreen()} now={NOW} />);
+    await mount(<PromoPreview entry={evergreenBar()} now={NOW} />);
     expect(shown()).not.toContain("This countdown has already ended.");
   });
 
   it("switches devices and applies device targeting to each frame", async () => {
     await mount(<PromoPreview entry={{ ...bar, targeting: { devices: ["mobile"] } }} now={NOW} />);
-    const frames = () =>
-      [...container.querySelectorAll<HTMLElement>(".preview-frame")].map((f) => f.dataset.device);
-    expect(frames()).toEqual(["desktop"]);
+    expect(previewDevices()).toEqual(["desktop"]);
     expect(shown(frame)).toContain("Suppressed by targeting");
     await click("Mobile");
-    expect(frames()).toEqual(["mobile"]);
+    expect(previewDevices()).toEqual(["mobile"]);
     expect(shown(".preview-frame")).toContain("Spend €40.00");
     await click("Compare devices");
-    expect(frames()).toEqual(["desktop", "mobile"]);
+    expect(previewDevices()).toEqual(["desktop", "mobile"]);
     expect(button("Compare devices").getAttribute("aria-pressed")).toBe("true");
   });
 
@@ -530,6 +540,9 @@ async function stageMessage(message: string) {
   await click("Stage changes");
 }
 
+const messageInput = () =>
+  container.querySelector<HTMLInputElement>("form input:not([type=checkbox])")!;
+
 describe("promos workspace", () => {
   it("stages, reviews and publishes an edit without leaving the page", async () => {
     const api = fakeApi(base);
@@ -610,6 +623,28 @@ describe("promos workspace", () => {
     );
   });
 
+  it("shows every difference when the whole promo conflicts", async () => {
+    const replaced = { ...overlay, key: "winter-bar" };
+    await stageMessage("Edited");
+    fakeApi({
+      version: 8,
+      digest: D2,
+      profile: { ...base.profile, promoPlacements: [replaced] },
+    });
+    await click("Review & publish");
+    expect(shown("dialog h3")).toBe("Whole promo");
+    const group = (name: string) => shown(`dialog [aria-label="${name} difference"]`);
+    expect(group("Promo type")).toBe(
+      "Promo typeLive store valuepromo_overlayYour draft valuepromo_bar",
+    );
+    expect(group("Messages")).toContain("Live store valuenot setYour draft valueEdited, Two");
+    const [live, mine] = [...container.querySelectorAll("dialog details.technical pre")].map(
+      (node) => JSON.parse(node.textContent!) as Json,
+    );
+    expect(live).toEqual(replaced);
+    expect(mine).toEqual({ ...bar, messages: newMessages });
+  });
+
   it("keeps staged edits in this store across remounts and out of every other store", async () => {
     await stageMessage("Edited");
     await act(async () => root.unmount());
@@ -639,9 +674,7 @@ describe("promos workspace", () => {
     const fresh = moved("winter-bar", { messages: ["Agent"] });
     const next = { version: 8, digest: D2, profile: fresh.profile as typeof profile };
     await mount(page({ initialEditKey: "winter-bar", ...next }));
-    const message = () =>
-      container.querySelector<HTMLInputElement>("form input:not([type=checkbox])")!;
-    expect(message().value).toBe("Half typed");
+    expect(messageInput().value).toBe("Half typed");
     await click("Stage changes");
     // The edit started at version 7, so publishing will check it against version 8.
     expect(readStoredDraft(`live:${STORE_A}`)).toMatchObject({ baseVersion: 7 });
@@ -713,6 +746,10 @@ describe("promos workspace", () => {
     expect(button("Apply 1 change").disabled).toBe(false);
   });
 });
+
+const blockStorage = () => {
+  throw new DOMException("blocked", "SecurityError");
+};
 
 describe("draft storage", () => {
   const draft = draftOf(edited(bar, { messages: newMessages }));
@@ -803,10 +840,11 @@ describe("draft storage", () => {
   });
 
   it("still works in this tab when storage is blocked", async () => {
-    const blocked = () => {
-      throw new DOMException("blocked", "SecurityError");
-    };
-    vi.stubGlobal("sessionStorage", { getItem: blocked, setItem: blocked, removeItem: blocked });
+    vi.stubGlobal("sessionStorage", {
+      getItem: blockStorage,
+      setItem: blockStorage,
+      removeItem: blockStorage,
+    });
     await stageMessage("Edited");
     expect(shown(".save-bar")).toContain("1 unsaved change");
     await mount(page({ tenantId: STORE_B }));
@@ -816,36 +854,78 @@ describe("draft storage", () => {
   });
 });
 
-describe("configuration handoff", () => {
-  const open = async () => {
-    await stageMessage("Edited");
-    const digest = "a".repeat(64);
-    const plan = planned(JSON.stringify(profile), digest);
-    await mount(
-      <ConvertShell reportingConfigured workspaceConfigured>
-        <Editor
-          initialProfile={JSON.stringify(profile)}
-          baselinePlan={{ ...plan, hasChanges: false, changes: [] }}
-          currentVersion={7}
-          currentDigest={D1}
-          applyEnabled
-          workspace={{ ...base, source: "live", applyEnabled: true, tenantId: STORE_A }}
-          initialView="source"
-        />
-      </ConvertShell>,
+const open = async (stage: () => unknown = () => stageMessage("Edited")) => {
+  await stage();
+  const digest = "a".repeat(64);
+  const plan = planned(JSON.stringify(profile), digest);
+  await mount(
+    <ConvertShell reportingConfigured workspaceConfigured>
+      <Editor
+        initialProfile={JSON.stringify(profile)}
+        baselinePlan={{ ...plan, hasChanges: false, changes: [] }}
+        currentVersion={7}
+        currentDigest={D1}
+        applyEnabled
+        workspace={{ ...base, source: "live", applyEnabled: true, tenantId: STORE_A }}
+        initialView="source"
+      />
+    </ConvertShell>,
+  );
+  fakeApi(base);
+};
+const source = () => container.querySelector<HTMLTextAreaElement>("#profile")!;
+const type = (value: string) =>
+  act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+      source(),
+      value,
     );
-    fakeApi(base);
-  };
-  const source = () => container.querySelector<HTMLTextAreaElement>("#profile")!;
-  const type = (value: string) =>
-    act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
-        source(),
-        value,
-      );
-      source().dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    source().dispatchEvent(new Event("input", { bubbles: true }));
+  });
 
+/** Plans like the server does, so Apply is enabled only when something really changed. */
+const planForReal = () => {
+  const applied: Json[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input, init) => {
+      const body = JSON.parse(String(init?.body)) as Json;
+      if (String(input).startsWith("/api/config/plan")) {
+        const plan = review(body, profile);
+        return plan.valid
+          ? Response.json(plan)
+          : Response.json({ error: "Check the profile." }, { status: 422 });
+      }
+      applied.push(body["profile"] as Json);
+      return Response.json({ applied: true, noOp: false, version: 8, digest: D3 });
+    }),
+  );
+  return applied;
+};
+/** Waits out the planning timer. */
+const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));
+const load = async () => {
+  await click("Load staged changes");
+  await settle();
+  expect(button("Apply").disabled).toBe(false);
+};
+
+const renamed = (from: string) =>
+  source().value.replace(`"key": "${from}"`, '"key": "renamed-bar"');
+const expectBlocked = async (applied: readonly Json[]) => {
+  expect(button("Apply").disabled).toBe(true);
+  // A fresh plan is valid and has changes, but it still holds the discarded ones.
+  await click("Dry-run plan");
+  await settle();
+  expect(shown()).toContain("Apply is off until the discarded promo changes are removed.");
+  expect(button("Apply").disabled).toBe(true);
+  // Past the disabled attribute, to reach the guard inside the handler.
+  const props = Object.entries(button("Apply")).find(([name]) => name.startsWith("__reactProps"));
+  await act(async () => (props![1] as { onClick(): Promise<void> }).onClick());
+  expect(applied).toEqual([]);
+};
+
+describe("configuration handoff", () => {
   it("refuses to overwrite malformed Source JSON", async () => {
     await open();
     expect(shown()).toContain("You have 1 staged promo change from Promos.");
@@ -868,33 +948,6 @@ describe("configuration handoff", () => {
     );
     expect(readStoredDraft(`live:${STORE_A}`)).not.toBeNull();
   });
-
-  /** Plans like the server does, so Apply is enabled only when something really changed. */
-  const planForReal = () => {
-    const applied: Json[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn<typeof fetch>(async (input, init) => {
-        const body = JSON.parse(String(init?.body)) as Json;
-        if (String(input).startsWith("/api/config/plan")) {
-          const plan = review(body, profile);
-          return plan.valid
-            ? Response.json(plan)
-            : Response.json({ error: "Check the profile." }, { status: 422 });
-        }
-        applied.push(body["profile"] as Json);
-        return Response.json({ applied: true, noOp: false, version: 8, digest: D3 });
-      }),
-    );
-    return applied;
-  };
-  /** Waits out the planning timer. */
-  const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));
-  const load = async () => {
-    await click("Load staged changes");
-    await settle();
-    expect(button("Apply").disabled).toBe(false);
-  };
 
   it("removes loaded promo changes on Discard and turns Apply off", async () => {
     await open();
@@ -993,6 +1046,66 @@ describe("configuration handoff", () => {
     await click("Apply");
     expect(applied).toHaveLength(1);
     expect(findPromo(applied[0]!, "winter-bar")).toEqual(bar);
+  });
+
+  it.each([
+    ["edit", "winter-bar", edited(bar, { messages: ["Edited"] })],
+    ["create", "fresh-bar", createEdit({ ...bar, key: "fresh-bar" }, null)],
+  ])("keeps Apply off when a loaded %s was renamed before Discard", async (_mode, key, edit) => {
+    const store = () =>
+      sessionStorage.setItem(
+        `archway-convert:draft:v1:live:${STORE_A}`,
+        JSON.stringify(draftOf(edit)),
+      );
+    await open(store);
+    const applied = planForReal();
+    const before = source().value;
+    await load();
+    const loaded = source().value;
+    await type(renamed(key));
+    const text = source().value;
+    expect(text).not.toBe(loaded);
+    await click("Dry-run plan");
+    await settle();
+    expect(button("Apply").disabled).toBe(false);
+    await click("Discard");
+    expect(source().value).toBe(text);
+    expect(shown('[role="alert"]')).toContain(`Source JSON no longer has promo ${key}.`);
+    await expectBlocked(applied);
+
+    // Discard again finishes once the key is back.
+    await type(loaded + "\n");
+    await click("Discard");
+    await settle();
+    expect(JSON.parse(source().value)).toEqual(JSON.parse(JSON.stringify(profile)));
+    expect(container.querySelector(".staged-banner")).toBeNull();
+
+    // So does going back to the text from before loading.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await open(store);
+    planForReal();
+    await load();
+    await type(renamed(key));
+    await click("Discard");
+    await click("Restore Source JSON to before load");
+    await settle();
+    expect(source().value).toBe(before);
+    expect(shown()).toContain("Valid profile. No changes.");
+    expect(container.querySelector(".staged-banner")).toBeNull();
+  });
+
+  it("keeps Apply off when two promos use the staged key", async () => {
+    await open();
+    const applied = planForReal();
+    await load();
+    const loaded = JSON.parse(source().value) as Json;
+    const promos = loaded["promoPlacements"] as Json[];
+    await type(JSON.stringify({ ...loaded, promoPlacements: [...promos, bar] }));
+    await click("Discard");
+    expect(shown('[role="alert"]')).toContain("Source JSON has 2 entries for promo winter-bar.");
+    expect(button("Apply").disabled).toBe(true);
+    expect(applied).toEqual([]);
   });
 
   it("never undoes changes that were already published", async () => {

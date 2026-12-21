@@ -16,11 +16,13 @@ import {
   conflictId,
   findPromo,
   reconcileDraftWithBaseline,
+  sameJson,
   useDraftStore,
   WHOLE_ENTRY,
   withoutPublished,
   type Baseline,
   type ConflictChoice,
+  type DraftDomain,
   type DraftWorkspace,
   type FieldConflict,
   type WorkspaceDraft,
@@ -63,21 +65,48 @@ const fieldLabels: Readonly<Record<string, string>> = {
   skipReturningCustomers: "Skip returning customers",
   maxSelections: "Max selections",
   incentive: "Incentive",
+  followUpQuestions: "Follow-up questions",
+  targetCountries: "Target countries",
+  targetProductIds: "Target products",
+  excludeOrderTags: "Excluded order tags",
+  metafieldNamespace: "Metafield namespace",
+  metafieldKey: "Metafield key",
+  kind: "Promo type",
+  currencyCode: "Currency",
+  targeting: "Targeting",
+  frequency: "Frequency",
+  body: "Body",
+  ctaLabel: "Button label",
+  ctaHref: "Button link",
 };
 const wholeLabels = { promos: "Whole promo", surveys: "Whole survey" } as const;
 
-function conflictValue({ domain, field }: FieldConflict, value: unknown, currency: string) {
-  if (field === WHOLE_ENTRY) {
-    if (!isObject(value)) return "Removed from the store";
-    if (domain === "surveys") return str(value["prompt"]) || str(value["key"]);
-    const [message] = Array.isArray(value["messages"]) ? value["messages"] : [];
-    return str(value["heading"]) || str(message) || str(value["key"]);
-  }
+/** Each option with its key, which stays the same when the label changes. */
+const optionList = (value: unknown) =>
+  objects(value)
+    .map((option) => `${str(option["label"])} (${str(option["key"])})`)
+    .join(", ");
+
+const followUpList = (value: unknown) =>
+  objects(value)
+    .map((followUp) =>
+      [
+        `${str(followUp["prompt"])} (after ${str(followUp["parentOptionKey"])})`,
+        ...(Array.isArray(followUp["options"])
+          ? [`options: ${optionList(followUp["options"]) || "none"}`]
+          : []),
+        `free text ${display("allowFreeText", followUp["allowFreeText"], "USD")}`,
+        ...(followUp["metafieldKey"] ? [`metafield key ${str(followUp["metafieldKey"])}`] : []),
+      ].join(", "),
+    )
+    .join("; ");
+
+function fieldValue(domain: DraftDomain, field: string, value: unknown, currency: string) {
   if (domain === "surveys") {
-    if (field === "options" && Array.isArray(value) && value.length)
-      return objects(value)
-        .map((option) => str(option["label"]))
-        .join(", ");
+    if (Array.isArray(value) && value.length) {
+      if (field === "options") return optionList(value);
+      if (field === "followUpQuestions") return followUpList(value);
+    }
     if (field === "questionType" && value !== undefined)
       return questionTypes.find(([type]) => type === value)?.[1] ?? str(value);
     if (field === "slot" && typeof value === "string") return formatSlot(value);
@@ -85,9 +114,71 @@ function conflictValue({ domain, field }: FieldConflict, value: unknown, currenc
   return display(field, value, currency);
 }
 
+/** What names an entry when the other side no longer has it. */
+function entrySummary(domain: DraftDomain, value: unknown) {
+  if (!isObject(value)) return "Removed from the store";
+  if (domain === "surveys") return str(value["prompt"]) || str(value["key"]);
+  const [message] = Array.isArray(value["messages"]) ? value["messages"] : [];
+  return str(value["heading"]) || str(message) || str(value["key"]);
+}
+
 /** Only promos carry amounts, each in the currency of its own live entry. */
 const conflictCurrency = ({ domain, key }: FieldConflict, live: Json) =>
   (domain === "promos" && str(findPromo(live, key)?.["currencyCode"])) || "USD";
+
+function ConflictValues({ live, draft }: { live: string; draft: string }) {
+  return (
+    <dl className="conflict-values">
+      <div>
+        <dt>Live store value</dt>
+        <dd>{live}</dd>
+      </div>
+      <div>
+        <dt>Your draft value</dt>
+        <dd>{draft}</dd>
+      </div>
+    </dl>
+  );
+}
+
+const entryCurrency = (entry: Json) => str(entry["currencyCode"]) || "USD";
+
+/** Every setting that differs between two versions of an entry, then both versions in full. */
+function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
+  const both = isObject(liveValue) && isObject(draftValue);
+  const fields = both
+    ? [...new Set([...Object.keys(liveValue), ...Object.keys(draftValue)])].filter(
+        (field) => !sameJson(liveValue[field], draftValue[field]),
+      )
+    : [];
+  return (
+    <>
+      {both ? (
+        fields.map((field) => (
+          <div key={field} role="group" aria-label={`${fieldLabels[field] ?? field} difference`}>
+            <h4>{fieldLabels[field] ?? field}</h4>
+            <ConflictValues
+              live={fieldValue(domain, field, liveValue[field], entryCurrency(liveValue))}
+              draft={fieldValue(domain, field, draftValue[field], entryCurrency(draftValue))}
+            />
+          </div>
+        ))
+      ) : (
+        <ConflictValues
+          live={entrySummary(domain, liveValue)}
+          draft={entrySummary(domain, draftValue)}
+        />
+      )}
+      <details className="technical">
+        <summary>View full live and draft values</summary>
+        <h4>Live store value</h4>
+        <pre>{liveValue ? JSON.stringify(liveValue, null, 2) : "Removed from the store"}</pre>
+        <h4>Your draft value</h4>
+        <pre>{JSON.stringify(draftValue, null, 2)}</pre>
+      </details>
+    </>
+  );
+}
 
 function Conflict({
   conflict,
@@ -98,26 +189,23 @@ function Conflict({
   currency: string;
   onChoose: (choice: ConflictChoice) => void;
 }) {
-  const label =
-    conflict.field === WHOLE_ENTRY
-      ? wholeLabels[conflict.domain]
-      : (fieldLabels[conflict.field] ?? conflict.field);
+  const { domain, key, field, liveValue, draftValue } = conflict;
+  const whole = field === WHOLE_ENTRY;
+  const label = whole ? wholeLabels[domain] : (fieldLabels[field] ?? field);
   return (
-    <div className="entry" role="group" aria-label={`${label} of ${conflict.key}`}>
+    <div className="entry" role="group" aria-label={`${label} of ${key}`}>
       <h3>{label}</h3>
       <p>
-        <code>{conflict.key}</code>
+        <code>{key}</code>
       </p>
-      <dl className="conflict-values">
-        <div>
-          <dt>Live store value</dt>
-          <dd>{conflictValue(conflict, conflict.liveValue, currency)}</dd>
-        </div>
-        <div>
-          <dt>Your draft value</dt>
-          <dd>{conflictValue(conflict, conflict.draftValue, currency)}</dd>
-        </div>
-      </dl>
+      {whole ? (
+        <EntryDifferences {...conflict} />
+      ) : (
+        <ConflictValues
+          live={fieldValue(domain, field, liveValue, currency)}
+          draft={fieldValue(domain, field, draftValue, currency)}
+        />
+      )}
       <div className="actions">
         <Button variant="secondary" onClick={() => onChoose("draft")}>
           Keep my edit
@@ -199,7 +287,7 @@ function ReviewDialog({
       const next = await plan(from, baseline, signal);
       // The server plans against its current profile, so a different digest means the store moved.
       return next.step === "ready" && next.plan.currentDigest !== from.baseDigest
-        ? recover(from, signal).then((phase) => phase ?? next)
+        ? recover(from, signal).then((recovered) => recovered ?? next)
         : next;
     });
 

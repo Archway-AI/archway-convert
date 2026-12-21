@@ -10,16 +10,13 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { entries, findEntry, hasPromoList, isObject, str, type Json } from "./config/promo-builder";
 import {
-  entries,
-  findEntry,
-  hasPromoList,
-  isObject,
-  list,
-  str,
-  type Json,
-} from "./config/promo-builder";
-import { hasSurveyList, questionTypeOf } from "./config/survey-builder";
+  hasReservedOption,
+  hasSurveyList,
+  questionTypeOf,
+  selectableCount,
+} from "./config/survey-builder";
 import { draftScope } from "./draft-scope";
 
 /* Draft model: pure functions over field-level patches of promos and surveys. */
@@ -38,11 +35,11 @@ interface DomainRules {
   readonly canMerge: (merged: Json, live: Json, draft: Json) => boolean;
 }
 
-/** `SurveySchema` accepts a selection limit above the number of options, which nobody can reach. */
-const exceedsOptions = (survey: Json) => {
-  const limit = survey["maxSelections"];
-  return typeof limit === "number" && limit > list(survey["options"]).length;
-};
+/** Problems `SurveySchema` accepts: a limit nobody can reach, and an option Commerce would drop. */
+const surveyProblems: readonly ((survey: Json) => boolean)[] = [
+  (survey) => Number(survey["maxSelections"] ?? 0) > selectableCount(survey),
+  hasReservedOption,
+];
 
 const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
   promos: {
@@ -59,7 +56,7 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
     isValid: (entry) => SurveySchema.safeParse(entry).success,
     canMerge: (merged, live, draft) =>
       SurveySchema.safeParse(merged).success &&
-      (!exceedsOptions(merged) || exceedsOptions(live) || exceedsOptions(draft)),
+      surveyProblems.every((has) => !has(merged) || has(live) || has(draft)),
   },
 };
 const DOMAINS = ["promos", "surveys"] as const satisfies readonly DraftDomain[];
@@ -305,8 +302,8 @@ function revertDomain(
   before: Json,
   domain: DraftDomain,
 ): Json {
-  const { collection, hasList } = domainRules[domain];
-  if (!stagedDomainEdits(draft, domain).length || !hasList(profile)) return profile;
+  const { collection } = domainRules[domain];
+  if (!stagedDomainEdits(draft, domain).length) return profile;
   const kept = entries(profile, collection).flatMap((entry) => {
     const edit = isObject(entry) ? stagedDomainEdit(draft, domain, str(entry["key"])) : undefined;
     if (!edit) return [entry];
@@ -318,14 +315,38 @@ function revertDomain(
   return rest;
 }
 
+/** A staged edit whose key does not name exactly one entry, so nobody can tell where it went. */
+export interface UnresolvedEdit {
+  readonly domain: DraftDomain;
+  readonly key: string;
+  readonly matches: number;
+}
+
+export type Reverted =
+  | { readonly ok: true; readonly profile: Json }
+  | { readonly ok: false; readonly unresolved: readonly UnresolvedEdit[] };
+
 /**
  * Undoes `applyStagedDraft(before, draft)` on a profile that was edited since. `draft` must be based
- * on `before`. Everything the draft did not touch is left as it is now.
+ * on `before`. Everything the draft did not touch is left as it is now. Fails without undoing
+ * anything unless every staged key names exactly one entry: a renamed entry still holds its edit.
  */
-export const revertStagedDraft = (profile: Json, draft: WorkspaceDraft, before: Json) =>
-  DOMAINS.reduce((next, domain) => revertDomain(next, draft, before, domain), profile);
-export const revertStagedPromos = (profile: Json, draft: WorkspaceDraft, before: Json) =>
-  revertDomain(profile, draft, before, "promos");
+export function revertStagedDraft(profile: Json, draft: WorkspaceDraft, before: Json): Reverted {
+  const unresolved = DOMAINS.flatMap((domain) =>
+    stagedDomainEdits(draft, domain)
+      .map(({ key }) => ({
+        domain,
+        key,
+        matches: entriesOf(profile, domain).filter((entry) => entry["key"] === key).length,
+      }))
+      .filter(({ matches }) => matches !== 1),
+  );
+  if (unresolved.length) return { ok: false, unresolved };
+  return {
+    ok: true,
+    profile: DOMAINS.reduce((next, domain) => revertDomain(next, draft, before, domain), profile),
+  };
+}
 
 /** Fields whose meaning depends on another one: an amount in cents depends on its currency. */
 const dependsOn: Readonly<Record<string, string>> = { freeShippingThresholdCents: "currencyCode" };

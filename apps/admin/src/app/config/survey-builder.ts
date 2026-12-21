@@ -69,6 +69,33 @@ export const isChoice = (type: unknown) => type === "single_choice" || type === 
 /** The schema treats a survey without a type as a single choice. */
 export const questionTypeOf = (entry: Json) => entry["questionType"] ?? "single_choice";
 
+/** The answer key the write-in choice records. Commerce never lists a saved option under it. */
+export const OTHER_KEY = "other";
+/** `SurveySchema` accepts at most this many selections. */
+const MAX_SELECTIONS = 20;
+
+const allowsOther = (entry: Json) =>
+  isChoice(questionTypeOf(entry)) && entry["allowOther"] !== false;
+
+/** The options shoppers see by name. The write-in choice takes over the key `other`. */
+export const namedOptions = <T extends { readonly key?: unknown }>(
+  options: readonly T[],
+  allowOther: boolean,
+) => (allowOther ? options.filter(({ key }) => key !== OTHER_KEY) : options);
+
+/** Whether a saved option uses the key that the write-in choice needs. */
+export function hasReservedOption(entry: Json) {
+  const options = objects(entry["options"]);
+  return namedOptions(options, allowsOther(entry)).length < options.length;
+}
+
+/** How many answers a shopper can pick at most, counting the write-in choice. */
+export function selectableCount(entry: Json) {
+  const other = allowsOther(entry);
+  const named = namedOptions(objects(entry["options"]), other).length;
+  return Math.min(named + (other ? 1 : 0), MAX_SELECTIONS);
+}
+
 /** Whether surveys can be merged in: a missing list is fine, any other value must not be replaced. */
 export const hasSurveyList = (profile: Json) =>
   profile["surveys"] === undefined || Array.isArray(profile["surveys"]);
@@ -119,9 +146,8 @@ function surveyOptions(form: SurveyForm, existing: Json | undefined): Json[] | F
 
 /** A follow-up whose parent answer is no longer offered. Dropping it silently would lose data. */
 function orphanedFollowUp(entry: Json): Failure | null {
-  const choice = isChoice(entry["questionType"]);
   const parents = new Set(objects(entry["options"]).map((option) => option["key"]));
-  if (choice && entry["allowOther"] !== false) parents.add("other");
+  if (allowsOther(entry)) parents.add(OTHER_KEY);
   const orphan = objects(entry["followUpQuestions"]).find(
     (followUp) => !parents.has(followUp["parentOptionKey"]),
   );
@@ -148,14 +174,17 @@ function patchSurvey(existing: Json | undefined, form: SurveyForm): BuiltEntry {
     if (typeof value === "boolean" && (!existing || value !== (existing[field] ?? true)))
       entry[field] = value;
   }
-  const choice = isChoice(form.questionType);
-  if (choice) {
+  if (isChoice(form.questionType)) {
     const options = surveyOptions(form, existing);
     if (failed(options)) return options;
     entry["options"] = options;
+    if (hasReservedOption(entry))
+      return fail(
+        "The key 'other' is reserved when Allow Other is enabled. Use Allow Other for a write-in option, or turn it off first.",
+      );
   } else if (form.questionType !== existing?.["questionType"]) delete entry["options"];
   // Only checked while the form shows it. A hidden label keeps its saved value.
-  if (choice && entry["allowOther"] !== false && form.otherLabel !== undefined) {
+  if (allowsOther(entry) && form.otherLabel !== undefined) {
     if (form.otherLabel.trim()) {
       const otherLabel = plain(form.otherLabel, "the Other label", 60);
       if (failed(otherLabel)) return otherLabel;
@@ -166,8 +195,8 @@ function patchSurvey(existing: Json | undefined, form: SurveyForm): BuiltEntry {
   if (form.questionType !== "multi_response" || form.maxSelections?.trim() === "")
     delete entry["maxSelections"];
   else if (form.maxSelections !== undefined) {
-    const count = objects(entry["options"]).length;
-    const maxSelections = wholeNumber(form.maxSelections, "max selections", 1, count);
+    const limit = selectableCount(entry);
+    const maxSelections = wholeNumber(form.maxSelections, "max selections", 1, limit);
     if (failed(maxSelections)) return maxSelections;
     entry["maxSelections"] = maxSelections;
   }

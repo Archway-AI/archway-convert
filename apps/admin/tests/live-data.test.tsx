@@ -866,25 +866,25 @@ const query = <T extends object>(searchParams: T) => ({
 });
 const plainText = (html: string) => html.replace(/<[^>]+>/g, "").replace(/\s+/g, " ");
 
-describe("date windows", () => {
-  /** Reports for whichever window was asked for, and no configuration export. */
-  const upstream = (body: LiveOverviewResponse | LiveSurveysSummaryResponse) =>
-    fetchMock.mockImplementation(async (input) => {
-      const url = new URL(String(input));
-      return url.pathname.endsWith("/export")
-        ? new Response(null, { status: 503 })
-        : Response.json({ ...body, days: Number(url.searchParams.get("days")) });
-    });
-  const reportUrls = () =>
-    fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => !url.includes("/export"));
+/** Reports for whichever window was asked for, and no configuration export. */
+const mockReports = (body: LiveOverviewResponse | LiveSurveysSummaryResponse) =>
+  fetchMock.mockImplementation(async (input) => {
+    const url = new URL(String(input));
+    return url.pathname.endsWith("/export")
+      ? new Response(null, { status: 503 })
+      : Response.json({ ...body, days: Number(url.searchParams.get("days")) });
+  });
+const reportUrls = () =>
+  fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => !url.includes("/export"));
 
+describe("date windows", () => {
   it.each([
     ["Overview", Dashboard, report, "/"],
     ["Surveys", Surveys, surveys, "/surveys"],
   ] as const)(
     "forwards a valid ?days= from %s and falls back to 30",
     async (_name, Page, body, path) => {
-      upstream(body);
+      mockReports(body);
       for (const [days, sent] of [
         ["7", 7],
         ["90", 90],
@@ -930,7 +930,12 @@ describe("date windows", () => {
       guardrailReasons: [],
       statusLabel: "Significant",
     };
-    upstream({ ...report, surveyImpressions: 0, surveyResponseRate: null, experiments: [ready] });
+    mockReports({
+      ...report,
+      surveyImpressions: 0,
+      surveyResponseRate: null,
+      experiments: [ready],
+    });
     const decision = render(await Dashboard());
     expect(decision).toMatch(/>Ready</);
     expect(decision).toContain("Promote winner variant for pair");
@@ -947,7 +952,7 @@ describe("date windows", () => {
       expect(html).toContain(`href="/surveys?days=${days}">View surveys`);
     }
 
-    upstream({ ...report, experiments: [{ ...ready, status: "concluded" }] });
+    mockReports({ ...report, experiments: [{ ...ready, status: "concluded" }] });
     const concluded = render(await Dashboard(query({ days: "7" })));
     expect(concluded).toContain("<div>Concluded</div>");
     expect(concluded).not.toContain("decision window");
@@ -994,11 +999,12 @@ describe("survey revenue", () => {
     expect(plainText(render(<SurveyPanels survey={survey} counts={[1]} />))).toContain(note);
   });
 
+  const withCurrency = (currencyCode: unknown) => ({
+    ...surveys,
+    surveys: [{ ...first, currencyCode }],
+  });
+
   it("passes a valid currency through surveys/summary and rejects a malformed one", async () => {
-    const withCurrency = (currencyCode: unknown) => ({
-      ...surveys,
-      surveys: [{ ...first, currencyCode }],
-    });
     for (const valid of ["CAD", null]) {
       fetchMock.mockResolvedValueOnce(Response.json(withCurrency(valid)));
       expect(await (await summary(request())).json()).toEqual(withCurrency(valid));
@@ -1009,6 +1015,11 @@ describe("survey revenue", () => {
     }
   });
 });
+
+const serve = (config: () => Response) =>
+  fetchMock.mockImplementation(async (input) =>
+    String(input).includes("/config/export") ? config() : Response.json(surveys),
+  );
 
 describe("surveys page sources", () => {
   const liveProfile = {
@@ -1022,11 +1033,6 @@ describe("surveys page sources", () => {
     digest: computeProfileDigest(liveProfile),
     profile: liveProfile,
   };
-  const serve = (config: () => Response) =>
-    fetchMock.mockImplementation(async (input) =>
-      String(input).includes("/config/export") ? config() : Response.json(surveys),
-    );
-
   it("combines the editable configuration with live responses", async () => {
     serve(() => Response.json(exported));
     const html = render(await Surveys());
