@@ -1,10 +1,9 @@
 import { z } from "zod";
-import {
-  validateExperimentVariants,
-  validateRulesetAst,
-  type Condition,
-  type Ruleset,
-} from "@archwayai/convert-rules-engine";
+// Browser-safe entry points: the admin validates stored drafts with this module, and the package
+// root loads node:crypto and the WebAssembly kernel.
+import { validateRulesetAst } from "@archwayai/convert-rules-engine/evaluator";
+import { validateExperimentVariants } from "@archwayai/convert-rules-engine/experiment-variants";
+import type { Condition, Ruleset } from "@archwayai/convert-rules-engine/types";
 import { jsonShapeErrors } from "./json-shape.ts";
 
 export const SCHEMA_VERSION = "1.0.0" as const;

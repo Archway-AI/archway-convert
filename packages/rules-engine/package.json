@@ -27,6 +27,10 @@
       "types": "./dist/bucketing.d.ts",
       "import": "./dist/bucketing.js"
     },
+    "./experiment-variants": {
+      "types": "./dist/experiment-variants.d.ts",
+      "import": "./dist/experiment-variants.js"
+    },
     "./lift-contract": {
       "types": "./dist/lift-contract.d.ts",
       "import": "./dist/lift-contract.js"

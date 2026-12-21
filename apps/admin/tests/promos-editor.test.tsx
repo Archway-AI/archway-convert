@@ -764,6 +764,15 @@ describe("draft storage", () => {
     ["an unknown trigger", { ...overlay, triggers: [{ type: "other" }] }],
     ["an empty heading", { ...overlay, heading: "" }],
     ["lead capture without channels", { ...overlay, leadCapture: {} }],
+    ["countries that only look like a list", { ...bar, targeting: { countries: { length: 1 } } }],
+    ["a trigger without its amount", { ...overlay, triggers: [{ type: "scroll_percent" }] }],
+    [
+      "a trigger amount out of range",
+      { ...overlay, triggers: [{ type: "scroll_percent", minPercent: 101 }] },
+    ],
+    ["lead capture without consent", { ...overlay, leadCapture: { channels: ["email"] } }],
+    ["a negative threshold", { ...bar, freeShippingThresholdCents: -1 }],
+    ["an unknown setting", { ...bar, extra: true }],
   ])("ignores a stored draft with %s", async (_name, broken) => {
     const key = broken["key"] as string;
     const good = key === "winter-bar" ? bar : overlay;
@@ -941,6 +950,42 @@ describe("configuration handoff", () => {
     expect(JSON.parse(source().value)).toEqual(JSON.parse(JSON.stringify(profile)));
     expect(shown()).toContain("Valid profile. No changes.");
     expect(container.querySelector(".staged-banner")).toBeNull();
+  });
+
+  it("keeps Apply off after a stuck Discard until the discarded changes are removed", async () => {
+    await open();
+    const applied = planForReal();
+    await load();
+    const loaded = source().value;
+    await type(loaded.slice(0, -1));
+    await click("Discard");
+    expect(shown('[role="alert"]')).toContain("Apply stays off until they are removed.");
+
+    // The fixed text still holds the discarded edit, and its plan is valid and has changes.
+    await type(loaded);
+    await click("Dry-run plan");
+    await settle();
+    expect(shown()).toMatch(/0 added.+1 updated.+0 removed/);
+    expect(shown()).toContain("Apply is off until the discarded promo changes are removed.");
+    expect(button("Apply").disabled).toBe(true);
+    await click("Apply");
+    // Past the disabled attribute, to reach the guard inside the handler.
+    const props = Object.entries(button("Apply")).find(([name]) => name.startsWith("__reactProps"));
+    await act(async () => (props![1] as { onClick(): Promise<void> }).onClick());
+    expect(applied).toEqual([]);
+
+    await click("Discard");
+    await settle();
+    expect(JSON.parse(source().value)).toEqual(JSON.parse(JSON.stringify(profile)));
+    expect(container.querySelector(".staged-banner")).toBeNull();
+
+    // Finishing Discard unblocks Apply for other changes.
+    await type(JSON.stringify({ ...(JSON.parse(source().value) as Json), landingPages: [] }));
+    await click("Dry-run plan");
+    await settle();
+    await click("Apply");
+    expect(applied).toHaveLength(1);
+    expect(findPromo(applied[0]!, "winter-bar")).toEqual(bar);
   });
 
   it("never undoes changes that were already published", async () => {

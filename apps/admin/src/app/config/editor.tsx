@@ -46,7 +46,7 @@ const handoffWarnings: Partial<Record<Handoff, string>> = {
   conflict:
     "Source JSON has different values for the same settings. Review the conflict from Promos, or revert those settings here first. Your text was not changed.",
   stuck:
-    "The discarded promo changes are still in Source JSON because it cannot be read. Fix the syntax and make promoPlacements a list, then select Discard again.",
+    "The discarded promo changes are still in Source JSON because it could not be read. Apply stays off until they are removed. Fix the syntax and make promoPlacements a list, then select Discard again.",
 };
 
 export default function Editor({
@@ -122,7 +122,7 @@ export default function Editor({
   const plan = state.status === "valid" && state.reviewed ? state.plan : null;
   const locked = isLocked(state);
   async function apply() {
-    if (!applyEnabled || !plan?.hasChanges) return;
+    if (!applyEnabled || !plan?.hasChanges || handoff === "stuck") return;
     setState({ status: "applying" });
     const outcome = await submitApply(text, tracked, tenantId);
     if (outcome.ok) {
@@ -225,7 +225,9 @@ export default function Editor({
           {state.status === "valid" &&
             (state.reviewed
               ? plan?.hasChanges
-                ? "Review changes before applying."
+                ? handoff === "stuck"
+                  ? "Apply is off until the discarded promo changes are removed. Select Discard to finish."
+                  : "Review changes before applying."
                 : "Valid profile. No changes."
               : "Valid profile. Run a dry-run plan to review changes.")}
           {(state.status === "error" || state.status === "applied") && state.message}
@@ -249,7 +251,7 @@ export default function Editor({
         <div className="actions">
           <Button
             variant="primary"
-            disabled={!applyEnabled || !plan?.hasChanges || locked}
+            disabled={!applyEnabled || !plan?.hasChanges || locked || handoff === "stuck"}
             onClick={apply}
           >
             Apply

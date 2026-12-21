@@ -1,4 +1,5 @@
 "use client";
+import { PromoPlacementSchema } from "@archwayai/convert-config/schema";
 import {
   createContext,
   useCallback,
@@ -288,54 +289,17 @@ export function withoutPublished(draft: PromoDraft | null, profile: Json): Promo
 
 /* Storage: one sessionStorage entry per workspace scope. */
 
-const TRIGGERS = new Set<unknown>(["exit_intent", "scroll_percent", "dwell_seconds", "cart_value"]);
-const isText = (value: unknown) => typeof value === "string" && value !== "";
-const isNumber = (value: unknown) => typeof value === "number" && Number.isFinite(value);
-const isTextList = (value: unknown) => Array.isArray(value) && value.every(isText);
-const optional = (value: unknown, check: (value: unknown) => boolean) =>
-  value === undefined || check(value);
-
-const isCountdown = (value: unknown) =>
+/**
+ * The published schema decides what a promo is, so a restored one cannot break the promo pages.
+ * `enabled` is checked too: the schema fills it in, but the stored entry is used as it is.
+ */
+const isPromo = (value: unknown, key: string): value is Json =>
   isObject(value) &&
-  (value["mode"] === "fixed"
-    ? typeof value["endsAtIso"] === "string"
-    : value["mode"] === "evergreen" &&
-      isNumber(value["durationSeconds"]) &&
-      (value["durationSeconds"] as number) > 0);
+  value["key"] === key &&
+  typeof value["enabled"] === "boolean" &&
+  PromoPlacementSchema.safeParse(value).success;
 
-/** The structure the promo pages read without checking. The server still validates every plan. */
-const isPromo = (value: unknown, key: string): value is Json => {
-  if (!isObject(value) || value["key"] !== key || typeof value["enabled"] !== "boolean")
-    return false;
-  const { kind, messages, triggers, targeting, leadCapture } = value;
-  if (
-    !optional(
-      targeting,
-      (rules) =>
-        isObject(rules) && Object.values(rules).every((rule) => isObject(rule) || isTextList(rule)),
-    )
-  )
-    return false;
-  if (kind === "promo_bar")
-    return (
-      isTextList(messages) &&
-      (messages as unknown[]).length > 0 &&
-      optional(value["countdown"], isCountdown) &&
-      optional(value["completedMessage"], isText) &&
-      optional(value["freeShippingThresholdCents"], isNumber) &&
-      optional(value["currencyCode"], (code) => /^[A-Z]{3}$/.test(String(code)))
-    );
-  return (
-    kind === "promo_overlay" &&
-    isText(value["heading"]) &&
-    Array.isArray(triggers) &&
-    triggers.length > 0 &&
-    triggers.every((trigger) => isObject(trigger) && TRIGGERS.has(trigger["type"])) &&
-    optional(leadCapture, (capture) => isObject(capture) && isTextList(capture["channels"]))
-  );
-};
-
-/** Reads a stored draft, or null when its shape is not exactly what this version writes. */
+/** Reads a stored draft, or null when it is not a draft of valid promos. */
 export function parseDraft(text: string | null): PromoDraft | null {
   if (!text) return null;
   let value: unknown;
