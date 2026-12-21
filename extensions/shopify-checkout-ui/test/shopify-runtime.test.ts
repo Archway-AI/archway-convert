@@ -1079,7 +1079,7 @@ describe("renderBlocksToPolarisRoot", () => {
     expect(root.children).toHaveLength(0);
   });
 
-  it("submits a single choice with other text, then clarifies and shows the incentive", async () => {
+  it("submits the reserved other option with its text, then clarifies and shows the incentive", async () => {
     const followUp = {
       parentOptionKey: "social",
       prompt: "Which network?",
@@ -1099,17 +1099,19 @@ describe("renderBlocksToPolarisRoot", () => {
     expect(list.all("s-choice").map((c) => c.attributes.get("value"))).toEqual([
       "social",
       "friend",
+      "other",
     ]);
+    expect(list.all("s-choice")[2]!.textContent).toBe("Something else");
     // Nothing selected: submit does nothing.
     root.button("Submit").click();
     expect(requests.filter((r) => r.path === "/v1/surveys/submit")).toHaveLength(0);
-    list.values = ["social"];
+    list.values = ["other"];
     root.all("s-text-field")[0]!.value = " via a reel ";
     root.button("Submit").click();
     await flush();
     await flush();
     expect(requests.find((r) => r.path === "/v1/surveys/submit")?.body).toMatchObject({
-      selectedOptionKey: "social",
+      selectedOptionKey: "other",
       otherText: "via a reel",
       orderId: orderGid,
     });
@@ -1131,11 +1133,11 @@ describe("renderBlocksToPolarisRoot", () => {
   it.each([
     [
       "multi_response",
-      { questionType: "multi_response", maxSelections: 1 },
+      { questionType: "multi_response", maxSelections: 2 },
       (root: FakeElement): void => {
         root.all("s-choice-list")[0]!.values = ["friend", "social"];
       },
-      { selectedOptionKeys: ["friend"] },
+      { selectedOptionKeys: ["friend", "social"] },
     ],
     [
       "nps",
@@ -1200,6 +1202,303 @@ describe("renderBlocksToPolarisRoot", () => {
     const source = readFileSync(resolve(import.meta.dirname, "../src/shopify-runtime.ts"), "utf8");
     expect(source).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|eval\(/);
     expect(source).not.toMatch(/from "node:|X-Archway-Signature/);
+  });
+});
+
+describe("checkout UI hardening", () => {
+  const submits = <T extends { path: string }>(requests: T[]) =>
+    requests.filter((r) => r.path === "/v1/surveys/submit");
+  const errorText = (root: FakeElement) =>
+    root
+      .all("s-text")
+      .filter((t) => t.attributes.get("tone") === "critical")
+      .map((t) => t.textContent);
+
+  async function mountedWith(
+    blocks: CheckoutBlock[],
+    overrides: {
+      [K in keyof ShopifyCheckoutRuntimeApi]?: ShopifyCheckoutRuntimeApi[K] | undefined;
+    },
+    run = runCheckoutExtension,
+  ) {
+    const { fetch, requests } = serverFetch(blocks);
+    const api = shopifyApi(overrides as Partial<ShopifyCheckoutRuntimeApi>);
+    const doc = fakeDocument();
+    const controller = await run({ shopify: api, document: doc, fetch });
+    return { root: doc.body, api, controller, requests };
+  }
+
+  it("hides upsells when Shopify's cart instructions forbid adding or there is no cart mutation API", async () => {
+    const denied = await mountedWith([upsell, callout], {
+      instructions: { value: { lines: { canAddCartLine: false, canUpdateCartLine: true } } },
+    });
+    expect(denied.root.text()).not.toContain("Add a bag?");
+    expect(denied.root.all("s-banner")).toHaveLength(1);
+    const allowed = await mountedWith([upsell], {
+      instructions: { value: { lines: { canAddCartLine: true, canUpdateCartLine: false } } },
+    });
+    expect(allowed.root.text()).toContain("Add a bag?");
+    const noApi = await mountedWith([upsell], { applyCartLinesChange: undefined });
+    expect(noApi.root.children).toHaveLength(0);
+  });
+
+  it("hides upgrades when Shopify's cart instructions forbid updating lines", async () => {
+    const upgrade = {
+      ...upsell,
+      offers: [
+        {
+          variantId: "gid://shopify/ProductVariant/70",
+          upgradeFromVariantId: "gid://shopify/ProductVariant/7",
+          customAttributes: [],
+        },
+      ],
+    } as CheckoutBlock;
+    const denied = await mountedWith([upgrade], {
+      instructions: { value: { lines: { canUpdateCartLine: false } } },
+    });
+    expect(denied.root.children).toHaveLength(0);
+  });
+
+  it("upgrades against the live Shopify cart line and its current attributes", async () => {
+    const upgrade = {
+      ...upsell,
+      offers: [
+        {
+          variantId: "gid://shopify/ProductVariant/70",
+          upgradeFromVariantId: "gid://shopify/ProductVariant/7",
+          customAttributes: [{ key: "size", value: "large" }],
+        },
+      ],
+    } as CheckoutBlock;
+    const lines = {
+      value: [
+        cartLine({
+          id: "gid://shopify/CartLine/1",
+          quantity: 2,
+          merchandise: {
+            id: "gid://shopify/ProductVariant/7",
+            product: { id: "gid://shopify/Product/3" },
+          },
+          cost: { totalAmount: { amount: "24.68", currencyCode: "USD" } },
+          attributes: [{ key: "Name", value: "Ada" }],
+        }),
+      ],
+    };
+    const { root, api } = await mountedWith([upgrade], { lines });
+    // The buyer edits the line after mount: Shopify gives it a new id and an engraving.
+    lines.value = [
+      cartLine({
+        id: "gid://shopify/CartLine/9",
+        quantity: 2,
+        merchandise: {
+          id: "gid://shopify/ProductVariant/7",
+          product: { id: "gid://shopify/Product/3" },
+        },
+        cost: { totalAmount: { amount: "24.68", currencyCode: "USD" } },
+        attributes: [
+          { key: "Name", value: "Ada" },
+          { key: "engraving", value: "AL" },
+        ],
+      }),
+    ];
+    root.button("Add").click();
+    await flush();
+    await flush();
+    expect(api.applyCartLinesChange).toHaveBeenCalledExactlyOnceWith({
+      type: "updateCartLine",
+      id: "gid://shopify/CartLine/9",
+      merchandiseId: "gid://shopify/ProductVariant/70",
+      attributes: [
+        { key: "Name", value: "Ada" },
+        { key: "engraving", value: "AL" },
+        { key: "size", value: "large" },
+      ],
+    });
+  });
+
+  it("carries Thank-You first-order status as a customer order count", () => {
+    const read = (isFirstOrder: unknown, surface: "thank_you" | "order_status" = "thank_you") =>
+      readShopifyRenderRequest(
+        surface,
+        shopifyApi({
+          orderConfirmation: { value: { order: { id: orderGid }, isFirstOrder } as never },
+        }),
+      )?.request.customer;
+    expect(read(true)).toEqual({ orderCount: 1 });
+    expect(read(false)).toEqual({ orderCount: 2 });
+    expect(read(undefined)).toBeUndefined();
+    expect(read("false")).toBeUndefined();
+    expect(read(false, "order_status")).toBeUndefined();
+  });
+
+  it("requires write-in text only for the reserved other option, within 280 code points", async () => {
+    const { root, requests } = await mounted([
+      survey({ questionType: "multi_response", allowOther: true }),
+    ]);
+    const list = root.all("s-choice-list")[0]!;
+    expect(list.all("s-choice").map((c) => c.attributes.get("value"))).toEqual([
+      "social",
+      "friend",
+      "other",
+    ]);
+    expect(list.all("s-choice")[2]!.textContent).toBe("Other");
+    list.values = ["friend", "other"];
+    root.button("Submit").click();
+    expect(submits(requests)).toHaveLength(0);
+    expect(errorText(root)).toEqual(["Enter your answer for Other."]);
+    expect(root.all("s-choice-list")).toHaveLength(1);
+    root.all("s-text-field")[0]!.value = "😀".repeat(281);
+    root.button("Submit").click();
+    expect(submits(requests)).toHaveLength(0);
+    expect(errorText(root)).toEqual(["Keep your answer to 280 characters or fewer."]);
+    // The buyer's selections and text survive the error re-render.
+    expect(root.all("s-choice-list")[0]!.values).toEqual(["friend", "other"]);
+    expect(root.all("s-text-field")[0]!.value).toBe("😀".repeat(281));
+    root.all("s-text-field")[0]!.value = "😀".repeat(280);
+    root.button("Submit").click();
+    await flush();
+    await flush();
+    expect(submits(requests)[0]?.body).toMatchObject({
+      selectedOptionKeys: ["friend", "other"],
+      otherText: "😀".repeat(280),
+    });
+  });
+
+  it("omits write-in text unless other is selected and never duplicates a server other option", async () => {
+    const { root, requests } = await mounted([
+      survey({
+        allowOther: true,
+        options: [
+          { key: "social", label: "Social" },
+          { key: "other", label: "Elsewhere" },
+        ],
+      }),
+    ]);
+    const list = root.all("s-choice-list")[0]!;
+    expect(list.all("s-choice").map((c) => c.attributes.get("value"))).toEqual(["social", "other"]);
+    list.values = ["social"];
+    root.all("s-text-field")[0]!.value = "leftover";
+    root.button("Submit").click();
+    await flush();
+    await flush();
+    expect(submits(requests)[0]?.body).toMatchObject({ selectedOptionKey: "social" });
+    expect(submits(requests)[0]?.body).not.toHaveProperty("otherText");
+  });
+
+  it("keeps a half-finished survey answer when a sibling block is dismissed", async () => {
+    const { root } = await mounted([
+      callout,
+      survey({ questionType: "multi_response", allowOther: true }),
+    ]);
+    root.all("s-choice-list")[0]!.values = ["social", "other"];
+    root.all("s-text-field")[0]!.value = "a podc";
+    root.button("Dismiss").click();
+    await flush();
+    expect(root.all("s-banner")).toHaveLength(0);
+    const list = root.all("s-choice-list")[0]!;
+    expect(list.values).toEqual(["social", "other"]);
+    expect(list.all("s-choice").map((c) => c.attributes.has("selected"))).toEqual([
+      true,
+      false,
+      true,
+    ]);
+    expect(root.all("s-text-field")[0]!.value).toBe("a podc");
+  });
+
+  it("keeps drafts per block and drops them once the block is submitted or leaves view", async () => {
+    const drafts = new Map();
+    const doc = fakeDocument();
+    const blocks: unknown[] = [
+      survey({ questionType: "open_ended" }),
+      { ...survey({ questionType: "date" }), blockKey: "when" },
+    ];
+    const controller = {
+      get view() {
+        return blocks.length ? { kind: "blocks", blocks } : { kind: "empty" };
+      },
+      // Like the real controller, submitting takes the survey out of view synchronously.
+      submit: vi.fn(async () => {
+        blocks.splice(0);
+      }),
+    } as unknown as CheckoutController;
+    renderBlocksToPolarisRoot(doc, doc.body, controller, drafts);
+    doc.body.all("s-text-field")[0]!.value = "draft one";
+    doc.body.all("s-text-field")[1]!.value = "2026-";
+    renderBlocksToPolarisRoot(doc, doc.body, controller, drafts);
+    expect(doc.body.all("s-text-field").map((f) => f.value)).toEqual(["draft one", "2026-"]);
+    blocks.splice(1, 1);
+    renderBlocksToPolarisRoot(doc, doc.body, controller, drafts);
+    expect([...drafts.keys()]).toEqual(["question"]);
+    doc.body.button("Submit").click();
+    expect(controller.submit).toHaveBeenCalledWith("question", { freeText: "draft one" });
+    expect(drafts.has("question")).toBe(false);
+  });
+
+  it("enforces maxSelections with an inline error and keeps every selection", async () => {
+    const { root, requests } = await mounted([
+      survey({ questionType: "multi_response", maxSelections: 1 }),
+    ]);
+    root.all("s-choice-list")[0]!.values = ["friend", "social"];
+    root.button("Submit").click();
+    expect(submits(requests)).toHaveLength(0);
+    expect(errorText(root)).toEqual(["Select at most 1 option."]);
+    expect(root.all("s-choice-list")[0]!.values).toEqual(["friend", "social"]);
+    root.all("s-choice-list")[0]!.values = ["friend"];
+    root.button("Submit").click();
+    await flush();
+    await flush();
+    expect(submits(requests)[0]?.body).toMatchObject({ selectedOptionKeys: ["friend"] });
+  });
+
+  it("pluralizes the maxSelections error", async () => {
+    const { root } = await mounted([
+      survey({
+        questionType: "multi_response",
+        maxSelections: 2,
+        options: [
+          { key: "a", label: "A" },
+          { key: "b", label: "B" },
+          { key: "c", label: "C" },
+        ],
+      }),
+    ]);
+    root.all("s-choice-list")[0]!.values = ["a", "b", "c"];
+    root.button("Submit").click();
+    expect(errorText(root)).toEqual(["Select at most 2 options."]);
+  });
+
+  it.each(["2026-02-30", "2026-13-01", "2026-2-3", "26-02-03", "2026-02-03T00:00", "2025-02-29"])(
+    "rejects the date %s inline without submitting",
+    async (value) => {
+      const { root, requests } = await mounted([survey({ questionType: "date" })]);
+      root.all("s-text-field")[0]!.value = value;
+      root.button("Submit").click();
+      expect(submits(requests)).toHaveLength(0);
+      expect(errorText(root)).toEqual(["Enter a real date as YYYY-MM-DD."]);
+      expect(root.all("s-text-field")[0]!.value).toBe(value);
+    },
+  );
+
+  it.each(["2024-02-29", "2000-02-29", "2026-12-31"])("accepts the date %s", async (value) => {
+    const { root, requests } = await mounted([survey({ questionType: "date" })]);
+    root.all("s-text-field")[0]!.value = value;
+    root.button("Submit").click();
+    await flush();
+    await flush();
+    expect(submits(requests)[0]?.body).toMatchObject({ dateAnswer: value });
+  });
+
+  it("limits open-ended answers to 280 code points inline", async () => {
+    const { root, requests } = await mounted([survey({ questionType: "open_ended" })]);
+    root.all("s-text-field")[0]!.value = "x".repeat(281);
+    root.button("Submit").click();
+    expect(submits(requests)).toHaveLength(0);
+    expect(errorText(root)).toEqual(["Keep your answer to 280 characters or fewer."]);
+    root.all("s-text-field")[0]!.value = "😀".repeat(280);
+    root.button("Submit").click();
+    await flush();
+    await flush();
+    expect(submits(requests)[0]?.body).toMatchObject({ freeText: "😀".repeat(280) });
   });
 });
 

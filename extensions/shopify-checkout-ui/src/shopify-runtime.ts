@@ -44,7 +44,7 @@ export interface ShopifyCheckoutRuntimeApi {
   };
   readonly checkoutToken?: ShopifySignal<string | undefined>;
   readonly orderConfirmation?: ShopifySignal<
-    { readonly order?: { readonly id: string } } | undefined
+    { readonly order?: { readonly id: string }; readonly isFirstOrder?: boolean } | undefined
   >;
   readonly order?: ShopifySignal<{ readonly id: string } | undefined>;
   readonly shippingAddress?: ShopifySignal<
@@ -52,6 +52,16 @@ export interface ShopifyCheckoutRuntimeApi {
   >;
   readonly sessionToken?: { get(): Promise<string> };
   readonly applyCartLinesChange?: (change: CartChange) => Promise<{ type: "success" | "error" }>;
+  /** What Shopify allows on this surface; Thank You, Order Status and some checkouts forbid cart edits. */
+  readonly instructions?: ShopifySignal<
+    | {
+        readonly lines?: {
+          readonly canAddCartLine?: boolean;
+          readonly canUpdateCartLine?: boolean;
+        };
+      }
+    | undefined
+  >;
 }
 
 /** The DOM surface the extension sandbox provides. Text goes in through `textContent` only, never markup. */
@@ -319,6 +329,20 @@ function surfaceOrderId(surface: Surface, api: ShopifyCheckoutRuntimeApi): strin
   return numeric === undefined ? undefined : `gid://shopify/Order/${numeric}`;
 }
 
+/** The live, parseable cart lines in `currencyCode`, or undefined when Shopify reports no line list. */
+function readCurrentCartLines(
+  surface: Surface,
+  api: ShopifyCheckoutRuntimeApi,
+  currencyCode: string,
+): CartLine[] | undefined {
+  const lines = readSignal(api.lines);
+  if (!Array.isArray(lines)) return undefined;
+  return (lines as readonly ShopifyCartLine[]).flatMap((line) => {
+    const mapped = mapLine(line, currencyCode, surface);
+    return mapped ? [mapped.line] : [];
+  });
+}
+
 function firstLineCurrency(lines: readonly unknown[]): unknown {
   const cost = isRecord(lines[0]) ? lines[0]["cost"] : undefined;
   const money = isRecord(cost) ? readSignal(cost["totalAmount"]) : undefined;
@@ -387,6 +411,9 @@ export function readShopifyRenderRequest(
       : undefined;
   if (subtotalCents === undefined) return null;
   if (cartLines.length === 0 && subtotalCents !== 0) return null;
+  // Thank You reports first-order status; the API skips returning-customer surveys when `orderCount > 1`.
+  const isFirstOrder =
+    surface === "thank_you" ? readSignal(api.orderConfirmation)?.isFirstOrder : undefined;
   return {
     apiBaseUrl,
     request: {
@@ -398,6 +425,9 @@ export function readShopifyRenderRequest(
       subtotalCents,
       ...(countryCode !== undefined ? { countryCode } : {}),
       currencyCode,
+      ...(typeof isFirstOrder === "boolean"
+        ? { customer: { orderCount: isFirstOrder ? 1 : 2 } }
+        : {}),
     },
   };
 }
@@ -461,6 +491,11 @@ function selected(list: RuntimeElement): string[] {
 
 const fieldText = (field: RuntimeElement | undefined): string =>
   typeof field?.value === "string" ? field.value.trim() : "";
+/** A field's value exactly as the buyer typed it, for restoring after a re-render. */
+const rawText = (field: RuntimeElement | undefined): string =>
+  typeof field?.value === "string" ? field.value : "";
+/** Length in Unicode code points, as the API's survey schemas count it. */
+const codePoints = (value: string) => [...value].length;
 
 function choiceList(
   doc: RuntimeDocument,
@@ -468,11 +503,33 @@ function choiceList(
   label: string,
   options: readonly SurveyOption[],
   multiple: boolean,
+  chosen: readonly string[] = [],
 ): RuntimeElement {
   const list = el(doc, "s-choice-list", { name, label, ...(multiple ? { multiple: "" } : {}) });
-  for (const option of options)
-    append(list, el(doc, "s-choice", { value: option.key }, option.label));
+  for (const option of options) {
+    const isChosen = chosen.includes(option.key);
+    append(
+      list,
+      el(
+        doc,
+        "s-choice",
+        { value: option.key, ...(isChosen ? { selected: "" } : {}) },
+        option.label,
+      ),
+    );
+  }
+  if (chosen.length) list.values = [...chosen];
   return list;
+}
+
+function textField(
+  doc: RuntimeDocument,
+  attributes: Record<string, string>,
+  value: string,
+): RuntimeElement {
+  const field = el(doc, "s-text-field", { ...attributes, ...(value ? { value } : {}) });
+  if (value) field.value = value;
+  return field;
 }
 
 type Survey = Extract<BlockView, { type: "survey_card" }>;
@@ -481,82 +538,150 @@ const NPS_OPTIONS: SurveyOption[] = Array.from({ length: 11 }, (_, n) => ({
   label: String(n),
 }));
 
-/** The survey form and the answer it reads back when submitted, or `undefined` when nothing valid is selected. */
+/** A buyer's unfinished survey answer, kept across re-renders until the block leaves view or is submitted. */
+export interface SurveyDraft {
+  values: string[];
+  otherText: string;
+  textValue: string;
+  error?: string;
+}
+export type SurveyDrafts = Map<string, SurveyDraft>;
+
+/** The reserved option key the API accepts for a write-in answer when `allowOther` is set. */
+const OTHER_KEY = "other";
+const MAX_SURVEY_TEXT = 280;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const TOO_LONG = `Keep your answer to ${MAX_SURVEY_TEXT} characters or fewer.`;
+
+/** A strict `YYYY-MM-DD` that names a real calendar day: `2026-02-30` and `2026-2-3` are not. */
+function isCalendarDate(value: string): boolean {
+  const match = ISO_DATE_RE.exec(value);
+  if (!match) return false;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return days !== undefined && day >= 1 && day <= days;
+}
+
+type SurveyResult = { readonly answer: SurveyAnswer } | { readonly error: string } | undefined;
+
+/**
+ * The survey form, restored from `draft`. `sync` copies what the buyer has entered back into the draft; `submit`
+ * returns the answer, an inline validation error, or `undefined` when nothing is entered yet.
+ */
 function surveyForm(
   doc: RuntimeDocument,
   block: Survey,
-): { readonly nodes: RuntimeElement[]; readonly answer: () => SurveyAnswer | undefined } {
+  draft: SurveyDraft,
+): {
+  readonly nodes: RuntimeElement[];
+  readonly sync: () => void;
+  readonly submit: () => SurveyResult;
+} {
   const type = block.questionType ?? "single_choice";
-  const other = block.allowOther
-    ? el(doc, "s-text-field", {
-        label: block.otherLabel ?? "Other",
-        name: block.blockKey + "-other",
-      })
-    : undefined;
-  const otherText = () => {
-    const text = fieldText(other);
-    return text ? { otherText: text } : {};
-  };
   switch (type) {
     case "open_ended":
     case "date": {
-      const field = el(doc, "s-text-field", {
-        label: block.prompt,
-        name: block.blockKey,
-        ...(type === "date" ? { placeholder: "YYYY-MM-DD" } : {}),
-      });
+      const field = textField(
+        doc,
+        {
+          label: block.prompt,
+          name: block.blockKey,
+          ...(type === "date" ? { placeholder: "YYYY-MM-DD" } : {}),
+        },
+        draft.textValue,
+      );
       return {
         nodes: [field],
-        answer: () => {
+        sync: () => {
+          draft.textValue = rawText(field);
+        },
+        submit: () => {
           const text = fieldText(field);
           if (!text) return undefined;
-          return type === "date" ? { dateAnswer: text } : { freeText: text };
+          if (type === "date") {
+            return isCalendarDate(text)
+              ? { answer: { dateAnswer: text } }
+              : { error: "Enter a real date as YYYY-MM-DD." };
+          }
+          return codePoints(text) <= MAX_SURVEY_TEXT
+            ? { answer: { freeText: text } }
+            : { error: TOO_LONG };
         },
       };
     }
     case "nps": {
-      const list = choiceList(doc, block.blockKey, block.prompt, NPS_OPTIONS, false);
+      const list = choiceList(doc, block.blockKey, block.prompt, NPS_OPTIONS, false, draft.values);
       return {
         nodes: [list],
-        answer: () => {
+        sync: () => {
+          draft.values = selected(list);
+        },
+        submit: () => {
           const [score] = selected(list);
-          return score === undefined ? undefined : { npsScore: Number(score) };
+          return score === undefined ? undefined : { answer: { npsScore: Number(score) } };
         },
       };
     }
-    case "multi_response": {
-      const list = choiceList(doc, block.blockKey, block.prompt, block.options, true);
-      return {
-        nodes: other ? [list, other] : [list],
-        answer: () => {
-          const keys = selected(list).slice(0, block.maxSelections ?? block.options.length);
-          return keys.length ? { selectedOptionKeys: keys, ...otherText() } : undefined;
-        },
-      };
-    }
+    case "multi_response":
     case "single_choice": {
-      const list = choiceList(doc, block.blockKey, block.prompt, block.options, false);
+      const multiple = type === "multi_response";
+      const otherLabel = block.otherLabel ?? "Other";
+      const options =
+        block.allowOther && !block.options.some((option) => option.key === OTHER_KEY)
+          ? [...block.options, { key: OTHER_KEY, label: otherLabel }]
+          : block.options;
+      const list = choiceList(doc, block.blockKey, block.prompt, options, multiple, draft.values);
+      const other = block.allowOther
+        ? textField(doc, { label: otherLabel, name: block.blockKey + "-other" }, draft.otherText)
+        : undefined;
       return {
         nodes: other ? [list, other] : [list],
-        answer: () => {
-          const [key] = selected(list);
-          return key === undefined ? undefined : { selectedOptionKey: key, ...otherText() };
+        sync: () => {
+          draft.values = selected(list);
+          if (other) draft.otherText = rawText(other);
+        },
+        submit: () => {
+          const keys = multiple ? selected(list) : selected(list).slice(0, 1);
+          if (!keys.length) return undefined;
+          const max = block.maxSelections ?? options.length;
+          if (multiple && keys.length > max) {
+            return { error: `Select at most ${max} option${max === 1 ? "" : "s"}.` };
+          }
+          // The API accepts write-in text only alongside the reserved "other" option.
+          let write: { otherText?: string } = {};
+          if (block.allowOther && keys.includes(OTHER_KEY)) {
+            const text = fieldText(other);
+            if (!text) return { error: `Enter your answer for ${otherLabel}.` };
+            if (codePoints(text) > MAX_SURVEY_TEXT) return { error: TOO_LONG };
+            write = { otherText: text };
+          }
+          return {
+            answer: multiple
+              ? { selectedOptionKeys: keys, ...write }
+              : { selectedOptionKey: keys[0]!, ...write },
+          };
         },
       };
     }
   }
 }
 
+/** Each root's live survey forms, synced into their drafts before the next render clears them. */
+const liveForms = new WeakMap<RuntimeElement, (() => void)[]>();
+
 /**
  * Renders the controller's view into `root` with Polaris web components, replacing what was there. Every action
- * re-renders once it starts (the pending state) and again when it settles.
+ * re-renders once it starts (the pending state) and again when it settles. `drafts` carries unfinished survey
+ * answers across re-renders, so dismissing a sibling block never wipes what the buyer has typed.
  */
 export function renderBlocksToPolarisRoot(
   doc: RuntimeDocument,
   root: RuntimeElement,
   controller: CheckoutController,
+  drafts: SurveyDrafts = new Map(),
 ): void {
-  const rerender = () => renderBlocksToPolarisRoot(doc, root, controller);
+  const rerender = () => renderBlocksToPolarisRoot(doc, root, controller, drafts);
   const act = (work: () => Promise<void> | void) => {
     const running = work();
     rerender();
@@ -570,8 +695,17 @@ export function renderBlocksToPolarisRoot(
   const dismiss = (blockKey: string) =>
     button("Dismiss", () => act(() => controller.close(blockKey)), "secondary");
 
+  for (const sync of liveForms.get(root) ?? []) sync();
+  const syncs: (() => void)[] = [];
+  liveForms.set(root, syncs);
   clear(root);
   const view = controller.view;
+  const surveys = new Set(
+    view.kind === "blocks"
+      ? view.blocks.filter((block) => block.type === "survey_card").map((block) => block.blockKey)
+      : [],
+  );
+  for (const key of drafts.keys()) if (!surveys.has(key)) drafts.delete(key);
   if (view.kind === "empty") return;
   const stack = el(doc, "s-stack", { direction: "block", gap: "base" });
   for (const [index, block] of view.blocks.entries()) {
@@ -618,14 +752,30 @@ export function renderBlocksToPolarisRoot(
         break;
       }
       case "survey_card": {
-        const form = surveyForm(doc, block);
+        const { blockKey } = block;
+        let draft = drafts.get(blockKey);
+        if (!draft) {
+          draft = { values: [], otherText: "", textValue: "" };
+          drafts.set(blockKey, draft);
+        }
+        const current = draft;
+        const form = surveyForm(doc, block, current);
+        syncs.push(form.sync);
         const card = el(doc, "s-stack", { direction: "block", gap: "small-200" });
         append(card, el(doc, "s-heading", {}, block.prompt), ...form.nodes);
+        if (current.error) append(card, el(doc, "s-text", { tone: "critical" }, current.error));
         append(
           card,
           button("Submit", () => {
-            const answer = form.answer();
-            if (answer) act(() => controller.submit(block.blockKey, answer));
+            const result = form.submit();
+            if (!result) return;
+            if ("error" in result) {
+              current.error = result.error;
+              rerender();
+              return;
+            }
+            drafts.delete(blockKey);
+            act(() => controller.submit(blockKey, result.answer));
           }),
         );
         append(stack, card);
@@ -707,12 +857,16 @@ export async function runShopifyCheckoutExtension(
       ...(env.fetch ? { fetch: env.fetch } : {}),
     });
     const apply = api.applyCartLinesChange;
+    const lineInstructions = () => readSignal(api.instructions)?.lines;
     const controller = await mountCheckoutBlocks(surface, {
       client,
       request: input.request,
       ...(apply ? { applyCartLinesChange: (change: CartChange) => apply(change) } : {}),
+      readCartLines: () => readCurrentCartLines(surface, api, input.request.currencyCode),
+      canAddCartLine: () => lineInstructions()?.canAddCartLine !== false,
+      canUpdateCartLine: () => lineInstructions()?.canUpdateCartLine !== false,
     });
-    renderBlocksToPolarisRoot(doc, root, controller);
+    renderBlocksToPolarisRoot(doc, root, controller, new Map());
     return controller;
   };
   try {
