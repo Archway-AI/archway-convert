@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, useEffect, useState } from "react";
+import { act, useEffect, useState, type ReactNode } from "react";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup as render, renderToString } from "react-dom/server";
@@ -11,10 +11,14 @@ import Shell, { AppWorkspace, ConvertShell } from "../src/app/shell";
 import {
   EmbeddedContext,
   WorkspaceLink,
+  WorkspaceStateSync,
   htmlAttributeStore,
   readQueryEmbedded,
   subscribeLocation,
 } from "../src/app/workspace";
+import RouteError from "../src/app/error";
+import Loading from "../src/app/loading";
+import { PageHeader } from "../src/page-header";
 import { ReportError } from "../src/report-error";
 
 const routeCount = (html: string) =>
@@ -79,7 +83,7 @@ it("omits the console link unless a validated URL is provided", () => {
     </ConvertShell>,
   );
   expect(html).not.toContain("Archway Console");
-  expect(html).toContain("Live workspace");
+  expect(html).toContain("Store workspace");
 });
 
 it("renders the env-embedded workspace without a sidebar and with clean links", () => {
@@ -174,19 +178,21 @@ describe("standalone <-> embedded toggles", () => {
   });
 });
 
-describe("store selection hydration", () => {
-  it.each([
-    ["/", "Overview"],
-    ["/surveys", "Surveys"],
-  ])("hydrates %s without mismatches", async (path, title) => {
+describe("workspace status hydration", () => {
+  /** Server-renders a configured page, hydrates it, and fails on any hydration warning. */
+  async function hydrate(
+    path: string,
+    children: ReactNode,
+    check: (container: HTMLElement, serverHtml: string, serverMain: Element) => void,
+  ) {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     pathnameMock.mockReturnValue(path);
     window.history.replaceState({}, "", path);
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const onRecoverableError = vi.fn();
     const page = (
-      <ConvertShell reportingConfigured={true} workspaceConfigured={true}>
-        <ReportError title={title} error="store_selection_required" />
+      <ConvertShell reportingConfigured workspaceConfigured>
+        {children}
       </ConvertShell>
     );
     const container = document.createElement("div");
@@ -198,25 +204,258 @@ describe("store selection hydration", () => {
       const html = renderToString(page);
       vi.stubGlobal("window", browserWindow);
       container.innerHTML = html;
-      const serverAlert = container.querySelector('[role="alert"]');
-      expect(serverAlert).not.toBeNull();
+      const serverMain = container.querySelector("main")!.firstElementChild!;
       await act(async () => {
         root = hydrateRoot(container, page, { onRecoverableError });
       });
       expect(onRecoverableError).not.toHaveBeenCalled();
       expect(consoleError).not.toHaveBeenCalled();
-      expect(container.querySelector("header")!.textContent).toContain("Live workspace");
-      expect(container.querySelector("h1")!.textContent).toBe(title);
-      const alert = container.querySelector('[role="alert"]');
-      expect(alert).toBe(serverAlert); // hydrated in place, not re-rendered on the client
-      expect(alert!.textContent).toBe("Select a store in Archway Console to load this workspace.");
+      check(container, html, serverMain);
     } finally {
       await act(async () => root?.unmount());
       container.remove();
       consoleError.mockRestore();
       window.history.replaceState({}, "", "/");
     }
+  }
+
+  it.each([
+    ["/", "Overview"],
+    ["/surveys", "Surveys"],
+    ["/promos", "Promos"],
+  ])("never calls a failed %s live, before or after hydration", async (path, title) => {
+    await hydrate(
+      path,
+      <ReportError title={title} error="store_selection_required" />,
+      (container, serverHtml, serverMain) => {
+        expect(serverHtml).toContain("Store workspace");
+        expect(serverHtml).not.toContain("Live workspace");
+        const header = container.querySelector("header")!.textContent;
+        expect(header).toContain("Workspace unavailable");
+        expect(container.textContent).not.toContain("Live workspace");
+        expect(header).toContain("Convert / " + title);
+        // Hydrated in place, not re-rendered on the client.
+        expect(container.querySelector("main")!.firstElementChild).toBe(serverMain);
+        expect(container.querySelector("h1")!.textContent).toBe(title);
+        expect(container.querySelector('[role="alert"]')!.textContent).toBe(
+          "Select a store in Archway Console to load this workspace.",
+        );
+      },
+    );
   });
+
+  it("calls a healthy page live once it has loaded", async () => {
+    await hydrate(
+      "/promos",
+      <PageHeader title="Promos" sample={false} shopDomain="studio.example.com" />,
+      (container, serverHtml) => {
+        expect(serverHtml).toContain("Store workspace");
+        expect(serverHtml).not.toContain("Live workspace");
+        const header = container.querySelector("header")!.textContent;
+        expect(header).toContain("Live workspace");
+        expect(header).not.toContain("Store workspace");
+      },
+    );
+  });
+});
+
+describe("mobile menu", () => {
+  it("toggles, and closes on Escape, link clicks and navigation, there and back", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const draw = () =>
+      act(() =>
+        root.render(
+          <ConvertShell reportingConfigured={false} workspaceConfigured={false}>
+            <p>page</p>
+          </ConvertShell>,
+        ),
+      );
+    try {
+      draw();
+      const toggle = container.querySelector<HTMLButtonElement>("aside button")!;
+      const nav = container.querySelector("#primary-nav")!;
+      const state = () => [toggle.getAttribute("aria-expanded"), nav.hasAttribute("data-open")];
+      const open = () => {
+        act(() => toggle.click());
+        expect(state()).toEqual(["true", true]);
+      };
+      expect(toggle.textContent).toBe("Menu");
+      expect(toggle.getAttribute("aria-controls")).toBe("primary-nav");
+      expect(nav.getAttribute("aria-label")).toBe("Primary");
+      expect(state()).toEqual(["false", false]);
+
+      open();
+      act(() => toggle.click());
+      expect(state()).toEqual(["false", false]);
+
+      open();
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(state()).toEqual(["false", false]);
+      expect(document.activeElement).toBe(toggle);
+
+      open();
+      const link = nav.querySelector<HTMLAnchorElement>('a[href="/promos"]')!;
+      link.addEventListener("click", (event) => event.preventDefault());
+      act(() => link.click());
+      expect(state()).toEqual(["false", false]);
+
+      open();
+      pathnameMock.mockReturnValue("/blocks");
+      draw();
+      expect(state()).toEqual(["false", false]);
+      pathnameMock.mockReturnValue("/promos");
+      draw();
+      expect(state()).toEqual(["false", false]); // returning to the route it was opened on
+      expect(container.querySelector("main button")).toBeNull();
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+});
+
+describe("workspace status", () => {
+  it("follows the page state and resets when the page leaves", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const status = (page: ReactNode) => {
+      act(() =>
+        root.render(
+          <ConvertShell reportingConfigured workspaceConfigured>
+            {page}
+          </ConvertShell>,
+        ),
+      );
+      return container.querySelector(".workspace-status")!.textContent;
+    };
+    expect(status(<p>page</p>)).toBe("Store workspace");
+    expect(status(<WorkspaceStateSync state="live" />)).toBe("Live workspace");
+    expect(status(<ReportError title="Promos" status={502} />)).toBe("Workspace unavailable");
+    expect(status(<WorkspaceStateSync state="sample" />)).toBe("Sample workspace");
+    expect(status(<PageHeader title="Promos" sample />)).toBe("Sample workspace");
+    expect(status(<PageHeader title="Promos" sample={false} />)).toBe("Live workspace");
+    expect(status(<p>page</p>)).toBe("Store workspace");
+    act(() => root.unmount());
+  });
+});
+
+describe("recovery states", () => {
+  it.each([
+    ["store_selection_required", 403, "Select a store in Archway Console to load this workspace."],
+    [
+      "dual_credentials_rejected",
+      401,
+      "Your session sent conflicting credentials. Reload from Archway Console and try again.",
+    ],
+    [
+      "unauthorized",
+      401,
+      "Your session expired. Sign in through Archway Console and refresh this page.",
+    ],
+    ["forbidden", 403, "Your account does not have permission to view this store."],
+    ["api_unconfigured", 503, "This workspace is not connected to a live configuration API yet."],
+    [
+      "console_oidc_unconfigured",
+      503,
+      "Archway Console sign-in is not configured for this workspace.",
+    ],
+    [
+      "console_oidc_unavailable",
+      503,
+      "Archway Console sign-in is temporarily unavailable. Wait a moment and refresh this page.",
+    ],
+    [
+      "auth_unavailable",
+      503,
+      "Archway Console sign-in is temporarily unavailable. Wait a moment and refresh this page.",
+    ],
+    [
+      "api_unavailable",
+      502,
+      "Couldn&#x27;t reach the Convert API right now. Check the connection and refresh this page.",
+    ],
+  ])("explains %s", (error, status, message) => {
+    const html = render(<ReportError title="Blocks" error={error} status={status} />);
+    expect(html).toContain(`<div role="alert" class="warning">${message}</div>`);
+    expect(html).toContain("<summary>View technical details</summary>");
+    expect(html).toContain("HTTP status: " + status);
+    expect(html).toContain(`<code>${error}</code>`);
+    expect(html).not.toMatch(/<details[^>]* open/);
+  });
+
+  it("maps a bare status, omits empty details and links to the Console only for store selection", () => {
+    expect(render(<ReportError title="x" status={401} />)).toContain("Your session expired");
+    expect(render(<ReportError title="x" status={403} />)).toContain("does not have permission");
+    expect(render(<ReportError title="x" status={503} />)).toContain(
+      "The Convert service is temporarily unavailable. Wait a moment and refresh this page.",
+    );
+    expect(render(<ReportError title="x" />)).not.toContain("<details");
+    const consoleUrl = "https://console.example.org";
+    const link = `href="${consoleUrl}"`;
+    expect(
+      render(<ReportError title="x" error="store_selection_required" consoleUrl={consoleUrl} />),
+    ).toContain(link);
+    expect(render(<ReportError title="x" status={502} consoleUrl={consoleUrl} />)).not.toContain(
+      link,
+    );
+  });
+
+  it("offers a retry from the route error boundary and announces loading", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    expect(render(<Loading />)).toContain('role="status"');
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const reset = vi.fn();
+    const retry = vi.fn();
+    const error = Object.assign(new Error("raw message"), { digest: "123" });
+    const click = () => act(() => container.querySelector("button")!.click());
+    act(() => root.render(<RouteError error={error} reset={reset} />));
+    expect(container.querySelector("button")!.textContent).toBe("Try again");
+    expect(container.querySelector("details")!.textContent).toBe("View technical details123");
+    click();
+    expect(reset).toHaveBeenCalledOnce();
+    act(() => root.render(<RouteError error={error} reset={reset} retry={retry} />));
+    click();
+    expect(retry).toHaveBeenCalledOnce();
+    expect(reset).toHaveBeenCalledOnce();
+    act(() => root.unmount());
+  });
+});
+
+it.each([
+  ["a digest", "2847193", 1],
+  ["an empty digest", "", 0],
+  ["no digest", undefined, 0],
+])("never renders the raw route error message with %s", (_name, digest, details) => {
+  const error = Object.assign(
+    new Error("token=secret-value"),
+    digest === undefined ? {} : { digest },
+  );
+  const html = render(<RouteError error={error} reset={() => {}} />);
+  expect(html).not.toContain("secret-value");
+  expect(html.match(/<details/g) ?? []).toHaveLength(details);
+  if (digest) expect(html).toContain(`<code>${digest}</code>`);
+});
+
+it.each([
+  ["a number", 123],
+  ["a boolean", true],
+  ["an object", { id: 123 }],
+  ["whitespace", " \t\n "],
+])("keeps the route error fallback up without details when the digest is %s", (_name, digest) => {
+  const error = Object.assign(new Error("raw message"), { digest }) as unknown as Error & {
+    digest?: string;
+  };
+  const html = render(<RouteError error={error} reset={() => {}} />);
+  expect(html).toContain("<h1>Something went wrong</h1>");
+  expect(html).toContain("Try again");
+  expect(html).not.toContain("<details");
 });
 
 describe("WorkspaceLink", () => {

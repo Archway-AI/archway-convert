@@ -1,0 +1,57 @@
+import type { ConvertProfile } from "@archwayai/convert-config";
+
+type LandingPage = ConvertProfile["landingPages"][number];
+type Block = ConvertProfile["blocks"][number];
+
+/** The name a merchant would recognize: shopper-facing copy first, then the kind of block. */
+export function blockTitle(block: Block): string {
+  switch (block.blockType) {
+    case "callout_banner":
+      return block.title;
+    case "post_purchase_funnel":
+      return block.steps[0]?.heading ?? "Post-purchase offer";
+    case "smart_cart_progress_bar":
+      return "Progress bar";
+    case "survey_card":
+      return "Attribution survey";
+    case "control_holdout":
+      return block.label ?? "Control holdout (no offer)";
+    default:
+      return block.heading;
+  }
+}
+
+/** Every ruleset a block draws offers from, including those on post-purchase steps. */
+export function blockRulesetKeys(block: Block): string[] {
+  const steps = block.blockType === "post_purchase_funnel" ? block.steps : [];
+  const keys = [block.rulesetKey, ...steps.map((step) => step.rulesetKey)];
+  return [...new Set(keys.filter((key) => key !== undefined))];
+}
+
+export interface Placement {
+  readonly key: string;
+  readonly label: string;
+  /** The page that lists it. */
+  readonly href: "/blocks" | "/landing-pages";
+}
+
+/** Ruleset id -> the blocks, then the landing pages, that use it. */
+export function placementsByRuleset(
+  blocks: readonly Block[],
+  landingPages: readonly LandingPage[],
+): Record<string, Placement[]> {
+  const usage = new Map<string, Placement[]>();
+  const add = (id: string, placement: Placement) =>
+    usage.set(id, [...(usage.get(id) ?? []), placement]);
+  for (const block of blocks)
+    for (const id of blockRulesetKeys(block))
+      add(id, { key: block.key, label: blockTitle(block), href: "/blocks" });
+  for (const page of landingPages)
+    if (page.rulesetKey !== undefined)
+      add(page.rulesetKey, {
+        key: page.key,
+        label: page.title || page.slug,
+        href: "/landing-pages",
+      });
+  return Object.fromEntries(usage);
+}

@@ -17,6 +17,7 @@ function ratio(n: number, d: number) {
 }
 
 interface Question {
+  shopDomain?: string | null;
   key: string;
   prompt: string;
   slot: string;
@@ -43,7 +44,8 @@ interface Question {
 export async function getSurveysSummary(client: DbClient, { tenantId, days }: WindowQuery) {
   // Count respondents and compute the median before expanding multiple selections.
   // Each selected option receives the respondent's full attributed subtotal.
-  const { rows: questions } = await client.query<Question>(
+  // The one-row anchor keeps the verified shop domain available when the tenant has no surveys.
+  const { rows } = await client.query<Question | (Partial<Question> & { key: null })>(
     `with responses as (
        select survey_key,selected_option_key,selected_option_keys,submit_delta_ms,
               follow_up_submitted_at,nps_score,attributed_revenue_cents,currency_code
@@ -73,8 +75,17 @@ export async function getSurveysSummary(client: DbClient, { tenantId, days }: Wi
             coalesce(i.impressions,0) as impressions,coalesce(t.responses,0) as responses,
             coalesce(t.clarifications,0) as clarifications,t.median,
             coalesce(t.promoters,0) as promoters,coalesce(t.passives,0) as passives,
-            coalesce(t.detractors,0) as detractors,coalesce(a.answers,'[]') as answers
-     from convert.survey_questions q
+            coalesce(t.detractors,0) as detractors,coalesce(a.answers,'[]') as answers,
+            (select hc.shop_domain
+               from convert.tenants t
+               join convert.host_connections hc
+                 on hc.tenant_id = t.tenant_id
+                and hc.host = t.host
+                and hc.deployment = t.deployment
+              where t.tenant_id = $1
+              limit 1) as "shopDomain"
+     from (values (1)) anchor(n)
+     left join convert.survey_questions q on q.tenant_id=$1
      left join totals t on t.survey_key=q.key
      left join (
        select survey_key,json_agg(options order by key) as answers from options group by survey_key
@@ -82,12 +93,15 @@ export async function getSurveysSummary(client: DbClient, { tenantId, days }: Wi
      left join (
        select survey_key,count(*)::int as impressions from convert.survey_impressions
        where tenant_id=$1 and impressed_at>=now()-make_interval(days=>$2) group by survey_key
-     ) i on i.survey_key=q.key where q.tenant_id=$1 order by q.key`,
+     ) i on i.survey_key=q.key order by q.key`,
     [tenantId, days],
   );
+  const questions = rows.filter((row): row is Question => row.key !== null);
+  const shopDomain = rows[0]?.shopDomain;
   return {
     tenantId,
     days,
+    ...(shopDomain ? { shopDomain } : {}),
     surveys: questions.map((q) => {
       const { responses, promoters, passives, detractors } = q;
       const ratings = promoters + passives + detractors;

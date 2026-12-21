@@ -11,7 +11,7 @@ export function Metric({
   return (
     <>
       <strong className="kpi" data-kpi="">
-        {value ?? "—"}
+        {value ?? "-"}
       </strong>
       {value === null && emptyAction && (
         <WorkspaceLink href={emptyAction.href}>{emptyAction.label}</WorkspaceLink>
@@ -109,7 +109,7 @@ export function compare(
 }
 
 export function formatP(p: number | null) {
-  if (p === null) return "—";
+  if (p === null) return "-";
   return p < 0.001 ? "< 0.001" : p.toFixed(3);
 }
 
@@ -131,6 +131,21 @@ export function SrmCallout({ names }: { names: readonly string[] }) {
       Sample ratio mismatch (SRM) in {list}. Check traffic allocation before choosing a winner.
     </div>
   );
+}
+
+const guardrailLabels: Record<string, string> = {
+  srm_detected: "Traffic split does not match the configured weights",
+  missing_exposures: "Every variant needs at least one exposure",
+  insufficient_control_exposures: "Control needs more exposures",
+  insufficient_treatment_exposures: "Treatment needs more exposures",
+  insufficient_control_conversions: "Control needs more conversions",
+  insufficient_treatment_conversions: "Treatment needs more conversions",
+  below_min_win_probability: "Win probability is below the minimum",
+};
+
+export function formatGuardrail(reason: string) {
+  const words = reason.replaceAll("_", " ");
+  return guardrailLabels[reason] ?? words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 export function formatWinProbability(probability: number) {

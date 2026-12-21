@@ -7,16 +7,27 @@ import {
   Banknote,
 } from "lucide-react";
 import { headers } from "next/headers";
+import type { ComponentProps } from "react";
 import { WorkspaceLink } from "./workspace";
 import { consoleOidcMode } from "../auth";
+import { parseConsoleReturnUrl } from "../chrome";
 import { gatewayAuthorization } from "../http";
 import { formatMinorUnitsMoney } from "../money";
-import { loadReport } from "../live-data";
+import { loadReport, type LiveOverviewResponse } from "../live-data";
+import { PageHeader } from "../page-header";
 import { ReportError } from "../report-error";
 import { sample } from "../sample";
 import { PromoteWinner } from "./promote-winner";
 import { SampleSizeCalculator } from "./sample-size-calculator";
-import { formatWinProbability, ciBar, compare, formatP, Metric, SrmCallout } from "../overview";
+import {
+  formatGuardrail,
+  formatWinProbability,
+  ciBar,
+  compare,
+  formatP,
+  Metric,
+  SrmCallout,
+} from "../overview";
 import { Sep } from "../sep";
 
 /** Synthetic completions and exposures per arm: [control, treatment]. */
@@ -34,6 +45,7 @@ const telemetry: Record<string, readonly [readonly [number, number], readonly [n
     [1140, 2400],
   ],
 };
+const count = new Intl.NumberFormat("en-US");
 const points = (value: number) => (value > 0 ? "+" : "") + value.toFixed(1);
 
 export const dynamic = "force-dynamic";
@@ -57,12 +69,77 @@ function previewRows() {
     });
 }
 
+function Interval({ low, lift, high }: { low: number; lift: number; high: number }) {
+  const bar = ciBar(low, lift, high);
+  return (
+    <>
+      <span className="range">
+        {points(low)} to {points(high)}
+      </span>
+      <div className="plot" aria-hidden>
+        <i style={{ left: bar.left + "%", width: bar.width + "%" }} />
+        <b style={{ left: bar.marker + "%" }} />
+      </div>
+    </>
+  );
+}
+
+function Decision({
+  decision: e,
+  ...binding
+}: { decision: LiveOverviewResponse["experiments"][number] } & Pick<
+  ComponentProps<typeof PromoteWinner>,
+  "expectedTenantId" | "expectedVersion" | "expectedDigest" | "storeLabel"
+>) {
+  if (e.status === "concluded") return <div>Concluded</div>;
+  const ready = e.guardrailsPassed && !e.srmWarning;
+  const pending = e.guardrailReasons.length;
+  return (
+    <>
+      <Badge tone={ready ? "ok" : "warn"}>
+        {ready ? "Ready" : "Guardrails pending" + (pending ? ` (${pending})` : "")}
+      </Badge>
+      <details className="guardrails">
+        <summary>View guardrails</summary>
+        {pending ? (
+          <ul>
+            {e.guardrailReasons.map((reason) => (
+              <li key={reason}>{formatGuardrail(reason)}</li>
+            ))}
+          </ul>
+        ) : (
+          ready && <p>All guardrails passed</p>
+        )}
+        <p>Control exposures: {count.format(e.controlExposures)}</p>
+        <p>Treatment exposures: {count.format(e.treatmentExposures)}</p>
+      </details>
+      {ready && ["running", "paused"].includes(e.status) && (
+        <PromoteWinner
+          experimentKey={e.experimentKey}
+          winnerVariantKey={e.treatmentVariantKey}
+          experimentName={e.name}
+          surface={e.surface}
+          {...binding}
+        />
+      )}
+    </>
+  );
+}
+
 export default async function Dashboard() {
   const requestHeaders =
     process.env.CONVERT_API_URL || consoleOidcMode() !== "off" ? await headers() : undefined;
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
   const report = await loadReport("analytics/overview", authorization, requestHeaders);
-  if (report.source === "error") return <ReportError title="Overview" error={report.error} />;
+  if (report.source === "error")
+    return (
+      <ReportError
+        title="Overview"
+        error={report.error}
+        status={report.status}
+        consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
+      />
+    );
   const live = report.source === "live" ? report.data : null;
   const rows = live
     ? live.experiments.map((e) => ({
@@ -91,24 +168,34 @@ export default async function Dashboard() {
   const currency = live?.currencyCode ?? "USD";
   const money = (minor: number, signed = false) => formatMinorUnitsMoney(minor, currency, signed);
   const aov = checkout?.aovLiftCents;
+  const checkoutName = checkout?.experiment.name;
   const metrics = [
     [
       "Active experiments",
       String(live?.activeExperimentsCount ?? rows.length),
       FlaskConical,
       undefined,
+      undefined,
     ],
     [
       "Checkout completion lift",
       checkout && checkout.hasSample ? points(checkout.result.lift) + " pp" : null,
       ShoppingBag,
+      checkoutName,
       undefined,
     ],
-    ["AOV lift", aov == null ? null : money(aov, true), ChartNoAxesCombined, undefined],
+    [
+      "AOV lift",
+      aov == null ? null : money(aov, true),
+      ChartNoAxesCombined,
+      checkoutName,
+      undefined,
+    ],
     [
       "Incremental revenue",
       live ? money(live.incrementalRevenueCents) : "$12,480",
       Banknote,
+      undefined,
       undefined,
     ],
     [
@@ -117,32 +204,30 @@ export default async function Dashboard() {
         ? (live.surveyResponseRate * 100).toFixed(1) + "%"
         : null,
       MessageSquareText,
+      undefined,
       { href: "/surveys", label: "View surveys" },
     ],
   ] as const;
   return (
     <>
-      <div className="between">
-        <h1>Overview</h1>
-        <div className="row">
-          {!live && <Badge>Preview data</Badge>}
-          <Badge>Last {live?.days ?? 30} days</Badge>
-        </div>
-      </div>
+      <PageHeader title="Overview" sample={!live} shopDomain={live?.shopDomain}>
+        <Badge>Last {live?.days ?? 30} days</Badge>
+      </PageHeader>
       <p className="muted">Experiment performance in {currency}</p>
       <div className="metrics">
-        {metrics.map(([label, value, Icon, emptyAction]) => (
+        {metrics.map(([label, value, Icon, experimentName, emptyAction]) => (
           <Card key={label}>
             <Icon size={19} />
             <p>{label}</p>
             <Metric value={value} {...(emptyAction ? { emptyAction } : {})} />
+            {experimentName && <span className="kpi-scope">{experimentName}</span>}
           </Card>
         ))}
       </div>
       <Card className="panel experiments">
         <div className="between">
           <h2>{live ? "Experiments" : "Active experiments"}</h2>
-          <WorkspaceLink href="/rulesets">Inspect offers →</WorkspaceLink>
+          <WorkspaceLink href="/rulesets">Inspect offers</WorkspaceLink>
         </div>
         <p className="muted">
           Completion rate by variant
@@ -174,83 +259,65 @@ export default async function Dashboard() {
               </tr>
             )}
             {rows.map(
-              ({ decision, experiment, control, treatment, result, srmWarning, aovLiftCents }) => {
-                const ready = decision?.guardrailsPassed && !srmWarning;
-                const bar = ciBar(result.low, result.lift, result.high);
-                return (
-                  <tr key={JSON.stringify([experiment.key, treatment.variantKey])}>
-                    <th scope="row">
-                      {experiment.name}
-                      {aovLiftCents !== null && (
-                        <div className="muted">AOV lift {money(aovLiftCents, true)}</div>
-                      )}
-                    </th>
-                    {(
-                      [
-                        ["Control", control.variantKey, result.controlRate],
-                        ["Treatment", treatment.variantKey, result.treatmentRate],
-                      ] as const
-                    ).map(([label, variantKey, rate]) => (
-                      <td key={label} data-label={label} className="variant-cell">
-                        <span className="rate">{rate.toFixed(1)}%</span>
-                        <code className="variant-key">{variantKey}</code>
-                      </td>
-                    ))}
-                    <td data-label="Lift">{points(result.lift)}</td>
-                    <td data-label="95% CI">
-                      <span className="range">
-                        {points(result.low)} to {points(result.high)}
-                      </span>
-                      <div className="plot" aria-hidden>
-                        <i style={{ left: bar.left + "%", width: bar.width + "%" }} />
-                        <b style={{ left: bar.marker + "%" }} />
-                      </div>
+              ({
+                decision,
+                experiment,
+                control,
+                treatment,
+                result,
+                srmWarning,
+                hasSample,
+                aovLiftCents,
+              }) => (
+                <tr key={JSON.stringify([experiment.key, treatment.variantKey])}>
+                  <th scope="row">
+                    {experiment.name}
+                    {aovLiftCents !== null && (
+                      <div className="muted">AOV lift {money(aovLiftCents, true)}</div>
+                    )}
+                  </th>
+                  {(
+                    [
+                      ["Control", control.variantKey, result.controlRate],
+                      ["Treatment", treatment.variantKey, result.treatmentRate],
+                    ] as const
+                  ).map(([label, variantKey, rate]) => (
+                    <td key={label} data-label={label} className="variant-cell">
+                      <span className="rate">{hasSample ? rate.toFixed(1) + "%" : "-"}</span>
+                      <code className="variant-key">{variantKey}</code>
                     </td>
-                    <td data-label="p-value">{formatP(result.pValue)}</td>
-                    <td data-label="Result">
-                      <Badge
-                        tone={
-                          srmWarning ? "warn" : result.status === "Significant" ? "ok" : "neutral"
-                        }
-                      >
-                        {result.status}
-                      </Badge>
+                  ))}
+                  <td data-label="Lift">{hasSample ? points(result.lift) : "-"}</td>
+                  <td data-label="95% CI">{hasSample ? <Interval {...result} /> : "-"}</td>
+                  <td data-label="p-value">{hasSample ? formatP(result.pValue) : "-"}</td>
+                  <td data-label="Result">
+                    <div className="result">
+                      {!hasSample && <Badge>Awaiting traffic</Badge>}
+                      {(hasSample || srmWarning) && (
+                        <Badge
+                          tone={
+                            srmWarning ? "warn" : result.status === "Significant" ? "ok" : "neutral"
+                          }
+                        >
+                          {result.status}
+                        </Badge>
+                      )}
+                      {decision && hasSample && (
+                        <div>{formatWinProbability(decision.bayesianWinProbability)}</div>
+                      )}
                       {decision && (
-                        <>
-                          <div>{formatWinProbability(decision.bayesianWinProbability)}</div>
-                          {experiment.status === "concluded" ? (
-                            <div>Concluded</div>
-                          ) : (
-                            <>
-                              <Badge tone={ready ? "ok" : "warn"}>
-                                {ready ? "Ready" : "Guardrails pending"}
-                              </Badge>
-                              {!ready &&
-                                decision.guardrailReasons.map((reason) => (
-                                  <div key={reason} className="muted">
-                                    {reason.replaceAll("_", " ")}
-                                  </div>
-                                ))}
-                              {ready && ["running", "paused"].includes(experiment.status) && (
-                                <PromoteWinner
-                                  experimentKey={experiment.key}
-                                  winnerVariantKey={treatment.variantKey}
-                                  experimentName={experiment.name}
-                                  surface={experiment.surface}
-                                  expectedTenantId={live?.tenantId}
-                                  expectedVersion={live?.configVersion}
-                                  expectedDigest={live?.configDigest}
-                                  storeLabel={live?.shopDomain}
-                                />
-                              )}
-                            </>
-                          )}
-                        </>
+                        <Decision
+                          decision={decision}
+                          expectedTenantId={live?.tenantId}
+                          expectedVersion={live?.configVersion}
+                          expectedDigest={live?.configDigest}
+                          storeLabel={live?.shopDomain}
+                        />
                       )}
-                    </td>
-                  </tr>
-                );
-              },
+                    </div>
+                  </td>
+                </tr>
+              ),
             )}
           </tbody>
         </table>
@@ -261,7 +328,10 @@ export default async function Dashboard() {
         />
       </Card>
       <Card className="panel">
-        <SampleSizeCalculator />
+        <details className="plan-experiment">
+          <summary>Plan experiment</summary>
+          <SampleSizeCalculator />
+        </details>
       </Card>
       <p className="muted">
         {checkout && (

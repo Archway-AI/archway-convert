@@ -993,6 +993,22 @@ describe("cart sandbox catalog", () => {
     expect(outputs()[0]).toMatch(/No match/);
   });
 
+  it("starts from a workspace variant outside preview", () => {
+    mount(<Sandbox rulesets={sample.rulesets} catalogItems={catalog} isPreview={false} />);
+    expect(control<HTMLSelectElement>("Cart item").value).toBe(catalog[0]!.variantId);
+    expect(shown()).toContain("Simulated cart");
+    expect(shown()).toContain("not live storefront catalog prices");
+    enter("Country", "CA");
+    expect(outputs()[0]).toBe(
+      "No match for this simulated cart. Try a different item, quantity, price, or country.",
+    );
+  });
+
+  it("keeps the mug outside preview when the workspace has no variants", () => {
+    mount(<Sandbox rulesets={sample.rulesets} isPreview={false} />);
+    expect(control<HTMLSelectElement>("Cart item").value).toBe("stoneware-mug");
+  });
+
   it("evaluates rulesets against a selected workspace item and price", () => {
     mount(<Sandbox rulesets={[...sample.rulesets, giftRule]} catalogItems={catalog} />);
     expect(outputs()[2]).toMatch(/No match/);

@@ -57,6 +57,7 @@ export interface LiveOverviewResponse extends Report {
 }
 
 export interface LiveSurveysSummaryResponse extends Report {
+  shopDomain?: string;
   surveys: {
     questionType: "single_choice" | "multi_response" | "open_ended" | "date" | "nps";
     nps?: { score: number | null; promoters: number; passives: number; detractors: number };
@@ -150,6 +151,7 @@ const sanitizers: { [K in keyof Reports]: (raw: unknown) => Reports[K] | null } 
     return {
       tenantId: d.tenantId,
       days: d.days,
+      ...(d.shopDomain !== undefined ? { shopDomain: d.shopDomain } : {}),
       surveys: d.surveys.map((s) => ({
         questionType: s.questionType,
         medianSubmitDeltaMs: s.medianSubmitDeltaMs,
@@ -259,6 +261,8 @@ export async function proxyRead(path: keyof Reports, request: Request) {
 
 const numeric = (...values: unknown[]) => values.every(Number.isFinite);
 const nullable = (value: unknown) => value === null || Number.isFinite(value);
+const optionalText = (value: unknown) =>
+  value === undefined || (typeof value === "string" && value.trim() !== "");
 const strings = (...values: unknown[]) => values.every((v) => typeof v === "string");
 
 const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
@@ -276,8 +280,7 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
       (Number.isSafeInteger(d.configVersion) && d.configVersion >= 0)) &&
     (d.configDigest === undefined ||
       (typeof d.configDigest === "string" && DIGEST.test(d.configDigest))) &&
-    (d.shopDomain === undefined ||
-      (typeof d.shopDomain === "string" && d.shopDomain.trim() !== "")) &&
+    optionalText(d.shopDomain) &&
     Array.isArray(d.experiments) &&
     d.experiments.every(
       (e) =>
@@ -315,6 +318,7 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
         [e.pValue, e.aovLiftCents, e.aovPValue, e.srmPValue].every(nullable),
     ),
   "surveys/summary": (d) =>
+    optionalText(d.shopDomain) &&
     Array.isArray(d.surveys) &&
     d.surveys.every(
       (s) =>

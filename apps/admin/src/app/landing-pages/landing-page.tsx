@@ -2,7 +2,7 @@ import { Badge, Card } from "@archwayai/ui/ui";
 import type { ProfileExperiment, ProfileLandingPage } from "@archwayai/convert-config";
 import { Sep } from "../../sep";
 
-const list = (values: readonly string[] | undefined) => (values?.length ? values.join(", ") : "—");
+const list = (values: readonly string[] | undefined) => (values?.length ? values.join(", ") : "-");
 
 export function LandingPage({
   page,
@@ -34,7 +34,7 @@ export function LandingPage({
           <p>
             MDX blocks
             <Sep />
-            <code>{page.mdxBlocksRef ?? "—"}</code>
+            <code>{page.mdxBlocksRef ?? "-"}</code>
           </p>
         </div>
         <div className="entry">
@@ -46,7 +46,7 @@ export function LandingPage({
               </p>
             ))
           ) : (
-            <p>—</p>
+            <p>-</p>
           )}
         </div>
         <div className="entry">
@@ -71,7 +71,7 @@ export function LandingPage({
           <h3>
             Split test
             <Sep />
-            {split?.status ?? "—"}
+            {split?.status ?? "-"}
           </h3>
           {split?.variants.map((v) => (
             <p key={v.variantKey}>

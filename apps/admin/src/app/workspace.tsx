@@ -2,6 +2,8 @@
 import {
   createContext,
   useContext,
+  useEffect,
+  useState,
   useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
@@ -204,11 +206,47 @@ export function ThemeToggle() {
   );
 }
 
-export function WorkspaceStatus({ live }: { live: boolean }) {
+/** What a page can report once it has loaded. */
+export type LoadedWorkspaceState = "live" | "sample" | "unavailable";
+/** `pending`: configured, but the page has not reported yet, so nothing is claimed about it. */
+export type WorkspaceState = LoadedWorkspaceState | "pending";
+
+const workspaceStateLabels: Record<WorkspaceState, string> = {
+  pending: "Store workspace",
+  live: "Live workspace",
+  sample: "Sample workspace",
+  unavailable: "Workspace unavailable",
+};
+
+export const WorkspaceStateContext = createContext<(state: LoadedWorkspaceState | null) => void>(
+  () => {},
+);
+
+/** The header status and its setter: the page's report, or a neutral default until it arrives. */
+export function useWorkspaceState(configured: boolean) {
+  const [reported, report] = useState<LoadedWorkspaceState | null>(null);
+  const state: WorkspaceState = reported ?? (configured ? "pending" : "sample");
+  return [state, report] as const;
+}
+
+/**
+ * Tells the shell what the page actually loaded. The server renders the shell before the page's
+ * data is known, so the header corrects itself after mount and hydration markup stays identical.
+ */
+export function WorkspaceStateSync({ state }: { state: LoadedWorkspaceState }) {
+  const report = useContext(WorkspaceStateContext);
+  useEffect(() => {
+    report(state);
+    return () => report(null);
+  }, [report, state]);
+  return null;
+}
+
+export function WorkspaceStatus({ state }: { state: WorkspaceState }) {
   return (
-    <span className="row">
+    <span className="row workspace-status" data-state={state}>
       <Store size={17} aria-hidden="true" />
-      {live ? "Live workspace" : "Sample workspace"}
+      {workspaceStateLabels[state]}
     </span>
   );
 }
@@ -274,12 +312,12 @@ export function WorkspaceLayout({
 }
 
 /** Header content for the embedded workspace: compact nav plus status and theme controls. */
-export function EmbeddedHeader({ pathname, live }: { pathname: string; live: boolean }) {
+export function EmbeddedHeader({ pathname, state }: { pathname: string; state: WorkspaceState }) {
   return (
     <>
       <EmbeddedNav pathname={pathname} />
       <div className="shell-utilities">
-        <WorkspaceStatus live={live} />
+        <WorkspaceStatus state={state} />
         <ThemeToggle />
       </div>
     </>
@@ -299,9 +337,12 @@ export function AppWorkspace({
   live: boolean;
   children: ReactNode;
 }) {
+  const [state, reportState] = useWorkspaceState(live);
   return (
-    <WorkspaceLayout embedded header={<EmbeddedHeader pathname={pathname} live={live} />}>
-      {children}
-    </WorkspaceLayout>
+    <WorkspaceStateContext.Provider value={reportState}>
+      <WorkspaceLayout embedded header={<EmbeddedHeader pathname={pathname} state={state} />}>
+        {children}
+      </WorkspaceLayout>
+    </WorkspaceStateContext.Provider>
   );
 }

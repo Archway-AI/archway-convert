@@ -8,6 +8,9 @@ import { SurveyPanels } from "../src/app/surveys/survey-panels";
 import Landing from "../src/app/landing-pages/page";
 import { LandingPage } from "../src/app/landing-pages/landing-page";
 import Rulesets from "../src/app/rulesets/page";
+import { placementsByRuleset } from "../src/app/blocks/describe";
+import Sandbox from "../src/app/rulesets/sandbox";
+import { formatSlot } from "../src/slots";
 import { sample } from "../src/sample";
 
 beforeEach(() => {
@@ -58,6 +61,84 @@ it("marks declarative slots and covers the purchase journey", async () => {
   expect(html).toMatch(/<span>Slot<\/span>\s*<code>after_items<\/code>/);
 });
 
+it("leads blocks with merchant copy and links straight to their ruleset", async () => {
+  const html = render(await Blocks());
+  for (const title of [
+    "Complete the set",
+    "Control holdout (no offer)",
+    "Stoneware care",
+    "Add a matching teapot",
+  ])
+    expect(html).toContain(`<h3>${title}</h3>`);
+  expect(html).toContain('<h3><a href="/surveys">Attribution survey</a></h3>');
+  expect(html).toContain("Thank you: after details");
+  expect(html).toMatch(/<span>Key<\/span>\s*<code>pair<\/code>/);
+  expect(html.match(/href="\/rulesets#ruleset-pairings"/g)).toHaveLength(2);
+  const rulesets = render(await Rulesets());
+  expect(rulesets).toContain('id="ruleset-pairings"');
+  expect(text(rulesets)).toContain("Used in 2 placements: Complete the set, Pairs well with");
+  expect(text(rulesets)).toContain("Not used in any placement");
+});
+
+it("counts rulesets used by post-purchase steps and survives odd ruleset ids", () => {
+  const funnel = sample.blocks.find((b) => b.blockType === "post_purchase_funnel")!;
+  const steps = ["constructor", "constructor", "tea"].map((rulesetKey, i) => ({
+    stepKey: "s" + i,
+    heading: "Step " + i,
+    rulesetKey,
+  }));
+  const usage = placementsByRuleset([{ ...funnel, steps }], []);
+  const placement = [{ key: "final-offer", label: "Step 0", href: "/blocks" }];
+  expect(Object.entries(usage)).toEqual([
+    ["constructor", placement],
+    ["tea", placement],
+  ]);
+  const ruleset = { ...sample.rulesets[0]!, id: "constructor" };
+  expect(render(<Sandbox rulesets={[ruleset]} />)).toContain("Not used in any placement");
+});
+
+it("falls back to the slug for an untitled landing page and links each kind of usage", () => {
+  const [page] = sample.landingPages;
+  const [block] = sample.blocks.filter((b) => b.rulesetKey === "pairings");
+  const usedBy = placementsByRuleset(
+    [block!],
+    [
+      { ...page!, rulesetKey: "pairings" },
+      { ...page!, key: "untitled", title: "", slug: "winter-edit", rulesetKey: "pairings" },
+      { ...page!, key: "unrelated", title: "Unrelated page" },
+    ],
+  );
+  const html = render(<Sandbox rulesets={[sample.rulesets[0]!]} usedBy={usedBy} />);
+  expect(html).toContain('<a href="/blocks">Used in 1 placement</a>: ');
+  expect(html).toContain(
+    '<a href="/landing-pages">Used in 2 landing pages</a>: The studio collection, winter-edit',
+  );
+  expect(html).not.toMatch(/Unrelated page|Not used in any placement/);
+});
+
+it("formats slots for merchants", () => {
+  expect(formatSlot("thank_you_after_details")).toBe("Thank you: after details");
+  expect(formatSlot("order_status_after_details")).toBe("Order status: after details");
+  expect(formatSlot("after_items")).toBe("After items");
+  expect(formatSlot("thank_you_")).toBe("Thank you ");
+});
+
+it("keeps the sample size calculator collapsed on Overview", async () => {
+  const html = render(await Dashboard());
+  expect(html).toMatch(/<details class="plan-experiment"><summary>Plan experiment<\/summary>/);
+  expect(html).toContain("Sample size calculator");
+  expect(html).toContain(">Inspect offers</a>");
+});
+
+it("marks every preview page as sample data and never shows the sample store as verified", async () => {
+  for (const [name, Page] of Object.entries(pages)) {
+    const html = render(await Page());
+    expect(html, name).toContain("Sample data");
+    expect(html, name).not.toContain("Store: ");
+    expect(text(html), name).not.toMatch(/[\u2013\u2014]/);
+  }
+});
+
 it("shows only aggregated attribution and its destination", async () => {
   const html = render(await Surveys());
   for (const label of ["archway_convert.attribution_source", "Other", "Search", "42%"])
@@ -98,9 +179,9 @@ it("shows drafts neutrally and empty targeting or splits as a dash", () => {
     />,
   );
   expect(html).toMatch(/data-tone="neutral"[^>]*>Draft</);
-  expect(text(html)).toContain("UTM sources · —");
-  expect(text(html)).toContain("Countries · —");
-  expect(text(html)).toContain("Split test · —");
+  expect(text(html)).toContain("UTM sources · -");
+  expect(text(html)).toContain("Countries · -");
+  expect(text(html)).toContain("Split test · -");
 });
 
 it("tones ruleset status like blocks and surveys", async () => {
@@ -126,7 +207,10 @@ it("shows the fixed countdown ending at its deadline without disabling the bar",
   expect(preview).toContain("Smart Bar Enabled studio-weekend-shipping");
   expect(preview).toContain("Countdown · Fixed (Active)");
   expect(preview).toContain("Experiment · studio-edit · running");
+  expect(preview).toContain("Free shipping on the studio collection Smart Bar");
+  expect(preview).toContain("+1 more message ");
   expect(preview).toContain("Overlay Disabled tableware-restock");
+  expect(preview).toContain("Get the next restock announcement Overlay");
   clock.mockReturnValue(deadline);
   const ended = text(render(await Promos()));
   expect(ended).toContain("Countdown · Fixed (Ended)");

@@ -1,5 +1,7 @@
 import { serializeCanonicalProfile } from "@archwayai/convert-config";
 import { review, type ConfigBaseline } from "../../plan";
+import { PageHeader } from "../../page-header";
+import { WorkspaceStateSync } from "../workspace";
 import Editor, { type EditorView } from "./editor";
 
 export function ConfigView({
@@ -12,6 +14,7 @@ export function ConfigView({
   if (baseline.source === "unavailable") {
     return (
       <>
+        <WorkspaceStateSync state="unavailable" />
         <h1>Configuration</h1>
         <p className="warning" role="status">
           {baseline.notice}
@@ -21,7 +24,11 @@ export function ConfigView({
   }
   return (
     <>
-      <h1>Configuration</h1>
+      <PageHeader
+        title="Configuration"
+        sample={baseline.source === "sample"}
+        shopDomain={baseline.profile.host.shopDomain}
+      />
       <p>
         {baseline.source === "live"
           ? baseline.applyEnabled

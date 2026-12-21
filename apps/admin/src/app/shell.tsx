@@ -1,30 +1,60 @@
 "use client";
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { ChartSpline, ExternalLink, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { ChartSpline, ExternalLink, Menu, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import {
   AppWorkspace,
   EmbeddedContext,
   EmbeddedHeader,
   ThemeToggle,
   WorkspaceLayout,
+  WorkspaceStateContext,
   WorkspaceStatus,
   routes,
   useQueryEmbedded,
   useSidebarCollapsed,
+  useWorkspaceState,
 } from "./workspace";
 
 export { AppWorkspace };
 
 function Rail({ pathname }: { pathname: string }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const toggle = useRef<HTMLButtonElement>(null);
+  // Back/forward and in-page links change the route without a click in this menu.
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [pathname]);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setMenuOpen(false);
+      toggle.current?.focus();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
+  const Icon = menuOpen ? X : Menu;
   return (
     <aside className="aui-shell__rail" aria-label="Workspace navigation">
       <div>
         <ChartSpline className="mark" size={33} aria-hidden="true" />
         <span>Archway Convert</span>
       </div>
-      <nav aria-label="Primary">
+      <button
+        ref={toggle}
+        type="button"
+        className="btn-secondary mobile-nav-toggle"
+        aria-expanded={menuOpen}
+        aria-controls="primary-nav"
+        onClick={() => setMenuOpen(!menuOpen)}
+      >
+        <Icon size={17} aria-hidden="true" />
+        Menu
+      </button>
+      <nav aria-label="Primary" id="primary-nav" data-open={menuOpen ? "true" : undefined}>
         {routes.map(([href, label, Icon]) => {
           const active = pathname === href;
           return (
@@ -34,6 +64,7 @@ function Rail({ pathname }: { pathname: string }) {
               className="aui-shell__nav-item"
               data-active={active ? "true" : undefined}
               aria-current={active ? "page" : undefined}
+              onClick={() => setMenuOpen(false)}
             >
               <Icon size={18} aria-hidden="true" />
               <span>{label}</span>
@@ -61,6 +92,21 @@ function SidebarToggle() {
   );
 }
 
+function Breadcrumb({ pathname }: { pathname: string }) {
+  const label = routes.find(([href]) => href === pathname)?.[1];
+  return (
+    <span className="breadcrumb">
+      Convert
+      {label && (
+        <>
+          <span className="breadcrumb-divider"> / </span>
+          <strong>{label}</strong>
+        </>
+      )}
+    </span>
+  );
+}
+
 export interface ShellProps {
   children: ReactNode;
   reportingConfigured: boolean;
@@ -84,7 +130,8 @@ export function ConvertShell({
   const pathname = usePathname();
   const queryEmbedded = useQueryEmbedded(initialQueryEmbedded);
   const isReportingRoute = pathname === "/" || pathname === "/surveys";
-  const live = isReportingRoute ? reportingConfigured : workspaceConfigured;
+  const configured = isReportingRoute ? reportingConfigured : workspaceConfigured;
+  const [state, reportState] = useWorkspaceState(configured);
   const embedded = envEmbedded || queryEmbedded;
   const context = useMemo(
     () => ({ embedded, queryEmbedded: embedded && !envEmbedded }),
@@ -93,33 +140,36 @@ export function ConvertShell({
 
   return (
     <EmbeddedContext.Provider value={context}>
-      <WorkspaceLayout
-        embedded={embedded}
-        rail={<Rail pathname={pathname} />}
-        header={
-          embedded ? (
-            <EmbeddedHeader pathname={pathname} live={live} />
-          ) : (
-            <>
-              <span className="row">
-                <SidebarToggle />
-                <WorkspaceStatus live={live} />
-              </span>
-              <span className="shell-utilities">
-                {consoleUrl ? (
-                  <a className="console-link" href={consoleUrl} rel="noopener noreferrer">
-                    Archway Console
-                    <ExternalLink size={14} aria-hidden="true" />
-                  </a>
-                ) : null}
-                <ThemeToggle />
-              </span>
-            </>
-          )
-        }
-      >
-        {children}
-      </WorkspaceLayout>
+      <WorkspaceStateContext.Provider value={reportState}>
+        <WorkspaceLayout
+          embedded={embedded}
+          rail={<Rail pathname={pathname} />}
+          header={
+            embedded ? (
+              <EmbeddedHeader pathname={pathname} state={state} />
+            ) : (
+              <>
+                <span className="row">
+                  <SidebarToggle />
+                  <Breadcrumb pathname={pathname} />
+                </span>
+                <span className="shell-utilities">
+                  <WorkspaceStatus state={state} />
+                  {consoleUrl ? (
+                    <a className="console-link" href={consoleUrl} rel="noopener noreferrer">
+                      Archway Console
+                      <ExternalLink size={14} aria-hidden="true" />
+                    </a>
+                  ) : null}
+                  <ThemeToggle />
+                </span>
+              </>
+            )
+          }
+        >
+          {children}
+        </WorkspaceLayout>
+      </WorkspaceStateContext.Provider>
     </EmbeddedContext.Provider>
   );
 }

@@ -120,7 +120,7 @@ const surveySummary = {
   ],
 };
 
-const PREVIEW = /Preview data|Tableware pairings|Studio collection|Sample workspace/;
+const PREVIEW = /Sample data|Tableware pairings|Studio collection|Sample workspace/;
 const pages = [
   ["Overview", Overview],
   ["Surveys", Surveys],
