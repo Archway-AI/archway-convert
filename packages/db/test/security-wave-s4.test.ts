@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
-import { createTestDb, type TestDb } from "./support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 
 const WORKFLOW_TABLES = ["workflow_runs", "workflow_steps", "workflow_signals"] as const;
 const NEW_FUNCTIONS = {
@@ -859,11 +859,13 @@ describe("security wave S4 on a freshly migrated database", () => {
 
   beforeAll(async () => {
     admin = new pg.Client({ connectionString: inject("pgAdminUrl") });
+    // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+    admin.on("error", () => {});
     await admin.connect();
     await admin.query(`create database ${name}`);
     const url = new URL(inject("pgAdminUrl"));
     url.pathname = `/${name}`;
-    pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+    pool = new TestPool({ connectionString: url.toString(), max: 2 });
     await migrate(pool);
   });
 
@@ -899,6 +901,8 @@ describe("migration 0015 role contract (L-3)", () => {
 
   beforeAll(async () => {
     admin = new pg.Client({ connectionString: inject("pgAdminUrl") });
+    // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+    admin.on("error", () => {});
     await admin.connect();
   });
 
@@ -926,8 +930,8 @@ describe("migration 0015 role contract (L-3)", () => {
       `create role ${user.name} login nosuperuser ${attributes} password '${user.password}'`,
     );
     await admin.query(`create database ${database} owner ${user.name}`);
-    const asRole = new pg.Pool({ connectionString: urlFor(database, user), max: 1 });
-    const asAdmin = new pg.Pool({ connectionString: urlFor(database), max: 2 });
+    const asRole = new TestPool({ connectionString: urlFor(database, user), max: 1 });
+    const asAdmin = new TestPool({ connectionString: urlFor(database), max: 2 });
     cleanups.push(async () => {
       await asRole.end();
       await asAdmin.end();
@@ -1008,7 +1012,7 @@ describe("migration 0015 role contract (L-3)", () => {
   it("as SUPERUSER hands both lookups to convert_shop_lookup_owner, and they answer", async () => {
     const database = `s4_super_${randomBytes(5).toString("hex")}`;
     await admin.query(`create database ${database}`);
-    const pool = new pg.Pool({ connectionString: urlFor(database), max: 2 });
+    const pool = new TestPool({ connectionString: urlFor(database), max: 2 });
     cleanups.push(async () => {
       await pool.end();
       await admin.query(`drop database if exists ${database} with (force)`);

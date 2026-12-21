@@ -4,7 +4,7 @@ import { join } from "node:path";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
-import { createTestDb, type TestDb } from "./support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 
 describe("PG18 migration 0007 (currency fidelity and survey follow-up delivery)", () => {
   let db: TestDb;
@@ -154,12 +154,14 @@ describe("PG18 migration 0007 (currency fidelity and survey follow-up delivery)"
     const adminUrl = inject("pgAdminUrl");
     const name = `t_upg_${Math.random().toString(16).slice(2, 10)}`;
     const admin = new pg.Client({ connectionString: adminUrl });
+    // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+    admin.on("error", () => {});
     await admin.connect();
     await admin.query(`create database ${name}`);
     await admin.end();
     const url = new URL(adminUrl);
     url.pathname = `/${name}`;
-    const pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+    const pool = new TestPool({ connectionString: url.toString(), max: 2 });
     const legacyDir = mkdtempSync(join(tmpdir(), "convert-mig-0006-"));
     try {
       const source = new URL("../migrations/", import.meta.url);
@@ -222,6 +224,8 @@ describe("PG18 migration 0007 (currency fidelity and survey follow-up delivery)"
       rmSync(legacyDir, { recursive: true, force: true });
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });
+      // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+      cleanup.on("error", () => {});
       await cleanup.connect();
       await cleanup.query(`drop database if exists ${name} with (force)`);
       await cleanup.end();
