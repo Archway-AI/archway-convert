@@ -46,12 +46,12 @@ const viewports = [
   [375, 812],
 ];
 const routes = Object.entries({
-  "/": "SRM warning",
+  "/": "Traffic mismatch",
   "/rulesets": "linen-towel",
   "/blocks": "PCI-safe",
-  "/promos": "studio-weekend-shipping",
-  "/surveys": "archway_convert.attribution_source",
-  "/landing-pages": "studio/tableware",
+  "/promos": "Free shipping on the studio collection",
+  "/surveys": "Thank-you page, after details",
+  "/landing-pages": "The studio collection",
   "/config": "convert-profile.json",
 });
 
@@ -227,6 +227,47 @@ async function openSourceJson(page) {
   await page.locator("#profile").waitFor({ state: "visible" });
   await page.waitForURL((url) => url.searchParams.get("view") === "source", { timeout: 2000 });
 }
+const monoLoaded = () =>
+  [...document.fonts].some((f) => f.status === "loaded" && f.family.includes("Geist Mono"));
+/** Raw ids start hidden. Enter opens their disclosure in the mono font, and Space closes it. */
+async function checkTechnicalDetails(page, values, label) {
+  const main = page.getByRole("main");
+  for (const value of values) {
+    const details = main
+      .locator("details.technical")
+      .filter({ has: page.locator("code", { hasText: value }) })
+      .first();
+    const code = details.locator("code", { hasText: value }).first();
+    assert.equal(await code.isVisible(), false, `${value} starts hidden ${label}`);
+    const summary = details.locator("summary");
+    await summary.focus();
+    await page.keyboard.press("Enter");
+    await code.waitFor({ state: "visible" });
+    assert.match(await code.evaluate((n) => getComputedStyle(n).fontFamily), mono);
+    await page.waitForFunction(monoLoaded, null, { timeout: 5000 });
+    const overflow = await page.evaluate(horizontalOverflow);
+    assert(overflow <= 0, `Technical details overflow by ${overflow}px ${label}`);
+    await page.keyboard.press("Space");
+    await code.waitFor({ state: "hidden" });
+  }
+}
+/** One field of the change plan, with its name and both values in their own elements. */
+async function checkChange(page, scope, path, before, after) {
+  const line = scope
+    .locator(".changes > li")
+    .filter({ has: page.locator(`strong:text-is(${JSON.stringify(path)})`) });
+  await line.waitFor({ timeout: 5000 });
+  assert.deepEqual(
+    await line.locator("dt, dd").allTextContents(),
+    ["Before", before, "After", after],
+    "Change to " + path,
+  );
+}
+/** The dialog scrolls on its own, so page overflow does not cover it. */
+async function checkDialogOverflow(dialog, width) {
+  const overflow = await dialog.evaluate((n) => n.scrollWidth - n.clientWidth);
+  assert(overflow <= 0, `Review dialog overflows by ${overflow}px at ${width}`);
+}
 async function openTechnicalDetails(page) {
   await page.locator("summary", { hasText: "Technical details" }).click();
   await page.locator("code.digest").waitFor({ state: "visible" });
@@ -267,15 +308,17 @@ async function expectEnvEmbedded(page, label) {
   assert.deepEqual(await suffixedLinks(page), [], "Link carries embedded= " + label);
 }
 
-/** Both sample promos can be edited and duplicated in place, and nothing is staged yet. */
+/** Both sample promos can be edited and duplicated in place, and there is no draft yet. */
 async function checkPromoControls(page, label) {
   const main = page.getByRole("main");
   for (const key of ["studio-weekend-shipping", "tableware-restock"]) {
-    assert(await main.getByText(key, { exact: true }).isVisible(), `Missing ${key} ${label}`);
     assert(await main.getByRole("link", { name: "Edit " + key }).isVisible(), "Edit " + label);
     const duplicate = main.getByRole("button", { name: "Duplicate " + key });
     assert(await duplicate.isVisible(), "Duplicate " + label);
   }
+  // The sample deadline passes in January 2027, so either state is correct.
+  assert.match(await main.innerText(), /Fixed, (?:active until|ended) Jan 11, 2027/);
+  await checkTechnicalDetails(page, ["studio-weekend-shipping", "tableware-restock"], label);
   assert(await main.getByRole("link", { name: "+ New promo" }).isVisible(), "New promo " + label);
   assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
 }
@@ -298,7 +341,7 @@ async function auditPromoEditor(page, width, prefix) {
   assert(await back.isVisible(), "Missing back link");
   assert.equal(await back.locator("svg").count(), 1, "Back link icon");
   assert.equal(await page.locator("aside").isVisible(), false, "Rail visible while editing");
-  await page.getByRole("heading", { name: "Simulated storefront preview" }).waitFor();
+  await page.getByRole("heading", { name: "Storefront preview" }).waitFor();
   await noOverflow("on open");
 
   await page.getByLabel("Message", { exact: true }).fill(message);
@@ -318,9 +361,9 @@ async function auditPromoEditor(page, width, prefix) {
   await page.getByLabel("Free shipping threshold (optional)").fill("");
   await page.getByLabel("Message", { exact: true }).fill(message);
 
-  await page.getByRole("button", { name: "Stage changes" }).click();
+  await page.getByRole("button", { name: "Save draft" }).click();
   const bar = page.locator(".save-bar");
-  await bar.getByText("1 unsaved change", { exact: true }).waitFor();
+  await bar.getByText("1 draft change", { exact: true }).waitFor();
   assert.equal(await page.locator("main .save-bar").count(), 0, "Save bar inside main");
   await noOverflow("with the save bar");
   await shot("staged");
@@ -328,17 +371,16 @@ async function auditPromoEditor(page, width, prefix) {
   for (const role of ["button", "link", "textbox", "combobox", "checkbox"])
     assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
 
-  await bar.getByRole("button", { name: "Review & publish" }).click();
+  await bar.getByRole("button", { name: "Review and publish" }).click();
   const dialog = page.getByRole("dialog", { name: "Review and publish" });
-  await dialog
-    .getByText(`messages[1]: Free shipping on the studio collection -> ${message}`)
-    .waitFor({ timeout: 5000 });
+  await checkChange(page, dialog, "messages[1]", "Free shipping on the studio collection", message);
   assert(
     await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
     "Preview apply",
   );
   assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
   await noOverflow("reviewing");
+  await checkDialogOverflow(dialog, width);
   await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
@@ -363,7 +405,7 @@ async function auditPromoEditor(page, width, prefix) {
   await noOverflow("after Discard");
 }
 
-/** The sample survey can be edited and duplicated in place, and nothing is staged yet. */
+/** The sample survey can be edited and duplicated in place, and there is no draft yet. */
 async function checkSurveyControls(page, label) {
   const main = page.getByRole("main");
   assert(await main.getByRole("link", { name: "Edit discovery" }).isVisible(), "Edit " + label);
@@ -371,6 +413,7 @@ async function checkSurveyControls(page, label) {
     await main.getByRole("button", { name: "Duplicate discovery" }).isVisible(),
     "Duplicate " + label,
   );
+  await checkTechnicalDetails(page, ["discovery", "archway_convert.attribution_source"], label);
   assert(await main.getByRole("link", { name: "+ New survey" }).isVisible(), "New survey " + label);
   assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
 }
@@ -393,7 +436,7 @@ async function auditSurveyEditor(page, width, prefix) {
   assert(await back.isVisible(), "Missing back link");
   assert.equal(await back.locator("svg").count(), 1, "Back link icon");
   assert.equal(await page.locator("aside").isVisible(), false, "Rail visible while editing");
-  await page.getByRole("heading", { name: "Simulated checkout survey preview" }).waitFor();
+  await page.getByRole("heading", { name: "Checkout survey preview" }).waitFor();
   await noOverflow("on open");
 
   const frames = page.locator(".preview-frame");
@@ -429,9 +472,9 @@ async function auditSurveyEditor(page, width, prefix) {
   await noOverflow("after submitting");
   await page.getByLabel("Shopper state").selectOption("before");
 
-  await page.getByRole("button", { name: "Stage changes" }).click();
+  await page.getByRole("button", { name: "Save draft" }).click();
   const bar = page.locator(".save-bar");
-  await bar.getByText("1 unsaved change", { exact: true }).waitFor();
+  await bar.getByText("1 draft change", { exact: true }).waitFor();
   assert.equal(await page.locator("main .save-bar").count(), 0, "Save bar inside main");
   await noOverflow("with the save bar");
   await shot("staged");
@@ -439,20 +482,21 @@ async function auditSurveyEditor(page, width, prefix) {
   for (const role of ["button", "link", "textbox", "combobox", "checkbox", "radio"])
     assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
 
-  await bar.getByRole("button", { name: "Review & publish" }).click();
+  await bar.getByRole("button", { name: "Review and publish" }).click();
   const dialog = page.getByRole("dialog", { name: "Review and publish" });
-  for (const line of [
-    `prompt: How did you first hear about Fieldwork Goods? -> ${prompt}`,
-    "options.search.label: Search -> Search engine",
-    "incentive.couponCode: not set -> THANKS10",
+  for (const [path, before, after] of [
+    ["prompt", "How did you first hear about Fieldwork Goods?", prompt],
+    ["options.search.label", "Search", "Search engine"],
+    ["incentive.couponCode", "not set", "THANKS10"],
   ])
-    await dialog.getByText(line, { exact: true }).waitFor({ timeout: 5000 });
+    await checkChange(page, dialog, path, before, after);
   assert(
     await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
     "Preview apply",
   );
   assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
   await noOverflow("reviewing");
+  await checkDialogOverflow(dialog, width);
   await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
@@ -597,6 +641,10 @@ async function auditDefault() {
           }
           return {
             fonts: [...fonts],
+            // Browsers fetch the mono face only once some visible text needs it.
+            usesMono: [...document.querySelectorAll("code,pre,textarea")].some((el) =>
+              el.checkVisibility(),
+            ),
             loaded: [...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family),
             typography,
             violations: [...new Set(violations)],
@@ -610,7 +658,7 @@ async function auditDefault() {
         report.violations.length ||
         report.overflow > 0 ||
         !report.loaded.some((f) => f.includes("Instrument Sans")) ||
-        !report.loaded.some((f) => f.includes("Geist Mono"))
+        (report.usesMono && !report.loaded.some((f) => f.includes("Geist Mono")))
       )
         errors.push(route + " " + width);
 
@@ -623,7 +671,7 @@ async function auditDefault() {
         assert(overflow <= 0, `${route} overflows by ${overflow}px after ${state} at ${width}`);
       }
       if (route === "/promos") {
-        assert(body.includes("tableware-restock"), "Missing preview overlay");
+        assert(body.includes("Get the next restock announcement"), "Missing preview overlay");
         const current = page.locator('nav[aria-label="Primary"] a[aria-current="page"]');
         assert.equal(await current.textContent(), "Promos");
         await checkPromoControls(page, "at " + width);
@@ -641,12 +689,15 @@ async function auditDefault() {
           route + " is read-only",
         );
         assert.equal(await page.locator(".save-bar").count(), 0, "Save bar on " + route);
+        const raw = route === "/blocks" ? ["pair", "survey_card"] : ["studio/tableware"];
+        await checkTechnicalDetails(page, raw, `on ${route} at ${width}`);
       }
       if (route === "/") {
         const calculator = page.getByLabel("Baseline conversion rate (%)");
         assert.equal(await calculator.isVisible(), false, "Calculator starts collapsed");
         await page.locator("summary", { hasText: /^Plan experiment$/ }).click();
         await calculator.waitFor({ state: "visible" });
+        assert(await page.getByText("Tests a move from 4.0% to 4.6% conversion.").isVisible());
         await checkOverflow("opening Plan experiment");
         const wrapped = await page
           .locator('td[data-label="Lift"], td[data-label="p-value"], .range')
@@ -656,9 +707,14 @@ async function auditDefault() {
               .map((n) => n.textContent),
           );
         assert.deepEqual(wrapped, [], "Numbers may wrap");
+        const method = page.getByText(/Wilson\/Newcombe 95%/);
+        assert.equal(await method.isVisible(), false, "Method notes start collapsed");
+        await page.locator("summary", { hasText: /^How results are calculated$/ }).click();
+        await method.waitFor({ state: "visible" });
+        await checkOverflow("opening How results are calculated");
       }
       if (route === "/blocks") {
-        const link = page.getByRole("link", { name: /Inspect ruleset/ }).first();
+        const link = page.getByRole("link", { name: "Ruleset: Tableware pairings" }).first();
         await link.click();
         await page.waitForURL(origin + "/rulesets#ruleset-pairings");
         const target = page.locator("#ruleset-pairings");
@@ -682,6 +738,9 @@ async function auditDefault() {
         await page.getByLabel("Quantity").fill("1");
         const output = page.locator("p[aria-live]").first();
         assert.match(await output.innerText(), /coaster-set/);
+        const sentence =
+          "When subtotal is at least $50.00 and country is US, recommend linen-towel";
+        assert(await page.getByText(sentence).isVisible(), "Rule reads as a sentence");
         await checkOverflow("quantity change");
         await page.getByLabel("Country").selectOption("CA");
         assert.match(await output.innerText(), /No match/);
@@ -711,15 +770,15 @@ async function auditDefault() {
         await openSourceJson(page);
         const editor = page.locator("#profile");
         assert.equal(await editor.evaluate((n) => getComputedStyle(n).whiteSpace), "pre");
-        const [validate, dryRun] = await Promise.all(
-          ["Validate", "Dry-run plan"].map((name) =>
+        const [validate, reviewFill] = await Promise.all(
+          ["Validate", "Review changes"].map((name) =>
             page
               .getByRole("button", { name, exact: true })
               .evaluate((n) => getComputedStyle(n).backgroundColor),
           ),
         );
-        assert.notEqual(validate, dryRun, "Validate must not share the primary fill");
-        assert.equal(dryRun, "rgb(15, 118, 110)");
+        assert.notEqual(validate, reviewFill, "Validate must not share the primary fill");
+        assert.equal(reviewFill, "rgb(15, 118, 110)");
         assert.match(
           await page.locator("code.digest").evaluate((n) => getComputedStyle(n).fontFamily),
           mono,
@@ -734,8 +793,8 @@ async function auditDefault() {
         await checkOverflow("invalid JSON");
         profile.landingPages[0].enabled = false;
         await editor.fill(JSON.stringify(profile));
-        await page.getByRole("button", { name: /dry.run/i }).click();
-        await page.getByText("enabled: on -> off").waitFor({ timeout: 5000 });
+        await page.getByRole("button", { name: "Review changes", exact: true }).click();
+        await checkChange(page, page.getByRole("main"), "enabled", "on", "off");
         await openTechnicalDetails(page);
         await page
           .locator("code")
@@ -743,7 +802,7 @@ async function auditDefault() {
           .first()
           .waitFor({ timeout: 5000 });
         assert.match(await page.locator("main").innerText(), /1 updated/);
-        await checkOverflow("dry run");
+        await checkOverflow("reviewing changes");
       }
       passed++;
     }
@@ -787,10 +846,10 @@ async function auditDefault() {
       await checkAccessibility(page);
       if (route === "/config") {
         await openSourceJson(page);
-        const dryRun = await background(page, 'main button:text-is("Dry-run plan")');
-        assert.equal(dryRun, "rgb(94, 234, 212)", "Dark primary fill");
+        const reviewFill = await background(page, 'main button:text-is("Review changes")');
+        assert.equal(reviewFill, "rgb(94, 234, 212)", "Dark primary fill");
         const ink = await page
-          .getByRole("button", { name: "Dry-run plan", exact: true })
+          .getByRole("button", { name: "Review changes", exact: true })
           .evaluate((n) => getComputedStyle(n).color);
         assert.equal(ink, "rgb(9, 9, 11)", "Dark primary ink");
       }

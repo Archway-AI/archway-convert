@@ -7,9 +7,9 @@ import { withEmbeddedQuery } from "../chrome";
 import { Sep } from "../sep";
 import { formatSlot } from "../slots";
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
-import { display, PlanChanges } from "./config/plan-changes";
+import { display, entryCurrency, PlanChanges } from "./config/plan-changes";
 import { isObject, objects, str, type Json } from "./config/promo-builder";
-import { questionTypes } from "./config/survey-builder";
+import { questionTypeLabel } from "./config/survey-builder";
 import {
   allStagedEdits,
   applyStagedDraft,
@@ -95,20 +95,19 @@ const followUpList = (value: unknown) =>
         ...(Array.isArray(followUp["options"])
           ? [`options: ${optionList(followUp["options"]) || "none"}`]
           : []),
-        `free text ${display("allowFreeText", followUp["allowFreeText"], "USD")}`,
+        `free text ${display("allowFreeText", followUp["allowFreeText"])}`,
         ...(followUp["metafieldKey"] ? [`metafield key ${str(followUp["metafieldKey"])}`] : []),
       ].join(", "),
     )
     .join("; ");
 
-function fieldValue(domain: DraftDomain, field: string, value: unknown, currency: string) {
+function fieldValue(domain: DraftDomain, field: string, value: unknown, currency?: string) {
   if (domain === "surveys") {
     if (Array.isArray(value) && value.length) {
       if (field === "options") return optionList(value);
       if (field === "followUpQuestions") return followUpList(value);
     }
-    if (field === "questionType" && value !== undefined)
-      return questionTypes.find(([type]) => type === value)?.[1] ?? str(value);
+    if (field === "questionType" && value !== undefined) return questionTypeLabel(str(value));
     if (field === "slot" && typeof value === "string") return formatSlot(value);
   }
   return display(field, value, currency);
@@ -124,7 +123,7 @@ function entrySummary(domain: DraftDomain, value: unknown) {
 
 /** Only promos carry amounts, each in the currency of its own live entry. */
 const conflictCurrency = ({ domain, key }: FieldConflict, live: Json) =>
-  (domain === "promos" && str(findPromo(live, key)?.["currencyCode"])) || "USD";
+  domain === "promos" ? entryCurrency(findPromo(live, key)) : undefined;
 
 function ConflictValues({ live, draft }: { live: string; draft: string }) {
   return (
@@ -140,8 +139,6 @@ function ConflictValues({ live, draft }: { live: string; draft: string }) {
     </dl>
   );
 }
-
-const entryCurrency = (entry: Json) => str(entry["currencyCode"]) || "USD";
 
 /** Every setting that differs between two versions of an entry, then both versions in full. */
 function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
@@ -186,7 +183,7 @@ function Conflict({
   onChoose,
 }: {
   conflict: FieldConflict;
-  currency: string;
+  currency: string | undefined;
   onChoose: (choice: ConflictChoice) => void;
 }) {
   const { domain, key, field, liveValue, draftValue } = conflict;
@@ -391,7 +388,7 @@ function ReviewDialog({
           {!applyEnabled && (
             <p className="muted">
               {scope === "sample"
-                ? "Apply is unavailable in preview. Connect the configuration API to publish."
+                ? "Apply is unavailable in preview. Connect a live store to publish changes."
                 : "Apply is disabled in this environment."}
             </p>
           )}
@@ -465,12 +462,12 @@ function SaveBar({
   }
 
   return (
-    <section className="save-bar" aria-label="Unsaved changes">
+    <section className="save-bar" aria-label="Draft changes">
       <div role="status">
         {draft ? (
           <>
             <strong>
-              {count} unsaved {count === 1 ? "change" : "changes"}
+              {count} draft {count === 1 ? "change" : "changes"}
             </strong>
             {workspace.shopDomain && <span className="muted">{workspace.shopDomain}</span>}
             {workspace.version > draft.baseVersion && (
@@ -497,7 +494,7 @@ function SaveBar({
                 setOpen(true);
               }}
             >
-              {"Review & publish"}
+              Review and publish
             </Button>
           </>
         ) : (

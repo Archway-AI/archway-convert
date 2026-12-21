@@ -34,15 +34,15 @@ export default async function Landing() {
       >
         {workspace.source === "live" && <Badge>Version {workspace.version}</Badge>}
       </PageHeader>
-      <p className="muted">Shoppable collections and offer assignments</p>
+      <p className="muted">Shoppable pages with targeted offers.</p>
       {profile.landingPages.length === 0 && (
         <Card className="panel">
           <h2>No landing pages yet</h2>
           <p>
-            Shoppable landing pages pair a targeted collection with offers. UTM and country rules
-            decide which shoppers see each page.
+            Create a landing page to pair a collection with targeted offers by campaign link or
+            country.
           </p>
-          <WorkspaceLink href="/config?view=source">Configure in Source JSON</WorkspaceLink>
+          <WorkspaceLink href="/config?view=source">Open Source JSON</WorkspaceLink>
         </Card>
       )}
       {profile.landingPages.map((p) => (

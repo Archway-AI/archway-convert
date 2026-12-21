@@ -67,12 +67,11 @@ function PromoCard({
     <Card className="panel">
       <h2>{bar ? bar.messages[0] : overlay?.heading}</h2>
       <p className="row muted">
-        <span>{bar ? "Smart Bar" : "Overlay"}</span>
+        <span>{bar ? "Promo bar" : "Overlay"}</span>
         <Badge tone={promo.enabled ? "ok" : "neutral"}>
           {promo.enabled ? "Enabled" : "Disabled"}
         </Badge>
-        {staged && <Badge tone="warn">Unsaved draft</Badge>}
-        <code>{promo.key}</code>
+        {staged && <Badge tone="warn">Draft changes</Badge>}
       </p>
       {more > 0 && (
         <p className="muted">
@@ -92,7 +91,11 @@ function PromoCard({
           {overlay.leadCapture.channels.map((c) => channelLabels[c]).join(", ")}
         </Detail>
       )}
-      {overlay && <Detail label="Triggers">{overlay.triggers.map(triggerLabel).join(", ")}</Detail>}
+      {overlay && (
+        <Detail label="Triggers">
+          {overlay.triggers.map((trigger) => triggerLabel(trigger)).join(", ")}
+        </Detail>
+      )}
       {experiment && (
         <Detail label="Experiment">
           <code>{experiment.key}</code>
@@ -101,6 +104,12 @@ function PromoCard({
         </Detail>
       )}
       {actions}
+      <details className="technical">
+        <summary>Technical details</summary>
+        <p>
+          Key: <code>{promo.key}</code>
+        </p>
+      </details>
     </Card>
   );
 }
@@ -154,8 +163,7 @@ export function PromosWorkspace({
         </WorkspaceLink>
       </PageHeader>
       <p className="muted">
-        Saved settings and countdowns at page load. Storefront delivery depends on targeting,
-        triggers and experiment assignments.
+        Manage storefront bars and overlays. Display follows your targeting and active tests.
       </p>
       {promos.length === 0 && <p>No promos configured for this workspace.</p>}
       <div className="columns">

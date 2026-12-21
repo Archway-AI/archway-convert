@@ -116,7 +116,7 @@ export function SurveyPreview({ entry }: { entry: Json }) {
     <section className="promo-preview" aria-labelledby="preview-title">
       <div className="between">
         <div>
-          <h2 id="preview-title">Simulated checkout survey preview</h2>
+          <h2 id="preview-title">Checkout survey preview</h2>
           <p className="muted">Store theme fonts and colors may differ.</p>
         </div>
         <div className="row" role="group" aria-label="Preview device">
@@ -174,7 +174,7 @@ export function SurveyPreview({ entry }: { entry: Json }) {
               <SurveyCard survey={survey} state={state} />
             ) : (
               <p className="preview-suppressed muted">
-                The store would reject these settings, so there is nothing to preview.
+                Fix the highlighted settings to see a preview.
               </p>
             )}
           </div>

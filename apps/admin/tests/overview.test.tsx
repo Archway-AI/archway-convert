@@ -33,13 +33,13 @@ it("matches the kernel's pooled two-proportion p-value", () => {
 });
 
 it("withholds significance when a 50/50 split has a sample ratio mismatch", () => {
-  expect(compare([500, 1000], [300, 400]).status).toBe("SRM warning");
+  expect(compare([500, 1000], [300, 400]).status).toBe("Traffic mismatch");
 });
 
 it("uses each variant's weight for the expected split", () => {
-  expect(compare([0, 80], [0, 20]).status).toBe("SRM warning");
-  expect(compare([0, 80], [0, 20], [80, 20]).status).not.toBe("SRM warning");
-  expect(compare([0, 50], [0, 50], [80, 20]).status).toBe("SRM warning");
+  expect(compare([0, 80], [0, 20]).status).toBe("Traffic mismatch");
+  expect(compare([0, 80], [0, 20], [80, 20]).status).not.toBe("Traffic mismatch");
+  expect(compare([0, 50], [0, 50], [80, 20]).status).toBe("Traffic mismatch");
 });
 
 it("never produces NaN for a dead arm and flags it as SRM", () => {
@@ -47,7 +47,7 @@ it("never produces NaN for a dead arm and flags it as SRM", () => {
   for (const value of Object.values(dead))
     if (typeof value === "number") expect(Number.isFinite(value)).toBe(true);
   expect(dead.treatmentRate).toBe(0);
-  expect(dead.status).toBe("SRM warning");
+  expect(dead.status).toBe("Traffic mismatch");
   const empty = compare([0, 0], [0, 0]);
   expect(empty).toMatchObject({
     controlRate: 0,

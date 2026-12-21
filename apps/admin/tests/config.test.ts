@@ -662,7 +662,7 @@ describe("loadConfigBaseline", () => {
     expect(await loadConfigBaseline(null)).toMatchObject({
       source: "sample",
       applyEnabled: false,
-      notice: "Sign in through the Archway Console gateway to load the live profile.",
+      notice: "Sign in through Archway Console to load the live profile.",
     });
     expect(await loadConfigBaseline("Bearer a b")).toMatchObject({ source: "sample" });
     expect(send).not.toHaveBeenCalled();

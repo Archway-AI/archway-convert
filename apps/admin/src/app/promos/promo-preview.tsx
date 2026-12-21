@@ -34,9 +34,7 @@ function Suppressed({ reason }: { reason: string }) {
 }
 
 const Unavailable = () => (
-  <p className="preview-suppressed muted">
-    The storefront would reject these settings, so there is nothing to preview.
-  </p>
+  <p className="preview-suppressed muted">Fix the highlighted settings to see a preview.</p>
 );
 
 type Scenario = Omit<BarScenario, "device"> & {
@@ -201,7 +199,7 @@ export function PromoPreview({ entry, now }: { entry: Json; now: number }) {
     <section className="promo-preview" aria-labelledby="preview-title">
       <div className="between">
         <div>
-          <h2 id="preview-title">Simulated storefront preview</h2>
+          <h2 id="preview-title">Storefront preview</h2>
           <p className="muted">Store theme fonts and colors may differ.</p>
         </div>
         <div className="row" role="group" aria-label="Preview device">

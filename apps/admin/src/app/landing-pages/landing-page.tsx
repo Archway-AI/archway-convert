@@ -1,5 +1,6 @@
 import { Badge, Card } from "@archwayai/ui/ui";
 import type { ProfileExperiment, ProfileLandingPage } from "@archwayai/convert-config";
+import { formatVariantId } from "../../ids";
 import { Sep } from "../../sep";
 
 const list = (values: readonly string[] | undefined) => (values?.length ? values.join(", ") : "-");
@@ -25,24 +26,12 @@ export function LandingPage({
       </p>
       <div className="columns">
         <div className="entry">
-          <h3>Content</h3>
-          <p>
-            CMS document
-            <Sep />
-            <code>{page.cmsDocumentRef}</code>
-          </p>
-          <p>
-            MDX blocks
-            <Sep />
-            <code>{page.mdxBlocksRef ?? "-"}</code>
-          </p>
-        </div>
-        <div className="entry">
           <h3>Offer slots</h3>
           {page.offerBindings.length ? (
             page.offerBindings.map((b) => (
               <p key={b.slotKey}>
-                <code>{b.slotKey}</code> → <code>{b.variantId}</code>
+                <code>{b.slotKey}</code>:{" "}
+                <code title={b.variantId}>{formatVariantId(b.variantId)}</code>
               </p>
             ))
           ) : (
@@ -82,6 +71,19 @@ export function LandingPage({
           ))}
         </div>
       </div>
+      <details className="technical">
+        <summary>Technical details</summary>
+        <p>
+          CMS document
+          <Sep />
+          <code>{page.cmsDocumentRef}</code>
+        </p>
+        <p>
+          MDX blocks
+          <Sep />
+          <code>{page.mdxBlocksRef ?? "-"}</code>
+        </p>
+      </details>
     </Card>
   );
 }

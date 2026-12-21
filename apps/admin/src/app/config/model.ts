@@ -19,13 +19,15 @@ const post = (url: string, body: string, signal?: AbortSignal) =>
     ...(signal ? { signal } : {}),
   });
 
+const UNREACHABLE = "Could not reach Convert right now. Try again in a moment.";
 const errorMessages: Readonly<Record<string, string>> = {
   store_selection_required:
     "Select a store in Archway Console before reviewing or applying changes.",
   dual_credentials_rejected:
     "Your session sent conflicting credentials. Reload from Archway Console and try again.",
   forbidden: "Your account does not have permission to edit this store's configuration.",
-  api_unavailable: "Configuration API is unavailable. Retry in a moment.",
+  api_unavailable: UNREACHABLE,
+  "Configuration API is unavailable.": UNREACHABLE,
   tenant_mismatch: "The active store changed. Refresh to verify the store before applying changes.",
 };
 /** Pins a request to the reviewed store, so the server refuses it after a store switch. */
@@ -54,7 +56,7 @@ export async function submitPlan(
   )
     return {
       ok: false,
-      message: "Sign in through the Archway Console gateway to review changes.",
+      message: "Sign in through Archway Console to review changes.",
     };
   return response.ok
     ? { ok: true, plan: data as unknown as ProfileDiffPlan }
@@ -87,7 +89,7 @@ export async function publishProfile(
     if (response.status === 401 && data.error !== "dual_credentials_rejected")
       return settled({
         ok: false,
-        message: "Sign in through the Archway Console gateway to apply changes.",
+        message: "Sign in through Archway Console to apply changes.",
       });
     if (response.ok && (data.applied === true || data.noOp === true)) {
       const next = { version: Number(data.version), digest: String(data.digest) };
@@ -138,7 +140,7 @@ export async function fetchBaseline(
   if (response.status === 401 && data.error !== "dual_credentials_rejected")
     return {
       ok: false,
-      message: "Sign in through the Archway Console gateway to load the latest version.",
+      message: "Sign in through Archway Console to load the latest version.",
     };
   const complete =
     Number.isSafeInteger(data.version) &&

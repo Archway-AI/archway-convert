@@ -32,6 +32,15 @@ export const questionTypes = [
   ["date", "Date"],
 ] as const;
 
+/** The name merchants see for a question type, such as "Single choice". */
+export function questionTypeLabel(type: string) {
+  const words = type.replaceAll("_", " ");
+  return (
+    questionTypes.find(([known]) => known === type)?.[1] ??
+    words.charAt(0).toUpperCase() + words.slice(1)
+  );
+}
+
 export const surveySlots = [
   ["thank_you_after_details", "Thank-you page"],
   ["order_status_after_details", "Order status page"],

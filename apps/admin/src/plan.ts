@@ -149,8 +149,7 @@ export async function loadConfigBaseline(
   const token = granted
     ? granted.authorization
     : authorization && gatewayAuthorization(new Headers({ authorization }));
-  if (!token)
-    return preview("Sign in through the Archway Console gateway to load the live profile.");
+  if (!token) return preview("Sign in through Archway Console to load the live profile.");
   try {
     const response = await fetch(`${api.export}?tenantId=${api.tenantId}`, {
       method: "GET",

@@ -43,9 +43,9 @@ it("shows what a promotion does and keeps Cancel secondary", async () => {
   for (const text of [
     "variant",
     "Checkout test",
-    "Surface: thank you",
+    "Location: thank you",
     "Store: live-merchant.myshopify.com",
-    "Concludes this test immediately and updates live store configuration.",
+    "This ends the test right away and publishes the winning version to your store.",
   ])
     expect(container.textContent).toContain(text);
   expect(button("Confirm promote").dataset["variant"]).toBe("primary");

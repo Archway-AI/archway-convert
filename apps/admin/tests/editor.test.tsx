@@ -60,7 +60,7 @@ it("explains how to sign in, conflicts and outages", async () => {
   respond({ error: "Sign in to apply changes." }, 401);
   expect(await submitApply(text, { version: 7, digest })).toEqual({
     ok: false,
-    message: "Sign in through the Archway Console gateway to apply changes.",
+    message: "Sign in through Archway Console to apply changes.",
   });
   const conflict = "Configuration changed since this draft was loaded. Refresh and review again.";
   respond({ error: conflict }, 409);
@@ -99,18 +99,21 @@ it("renders the sample baseline as a disabled preview", () => {
         digest: computeProfileDigest(sample),
         profile: sample,
         applyEnabled: false,
-        notice: "Sign in through the Archway Console gateway to load the live profile.",
+        notice: "Sign in through Archway Console to load the live profile.",
       }}
     />,
   );
   expect(markup).toContain("<textarea");
   expect(markup).toContain("convert-profile.json");
-  expect(markup).toContain("sample profile");
-  expect(markup).toContain("Sign in through the Archway Console gateway");
+  expect(markup).toContain(
+    "Try changes on the sample store settings. Publishing stays off in preview.",
+  );
+  expect(markup).toContain("Sign in through Archway Console");
+  expect(markup).toContain("<p>Connect a live store to publish changes.</p>");
   expect(markup).toContain(review(sample).desiredDigest);
   expect(markup).toMatch(/<button[^>]+disabled[^>]*>Apply<\/button>/);
   expect(markup).toMatch(/data-variant="secondary"[^>]*>Validate</);
-  expect(markup).toMatch(/data-variant="primary"[^>]*>Dry-run plan</);
+  expect(markup).toMatch(/data-variant="primary"[^>]*>Review changes</);
   expect(markup).toMatch(/<code class="digest">[a-f0-9]{64}<\/code>/);
 });
 
@@ -120,8 +123,20 @@ it("renders the live baseline version", () => {
       baseline={{ source: "live", version: 7, digest, profile: sample, applyEnabled: true }}
     />,
   );
-  expect(markup).toContain("live profile at version 7");
-  expect(markup).not.toContain("Apply is unavailable");
+  expect(markup).toContain(
+    "Review and publish changes to version 7 of your store settings. Never add passwords, API keys, or customer data.",
+  );
+  // Nothing has changed yet, so there is nothing to count.
+  expect(markup).toContain("Your store settings are up to date.");
+  expect(markup).not.toMatch(/\d+ (added|updated|removed)/);
+  expect(markup).not.toContain("<p>Publishing is turned off in this environment.</p>");
+  expect(markup).not.toContain("Connect a live store to publish changes.");
+});
+
+it("never asks a connected read-only store to connect", () => {
+  const markup = renderToStaticMarkup(<ConfigView baseline={{ ...live, applyEnabled: false }} />);
+  expect(markup).toContain("<p>Publishing is turned off in this environment.</p>");
+  expect(markup).not.toContain("Connect a live store to publish changes.");
 });
 
 const live = { source: "live", version: 7, digest, profile: sample, applyEnabled: true } as const;
@@ -133,22 +148,29 @@ it("orders the page as change plan, guided builders, then collapsed source JSON"
   );
   expect(order.every((at) => at > 0)).toBe(true);
   expect(order).toEqual(order.toSorted((a, b) => a - b));
-  expect(markup).toMatch(/<details><summary>Technical details<\/summary><h3>Proposed SHA-256/);
+  expect(markup).toMatch(
+    /<details class="technical"><summary>Technical details<\/summary><h3>Proposed SHA-256/,
+  );
   expect(markup).toMatch(/<details><summary class="btn-secondary">Source JSON</);
 });
+
+const renderPage = async (view?: string) =>
+  renderToStaticMarkup(
+    await Page({ searchParams: Promise.resolve(view === undefined ? {} : { view }) }),
+  );
 
 it("opens source JSON for ?view=source only", async () => {
   vi.stubEnv("CONVERT_API_URL", undefined);
   vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
   vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
-  const render = async (view?: string) =>
-    renderToStaticMarkup(
-      await Page({ searchParams: Promise.resolve(view === undefined ? {} : { view }) }),
-    );
-  expect(await render("source")).toMatch(/<details open=""><summary[^>]*>Hide Source JSON</);
+  expect(await renderPage("source")).toMatch(/<details open=""><summary[^>]*>Hide Source JSON</);
   for (const view of [undefined, "other"])
-    expect(await render(view)).not.toContain("<details open");
+    expect(await renderPage(view)).not.toContain("<details open");
 });
+
+const changed = (path: string, before: string, after: string) =>
+  `<li><strong>${path}</strong><dl class="change-values">` +
+  `<div><dt>Before</dt><dd>${before}</dd></div><div><dt>After</dt><dd>${after}</dd></div></dl></li>`;
 
 it("renders readable before and after values", () => {
   const [bar] = sample.promoPlacements!;
@@ -175,38 +197,41 @@ it("renders readable before and after values", () => {
     landingPages: [],
   };
   const { changes } = review(desired, current);
-  const text = renderToStaticMarkup(<PlanChanges changes={changes} draft={desired} />)
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&");
+  const markup = renderToStaticMarkup(<PlanChanges changes={changes} draft={desired} />).replaceAll(
+    "&amp;",
+    "&",
+  );
   for (const line of [
     "<h3>Promo placement</h3>",
-    "enabled: off -> on",
-    "freeShippingThresholdCents: $50.00 -> $75.00",
-    "messages[1]: One -> Uno",
+    changed("enabled", "off", "on"),
+    changed("freeShippingThresholdCents", "$50.00", "$75.00"),
+    changed("messages[1]", "One", "Uno"),
     "<h3>Survey</h3>",
-    "options.social.label: Social media -> Social & Creators",
+    changed("options.social.label", "Social media", "Social & Creators"),
     "<h3>Landing page</h3>",
     "Removed <code>studio</code>",
   ])
-    expect(text).toContain(line);
-  expect(text).not.toContain("messages[2]");
+    expect(markup).toContain(line);
+  expect(markup).not.toContain("messages[2]");
 });
 
+const change = (field: string, before: unknown, after: unknown) =>
+  ({
+    domain: "promoPlacements",
+    key: "bar",
+    action: "update",
+    fieldChanges: [{ field, before, after }],
+  }) as const;
+
+const tier = (fixedCentsOff: number) => ({ minQuantity: 2, fixedCentsOff });
+
 it("shows amounts in the entry currency, reorders, and differences past the length limit", () => {
-  const change = (field: string, before: unknown, after: unknown) =>
-    ({
-      domain: "promoPlacements",
-      key: "bar",
-      action: "update",
-      fieldChanges: [{ field, before, after }],
-    }) as const;
   const draft = { promoPlacements: [{ key: "bar", currencyCode: "JPY" }] };
   expect(changeLines(change("freeShippingThresholdCents", 5000, undefined), draft)).toEqual([
     { path: "freeShippingThresholdCents", before: "¥5,000", after: "not set" },
   ]);
-  const tier = (fixedCentsOff: number) => ({ minQuantity: 2, fixedCentsOff });
   expect(changeLines(change("fixedCentsOff", 500, 750))).toEqual([
-    { path: "fixedCentsOff", before: "$5.00", after: "$7.50" },
+    { path: "fixedCentsOff", before: "500 minor units", after: "750 minor units" },
   ]);
   expect(changeLines(change("quantityBreakTiers", [tier(500)], [tier(750)]), draft)).toEqual([
     { path: "quantityBreakTiers[1].fixedCentsOff", before: "¥500", after: "¥750" },
@@ -216,7 +241,7 @@ it("shows amounts in the entry currency, reorders, and differences past the leng
     {
       path: "quantityBreakTiers",
       before: "not set",
-      after: '[{"minQuantity":2,"fixedCentsOff":"$7.50"}]',
+      after: '[{"minQuantity":2,"fixedCentsOff":"750 minor units"}]',
     },
   ]);
   const [a, b] = [{ key: "a" }, { key: "b" }];
@@ -228,6 +253,54 @@ it("shows amounts in the entry currency, reorders, and differences past the leng
   expect(long!.before.length).toBeLessThan(200);
 });
 
+it("never shows an overlay cart value in a currency the store did not set", () => {
+  const [overlay] = sample.promoPlacements!.filter(({ kind }) => kind === "promo_overlay");
+  const withMinimum = (minCents: number) =>
+    ({
+      ...sample,
+      promoPlacements: [{ ...overlay!, triggers: [{ type: "cart_value", minCents }] }],
+    }) as typeof sample;
+  const desired = withMinimum(7500);
+  const { changes } = review(desired, withMinimum(5000));
+  const markup = renderToStaticMarkup(<PlanChanges changes={changes} draft={desired} />);
+  expect(markup).toContain(
+    changed("triggers[1].minCents", "5,000 minor units", "7,500 minor units"),
+  );
+  expect(markup).not.toContain("$");
+});
+
+it("reads each side in its own currency when the currency or the promo type changes", () => {
+  const threshold = { field: "freeShippingThresholdCents", before: 5000, after: 7500 };
+  const lines = (entry: object, ...others: { field: string; before: unknown; after: unknown }[]) =>
+    changeLines(
+      { ...change("", 0, 0), fieldChanges: [threshold, ...others] },
+      { promoPlacements: [{ key: "bar", ...entry }] },
+    )[0];
+  expect(lines({ kind: "promo_bar" })).toMatchObject({ before: "$50.00", after: "$75.00" });
+  expect(
+    lines(
+      { kind: "promo_bar", currencyCode: "EUR" },
+      { field: "currencyCode", before: undefined, after: "EUR" },
+    ),
+  ).toMatchObject({ before: "$50.00", after: "€75.00" });
+  expect(
+    lines({ currencyCode: "JPY" }, { field: "currencyCode", before: undefined, after: "JPY" }),
+  ).toMatchObject({ before: "5,000 minor units", after: "¥7,500" });
+  expect(
+    lines(
+      { kind: "promo_overlay" },
+      { field: "kind", before: "promo_bar", after: "promo_overlay" },
+    ),
+  ).toMatchObject({ before: "$50.00", after: "7,500 minor units" });
+});
+
+it("keeps sentences that contain the word to apart", () => {
+  const markup = renderToStaticMarkup(
+    <PlanChanges changes={[change("body", "Add $10 to unlock", "Go to checkout to save")]} />,
+  );
+  expect(markup).toContain(changed("body", "Add $10 to unlock", "Go to checkout to save"));
+});
+
 it("asks for sign-in when a plan is unauthorized", async () => {
   for (const [body, status] of [
     [{ error: "unauthorized" }, 401],
@@ -237,14 +310,16 @@ it("asks for sign-in when a plan is unauthorized", async () => {
     respond(body, status);
     expect(await submitPlan(text, new AbortController().signal)).toEqual({
       ok: false,
-      message: "Sign in through the Archway Console gateway to review changes.",
+      message: "Sign in through Archway Console to review changes.",
     });
   }
 });
 
+const plan = () => submitPlan(text, new AbortController().signal);
+
+const apply = () => submitApply(text, { version: 7, digest });
+
 it("translates error codes into next steps for plan and apply", async () => {
-  const plan = () => submitPlan(text, new AbortController().signal);
-  const apply = () => submitApply(text, { version: 7, digest });
   for (const [status, error, message] of [
     [
       403,
@@ -257,7 +332,7 @@ it("translates error codes into next steps for plan and apply", async () => {
       "Your session sent conflicting credentials. Reload from Archway Console and try again.",
     ],
     [403, "forbidden", "Your account does not have permission to edit this store's configuration."],
-    [502, "api_unavailable", "Configuration API is unavailable. Retry in a moment."],
+    [502, "api_unavailable", "Could not reach Convert right now. Try again in a moment."],
     [
       403,
       "tenant_mismatch",
@@ -325,7 +400,7 @@ it.each([
   const editor = await mountEditor();
   await editor.show(tenantId);
   await editor.type(changedText);
-  await editor.click("Dry-run plan");
+  await editor.click("Review changes");
   await vi.waitFor(() => expect(editor.button("Apply").disabled).toBe(false));
   await editor.click("Apply");
   expect(new Set(editor.urls)).toEqual(
@@ -338,7 +413,7 @@ it("drops local edits and the reviewed plan when the store changes", async () =>
   const editor = await mountEditor();
   await editor.show(STORE_A);
   await editor.type(changedText);
-  await editor.click("Dry-run plan");
+  await editor.click("Review changes");
   await vi.waitFor(() => expect(editor.button("Apply").disabled).toBe(false));
   // The same store keeps its edits when the page renders again.
   await editor.show(STORE_A);

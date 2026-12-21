@@ -122,14 +122,15 @@ it("renders observed lift, currency, rates and traffic warnings", async () => {
   fetchMock.mockResolvedValue(Response.json(report));
   const html = render(await Dashboard());
   for (const value of [
-    "P(B &gt; A) 78.2%",
-    "Guardrails pending",
+    "78.2% chance to beat control",
+    "Waiting on 1 check<",
     ">7<",
-    "+2.5 pp",
+    "+2.5 pts",
+    "Traffic mismatch",
     "+€3.25",
     "€345.67",
     "22.5%",
-    "Sample ratio mismatch (SRM) in Checkout test",
+    "Traffic split looks uneven in Checkout test",
     "12.5%",
     "variant",
   ])
@@ -146,7 +147,7 @@ it("distinguishes zero lift from unavailable AOV or missing survey denominator",
     }),
   );
   const html = render(await Dashboard());
-  expect(html).toContain("0.0 pp");
+  expect(html).toContain("0.0 pts");
   expect(html.match(/data-kpi="">-</g)).toHaveLength(2);
 });
 it("renders live survey totals, shares, window days, and per-option clarification counts", async () => {
@@ -158,20 +159,20 @@ it("renders live survey totals, shares, window days, and per-option clarificatio
     "Impressions</dt><dd>40",
     "Responses</dt><dd>9",
     "22.5%",
-    "2-step clarifications</dt><dd>4",
+    "Follow-up answers</dt><dd>4",
     "Radio",
     "33.3%",
-    "2 clarifications",
+    "2 follow-ups",
     '<meter aria-label="Radio"',
   ])
     expect(html).toContain(value);
-  expect(html).toContain('Top <code class="muted">top</code>');
+  expect(html).toContain("<p>Top</p>");
   expect(html).not.toMatch(/Sample data|Metafield target/);
   const quiet = structuredClone(surveys.surveys[0]!);
   quiet.options[0]!.clarificationsCount = 0;
-  expect(render(<SurveyPanels summary={quiet} />)).not.toMatch(/0 clarifications/);
+  expect(render(<SurveyPanels summary={quiet} />)).not.toMatch(/0 follow-ups/);
   quiet.options[0]!.clarificationsCount = 1;
-  expect(render(<SurveyPanels summary={quiet} />)).toMatch(/1 clarification</);
+  expect(render(<SurveyPanels summary={quiet} />)).toMatch(/1 follow-up</);
   expect(render(<SurveyPanels summary={surveys.surveys[0]!} days={14} />)).toContain(
     "Last 14 days",
   );
@@ -288,7 +289,7 @@ it("shows the selected treatment action only when ready and summarizes NPS", asy
     }),
   );
   const html = render(await Surveys());
-  for (const text of ["NPS Score +33", "Promoters", "Passives", "Detractors"])
+  for (const text of ["Net Promoter Score +33", "Promoters", "Passives", "Detractors"])
     expect(html).toContain(text);
 });
 
@@ -372,9 +373,29 @@ it("names the verified store in reporting headers without a store picker", async
 it("scopes the checkout KPIs to their experiment", async () => {
   fetchMock.mockResolvedValueOnce(Response.json(report));
   const html = render(await Dashboard());
-  expect(html).toContain('+2.5 pp</strong><span class="kpi-scope">Checkout test</span>');
-  expect(html).toContain('+€3.25</strong><span class="kpi-scope">Checkout test</span>');
+  const scope =
+    '</strong><span class="kpi-scope">Checkout test<span class="sep"> · </span>variant</span>';
+  expect(html).toContain("+2.5 pts" + scope);
+  expect(html).toContain("+€3.25" + scope);
   expect(html.match(/kpi-scope/g)).toHaveLength(2);
+
+  fetchMock.mockResolvedValueOnce(Response.json({ ...report, experiments: [] }));
+  const idle = render(await Dashboard());
+  expect(idle.match(/-<\/strong><span class="kpi-scope">No checkout test</g)).toHaveLength(2);
+});
+
+it("names the variant behind the checkout KPIs when one test has several", async () => {
+  const experiments = [
+    { ...experiment, treatmentVariantKey: "short-form", liftPp: 1.1, aovLiftCents: null },
+    { ...experiment, treatmentVariantKey: "express-pay", liftPp: 4.4, aovLiftCents: 250 },
+  ];
+  fetchMock.mockResolvedValueOnce(Response.json({ ...report, experiments }));
+  const html = render(await Dashboard());
+  const scope =
+    '</strong><span class="kpi-scope">Checkout test<span class="sep"> · </span>express-pay</span>';
+  expect(html).toContain("+4.4 pts" + scope);
+  expect(html).toContain("+€2.50" + scope);
+  expect(html).not.toContain('<span class="sep"> · </span>short-form');
 });
 
 it("shows placeholders instead of statistics before both variants have traffic", async () => {
@@ -397,9 +418,9 @@ it("shows placeholders instead of statistics before both variants have traffic",
   expect(html).toMatch(/data-tone="neutral"[^>]*>Awaiting traffic</);
   const row = html.slice(html.indexOf("<tbody>"), html.indexOf("</tbody>"));
   expect(row.match(/<span class="rate">-</g)).toHaveLength(2);
-  for (const label of ["Lift", "95% CI", "p-value"])
+  for (const label of ["Lift", "95% range", "p-value"])
     expect(row).toContain(`<td data-label="${label}">-</td>`);
-  expect(row).not.toMatch(/0\.0%|1\.000|P\(B|Insufficient data|class="plot"/);
+  expect(row).not.toMatch(/0\.0%|1\.000|chance to beat|Insufficient data|class="plot"/);
 
   // One arm without traffic is still a traffic split problem worth showing.
   fetchMock.mockResolvedValueOnce(
@@ -407,7 +428,7 @@ it("shows placeholders instead of statistics before both variants have traffic",
   );
   const oneSided = render(await Dashboard());
   expect(oneSided).toContain("Awaiting traffic");
-  expect(oneSided).toMatch(/data-tone="warn"[^>]*>Sample ratio mismatch</);
+  expect(oneSided).toMatch(/data-tone="warn"[^>]*>Traffic mismatch</);
 });
 
 it("folds guardrail reasons and exposure counts behind one badge", async () => {
@@ -419,14 +440,14 @@ it("folds guardrail reasons and exposure counts behind one badge", async () => {
     }),
   );
   const html = render(await Dashboard());
-  expect(html).toContain("Guardrails pending (3)");
-  expect(html).toMatch(/<details class="guardrails"><summary>View guardrails<\/summary>/);
+  expect(html).toContain("Waiting on 3 checks");
+  expect(html).toMatch(/<details class="guardrails"><summary>View checks<\/summary>/);
   for (const text of [
-    "Traffic split does not match the configured weights",
-    "Win probability is below the minimum",
+    "Traffic split does not match the set weights",
+    "Chance to beat control is still below the threshold",
     "Future reason",
-    "Control exposures: 12,345",
-    "Treatment exposures: 200",
+    "Control visitors: 12,345",
+    "Variant visitors: 200",
   ])
     expect(html).toContain(text);
 });
@@ -494,7 +515,7 @@ it("describes what shoppers see for thresholds, targeting and lead capture", asy
     expect(html).toContain(`href="/promos?edit=${key}"`);
     expect(html).toContain(`aria-label="Duplicate ${key}"`);
   }
-  expect(html).not.toMatch(/<form|Unsaved draft/);
+  expect(html).not.toMatch(/<form|Draft changes/);
 });
 
 it("explains empty block surfaces and landing pages without a fake creator", async () => {
@@ -508,12 +529,18 @@ it("explains empty block surfaces and landing pages without a fake creator", asy
   const live = { tenantId, version: 3, digest: computeProfileDigest(profile), profile };
   fetchMock.mockImplementation(async () => Response.json(live));
   const blocks = render(await Blocks());
-  for (const surface of ["Checkout", "Thank you", "Order status", "Smart Cart", "Post-purchase"])
+  for (const surface of [
+    "Checkout",
+    "Thank-you page",
+    "Order status page",
+    "Smart Cart",
+    "Post-purchase",
+  ])
     expect(blocks).toContain(`No blocks on ${surface} yet.`);
   expect(blocks.match(/href="\/config"/g)).toHaveLength(5);
   const landing = render(await Landing());
   expect(landing).toContain("No landing pages yet");
-  expect(landing).toContain('href="/config?view=source">Configure in Source JSON</a>');
+  expect(landing).toContain('href="/config?view=source">Open Source JSON</a>');
   expect(landing).not.toContain("<button");
   expect(render(await Rulesets())).toContain("Not used in any placement");
 });
@@ -688,7 +715,7 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
   expect(rulesetsHtml).toContain("Store: </span>live-merchant.myshopify.com");
   expect(rulesetsHtml).toContain('id="ruleset-rs_live_upsell"');
   expect(rulesetsHtml).toContain("Used in 1 placement</a>: Live Thank-You Upsell");
-  expect(rulesetsHtml).toContain("Variant live-variant-99<span");
+  expect(rulesetsHtml).toContain("Variant live-variant-99</option>");
   expect(rulesetsHtml).not.toMatch(/Sample data|Tableware pairings|linen-towel/);
 
   const landingHtml = render(await Landing());
@@ -813,13 +840,13 @@ it("keeps placement, countdown and experiment states separate on a live export",
   expect(html).toContain("Version 8");
   expect(html).not.toMatch(/Sample data|slot:synthetic|Send collection updates|gateway-user/);
   const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
-  expect(text).toContain("Overlay Enabled collection-reminder");
+  expect(text).toContain("Overlay Enabled Lead capture");
   expect(text).toContain("Triggers · Exit intent Experiment · studio-edit · paused");
   expect(text).toContain("Lead capture · Email Triggers");
   expect(text.match(/Experiment · /g)).toHaveLength(1);
-  for (const [i, state] of ["Scheduled", "Active", "Ended", "start time unavailable"].entries()) {
+  for (const state of ["scheduled", "active", "ended", "start time not set"]) {
     expect(text).toContain(
-      `Shipping offer Smart Bar Enabled shipping-${i} Countdown · Evergreen, 1 s (${state})`,
+      `Shipping offer Promo bar Enabled Countdown · Evergreen, 1 second, ${state} `,
     );
   }
 });
@@ -835,7 +862,7 @@ it("never substitutes preview promos for an unavailable live workspace", async (
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
-it("shows each cart value trigger bound in cents, including zero", async () => {
+it("shows each cart value trigger bound in minor units, including zero", async () => {
   const profile = {
     ...sample,
     promoPlacements: [
@@ -857,7 +884,7 @@ it("shows each cart value trigger bound in cents, including zero", async () => {
   );
   const html = render(await Promos({}));
   expect(html).toContain(
-    "Cart value at least 0 cents, Cart value at most 0 cents, Cart value at least 1 cent and at most 750 cents",
+    "Cart value at least 0 minor units, Cart value at most 0 minor units, Cart value at least 1 minor unit and at most 750 minor units",
   );
 });
 
@@ -937,25 +964,25 @@ describe("date windows", () => {
       experiments: [ready],
     });
     const decision = render(await Dashboard());
-    expect(decision).toMatch(/>Ready</);
+    expect(decision).toMatch(/>Ready to promote</);
     expect(decision).toContain("Promote winner variant for pair");
-    expect(decision).not.toContain("decision window");
+    expect(decision).not.toContain("30-day window");
     expect(decision).toContain('href="/surveys">View surveys');
 
     for (const days of ["7", "45", "90"]) {
       const html = render(await Dashboard(query({ days })));
-      expect(html).not.toMatch(/>Ready<|Promote winner|All guardrails passed|Guardrails pending/);
-      expect(html).toContain("Promotion uses the 30-day decision window.");
+      expect(html).not.toMatch(/Ready to promote|Promote winner|All checks passed|Waiting on/);
+      expect(html).toContain("Promotion checks use the 30-day window.");
       expect(html).toContain('<a href="/">Switch to 30 days</a>');
-      expect(html).toContain("<summary>View sample counts</summary>");
-      expect(html).toContain("Treatment exposures: 200");
+      expect(html).toContain("<summary>View visitor counts</summary>");
+      expect(html).toContain("Variant visitors: 200");
       expect(html).toContain(`href="/surveys?days=${days}">View surveys`);
     }
 
     mockReports({ ...report, experiments: [{ ...ready, status: "concluded" }] });
     const concluded = render(await Dashboard(query({ days: "7" })));
     expect(concluded).toContain("<div>Concluded</div>");
-    expect(concluded).not.toContain("decision window");
+    expect(concluded).not.toContain("30-day window");
   });
 });
 
@@ -983,16 +1010,18 @@ describe("survey revenue", () => {
     expect(unavailable).not.toContain("$");
     for (const change of [{ currencyCode: null }, {}]) {
       const mixed = panel(change, 1250);
-      expect(mixed).toContain("Attributed revenue unavailable (mixed or missing currency).");
+      expect(mixed).toContain(
+        "Order revenue is hidden because responses use multiple currencies or have no currency recorded.",
+      );
       expect(mixed).not.toMatch(/\$|12\.50/);
     }
-    expect(panel({ currencyCode: null, responses: 0 })).not.toContain("Attributed revenue");
-    expect(panel({ currencyCode: null, options: [] })).not.toContain("Attributed revenue");
+    expect(panel({ currencyCode: null, responses: 0 })).not.toContain("Order revenue");
+    expect(panel({ currencyCode: null, options: [] })).not.toContain("Order revenue");
   });
 
   it("discloses that multiple-choice revenue overlaps", () => {
     const note =
-      "Multiple-choice answers each receive full order subtotal attribution; totals overlap and do not sum to store revenue.";
+      "Each selected answer gets credit for the full order subtotal. Totals overlap across answers, so do not add them together.";
     expect(panel({ questionType: "multi_response", currencyCode: "USD" })).toContain(note);
     expect(panel({ currencyCode: "USD" })).not.toContain(note);
     const survey = { ...sample.surveys[0]!, questionType: "multi_response" as const };
@@ -1165,7 +1194,7 @@ describe("multi-store Console OIDC", () => {
       const html = render(await Page());
       expect(html, name).toContain("Archway Console sign-in is temporarily unavailable.");
       expect(html, name).toContain("<code>console_oidc_unavailable</code>");
-      expect(html, name).not.toContain("not connected to a live configuration API");
+      expect(html, name).not.toContain("not connected to a live store");
     }
   });
 

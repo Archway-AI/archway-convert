@@ -29,7 +29,7 @@ export default function RouteError({
       {/* Never error.message: client exceptions can carry sensitive values. */}
       {digest !== null ? (
         <details className="technical">
-          <summary>View technical details</summary>
+          <summary>Technical details</summary>
           <code>{digest}</code>
         </details>
       ) : null}

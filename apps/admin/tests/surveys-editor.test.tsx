@@ -500,7 +500,7 @@ describe("survey preview", () => {
   const count = (selector: string) => container.querySelectorAll(`${frame} ${selector}`).length;
   it("draws every question type", async () => {
     await mount(<SurveyPreview entry={saved} />);
-    expect(shown()).toContain("Simulated checkout survey preview");
+    expect(shown()).toContain("Checkout survey preview");
     expect(shown(frame)).toContain("Order status page");
     expect(shown(frame)).toContain("Choose up to 2.");
     expect(shown(frame)).toContain("Somewhere else");
@@ -640,6 +640,16 @@ function fakeApi(live: { version: number; digest: string; profile: Json }) {
 
 const toggleOther = () => act(async () => (field('Allow "Other"') as HTMLInputElement).click());
 
+/** The change plan in the open review, one [field, before, after] per setting. */
+const reviewedChanges = () =>
+  [...container.querySelectorAll("dialog .changes > li")].map((line) => [
+    line.querySelector("strong")!.textContent,
+    ...[...line.querySelectorAll("dl > div")].map((pair, i) => {
+      expect(pair.querySelector("dt")!.textContent).toBe(["Before", "After"][i]);
+      return pair.querySelector("dd")!.textContent;
+    }),
+  ]);
+
 describe("surveys workspace", () => {
   it("edits, previews, stages and publishes without touching advanced settings", async () => {
     const applied = fakeApi(base);
@@ -647,23 +657,21 @@ describe("surveys workspace", () => {
     expect(shown("h1")).toBe("Edit survey");
     expect(container.querySelector(".aui-shell")!.hasAttribute("data-focus-mode")).toBe(true);
     expect(container.querySelector('.back-link[href="/surveys"] svg')).not.toBeNull();
-    expect(shown()).toContain(
-      "Preserving advanced settings: follow-up questions, target countries",
-    );
+    expect(shown()).toContain("Unchanged advanced settings: follow-up questions, target countries");
     await enter("Prompt", "Where did you find us?");
     expect(shown(".preview-frame")).toContain("Where did you find us?");
     await click("Remove option Social media");
     expect(shown('[role="alert"]')).toContain("depends on option social");
-    expect(button("Stage changes").disabled).toBe(true);
+    expect(button("Save draft").disabled).toBe(true);
     await click("Reset edits");
     await enter("Prompt", "Where did you find us?");
-    await click("Stage changes");
-    expect(shown(".save-bar")).toContain("1 unsaved change");
+    await click("Save draft");
+    expect(shown(".save-bar")).toContain("1 draft change");
     expect(container.querySelector("main .save-bar")).toBeNull();
-    await click("Review & publish");
-    expect(shown("dialog")).toContain(
-      "prompt: How did you hear about us? -> Where did you find us?",
-    );
+    await click("Review and publish");
+    expect(reviewedChanges()).toEqual([
+      ["prompt", "How did you hear about us?", "Where did you find us?"],
+    ]);
     await click("Apply 1 change");
     expect(applied[0]).toMatchObject({ expectedVersion: 7, expectedDigest: D1 });
     expect(findSurvey(applied[0]!["profile"] as Json, "post-delivery")).toEqual({
@@ -678,8 +686,8 @@ describe("surveys workspace", () => {
     await mount(page(editing));
     await enter("Option 3", "A friend");
     await enter("Placement slot", "thank_you_after_details");
-    await click("Stage changes");
-    await click("Review & publish");
+    await click("Save draft");
+    await click("Review and publish");
     expect(shown("dialog")).toMatch(/Live store value ?Search \(search\), Social media \(social\)/);
     expect(shown("dialog")).toMatch(
       /Your draft value ?Search \(search\), Social media \(social\), A friend \(friend\)/,
@@ -697,8 +705,8 @@ describe("surveys workspace", () => {
     fakeApi(moved({ followUpQuestions }));
     await mount(page(editing));
     await click("Remove option Friend or family");
-    await click("Stage changes");
-    await click("Review & publish");
+    await click("Save draft");
+    await click("Review and publish");
     expect(shown("dialog h3")).toBe("Whole survey");
     const group = (name: string) => shown(`dialog [aria-label="${name} difference"]`);
     const kept = "Search (search), Social media (social)";
@@ -724,12 +732,12 @@ describe("surveys workspace", () => {
     await mount(page({ initialNew: true, summaries: undefined }));
     await enter("Option 2", "Other");
     expect(shown('form [role="alert"]')).toContain(RESERVED);
-    expect(button("Stage changes").disabled).toBe(true);
+    expect(button("Save draft").disabled).toBe(true);
     await toggleOther();
-    expect(button("Stage changes").disabled).toBe(false);
+    expect(button("Save draft").disabled).toBe(false);
     await toggleOther();
     expect(shown('form [role="alert"]')).toContain(RESERVED);
-    expect(button("Stage changes").disabled).toBe(true);
+    expect(button("Save draft").disabled).toBe(true);
   });
 
   it("creates a survey and refuses a key that is taken", async () => {
@@ -743,7 +751,7 @@ describe("surveys workspace", () => {
     await enter("Survey key", "post-delivery");
     expect(shown()).toContain("Key post-delivery already exists. Choose another key.");
     await enter("Survey key", "feedback");
-    await click("Stage changes");
+    await click("Save draft");
     expect(router.replace).toHaveBeenCalledWith("/surveys?edit=feedback");
     const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "surveys");
     expect(edit).toMatchObject({ mode: "create", entry: { questionType: "open_ended" } });
@@ -788,7 +796,7 @@ describe("surveys workspace", () => {
       entry: { enabled: false },
     });
     expect(shown("main")).toContain("No responses yet");
-    expect(shown("main")).toContain("Unsaved draft");
+    expect(shown("main")).toContain("Draft changes");
     await mount(page({ initialEditKey: "post-delivery-copy" }));
     expect(shown("h1")).toBe("Edit survey");
     await mount(page(list));
@@ -845,17 +853,17 @@ describe("configuration handoff for surveys", () => {
 
   it("names where the staged changes come from", async () => {
     await open(surveyOnly);
-    expect(shown(".staged-banner")).toContain("You have 1 staged survey change from Surveys.");
+    expect(shown(".staged-banner")).toContain("You have 1 draft change from Surveys.");
     await act(async () => root.unmount());
     root = createRoot(container);
     await open(both);
-    expect(shown(".staged-banner")).toContain("You have 2 staged changes from Promos and Surveys.");
+    expect(shown(".staged-banner")).toContain("You have 2 draft changes from Promos and Surveys.");
   });
 
   it("loads and discards promos and surveys together", async () => {
     await open(both);
     const before = source().value;
-    await click("Load staged changes");
+    await click("Load draft changes");
     await settle();
     const loaded = JSON.parse(source().value) as Json;
     expect(findSurvey(loaded, "post-delivery")!["prompt"]).toBe("Edited?");
@@ -870,20 +878,20 @@ describe("configuration handoff for surveys", () => {
     await open(both);
     const broken = JSON.stringify({ ...base.profile, surveys: {} });
     await type(broken);
-    await click("Load staged changes");
+    await click("Load draft changes");
     expect(source().value).toBe(broken);
     expect(shown('[role="alert"]')).toBe(
-      "Fix surveys in convert-profile.json (expected a list) before loading staged changes.",
+      "Fix surveys in convert-profile.json (expected a list) before loading draft changes.",
     );
     await type(JSON.stringify(profile));
-    await click("Load staged changes");
+    await click("Load draft changes");
     await settle();
     const loaded = source().value;
     await type(broken);
     await click("Discard");
     expect(shown('[role="alert"]')).toContain("make promoPlacements and surveys lists");
     await type(loaded);
-    await click("Dry-run plan");
+    await click("Review changes");
     await settle();
     expect(button("Apply").disabled).toBe(true);
     await click("Discard");
@@ -899,7 +907,7 @@ describe("configuration handoff for surveys", () => {
   ])("keeps Apply off when a loaded %s was renamed before Discard", async (_mode, key, draft) => {
     await open(draft);
     const before = source().value;
-    await click("Load staged changes");
+    await click("Load draft changes");
     await settle();
     const loaded = source().value;
     const list = loaded.indexOf('"surveys"');
@@ -909,14 +917,14 @@ describe("configuration handoff for surveys", () => {
           loaded.slice(list).replace(`"key": "${key}"`, '"key": "renamed-survey"'),
       );
     await rename();
-    await click("Dry-run plan");
+    await click("Review changes");
     await settle();
     expect(button("Apply").disabled).toBe(false);
     await click("Discard");
     expect(findSurvey(JSON.parse(source().value) as Json, "renamed-survey")).toBeDefined();
     expect(shown('[role="alert"]')).toContain(`Source JSON no longer has survey ${key}.`);
     expect(button("Apply").disabled).toBe(true);
-    await click("Dry-run plan");
+    await click("Review changes");
     await settle();
     expect(shown()).toContain("Apply is off until the discarded survey changes are removed.");
     expect(button("Apply").disabled).toBe(true);
@@ -931,14 +939,14 @@ describe("configuration handoff for surveys", () => {
   it("restores the text from before loading when Discard is stuck", async () => {
     await open(created);
     const before = source().value;
-    await click("Load staged changes");
+    await click("Load draft changes");
     await settle();
     await type(source().value.replace("post-delivery-copy", "renamed-survey"));
     await click("Discard");
     await click("Restore Source JSON to before load");
     await settle();
     expect(source().value).toBe(before);
-    expect(shown()).toContain("Valid profile. No changes.");
+    expect(shown()).toContain("Your store settings are up to date.");
     expect(container.querySelector(".staged-banner")).toBeNull();
   });
 });

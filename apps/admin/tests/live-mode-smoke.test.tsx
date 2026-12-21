@@ -167,10 +167,13 @@ it("renders live data on every configured page with no preview content", async (
     expect(html, name).not.toContain('role="alert"');
   }
   const config = render(await Config({}));
-  expect(config).toContain("Review the live profile at version 7");
-  expect(config).toContain("Apply is disabled");
+  expect(config).toContain(
+    "Review version 7 of your store settings. Publishing is turned off in this environment.",
+  );
+  expect(config).toContain("<p>Publishing is turned off in this environment.</p>");
+  expect(config).not.toContain("Connect a live store to publish changes.");
   expect(config).toContain("Smoke Ruleset");
-  expect(config).not.toMatch(/Edit the sample profile|Tableware pairings/);
+  expect(config).not.toMatch(/sample store settings|Tableware pairings/);
   // Every call carried only the gateway credential and went to the configured hosts.
   for (const [url, init] of fetchMock.mock.calls) {
     expect(String(url).startsWith(exportUrl) || String(url).startsWith(apiBase)).toBe(true);
@@ -187,7 +190,7 @@ it("fails visibly, never falling back to the sample, when configured upstreams a
   }
   const config = render(await Config({}));
   expect(config).toContain("The live profile is unavailable. Showing the sample profile.");
-  expect(config).not.toContain("Review the live profile");
+  expect(config).not.toContain("Review version");
   expect(sample.rulesets.length).toBeGreaterThan(0);
 });
 
@@ -199,7 +202,7 @@ it("fails visibly on every configured page when the caller has no gateway creden
     expect(html, name).not.toMatch(PREVIEW);
   }
   headerMock.mockResolvedValueOnce(new Headers());
-  expect(render(await Config({}))).toContain("Sign in through the Archway Console gateway");
+  expect(render(await Config({}))).toContain("Sign in through Archway Console");
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
