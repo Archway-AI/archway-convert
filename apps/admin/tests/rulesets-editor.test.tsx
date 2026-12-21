@@ -5,7 +5,14 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseConvertProfile, RulesetSchema } from "@archwayai/convert-config/schema";
 import { evaluateRuleset } from "@archwayai/convert-rules-engine";
-import type { EvaluationContext, Rule, Ruleset } from "@archwayai/convert-rules-engine/types";
+import { traceRuleset } from "@archwayai/convert-rules-engine/trace";
+import type {
+  Condition,
+  EvaluationContext,
+  Rule,
+  RuleAction,
+  Ruleset,
+} from "@archwayai/convert-rules-engine/types";
 
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }));
 const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
@@ -20,6 +27,7 @@ import {
   addRule,
   buildRulesetEntry,
   buildRulesetPreview,
+  changeRule,
   conditionTypes,
   duplicateRuleset,
   hiddenSettings,
@@ -27,13 +35,14 @@ import {
   newAction,
   newCondition,
   rulesetAdvancedSettings,
-  rulesetDefaults,
+  newRuleset,
   rulesetFormFromEntry,
   withConditionType,
   type ActionForm,
   type ConditionRow,
   type RulesetForm,
 } from "../src/app/config/ruleset-builder";
+import { resolveRulesetCurrency } from "../src/app/config/ruleset-currency";
 import {
   applyStagedDraft,
   createDomainEdit,
@@ -54,7 +63,7 @@ import {
   type DraftDomain,
   type WorkspaceDraft,
 } from "../src/app/draft-store";
-import { describeRule } from "../src/app/rulesets/describe";
+import { describeAction, describeCondition, describeRule } from "../src/app/rulesets/describe";
 import Rulesets from "../src/app/rulesets/page";
 import { RulesetPreview } from "../src/app/rulesets/ruleset-preview";
 import { RulesetsWorkspace } from "../src/app/rulesets/rulesets-workspace";
@@ -119,8 +128,10 @@ const everything = ruleset(
   { fallbackAction: { type: "static_variants", variantIds: ["gift-card"] } },
 );
 
+const formOf = (entry: Json, currency: string | null = "USD") =>
+  rulesetFormFromEntry(entry, currency);
 const buildFrom = (entry: Json, change: Partial<RulesetForm> = {}) =>
-  buildRulesetEntry(entry, { ...rulesetFormFromEntry(entry), ...change });
+  buildRulesetEntry(entry, { ...formOf(entry), ...change });
 function built(entry: Json, change: Partial<RulesetForm> = {}): Json {
   const result = buildFrom(entry, change);
   if (!result.ok) throw new Error(result.message);
@@ -135,7 +146,7 @@ const rulesOf = (entry: Json) => entry["rules"] as Json[];
 /** Saves the only rule of a ruleset after changing its first condition or its action. */
 const withCondition = (raw: Json, change: Partial<ConditionRow>) => {
   const entry = ruleset([rule("one", { conditions: [raw] })]);
-  const [row] = rulesetFormFromEntry(entry).rules;
+  const [row] = formOf(entry).rules;
   return buildFrom(entry, {
     rules: [{ ...row!, conditions: [{ ...row!.conditions[0]!, ...change }] }],
   });
@@ -146,7 +157,7 @@ const conditionAfter = (raw: Json, change: Partial<ConditionRow>) => {
 };
 const actionAfter = (action: Json, change: Partial<ActionForm>) => {
   const entry = ruleset([rule("one", { action })]);
-  const [row] = rulesetFormFromEntry(entry).rules;
+  const [row] = formOf(entry).rules;
   const result = buildFrom(entry, { rules: [{ ...row!, action: { ...row!.action, ...change } }] });
   return result.ok ? rulesOf(result.entry)[0]!["action"] : result.message;
 };
@@ -216,9 +227,9 @@ describe("ruleset entries", () => {
 
   it("keeps the exact cents of a large amount", () => {
     const raw = { type: "cart_subtotal", minCents: 7036874417766401 };
-    expect(
-      rulesetFormFromEntry(ruleset([rule("a", { conditions: [raw] })])).rules[0],
-    ).toMatchObject({ conditions: [{ minAmount: "70368744177664.01" }] });
+    expect(formOf(ruleset([rule("a", { conditions: [raw] })])).rules[0]).toMatchObject({
+      conditions: [{ minAmount: "70368744177664.01" }],
+    });
     expect(conditionAfter(raw, { maxAmount: "80000000000000" })).toEqual({
       ...raw,
       maxCents: 8000000000000000,
@@ -228,7 +239,11 @@ describe("ruleset entries", () => {
   it.each<[Json, Partial<ConditionRow>, string]>([
     [guided[0]!, { minAmount: "", maxAmount: "" }, "Enter a minimum, a maximum or both."],
     [guided[0]!, { minAmount: "90" }, "Keep the minimum at or below the maximum."],
-    [guided[0]!, { minAmount: "1.234" }, "Enter subtotals as amounts"],
+    [
+      guided[0]!,
+      { minAmount: "1.234" },
+      "Enter each subtotal as an amount of 0 or more with up to 2 decimals.",
+    ],
     [guided[1]!, { countries: "USA" }, "Use 2-letter country codes"],
     [guided[2]!, { values: " , " }, "Enter at least one product ID."],
     [guided[6]!, { min: "1.5" }, "Enter minimums and maximums as whole numbers"],
@@ -251,7 +266,7 @@ describe("ruleset entries", () => {
   it("preserves advanced conditions and values that commas would split", () => {
     const commas = { type: "customer_tag", operator: "any", tags: ["a,b", " c "] };
     const entry = ruleset([rule("one", { conditions: [nested, commas, guided[1]!] })]);
-    const { rules } = rulesetFormFromEntry(entry);
+    const { rules } = formOf(entry);
     expect(rules[0]!.conditions.map(({ type }) => type)).toEqual([
       "advanced",
       "advanced",
@@ -327,7 +342,7 @@ describe("ruleset entries", () => {
   it("really changes the order rules run in", () => {
     const entry = ruleset([rule("b", { priority: 2 }), rule("a", { priority: 1 }), rule("c")]);
     expect(runs(entry)).toEqual(["c", "a", "b"]);
-    const { rules } = rulesetFormFromEntry(entry);
+    const { rules } = formOf(entry);
     expect(rules.map(({ id }) => id)).toEqual(["c", "a", "b"]);
     const up = built(entry, { rules: moveRule(rules, 2, "up") });
     expect(runs(up)).toEqual(["c", "b", "a"]);
@@ -338,15 +353,15 @@ describe("ruleset entries", () => {
     expect(runs(back)).toEqual(runs(entry));
     // Equal priorities cannot be swapped, so every rule gets its own.
     const tied = ruleset([rule("x"), rule("y"), rule("z")]);
-    const moved = built(tied, { rules: moveRule(rulesetFormFromEntry(tied).rules, 2, "up") });
+    const moved = built(tied, { rules: moveRule(formOf(tied).rules, 2, "up") });
     expect(runs(moved)).toEqual(["x", "z", "y"]);
     expect(moveRule(rules, 0, "up")).toBe(rules);
   });
 
   it("gives new rules a free ID and refuses one used twice", () => {
     const entry = ruleset([rule("one"), rule("rule-2")]);
-    const [one] = rulesetFormFromEntry(entry).rules;
-    const [, added] = addRule([one!]);
+    const [one] = formOf(entry).rules;
+    const [, added] = addRule([one!], "USD");
     const fresh = { ...added!, conditions: [], action: { ...newAction, variantIds: "a" } };
     // rule-2 was removed, but reports still know it.
     expect(rulesOf(built(entry, { rules: [one!, fresh] }))[1]!["id"]).toBe("rule-2-2");
@@ -357,6 +372,15 @@ describe("ruleset entries", () => {
       "Rule 2: Rule ID one is used twice. Give each rule its own ID.",
     );
     expect(refusal(entry, { rules: [one!, { ...fresh, id: "Not OK" }] })).toContain("Rule 2: ");
+    // Typing the ID of the removed rule is refused too, wherever it was saved.
+    const reused =
+      "Rule 2: Rule ID rule-2 was already used by a saved rule. Choose another ID so reporting history stays separate.";
+    const rules = [one!, { ...fresh, id: " rule-2 " }];
+    expect(refusal(entry, { rules })).toBe(reused);
+    const drafted = ruleset([rule("one")]);
+    const later = buildRulesetEntry(drafted, { ...formOf(drafted), rules }, entry);
+    expect(later).toMatchObject({ ok: false, message: reused });
+    expect(refusal(entry, {})).toBe("accepted");
   });
 
   it("refuses rules that cannot be published", () => {
@@ -372,9 +396,9 @@ describe("ruleset entries", () => {
 
   it("previews finished rules while another is half typed", () => {
     const form = {
-      ...rulesetFormFromEntry(everything),
+      ...formOf(everything),
       name: "",
-      rules: addRule(rulesetFormFromEntry(everything).rules),
+      rules: addRule(formOf(everything).rules, "USD"),
     };
     expect(buildRulesetEntry(everything, form).ok).toBe(false);
     const preview = buildRulesetPreview(everything, form);
@@ -414,9 +438,182 @@ describe("ruleset entries", () => {
   });
 });
 
+/** The sample store, with a currency spelled out the way a live store has it. */
+const storeIn = (...codes: string[]) => {
+  const result = parseConvertProfile({
+    ...sample,
+    blocks: [
+      ...sample.blocks,
+      ...codes.map((currencyCode, index) => ({
+        key: `bar-${index}`,
+        blockType: "smart_cart_progress_bar",
+        surface: "cart",
+        slot: "before_total",
+        currencyCode,
+        tiers: [{ thresholdCents: 5000, rewardType: "free_shipping", label: "Free shipping" }],
+      })),
+    ],
+  });
+  if (!result.ok) throw new Error(result.errors.join("\n"));
+  return result.value;
+};
+const pinTo = (code: string): Json => ({
+  type: "currency_code",
+  operator: "in",
+  currencies: [code],
+});
+const subtotalOf = (minCents: number): Json => ({ type: "cart_subtotal", minCents });
+
+const pricedIn = (currencyCode?: string): Json => ({ key: "b", currencyCode });
+
+describe("ruleset currency", () => {
+  it.each<[string, Json | undefined, Json | undefined, boolean, string | null]>([
+    ["one explicit code", { blocks: [pricedIn("JPY")] }, undefined, false, "JPY"],
+    [
+      "an unrelated promo bar without a code",
+      { blocks: [pricedIn("JPY")], promoPlacements: [{ kind: "promo_bar" }] },
+      undefined,
+      false,
+      "JPY",
+    ],
+    [
+      "several codes",
+      { blocks: [pricedIn("USD")], promoPlacements: [pricedIn("EUR")] },
+      undefined,
+      true,
+      null,
+    ],
+    ["an unknown code", { blocks: [pricedIn("QQQ")] }, undefined, false, null],
+    ["no code in a live store", { blocks: [pricedIn()] }, undefined, false, null],
+    ["no code in the sample", undefined, undefined, true, "USD"],
+    [
+      "a rule for one currency",
+      { blocks: [pricedIn("USD")] },
+      { match: "all", conditions: [pinTo("KWD")] },
+      false,
+      "KWD",
+    ],
+    [
+      "a rule for two currencies",
+      { blocks: [pricedIn("USD")] },
+      { conditions: [{ ...pinTo("KWD"), currencies: ["KWD", "JPY"] }] },
+      false,
+      "USD",
+    ],
+    [
+      "a rule for every other currency",
+      { blocks: [pricedIn("USD")] },
+      { conditions: [{ ...pinTo("KWD"), operator: "not_in" }] },
+      false,
+      "USD",
+    ],
+    [
+      "a rule that also matches other currencies",
+      { blocks: [pricedIn("USD")] },
+      { match: "any", conditions: [subtotalOf(5000), pinTo("JPY")] },
+      false,
+      "USD",
+    ],
+  ])("resolves %s", (_name, store, from, isSample, expected) => {
+    expect(resolveRulesetCurrency(store, from, isSample)).toBe(expected);
+  });
+
+  it.each<[string | null, string, number, string, string]>([
+    ["USD", "50.00", 5000, "1.005", "$50.00"],
+    ["JPY", "5000", 5000, "50.5", "\u00a55,000"],
+    ["KWD", "12.500", 12500, "1.2345", "KWD\u00a012.500"],
+    [null, "5000", 5000, "50.00", "5,000 minor units"],
+  ])("saves, reopens and describes a subtotal in %s", (currency, typed, minCents, bad, words) => {
+    const blank = ruleset([rule("one", { conditions: [subtotalOf(1)] })]);
+    const save = (minAmount: string) => {
+      const form = formOf(blank, currency);
+      const [row] = form.rules;
+      const conditions = [{ ...row!.conditions[0]!, minAmount }];
+      return buildRulesetEntry(blank, { ...form, rules: [{ ...row!, conditions }] });
+    };
+    const saved = save(typed);
+    if (!saved.ok) throw new Error(saved.message);
+    const [condition] = rulesOf(saved.entry)[0]!["conditions"] as Json[];
+    expect(condition).toEqual(subtotalOf(minCents));
+    expect(formOf(saved.entry, currency).rules[0]!.conditions[0]!.minAmount).toBe(typed);
+    expect(describeCondition(condition as unknown as Condition, currency)).toBe(
+      `subtotal is at least ${words}`,
+    );
+    expect(save(bad)).toMatchObject({ ok: false });
+
+    const matches = (subtotalCents: number) =>
+      evaluateRuleset(RulesetSchema.parse(saved.entry) as Ruleset, {
+        ...context,
+        cart: { ...context.cart, currencyCode: currency ?? "XXX", subtotalCents },
+      }).matchedRuleIds.length;
+    expect([matches(minCents - 1), matches(minCents)]).toEqual([0, 1]);
+  });
+
+  it("starts a new ruleset at the same minor units in every currency", () => {
+    const starts = ["USD", "JPY", "KWD", null].map(
+      (code) => newRuleset(code).rules[0]!.conditions[0]!.minAmount,
+    );
+    expect(starts).toEqual(["50.00", "5000", "5.000", "5000"]);
+  });
+
+  it("keeps the saved amount when a rule stops being limited to one currency", () => {
+    const entry = ruleset([rule("yen", { conditions: [subtotalOf(5000), pinTo("JPY")] })]);
+    const [row] = formOf(entry).rules;
+    expect(row).toMatchObject({ currency: "JPY", conditions: [{ minAmount: "5000" }, {}] });
+    const freed = changeRule(row!, { conditions: row!.conditions.slice(0, 1) }, "USD");
+    expect(freed).toMatchObject({ currency: "USD", conditions: [{ minAmount: "50.00" }] });
+    expect(rulesOf(built(entry, { rules: [freed] }))[0]!["conditions"]).toEqual([subtotalOf(5000)]);
+  });
+
+  it("describes amounts of an action in the same currency", () => {
+    const action = {
+      type: "collection_filter",
+      collectionId: "sale",
+      minPriceCents: 5000,
+    } as RuleAction;
+    expect(describeAction(action, "JPY")).toContain("minimum price \u00a55,000");
+    expect(describeAction(action, null)).toContain("minimum price 5,000 minor units");
+  });
+});
+
+describe("rule descriptions", () => {
+  it("reads a not group as none of its conditions", () => {
+    const group = {
+      type: "group",
+      match: "not",
+      conditions: [
+        { type: "country_code", operator: "in", countries: ["US"] },
+        { type: "customer_tag", operator: "any", tags: ["vip"] },
+      ],
+    } as Condition;
+    expect(describeCondition(group)).toBe("not (country is US or customer has tag vip)");
+    const entry = ruleset([rule("neither", { conditions: [group as unknown as Json] })]);
+    const status = (countryCode: string) =>
+      traceRuleset(RulesetSchema.parse(entry) as Ruleset, { ...context, countryCode }).rules[0]!
+        .status;
+    expect([status("US"), status("CA")]).toEqual(["not_matched", "matched"]);
+  });
+
+  it("names line attribute choices in words", () => {
+    const text = describeAction({
+      type: "static_variants",
+      variantIds: ["a"],
+      attributeBinding: {
+        mode: "inherit_from_cart",
+        requiredKeys: ["Engraving"],
+        sourceStrategy: "primary_line",
+      },
+    } as RuleAction);
+    expect(text).toContain("inherit from cart");
+    expect(text).toContain("taken from primary line");
+    expect(text).not.toContain("_");
+  });
+});
+
 const parsed = parseConvertProfile(sample);
 if (!parsed.ok) throw new Error(parsed.errors.join("\n"));
-const profile = parsed.value;
+const profile = storeIn("USD");
+const unpriced = parsed.value;
 const base = { version: 7, digest: D1, profile: profile as Json };
 const pairings = findRuleset(base.profile, "pairings")!;
 const others = (base.profile["rulesets"] as Json[]).filter(({ id }) => id !== "pairings");
@@ -620,10 +817,27 @@ function fakeApi(current: { version: number; digest: string; profile: Json }) {
   return applied;
 }
 
-const preview = (entry: Json) =>
+/** The values a cart item can have. */
+const choices = (scope?: string) =>
+  [...(field("Cart item", { scope }) as HTMLSelectElement).options].map(({ value }) => value);
+
+/** The bodies of the live checks that were sent. */
+function traceBodies() {
+  const bodies: Json[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)) as Json);
+      return Response.json({ error: "rate_limited" }, { status: 429 });
+    }),
+  );
+  return bodies;
+}
+
+const preview = (entry: Json, currency: string | null = "USD") =>
   mount(
     <main>
-      <RulesetPreview entry={entry} profile={base.profile} />
+      <RulesetPreview entry={entry} profile={base.profile} currency={currency} />
     </main>,
   );
 
@@ -648,7 +862,7 @@ describe("live rule simulator", () => {
     expect(shown(SIMULATOR)).toContain("Enter a whole quantity from 1 to 99.");
 
     await simulate("Quantity", "2");
-    const { rules } = rulesetFormFromEntry(pairings);
+    const { rules } = formOf(pairings);
     await preview(built(pairings, { rules: moveRule(rules, 1, "up") }));
     expect(outcome()).toBe("coaster-set via coasters");
   });
@@ -716,6 +930,84 @@ describe("live rule simulator", () => {
     expect(outcome()).toBe("Rule mug matched, but it has nothing new to offer this cart.");
   });
 
+  it.each<[string, Json, string]>([
+    [
+      "rejected",
+      { type: "static_variants", variantIds: ["stoneware-mug"] },
+      "No rule matched, and the fallback offer was skipped because none of its items were eligible for this cart. Already in the cart: stoneware-mug.",
+    ],
+    [
+      "without a matching upgrade",
+      { type: "variant_upgrade", upgrades: [{ fromVariantId: "bowl", toVariantId: "big-bowl" }] },
+      "No rule matched, and the fallback offer was skipped because none of its items were eligible for this cart.",
+    ],
+    [
+      "from store data",
+      { type: "collection_filter", collectionId: "sale" },
+      "No rule matched. The fallback offer needs your live store catalog to pick items.",
+    ],
+    ["of nothing", { type: "no_products" }, "No rule matched. The fallback shows no products."],
+  ])("never claims that a fallback %s applies", async (_name, fallbackAction, expected) => {
+    const conditions = [{ type: "country_code", operator: "in", countries: ["CA"] }];
+    await preview(ruleset([rule("ca", { conditions })], { fallbackAction }));
+    expect(outcome()).toBe(expected);
+  });
+
+  it("explains a skipped fallback after a rule that had nothing new", async () => {
+    const inCart = { type: "static_variants", variantIds: ["stoneware-mug"] };
+    await preview(ruleset([rule("mug", { action: inCart })], { fallbackAction: inCart }));
+    expect(outcome()).toBe(
+      "Rule mug matched, but it has nothing new to offer this cart.The fallback offer was skipped because none of its items were eligible for this cart. Already in the cart: stoneware-mug.",
+    );
+  });
+
+  it.each([
+    ["JPY", "2500", "2499", "\u00a55,000"],
+    ["KWD", "2.500", "2.499", "KWD\u00a05.000"],
+  ])("prices the cart in %s", async (currency, price, less, subtotal) => {
+    await preview(ruleset([rule("one", { conditions: [subtotalOf(5000)] })]), currency);
+    expect(field(`Unit price (${currency})`, { scope: SIMULATOR })!.value).toBe(price);
+    expect(field("Cart currency", { scope: SIMULATOR })).toBeUndefined();
+    expect(shown(SIMULATOR)).toContain(`Subtotal ${subtotal}`.replace(/\s+/g, " "));
+    expect(outcome()).toBe("one via one");
+    await simulate("Unit price", less);
+    expect(outcome()).toBe("No rule matched this simulated cart.");
+  });
+
+  it("counts minor units until someone picks a currency", async () => {
+    const yen = rule("yen", { priority: 1, conditions: [subtotalOf(5000), pinTo("JPY")] });
+    await preview(
+      ruleset([yen, rule("any", { priority: 2, conditions: [subtotalOf(5000)] })]),
+      null,
+    );
+    expect(shown(SIMULATOR)).toContain("Subtotal 5,000 minor units");
+    expect(shown(SIMULATOR)).toContain("The simulated cart has no currency");
+    expect(shown(SIMULATOR)).toContain("When subtotal is at least 5,000 minor units, recommend");
+    expect(outcome()).toBe("any via any");
+    await simulate("Cart currency", "KWD");
+    expect(field("Unit price (KWD)", { scope: SIMULATOR })!.value).toBe("2.500");
+    expect(shown(SIMULATOR)).toContain("Subtotal KWD 5.000 (5,000 minor units)");
+    await simulate("Cart currency", "JPY");
+    expect(outcome()).toBe("yen via yenany via any");
+  });
+
+  it("can switch to the currency a rule is limited to", async () => {
+    await preview(ruleset([rule("yen", { conditions: [pinTo("JPY")] })]), "USD");
+    expect(outcome()).toBe("No rule matched this simulated cart.");
+    await simulate("Cart currency", "JPY");
+    expect(outcome()).toBe("yen via yen");
+  });
+
+  it.each([
+    ["50000000000000", "Enter a smaller unit price or quantity."],
+    ["1.005", "Enter a unit price as an amount of 0 or more with up to 2 decimals."],
+  ])("refuses a unit price of %s", async (price, message) => {
+    await preview(pairings);
+    await simulate("Unit price", price);
+    expect(shown(SIMULATOR)).toContain(message);
+    expect(outcome()).toBe("Check the simulated cart above.");
+  });
+
   it("still tests a disabled ruleset and says shoppers will not see it", async () => {
     await preview({ ...pairings, enabled: false });
     expect(shown(SIMULATOR)).toContain(
@@ -726,6 +1018,124 @@ describe("live rule simulator", () => {
 });
 
 describe("rulesets workspace", () => {
+  it.each([
+    ["JPY", "5000", "7000", 7000],
+    ["KWD", "5.000", "12.500", 12500],
+  ])("edits subtotals in %s", async (code, initial, typed, minCents) => {
+    await mount(page({ profile: storeIn(code), initialEditKey: "pairings" }));
+    const label = `Minimum subtotal (${code})`;
+    expect(field(label)!.value).toBe(initial);
+    await enter(label, typed);
+    await click("Save draft");
+    expect(field(label)!.value).toBe(typed);
+    const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "rulesets");
+    expect((rulesOf(edit!.entry)[0]!["conditions"] as Json[])[0]).toEqual(subtotalOf(minCents));
+  });
+
+  it.each([
+    ["no currency", unpriced],
+    ["several currencies", storeIn("USD", "EUR")],
+  ])("edits subtotals in minor units for a store with %s", async (_name, store) => {
+    await mount(page({ profile: store, initialEditKey: "pairings" }));
+    expect(shown("main")).toContain(
+      "Enter whole minor units (for example, 5000 for $50.00 or \u00a55,000).",
+    );
+    const label = "Minimum subtotal (minor units)";
+    expect(field(label)!.value).toBe("5000");
+    await enter(label, "50.00");
+    expect(shown('[role="alert"]')).toContain("a whole number of minor units");
+    await enter(label, "7000");
+    await click("Save draft");
+    const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "rulesets");
+    expect((rulesOf(edit!.entry)[0]!["conditions"] as Json[])[0]).toEqual(subtotalOf(7000));
+  });
+
+  it("runs live checks only in a currency someone chose or the store spells out", async () => {
+    const bodies = traceBodies();
+    await mount(page({ profile: unpriced }));
+    expect(shown("#ruleset-pairings")).toContain("subtotal is at least 5,000 minor units");
+    expect(shown("main")).toContain("Choose a cart currency to run a live check.");
+    expect(button("Run live check").disabled).toBe(true);
+    await enter("Cart currency", "JPY");
+    await click("Run live check");
+    expect(bodies[0]).toMatchObject({ context: { cart: { currencyCode: "JPY" } } });
+  });
+
+  it("keeps variants that only a draft has out of live checks", async () => {
+    const [first, ...rest] = rulesOf(pairings);
+    const action = { type: "static_variants", variantIds: ["draft-only-variant"] };
+    const drafted = { ...pairings, rules: [{ ...first, action }, ...rest] };
+    const draft = stageDomainEdit(
+      null,
+      "rulesets",
+      base,
+      createDomainEdit("rulesets", drafted, pairings),
+    );
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
+    const bodies = traceBodies();
+
+    await mount(page({ initialEditKey: "pairings" }));
+    expect(choices(SIMULATOR)).toContain("draft-only-variant");
+    await mount(page());
+    expect(shown("#ruleset-pairings")).toContain("draft-only-variant");
+    expect(choices()).toContain("linen-towel");
+    expect(choices()).not.toContain("draft-only-variant");
+    for (const choice of choices().filter((value) => value !== "custom")) {
+      await enter("Cart item", choice);
+      await click("Run live check");
+    }
+    expect(bodies).toHaveLength(choices().length - 1);
+    expect(JSON.stringify(bodies)).not.toContain("draft-only-variant");
+
+    await enter("Cart item", "custom");
+    await enter("Custom variant ID", "typed-variant");
+    await click("Run live check");
+    expect(bodies.at(-1)).toMatchObject({
+      context: { cart: { lines: [{ variantId: "typed-variant" }] } },
+    });
+  });
+
+  it.each([
+    ["50000000000000", "Enter a smaller unit price or quantity."],
+    ["1.005", "Enter a unit price as an amount of 0 or more with up to 2 decimals."],
+  ])("suppresses every check at a unit price of %s", async (price, message) => {
+    await mount(page());
+    expect(button("Run live check").disabled).toBe(false);
+    await enter("Unit price (USD)", price);
+    expect(shown("main")).toContain(message);
+    expect(shown("#ruleset-pairings")).toContain("Check the simulated cart above.");
+    expect(button("Run live check").disabled).toBe(true);
+  });
+
+  it("shows conflicting amounts in the currency of the store", async () => {
+    for (const [store, words] of [
+      [storeIn("JPY"), "\u00a55,000"],
+      [unpriced, "5,000 minor units"],
+    ] as const) {
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      sessionStorage.clear();
+      const [first] = rulesOf(pairings);
+      const rulesets = [{ ...pairings, rules: [{ ...first, priority: 8 }] }, ...others];
+      fakeApi({ version: 8, digest: D2, profile: { ...(store as Json), rulesets } });
+      await mount(page({ profile: store, initialEditKey: "pairings" }));
+      await enter("Priority", "9");
+      await click("Save draft");
+      await click("Review and publish");
+      const values = [...container.querySelectorAll('[aria-label="Rules of pairings"] dd')];
+      expect(values).toHaveLength(2);
+      for (const { textContent } of values)
+        expect(textContent).toContain(`subtotal is at least ${words}`);
+    }
+  });
+
+  it("says how rules run together", async () => {
+    await mount(page());
+    expect(shown("main")).toContain(
+      "Rules run in priority order until a rule stops them or the recommendation limit is reached.",
+    );
+  });
+
   it("edits, simulates, stages and publishes", async () => {
     const applied = fakeApi(base);
     await mount(page({ initialEditKey: "pairings" }));
@@ -734,7 +1144,7 @@ describe("rulesets workspace", () => {
     expect(outcome()).toBe("linen-towel via linen");
     await enter("Minimum subtotal", "100");
     expect(outcome()).toBe("coaster-set via coasters");
-    await enter("Minimum subtotal", "50");
+    await enter("Minimum subtotal", "50.00");
     expect(button("Save draft").disabled).toBe(true);
     await enter("Minimum subtotal", "100");
     await click("Save draft");
@@ -781,7 +1191,7 @@ describe("rulesets workspace", () => {
     expect(router.replace).toHaveBeenCalledWith("/rulesets?edit=spring");
     const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "rulesets");
     expect(edit).toMatchObject({ mode: "create", key: "spring" });
-    expect(rulesetDefaults.rules).toHaveLength(1);
+    expect(newRuleset("USD").rules).toHaveLength(1);
   });
 
   it("shows saved advanced settings without letting them be edited", async () => {

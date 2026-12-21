@@ -4,13 +4,13 @@ import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { Badge } from "@archwayai/ui/ui";
 import type { Rule, Ruleset } from "@archwayai/convert-rules-engine/types";
 import type { Block, Placement } from "../blocks/describe";
+import { amountText, pinnedCurrency, type RulesetCurrency } from "../config/ruleset-currency";
 import { WorkspaceLink, subscribeLocation } from "../workspace";
+import { readAmounts, useCartMoney } from "./cart-money";
 import { describeCondition } from "./describe";
 import { OfferTracer } from "./offer-tracer";
 import { mugItem, mugPriceCents, previewCart, type CatalogPreviewItem } from "./preview";
 import { formatVariantId, shortenIds } from "../../ids";
-
-const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 export const CUSTOM = "custom";
 export const VARIANT_ID_RE = /^\S{1,256}$/;
@@ -29,17 +29,6 @@ function selectItem(
   return catalogItems.find((candidate) => candidate.variantId === choice);
 }
 
-function invalidMessage(flags: {
-  quantityValid: boolean;
-  priceValid: boolean;
-  productValid: boolean;
-}): string {
-  if (!flags.quantityValid) return "Enter a whole quantity from 1 to 99.";
-  if (!flags.priceValid) return "Enter a unit price of $0.00 or more.";
-  if (!flags.productValid) return "Enter a product ID without spaces.";
-  return "Enter a variant ID without spaces.";
-}
-
 export const VariantIds = ({ ids }: { ids: readonly string[] }) => (
   <code title={ids.join(", ")}>{ids.map(formatVariantId).join(", ")}</code>
 );
@@ -52,8 +41,19 @@ const actionLabels: Record<Exclude<Rule["action"]["type"], "static_variants">, s
   no_products: "no products",
 };
 
-export function RuleSentence({ rule: { action, conditions, match } }: { rule: Rule }) {
-  const when = conditions.map(describeCondition).join(match === "all" ? " and " : " or ");
+export function RuleSentence({
+  rule,
+  currency: storeCurrency,
+}: {
+  rule: Rule;
+  /** What amounts are in, unless the rule is limited to its own currency. */
+  currency: RulesetCurrency;
+}) {
+  const { action, conditions, match } = rule;
+  const currency = pinnedCurrency(rule) ?? storeCurrency;
+  const when = conditions
+    .map((condition) => describeCondition(condition, currency))
+    .join(match === "all" ? " and " : " or ");
   return (
     <p>
       {when ? (
@@ -78,7 +78,7 @@ function offerMessage(
   offer: { variantId: string; sourceRuleId: string } | undefined,
 ) {
   if (!enabled) return "Enable the ruleset to show offers.";
-  if (!valid) return "Check the cart item and quantity.";
+  if (!valid) return "Check the simulated cart above.";
   if (!offer)
     return "No match for this simulated cart. Try a different item, quantity, price, or country.";
   return (
@@ -122,6 +122,8 @@ export default function Sandbox({
   liveRulesets = rulesets,
   liveBlocks = blocks,
   hasDrafts = false,
+  currency = "USD",
+  liveCurrency = currency,
 }: {
   rulesets: readonly Ruleset[];
   catalogItems?: readonly CatalogPreviewItem[];
@@ -142,6 +144,10 @@ export default function Sandbox({
   liveRulesets?: readonly Ruleset[];
   liveBlocks?: readonly Block[];
   hasDrafts?: boolean;
+  /** What amounts in `rulesets` are in, unless a rule is limited to its own currency. */
+  currency?: RulesetCurrency;
+  /** The same for `liveRulesets`, which is also the currency a simulated cart starts in. */
+  liveCurrency?: RulesetCurrency;
 }) {
   // Client-side navigation uses pushState, which never updates the CSS :target element.
   const hash = useSyncExternalStore(
@@ -159,7 +165,10 @@ export default function Sandbox({
   );
   const [customId, setCustomId] = useState("");
   const [productOverride, setProductOverride] = useState("");
-  const [price, setPrice] = useState((mugPriceCents / 100).toFixed(2));
+  const money = useCartMoney(
+    liveCurrency,
+    rulesets.flatMap((ruleset) => ruleset.rules.map(pinnedCurrency)),
+  );
   const isMug = choice === mugItem.variantId;
   const custom = choice === CUSTOM;
   const trimmedProduct = productOverride.trim();
@@ -169,12 +178,17 @@ export default function Sandbox({
     selected && !isMug && trimmedProduct !== "" && productValid
       ? { ...selected, productId: trimmedProduct }
       : selected;
-  const unitPriceCents = isMug ? mugPriceCents : Math.round(Number(price) * 100);
-  const quantity = Number(input);
-  const priceValid =
-    isMug || (price.trim() !== "" && Number.isSafeInteger(unitPriceCents) && unitPriceCents >= 0);
-  const quantityValid = Number.isInteger(quantity) && quantity >= 1 && quantity <= 99;
-  const valid = quantityValid && priceValid && productValid && item !== undefined;
+  const price = isMug ? amountText(mugPriceCents, money.currency) : money.price;
+  const amounts = readAmounts(price, input, money.currency);
+  const cart =
+    typeof amounts === "string"
+      ? amounts
+      : !productValid
+        ? "Enter a product ID without spaces."
+        : item
+          ? { ...amounts, item }
+          : "Enter a variant ID without spaces.";
+  const valid = typeof cart !== "string";
   return (
     <>
       <section className="panel">
@@ -187,7 +201,7 @@ export default function Sandbox({
             Cart item
             <select value={choice} onChange={(event) => setChoice(event.target.value)}>
               <option value={mugItem.variantId}>
-                {mugItem.label} ({usd.format(mugPriceCents / 100)})
+                {mugItem.label} ({money.show(mugPriceCents)})
               </option>
               {catalogItems.map((candidate) => (
                 <option
@@ -224,18 +238,19 @@ export default function Sandbox({
                 />
               </label>
               <label>
-                Unit price (USD)
+                {money.priceLabel}
                 <input
                   type="number"
                   min="0"
-                  step="0.01"
+                  step="any"
                   required
                   value={price}
-                  onChange={(event) => setPrice(event.target.value)}
+                  onChange={(event) => money.setPrice(event.target.value)}
                 />
               </label>
             </>
           )}
+          {money.selector}
           <label>
             Quantity
             <input
@@ -255,11 +270,10 @@ export default function Sandbox({
             </select>
           </label>
         </div>
-        <p>
-          {valid
-            ? "Subtotal " + usd.format((quantity * unitPriceCents) / 100)
-            : invalidMessage({ quantityValid, priceValid, productValid })}
-        </p>
+        <p>{valid ? `Subtotal ${money.show(cart.subtotalCents)}` : cart}</p>
+        {!isPreview && money.currency === null && (
+          <p className="muted">Choose a cart currency to run a live check.</p>
+        )}
       </section>
       {!isPreview && liveRulesets.length > 0 && hasDrafts && (
         <p className="muted">Live checks test the published store settings.</p>
@@ -270,19 +284,20 @@ export default function Sandbox({
           blocks={liveBlocks}
           tenantId={tenantId}
           configDigest={configDigest}
+          currency={liveCurrency}
           cart={
-            valid && item
+            valid && money.currency !== null
               ? {
                   countryCode: country,
                   cart: {
-                    currencyCode: "USD",
-                    subtotalCents: quantity * unitPriceCents,
+                    currencyCode: money.currency,
+                    subtotalCents: cart.subtotalCents,
                     lines: [
                       {
-                        productId: item.productId,
-                        variantId: item.variantId,
-                        quantity,
-                        unitPriceCents,
+                        productId: cart.item.productId,
+                        variantId: cart.item.variantId,
+                        quantity: cart.quantity,
+                        unitPriceCents: cart.unitPriceCents,
                       },
                     ],
                   },
@@ -294,10 +309,16 @@ export default function Sandbox({
       <div className="columns">
         {rulesets.length === 0 && <p className="muted">No rulesets for this workspace.</p>}
         {rulesets.map((ruleset) => {
-          const offer =
-            valid && item
-              ? previewCart(ruleset, quantity, country, item, unitPriceCents).candidates[0]
-              : undefined;
+          const offer = valid
+            ? previewCart(
+                ruleset,
+                cart.quantity,
+                country,
+                cart.item,
+                cart.unitPriceCents,
+                money.currency,
+              ).candidates[0]
+            : undefined;
           return (
             <section
               key={ruleset.id}
@@ -320,7 +341,7 @@ export default function Sandbox({
                 .map((rule) => (
                   <div key={rule.id}>
                     <p className="muted">Priority {rule.priority ?? 0}</p>
-                    <RuleSentence rule={rule} />
+                    <RuleSentence rule={rule} currency={currency} />
                   </div>
                 ))}
               <h3>Offer preview</h3>

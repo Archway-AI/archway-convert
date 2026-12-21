@@ -1,6 +1,9 @@
 "use client";
-import { parseDecimalMoneyToMinorUnits } from "@archwayai/convert-config/currency";
-import { traceRuleset, type RulesetTraceResult } from "@archwayai/convert-rules-engine/trace";
+import {
+  traceRuleset,
+  type ActionTrace,
+  type RulesetTraceResult,
+} from "@archwayai/convert-rules-engine/trace";
 import type {
   Condition,
   EvaluationContext,
@@ -10,12 +13,13 @@ import type {
 } from "@archwayai/convert-rules-engine/types";
 import { Badge } from "@archwayai/ui/ui";
 import { useState } from "react";
-import { formatMinorUnitsMoney } from "../../money";
 import { Choice, Text, Toggle } from "../config/form-fields";
 import { splitList, type Json } from "../config/promo-builder";
-import { describeAction, readRuleset } from "./describe";
+import { pinnedCurrency, type RulesetCurrency } from "../config/ruleset-currency";
+import { inRange, readAmounts, useCartMoney } from "./cart-money";
+import { readRuleset } from "./describe";
 import { statusBadges, statusNotes } from "./offer-tracer";
-import { collectCatalogItems, mugItem, mugPriceCents, type CatalogPreviewItem } from "./preview";
+import { cartCurrencyCode, collectCatalogItems, mugItem, type CatalogPreviewItem } from "./preview";
 import { CUSTOM, RuleSentence, VARIANT_ID_RE, VariantIds } from "./sandbox";
 
 const OTHER = "other";
@@ -32,7 +36,6 @@ const blankCart = {
   choice: mugItem.variantId,
   customId: "",
   productId: "",
-  price: (mugPriceCents / 100).toFixed(2),
   quantity: "2",
   country: "US" as (typeof countries)[number][0],
   otherCountry: "",
@@ -45,17 +48,13 @@ const blankCart = {
 };
 type CartForm = typeof blankCart;
 
-/** A whole number in range, or undefined. */
-function inRange(value: string, min: number, max: number) {
-  const number = Number(value);
-  return /^\d+$/.test(value.trim()) && number >= min && number <= max ? number : undefined;
-}
-
 /** The cart the form describes, or what to fix first. */
 function readCart(
   form: CartForm,
   items: readonly CatalogPreviewItem[],
   nowIso: string,
+  price: string,
+  currency: RulesetCurrency,
 ): EvaluationContext | string {
   const { choice, customId } = form;
   const item =
@@ -65,12 +64,9 @@ function readCart(
   if (!item || !VARIANT_ID_RE.test(item.variantId)) return "Enter a variant ID without spaces.";
   const productId = form.productId.trim() || item.productId;
   if (!VARIANT_ID_RE.test(productId)) return "Enter a product ID without spaces.";
-  const unitPriceCents = parseDecimalMoneyToMinorUnits(form.price.trim(), "USD");
-  if (unitPriceCents === undefined) return "Enter a unit price of $0.00 or more.";
-  const quantity = inRange(form.quantity, 1, 99);
-  if (quantity === undefined) return "Enter a whole quantity from 1 to 99.";
-  const subtotalCents = quantity * unitPriceCents;
-  if (!Number.isSafeInteger(subtotalCents)) return "Enter a smaller unit price.";
+  const amounts = readAmounts(price, form.quantity, currency);
+  if (typeof amounts === "string") return amounts;
+  const { quantity, unitPriceCents, subtotalCents } = amounts;
   const countryCode =
     form.country === OTHER ? form.otherCountry.trim().toUpperCase() : form.country;
   if (!/^[A-Z]{2}$/.test(countryCode)) return "Enter a 2-letter country code.";
@@ -87,7 +83,7 @@ function readCart(
       orderCount,
     },
     cart: {
-      currencyCode: "USD",
+      currencyCode: cartCurrencyCode(currency),
       subtotalCents,
       lines: [
         {
@@ -123,12 +119,15 @@ const untested: Partial<Record<Condition["type"], string>> = {
   product_metafield: "product metafields",
   utm_param: "campaign links",
 };
-const untestedInputs = (conditions: readonly Condition[]): readonly string[] =>
-  conditions.flatMap((condition) =>
-    condition.type === "group"
-      ? untestedInputs(condition.conditions)
-      : (untested[condition.type] ?? []),
-  );
+const untestedInputs = (
+  conditions: readonly Condition[],
+  currency: RulesetCurrency,
+): readonly string[] =>
+  conditions.flatMap((condition) => {
+    if (condition.type === "group") return untestedInputs(condition.conditions, currency);
+    if (condition.type === "currency_code") return currency === null ? "currency" : [];
+    return untested[condition.type] ?? [];
+  });
 
 /** Actions that pick products from store data the simulator does not have. */
 const storeData: Partial<Record<RuleAction["type"], string>> = {
@@ -154,6 +153,36 @@ function Offers({ trace }: { trace: RulesetTraceResult }) {
   );
 }
 
+/** What came of a fallback offer that added nothing, after `lead` says why it was tried. */
+function FallbackNote({
+  lead,
+  fallback: { actionType, dropped },
+}: {
+  lead: "No rule matched" | "If the rules find nothing" | null;
+  fallback: ActionTrace;
+}) {
+  const unmatched = lead === "No rule matched";
+  const start = lead === null ? "The" : unmatched ? `${lead}. The` : `${lead}, the`;
+  if (actionType === "no_products") return `${start} fallback shows no products.`;
+  if (storeData[actionType])
+    return `${start} fallback offer needs your live store catalog to pick items.`;
+  const inCart = dropped.flatMap(({ reason, variantId }) =>
+    reason === "already_in_cart" && variantId !== undefined ? variantId : [],
+  );
+  return (
+    <>
+      {unmatched ? `${lead}, and the` : start} fallback offer was skipped because none of its items
+      were eligible for this cart.
+      {inCart.length > 0 && (
+        <>
+          {" "}
+          Already in the cart: <VariantIds ids={inCart} />.
+        </>
+      )}
+    </>
+  );
+}
+
 /** What shoppers with this cart would get, including offers that only the live store can fill in. */
 function Outcome({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceResult }) {
   const matched = trace.matchedRuleIds.map((id) => ruleset.rules.find((rule) => rule.id === id)!);
@@ -165,8 +194,8 @@ function Outcome({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceResu
       </>
     );
   const fromStore = matched.filter(({ action }) => storeData[action.type]);
-  const { fallbackAction } = ruleset;
-  const fallbackText = fallbackAction && describeAction(fallbackAction);
+  const { fallback, usedFallback } = trace;
+  const unused = usedFallback ? undefined : fallback;
   return (
     <>
       {fromStore.map(({ id, action }) => (
@@ -176,7 +205,13 @@ function Outcome({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceResu
         </span>
       ))}
       {!matched.length && (
-        <span className="simulator-offer">No rule matched this simulated cart.</span>
+        <span className="simulator-offer">
+          {unused ? (
+            <FallbackNote lead="No rule matched" fallback={unused} />
+          ) : (
+            "No rule matched this simulated cart."
+          )}
+        </span>
       )}
       {matched.length > 0 &&
         !fromStore.length &&
@@ -192,14 +227,27 @@ function Outcome({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceResu
       ) : (
         <Offers trace={trace} />
       )}
-      {!trace.candidates.length && fallbackAction && fallbackAction.type !== "no_products" && (
-        <span className="simulator-offer">The fallback offer applies: {fallbackText}.</span>
+      {matched.length > 0 && unused && (
+        <span className="simulator-offer">
+          <FallbackNote
+            lead={fromStore.length > 0 ? "If the rules find nothing" : null}
+            fallback={unused}
+          />
+        </span>
       )}
     </>
   );
 }
 
-function RuleTraces({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceResult }) {
+function RuleTraces({
+  ruleset,
+  trace,
+  currency,
+}: {
+  ruleset: Ruleset;
+  trace: RulesetTraceResult;
+  currency: RulesetCurrency;
+}) {
   const rules = new Map<string, Rule>(ruleset.rules.map((rule) => [rule.id, rule]));
   if (!trace.rules.length) return <p className="muted">This ruleset has no rules yet.</p>;
   return (
@@ -216,7 +264,7 @@ function RuleTraces({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceR
               </h4>
               <Badge tone={tone}>{text}</Badge>
             </div>
-            <RuleSentence rule={rule} />
+            <RuleSentence rule={rule} currency={currency} />
             {statusNotes[status] && <p className="muted">{statusNotes[status]}</p>}
           </li>
         );
@@ -229,10 +277,13 @@ function RuleTraces({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceR
 export function RulesetPreview({
   entry,
   profile,
+  currency: storeCurrency,
   unfinishedRules = 0,
 }: {
   entry: Json;
   profile: Json;
+  /** What amounts are in, unless a rule is limited to its own currency. */
+  currency: RulesetCurrency;
   /** Rules that cannot be tested until their settings are complete. */
   unfinishedRules?: number;
 }) {
@@ -249,11 +300,17 @@ export function RulesetPreview({
     profile["landingPages"],
   ]).filter(({ variantId }) => variantId !== CUSTOM);
   const ruleset = readRuleset(entry);
-  const cart = readCart(form, items, nowIso);
+  const { currency, selector, price, priceLabel, setPrice, show } = useCartMoney(
+    storeCurrency,
+    ruleset?.rules.map(pinnedCurrency) ?? [],
+  );
+  const cart = readCart(form, items, nowIso, price, currency);
   // A disabled ruleset still runs here, so its rules can be checked before shoppers see them.
   const trace =
     ruleset && typeof cart !== "string" ? traceRuleset({ ...ruleset, enabled: true }, cart) : null;
-  const missing = [...new Set(ruleset?.rules.flatMap((rule) => untestedInputs(rule.conditions)))];
+  const missing = [
+    ...new Set(ruleset?.rules.flatMap((rule) => untestedInputs(rule.conditions, currency))),
+  ];
   return (
     <div className="promo-preview">
       <section className="panel" aria-labelledby="simulator-title">
@@ -275,7 +332,8 @@ export function RulesetPreview({
           {form.choice === CUSTOM && (
             <Text label="Custom variant ID" value={form.customId} onChange={set("customId")} />
           )}
-          <Text label="Unit price (USD)" type="number" value={form.price} onChange={set("price")} />
+          {selector}
+          <Text label={priceLabel} type="number" value={price} onChange={setPrice} />
           <Text label="Quantity" type="number" value={form.quantity} onChange={set("quantity")} />
           <Choice
             label="Country"
@@ -338,11 +396,7 @@ export function RulesetPreview({
             />
           </div>
         </details>
-        <p>
-          {typeof cart === "string"
-            ? cart
-            : `Subtotal ${formatMinorUnitsMoney(cart.cart.subtotalCents, "USD")}`}
-        </p>
+        <p>{typeof cart === "string" ? cart : `Subtotal ${show(cart.cart.subtotalCents)}`}</p>
         {ruleset?.enabled === false && (
           <p className="preview-suppressed">
             <Badge>Disabled</Badge> Shoppers will not receive offers from this ruleset until you
@@ -373,7 +427,7 @@ export function RulesetPreview({
                 The simulated cart has no {missing.join(", ")}, so conditions about them see none.
               </p>
             )}
-            <RuleTraces ruleset={ruleset} trace={trace} />
+            <RuleTraces ruleset={ruleset} trace={trace} currency={storeCurrency} />
           </>
         )}
       </section>

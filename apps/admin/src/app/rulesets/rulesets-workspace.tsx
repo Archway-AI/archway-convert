@@ -6,6 +6,7 @@ import { PageHeader } from "../../page-header";
 import { placementsByRuleset, readBlock } from "../blocks/describe";
 import { str, type Json } from "../config/promo-builder";
 import { duplicateRuleset } from "../config/ruleset-builder";
+import { resolveRulesetCurrency } from "../config/ruleset-currency";
 import {
   allStagedEdits,
   applyStagedDraft,
@@ -81,6 +82,13 @@ export function RulesetsWorkspace({
       readLandingPage(entry, stagedDomainEdit(draft, "landingPages", str(entry["key"]))?.entry) ??
       [],
   );
+  // The live API only knows published settings, so its check never sees a draft.
+  const published = {
+    rulesets: rulesetsOf(baseline.profile).flatMap((entry) => readRuleset(entry) ?? []),
+    blocks: blocksOf(baseline.profile).flatMap((entry) => readBlock(entry) ?? []),
+    landingPages: landingPagesOf(baseline.profile).flatMap((entry) => readLandingPage(entry) ?? []),
+  };
+  const currency = resolveRulesetCurrency(candidate, undefined, !live);
   // Takes a staged entry as it was drafted, never merged with newer live rules.
   const duplicate = (entry: Json) => {
     const copy = duplicateRuleset(
@@ -103,7 +111,9 @@ export function RulesetsWorkspace({
         </WorkspaceLink>
       </PageHeader>
       <OffersTabs active="rulesets" />
-      <p className="muted">Rules run in priority order. The first eligible offer wins.</p>
+      <p className="muted">
+        Rules run in priority order until a rule stops them or the recommendation limit is reached.
+      </p>
       <Sandbox
         key={live ? loaded.tenantId : "preview"}
         rulesets={rulesets}
@@ -111,10 +121,15 @@ export function RulesetsWorkspace({
         tenantId={live ? loaded.tenantId : undefined}
         configDigest={live ? baseline.digest : undefined}
         isPreview={!live}
-        catalogItems={collectCatalogItems([rulesets, blocks, landingPages])}
-        // The live API only knows published settings, so its check never sees a draft.
-        liveRulesets={rulesetsOf(baseline.profile).flatMap((entry) => readRuleset(entry) ?? [])}
-        liveBlocks={blocksOf(baseline.profile).flatMap((entry) => readBlock(entry) ?? [])}
+        currency={currency}
+        liveCurrency={live ? resolveRulesetCurrency(baseline.profile) : currency}
+        catalogItems={collectCatalogItems(
+          live
+            ? [published.rulesets, published.blocks, published.landingPages]
+            : [rulesets, blocks, landingPages],
+        )}
+        liveRulesets={published.rulesets}
+        liveBlocks={published.blocks}
         hasDrafts={allStagedEdits(draft).length > 0}
         stagedIds={new Set(stagedDomainEdits(draft, "rulesets").map(({ key }) => key))}
         renderActions={({ id }) => {

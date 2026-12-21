@@ -715,8 +715,8 @@ async function auditRulesetEditor(page, width, prefix) {
     devices: false,
     async change(editor) {
       await simulated(editor, "linen-towel via linen");
-      const minimum = editor.getByLabel("Minimum subtotal (optional)").first();
-      assert.equal(await minimum.inputValue(), "50");
+      const minimum = editor.getByLabel("Minimum subtotal (USD)").first();
+      assert.equal(await minimum.inputValue(), "50.00");
       await minimum.fill("100");
       await simulated(editor, "coaster-set via coasters");
       const country = editor.getByRole("combobox", { name: "Country", exact: true });

@@ -9,6 +9,7 @@ import {
   addRule,
   buildRulesetEntry,
   buildRulesetPreview,
+  changeRule,
   collectionSorts,
   conditionTypes,
   copurchaseSources,
@@ -18,8 +19,8 @@ import {
   MAX_RULES,
   moveRule,
   newCondition,
+  newRuleset,
   rulesetAdvancedSettings,
-  rulesetDefaults,
   rulesetFormFromEntry,
   sortRules,
   withConditionType,
@@ -28,12 +29,14 @@ import {
   type RuleRow,
   type RulesetForm,
 } from "../config/ruleset-builder";
-import { rulesetsOf } from "../draft-store";
+import { resolveRulesetCurrency, type RulesetCurrency } from "../config/ruleset-currency";
+import { applyStagedDraft, rulesetsOf } from "../draft-store";
 import { EntryEditor, type EntryKind, type FieldsProps, type Workspace } from "../entry-editor";
 import { describeCondition, rulesetEditHref } from "./describe";
 import { RulesetPreview } from "./ruleset-preview";
 
-const rulesetKind: EntryKind<RulesetForm> = {
+/** Amounts are edited in `currency`, unless a rule is limited to its own. */
+const rulesetKind = (currency: RulesetCurrency): EntryKind<RulesetForm> => ({
   domain: "rulesets",
   noun: "ruleset",
   idLabel: "ID",
@@ -43,16 +46,14 @@ const rulesetKind: EntryKind<RulesetForm> = {
   entriesOf: rulesetsOf,
   build: buildRulesetEntry,
   buildPreview: buildRulesetPreview,
-  fromEntry: rulesetFormFromEntry,
+  fromEntry: (entry) => rulesetFormFromEntry(entry, currency),
   advanced: rulesetAdvancedSettings,
-  blank: (entries) => ({
-    ...rulesetDefaults,
-    key: uniqueKey(
-      rulesetDefaults.key,
-      entries.map((entry) => str(entry["id"])),
-    ),
-  }),
-};
+  blank: (entries) => {
+    const form = newRuleset(currency);
+    const ids = entries.map((entry) => str(entry["id"]));
+    return { ...form, key: uniqueKey(form.key, ids) };
+  },
+});
 
 type Change<T> = (values: Partial<T>) => void;
 
@@ -105,7 +106,15 @@ function Bounds({
   );
 }
 
-function ConditionSettings({ row, change }: { row: ConditionRow; change: Change<ConditionRow> }) {
+function ConditionSettings({
+  row,
+  currency,
+  change,
+}: {
+  row: ConditionRow;
+  currency: RulesetCurrency;
+  change: Change<ConditionRow>;
+}) {
   const { type } = row;
   if (isListCondition(type)) {
     const customer = type === "customer_tag";
@@ -131,17 +140,22 @@ function ConditionSettings({ row, change }: { row: ConditionRow; change: Change<
       return (
         <>
           <Text
-            label="Minimum subtotal (optional)"
+            label={`Minimum subtotal (${currency ?? "minor units"})`}
             type="number"
             value={row.minAmount}
             onChange={(minAmount) => change({ minAmount })}
           />
           <Text
-            label="Maximum subtotal (optional)"
+            label={`Maximum subtotal (${currency ?? "minor units"})`}
             type="number"
             value={row.maxAmount}
             onChange={(maxAmount) => change({ maxAmount })}
           />
+          {currency === null && (
+            <p className="muted">
+              Enter whole minor units (for example, 5000 for $50.00 or ¥5,000).
+            </p>
+          )}
         </>
       );
     case "country_code":
@@ -191,7 +205,7 @@ function ConditionSettings({ row, change }: { row: ConditionRow; change: Change<
         />
       );
     case "advanced": {
-      const text = row.raw ? describeCondition(row.raw as unknown as Condition) : "";
+      const text = row.raw ? describeCondition(row.raw as unknown as Condition, currency) : "";
       return (
         <>
           <p title={text}>{shortenIds(text)}</p>
@@ -207,9 +221,11 @@ function ConditionSettings({ row, change }: { row: ConditionRow; change: Change<
 function Conditions({
   rows,
   rule,
+  currency,
   onChange,
 }: {
   rows: readonly ConditionRow[];
+  currency: RulesetCurrency;
   /** The position of the rule, for naming its controls. */
   rule: number;
   onChange: (rows: readonly ConditionRow[]) => void;
@@ -238,6 +254,7 @@ function Conditions({
           )}
           <ConditionSettings
             row={row}
+            currency={currency}
             change={(values) => onChange(rows.with(index, { ...row, ...values }))}
           />
           <Button
@@ -467,6 +484,7 @@ function RuleCard({
       <Conditions
         rows={row.conditions}
         rule={position}
+        currency={row.currency}
         onChange={(conditions) => change({ conditions })}
       />
       <RuleAction
@@ -477,7 +495,12 @@ function RuleCard({
   );
 }
 
-function RulesetFields({ form, set, creating }: FieldsProps<RulesetForm>) {
+function RulesetFields({
+  form,
+  set,
+  creating,
+  currency,
+}: FieldsProps<RulesetForm> & { currency: RulesetCurrency }) {
   const { rules } = form;
   const setRules = set("rules");
   return (
@@ -495,17 +518,14 @@ function RulesetFields({ form, set, creating }: FieldsProps<RulesetForm>) {
       </div>
       <section className="rule-list" aria-label="Rules">
         <h2>Rules</h2>
-        <p className="muted">
-          Rules run from top to bottom, lowest priority number first. Subtotals are in your store
-          currency.
-        </p>
+        <p className="muted">Rules run from top to bottom, lowest priority number first.</p>
         {rules.map((row, index) => (
           <RuleCard
             key={row.rowId}
             row={row}
             position={index + 1}
             count={rules.length}
-            change={(values) => setRules(rules.with(index, { ...row, ...values }))}
+            change={(values) => setRules(rules.with(index, changeRule(row, values, currency)))}
             onSort={() => setRules(sortRules(rules))}
             onMove={(direction) => setRules(moveRule(rules, index, direction))}
             onRemove={() => setRules(rules.toSpliced(index, 1))}
@@ -514,7 +534,7 @@ function RulesetFields({ form, set, creating }: FieldsProps<RulesetForm>) {
         <Button
           variant="secondary"
           disabled={rules.length >= MAX_RULES}
-          onClick={() => setRules(addRule(rules))}
+          onClick={() => setRules(addRule(rules, currency))}
         >
           + Add rule
         </Button>
@@ -530,15 +550,22 @@ export function RulesetEditor(props: {
   sample: boolean;
   shopDomain?: string | undefined;
 }) {
+  const { baseline, draft } = props.workspace;
+  const currency = resolveRulesetCurrency(
+    applyStagedDraft(baseline.profile, draft),
+    undefined,
+    props.sample,
+  );
   return (
     <EntryEditor
       {...props}
-      kind={rulesetKind}
-      renderFields={(fields) => <RulesetFields {...fields} />}
+      kind={rulesetKind(currency)}
+      renderFields={(fields) => <RulesetFields {...fields} currency={currency} />}
       renderPreview={(entry, form, profile) => (
         <RulesetPreview
           entry={entry}
           profile={profile}
+          currency={currency}
           unfinishedRules={form.rules.length - list(entry["rules"]).length}
         />
       )}

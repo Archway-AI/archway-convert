@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Badge, Button } from "@archwayai/ui/ui";
-import type { Condition, Ruleset } from "@archwayai/convert-rules-engine/types";
+import type { Condition, Rule, Ruleset } from "@archwayai/convert-rules-engine/types";
 import { formatVariantId, shortenIds } from "../../ids";
 import type {
   OfferTrace,
@@ -15,6 +15,7 @@ import type {
 import { formatSlot } from "../../slots";
 import { blockRulesetKeys, blockTitle, type Block } from "../blocks/describe";
 import { forTenant } from "../config/model";
+import { pinnedCurrency, type RulesetCurrency } from "../config/ruleset-currency";
 import { describeCondition } from "./describe";
 
 const errorMessages: Readonly<Record<string, string>> = {
@@ -92,10 +93,12 @@ const sameKind = (condition: Condition | undefined, trace: TraceCondition) =>
 function ConditionList({
   traces,
   conditions,
+  currency,
   skipped = false,
 }: {
   traces: readonly TraceCondition[];
   conditions: readonly Condition[];
+  currency: RulesetCurrency;
   /** The group around these conditions was never checked, so none of them were. */
   skipped?: boolean;
 }) {
@@ -107,7 +110,9 @@ function ConditionList({
         const group = condition?.type === "group" ? condition : undefined;
         const text = group
           ? groupLabels[group.match]
-          : sentence(condition ? describeCondition(condition) : trace.type.replaceAll("_", " "));
+          : sentence(
+              condition ? describeCondition(condition, currency) : trace.type.replaceAll("_", " "),
+            );
         const unchecked = skipped || trace.shortCircuited === true;
         const verdict = trace.passed ? "Passed" : "Did not pass";
         return (
@@ -122,6 +127,7 @@ function ConditionList({
               <ConditionList
                 traces={trace.conditions}
                 conditions={group?.conditions ?? []}
+                currency={currency}
                 skipped={unchecked}
               />
             )}
@@ -154,11 +160,14 @@ function Skipped({ skipped }: { skipped: readonly TraceSkip[] }) {
 function RuleResult({
   rule,
   position,
-  conditions,
+  saved,
+  storeCurrency,
 }: {
   rule: TraceRule;
   position: number;
-  conditions: readonly Condition[];
+  /** The page's copy of this rule, when it is the one that was checked. */
+  saved: Rule | undefined;
+  storeCurrency: RulesetCurrency;
 }) {
   const [tone, text] = statusBadges[rule.status];
   const checked = rule.status === "matched" || rule.status === "not_matched";
@@ -174,7 +183,11 @@ function RuleResult({
       )}
       {rule.conditions.length > 1 && <p className="muted">{groupLabels[rule.match]}.</p>}
       {rule.conditions.length > 0 && (
-        <ConditionList traces={rule.conditions} conditions={conditions} />
+        <ConditionList
+          traces={rule.conditions}
+          conditions={saved?.conditions ?? []}
+          currency={(saved && pinnedCurrency(saved)) ?? storeCurrency}
+        />
       )}
       {rule.hidesOffers && <p className="muted">This rule turns off offers for this cart.</p>}
       <Skipped skipped={rule.skipped} />
@@ -198,9 +211,11 @@ function TraceResult({
   trace,
   ruleset,
   configDigest,
+  currency,
 }: {
   trace: OfferTrace;
   ruleset: Ruleset | undefined;
+  currency: RulesetCurrency;
   configDigest: string | undefined;
 }) {
   const { block, offers, bindingDrops, wouldServe } = trace;
@@ -210,9 +225,7 @@ function TraceResult({
   // The page's rule settings may be shown only when they are the ones that were checked.
   const comparable = trace.configDigest !== undefined && configDigest !== undefined;
   const sameConfig = comparable && trace.configDigest === configDigest;
-  const conditions = new Map(
-    sameConfig ? ruleset?.rules.map((rule) => [rule.id, rule.conditions]) : [],
-  );
+  const savedRules = new Map(sameConfig ? ruleset?.rules.map((rule) => [rule.id, rule]) : []);
   const positions = new Map(rules.map(({ ruleId }, index) => [ruleId, index + 1]));
   const notes = block ? blockNotes(block) : [];
   const variantIds = new Set(
@@ -280,7 +293,8 @@ function TraceResult({
             key={rule.ruleId}
             rule={rule}
             position={index + 1}
-            conditions={conditions.get(rule.ruleId) ?? []}
+            saved={savedRules.get(rule.ruleId)}
+            storeCurrency={currency}
           />
         ))}
       </ol>
@@ -364,6 +378,7 @@ export function OfferTracer({
   cart,
   tenantId,
   configDigest,
+  currency,
 }: {
   rulesets: readonly Ruleset[];
   blocks: readonly Block[];
@@ -373,6 +388,8 @@ export function OfferTracer({
   tenantId?: string | undefined;
   /** The published configuration `rulesets` came from. */
   configDigest?: string | undefined;
+  /** What the amounts in `rulesets` are in, unless a rule is limited to its own currency. */
+  currency: RulesetCurrency;
 }) {
   const [rulesetId, setRulesetId] = useState(rulesets[0]?.id ?? "");
   const [chosenBlock, setChosenBlock] = useState("");
@@ -465,6 +482,7 @@ export function OfferTracer({
             trace={current.trace}
             ruleset={rulesets.find(({ id }) => id === current.trace.rulesetId)}
             configDigest={configDigest}
+            currency={currency}
           />
         )}
       </div>

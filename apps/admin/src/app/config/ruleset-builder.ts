@@ -1,6 +1,12 @@
-import { parseDecimalMoneyToMinorUnits } from "@archwayai/convert-config/currency";
 import { RulesetSchema } from "@archwayai/convert-config/schema";
-import { major } from "./block-builder";
+import {
+  amountHint,
+  amountText,
+  parseAmount,
+  pinnedCurrency,
+  rebaseAmount,
+  type RulesetCurrency,
+} from "./ruleset-currency";
 import { applyText, text, whole, type TextRule } from "./text-rules";
 import {
   fail,
@@ -44,7 +50,7 @@ export interface ConditionRow {
   /** `advanced` conditions are kept exactly as saved. They can only be removed. */
   readonly type: GuidedCondition | "advanced";
   readonly operator: string;
-  /** Major units, such as "50.00". */
+  /** In the currency of the rule, such as "50.00", or minor units when it has none. */
   readonly minAmount: string;
   readonly maxAmount: string;
   /** Comma separated. */
@@ -92,15 +98,15 @@ const COUNTRY_OPERATORS: readonly string[] = ["in", "not_in"];
 const hasUnsafeValue = (values: unknown) =>
   list(values).some((value) => typeof value === "string" && /,|[\r\n]|^\s|\s$/.test(value));
 
-function conditionRow(raw: Json): ConditionRow {
+function conditionRow(raw: Json, currency: RulesetCurrency): ConditionRow {
   const { type } = raw;
   if (!isGuided(type) || (isListCondition(type) && hasUnsafeValue(raw[valueLists[type][0]])))
     return { ...newCondition, type: "advanced", raw };
   return {
     type,
     operator: str(raw["operator"], newCondition.operator),
-    minAmount: major(raw["minCents"], "USD"),
-    maxAmount: major(raw["maxCents"], "USD"),
+    minAmount: amountText(raw["minCents"], currency),
+    maxAmount: amountText(raw["maxCents"], currency),
     countries: list(raw["countries"]).join(", "),
     values: isListCondition(type) ? list(raw[valueLists[type][0]]).join(", ") : "",
     min: numeric(raw["min"]),
@@ -118,12 +124,10 @@ export function withConditionType(row: ConditionRow, type: GuidedCondition): Con
   return { ...row, type, operator: byCountry ? "any" : row.operator };
 }
 
-function cents(value: string): number | Failure {
-  return (
-    parseDecimalMoneyToMinorUnits(value.trim(), "USD") ??
-    fail("Enter subtotals as amounts of 0 or more with up to 2 decimals.")
-  );
-}
+const cents =
+  (currency: RulesetCurrency) =>
+  (value: string): number | Failure =>
+    parseAmount(value, currency) ?? fail(`Enter each subtotal as ${amountHint(currency)}.`);
 function count(value: string): number | Failure {
   const number = Number(value);
   return /^\d+$/.test(value.trim()) && Number.isSafeInteger(number)
@@ -131,9 +135,9 @@ function count(value: string): number | Failure {
     : fail("Enter minimums and maximums as whole numbers of 0 or more.");
 }
 
-const amountBounds: readonly TextRule<ConditionRow>[] = [
-  { field: "minAmount", optional: true, read: cents },
-  { field: "maxAmount", optional: true, read: cents },
+const amountBounds = (currency: RulesetCurrency): readonly TextRule<ConditionRow>[] => [
+  { field: "minAmount", optional: true, read: cents(currency) },
+  { field: "maxAmount", optional: true, read: cents(currency) },
 ];
 const countBounds: readonly TextRule<ConditionRow>[] = [
   { field: "min", optional: true, read: count },
@@ -163,11 +167,11 @@ const idList = (label: string) => (value: string) => {
 };
 
 /** One condition patched onto the saved one it came from, so unchanged settings never move. */
-function buildCondition(row: ConditionRow): Json | Failure {
+function buildCondition(row: ConditionRow, currency: RulesetCurrency): Json | Failure {
   const { type, raw } = row;
   if (type === "advanced") return raw ?? fail("Remove the condition that has no settings.");
   const before = raw?.["type"] === type ? raw : undefined;
-  const shown = before && conditionRow(before);
+  const shown = before && conditionRow(before, currency);
   const condition: Json = { ...before, type };
   if ((isListCondition(type) || type === "country_code") && row.operator !== shown?.operator)
     condition["operator"] = row.operator;
@@ -189,7 +193,7 @@ function buildCondition(row: ConditionRow): Json | Failure {
       const { minCents, maxCents } = condition;
       const bounds: Json = { minAmount: minCents, maxAmount: maxCents };
       const problem =
-        applyText(bounds, amountBounds, row, shown) ??
+        applyText(bounds, amountBounds(currency), row, shown) ??
         checkBounds(bounds["minAmount"], bounds["maxAmount"]);
       return (
         problem ?? compact({ type, minCents: bounds["minAmount"], maxCents: bounds["maxAmount"] })
@@ -376,6 +380,8 @@ export interface RuleRow {
   readonly priority: string;
   readonly match: "all" | "any";
   readonly stopOnMatch: boolean;
+  /** What the amounts in `conditions` are typed in. Fixed with the text, so neither moves alone. */
+  readonly currency: RulesetCurrency;
   readonly conditions: readonly ConditionRow[];
   readonly action: ActionForm;
 }
@@ -384,7 +390,7 @@ const MIN_PRIORITY = -1000;
 const MAX_PRIORITY = 10000;
 export const MAX_RULES = 256;
 
-const newRule: Omit<RuleRow, "rowId" | "priority"> = {
+const newRule: Omit<RuleRow, "rowId" | "priority" | "currency"> = {
   id: "",
   name: "",
   match: "all",
@@ -426,18 +432,46 @@ export function moveRule(
     .with(fromIndex, { ...other, priority: moved.priority });
 }
 
+/**
+ * The row with other settings. When they change which currency the rule is limited to, its amounts
+ * are written in the new one and keep their minor units.
+ */
+export function changeRule(
+  row: RuleRow,
+  values: Partial<RuleRow>,
+  storeCurrency: RulesetCurrency,
+): RuleRow {
+  const pinOf = ({ match, conditions }: RuleRow) =>
+    pinnedCurrency({ match, conditions: conditions.map(({ raw }) => raw) });
+  const next = { ...row, ...values };
+  const pin = pinOf(next);
+  if (pin === pinOf(row)) return next;
+  const currency = pin ?? storeCurrency;
+  const rebase = (amount: string) => rebaseAmount(amount, row.currency, currency);
+  return {
+    ...next,
+    currency,
+    conditions: next.conditions.map((condition) => ({
+      ...condition,
+      minAmount: rebase(condition.minAmount),
+      maxAmount: rebase(condition.maxAmount),
+    })),
+  };
+}
+
 /** Adds a blank rule that runs after every other one. */
-export function addRule(rows: readonly RuleRow[]): readonly RuleRow[] {
+export function addRule(rows: readonly RuleRow[], currency: RulesetCurrency): readonly RuleRow[] {
   const used = new Set(rows.map(({ rowId }) => rowId));
   let n = 1;
   while (used.has(`new-${n}`)) n++;
   const last = Math.max(0, ...rows.map(priorityOf).filter(Number.isFinite));
-  const added = [...rows, { ...newRule, rowId: `new-${n}`, priority: String(last + 1) }];
+  const added = [...rows, { ...newRule, rowId: `new-${n}`, priority: String(last + 1), currency }];
   return last < MAX_PRIORITY ? added : renumber(added);
 }
 
-function ruleRow(rule: Json): RuleRow {
+function ruleRow(rule: Json, storeCurrency: RulesetCurrency): RuleRow {
   const id = str(rule["id"]);
+  const currency = pinnedCurrency(rule) ?? storeCurrency;
   return {
     rowId: `saved-${id}`,
     savedId: id,
@@ -446,7 +480,8 @@ function ruleRow(rule: Json): RuleRow {
     priority: numeric(rule["priority"]),
     match: rule["match"] === "any" ? "any" : "all",
     stopOnMatch: rule["stopOnMatch"] === true,
-    conditions: objects(rule["conditions"]).map(conditionRow),
+    currency,
+    conditions: objects(rule["conditions"]).map((raw) => conditionRow(raw, currency)),
     action: actionForm(rule["action"] as Json),
   };
 }
@@ -463,12 +498,12 @@ const ruleRules: readonly TextRule<RuleRow>[] = [
 function buildRule(row: RuleRow, id: string, before: Json | undefined): Json | Failure {
   if (!KEY_RE.test(id))
     return fail("Use a rule ID of lowercase letters, numbers, hyphens or underscores.");
-  const shown = before && ruleRow(before);
+  const shown = before && ruleRow(before, row.currency);
   const rule: Json = { ...before, id, match: row.match };
   const problem = applyText(rule, ruleRules, row, shown);
   if (problem) return problem;
   if (row.stopOnMatch !== (shown?.stopOnMatch ?? false)) rule["stopOnMatch"] = row.stopOnMatch;
-  const conditions = row.conditions.map(buildCondition);
+  const conditions = row.conditions.map((condition) => buildCondition(condition, row.currency));
   const badCondition = conditions.findIndex(failed);
   if (badCondition !== -1)
     return fail(`Condition ${badCondition + 1}: ${(conditions[badCondition] as Failure).message}`);
@@ -483,11 +518,9 @@ function buildRules(
   base: Json | null,
 ): readonly (Json | Failure)[] {
   const saved = objects(existing?.["rules"]);
-  const taken = [
-    // IDs of removed rules stay taken, so reports never mix a new rule with an old one.
-    ...[...saved, ...objects(base?.["rules"])].map((rule) => str(rule["id"])),
-    ...rows.map(({ id }) => id.trim()),
-  ];
+  // IDs of removed rules stay reserved, so reports never mix a new rule with an old one.
+  const reserved = new Set([...saved, ...objects(base?.["rules"])].map((rule) => str(rule["id"])));
+  const taken = [...reserved, ...rows.map(({ id }) => id.trim())];
   const seen = new Set<string>();
   return rows.map((row, index) => {
     const before =
@@ -498,6 +531,10 @@ function buildRules(
       taken.push(id);
     }
     if (seen.has(id)) return fail(`Rule ID ${id} is used twice. Give each rule its own ID.`);
+    if (id !== row.savedId && reserved.has(id))
+      return fail(
+        `Rule ID ${id} was already used by a saved rule. Choose another ID so reporting history stays separate.`,
+      );
     seen.add(id);
     return buildRule(row, id, before);
   });
@@ -527,9 +564,14 @@ export interface RulesetForm {
   readonly rules: readonly RuleRow[];
 }
 
-export const rulesetDefaults: RulesetForm = {
-  key: "new-ruleset",
-  name: "New ruleset",
+const NEW_KEY = "new-ruleset";
+const NEW_NAME = "New ruleset";
+const NEW_MIN_CENTS = 5000;
+
+/** The form a new ruleset starts from. */
+export const newRuleset = (currency: RulesetCurrency): RulesetForm => ({
+  key: NEW_KEY,
+  name: NEW_NAME,
   enabled: true,
   maxResults: "",
   rules: [
@@ -537,10 +579,11 @@ export const rulesetDefaults: RulesetForm = {
       ...newRule,
       rowId: "new-1",
       priority: "1",
-      conditions: [{ ...newCondition, minAmount: "50" }],
+      currency,
+      conditions: [{ ...newCondition, minAmount: amountText(NEW_MIN_CENTS, currency) }],
     },
   ],
-};
+});
 
 const rulesetRules: readonly TextRule<RulesetForm>[] = [
   { field: "name", read: text("a name", 120) },
@@ -562,7 +605,7 @@ export function buildRulesetEntry(
 ): BuiltEntry {
   if (!KEY_RE.test(form.key))
     return fail("Use an ID of lowercase letters, numbers, hyphens or underscores.");
-  const shown = existing && rulesetFormFromEntry(existing);
+  const shown = existing && rulesetFormFromEntry(existing, null);
   const entry: Json = { ...existing, id: form.key };
   if (form.enabled !== shown?.enabled) entry["enabled"] = form.enabled;
   const problem = applyText(entry, rulesetRules, form, shown);
@@ -591,8 +634,8 @@ export function buildRulesetPreview(
     existing,
     {
       ...form,
-      key: KEY_RE.test(form.key) ? form.key : rulesetDefaults.key,
-      name: failed(plain(form.name, "a name", 120)) ? rulesetDefaults.name : form.name,
+      key: KEY_RE.test(form.key) ? form.key : NEW_KEY,
+      name: failed(plain(form.name, "a name", 120)) ? NEW_NAME : form.name,
       maxResults: failed(wholeNumber(form.maxResults, "", 1, 24)) ? "" : form.maxResults,
       rules: form.rules.flatMap((row, index) => {
         const rule = built[index]!;
@@ -604,13 +647,16 @@ export function buildRulesetPreview(
   );
 }
 
-/** The saved values of a ruleset. Settings it does not have are blank, never the create defaults. */
-export const rulesetFormFromEntry = (entry: Json): RulesetForm => ({
+/**
+ * The saved values of a ruleset. Settings it does not have are blank, never the create defaults.
+ * Amounts are in `storeCurrency` unless a rule is limited to a currency of its own.
+ */
+export const rulesetFormFromEntry = (entry: Json, storeCurrency: RulesetCurrency): RulesetForm => ({
   key: str(entry["id"]),
   name: str(entry["name"]),
   enabled: entry["enabled"] !== false,
   maxResults: numeric(entry["maxResults"]),
-  rules: sortRules(objects(entry["rules"]).map(ruleRow)),
+  rules: sortRules(objects(entry["rules"]).map((rule) => ruleRow(rule, storeCurrency))),
 });
 
 const COPY_SUFFIX = " (copy)";
@@ -634,7 +680,7 @@ export function rulesetAdvancedSettings(entry: Json): readonly string[] {
   return [
     ...(entry["fallbackAction"] === undefined ? [] : ["fallback offer"]),
     ...objects(entry["rules"]).flatMap((rule) => {
-      const { action, conditions } = ruleRow(rule);
+      const { action, conditions } = ruleRow(rule, null);
       return [
         ...(conditions.some(({ type }) => type === "advanced") ? ["advanced conditions"] : []),
         ...(action.type === "advanced" ? ["advanced action"] : []),

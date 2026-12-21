@@ -27,3 +27,7 @@ const count = new Intl.NumberFormat("en-US");
 /** An amount whose currency is unknown, such as "5,000 minor units". */
 export const formatMinorUnits = (minor: number): string =>
   `${count.format(minor)} minor ${minor === 1 ? "unit" : "units"}`;
+
+/** Money when the currency is known, otherwise minor units. A currency is never guessed. */
+export const formatAmount = (minor: number, currency: string | null): string =>
+  currency === null ? formatMinorUnits(minor) : formatMinorUnitsMoney(minor, currency);

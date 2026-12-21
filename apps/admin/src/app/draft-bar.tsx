@@ -12,6 +12,7 @@ import { blockSurfaceLabel, blockTypeLabel, rewardTypeLabel } from "./config/blo
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
 import { display, entryCurrency, PlanChanges } from "./config/plan-changes";
 import { isObject, objects, str, type Json } from "./config/promo-builder";
+import { pinnedCurrency, resolveRulesetCurrency } from "./config/ruleset-currency";
 import { questionTypeLabel } from "./config/survey-builder";
 import { blockTitle, readBlock } from "./blocks/describe";
 import {
@@ -224,19 +225,19 @@ const slotList = (value: unknown) =>
     .join("; ");
 
 /** Each rule in the order it runs. One that cannot be read is named rather than left out. */
-const ruleList = (value: unknown) =>
+const ruleList = (value: unknown, currency: string | null) =>
   objects(value)
     .toSorted((a, b) => Number(a["priority"] ?? 0) - Number(b["priority"] ?? 0))
     .map((entry, index) => {
       const rule = RuleSchema.safeParse(entry);
-      return `Rule ${index + 1}, ${rule.success ? describeRule(rule.data as Rule) : `${str(entry["id"])}: not valid`}`;
+      return `Rule ${index + 1}, ${rule.success ? describeRule(rule.data as Rule, pinnedCurrency(entry) ?? currency) : `${str(entry["id"])}: not valid`}`;
     })
     .join("; ");
 
-function fallbackOffer(value: unknown) {
+function fallbackOffer(value: unknown, currency: string | null) {
   const action = RuleActionSchema.safeParse(value);
   if (!action.success) return "not valid";
-  const text = describeAction(action.data as RuleAction);
+  const text = describeAction(action.data as RuleAction, currency);
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
@@ -258,8 +259,10 @@ function fieldValue(domain: DraftDomain, field: string, value: unknown, currency
     if (field === "targeting" && isObject(value)) return parts(value).join("; ") || "none";
   }
   if (domain === "rulesets") {
-    if (field === "rules" && Array.isArray(value) && value.length) return ruleList(value);
-    if (field === "fallbackAction" && isObject(value)) return fallbackOffer(value);
+    if (field === "rules" && Array.isArray(value) && value.length)
+      return ruleList(value, currency ?? null);
+    if (field === "fallbackAction" && isObject(value))
+      return fallbackOffer(value, currency ?? null);
   }
   if (domain === "surveys") {
     if (Array.isArray(value) && value.length) {
@@ -289,8 +292,12 @@ function entrySummary(domain: DraftDomain, value: unknown) {
   return str(value["heading"]) || str(message) || str(value["key"]);
 }
 
-/** Amounts are in the currency of their own live entry. A block without one stays without one. */
-function conflictCurrency({ domain, key }: FieldConflict, live: Json) {
+/**
+ * Amounts are in the currency of their own live entry. A block without one stays without one, and
+ * a ruleset uses the one its store spells out.
+ */
+function conflictCurrency({ domain, key }: FieldConflict, live: Json, sample: boolean) {
+  if (domain === "rulesets") return resolveRulesetCurrency(live, undefined, sample) ?? undefined;
   if (domain === "promos") return entryCurrency(findPromo(live, key));
   if (domain === "blocks") return entryCurrency(findBlock(live, key));
   return undefined;
@@ -302,8 +309,11 @@ function draftCurrency(
   live: Json,
   draft: WorkspaceDraft,
   choices: Readonly<Record<string, ConflictChoice>>,
+  sample: boolean,
 ) {
   const { domain, key } = conflict;
+  if (domain === "rulesets")
+    return conflictCurrency(conflict, applyStagedDraft(live, draft), sample);
   const edit = stagedDomainEdit(draft, domain, key);
   const changed =
     edit !== undefined &&
@@ -311,7 +321,7 @@ function draftCurrency(
       edit.removedFields.includes("currencyCode"));
   return changed && choices[conflictId({ domain, key, field: "currencyCode" })] !== "live"
     ? entryCurrency(edit.entry)
-    : conflictCurrency(conflict, live);
+    : conflictCurrency(conflict, live, sample);
 }
 
 function ConflictValues({ live, draft }: { live: string; draft: string }) {
@@ -342,7 +352,17 @@ function FullValues({ live, draft }: { live: string; draft: string }) {
 }
 
 /** Every setting that differs between two versions of an entry, then both versions in full. */
-function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
+function EntryDifferences({
+  conflict: { domain, liveValue, draftValue },
+  liveCurrency,
+  mineCurrency,
+}: {
+  conflict: FieldConflict;
+  liveCurrency: string | undefined;
+  mineCurrency: string | undefined;
+}) {
+  // Only rulesets have amounts without a currency of their own.
+  const shared = domain === "rulesets";
   const both = isObject(liveValue) && isObject(draftValue);
   const fields = both
     ? [...new Set([...Object.keys(liveValue), ...Object.keys(draftValue)])].filter(
@@ -356,8 +376,18 @@ function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
           <div key={field} role="group" aria-label={`${fieldLabels[field] ?? field} difference`}>
             <h4>{fieldLabels[field] ?? field}</h4>
             <ConflictValues
-              live={fieldValue(domain, field, liveValue[field], entryCurrency(liveValue))}
-              draft={fieldValue(domain, field, draftValue[field], entryCurrency(draftValue))}
+              live={fieldValue(
+                domain,
+                field,
+                liveValue[field],
+                shared ? liveCurrency : entryCurrency(liveValue),
+              )}
+              draft={fieldValue(
+                domain,
+                field,
+                draftValue[field],
+                shared ? mineCurrency : entryCurrency(draftValue),
+              )}
             />
           </div>
         ))
@@ -399,7 +429,11 @@ function Conflict({
         <code>{key}</code>
       </p>
       {whole ? (
-        <EntryDifferences {...conflict} />
+        <EntryDifferences
+          conflict={conflict}
+          liveCurrency={liveCurrency}
+          mineCurrency={mineCurrency}
+        />
       ) : (
         <ConflictValues
           live={
@@ -473,6 +507,7 @@ function ReviewDialog({
   const request = useRef<AbortController | null>(null);
   const [phase, setPhase] = useState<Phase>({ step: "planning" });
   const { scope, tenantId, applyEnabled } = workspace;
+  const sample = !scope.startsWith("live:");
 
   /** Runs one step at a time. A newer step or closing the dialog cancels the previous one. */
   async function run(step: (signal: AbortSignal) => Promise<Phase | null>) {
@@ -656,8 +691,14 @@ function ReviewDialog({
           <Conflict
             key={conflictId(conflict)}
             conflict={conflict}
-            liveCurrency={conflictCurrency(conflict, phase.fresh.profile)}
-            mineCurrency={draftCurrency(conflict, phase.fresh.profile, draft, phase.choices)}
+            liveCurrency={conflictCurrency(conflict, phase.fresh.profile, sample)}
+            mineCurrency={draftCurrency(
+              conflict,
+              phase.fresh.profile,
+              draft,
+              phase.choices,
+              sample,
+            )}
             onChoose={(choice) =>
               reapply(phase.fresh, { ...phase.choices, [conflictId(conflict)]: choice })
             }
