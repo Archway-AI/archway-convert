@@ -43,6 +43,14 @@ export async function submitPlan(
 ): Promise<{ ok: true; plan: ProfileDiffPlan } | { ok: false; message: string }> {
   const response = await post("/api/config/plan", text, signal);
   const data = await json(response);
+  if (
+    data.error === "unauthorized" ||
+    (response.status === 401 && data.error !== "dual_credentials_rejected")
+  )
+    return {
+      ok: false,
+      message: "Sign in through the Archway Console gateway to review changes.",
+    };
   return response.ok
     ? { ok: true, plan: data as unknown as ProfileDiffPlan }
     : {

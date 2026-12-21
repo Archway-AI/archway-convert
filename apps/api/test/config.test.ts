@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withTenantTransaction } from "@archwayai/convert-db";
+import { parseConvertProfile, planProfileDiff } from "@archwayai/convert-config";
 import { Secret } from "@archwayai/convert-host";
 import { adminTokenMap } from "../src/admin-auth.ts";
 import {
@@ -106,6 +107,73 @@ describe("Config-as-Code HTTP API over the governed apply path", () => {
       error: "conflict",
       actualVersion: 1,
       actualDigest: afterBody.digest,
+    });
+  });
+
+  it("keeps the receipt and audit log of a large apply free of before and after values", async () => {
+    const large = await h.provisionTenant("6003", false);
+    const profile = (label: string) => ({
+      ...loadPilotProfile(),
+      rulesets: [
+        ...(loadPilotProfile()["rulesets"] as unknown[]),
+        {
+          id: "large",
+          name: "Large",
+          rules: [
+            {
+              id: "all",
+              priority: 1,
+              match: "all",
+              conditions: [{ type: "cart_subtotal", minCents: 0 }],
+              action: {
+                type: "static_variants",
+                variantIds: Array.from({ length: 5400 }, (_, i) => `${label}-${i}`.padEnd(98, "x")),
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const [before, after] = [profile("before"), profile("after")];
+    expect(JSON.stringify(after).length).toBeGreaterThan(534 * 1024);
+    const parsed = [before, after].map((value) => {
+      const result = parseConvertProfile(value);
+      if (!result.ok) throw new Error(result.errors.join("\n"));
+      return result.value;
+    });
+    const review = planProfileDiff(parsed[0]!, parsed[1]!);
+    expect(review.changes[0]!.fieldChanges).toHaveLength(1);
+    expect(JSON.stringify(review).length).toBeGreaterThan(1024 * 1024);
+
+    for (const [body, expectedVersion] of [
+      [before, 0],
+      [after, 1],
+    ] as const) {
+      const res = await admin("PUT", "/v1/config/apply", {
+        tenantId: large,
+        profile: body,
+        expectedVersion,
+      });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text.length).toBeLessThan(16 * 1024);
+      expect(text).not.toContain("fieldChanges");
+      if (body === after)
+        expect(JSON.parse(text)).toMatchObject({
+          applied: true,
+          version: 2,
+          plan: {
+            changes: [
+              { domain: "rulesets", key: "large", action: "update", changedFields: ["rules"] },
+            ],
+          },
+        });
+    }
+    await withTenantTransaction(h.db.pool, large, async (client) => {
+      const audit = await client.query(
+        "select summary_json from convert.config_audit_log where to_version = 2",
+      );
+      expect(audit.rows).toEqual([{ summary_json: review.summary }]);
     });
   });
 

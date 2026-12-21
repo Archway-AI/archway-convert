@@ -307,8 +307,15 @@ describe("guided builders", () => {
       buildExperiment(profile, { ...experimentDefaults, status: "running", treatmentWeight: "30" }),
     ).toMatchObject({ ok: false });
 
+    const unbound = {
+      ...profile,
+      blocks: (profile["blocks"] as Record<string, unknown>[]).map((block) => {
+        const { experimentKey: _owner, ...rest } = block;
+        return block["key"] === "pair" ? rest : block;
+      }),
+    };
     const next = accepted(
-      buildExperiment(profile, {
+      buildExperiment(unbound, {
         ...experimentDefaults,
         status: "running",
         treatmentWeight: "30",
@@ -336,6 +343,105 @@ describe("guided builders", () => {
     ).toMatchObject({
       ok: false,
     });
+  });
+
+  it("never takes a checkout block from the experiment that owns it", () => {
+    const second = {
+      key: "second",
+      name: "Second",
+      surface: "checkout",
+      slot: "after_items",
+      status: "draft",
+      variants: [
+        { variantKey: "control_holdout", weight: 50, isHoldout: true },
+        { variantKey: "treatment", weight: 50, isHoldout: false, blockKey: "pair" },
+      ],
+    } as const;
+    const shared = {
+      ...profile,
+      experiments: [...(profile["experiments"] as unknown[]), second],
+    };
+    expect(parseConvertProfile(shared).ok).toBe(true);
+    const form = experimentFormFromEntry(second);
+
+    const renamed = accepted(buildExperiment(shared, { ...form, name: "Second renamed" }));
+    expect(renamed["blocks"]).toEqual(profile["blocks"]);
+    expect(renamed["blocks"]).toContainEqual(
+      expect.objectContaining({ key: "pair", experimentKey: "checkout-pair" }),
+    );
+    expect(renamed["experiments"]).toContainEqual({ ...second, name: "Second renamed" });
+
+    const taken = {
+      ok: false,
+      message:
+        "Block pair is already bound to experiment checkout-pair. Choose another block or unbind it first.",
+    };
+    expect(buildExperiment(shared, { ...form, status: "running" })).toEqual(taken);
+    // A new binding is refused even for a draft.
+    expect(buildExperiment(profile, { ...experimentDefaults, blockKey: "pair" })).toEqual(taken);
+  });
+
+  it("keeps bundle settings the offer form does not show", () => {
+    const withBundle = (bundle: Record<string, unknown>) => ({
+      ...profile,
+      blocks: (profile["blocks"] as Record<string, unknown>[]).map((block) =>
+        block["key"] === "cart-offer"
+          ? { ...block, currencyCode: "KWD", cartTransformBundles: [bundle] }
+          : block,
+      ),
+    });
+    const savedBundle = (built: Record<string, unknown>) =>
+      (built["blocks"] as Record<string, unknown>[]).find((b) => b["key"] === "cart-offer")![
+        "cartTransformBundles"
+      ];
+    const form = {
+      ...offerDefaults,
+      blockKey: "cart-offer",
+      mode: "bundle",
+      parentVariantId: "tea-set",
+      title: "New title",
+      components: "teapot",
+    } as const;
+    const simple = {
+      type: "lines_merge",
+      parentVariantId: "tea-set",
+      title: "Tea set",
+      components: [{ variantId: "teapot", quantity: 1 }],
+      maxBundlesPerOrder: 2,
+    };
+    const advanced: Record<string, unknown>[] = [
+      {
+        ...simple,
+        fixedBundlePriceCents: 2150,
+        components: [{ variantId: "teapot", quantity: 3 }],
+      },
+      { ...simple, fixedBundlePriceCents: 2150 },
+      { ...simple, components: [{ variantId: "teapot", quantity: 3 }] },
+      { ...simple, components: undefined, mixAndMatch: { tags: ["tea"], quantity: 2 } },
+      {
+        type: "line_expand",
+        parentVariantId: "tea-set",
+        components: [{ merchandiseId: "teapot", quantity: 1, weightBps: 10000 }],
+      },
+    ];
+    for (const bundle of advanced) {
+      const before = withBundle(bundle);
+      const parsed = parseConvertProfile(before);
+      expect(parsed.ok ? [] : parsed.errors).toEqual([]);
+      expect(buildOffer(before, form)).toEqual({
+        ok: false,
+        message:
+          "Bundle tea-set uses advanced pricing or quantities. Edit it in Source JSON to avoid losing those settings.",
+      });
+    }
+
+    const discounted = withBundle({ ...simple, discountPercent: 5 });
+    expect(savedBundle(accepted(buildOffer(discounted, form)))).toEqual([
+      { ...simple, title: "New title", discountPercent: 10 },
+    ]);
+    expect(savedBundle(accepted(buildOffer(discounted, { ...form, discountPercent: "" })))).toEqual(
+      [{ ...simple, title: "New title" }],
+    );
   });
 
   it("sends the updated profile to the editor pipeline", () => {

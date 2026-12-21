@@ -205,9 +205,14 @@ export async function loadAnalyticsOverview(client: DbClient, { tenantId, days }
        coalesce((select json_agg(c) from counts c), '[]'::json) as counts,
        (select config_version::int from convert.tenants where tenant_id = $1) as "configVersion",
        (select config_digest from convert.tenants where tenant_id = $1) as "configDigest",
-       (select shop_domain from convert.host_connections
-         where tenant_id = $1 and shop_domain is not null
-         order by (status = 'active') desc, created_at limit 1) as "shopDomain"`,
+       (select hc.shop_domain
+          from convert.tenants t
+          join convert.host_connections hc
+            on hc.tenant_id = t.tenant_id
+           and hc.host = t.host
+           and hc.deployment = t.deployment
+         where t.tenant_id = $1
+         limit 1) as "shopDomain"`,
     [tenantId, days],
   );
   const {

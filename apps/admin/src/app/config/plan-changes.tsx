@@ -27,19 +27,22 @@ function identity(items: readonly unknown[]): string | undefined {
   });
 }
 
+/** Formats an integer in a minor-unit field, such as `fixedCentsOff`, and returns anything else as is. */
+const withMoney = (field: string, value: unknown, currency: string): unknown =>
+  /(?:Cents|CentsOff)$/.test(field) && Number.isInteger(value)
+    ? formatMinorUnitsMoney(value as number, currency)
+    : value;
+
 function display(field: string, value: unknown, currency: string): string {
   if (value === undefined || value === null) return "not set";
   if (typeof value === "boolean") return value ? "on" : "off";
-  if (typeof value === "number")
-    return field.endsWith("Cents") && Number.isInteger(value)
-      ? formatMinorUnitsMoney(value, currency)
-      : String(value);
+  if (typeof value === "number") return String(withMoney(field, value, currency));
   if (typeof value === "string") return value || "blank";
   if (Array.isArray(value)) {
     if (!value.length) return "none";
     if (value.every((item) => typeof item !== "object")) return value.join(", ");
   }
-  return JSON.stringify(value);
+  return JSON.stringify(value, (key, item: unknown) => withMoney(key, item, currency));
 }
 
 /** Shortens long values around their first difference, so two clipped values never look the same. */

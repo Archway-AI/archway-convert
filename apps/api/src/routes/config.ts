@@ -26,6 +26,7 @@ import {
   promoteExperimentWinner,
   TenantNotFoundError,
   type ApplyProfileOptions,
+  type ApplyProfileResult,
   type ConvertProfile,
 } from "@archwayai/convert-config";
 import { Hono, type Context } from "hono";
@@ -359,6 +360,15 @@ export function invalidateTenant(
   if (cache !== undefined && cache !== false) cache.invalidateTenant(tenantId);
 }
 
+/**
+ * Drops the before and after values from an apply receipt. They can double the profile's size and push a committed
+ * apply past the Admin's 1 MiB response limit. `POST /plan` still returns them for review.
+ */
+function compactApplyResult(result: ApplyProfileResult) {
+  const changes = result.plan.changes.map(({ fieldChanges: _values, ...change }) => change);
+  return { ...result, plan: { ...result.plan, changes } };
+}
+
 /** Thin HTTP adapter over convert-config's single governed export/plan/apply path. */
 export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<AdminEnv> {
   const app = new Hono<AdminEnv>();
@@ -564,7 +574,8 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
       if (!result.dryRun && !result.noOp && result.applied) {
         invalidateTenant(options?.snapshotCache, tenantId);
       }
-      return c.json(reconcile ? { ...result, functionSync: hook.functionSync() } : result, 200);
+      const receipt = compactApplyResult(result);
+      return c.json(reconcile ? { ...receipt, functionSync: hook.functionSync() } : receipt, 200);
     } catch (error) {
       if (error instanceof FunctionSyncError) {
         return c.json({ error: "function_sync_failed", applied: false }, 502);

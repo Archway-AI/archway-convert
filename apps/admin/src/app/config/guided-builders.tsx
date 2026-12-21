@@ -528,6 +528,18 @@ function breakTiers(value: string): Json[] | Failure {
   return tiers.length ? tiers : fail("Add at least one tier, such as 2:10.");
 }
 
+/** True when the form can express every price and component of a saved bundle. */
+const isSimpleBundle = (bundle: Json) =>
+  bundle["type"] === "lines_merge" &&
+  bundle["fixedBundlePriceCents"] === undefined &&
+  bundle["mixAndMatch"] === undefined &&
+  list(bundle["components"]).every(
+    (part) =>
+      isObject(part) &&
+      part["quantity"] === 1 &&
+      Object.keys(part).every((field) => field === "variantId" || field === "quantity"),
+  );
+
 export function buildOffer(profile: Json, form: OfferForm): Built {
   const blocks = entries(profile, "blocks");
   const index = offerBlockKeys(profile).includes(form.blockKey)
@@ -548,7 +560,16 @@ export function buildOffer(profile: Json, form: OfferForm): Built {
     const ids = splitList(form.components);
     if (!ids.length || ids.some((id) => id.length > 256))
       return fail("List component variant IDs separated by commas.");
+    const existing = objects(block["cartTransformBundles"]).find(
+      (bundle) => bundle["parentVariantId"] === parentVariantId,
+    );
+    if (existing && !isSimpleBundle(existing))
+      return fail(
+        `Bundle ${parentVariantId} uses advanced pricing or quantities. Edit it in Source JSON to avoid losing those settings.`,
+      );
+    const { discountPercent: _discount, ...saved } = existing ?? {};
     const bundle: Json = {
+      ...saved,
       type: "lines_merge",
       parentVariantId,
       title,
@@ -672,7 +693,14 @@ export function buildExperiment(profile: Json, form: ExperimentForm): Built {
         b["blockType"] === "upsell_offer",
     );
     const targetBlock = blocks[idx];
-    if (isObject(targetBlock)) {
+    const owner = isObject(targetBlock) ? str(targetBlock["experimentKey"]) : "";
+    if (owner && owner !== form.key) {
+      // An unchanged binding can stay on a shared block, but only the owner may run on it.
+      if (!keepsBlock || form.status === "running")
+        return fail(
+          `Block ${targetBlockKey} is already bound to experiment ${owner}. Choose another block or unbind it first.`,
+        );
+    } else if (isObject(targetBlock)) {
       nextBlocks = blocks.with(idx, { ...targetBlock, experimentKey: form.key });
       hasBoundCheckoutBlock = true;
     } else if (!keepsBlock) {

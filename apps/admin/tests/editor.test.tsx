@@ -199,6 +199,21 @@ it("shows amounts in the entry currency, reorders, and differences past the leng
   expect(changeLines(change("freeShippingThresholdCents", 5000, undefined), draft)).toEqual([
     { path: "freeShippingThresholdCents", before: "¥5,000", after: "not set" },
   ]);
+  const tier = (fixedCentsOff: number) => ({ minQuantity: 2, fixedCentsOff });
+  expect(changeLines(change("fixedCentsOff", 500, 750))).toEqual([
+    { path: "fixedCentsOff", before: "$5.00", after: "$7.50" },
+  ]);
+  expect(changeLines(change("quantityBreakTiers", [tier(500)], [tier(750)]), draft)).toEqual([
+    { path: "quantityBreakTiers[1].fixedCentsOff", before: "¥500", after: "¥750" },
+  ]);
+  // Lists that gain or lose tiers are shown whole.
+  expect(changeLines(change("quantityBreakTiers", undefined, [tier(750)]))).toEqual([
+    {
+      path: "quantityBreakTiers",
+      before: "not set",
+      after: '[{"minQuantity":2,"fixedCentsOff":"$7.50"}]',
+    },
+  ]);
   const [a, b] = [{ key: "a" }, { key: "b" }];
   expect(changeLines(change("options", [a, b], [b, a]))).toEqual([
     { path: "options order", before: "a, b", after: "b, a" },
@@ -206,6 +221,20 @@ it("shows amounts in the entry currency, reorders, and differences past the leng
   const [long] = changeLines(change("body", "x".repeat(400) + "1", "x".repeat(400) + "2"));
   expect(long!.before).not.toBe(long!.after);
   expect(long!.before.length).toBeLessThan(200);
+});
+
+it("asks for sign-in when a plan is unauthorized", async () => {
+  for (const [body, status] of [
+    [{ error: "unauthorized" }, 401],
+    [{}, 401],
+    [{ error: "unauthorized" }, 403],
+  ] as const) {
+    respond(body, status);
+    expect(await submitPlan(text, new AbortController().signal)).toEqual({
+      ok: false,
+      message: "Sign in through the Archway Console gateway to review changes.",
+    });
+  }
 });
 
 it("translates error codes into next steps for plan and apply", async () => {

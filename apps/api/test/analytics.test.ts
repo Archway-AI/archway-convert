@@ -250,7 +250,7 @@ const readOverview = async (id: string) =>
     ),
   );
 
-it("reports the config version, digest and active store the overview was read at", async () => {
+it("reports the config version, digest and configured store the overview was read at", async () => {
   const id = await h.provisionTenant("bound", false);
   const digest = "d".repeat(64);
   await withTenantTransaction(h.db.pool, id, async (client) => {
@@ -260,9 +260,12 @@ it("reports the config version, digest and active store the overview was read at
     );
     await client.query("delete from convert.host_connections where tenant_id = $1", [id]);
     await client.query(
-      `insert into convert.host_connections(tenant_id,host,deployment,shop_domain,api_version,status)
- values ($1,'shopify','old','old.myshopify.com','2026-10','disconnected'),
-        ($1,'shopify','current','current.myshopify.com','2026-10','active')`,
+      `insert into convert.host_connections(tenant_id,host,deployment,shop_domain,api_version,status,created_at)
+ select t.tenant_id, t.host, d.deployment, d.shop_domain, '2026-10', 'active', d.created_at
+   from convert.tenants t,
+        lateral (values ('older', 'older.myshopify.com', now() - interval '1 year'),
+                        (t.deployment, 'current.myshopify.com', now())) d(deployment, shop_domain, created_at)
+  where t.tenant_id = $1`,
       [id],
     );
   });
