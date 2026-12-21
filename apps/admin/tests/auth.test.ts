@@ -1175,6 +1175,46 @@ describe("GET /api/config/baseline", () => {
   });
 });
 
+describe.each(["Console OIDC", "gateway"])("?tenantId= narrowing in %s mode", (mode) => {
+  const calls: [string, (query: string, headers: Record<string, string>) => Promise<Response>][] = [
+    ["baseline", (q, h) => baselineRoute(get("/api/config/baseline" + q, h))],
+    ["plan", (q, h) => plan(post("/api/config/plan" + q, sample, h))],
+    ["apply", (q, h) => apply(post("/api/config/apply" + q, applyBody, h))],
+  ];
+  const setup = async () => {
+    oidcEnv({ CONVERT_TENANT_ID: T1.toUpperCase() });
+    if (mode === "Console OIDC") return withToken(await mint());
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    return withToken("gateway-user-credential", sameOrigin);
+  };
+
+  it.each(calls)("refuses %s for any other store before calling upstream", async (_name, call) => {
+    const headers = await setup();
+    for (const query of [`?tenantId=${T2}`, "?tenantId=", "?tenantId=another"]) {
+      const response = await call(query, headers);
+      expect(response.status, query).toBe(403);
+      expect(await response.json(), query).toEqual({ error: "tenant_mismatch" });
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each(calls)("allows %s for the active store in any letter case", async (_name, call) => {
+    const headers = await setup();
+    for (const query of ["", `?tenantId=${T1}`, `?tenantId=${T1.toUpperCase()}`])
+      expect((await call(query, headers)).status, query).toBe(200);
+  });
+
+  if (mode === "gateway")
+    it.each(calls)("refuses a pinned %s when no tenant is configured", async (_name, call) => {
+      const headers = await setup();
+      vi.stubEnv("CONVERT_TENANT_ID", undefined);
+      const response = await call(`?tenantId=${T1}`, headers);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: "tenant_mismatch" });
+      expect(upstream).not.toHaveBeenCalled();
+    });
+});
+
 describe("POST /api/analytics/sample-size", () => {
   describe("local preview mode", () => {
     beforeEach(() => {

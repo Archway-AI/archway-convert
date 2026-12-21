@@ -134,14 +134,18 @@ export function simulateBar(entry: Json, scenario: BarScenario) {
 export function simulateCountdown(entry: Json, state: CountdownState, nowMs: number) {
   const saved = entry["countdown"];
   if (!isObject(saved)) return null;
-  const startedAtMs = nowMs;
+  // A timer that was never started runs from now, as it does for a shopper's first visit.
+  const started = saved["startedAtMs"];
+  const startedAtMs =
+    typeof started === "number" && Number.isSafeInteger(started) ? started : nowMs;
   const config = { ...saved, startedAtMs } as unknown as PromoCountdownConfig;
   const end =
     config.mode === "fixed"
       ? Date.parse(config.endsAtIso)
       : startedAtMs + config.durationSeconds * 1000;
   // A deadline already behind us is still shown active, as shoppers saw it the day before.
-  const active = nowMs < end ? nowMs : Math.max(0, end - DAY_MS);
+  const earliest = config.mode === "fixed" ? 0 : startedAtMs;
+  const active = nowMs < end ? nowMs : Math.max(earliest, end - DAY_MS);
   return {
     ...evaluatePromoCountdown(config, state === "expired" ? end : active),
     ended: end <= nowMs,

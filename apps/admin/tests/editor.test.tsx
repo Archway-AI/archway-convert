@@ -1,3 +1,6 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { computeProfileDigest, serializeCanonicalProfile } from "@archwayai/convert-config";
@@ -8,6 +11,8 @@ import { isLocked, submitApply, submitPlan } from "../src/app/config/model";
 import { review } from "../src/plan";
 import { sample } from "../src/sample";
 
+// The config package loads the database migrator, which cannot start in a browser environment.
+vi.mock("../../../packages/db/dist/migrate.js", () => ({}));
 vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -253,9 +258,94 @@ it("translates error codes into next steps for plan and apply", async () => {
     ],
     [403, "forbidden", "Your account does not have permission to edit this store's configuration."],
     [502, "api_unavailable", "Configuration API is unavailable. Retry in a moment."],
+    [
+      403,
+      "tenant_mismatch",
+      "The active store changed. Refresh to verify the store before applying changes.",
+    ],
   ] as const)
     for (const submit of [plan, apply]) {
       respond({ error }, status);
       expect(await submit()).toEqual({ ok: false, message });
     }
+});
+
+const STORE_A = "2addbd77-1599-4bd3-953b-24a2e136b818";
+const STORE_B = "7d1a3b1e-4c53-4b0a-9d0e-0b1f7a0c9a11";
+
+async function mountEditor() {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const urls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input, init) => {
+      urls.push(String(input));
+      return String(input).startsWith("/api/config/plan")
+        ? Response.json(review(JSON.parse(String(init?.body)), sample))
+        : Response.json({ applied: true, noOp: false, version: 8, digest: next });
+    }),
+  );
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const show = (tenantId: string | undefined) =>
+    act(async () =>
+      root.render(
+        <ConfigView
+          baseline={{ ...live, ...(tenantId ? { tenantId } : {}) }}
+          initialView="source"
+        />,
+      ),
+    );
+  const button = (name: string) =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent === name)!;
+  const source = () => container.querySelector<HTMLTextAreaElement>("#profile")!;
+  return {
+    urls,
+    show,
+    button,
+    source,
+    click: (name: string) => act(async () => button(name).click()),
+    type: (value: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+          source(),
+          value,
+        );
+        source().dispatchEvent(new Event("input", { bubbles: true }));
+      }),
+    unmount: () => act(async () => root.unmount()),
+  };
+}
+const changedText = JSON.stringify({ ...sample, landingPages: [] });
+
+it.each([
+  [STORE_A, `?tenantId=${STORE_A}`],
+  [undefined, ""],
+])("pins plan and apply to the loaded store %s", async (tenantId, query) => {
+  const editor = await mountEditor();
+  await editor.show(tenantId);
+  await editor.type(changedText);
+  await editor.click("Dry-run plan");
+  await vi.waitFor(() => expect(editor.button("Apply").disabled).toBe(false));
+  await editor.click("Apply");
+  expect(new Set(editor.urls)).toEqual(
+    new Set(["/api/config/plan" + query, "/api/config/apply" + query]),
+  );
+  await editor.unmount();
+});
+
+it("drops local edits and the reviewed plan when the store changes", async () => {
+  const editor = await mountEditor();
+  await editor.show(STORE_A);
+  await editor.type(changedText);
+  await editor.click("Dry-run plan");
+  await vi.waitFor(() => expect(editor.button("Apply").disabled).toBe(false));
+  // The same store keeps its edits when the page renders again.
+  await editor.show(STORE_A);
+  expect(editor.source().value).toBe(changedText);
+
+  await editor.show(STORE_B);
+  expect(editor.source().value).toBe(text);
+  expect(editor.button("Apply").disabled).toBe(true);
+  await editor.unmount();
 });

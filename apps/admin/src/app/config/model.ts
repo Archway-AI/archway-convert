@@ -26,7 +26,7 @@ const errorMessages: Readonly<Record<string, string>> = {
     "Your session sent conflicting credentials. Reload from Archway Console and try again.",
   forbidden: "Your account does not have permission to edit this store's configuration.",
   api_unavailable: "Configuration API is unavailable. Retry in a moment.",
-  tenant_mismatch: "The active store changed. Refresh to verify the store before publishing.",
+  tenant_mismatch: "The active store changed. Refresh to verify the store before applying changes.",
 };
 /** Pins a request to the reviewed store, so the server refuses it after a store switch. */
 const forTenant = (url: string, tenantId: string | undefined) =>
@@ -111,8 +111,11 @@ export async function publishProfile(
   }
 }
 
-export const submitApply = async (text: string, tracked: Tracked): Promise<ApplyOutcome> =>
-  (await publishProfile(text, tracked)).outcome;
+export const submitApply = async (
+  text: string,
+  tracked: Tracked,
+  tenantId?: string,
+): Promise<ApplyOutcome> => (await publishProfile(text, tracked, tenantId)).outcome;
 
 export type FreshBaseline = Tracked & {
   readonly source: "live" | "sample";

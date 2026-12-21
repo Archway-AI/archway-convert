@@ -667,6 +667,16 @@ export async function authorizeAdminAuthorization(
 }
 
 /**
+ * Whether a gateway-mode request names a store other than the configured one. A present but empty
+ * `?tenantId=`, or no configured tenant to compare with, counts as a mismatch.
+ */
+export function gatewayTenantMismatch(request: Request): boolean {
+  const requested = new URL(request.url).searchParams.get("tenantId");
+  if (requested === null) return false;
+  return !requested || requested.toLowerCase() !== process.env.CONVERT_TENANT_ID?.toLowerCase();
+}
+
+/**
  * Authorizes a request: rejects dual credentials in all modes (including gateway/pilot mode),
  * enforces Console OIDC when enabled, rejects cross-origin calls, and applies `?tenantId=` narrowing.
  */

@@ -7,6 +7,8 @@ import type { ProfileDiffPlan } from "@archwayai/convert-config";
 
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }));
 vi.mock("next/navigation", () => ({ usePathname: () => "/promos", useRouter: () => router }));
+// The config package loads the database migrator, which cannot start in a browser environment.
+vi.mock("../../../packages/db/dist/migrate.js", () => ({}));
 
 import Editor from "../src/app/config/editor";
 import {
@@ -20,11 +22,11 @@ import {
 import {
   applyStagedPromos,
   createEdit,
-  draftScope,
   draftStorageKey,
   findPromo,
   parseDraft,
   readStoredDraft,
+  revertStagedPromos,
   reconcileDraftWithBaseline,
   stagedEdits,
   stageEdit,
@@ -32,9 +34,12 @@ import {
   withoutPublished,
   type PromoDraft,
 } from "../src/app/draft-store";
+import { draftScope } from "../src/app/draft-scope";
 import { PromoPreview } from "../src/app/promos/promo-preview";
+import { simulateCountdown } from "../src/app/promos/simulate";
 import { PromosWorkspace } from "../src/app/promos/promos-workspace";
 import { ConvertShell } from "../src/app/shell";
+import { review } from "../src/plan";
 import { sample } from "../src/sample";
 
 const D1 = "1".repeat(64);
@@ -151,6 +156,39 @@ describe("promo patches", () => {
     const candidate = applyStagedPromos(base.profile, draftOf(createEdit(copy, null)));
     expect(candidate["promoPlacements"]).toEqual([bar, overlay, copy]);
     expect(parseConvertProfile(candidate).ok).toBe(true);
+  });
+
+  it("takes loaded edits back out and keeps everything typed since", () => {
+    const created = { ...overlay, key: "fresh" };
+    const { completedMessage: _gone, ...cleared }: Json = { ...bar, messages: newMessages };
+    const draft = draftOf(createEdit(cleared, bar), createEdit(created, null));
+    const loaded = applyStagedPromos(base.profile, draft);
+    expect(revertStagedPromos(loaded, draft, base.profile)).toEqual(base.profile);
+
+    // Another setting of a loaded promo, and another promo, were edited by hand.
+    const typed = {
+      ...loaded,
+      promoPlacements: [
+        { ...cleared, targeting: { countries: ["FR"] } },
+        { ...overlay, heading: "Typed" },
+        created,
+      ],
+    };
+    expect(revertStagedPromos(typed, draft, base.profile)["promoPlacements"]).toEqual([
+      { ...bar, targeting: { countries: ["FR"] } },
+      { ...overlay, heading: "Typed" },
+    ]);
+
+    const only = draftOf(createEdit(created, null));
+    const none = { schemaVersion: 1 };
+    expect(revertStagedPromos(applyStagedPromos(none, only), only, none)).toEqual(none);
+  });
+
+  it("never replaces a promoPlacements value that is not a list", () => {
+    const malformed = { promoPlacements: { manual: true } };
+    const draft = draftOf(edited(bar, { messages: newMessages }));
+    expect(applyStagedPromos(malformed, draft)).toBe(malformed);
+    expect(revertStagedPromos(malformed, draft, base.profile)).toBe(malformed);
   });
 
   it("stages promos whose keys shadow object members", () => {
@@ -338,6 +376,39 @@ describe("shopper preview", () => {
     await enter("Visitor", "eligible");
     expect(shown(frame)).toContain("Spend €40.00");
     expect(shown()).toContain("Shoppers will not see this promo until you enable it.");
+  });
+
+  it("reports a saved evergreen countdown that has already run out", async () => {
+    const evergreen = (startedAtMs?: number) => ({
+      ...bar,
+      countdown: {
+        mode: "evergreen",
+        durationSeconds: 3600,
+        onExpire: "show_expired_message",
+        expiredMessage: "This offer has ended",
+        ...(startedAtMs === undefined ? {} : { startedAtMs }),
+      },
+    });
+    const past = evergreen(NOW - 7_200_000);
+    expect(simulateCountdown(past, "expired", NOW)).toMatchObject({ ended: true, expired: true });
+    // The active state still shows a time within the timer's own duration.
+    expect(simulateCountdown(past, "active", NOW)).toMatchObject({
+      ended: true,
+      expired: false,
+      remainingMs: 3_600_000,
+    });
+    expect(simulateCountdown(evergreen(NOW - 600_000), "active", NOW)).toMatchObject({
+      ended: false,
+      remainingMs: 3_000_000,
+    });
+    expect(simulateCountdown(evergreen(), "active", NOW)).toMatchObject({
+      ended: false,
+      remainingMs: 3_600_000,
+    });
+    await mount(<PromoPreview entry={past} now={NOW} />);
+    expect(shown()).toContain("This countdown has already ended.");
+    await mount(<PromoPreview entry={evergreen()} now={NOW} />);
+    expect(shown()).not.toContain("This countdown has already ended.");
   });
 
   it("switches devices and applies device targeting to each frame", async () => {
@@ -671,6 +742,50 @@ describe("draft storage", () => {
       expect(parseDraft(bad), bad).toBeNull();
   });
 
+  const { messages: _messages, ...noMessages } = bar;
+  const { triggers: _triggers, ...noTriggers } = overlay;
+  const { enabled: _enabled, ...noEnabled } = bar;
+  const evergreen = { mode: "evergreen", durationSeconds: 60 };
+  it.each<[string, Json]>([
+    ["a bar without messages", noMessages],
+    ["a bar with no messages", { ...bar, messages: [] }],
+    ["a bar with an empty message", { ...bar, messages: ["One", ""] }],
+    ["a bar without enabled", noEnabled],
+    ["a null countdown", { ...bar, countdown: null }],
+    ["an unknown countdown mode", { ...bar, countdown: { mode: "other" } }],
+    ["a fixed countdown without an end", { ...bar, countdown: { mode: "fixed" } }],
+    ["a countdown of zero", { ...bar, countdown: { ...evergreen, durationSeconds: 0 } }],
+    ["a text amount", { ...bar, freeShippingThresholdCents: "8000" }],
+    ["an unknown currency", { ...bar, currencyCode: "euro" }],
+    ["text targeting", { ...bar, targeting: { countries: "DE" } }],
+    ["an overlay without triggers", noTriggers],
+    ["an overlay with no triggers", { ...overlay, triggers: [] }],
+    ["a null trigger", { ...overlay, triggers: [null] }],
+    ["an unknown trigger", { ...overlay, triggers: [{ type: "other" }] }],
+    ["an empty heading", { ...overlay, heading: "" }],
+    ["lead capture without channels", { ...overlay, leadCapture: {} }],
+  ])("ignores a stored draft with %s", async (_name, broken) => {
+    const key = broken["key"] as string;
+    const good = key === "winter-bar" ? bar : overlay;
+    const stored = (entry: Json, baseEntry: Json | null) =>
+      JSON.stringify({
+        baseVersion: 7,
+        baseDigest: D1,
+        promos: { [key]: { mode: baseEntry ? "edit" : "create", key, entry, baseEntry } },
+      });
+    expect(parseDraft(stored({ ...good, enabled: false }, good))).not.toBeNull();
+    expect(parseDraft(stored(good, broken))).toBeNull();
+    for (const baseEntry of [good, null]) {
+      expect(parseDraft(stored(broken, baseEntry))).toBeNull();
+      sessionStorage.setItem(draftStorageKey(`live:${STORE_A}`), stored(broken, baseEntry));
+      await mount(page());
+      expect(shown("main")).toContain("Join the list");
+      expect(shown("main")).not.toContain("Unsaved draft");
+      await act(async () => root.unmount());
+      root = createRoot(container);
+    }
+  });
+
   it("still works in this tab when storage is blocked", async () => {
     const blocked = () => {
       throw new DOMException("blocked", "SecurityError");
@@ -724,6 +839,125 @@ describe("configuration handoff", () => {
     expect(source().value).toBe('{ "promoPlacements": [');
     expect(shown('[role="alert"]')).toContain("Source JSON has a syntax error.");
     expect(readStoredDraft(`live:${STORE_A}`)).not.toBeNull();
+  });
+
+  it("refuses to overwrite a promoPlacements value that is not a list", async () => {
+    await open();
+    const manual = '{"promoPlacements":{"manual":true}}';
+    await type(manual);
+    await click("Load staged changes");
+    expect(source().value).toBe(manual);
+    expect(shown('[role="alert"]')).toBe(
+      "Fix promoPlacements in convert-profile.json (expected a list) before loading staged changes.",
+    );
+    expect(readStoredDraft(`live:${STORE_A}`)).not.toBeNull();
+  });
+
+  /** Plans like the server does, so Apply is enabled only when something really changed. */
+  const planForReal = () => {
+    const applied: Json[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const body = JSON.parse(String(init?.body)) as Json;
+        if (String(input).startsWith("/api/config/plan")) {
+          const plan = review(body, profile);
+          return plan.valid
+            ? Response.json(plan)
+            : Response.json({ error: "Check the profile." }, { status: 422 });
+        }
+        applied.push(body["profile"] as Json);
+        return Response.json({ applied: true, noOp: false, version: 8, digest: D3 });
+      }),
+    );
+    return applied;
+  };
+  /** Waits out the planning timer. */
+  const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));
+  const load = async () => {
+    await click("Load staged changes");
+    await settle();
+    expect(button("Apply").disabled).toBe(false);
+  };
+
+  it("removes loaded promo changes on Discard and turns Apply off", async () => {
+    await open();
+    planForReal();
+    const before = source().value;
+    await load();
+    act(() => button("Discard").click());
+    expect(source().value).toBe(before);
+    expect(button("Apply").disabled).toBe(true);
+    await settle();
+    expect(shown()).toContain("Valid profile. No changes.");
+    expect(button("Apply").disabled).toBe(true);
+    expect(shown()).not.toContain("staged promo change");
+    expect(sessionStorage).toHaveLength(0);
+  });
+
+  it.each(["before", "after"])("keeps manual edits made %s loading on Discard", async (when) => {
+    await open();
+    const applied = planForReal();
+    const dropPages = () =>
+      type(JSON.stringify({ ...(JSON.parse(source().value) as Json), landingPages: [] }));
+    if (when === "before") await dropPages();
+    await load();
+    if (when === "after") {
+      await dropPages();
+      await click("Dry-run plan");
+      await settle();
+      expect(button("Apply").disabled).toBe(false);
+    }
+    act(() => button("Discard").click());
+    // Checked before the new plan can arrive: the reviewed one is gone.
+    expect(button("Apply").disabled).toBe(true);
+    const manual = { ...(JSON.parse(JSON.stringify(profile)) as Json), landingPages: [] };
+    expect(JSON.parse(source().value)).toEqual(manual);
+    await settle();
+    expect(shown()).toMatch(/0 added.+0 updated.+1 removed/);
+    await click("Apply");
+    expect(applied).toEqual([manual]);
+  });
+
+  it.each([
+    ["a syntax error", '{ "promoPlacements": ['],
+    ["promoPlacements that is not a list", '{"promoPlacements":{"manual":true}}'],
+  ])("turns Apply off when Discard meets %s, then finishes once fixed", async (_name, broken) => {
+    await open();
+    planForReal();
+    await load();
+    const loaded = source().value;
+    await type(broken);
+    await click("Discard");
+    expect(source().value).toBe(broken);
+    expect(button("Apply").disabled).toBe(true);
+    expect(shown('[role="alert"]')).toContain("still in Source JSON");
+    expect(shown()).toContain("Fix Source JSON, then review changes again.");
+    expect(sessionStorage).toHaveLength(0);
+
+    await type(loaded + "\n");
+    await click("Discard");
+    await settle();
+    expect(JSON.parse(source().value)).toEqual(JSON.parse(JSON.stringify(profile)));
+    expect(shown()).toContain("Valid profile. No changes.");
+    expect(container.querySelector(".staged-banner")).toBeNull();
+  });
+
+  it("never undoes changes that were already published", async () => {
+    await open();
+    const applied = planForReal();
+    await load();
+    // Changed again after loading, so the staged edit does not match what gets published.
+    const published = source().value.replace('"Edited"', '"Typed later"');
+    await type(published);
+    await click("Dry-run plan");
+    await settle();
+    await click("Apply");
+    expect(findPromo(applied[0]!, "winter-bar")!["messages"]).toContain("Typed later");
+    expect(shown()).toContain("You have 1 staged promo change from Promos.");
+    await click("Discard");
+    expect(source().value).toBe(published);
+    expect(container.querySelector(".staged-banner")).toBeNull();
   });
 
   it("merges staged edits into valid Source JSON and keeps manual edits", async () => {

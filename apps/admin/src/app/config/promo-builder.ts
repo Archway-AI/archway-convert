@@ -17,6 +17,9 @@ export const entries = (profile: Json, collection: string): readonly unknown[] =
   const value = profile[collection];
   return Array.isArray(value) ? value : [];
 };
+/** Whether promos can be merged in: a missing list is fine, any other value must not be replaced. */
+export const hasPromoList = (profile: Json) =>
+  profile["promoPlacements"] === undefined || Array.isArray(profile["promoPlacements"]);
 export const fail = (message: string): Failure => ({ ok: false, message });
 
 export function readDraft(text: string): Json | null {

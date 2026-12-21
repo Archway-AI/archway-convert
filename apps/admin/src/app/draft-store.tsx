@@ -9,7 +9,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { entries, isObject, str, type Json } from "./config/promo-builder";
+import { entries, hasPromoList, isObject, str, type Json } from "./config/promo-builder";
+import { draftScope } from "./draft-scope";
 
 /* Draft model: pure functions over field-level promo patches. */
 
@@ -57,16 +58,6 @@ export type Reconciliation =
 
 const PREFIX = "archway-convert:draft:v1:";
 
-/** The storage scope of a verified workspace, or null when a live store cannot be identified. */
-export function draftScope(workspace: {
-  readonly source: "live" | "sample";
-  readonly tenantId?: string | undefined;
-  readonly shopDomain?: string | undefined;
-}): string | null {
-  if (workspace.source === "sample") return "sample";
-  const tenant = workspace.tenantId ?? workspace.shopDomain;
-  return tenant ? `live:${tenant}` : null;
-}
 export const draftStorageKey = (scope: string) => PREFIX + scope;
 
 /** Deep equality for JSON values. Object key order does not matter and `undefined` means absent. */
@@ -162,7 +153,7 @@ function patch(edit: StagedPromoEdit, current: Json | undefined): Json {
 /** The candidate profile: staged promos on top of any baseline, with every other domain untouched. */
 export function applyStagedPromos(profile: Json, draft: PromoDraft | null): Json {
   const edits = stagedEdits(draft);
-  if (!edits.length) return profile;
+  if (!edits.length || !hasPromoList(profile)) return profile;
   const current = entries(profile, "promoPlacements");
   const known = new Set(promosOf(profile).map((promo) => promo["key"]));
   return {
@@ -175,6 +166,36 @@ export function applyStagedPromos(profile: Json, draft: PromoDraft | null): Json
       ...edits.filter(({ key }) => !known.has(key)).map(({ entry }) => entry),
     ],
   };
+}
+
+/** One loaded edit taken back out. Settings the edit did not touch keep their current values. */
+function unpatch({ baseEntry, changedFields, removedFields }: StagedPromoEdit, current: Json) {
+  if (!baseEntry) return null;
+  if (current["kind"] !== baseEntry["kind"]) return baseEntry;
+  const touched = new Set([...Object.keys(changedFields), ...removedFields]);
+  const reverted = Object.fromEntries([
+    ...Object.entries(current).filter(([field]) => !touched.has(field)),
+    ...Object.entries(baseEntry).filter(([field]) => touched.has(field)),
+  ]);
+  return sameJson(reverted, baseEntry) ? baseEntry : reverted;
+}
+
+/**
+ * Undoes `applyStagedPromos(before, draft)` on a profile that was edited since. `draft` must be based
+ * on `before`. Every other domain, promo and setting is left as it is now.
+ */
+export function revertStagedPromos(profile: Json, draft: PromoDraft, before: Json): Json {
+  if (!hasPromoList(profile)) return profile;
+  const { promoPlacements: _promos, ...rest } = profile;
+  const promoPlacements = entries(profile, "promoPlacements").flatMap((promo) => {
+    const edit = isObject(promo) ? stagedEdit(draft, str(promo["key"])) : undefined;
+    if (!edit) return [promo];
+    const reverted = unpatch(edit, promo as Json);
+    return reverted ? [reverted] : [];
+  });
+  return promoPlacements.length || before["promoPlacements"] !== undefined
+    ? { ...profile, promoPlacements }
+    : rest;
 }
 
 /** Fields whose meaning depends on another one: an amount in cents depends on its currency. */
@@ -267,9 +288,52 @@ export function withoutPublished(draft: PromoDraft | null, profile: Json): Promo
 
 /* Storage: one sessionStorage entry per workspace scope. */
 
-const KINDS = new Set<unknown>(["promo_bar", "promo_overlay"]);
-const isPromo = (value: unknown, key: string): value is Json =>
-  isObject(value) && value["key"] === key && KINDS.has(value["kind"]);
+const TRIGGERS = new Set<unknown>(["exit_intent", "scroll_percent", "dwell_seconds", "cart_value"]);
+const isText = (value: unknown) => typeof value === "string" && value !== "";
+const isNumber = (value: unknown) => typeof value === "number" && Number.isFinite(value);
+const isTextList = (value: unknown) => Array.isArray(value) && value.every(isText);
+const optional = (value: unknown, check: (value: unknown) => boolean) =>
+  value === undefined || check(value);
+
+const isCountdown = (value: unknown) =>
+  isObject(value) &&
+  (value["mode"] === "fixed"
+    ? typeof value["endsAtIso"] === "string"
+    : value["mode"] === "evergreen" &&
+      isNumber(value["durationSeconds"]) &&
+      (value["durationSeconds"] as number) > 0);
+
+/** The structure the promo pages read without checking. The server still validates every plan. */
+const isPromo = (value: unknown, key: string): value is Json => {
+  if (!isObject(value) || value["key"] !== key || typeof value["enabled"] !== "boolean")
+    return false;
+  const { kind, messages, triggers, targeting, leadCapture } = value;
+  if (
+    !optional(
+      targeting,
+      (rules) =>
+        isObject(rules) && Object.values(rules).every((rule) => isObject(rule) || isTextList(rule)),
+    )
+  )
+    return false;
+  if (kind === "promo_bar")
+    return (
+      isTextList(messages) &&
+      (messages as unknown[]).length > 0 &&
+      optional(value["countdown"], isCountdown) &&
+      optional(value["completedMessage"], isText) &&
+      optional(value["freeShippingThresholdCents"], isNumber) &&
+      optional(value["currencyCode"], (code) => /^[A-Z]{3}$/.test(String(code)))
+    );
+  return (
+    kind === "promo_overlay" &&
+    isText(value["heading"]) &&
+    Array.isArray(triggers) &&
+    triggers.length > 0 &&
+    triggers.every((trigger) => isObject(trigger) && TRIGGERS.has(trigger["type"])) &&
+    optional(leadCapture, (capture) => isObject(capture) && isTextList(capture["channels"]))
+  );
+};
 
 /** Reads a stored draft, or null when its shape is not exactly what this version writes. */
 export function parseDraft(text: string | null): PromoDraft | null {

@@ -322,6 +322,30 @@ it("pins the tenant and disallows browser overrides, oversized and cross-origin 
   );
 });
 
+it("refuses configuration calls pinned to another tenant in gateway mode", async () => {
+  const other = "7d1a3b1e-4c53-4b0a-9d0e-0b1f7a0c9a11";
+  vi.stubEnv("CONVERT_CONFIG_APPLY_URL", base + "/v1/config/apply");
+  const { GET: baseline } = await import("../src/app/api/config/baseline/route");
+  const { POST: plan } = await import("../src/app/api/config/plan/route");
+  const { POST: apply } = await import("../src/app/api/config/apply/route");
+  const url = (name: string) => `https://admin.example.org/api/config/${name}?tenantId=${other}`;
+  const post = (name: string) =>
+    new Request(url(name), {
+      method: "POST",
+      headers: authed({ "content-type": "application/json" }),
+      body: "{}",
+    });
+  for (const response of [
+    await baseline(new Request(url("baseline"), { headers: authed() })),
+    await plan(post("plan")),
+    await apply(post("apply")),
+  ]) {
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "tenant_mismatch" });
+  }
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
 it("passes the verified shop domain through surveys/summary and rejects a malformed one", async () => {
   const withStore = { ...surveys, shopDomain: "live-merchant.myshopify.com" };
   fetchMock.mockResolvedValueOnce(Response.json(withStore));

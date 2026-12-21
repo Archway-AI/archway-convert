@@ -701,8 +701,11 @@ describe("loadConfigBaseline", () => {
       new Response("nope", { status: 401 }),
       Response.json({ ...live, digest: "bad" }),
       Response.json({ ...live, profile: {} }),
+      Response.json({ ...live, tenantId: undefined }),
+      Response.json({ ...live, tenantId: 7 }),
+      Response.json({ ...live, tenantId: "7d1a3b1e-4c53-4b0a-9d0e-0b1f7a0c9a11" }),
     );
-    for (let i = 0; i < 4; i++)
+    for (let i = 0; i < 7; i++)
       expect(await loadConfigBaseline(auth)).toMatchObject({
         source: "sample",
         applyEnabled: false,

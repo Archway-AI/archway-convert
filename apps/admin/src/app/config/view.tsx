@@ -1,6 +1,7 @@
 import { serializeCanonicalProfile } from "@archwayai/convert-config";
 import { review, type ConfigBaseline } from "../../plan";
 import { PageHeader } from "../../page-header";
+import { draftScope } from "../draft-scope";
 import { WorkspaceStateSync } from "../workspace";
 import Editor, { type EditorView } from "./editor";
 
@@ -22,12 +23,14 @@ export function ConfigView({
       </>
     );
   }
+  const { shopDomain } = baseline.profile.host;
+  const tenantId = baseline.source === "live" ? baseline.tenantId : undefined;
   return (
     <>
       <PageHeader
         title="Configuration"
         sample={baseline.source === "sample"}
-        shopDomain={baseline.profile.host.shopDomain}
+        shopDomain={shopDomain}
       />
       <p>
         {baseline.source === "live"
@@ -40,7 +43,10 @@ export function ConfigView({
       {baseline.source === "sample" && baseline.notice && (
         <p className="warning">{baseline.notice}</p>
       )}
+      {/* Keyed by store, so one store's local edits never carry over to another. */}
       <Editor
+        key={draftScope({ source: baseline.source, tenantId, shopDomain })}
+        tenantId={tenantId}
         initialProfile={serializeCanonicalProfile(baseline.profile)}
         baselinePlan={review(baseline.profile, baseline.profile)}
         currentVersion={baseline.version}
@@ -52,8 +58,8 @@ export function ConfigView({
           digest: baseline.digest,
           profile: baseline.profile,
           applyEnabled: baseline.applyEnabled,
-          tenantId: baseline.source === "live" ? baseline.tenantId : undefined,
-          shopDomain: baseline.profile.host.shopDomain,
+          tenantId,
+          shopDomain,
         }}
         initialView={initialView}
       />
