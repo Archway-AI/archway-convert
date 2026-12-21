@@ -1,4 +1,5 @@
 import type { ProfileDiffPlan } from "@archwayai/convert-config";
+import { adminFetch } from "../admin-fetch";
 
 export type Tracked = { readonly version: number; readonly digest: string };
 
@@ -11,9 +12,8 @@ export type EditorState =
 export const isLocked = (state: EditorState) => state.status === "applying";
 
 const post = (url: string, body: string, signal?: AbortSignal) =>
-  fetch(url, {
+  adminFetch(url, {
     method: "POST",
-    credentials: "same-origin",
     headers: { "content-type": "application/json" },
     body,
     ...(signal ? { signal } : {}),
@@ -131,8 +131,7 @@ export async function fetchBaseline(
   signal: AbortSignal,
   tenantId?: string,
 ): Promise<{ ok: true; baseline: FreshBaseline } | { ok: false; message: string }> {
-  const response = await fetch(forTenant("/api/config/baseline", tenantId), {
-    credentials: "same-origin",
+  const response = await adminFetch(forTenant("/api/config/baseline", tenantId), {
     cache: "no-store",
     signal,
   });

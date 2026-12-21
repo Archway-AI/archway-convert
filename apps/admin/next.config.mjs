@@ -1,9 +1,14 @@
+import { requireBasePath } from "./src/chrome.ts";
+
 const external = ["@archwayai/convert-config", "@archwayai/convert-db", "pg"];
+const basePath = requireBasePath(process.env.CONVERT_ADMIN_BASE_PATH);
 
 /** @type {import("next").NextConfig} */
 export default {
   distDir: "dist",
   poweredByHeader: false,
+  ...(basePath ? { basePath } : {}),
+  env: { NEXT_PUBLIC_CONVERT_BASE_PATH: basePath },
   serverExternalPackages: external,
   // Next 16.4 bundles pnpm workspace links despite serverExternalPackages, under Turbopack and
   // Webpack alike, then fails on convert-db's `new URL("../migrations/", import.meta.url)`.
