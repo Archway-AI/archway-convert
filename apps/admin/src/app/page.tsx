@@ -235,6 +235,12 @@ export default async function Dashboard() {
                                 <PromoteWinner
                                   experimentKey={experiment.key}
                                   winnerVariantKey={treatment.variantKey}
+                                  experimentName={experiment.name}
+                                  surface={experiment.surface}
+                                  expectedTenantId={live?.tenantId}
+                                  expectedVersion={live?.configVersion}
+                                  expectedDigest={live?.configDigest}
+                                  storeLabel={live?.shopDomain}
                                 />
                               )}
                             </>

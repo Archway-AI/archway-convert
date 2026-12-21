@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, type ReactNode } from "react";
+import { act, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,12 +14,15 @@ import {
   buildPromo,
   buildSurvey,
   experimentDefaults,
+  experimentFormFromEntry,
   GuidedBuilders,
   MALFORMED_MESSAGE,
   offerDefaults,
   promoDefaults,
+  promoFormFromEntry,
   readDraft,
   surveyDefaults,
+  surveyFormFromEntry,
   type Built,
 } from "../src/app/config/guided-builders";
 import { collectCatalogItems } from "../src/app/rulesets/preview";
@@ -304,8 +307,15 @@ describe("guided builders", () => {
       buildExperiment(profile, { ...experimentDefaults, status: "running", treatmentWeight: "30" }),
     ).toMatchObject({ ok: false });
 
+    const unbound = {
+      ...profile,
+      blocks: (profile["blocks"] as Record<string, unknown>[]).map((block) => {
+        const { experimentKey: _owner, ...rest } = block;
+        return block["key"] === "pair" ? rest : block;
+      }),
+    };
     const next = accepted(
-      buildExperiment(profile, {
+      buildExperiment(unbound, {
         ...experimentDefaults,
         status: "running",
         treatmentWeight: "30",
@@ -333,6 +343,105 @@ describe("guided builders", () => {
     ).toMatchObject({
       ok: false,
     });
+  });
+
+  it("never takes a checkout block from the experiment that owns it", () => {
+    const second = {
+      key: "second",
+      name: "Second",
+      surface: "checkout",
+      slot: "after_items",
+      status: "draft",
+      variants: [
+        { variantKey: "control_holdout", weight: 50, isHoldout: true },
+        { variantKey: "treatment", weight: 50, isHoldout: false, blockKey: "pair" },
+      ],
+    } as const;
+    const shared = {
+      ...profile,
+      experiments: [...(profile["experiments"] as unknown[]), second],
+    };
+    expect(parseConvertProfile(shared).ok).toBe(true);
+    const form = experimentFormFromEntry(second);
+
+    const renamed = accepted(buildExperiment(shared, { ...form, name: "Second renamed" }));
+    expect(renamed["blocks"]).toEqual(profile["blocks"]);
+    expect(renamed["blocks"]).toContainEqual(
+      expect.objectContaining({ key: "pair", experimentKey: "checkout-pair" }),
+    );
+    expect(renamed["experiments"]).toContainEqual({ ...second, name: "Second renamed" });
+
+    const taken = {
+      ok: false,
+      message:
+        "Block pair is already bound to experiment checkout-pair. Choose another block or unbind it first.",
+    };
+    expect(buildExperiment(shared, { ...form, status: "running" })).toEqual(taken);
+    // A new binding is refused even for a draft.
+    expect(buildExperiment(profile, { ...experimentDefaults, blockKey: "pair" })).toEqual(taken);
+  });
+
+  it("keeps bundle settings the offer form does not show", () => {
+    const withBundle = (bundle: Record<string, unknown>) => ({
+      ...profile,
+      blocks: (profile["blocks"] as Record<string, unknown>[]).map((block) =>
+        block["key"] === "cart-offer"
+          ? { ...block, currencyCode: "KWD", cartTransformBundles: [bundle] }
+          : block,
+      ),
+    });
+    const savedBundle = (built: Record<string, unknown>) =>
+      (built["blocks"] as Record<string, unknown>[]).find((b) => b["key"] === "cart-offer")![
+        "cartTransformBundles"
+      ];
+    const form = {
+      ...offerDefaults,
+      blockKey: "cart-offer",
+      mode: "bundle",
+      parentVariantId: "tea-set",
+      title: "New title",
+      components: "teapot",
+    } as const;
+    const simple = {
+      type: "lines_merge",
+      parentVariantId: "tea-set",
+      title: "Tea set",
+      components: [{ variantId: "teapot", quantity: 1 }],
+      maxBundlesPerOrder: 2,
+    };
+    const advanced: Record<string, unknown>[] = [
+      {
+        ...simple,
+        fixedBundlePriceCents: 2150,
+        components: [{ variantId: "teapot", quantity: 3 }],
+      },
+      { ...simple, fixedBundlePriceCents: 2150 },
+      { ...simple, components: [{ variantId: "teapot", quantity: 3 }] },
+      { ...simple, components: undefined, mixAndMatch: { tags: ["tea"], quantity: 2 } },
+      {
+        type: "line_expand",
+        parentVariantId: "tea-set",
+        components: [{ merchandiseId: "teapot", quantity: 1, weightBps: 10000 }],
+      },
+    ];
+    for (const bundle of advanced) {
+      const before = withBundle(bundle);
+      const parsed = parseConvertProfile(before);
+      expect(parsed.ok ? [] : parsed.errors).toEqual([]);
+      expect(buildOffer(before, form)).toEqual({
+        ok: false,
+        message:
+          "Bundle tea-set uses advanced pricing or quantities. Edit it in Source JSON to avoid losing those settings.",
+      });
+    }
+
+    const discounted = withBundle({ ...simple, discountPercent: 5 });
+    expect(savedBundle(accepted(buildOffer(discounted, form)))).toEqual([
+      { ...simple, title: "New title", discountPercent: 10 },
+    ]);
+    expect(savedBundle(accepted(buildOffer(discounted, { ...form, discountPercent: "" })))).toEqual(
+      [{ ...simple, title: "New title" }],
+    );
   });
 
   it("sends the updated profile to the editor pipeline", () => {
@@ -386,6 +495,455 @@ describe("guided builders", () => {
     expect(markup.match(/>Validate</g)).toHaveLength(1);
     expect(markup).toContain(`<code class="digest">${digest}</code>`);
     expect(markup).toContain("Guided builders");
+  });
+
+  it("opens the plan for a guided save and syncs the source view with the URL", async () => {
+    vi.useFakeTimers();
+    try {
+      const digest = "a".repeat(64);
+      const plan: ProfileDiffPlan = {
+        valid: true,
+        validationErrors: [],
+        hasChanges: true,
+        currentDigest: digest,
+        desiredDigest: "b".repeat(64),
+        summary: { added: 1, updated: 0, removed: 0, unchanged: 6 },
+        changes: [{ domain: "promoPlacements", key: "new-promo", action: "add" }],
+      };
+      vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(plan)));
+      mount(
+        <Editor
+          initialProfile={profileText}
+          baselinePlan={{ ...plan, hasChanges: false, changes: [] }}
+          currentVersion={1}
+          currentDigest={digest}
+          applyEnabled
+        />,
+      );
+      expect(button("Apply").disabled).toBe(true);
+      act(() => button("Add placement").click());
+      await act(() => vi.advanceTimersByTimeAsync(10));
+      expect(shown()).toContain("Review changes before applying.");
+      expect(shown()).toContain("Added new-promo");
+      expect(button("Apply").disabled).toBe(false);
+
+      const source = container.querySelector("#profile")!.closest("details")!;
+      const toggle = (open: boolean) =>
+        act(() => {
+          source.open = open;
+          source.dispatchEvent(new Event("toggle"));
+        });
+      toggle(true);
+      expect(window.location.search).toBe("?view=source");
+      expect(source.querySelector("summary")?.textContent).toBe("Hide Source JSON");
+      toggle(false);
+      expect(window.location.search).toBe("");
+      expect(source.querySelector("summary")?.textContent).toBe("Source JSON");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("editing existing entries", () => {
+  type Entry = Record<string, unknown>;
+  type Collection = "promoPlacements" | "surveys" | "experiments";
+  const base = readDraft(profileText)!;
+  const withEntry = (collection: Collection, entry: Entry) => ({
+    ...base,
+    [collection]: [
+      ...(base[collection] as Entry[]).filter((item) => item["key"] !== entry["key"]),
+      entry,
+    ],
+  });
+  const find = (profile: Entry, collection: Collection, key: unknown) =>
+    (profile[collection] as Entry[]).find((item) => item["key"] === key)!;
+
+  const overlay: Entry = {
+    kind: "promo_overlay",
+    key: "vip_overlay",
+    enabled: false,
+    experimentKey: "studio-edit",
+    heading: "Join the list",
+    body: "Early access to new glazes.",
+    badge: "VIP",
+    ctaLabel: "See more",
+    ctaHref: "/pages/vip",
+    targeting: { countries: ["US"], includePathPrefixes: ["/collections"] },
+    frequency: { cooldownHours: 24, maxImpressions: 3 },
+    triggers: [{ type: "cart_value", minCents: 5000 }, { type: "exit_intent" }],
+    leadCapture: {
+      channels: ["sms", "email"],
+      consentRequired: true,
+      consentText: "I agree.",
+      privacyPolicyHref: "/policies/privacy",
+      campaignsWebhookSlotRef: "custody:convert/campaigns",
+    },
+    incentive: { couponCode: "VIP10", label: "10% off" },
+  };
+  const bar: Entry = {
+    kind: "promo_bar",
+    key: "winter-bar",
+    enabled: true,
+    experimentKey: "studio-edit",
+    currencyCode: "JPY",
+    locale: "ja-JP",
+    dismissible: true,
+    ctaLabel: "Shop",
+    ctaHref: "/collections/winter",
+    targeting: { countries: ["JP"], pathPrefixes: ["/collections"] },
+    messages: ["One", "Two", "Three", "Four"],
+    completedMessage: "Unlocked",
+    freeShippingThresholdCents: 8000,
+    countdown: {
+      mode: "fixed",
+      endsAtIso: "2027-01-11T00:00:42Z",
+      onExpire: "show_expired_message",
+      expiredMessage: "Ended",
+    },
+  };
+  const survey: Entry = {
+    key: "post-delivery",
+    enabled: false,
+    slot: "order_status_after_details",
+    prompt: "How did you hear about us?",
+    questionType: "multi_response",
+    maxSelections: 2,
+    options: [
+      { key: "search", label: "Search" },
+      { key: "social", label: "Social media" },
+      { key: "friend", label: "Friend, family or colleague" },
+    ],
+    followUpQuestions: [{ parentOptionKey: "social", prompt: "Which app?", allowFreeText: true }],
+    allowOther: true,
+    otherLabel: "Somewhere else",
+    excludeOrderTags: ["wholesale"],
+    targetCountries: ["US"],
+    targetProductIds: ["teapot"],
+    incentive: { couponCode: "THANKS10", label: "10% off", autoApply: true },
+  };
+  const multiArm: Entry = {
+    key: "three-way",
+    name: "Three way",
+    surface: "landing_page",
+    slot: "featured",
+    status: "paused",
+    guardrails: { minExposuresPerArm: 500, minWinProbability: 0.9 },
+    winnerVariantKey: "b",
+    variants: [
+      { variantKey: "control", weight: 34, isHoldout: true },
+      { variantKey: "a", weight: 33, isHoldout: false },
+      { variantKey: "b", weight: 33, isHoldout: false },
+    ],
+  };
+
+  it("round-trips every saved entry through its form without changing the profile", () => {
+    const cases: [Collection, Entry, (profile: Entry) => Built][] = [
+      ...[overlay, bar, ...(base["promoPlacements"] as Entry[])].map(
+        (entry): [Collection, Entry, (p: Entry) => Built] => [
+          "promoPlacements",
+          entry,
+          (p) => buildPromo(p, promoFormFromEntry(entry)),
+        ],
+      ),
+      ...[survey, ...(base["surveys"] as Entry[])].map(
+        (entry): [Collection, Entry, (p: Entry) => Built] => [
+          "surveys",
+          entry,
+          (p) => buildSurvey(p, surveyFormFromEntry(entry)),
+        ],
+      ),
+      ...[multiArm, ...(base["experiments"] as Entry[])].map(
+        (entry): [Collection, Entry, (p: Entry) => Built] => [
+          "experiments",
+          entry,
+          (p) => buildExperiment(p, experimentFormFromEntry(entry)),
+        ],
+      ),
+    ];
+    for (const [collection, entry, build] of cases) {
+      const profile = withEntry(collection, entry);
+      const before = parseConvertProfile(profile);
+      const after = parseConvertProfile(accepted(build(profile)));
+      if (!before.ok || !after.ok) throw new Error("Invalid fixture " + String(entry["key"]));
+      const strip = (value: typeof before.value) => ({
+        ...value,
+        // An omitted type and an explicit single_choice are the same canonical survey.
+        surveys: value.surveys.map((s) => ({
+          ...s,
+          questionType: s.questionType ?? "single_choice",
+        })),
+      });
+      expect(strip(after.value), String(entry["key"])).toEqual(strip(before.value));
+    }
+  });
+
+  it("changes only the heading of a disabled overlay", () => {
+    const saved = find(base, "promoPlacements", "tableware-restock");
+    const next = accepted(
+      buildPromo(base, { ...promoFormFromEntry(saved), heading: "Back in stock soon" }),
+    );
+    expect(find(next, "promoPlacements", "tableware-restock")).toEqual({
+      ...saved,
+      heading: "Back in stock soon",
+    });
+    const edited = accepted(
+      buildPromo(withEntry("promoPlacements", overlay), {
+        ...promoFormFromEntry(overlay),
+        heading: "Join the studio list",
+      }),
+    );
+    expect(find(edited, "promoPlacements", "vip_overlay")).toEqual({
+      ...overlay,
+      heading: "Join the studio list",
+    });
+    // Fields this schema version does not know are carried through untouched.
+    const unknown = { ...overlay, frequencyCap: { perDay: 1 }, theme: "dark" };
+    const carried = buildPromo(withEntry("promoPlacements", unknown), {
+      ...promoFormFromEntry(unknown),
+      heading: "Join the studio list",
+    });
+    expect(carried.ok && find(carried.profile, "promoPlacements", "vip_overlay")).toEqual({
+      ...unknown,
+      heading: "Join the studio list",
+    });
+  });
+
+  it("never re-enables a placement when enabled is omitted", () => {
+    const { enabled: _enabled, ...form } = promoFormFromEntry(overlay);
+    const profile = withEntry("promoPlacements", overlay);
+    const omitted = accepted(buildPromo(profile, form));
+    expect(find(omitted, "promoPlacements", "vip_overlay")["enabled"]).toBe(false);
+    const enabled = accepted(buildPromo(profile, { ...form, enabled: true }));
+    expect(find(enabled, "promoPlacements", "vip_overlay")["enabled"]).toBe(true);
+  });
+
+  it("changes only message 1 of a four message bar and clears only blank fields", () => {
+    const profile = withEntry("promoPlacements", bar);
+    const form = promoFormFromEntry(bar);
+    expect(form.freeShippingThreshold).toBe("8000");
+    const next = accepted(buildPromo(profile, { ...form, message: "Uno" }));
+    expect(find(next, "promoPlacements", "winter-bar")).toEqual({
+      ...bar,
+      messages: ["Uno", "Two", "Three", "Four"],
+    });
+    const cleared = accepted(
+      buildPromo(profile, {
+        ...form,
+        completedMessage: "",
+        freeShippingThreshold: "",
+        countdown: "none",
+      }),
+    );
+    const {
+      completedMessage: _completed,
+      freeShippingThresholdCents: _threshold,
+      countdown: _countdown,
+      ...rest
+    } = bar;
+    expect(find(cleared, "promoPlacements", "winter-bar")).toEqual(rest);
+  });
+
+  it("refuses to turn a bar into an overlay or the reverse", () => {
+    expect(buildPromo(base, { ...promoDefaults, key: "tableware-restock" })).toEqual({
+      ok: false,
+      message:
+        "Key tableware-restock already exists as a promo overlay. Pick a new key or edit the existing placement.",
+    });
+  });
+
+  it("keeps unexposed survey fields and the option key when a label changes", () => {
+    const profile = withEntry("surveys", survey);
+    const form = surveyFormFromEntry(survey);
+    const next = accepted(
+      buildSurvey(profile, {
+        ...form,
+        optionRows: [
+          ...form.optionRows!.map((row) =>
+            row.key === "social" ? { ...row, label: "Social & Creators" } : row,
+          ),
+          { label: "Trade show" },
+        ],
+      }),
+    );
+    expect(find(next, "surveys", "post-delivery")).toEqual({
+      ...survey,
+      options: [
+        { key: "search", label: "Search" },
+        { key: "social", label: "Social & Creators" },
+        { key: "friend", label: "Friend, family or colleague" },
+        { key: "trade-show", label: "Trade show" },
+      ],
+    });
+  });
+
+  it("matches comma-separated labels to saved option keys", () => {
+    const next = accepted(
+      buildSurvey(base, {
+        ...surveyDefaults,
+        key: "discovery",
+        options: "SEARCH, Search ads, Social posts, Friend or family",
+      }),
+    );
+    expect(find(next, "surveys", "discovery")["options"]).toEqual([
+      { key: "search", label: "SEARCH" },
+      { key: "search-ads", label: "Search ads" },
+      { key: "social", label: "Social posts" },
+      { key: "referral", label: "Friend or family" },
+    ]);
+  });
+
+  it("drops options for open questions but refuses to orphan a follow-up", () => {
+    const { followUpQuestions: _followUps, ...plainSurvey } = survey;
+    const next = accepted(
+      buildSurvey(withEntry("surveys", plainSurvey), {
+        ...surveyFormFromEntry(plainSurvey),
+        questionType: "nps",
+        couponCode: "",
+      }),
+    );
+    const saved = find(next, "surveys", "post-delivery");
+    for (const field of ["options", "maxSelections", "incentive"])
+      expect(saved).not.toHaveProperty(field);
+    expect(saved["excludeOrderTags"]).toEqual(["wholesale"]);
+    expect(
+      buildSurvey(withEntry("surveys", survey), {
+        ...surveyFormFromEntry(survey),
+        questionType: "nps",
+      }),
+    ).toMatchObject({ ok: false, message: expect.stringContaining("depends on option social") });
+  });
+
+  it("keeps guardrails and custom arms, and reweights standard experiments in place", () => {
+    const next = accepted(
+      buildExperiment(withEntry("experiments", multiArm), {
+        ...experimentFormFromEntry(multiArm),
+        name: "Renamed",
+        treatmentWeight: "10",
+      }),
+    );
+    expect(find(next, "experiments", "three-way")).toEqual({ ...multiArm, name: "Renamed" });
+
+    const saved = {
+      ...find(base, "experiments", "checkout-pair"),
+      guardrails: { minExposuresPerArm: 9 },
+    };
+    const reweighted = accepted(
+      buildExperiment(withEntry("experiments", saved), {
+        ...experimentFormFromEntry(saved),
+        treatmentWeight: "20",
+      }),
+    );
+    expect(find(reweighted, "experiments", "checkout-pair")).toEqual({
+      ...saved,
+      variants: [
+        { variantKey: "control_holdout", weight: 80, isHoldout: true, blockKey: "baseline" },
+        { variantKey: "treatment", weight: 20, isHoldout: false, blockKey: "pair" },
+      ],
+    });
+  });
+
+  function Harness({ initial, onText }: { initial: string; onText: (text: string) => void }) {
+    const [text, setText] = useState(initial);
+    return (
+      <GuidedBuilders
+        profileText={text}
+        locked={false}
+        onUpdateProfile={(next) => {
+          setText(next);
+          onText(next);
+        }}
+      />
+    );
+  }
+  const panel = () => {
+    const visible = container.querySelector<HTMLElement>("[role=tabpanel]:not([hidden])")!;
+    return {
+      field: (label: string) => {
+        const match = [...visible.querySelectorAll("label")].find((node) =>
+          node.textContent?.startsWith(label),
+        );
+        if (!match) throw new Error("No field " + label);
+        return match.querySelector<HTMLInputElement>("input, select")!;
+      },
+      press: (name: string) => {
+        const match = [...visible.querySelectorAll("button")].find((b) => b.textContent === name);
+        if (!match) throw new Error("No button " + name);
+        act(() => match.click());
+      },
+    };
+  };
+  const type = (field: HTMLInputElement, value: string) =>
+    act(() => {
+      const select = field instanceof HTMLSelectElement;
+      const proto = select ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event(select ? "change" : "input", { bubbles: true }));
+    });
+
+  it("loads the selected entry in Edit existing and saves only the shown change", () => {
+    const update = vi.fn<(text: string) => void>();
+    mount(<Harness initial={profileText} onText={update} />);
+    panel().press("Edit existing");
+    expect(panel().field("Message").value).toBe("Free shipping on the studio collection");
+    type(panel().field("Existing placement"), "tableware-restock");
+    expect(panel().field("Enabled").checked).toBe(false);
+    expect(panel().field("Scroll depth (%)").value).toBe("60");
+    type(panel().field("Heading"), "Back soon");
+    panel().press("Update placement");
+    const saved = find(base, "promoPlacements", "tableware-restock");
+    expect(
+      find(JSON.parse(update.mock.lastCall![0]), "promoPlacements", "tableware-restock"),
+    ).toEqual({ ...saved, heading: "Back soon" });
+
+    act(() => button("Survey").click());
+    panel().press("Edit existing");
+    expect(container.querySelector(".option-rows")?.textContent).toContain("social");
+    type(panel().field("Option 2"), "Social & Creators");
+    panel().press("+ Add option");
+    type(panel().field("Option 5"), "Podcast");
+    panel().press("Update survey");
+    expect(find(JSON.parse(update.mock.lastCall![0]), "surveys", "discovery")["options"]).toEqual([
+      { key: "search", label: "Search" },
+      { key: "social", label: "Social & Creators" },
+      { key: "referral", label: "Friend or family" },
+      { key: "newsletter", label: "Newsletter" },
+      { key: "podcast", label: "Podcast" },
+    ]);
+  });
+
+  it("keeps the saved block of a cart experiment edited in the UI", () => {
+    const update = vi.fn<(text: string) => void>();
+    mount(<Harness initial={profileText} onText={update} />);
+    act(() => button("Experiment").click());
+    panel().press("Edit existing");
+    type(panel().field("Existing experiment"), "cart-pair");
+    type(panel().field("Name"), "Cart test");
+    panel().press("Update experiment");
+    expect(find(JSON.parse(update.mock.lastCall![0]), "experiments", "cart-pair")).toEqual({
+      ...find(base, "experiments", "cart-pair"),
+      name: "Cart test",
+    });
+  });
+
+  it("does not overwrite an existing key from Create new, and edits what it just added", () => {
+    const update = vi.fn<(text: string) => void>();
+    mount(<Harness initial={profileText} onText={update} />);
+    type(panel().field("Placement key"), "studio-weekend-shipping");
+    expect(shown()).toContain("Key studio-weekend-shipping already exists.");
+    expect(button("Add placement").disabled).toBe(true);
+    type(panel().field("Placement key"), "spring-bar");
+    panel().press("Add placement");
+    expect(panel().field("Existing placement").value).toBe("spring-bar");
+    expect(shown()).not.toContain("already exists");
+  });
+
+  it("reloads the form when its entry changes in Source JSON", () => {
+    mount(<GuidedBuilders profileText={profileText} locked={false} onUpdateProfile={vi.fn()} />);
+    panel().press("Edit existing");
+    const changed = profileText.replace("Free shipping on the studio collection", "From source");
+    mount(<GuidedBuilders profileText={changed} locked={false} onUpdateProfile={vi.fn()} />);
+    expect(panel().field("Message").value).toBe("From source");
   });
 });
 

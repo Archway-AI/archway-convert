@@ -163,6 +163,18 @@ async function closeContext(context) {
   await context.close();
 }
 
+/** The raw editor starts collapsed on /config, below the change plan and the guided builders. */
+async function openSourceJson(page) {
+  assert.equal(await page.locator("#profile").isVisible(), false, "Source JSON starts collapsed");
+  await page.locator("summary", { hasText: /^Source JSON$/ }).click();
+  await page.locator("#profile").waitFor({ state: "visible" });
+  await page.waitForURL((url) => url.searchParams.get("view") === "source", { timeout: 2000 });
+}
+async function openTechnicalDetails(page) {
+  await page.locator("summary", { hasText: "Technical details" }).click();
+  await page.locator("code.digest").waitFor({ state: "visible" });
+}
+
 const asideCount = (page) => page.locator("aside").count();
 /** Every in-app link on the page must carry ?embedded=1. */
 const unsuffixedLinks = (page) =>
@@ -356,7 +368,28 @@ async function auditDefault() {
         await checkOverflow("country change");
       }
       if (route === "/config") {
-        const editor = page.locator("textarea");
+        assert.deepEqual(
+          await page.locator("main h2").allInnerTexts(),
+          ["Change plan", "Guided builders", "convert-profile.json"],
+          "Config section order",
+        );
+        const saved = page.getByRole("button", { name: "Edit existing", exact: true });
+        await saved.click();
+        await page.getByLabel("Existing placement").selectOption("tableware-restock");
+        assert.equal(await page.getByRole("checkbox", { name: "Enabled" }).isChecked(), false);
+        await checkOverflow("editing a placement");
+        await page.getByRole("tab", { name: "Survey", exact: true }).click();
+        await saved.click();
+        await page.getByRole("button", { name: "+ Add option" }).click();
+        await checkOverflow("editing a survey");
+        await checkAccessibility(page);
+        await page.screenshot({
+          path: join(folder, "config-edit-" + width + ".png"),
+          fullPage: true,
+        });
+        await openTechnicalDetails(page);
+        await openSourceJson(page);
+        const editor = page.locator("#profile");
         assert.equal(await editor.evaluate((n) => getComputedStyle(n).whiteSpace), "pre");
         const [validate, dryRun] = await Promise.all(
           ["Validate", "Dry-run plan"].map((name) =>
@@ -382,6 +415,8 @@ async function auditDefault() {
         profile.landingPages[0].enabled = false;
         await editor.fill(JSON.stringify(profile));
         await page.getByRole("button", { name: /dry.run/i }).click();
+        await page.getByText("enabled: on -> off").waitFor({ timeout: 5000 });
+        await openTechnicalDetails(page);
         await page
           .locator("code")
           .filter({ hasText: /[a-f0-9]{64}/ })
@@ -431,6 +466,7 @@ async function auditDefault() {
       assert((await page.evaluate(horizontalOverflow)) <= 0, `${route} dark overflow at ${width}`);
       await checkAccessibility(page);
       if (route === "/config") {
+        await openSourceJson(page);
         const dryRun = await background(page, 'main button:text-is("Dry-run plan")');
         assert.equal(dryRun, "rgb(94, 234, 212)", "Dark primary fill");
         const ink = await page
@@ -535,7 +571,8 @@ async function auditDefault() {
       }
       if (route === "/config") {
         // Toggling embedding client-side must keep the page mounted, so an unsaved draft survives.
-        const editor = page.locator("main textarea");
+        await openSourceJson(page);
+        const editor = page.locator("#profile");
         const draft = (await editor.inputValue()).replace(/\s*$/, "\n") + "unsaved draft " + width;
         await editor.fill(draft);
         await page.evaluate(() => history.pushState({}, "", "/config"));

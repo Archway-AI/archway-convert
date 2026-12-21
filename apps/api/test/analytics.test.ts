@@ -1,6 +1,11 @@
-import { loadConvertKernelWasm, computeExperimentLiftWasm } from "@archwayai/convert-rules-engine";
+import {
+  loadConvertKernelWasm,
+  computeExperimentLiftWasm,
+  getSharedConvertKernelWasm,
+} from "@archwayai/convert-rules-engine";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { loadAnalyticsOverview, presentAnalyticsOverview } from "../src/growth-reads.ts";
 import { ADMIN_TOKEN, createHarness, type Harness } from "./support/harness.ts";
 
 let h: Harness;
@@ -98,6 +103,8 @@ it("uses weighted Rust lift and order-level Welch moments in the selected exposu
     incrementalRevenueCents: 16665,
     surveyImpressions: 2,
     surveyResponses: 1,
+    // Provisioned tenants start at config version 0 with no digest or store connection.
+    configVersion: 0,
     surveyResponseRate: 0.5,
     experiments: [
       {
@@ -232,4 +239,49 @@ it("keeps analytics overview 200 when extreme revenue overflows JS safe sum-of-s
       }),
     ]),
   });
+});
+
+const readOverview = async (id: string) =>
+  presentAnalyticsOverview(
+    await getSharedConvertKernelWasm(),
+    { tenantId: id, days: 30 },
+    await withTenantTransaction(h.db.pool, id, (client) =>
+      loadAnalyticsOverview(client, { tenantId: id, days: 30 }),
+    ),
+  );
+
+it("reports the config version, digest and configured store the overview was read at", async () => {
+  const id = await h.provisionTenant("bound", false);
+  const digest = "d".repeat(64);
+  await withTenantTransaction(h.db.pool, id, async (client) => {
+    await client.query(
+      "update convert.tenants set config_version = 7, config_digest = $2 where tenant_id = $1",
+      [id, digest],
+    );
+    await client.query("delete from convert.host_connections where tenant_id = $1", [id]);
+    await client.query(
+      `insert into convert.host_connections(tenant_id,host,deployment,shop_domain,api_version,status,created_at)
+ select t.tenant_id, t.host, d.deployment, d.shop_domain, '2026-10', 'active', d.created_at
+   from convert.tenants t,
+        lateral (values ('older', 'older.myshopify.com', now() - interval '1 year'),
+                        (t.deployment, 'current.myshopify.com', now())) d(deployment, shop_domain, created_at)
+  where t.tenant_id = $1`,
+      [id],
+    );
+  });
+  const app = await readOverview(id);
+  expect(app).toMatchObject({
+    configVersion: 7,
+    configDigest: digest,
+    shopDomain: "current.myshopify.com",
+  });
+  await withTenantTransaction(h.db.pool, id, async (client) => {
+    await client.query("update convert.tenants set config_digest = null where tenant_id = $1", [
+      id,
+    ]);
+    await client.query("delete from convert.host_connections where tenant_id = $1", [id]);
+  });
+  const bare = await readOverview(id);
+  expect(bare).not.toHaveProperty("configDigest");
+  expect(bare).not.toHaveProperty("shopDomain");
 });

@@ -166,7 +166,7 @@ it("renders live data on every configured page with no preview content", async (
     expect(html, name).not.toMatch(PREVIEW);
     expect(html, name).not.toContain('role="alert"');
   }
-  const config = render(await Config());
+  const config = render(await Config({}));
   expect(config).toContain("Review the live profile at version 7");
   expect(config).toContain("Apply is disabled");
   expect(config).toContain("Smoke Ruleset");
@@ -185,7 +185,7 @@ it("fails visibly, never falling back to the sample, when configured upstreams a
     expect(html, name).toContain('role="alert"');
     expect(html, name).not.toMatch(PREVIEW);
   }
-  const config = render(await Config());
+  const config = render(await Config({}));
   expect(config).toContain("The live profile is unavailable. Showing the sample profile.");
   expect(config).not.toContain("Review the live profile");
   expect(sample.rulesets.length).toBeGreaterThan(0);
@@ -199,7 +199,7 @@ it("fails visibly on every configured page when the caller has no gateway creden
     expect(html, name).not.toMatch(PREVIEW);
   }
   headerMock.mockResolvedValueOnce(new Headers());
-  expect(render(await Config())).toContain("Sign in through the Archway Console gateway");
+  expect(render(await Config({}))).toContain("Sign in through the Archway Console gateway");
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
@@ -215,7 +215,7 @@ it("fails closed on every configured SSR page when dual credentials are presente
     expect(html, name).not.toMatch(PREVIEW);
   }
   headerMock.mockResolvedValueOnce(dualHeaders);
-  const configHtml = render(await Config());
+  const configHtml = render(await Config({}));
   expect(configHtml).toContain("The live profile is unavailable for this session.");
   expect(configHtml).not.toMatch(PREVIEW);
   expect(fetchMock).not.toHaveBeenCalled();

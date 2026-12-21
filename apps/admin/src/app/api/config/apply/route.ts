@@ -3,12 +3,13 @@ import { canonicalizeProfile, parseConvertProfile } from "@archwayai/convert-con
 import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
+  DIGEST,
   gatewayAuthorization,
   isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
   readJsonRequest,
 } from "../../../../http";
-import { configApi, DIGEST } from "../../../../plan";
+import { configApi } from "../../../../plan";
 
 const NO_STORE = ADMIN_RESPONSE_HEADERS;
 const MAX_UPSTREAM_BYTES = 1_048_576;

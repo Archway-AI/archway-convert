@@ -19,6 +19,20 @@ const post = (url: string, body: string, signal?: AbortSignal) =>
     ...(signal ? { signal } : {}),
   });
 
+const errorMessages: Readonly<Record<string, string>> = {
+  store_selection_required:
+    "Select a store in Archway Console before reviewing or applying changes.",
+  dual_credentials_rejected:
+    "Your session sent conflicting credentials. Reload from Archway Console and try again.",
+  forbidden: "Your account does not have permission to edit this store's configuration.",
+  api_unavailable: "Configuration API is unavailable. Retry in a moment.",
+};
+/** Routes send either readable copy or one of the codes above. */
+const errorMessage = (error: unknown, fallback: string) => {
+  const text = String(error ?? fallback);
+  return Object.hasOwn(errorMessages, text) ? errorMessages[text]! : text;
+};
+
 async function json(response: Response): Promise<Record<string, unknown>> {
   return response.json().catch(() => ({}));
 }
@@ -29,11 +43,19 @@ export async function submitPlan(
 ): Promise<{ ok: true; plan: ProfileDiffPlan } | { ok: false; message: string }> {
   const response = await post("/api/config/plan", text, signal);
   const data = await json(response);
+  if (
+    data.error === "unauthorized" ||
+    (response.status === 401 && data.error !== "dual_credentials_rejected")
+  )
+    return {
+      ok: false,
+      message: "Sign in through the Archway Console gateway to review changes.",
+    };
   return response.ok
     ? { ok: true, plan: data as unknown as ProfileDiffPlan }
     : {
         ok: false,
-        message: String(data.error ?? "Validation unavailable. Select Validate to retry."),
+        message: errorMessage(data.error, "Validation unavailable. Select Validate to retry."),
       };
 }
 
@@ -50,12 +72,12 @@ export async function submitApply(text: string, tracked: Tracked): Promise<Apply
         expectedDigest: tracked.digest,
       }),
     );
-    if (response.status === 401)
+    const data = await json(response);
+    if (response.status === 401 && data.error !== "dual_credentials_rejected")
       return {
         ok: false,
         message: "Sign in through the Archway Console gateway to apply changes.",
       };
-    const data = await json(response);
     if (response.ok && (data.applied === true || data.noOp === true)) {
       const next = { version: Number(data.version), digest: String(data.digest) };
       return {
@@ -66,7 +88,7 @@ export async function submitApply(text: string, tracked: Tracked): Promise<Apply
           : `No changes to apply. Version ${next.version} is current.`,
       };
     }
-    return { ok: false, message: String(data.error ?? "Review the plan and retry.") };
+    return { ok: false, message: errorMessage(data.error, "Review the plan and retry.") };
   } catch {
     return {
       ok: false,

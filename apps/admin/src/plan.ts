@@ -7,6 +7,7 @@ import {
 import { authorizeAdminAuthorization, authorizeAdminRequest, consoleOidcMode } from "./auth";
 import { sample } from "./sample";
 import {
+  DIGEST,
   gatewayAuthorization,
   isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
@@ -19,7 +20,6 @@ export function review(profile: unknown, baseline: ConvertProfile = sample) {
   return planProfileDiff(baseline, profile);
 }
 
-export const DIGEST = /^[a-f0-9]{64}$/;
 export function applyEndpoint() {
   return trustedEndpoint(process.env.CONVERT_CONFIG_APPLY_URL);
 }
