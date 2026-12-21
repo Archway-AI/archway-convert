@@ -33,6 +33,7 @@ interface Question {
   promoters: number;
   passives: number;
   detractors: number;
+  currencyCode: string | null;
   answers: {
     key: string;
     count: number;
@@ -56,7 +57,15 @@ export async function getSurveysSummary(client: DbClient, { tenantId, days }: Wi
               percentile_cont(0.5) within group (order by submit_delta_ms) as median,
               count(*) filter (where nps_score>=9)::int as promoters,
               count(*) filter (where nps_score between 7 and 8)::int as passives,
-              count(*) filter (where nps_score<=6)::int as detractors
+              count(*) filter (where nps_score<=6)::int as detractors,
+              -- One currency for the whole survey, or null. Rows with revenue decide it when there are any.
+              case when count(*) filter (where attributed_revenue_cents>0) > 0 then
+                     case when count(distinct upper(currency_code)) filter (where attributed_revenue_cents>0) = 1
+                            and not coalesce(bool_or(currency_code is null) filter (where attributed_revenue_cents>0), false)
+                          then min(upper(currency_code)) filter (where attributed_revenue_cents>0) end
+                   when count(distinct upper(currency_code)) filter (where currency_code is not null) = 1
+                     then min(upper(currency_code)) filter (where currency_code is not null)
+              end as currency_code
        from responses group by survey_key
      ), options as (
        select survey_key,option_key as key,count(*)::int as count,
@@ -76,6 +85,7 @@ export async function getSurveysSummary(client: DbClient, { tenantId, days }: Wi
             coalesce(t.clarifications,0) as clarifications,t.median,
             coalesce(t.promoters,0) as promoters,coalesce(t.passives,0) as passives,
             coalesce(t.detractors,0) as detractors,coalesce(a.answers,'[]') as answers,
+            t.currency_code as "currencyCode",
             (select hc.shop_domain
                from convert.tenants t
                join convert.host_connections hc
@@ -147,6 +157,7 @@ export async function getSurveysSummary(client: DbClient, { tenantId, days }: Wi
         responses,
         responseRatePct: q.impressions > 0 ? 100 * ratio(responses, q.impressions) : null,
         clarificationsCount: q.clarifications,
+        currencyCode: q.currencyCode && /^[A-Z]{3}$/.test(q.currencyCode) ? q.currencyCode : null,
         options,
       };
     }),

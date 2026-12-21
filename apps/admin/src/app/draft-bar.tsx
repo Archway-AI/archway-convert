@@ -5,23 +5,27 @@ import { usePathname, useRouter } from "next/navigation";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { withEmbeddedQuery } from "../chrome";
 import { Sep } from "../sep";
+import { formatSlot } from "../slots";
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
 import { display, PlanChanges } from "./config/plan-changes";
-import { isObject, str, type Json } from "./config/promo-builder";
+import { isObject, objects, str, type Json } from "./config/promo-builder";
+import { questionTypes } from "./config/survey-builder";
 import {
-  applyStagedPromos,
+  allStagedEdits,
+  applyStagedDraft,
   conflictId,
   findPromo,
   reconcileDraftWithBaseline,
-  stagedEdits,
+  sameJson,
   useDraftStore,
-  WHOLE_PROMO,
+  WHOLE_ENTRY,
   withoutPublished,
   type Baseline,
   type ConflictChoice,
+  type DraftDomain,
   type DraftWorkspace,
   type FieldConflict,
-  type PromoDraft,
+  type WorkspaceDraft,
 } from "./draft-store";
 import { EmbeddedContext } from "./workspace";
 
@@ -43,7 +47,6 @@ type Phase =
   | { readonly step: "error"; readonly message: string };
 
 const fieldLabels: Readonly<Record<string, string>> = {
-  [WHOLE_PROMO]: "Whole promo",
   enabled: "Enabled",
   messages: "Messages",
   completedMessage: "Completed message",
@@ -52,13 +55,129 @@ const fieldLabels: Readonly<Record<string, string>> = {
   heading: "Heading",
   triggers: "Triggers",
   leadCapture: "Lead capture",
+  prompt: "Prompt",
+  questionType: "Question type",
+  slot: "Placement slot",
+  options: "Options",
+  allowOther: "Other option",
+  otherLabel: "Other label",
+  randomizeOptions: "Randomize options",
+  skipReturningCustomers: "Skip returning customers",
+  maxSelections: "Max selections",
+  incentive: "Incentive",
+  followUpQuestions: "Follow-up questions",
+  targetCountries: "Target countries",
+  targetProductIds: "Target products",
+  excludeOrderTags: "Excluded order tags",
+  metafieldNamespace: "Metafield namespace",
+  metafieldKey: "Metafield key",
+  kind: "Promo type",
+  currencyCode: "Currency",
+  targeting: "Targeting",
+  frequency: "Frequency",
+  body: "Body",
+  ctaLabel: "Button label",
+  ctaHref: "Button link",
 };
+const wholeLabels = { promos: "Whole promo", surveys: "Whole survey" } as const;
 
-function conflictValue({ field }: FieldConflict, value: unknown, currency: string) {
-  if (field !== WHOLE_PROMO) return display(field, value, currency);
+/** Each option with its key, which stays the same when the label changes. */
+const optionList = (value: unknown) =>
+  objects(value)
+    .map((option) => `${str(option["label"])} (${str(option["key"])})`)
+    .join(", ");
+
+const followUpList = (value: unknown) =>
+  objects(value)
+    .map((followUp) =>
+      [
+        `${str(followUp["prompt"])} (after ${str(followUp["parentOptionKey"])})`,
+        ...(Array.isArray(followUp["options"])
+          ? [`options: ${optionList(followUp["options"]) || "none"}`]
+          : []),
+        `free text ${display("allowFreeText", followUp["allowFreeText"], "USD")}`,
+        ...(followUp["metafieldKey"] ? [`metafield key ${str(followUp["metafieldKey"])}`] : []),
+      ].join(", "),
+    )
+    .join("; ");
+
+function fieldValue(domain: DraftDomain, field: string, value: unknown, currency: string) {
+  if (domain === "surveys") {
+    if (Array.isArray(value) && value.length) {
+      if (field === "options") return optionList(value);
+      if (field === "followUpQuestions") return followUpList(value);
+    }
+    if (field === "questionType" && value !== undefined)
+      return questionTypes.find(([type]) => type === value)?.[1] ?? str(value);
+    if (field === "slot" && typeof value === "string") return formatSlot(value);
+  }
+  return display(field, value, currency);
+}
+
+/** What names an entry when the other side no longer has it. */
+function entrySummary(domain: DraftDomain, value: unknown) {
   if (!isObject(value)) return "Removed from the store";
+  if (domain === "surveys") return str(value["prompt"]) || str(value["key"]);
   const [message] = Array.isArray(value["messages"]) ? value["messages"] : [];
   return str(value["heading"]) || str(message) || str(value["key"]);
+}
+
+/** Only promos carry amounts, each in the currency of its own live entry. */
+const conflictCurrency = ({ domain, key }: FieldConflict, live: Json) =>
+  (domain === "promos" && str(findPromo(live, key)?.["currencyCode"])) || "USD";
+
+function ConflictValues({ live, draft }: { live: string; draft: string }) {
+  return (
+    <dl className="conflict-values">
+      <div>
+        <dt>Live store value</dt>
+        <dd>{live}</dd>
+      </div>
+      <div>
+        <dt>Your draft value</dt>
+        <dd>{draft}</dd>
+      </div>
+    </dl>
+  );
+}
+
+const entryCurrency = (entry: Json) => str(entry["currencyCode"]) || "USD";
+
+/** Every setting that differs between two versions of an entry, then both versions in full. */
+function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
+  const both = isObject(liveValue) && isObject(draftValue);
+  const fields = both
+    ? [...new Set([...Object.keys(liveValue), ...Object.keys(draftValue)])].filter(
+        (field) => !sameJson(liveValue[field], draftValue[field]),
+      )
+    : [];
+  return (
+    <>
+      {both ? (
+        fields.map((field) => (
+          <div key={field} role="group" aria-label={`${fieldLabels[field] ?? field} difference`}>
+            <h4>{fieldLabels[field] ?? field}</h4>
+            <ConflictValues
+              live={fieldValue(domain, field, liveValue[field], entryCurrency(liveValue))}
+              draft={fieldValue(domain, field, draftValue[field], entryCurrency(draftValue))}
+            />
+          </div>
+        ))
+      ) : (
+        <ConflictValues
+          live={entrySummary(domain, liveValue)}
+          draft={entrySummary(domain, draftValue)}
+        />
+      )}
+      <details className="technical">
+        <summary>View full live and draft values</summary>
+        <h4>Live store value</h4>
+        <pre>{liveValue ? JSON.stringify(liveValue, null, 2) : "Removed from the store"}</pre>
+        <h4>Your draft value</h4>
+        <pre>{JSON.stringify(draftValue, null, 2)}</pre>
+      </details>
+    </>
+  );
 }
 
 function Conflict({
@@ -70,23 +189,23 @@ function Conflict({
   currency: string;
   onChoose: (choice: ConflictChoice) => void;
 }) {
-  const label = fieldLabels[conflict.field] ?? conflict.field;
+  const { domain, key, field, liveValue, draftValue } = conflict;
+  const whole = field === WHOLE_ENTRY;
+  const label = whole ? wholeLabels[domain] : (fieldLabels[field] ?? field);
   return (
-    <div className="entry" role="group" aria-label={`${label} of ${conflict.key}`}>
+    <div className="entry" role="group" aria-label={`${label} of ${key}`}>
       <h3>{label}</h3>
       <p>
-        <code>{conflict.key}</code>
+        <code>{key}</code>
       </p>
-      <dl className="conflict-values">
-        <div>
-          <dt>Live store value</dt>
-          <dd>{conflictValue(conflict, conflict.liveValue, currency)}</dd>
-        </div>
-        <div>
-          <dt>Your draft value</dt>
-          <dd>{conflictValue(conflict, conflict.draftValue, currency)}</dd>
-        </div>
-      </dl>
+      {whole ? (
+        <EntryDifferences {...conflict} />
+      ) : (
+        <ConflictValues
+          live={fieldValue(domain, field, liveValue, currency)}
+          draft={fieldValue(domain, field, draftValue, currency)}
+        />
+      )}
       <div className="actions">
         <Button variant="secondary" onClick={() => onChoose("draft")}>
           Keep my edit
@@ -110,7 +229,7 @@ function ReviewDialog({
   onPublished,
 }: {
   workspace: DraftWorkspace;
-  draft: PromoDraft;
+  draft: WorkspaceDraft;
   onClose: () => void;
   onDiscard: () => void;
   onPublished: (message: string) => void;
@@ -131,8 +250,8 @@ function ReviewDialog({
     if (next && !signal.aborted) setPhase(next);
   }
 
-  const plan = async (from: PromoDraft, baseline: Baseline, signal: AbortSignal) => {
-    const candidate = applyStagedPromos(baseline.profile, from);
+  const plan = async (from: WorkspaceDraft, baseline: Baseline, signal: AbortSignal) => {
+    const candidate = applyStagedDraft(baseline.profile, from);
     const result = await submitPlan(JSON.stringify(candidate), signal, tenantId);
     return result.ok
       ? ({ step: "ready", plan: result.plan, candidate } as const)
@@ -140,7 +259,7 @@ function ReviewDialog({
   };
 
   /** Loads the latest baseline, then rebases the draft or asks about it. */
-  const recover = async (from: PromoDraft, signal: AbortSignal): Promise<Phase | null> => {
+  const recover = async (from: WorkspaceDraft, signal: AbortSignal): Promise<Phase | null> => {
     const result = await fetchBaseline(signal, tenantId);
     if (signal.aborted) return null;
     if (!result.ok) return { step: "error", message: result.message };
@@ -161,14 +280,14 @@ function ReviewDialog({
     };
   };
 
-  const review = (from: PromoDraft, baseline: Baseline) =>
+  const review = (from: WorkspaceDraft, baseline: Baseline) =>
     run(async (signal) => {
       if (baseline.version !== from.baseVersion || baseline.digest !== from.baseDigest)
         return recover(from, signal);
       const next = await plan(from, baseline, signal);
       // The server plans against its current profile, so a different digest means the store moved.
       return next.step === "ready" && next.plan.currentDigest !== from.baseDigest
-        ? recover(from, signal).then((phase) => phase ?? next)
+        ? recover(from, signal).then((recovered) => recovered ?? next)
         : next;
     });
 
@@ -190,7 +309,7 @@ function ReviewDialog({
       setPhase({ step: "drift", fresh, conflicts: result.conflicts, choices });
       return;
     }
-    if (!stagedEdits(result.draft).length) {
+    if (!allStagedEdits(result.draft).length) {
       advance(scope, fresh, () => null);
       onPublished(`Nothing left to publish. Version ${fresh.version} is current.`);
       return;
@@ -218,7 +337,7 @@ function ReviewDialog({
     else setPhase({ step: "error", message: outcome.message });
   }
 
-  const count = stagedEdits(draft).length;
+  const count = allStagedEdits(draft).length;
   const applying = phase.step === "applying";
   const reviewed = phase.step === "ready" || applying ? phase : null;
   const discard = (
@@ -288,7 +407,7 @@ function ReviewDialog({
           <Conflict
             key={conflictId(conflict)}
             conflict={conflict}
-            currency={str(findPromo(phase.fresh.profile, conflict.key)?.["currencyCode"]) || "USD"}
+            currency={conflictCurrency(conflict, phase.fresh.profile)}
             onChoose={(choice) =>
               reapply(phase.fresh, { ...phase.choices, [conflictId(conflict)]: choice })
             }
@@ -327,7 +446,7 @@ function SaveBar({
   onNotice,
 }: {
   workspace: DraftWorkspace;
-  draft: PromoDraft | null;
+  draft: WorkspaceDraft | null;
   notice: string | null;
   onNotice: (message: string | null) => void;
 }) {
@@ -336,12 +455,12 @@ function SaveBar({
   const router = useRouter();
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
-  const count = stagedEdits(draft).length;
+  const count = allStagedEdits(draft).length;
 
   function discard() {
     setOpen(false);
     update(workspace.scope, () => null);
-    // An open editor may be showing a promo that only existed in the draft.
+    // An open editor may be showing an entry that only existed in the draft.
     router.push(withEmbeddedQuery(pathname, queryEmbedded));
   }
 

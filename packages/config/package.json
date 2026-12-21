@@ -22,6 +22,10 @@
       "types": "./dist/currency.d.ts",
       "import": "./dist/currency.js"
     },
+    "./survey-delivery": {
+      "types": "./dist/survey-delivery.d.ts",
+      "import": "./dist/survey-delivery.js"
+    },
     "./schema": {
       "types": "./dist/schema.d.ts",
       "import": "./dist/schema.js"

@@ -161,6 +161,7 @@ it("does not multiply responses across impressions or suppress zero-count option
           responses: 1,
           responseRatePct: 50,
           clarificationsCount: 1,
+          currencyCode: null,
           options: [
             {
               key: "one",

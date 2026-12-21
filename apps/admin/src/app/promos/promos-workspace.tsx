@@ -117,7 +117,11 @@ export function PromosWorkspace({
   const { baseline, draft, update } = workspace;
   const [target, setTarget] = useState<string | null>(null);
 
-  if (initialEditKey !== undefined || initialNew)
+  const editing = initialEditKey !== undefined || initialNew;
+  // This component outlives the editor, so a followed target would reopen it from the list.
+  if (editing && target !== null) setTarget(null);
+
+  if (editing)
     return (
       <PromoEditor
         key={initialEditKey ?? ""}

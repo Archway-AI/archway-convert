@@ -3,19 +3,22 @@ import { Button } from "@archwayai/ui/ui";
 import type { ProfileDiffPlan } from "@archwayai/convert-config";
 import { useEffect, useState } from "react";
 import {
-  applyStagedPromos,
+  allStagedEdits,
+  applyStagedDraft,
+  malformedLists,
   reconcileDraftWithBaseline,
-  revertStagedPromos,
-  stagedEdits,
+  revertStagedDraft,
+  stagedDomains,
   useWorkspaceDraft,
   withoutPublished,
   type LoadedBaseline,
-  type PromoDraft,
+  type UnresolvedEdit,
+  type WorkspaceDraft,
 } from "../draft-store";
 import { GuidedBuilders, readDraft } from "./guided-builders";
 import { isLocked, submitApply, submitPlan, type EditorState } from "./model";
 import { PlanChanges } from "./plan-changes";
-import { hasPromoList, type Json } from "./promo-builder";
+import type { Json } from "./promo-builder";
 import { Sep } from "../../sep";
 
 export type EditorView = "review" | "source";
@@ -29,25 +32,53 @@ const UNKNOWN_WORKSPACE: LoadedBaseline = {
   applyEnabled: false,
 };
 
-/** What loading staged promos did to the Source JSON, so Discard can undo exactly that. */
-interface LoadedPromos {
+/** What loading staged changes did to the Source JSON, so Discard can undo exactly that. */
+interface LoadedDraft {
   readonly before: string;
   readonly beforeProfile: Json;
   readonly after: string;
-  readonly draft: PromoDraft;
+  readonly draft: WorkspaceDraft;
 }
 
 type Handoff = "offered" | "loaded" | "stuck" | "invalid" | "malformed" | "conflict";
-const handoffWarnings: Partial<Record<Handoff, string>> = {
-  invalid:
-    "Source JSON has a syntax error. Fix or revert it, then load your staged changes. Your text was not changed.",
-  malformed:
-    "Fix promoPlacements in convert-profile.json (expected a list) before loading staged changes.",
-  conflict:
-    "Source JSON has different values for the same settings. Review the conflict from Promos, or revert those settings here first. Your text was not changed.",
-  stuck:
-    "The discarded promo changes are still in Source JSON because it could not be read. Apply stays off until they are removed. Fix the syntax and make promoPlacements a list, then select Discard again.",
-};
+
+/** How the banner names the pages and lists a draft comes from. */
+function draftSource(draft: WorkspaceDraft | null) {
+  const [only, second] = stagedDomains(draft);
+  if (only && !second)
+    return only === "promos"
+      ? { kind: "promo ", pages: "Promos", lists: ["promoPlacements"] }
+      : { kind: "survey ", pages: "Surveys", lists: ["surveys"] };
+  return { kind: "", pages: "Promos and Surveys", lists: ["promoPlacements", "surveys"] };
+}
+
+const entryNames = { promos: "promo", surveys: "survey" } as const;
+const describeUnresolved = ({ domain, key, matches }: UnresolvedEdit) =>
+  matches
+    ? `Source JSON has ${matches} entries for ${entryNames[domain]} ${key}.`
+    : `Source JSON no longer has ${entryNames[domain]} ${key}.`;
+
+function handoffWarning(
+  handoff: Handoff,
+  { kind, pages, lists }: ReturnType<typeof draftSource>,
+  malformed: readonly string[],
+  unresolved: readonly UnresolvedEdit[],
+) {
+  switch (handoff) {
+    case "invalid":
+      return "Source JSON has a syntax error. Fix or revert it, then load your staged changes. Your text was not changed.";
+    case "malformed":
+      return `Fix ${malformed.join(" and ")} in convert-profile.json (expected ${malformed.length > 1 ? "lists" : "a list"}) before loading staged changes.`;
+    case "conflict":
+      return `Source JSON has different values for the same settings. Review the conflict from ${pages}, or revert those settings here first. Your text was not changed.`;
+    case "stuck":
+      if (unresolved.length)
+        return `${unresolved.map(describeUnresolved).join(" ")} The discarded changes may still be there under another key. Apply stays off until this is settled. Make each key name exactly one entry, then select Discard again. You can also restore Source JSON to before load, which drops every edit made here since.`;
+      return `The discarded ${kind}changes are still in Source JSON because it could not be read. Apply stays off until they are removed. Fix the syntax and make ${lists.join(" and ")} ${lists.length > 1 ? "lists" : "a list"}, then select Discard again.`;
+    default:
+      return null;
+  }
+}
 
 export default function Editor({
   initialProfile,
@@ -66,7 +97,7 @@ export default function Editor({
   applyEnabled: boolean;
   /** Pins plan and apply to the store this page loaded. Absent in preview. */
   tenantId?: string | undefined;
-  /** The loaded workspace, which decides whose staged promo changes this page may offer. */
+  /** The loaded workspace, which decides whose staged changes this page may offer. */
   workspace?: LoadedBaseline;
   initialView?: EditorView;
 }) {
@@ -80,9 +111,14 @@ export default function Editor({
   });
   const drafts = useWorkspaceDraft(workspace ?? UNKNOWN_WORKSPACE, false);
   const [handoff, setHandoff] = useState<Handoff>("offered");
-  const [loadedPromos, setLoadedPromos] = useState<LoadedPromos | null>(null);
-  const handoffWarning = handoffWarnings[handoff];
-  const staged = stagedEdits(drafts.draft).length;
+  const [malformed, setMalformed] = useState<readonly string[]>([]);
+  /** The loaded edits that the last Discard could not find in Source JSON. */
+  const [unresolved, setUnresolved] = useState<readonly UnresolvedEdit[]>([]);
+  const [loadedDraft, setLoadedDraft] = useState<LoadedDraft | null>(null);
+  // After a stuck Discard only the loaded copy still says what has to come out.
+  const source = draftSource(drafts.draft ?? loadedDraft?.draft ?? null);
+  const warning = handoffWarning(handoff, source, malformed, unresolved);
+  const staged = allStagedEdits(drafts.draft).length;
   useEffect(() => {
     if (state.status !== "checking") return;
     const controller = new AbortController();
@@ -128,8 +164,8 @@ export default function Editor({
     if (outcome.ok) {
       const profile = readDraft(text);
       setTracked(outcome.tracked);
-      // The loaded promos are live now, so there is nothing left here to undo.
-      setLoadedPromos(null);
+      // The loaded changes are live now, so there is nothing left here to undo.
+      setLoadedDraft(null);
       setHandoff("offered");
       if (profile)
         drafts.advance({ ...outcome.tracked, profile }, (draft) =>
@@ -149,33 +185,42 @@ export default function Editor({
     const profile = readDraft(text);
     if (!draft) return;
     if (!profile) return setHandoff("invalid");
-    if (!hasPromoList(profile)) return setHandoff("malformed");
+    const broken = malformedLists(profile, draft);
+    setMalformed(broken);
+    if (broken.length) return setHandoff("malformed");
     // The editor text stands in for the live profile, so edits made here count as changes too.
     const reconciled = reconcileDraftWithBaseline(draft, { ...tracked, profile });
     if (reconciled.status === "conflict") return setHandoff("conflict");
-    const after = JSON.stringify(applyStagedPromos(profile, reconciled.draft), null, 2);
+    const after = JSON.stringify(applyStagedDraft(profile, reconciled.draft), null, 2);
     setHandoff("loaded");
-    setLoadedPromos({ before: text, beforeProfile: profile, after, draft: reconciled.draft });
+    setLoadedDraft({ before: text, beforeProfile: profile, after, draft: reconciled.draft });
     edit(after, "plan");
+  }
+
+  function finishDiscard(next: string) {
+    edit(next, "plan");
+    setLoadedDraft(null);
+    setHandoff("offered");
+  }
+
+  /** Keeps the loaded copy, so Discard can be tried again. */
+  function blockDiscard(missing: readonly UnresolvedEdit[]) {
+    setUnresolved(missing);
+    setHandoff("stuck");
+    // Replaces any reviewed plan, so Apply cannot publish the discarded changes.
+    setState({ status: "error", message: "Fix Source JSON, then review changes again." });
   }
 
   function discardStaged() {
     drafts.update(() => null);
-    if (loadedPromos) {
-      const { before, beforeProfile, after, draft } = loadedPromos;
-      const profile = readDraft(text);
-      if (!profile || !hasPromoList(profile)) {
-        setHandoff("stuck");
-        // Replaces any reviewed plan, so Apply cannot publish the discarded changes.
-        setState({ status: "error", message: "Fix Source JSON, then review changes again." });
-        return;
-      }
-      const reverted = () =>
-        JSON.stringify(revertStagedPromos(profile, draft, beforeProfile), null, 2);
-      edit(text === after ? before : reverted(), "plan");
-    }
-    setLoadedPromos(null);
-    setHandoff("offered");
+    if (!loadedDraft) return setHandoff("offered");
+    const { before, beforeProfile, after, draft } = loadedDraft;
+    if (text === after) return finishDiscard(before);
+    const profile = readDraft(text);
+    if (!profile || malformedLists(profile, draft).length) return blockDiscard([]);
+    const reverted = revertStagedDraft(profile, draft, beforeProfile);
+    if (!reverted.ok) return blockDiscard(reverted.unresolved);
+    finishDiscard(JSON.stringify(reverted.profile, null, 2));
   }
 
   function showSource(open: boolean) {
@@ -190,21 +235,21 @@ export default function Editor({
   return (
     <>
       {(staged > 0 || handoff === "stuck") && (
-        <section className="panel staged-banner" aria-label="Staged promo changes">
+        <section className="panel staged-banner" aria-label="Staged changes">
           <p role="status">
             {handoff === "stuck"
-              ? "Staged promo changes discarded, but not yet removed from Source JSON."
+              ? `Staged ${source.kind}changes discarded, but not yet removed from Source JSON.`
               : handoff === "loaded"
-                ? "Staged promo changes loaded. Review the change plan before applying."
-                : `You have ${staged} staged promo ${staged === 1 ? "change" : "changes"} from Promos.`}
+                ? `Staged ${source.kind}changes loaded. Review the change plan before applying.`
+                : `You have ${staged} staged ${source.kind}${staged === 1 ? "change" : "changes"} from ${source.pages}.`}
           </p>
-          {handoffWarning && (
+          {warning && (
             <p className="warning" role="alert">
-              {handoffWarning}
+              {warning}
             </p>
           )}
           <div className="actions">
-            {!loadedPromos && (
+            {!loadedDraft && (
               <Button variant="secondary" disabled={locked} onClick={loadStaged}>
                 Load staged changes
               </Button>
@@ -212,6 +257,15 @@ export default function Editor({
             <Button variant="secondary" disabled={locked} onClick={discardStaged}>
               Discard
             </Button>
+            {handoff === "stuck" && loadedDraft && (
+              <Button
+                variant="secondary"
+                disabled={locked}
+                onClick={() => finishDiscard(loadedDraft.before)}
+              >
+                Restore Source JSON to before load
+              </Button>
+            )}
           </div>
         </section>
       )}
@@ -226,7 +280,7 @@ export default function Editor({
             (state.reviewed
               ? plan?.hasChanges
                 ? handoff === "stuck"
-                  ? "Apply is off until the discarded promo changes are removed. Select Discard to finish."
+                  ? `Apply is off until the discarded ${source.kind}changes are removed. Select Discard to finish.`
                   : "Review changes before applying."
                 : "Valid profile. No changes."
               : "Valid profile. Run a dry-run plan to review changes.")}

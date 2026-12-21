@@ -1,56 +1,84 @@
-import { Badge } from "@archwayai/ui/ui";
 import { headers } from "next/headers";
-import { consoleOidcMode } from "../../auth";
+import type { ReactNode } from "react";
 import { parseConsoleReturnUrl } from "../../chrome";
 import { gatewayAuthorization } from "../../http";
 import { loadReport } from "../../live-data";
 import { PageHeader } from "../../page-header";
+import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { ReportError } from "../../report-error";
-import { sample } from "../../sample";
+import { parseWindowDays } from "../../window";
+import { DateWindow } from "../date-window";
 import { SurveyPanels } from "./survey-panels";
-import { Sep } from "../../sep";
+import { SurveysWorkspace } from "./surveys-workspace";
 
 /** Synthetic aggregated responses per option, then Other. */
 const counts = [210, 135, 85, 45, 25];
 
 export const dynamic = "force-dynamic";
-export default async function Surveys() {
-  const requestHeaders =
-    process.env.CONVERT_API_URL || consoleOidcMode() !== "off" ? await headers() : undefined;
-  const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
-  const report = await loadReport("surveys/summary", authorization, requestHeaders);
-  if (report.source === "error")
-    return (
-      <ReportError
-        title="Surveys"
-        error={report.error}
-        status={report.status}
-        consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
-      />
-    );
-  if (report.source === "live")
-    return (
-      <>
-        <PageHeader title="Surveys" sample={false} shopDomain={report.data.shopDomain}>
-          <Badge>Last {report.data.days} days</Badge>
-        </PageHeader>
-        {report.data.surveys.length === 0 && <p>No surveys for this workspace.</p>}
-        {report.data.surveys.map((summary) => (
-          <SurveyPanels key={summary.surveyKey} summary={summary} days={report.data.days} />
-        ))}
-      </>
-    );
 
+type Param = string | string[] | undefined;
+type SurveysProps = { searchParams?: Promise<{ days?: Param; edit?: Param; new?: Param }> };
+const single = (value: Param) => (typeof value === "string" && value ? value : undefined);
+
+const failed = (failure: { error?: string; status?: number } = {}) => (
+  <ReportError
+    title="Surveys"
+    error={failure.error}
+    status={failure.status}
+    consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
+  />
+);
+
+// Next rejects a page whose props argument may be undefined, so "no props" is a separate overload.
+export default async function Surveys(): Promise<ReactNode>;
+export default async function Surveys(props: SurveysProps): Promise<ReactNode>;
+export default async function Surveys(props?: SurveysProps) {
+  const query = await props?.searchParams;
+  const editor = { initialEditKey: single(query?.edit), initialNew: query?.new === "1" };
+
+  if (!hasLiveConfigSource()) {
+    const baseline = await loadConfigBaseline(null);
+    if (baseline.source !== "sample") return failed();
+    const { notice: _notice, ...sample } = baseline;
+    return <SurveysWorkspace {...sample} {...editor} counts={counts} />;
+  }
+
+  const requestHeaders = await headers();
+  const authorization = gatewayAuthorization(requestHeaders);
+  if (editor.initialEditKey !== undefined || editor.initialNew) {
+    const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
+    // A configured store never falls back to an editable sample survey.
+    if (baseline.source !== "live")
+      return failed(baseline.source === "unavailable" ? baseline : undefined);
+    return <SurveysWorkspace {...baseline} {...editor} />;
+  }
+
+  const days = parseWindowDays(query?.days);
+  const [report, baseline] = await Promise.all([
+    loadReport("surveys/summary", authorization, requestHeaders, days),
+    loadConfigBaseline(authorization, undefined, requestHeaders),
+  ]);
+  if (report.source === "error") return failed(report);
+  if (baseline.source === "unavailable") return failed(baseline);
+  // Without a reporting API the surveys can still be edited, just without response numbers.
+  if (report.source === "preview")
+    return baseline.source === "live" ? <SurveysWorkspace {...baseline} {...editor} /> : failed();
+  const { tenantId, shopDomain, surveys } = report.data;
+  if (baseline.source === "live" && baseline.tenantId === tenantId)
+    return (
+      <SurveysWorkspace {...baseline} {...editor} summaries={surveys} days={report.data.days} />
+    );
   return (
     <>
-      <PageHeader title="Surveys" sample />
+      <PageHeader title="Surveys" sample={false} shopDomain={shopDomain}>
+        <DateWindow basePath="/surveys" days={report.data.days} />
+      </PageHeader>
       <p className="muted">
-        Thank you
-        <Sep />
-        First-order attribution
+        Editing is unavailable because the configuration for this store could not be loaded.
       </p>
-      {sample.surveys.map((s) => (
-        <SurveyPanels key={s.key} survey={s} counts={counts} />
+      {surveys.length === 0 && <p>No surveys for this workspace.</p>}
+      {surveys.map((summary) => (
+        <SurveyPanels key={summary.surveyKey} summary={summary} days={report.data.days} />
       ))}
     </>
   );
