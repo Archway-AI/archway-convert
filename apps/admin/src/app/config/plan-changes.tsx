@@ -141,7 +141,7 @@ export function PlanChanges({
           <ul className="changes">
             {lines.map((line) => (
               <li key={line.path}>
-                {line.path}: {line.before} {"->"} {line.after}
+                {line.path}: {line.before} to {line.after}
               </li>
             ))}
           </ul>

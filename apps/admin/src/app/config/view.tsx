@@ -35,10 +35,9 @@ export function ConfigView({
       <p>
         {baseline.source === "live"
           ? baseline.applyEnabled
-            ? `Edit the live profile at version ${baseline.version} and review changes before applying.`
-            : `Review the live profile at version ${baseline.version}. Apply is disabled in this environment.`
-          : "Edit the sample profile and review changes. Apply stays off in preview."}{" "}
-        Use references for secrets and omit personal data.
+            ? `Review and publish changes to version ${baseline.version} of your store settings. Never add passwords, API keys, or customer data.`
+            : `Review version ${baseline.version} of your store settings. Publishing is turned off in this environment.`
+          : "Try changes on the sample store settings. Publishing stays off in preview."}
       </p>
       {baseline.source === "sample" && baseline.notice && (
         <p className="warning">{baseline.notice}</p>

@@ -1,5 +1,6 @@
 import { evaluateRuleset } from "@archwayai/convert-rules-engine/evaluator";
 import type { Ruleset } from "@archwayai/convert-rules-engine/types";
+import { shortenIds } from "../../ids";
 
 export const mugPriceCents = 2500;
 
@@ -54,11 +55,11 @@ export function collectCatalogItems(sections: readonly unknown[]): CatalogPrevie
     ...[...variants.entries()].map(([variantId, productId]) => ({
       variantId,
       productId,
-      label: `Variant ${variantId}`,
+      label: `Variant ${shortenIds(variantId)}`,
     })),
     ...[...products]
       .filter((id) => !variants.has(id))
-      .map((id) => ({ variantId: id, productId: id, label: `Product ${id}` })),
+      .map((id) => ({ variantId: id, productId: id, label: `Product ${shortenIds(id)}` })),
   ];
 }
 

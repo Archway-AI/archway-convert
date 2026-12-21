@@ -62,17 +62,17 @@ function PromoCard({
   const targeting = targetingSummary(promo);
   const bar = promo.kind === "promo_bar" ? promo : null;
   const overlay = promo.kind === "promo_overlay" ? promo : null;
+  const currency = bar?.currencyCode ?? "USD";
   const more = bar ? bar.messages.length - 1 : 0;
   return (
     <Card className="panel">
       <h2>{bar ? bar.messages[0] : overlay?.heading}</h2>
       <p className="row muted">
-        <span>{bar ? "Smart Bar" : "Overlay"}</span>
+        <span>{bar ? "Promo bar" : "Overlay"}</span>
         <Badge tone={promo.enabled ? "ok" : "neutral"}>
           {promo.enabled ? "Enabled" : "Disabled"}
         </Badge>
-        {staged && <Badge tone="warn">Unsaved draft</Badge>}
-        <code>{promo.key}</code>
+        {staged && <Badge tone="warn">Draft changes</Badge>}
       </p>
       {more > 0 && (
         <p className="muted">
@@ -82,7 +82,7 @@ function PromoCard({
       {targeting && <Detail label="Targeting">{targeting}</Detail>}
       {bar?.freeShippingThresholdCents !== undefined && (
         <Detail label="Free shipping threshold">
-          {formatMinorUnitsMoney(bar.freeShippingThresholdCents, bar.currencyCode ?? "USD")}
+          {formatMinorUnitsMoney(bar.freeShippingThresholdCents, currency)}
         </Detail>
       )}
       {bar?.completedMessage && <Detail label="When unlocked">{bar.completedMessage}</Detail>}
@@ -92,7 +92,11 @@ function PromoCard({
           {overlay.leadCapture.channels.map((c) => channelLabels[c]).join(", ")}
         </Detail>
       )}
-      {overlay && <Detail label="Triggers">{overlay.triggers.map(triggerLabel).join(", ")}</Detail>}
+      {overlay && (
+        <Detail label="Triggers">
+          {overlay.triggers.map((t) => triggerLabel(t, currency)).join(", ")}
+        </Detail>
+      )}
       {experiment && (
         <Detail label="Experiment">
           <code>{experiment.key}</code>
@@ -101,6 +105,12 @@ function PromoCard({
         </Detail>
       )}
       {actions}
+      <details className="technical">
+        <summary>Technical details</summary>
+        <p>
+          Key: <code>{promo.key}</code>
+        </p>
+      </details>
     </Card>
   );
 }
@@ -154,8 +164,7 @@ export function PromosWorkspace({
         </WorkspaceLink>
       </PageHeader>
       <p className="muted">
-        Saved settings and countdowns at page load. Storefront delivery depends on targeting,
-        triggers and experiment assignments.
+        Manage storefront bars and overlays. Display follows your targeting and active tests.
       </p>
       {promos.length === 0 && <p>No promos configured for this workspace.</p>}
       <div className="columns">

@@ -2,12 +2,12 @@
 
 import { useState, useSyncExternalStore } from "react";
 import { Badge } from "@archwayai/ui/ui";
-import type { Ruleset } from "@archwayai/convert-rules-engine/types";
+import type { Rule, Ruleset } from "@archwayai/convert-rules-engine/types";
 import type { Placement } from "../blocks/describe";
 import { WorkspaceLink, subscribeLocation } from "../workspace";
 import { describeCondition } from "./describe";
 import { mugItem, mugPriceCents, previewCart, type CatalogPreviewItem } from "./preview";
-import { Sep } from "../../sep";
+import { formatVariantId, shortenIds } from "../../ids";
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
@@ -22,7 +22,7 @@ function selectItem(
   if (choice === mugItem.variantId) return mugItem;
   if (choice === CUSTOM) {
     return VARIANT_ID_RE.test(customId)
-      ? { variantId: customId, productId: customId, label: "Variant " + customId }
+      ? { variantId: customId, productId: customId, label: "Variant " + shortenIds(customId) }
       : undefined;
   }
   return catalogItems.find((candidate) => candidate.variantId === choice);
@@ -39,6 +39,38 @@ function invalidMessage(flags: {
   return "Enter a variant ID without spaces.";
 }
 
+const VariantIds = ({ ids }: { ids: readonly string[] }) => (
+  <code title={ids.join(", ")}>{ids.map(formatVariantId).join(", ")}</code>
+);
+
+const actionLabels: Record<Exclude<Rule["action"]["type"], "static_variants">, string> = {
+  collection_filter: "collection offers",
+  copurchase: "co-purchase recommendations",
+  metafield_references: "product picks",
+  variant_upgrade: "variant upgrades",
+  no_products: "no products",
+};
+
+function RuleSentence({ rule: { action, conditions, match } }: { rule: Rule }) {
+  const when = conditions.map(describeCondition).join(match === "all" ? " and " : " or ");
+  return (
+    <p>
+      {when ? (
+        <>
+          When <span title={when}>{shortenIds(when)}</span>, recommend{" "}
+        </>
+      ) : (
+        "Always recommend "
+      )}
+      {action.type === "static_variants" ? (
+        <VariantIds ids={action.variantIds} />
+      ) : (
+        actionLabels[action.type]
+      )}
+    </p>
+  );
+}
+
 function offerMessage(
   enabled: boolean,
   valid: boolean,
@@ -50,7 +82,7 @@ function offerMessage(
     return "No match for this simulated cart. Try a different item, quantity, price, or country.";
   return (
     <>
-      <code>{offer.variantId}</code> via <code>{offer.sourceRuleId}</code>
+      <VariantIds ids={[offer.variantId]} /> via <code>{offer.sourceRuleId}</code>
     </>
   );
 }
@@ -125,12 +157,7 @@ export default function Sandbox({
       <section className="panel">
         <h2>Simulated cart</h2>
         <p className="muted">
-          Values are simulated against your rulesets. They are not live storefront catalog prices.
-        </p>
-        <p>
-          {item?.label ?? "Custom variant"}
-          <Sep />
-          {priceValid ? usd.format(unitPriceCents / 100) : "-"} each
+          Test which offer your rules pick for a sample cart. Prices here are for testing only.
         </p>
         <div className="row">
           <label>
@@ -140,7 +167,11 @@ export default function Sandbox({
                 {mugItem.label} ({usd.format(mugPriceCents / 100)})
               </option>
               {catalogItems.map((candidate) => (
-                <option key={candidate.variantId} value={candidate.variantId}>
+                <option
+                  key={candidate.variantId}
+                  value={candidate.variantId}
+                  title={candidate.variantId}
+                >
                   {candidate.label}
                 </option>
               ))}
@@ -235,18 +266,7 @@ export default function Sandbox({
                 .map((rule) => (
                   <div key={rule.id}>
                     <p className="muted">Priority {rule.priority ?? 0}</p>
-                    <p>
-                      IF{" "}
-                      {rule.conditions
-                        .map(describeCondition)
-                        .join(rule.match === "all" ? " and " : " or ")}{" "}
-                      →{" "}
-                      <code>
-                        {rule.action.type === "static_variants"
-                          ? rule.action.variantIds.join(", ")
-                          : rule.action.type}
-                      </code>
-                    </p>
+                    <RuleSentence rule={rule} />
                   </div>
                 ))}
               <h3>Offer preview</h3>

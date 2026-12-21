@@ -30,7 +30,6 @@ import {
   Metric,
   SrmCallout,
 } from "../overview";
-import { Sep } from "../sep";
 
 /** Synthetic completions and exposures per arm: [control, treatment]. */
 const telemetry: Record<string, readonly [readonly [number, number], readonly [number, number]]> = {
@@ -65,7 +64,7 @@ function previewRows() {
         control,
         treatment,
         result,
-        srmWarning: result.status === "SRM warning",
+        srmWarning: result.status === "Traffic mismatch",
         aovLiftCents: null,
       };
     });
@@ -76,7 +75,7 @@ function Interval({ low, lift, high }: { low: number; lift: number; high: number
   return (
     <>
       <span className="range">
-        {points(low)} to {points(high)}
+        {points(low)} to {points(high)} pts
       </span>
       <div className="plot" aria-hidden>
         <i style={{ left: bar.left + "%", width: bar.width + "%" }} />
@@ -97,18 +96,18 @@ function Decision({
   if (e.status === "concluded") return <div>Concluded</div>;
   const samples = (
     <>
-      <p>Control exposures: {count.format(e.controlExposures)}</p>
-      <p>Treatment exposures: {count.format(e.treatmentExposures)}</p>
+      <p>Control visitors: {count.format(e.controlExposures)}</p>
+      <p>Variant visitors: {count.format(e.treatmentExposures)}</p>
     </>
   );
   // Picking the window that happens to pass is how false winners get promoted.
   if (windowDays !== 30)
     return (
       <>
-        <p className="muted">Promotion uses the 30-day decision window.</p>
+        <p className="muted">Promotion checks use the 30-day window.</p>
         <WorkspaceLink href="/">Switch to 30 days</WorkspaceLink>
         <details className="guardrails">
-          <summary>View sample counts</summary>
+          <summary>View visitor counts</summary>
           {samples}
         </details>
       </>
@@ -118,10 +117,14 @@ function Decision({
   return (
     <>
       <Badge tone={ready ? "ok" : "warn"}>
-        {ready ? "Ready" : "Guardrails pending" + (pending ? ` (${pending})` : "")}
+        {ready
+          ? "Ready to promote"
+          : pending
+            ? `Waiting on ${pending} ${pending === 1 ? "check" : "checks"}`
+            : "Waiting on checks"}
       </Badge>
       <details className="guardrails">
-        <summary>View guardrails</summary>
+        <summary>View checks</summary>
         {pending ? (
           <ul>
             {e.guardrailReasons.map((reason) => (
@@ -129,7 +132,7 @@ function Decision({
             ))}
           </ul>
         ) : (
-          ready && <p>All guardrails passed</p>
+          ready && <p>All checks passed</p>
         )}
         {samples}
       </details>
@@ -196,7 +199,7 @@ export default async function Dashboard(props?: DashboardProps) {
   const currency = live?.currencyCode ?? "USD";
   const money = (minor: number, signed = false) => formatMinorUnitsMoney(minor, currency, signed);
   const aov = checkout?.aovLiftCents;
-  const checkoutName = checkout?.experiment.name;
+  const checkoutName = checkout?.experiment.name ?? "No checkout test";
   const metrics = [
     [
       "Active experiments",
@@ -207,13 +210,13 @@ export default async function Dashboard(props?: DashboardProps) {
     ],
     [
       "Checkout completion lift",
-      checkout && checkout.hasSample ? points(checkout.result.lift) + " pp" : null,
+      checkout && checkout.hasSample ? points(checkout.result.lift) + " pts" : null,
       ShoppingBag,
       checkoutName,
       undefined,
     ],
     [
-      "AOV lift",
+      "Average order value lift",
       aov == null ? null : money(aov, true),
       ChartNoAxesCombined,
       checkoutName,
@@ -260,27 +263,15 @@ export default async function Dashboard(props?: DashboardProps) {
           <h2>{live ? "Experiments" : "Active experiments"}</h2>
           <WorkspaceLink href="/rulesets">Inspect offers</WorkspaceLink>
         </div>
-        <p className="muted">
-          Completion rate by variant
-          <Sep />
-          Wilson/Newcombe 95% confidence intervals
-          <Sep />
-          Pooled z-test
-        </p>
+        <p className="muted">Conversion rate compared against the holdout group.</p>
         <table>
           <thead>
             <tr>
-              {[
-                "Experiment",
-                "Control",
-                "Treatment",
-                "Lift (pp)",
-                "95% CI (pp)",
-                "p-value",
-                "Result",
-              ].map((h) => (
-                <th key={h}>{h}</th>
-              ))}
+              {["Experiment", "Control", "Variant", "Lift", "95% range", "p-value", "Status"].map(
+                (h) => (
+                  <th key={h}>{h}</th>
+                ),
+              )}
             </tr>
           </thead>
           <tbody>
@@ -304,13 +295,15 @@ export default async function Dashboard(props?: DashboardProps) {
                   <th scope="row">
                     {experiment.name}
                     {aovLiftCents !== null && (
-                      <div className="muted">AOV lift {money(aovLiftCents, true)}</div>
+                      <div className="muted">
+                        Average order value lift {money(aovLiftCents, true)}
+                      </div>
                     )}
                   </th>
                   {(
                     [
                       ["Control", control.variantKey, result.controlRate],
-                      ["Treatment", treatment.variantKey, result.treatmentRate],
+                      ["Variant", treatment.variantKey, result.treatmentRate],
                     ] as const
                   ).map(([label, variantKey, rate]) => (
                     <td key={label} data-label={label} className="variant-cell">
@@ -318,10 +311,10 @@ export default async function Dashboard(props?: DashboardProps) {
                       <code className="variant-key">{variantKey}</code>
                     </td>
                   ))}
-                  <td data-label="Lift">{hasSample ? points(result.lift) : "-"}</td>
-                  <td data-label="95% CI">{hasSample ? <Interval {...result} /> : "-"}</td>
+                  <td data-label="Lift">{hasSample ? points(result.lift) + " pts" : "-"}</td>
+                  <td data-label="95% range">{hasSample ? <Interval {...result} /> : "-"}</td>
                   <td data-label="p-value">{hasSample ? formatP(result.pValue) : "-"}</td>
-                  <td data-label="Result">
+                  <td data-label="Status">
                     <div className="result">
                       {!hasSample && <Badge>Awaiting traffic</Badge>}
                       {(hasSample || srmWarning) && (
@@ -330,7 +323,7 @@ export default async function Dashboard(props?: DashboardProps) {
                             srmWarning ? "warn" : result.status === "Significant" ? "ok" : "neutral"
                           }
                         >
-                          {result.status}
+                          {srmWarning ? "Traffic mismatch" : result.status}
                         </Badge>
                       )}
                       {decision && hasSample && (
@@ -358,6 +351,17 @@ export default async function Dashboard(props?: DashboardProps) {
             ...new Set(rows.filter((row) => row.srmWarning).map((row) => row.experiment.name)),
           ]}
         />
+        <details className="technical">
+          <summary>How results are calculated</summary>
+          <p>
+            Conversion lift is measured in percentage points (pts). It uses Wilson/Newcombe 95%
+            confidence intervals and a pooled z-test.
+          </p>
+          <p>
+            Average order value lift uses a Welch t-test once order revenue variance is recorded.
+          </p>
+          <p>Survey response rate requires recorded impressions.</p>
+        </details>
       </Card>
       <Card className="panel">
         <details className="plan-experiment">
@@ -365,16 +369,6 @@ export default async function Dashboard(props?: DashboardProps) {
           <SampleSizeCalculator />
         </details>
       </Card>
-      <p className="muted">
-        {checkout && (
-          <>
-            Checkout completion and average order value (AOV) lift refer to{" "}
-            {checkout.experiment.name} ({checkout.treatment.variantKey}).{" "}
-          </>
-        )}
-        Completion lift is measured in percentage points (pp). The Welch t-test for AOV needs order
-        revenue variance. Survey response rate needs impressions.
-      </p>
     </>
   );
 }

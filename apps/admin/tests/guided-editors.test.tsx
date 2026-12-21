@@ -144,13 +144,13 @@ describe("sample size calculator", () => {
     expect(shown()).toContain("35,886");
     expect(shown()).toContain("18 days");
     enter("Baseline conversion rate", "10");
-    enter("Minimum detectable lift", "20");
-    enter("Daily eligible traffic", "1000");
+    enter("Smallest lift to detect", "20");
+    enter("Daily visitors", "1000");
     expect(shown()).toContain("3,841");
     expect(shown()).toContain("7,682");
     expect(shown()).toContain("8 days");
     enter("Statistical power", "0.9");
-    enter("Significance level", "0.01");
+    enter("Error margin", "0.01");
     expect(shown()).not.toContain("3,841");
     enter("Baseline conversion rate", "");
     expect(shown()).toContain("Enter a number in every field.");
@@ -451,7 +451,7 @@ describe("guided builders", () => {
     mount(<GuidedBuilders profileText={profileText} locked={false} onUpdateProfile={update} />);
     act(() => button("Add placement").click());
     act(() => button("Experiment").click());
-    enter("Treatment weight", "25");
+    enter("Variant weight", "25");
     expect(shown()).toContain("Control holdout weight 75%");
     act(() => button("Add experiment").click());
     expect(update).toHaveBeenCalledTimes(2);
@@ -1002,6 +1002,40 @@ describe("cart sandbox catalog", () => {
     );
   });
 
+  it("shortens Shopify variant ids for reading and keeps the full id for matching", () => {
+    const id = "gid://shopify/ProductVariant/9100000000023";
+    const offered = "gid://shopify/ProductVariant/9100000000024";
+    const rule = giftRule.rules[0]!;
+    const ruleset: Ruleset = {
+      ...giftRule,
+      rules: [
+        {
+          ...rule,
+          conditions: [{ type: "cart_contains_variant", operator: "any", variantIds: [id] }],
+          action: { type: "static_variants", variantIds: [offered, "linen-towel"] },
+        },
+        { ...rule, id: "related", action: { type: "copurchase" } },
+      ],
+    };
+    mount(
+      <Sandbox
+        rulesets={[ruleset]}
+        catalogItems={collectCatalogItems([ruleset])}
+        isPreview={false}
+      />,
+    );
+    const item = control<HTMLSelectElement>("Cart item");
+    expect(item.value).toBe(id);
+    expect(item.selectedOptions[0]!.textContent).toBe("Variant #9100000000023");
+    expect(shown()).toContain(
+      "When cart includes variant #9100000000023, recommend Variant #9100000000024, linen-towel",
+    );
+    expect(shown()).toContain("recommend co-purchase recommendations");
+    expect(shown()).not.toContain("gid://");
+    expect(outputs()[0]).toContain("Variant #9100000000024");
+    expect(container.querySelector(`p[aria-live] code[title="${offered}"]`)).not.toBeNull();
+  });
+
   it("keeps the default mug behaviour", () => {
     const html = renderToStaticMarkup(<Sandbox rulesets={sample.rulesets} />);
     expect(html).toContain("Stoneware mug ($25.00)");
@@ -1018,7 +1052,7 @@ describe("cart sandbox catalog", () => {
     mount(<Sandbox rulesets={sample.rulesets} catalogItems={catalog} isPreview={false} />);
     expect(control<HTMLSelectElement>("Cart item").value).toBe(catalog[0]!.variantId);
     expect(shown()).toContain("Simulated cart");
-    expect(shown()).toContain("not live storefront catalog prices");
+    expect(shown()).toContain("Prices here are for testing only.");
     enter("Country", "CA");
     expect(outputs()[0]).toBe(
       "No match for this simulated cart. Try a different item, quantity, price, or country.",

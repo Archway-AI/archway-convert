@@ -426,6 +426,18 @@ summary:hover {
   color: var(--color-muted);
   font-size: 14px;
 }
+/* Raw ids, keys and formulas, one click away from the card they describe. */
+.technical {
+  margin-top: 14px;
+  font-size: 13px;
+}
+.technical p {
+  margin: 6px 0;
+}
+.technical code {
+  color: var(--color-muted);
+  font-size: 12px;
+}
 .guardrails ul {
   margin: 8px 0;
   padding-left: 18px;
@@ -442,12 +454,6 @@ summary:hover {
   gap: 6px;
   color: var(--color-muted);
   font-size: 14px;
-}
-.block-meta {
-  margin-top: 10px;
-}
-.block-meta p {
-  margin: 2px 0;
 }
 .warning:has(a) {
   flex-wrap: wrap;
@@ -556,6 +562,13 @@ button:disabled,
 }
 .panel .row:has(input) {
   margin: 20px 0;
+}
+/* Fields wrap to a new line before their text is cut off. */
+.panel .row > label:not(:has(input[type="checkbox"])) {
+  flex: 1 1 220px;
+}
+.panel .row > label:has(input[type="checkbox"]) {
+  flex: 0 1 auto;
 }
 .panel p[aria-live] {
   padding: 14px;
@@ -743,6 +756,19 @@ td code {
   white-space: nowrap;
   border: 0;
 }
+.status-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-dim);
+}
+[data-state="live"] > .status-dot {
+  background: var(--color-ok);
+}
+[data-state="unavailable"] > .status-dot {
+  background: var(--color-warn);
+}
 .shell-utilities {
   display: flex;
   align-items: center;
@@ -876,7 +902,7 @@ a.btn-secondary:hover {
   margin-block: 0 12px;
   gap: 10px;
 }
-.promo-editor .option-rows label {
+.promo-editor .option-rows .row > label:not(:has(input[type="checkbox"])) {
   flex: 1 1 100%;
 }
 .promo-preview {

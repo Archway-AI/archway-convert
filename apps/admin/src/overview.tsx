@@ -92,8 +92,11 @@ export function compare(
   const lift = b.rate - a.rate;
   const low = lift - Math.hypot(b.rate - b.low, a.high - a.rate);
   const high = lift + Math.hypot(b.high - b.rate, a.rate - a.low);
-  const status: "SRM warning" | "Significant" | "Inconclusive" = srm([control, treatment], weights)
-    ? "SRM warning"
+  const status: "Traffic mismatch" | "Significant" | "Inconclusive" = srm(
+    [control, treatment],
+    weights,
+  )
+    ? "Traffic mismatch"
     : low > 0 || high < 0
       ? "Significant"
       : "Inconclusive";
@@ -128,19 +131,19 @@ export function SrmCallout({ names }: { names: readonly string[] }) {
   return (
     <div className="warning">
       <TriangleAlert size={17} />
-      Sample ratio mismatch (SRM) in {list}. Check traffic allocation before choosing a winner.
+      Traffic split looks uneven in {list}. Check traffic weights before picking a winner.
     </div>
   );
 }
 
 const guardrailLabels: Record<string, string> = {
-  srm_detected: "Traffic split does not match the configured weights",
-  missing_exposures: "Every variant needs at least one exposure",
-  insufficient_control_exposures: "Control needs more exposures",
-  insufficient_treatment_exposures: "Treatment needs more exposures",
-  insufficient_control_conversions: "Control needs more conversions",
-  insufficient_treatment_conversions: "Treatment needs more conversions",
-  below_min_win_probability: "Win probability is below the minimum",
+  srm_detected: "Traffic split does not match the set weights",
+  missing_exposures: "Each version needs more visitors",
+  insufficient_control_exposures: "Control needs more visitors",
+  insufficient_treatment_exposures: "Variant needs more visitors",
+  insufficient_control_conversions: "Control needs more orders",
+  insufficient_treatment_conversions: "Variant needs more orders",
+  below_min_win_probability: "Chance to beat control is still below the threshold",
 };
 
 export function formatGuardrail(reason: string) {
@@ -149,5 +152,5 @@ export function formatGuardrail(reason: string) {
 }
 
 export function formatWinProbability(probability: number) {
-  return "P(B > A) " + (100 * probability).toFixed(1) + "%";
+  return (100 * probability).toFixed(1) + "% chance to beat control";
 }

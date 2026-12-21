@@ -103,7 +103,7 @@ export function SurveysWorkspace({
       </PageHeader>
       {!live && (
         <p className="muted">
-          Thank you
+          Thank-you page
           <Sep />
           First-order attribution
         </p>

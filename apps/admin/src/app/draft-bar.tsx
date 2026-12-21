@@ -9,7 +9,7 @@ import { formatSlot } from "../slots";
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
 import { display, PlanChanges } from "./config/plan-changes";
 import { isObject, objects, str, type Json } from "./config/promo-builder";
-import { questionTypes } from "./config/survey-builder";
+import { questionTypeLabel } from "./config/survey-builder";
 import {
   allStagedEdits,
   applyStagedDraft,
@@ -107,8 +107,7 @@ function fieldValue(domain: DraftDomain, field: string, value: unknown, currency
       if (field === "options") return optionList(value);
       if (field === "followUpQuestions") return followUpList(value);
     }
-    if (field === "questionType" && value !== undefined)
-      return questionTypes.find(([type]) => type === value)?.[1] ?? str(value);
+    if (field === "questionType" && value !== undefined) return questionTypeLabel(str(value));
     if (field === "slot" && typeof value === "string") return formatSlot(value);
   }
   return display(field, value, currency);
@@ -391,7 +390,7 @@ function ReviewDialog({
           {!applyEnabled && (
             <p className="muted">
               {scope === "sample"
-                ? "Apply is unavailable in preview. Connect the configuration API to publish."
+                ? "Apply is unavailable in preview. Connect a live store to publish changes."
                 : "Apply is disabled in this environment."}
             </p>
           )}
@@ -465,12 +464,12 @@ function SaveBar({
   }
 
   return (
-    <section className="save-bar" aria-label="Unsaved changes">
+    <section className="save-bar" aria-label="Draft changes">
       <div role="status">
         {draft ? (
           <>
             <strong>
-              {count} unsaved {count === 1 ? "change" : "changes"}
+              {count} draft {count === 1 ? "change" : "changes"}
             </strong>
             {workspace.shopDomain && <span className="muted">{workspace.shopDomain}</span>}
             {workspace.version > draft.baseVersion && (
@@ -497,7 +496,7 @@ function SaveBar({
                 setOpen(true);
               }}
             >
-              {"Review & publish"}
+              Review and publish
             </Button>
           </>
         ) : (

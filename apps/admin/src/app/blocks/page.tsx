@@ -6,7 +6,6 @@ import { gatewayAuthorization } from "../../http";
 import { PageHeader } from "../../page-header";
 import { hasLiveConfigSource, loadWorkspaceProfile } from "../../plan";
 import { ReportError } from "../../report-error";
-import { Sep } from "../../sep";
 import { formatSlot } from "../../slots";
 import { blockRulesetKeys, blockTitle } from "./describe";
 
@@ -14,8 +13,8 @@ export const dynamic = "force-dynamic";
 
 const surfaces = {
   checkout: "Checkout",
-  thank_you: "Thank you",
-  order_status: "Order status",
+  thank_you: "Thank-you page",
+  order_status: "Order status page",
   cart: "Smart Cart",
   post_purchase: "Post-purchase",
 };
@@ -34,6 +33,7 @@ export default async function Blocks() {
       />
     );
   const { profile } = workspace;
+  const rulesetNames = new Map(profile.rulesets.map(({ id, name }) => [id, name]));
 
   return (
     <>
@@ -44,7 +44,7 @@ export default async function Blocks() {
       >
         {workspace.source === "live" && <Badge>Version {workspace.version}</Badge>}
       </PageHeader>
-      <p className="muted">Offer and content slots by surface</p>
+      <p className="muted">Where offers and content appear in your store.</p>
       <div className="columns">
         {Object.entries(surfaces).map(([key, label]) => {
           const surfaceBlocks = profile.blocks.filter((b) => b.surface === key);
@@ -53,17 +53,13 @@ export default async function Blocks() {
               <div className="between">
                 <h2>{label}</h2>
                 {["checkout", "thank_you", "order_status"].includes(key) && (
-                  <Badge tone="accent">
-                    PCI-safe
-                    <Sep />
-                    Declarative
-                  </Badge>
+                  <Badge tone="accent">PCI-safe</Badge>
                 )}
               </div>
               {surfaceBlocks.length === 0 && (
                 <p className="muted">
                   No blocks on {label} yet.{" "}
-                  <WorkspaceLink href="/config">Open configuration</WorkspaceLink>
+                  <WorkspaceLink href="/config">Add in configuration</WorkspaceLink>
                 </p>
               )}
               {surfaceBlocks.map((b) => (
@@ -89,13 +85,12 @@ export default async function Blocks() {
                   {blockRulesetKeys(b).map((rulesetKey) => (
                     <p key={rulesetKey}>
                       <WorkspaceLink href={`/rulesets#ruleset-${encodeURIComponent(rulesetKey)}`}>
-                        Inspect ruleset
-                        <Sep />
-                        {rulesetKey}
+                        Ruleset: {rulesetNames.get(rulesetKey) || rulesetKey}
                       </WorkspaceLink>
                     </p>
                   ))}
-                  <div className="muted block-meta">
+                  <details className="technical">
+                    <summary>Technical details</summary>
                     <p className="slot">
                       <span>Type</span> <code>{b.blockType}</code>
                     </p>
@@ -105,7 +100,7 @@ export default async function Blocks() {
                     <p className="slot">
                       <span>Key</span> <code>{b.key}</code>
                     </p>
-                  </div>
+                  </details>
                 </div>
               ))}
             </Card>

@@ -174,9 +174,9 @@ export function buildOffer(profile: Json, form: OfferForm): Built {
 
 export const surfaces = [
   ["checkout", "Checkout"],
-  ["thank_you", "Thank you"],
-  ["order_status", "Order status"],
-  ["cart", "Cart"],
+  ["thank_you", "Thank-you page"],
+  ["order_status", "Order status page"],
+  ["cart", "Smart Cart"],
   ["post_purchase", "Post-purchase"],
   ["landing_page", "Landing page"],
 ] as const;
@@ -247,7 +247,7 @@ export function buildExperiment(profile: Json, form: ExperimentForm): Built {
   const weight =
     custom || (typeof savedWeight === "number" && String(savedWeight) === form.treatmentWeight)
       ? Number(savedWeight)
-      : wholeNumber(form.treatmentWeight, "the treatment weight", 1, 99);
+      : wholeNumber(form.treatmentWeight, "the variant weight", 1, 99);
   if (failed(weight)) return weight;
 
   const targetBlockKey = form.blockKey?.trim() || "";
@@ -453,10 +453,6 @@ function ModePicker({
               onChange={onSelect}
             />
           </div>
-          <p className="muted">
-            Saving updates only the fields shown here. Advanced settings such as experiment keys,
-            targeting, follow-ups and guardrails stay as they are.
-          </p>
         </>
       )}
     </>
@@ -688,7 +684,12 @@ function ExperimentBuilder({ profile, disabled, onCommit }: BuilderProps) {
           <Text label="Experiment key" value={form.key} onChange={set("key")} />
         )}
         <Text label="Name" value={form.name} onChange={set("name")} />
-        <Choice label="Surface" value={form.surface} options={surfaces} onChange={set("surface")} />
+        <Choice
+          label="Location"
+          value={form.surface}
+          options={surfaces}
+          onChange={set("surface")}
+        />
         <Text label="Slot" value={form.slot} onChange={set("slot")} />
         {form.surface === "checkout" && !customArms && (
           <Choice
@@ -708,7 +709,7 @@ function ExperimentBuilder({ profile, disabled, onCommit }: BuilderProps) {
         />
         {!customArms && (
           <Text
-            label="Treatment weight (%)"
+            label="Variant weight (%)"
             type="number"
             value={form.treatmentWeight}
             onChange={set("treatmentWeight")}
@@ -761,8 +762,7 @@ export function GuidedBuilders({
     <section className="panel">
       <h2>Guided builders</h2>
       <p className="muted">
-        Create a new entry or edit an existing one. Editing updates only the fields shown and keeps
-        advanced settings such as experiment keys, targeting, follow-ups and guardrails.
+        Create or update a setting below. Any advanced options not shown here stay unchanged.
       </p>
       <div className="row" role="tablist" aria-label="Guided builders">
         {builders.map(([key, label]) => (

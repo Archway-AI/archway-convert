@@ -66,9 +66,9 @@ function handoffWarning(
 ) {
   switch (handoff) {
     case "invalid":
-      return "Source JSON has a syntax error. Fix or revert it, then load your staged changes. Your text was not changed.";
+      return "Source JSON has a syntax error. Fix or revert it, then load your draft changes. Your text was not changed.";
     case "malformed":
-      return `Fix ${malformed.join(" and ")} in convert-profile.json (expected ${malformed.length > 1 ? "lists" : "a list"}) before loading staged changes.`;
+      return `Fix ${malformed.join(" and ")} in convert-profile.json (expected ${malformed.length > 1 ? "lists" : "a list"}) before loading draft changes.`;
     case "conflict":
       return `Source JSON has different values for the same settings. Review the conflict from ${pages}, or revert those settings here first. Your text was not changed.`;
     case "stuck":
@@ -235,13 +235,13 @@ export default function Editor({
   return (
     <>
       {(staged > 0 || handoff === "stuck") && (
-        <section className="panel staged-banner" aria-label="Staged changes">
+        <section className="panel staged-banner" aria-label="Draft changes">
           <p role="status">
             {handoff === "stuck"
-              ? `Staged ${source.kind}changes discarded, but not yet removed from Source JSON.`
+              ? "Draft changes discarded, but not yet removed from Source JSON."
               : handoff === "loaded"
-                ? `Staged ${source.kind}changes loaded. Review the change plan before applying.`
-                : `You have ${staged} staged ${source.kind}${staged === 1 ? "change" : "changes"} from ${source.pages}.`}
+                ? "Draft changes loaded. Review the change plan before applying."
+                : `You have ${staged} draft ${staged === 1 ? "change" : "changes"} from ${source.pages}.`}
           </p>
           {warning && (
             <p className="warning" role="alert">
@@ -251,7 +251,7 @@ export default function Editor({
           <div className="actions">
             {!loadedDraft && (
               <Button variant="secondary" disabled={locked} onClick={loadStaged}>
-                Load staged changes
+                Load draft changes
               </Button>
             )}
             <Button variant="secondary" disabled={locked} onClick={discardStaged}>
@@ -282,12 +282,12 @@ export default function Editor({
                 ? handoff === "stuck"
                   ? `Apply is off until the discarded ${source.kind}changes are removed. Select Discard to finish.`
                   : "Review changes before applying."
-                : "Valid profile. No changes."
-              : "Valid profile. Run a dry-run plan to review changes.")}
+                : "Your store settings are up to date."
+              : "These settings are valid. Select Review changes to see what will change.")}
           {(state.status === "error" || state.status === "applied") && state.message}
           {state.status === "applying" && "Applying changes…"}
         </p>
-        {plan && (
+        {plan?.hasChanges && (
           <>
             <p>
               {plan.summary.added} added
@@ -296,11 +296,11 @@ export default function Editor({
               <Sep />
               {plan.summary.removed} removed
             </p>
-            <PlanChanges changes={plan.changes} draft={plan.hasChanges ? readDraft(text) : null} />
+            <PlanChanges changes={plan.changes} draft={readDraft(text)} />
           </>
         )}
         {!applyEnabled && (
-          <p>Apply is unavailable in preview. Connect the configuration API to enable writes.</p>
+          <p>Apply is unavailable in preview. Connect a live store to publish changes.</p>
         )}
         <div className="actions">
           <Button
@@ -310,7 +310,7 @@ export default function Editor({
           >
             Apply
           </Button>
-          {/* Dry-run plan lives in Source JSON, so a closed section still needs a way to review. */}
+          {/* The other Review changes button is in Source JSON, so a closed section still needs a way to review. */}
           {!sourceOpen && !plan && (state.status === "valid" || state.status === "error") && (
             <Button
               variant="secondary"
@@ -321,7 +321,7 @@ export default function Editor({
           )}
         </div>
         {plan && (
-          <details>
+          <details className="technical">
             <summary>Technical details</summary>
             <h3>Proposed SHA-256</h3>
             <code className="digest">{plan.desiredDigest}</code>
@@ -363,7 +363,7 @@ export default function Editor({
               disabled={locked}
               onClick={() => setState({ status: "checking", mode: "plan" })}
             >
-              Dry-run plan
+              Review changes
             </Button>
           </div>
         </details>

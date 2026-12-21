@@ -1,4 +1,4 @@
-import type { Condition } from "@archwayai/convert-rules-engine/types";
+import type { Condition, SetOperator } from "@archwayai/convert-rules-engine/types";
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const money = (cents: number) => usd.format(cents / 100);
@@ -9,27 +9,57 @@ function range(
   max: number | undefined,
   unit: (value: number) => string = String,
 ) {
-  if (min !== undefined && max !== undefined) return `${label} ${unit(min)} to ${unit(max)}`;
-  if (min !== undefined) return `${label} ≥ ${unit(min)}`;
-  if (max !== undefined) return `${label} ≤ ${unit(max)}`;
+  if (min !== undefined && max !== undefined) return `${label} is ${unit(min)} to ${unit(max)}`;
+  if (min !== undefined) return `${label} is at least ${unit(min)}`;
+  if (max !== undefined) return `${label} is at most ${unit(max)}`;
   return `any ${label}`;
 }
 
+/** "at least 1 line", "at most 3 orders" or "2 to 4 lines". */
+function amount(noun: string, min: number | undefined, max: number | undefined) {
+  const counted = (value: number) => `${value} ${value === 1 ? noun : noun + "s"}`;
+  if (min !== undefined && max !== undefined) return `${min} to ${counted(max)}`;
+  if (min !== undefined) return `at least ${counted(min)}`;
+  if (max !== undefined) return `at most ${counted(max)}`;
+  return `any number of ${noun}s`;
+}
+
+/** "cart includes product a or b", "cart does not have tag gift" and so on. */
+function contains(
+  [has, lacks]: readonly [has: string, lacks: string],
+  operator: SetOperator,
+  noun: string,
+  items: readonly string[],
+) {
+  if (operator === "none") return `${lacks} ${noun} ${items.join(" or ")}`;
+  if (operator === "all" && items.length > 1) return `${has} all of ${noun} ${items.join(", ")}`;
+  return `${has} ${noun} ${items.join(" or ")}`;
+}
+const cartIncludes = ["cart includes", "cart does not include"] as const;
+const cartHas = ["cart has", "cart does not have"] as const;
+const customerHas = ["customer has", "customer does not have"] as const;
+
+const operators: Readonly<Record<string, string>> = {
+  not_exists: "does not exist",
+  not_equals: "does not equal",
+  in: "is one of",
+  not_in: "is not one of",
+};
 const values = (value?: string, list?: readonly string[]) => list?.join(", ") ?? value ?? "";
 const operand = (operator: string, value?: string, list?: readonly string[]) =>
   operator === "exists" || operator === "not_exists"
-    ? operator.replace("_", " ")
-    : `${operator.replace("_", " ")} ${values(value, list)}`;
+    ? (operators[operator] ?? operator)
+    : `${operators[operator] ?? operator} ${values(value, list)}`;
 
 export function describeCondition(condition: Condition): string {
   switch (condition.type) {
     case "date_window":
-      return [
+      return `date is ${[
         condition.afterIso && `after ${condition.afterIso}`,
         condition.beforeIso && `before ${condition.beforeIso}`,
       ]
         .filter(Boolean)
-        .join(" and ");
+        .join(" and ")}`;
     case "cart_attribute":
       return `cart attribute ${condition.key} ${operand(condition.operator, condition.value, condition.values)}`;
     case "discount_code":
@@ -53,31 +83,31 @@ export function describeCondition(condition: Condition): string {
     case "cart_subtotal":
       return range("subtotal", condition.minCents, condition.maxCents, money);
     case "cart_line_count":
-      return range("cart lines", condition.min, condition.max);
+      return `cart has ${amount(condition.mode === "total_quantity" ? "item" : "line", condition.min, condition.max)}`;
     case "customer_order_count":
-      return range("customer orders", condition.min, condition.max);
+      return `customer has ${amount("order", condition.min, condition.max)}`;
     case "country_code":
       return `country is ${condition.operator === "not_in" ? "not " : ""}${condition.countries.join(" or ")}`;
     case "currency_code":
       return `currency is ${condition.operator === "not_in" ? "not " : ""}${condition.currencies.join(" or ")}`;
     case "cart_contains_product":
-      return `cart has ${condition.operator} of product ${condition.productIds.join(", ")}`;
+      return contains(cartIncludes, condition.operator, "product", condition.productIds);
     case "cart_contains_variant":
-      return `cart has ${condition.operator} of variant ${condition.variantIds.join(", ")}`;
+      return contains(cartIncludes, condition.operator, "variant", condition.variantIds);
     case "cart_contains_collection":
-      return `cart has ${condition.operator} of collection ${condition.collectionIds.join(", ")}`;
+      return contains(cartIncludes, condition.operator, "collection", condition.collectionIds);
     case "cart_contains_tag":
-      return `cart has ${condition.operator} of tag ${condition.tags.join(", ")}`;
+      return contains(cartHas, condition.operator, "tag", condition.tags);
     case "cart_contains_sku":
-      return `cart has ${condition.operator} of SKU ${condition.skus.join(", ")}`;
+      return contains(cartIncludes, condition.operator, "SKU", condition.skus);
     case "customer_tag":
-      return `customer has ${condition.operator} of tag ${condition.tags.join(", ")}`;
+      return contains(customerHas, condition.operator, "tag", condition.tags);
     case "customer_subscriber":
       return `customer is ${condition.isSubscriber ? "" : "not "}a subscriber`;
     case "utm_param":
       return `${condition.param} ${operand(condition.operator, condition.value, condition.values)}`;
     case "product_metafield":
-      return `${(condition.scope ?? "any_line").replace("_", " ")} with metafield ${condition.namespace}.${condition.key} ${operand(condition.operator, condition.value, condition.values)}`;
+      return `${(condition.scope ?? "any_line").replaceAll("_", " ")} with metafield ${condition.namespace}.${condition.key} ${operand(condition.operator, condition.value, condition.values)}`;
     case "inventory_level": {
       const target = condition.variantIds?.length
         ? condition.variantIds.join(", ")

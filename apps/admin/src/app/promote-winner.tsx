@@ -75,9 +75,9 @@ export function PromoteWinner({
             Promote <code>{winnerVariantKey}</code> as the winner of{" "}
             <strong>{experimentName || experimentKey}</strong>
           </p>
-          {surface && <p>Surface: {surface.replaceAll("_", " ")}</p>}
+          {surface && <p>Location: {surface.replaceAll("_", " ")}</p>}
           {storeLabel && <p>Store: {storeLabel}</p>}
-          <p>Concludes this test immediately and updates live store configuration.</p>
+          <p>This ends the test right away and publishes the winning version to your store.</p>
           <div className="actions">
             <Button
               variant="primary"

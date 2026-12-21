@@ -13,11 +13,10 @@ function recoveryMessage(error: string | undefined, status: number | undefined) 
     return "Your session expired. Sign in through Archway Console and refresh this page.";
   if (error === "forbidden" || status === 403)
     return "Your account does not have permission to view this store.";
-  if (error === "api_unconfigured")
-    return "This workspace is not connected to a live configuration API yet.";
+  if (error === "api_unconfigured") return "This workspace is not connected to a live store yet.";
   if (status === 503)
     return "The Convert service is temporarily unavailable. Wait a moment and refresh this page.";
-  return "Couldn't reach the Convert API right now. Check the connection and refresh this page.";
+  return "Could not reach Convert right now. Check the connection and refresh this page.";
 }
 
 export function ReportError({
@@ -46,7 +45,7 @@ export function ReportError({
       </div>
       {(error || status !== undefined) && (
         <details className="technical">
-          <summary>View technical details</summary>
+          <summary>Technical details</summary>
           {status !== undefined && <p>HTTP status: {status}</p>}
           {error && (
             <p>

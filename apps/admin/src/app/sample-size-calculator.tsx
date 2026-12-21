@@ -124,14 +124,14 @@ export function computeSampleSize({
   if (![p, mdeRelative, alpha, power, dailyTraffic].every(Number.isFinite))
     return fail("Enter a number in every field.");
   if (!(p > 0 && p < 1)) return fail("Enter a baseline conversion rate between 0% and 100%.");
-  if (!(mdeRelative > 0)) return fail("Enter a minimum detectable lift above 0%.");
+  if (!(mdeRelative > 0)) return fail("Enter a smallest lift to detect above 0%.");
   const delta = p * mdeRelative;
   const q = p + delta;
   if (!(q < 1)) return fail("Baseline plus lift must stay below a 100% conversion rate.");
   if (!(alpha > 0 && alpha < power && power > 0.5 && power < 1))
-    return fail("Choose a significance level below the statistical power.");
+    return fail("Choose an error margin below the statistical power.");
   if (!(Number.isInteger(dailyTraffic) && dailyTraffic >= 1))
-    return fail("Enter daily eligible traffic as a whole number of at least 1.");
+    return fail("Enter daily visitors as a whole number of at least 1.");
 
   const pooled = p + delta / 2;
   const nullSd = Math.sqrt(pooled * (1 - pooled) * 2);
@@ -172,16 +172,13 @@ export function SampleSizeCalculator() {
   });
   const fields = [
     ["baseline", "Baseline conversion rate (%)", baseline, setBaseline, "0.1"],
-    ["lift", "Minimum detectable lift (relative %)", lift, setLift, "1"],
-    ["traffic", "Daily eligible traffic", traffic, setTraffic, "1"],
+    ["lift", "Smallest lift to detect (%)", lift, setLift, "1"],
+    ["traffic", "Daily visitors", traffic, setTraffic, "1"],
   ] as const;
   return (
     <>
       <h2>Sample size calculator</h2>
-      <p className="muted">
-        Exposures needed per arm for a two-sided test with an even split. Matches the experiment
-        kernel.
-      </p>
+      <p className="muted">Estimate how many visitors and days a 50/50 split test needs.</p>
       <div className="row">
         {fields.map(([key, label, value, set, step]) => (
           <label key={key} htmlFor={id + key}>
@@ -205,10 +202,10 @@ export function SampleSizeCalculator() {
           </select>
         </label>
         <label htmlFor={id + "alpha"}>
-          Significance level (alpha)
+          Error margin
           <select id={id + "alpha"} value={alpha} onChange={(e) => setAlpha(e.target.value)}>
-            <option value="0.05">5%</option>
-            <option value="0.01">1%</option>
+            <option value="0.05">5% (95% confidence)</option>
+            <option value="0.01">1% (99% confidence)</option>
           </select>
         </label>
       </div>
@@ -217,9 +214,9 @@ export function SampleSizeCalculator() {
           <dl className="columns">
             {(
               [
-                ["Control arm", result.controlExposures, "exposures"],
-                ["Treatment arm", result.treatmentExposures, "exposures"],
-                ["Total required", result.totalExposures, "exposures"],
+                ["Control group", result.controlExposures, "visitors"],
+                ["Test group", result.treatmentExposures, "visitors"],
+                ["Total needed", result.totalExposures, "visitors"],
                 [
                   "Estimated run",
                   result.estimatedDays,

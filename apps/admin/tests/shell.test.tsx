@@ -178,47 +178,47 @@ describe("standalone <-> embedded toggles", () => {
   });
 });
 
-describe("workspace status hydration", () => {
-  /** Server-renders a configured page, hydrates it, and fails on any hydration warning. */
-  async function hydrate(
-    path: string,
-    children: ReactNode,
-    check: (container: HTMLElement, serverHtml: string, serverMain: Element) => void,
-  ) {
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    pathnameMock.mockReturnValue(path);
-    window.history.replaceState({}, "", path);
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    const onRecoverableError = vi.fn();
-    const page = (
-      <ConvertShell reportingConfigured workspaceConfigured>
-        {children}
-      </ConvertShell>
-    );
-    const container = document.createElement("div");
-    document.body.append(container);
-    let root: ReturnType<typeof hydrateRoot> | undefined;
-    try {
-      const browserWindow = window;
-      vi.stubGlobal("window", undefined); // render as the server does
-      const html = renderToString(page);
-      vi.stubGlobal("window", browserWindow);
-      container.innerHTML = html;
-      const serverMain = container.querySelector("main")!.firstElementChild!;
-      await act(async () => {
-        root = hydrateRoot(container, page, { onRecoverableError });
-      });
-      expect(onRecoverableError).not.toHaveBeenCalled();
-      expect(consoleError).not.toHaveBeenCalled();
-      check(container, html, serverMain);
-    } finally {
-      await act(async () => root?.unmount());
-      container.remove();
-      consoleError.mockRestore();
-      window.history.replaceState({}, "", "/");
-    }
+/** Server-renders a configured page, hydrates it, and fails on any hydration warning. */
+async function hydrate(
+  path: string,
+  children: ReactNode,
+  check: (container: HTMLElement, serverHtml: string, serverMain: Element) => void,
+) {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  pathnameMock.mockReturnValue(path);
+  window.history.replaceState({}, "", path);
+  const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  const onRecoverableError = vi.fn();
+  const page = (
+    <ConvertShell reportingConfigured workspaceConfigured>
+      {children}
+    </ConvertShell>
+  );
+  const container = document.createElement("div");
+  document.body.append(container);
+  let root: ReturnType<typeof hydrateRoot> | undefined;
+  try {
+    const browserWindow = window;
+    vi.stubGlobal("window", undefined); // render as the server does
+    const html = renderToString(page);
+    vi.stubGlobal("window", browserWindow);
+    container.innerHTML = html;
+    const serverMain = container.querySelector("main")!.firstElementChild!;
+    await act(async () => {
+      root = hydrateRoot(container, page, { onRecoverableError });
+    });
+    expect(onRecoverableError).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
+    check(container, html, serverMain);
+  } finally {
+    await act(async () => root?.unmount());
+    container.remove();
+    consoleError.mockRestore();
+    window.history.replaceState({}, "", "/");
   }
+}
 
+describe("workspace status hydration", () => {
   it.each([
     ["/", "Overview"],
     ["/surveys", "Surveys"],
@@ -359,7 +359,7 @@ describe("recovery states", () => {
       "Your session expired. Sign in through Archway Console and refresh this page.",
     ],
     ["forbidden", 403, "Your account does not have permission to view this store."],
-    ["api_unconfigured", 503, "This workspace is not connected to a live configuration API yet."],
+    ["api_unconfigured", 503, "This workspace is not connected to a live store yet."],
     [
       "console_oidc_unconfigured",
       503,
@@ -378,12 +378,12 @@ describe("recovery states", () => {
     [
       "api_unavailable",
       502,
-      "Couldn&#x27;t reach the Convert API right now. Check the connection and refresh this page.",
+      "Could not reach Convert right now. Check the connection and refresh this page.",
     ],
   ])("explains %s", (error, status, message) => {
     const html = render(<ReportError title="Blocks" error={error} status={status} />);
     expect(html).toContain(`<div role="alert" class="warning">${message}</div>`);
-    expect(html).toContain("<summary>View technical details</summary>");
+    expect(html).toContain("<summary>Technical details</summary>");
     expect(html).toContain("HTTP status: " + status);
     expect(html).toContain(`<code>${error}</code>`);
     expect(html).not.toMatch(/<details[^>]* open/);
@@ -417,7 +417,7 @@ describe("recovery states", () => {
     const click = () => act(() => container.querySelector("button")!.click());
     act(() => root.render(<RouteError error={error} reset={reset} />));
     expect(container.querySelector("button")!.textContent).toBe("Try again");
-    expect(container.querySelector("details")!.textContent).toBe("View technical details123");
+    expect(container.querySelector("details")!.textContent).toBe("Technical details123");
     click();
     expect(reset).toHaveBeenCalledOnce();
     act(() => root.render(<RouteError error={error} reset={reset} retry={retry} />));
@@ -458,6 +458,15 @@ it.each([
   expect(html).not.toContain("<details");
 });
 
+const link = (queryEmbedded: boolean) =>
+  render(
+    <EmbeddedContext.Provider value={{ embedded: true, queryEmbedded }}>
+      <WorkspaceLink href="/rulesets" className="x">
+        Rulesets
+      </WorkspaceLink>
+    </EmbeddedContext.Provider>,
+  );
+
 describe("WorkspaceLink", () => {
   it("renders plain hrefs outside an embedded workspace", () => {
     expect(render(<WorkspaceLink href="/blocks?x=1">Blocks</WorkspaceLink>)).toBe(
@@ -466,14 +475,6 @@ describe("WorkspaceLink", () => {
   });
 
   it("preserves the query only when embedding came from the URL", () => {
-    const link = (queryEmbedded: boolean) =>
-      render(
-        <EmbeddedContext.Provider value={{ embedded: true, queryEmbedded }}>
-          <WorkspaceLink href="/rulesets" className="x">
-            Rulesets
-          </WorkspaceLink>
-        </EmbeddedContext.Provider>,
-      );
     expect(link(true)).toBe('<a class="x" href="/rulesets?embedded=1">Rulesets</a>');
     expect(link(false)).toBe('<a class="x" href="/rulesets">Rulesets</a>');
   });

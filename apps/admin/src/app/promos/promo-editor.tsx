@@ -167,7 +167,7 @@ function EditorForm({
           </div>
           <PromoFields form={form} set={set} cartTrigger={trigger?.["type"] === "cart_value"} />
           {advanced.length > 0 && (
-            <p className="muted">Preserving advanced settings: {advanced.join(", ")}.</p>
+            <p className="muted">Unchanged advanced settings: {advanced.join(", ")}.</p>
           )}
           {problem && (
             <p className="warning" role="alert">
@@ -180,7 +180,7 @@ function EditorForm({
               variant="primary"
               disabled={problem !== null || (!creating && !dirty)}
             >
-              Stage changes
+              Save draft
             </Button>
             <Button
               variant="secondary"
@@ -195,10 +195,10 @@ function EditorForm({
           </div>
           <p className="muted" role="status">
             {dirty
-              ? "These edits are not staged yet."
+              ? "Changes are not saved to your draft yet."
               : creating || !stagedEdit(draft, form.key)
-                ? "Stage changes to review and publish them."
-                : "Changes staged. Review and publish them when you are ready."}
+                ? "Save your changes to a draft, then review and publish."
+                : "Saved to your draft. Review and publish when ready."}
           </p>
         </form>
       </section>
@@ -234,7 +234,7 @@ export function PromoEditor({
         sample={sample}
         shopDomain={shopDomain}
       >
-        {staged && <Badge tone="warn">Unsaved draft</Badge>}
+        {staged && <Badge tone="warn">Draft changes</Badge>}
         {editKey !== undefined && <code>{editKey}</code>}
       </PageHeader>
       {!ready ? (

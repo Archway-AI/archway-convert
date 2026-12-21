@@ -5,7 +5,7 @@ import type { LiveSurveysSummaryResponse } from "../../live-data";
 import { formatMinorUnitsMoney } from "../../money";
 import { Sep } from "../../sep";
 import { formatSlot } from "../../slots";
-import { isChoice } from "../config/survey-builder";
+import { isChoice, questionTypeLabel } from "../config/survey-builder";
 
 export type SurveySummary = LiveSurveysSummaryResponse["surveys"][number];
 
@@ -55,7 +55,7 @@ function SummaryMetrics({ summary }: { summary: SurveySummary }) {
             ? summary.responseRatePct.toFixed(1) + "%"
             : "-",
         ],
-        ["2-step clarifications", summary.clarificationsCount],
+        ["Follow-up answers", summary.clarificationsCount],
       ].map(([label, value]) => (
         <div className="between channel" key={label}>
           <dt>{label}</dt>
@@ -79,12 +79,6 @@ function SurveySettings({ survey }: { survey: ProfileSurvey }) {
         <Sep />
         {survey.allowOther ? "On" : "Off"}
       </p>
-      <div className="entry">
-        <p>Metafield target</p>
-        <code>
-          {survey.metafieldNamespace}.{survey.metafieldKey}
-        </code>
-      </div>
     </>
   );
 }
@@ -110,26 +104,40 @@ export function SurveyPanels({
           <Badge tone={settings.enabled ? "ok" : "neutral"}>
             {settings.enabled ? "Enabled" : "Disabled"}
           </Badge>
-          <Badge>{(settings.questionType ?? "single_choice").replaceAll("_", " ")}</Badge>
-          {staged && <Badge tone="warn">Unsaved draft</Badge>}
-          {survey && <code>{survey.key}</code>}
+          <Badge>{questionTypeLabel(settings.questionType ?? "single_choice")}</Badge>
+          {staged && <Badge tone="warn">Draft changes</Badge>}
         </div>
         <h2 className="prompt">{settings.prompt}</h2>
-        <p>
-          {formatSlot(settings.slot)} <code className="muted">{settings.slot}</code>
-        </p>
+        <p>{formatSlot(settings.slot)}</p>
         {summary ? (
           <SummaryMetrics summary={summary} />
         ) : (
           survey && <SurveySettings survey={survey} />
         )}
         {actions}
+        <details className="technical">
+          <summary>Technical details</summary>
+          <p>
+            Key: <code>{survey?.key ?? summary?.surveyKey}</code>
+          </p>
+          <p>
+            Slot: <code>{settings.slot}</code>
+          </p>
+          {survey && (
+            <p>
+              Metafield target:{" "}
+              <code>
+                {survey.metafieldNamespace}.{survey.metafieldKey}
+              </code>
+            </p>
+          )}
+        </details>
       </Card>
       <Card className="panel">
         {summary?.nps ? (
           <>
             <h2>
-              NPS Score{" "}
+              Net Promoter Score{" "}
               {summary.nps.score === null
                 ? "-"
                 : (summary.nps.score > 0 ? "+" : "") + summary.nps.score}
@@ -144,11 +152,11 @@ export function SurveyPanels({
             </dl>
           </>
         ) : (
-          <h2>{channels.length ? "Channel breakdown" : "Response summary"}</h2>
+          <h2>{channels.length ? "Answer breakdown" : "Responses"}</h2>
         )}
         {summary || counts ? (
           <p className="muted">
-            {total} responses
+            {total} {total === 1 ? "response" : "responses"}
             <Sep />
             Last {days} days
           </p>
@@ -156,12 +164,15 @@ export function SurveyPanels({
           <p className="muted">{emptyNote}</p>
         )}
         {summary && summary.responses > 0 && !currency && channels.length > 0 && (
-          <p className="muted">Attributed revenue unavailable (mixed or missing currency).</p>
+          <p className="muted">
+            Order revenue is hidden because responses use multiple currencies or have no currency
+            recorded.
+          </p>
         )}
         {answeredType === "multi_response" && (
           <p className="muted">
-            Multiple-choice answers each receive full order subtotal attribution; totals overlap and
-            do not sum to store revenue.
+            Each selected answer gets credit for the full order subtotal. Totals overlap across
+            answers, so do not add them together.
           </p>
         )}
         {channels.map((channel) => {
@@ -186,8 +197,7 @@ export function SurveyPanels({
                   {clarificationsCount !== null && clarificationsCount > 0 && (
                     <>
                       <Sep />
-                      {clarificationsCount}{" "}
-                      {clarificationsCount === 1 ? "clarification" : "clarifications"}
+                      {clarificationsCount} {clarificationsCount === 1 ? "follow-up" : "follow-ups"}
                     </>
                   )}
                 </span>

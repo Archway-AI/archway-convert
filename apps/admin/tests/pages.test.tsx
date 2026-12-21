@@ -28,7 +28,7 @@ const text = (html: string) => html.replace(/<[^>]+>/g, "");
 it("compares each active experiment with a holdout", async () => {
   const html = render(await Dashboard());
   expect(html.match(/control_holdout/g)).toHaveLength(3);
-  expect(html).toContain("SRM warning");
+  expect(html).toContain("Traffic mismatch");
   expect(html).toContain("64.0%");
   expect(html).toContain("67.8%");
   expect(html).toContain("Wilson/Newcombe");
@@ -38,8 +38,8 @@ it("compares each active experiment with a holdout", async () => {
 
 it("derives the SRM callout from the experiments that tripped it", async () => {
   const html = render(await Dashboard());
-  expect(text(html)).toContain("Sample ratio mismatch (SRM) in Studio collection.");
-  expect(text(html)).not.toMatch(/SRM\) in [^.]*(Checkout pairings|Smart Cart)/);
+  expect(text(html)).toContain("Traffic split looks uneven in Studio collection.");
+  expect(text(html)).not.toMatch(/uneven in [^.]*(Checkout pairings|Smart Cart)/);
 });
 
 it("reports AOV honestly until revenue variance syncs", async () => {
@@ -51,8 +51,8 @@ it("marks declarative slots and covers the purchase journey", async () => {
   for (const label of [
     "PCI-safe",
     "Checkout",
-    "Thank you",
-    "Order status",
+    "Thank-you page",
+    "Order status page",
     "Smart Cart",
     "Post-purchase",
     "survey_card",
@@ -71,9 +71,12 @@ it("leads blocks with merchant copy and links straight to their ruleset", async 
   ])
     expect(html).toContain(`<h3>${title}</h3>`);
   expect(html).toContain('<h3><a href="/surveys">Attribution survey</a></h3>');
-  expect(html).toContain("Thank you: after details");
+  expect(html).toContain("Thank-you page, after details");
   expect(html).toMatch(/<span>Key<\/span>\s*<code>pair<\/code>/);
-  expect(html.match(/href="\/rulesets#ruleset-pairings"/g)).toHaveLength(2);
+  expect(html.match(/<details class="technical">/g)).toHaveLength(sample.blocks.length);
+  expect(
+    html.match(/href="\/rulesets#ruleset-pairings">Ruleset: Tableware pairings</g),
+  ).toHaveLength(2);
   const rulesets = render(await Rulesets());
   expect(rulesets).toContain('id="ruleset-pairings"');
   expect(text(rulesets)).toContain("Used in 2 placements: Complete the set, Pairs well with");
@@ -117,8 +120,8 @@ it("falls back to the slug for an untitled landing page and links each kind of u
 });
 
 it("formats slots for merchants", () => {
-  expect(formatSlot("thank_you_after_details")).toBe("Thank you: after details");
-  expect(formatSlot("order_status_after_details")).toBe("Order status: after details");
+  expect(formatSlot("thank_you_after_details")).toBe("Thank-you page, after details");
+  expect(formatSlot("order_status_after_details")).toBe("Order status page, after details");
   expect(formatSlot("after_items")).toBe("After items");
   expect(formatSlot("thank_you_")).toBe("Thank you ");
 });
@@ -204,16 +207,16 @@ it("shows the fixed countdown ending at its deadline without disabling the bar",
   const preview = render(await Promos({}))
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
-  expect(preview).toContain("Smart Bar Enabled studio-weekend-shipping");
-  expect(preview).toContain("Countdown · Fixed (Active)");
+  expect(preview).toContain("Promo bar Enabled +1 more message");
+  expect(preview).toContain("Countdown · Fixed, active until Jan 11, 2027");
   expect(preview).toContain("Experiment · studio-edit · running");
-  expect(preview).toContain("Free shipping on the studio collection Smart Bar");
-  expect(preview).toContain("+1 more message ");
-  expect(preview).toContain("Overlay Disabled tableware-restock");
+  expect(preview).toContain("Free shipping on the studio collection Promo bar");
+  expect(preview).toContain("Technical details Key: studio-weekend-shipping");
+  expect(preview).toContain("Overlay Disabled Triggers · Scroll to 60%");
   expect(preview).toContain("Get the next restock announcement Overlay");
   clock.mockReturnValue(deadline);
   const ended = text(render(await Promos({})));
-  expect(ended).toContain("Countdown · Fixed (Ended)");
+  expect(ended).toContain("Countdown · Fixed, ended Jan 11, 2027");
   expect(ended).toContain("Enabled");
 });
 

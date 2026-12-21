@@ -18,7 +18,6 @@ import {
   Moon,
   PanelsTopLeft,
   Settings2,
-  Store,
   Sun,
   Workflow,
 } from "lucide-react";
@@ -261,7 +260,7 @@ export function FocusModeSync({ active }: { active: boolean }) {
 export function WorkspaceStatus({ state }: { state: WorkspaceState }) {
   return (
     <span className="row workspace-status" data-state={state}>
-      <Store size={17} aria-hidden="true" />
+      <span className="status-dot" aria-hidden="true" />
       {workspaceStateLabels[state]}
     </span>
   );
