@@ -354,6 +354,19 @@ export function stageDomainEdit(
   base: EditBase,
   edit: StagedEdit,
 ): WorkspaceDraft | null {
+  // Choosing a block's experiment by hand settles it, so removing an experiment leaves it alone.
+  const before = (stagedDomainEdit(draft, domain, edit.key)?.entry ?? edit.baseEntry)?.[OWNER];
+  const rebound = draft && domain === "blocks" && edit.entry[OWNER] !== before;
+  return putEdit(rebound ? forgetBinding(draft, edit.key) : draft, domain, base, edit);
+}
+
+/** Stages an edit without settling anything an experiment bound. */
+function putEdit(
+  draft: WorkspaceDraft | null,
+  domain: DraftDomain,
+  base: EditBase,
+  edit: StagedEdit,
+): WorkspaceDraft | null {
   const from =
     draft && draft.baseVersion <= base.version
       ? { version: draft.baseVersion, digest: draft.baseDigest }
@@ -491,7 +504,7 @@ export function stageBlockBinding(
         })
       : draft;
   const edit = createDomainEdit("blocks", { ...current, [OWNER]: experimentKey }, published);
-  return stageDomainEdit(recorded, "blocks", base, edit);
+  return putEdit(recorded, "blocks", base, edit);
 }
 
 /** Undoes the binding an experiment's last save made, unless it still uses that block. */
@@ -982,7 +995,9 @@ function settleReferences(
   const edit = stagedDomainEdit(draft, domain, key)!;
   const left = field === WHOLE_ENTRY ? null : withoutField(domain, edit, field);
   // Dropping one entry can fix or break another, so every reference is checked again.
-  const from = domain === "blocks" && !left ? forgetBinding(draft, key) : draft;
+  // Only dropping the block's owner, or the whole edit, settles the binding an experiment made.
+  const settled = domain === "blocks" && !left && (field === WHOLE_ENTRY || field === OWNER);
+  const from = settled ? forgetBinding(draft, key) : draft;
   return settleReferences(profile, replaceEdit(from, domain, key, left), choices);
 }
 
@@ -1128,6 +1143,25 @@ function parseAutoBound(value: unknown): AutoBinding | null {
   return { blockKey, previousExperimentKey: previous };
 }
 
+/**
+ * Whether a stored binding is one saving the experiment could have made: a checkout treatment uses
+ * the block, and a drafted block still belongs to the experiment. A block with no edit can match
+ * the store again after binding.
+ */
+function bindingFits({ key, entry, autoBound }: StagedEdit, blocks: StagedEdits): boolean {
+  if (!autoBound) return true;
+  const { blockKey, previousExperimentKey } = autoBound;
+  const block = blocks[blockKey];
+  return (
+    entry["surface"] === "checkout" &&
+    objects(entry["variants"]).some(
+      (variant) => variant["isHoldout"] !== true && variant["blockKey"] === blockKey,
+    ) &&
+    previousExperimentKey !== key &&
+    (!block || block.entry[OWNER] === key)
+  );
+}
+
 /** The stored edits of one domain, or null when any of them is not valid. */
 function parseEdits(domain: DraftDomain, value: unknown): StagedEdits | null {
   if (!isObject(value)) return null;
@@ -1180,6 +1214,7 @@ export function parseDraft(text: string | null): WorkspaceDraft | null {
     added("experiments"),
   ];
   if (!promos || !surveys || !blocks || !landingPages || !rulesets || !experiments) return null;
+  if (!Object.values(experiments).every((edit) => bindingFits(edit, blocks))) return null;
   const draft = {
     baseVersion,
     baseDigest,

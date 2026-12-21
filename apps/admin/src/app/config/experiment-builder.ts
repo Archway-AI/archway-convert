@@ -283,6 +283,9 @@ function keepBlock(profile: Json, arm: Json, surface: string, slot: string, move
   return fits ? arm : rest;
 }
 
+const missingBlock = (profile: Json) => (arm: Json) =>
+  arm["blockKey"] !== undefined && !findEntry(profile, "blocks", str(arm["blockKey"]));
+
 /**
  * The experiment the form describes, patched onto `existing` so settings it does not show survive.
  * `base` is the published experiment, or null when there is none. `profile` is what the experiment
@@ -364,12 +367,18 @@ export function buildExperimentEntry(
       "Running checkout experiments must bind an enabled checkout upsell block at this slot, or save as Draft first.",
     );
 
+  const saved = objects(existing?.["variants"]);
+  // The form cannot show custom variants, so a block one of them names is never dropped unseen.
+  const lost = custom && !moved ? saved.find(missingBlock(profile)) : undefined;
+  if (lost)
+    return fail(
+      `Block ${str(lost["blockKey"])} used by variant ${str(lost["variantKey"])} no longer exists. Update variants in Source JSON.`,
+    );
   const place = (arm: Json) => keepBlock(profile, arm, surface, slot, moved);
   const weighTreatment = (arm: Json) => {
     const { blockKey: _saved, ...rest } = arm;
     return place({ ...rest, weight, ...(target ? { blockKey: target } : {}) });
   };
-  const saved = objects(existing?.["variants"]);
   const variants = custom
     ? saved.map(place)
     : arms

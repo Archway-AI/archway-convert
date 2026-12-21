@@ -736,6 +736,86 @@ describe("blocks that saving an experiment binds", () => {
   });
 });
 
+/** pair unbound on Blocks, then bound again by renaming checkout-pair, which matches the store. */
+const rebound = () => {
+  const unbound = blockEdit("pair", { experimentKey: undefined });
+  const { entry } = built(saved, { name: "Renamed" }, applyStagedDraft(store, unbound));
+  return stageBlockBinding(stage(entry, saved, unbound), base, "pair", "checkout-pair")!;
+};
+
+describe("Codex R2 binding regressions", () => {
+  it("refuses to drop a custom treatment's missing block on rename", () => {
+    const threeWay: Json = {
+      ...saved,
+      variants: [
+        { variantKey: "control_holdout", weight: 34, isHoldout: true, blockKey: "baseline" },
+        { variantKey: "a", weight: 33, blockKey: "pair" },
+        { variantKey: "b", weight: 33, blockKey: "spare" },
+      ],
+    };
+    const gone = without(store, "blocks", "spare");
+    expect(refused(threeWay, { name: "Renamed" }, gone)).toBe(
+      "Block spare used by variant b no longer exists. Update variants in Source JSON.",
+    );
+    const owned = withEntry(store, "blocks", { ...spare, experimentKey: "checkout-pair" });
+    expect(armsOf(built(threeWay, { name: "Renamed" }, owned).entry)).toEqual(armsOf(threeWay));
+  });
+
+  it("keeps an unbinding made on Blocks when an unrelated block conflict is dropped", () => {
+    const draft = rebound();
+    expect(draft.blocks).toEqual({});
+    const disabled = blockEdit("pair", { enabled: false }, draft);
+    const result = reconcileDraftWithBaseline(disabled, base, { "blocks:pair:enabled": "live" });
+    expect(result.status).toBe("reapplicable");
+    expect(result.draft.experiments["checkout-pair"]!.autoBound).toEqual({
+      blockKey: "pair",
+      previousExperimentKey: null,
+    });
+    const left = unstageExperimentEdit(result.draft, "checkout-pair", store)!;
+    expect(left.blocks["pair"]!.removedFields).toContain("experimentKey");
+  });
+
+  it("never undoes a block bound again by hand on Blocks", () => {
+    const cleared = blockEdit("spare", { experimentKey: undefined }, switched());
+    expect(cleared.blocks).toEqual({});
+    expect(cleared.experiments["checkout-pair"]).not.toHaveProperty("autoBound");
+    const manual = blockEdit("spare", { experimentKey: "checkout-pair", heading: "Mine" }, cleared);
+    const left = unstageExperimentEdit(manual, "checkout-pair", store)!;
+    expect(left.blocks["spare"]!.entry).toMatchObject({
+      heading: "Mine",
+      experimentKey: "checkout-pair",
+    });
+  });
+
+  it("rejects stored bindings the experiment could not have made", () => {
+    const draft = switched();
+    const edit = draft.experiments["checkout-pair"]!;
+    const withBinding = (autoBound: Json) => ({
+      ...draft,
+      experiments: { "checkout-pair": { ...edit, autoBound } },
+    });
+    for (const bad of [
+      { blockKey: "pair", previousExperimentKey: null },
+      { blockKey: "spare", previousExperimentKey: "checkout-pair" },
+    ])
+      expect(parseDraft(JSON.stringify(withBinding(bad))), JSON.stringify(bad)).toBeNull();
+    const block = draft.blocks["spare"]!;
+    const taken = createDomainEdit(
+      "blocks",
+      { ...block.entry, experimentKey: "cart-pair" },
+      block.baseEntry,
+    );
+    expect(parseDraft(JSON.stringify({ ...draft, blocks: { spare: taken } }))).toBeNull();
+    const cart = { ...edit, entry: { ...edit.entry, surface: "cart", slot: "before_total" } };
+    expect(
+      parseDraft(JSON.stringify({ ...draft, experiments: { "checkout-pair": cart } })),
+    ).toBeNull();
+    // Binding pair again matched the store, so no block edit is left to check against.
+    const matched = rebound();
+    expect(parseDraft(JSON.stringify(matched))).toEqual(matched);
+  });
+});
+
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
