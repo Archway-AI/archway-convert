@@ -3,7 +3,7 @@ import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import { computeSampleSizeWasm, getSharedConvertKernelWasm } from "@archwayai/convert-rules-engine";
 import { Hono, type Handler } from "hono";
 import type pg from "pg";
-import { canAdminTenant, type AdminEnv } from "../admin-auth.ts";
+import { canAdminTenant, withDefaultAdminTenant, type AdminEnv } from "../admin-auth.ts";
 import {
   getSurveysSummary,
   loadAnalyticsOverview,
@@ -16,7 +16,9 @@ export function analyticsRoutes(pool: pg.Pool) {
   const app = new Hono<AdminEnv>();
   const getKernel = getSharedConvertKernelWasm;
   app.post("/analytics/sample-size", async (c) => {
-    const parsed = SampleSizeSchema.safeParse(await c.req.json<unknown>().catch(() => null));
+    const parsed = SampleSizeSchema.safeParse(
+      withDefaultAdminTenant(c.var.admin, await c.req.json<unknown>().catch(() => null)),
+    );
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     if (!canAdminTenant(c.var.admin, parsed.data.tenantId))
       return c.json({ error: "forbidden" }, 403);
@@ -38,7 +40,7 @@ export function analyticsRoutes(pool: pg.Pool) {
     present: (query: WindowQuery, data: T) => Promise<object>,
   ): Handler<AdminEnv> {
     return async (c) => {
-      const parsed = WindowSchema.safeParse(c.req.query());
+      const parsed = WindowSchema.safeParse(withDefaultAdminTenant(c.var.admin, c.req.query()));
       if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
       const query = parsed.data;
       if (!canAdminTenant(c.var.admin, query.tenantId)) return c.json({ error: "forbidden" }, 403);

@@ -1,8 +1,10 @@
 import { headers } from "next/headers";
+import { needsShopifyClientHydration } from "../../auth";
 import { parseConsoleReturnUrl } from "../../chrome";
 import { gatewayAuthorization } from "../../http";
 import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { ReportError } from "../../report-error";
+import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
 import { PromosWorkspace } from "./promos-workspace";
 
 export const dynamic = "force-dynamic";
@@ -16,6 +18,14 @@ export default async function Promos(props: {
   const query = await props.searchParams;
   const live = hasLiveConfigSource();
   const requestHeaders = live ? await headers() : undefined;
+  if (requestHeaders && needsShopifyClientHydration(requestHeaders))
+    return (
+      <ShopifyWorkspaceLoader
+        page="promos"
+        initialEditKey={single(query?.edit)}
+        initialNew={query?.new === "1"}
+      />
+    );
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
   const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
   // A configured store never falls back to editable sample promos.

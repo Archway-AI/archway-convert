@@ -270,6 +270,73 @@ export function canAdminTenant(principal: AdminPrincipal, tenantId: string): boo
   );
 }
 
+export type AdminTenantResolution =
+  | { readonly ok: true; readonly tenantId: string }
+  | { readonly ok: false; readonly status: 400 | 403; readonly error: string };
+
+/**
+ * An explicit tenant must be one the principal administers. An omitted tenant defaults only for a principal bound to
+ * exactly one tenant (a Console OIDC store session or a Shopify Admin shop session); it never widens scope.
+ */
+export function resolveAdminTenant(
+  admin: AdminPrincipal,
+  requested?: string,
+): AdminTenantResolution {
+  if (requested !== undefined) {
+    return canAdminTenant(admin, requested)
+      ? { ok: true, tenantId: requested.toLowerCase() }
+      : { ok: false, status: 403, error: "forbidden_tenant" };
+  }
+  if (Array.isArray(admin.allowedTenantIds) && admin.allowedTenantIds.length === 1) {
+    return { ok: true, tenantId: admin.allowedTenantIds[0]!.toLowerCase() };
+  }
+  return { ok: false, status: 400, error: "tenant_required" };
+}
+
+/**
+ * Fills an omitted `tenantId` on a request object for a single-tenant principal, so the route's own schema and tenant
+ * check run unchanged. Anything else (a supplied `tenantId`, a non-object, a multi-tenant principal) is returned as is.
+ */
+export function withDefaultAdminTenant(admin: AdminPrincipal, raw: unknown): unknown {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  if ((raw as Record<string, unknown>)["tenantId"] !== undefined) return raw;
+  const tenant = resolveAdminTenant(admin, undefined);
+  return tenant.ok ? { ...raw, tenantId: tenant.tenantId } : raw;
+}
+
+const JWT_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
+const MAX_ADMIN_BEARER_LENGTH = 8192;
+
+function jwtAlgorithm(token: string): unknown {
+  if (token.length > MAX_ADMIN_BEARER_LENGTH) return undefined;
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts.every((part) => JWT_SEGMENT_RE.test(part))) return undefined;
+  try {
+    const header: unknown = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8"));
+    return typeof header === "object" && header !== null && !Array.isArray(header)
+      ? (header as Record<string, unknown>)["alg"]
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Routes a bearer token to exactly one resolver by its JWT header `alg`: `RS256` to Console OIDC and `HS256` to the
+ * Shopify Admin session verifier. A token never falls back to the other resolver, and any other shape is `null`.
+ */
+export function composeAlgPartitionedAdminResolvers(resolvers: {
+  readonly oidc?: AdminSessionResolver | undefined;
+  readonly shopify?: AdminSessionResolver | undefined;
+}): AdminSessionResolver {
+  return (token) => {
+    const alg = jwtAlgorithm(token);
+    if (alg === "RS256") return resolvers.oidc ? resolvers.oidc(token) : null;
+    if (alg === "HS256") return resolvers.shopify ? resolvers.shopify(token) : null;
+    return null;
+  };
+}
+
 /** A legacy principal (anything carrying `actor`) is never a denial, even with extra fields such as `kind`. */
 function isAdminDenial(value: AdminPrincipal | AdminDenial): value is AdminDenial {
   return (

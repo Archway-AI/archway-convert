@@ -1165,6 +1165,7 @@ describe("GET /api/config/baseline", () => {
       profile: JSON.parse(JSON.stringify(sample)),
       applyEnabled: true,
       shopDomain: "example.myshopify.com",
+      tenantId: T1,
     });
   });
 

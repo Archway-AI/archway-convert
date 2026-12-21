@@ -1,4 +1,9 @@
-import { authorizeAdminAuthorization, authorizeAdminRequest, consoleOidcMode } from "./auth";
+import {
+  adminAuthMode,
+  authorizeAdminAuthorization,
+  authorizeAdminRequest,
+  isShopifyPrincipal,
+} from "./auth";
 import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
@@ -10,6 +15,7 @@ import {
   trustedEndpoint,
   UUID,
 } from "./http";
+import { answeredTenant, principalTenant } from "./plan";
 
 interface Report {
   tenantId: string;
@@ -205,12 +211,14 @@ async function read<P extends keyof Reports>(
     : authorizeAdminAuthorization(authorization));
   if (oidc.kind === "denied") return failure(oidc.status, oidc.error);
   const base = trustedEndpoint(process.env.CONVERT_API_URL);
-  const tenantId =
-    oidc.kind === "granted"
-      ? oidc.principal.tenantId
-      : process.env.CONVERT_TENANT_ID?.toLowerCase();
-  if (!base || !tenantId || !UUID.test(tenantId)) return failure(503, "api_unconfigured");
-  if (oidc.kind === "granted") authorization = oidc.principal.authorization;
+  const granted = oidc.kind === "granted" ? oidc.principal : null;
+  const shopify = isShopifyPrincipal(granted);
+  const tenantId = granted
+    ? principalTenant(granted, request)
+    : process.env.CONVERT_TENANT_ID?.toLowerCase();
+  if (!base || (!shopify && (!tenantId || !UUID.test(tenantId))))
+    return failure(503, "api_unconfigured");
+  if (granted) authorization = granted.authorization;
   if (!authorization) return failure(401, "unauthorized");
   if (oidc.kind === "disabled" && request && crossOrigin(request))
     return failure(403, "cross_origin");
@@ -220,7 +228,7 @@ async function read<P extends keyof Reports>(
   const days = query?.get("days") ?? String(defaultDays);
   if (!/^[1-9]\d{0,2}$/.test(days) || Number(days) > 365) return failure(400, "invalid_days");
   const url = new URL(base.replace(/\/$/, "") + "/v1/" + path);
-  url.search = new URLSearchParams({ tenantId, days }).toString();
+  url.search = new URLSearchParams({ ...(tenantId ? { tenantId } : {}), days }).toString();
   try {
     const response = await fetch(url.href, {
       method: "GET",
@@ -246,7 +254,9 @@ async function read<P extends keyof Reports>(
       !body ||
       typeof body !== "object" ||
       !("tenantId" in body) ||
-      body.tenantId !== tenantId ||
+      (tenantId === undefined
+        ? answeredTenant(undefined, body.tenantId) !== body.tenantId
+        : body.tenantId !== tenantId) ||
       !("days" in body) ||
       body.days !== Number(days)
     )
@@ -358,7 +368,7 @@ export async function loadReport<P extends keyof Reports>(
   requestHeaders?: Headers,
   days = 30,
 ): Promise<ReadResult<Reports[P]>> {
-  const mode = consoleOidcMode();
+  const mode = adminAuthMode();
   if (mode !== "invalid") {
     if (requestHeaders) {
       const dual = rejectDualCredentials(requestHeaders);

@@ -1,6 +1,8 @@
 import { headers } from "next/headers";
+import { needsShopifyClientHydration } from "../../auth";
 import { gatewayAuthorization } from "../../http";
 import { loadConfigAudit, loadConfigBaseline } from "../../plan";
+import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
 import { ConfigActivityView, ConfigView } from "./view";
 
 export const dynamic = "force-dynamic";
@@ -10,6 +12,13 @@ export default async function Page(props: {
 }) {
   const view = (await props?.searchParams)?.view;
   const requestHeaders = await headers();
+  if (needsShopifyClientHydration(requestHeaders))
+    return (
+      <ShopifyWorkspaceLoader
+        page={view === "activity" ? "config-activity" : "config"}
+        configView={view === "source" ? "source" : "review"}
+      />
+    );
   const authorization = gatewayAuthorization(requestHeaders);
   const loading = loadConfigBaseline(authorization, undefined, requestHeaders);
   if (view === "activity") {

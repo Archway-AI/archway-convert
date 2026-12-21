@@ -8,6 +8,12 @@ export function adminApiPath(path: string): string {
   return path.startsWith("/") && !path.startsWith("//") ? basePath + path : path;
 }
 
+/** Whether this page runs inside Shopify Admin with App Bridge able to mint session tokens. */
+export function hasAppBridge(): boolean {
+  if (typeof window === "undefined") return false;
+  return typeof (window as unknown as AppBridgeWindow).shopify?.idToken === "function";
+}
+
 /** A Shopify session token from App Bridge, or undefined outside Shopify Admin or on failure. */
 async function appBridgeToken(): Promise<string | undefined> {
   if (typeof window === "undefined") return undefined;

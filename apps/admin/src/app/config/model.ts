@@ -124,6 +124,8 @@ export type FreshBaseline = Tracked & {
   readonly profile: { readonly [key: string]: unknown };
   readonly applyEnabled: boolean;
   readonly shopDomain: string | null;
+  /** The verified store the baseline belongs to, when it came from a live source. */
+  readonly tenantId?: string;
 };
 
 /** The current baseline, for rebasing a draft after the store changed underneath it. */

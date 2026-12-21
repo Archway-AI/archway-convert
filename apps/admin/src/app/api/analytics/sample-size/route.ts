@@ -1,5 +1,6 @@
 import type { SampleSizeInput } from "@archwayai/convert-rules-engine";
-import { authorizeAdminRequest } from "../../../../auth";
+import { authorizeAdminRequest, isShopifyPrincipal } from "../../../../auth";
+import { principalTenant } from "../../../../plan";
 import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
@@ -105,7 +106,7 @@ async function computeLocally(input: Input) {
 
 async function computeUpstream(
   base: string,
-  tenantId: string,
+  tenantId: string | undefined,
   authorization: string,
   input: Input,
 ) {
@@ -148,8 +149,12 @@ export async function POST(request: Request) {
   const granted = oidc.kind === "granted" ? oidc.principal : null;
   const live = granted !== null || Boolean(process.env.CONVERT_API_URL);
   const base = trustedEndpoint(process.env.CONVERT_API_URL);
-  const tenantId = granted ? granted.tenantId : process.env.CONVERT_TENANT_ID?.toLowerCase();
-  if (live && (!base || !tenantId || !UUID.test(tenantId))) return fail(503, "api_unconfigured");
+  const shopify = isShopifyPrincipal(granted);
+  const tenantId = granted
+    ? principalTenant(granted, request)
+    : process.env.CONVERT_TENANT_ID?.toLowerCase();
+  if (live && (!base || (!shopify && (!tenantId || !UUID.test(tenantId)))))
+    return fail(503, "api_unconfigured");
   const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (live && !authorization) return fail(401, "unauthorized");
   if (!granted && crossOrigin(request)) return fail(403, "cross_origin");
@@ -158,5 +163,5 @@ export async function POST(request: Request) {
   const input = parseInput(body.value);
   if (!input) return fail(400, "invalid_request");
   if (!live) return (await computeLocally(input)) ?? fail(502, "calculation_unavailable");
-  return computeUpstream(base!, tenantId!, authorization!, input);
+  return computeUpstream(base!, tenantId, authorization!, input);
 }

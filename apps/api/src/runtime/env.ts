@@ -67,12 +67,33 @@ const STATIC_ADMIN_KEYS = [
   "CONVERT_ADMIN_TOKENS_JSON",
 ] as const;
 
-function parseAdminSession(env: Record<string, string | undefined>): AdminSessionResolver {
-  const { mode } = assertUnambiguousAdminAuthMode(env, STATIC_ADMIN_KEYS);
-  if (mode !== "oidc") return parseAdmins(env);
-  const config = validateConsoleOidcConfig(env);
-  if (!config.ok) throw new Error("Invalid CONSOLE_OIDC configuration");
-  return createConsoleOidcResolver(config.config);
+function parseShopifyAdminSessionAuthEnabled(env: Record<string, string | undefined>): boolean {
+  const raw = env.SHOPIFY_ADMIN_SESSION_AUTH_ENABLED;
+  if (raw === undefined || raw === "" || raw === "false") return false;
+  if (raw === "true") return true;
+  throw new Error("Invalid SHOPIFY_ADMIN_SESSION_AUTH_ENABLED");
+}
+
+/**
+ * The bearer resolvers for admin routes. With Shopify Admin session auth on, static admin tokens are refused and
+ * Console OIDC is optional; otherwise exactly one of Console OIDC or static tokens is required, as before.
+ */
+function parseAdminSession(
+  env: Record<string, string | undefined>,
+  shopifyAdminSessionAuth: boolean,
+): AdminSessionResolver | undefined {
+  const { mode, activeStaticKeys } = assertUnambiguousAdminAuthMode(env, STATIC_ADMIN_KEYS);
+  if (shopifyAdminSessionAuth && activeStaticKeys.length > 0) {
+    throw new Error(
+      `SHOPIFY_ADMIN_SESSION_AUTH_ENABLED=true cannot be combined with static admin tokens (${activeStaticKeys.join(", ")})`,
+    );
+  }
+  if (mode === "oidc") {
+    const config = validateConsoleOidcConfig(env);
+    if (!config.ok) throw new Error("Invalid CONSOLE_OIDC configuration");
+    return createConsoleOidcResolver(config.config);
+  }
+  return shopifyAdminSessionAuth ? undefined : parseAdmins(env);
 }
 
 function parseAdmins(env: Record<string, string | undefined>) {
@@ -455,6 +476,13 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   const mcpAllowedOrigins = parseMcpAllowedOrigins(values.CONVERT_MCP_ALLOWED_ORIGINS);
   const commerce = parseCommerce(env);
   const shopify = parseShopify(env);
+  const shopifyAdminSessionAuthEnabled = parseShopifyAdminSessionAuthEnabled(env);
+  if (shopifyAdminSessionAuthEnabled && shopify === undefined) {
+    throw new Error(
+      "SHOPIFY_ADMIN_SESSION_AUTH_ENABLED=true requires the SHOPIFY binding (SHOPIFY_API_KEY, SHOPIFY_APP_SECRET, SHOPIFY_APP_ORIGIN)",
+    );
+  }
+  const resolveAdminSession = parseAdminSession(env, shopifyAdminSessionAuthEnabled);
   assertProductionHardening(env, {
     CONVERT_SUBJECT_HASH_KEY: [values.CONVERT_SUBJECT_HASH_KEY],
     CONVERT_PROVIDER_SECRET: [values.CONVERT_PROVIDER_SECRET, ...providerKeys.all],
@@ -478,7 +506,11 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     storefrontSessionSecret: values.CONVERT_STOREFRONT_SESSION_SECRET,
     storefrontSessionPreviousSecrets,
     resolveLeadWebhookTarget: leadTargets?.resolve,
-    resolveAdminSession: parseAdminSession(env),
+    resolveAdminSession,
+    shopifyAdminSessionAuth:
+      shopifyAdminSessionAuthEnabled && shopify !== undefined
+        ? { apiKey: shopify.apiKey, appSecret: shopify.appSecret }
+        : undefined,
     host: values.HOST,
     port: values.PORT,
     pgPoolMax: values.PG_POOL_MAX,
@@ -514,5 +546,6 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     mcpAllowedOrigins: config.mcpAllowedOrigins.length,
     commerceEnabled: config.commerce !== undefined,
     shopifyEnabled: config.shopify !== undefined,
+    shopifyAdminSessionAuthEnabled: config.shopifyAdminSessionAuth !== undefined,
   };
 }

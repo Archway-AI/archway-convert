@@ -1,4 +1,4 @@
-import { consoleOidcMode } from "../../../../auth";
+import { adminAuthMode } from "../../../../auth";
 import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
@@ -12,7 +12,7 @@ const NO_STORE = ADMIN_RESPONSE_HEADERS;
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: NO_STORE });
 
 export async function POST(request: Request) {
-  const mode = consoleOidcMode();
+  const mode = adminAuthMode();
   const authorization = gatewayAuthorization(request.headers);
   let baseline: Awaited<ReturnType<typeof loadConfigBaseline>> | undefined;
   if (mode !== "off") {

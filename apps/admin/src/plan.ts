@@ -7,8 +7,11 @@ import {
 import {
   authorizeAdminAuthorization,
   authorizeAdminRequest,
-  consoleOidcMode,
+  adminAuthMode,
   gatewayTenantMismatch,
+  isShopifyPrincipal,
+  requestedTenantId,
+  type AdminPrincipal,
 } from "./auth";
 import { sample } from "./sample";
 import {
@@ -34,7 +37,7 @@ export function applyEndpoint() {
 /** Whether any live configuration endpoint is configured (even if malformed, so callers fail closed). */
 export function hasLiveConfigSource() {
   return (
-    consoleOidcMode() !== "off" ||
+    adminAuthMode() !== "off" ||
     Boolean(
       process.env.CONVERT_CONFIG_EXPORT_URL ||
       process.env.CONVERT_CONFIG_APPLY_URL ||
@@ -43,21 +46,50 @@ export function hasLiveConfigSource() {
   );
 }
 
+/**
+ * The tenant an upstream call names. A Console session or the gateway always names one (the verified binding or
+ * `CONVERT_TENANT_ID`). A Shopify session names one only when the request narrowed to it, and otherwise leaves the
+ * tenant to apps/api, which binds it to the verified shop. `null` means no usable tenant, so callers fail closed.
+ */
+function upstreamTenant(
+  tenantId: string | undefined,
+  shopify: boolean,
+): { readonly tenantId: string | undefined } | null {
+  const named = shopify ? tenantId : (tenantId ?? process.env.CONVERT_TENANT_ID);
+  if (named === undefined && shopify) return { tenantId: undefined };
+  return named && UUID.test(named) ? { tenantId: named.toLowerCase() } : null;
+}
+
+/** The tenant a verified principal pins upstream calls to: its Console binding, or a Shopify request's narrowing. */
+export function principalTenant(granted: AdminPrincipal | null, request?: Request) {
+  return isShopifyPrincipal(granted) ? requestedTenantId(request) : granted?.tenantId;
+}
+
+/** Appends `tenantId` and any other parameters to an upstream URL, leaving out an unnamed tenant. */
+export function withTenantQuery(
+  url: string,
+  tenantId: string | undefined,
+  extra: Record<string, string> = {},
+): string {
+  const query = new URLSearchParams({ ...(tenantId ? { tenantId } : {}), ...extra }).toString();
+  return query ? `${url}?${query}` : url;
+}
+
 /** The configured apps/api tenant and write endpoint, or null so every write path fails closed. */
-export function configApi(verifiedTenantId?: string) {
+export function configApi(verifiedTenantId?: string, shopify = false) {
   const apply = applyEndpoint();
-  const tenantId = verifiedTenantId ?? process.env.CONVERT_TENANT_ID;
-  if (!apply || !tenantId || !UUID.test(tenantId)) return null;
+  const tenant = upstreamTenant(verifiedTenantId, shopify);
+  if (!apply || !tenant) return null;
   const exportUrl = trustedEndpoint(
     process.env.CONVERT_CONFIG_EXPORT_URL || apply.replace(/\/apply$/, "/export"),
   );
-  return { apply, export: exportUrl, tenantId: tenantId.toLowerCase() };
+  return { apply, export: exportUrl, tenantId: tenant.tenantId };
 }
 
 /** The configured read endpoint for GET /v1/config/export, derived from explicit export, apply, or API base URL. */
-export function configExportApi(verifiedTenantId?: string) {
-  const tenantId = verifiedTenantId ?? process.env.CONVERT_TENANT_ID;
-  if (!tenantId || !UUID.test(tenantId)) return null;
+export function configExportApi(verifiedTenantId?: string, shopify = false) {
+  const tenant = upstreamTenant(verifiedTenantId, shopify);
+  if (!tenant) return null;
   const apply = applyEndpoint();
   const apiBase = trustedEndpoint(process.env.CONVERT_API_URL);
   const exportUrl = trustedEndpoint(
@@ -66,7 +98,17 @@ export function configExportApi(verifiedTenantId?: string) {
       (apiBase ? apiBase.replace(/\/$/, "") + "/v1/config/export" : undefined),
   );
   if (!exportUrl) return null;
-  return { export: exportUrl, tenantId: tenantId.toLowerCase(), applyEnabled: apply !== null };
+  return { export: exportUrl, tenantId: tenant.tenantId, applyEnabled: apply !== null };
+}
+
+/**
+ * The tenant an upstream answer is about, when it is the one asked for: exactly the named tenant, or, when a Shopify
+ * call left the tenant to apps/api, any UUID it bound the shop to. Anything else is `undefined`.
+ */
+export function answeredTenant(named: string | undefined, answered: unknown): string | undefined {
+  if (typeof answered !== "string" || !UUID.test(answered)) return undefined;
+  const tenantId = answered.toLowerCase();
+  return named === undefined || named === tenantId ? tenantId : undefined;
 }
 
 type BaselineContent = {
@@ -130,7 +172,7 @@ export async function loadConfigBaseline(
   request?: Request,
   requestHeaders?: Headers,
 ): Promise<ConfigBaseline> {
-  if (!request && consoleOidcMode() !== "invalid") {
+  if (!request && adminAuthMode() !== "invalid") {
     if (requestHeaders) {
       const dual = rejectDualCredentials(requestHeaders);
       if (!dual.ok) return unavailable(dual.status, dual.error);
@@ -146,14 +188,14 @@ export async function loadConfigBaseline(
   const granted = oidc.kind === "granted" ? oidc.principal : null;
   if (!granted && request && gatewayTenantMismatch(request))
     return unavailable(403, "tenant_mismatch");
-  const api = configExportApi(granted?.tenantId);
+  const api = configExportApi(principalTenant(granted, request), isShopifyPrincipal(granted));
   if (!api) return granted ? unavailable(503, "api_unconfigured") : preview();
   const token = granted
     ? granted.authorization
     : authorization && gatewayAuthorization(new Headers({ authorization }));
   if (!token) return preview("Sign in through Archway Console to load the live profile.");
   try {
-    const response = await fetch(`${api.export}?tenantId=${api.tenantId}`, {
+    const response = await fetch(withTenantQuery(api.export, api.tenantId), {
       method: "GET",
       cache: "no-store",
       redirect: "error",
@@ -173,10 +215,9 @@ export async function loadConfigBaseline(
     if (!parsedBody.ok || !parsedBody.value || typeof parsedBody.value !== "object") {
       throw new Error();
     }
-    const { tenantId, version, digest, profile } = parsedBody.value as Record<string, unknown>;
-    if (typeof tenantId !== "string" || tenantId.toLowerCase() !== api.tenantId) {
-      throw new Error();
-    }
+    const { version, digest, profile, ...rest } = parsedBody.value as Record<string, unknown>;
+    const tenantId = answeredTenant(api.tenantId, rest["tenantId"]);
+    if (tenantId === undefined) throw new Error();
     const parsed = parseConvertProfile(profile);
     if (
       typeof version === "number" &&
@@ -192,7 +233,7 @@ export async function loadConfigBaseline(
         digest,
         profile: parsed.value,
         applyEnabled: api.applyEnabled,
-        tenantId: api.tenantId,
+        tenantId,
       };
     }
   } catch {
@@ -220,7 +261,7 @@ export async function loadWorkspaceProfile(
   authorization: string | null,
   requestHeaders?: Headers,
 ): Promise<WorkspaceProfileResult> {
-  if (consoleOidcMode() !== "invalid") {
+  if (adminAuthMode() !== "invalid") {
     if (requestHeaders) {
       const dual = rejectDualCredentials(requestHeaders);
       if (!dual.ok) return { source: "error", status: dual.status, error: dual.error };
@@ -272,8 +313,8 @@ export type ConfigAuditResult =
   | { readonly source: "error"; readonly status: number; readonly error: string };
 
 /** The read endpoint for GET /v1/config/audit, next to whichever export endpoint is configured. */
-export function configAuditApi(verifiedTenantId?: string) {
-  const api = configExportApi(verifiedTenantId);
+export function configAuditApi(verifiedTenantId?: string, shopify = false) {
+  const api = configExportApi(verifiedTenantId, shopify);
   if (!api?.export.endsWith("/export")) return null;
   return { audit: api.export.replace(/\/export$/, "/audit"), tenantId: api.tenantId };
 }
@@ -360,14 +401,14 @@ export async function readConfigAudit(
     : authorization && gatewayAuthorization(new Headers({ authorization }));
   if (!granted && request && token && gatewayTenantMismatch(request))
     return failure(403, "tenant_mismatch");
-  const api = configAuditApi(granted?.tenantId);
+  const api = configAuditApi(principalTenant(granted, request), isShopifyPrincipal(granted));
   if (!api) return failure(503, "api_unconfigured");
   if (!token) return failure(401, "unauthorized");
   if (!granted && request && crossOrigin(request)) return failure(403, "cross_origin");
   if (!AUDIT_LIMIT.test(limit)) return failure(400, "invalid_request");
   const outage = failure(502, "api_unavailable");
   try {
-    const response = await fetch(`${api.audit}?tenantId=${api.tenantId}&limit=${limit}`, {
+    const response = await fetch(withTenantQuery(api.audit, api.tenantId, { limit }), {
       method: "GET",
       cache: "no-store",
       redirect: "error",
@@ -388,13 +429,17 @@ export async function readConfigAudit(
     }
     const parsed = await readJsonBodyWithLimit(response);
     if (!parsed.ok || !parsed.value || typeof parsed.value !== "object") return outage;
-    const { tenantId, entries } = parsed.value as Record<string, unknown>;
-    if (tenantId !== api.tenantId || !Array.isArray(entries) || entries.length > Number(limit))
+    const { tenantId: answered, entries } = parsed.value as Record<string, unknown>;
+    const tenantId = answeredTenant(api.tenantId, answered);
+    if (
+      tenantId === undefined ||
+      (api.tenantId !== undefined && answered !== api.tenantId) ||
+      !Array.isArray(entries) ||
+      entries.length > Number(limit)
+    )
       return outage;
     const clean = entries.map(readAuditEntry);
-    return clean.includes(null)
-      ? outage
-      : { status: 200, body: { tenantId: api.tenantId, entries: clean } };
+    return clean.includes(null) ? outage : { status: 200, body: { tenantId, entries: clean } };
   } catch {
     return outage;
   }
@@ -406,7 +451,7 @@ export async function loadConfigAudit(
   requestHeaders?: Headers,
   limit = 20,
 ): Promise<ConfigAuditResult> {
-  if (consoleOidcMode() !== "invalid") {
+  if (adminAuthMode() !== "invalid") {
     const dual = rejectDualCredentials(
       requestHeaders ?? new Headers(authorization ? { authorization } : {}),
     );

@@ -1,5 +1,6 @@
 import { headers } from "next/headers";
 import type { ReactNode } from "react";
+import { needsShopifyClientHydration } from "../../auth";
 import { parseConsoleReturnUrl } from "../../chrome";
 import { gatewayAuthorization } from "../../http";
 import { loadReport } from "../../live-data";
@@ -8,6 +9,7 @@ import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { ReportError } from "../../report-error";
 import { parseWindowDays } from "../../window";
 import { DateWindow } from "../date-window";
+import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
 import { SurveyPanels } from "./survey-panels";
 import { SurveysWorkspace } from "./surveys-workspace";
 
@@ -44,6 +46,10 @@ export default async function Surveys(props?: SurveysProps) {
   }
 
   const requestHeaders = await headers();
+  if (needsShopifyClientHydration(requestHeaders))
+    return (
+      <ShopifyWorkspaceLoader page="surveys" {...editor} days={parseWindowDays(query?.days)} />
+    );
   const authorization = gatewayAuthorization(requestHeaders);
   if (editor.initialEditKey !== undefined || editor.initialNew) {
     const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);

@@ -45,7 +45,7 @@ describe("standalone runtime configuration", () => {
     const config = parseRuntimeEnv(env);
     expect(config.subjectHashKey).toBeInstanceOf(Secret);
     expect(config.providerSecret).toBeInstanceOf(Secret);
-    expect(await config.resolveAdminSession(env.CONVERT_ADMIN_TOKEN)).toEqual({
+    expect(await config.resolveAdminSession!(env.CONVERT_ADMIN_TOKEN)).toEqual({
       actor: "admin",
       allowedTenantIds: "all",
     });
@@ -65,6 +65,7 @@ describe("standalone runtime configuration", () => {
       mcpAllowedOrigins: 0,
       commerceEnabled: false,
       shopifyEnabled: false,
+      shopifyAdminSessionAuthEnabled: false,
     });
   });
 
@@ -78,7 +79,7 @@ describe("standalone runtime configuration", () => {
       scopes: ["config:read"],
     };
     const config = parseAdmins([agent]);
-    expect(await config.resolveAdminSession(agent.token)).toEqual({
+    expect(await config.resolveAdminSession!(agent.token)).toEqual({
       actor: "agent:claude",
       allowedTenantIds: [tenantId],
       actorKind: "agent",
@@ -144,15 +145,15 @@ describe("standalone runtime configuration", () => {
     const first = { token: randomUUID(), actor: "reader", allowedTenantIds: [tenantId] };
     const second = { token: randomUUID(), actor: "operator", allowedTenantIds: "all" };
     const config = parseAdmins([first, second]);
-    expect(await config.resolveAdminSession(first.token)).toEqual({
+    expect(await config.resolveAdminSession!(first.token)).toEqual({
       actor: first.actor,
       allowedTenantIds: [tenantId],
     });
-    expect(await config.resolveAdminSession(second.token)).toEqual({
+    expect(await config.resolveAdminSession!(second.token)).toEqual({
       actor: second.actor,
       allowedTenantIds: "all",
     });
-    expect(await config.resolveAdminSession(randomUUID())).toBeNull();
+    expect(await config.resolveAdminSession!(randomUUID())).toBeNull();
     expect(() => parseAdmins([])).toThrow();
     expect(() => parseAdmins([first, { ...second, token: "short" }])).toThrow();
     expect(() => parseAdmins([first, first])).toThrow();
@@ -173,7 +174,7 @@ describe("standalone runtime configuration", () => {
     it("keeps static tokens when the flag is unset, empty or false", async () => {
       for (const flag of [undefined, "", "false"]) {
         const config = parseRuntimeEnv({ ...env, CONSOLE_OIDC_ENABLED: flag });
-        expect(await config.resolveAdminSession(env.CONVERT_ADMIN_TOKEN)).toEqual({
+        expect(await config.resolveAdminSession!(env.CONVERT_ADMIN_TOKEN)).toEqual({
           actor: "admin",
           allowedTenantIds: "all",
         });
@@ -204,7 +205,7 @@ describe("standalone runtime configuration", () => {
 
     it("boots config without static tokens and refuses to mix them, never falling back", async () => {
       const config = parseRuntimeEnv({ ...required, ...oidc });
-      expect(await config.resolveAdminSession(env.CONVERT_ADMIN_TOKEN)).toMatchObject({
+      expect(await config.resolveAdminSession!(env.CONVERT_ADMIN_TOKEN)).toMatchObject({
         kind: "denied",
         status: 401,
       });
