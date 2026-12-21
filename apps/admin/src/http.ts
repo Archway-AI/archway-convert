@@ -275,6 +275,8 @@ export function gatewayAuthorization(headers: Headers) {
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const DIGEST = /^[a-f0-9]{64}$/;
+/** Matches the Convert API's `KeySchema`. */
+export const SLUG = /^[a-z0-9][a-z0-9_-]{0,127}$/;
 
 function parseIpv4Octets(ip: string): readonly [number, number, number, number] | null {
   const parts = ip.split(".");

@@ -157,7 +157,13 @@ it("renders live data on every configured page with no preview content", async (
     Overview: [">3<", "$123.45"],
     Surveys: ["Smoke survey prompt?", "Smoke option"],
     Blocks: ["Smoke Thank-You Upsell", "Version 7"],
-    Rulesets: ["Smoke Ruleset", "smoke-variant-1", "Version 7"],
+    Rulesets: [
+      "Smoke Ruleset",
+      "smoke-variant-1",
+      "Version 7",
+      "Check why an offer showed or did not show",
+      '<option value="blk_smoke">Smoke Thank-You Upsell</option>',
+    ],
     "Landing Pages": ["Smoke Landing Page", "smoke-merchant.myshopify.com/smoke-landing"],
   } as const;
   for (const [name, Page] of pages) {

@@ -83,6 +83,23 @@ it("leads blocks with merchant copy and links straight to their ruleset", async 
   expect(text(rulesets)).toContain("Not used in any placement");
 });
 
+const tabs = (html: string) =>
+  html.match(/<nav aria-label="Offers views" class="peer-tabs">(.*?)<\/nav>/)?.[1];
+
+it("links placements and rulesets as peer views and keeps placements read-only", async () => {
+  const blocks = render(await Blocks());
+  expect(tabs(blocks)).toBe(
+    '<a aria-current="page" href="/blocks">Placements</a><a href="/rulesets">Rulesets</a>',
+  );
+  expect(blocks).not.toMatch(/<button|<form/);
+  const rulesets = render(await Rulesets());
+  expect(tabs(rulesets)).toBe(
+    '<a href="/blocks">Placements</a><a aria-current="page" href="/rulesets">Rulesets</a>',
+  );
+  // The live check calls the store, so the sample preview never offers it.
+  expect(rulesets).not.toContain("Run live check");
+});
+
 it("counts rulesets used by post-purchase steps and survives odd ruleset ids", () => {
   const funnel = sample.blocks.find((b) => b.blockType === "post_purchase_funnel")!;
   const steps = ["constructor", "constructor", "tea"].map((rulesetKey, i) => ({

@@ -29,6 +29,7 @@ import {
   type ApplyProfileResult,
   type ConvertProfile,
 } from "@archwayai/convert-config";
+import { withTenantTransaction } from "@archwayai/convert-db";
 import { Hono, type Context } from "hono";
 import type pg from "pg";
 import { z } from "zod";
@@ -369,6 +370,65 @@ function compactApplyResult(result: ApplyProfileResult) {
   return { ...result, plan: { ...result.plan, changes } };
 }
 
+const AUDIT_LIMIT_RE = /^(?:[1-9]|[1-4]\d|50)$/;
+const DEFAULT_AUDIT_LIMIT = 20;
+
+const ChangeCountSchema = z.int().nonnegative();
+/** The shapes `packages/config` and migration 0015 write to `summary_json`. Fields not listed here are dropped. */
+const AuditSummarySchema = z.union([
+  z.object({ redacted: z.literal(true) }).transform(() => ({ kind: "redacted" as const })),
+  z
+    .object({
+      action: z.literal("promote_winner"),
+      experimentKey: KeySchema,
+      winnerVariantKey: KeySchema,
+      force: z.boolean(),
+      days: ChangeCountSchema,
+    })
+    .transform(({ action, ...promotion }) => ({ kind: action, ...promotion })),
+  z
+    .object({
+      action: z.undefined().optional(),
+      added: ChangeCountSchema,
+      updated: ChangeCountSchema,
+      removed: ChangeCountSchema,
+    })
+    .transform(({ added, updated, removed }) => ({
+      kind: "config_apply" as const,
+      added,
+      updated,
+      removed,
+    })),
+]);
+
+interface AuditRow {
+  readonly audit_id: string;
+  readonly from_version: number;
+  readonly to_version: number;
+  readonly profile_digest: string;
+  readonly actor: string;
+  readonly summary_json: unknown;
+  readonly applied_at: Date | string;
+}
+
+/** One audit row for the wire. A secret or PII in the actor or summary replaces that field and is never echoed. */
+function auditEntry(row: AuditRow) {
+  const parsed = AuditSummarySchema.safeParse(row.summary_json);
+  const summary =
+    parsed.success && scanForSecretsOrPii(parsed.data).length === 0
+      ? parsed.data
+      : { kind: "unknown" as const };
+  return {
+    auditId: row.audit_id,
+    fromVersion: row.from_version,
+    toVersion: row.to_version,
+    profileDigest: row.profile_digest,
+    actor: scanForSecretsOrPii({ actor: row.actor }).length > 0 ? "redacted" : row.actor,
+    appliedAt: new Date(row.applied_at).toISOString(),
+    summary,
+  };
+}
+
 /** Thin HTTP adapter over convert-config's single governed export/plan/apply path. */
 export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<AdminEnv> {
   const app = new Hono<AdminEnv>();
@@ -400,6 +460,42 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
     } catch (error) {
       return configError(c, error);
     }
+  });
+
+  app.get("/audit", async (c) => {
+    const requested = optionalTenantId(c, c.req.query("tenantId"));
+    if (!requested.ok) return requested.response;
+    const rawLimit = c.req.query("limit") ?? String(DEFAULT_AUDIT_LIMIT);
+    if (!AUDIT_LIMIT_RE.test(rawLimit)) {
+      return c.json(
+        { error: "invalid_request", issues: ["limit: must be an integer from 1 to 50"] },
+        400,
+      );
+    }
+    const tenant = resolveTenant(c, requested.value);
+    if (!tenant.ok) return tenant.response;
+    const { tenantId } = tenant;
+    const rows = await withTenantTransaction(
+      pool,
+      tenantId,
+      async (client) =>
+        (
+          await client.query<AuditRow>(
+            `select audit_id, from_version, to_version, profile_digest, actor, summary_json, applied_at
+               from convert.config_audit_log
+              where tenant_id = $1
+              order by applied_at desc, audit_id desc
+              limit $2`,
+            [tenantId, Number(rawLimit)],
+          )
+        ).rows,
+      { readOnly: true, statementTimeoutMs: 1000 },
+    );
+    const payload = { tenantId, entries: rows.map(auditEntry) };
+    const findings = scanForSecretsOrPii(payload).length;
+    return findings > 0
+      ? c.json({ error: "unsafe_audit_output", findings }, 422)
+      : c.json(payload, 200);
   });
 
   app.post("/validate", async (c) => {

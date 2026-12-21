@@ -26,14 +26,16 @@ import {
   readJsonBodyWithLimit,
 } from "../src/http";
 import { loadReport } from "../src/live-data";
-import { loadConfigBaseline, loadWorkspaceProfile } from "../src/plan";
+import { loadConfigAudit, loadConfigBaseline, loadWorkspaceProfile } from "../src/plan";
 import { sample } from "../src/sample";
 import { ConfigView } from "../src/app/config/view";
 import { GET as overview } from "../src/app/api/analytics/overview/route";
+import { GET as auditRoute } from "../src/app/api/config/audit/route";
 import { GET as baselineRoute } from "../src/app/api/config/baseline/route";
 import { GET as summary } from "../src/app/api/surveys/summary/route";
 import { POST as apply } from "../src/app/api/config/apply/route";
 import { POST as plan } from "../src/app/api/config/plan/route";
+import { POST as traceOffer } from "../src/app/api/debug/trace-offer/route";
 import { POST as promote } from "../src/app/api/experiments/promote-winner/route";
 import { POST as sampleSize } from "../src/app/api/analytics/sample-size/route";
 
@@ -162,6 +164,27 @@ const reports = {
   "surveys/summary": { tenantId: T1, days: 30, surveys: [] },
 };
 const exportBody = { tenantId: T1, version: 1, digest, profile: sample };
+const traceBody = {
+  rulesetId: "pairings",
+  context: {
+    cart: {
+      lines: [{ productId: "mug", variantId: "stoneware-mug", quantity: 2, unitPriceCents: 2500 }],
+      subtotalCents: 5000,
+      currencyCode: "USD",
+    },
+  },
+};
+const traceResult = {
+  tenantActive: true,
+  rulesetId: "pairings",
+  wouldServe: false,
+  catalogSource: "host",
+  catalogSize: 0,
+  edgeSource: "live",
+  offers: [],
+  bindingDrops: [],
+  trace: { rules: [] },
+};
 const sizeResult = { controlExposures: 1000, treatmentExposures: 1000, totalExposures: 2000 };
 
 /** Answers each upstream business call with a body for the tenant that the call itself names. */
@@ -174,6 +197,9 @@ function respond(input: string, init?: RequestInit) {
   if (url.pathname.endsWith("/surveys/summary"))
     return Response.json({ ...reports["surveys/summary"], tenantId });
   if (url.pathname.endsWith("/config/export")) return Response.json({ ...exportBody, tenantId });
+  if (url.pathname.endsWith("/config/audit")) return Response.json({ tenantId, entries: [] });
+  if (url.pathname.endsWith("/debug/trace-offer"))
+    return Response.json({ ...traceResult, tenantId });
   if (url.pathname.endsWith("/config/apply"))
     return Response.json({ applied: false, noOp: false, dryRun: true, version: 2, digest });
   if (url.pathname.endsWith("/promote-winner"))
@@ -249,6 +275,8 @@ const routes: [string, (headers: Record<string, string>) => Promise<Response>][]
   ["surveys/summary", async (h) => summary(get("/api/surveys/summary", h))],
   ["config/apply", (h) => apply(post("/api/config/apply", applyBody, h))],
   ["config/baseline", (h) => baselineRoute(get("/api/config/baseline", h))],
+  ["config/audit", (h) => auditRoute(get("/api/config/audit", h))],
+  ["trace-offer", (h) => traceOffer(post("/api/debug/trace-offer", traceBody, h))],
   ["config/plan", (h) => plan(post("/api/config/plan", sample, h))],
   ["promote-winner", (h) => promote(post("/api/experiments/promote-winner", promoteBody, h))],
   ["sample-size", (h) => sampleSize(post("/api/analytics/sample-size", sizeBody, h))],
@@ -400,6 +428,7 @@ describe("unconfigured or malformed OIDC fails closed with 503 and no fallback",
     expect(await loadReport("surveys/summary", null)).toMatchObject({ source: "error" });
     expect(await loadConfigBaseline(token)).toMatchObject({ source: "unavailable", status: 503 });
     expect(await loadWorkspaceProfile(token)).toMatchObject({ source: "error" });
+    expect(await loadConfigAudit(token)).toMatchObject({ source: "error", status: 503 });
     expect(upstream).not.toHaveBeenCalled();
   });
 });
@@ -814,7 +843,12 @@ describe("authorized access (positive)", () => {
       applyEnabled: true,
       version: 1,
     });
-    expect(await loadWorkspaceProfile(token)).toMatchObject({ source: "live", version: 1 });
+    expect(await loadWorkspaceProfile(token)).toMatchObject({
+      source: "live",
+      version: 1,
+      tenantId: T3,
+    });
+    expect(await loadConfigAudit(token)).toEqual({ source: "live", entries: [] });
     for (const [input] of upstream.mock.calls)
       expect(new URL(String(input)).searchParams.get("tenantId")).toBe(T3);
   });
@@ -891,6 +925,27 @@ describe("authorized access (positive)", () => {
   });
 });
 
+/** The exact token Console signs; `store` is omitted when no active store resolves. */
+const consoleToken = (store: Claims = {}) =>
+  new SignJWT({
+    iss: issuer,
+    aud: [AUDIENCE, `${issuer}/api/auth/oauth2/userinfo`],
+    azp: "archway-console",
+    client_id: "archway-console",
+    sub: "Zq3vT8mLx0RkP5sWn7YcB2hJd9GfA4Ue",
+    jti: "Wb7nK2tXs9QeR4yVm1LpC6gHj3DfZ8Ua",
+    sid: "Hc6yN1bVt4QwE8rKz2MxS7pLj5DgF0Ua",
+    scope: "openid offline_access",
+    iat: now(),
+    exp: now() + 900,
+    actor_kind: "person",
+    org_id: "org-1",
+    org_role: "owner",
+    ...store,
+  })
+    .setProtectedHeader({ alg: "RS256", typ: "at+jwt", kid: "kid-a" })
+    .sign(keyA.privateKey);
+
 describe("Better Auth 1.7.30 multi-store tokens (Console PR #32)", () => {
   const STORE_A = "11111111-1111-4111-8111-abcdef123456";
   const STORE_B = "22222222-2222-4222-8222-abcdef654321";
@@ -902,27 +957,6 @@ describe("Better Auth 1.7.30 multi-store tokens (Console PR #32)", () => {
       ]),
     ),
   );
-
-  /** The exact token Console signs; `store` is omitted when no active store resolves. */
-  const consoleToken = (store: Claims = {}) =>
-    new SignJWT({
-      iss: issuer,
-      aud: [AUDIENCE, `${issuer}/api/auth/oauth2/userinfo`],
-      azp: "archway-console",
-      client_id: "archway-console",
-      sub: "Zq3vT8mLx0RkP5sWn7YcB2hJd9GfA4Ue",
-      jti: "Wb7nK2tXs9QeR4yVm1LpC6gHj3DfZ8Ua",
-      sid: "Hc6yN1bVt4QwE8rKz2MxS7pLj5DgF0Ua",
-      scope: "openid offline_access",
-      iat: now(),
-      exp: now() + 900,
-      actor_kind: "person",
-      org_id: "org-1",
-      org_role: "owner",
-      ...store,
-    })
-      .setProtectedHeader({ alg: "RS256", typ: "at+jwt", kid: "kid-a" })
-      .sign(keyA.privateKey);
 
   it.each([
     [STORE_A, "owner", T1],
@@ -965,8 +999,9 @@ describe("Better Auth 1.7.30 multi-store tokens (Console PR #32)", () => {
   );
 });
 
+const selection = () => Response.json({ error: "store_selection_required" }, { status: 403 });
+
 describe("upstream 403 store_selection_required passthrough", () => {
-  const selection = () => Response.json({ error: "store_selection_required" }, { status: 403 });
   const oversized = JSON.stringify({ error: "store_selection_required", pad: "x".repeat(4096) });
   const fixedForbidden: Record<string, string> = {
     overview: "forbidden",
@@ -974,6 +1009,8 @@ describe("upstream 403 store_selection_required passthrough", () => {
     "config/apply": "You do not have permission to modify this tenant.",
     "promote-winner": "promotion_failed",
     "sample-size": "forbidden",
+    "config/audit": "forbidden",
+    "trace-offer": "forbidden",
   };
 
   const modes: [string, () => Promise<string>][] = [
@@ -1011,6 +1048,7 @@ describe("upstream 403 store_selection_required passthrough", () => {
     expect(baseline).not.toHaveProperty("profile");
     const denied = { source: "error", status: 403, error: "store_selection_required" };
     expect(await loadWorkspaceProfile(bearer(token))).toEqual(denied);
+    expect(await loadConfigAudit(bearer(token))).toEqual(denied);
     expect(await loadReport("analytics/overview", bearer(token))).toEqual(denied);
   });
 
@@ -1077,6 +1115,7 @@ describe("flag off preserves existing behavior", () => {
       expect(await loadReport("analytics/overview", null)).toEqual({ source: "preview" });
       expect(await loadConfigBaseline(null)).toMatchObject({ source: "sample" });
       expect(await loadWorkspaceProfile(null)).toMatchObject({ source: "preview" });
+      expect(await loadConfigAudit(null)).toEqual({ source: "preview" });
       expect(await authorizeAdminRequest(get("/x"))).toEqual({ kind: "disabled" });
       // Pilot: gateway authorization plus CONVERT_TENANT_ID, no JWT verification at all.
       vi.stubEnv("CONVERT_API_URL", API);
@@ -1096,23 +1135,25 @@ describe("flag off preserves existing behavior", () => {
   }
 });
 
+const useGateway = () => {
+  vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+  vi.stubEnv("CONVERT_API_URL", API);
+  vi.stubEnv("CONVERT_CONFIG_APPLY_URL", APPLY_URL);
+  vi.stubEnv("CONVERT_TENANT_ID", T1);
+};
+
+const callBaseline = (headers: Record<string, string>, query = "") =>
+  baselineRoute(get("/api/config/baseline" + query, headers));
+
 describe("GET /api/config/baseline", () => {
   const secret = "gateway-user-credential";
-  const call = (headers: Record<string, string>, query = "") =>
-    baselineRoute(get("/api/config/baseline" + query, headers));
-  const gateway = () => {
-    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
-    vi.stubEnv("CONVERT_API_URL", API);
-    vi.stubEnv("CONVERT_CONFIG_APPLY_URL", APPLY_URL);
-    vi.stubEnv("CONVERT_TENANT_ID", T1);
-  };
 
   it("returns the live profile without echoing the caller's credential", async () => {
-    gateway();
+    useGateway();
     upstream.mockImplementation(async () =>
       Response.json({ tenantId: T1, version: 7, digest, profile: sample }),
     );
-    const response = await call(withToken(secret));
+    const response = await callBaseline(withToken(secret));
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     const text = await response.text();
@@ -1128,11 +1169,11 @@ describe("GET /api/config/baseline", () => {
   });
 
   it("refuses anonymous and cross-origin callers before calling upstream", async () => {
-    gateway();
-    const anonymous = await call(sameOrigin);
+    useGateway();
+    const anonymous = await callBaseline(sameOrigin);
     expect(anonymous.status).toBe(401);
     expect(await anonymous.json()).toEqual({ error: "unauthorized" });
-    const foreign = await call(withToken(secret, { origin: "https://evil.example.org" }));
+    const foreign = await callBaseline(withToken(secret, { origin: "https://evil.example.org" }));
     expect(foreign.status).toBe(403);
     expect(await foreign.json()).toEqual({ error: "cross_origin" });
     expect(foreign.headers.get("cache-control")).toBe("private, no-store");
@@ -1140,24 +1181,24 @@ describe("GET /api/config/baseline", () => {
   });
 
   it("never answers a configured store with the sample profile", async () => {
-    gateway();
+    useGateway();
     upstream.mockImplementation(async () => new Response(null, { status: 500 }));
-    const down = await call(withToken(secret));
+    const down = await callBaseline(withToken(secret));
     expect(down.status).toBe(502);
     expect(await down.json()).toEqual({ error: "api_unavailable" });
     // Half-configured: an API URL without a tenant still counts as live.
     vi.stubEnv("CONVERT_TENANT_ID", undefined);
-    expect((await call(withToken(secret))).status).toBe(502);
+    expect((await callBaseline(withToken(secret))).status).toBe(502);
   });
 
   it("refuses a baseline request pinned to another store", async () => {
     oidcEnv();
     const token = await mint();
-    const other = await call(withToken(token), `?tenantId=${T2}`);
+    const other = await callBaseline(withToken(token), `?tenantId=${T2}`);
     expect(other.status).toBe(403);
     expect(await other.json()).toEqual({ error: "tenant_mismatch" });
     expect(upstream).not.toHaveBeenCalled();
-    expect((await call(withToken(token), `?tenantId=${T1}`)).status).toBe(200);
+    expect((await callBaseline(withToken(token), `?tenantId=${T1}`)).status).toBe(200);
   });
 
   it("serves the read-only sample in preview", async () => {
@@ -1169,8 +1210,56 @@ describe("GET /api/config/baseline", () => {
       "CONVERT_TENANT_ID",
     ])
       vi.stubEnv(name, undefined);
-    const response = await call(sameOrigin);
+    const response = await callBaseline(sameOrigin);
     expect(await response.json()).toMatchObject({ source: "sample", applyEnabled: false, digest });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe("gateway mode on the offer check and the activity log", () => {
+  const calls = routes.filter(([name]) => name === "trace-offer" || name === "config/audit");
+  beforeEach(() => oidcEnv({ CONSOLE_OIDC_ENABLED: "false", CONVERT_TENANT_ID: T1 }));
+
+  it.each(calls)(
+    "%s refuses anonymous and cross-origin callers before upstream",
+    async (_n, call) => {
+      const anonymous = await call(sameOrigin);
+      expect(anonymous.status).toBe(401);
+      expect(await anonymous.json()).toEqual({ error: "unauthorized" });
+      for (const extra of [
+        { origin: "https://evil.example.org" },
+        { "sec-fetch-site": "cross-site" },
+        { cookie: "session=1" },
+      ]) {
+        const foreign = await call(withToken("gateway-token", extra as Record<string, string>));
+        expect(foreign.status).toBe(403);
+        expect(await foreign.json()).toEqual({ error: "cross_origin" });
+        expect(foreign.headers.get("cache-control")).toBe("private, no-store");
+      }
+      expect(upstream).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(calls)(
+    "%s forwards only the caller's bearer to the configured store",
+    async (_n, call) => {
+      const response = await call(withToken("gateway-token", { ...sameOrigin, cookie: "s=1" }));
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      const [input, init] = upstream.mock.calls[0]!;
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+      expect(new URL(String(input)).searchParams.get("tenantId") ?? body.tenantId).toBe(T1);
+      expect(init).toMatchObject({ redirect: "error", cache: "no-store" });
+      expect(sentHeaders(init).authorization).toBe("Bearer gateway-token");
+      expect(Object.keys(sentHeaders(init))).not.toContain("cookie");
+    },
+  );
+
+  it.each(calls)("%s answers 503 without a configured store", async (_n, call) => {
+    vi.stubEnv("CONVERT_TENANT_ID", undefined);
+    const response = await call(withToken("gateway-token"));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "api_unconfigured" });
     expect(upstream).not.toHaveBeenCalled();
   });
 });
@@ -1180,6 +1269,8 @@ describe.each(["Console OIDC", "gateway"])("?tenantId= narrowing in %s mode", (m
     ["baseline", (q, h) => baselineRoute(get("/api/config/baseline" + q, h))],
     ["plan", (q, h) => plan(post("/api/config/plan" + q, sample, h))],
     ["apply", (q, h) => apply(post("/api/config/apply" + q, applyBody, h))],
+    ["audit", (q, h) => auditRoute(get("/api/config/audit" + q, h))],
+    ["trace", (q, h) => traceOffer(post("/api/debug/trace-offer" + q, traceBody, h))],
   ];
   const setup = async () => {
     oidcEnv({ CONVERT_TENANT_ID: T1.toUpperCase() });
@@ -1601,12 +1692,13 @@ describe("review fixes: ordering, audience, JWKS cooldown, unavailable view and 
       expect(error).not.toContain("1 MiB");
     });
 
-    it("keeps no-store on 400 and 413 for apply and promote-winner", async () => {
+    it("keeps no-store on 400 and 413 for apply, promote-winner and trace-offer", async () => {
       oidcEnv();
       const headers = withToken(await mint());
       for (const [path, route] of [
         ["/api/config/apply", apply],
         ["/api/experiments/promote-winner", promote],
+        ["/api/debug/trace-offer", traceOffer],
       ] as const) {
         const bad = await route(post(path, "{nope", headers));
         expect(bad.status, path).toBe(400);
@@ -1831,11 +1923,12 @@ describe("review fixes: ordering, audience, JWKS cooldown, unavailable view and 
           status: 401,
           error: "dual_credentials_rejected",
         });
-        expect(await loadWorkspaceProfile(null, hdrs)).toEqual({
-          source: "error",
-          status: 401,
-          error: "dual_credentials_rejected",
-        });
+        for (const load of [loadWorkspaceProfile, loadConfigAudit])
+          expect(await load(null, hdrs)).toEqual({
+            source: "error",
+            status: 401,
+            error: "dual_credentials_rejected",
+          });
       }
 
       // Record-header duplicate Authorization forms rejected directly too
@@ -1861,9 +1954,10 @@ describe("review fixes: ordering, audience, JWKS cooldown, unavailable view and 
       vi.stubEnv("CONVERT_CONFIG_APPLY_URL", APPLY_URL);
       vi.stubEnv("CONVERT_TENANT_ID", T1);
       const posts = routes.filter(
-        ([name]) => !["overview", "surveys/summary", "config/baseline"].includes(name),
+        ([name]) =>
+          !["overview", "surveys/summary", "config/baseline", "config/audit"].includes(name),
       );
-      expect(posts).toHaveLength(4);
+      expect(posts).toHaveLength(5);
       for (const type of [
         "text/plain",
         "application/x-www-form-urlencoded",

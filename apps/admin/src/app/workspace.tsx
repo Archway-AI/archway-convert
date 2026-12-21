@@ -40,6 +40,10 @@ export const routes = [
   ["/config", "Configuration", Settings2],
 ] as const;
 
+/** Whether `pathname` is `href` or a page below it. Overview (`/`) matches only itself. */
+export const isRouteActive = (pathname: string, href: string) =>
+  pathname === href || (href !== "/" && pathname.startsWith(href + "/"));
+
 /**
  * A tiny store over one <html> attribute. The CSP-hashed pre-paint scripts set the initial value,
  * so the client snapshot reads the DOM; the server snapshot is the static default.
@@ -271,7 +275,11 @@ export function EmbeddedNav({ pathname }: { pathname: string }) {
   return (
     <nav aria-label="Primary" className="embedded-nav">
       {routes.map(([href, label, Icon]) => (
-        <WorkspaceLink key={href} href={href} aria-current={pathname === href ? "page" : undefined}>
+        <WorkspaceLink
+          key={href}
+          href={href}
+          aria-current={isRouteActive(pathname, href) ? "page" : undefined}
+        >
           <Icon size={16} aria-hidden="true" />
           {label}
         </WorkspaceLink>

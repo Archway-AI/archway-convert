@@ -297,6 +297,30 @@ describe("archway.convert.config.v1 across HTTP, CLI and MCP on PostgreSQL 18", 
     expect(legacy.headers.get("cache-control")).toBe(NO_STORE);
   });
 
+  it("names the exported configuration on a stored offer trace, never on a draft", async () => {
+    const legacy = await request("GET", `/v1/config/export?tenantId=${sourceId}`);
+    const { digest, profile } = (await legacy.json()) as {
+      digest: string;
+      profile: { rulesets: Array<{ id: string }> };
+    };
+    const context = { cart: { currencyCode: "USD", subtotalCents: 5000, lines: [] } };
+    const trace = async (rules: object) => {
+      const res = await request("POST", "/v1/debug/trace-offer", {
+        body: { tenantId: sourceId, context, ...rules },
+      });
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+    const [ruleset] = profile.rulesets;
+    expect(await trace({ rulesetId: ruleset!.id })).toMatchObject({
+      rulesetSource: "stored",
+      configDigest: digest,
+    });
+    const draft = await trace({ ruleset });
+    expect(draft).toMatchObject({ rulesetSource: "inline" });
+    expect(draft).not.toHaveProperty("configDigest");
+  });
+
   it("validates envelopes and legacy profiles without mutating anything", async () => {
     const direct = await request("POST", "/v1/config/validate", { body: sourceDoc });
     expect(direct.status).toBe(200);

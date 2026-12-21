@@ -522,6 +522,76 @@ async function auditSurveyEditor(page, width, prefix) {
   await noOverflow("after Discard");
 }
 
+/** One group of peer tabs, with exactly one marked current. */
+async function expectPeerTab(page, name, labels, current) {
+  const nav = page.getByRole("main").getByRole("navigation", { name, exact: true });
+  await nav.locator('a[aria-current="page"]', { hasText: current }).waitFor();
+  assert.deepEqual(await nav.getByRole("link").allTextContents(), labels, name);
+  assert.equal(await nav.locator("a[aria-current]").count(), 1, name + " current tab");
+  const [active, idle] = await Promise.all(
+    ["a[aria-current]", "a:not([aria-current])"].map((selector) =>
+      nav
+        .locator(selector)
+        .first()
+        .evaluate((n) => getComputedStyle(n).borderBottomColor),
+    ),
+  );
+  assert.notEqual(active, idle, name + " active underline");
+  const overflow = await page.evaluate(horizontalOverflow);
+  assert(overflow <= 0, `${name} overflows by ${overflow}px on ${current}`);
+  return nav;
+}
+
+/** Placements and Rulesets link to each other. `query` is the embedded query the URL must keep. */
+async function checkOffersTabs(page, query = "") {
+  const labels = ["Placements", "Rulesets"];
+  const readOnly = async () =>
+    assert.equal(await page.locator("main form, main button").count(), 0, "/blocks is read-only");
+  await page.goto(origin + "/blocks" + query, { waitUntil: "networkidle" });
+  const placements = await expectPeerTab(page, "Offers views", labels, "Placements");
+  await readOnly();
+  await placements.getByRole("link", { name: "Rulesets" }).click();
+  await page.waitForURL(origin + "/rulesets" + query);
+  const rulesets = await expectPeerTab(page, "Offers views", labels, "Rulesets");
+  // The live check calls the store, so the sample workspace never offers it.
+  assert.equal(await page.getByRole("button", { name: "Run live check" }).count(), 0);
+  await rulesets.getByRole("link", { name: "Placements" }).click();
+  await page.waitForURL(origin + "/blocks" + query);
+  await expectPeerTab(page, "Offers views", labels, "Placements");
+  await readOnly();
+}
+
+/** The activity log is its own view, and leaving it restores the default configuration page. */
+async function checkConfigActivity(page, width, prefix, embedded = false) {
+  const labels = ["Review and publish", "Activity"];
+  const review = origin + "/config" + (embedded ? "?embedded=1" : "");
+  const activity = origin + "/config?view=activity" + (embedded ? "&embedded=1" : "");
+  const response = await page.goto(activity, { waitUntil: "networkidle" });
+  assert.equal(response.status(), 200);
+  const main = page.getByRole("main");
+  const tabs = await expectPeerTab(page, "Configuration views", labels, "Activity");
+  assert.deepEqual(await main.locator("h2").allInnerTexts(), ["Activity log"]);
+  assert.match(await main.innerText(), /Connect a live store to view history\./);
+  assert.equal(await main.locator("form, button, textarea").count(), 0, "Activity is read-only");
+  assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font in activity");
+  await checkAccessibility(page);
+  await page.screenshot({
+    path: join(folder, `${prefix}config-activity-${width}.png`),
+    fullPage: true,
+  });
+  await tabs.getByRole("link", { name: "Review and publish" }).click();
+  await page.waitForURL(review);
+  const back = await expectPeerTab(page, "Configuration views", labels, "Review and publish");
+  assert.deepEqual(
+    await main.locator("h2").allInnerTexts(),
+    ["Change plan", "Guided builders", "convert-profile.json"],
+    "Config section order after activity",
+  );
+  await back.getByRole("link", { name: "Activity" }).click();
+  await page.waitForURL(activity);
+  await expectPeerTab(page, "Configuration views", labels, "Activity");
+}
+
 const htmlMode = (page) => page.locator("html").getAttribute("data-ds-mode");
 const background = (page, selector) =>
   page
@@ -733,6 +803,7 @@ async function auditDefault() {
           await page.waitForURL(origin + "/blocks");
           assert.equal(await page.locator("#primary-nav").isVisible(), false, "Menu after link");
         }
+        await checkOffersTabs(page);
       }
       if (route === "/rulesets") {
         await page.getByLabel("Quantity").fill("1");
@@ -803,6 +874,7 @@ async function auditDefault() {
           .waitFor({ timeout: 5000 });
         assert.match(await page.locator("main").innerText(), /1 updated/);
         await checkOverflow("reviewing changes");
+        await checkConfigActivity(page, width, "");
       }
       passed++;
     }
@@ -964,6 +1036,7 @@ async function auditDefault() {
         assert.equal(await asideCount(page), 0, "Sidebar after returning to ?embedded=1");
         assert.equal(await editor.inputValue(), draft, "Draft lost re-entering embedded");
         console.log("config draft preserved across embedded toggles at", width);
+        await checkConfigActivity(page, width, "embedded-", true);
       }
       if (route === "/blocks") {
         const hrefs = [
@@ -981,6 +1054,7 @@ async function auditDefault() {
           assert.equal(new URL(page.url()).searchParams.get("embedded"), "1", href);
           await expectEmbedded(page, "after " + href);
         }
+        await checkOffersTabs(page, "?embedded=1");
       }
       embeddedPassed++;
     }
@@ -1053,7 +1127,9 @@ async function auditEnvEmbedded() {
           await page.waitForURL(origin + href);
           await expectEnvEmbedded(page, "after " + href);
         }
+        await checkOffersTabs(page);
       }
+      if (route === "/config") await checkConfigActivity(page, width, "env-");
       envPassed++;
     }
     await closeContext(context);

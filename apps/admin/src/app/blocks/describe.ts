@@ -1,7 +1,7 @@
 import type { ConvertProfile } from "@archwayai/convert-config";
 
 type LandingPage = ConvertProfile["landingPages"][number];
-type Block = ConvertProfile["blocks"][number];
+export type Block = ConvertProfile["blocks"][number];
 
 /** The name a merchant would recognize: shopper-facing copy first, then the kind of block. */
 export function blockTitle(block: Block): string {
@@ -35,7 +35,7 @@ export interface Placement {
   readonly href: "/blocks" | "/landing-pages";
 }
 
-/** Ruleset id -> the blocks, then the landing pages, that use it. */
+/** Maps a ruleset ID to its blocks and landing pages. */
 export function placementsByRuleset(
   blocks: readonly Block[],
   landingPages: readonly LandingPage[],

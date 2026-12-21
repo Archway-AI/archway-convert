@@ -1,6 +1,7 @@
 import { WorkspaceStateSync } from "./app/workspace";
 
-function recoveryMessage(error: string | undefined, status: number | undefined) {
+/** What the merchant can do about a failed load. */
+export function recoveryMessage(error: string | undefined, status: number | undefined) {
   if (error === "store_selection_required")
     return "Select a store in Archway Console to load this workspace.";
   if (error === "dual_credentials_rejected")

@@ -95,12 +95,15 @@ function safe(body: Record<string, unknown>): TraceOutcome {
     : { status: 200, body };
 }
 
-async function tenantStatus(client: DbClient, tenantId: string): Promise<string | null> {
-  const { rows } = await client.query<{ status: string }>(
-    "select status from convert.tenants where tenant_id = $1",
+async function tenantStatus(
+  client: DbClient,
+  tenantId: string,
+): Promise<{ readonly status: string; readonly configDigest: string | null } | null> {
+  const { rows } = await client.query<{ status: string; config_digest: string | null }>(
+    "select status, config_digest from convert.tenants where tenant_id = $1",
     [tenantId],
   );
-  return rows[0]?.status ?? null;
+  return rows[0] ? { status: rows[0].status, configDigest: rows[0].config_digest } : null;
 }
 
 interface BlockRow {
@@ -229,8 +232,9 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
     deps.pool,
     tenantId,
     async (client) => {
-      const status = await tenantStatus(client, tenantId);
-      if (status === null) return { kind: "tenant_not_found" as const };
+      const tenant = await tenantStatus(client, tenantId);
+      if (tenant === null) return { kind: "tenant_not_found" as const };
+      const { status, configDigest } = tenant;
       if (status !== "active") return { kind: "tenant_inactive" as const, status };
       const workspace = await activeWorkspace(client, tenantId, false);
       const ruleset = inline ?? workspace?.rulesetsByKey[rulesetId!];
@@ -254,6 +258,8 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
             ).rows[0];
       return {
         kind: "ok" as const,
+        // An inline draft is not part of the stored configuration, so its digest would not describe it.
+        configDigest: inline ? null : configDigest,
         ruleset,
         edges,
         block,
@@ -335,6 +341,7 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
     tenantActive: true,
     rulesetId: ruleset.id,
     rulesetSource: inline ? "inline" : "stored",
+    ...(loaded.configDigest ? { configDigest: loaded.configDigest } : {}),
     catalogSource: suppliedCatalog === undefined ? "host" : "synthetic",
     catalogSize: catalog.length,
     edgeSource: suppliedEdges === undefined ? "live" : "synthetic",
@@ -425,8 +432,8 @@ export async function tracePromo(deps: DebugDeps, input: TracePromoBody): Promis
     deps.pool,
     tenantId,
     async (client) => {
-      const status = await tenantStatus(client, tenantId);
-      if (status === null) return null;
+      const tenant = await tenantStatus(client, tenantId);
+      if (tenant === null) return null;
       const promos = await client.query<{
         key: string;
         kind: "promo_bar" | "promo_overlay";
@@ -440,7 +447,7 @@ export async function tracePromo(deps: DebugDeps, input: TracePromoBody): Promis
         "select key, status, variants_json, winner_variant_key from convert.experiments where tenant_id = $1",
         [tenantId],
       );
-      return { status, promos: promos.rows, experiments: experiments.rows };
+      return { status: tenant.status, promos: promos.rows, experiments: experiments.rows };
     },
     READ_ONLY_TX,
   );

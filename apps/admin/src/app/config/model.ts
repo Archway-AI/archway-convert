@@ -31,7 +31,7 @@ const errorMessages: Readonly<Record<string, string>> = {
   tenant_mismatch: "The active store changed. Refresh to verify the store before applying changes.",
 };
 /** Pins a request to the reviewed store, so the server refuses it after a store switch. */
-const forTenant = (url: string, tenantId: string | undefined) =>
+export const forTenant = (url: string, tenantId: string | undefined) =>
   tenantId ? `${url}?${new URLSearchParams({ tenantId })}` : url;
 /** Routes send either readable copy or one of the codes above. */
 const errorMessage = (error: unknown, fallback: string) => {

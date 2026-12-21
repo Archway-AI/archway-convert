@@ -564,7 +564,7 @@ it("counts a ruleset used only by a landing page as used", async () => {
     '<a href="/landing-pages">Used in 1 landing page</a>: The studio collection',
   );
   expect(html).not.toContain("Not used in any placement");
-  expect(html).not.toContain('href="/blocks"');
+  expect(html).not.toContain('<a href="/blocks">Used in');
 });
 
 it("binds a promotion to the reviewed tenant and config version", async () => {

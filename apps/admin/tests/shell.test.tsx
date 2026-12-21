@@ -13,9 +13,11 @@ import {
   WorkspaceLink,
   WorkspaceStateSync,
   htmlAttributeStore,
+  isRouteActive,
   readQueryEmbedded,
   subscribeLocation,
 } from "../src/app/workspace";
+import { OffersTabs } from "../src/app/offers-tabs";
 import RouteError from "../src/app/error";
 import Loading from "../src/app/loading";
 import { PageHeader } from "../src/page-header";
@@ -116,6 +118,36 @@ it("server-renders ?embedded=1 with no sidebar and query-preserving links", () =
   expect(html).toContain('href="/config?embedded=1"');
   expect(html).toContain('href="/rulesets?embedded=1">Inspect offers</a>');
   expect(html).toContain('href="/surveys?embedded=1#top">Survey</a>');
+});
+
+it("keeps ?embedded=1 on the offers tabs", () => {
+  const html = render(
+    <ConvertShell reportingConfigured={false} workspaceConfigured={false} initialQueryEmbedded>
+      <OffersTabs active="blocks" />
+    </ConvertShell>,
+  );
+  expect(html).toContain('<a aria-current="page" href="/blocks?embedded=1">Placements</a>');
+  expect(html).toContain('<a href="/rulesets?embedded=1">Rulesets</a>');
+});
+
+it("matches a route and the pages below it, and Overview only exactly", () => {
+  expect(isRouteActive("/", "/")).toBe(true);
+  expect(isRouteActive("/rulesets", "/")).toBe(false);
+  expect(isRouteActive("/rulesets", "/rulesets")).toBe(true);
+  expect(isRouteActive("/rulesets/pairings", "/rulesets")).toBe(true);
+  expect(isRouteActive("/rulesets-old", "/rulesets")).toBe(false);
+  pathnameMock.mockImplementation(() => "/rulesets/pairings");
+  for (const envEmbedded of [false, true]) {
+    const html = render(
+      <ConvertShell reportingConfigured workspaceConfigured envEmbedded={envEmbedded}>
+        <p>page</p>
+      </ConvertShell>,
+    );
+    const current = html.match(/<a [^>]*aria-current="page"[^>]*>/g);
+    expect(current).toHaveLength(1);
+    expect(current![0]).toContain('href="/rulesets"');
+    if (!envEmbedded) expect(html).toContain("<strong>Rulesets</strong>");
+  }
 });
 
 describe("standalone <-> embedded toggles", () => {
