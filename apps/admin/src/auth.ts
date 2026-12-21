@@ -38,7 +38,6 @@ export {
 
 const IDENTIFIER = /^[A-Za-z0-9._:-]{1,128}$/;
 const SUBJECT = /^[A-Za-z0-9._:-]{1,120}$/;
-const LOCAL_ROLE = /^[a-z][a-z0-9_:-]{0,63}$/;
 const BEARER = /^Bearer ([^\s,]+)$/;
 const MAX_TOKEN_CHARS = 8192;
 const MAX_STORE_BINDINGS = 10_000;
@@ -542,12 +541,8 @@ function bind(
   } = payload;
   if (typeof orgId !== "string" || !IDENTIFIER.test(orgId)) return deny(403, "forbidden");
   if (!isOperatorRole(orgRole)) return deny(403, "forbidden");
-  if (
-    rawStoreRole !== undefined &&
-    (typeof rawStoreRole !== "string" || !LOCAL_ROLE.test(rawStoreRole))
-  ) {
-    return deny(403, "forbidden");
-  }
+  // A per-store demotion overrides `org_role`, so any store role below operator is refused.
+  if (rawStoreRole !== undefined && !isOperatorRole(rawStoreRole)) return deny(403, "forbidden");
   if (
     rawCommerceOrgId !== undefined &&
     (typeof rawCommerceOrgId !== "string" || !UUID.test(rawCommerceOrgId))

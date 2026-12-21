@@ -59,10 +59,71 @@ With `NODE_ENV=production` (set by the image):
 - The `api` target defines a `HEALTHCHECK` on `/health`; the `worker` target defines none. On SIGTERM or SIGINT a 10 s grace timer forces exit if draining stalls. Failures log only the error class and code.
 - Migrations record a SHA-256 in `public.convert_schema_migrations`. A change to an applied file fails startup with `MigrationChecksumError`. Databases migrated earlier are pinned on first run.
 
-Choose exactly one admin mode. Each bearer token must be unique, contain no whitespace and have at least 16 bytes.
+Choose exactly one admin mode: one of the two static modes below, or [Archway Console OIDC](#archway-console-oidc-multi-store). Each static bearer token must be unique, contain no whitespace and have at least 16 bytes.
 
 - Set `CONVERT_ADMIN_TOKEN` and `CONVERT_ADMIN_TENANT_IDS` (comma-separated tenant UUIDs or `all`). `CONVERT_ADMIN_ACTOR` defaults to `admin`.
 - Set `CONVERT_ADMIN_TOKENS_JSON` to a nonempty JSON array of objects with `token`, `actor` and `allowedTenantIds` (a nonempty UUID array or the string `"all"`). Each entry may also set `actorKind` to `"person"` or `"agent"`. The default is `"person"`. Each entry may also set `scopes`, a nonempty list of unique values from `config:read`, `config:write`, `experiments:promote` and `breakglass:force`. A token without `scopes` keeps every scope. The API enforces a `scopes` list exactly. Config, debug and MCP reads need `config:read`. Live config applies need `config:write`. Promotion needs `experiments:promote`. A `force: true` request needs `breakglass:force`.
+
+### Archway Console OIDC (multi-store)
+
+Convert API and Convert Admin can accept user tokens from Archway Console in place of static admin tokens. Leave `CONSOLE_OIDC_ENABLED` unset or `false` until you provision the Console OAuth client, its resource binding and `CONSOLE_OIDC_STORE_BINDINGS_JSON`.
+
+Set the same values on both services:
+
+| Variable                             | Value                                                                                                                                                                                               |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CONSOLE_OIDC_ENABLED`               | `true` enables Console OIDC. Unset, empty or `false` leaves it disabled. Any other value is invalid and fails closed.                                                                               |
+| `CONSOLE_OIDC_ISSUER`                | Exact Console origin, with no path or trailing slash.                                                                                                                                               |
+| `CONSOLE_OIDC_AUDIENCE`              | Exact `resourceUri` that Console registers for Convert, with no trailing slash.                                                                                                                     |
+| `CONSOLE_OIDC_CLIENT_ID`             | OAuth client ID that Console issues for Convert.                                                                                                                                                    |
+| `CONSOLE_OIDC_JWKS_URL`              | Optional key set URL on the issuer's origin. Default `${CONSOLE_OIDC_ISSUER}/.well-known/jwks.json`.                                                                                                |
+| `CONSOLE_OIDC_MAX_TOKEN_TTL_SECONDS` | Longest accepted token lifetime, integer 60 to 3600, default 3600.                                                                                                                                  |
+| `CONSOLE_OIDC_STORE_BINDINGS_JSON`   | Nonempty JSON array of objects with `orgId`, `storeId` and `tenantId`. Add one entry per store. `storeId` is the Console store UUID and `tenantId` is the Convert tenant UUID. Each pair is unique. |
+| `CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP`   | `true` permits loopback `http:` URLs with an explicit port for local development. Production ignores it.                                                                                            |
+
+`CONSOLE_OIDC_ENABLED` is matched exactly. Unset, an empty string (`""`) and `false` leave Console OIDC disabled, and `true` enables it. Any other value, such as `TRUE`, `1` or `yes`, is invalid: the API refuses to start, and Admin Studio returns 503 from its JSON endpoints and renders an error with no preview or live data on its pages.
+
+Console OIDC and static admin tokens are mutually exclusive. When `CONSOLE_OIDC_ENABLED=true`, unset `CONVERT_ADMIN_TOKEN`, `CONVERT_ADMIN_ACTOR`, `CONVERT_ADMIN_TENANT_IDS` and `CONVERT_ADMIN_TOKENS_JSON`. If any of them has a value, the API refuses to start and the admin returns 503. `convert-worker` validates the same runtime environment as `convert-api`, so apply the same OIDC and static token settings to both.
+
+#### Token contract
+
+Console issues `RS256` access tokens with type `at+jwt`. Convert verifies each signature against the issuer's key set, `${CONSOLE_OIDC_ISSUER}/.well-known/jwks.json` by default, over DNS-pinned HTTPS. It then checks these claims:
+
+- `aud` is a string or an array that contains `CONSOLE_OIDC_AUDIENCE`. Better Auth appends `${issuer}/api/auth/oauth2/userinfo` when the client requests the `openid` scope, and Convert accepts that array.
+- `azp` or `client_id` is present, and each one present equals `CONSOLE_OIDC_CLIENT_ID`.
+- `iat` and `exp` are present, and the lifetime is at most `CONSOLE_OIDC_MAX_TOKEN_TTL_SECONDS`.
+- `org_id` names the Console organization, and `org_role` is `owner` or `admin`.
+- `actor_kind` is `"person"`.
+- `store_id` is the canonical lowercase UUID of the selected store. The pair of `org_id` and `store_id` must have a binding.
+- `store_role`, when present, is `owner` or `admin`. A lower store role is refused even when `org_role` is `owner`.
+
+#### Active store selection
+
+- When an organization has one active installed store, Console emits its `store_id` automatically.
+- When an organization has several active stores, the user must select the active store in Console.
+- When the selection is missing, invalid, expired or not installed, Console omits `store_id`. Convert then refuses the request:
+  - API, MCP and Admin JSON endpoints return HTTP 403 with `{"error":"store_selection_required"}`.
+  - Admin Studio pages render an alert that asks the user to select a store in Archway Console, with no preview or live data. The Configuration page shows the same request as a status message.
+- Other roles, such as `member` and `viewer`, get 403 `forbidden`.
+
+#### Audience and launch URL
+
+Convert Studio forwards the verified bearer token to Convert API. Both services must therefore share one `CONSOLE_OIDC_AUDIENCE`, equal to the `resourceUri` of the `convert` entry in Console's `CONSOLE_OAUTH_APP_RESOURCES_JSON`. Console permits one `convert` entry per organization. When `launchUrl` is configured, Console requires it to share the origin of `resourceUri`.
+
+When Convert Studio (`https://convert.archwayai.com`) and Convert API (`https://api.convert.archwayai.com`) run on separate subdomains:
+
+1. Set both `resourceUri` and `launchUrl` in Console to `https://convert.archwayai.com`.
+2. Set `CONSOLE_OIDC_AUDIENCE=https://convert.archwayai.com` on both Convert Studio and Convert API.
+3. Set `CONVERT_API_URL=https://api.convert.archwayai.com` on Convert Studio.
+
+The two URLs differ on purpose. `CONSOLE_OIDC_AUDIENCE` is the OAuth audience: it matches Console's `resourceUri` and `launchUrl`, and stays on the Studio origin even for Convert API. `CONVERT_API_URL` is the upstream base URL that Convert Studio calls. It must be a public `https:` URL. Without it, reports return 503 `api_unconfigured`.
+
+Two optional Convert Studio settings control the configuration endpoints:
+
+- `CONVERT_CONFIG_APPLY_URL` enables config apply. Set it to `https://api.convert.archwayai.com/v1/config/apply`. When it is unset, the Configuration page is read-only.
+- `CONVERT_CONFIG_EXPORT_URL` overrides the endpoint for reading the live profile. By default Convert Studio derives it from `CONVERT_CONFIG_APPLY_URL` when set, or else from `CONVERT_API_URL`, which gives `https://api.convert.archwayai.com/v1/config/export` in this example.
+
+You can also serve both behind one origin with path routing.
 
 ### Agent principals and human approval
 

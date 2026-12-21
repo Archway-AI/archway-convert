@@ -3,6 +3,7 @@ import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
   gatewayAuthorization,
+  isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
   readJsonRequest,
   trustedEndpoint,
@@ -51,7 +52,12 @@ export async function POST(request: Request) {
       body: JSON.stringify({ tenantId, experimentKey, winnerVariantKey }),
     });
     if (!response.ok) {
-      await response.body?.cancel();
+      if (response.status === 403) {
+        if (await isUpstreamStoreSelectionRequired(response))
+          return fail(403, "store_selection_required");
+      } else {
+        void response.body?.cancel().catch(() => {});
+      }
       return fail(
         [400, 401, 403, 404, 409, 413].includes(response.status) ? response.status : 502,
         "promotion_failed",

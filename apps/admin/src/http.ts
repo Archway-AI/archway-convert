@@ -105,6 +105,30 @@ export const readJsonBodyWithLimit = (
   headers?: HeadersInit,
 ) => readLimitedJson(response, limit, headers);
 
+const MAX_UPSTREAM_ERROR_BYTES = 4096;
+
+/**
+ * Whether an upstream 403 carries exactly `store_selection_required`, the only upstream error code
+ * the admin passes on. Reads at most 4 KiB of a 403 body and leaves every other body untouched. An
+ * unreadable body counts as a plain 403.
+ */
+export async function isUpstreamStoreSelectionRequired(response: Response): Promise<boolean> {
+  if (response.status !== 403) return false;
+  try {
+    const parsed = await readJsonBodyWithLimit(response, MAX_UPSTREAM_ERROR_BYTES);
+    if (!parsed.ok) return false;
+    const { value } = parsed;
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value) &&
+      (value as Record<string, unknown>).error === "store_selection_required"
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Reads a JSON request body within `limit` bytes, first refusing any media type other than
  * `application/json` with 415 so a form post cannot skip CORS preflight.

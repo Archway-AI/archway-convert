@@ -4,6 +4,7 @@ import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
   gatewayAuthorization,
+  isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
   readJsonRequest,
   trustedEndpoint,
@@ -122,7 +123,12 @@ async function computeUpstream(
       body: JSON.stringify({ tenantId, ...input }),
     });
     if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
+      if (response.status === 403) {
+        if (await isUpstreamStoreSelectionRequired(response))
+          return fail(403, "store_selection_required");
+      } else {
+        void response.body?.cancel().catch(() => {});
+      }
       const error = upstreamErrors[response.status];
       return error ? fail(response.status, error) : fail(502, "api_unavailable");
     }

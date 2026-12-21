@@ -12,7 +12,7 @@ export default async function Rulesets() {
   const requestHeaders = hasLiveConfigSource() ? await headers() : undefined;
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
   const workspace = await loadWorkspaceProfile(authorization, requestHeaders);
-  if (workspace.source === "error") return <ReportError title="Rulesets" />;
+  if (workspace.source === "error") return <ReportError title="Rulesets" error={workspace.error} />;
 
   return (
     <>

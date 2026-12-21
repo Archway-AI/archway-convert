@@ -11,7 +11,8 @@ export default async function Landing() {
   const requestHeaders = hasLiveConfigSource() ? await headers() : undefined;
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
   const workspace = await loadWorkspaceProfile(authorization, requestHeaders);
-  if (workspace.source === "error") return <ReportError title="Landing pages" />;
+  if (workspace.source === "error")
+    return <ReportError title="Landing pages" error={workspace.error} />;
   const { profile } = workspace;
 
   return (

@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { generateKeyPairSync } from "node:crypto";
+import { SignJWT } from "jose";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup as render } from "react-dom/server";
 
 const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
@@ -7,6 +9,8 @@ vi.mock("next/headers", () => ({ headers: headerMock }));
 vi.mock("next/navigation", () => ({ usePathname: pathnameMock }));
 
 import { computeProfileDigest } from "@archwayai/convert-config";
+import { resetConsoleOidcKeyCache } from "../src/auth";
+import Layout from "../src/app/layout";
 import Dashboard from "../src/app/page";
 import Blocks from "../src/app/blocks/page";
 import Rulesets from "../src/app/rulesets/page";
@@ -568,5 +572,118 @@ it("shows each cart value trigger bound in cents, including zero", async () => {
   const html = render(await Promos());
   expect(html).toContain(
     "Cart value at least 0 cents, Cart value at most 0 cents, Cart value at least 1 cent and at most 750 cents",
+  );
+});
+
+describe("multi-store Console OIDC", () => {
+  const ISSUER = "http://127.0.0.1:4010";
+  const AUDIENCE = "https://convert.example.org";
+  const CLIENT_ID = "archway-convert";
+  const STORE_A = "11111111-1111-4111-8111-abcdef123456";
+  const STORE_B = "22222222-2222-4222-8222-abcdef654321";
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const jwks = {
+    keys: [{ ...publicKey.export({ format: "jwk" }), kid: "console-1", alg: "RS256", use: "sig" }],
+  };
+  const upstream = vi.fn<(url: string) => Response>();
+  const pages = { Dashboard, Surveys, Blocks, Promos, Rulesets, Landing };
+
+  async function signIn(store: Record<string, string> = {}) {
+    const issued = Math.floor(Date.now() / 1000);
+    const jwt = await new SignJWT({
+      iss: ISSUER,
+      aud: [AUDIENCE, `${ISSUER}/api/auth/oauth2/userinfo`],
+      azp: CLIENT_ID,
+      client_id: CLIENT_ID,
+      sub: "Zq3vT8mLx0RkP5sWn7YcB2hJd9GfA4Ue",
+      jti: "Wb7nK2tXs9QeR4yVm1LpC6gHj3DfZ8Ua",
+      sid: "Hc6yN1bVt4QwE8rKz2MxS7pLj5DgF0Ua",
+      scope: "openid offline_access",
+      iat: issued,
+      exp: issued + 900,
+      actor_kind: "person",
+      org_id: "org-1",
+      org_role: "owner",
+      ...store,
+    })
+      .setProtectedHeader({ alg: "RS256", typ: "at+jwt", kid: "console-1" })
+      .sign(privateKey);
+    headerMock.mockResolvedValue(new Headers({ authorization: `Bearer ${jwt}` }));
+  }
+
+  async function expectSelectStoreOnEveryPage() {
+    for (const [name, Page] of Object.entries(pages)) {
+      const html = render(await Page());
+      expect(html, name).toContain('role="alert"');
+      expect(html, name).toContain("Select a store in Archway Console to load this workspace.");
+      expect(html, name).not.toMatch(/reporting API|Preview data/);
+    }
+  }
+
+  beforeEach(() => {
+    resetConsoleOidcKeyCache();
+    for (const [key, value] of Object.entries({
+      CONSOLE_OIDC_ENABLED: "true",
+      CONSOLE_OIDC_ISSUER: ISSUER,
+      CONSOLE_OIDC_AUDIENCE: AUDIENCE,
+      CONSOLE_OIDC_CLIENT_ID: CLIENT_ID,
+      CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify([
+        { orgId: "org-1", storeId: STORE_A, tenantId },
+        { orgId: "org-1", storeId: STORE_B, tenantId: "7d1a3b1e-4c53-4b0a-9d0e-0b1f7a0c9a11" },
+      ]),
+    }))
+      vi.stubEnv(key, value);
+    upstream.mockReset();
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      return url === `${ISSUER}/.well-known/jwks.json` ? Response.json(jwks) : upstream(url);
+    });
+  });
+
+  it("asks for a store on all six pages when the token omits store_id", async () => {
+    await signIn();
+    await expectSelectStoreOnEveryPage();
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("asks for a store on all six pages when the API requires a selection", async () => {
+    await signIn({ store_id: STORE_A, store_role: "owner" });
+    upstream.mockImplementation(() =>
+      Response.json({ error: "store_selection_required" }, { status: 403 }),
+    );
+    await expectSelectStoreOnEveryPage();
+    expect(upstream).toHaveBeenCalledTimes(6);
+  });
+
+  it.each(["owner", "admin"])("renders live reports for store_role %s", async (store_role) => {
+    await signIn({ store_id: STORE_A, store_role });
+    upstream.mockImplementation(() => Response.json(report));
+    expect(render(await Dashboard())).toContain("Checkout test");
+  });
+
+  it.each(["viewer", "member"])(
+    "keeps the default alert for the refused store_role %s",
+    async (store_role) => {
+      await signIn({ store_id: STORE_A, store_role });
+      for (const [name, Page] of Object.entries(pages)) {
+        const html = render(await Page());
+        expect(html, name).toContain(
+          "Couldn’t connect to the reporting API. Check the connection and refresh this page.",
+        );
+        expect(html, name).not.toContain("Select a store");
+      }
+      expect(upstream).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["/", "/surveys"])(
+    "marks %s live in the layout without CONVERT_API_URL",
+    async (path) => {
+      pathnameMock.mockReturnValue(path);
+      vi.stubEnv("CONVERT_API_URL", undefined);
+      expect(render(await Layout({ children: null }))).toContain("Live workspace");
+      vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+      expect(render(await Layout({ children: null }))).toContain("Sample workspace");
+    },
   );
 });

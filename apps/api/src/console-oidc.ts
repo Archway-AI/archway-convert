@@ -19,7 +19,6 @@ import type { HostResolver, ResolvedAddress } from "./routes/promo-leads.ts";
 
 const IDENTIFIER = /^[A-Za-z0-9._:-]{1,128}$/;
 const SUBJECT = /^[A-Za-z0-9._:-]{1,120}$/;
-const LOCAL_ROLE = /^[a-z][a-z0-9_:-]{0,63}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STRICT_ASCII_URL_RE = /^[\x21-\x7e]+$/;
 const STRICT_HTTPS_AUTHORITY_RE = /^https:\/\/[^/:@]+(?:\/|$)/;
@@ -662,12 +661,8 @@ function bind(
   } = payload;
   if (typeof orgId !== "string" || !IDENTIFIER.test(orgId)) return deny(403, "forbidden");
   if (!isOperatorRole(orgRole)) return deny(403, "forbidden");
-  if (
-    rawStoreRole !== undefined &&
-    (typeof rawStoreRole !== "string" || !LOCAL_ROLE.test(rawStoreRole))
-  ) {
-    return deny(403, "forbidden");
-  }
+  // A per-store demotion overrides `org_role`, so any store role below operator is refused.
+  if (rawStoreRole !== undefined && !isOperatorRole(rawStoreRole)) return deny(403, "forbidden");
   if (
     rawCommerceOrgId !== undefined &&
     (typeof rawCommerceOrgId !== "string" || !UUID.test(rawCommerceOrgId))

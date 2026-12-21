@@ -4,6 +4,7 @@ import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
   gatewayAuthorization,
+  isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
   readJsonRequest,
 } from "../../../../http";
@@ -114,7 +115,12 @@ export async function POST(request: Request) {
       body: JSON.stringify({ tenantId: api.tenantId, ...draft }),
     });
     if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
+      if (response.status === 403) {
+        if (await isUpstreamStoreSelectionRequired(response))
+          return fail(403, "store_selection_required");
+      } else {
+        void response.body?.cancel().catch(() => {});
+      }
       const error = upstreamErrors[response.status];
       return error ? fail(response.status, error) : unavailable();
     }
