@@ -4,6 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BlockSchema, parseConvertProfile } from "@archwayai/convert-config/schema";
+import {
+  renderPostPurchaseOffer,
+  type PostPurchaseSession,
+} from "../../../packages/post-purchase/src/index.ts";
 
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }));
 const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
@@ -37,6 +41,7 @@ import {
   createEdit,
   draftStorageKey,
   findBlock,
+  hasMonetaryChange,
   parseDraft,
   readStoredDraft,
   reconcileDraftWithBaseline,
@@ -48,6 +53,7 @@ import {
 import { ConvertShell } from "../src/app/shell";
 import { review } from "../src/plan";
 import { sample } from "../src/sample";
+import { POST_PURCHASE_SLOT } from "../src/slots";
 
 const D1 = "1".repeat(64);
 const D2 = "2".repeat(64);
@@ -209,6 +215,57 @@ const conflictsOf = (...args: Parameters<typeof reconcileDraftWithBaseline>) => 
   const result = reconcileDraftWithBaseline(...args);
   return result.status === "conflict" ? result.conflicts.map(({ field }) => field) : [];
 };
+
+const goal = { thresholdCents: 5000, rewardType: "free_shipping", label: "Free shipping" };
+const offered = (entry: Json) =>
+  renderPostPurchaseOffer(
+    {
+      tenantId: "tenant",
+      orderId: "order",
+      signingKey: "test-only-signing-key",
+      stepStartedAt: 1000,
+      paymentSucceeded: true,
+      funnel: BlockSchema.parse(entry) as PostPurchaseSession["funnel"],
+      rulesets: [],
+      context: {
+        cart: { currencyCode: "USD", subtotalCents: 0, lines: [] },
+        catalog: [
+          {
+            variantId: "cup",
+            productId: "p",
+            collectionIds: [],
+            priceCents: 1000,
+            available: true,
+          },
+        ],
+      },
+    },
+    1000,
+  ).status;
+
+/** A progress bar in euros with one tier, and the store that has it. */
+const euro = { ...saved("smart_cart_progress_bar"), tiers: [goal] };
+const barIn = (currencyCode: string, thresholdCents: number, label = "Free shipping"): Json => ({
+  ...euro,
+  currencyCode,
+  tiers: [{ ...goal, thresholdCents, label }],
+});
+const euroStore = { version: 7, digest: D1, profile: withBlock(euro) };
+const drafted = (entry: Json) =>
+  stageDomainEdit(null, "blocks", euroStore, createEdit(entry, euro)) as WorkspaceDraft;
+const settled = (...args: Parameters<typeof reconcileDraftWithBaseline>) => {
+  const result = reconcileDraftWithBaseline(...args);
+  if (result.status !== "reapplicable") throw new Error("Unexpected conflict");
+  return findBlock(applyStagedDraft(args[1].profile, result.draft), "progress");
+};
+
+const revert = (loaded: Json, current: Json) =>
+  revertStagedDraft(withBlock(current), drafted(loaded), euroStore.profile);
+const reverted = (entry: Json) => ({ ok: true, profile: withBlock(entry) });
+const expand = (fixedUnitPriceCents: number) => [
+  { type: "line_expand", components: [{ merchandiseId: "a", fixedUnitPriceCents }] },
+];
+const changed = (a: unknown, b: unknown) => hasMonetaryChange("cartTransformBundles", a, b);
 
 describe("block entries", () => {
   it.each(types)("opens and saves %s without inventing a change", (type) => {
@@ -406,6 +463,158 @@ describe("block entries", () => {
     });
   });
 
+  it("creates funnels that the post-purchase runtime offers", () => {
+    const step = { ...newStep, heading: "Cup", variantId: "cup" };
+    const create = (change: Partial<typeof step>) =>
+      build(undefined, fresh("post_purchase_funnel", { steps: [{ ...step, ...change }] }));
+    const entry = create({});
+    expect(entry["slot"]).toBe(POST_PURCHASE_SLOT);
+    expect(offered(entry)).toBe("offered");
+    // What the runtime does with the values the form now refuses.
+    expect(offered({ ...entry, slot: "after_payment" })).toBe("complete");
+    const [built] = entry["steps"] as Json[];
+    expect(offered({ ...entry, steps: [{ ...built, discountPercent: 1.5 }] })).toBe("invalid");
+    expect(offered({ ...entry, steps: [{ ...built, timerSeconds: 10 }] })).toBe("invalid");
+    for (const [discountPercent, timerSeconds] of [
+      ["0", "15"],
+      ["99", "600"],
+    ] as const)
+      expect(offered(create({ discountPercent, timerSeconds }))).toBe("offered");
+    // Valid, although the runtime never shows an offer that would cost nothing.
+    expect(offered(create({ discountPercent: "100" }))).toBe("complete");
+  });
+
+  it("only accepts whole step discounts and timers from 15 to 600 seconds", () => {
+    const legacy = {
+      ...saved("post_purchase_funnel"),
+      steps: [
+        {
+          stepKey: "tea",
+          heading: "Tea",
+          variantId: "tea",
+          discountPercent: 1.5,
+          timerSeconds: 10,
+        },
+      ],
+    };
+    const [step] = blockFormFromEntry(legacy).steps;
+    const attempt = (change: Partial<typeof newStep>) =>
+      refused("post_purchase_funnel", { steps: [{ ...step!, ...change }] }, legacy);
+    for (const discountPercent of ["2.5", "-1", "101"])
+      expect(attempt({ discountPercent })).toBe(
+        "Enter each step discount as a whole number from 0 to 100.",
+      );
+    for (const timerSeconds of ["0", "14", "601", "30.5"])
+      expect(attempt({ timerSeconds })).toBe(
+        "Enter each timer in seconds as a whole number from 15 to 600.",
+      );
+    // Values saved earlier stay until someone changes them.
+    expect(attempt({ heading: "Green tea" })).toBe("accepted");
+    const added = { ...newStep, heading: "New", variantId: "cup" };
+    for (const change of [{ discountPercent: "1.5" }, { timerSeconds: "10" }])
+      expect(refused("post_purchase_funnel", { steps: [{ ...added, ...change }] })).toContain(
+        "as a whole number",
+      );
+  });
+
+  it("only accepts slots the storefront asks for, and leaves an untouched saved one alone", () => {
+    const funnel = { ...saved("post_purchase_funnel"), slot: "after_payment" };
+    expect(refused("post_purchase_funnel", { enabled: false }, funnel)).toBe("accepted");
+    expect(refused("post_purchase_funnel", { slot: "after_items" }, funnel)).toBe(
+      "Post-purchase funnels must use slot purchase.checkout.post-purchase.render.",
+    );
+    expect(refused("post_purchase_funnel", { slot: POST_PURCHASE_SLOT }, funnel)).toBe("accepted");
+    expect(duplicateBlock(funnel, [])["slot"]).toBe(POST_PURCHASE_SLOT);
+
+    for (const surface of ["checkout", "thank_you", "order_status"] as const) {
+      const banner = (slot: string) =>
+        buildBlockEntry(undefined, fresh("callout_banner", { surface, slot }));
+      for (const slot of ["After Items", "", "_items", POST_PURCHASE_SLOT])
+        expect(banner(slot)).toEqual({
+          ok: false,
+          message:
+            "Use a slot of lowercase letters, numbers, hyphens or underscores, such as after_items.",
+        });
+      expect(banner("after_items").ok).toBe(true);
+      const legacy = { ...saved("callout_banner"), surface, slot: "After Items" };
+      expect(refused("callout_banner", { title: "New" }, legacy)).toBe("accepted");
+      expect(refused("callout_banner", { slot: "After Total" }, legacy)).toContain("Use a slot of");
+      expect(duplicateBlock(legacy, [])["slot"]).toBe(
+        defaultSlotForType("callout_banner", surface),
+      );
+    }
+  });
+
+  it("keeps extra tier settings until the reward changes", () => {
+    const tier = {
+      thresholdCents: 5000,
+      rewardType: "free_shipping",
+      label: "Free shipping",
+      discountCents: 500,
+      giftVariantId: "mug",
+    };
+    const bar = { ...saved("smart_cart_progress_bar"), tiers: [tier] };
+    const [row] = blockFormFromEntry(bar).tiers;
+    const tierOf = (change: Partial<typeof newTier>, currencyCode = "EUR") =>
+      (
+        build(bar, {
+          ...blockFormFromEntry(bar),
+          currencyCode,
+          tiers: [{ ...row!, ...change }],
+        })["tiers"] as Json[]
+      )[0];
+    expect(tierOf({ label: "Ships free" })).toEqual({ ...tier, label: "Ships free" });
+    expect(tierOf({ threshold: "60" })).toEqual({ ...tier, thresholdCents: 6000 });
+    expect(tierOf({ rewardType: "percent_discount", discountPercent: "10" })).toEqual({
+      thresholdCents: 5000,
+      rewardType: "percent_discount",
+      label: "Free shipping",
+      discountPercent: 10,
+    });
+    // The hidden amount follows a new currency like the visible ones, or stops the save.
+    expect(tierOf({}, "JPY")).toEqual({ ...tier, thresholdCents: 50, discountCents: 5 });
+    const uneven = { ...bar, tiers: [{ ...tier, discountCents: 550 }] };
+    expect(refused("smart_cart_progress_bar", { currencyCode: "JPY" }, uneven)).toContain(
+      "has a saved amount off that JPY cannot express",
+    );
+    // A new tier in the same place takes nothing over.
+    const replaced = { ...newTier, threshold: "50", label: "Free shipping" };
+    expect(edited("smart_cart_progress_bar", { tiers: [replaced] })["tiers"]).toEqual([
+      { thresholdCents: 5000, rewardType: "free_shipping", label: "Free shipping" },
+    ]);
+  });
+
+  it("reads and writes amounts exactly in every precision", () => {
+    for (const [currencyCode, threshold, thresholdCents] of [
+      ["EUR", "70368744177664.01", 7036874417766401],
+      ["JPY", "5000", 5000],
+      ["KWD", "12.345", 12345],
+    ] as const) {
+      const tiers = [{ ...newTier, threshold, label: "Goal" }];
+      const entry = build(undefined, fresh("smart_cart_progress_bar", { currencyCode, tiers }));
+      expect(entry["tiers"]).toMatchObject([{ thresholdCents }]);
+      const form = blockFormFromEntry(entry);
+      expect(form.tiers[0]!.threshold).toBe(threshold);
+      const [tier] = form.tiers;
+      expect(build(entry, { ...form, tiers: [{ ...tier!, label: "New" }] })["tiers"]).toMatchObject(
+        [{ thresholdCents, label: "New" }],
+      );
+    }
+    const [first] = blockFormFromEntry(saved("smart_cart_progress_bar")).tiers;
+    expect(
+      barRefused({ currencyCode: "JPY", tiers: [{ ...first!, threshold: "50.5" }] }),
+    ).toContain("without decimals");
+    expect(barRefused({ tiers: [{ ...first!, threshold: "99999999999999.99" }] })).toContain(
+      "above 0",
+    );
+    // A code the currency table does not know still opens.
+    const unknown = blockFormFromEntry({
+      ...saved("smart_cart_progress_bar"),
+      currencyCode: "ZZZ",
+    });
+    expect(unknown.tiers[1]!.threshold).toBe("75.5");
+  });
+
   it("duplicates into a disabled copy that cannot join a live test", () => {
     const original = structuredClone(saved("upsell_offer"));
     const copy = duplicateBlock(saved("upsell_offer"), ["pair", "pair-copy"]);
@@ -469,6 +678,81 @@ describe("block drafts", () => {
     expect(conflictsOf(both, live)).toEqual(["tiers"]);
     expect(conflictsOf(both, live, { "blocks:progress:tiers": "live" })).toEqual(["currencyCode"]);
     expect(conflictsOf(both, live, { "blocks:progress:tiers": "draft" })).toEqual([]);
+  });
+
+  const [TIERS, CURRENCY, WHOLE] = ["tiers", "currencyCode", "*"].map(
+    (name) => `blocks:progress:${name}`,
+  ) as [string, string, string];
+  it("settles a currency and its amounts together when both sides changed both", () => {
+    const [mine, theirs] = [barIn("USD", 6000), barIn("JPY", 7000)];
+    const draft = drafted(mine);
+    const live = moved(theirs);
+    for (const choices of [
+      {},
+      { [TIERS]: "draft" },
+      { [TIERS]: "draft", [CURRENCY]: "live" },
+      { [CURRENCY]: "live", [TIERS]: "draft" },
+      { [TIERS]: "live", [CURRENCY]: "draft" },
+      { [CURRENCY]: "draft", [TIERS]: "live" },
+    ] as const)
+      expect(conflictsOf(draft, live, choices)).toEqual(["*"]);
+    expect(settled(draft, live, { [WHOLE]: "draft" })).toEqual(mine);
+    expect(settled(draft, live, { [WHOLE]: "live" })).toEqual(theirs);
+  });
+
+  it("never keeps an amount in the other side's currency when only one part conflicts", () => {
+    // Live changed the currency; the draft changed both.
+    const both = drafted(barIn("USD", 6000));
+    const yen = moved(barIn("JPY", 5000));
+    expect(conflictsOf(both, yen)).toEqual(["currencyCode"]);
+    expect(settled(both, yen, { [CURRENCY]: "draft" })).toEqual(barIn("USD", 6000));
+    expect(conflictsOf(both, yen, { [CURRENCY]: "live" })).toEqual(["tiers"]);
+    expect(conflictsOf(both, yen, { [CURRENCY]: "live", [TIERS]: "draft" })).toEqual(["*"]);
+    expect(settled(both, yen, { [CURRENCY]: "live", [TIERS]: "live" })).toEqual(barIn("JPY", 5000));
+    // Live changed the amounts; the draft changed the currency, alone or with them.
+    const euros = moved(barIn("EUR", 7000));
+    expect(conflictsOf(both, euros, { [TIERS]: "live", [CURRENCY]: "draft" })).toEqual(["*"]);
+    expect(settled(both, euros, { [TIERS]: "live", [CURRENCY]: "live" })).toEqual(
+      barIn("EUR", 7000),
+    );
+    const currencyOnly = drafted(barIn("USD", 5000));
+    expect(conflictsOf(currencyOnly, euros)).toEqual(["currencyCode"]);
+    expect(conflictsOf(currencyOnly, euros, { [CURRENCY]: "draft" })).toEqual(["*"]);
+  });
+
+  it("does not ask about a currency when only labels and percentages changed", () => {
+    expect(settled(drafted(barIn("EUR", 5000, "Mine")), moved(barIn("JPY", 5000)))).toEqual(
+      barIn("JPY", 5000, "Mine"),
+    );
+    expect(settled(drafted(barIn("GBP", 5000)), moved(barIn("EUR", 5000, "Theirs")))).toEqual(
+      barIn("GBP", 5000, "Theirs"),
+    );
+    const [bundle] = bundles;
+    const percentOnly = { parentVariantId: "set", title: "Set", discountPercent: 5 };
+    expect(changed(bundles, [{ ...bundle, title: "New", maxBundlesPerOrder: 2 }])).toBe(false);
+    expect(changed(undefined, [percentOnly])).toBe(false);
+    expect(changed(bundles, [{ ...bundle, fixedBundlePriceCents: 1 }])).toBe(true);
+    expect(changed(expand(100), expand(200))).toBe(true);
+  });
+
+  it("refuses to take out a draft when amounts typed since would change currency", () => {
+    const stuck = {
+      ok: false,
+      unresolved: [
+        { domain: "blocks", key: "progress", matches: 1, reason: "currency_dependency" },
+      ],
+    };
+    // A loaded currency with an amount typed in it, and the other way around.
+    expect(revert(barIn("GBP", 5000), barIn("GBP", 7500))).toEqual(stuck);
+    expect(revert(barIn("EUR", 6000), barIn("GBP", 6000))).toEqual(stuck);
+    expect(revert(barIn("EUR", 6000), barIn("GBP", 7500))).toEqual(stuck);
+    expect(revert(barIn("GBP", 6000), barIn("GBP", 7500))).toEqual(stuck);
+    // Putting the currency back settles it, and unrelated edits never get in the way.
+    expect(revert(barIn("GBP", 5000), barIn("EUR", 7500))).toEqual(reverted(barIn("EUR", 7500)));
+    expect(revert(barIn("EUR", 6000), barIn("EUR", 6000))).toEqual(reverted(euro));
+    expect(revert(barIn("GBP", 5000), barIn("GBP", 5000, "Typed"))).toEqual(
+      reverted(barIn("EUR", 5000, "Typed")),
+    );
   });
 
   it("refuses a merge that leaves bundle prices without a currency", () => {
@@ -736,6 +1020,24 @@ describe("blocks workspace", () => {
     expect(button("Apply 1 change").disabled).toBe(false);
   });
 
+  it("shows both currencies and amounts side by side when both sides changed both", async () => {
+    const bar = saved("smart_cart_progress_bar");
+    const [first, ...rest] = bar["tiers"] as Json[];
+    fakeApi(
+      moved({ ...bar, currencyCode: "JPY", tiers: [{ ...first, thresholdCents: 7000 }, ...rest] }),
+    );
+    await mount(page({ initialEditKey: "progress" }));
+    await enter("Currency code", "USD");
+    await enter("Cart threshold", "60");
+    await click("Save draft");
+    await click("Review and publish");
+    expect(shown("dialog h3")).toBe("Whole block");
+    expect(shown('dialog [aria-label="Currency difference"]')).toContain("JPYYour draft valueUSD");
+    expect(shown('dialog [aria-label="Progress bar tiers difference"]')).toMatch(
+      /Free shipping at ¥7,000.*Your draft value.*Free shipping at \$60\.00/,
+    );
+  });
+
   it("names every difference when the whole block conflicts", async () => {
     fakeApi({
       version: 8,
@@ -810,6 +1112,66 @@ describe("blocks workspace", () => {
 const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));
 const source = () => container.querySelector<HTMLTextAreaElement>("#profile")!;
 describe("configuration handoff for blocks", () => {
+  it.each([
+    [
+      "an amount after a loaded currency",
+      { currencyCode: "GBP" },
+      '"thresholdCents": 5000',
+      '"thresholdCents": 7500',
+    ],
+    [
+      "a currency after a loaded amount",
+      { threshold: 6000 },
+      '"currencyCode": "EUR"',
+      '"currencyCode": "GBP"',
+    ],
+  ])("keeps Apply off when Discard would reprice %s", async (_name, change, before, after) => {
+    fakeApi(base);
+    const bar = saved("smart_cart_progress_bar");
+    const [first, ...rest] = bar["tiers"] as Json[];
+    const entry =
+      "threshold" in change
+        ? { ...bar, tiers: [{ ...first, thresholdCents: change.threshold }, ...rest] }
+        : { ...bar, ...change };
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draftOf([entry, bar])));
+    await mount(
+      <ConvertShell reportingConfigured workspaceConfigured>
+        <Editor
+          initialProfile={JSON.stringify(profile)}
+          baselinePlan={review(profile, profile)}
+          currentVersion={7}
+          currentDigest={D1}
+          applyEnabled
+          workspace={{ ...base, source: "live", applyEnabled: true, tenantId: STORE }}
+          initialView="source"
+        />
+      </ConvertShell>,
+    );
+    const original = source().value;
+    await click("Load draft changes");
+    await settle();
+    expect(source().value).toContain(before);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        source(),
+        source().value.replace(before, after),
+      );
+      source().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("Discard");
+    expect(shown('[role="alert"]')).toContain(
+      "Source JSON changed amounts or currency on block progress after loading draft changes.",
+    );
+    expect(shown('[role="alert"]')).not.toContain("another key");
+    await click("Review changes");
+    await settle();
+    expect(button("Apply").disabled).toBe(true);
+    await click("Restore Source JSON to before load");
+    await settle();
+    expect(source().value).toBe(original);
+    expect(container.querySelector(".staged-banner")).toBeNull();
+  });
+
   it("keeps Apply off when a loaded block was renamed before Discard", async () => {
     fakeApi(base);
     const care = saved("callout_banner");

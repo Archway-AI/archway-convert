@@ -112,6 +112,18 @@ const targetingRules: readonly TextRule<LandingPageForm>[] = [
   { field: "customerTags", optional: true, read: items("each customer tag") },
 ];
 
+/** Whether a saved targeting list has a value that the comma separated text would split. */
+export const hasCommaValue = (
+  existing: Json | undefined,
+  field: "utmSources" | "utmCampaigns" | "customerTags",
+) => {
+  const targeting = existing?.["targeting"];
+  return (
+    isObject(targeting) &&
+    list(targeting[field]).some((value) => typeof value === "string" && value.includes(","))
+  );
+};
+
 const slotRules: readonly TextRule<OfferBindingRow>[] = [
   {
     field: "slotKey",
@@ -167,7 +179,11 @@ export function buildLandingPageEntry(
 
   const saved = existing?.["targeting"];
   const targeting: Json = isObject(saved) ? { ...saved } : {};
-  const targetingProblem = applyText(targeting, targetingRules, form, initial);
+  // Text cannot carry these lists, so they stay as saved whatever the form says.
+  const editable = targetingRules.filter(
+    ({ field }) => !commaLists.some(([name]) => name === field && hasCommaValue(existing, name)),
+  );
+  const targetingProblem = applyText(targeting, editable, form, initial);
   if (targetingProblem) return targetingProblem;
   if (Object.keys(targeting).length || !existing || saved !== undefined)
     entry["targeting"] = targeting;
@@ -230,6 +246,12 @@ export function duplicateLandingPage(
   };
 }
 
+const commaLists = [
+  ["utmSources", "UTM sources"],
+  ["utmCampaigns", "UTM campaigns"],
+  ["customerTags", "customer tags"],
+] as const;
+
 /** Settings of a saved page that the landing page form keeps but does not show. */
 export function landingPageAdvancedSettings(entry: Json): readonly string[] {
   const bindings = objects(entry["offerBindings"]);
@@ -241,6 +263,9 @@ export function landingPageAdvancedSettings(entry: Json): readonly string[] {
   return [
     ...(entry["attributeBinding"] === undefined ? [] : ["line attribute rules"]),
     ...(entry["flowBindings"] === undefined ? [] : ["configurator links"]),
+    ...commaLists.flatMap(([field, label]) =>
+      hasCommaValue(entry, field) ? [`${label} with commas`] : [],
+    ),
     ...(
       [
         ["sellingPlanId", "selling plan"],

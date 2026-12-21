@@ -194,6 +194,21 @@ describe("landing page entries", () => {
     expect(refused({ key: "Bad key" })).toContain("lowercase letters");
   });
 
+  it("never splits saved targeting values that contain commas", () => {
+    const targeting = { utmCampaigns: ["winter,2026"], utmSources: ["newsletter"] };
+    const page = { ...saved, targeting };
+    const { utmCampaigns } = landingPageFormFromEntry(page);
+    expect(built({ title: "New" }, page)["targeting"]).toEqual(targeting);
+    expect(
+      built({ utmSources: "newsletter, social", utmCampaigns: `${utmCampaigns}, spring` }, page)[
+        "targeting"
+      ],
+    ).toEqual({ ...targeting, utmSources: ["newsletter", "social"] });
+    expect(built({ utmCampaigns: "" }, page)["targeting"]).toEqual(targeting);
+    expect(landingPageAdvancedSettings(page)).toContain("UTM campaigns with commas");
+    expect(landingPageAdvancedSettings(page)).not.toContain("UTM sources with commas");
+  });
+
   it("clears settings that are left blank", () => {
     const entry = built({
       utmSources: "",
@@ -245,6 +260,91 @@ const draftOf = (...domains: DraftDomain[]) =>
     (draft, domain) => stageDomainEdit(draft, domain, base, createEdit(...edits[domain])),
     null,
   )!;
+
+const gifts = findLandingPage(base.profile, "gifts")!;
+const flash: Json = { ...gifts, key: "flash", slug: "promo", title: "Flash sale" };
+const withFlash = {
+  version: 8,
+  digest: D2,
+  profile: { ...base.profile, landingPages: [saved, gifts, flash] } as Json,
+};
+const staged = (...changes: [Json, Json | null][]) =>
+  changes.reduce<WorkspaceDraft | null>(
+    (draft, [entry, before]) =>
+      stageDomainEdit(draft, "landingPages", base, createEdit(entry, before)),
+    null,
+  )!;
+
+const slugId = (key: string) => `landingPages:${key}:slug`;
+
+describe("page paths taken by another landing page", () => {
+  const fresh = { ...gifts, key: "fresh", slug: "promo", title: "Fresh" };
+
+  it("asks about a new page, and only taking it back settles it", () => {
+    const draft = staged([fresh, null]);
+    const collision = {
+      status: "conflict",
+      conflicts: [
+        {
+          domain: "landingPages",
+          key: "fresh",
+          field: "slug",
+          draftValue: "promo",
+          collidingKey: "flash",
+        },
+      ],
+    };
+    expect(reconcileDraftWithBaseline(draft, withFlash)).toMatchObject(collision);
+    expect(
+      reconcileDraftWithBaseline(draft, withFlash, { [slugId("fresh")]: "draft" }),
+    ).toMatchObject(collision);
+    for (const id of [slugId("fresh"), "landingPages:fresh:*"])
+      expect(reconcileDraftWithBaseline(draft, withFlash, { [id]: "live" })).toMatchObject({
+        status: "reapplicable",
+        draft: { landingPages: {} },
+      });
+  });
+
+  it("puts an edited page back on its live path and keeps its other edits", () => {
+    const draft = staged([{ ...saved, slug: "promo", title: "Mine" }, saved]);
+    expect(reconcileDraftWithBaseline(draft, withFlash)).toMatchObject({
+      conflicts: [{ key: "studio", liveValue: "studio-collection", collidingKey: "flash" }],
+    });
+    const result = reconcileDraftWithBaseline(draft, withFlash, { [slugId("studio")]: "live" });
+    if (result.status !== "reapplicable") throw new Error("Unexpected conflict");
+    const candidate = applyStagedDraft(withFlash.profile, result.draft);
+    expect(findLandingPage(candidate, "studio")).toEqual({ ...saved, title: "Mine" });
+    expect(parseConvertProfile(candidate).ok).toBe(true);
+  });
+
+  it("asks once when live also changed the page's own path", () => {
+    const draft = staged([{ ...saved, slug: "promo" }, saved]);
+    const live = {
+      ...withFlash,
+      profile: {
+        ...base.profile,
+        landingPages: [{ ...saved, slug: "studio-live" }, flash],
+      } as Json,
+    };
+    const result = reconcileDraftWithBaseline(draft, live);
+    expect(result).toMatchObject({ conflicts: [{ collidingKey: "flash" }] });
+    expect(result.status === "conflict" && result.conflicts).toHaveLength(1);
+    expect(reconcileDraftWithBaseline(draft, live, { [slugId("studio")]: "live" })).toMatchObject({
+      status: "reapplicable",
+      draft: { landingPages: {} },
+    });
+  });
+
+  it("checks again when putting a path back takes one that another draft uses", () => {
+    const draft = staged(
+      [{ ...saved, slug: "promo" }, saved],
+      [{ ...fresh, slug: "studio-collection" }, null],
+    );
+    expect(
+      reconcileDraftWithBaseline(draft, withFlash, { [slugId("studio")]: "live" }),
+    ).toMatchObject({ conflicts: [{ key: "fresh", collidingKey: "studio" }] });
+  });
+});
 
 describe("landing page drafts", () => {
   it("merges unrelated live changes and asks about the rest", () => {
@@ -426,6 +526,53 @@ describe("landing pages workspace", () => {
     await enter("Page key", "spring");
     await click("Save draft");
     expect(router.replace).toHaveBeenCalledWith("/landing-pages?edit=spring");
+  });
+
+  it.each([
+    ["new", staged([{ ...gifts, key: "fresh", slug: "promo" }, null]), "fresh"],
+    ["edited", staged([{ ...saved, slug: "promo" }, saved]), "studio"],
+  ])("offers another path or none when a %s page's path was taken", async (_name, draft, key) => {
+    fakeApi(withFlash);
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
+    await mount(page({ initialEditKey: key }));
+    await click("Review and publish");
+    const conflict = `dialog [aria-label="Page path of ${key}"]`;
+    expect(shown(conflict)).toContain(
+      "Live store valueUsed by landing page flash (promo)Your draft valuepromo",
+    );
+    expect(shown("dialog")).not.toContain("Keep my edit");
+    const link = container.querySelector<HTMLAnchorElement>(`${conflict} a`)!;
+    expect(link.textContent).toBe(`Edit ${key}`);
+    expect(link.getAttribute("href")).toBe(`/landing-pages?edit=${key}`);
+    // The editor behind the closed review now names the page that took the path.
+    link.addEventListener("click", (event) => event.preventDefault());
+    await act(async () => link.click());
+    expect(container.querySelector("dialog")).toBeNull();
+    expect(shown('[role="alert"]')).toContain("Landing page flash already uses the path promo.");
+    await click("Review and publish");
+    await click("Drop this change");
+    expect(shown(".save-bar")).toContain("Nothing left to publish.");
+  });
+
+  it("shows targeting values with commas without letting them be edited", async () => {
+    const targeting = { utmSources: ["newsletter"], utmCampaigns: ["winter,2026"] };
+    const commas = parseConvertProfile({
+      ...profile,
+      landingPages: [{ ...full, targeting }],
+    });
+    if (!commas.ok) throw new Error(commas.errors.join("\n"));
+    await mount(page({ profile: commas.value, initialEditKey: "studio" }));
+    expect(field("UTM campaigns")).toBeUndefined();
+    expect(shown()).toContain(
+      'UTM campaigns: "winter,2026". Saved values contain commas. Edit this list in Source JSON to avoid splitting them.',
+    );
+    await enter("UTM sources", "newsletter, social");
+    await click("Save draft");
+    const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "landingPages");
+    expect(edit!.entry["targeting"]).toEqual({
+      ...targeting,
+      utmSources: ["newsletter", "social"],
+    });
   });
 
   it("only offers experiments made for landing pages", async () => {

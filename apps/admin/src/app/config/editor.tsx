@@ -64,10 +64,12 @@ function draftSource(draft: WorkspaceDraft | null) {
   };
 }
 
-const describeUnresolved = ({ domain, key, matches }: UnresolvedEdit) =>
-  matches
-    ? `Source JSON has ${matches} entries for ${domainNames[domain].entry} ${key}.`
-    : `Source JSON no longer has ${domainNames[domain].entry} ${key}.`;
+const describeUnresolved = ({ domain, key, matches, reason }: UnresolvedEdit) =>
+  reason === "currency_dependency"
+    ? `Source JSON changed amounts or currency on ${domainNames[domain].entry} ${key} after loading draft changes.`
+    : matches
+      ? `Source JSON has ${matches} entries for ${domainNames[domain].entry} ${key}.`
+      : `Source JSON no longer has ${domainNames[domain].entry} ${key}.`;
 
 function handoffWarning(
   handoff: Handoff,
@@ -83,8 +85,21 @@ function handoffWarning(
     case "conflict":
       return `Source JSON has different values for the same settings. Review the conflict from ${pages}, or revert those settings here first. Your text was not changed.`;
     case "stuck":
-      if (unresolved.length)
-        return `${unresolved.map(describeUnresolved).join(" ")} The discarded changes may still be there under another key. Apply stays off until this is settled. Make each key name exactly one entry, then select Discard again. You can also restore Source JSON to before load, which drops every edit made here since.`;
+      if (unresolved.length) {
+        const currency = unresolved.some(({ reason }) => reason === "currency_dependency");
+        const keys = unresolved.some(({ reason }) => reason === undefined);
+        return [
+          ...unresolved.map(describeUnresolved),
+          ...(keys ? ["The discarded changes may still be there under another key."] : []),
+          ...(currency ? ["Discarding now would put those amounts in the wrong currency."] : []),
+          "Apply stays off until this is settled.",
+          ...(keys ? ["Make each key name exactly one entry."] : []),
+          ...(currency
+            ? ["Set the currency back to what it was before load and check the amounts."]
+            : []),
+          "Then select Discard again. You can also restore Source JSON to before load, which drops every edit made here since.",
+        ].join(" ");
+      }
       return `The discarded ${kind}changes are still in Source JSON because it could not be read. Apply stays off until they are removed. Fix the syntax and make ${joinList(lists)} ${lists.length > 1 ? "lists" : "a list"}, then select Discard again.`;
     default:
       return null;

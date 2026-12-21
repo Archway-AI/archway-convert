@@ -17,7 +17,15 @@ import {
 } from "react";
 import { bundleCurrencyMissing, hasBlockList } from "./config/block-builder";
 import { hasLandingPageList } from "./config/landing-page-builder";
-import { entries, findEntry, hasPromoList, isObject, str, type Json } from "./config/promo-builder";
+import {
+  entries,
+  findEntry,
+  hasPromoList,
+  isObject,
+  objects,
+  str,
+  type Json,
+} from "./config/promo-builder";
 import {
   hasReservedOption,
   hasSurveyList,
@@ -132,6 +140,8 @@ export interface FieldConflict {
   readonly baseValue: unknown;
   readonly liveValue: unknown;
   readonly draftValue: unknown;
+  /** The other landing page that has the drafted path. The draft value cannot be kept then. */
+  readonly collidingKey?: string;
 }
 
 export type ConflictChoice = "draft" | "live";
@@ -141,6 +151,8 @@ export const conflictId = ({
   key,
   field,
 }: Pick<FieldConflict, "domain" | "key" | "field">) => `${domain}:${key}:${field}`;
+
+const conflictPage = ({ domain, key }: FieldConflict) => `${domain}:${key}`;
 
 export type Reconciliation =
   | { readonly status: "reapplicable"; readonly draft: WorkspaceDraft }
@@ -318,6 +330,49 @@ export const applyStagedPromos = (profile: Json, draft: WorkspaceDraft | null) =
 export const applyStagedDraft = (profile: Json, draft: WorkspaceDraft | null) =>
   DOMAINS.reduce((next, domain) => applyDomain(next, draft, domain), profile);
 
+/** Fields with amounts in minor units, which only mean something in the entry's `currencyCode`. */
+const AMOUNT_FIELDS = ["freeShippingThresholdCents", "tiers", "cartTransformBundles"] as const;
+type AmountField = (typeof AMOUNT_FIELDS)[number];
+const CURRENCY = "currencyCode";
+
+/** Only the amounts in a field, so a new label or percentage never reads as a new price. */
+export function monetaryValuesOf(field: AmountField, value: unknown): unknown {
+  switch (field) {
+    case "freeShippingThresholdCents":
+      return value;
+    case "tiers":
+      return objects(value).map(({ thresholdCents, discountCents }) => ({
+        thresholdCents,
+        discountCents,
+      }));
+    case "cartTransformBundles":
+      return objects(value).flatMap(({ parentVariantId, fixedBundlePriceCents, components }) => {
+        const parts = objects(components).flatMap(({ merchandiseId, fixedUnitPriceCents }) =>
+          fixedUnitPriceCents === undefined ? [] : [{ merchandiseId, fixedUnitPriceCents }],
+        );
+        return fixedBundlePriceCents === undefined && !parts.length
+          ? []
+          : [{ parentVariantId, fixedBundlePriceCents, parts }];
+      });
+  }
+}
+export const hasMonetaryChange = (field: AmountField, a: unknown, b: unknown) =>
+  !sameJson(monetaryValuesOf(field, a), monetaryValuesOf(field, b));
+
+const amountsDiffer = (field: AmountField, a: Json, b: Json) =>
+  hasMonetaryChange(field, own(a, field), own(b, field));
+const currencyDiffers = (a: Json, b: Json) => !sameJson(own(a, CURRENCY), own(b, CURRENCY));
+
+/** Whether `entry` has amounts in a currency that none of `sources` had those same amounts in. */
+const mixesCurrencies = (entry: Json, sources: readonly Json[]) =>
+  AMOUNT_FIELDS.some(
+    (field) =>
+      amountsDiffer(field, entry, {}) &&
+      sources.every(
+        (source) => currencyDiffers(entry, source) || amountsDiffer(field, entry, source),
+      ),
+  );
+
 /** One loaded edit taken back out. Settings the edit did not touch keep their current values. */
 function unpatch(domain: DraftDomain, edit: StagedEdit, current: Json) {
   const { typeOf } = domainRules[domain];
@@ -353,31 +408,58 @@ function revertDomain(
   return rest;
 }
 
-/** A staged edit whose key does not name exactly one entry, so nobody can tell where it went. */
+/**
+ * A staged edit that cannot be taken out: its key does not name exactly one entry, or doing so
+ * would put amounts typed by hand in another currency.
+ */
 export interface UnresolvedEdit {
   readonly domain: DraftDomain;
   readonly key: string;
   readonly matches: number;
+  readonly reason?: "currency_dependency";
 }
 
 export type Reverted =
   | { readonly ok: true; readonly profile: Json }
   | { readonly ok: false; readonly unresolved: readonly UnresolvedEdit[] };
 
+/** Whether undoing `edit` would misprice or drop amounts that were typed in after loading it. */
+function dependsOnCurrency(domain: DraftDomain, edit: StagedEdit, current: Json): boolean {
+  const { baseEntry: base, entry: loaded } = edit;
+  const reverted = unpatch(domain, edit, current);
+  if (!base || !reverted) return false;
+  if (mixesCurrencies(reverted, [current, base])) return true;
+  // Both parts revert together here, but the new amounts were meant in the drafted currency.
+  return (
+    currencyDiffers(base, loaded) &&
+    currencyDiffers(base, current) &&
+    AMOUNT_FIELDS.some(
+      (field) =>
+        amountsDiffer(field, current, {}) &&
+        amountsDiffer(field, current, loaded) &&
+        amountsDiffer(field, current, base),
+    )
+  );
+}
+
 /**
  * Undoes `applyStagedDraft(before, draft)` on a profile that was edited since. `draft` must be based
  * on `before`. Everything the draft did not touch is left as it is now. Fails without undoing
- * anything unless every staged key names exactly one entry: a renamed entry still holds its edit.
+ * anything unless every staged key names exactly one entry, because a renamed entry still holds its
+ * edit, and unless every amount stays in the currency it was entered in.
  */
 export function revertStagedDraft(profile: Json, draft: WorkspaceDraft, before: Json): Reverted {
   const unresolved = DOMAINS.flatMap((domain) =>
-    stagedDomainEdits(draft, domain)
-      .map(({ key }) => ({
-        domain,
-        key,
-        matches: entriesOf(profile, domain).filter((entry) => entry["key"] === key).length,
-      }))
-      .filter(({ matches }) => matches !== 1),
+    stagedDomainEdits(draft, domain).flatMap((edit): UnresolvedEdit[] => {
+      const { key } = edit;
+      const found = entriesOf(profile, domain).filter((entry) => entry["key"] === key);
+      const [current] = found;
+      const matches = found.length;
+      if (!current || matches !== 1) return [{ domain, key, matches }];
+      return dependsOnCurrency(domain, edit, current)
+        ? [{ domain, key, matches, reason: "currency_dependency" }]
+        : [];
+    }),
   );
   if (unresolved.length) return { ok: false, unresolved };
   return {
@@ -385,13 +467,6 @@ export function revertStagedDraft(profile: Json, draft: WorkspaceDraft, before: 
     profile: DOMAINS.reduce((next, domain) => revertDomain(next, draft, before, domain), profile),
   };
 }
-
-/** Fields whose meaning depends on another one: an amount in cents depends on its currency. */
-const dependsOn: Readonly<Record<string, string>> = {
-  freeShippingThresholdCents: "currencyCode",
-  tiers: "currencyCode",
-  cartTransformBundles: "currencyCode",
-};
 
 function rebaseEdit(
   domain: DraftDomain,
@@ -430,15 +505,31 @@ function rebaseEdit(
   const takesLiveChange = (field: string) =>
     (!touched.has(field) || choiceFor(field) === "live") &&
     !sameJson(own(base, field), own(fresh, field));
+  /** Whether a drafted field reads differently because of what live changed next to it. */
+  const repricedByLive = (field: string) =>
+    field === CURRENCY
+      ? AMOUNT_FIELDS.some(
+          (amount) => takesLiveChange(amount) && amountsDiffer(amount, base, fresh),
+        )
+      : AMOUNT_FIELDS.some(
+          (amount) =>
+            field === amount && takesLiveChange(CURRENCY) && amountsDiffer(amount, base, entry),
+        );
+  // Both sides changed the currency and the amounts, so choosing them one by one could mix them.
+  const contested = (field: string, differs: (a: Json, b: Json) => boolean) =>
+    touched.has(field) && differs(base, fresh) && differs(base, entry) && differs(fresh, entry);
+  if (
+    contested(CURRENCY, currencyDiffers) &&
+    AMOUNT_FIELDS.some((field) => contested(field, (a, b) => amountsDiffer(field, a, b)))
+  )
+    return wholeEntry();
+
   const conflicts: FieldConflict[] = [];
   const keepLive = new Set<string>();
   for (const field of touched) {
     const [baseValue, liveValue, draftValue] = [base, fresh, entry].map((from) => own(from, field));
     // Checked both ways: a drafted currency must not silently reprice amounts that live changed.
-    const linked = Object.entries(dependsOn).flatMap(([amount, currency]) =>
-      field === amount ? [currency] : field === currency ? [amount] : [],
-    );
-    const moved = !sameJson(baseValue, liveValue) || linked.some(takesLiveChange);
+    const moved = !sameJson(baseValue, liveValue) || repricedByLive(field);
     const agreed = sameJson(liveValue, draftValue) && !sameJson(baseValue, liveValue);
     if (!moved || agreed) continue;
     const choice = choiceFor(field);
@@ -455,9 +546,56 @@ function rebaseEdit(
   };
   const merged = patch(domain, kept, fresh);
   // Checked once every field is settled, because a choice can also be what makes the merge work.
-  if (!conflicts.length && !canMerge(merged, fresh, entry)) return wholeEntry();
+  // With a drafted currency, the amounts must come from the side whose currency the entry ends up in.
+  const mixed = touched.has(CURRENCY) && mixesCurrencies(merged, [fresh, entry]);
+  if (!conflicts.length && (mixed || !canMerge(merged, fresh, entry))) return wholeEntry();
   const rebased = createEdit(merged, fresh);
   return { conflicts, edit: isNoop(rebased) ? null : rebased };
+}
+
+/**
+ * Settles drafted landing page paths that another page has. Two pages can never share a path, so
+ * the drafted one can only be taken back or edited.
+ */
+function settleSlugs(
+  profile: Json,
+  draft: WorkspaceDraft,
+  choices: Readonly<Record<string, ConflictChoice>>,
+): { readonly conflicts: readonly FieldConflict[]; readonly draft: WorkspaceDraft } {
+  const domain = "landingPages";
+  const candidates = entriesOf(applyDomain(profile, draft, domain), domain);
+  const conflicts = stagedDomainEdits(draft, domain).flatMap((edit): FieldConflict[] => {
+    const { key, entry, baseEntry } = edit;
+    // A page that keeps its live path is never the one to change.
+    if (baseEntry && !Object.hasOwn(edit.changedFields, "slug")) return [];
+    const { slug } = entry;
+    const other = candidates.find((page) => page["slug"] === slug && page["key"] !== key);
+    return other
+      ? [
+          {
+            domain,
+            key,
+            field: "slug",
+            baseValue: baseEntry?.["slug"],
+            liveValue: baseEntry?.["slug"],
+            draftValue: slug,
+            collidingKey: str(other["key"]),
+          },
+        ]
+      : [];
+  });
+  const dropped = conflicts.find((conflict) =>
+    [conflict, { ...conflict, field: WHOLE_ENTRY }].some(
+      (choice) => choices[conflictId(choice)] === "live",
+    ),
+  );
+  if (!dropped) return { conflicts, draft };
+  const { entry, baseEntry } = stagedDomainEdit(draft, domain, dropped.key)!;
+  const others = stagedDomainEdits(draft, domain).filter(({ key }) => key !== dropped.key);
+  const reverted = baseEntry && createEdit({ ...entry, slug: baseEntry["slug"] }, baseEntry);
+  const kept = reverted && !isNoop(reverted) ? [...others, reverted] : others;
+  // Taking one path back can free or take another, so every page is checked again.
+  return settleSlugs(profile, { ...draft, [domain]: byKey(kept) }, choices);
 }
 
 /**
@@ -487,9 +625,17 @@ export function reconcileDraftWithBaseline(
     blocks: rebase("blocks"),
     landingPages: rebase("landingPages"),
   };
-  return conflicts.length
-    ? { status: "conflict", conflicts }
-    : { status: "reapplicable", draft: rebased };
+  const settled = settleSlugs(profile, rebased, choices);
+  // A page that is in question as a whole is settled first. A collision replaces a plain path choice.
+  const whole = conflicts.filter(({ field }) => field === WHOLE_ENTRY).map(conflictPage);
+  const collisions = settled.conflicts.filter(
+    (conflict) => !whole.includes(conflictPage(conflict)),
+  );
+  const replaced = new Set(collisions.map(conflictId));
+  const open = [...conflicts.filter((item) => !replaced.has(conflictId(item))), ...collisions];
+  return open.length
+    ? { status: "conflict", conflicts: open }
+    : { status: "reapplicable", draft: settled.draft };
 }
 
 /** The draft left after `profile` was published: edits it already contains are done. */

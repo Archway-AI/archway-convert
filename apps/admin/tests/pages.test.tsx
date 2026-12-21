@@ -139,6 +139,7 @@ it("formats slots for merchants", () => {
   expect(formatSlot("thank_you_after_details")).toBe("Thank-you page, after details");
   expect(formatSlot("order_status_after_details")).toBe("Order status page, after details");
   expect(formatSlot("after_items")).toBe("After items");
+  expect(formatSlot("purchase.checkout.post-purchase.render")).toBe("After checkout");
   expect(formatSlot("thank_you_")).toBe("Thank you ");
 });
 

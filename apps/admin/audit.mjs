@@ -311,6 +311,10 @@ async function expectEnvEmbedded(page, label) {
   assert.deepEqual(await suffixedLinks(page), [], "Link carries embedded= " + label);
 }
 
+/** The stored draft of the sample workspace, or null when there is none. */
+const storedDraft = (page) =>
+  page.evaluate(() => JSON.parse(sessionStorage.getItem("archway-convert:draft:v1:sample")));
+
 /** Both sample promos can be edited and duplicated in place, and there is no draft yet. */
 async function checkPromoControls(page, label) {
   const main = page.getByRole("main");
@@ -392,7 +396,7 @@ async function auditPromoEditor(page, width, prefix) {
   await page.waitForURL(start);
   await page.getByRole("heading", { level: 1, name: "Promos" }).waitFor();
   await bar.waitFor({ state: "detached" });
-  assert.equal(await page.evaluate(() => sessionStorage.length), 0, "Draft left in storage");
+  assert.equal(await storedDraft(page), null, "Draft left in storage");
 
   // A duplicate opens in the editor, and going back lists it without opening it again.
   await page.getByRole("button", { name: "Duplicate tableware-restock" }).click();
@@ -508,7 +512,7 @@ async function auditSurveyEditor(page, width, prefix) {
   await page.waitForURL(start);
   await page.getByRole("heading", { level: 1, name: "Surveys" }).waitFor();
   await bar.waitFor({ state: "detached" });
-  assert.equal(await page.evaluate(() => sessionStorage.length), 0, "Draft left in storage");
+  assert.equal(await storedDraft(page), null, "Draft left in storage");
 
   // A duplicate opens in the editor, and going back lists it without opening it again.
   await page.getByRole("button", { name: "Duplicate discovery" }).click();
@@ -622,7 +626,7 @@ async function auditEntryEditor(page, width, prefix, editor) {
   await page.waitForURL(start);
   await page.getByRole("heading", { level: 1, name: list }).waitFor();
   await bar.waitFor({ state: "detached" });
-  assert.equal(await page.evaluate(() => sessionStorage.length), 0, "Draft left in storage");
+  assert.equal(await storedDraft(page), null, "Draft left in storage");
 
   // A duplicate opens in the editor, and going back lists it without opening it again.
   const copy = key + "-copy";
@@ -719,8 +723,91 @@ async function auditNewBlock(page, width, prefix) {
       fullPage: true,
     });
   }
-  await page.getByRole("main").getByRole("link", { name: "Blocks", exact: true }).click();
-  await page.getByRole("heading", { level: 1, name: "Blocks" }).waitFor();
+  const back = page.getByRole("main").getByRole("link", { name: "Blocks", exact: true });
+  const list = page.getByRole("heading", { level: 1, name: "Blocks" });
+  await back.click();
+  await list.waitFor();
+  await auditSavedBlocks(page, width, prefix, { back, list });
+}
+
+const POST_PURCHASE_SLOT = "purchase.checkout.post-purchase.render";
+/** The settings of `from` that `like` names. */
+const pick = (from, like) => Object.fromEntries(Object.keys(like).map((k) => [k, from[k]]));
+
+/** New blocks save to the draft, reopen with the same settings, and leave nothing after Discard. */
+async function auditSavedBlocks(page, width, prefix, { back, list }) {
+  const main = page.getByRole("main");
+  const bar = page.locator(".save-bar");
+  const created = [
+    {
+      key: "audit-funnel",
+      type: "post_purchase_funnel",
+      fields: [
+        ["Variant ID", "teapot"],
+        ["Percent off (optional)", "15"],
+        ["Timer in seconds (optional)", "90"],
+      ],
+      saved: { slot: POST_PURCHASE_SLOT, surface: "post_purchase" },
+      row: ["steps", { variantId: "teapot", discountPercent: 15, timerSeconds: 90 }],
+    },
+    ...[
+      ["JPY", "5000", 5000],
+      ["KWD", "12.345", 12345],
+    ].map(([currencyCode, threshold, thresholdCents]) => ({
+      key: "audit-bar-" + currencyCode.toLowerCase(),
+      type: "smart_cart_progress_bar",
+      fields: [
+        ["Currency code", currencyCode],
+        ["Cart threshold", threshold],
+      ],
+      saved: { slot: "before_total", currencyCode },
+      row: ["tiers", { thresholdCents, rewardType: "free_shipping" }],
+    })),
+  ];
+  for (const [index, { key, type, fields, saved, row }] of created.entries()) {
+    await main.getByRole("link", { name: "+ New block" }).click();
+    await page.getByRole("heading", { level: 1, name: "New block" }).waitFor();
+    await page.getByLabel("Block type").selectOption(type);
+    await page.getByLabel("Block key", { exact: true }).fill(key);
+    for (const [label, value] of fields) await page.getByLabel(label, { exact: true }).fill(value);
+    await page.getByRole("button", { name: "Save draft" }).click();
+    await page.waitForURL((url) => url.searchParams.get("edit") === key);
+    const count = index + 1;
+    await bar
+      .getByText(`${count} draft ${count === 1 ? "change" : "changes"}`, { exact: true })
+      .waitFor();
+
+    const { entry } = (await storedDraft(page)).blocks[key];
+    const [rows, expected] = row;
+    assert.deepEqual(pick(entry, saved), saved, "Saved " + key);
+    assert.deepEqual(pick(entry[rows][0], expected), expected, `Saved ${rows} of ${key}`);
+
+    await back.click();
+    await list.waitFor();
+    await main.getByRole("link", { name: "Edit " + key, exact: true }).click();
+    await page.getByRole("heading", { level: 1, name: "Edit block" }).waitFor();
+    for (const [label, value] of [["Placement slot", saved.slot], ...fields])
+      assert.equal(
+        await page.getByLabel(label, { exact: true }).inputValue(),
+        value,
+        `${label} of reopened ${key}`,
+      );
+    assert.equal(await main.getByRole("alert").count(), 0, "Problem on reopened " + key);
+    const overflow = await page.evaluate(horizontalOverflow);
+    assert(overflow <= 0, `Saved ${key} overflows by ${overflow}px at ${width}`);
+    await page.screenshot({
+      path: join(folder, `${prefix}-${key}-${width}.png`),
+      fullPage: true,
+    });
+    await back.click();
+    await list.waitFor();
+  }
+  await bar.getByRole("button", { name: "Discard" }).click();
+  await bar.waitFor({ state: "detached" });
+  assert.equal(await storedDraft(page), null, "Draft left in storage");
+  for (const { key } of created)
+    assert.equal(await main.getByRole("link", { name: "Edit " + key }).count(), 0, "Left " + key);
+  await checkBlockControls(page, "after saving new blocks at " + width);
 }
 
 /** One group of peer tabs, with exactly one marked current. */

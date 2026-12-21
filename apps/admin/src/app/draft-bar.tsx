@@ -31,7 +31,8 @@ import {
   type FieldConflict,
   type WorkspaceDraft,
 } from "./draft-store";
-import { EmbeddedContext } from "./workspace";
+import { landingPageEditHref } from "./landing-pages/describe";
+import { EmbeddedContext, WorkspaceLink } from "./workspace";
 
 export const countChanges = (count: number) => `${count} ${count === 1 ? "change" : "changes"}`;
 
@@ -339,13 +340,16 @@ function Conflict({
   liveCurrency,
   mineCurrency,
   onChoose,
+  onEdit,
 }: {
   conflict: FieldConflict;
   liveCurrency: string | undefined;
   mineCurrency: string | undefined;
   onChoose: (choice: ConflictChoice) => void;
+  /** Leaves the review to edit the entry instead. */
+  onEdit: () => void;
 }) {
-  const { domain, key, field, liveValue, draftValue } = conflict;
+  const { domain, key, field, liveValue, draftValue, collidingKey } = conflict;
   const whole = field === WHOLE_ENTRY;
   const label = whole ? wholeLabels[domain] : (fieldLabels[field] ?? field);
   return (
@@ -358,18 +362,45 @@ function Conflict({
         <EntryDifferences {...conflict} />
       ) : (
         <ConflictValues
-          live={fieldValue(domain, field, liveValue, liveCurrency)}
+          live={
+            collidingKey === undefined
+              ? fieldValue(domain, field, liveValue, liveCurrency)
+              : `Used by landing page ${collidingKey} (${str(draftValue)})`
+          }
           draft={fieldValue(domain, field, draftValue, mineCurrency)}
         />
       )}
-      <div className="actions">
-        <Button variant="secondary" onClick={() => onChoose("draft")}>
-          Keep my edit
-        </Button>
-        <Button variant="secondary" onClick={() => onChoose("live")}>
-          Keep live value
-        </Button>
-      </div>
+      {collidingKey === undefined ? (
+        <div className="actions">
+          <Button variant="secondary" onClick={() => onChoose("draft")}>
+            Keep my edit
+          </Button>
+          <Button variant="secondary" onClick={() => onChoose("live")}>
+            Keep live value
+          </Button>
+        </div>
+      ) : (
+        <>
+          <p>
+            Two landing pages cannot share a path. Edit {key} to choose another one.{" "}
+            {typeof liveValue === "string"
+              ? `Dropping this change keeps the path ${liveValue}.`
+              : "Dropping this change removes the new page from your draft."}
+          </p>
+          <div className="actions">
+            <WorkspaceLink
+              className="btn-secondary"
+              href={landingPageEditHref(key)}
+              onClick={onEdit}
+            >
+              Edit {key}
+            </WorkspaceLink>
+            <Button variant="secondary" onClick={() => onChoose("live")}>
+              Drop this change
+            </Button>
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -568,6 +599,11 @@ function ReviewDialog({
             onChoose={(choice) =>
               reapply(phase.fresh, { ...phase.choices, [conflictId(conflict)]: choice })
             }
+            onEdit={() => {
+              // The editor then knows about the page that took the path.
+              advance(scope, phase.fresh);
+              onClose();
+            }}
           />
         ))}
       <div className="actions">

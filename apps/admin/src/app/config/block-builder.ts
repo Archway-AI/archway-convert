@@ -1,5 +1,11 @@
-import { currencyDigitsOrUndefined } from "@archwayai/convert-config/currency";
+import {
+  currencyDigits,
+  currencyDigitsOrUndefined,
+  formatMinorUnits,
+  parseDecimalMoneyToMinorUnits,
+} from "@archwayai/convert-config/currency";
 import { BlockSchema, cartTransformBundlesHaveAmounts } from "@archwayai/convert-config/schema";
+import { POST_PURCHASE_SLOT } from "../../slots";
 import { applyText, keyOf, RULESET_RULE, text, whole, type TextRule } from "./text-rules";
 import {
   fail,
@@ -91,7 +97,7 @@ const defaultSlots: Readonly<Record<BlockSurface, string>> = {
   thank_you: "thank_you_after_details",
   order_status: "after_details",
   cart: "before_total",
-  post_purchase: "after_payment",
+  post_purchase: POST_PURCHASE_SLOT,
 };
 export const defaultSlotForType = (
   blockType: BlockType,
@@ -169,6 +175,8 @@ export interface ProgressBarTierRow {
   readonly discountPercent: string;
   /** Major units, for a fixed discount. */
   readonly discountAmount: string;
+  /** Where the tier was in the saved list, so editing it keeps its other settings. */
+  readonly savedIndex?: number;
 }
 
 export interface FunnelStepRow {
@@ -279,8 +287,9 @@ export const typeDefaults = (blockType: BlockType): Partial<BlockForm> => ({
 /* Saving */
 
 const CURRENCY_HELP = "Enter a 3-letter currency code such as USD or EUR.";
-const DECIMAL_RE = /^\d{1,16}(?:\.\d+)?$/;
-const digitsOf = (currencyCode: string) => currencyDigitsOrUndefined(currencyCode) ?? 2;
+/** The currency whose precision applies: an unknown code reads with two decimals, like USD. */
+const precisionOf = (currencyCode: string) =>
+  currencyDigitsOrUndefined(currencyCode) === undefined ? "USD" : currencyCode;
 
 function currency(value: string): string | Failure {
   const code = value.trim().toUpperCase();
@@ -289,19 +298,20 @@ function currency(value: string): string | Failure {
 
 /** An amount above zero in minor units. Digits the currency does not have are refused, not rounded. */
 function amount(value: string, label: string, currencyCode: string): number | Failure {
-  const digits = digitsOf(currencyCode);
-  const typed = value.trim();
-  const minor = Math.round(Number(typed) * 10 ** digits);
-  if (
-    !DECIMAL_RE.test(typed) ||
-    (typed.split(".")[1]?.length ?? 0) > digits ||
-    !Number.isSafeInteger(minor) ||
-    minor < 1
-  )
-    return fail(
-      `Enter ${label} as an amount above 0${digits ? ` with up to ${digits} decimals` : " without decimals"}.`,
-    );
-  return minor;
+  const precision = precisionOf(currencyCode);
+  const minor = parseDecimalMoneyToMinorUnits(value.trim(), precision);
+  if (minor !== undefined && minor > 0) return minor;
+  const digits = currencyDigits(precision);
+  return fail(
+    `Enter ${label} as an amount above 0${digits ? ` with up to ${digits} decimals` : " without decimals"}.`,
+  );
+}
+
+/** Saved minor units as typed text, such as "75.5". */
+function major(value: unknown, currencyCode: string): string {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return "";
+  const exact = formatMinorUnits(value, precisionOf(currencyCode));
+  return exact.includes(".") ? exact.replace(/\.?0+$/, "") : exact;
 }
 
 function percent(value: string, label: string, min: number): number | Failure {
@@ -321,8 +331,23 @@ function variantIds(value: string): string[] | Failure {
   return ids;
 }
 
-const commonRules: readonly TextRule<BlockForm>[] = [
-  { field: "slot", read: text("a placement slot", 128) },
+/** A slot the storefront asks for. Any other one saves fine but never reaches a shopper. */
+function placementSlot(value: string, surface: BlockSurface): string | Failure {
+  const slot = value.trim();
+  if (surface === "post_purchase")
+    return slot === POST_PURCHASE_SLOT
+      ? slot
+      : fail(`Post-purchase funnels must use slot ${POST_PURCHASE_SLOT}.`);
+  if (surface === "cart") return plain(slot, "a placement slot", 128);
+  return KEY_RE.test(slot)
+    ? slot
+    : fail(
+        "Use a slot of lowercase letters, numbers, hyphens or underscores, such as after_items.",
+      );
+}
+
+const commonRules = (surface: BlockSurface): readonly TextRule<BlockForm>[] => [
+  { field: "slot", read: (value) => placementSlot(value, surface) },
   { field: "displayOrder", read: whole("the display order", 0, 1000) },
   RULESET_RULE,
 ];
@@ -382,31 +407,66 @@ const flagsByType: Partial<
   smart_cart_addon: ["defaultEnabled", "allowSubscriptionUpgrade"],
 };
 
-const sameRow = <T extends object>(a: T, b: T) =>
-  [...new Set([...Object.keys(a), ...Object.keys(b)])].every(
-    (field) => a[field as keyof T] === b[field as keyof T],
-  );
+const tierRules: readonly TextRule<ProgressBarTierRow>[] = [
+  { field: "label", read: text("a label for each tier", 80) },
+  { field: "completedLabel", optional: true, read: text("each completed label", 80) },
+];
+const giftRule: TextRule<ProgressBarTierRow> = {
+  field: "giftVariantId",
+  read: text("a gift variant ID", 512),
+};
+const percentRule: TextRule<ProgressBarTierRow> = {
+  field: "discountPercent",
+  read: (value) => percent(value, "each percent discount", 1),
+};
 
-function buildTier(row: ProgressBarTierRow, currencyCode: string): Json | Failure {
-  const thresholdCents = amount(row.threshold, "each threshold", currencyCode);
-  if (failed(thresholdCents)) return thresholdCents;
-  const label = plain(row.label, "a label for each tier", 80);
-  if (failed(label)) return label;
-  const tier: Json = { thresholdCents, rewardType: row.rewardType, label };
-  if (row.completedLabel.trim()) {
-    const completedLabel = plain(row.completedLabel, "each completed label", 80);
-    if (failed(completedLabel)) return completedLabel;
-    tier["completedLabel"] = completedLabel;
+/** One tier patched onto `before`, the saved tier it came from. `shown` is how that tier read. */
+function buildTier(
+  row: ProgressBarTierRow,
+  currencyCode: string,
+  repriced: boolean,
+  before: Json | undefined,
+  shown: ProgressBarTierRow | undefined,
+): Json | Failure {
+  const { rewardType } = row;
+  const tier: Json = { ...before, rewardType };
+  const sameReward = before?.["rewardType"] === rewardType;
+  // Another reward's settings mean nothing here. The same reward keeps every extra one.
+  if (!sameReward)
+    for (const field of ["giftVariantId", "discountPercent", "discountCents"]) delete tier[field];
+
+  if (!shown || repriced || row.threshold !== shown.threshold) {
+    const thresholdCents = amount(row.threshold, "each threshold", currencyCode);
+    if (failed(thresholdCents)) return thresholdCents;
+    tier["thresholdCents"] = thresholdCents;
   }
-  const reward =
-    row.rewardType === "free_gift"
-      ? { giftVariantId: plain(row.giftVariantId, "a gift variant ID", 512) }
-      : row.rewardType === "percent_discount"
-        ? { discountPercent: percent(row.discountPercent, "each percent discount", 1) }
-        : row.rewardType === "fixed_discount"
-          ? { discountCents: amount(row.discountAmount, "each fixed discount", currencyCode) }
-          : {};
-  return Object.values(reward).find(failed) ?? { ...tier, ...reward };
+  const rewardRules =
+    rewardType === "free_gift"
+      ? [giftRule]
+      : rewardType === "percent_discount"
+        ? [percentRule]
+        : [];
+  const problem =
+    applyText(tier, tierRules, row, shown) ??
+    applyText(tier, rewardRules, row, sameReward ? shown : undefined);
+  if (problem) return problem;
+
+  if (rewardType === "fixed_discount") {
+    if (!sameReward || repriced || row.discountAmount !== shown?.discountAmount) {
+      const discountCents = amount(row.discountAmount, "each fixed discount", currencyCode);
+      if (failed(discountCents)) return discountCents;
+      tier["discountCents"] = discountCents;
+    }
+  } else if (repriced && tier["discountCents"] !== undefined) {
+    // An amount the form does not show follows the currency like the ones it does.
+    const discountCents = amount(row.discountAmount, "the amount off", currencyCode);
+    if (failed(discountCents))
+      return fail(
+        `Tier ${row.label} has a saved amount off that ${currencyCode} cannot express. Change it in Source JSON first.`,
+      );
+    tier["discountCents"] = discountCents;
+  }
+  return tier;
 }
 
 function buildTiers(
@@ -418,14 +478,14 @@ function buildTiers(
   if (!form.tiers.length || form.tiers.length > MAX_ROWS)
     return fail(`Add 1 to ${MAX_ROWS} tiers.`);
   const saved = objects(existing?.["tiers"]);
+  // Amounts are typed in major units, so a new currency means writing every tier again.
+  const repriced = existing !== undefined && currencyCode !== existing["currencyCode"];
   const tiers: Json[] = [];
   for (const row of form.tiers) {
-    // Amounts are typed in major units, so a new currency means writing every tier again.
-    const same =
-      currencyCode === existing?.["currencyCode"]
-        ? (initial?.tiers.findIndex((before) => sameRow(before, row)) ?? -1)
-        : -1;
-    const tier = saved[same] ?? buildTier(row, currencyCode);
+    const { savedIndex } = row;
+    const [before, shown] =
+      savedIndex === undefined ? [] : [saved[savedIndex], initial?.tiers[savedIndex]];
+    const tier = buildTier(row, currencyCode, repriced, before, shown);
     if (failed(tier)) return tier;
     tiers.push(tier);
   }
@@ -434,6 +494,7 @@ function buildTiers(
     : fail("Give each tier a different threshold.");
 }
 
+/** Whole discounts and timer limits come from the post-purchase signer, which is stricter than the schema. */
 const stepRules: readonly TextRule<FunnelStepRow>[] = [
   { field: "heading", read: text("a heading for each step", 140) },
   { field: "subheading", optional: true, read: text("each subheading", 240) },
@@ -442,9 +503,9 @@ const stepRules: readonly TextRule<FunnelStepRow>[] = [
   {
     field: "discountPercent",
     optional: true,
-    read: (value) => percent(value, "each step discount", 0),
+    read: whole("each step discount", 0, 100),
   },
-  { field: "timerSeconds", optional: true, read: whole("each timer in seconds", 0, 3600) },
+  { field: "timerSeconds", optional: true, read: whole("each timer in seconds", 15, 600) },
 ];
 
 function buildSteps(
@@ -539,7 +600,7 @@ export function buildBlockEntry(existing: Json | undefined, form: BlockForm): Bu
   const initial = existing && blockFormFromEntry(existing);
   const entry: Json = { ...existing, key: form.key, blockType, surface, enabled: form.enabled };
   const problem =
-    applyText(entry, [...commonRules, ...textRules[blockType]], form, initial) ??
+    applyText(entry, [...commonRules(surface), ...textRules[blockType]], form, initial) ??
     applyStructured(entry, form, existing, initial);
   if (problem) return problem;
   if (bundleCurrencyMissing(entry))
@@ -555,8 +616,7 @@ export function buildBlockEntry(existing: Json | undefined, form: BlockForm): Bu
 /** The saved values of a block. Settings it does not have are blank, never the create defaults. */
 export function blockFormFromEntry(entry: Json): BlockForm {
   const field = (name: string) => str(entry[name]);
-  const digits = digitsOf(field("currencyCode"));
-  const major = (value: unknown) => (typeof value === "number" ? String(value / 10 ** digits) : "");
+  const money = (value: unknown) => major(value, field("currencyCode"));
   const blockType = known(blockTypes, entry["blockType"], "upsell_offer");
   return {
     key: field("key"),
@@ -582,14 +642,15 @@ export function blockFormFromEntry(entry: Json): BlockForm {
     body: field("body"),
     surveyKey: field("surveyKey"),
     label: field("label"),
-    tiers: objects(entry["tiers"]).map((tier) => ({
-      threshold: major(tier["thresholdCents"]),
+    tiers: objects(entry["tiers"]).map((tier, savedIndex) => ({
+      threshold: money(tier["thresholdCents"]),
       rewardType: known(rewardTypes, tier["rewardType"], "free_shipping"),
       label: str(tier["label"]),
       completedLabel: str(tier["completedLabel"]),
       giftVariantId: str(tier["giftVariantId"]),
       discountPercent: numeric(tier["discountPercent"]),
-      discountAmount: major(tier["discountCents"]),
+      discountAmount: money(tier["discountCents"]),
+      savedIndex,
     })),
     showSubscriptionToggle: entry["showSubscriptionToggle"] === true,
     description: field("description"),
@@ -608,7 +669,10 @@ export function blockFormFromEntry(entry: Json): BlockForm {
   };
 }
 
-/** A disabled copy under a free key. An upsell copy leaves its experiment, so it cannot join a test. */
+/**
+ * A disabled copy under a free key. An upsell copy leaves its experiment, so it cannot join a test.
+ * A saved slot that never reaches shoppers is replaced, as it would be on any other new block.
+ */
 export function duplicateBlock(entry: Json, taken: readonly string[]): Json {
   const copy: Json = {
     ...structuredClone(entry),
@@ -616,6 +680,8 @@ export function duplicateBlock(entry: Json, taken: readonly string[]): Json {
     enabled: false,
   };
   if (entry["blockType"] === "upsell_offer") delete copy["experimentKey"];
+  const { blockType, surface, slot } = blockFormFromEntry(entry);
+  if (failed(placementSlot(slot, surface))) copy["slot"] = defaultSlotForType(blockType, surface);
   return copy;
 }
 

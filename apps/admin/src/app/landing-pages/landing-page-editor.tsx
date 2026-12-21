@@ -2,6 +2,7 @@
 import { Choice, Text, Toggle } from "../config/form-fields";
 import {
   buildLandingPageEntry,
+  hasCommaValue,
   landingPageAdvancedSettings,
   landingPageDefaults,
   landingPageFormFromEntry,
@@ -9,7 +10,7 @@ import {
   type LandingPageForm,
   type OfferBindingRow,
 } from "../config/landing-page-builder";
-import { objects, str, uniqueKey, type Json } from "../config/promo-builder";
+import { isObject, list, objects, str, uniqueKey, type Json } from "../config/promo-builder";
 import { landingPagesOf } from "../draft-store";
 import {
   EntryEditor,
@@ -65,13 +66,38 @@ const newBinding: OfferBindingRow = { slotKey: "", variantId: "", badge: "" };
 const pageExperiments = (profile: Json) =>
   objects(profile["experiments"]).filter((experiment) => experiment["surface"] === "landing_page");
 
+/** One comma separated list, or the saved values when that text could not hold them. */
+function TargetingField({
+  label,
+  field,
+  form,
+  set,
+  current,
+}: Pick<FieldsProps<LandingPageForm>, "form" | "set" | "current"> & {
+  label: string;
+  field: Parameters<typeof hasCommaValue>[1];
+}) {
+  if (!hasCommaValue(current, field))
+    return <Text label={label} value={form[field]} onChange={set(field)} />;
+  const targeting = current?.["targeting"];
+  const values = isObject(targeting) ? list(targeting[field]) : [];
+  return (
+    <p className="muted">
+      {label}: {values.map((value) => `"${str(value)}"`).join(", ")}. Saved values contain commas.
+      Edit this list in Source JSON to avoid splitting them.
+    </p>
+  );
+}
+
 function LandingPageFields({
   form,
   set,
   creating,
+  current,
   profile,
   domain,
 }: FieldsProps<LandingPageForm> & { domain: string }) {
+  const targeting = { form, set, current };
   return (
     <>
       <div className="row">
@@ -129,15 +155,15 @@ function LandingPageFields({
       <h3>Targeting</h3>
       <p className="muted">Separate values with commas. Leave a field blank to include everyone.</p>
       <div className="row">
-        <Text label="UTM sources" value={form.utmSources} onChange={set("utmSources")} />
-        <Text label="UTM campaigns" value={form.utmCampaigns} onChange={set("utmCampaigns")} />
+        <TargetingField label="UTM sources" field="utmSources" {...targeting} />
+        <TargetingField label="UTM campaigns" field="utmCampaigns" {...targeting} />
         <Text
           label="Countries"
           placeholder="US, CA"
           value={form.countries}
           onChange={set("countries")}
         />
-        <Text label="Customer tags" value={form.customerTags} onChange={set("customerTags")} />
+        <TargetingField label="Customer tags" field="customerTags" {...targeting} />
       </div>
       <h3>Content references</h3>
       <div className="row">
