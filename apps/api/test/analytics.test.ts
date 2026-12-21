@@ -5,7 +5,11 @@ import {
 } from "@archwayai/convert-rules-engine";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { loadAnalyticsOverview, presentAnalyticsOverview } from "../src/growth-reads.ts";
+import {
+  getSurveysSummary,
+  loadAnalyticsOverview,
+  presentAnalyticsOverview,
+} from "../src/growth-reads.ts";
 import { ADMIN_TOKEN, createHarness, type Harness } from "./support/harness.ts";
 
 let h: Harness;
@@ -179,6 +183,35 @@ it("does not multiply responses across impressions or suppress zero-count option
       ],
     });
   }
+});
+
+it("names the connected store in the survey summary, with or without surveys", async () => {
+  const id = await h.provisionTenant("survey-store", false);
+  const summary = () =>
+    withTenantTransaction(h.db.pool, id, (client) =>
+      getSurveysSummary(client, { tenantId: id, days: 30 }),
+    );
+  expect(await summary()).toEqual({ tenantId: id, days: 30, surveys: [] });
+  await withTenantTransaction(h.db.pool, id, async (client) => {
+    await client.query(
+      `insert into convert.host_connections(tenant_id,host,deployment,shop_domain,api_version)
+ select tenant_id,host,deployment,'survey-store.myshopify.com','2026-10' from convert.tenants where tenant_id=$1
+ on conflict (tenant_id,host,deployment) do update set shop_domain=excluded.shop_domain`,
+      [id],
+    );
+  });
+  const shopDomain = "survey-store.myshopify.com";
+  expect(await summary()).toEqual({ tenantId: id, days: 30, shopDomain, surveys: [] });
+  await withTenantTransaction(h.db.pool, id, (client) =>
+    client.query(
+      `insert into convert.survey_questions(tenant_id,key,prompt,options_json,allow_other)
+ values ($1,'a','A?','[]',false),($1,'b','B?','[]',false)`,
+      [id],
+    ),
+  );
+  const filled = await summary();
+  expect(filled.shopDomain).toBe(shopDomain);
+  expect(filled.surveys.map((survey) => survey.surveyKey)).toEqual(["a", "b"]);
 });
 
 it("flags a weighted sample mismatch and handles a treatment without conversions", async () => {

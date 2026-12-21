@@ -55,6 +55,16 @@ const routes = Object.entries({
   "/config": "convert-profile.json",
 });
 
+const routeLabels = {
+  "/": "Overview",
+  "/rulesets": "Rulesets",
+  "/blocks": "Blocks",
+  "/promos": "Promos",
+  "/surveys": "Surveys",
+  "/landing-pages": "Landing pages",
+  "/config": "Configuration",
+};
+
 let axePath;
 try {
   axePath = createRequire(import.meta.url).resolve("axe-core");
@@ -68,6 +78,8 @@ async function checkAccessibility(page) {
   const nav = page.getByRole("navigation", { name: "Primary" });
   assert(await main.isVisible(), "Missing main landmark");
   assert(await main.getByRole("heading", { level: 1, name: /\S/ }).isVisible(), "Missing named h1");
+  const mobileMenu = await checkMobileMenu(page);
+  if (mobileMenu) await mobileMenu.open();
   assert(await nav.isVisible(), "Missing primary navigation");
   assert.equal(await nav.getByRole("link", { name: /\S/ }).count(), routes.length);
   for (const role of [
@@ -89,6 +101,51 @@ async function checkAccessibility(page) {
     );
     assert.deepEqual(violations, []);
   }
+  if (mobileMenu) await mobileMenu.close();
+}
+
+/**
+ * At <= 930px the standalone rail collapses to a compact bar with a Menu toggle. Checks the closed
+ * bar and returns the open/close steps, or null where the nav is always visible.
+ */
+async function checkMobileMenu(page) {
+  const { width } = page.viewportSize();
+  const aside = page.locator("aside");
+  const toggle = page.locator("button.mobile-nav-toggle");
+  if (width > 930 || (await aside.count()) === 0) {
+    assert.equal(await toggle.isVisible(), false, "Menu toggle outside mobile at " + width);
+    return null;
+  }
+  const nav = page.locator("#primary-nav");
+  const named = page.getByRole("button", { name: "Menu", exact: true });
+  assert(await named.isVisible(), "Missing mobile menu toggle");
+  assert.equal(await toggle.getAttribute("aria-controls"), "primary-nav");
+  const expectClosed = async (state) => {
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false", "Menu expanded " + state);
+    assert.equal(await nav.isVisible(), false, "Menu visible " + state);
+    const { height } = await aside.boundingBox();
+    assert(height <= 110, `Mobile rail is ${height}px tall ${state}`);
+  };
+  await expectClosed("at rest");
+  return {
+    async open() {
+      await toggle.click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+      assert.equal(await nav.getAttribute("aria-label"), "Primary");
+      const links = nav.getByRole("link");
+      assert.equal(await links.count(), routes.length);
+      for (const link of await links.all()) assert(await link.isVisible(), "Hidden menu link");
+      const overflow = await page.evaluate(horizontalOverflow);
+      assert(overflow <= 0, `Open menu overflows by ${overflow}px at ${width}`);
+    },
+    async close() {
+      await page.keyboard.press("Escape");
+      await expectClosed("after Escape");
+      await toggle.click();
+      await toggle.click();
+      await expectClosed("after toggling");
+    },
+  };
 }
 
 function horizontalOverflow() {
@@ -262,6 +319,12 @@ async function auditDefault() {
       const body = await page.locator("body").innerText();
       assert(body.includes(content), route);
       assert(body.includes("Sample workspace"), "Expected preview workspace");
+      assert(body.includes("Sample data"), "Preview badge on " + route);
+      assert.equal(
+        await page.locator("header .breadcrumb").textContent(),
+        "Convert / " + routeLabels[route],
+        "Breadcrumb",
+      );
       assert(!excluded.some((pattern) => pattern.test(body)), "Excluded brand on " + route);
       assert.equal(await page.evaluate(() => innerWidth), width);
       await checkAccessibility(page);
@@ -350,13 +413,49 @@ async function auditDefault() {
       }
       if (route === "/promos") {
         assert(body.includes("tableware-restock"), "Missing preview overlay");
-        const promos = page.getByRole("link", { name: "Promos", exact: true });
-        assert.equal(await promos.getAttribute("aria-current"), "page");
+        const current = page.locator('nav[aria-label="Primary"] a[aria-current="page"]');
+        assert.equal(await current.textContent(), "Promos");
         assert.equal(
           await page.locator("main form, main button").count(),
           0,
           "Promos is read-only",
         );
+      }
+      if (route === "/") {
+        const calculator = page.getByLabel("Baseline conversion rate (%)");
+        assert.equal(await calculator.isVisible(), false, "Calculator starts collapsed");
+        await page.locator("summary", { hasText: /^Plan experiment$/ }).click();
+        await calculator.waitFor({ state: "visible" });
+        await checkOverflow("opening Plan experiment");
+        const wrapped = await page
+          .locator('td[data-label="Lift"], td[data-label="p-value"], .range')
+          .evaluateAll((nodes) =>
+            nodes
+              .filter((n) => getComputedStyle(n).whiteSpace !== "nowrap")
+              .map((n) => n.textContent),
+          );
+        assert.deepEqual(wrapped, [], "Numbers may wrap");
+      }
+      if (route === "/blocks") {
+        const link = page.getByRole("link", { name: /Inspect ruleset/ }).first();
+        await link.click();
+        await page.waitForURL(origin + "/rulesets#ruleset-pairings");
+        const target = page.locator("#ruleset-pairings");
+        await target.waitFor();
+        await page.waitForFunction(
+          () =>
+            getComputedStyle(document.getElementById("ruleset-pairings")).outlineStyle === "solid",
+          null,
+          { timeout: 2000 },
+        );
+        assert.match(await target.innerText(), /Used in 2 placements/);
+        await checkOverflow("following a ruleset link");
+        if (width <= 930) {
+          await page.getByRole("button", { name: "Menu", exact: true }).click();
+          await page.locator("#primary-nav a", { hasText: "Blocks" }).click();
+          await page.waitForURL(origin + "/blocks");
+          assert.equal(await page.locator("#primary-nav").isVisible(), false, "Menu after link");
+        }
       }
       if (route === "/rulesets") {
         await page.getByLabel("Quantity").fill("1");

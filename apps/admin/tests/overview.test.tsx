@@ -6,7 +6,7 @@ it("offers the given recovery action when missing and preserves a measured zero"
   const missing = renderToStaticMarkup(
     <Metric value={null} emptyAction={{ href: "/surveys", label: "View surveys" }} />,
   );
-  expect(missing).toContain("—");
+  expect(missing).toContain(">-<");
   expect(missing).toContain('href="/surveys"');
   expect(missing).toContain("View surveys");
   expect(missing).not.toContain("0%");
@@ -62,7 +62,7 @@ it("formats p-values honestly", () => {
   expect(formatP(0.0000123)).toBe("< 0.001");
   expect(formatP(0.0421)).toBe("0.042");
   expect(formatP(1)).toBe("1.000");
-  expect(formatP(null)).toBe("—");
+  expect(formatP(null)).toBe("-");
 });
 
 it("keeps confidence bars inside the plot", () => {

@@ -2,6 +2,7 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
@@ -204,11 +205,36 @@ export function ThemeToggle() {
   );
 }
 
-export function WorkspaceStatus({ live }: { live: boolean }) {
+export type WorkspaceState = "live" | "sample" | "unavailable";
+
+const workspaceStateLabels: Record<WorkspaceState, string> = {
+  live: "Live workspace",
+  sample: "Sample workspace",
+  unavailable: "Workspace unavailable",
+};
+
+export const WorkspaceStateContext = createContext<(state: WorkspaceState | null) => void>(
+  () => {},
+);
+
+/**
+ * Tells the shell what the page actually loaded. The server renders the shell before the page's
+ * data is known, so the header corrects itself after mount and hydration markup stays identical.
+ */
+export function WorkspaceStateSync({ state }: { state: WorkspaceState }) {
+  const report = useContext(WorkspaceStateContext);
+  useEffect(() => {
+    report(state);
+    return () => report(null);
+  }, [report, state]);
+  return null;
+}
+
+export function WorkspaceStatus({ state }: { state: WorkspaceState }) {
   return (
-    <span className="row">
+    <span className="row workspace-status" data-state={state}>
       <Store size={17} aria-hidden="true" />
-      {live ? "Live workspace" : "Sample workspace"}
+      {workspaceStateLabels[state]}
     </span>
   );
 }
@@ -274,12 +300,12 @@ export function WorkspaceLayout({
 }
 
 /** Header content for the embedded workspace: compact nav plus status and theme controls. */
-export function EmbeddedHeader({ pathname, live }: { pathname: string; live: boolean }) {
+export function EmbeddedHeader({ pathname, state }: { pathname: string; state: WorkspaceState }) {
   return (
     <>
       <EmbeddedNav pathname={pathname} />
       <div className="shell-utilities">
-        <WorkspaceStatus live={live} />
+        <WorkspaceStatus state={state} />
         <ThemeToggle />
       </div>
     </>
@@ -300,7 +326,10 @@ export function AppWorkspace({
   children: ReactNode;
 }) {
   return (
-    <WorkspaceLayout embedded header={<EmbeddedHeader pathname={pathname} live={live} />}>
+    <WorkspaceLayout
+      embedded
+      header={<EmbeddedHeader pathname={pathname} state={live ? "live" : "sample"} />}
+    >
       {children}
     </WorkspaceLayout>
   );

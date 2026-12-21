@@ -134,7 +134,7 @@ it("renders observed lift, currency, rates and traffic warnings", async () => {
     "variant",
   ])
     expect(html).toContain(value);
-  expect(html).not.toMatch(/Preview data|Studio collection|gateway-user/);
+  expect(html).not.toMatch(/Sample data|Studio collection|gateway-user/);
 });
 it("distinguishes zero lift from unavailable AOV or missing survey denominator", async () => {
   fetchMock.mockResolvedValue(
@@ -147,7 +147,7 @@ it("distinguishes zero lift from unavailable AOV or missing survey denominator",
   );
   const html = render(await Dashboard());
   expect(html).toContain("0.0 pp");
-  expect(html.match(/>—</g)).toHaveLength(2);
+  expect(html.match(/data-kpi="">-</g)).toHaveLength(2);
 });
 it("renders live survey totals, shares, window days, and per-option clarification counts", async () => {
   fetchMock.mockResolvedValue(Response.json(surveys));
@@ -165,7 +165,13 @@ it("renders live survey totals, shares, window days, and per-option clarificatio
     '<meter aria-label="Radio"',
   ])
     expect(html).toContain(value);
-  expect(html).not.toMatch(/Preview data|Metafield target/);
+  expect(html).toContain('Top <code class="muted">top</code>');
+  expect(html).not.toMatch(/Sample data|Metafield target/);
+  const quiet = structuredClone(surveys.surveys[0]!);
+  quiet.options[0]!.clarificationsCount = 0;
+  expect(render(<SurveyPanels summary={quiet} />)).not.toMatch(/0 clarifications/);
+  quiet.options[0]!.clarificationsCount = 1;
+  expect(render(<SurveyPanels summary={quiet} />)).toMatch(/1 clarification</);
   expect(render(<SurveyPanels summary={surveys.surveys[0]!} days={14} />)).toContain(
     "Last 14 days",
   );
@@ -180,7 +186,7 @@ it.each([Dashboard, Surveys])(
     for (let i = 0; i < 3; i++) {
       const html = render(await Page());
       expect(html).toContain('role="alert"');
-      expect(html).not.toMatch(/Preview data|Studio collection|Metafield target|gateway-user/);
+      expect(html).not.toMatch(/Sample data|Studio collection|Metafield target|gateway-user/);
     }
     headerMock.mockResolvedValueOnce(new Headers());
     const unauthHtml = render(await Page());
@@ -189,7 +195,7 @@ it.each([Dashboard, Surveys])(
 );
 it("uses preview only without the API URL", async () => {
   vi.stubEnv("CONVERT_API_URL", undefined);
-  for (const Page of [Dashboard, Surveys]) expect(render(await Page())).toContain("Preview data");
+  for (const Page of [Dashboard, Surveys]) expect(render(await Page())).toContain("Sample data");
   const result = await overview(request());
   expect(result.status).toBe(503);
   expect(await result.json()).toEqual({ error: "api_unconfigured" });
@@ -314,6 +320,175 @@ it("pins the tenant and disallows browser overrides, oversized and cross-origin 
       body: JSON.stringify({ tenantId, ...draft }),
     }),
   );
+});
+
+it("passes the verified shop domain through surveys/summary and rejects a malformed one", async () => {
+  const withStore = { ...surveys, shopDomain: "live-merchant.myshopify.com" };
+  fetchMock.mockResolvedValueOnce(Response.json(withStore));
+  expect(await (await summary(request())).json()).toEqual(withStore);
+  for (const shopDomain of ["", " ", 7, null]) {
+    fetchMock.mockResolvedValueOnce(Response.json({ ...surveys, shopDomain }));
+    expect((await summary(request())).status, JSON.stringify(shopDomain)).toBe(502);
+  }
+});
+
+it("names the verified store in reporting headers without a store picker", async () => {
+  const shopDomain = "live-merchant.myshopify.com";
+  fetchMock.mockResolvedValueOnce(Response.json({ ...report, shopDomain }));
+  const overviewHtml = render(await Dashboard());
+  fetchMock.mockResolvedValueOnce(Response.json({ ...surveys, shopDomain }));
+  for (const html of [overviewHtml, render(await Surveys())]) {
+    expect(html).toContain('<span class="sr-only">Store: </span>' + shopDomain);
+    expect(html).not.toMatch(/Sample data|aria-haspopup/);
+  }
+  fetchMock.mockResolvedValueOnce(Response.json(report));
+  expect(render(await Dashboard())).not.toContain("Store: ");
+});
+
+it("scopes the checkout KPIs to their experiment", async () => {
+  fetchMock.mockResolvedValueOnce(Response.json(report));
+  const html = render(await Dashboard());
+  expect(html).toContain('+2.5 pp</strong><span class="kpi-scope">Checkout test</span>');
+  expect(html).toContain('+€3.25</strong><span class="kpi-scope">Checkout test</span>');
+  expect(html.match(/kpi-scope/g)).toHaveLength(2);
+});
+
+it("shows placeholders instead of statistics before both variants have traffic", async () => {
+  const empty = {
+    ...experiment,
+    controlExposures: 0,
+    treatmentExposures: 0,
+    controlRatePct: 0,
+    treatmentRatePct: 0,
+    liftPp: 0,
+    pValue: 1,
+    srmWarning: false,
+    statusLabel: "Insufficient data",
+    bayesianWinProbability: 0.5,
+    guardrailReasons: ["missing_exposures"],
+    aovLiftCents: null,
+  };
+  fetchMock.mockResolvedValueOnce(Response.json({ ...report, experiments: [empty] }));
+  const html = render(await Dashboard());
+  expect(html).toMatch(/data-tone="neutral"[^>]*>Awaiting traffic</);
+  const row = html.slice(html.indexOf("<tbody>"), html.indexOf("</tbody>"));
+  expect(row.match(/<span class="rate">-</g)).toHaveLength(2);
+  for (const label of ["Lift", "95% CI", "p-value"])
+    expect(row).toContain(`<td data-label="${label}">-</td>`);
+  expect(row).not.toMatch(/0\.0%|1\.000|P\(B|Insufficient data|class="plot"/);
+
+  // One arm without traffic is still a traffic split problem worth showing.
+  fetchMock.mockResolvedValueOnce(
+    Response.json({ ...report, experiments: [{ ...experiment, treatmentExposures: 0 }] }),
+  );
+  const oneSided = render(await Dashboard());
+  expect(oneSided).toContain("Awaiting traffic");
+  expect(oneSided).toMatch(/data-tone="warn"[^>]*>Sample ratio mismatch</);
+});
+
+it("folds guardrail reasons and exposure counts behind one badge", async () => {
+  const guardrailReasons = ["srm_detected", "below_min_win_probability", "future_reason"];
+  fetchMock.mockResolvedValueOnce(
+    Response.json({
+      ...report,
+      experiments: [{ ...experiment, controlExposures: 12345, guardrailReasons }],
+    }),
+  );
+  const html = render(await Dashboard());
+  expect(html).toContain("Guardrails pending (3)");
+  expect(html).toMatch(/<details class="guardrails"><summary>View guardrails<\/summary>/);
+  for (const text of [
+    "Traffic split does not match the configured weights",
+    "Win probability is below the minimum",
+    "Future reason",
+    "Control exposures: 12,345",
+    "Treatment exposures: 200",
+  ])
+    expect(html).toContain(text);
+});
+
+it("describes what shoppers see for thresholds, targeting and lead capture", async () => {
+  const profile = {
+    ...sample,
+    promoPlacements: [
+      {
+        kind: "promo_bar" as const,
+        key: "yen-shipping",
+        enabled: true,
+        messages: ["Free shipping in Japan", "Second", "Third"],
+        freeShippingThresholdCents: 5000,
+        currencyCode: "JPY",
+        completedMessage: "Shipping is on us",
+        targeting: {
+          pathPrefixes: ["/a", "/b", "/c", "/d"],
+          suppressOnPaths: ["/cart"],
+          countries: ["JP"],
+        },
+      },
+      {
+        kind: "promo_bar" as const,
+        key: "default-currency",
+        enabled: true,
+        messages: ["Spend more"],
+        freeShippingThresholdCents: 7500,
+        targeting: {},
+      },
+      {
+        kind: "promo_overlay" as const,
+        key: "join-list",
+        enabled: true,
+        heading: "Join the list",
+        triggers: [{ type: "exit_intent" as const }],
+        targeting: { includePathPrefixes: ["/tea"], utm: { utm_source: "news" } },
+        leadCapture: {
+          channels: ["email" as const, "sms" as const],
+          consentRequired: true as const,
+          consentText: "Consent",
+        },
+      },
+    ],
+  };
+  fetchMock.mockResolvedValueOnce(
+    Response.json({ tenantId, version: 3, digest: computeProfileDigest(profile), profile }),
+  );
+  const html = render(await Promos());
+  expect(html).toContain("<h2>Free shipping in Japan</h2>");
+  expect(html).toContain("<h2>Join the list</h2>");
+  const text = html.replace(/<[^>]+>/g, "");
+  for (const value of [
+    "+2 more messages",
+    "Free shipping threshold · ¥5,000",
+    "When unlocked · Shipping is on us",
+    "Targeting · Paths: /a, /b, /c and 1 more; Hidden on: /cart; Countries: JP",
+    "Free shipping threshold · $75.00",
+    "Targeting · Paths: /tea; UTM: utm_source=news",
+    "Lead capture · Email, SMS",
+  ])
+    expect(text).toContain(value);
+  expect(text.match(/Targeting · /g)).toHaveLength(2);
+  expect(html.match(/href="\/config"/g)).toHaveLength(3);
+  expect(html).not.toMatch(/<button|<form/);
+});
+
+it("explains empty block surfaces and landing pages without a fake creator", async () => {
+  const profile = {
+    ...sample,
+    blocks: [],
+    experiments: [],
+    promoPlacements: [],
+    landingPages: [],
+  };
+  const live = { tenantId, version: 3, digest: computeProfileDigest(profile), profile };
+  fetchMock.mockImplementation(async () => Response.json(live));
+  const blocks = render(await Blocks());
+  for (const surface of ["Checkout", "Thank you", "Order status", "Smart Cart", "Post-purchase"])
+    expect(blocks).toContain(`No blocks on ${surface} yet.`);
+  expect(blocks.match(/href="\/config"/g)).toHaveLength(5);
+  const landing = render(await Landing());
+  expect(landing).toContain("No landing pages yet");
+  expect(landing).toContain('href="/config?view=source">Configure in Source JSON</a>');
+  expect(landing).not.toContain("<button");
+  expect(render(await Rulesets())).toContain("Not used in any placement");
 });
 
 it("binds a promotion to the reviewed tenant and config version", async () => {
@@ -453,24 +628,30 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
   expect(blocksHtml).toContain("Live Thank-You Upsell");
   expect(blocksHtml).toContain("1 tier");
   expect(blocksHtml).toContain("Version 4");
-  expect(blocksHtml).not.toMatch(/Preview data|Stoneware mug|after_items/);
+  expect(blocksHtml).toContain("Store: </span>live-merchant.myshopify.com");
+  expect(blocksHtml).toContain('href="/rulesets#ruleset-rs_live_upsell"');
+  expect(blocksHtml).not.toMatch(/Sample data|Stoneware mug|after_items/);
 
   const rulesetsHtml = render(await Rulesets());
   expect(rulesetsHtml).toContain("Live Upsell Rule");
   expect(rulesetsHtml).toContain("live-variant-99");
   expect(rulesetsHtml).toContain("Version 4");
-  expect(rulesetsHtml).not.toMatch(/Preview data|Tableware pairings|linen-towel/);
+  expect(rulesetsHtml).toContain("Store: </span>live-merchant.myshopify.com");
+  expect(rulesetsHtml).toContain('id="ruleset-rs_live_upsell"');
+  expect(rulesetsHtml).toContain("Used in 1 placement</a>: Live Thank-You Upsell");
+  expect(rulesetsHtml).toContain("Variant live-variant-99<span");
+  expect(rulesetsHtml).not.toMatch(/Sample data|Tableware pairings|linen-towel/);
 
   const landingHtml = render(await Landing());
   expect(landingHtml).toContain("Live Holiday Landing");
   expect(landingHtml).toContain("live-merchant.myshopify.com/live-campaign");
   expect(landingHtml).toContain("Version 4");
-  expect(landingHtml).not.toMatch(/Preview data|studio\/tableware|The studio collection/);
+  expect(landingHtml).not.toMatch(/Sample data|studio\/tableware|The studio collection/);
 
   const promosHtml = render(await Promos());
   expect(promosHtml).toContain("Version 4");
   expect(promosHtml).toContain("No promos configured");
-  expect(promosHtml).not.toMatch(/Preview data|studio-weekend-shipping/);
+  expect(promosHtml).not.toMatch(/Sample data|studio-weekend-shipping/);
 
   // Read-only live export loads live profile with applyEnabled=false when CONVERT_CONFIG_APPLY_URL is unset.
   const baseline = await loadConfigBaseline("Bearer " + token);
@@ -482,7 +663,7 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
   fetchMock.mockResolvedValueOnce(Response.json({ error: "unavailable" }, { status: 503 }));
   const errHtml = render(await Rulesets());
   expect(errHtml).toContain('role="alert"');
-  expect(errHtml).not.toMatch(/Stoneware mug|Tableware pairings|Preview data/);
+  expect(errHtml).not.toMatch(/Stoneware mug|Tableware pairings|Sample data/);
 
   // Also ensure tenant mismatch in export payload fails closed.
   fetchMock.mockResolvedValueOnce(Response.json({ ...liveExport, tenantId: "different-tenant" }));
@@ -541,7 +722,7 @@ it("keeps sample fallback when no live API or config export URL is configured", 
   vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
   expect(sample.blocks.length).toBeGreaterThan(0);
   for (const Page of [Blocks, Rulesets, Landing, Promos]) {
-    expect(render(await Page())).toContain("Preview data");
+    expect(render(await Page())).toContain("Sample data");
   }
 });
 
@@ -580,13 +761,16 @@ it("keeps placement, countdown and experiment states separate on a live export",
   );
   const html = render(await Promos());
   expect(html).toContain("Version 8");
-  expect(html).not.toMatch(/Preview data|slot:synthetic|Send collection updates|gateway-user/);
+  expect(html).not.toMatch(/Sample data|slot:synthetic|Send collection updates|gateway-user/);
   const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
   expect(text).toContain("Overlay Enabled collection-reminder");
   expect(text).toContain("Triggers · Exit intent Experiment · studio-edit · paused");
+  expect(text).toContain("Lead capture · Email Triggers");
   expect(text.match(/Experiment · /g)).toHaveLength(1);
   for (const [i, state] of ["Scheduled", "Active", "Ended", "start time unavailable"].entries()) {
-    expect(text).toContain(`shipping-${i} Messages · 1 Countdown · Evergreen, 1 s (${state})`);
+    expect(text).toContain(
+      `Shipping offer Smart Bar Enabled shipping-${i} Countdown · Evergreen, 1 s (${state})`,
+    );
   }
 });
 
@@ -596,7 +780,7 @@ it("never substitutes preview promos for an unavailable live workspace", async (
   for (const page of [await Promos(), await Promos()]) {
     const html = render(page);
     expect(html).toContain('role="alert"');
-    expect(html).not.toMatch(/Preview data|studio-weekend-shipping|No promos configured/);
+    expect(html).not.toMatch(/Sample data|studio-weekend-shipping|No promos configured/);
   }
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
@@ -668,7 +852,7 @@ describe("multi-store Console OIDC", () => {
       const html = render(await Page());
       expect(html, name).toContain('role="alert"');
       expect(html, name).toContain("Select a store in Archway Console to load this workspace.");
-      expect(html, name).not.toMatch(/reporting API|Preview data/);
+      expect(html, name).not.toMatch(/reporting API|Sample data/);
     }
   }
 
@@ -698,6 +882,15 @@ describe("multi-store Console OIDC", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
+  it("links all six pages back to the validated Console URL", async () => {
+    await signIn();
+    vi.stubEnv("CONVERT_CONSOLE_URL", "https://console.example.org/");
+    for (const [name, Page] of Object.entries(pages))
+      expect(render(await Page()), name).toContain('href="https://console.example.org"');
+    vi.stubEnv("CONVERT_CONSOLE_URL", "javascript:alert(1)");
+    expect(render(await Dashboard())).not.toContain("Open Archway Console");
+  });
+
   it("asks for a store on all six pages when the API requires a selection", async () => {
     await signIn({ store_id: STORE_A, store_role: "owner" });
     upstream.mockImplementation(() =>
@@ -714,14 +907,12 @@ describe("multi-store Console OIDC", () => {
   });
 
   it.each(["viewer", "member"])(
-    "keeps the default alert for the refused store_role %s",
+    "explains the missing permission for the refused store_role %s",
     async (store_role) => {
       await signIn({ store_id: STORE_A, store_role });
       for (const [name, Page] of Object.entries(pages)) {
         const html = render(await Page());
-        expect(html, name).toContain(
-          "Couldn’t connect to the reporting API. Check the connection and refresh this page.",
-        );
+        expect(html, name).toContain("Your account does not have permission to view this store.");
         expect(html, name).not.toContain("Select a store");
       }
       expect(upstream).not.toHaveBeenCalled();

@@ -1,8 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { Badge } from "@archwayai/ui/ui";
 import type { Ruleset } from "@archwayai/convert-rules-engine/types";
+import type { Placement } from "../blocks/describe";
+import { WorkspaceLink, subscribeLocation } from "../workspace";
 import { describeCondition } from "./describe";
 import { mugItem, mugPriceCents, previewCart, type CatalogPreviewItem } from "./preview";
 import { Sep } from "../../sep";
@@ -44,7 +46,8 @@ function offerMessage(
 ) {
   if (!enabled) return "Enable the ruleset in the profile to show offers.";
   if (!valid) return "Check the cart item and quantity.";
-  if (!offer) return "No match. Try the United States.";
+  if (!offer)
+    return "No match for this simulated cart. Try a different item, quantity, price, or country.";
   return (
     <>
       <code>{offer.variantId}</code> via <code>{offer.sourceRuleId}</code>
@@ -52,19 +55,44 @@ function offerMessage(
   );
 }
 
+function Usage({ placements }: { placements: readonly Placement[] }) {
+  if (!placements.length) return <p className="muted">Not used in any placement</p>;
+  return (
+    <p className="muted">
+      <WorkspaceLink href="/blocks">
+        Used in {placements.length} {placements.length === 1 ? "placement" : "placements"}
+      </WorkspaceLink>
+      : {placements.map(({ label }) => label).join(", ")}
+    </p>
+  );
+}
+
 export default function Sandbox({
   rulesets,
   catalogItems: candidates = [],
+  usedBy = {},
+  isPreview = true,
 }: {
   rulesets: readonly Ruleset[];
   catalogItems?: readonly CatalogPreviewItem[];
+  /** Ruleset id -> the blocks that use it. */
+  usedBy?: Readonly<Record<string, readonly Placement[]>>;
+  isPreview?: boolean;
 }) {
+  // Client-side navigation uses pushState, which never updates the CSS :target element.
+  const hash = useSyncExternalStore(
+    subscribeLocation,
+    () => window.location.hash,
+    () => "",
+  );
   const catalogItems = candidates.filter(
     ({ variantId }) => variantId !== mugItem.variantId && variantId !== CUSTOM,
   );
   const [input, setInput] = useState("2");
   const [country, setCountry] = useState("US");
-  const [choice, setChoice] = useState(mugItem.variantId);
+  const [choice, setChoice] = useState(
+    (!isPreview && catalogItems[0]?.variantId) || mugItem.variantId,
+  );
   const [customId, setCustomId] = useState("");
   const [productOverride, setProductOverride] = useState("");
   const [price, setPrice] = useState((mugPriceCents / 100).toFixed(2));
@@ -86,11 +114,14 @@ export default function Sandbox({
   return (
     <>
       <section className="panel">
-        <h2>Cart sandbox</h2>
+        <h2>Simulated cart</h2>
+        <p className="muted">
+          Values are simulated against your rulesets. They are not live storefront catalog prices.
+        </p>
         <p>
           {item?.label ?? "Custom variant"}
           <Sep />
-          {priceValid ? usd.format(unitPriceCents / 100) : "—"} each
+          {priceValid ? usd.format(unitPriceCents / 100) : "-"} each
         </p>
         <div className="row">
           <label>
@@ -175,13 +206,21 @@ export default function Sandbox({
               ? previewCart(ruleset, quantity, country, item, unitPriceCents).candidates[0]
               : undefined;
           return (
-            <section key={ruleset.id} className="panel">
+            <section
+              key={ruleset.id}
+              id={"ruleset-" + ruleset.id}
+              className="panel"
+              data-target={
+                hash === "#ruleset-" + encodeURIComponent(ruleset.id) ? "true" : undefined
+              }
+            >
               <div className="row">
                 <h2>{ruleset.name}</h2>
                 <Badge tone={ruleset.enabled ? "ok" : "neutral"}>
                   {ruleset.enabled ? "Enabled" : "Disabled"}
                 </Badge>
               </div>
+              <Usage placements={Object.hasOwn(usedBy, ruleset.id) ? usedBy[ruleset.id]! : []} />
               {ruleset.rules
                 .toSorted((a, b) => (a.priority ?? 0) - (b.priority ?? 0))
                 .map((rule) => (
