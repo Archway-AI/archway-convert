@@ -1,4 +1,8 @@
 import {
+  OTHER_OPTION_KEY,
+  resolveCommerceSurveyChoiceOptions,
+} from "@archwayai/convert-config/survey-delivery";
+import {
   entries,
   fail,
   failed,
@@ -69,32 +73,20 @@ export const isChoice = (type: unknown) => type === "single_choice" || type === 
 /** The schema treats a survey without a type as a single choice. */
 export const questionTypeOf = (entry: Json) => entry["questionType"] ?? "single_choice";
 
-/** The answer key the write-in choice records. Commerce never lists a saved option under it. */
-export const OTHER_KEY = "other";
-/** `SurveySchema` accepts at most this many selections. */
-const MAX_SELECTIONS = 20;
-
 const allowsOther = (entry: Json) =>
   isChoice(questionTypeOf(entry)) && entry["allowOther"] !== false;
 
-/** The options shoppers see by name. The write-in choice takes over the key `other`. */
-export const namedOptions = <T extends { readonly key?: unknown }>(
-  options: readonly T[],
-  allowOther: boolean,
-) => (allowOther ? options.filter(({ key }) => key !== OTHER_KEY) : options);
-
 /** Whether a saved option uses the key that the write-in choice needs. */
-export function hasReservedOption(entry: Json) {
-  const options = objects(entry["options"]);
-  return namedOptions(options, allowsOther(entry)).length < options.length;
-}
+export const hasReservedOption = (entry: Json) =>
+  allowsOther(entry) && objects(entry["options"]).some(({ key }) => key === OTHER_OPTION_KEY);
 
-/** How many answers a shopper can pick at most, counting the write-in choice. */
-export function selectableCount(entry: Json) {
-  const other = allowsOther(entry);
-  const named = namedOptions(objects(entry["options"]), other).length;
-  return Math.min(named + (other ? 1 : 0), MAX_SELECTIONS);
-}
+/** How many answers a shopper can pick at most: the options Commerce delivers plus the write-in choice. */
+export const selectableCount = (entry: Json) =>
+  resolveCommerceSurveyChoiceOptions(
+    objects(entry["options"]).map(({ key, label }) => ({ key: str(key), label: str(label) })),
+    allowsOther(entry),
+    undefined,
+  ).selectableCount;
 
 /** Whether surveys can be merged in: a missing list is fine, any other value must not be replaced. */
 export const hasSurveyList = (profile: Json) =>
@@ -147,13 +139,35 @@ function surveyOptions(form: SurveyForm, existing: Json | undefined): Json[] | F
 /** A follow-up whose parent answer is no longer offered. Dropping it silently would lose data. */
 function orphanedFollowUp(entry: Json): Failure | null {
   const parents = new Set(objects(entry["options"]).map((option) => option["key"]));
-  if (allowsOther(entry)) parents.add(OTHER_KEY);
+  if (allowsOther(entry)) parents.add(OTHER_OPTION_KEY);
   const orphan = objects(entry["followUpQuestions"]).find(
     (followUp) => !parents.has(followUp["parentOptionKey"]),
   );
   return orphan
     ? fail(
         `A follow-up question depends on option ${str(orphan["parentOptionKey"])}. Keep that option or remove the follow-up in Source JSON first.`,
+      )
+    : null;
+}
+
+/** Saves the typed limit, or checks the one `entry` keeps when the form does not show it. */
+function limitSelections(entry: Json, typed: string | undefined): Failure | null {
+  if (entry["questionType"] !== "multi_response") return null;
+  const selectable = selectableCount(entry);
+  if (typed?.trim()) {
+    if (!selectable)
+      return fail(
+        "Archway Commerce cannot show any of these options. Use labels without links and option keys of up to 64 characters.",
+      );
+    const maxSelections = wholeNumber(typed, "max selections", 1, selectable);
+    if (failed(maxSelections)) return maxSelections;
+    entry["maxSelections"] = maxSelections;
+    return null;
+  }
+  const kept = entry["maxSelections"];
+  return typeof kept === "number" && kept > selectable
+    ? fail(
+        `Max selections is ${kept}, which exceeds the ${selectable} available choices. Keep more options or update max selections in the Surveys editor.`,
       )
     : null;
 }
@@ -194,12 +208,8 @@ function patchSurvey(existing: Json | undefined, form: SurveyForm): BuiltEntry {
   // The schema only accepts maxSelections on multiple choice questions.
   if (form.questionType !== "multi_response" || form.maxSelections?.trim() === "")
     delete entry["maxSelections"];
-  else if (form.maxSelections !== undefined) {
-    const limit = selectableCount(entry);
-    const maxSelections = wholeNumber(form.maxSelections, "max selections", 1, limit);
-    if (failed(maxSelections)) return maxSelections;
-    entry["maxSelections"] = maxSelections;
-  }
+  const selectionLimit = limitSelections(entry, form.maxSelections);
+  if (selectionLimit) return selectionLimit;
   const orphan = orphanedFollowUp(entry);
   if (orphan) return orphan;
   if (form.couponCode.trim()) {
@@ -234,7 +244,7 @@ export function buildSurveyEntry(existing: Json | undefined, form: SurveyForm): 
 }
 
 export function buildSurvey(profile: Json, form: SurveyForm): Built {
-  // The guided builder does not show the selection limit, so it cannot ask anyone to correct it.
+  // The guided builder does not show the selection limit, so the saved one is checked, not the form's copy.
   const { maxSelections: _limit, ...shown } = form;
   const built = patchSurvey(findEntry(profile, "surveys", form.key), shown);
   return built.ok ? { ok: true, profile: upsert(profile, "surveys", built.entry) } : built;

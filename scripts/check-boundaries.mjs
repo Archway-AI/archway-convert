@@ -76,6 +76,7 @@ for (const pureFile of [
   "diff.ts",
   "envelope-v1.ts",
   "mcp-manifest.ts",
+  "survey-delivery.ts",
 ]) {
   const full = join(ROOT, "packages/config/src", pureFile);
   const rel = relative(ROOT, full).split("\\").join("/");

@@ -4,8 +4,8 @@ import { Badge, Button } from "@archwayai/ui/ui";
 import { useId, useState } from "react";
 import { Choice } from "../config/form-fields";
 import type { Json } from "../config/promo-builder";
-import { isChoice, surveySlots } from "../config/survey-builder";
-import { deliveredAnswers, readSurvey } from "./describe";
+import { surveySlots } from "../config/survey-builder";
+import { deliveredAnswers, deliveryProblems, readSurvey } from "./describe";
 
 type Device = "desktop" | "mobile";
 type ShopperState = "before" | "submitted";
@@ -19,7 +19,7 @@ const scores = Array.from({ length: 11 }, (_, score) => score);
 
 function ChoiceAnswers({ survey, multiple }: { survey: ProfileSurvey; multiple: boolean }) {
   const name = useId();
-  const { named, otherLabel, maxSelections } = deliveredAnswers(survey);
+  const { namedOptions, otherLabel, maxSelections } = deliveredAnswers(survey);
   return (
     <>
       {multiple && (
@@ -28,7 +28,7 @@ function ChoiceAnswers({ survey, multiple }: { survey: ProfileSurvey; multiple: 
         </p>
       )}
       {[
-        ...named,
+        ...namedOptions,
         ...(otherLabel === undefined ? [] : [{ key: "preview-other", label: otherLabel }]),
       ].map(({ key, label }) => (
         <label className="preview-answer" key={key}>
@@ -108,10 +108,9 @@ export function SurveyPreview({ entry }: { entry: Json }) {
   const [state, setState] = useState<ShopperState>("before");
   const survey = readSurvey(entry);
   const devices: readonly Device[] = view === "compare" ? ["desktop", "mobile"] : [view];
-  const undelivered =
-    survey !== null &&
-    isChoice(survey.questionType ?? "single_choice") &&
-    !deliveredAnswers(survey).isDelivered;
+  const { blockers, skippedLabels } = survey
+    ? deliveryProblems(survey)
+    : { blockers: [], skippedLabels: [] };
   const page = surveySlots.find(([slot]) => slot === survey?.slot)?.[1];
   return (
     <section className="promo-preview" aria-labelledby="preview-title">
@@ -150,10 +149,15 @@ export function SurveyPreview({ entry }: { entry: Json }) {
           <span className="muted">Shoppers will not see this survey until you enable it.</span>
         </p>
       )}
-      {undelivered && (
+      {blockers.length > 0 && (
         <p className="warning" role="status">
-          Archway Commerce will not show this survey. It needs at least 2 named options besides
-          Other.
+          Archway Commerce will not show this survey. {blockers.join(" ")}
+        </p>
+      )}
+      {skippedLabels.length > 0 && (
+        <p className="warning" role="status">
+          Archway Commerce will skip {skippedLabels.join(", ")}. Option keys can have up to 64
+          characters, and labels cannot contain links.
         </p>
       )}
       <div className="preview-canvas" data-view={view}>

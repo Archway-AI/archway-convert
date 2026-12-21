@@ -7,6 +7,7 @@ import {
   ProductSignalFields,
 } from "@archwayai/convert-config";
 import { parseDecimalMoneyToMinorUnits as parseMoney } from "@archwayai/convert-config";
+import { COMMERCE_SURVEY_IDENTIFIER_RE } from "@archwayai/convert-config/survey-delivery";
 import { isValidUuid } from "@archwayai/convert-db";
 import { normalizeOrderId } from "@archwayai/convert-host";
 import { z } from "zod";
@@ -108,7 +109,7 @@ export type RenderRequest = z.output<typeof RenderRequestSchema>;
 // Bounded to 16 integer digits (safely covers MAX_SAFE_INTEGER) and up to 4 decimals (ISO 4217 max).
 const DECIMAL_MONEY_RE = /^\d{1,16}(?:\.\d{1,4})?$/;
 export const COMMERCE_MAX_CUSTOM_ATTRIBUTES = 5;
-export const COMMERCE_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+export const COMMERCE_IDENTIFIER_RE = COMMERCE_SURVEY_IDENTIFIER_RE;
 export const COMMERCE_VARIANT_ID_RE = /^(?:gid:\/\/shopify\/ProductVariant\/)?([1-9]\d{0,18})$/;
 
 /** Every content type CHECKOUTBLOCKS1B can return. Callers that omit `acceptedTypes` get all but `survey_card`. */

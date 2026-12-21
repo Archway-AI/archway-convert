@@ -4,6 +4,7 @@ import {
   SurveyIncentiveSchema,
   type ProfileSurvey,
 } from "@archwayai/convert-config";
+import { OTHER_OPTION_KEY } from "@archwayai/convert-config/survey-delivery";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import {
   createConvertEvent,
@@ -36,8 +37,6 @@ export interface SurveyDeps {
 }
 
 const SESSION_ORDER_TIMEOUT_MS = 3_000;
-
-export const OTHER_OPTION_KEY = "other";
 
 type SurveyOrder = z.output<typeof SurveyOrderSchema>;
 const ImpressionSchema = SurveyOrderSchema.extend({

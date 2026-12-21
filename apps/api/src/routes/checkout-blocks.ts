@@ -19,6 +19,14 @@ import {
 import { createHash } from "node:crypto";
 import type { ProfileBlock } from "@archwayai/convert-config";
 import {
+  COMMERCE_MAX_SURVEY_OPTIONS,
+  COMMERCE_SURVEY_PROMPT_LIMIT,
+  isCommerceSurveyIdentifier as isCommerceIdentifier,
+  resolveCommerceSurveyChoiceOptions,
+  toCommercePlain,
+  toCommerceSurveyText,
+} from "@archwayai/convert-config/survey-delivery";
+import {
   withTenantTransaction,
   type DbClient,
   type TenantRevisionRow,
@@ -46,7 +54,6 @@ import type pg from "pg";
 import {
   CHECKOUT_BLOCKS_CONTRACT,
   CheckoutBlockEventSchema,
-  COMMERCE_IDENTIFIER_RE,
   COMMERCE_MAX_CUSTOM_ATTRIBUTES,
   COMMERCE_VARIANT_ID_RE,
   CommerceRenderRequestSchema,
@@ -68,11 +75,7 @@ import {
 } from "../contract.ts";
 import { resolveOfferBinding } from "../offer-binding.ts";
 import { parseJsonBody } from "../json.ts";
-import {
-  OTHER_OPTION_KEY,
-  recordImpressionsMultiOrderBatch,
-  type OrderImpressionItem,
-} from "./surveys.ts";
+import { recordImpressionsMultiOrderBatch, type OrderImpressionItem } from "./surveys.ts";
 import type { CommerceSignedEnv, SignedEnv } from "../signature.ts";
 import { verifySessionOrder } from "../order-verification.ts";
 
@@ -1442,36 +1445,6 @@ export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
 const COMMERCE_MAX_RESPONSE_BYTES = 16_384;
 const COMMERCE_MAX_INT64 = 9_223_372_036_854_775_807n;
 
-/** C0, DEL, C1, LS, PS, and markup brackets. Format characters stay legal so emoji ZWJ sequences render. */
-const DISALLOWED_PLAIN_CHAR_RE = /[\p{Cc}\u2028\u2029<>]/u;
-/** Survey text also refuses invisible format characters: Bidi overrides, zero-width spaces, soft hyphens. */
-const DISALLOWED_SURVEY_CHAR_RE = /\p{Cf}/u;
-/**
- * An executable `javascript:` or `vbscript:` scheme even with nothing after the colon, an RFC 3986 scheme immediately
- * followed by a non-space (`https://x`, `sms:1`, `geo:1,2`), a protocol-relative `//host`, or a bare `www.` host:
- * survey copy never carries a link. Prose such as `Note: pick one` or `10:30` passes.
- */
-const SURVEY_URL_RE = /(?:javascript|vbscript):|[a-z][a-z0-9+.-]{1,15}:\S|\/\/\S|\bwww\.\S/i;
-
-function isCommerceIdentifier(value: string): boolean {
-  return COMMERCE_IDENTIFIER_RE.test(value) && !Object.hasOwn(Object.prototype, value);
-}
-
-function toCommercePlain(value: string, limit: number): string | undefined {
-  const trimmed = value.trim();
-  if (trimmed.length === 0 || DISALLOWED_PLAIN_CHAR_RE.test(trimmed)) return undefined;
-  if ([...trimmed].length > limit) return undefined;
-  return trimmed;
-}
-
-function toCommerceSurveyText(value: string, limit: number): string | undefined {
-  const plain = toCommercePlain(value, limit);
-  if (plain === undefined || DISALLOWED_SURVEY_CHAR_RE.test(plain) || SURVEY_URL_RE.test(plain)) {
-    return undefined;
-  }
-  return plain;
-}
-
 const COMMERCE_ARCHWAY_VARIANT_GID_RE =
   /^gid:\/\/archway\/ProductVariant\/([0-9A-Za-z][0-9A-Za-z_-]{0,63})$/;
 const COMMERCE_NUMERIC_RE = /^[1-9]\d{0,18}$/;
@@ -1519,17 +1492,12 @@ const COMMERCE_V1_TYPES: ReadonlySet<CommerceBlockType> = new Set([
   "control_holdout",
 ]);
 const COMMERCE_SURVEY_SLOT = "thank_you_after_details";
-const COMMERCE_MAX_SURVEY_OPTIONS = 20;
 
-/**
- * Fails closed: a choice survey with fewer than two Commerce-safe named options is not delivered at all. With
- * `allowOther`, the `"other"` key belongs to the synthetic Other choice, so a configured `"other"` option is never
- * listed twice; its label stands in for a missing `otherLabel`.
- */
+/** Fails closed: a choice survey with fewer than two Commerce-safe named options is not delivered at all. */
 function toCommerceSurveyCard(
   block: Extract<CheckoutBlock, { type: "survey_card" }>,
 ): CommerceContentBlock | undefined {
-  const prompt = toCommerceSurveyText(block.prompt, 200);
+  const prompt = toCommerceSurveyText(block.prompt, COMMERCE_SURVEY_PROMPT_LIMIT);
   if (!isCommerceIdentifier(block.surveyKey) || prompt === undefined) return undefined;
   const questionType = block.questionType ?? "single_choice";
   const card = { type: "survey_card", surveyKey: block.surveyKey, prompt, questionType } as const;
@@ -1537,28 +1505,10 @@ function toCommerceSurveyCard(
     return { ...card, submitLabel: "Submit" };
   }
   const allowOther = block.allowOther === true;
-  let configuredOtherLabel: string | undefined;
-  const options = new Map<string, string>();
-  for (const option of block.options) {
-    if (allowOther && option.key === OTHER_OPTION_KEY) {
-      configuredOtherLabel ??= toCommerceSurveyText(option.label, 100);
-      continue;
-    }
-    if (options.size === COMMERCE_MAX_SURVEY_OPTIONS) continue;
-    const label = toCommerceSurveyText(option.label, 100);
-    if (!isCommerceIdentifier(option.key) || label === undefined || options.has(option.key)) {
-      continue;
-    }
-    options.set(option.key, label);
-  }
-  if (options.size < 2) return undefined;
-  const choices = options.size + (allowOther ? 1 : 0);
+  const { namedOptions, otherLabel, selectableCount, deliverable } =
+    resolveCommerceSurveyChoiceOptions(block.options, allowOther, block.otherLabel);
+  if (!deliverable) return undefined;
   const max = block.maxSelections;
-  const otherLabel = !allowOther
-    ? undefined
-    : block.otherLabel !== undefined
-      ? toCommerceSurveyText(block.otherLabel, 100)
-      : configuredOtherLabel;
   return {
     ...card,
     ...(questionType === "multi_response" &&
@@ -1566,9 +1516,9 @@ function toCommerceSurveyCard(
     Number.isInteger(max) &&
     max >= 1 &&
     max <= COMMERCE_MAX_SURVEY_OPTIONS
-      ? { maxSelections: Math.min(max, choices) }
+      ? { maxSelections: Math.min(max, selectableCount) }
       : {}),
-    options: [...options].map(([key, label]) => ({ key, label })),
+    options: namedOptions,
     ...(allowOther ? { allowOther: true } : {}),
     ...(otherLabel !== undefined ? { otherLabel } : {}),
     submitLabel: "Submit",

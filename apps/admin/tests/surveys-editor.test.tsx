@@ -12,6 +12,7 @@ vi.mock("../../../packages/db/dist/migrate.js", () => ({}));
 import Editor from "../src/app/config/editor";
 import type { Json } from "../src/app/config/promo-builder";
 import {
+  buildSurvey,
   buildSurveyEntry,
   duplicateSurvey,
   surveyAdvancedSettings,
@@ -196,6 +197,33 @@ describe("survey entries", () => {
     expect(built({ questionType: "single_choice", maxSelections: "99" })).not.toHaveProperty(
       "maxSelections",
     );
+  });
+
+  it("counts only the options Commerce delivers toward the selection limit", () => {
+    const options = [rows[0]!, rows[1]!, { key: "a".repeat(65), label: "Podcast" }];
+    const long = { ...plain, options };
+    const change = { ...form, optionRows: options };
+    expect(buildSurveyEntry(long, { ...change, maxSelections: "4" })).toMatchObject({
+      message: "Enter max selections as a whole number from 1 to 3.",
+    });
+    expect(built({ optionRows: options, maxSelections: "3" }, long)["options"]).toEqual(options);
+    const links = ["https://a.example", "www.b.example"].map((label) => ({ label }));
+    expect(refused({ optionRows: links, allowOther: false, maxSelections: "1" })).toContain(
+      "Archway Commerce cannot show any of these options.",
+    );
+  });
+
+  it("refuses to keep a hidden selection limit above the options left", () => {
+    const options = [...rows, { key: "podcast", label: "Podcast" }];
+    const four = { ...plain, allowOther: false, maxSelections: 4, options };
+    const kept = { ...surveyFormFromEntry(four), optionRows: options.slice(0, 2) };
+    const message =
+      "Max selections is 4, which exceeds the 2 available choices. Keep more options or update max selections in the Surveys editor.";
+    const fourProfile = { ...base.profile, surveys: [four] };
+    expect(buildSurvey(fourProfile, kept)).toEqual({ ok: false, message });
+    const { maxSelections: _hidden, ...hidden } = kept;
+    expect(buildSurveyEntry(four, hidden)).toEqual({ ok: false, message });
+    expect(buildSurveyEntry(four, { ...kept, maxSelections: "2" }).ok).toBe(true);
   });
 
   it("reserves the key other for the write-in choice", () => {
@@ -514,6 +542,41 @@ describe("survey preview", () => {
     await mount(<SurveyPreview entry={{ ...two, allowOther: false }} />);
     expect(count("[type=radio]")).toBe(2);
     expect(shown()).not.toContain("will not show this survey");
+  });
+
+  it("leaves out options Commerce skips and says when too few remain", async () => {
+    const long = { key: "a".repeat(65), label: "Podcast" };
+    const link = { key: "site", label: "https://example.com" };
+    const { followUpQuestions: _followUps, ...free } = saved;
+    await mount(<SurveyPreview entry={{ ...free, options: [rows[0], long], maxSelections: 3 }} />);
+    expect(shown()).toContain("Archway Commerce will not show this survey.");
+    expect(shown()).toContain("Archway Commerce will skip Podcast.");
+    expect(shown(frame)).not.toContain("Podcast");
+    expect(count("[type=checkbox]")).toBe(2);
+    expect(shown(frame)).toContain("Choose up to 2.");
+
+    await mount(
+      <SurveyPreview entry={{ ...free, options: [rows[0], rows[1], link], maxSelections: 4 }} />,
+    );
+    expect(shown()).not.toContain("will not show this survey");
+    expect(shown()).toContain("Archway Commerce will skip https://example.com.");
+    expect(shown(frame)).not.toContain("https://example.com");
+    expect(shown(frame)).toContain("Choose up to 3.");
+
+    await mount(<SurveyPreview entry={{ ...free, otherLabel: "www.example.com" }} />);
+    expect(shown(frame)).not.toContain("www.example.com");
+    expect(shown(frame)).toContain("Other");
+  });
+
+  it.each<[string, Json, string]>([
+    ["an oversized key", { key: "k".repeat(65) }, "Its key"],
+    ["a reserved key", { key: "constructor" }, "Its key"],
+    ["a link in the prompt", { prompt: "See https://example.com" }, "Its prompt"],
+  ])("warns that Commerce skips a survey with %s", async (_name, change, reason) => {
+    for (const entry of [saved, typed("nps")]) {
+      await mount(<SurveyPreview entry={{ ...entry, ...change }} />);
+      expect(shown()).toContain(`Archway Commerce will not show this survey. ${reason}`);
+    }
   });
 
   it("compares devices and shows the coupon only after submitting", async () => {

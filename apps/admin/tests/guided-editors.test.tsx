@@ -169,6 +169,11 @@ describe("sample size calculator", () => {
   });
 });
 
+const savedBundle = (built: Record<string, unknown>) =>
+  (built["blocks"] as Record<string, unknown>[]).find((b) => b["key"] === "cart-offer")![
+    "cartTransformBundles"
+  ];
+
 describe("guided builders", () => {
   const profile = readDraft(profileText)!;
 
@@ -381,19 +386,16 @@ describe("guided builders", () => {
     expect(buildExperiment(profile, { ...experimentDefaults, blockKey: "pair" })).toEqual(taken);
   });
 
+  const withBundle = (bundle: Record<string, unknown>) => ({
+    ...profile,
+    blocks: (profile["blocks"] as Record<string, unknown>[]).map((block) =>
+      block["key"] === "cart-offer"
+        ? { ...block, currencyCode: "KWD", cartTransformBundles: [bundle] }
+        : block,
+    ),
+  });
+
   it("keeps bundle settings the offer form does not show", () => {
-    const withBundle = (bundle: Record<string, unknown>) => ({
-      ...profile,
-      blocks: (profile["blocks"] as Record<string, unknown>[]).map((block) =>
-        block["key"] === "cart-offer"
-          ? { ...block, currencyCode: "KWD", cartTransformBundles: [bundle] }
-          : block,
-      ),
-    });
-    const savedBundle = (built: Record<string, unknown>) =>
-      (built["blocks"] as Record<string, unknown>[]).find((b) => b["key"] === "cart-offer")![
-        "cartTransformBundles"
-      ];
     const form = {
       ...offerDefaults,
       blockKey: "cart-offer",
@@ -544,6 +546,44 @@ describe("guided builders", () => {
     }
   });
 });
+
+function Harness({ initial, onText }: { initial: string; onText: (text: string) => void }) {
+  const [text, setText] = useState(initial);
+  return (
+    <GuidedBuilders
+      profileText={text}
+      locked={false}
+      onUpdateProfile={(next) => {
+        setText(next);
+        onText(next);
+      }}
+    />
+  );
+}
+const panel = () => {
+  const visible = container.querySelector<HTMLElement>("[role=tabpanel]:not([hidden])")!;
+  return {
+    field: (label: string) => {
+      const match = [...visible.querySelectorAll("label")].find((node) =>
+        node.textContent?.startsWith(label),
+      );
+      if (!match) throw new Error("No field " + label);
+      return match.querySelector<HTMLInputElement>("input, select")!;
+    },
+    press: (name: string) => {
+      const match = [...visible.querySelectorAll("button")].find((b) => b.textContent === name);
+      if (!match) throw new Error("No button " + name);
+      act(() => match.click());
+    },
+  };
+};
+const type = (field: HTMLInputElement, value: string) =>
+  act(() => {
+    const select = field instanceof HTMLSelectElement;
+    const proto = select ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(field, value);
+    field.dispatchEvent(new Event(select ? "change" : "input", { bubbles: true }));
+  });
 
 describe("editing existing entries", () => {
   type Entry = Record<string, unknown>;
@@ -777,6 +817,25 @@ describe("editing existing entries", () => {
     });
   });
 
+  it("refuses to leave a selection limit above the options that remain", () => {
+    const { followUpQuestions: _followUps, ...plainSurvey } = survey;
+    const four: Entry = {
+      ...plainSurvey,
+      allowOther: false,
+      maxSelections: 4,
+      options: ["search", "social", "friend", "podcast"].map((key) => ({ key, label: key })),
+    };
+    const profile = withEntry("surveys", four);
+    const form = surveyFormFromEntry(four);
+    expect(buildSurvey(profile, { ...form, optionRows: form.optionRows!.slice(0, 2) })).toEqual({
+      ok: false,
+      message:
+        "Max selections is 4, which exceeds the 2 available choices. Keep more options or update max selections in the Surveys editor.",
+    });
+    const next = accepted(buildSurvey(profile, { ...form, prompt: "Where from?" }));
+    expect(find(next, "surveys", "post-delivery")).toEqual({ ...four, prompt: "Where from?" });
+  });
+
   it("matches comma-separated labels to saved option keys", () => {
     const next = accepted(
       buildSurvey(base, {
@@ -842,44 +901,6 @@ describe("editing existing entries", () => {
       ],
     });
   });
-
-  function Harness({ initial, onText }: { initial: string; onText: (text: string) => void }) {
-    const [text, setText] = useState(initial);
-    return (
-      <GuidedBuilders
-        profileText={text}
-        locked={false}
-        onUpdateProfile={(next) => {
-          setText(next);
-          onText(next);
-        }}
-      />
-    );
-  }
-  const panel = () => {
-    const visible = container.querySelector<HTMLElement>("[role=tabpanel]:not([hidden])")!;
-    return {
-      field: (label: string) => {
-        const match = [...visible.querySelectorAll("label")].find((node) =>
-          node.textContent?.startsWith(label),
-        );
-        if (!match) throw new Error("No field " + label);
-        return match.querySelector<HTMLInputElement>("input, select")!;
-      },
-      press: (name: string) => {
-        const match = [...visible.querySelectorAll("button")].find((b) => b.textContent === name);
-        if (!match) throw new Error("No button " + name);
-        act(() => match.click());
-      },
-    };
-  };
-  const type = (field: HTMLInputElement, value: string) =>
-    act(() => {
-      const select = field instanceof HTMLSelectElement;
-      const proto = select ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-      Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(field, value);
-      field.dispatchEvent(new Event(select ? "change" : "input", { bubbles: true }));
-    });
 
   it("loads the selected entry in Edit existing and saves only the shown change", () => {
     const update = vi.fn<(text: string) => void>();

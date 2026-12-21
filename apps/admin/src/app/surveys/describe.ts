@@ -1,7 +1,13 @@
 import type { ProfileSurvey } from "@archwayai/convert-config";
 import { SurveySchema } from "@archwayai/convert-config/schema";
+import {
+  COMMERCE_SURVEY_PROMPT_LIMIT,
+  isCommerceSurveyIdentifier,
+  resolveCommerceSurveyChoiceOptions,
+  toCommerceSurveyText,
+} from "@archwayai/convert-config/survey-delivery";
 import type { Json } from "../config/promo-builder";
-import { namedOptions, OTHER_KEY } from "../config/survey-builder";
+import { isChoice, questionTypeOf } from "../config/survey-builder";
 
 export const editHref = (key: string) => `/surveys?edit=${encodeURIComponent(key)}`;
 
@@ -14,23 +20,32 @@ export function readSurvey(...candidates: readonly (Json | undefined)[]): Profil
   return null;
 }
 
-/**
- * The answers Commerce lists for a choice survey, by the rule of `toCommerceSurveyCard` in the API.
- * An option saved under the write-in key only lends its label to a write-in choice without one.
- */
-export function deliveredAnswers({
-  options,
-  allowOther,
-  otherLabel,
-  maxSelections,
-}: ProfileSurvey) {
-  const named = namedOptions(options, allowOther);
-  const saved = options.find(({ key }) => key === OTHER_KEY)?.label;
+/** The answers Commerce lists for a choice survey. */
+export function deliveredAnswers(survey: ProfileSurvey) {
+  const { options, allowOther, otherLabel, maxSelections } = survey;
+  const choices = resolveCommerceSurveyChoiceOptions(options, allowOther, otherLabel);
   return {
-    named,
-    otherLabel: allowOther ? (otherLabel ?? saved ?? "Other") : undefined,
-    maxSelections: maxSelections && Math.min(maxSelections, named.length + (allowOther ? 1 : 0)),
-    /** Commerce drops a survey with fewer than two named options. */
-    isDelivered: named.length >= 2,
+    ...choices,
+    otherLabel: allowOther ? (choices.otherLabel ?? "Other") : undefined,
+    maxSelections: maxSelections && Math.min(maxSelections, choices.selectableCount),
+  };
+}
+
+/** What Commerce would refuse in a survey: reasons to skip all of it, and options it leaves out. */
+export function deliveryProblems(survey: ProfileSurvey) {
+  const choices = isChoice(questionTypeOf(survey)) ? deliveredAnswers(survey) : null;
+  return {
+    blockers: [
+      ...(isCommerceSurveyIdentifier(survey.key)
+        ? []
+        : ["Its key is longer than 64 characters or is a reserved word."]),
+      ...(toCommerceSurveyText(survey.prompt, COMMERCE_SURVEY_PROMPT_LIMIT) === undefined
+        ? ["Its prompt contains a link or characters that Commerce does not accept."]
+        : []),
+      ...(choices?.deliverable === false
+        ? ["It needs at least 2 named options that Commerce accepts, besides Other."]
+        : []),
+    ],
+    skippedLabels: choices?.droppedOptions.map(({ label }) => label) ?? [],
   };
 }
