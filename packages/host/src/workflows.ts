@@ -102,7 +102,7 @@ export interface PurgeExpiredPostPurchaseResult {
    */
   readonly deletedFunnelRows: number;
   readonly deletedLedgerRows: number;
-  /** An expired purchase remains past this batch: one past the batch limit, or one skipped while busy. */
+  /** An expired purchase may remain: one past the batch limit, or one skipped while it or the tenant was busy. */
   readonly hasMore: boolean;
 }
 
@@ -808,6 +808,10 @@ const PURCHASE_UNDER_LOCK_SQL = `select
 const TRY_LOCK_PURCHASE_SQL =
   "select pg_try_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2, 0)) as locked";
 
+/** The tenant post-purchase lock every writer holds shared and `shop/redact` holds exclusive (migration 0016). */
+const TRY_SHARE_TENANT_SQL = `select pg_catalog.pg_try_advisory_xact_lock_shared(
+    pg_catalog.hashtextextended('convert.post_purchase_tenant:' || $1::uuid::pg_catalog.text, 0)) as acquired`;
+
 const EXPIRED_PURCHASES_PAGE = 200;
 
 interface ExpiredPurchase {
@@ -819,12 +823,13 @@ interface ExpiredPurchase {
  * every statement to the tenant, and the cutoff comes from the database clock in elapsed hours. A purchase leaves both
  * tables together or not at all, so a batch never splits one: purchases are admitted oldest first while their funnel
  * rows and their ledger rows each stay within `batchLimit`, and the first one is always admitted.
- * Each purchase is taken with the per-purchase lock the post-purchase API, orders/create linking, customers/redact and
- * shop/redact take, without waiting: a busy purchase is skipped and the scan moves on. A dry run takes the same locks,
- * so it counts exactly what a run would delete. Under the lock the purchase is read again, so a step the API committed
- * after the scan keeps it, and only those live counts decide the batch boundary: a purchase refreshed or deleted since
- * the scan neither ends the batch nor sets `hasMore`. Ledger rows go before funnel rows, the order linking and
- * redaction use.
+ * It first tries the tenant post-purchase lock, shared: while `shop/redact` holds it, the run deletes nothing and
+ * reports `hasMore`. Each purchase is then taken with the per-purchase lock the post-purchase API, orders/create
+ * linking and customers/redact take, without waiting: a busy purchase is skipped and the scan moves on. A dry run takes
+ * the same locks, so it counts exactly what a run would delete. Under the lock the purchase is read again, so a step
+ * the API committed after the scan keeps it, and only those live counts decide the batch boundary: a purchase refreshed
+ * or deleted since the scan neither ends the batch nor sets `hasMore`. Ledger rows go before funnel rows, the order
+ * linking and redaction use.
  */
 async function purgeExpiredPostPurchaseState(
   { pool }: ConvertWorkflowDeps,
@@ -854,6 +859,17 @@ async function purgeExpiredPostPurchaseState(
       );
       const { cutoff, cutoff_at: cutoffAt } = clock.rows[0]!;
       const cutoffIso = cutoffAt.toISOString();
+      const shared = await client.query<{ acquired: boolean }>(TRY_SHARE_TENANT_SQL, [tenantId]);
+      if (!shared.rows[0]!.acquired) {
+        return {
+          dryRun,
+          retentionDays,
+          cutoffIso,
+          deletedFunnelRows: 0,
+          deletedLedgerRows: 0,
+          hasMore: true,
+        };
+      }
       const selected: string[] = [];
       let funnelRows = 0;
       let ledgerRows = 0;

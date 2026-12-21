@@ -350,15 +350,18 @@ Still required before a live Plus deployment:
    - Any other role, including one granted `WITH SET FALSE`, is refused with
      `42501` before `0016` changes anything.
 
-   The purge deletes whole purchases only, each under the same per-purchase
-   lock the post-purchase API, the `orders/create` linker,
-   `customers/redact` and `shop/redact` take, and skips a purchase whose
-   lock is held. It refuses a cutoff less than 24 elapsed hours old.
-   Migration `0016` also replaces `convert.redact_customer_orders` (same
-   signature, owner and grants) so that it locks every purchase it erases,
-   including one matched only by order ID with no receipt, and grants
-   `convert_app` `EXECUTE` on `convert.lock_post_purchase_references`, which
-   `shop/redact` uses to take the same locks.
+   The purge deletes whole purchases only. It tries the shared tenant
+   post-purchase lock and then the per-purchase lock, and never waits: a
+   tenant under `shop/redact` and a purchase whose lock is held are skipped.
+   It refuses a cutoff less than 24 elapsed hours old.
+   Migration `0016` also replaces `convert.link_post_purchase_orders` and
+   `convert.redact_customer_orders` (same signatures, owner and grants) so
+   that both take the tenant row, the shared tenant lock and then the lock of
+   each purchase they touch, including one `customers/redact` matches only by
+   order ID with no receipt. `convert_app` has no `EXECUTE` on
+   `convert.lock_post_purchase_references`: `shop/redact` takes one exclusive
+   tenant lock instead. See the lock order in
+   [deployment.md](deployment.md).
 
    Only `convert_workflow_worker` may execute the purge; `PUBLIC` and
    `convert_app` may not. Migration `0016` grants it `EXECUTE` and `USAGE` on

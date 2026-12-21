@@ -44,18 +44,24 @@ CREATE INDEX IF NOT EXISTS idx_convert_pp_ledger_tenant_signed
 -- Candidates go oldest first by (oldest row, tenant_id, reference_id). A batch admits purchases in that order while
 -- its funnel rows and its ledger rows each stay within p_batch_limit. The first purchase it can lock is always
 -- admitted, even with more ledger rows than the limit, so a long funnel never stalls the sweep.
--- Each purchase is taken with the per-purchase lock the post-purchase API, orders/create linking, customers/redact and
--- shop/redact take (convert.lock_post_purchase_references), with pg_try_advisory_xact_lock: a busy purchase is skipped,
--- never waited on, and the scan moves on. Under that lock the purchase is checked again and its rows counted, so a step
--- the API committed after the scan keeps it, and only those live counts decide the batch boundary: a purchase that was
--- refreshed or already deleted neither ends the batch nor counts as left behind. Ledger rows go first, then funnel
--- rows, the order linking and redaction use.
+-- Every writer of post-purchase state takes its locks in one order, so no two of them can deadlock:
+--   1. the convert.tenants row: FOR SHARE (post-purchase API), FOR KEY SHARE (order linking, customers/redact) or
+--      FOR UPDATE (shop/redact);
+--   2. the tenant post-purchase advisory lock, 'convert.post_purchase_tenant:' || tenant_id: shared for the API, order
+--      linking and customers/redact, exclusive for shop/redact, whose one lock covers every purchase of the shop;
+--   3. the per-purchase advisory lock, tenant_id || ':' || reference_id: exclusive (shop/redact does not need it);
+--   4. rows: ledger first, then funnel.
+-- The purge skips level 1 and only tries levels 2 (shared) and 3 (exclusive), so it never waits for either. A tenant
+-- under shop/redact is skipped whole, after one try, and a busy purchase is skipped alone; the scan moves on.
+-- Under those locks the purchase is checked again and its rows counted, so a step the API committed after the scan
+-- keeps it, and only those live counts decide the batch boundary: a purchase that was refreshed or already deleted
+-- neither ends the batch nor counts as left behind.
 -- The database enforces its own bounds whatever the caller asks for. The cutoff must be at least 24 elapsed hours old
 -- (make_interval(hours => 24), not a calendar day, which lasts 23 hours across a spring-forward change), so a live
 -- checkout's ledger row can never be purged to reopen a replay window. One sweep batch runs at a time: a concurrent
 -- call returns skipped = true at once instead of waiting.
 -- has_more reports an expired purchase this batch left behind: one checked under its lock that would overflow the
--- batch, or one skipped while busy.
+-- batch, or one skipped while it or its tenant was busy.
 CREATE OR REPLACE FUNCTION convert.purge_expired_post_purchase_rows(
   p_cutoff pg_catalog.timestamptz,
   p_batch_limit pg_catalog.int4 DEFAULT 1000
@@ -79,6 +85,8 @@ DECLARE
   v_ledger pg_catalog.int4;
   v_has_more pg_catalog.bool := false;
   v_skipped_busy pg_catalog.bool := false;
+  v_locked_tenants pg_catalog.uuid[] := '{}';
+  v_busy_tenants pg_catalog.uuid[] := '{}';
   v_deleted_funnel pg_catalog.int4 := 0;
   v_deleted_ledger pg_catalog.int4 := 0;
   c record;
@@ -116,6 +124,19 @@ BEGIN
      WHERE NOT f.recent AND NOT l.recent
      ORDER BY LEAST(f.oldest, l.oldest), e.tenant_id, e.reference_id
   LOOP
+    IF c.tenant_id = ANY (v_busy_tenants) THEN
+      v_skipped_busy := true;
+      CONTINUE;
+    END IF;
+    IF c.tenant_id <> ALL (v_locked_tenants) THEN
+      IF NOT pg_catalog.pg_try_advisory_xact_lock_shared(
+               pg_catalog.hashtextextended('convert.post_purchase_tenant:' || c.tenant_id::pg_catalog.text, 0)) THEN
+        v_busy_tenants := v_busy_tenants || c.tenant_id;
+        v_skipped_busy := true;
+        CONTINUE;
+      END IF;
+      v_locked_tenants := v_locked_tenants || c.tenant_id;
+    END IF;
     IF NOT pg_catalog.pg_try_advisory_xact_lock(
              pg_catalog.hashtextextended(c.tenant_id::pg_catalog.text || ':' || c.reference_id, 0)) THEN
       v_skipped_busy := true;
@@ -169,9 +190,71 @@ GRANT USAGE ON SCHEMA convert TO convert_workflow_worker;
 GRANT EXECUTE ON FUNCTION convert.purge_expired_post_purchase_rows(pg_catalog.timestamptz, pg_catalog.int4)
   TO convert_workflow_worker;
 
--- customers/redact (0015's convert.redact_customer_orders, same signature, owner and grants) now takes the per-purchase
--- lock of every purchase it erases, including one matched only by its order id or by a listed order id used as its
--- reference, with no receipt. Everything else it does is unchanged.
+-- orders/create linking (0015's convert.link_post_purchase_orders, same signature, owner and grants) now takes the
+-- tenant row and the shared tenant lock before its per-purchase locks. Everything else it does is unchanged.
+-- FOR KEY SHARE is the lock a foreign key check on convert.tenants takes: it waits only for shop/redact and the other
+-- FOR UPDATE holders, and taking it first means no later insert can wait for the tenant row out of order.
+CREATE OR REPLACE FUNCTION convert.link_post_purchase_orders(
+  p_tenant_id pg_catalog.uuid,
+  p_reference_ids pg_catalog.text[],
+  p_order_ids pg_catalog.text[]
+)
+RETURNS pg_catalog.int4
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, convert, pg_temp AS $$
+DECLARE
+  v_count pg_catalog.int4;
+  v_total pg_catalog.int4 := 0;
+BEGIN
+  IF p_tenant_id IS NULL OR p_tenant_id IS DISTINCT FROM convert.current_tenant_id() THEN
+    RAISE EXCEPTION 'link_post_purchase_orders: tenant does not match the current tenant scope'
+      USING ERRCODE = '42501';
+  END IF;
+  IF coalesce(pg_catalog.cardinality(p_reference_ids), 0) <> coalesce(pg_catalog.cardinality(p_order_ids), 0) THEN
+    RAISE EXCEPTION 'link_post_purchase_orders: one order id per reference'
+      USING ERRCODE = '22023';
+  END IF;
+  IF coalesce(pg_catalog.cardinality(p_reference_ids), 0) = 0 THEN
+    RETURN 0;
+  END IF;
+  -- Level 1, then level 2, then level 3 of the lock order above.
+  PERFORM 1 FROM convert.tenants WHERE tenant_id = p_tenant_id FOR KEY SHARE;
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(
+    pg_catalog.hashtextextended('convert.post_purchase_tenant:' || p_tenant_id::pg_catalog.text, 0));
+  PERFORM convert.lock_post_purchase_references(p_tenant_id, p_reference_ids);
+  -- One order per reference: the first non-blank pair wins, so a repeated token never links two orders at once.
+  UPDATE convert.post_purchase_changeset_ledger l
+     SET order_id = k.order_id
+    FROM (SELECT DISTINCT ON (u.reference_id) u.reference_id, pg_catalog.btrim(u.order_id, E' \t\n\r\f\x0B') AS order_id
+            FROM unnest(p_reference_ids, p_order_ids) WITH ORDINALITY AS u(reference_id, order_id, n)
+           WHERE pg_catalog.btrim(u.reference_id, E' \t\n\r\f\x0B') <> '' AND pg_catalog.btrim(u.order_id, E' \t\n\r\f\x0B') <> ''
+           ORDER BY u.reference_id, u.n) k
+   WHERE l.tenant_id = p_tenant_id AND l.reference_id = k.reference_id
+     AND (l.order_id IS NULL OR pg_catalog.btrim(l.order_id, E' \t\n\r\f\x0B') = '');
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
+  UPDATE convert.post_purchase_funnel_state f
+     SET order_id = k.order_id, updated_at = pg_catalog.now()
+    FROM (SELECT DISTINCT ON (u.reference_id) u.reference_id, pg_catalog.btrim(u.order_id, E' \t\n\r\f\x0B') AS order_id
+            FROM unnest(p_reference_ids, p_order_ids) WITH ORDINALITY AS u(reference_id, order_id, n)
+           WHERE pg_catalog.btrim(u.reference_id, E' \t\n\r\f\x0B') <> '' AND pg_catalog.btrim(u.order_id, E' \t\n\r\f\x0B') <> ''
+           ORDER BY u.reference_id, u.n) k
+   WHERE f.tenant_id = p_tenant_id AND f.reference_id = k.reference_id
+     AND (f.order_id IS NULL OR pg_catalog.btrim(f.order_id, E' \t\n\r\f\x0B') = '');
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  v_total := v_total + v_count;
+  RETURN v_total;
+END
+$$;
+
+REVOKE ALL ON FUNCTION convert.link_post_purchase_orders(pg_catalog.uuid, pg_catalog.text[], pg_catalog.text[])
+  FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION convert.link_post_purchase_orders(pg_catalog.uuid, pg_catalog.text[], pg_catalog.text[])
+  TO convert_app;
+
+-- customers/redact (0015's convert.redact_customer_orders, same signature, owner and grants) now takes the tenant row
+-- and the shared tenant lock before anything else, and the per-purchase lock of every purchase it erases, including one
+-- matched only by its order id or by a listed order id used as its reference, with no receipt. Everything else it does
+-- is unchanged.
 CREATE OR REPLACE FUNCTION convert.redact_customer_orders(
   p_tenant_id pg_catalog.uuid,
   p_order_ids pg_catalog.text[]
@@ -191,7 +274,7 @@ BEGIN
     RAISE EXCEPTION 'redact_customer_orders: tenant does not match the current tenant scope'
       USING ERRCODE = '42501';
   END IF;
-  PERFORM 1 FROM convert.tenants WHERE tenant_id = p_tenant_id;
+  PERFORM 1 FROM convert.tenants WHERE tenant_id = p_tenant_id FOR KEY SHARE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'redact_customer_orders: unknown tenant'
       USING ERRCODE = '42501';
@@ -207,6 +290,10 @@ BEGIN
   IF v_order_ids IS NULL THEN
     RETURN 0;
   END IF;
+
+  -- Level 2, before the co-purchase lock and any row lock: shop/redact deletes the same rows under its exclusive one.
+  PERFORM pg_catalog.pg_advisory_xact_lock_shared(
+    pg_catalog.hashtextextended('convert.post_purchase_tenant:' || p_tenant_id::pg_catalog.text, 0));
 
   -- The co-purchase lock order ingestion, rebuilds and metric refreshes take (packages/host/src/copurchase.ts).
   PERFORM pg_catalog.pg_advisory_xact_lock(
@@ -225,7 +312,7 @@ BEGIN
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
   -- Every purchase these orders touch is taken with the per-purchase lock the post-purchase API, orders/create
-  -- linking, shop/redact and the retention purge take, before any post-purchase row goes: a listed order id used as a
+  -- linking and the retention purge take, before any post-purchase row goes: a listed order id used as a
   -- reference, the checkout and order tokens of its receipts, and the reference of every row recorded under it, with
   -- or without a receipt. convert.lock_post_purchase_references sorts each set it locks. The set is read again under
   -- those locks and any reference linked to these orders meanwhile is locked too, until no new one appears.
@@ -292,10 +379,6 @@ $$;
 
 REVOKE ALL ON FUNCTION convert.redact_customer_orders(pg_catalog.uuid, pg_catalog.text[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION convert.redact_customer_orders(pg_catalog.uuid, pg_catalog.text[]) TO convert_app;
-
--- shop/redact (packages/host/src/oauth-and-privacy.ts) takes the same per-purchase locks as convert_app before it
--- erases a tenant's post-purchase rows. The function runs as its caller and only takes advisory locks.
-GRANT EXECUTE ON FUNCTION convert.lock_post_purchase_references(pg_catalog.uuid, pg_catalog.text[]) TO convert_app;
 
 -- Ownership of the purge, by the migration role the checks at the top accepted. A SUPERUSER creates
 -- convert_retention_owner when it is absent, a NOLOGIN BYPASSRLS role that can only read and delete the two

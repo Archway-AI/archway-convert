@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   applyConfigV1,
@@ -288,6 +289,72 @@ async function tenantState(db: TestDb, tenantId: string) {
     );
     return { status: tenant.rows[0]?.status, connections: connection.rows };
   });
+}
+
+const TENANT_LOCK = "hashtextextended('convert.post_purchase_tenant:' || $1::uuid::text, 0)";
+
+/** `db` whose pooled clients call `before` with each statement's text, on the same open transaction, before it runs. */
+function hookedDb(
+  db: TestDb,
+  before: (client: pg.PoolClient, text: string) => Promise<void>,
+): TestDb {
+  const bound = (target: object, property: string | symbol): unknown => {
+    const value: unknown = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  const pool = new Proxy(db.pool, {
+    get: (target, property) =>
+      property !== "connect"
+        ? bound(target, property)
+        : async () => {
+            const client = await target.connect();
+            return new Proxy(client, {
+              get: (inner, name) =>
+                name !== "query"
+                  ? bound(inner, name)
+                  : async (text: string, values?: unknown[]) => {
+                      await before(inner, text);
+                      return inner.query(text, values);
+                    },
+            });
+          },
+  });
+  return { ...db, pool };
+}
+
+/** Waits until `sessions` sessions of this database are blocked on a lock. */
+async function untilBlocked(db: TestDb, sessions: number): Promise<void> {
+  for (let waited = 0; ; waited += 20) {
+    const blocked = await db.pool.query(
+      `select 1 from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`,
+    );
+    if (blocked.rowCount === sessions) return;
+    if (waited > 4_000) throw new Error(`expected ${sessions} blocked, saw ${blocked.rowCount}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+function gate(): { readonly opened: Promise<void>; readonly open: () => void } {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { opened, open };
+}
+
+async function seedPurchases(db: TestDb, tenantId: string, count: number): Promise<void> {
+  await db.pool.query(
+    `insert into convert.post_purchase_funnel_state
+       (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+     select $1, 'ref-' || n, 'recommend', 'upsell', now() from generate_series(1, $2::int) n`,
+    [tenantId, count],
+  );
+  await db.pool.query(
+    `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+     select $1, 'ref-' || n, 'recommend', 'upsell' from generate_series(1, $2::int) n`,
+    [tenantId, count],
+  );
 }
 
 describe("Convert host-kit webhook bridge", () => {
@@ -1174,7 +1241,7 @@ describe("Convert host-kit webhook bridge", () => {
     },
   );
 
-  it("shop/redact erases post-purchase rows ledger first, under each purchase's lock, waiting for one the API holds", async () => {
+  it("shop/redact erases post-purchase rows ledger first, under the exclusive tenant lock, waiting for a retention batch", async () => {
     expect(SHOP_REDACT_TABLES.indexOf("post_purchase_changeset_ledger")).toBeLessThan(
       SHOP_REDACT_TABLES.indexOf("post_purchase_funnel_state"),
     );
@@ -1208,11 +1275,12 @@ describe("Convert host-kit webhook bridge", () => {
       }
     });
 
-    // The post-purchase API is mid-way through purchase "held": it holds that purchase's lock.
-    const api = await db.pool.connect();
+    // A retention batch is mid-way through purchase "held". It holds no tenant row lock, only these two.
+    const batch = await db.pool.connect();
     try {
-      await api.query("begin");
-      await api.query(
+      await batch.query("begin");
+      await batch.query(`select pg_advisory_xact_lock_shared(${TENANT_LOCK})`, [tenantId]);
+      await batch.query(
         "select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2, 0))",
         [tenantId, "held"],
       );
@@ -1228,21 +1296,167 @@ describe("Convert host-kit webhook bridge", () => {
             where l.locktype = 'advisory' and not l.granted and d.datname = current_database()`,
         );
         if (waiting.rowCount) break;
-        if (waited > 5_000) throw new Error("shop/redact never waited on the purchase lock");
+        if (waited > 5_000) throw new Error("shop/redact never waited on the tenant lock");
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       const during = await counts(db, tenantId);
       expect(during["post_purchase_funnel_state"]).toBe(2);
       expect(during["post_purchase_changeset_ledger"]).toBe(2);
-      await api.query("commit");
+      await batch.query("commit");
       expect(await redact).toMatchObject({ status: 200, outcome: "processed" });
     } finally {
-      await api.query("rollback").catch(() => {});
-      api.release();
+      await batch.query("rollback").catch(() => {});
+      batch.release();
     }
     const after = await counts(db, tenantId);
     expect(after["post_purchase_funnel_state"]).toBe(0);
     expect(after["post_purchase_changeset_ledger"]).toBe(0);
+  });
+
+  describe("shop/redact lock order", () => {
+    /** An active shop whose host already confirms the uninstall, and a `redact` that delivers shop/redact. */
+    async function redactable(before: (client: pg.PoolClient, text: string) => Promise<void>) {
+      let approval: RedactionApproval | undefined;
+      const h = harness(hookedDb(db, before), createFakeWorld("shopify"), {
+        shopRedactionApproval: async () => approval,
+      });
+      const { grant, tenantId } = await h.install(0, true);
+      const held = await h.world.custody.get({ tenant: grant.tenant, app: CONVERT_APP });
+      if (!held) throw new Error("missing fixture grant");
+      await h.uninstall(0);
+      approval = { tenantId, grantId: held.grantId };
+      const body = shopRedactPayload({
+        shopId: String(h.world.fake.shops[0]!.shopId),
+        shopDomain: grant.shop,
+      });
+      return { h, grant, tenantId, redact: () => deliver(h, grant.shop, "shop/redact", body) };
+    }
+
+    const LAST_STATEMENT = "set display_name = ''";
+
+    it("takes one advisory lock however many purchases the shop has", async () => {
+      const locks: unknown[] = [];
+      const { tenantId, redact } = await redactable(async (client, text) => {
+        if (!text.includes(LAST_STATEMENT)) return;
+        const res = await client.query(
+          `select mode, granted, ((classid::bigint << 32) | objid::bigint) as key
+             from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()`,
+        );
+        locks.push(...res.rows);
+      });
+      await seedPurchases(db, tenantId, 250);
+      expect((await counts(db, tenantId))["post_purchase_funnel_state"]).toBe(250);
+      expect(await redact()).toMatchObject({ status: 200, outcome: "processed" });
+      const key = await db.pool.query<{ key: string }>(`select ${TENANT_LOCK} as key`, [tenantId]);
+      expect(locks).toEqual([{ mode: "ExclusiveLock", granted: true, key: key.rows[0]!.key }]);
+      const after = await counts(db, tenantId);
+      expect(after["post_purchase_funnel_state"]).toBe(0);
+      expect(after["post_purchase_changeset_ledger"]).toBe(0);
+    });
+
+    /** The post-purchase API's own sequence (`lockActivePurchase`, apps/api), one statement at a time. */
+    const apiTenant = async (client: pg.PoolClient, tenantId: string) =>
+      (
+        await client.query<{ status: string }>(
+          "select status from convert.tenants where tenant_id = $1 for share",
+          [tenantId],
+        )
+      ).rows[0]?.status;
+    const apiPurchase = async (client: pg.PoolClient, tenantId: string, ref: string) => {
+      await client.query(`select pg_advisory_xact_lock_shared(${TENANT_LOCK})`, [tenantId]);
+      await client.query(
+        "select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2, 0))",
+        [tenantId, ref],
+      );
+    };
+
+    it("waits for an API call that already holds the tenant row, then erases what it wrote", async () => {
+      const { tenantId, redact } = await redactable(async () => {});
+      let redacting: ReturnType<typeof redact> | undefined;
+      await withTenantTransaction(
+        db.pool,
+        tenantId,
+        async (client) => {
+          expect(await apiTenant(client, tenantId)).toBe("active");
+          redacting = redact();
+          // shop/redact queues on the tenant row; the API's remaining locks must still be free to take.
+          await untilBlocked(db, 1);
+          await apiPurchase(client, tenantId, "late");
+          await client.query(
+            `insert into convert.post_purchase_funnel_state
+               (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+             values ($1, 'late', 'recommend', 'upsell', now())`,
+            [tenantId],
+          );
+          await client.query(
+            `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+             values ($1, 'late', 'recommend', 'upsell')`,
+            [tenantId],
+          );
+        },
+        { lockTimeoutMs: 5_000 },
+      );
+      expect(await redacting).toMatchObject({ status: 200, outcome: "processed" });
+      const after = await counts(db, tenantId);
+      expect(after["post_purchase_funnel_state"]).toBe(0);
+      expect(after["post_purchase_changeset_ledger"]).toBe(0);
+    });
+
+    it("makes API calls, order linking and customers/redact wait at the tenant row, never deadlocking with it", async () => {
+      const reached = gate();
+      const resume = gate();
+      // Pause shop/redact between its two locks, the window in which any out-of-order writer would deadlock with it.
+      const { grant, tenantId, redact } = await redactable(async (_client, text) => {
+        if (!text.includes("convert.post_purchase_tenant:")) return;
+        reached.open();
+        await resume.opened;
+      });
+      await seedPurchases(db, tenantId, 2);
+      await db.pool.query(
+        `insert into convert.order_receipts
+           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token)
+         values ($1, 'gid://shopify/Order/7001', '[]', 100, 'USD', now(), 'ref-1')`,
+        [tenantId],
+      );
+      const redacting = redact();
+      try {
+        await reached.opened;
+        const api = withTenantTransaction(db.pool, tenantId, (client) =>
+          apiTenant(client, tenantId),
+        );
+        const linking = withTenantTransaction(db.pool, tenantId, async (client) => {
+          const res = await client.query<{ n: number }>(
+            "select convert.link_post_purchase_orders($1, array['ref-2'], array['9001']) as n",
+            [tenantId],
+          );
+          return res.rows[0]!.n;
+        });
+        const customer = createConvertCustomerRedactHandler({
+          pool: db.pool,
+          resolveTenantId: async () => tenantId,
+        })({
+          kind: "customer_redact",
+          tenant: grant.tenant,
+          webhookId: "w1",
+          receivedAt: new Date(),
+          customerId: "1",
+          ordersToRedact: ["7001"],
+        });
+        const settled = Promise.allSettled([redacting, api, linking, customer]);
+        await untilBlocked(db, 3);
+        resume.open();
+        expect(await settled).toMatchObject([
+          { status: "fulfilled", value: { status: 200, outcome: "processed" } },
+          { status: "fulfilled", value: "uninstalled" },
+          { status: "fulfilled", value: 0 },
+          { status: "fulfilled", value: { deletedRows: 0 } },
+        ]);
+      } finally {
+        resume.open();
+      }
+      const after = await counts(db, tenantId);
+      for (const table of CONSUMER_TABLES) expect(after[table], table).toBe(0);
+    });
   });
 
   it("still refuses shop/redact without a token while the tenant was never uninstalled", async () => {

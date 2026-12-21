@@ -733,6 +733,40 @@ describe("post-purchase retention workflow", () => {
     expect(await steps(t)).toEqual(["busy:step_1", "busy:step_2"]);
   });
 
+  it("returns at once with hasMore while shop/redact holds the tenant, dry run or not", async () => {
+    const t = await tenant();
+    await seed(t, "expired", "31 days", "31 days");
+    const session = await holdTenant(t, async (client) => {
+      await client.query("select 1 from convert.tenants where tenant_id = $1 for update", [t]);
+      await client.query(
+        "select pg_advisory_xact_lock(hashtextextended('convert.post_purchase_tenant:' || $1::uuid::text, 0))",
+        [t],
+      );
+    });
+    try {
+      const started = Date.now();
+      for (const dryRun of [true, false]) {
+        const run = await purge({ tenantId: t, runKey: `redacting-${dryRun}`, dryRun });
+        expect(run).toMatchObject({ status: "completed" });
+        expect(run!.output).toEqual({
+          dryRun,
+          retentionDays: 30,
+          cutoffIso: expect.any(String),
+          deletedFunnelRows: 0,
+          deletedLedgerRows: 0,
+          hasMore: true,
+        });
+      }
+      expect(Date.now() - started).toBeLessThan(4_000);
+      expect(await refs(t)).toEqual({ funnel: ["expired"], ledger: ["expired"] });
+    } finally {
+      await session.release();
+    }
+    expect(await purge({ tenantId: t, runKey: "redacting-after" })).toMatchObject({
+      output: { deletedFunnelRows: 1, deletedLedgerRows: 1, hasMore: false },
+    });
+  });
+
   it("skips a purchase while orders/create links it or customers/redact holds it, without a deadlock", async () => {
     const t = await tenant();
     for (const ref of ["linking", "redacting", "free"]) await seed(t, ref, "31 days", "31 days");

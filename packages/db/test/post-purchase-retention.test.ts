@@ -282,6 +282,60 @@ describe("post-purchase retention purge (migration 0016)", () => {
     await expect(purgeAs(db.pool, "convert_app")).rejects.toMatchObject({ code: "42501" });
   });
 
+  it("never lets convert_app or PUBLIC take purchase locks through convert.lock_post_purchase_references", async () => {
+    const LOCK = "convert.lock_post_purchase_references(uuid,text[])";
+    const res = await db.pool.query(
+      `select has_function_privilege('convert_app', $1::regprocedure, 'EXECUTE') as app,
+              exists (select 1 from pg_proc p, aclexplode(p.proacl) a
+                       where p.oid = $1::regprocedure and a.grantee = 0) as public`,
+      [LOCK],
+    );
+    expect(res.rows).toEqual([{ app: false, public: false }]);
+    const tenant = await newTenant(db.pool);
+    await expect(
+      withTenantTransaction(db.pool, tenant, (client) =>
+        client.query("select convert.lock_post_purchase_references($1, array['any'])", [tenant]),
+      ),
+    ).rejects.toMatchObject({ code: "42501" });
+  });
+
+  it("replaces order linking and customers/redact without changing their security attributes or grants", async () => {
+    const res = await db.pool.query(
+      `select p.proname, p.prosecdef as secdef, p.proconfig as config,
+              p.proowner = t.relowner as table_owner,
+              has_function_privilege('convert_app', p.oid, 'EXECUTE') as app,
+              exists (select 1 from aclexplode(p.proacl) a where a.grantee = 0) as public
+         from pg_proc p, pg_class t
+        where p.oid = any($1::regprocedure[]) and t.oid = 'convert.post_purchase_changeset_ledger'::regclass
+        order by p.proname`,
+      [
+        [
+          "convert.link_post_purchase_orders(uuid,text[],text[])",
+          "convert.redact_customer_orders(uuid,text[])",
+        ],
+      ],
+    );
+    const attributes = {
+      secdef: true,
+      config: ["search_path=pg_catalog, convert, pg_temp"],
+      table_owner: true,
+      app: true,
+      public: false,
+    };
+    expect(res.rows).toEqual([
+      { proname: "link_post_purchase_orders", ...attributes },
+      { proname: "redact_customer_orders", ...attributes },
+    ]);
+    const [tenant, other] = [await newTenant(db.pool), await newTenant(db.pool)];
+    await expect(
+      withTenantTransaction(db.pool, tenant, (client) =>
+        client.query("select convert.link_post_purchase_orders($1, array['r'], array['1'])", [
+          other,
+        ]),
+      ),
+    ).rejects.toMatchObject({ code: "42501" });
+  });
+
   it("runs for a real NOSUPERUSER NOBYPASSRLS login role that is a member of convert_workflow_worker", async () => {
     const tenant = await newTenant(db.pool);
     await seedReference(db.pool, tenant, "login-old", { funnel: "31 days", ledger: "31 days" });
@@ -660,6 +714,43 @@ describe("post-purchase retention purge (migration 0016)", () => {
       });
       expect(await ledgerSteps(db.pool, tenant)).toEqual(["busy:step_1", "busy:step_2"]);
       expect((await references(db.pool, tenant)).funnel).toEqual(["busy"]);
+    });
+
+    it("skips a whole tenant under shop/redact without waiting, purges the others, and returns to it later", async () => {
+      const [redacting, other] = [await newTenant(db.pool), await newTenant(db.pool)];
+      // The redacting tenant's purchases are the oldest, so the scan meets it first, and more than once.
+      for (const ref of ["a1", "a2", "a3"])
+        await seedReference(db.pool, redacting, ref, { funnel: "50 days", ledger: "50 days" });
+      for (const ref of ["b1", "b2"])
+        await seedReference(db.pool, other, ref, { funnel: "40 days", ledger: "40 days" });
+      const session = await holdTenant(redacting, async (client) => {
+        await client.query("select 1 from convert.tenants where tenant_id = $1 for update", [
+          redacting,
+        ]);
+        await client.query(
+          "select pg_advisory_xact_lock(hashtextextended('convert.post_purchase_tenant:' || $1::uuid::text, 0))",
+          [redacting],
+        );
+      });
+      try {
+        expect(await purgePromptly()).toEqual({
+          deleted_funnel_rows: 2,
+          deleted_ledger_rows: 2,
+          skipped: false,
+          has_more: true,
+        });
+        expect((await references(db.pool, redacting)).funnel).toEqual(["a1", "a2", "a3"]);
+        expect((await references(db.pool, redacting)).ledger).toEqual(["a1", "a2", "a3"]);
+        expect(await references(db.pool, other)).toEqual({ funnel: [], ledger: [] });
+      } finally {
+        await session.release();
+      }
+      expect(await purgePromptly()).toEqual({
+        deleted_funnel_rows: 3,
+        deleted_ledger_rows: 3,
+        skipped: false,
+        has_more: false,
+      });
     });
 
     it("deletes a purchase once its lock is released", async () => {
