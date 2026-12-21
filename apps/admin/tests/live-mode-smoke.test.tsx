@@ -170,6 +170,8 @@ it("renders live data on every configured page with no preview content", async (
   expect(config).toContain(
     "Review version 7 of your store settings. Publishing is turned off in this environment.",
   );
+  expect(config).toContain("<p>Publishing is turned off in this environment.</p>");
+  expect(config).not.toContain("Connect a live store to publish changes.");
   expect(config).toContain("Smoke Ruleset");
   expect(config).not.toMatch(/sample store settings|Tableware pairings/);
   // Every call carried only the gateway credential and went to the configured hosts.

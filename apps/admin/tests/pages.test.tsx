@@ -130,6 +130,10 @@ it("keeps the sample size calculator collapsed on Overview", async () => {
   const html = render(await Dashboard());
   expect(html).toMatch(/<details class="plan-experiment"><summary>Plan experiment<\/summary>/);
   expect(html).toContain("Sample size calculator");
+  expect(html).toContain("Smallest relative lift to detect (%)");
+  expect(html).toContain("Significance level");
+  expect(html).not.toContain("Error margin");
+  expect(html).toContain("Tests a move from 4.0% to 4.6% conversion.");
   expect(html).toContain(">Inspect offers</a>");
 });
 

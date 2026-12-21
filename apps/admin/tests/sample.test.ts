@@ -53,11 +53,27 @@ test("common rule conditions read as sentences, never raw JSON", () => {
     [{ type: "currency_code", operator: "in", currencies: ["USD"] }, "currency is USD"],
     [
       { type: "cart_contains_variant", operator: "any", variantIds: ["a", "b"] },
-      "cart includes variant a or b",
+      "cart includes variants a or b",
     ],
     [
       { type: "cart_contains_product", operator: "all", productIds: ["a", "b"] },
-      "cart includes all of product a, b",
+      "cart includes all products a and b",
+    ],
+    [
+      { type: "cart_contains_product", operator: "all", productIds: ["a", "b", "c"] },
+      "cart includes all products a, b and c",
+    ],
+    [
+      { type: "cart_contains_product", operator: "all", productIds: ["a"] },
+      "cart includes product a",
+    ],
+    [
+      { type: "cart_contains_product", operator: "any", productIds: ["a", "b"] },
+      "cart includes products a or b",
+    ],
+    [
+      { type: "cart_contains_tag", operator: "all", tags: ["gift", "sale"] },
+      "cart has all tags gift and sale",
     ],
     [
       { type: "cart_contains_tag", operator: "none", tags: ["gift"] },
@@ -65,7 +81,7 @@ test("common rule conditions read as sentences, never raw JSON", () => {
     ],
     [
       { type: "customer_tag", operator: "none", tags: ["vip", "staff"] },
-      "customer does not have tag vip or staff",
+      "customer does not have tags vip or staff",
     ],
     [{ type: "cart_line_count", min: 1 }, "cart has at least 1 line"],
     [{ type: "cart_line_count", min: 2, mode: "total_quantity" }, "cart has at least 2 items"],

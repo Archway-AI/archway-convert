@@ -270,6 +270,7 @@ main > .panel,
   display: block;
   color: var(--color-muted);
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 .metrics a {
   font-size: 13px;
@@ -400,6 +401,10 @@ td code.variant-key {
 .changes {
   margin: 8px 0;
   padding-left: 20px;
+  overflow-wrap: anywhere;
+}
+.changes strong {
+  font-weight: 600;
 }
 details {
   margin-top: 16px;
@@ -1130,6 +1135,7 @@ a.btn-secondary:hover {
 .review-dialog > .actions {
   margin-top: 20px;
 }
+.change-values,
 .conflict-values {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1144,10 +1150,12 @@ a.btn-secondary:hover {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.change-values dt,
 .conflict-values dt {
   color: var(--color-muted);
   font-size: 13px;
 }
+.change-values dd,
 .conflict-values dd {
   margin: 4px 0 0;
   overflow-wrap: anywhere;

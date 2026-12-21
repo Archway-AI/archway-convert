@@ -124,12 +124,12 @@ export function computeSampleSize({
   if (![p, mdeRelative, alpha, power, dailyTraffic].every(Number.isFinite))
     return fail("Enter a number in every field.");
   if (!(p > 0 && p < 1)) return fail("Enter a baseline conversion rate between 0% and 100%.");
-  if (!(mdeRelative > 0)) return fail("Enter a smallest lift to detect above 0%.");
+  if (!(mdeRelative > 0)) return fail("Enter a relative lift above 0%.");
   const delta = p * mdeRelative;
   const q = p + delta;
   if (!(q < 1)) return fail("Baseline plus lift must stay below a 100% conversion rate.");
   if (!(alpha > 0 && alpha < power && power > 0.5 && power < 1))
-    return fail("Choose an error margin below the statistical power.");
+    return fail("Choose a significance level below the statistical power.");
   if (!(Number.isInteger(dailyTraffic) && dailyTraffic >= 1))
     return fail("Enter daily visitors as a whole number of at least 1.");
 
@@ -156,6 +156,21 @@ export function computeSampleSize({
 
 const count = new Intl.NumberFormat("en-US");
 
+const percent = (rate: number, digits: number) =>
+  new Intl.NumberFormat("en-US", {
+    style: "percent",
+    minimumFractionDigits: 1,
+    maximumFractionDigits: digits,
+  }).format(rate);
+
+/** Shows what a relative lift means, with extra decimals only when both rates would read the same. */
+export function workedExample(baselineRate: number, mdeRelative: number) {
+  const target = baselineRate + baselineRate * mdeRelative;
+  let digits = 2;
+  while (digits < 12 && percent(baselineRate, digits) === percent(target, digits)) digits++;
+  return `Tests a move from ${percent(baselineRate, digits)} to ${percent(target, digits)} conversion.`;
+}
+
 export function SampleSizeCalculator() {
   const id = useId();
   const [baseline, setBaseline] = useState("4.0");
@@ -163,16 +178,18 @@ export function SampleSizeCalculator() {
   const [power, setPower] = useState("0.8");
   const [alpha, setAlpha] = useState("0.05");
   const [traffic, setTraffic] = useState("2000");
+  const baselineRate = parse(baseline) / 100;
+  const mdeRelative = parse(lift) / 100;
   const result = computeSampleSize({
-    baselineRate: parse(baseline) / 100,
-    mdeRelative: parse(lift) / 100,
+    baselineRate,
+    mdeRelative,
     alpha: Number(alpha),
     power: Number(power),
     dailyTraffic: parse(traffic),
   });
   const fields = [
     ["baseline", "Baseline conversion rate (%)", baseline, setBaseline, "0.1"],
-    ["lift", "Smallest lift to detect (%)", lift, setLift, "1"],
+    ["lift", "Smallest relative lift to detect (%)", lift, setLift, "1"],
     ["traffic", "Daily visitors", traffic, setTraffic, "1"],
   ] as const;
   return (
@@ -202,7 +219,7 @@ export function SampleSizeCalculator() {
           </select>
         </label>
         <label htmlFor={id + "alpha"}>
-          Error margin
+          Significance level
           <select id={id + "alpha"} value={alpha} onChange={(e) => setAlpha(e.target.value)}>
             <option value="0.05">5% (95% confidence)</option>
             <option value="0.01">1% (99% confidence)</option>
@@ -211,27 +228,30 @@ export function SampleSizeCalculator() {
       </div>
       <div aria-live="polite">
         {result.ok ? (
-          <dl className="columns">
-            {(
-              [
-                ["Control group", result.controlExposures, "visitors"],
-                ["Test group", result.treatmentExposures, "visitors"],
-                ["Total needed", result.totalExposures, "visitors"],
+          <>
+            <p>{workedExample(baselineRate, mdeRelative)}</p>
+            <dl className="columns">
+              {(
                 [
-                  "Estimated run",
-                  result.estimatedDays,
-                  result.estimatedDays === 1 ? "day" : "days",
-                ],
-              ] as const
-            ).map(([label, value, unit]) => (
-              <div key={label}>
-                <dt className="muted">{label}</dt>
-                <dd style={{ margin: "4px 0 0" }}>
-                  <strong>{count.format(value)}</strong> {unit}
-                </dd>
-              </div>
-            ))}
-          </dl>
+                  ["Control group", result.controlExposures, "visitors"],
+                  ["Test group", result.treatmentExposures, "visitors"],
+                  ["Total needed", result.totalExposures, "visitors"],
+                  [
+                    "Estimated run",
+                    result.estimatedDays,
+                    result.estimatedDays === 1 ? "day" : "days",
+                  ],
+                ] as const
+              ).map(([label, value, unit]) => (
+                <div key={label}>
+                  <dt className="muted">{label}</dt>
+                  <dd style={{ margin: "4px 0 0" }}>
+                    <strong>{count.format(value)}</strong> {unit}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </>
         ) : (
           <p className="warning">{result.message}</p>
         )}

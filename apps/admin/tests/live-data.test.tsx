@@ -373,13 +373,29 @@ it("names the verified store in reporting headers without a store picker", async
 it("scopes the checkout KPIs to their experiment", async () => {
   fetchMock.mockResolvedValueOnce(Response.json(report));
   const html = render(await Dashboard());
-  expect(html).toContain('+2.5 pts</strong><span class="kpi-scope">Checkout test</span>');
-  expect(html).toContain('+€3.25</strong><span class="kpi-scope">Checkout test</span>');
+  const scope =
+    '</strong><span class="kpi-scope">Checkout test<span class="sep"> · </span>variant</span>';
+  expect(html).toContain("+2.5 pts" + scope);
+  expect(html).toContain("+€3.25" + scope);
   expect(html.match(/kpi-scope/g)).toHaveLength(2);
 
   fetchMock.mockResolvedValueOnce(Response.json({ ...report, experiments: [] }));
   const idle = render(await Dashboard());
   expect(idle.match(/-<\/strong><span class="kpi-scope">No checkout test</g)).toHaveLength(2);
+});
+
+it("names the variant behind the checkout KPIs when one test has several", async () => {
+  const experiments = [
+    { ...experiment, treatmentVariantKey: "short-form", liftPp: 1.1, aovLiftCents: null },
+    { ...experiment, treatmentVariantKey: "express-pay", liftPp: 4.4, aovLiftCents: 250 },
+  ];
+  fetchMock.mockResolvedValueOnce(Response.json({ ...report, experiments }));
+  const html = render(await Dashboard());
+  const scope =
+    '</strong><span class="kpi-scope">Checkout test<span class="sep"> · </span>express-pay</span>';
+  expect(html).toContain("+4.4 pts" + scope);
+  expect(html).toContain("+€2.50" + scope);
+  expect(html).not.toContain('<span class="sep"> · </span>short-form');
 });
 
 it("shows placeholders instead of statistics before both variants have traffic", async () => {
@@ -846,7 +862,7 @@ it("never substitutes preview promos for an unavailable live workspace", async (
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
-it("shows each cart value trigger bound as money, including zero", async () => {
+it("shows each cart value trigger bound in minor units, including zero", async () => {
   const profile = {
     ...sample,
     promoPlacements: [
@@ -868,7 +884,7 @@ it("shows each cart value trigger bound as money, including zero", async () => {
   );
   const html = render(await Promos({}));
   expect(html).toContain(
-    "Cart value at least $0.00, Cart value at most $0.00, Cart value at least $0.01 and at most $7.50",
+    "Cart value at least 0 minor units, Cart value at most 0 minor units, Cart value at least 1 minor unit and at most 750 minor units",
   );
 });
 

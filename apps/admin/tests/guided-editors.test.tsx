@@ -27,7 +27,12 @@ import {
 } from "../src/app/config/guided-builders";
 import { collectCatalogItems } from "../src/app/rulesets/preview";
 import Sandbox from "../src/app/rulesets/sandbox";
-import { computeSampleSize, SampleSizeCalculator } from "../src/app/sample-size-calculator";
+import {
+  computeSampleSize,
+  SampleSizeCalculator,
+  workedExample,
+} from "../src/app/sample-size-calculator";
+import { shortenIds } from "../src/ids";
 import { sample } from "../src/sample";
 
 const profileText = JSON.stringify(sample, null, 2);
@@ -144,19 +149,46 @@ describe("sample size calculator", () => {
     expect(shown()).toContain("35,886");
     expect(shown()).toContain("18 days");
     enter("Baseline conversion rate", "10");
-    enter("Smallest lift to detect", "20");
+    enter("Smallest relative lift to detect (%)", "20");
+    expect(shown()).toContain("Tests a move from 10.0% to 12.0% conversion.");
     enter("Daily visitors", "1000");
     expect(shown()).toContain("3,841");
     expect(shown()).toContain("7,682");
     expect(shown()).toContain("8 days");
     enter("Statistical power", "0.9");
-    enter("Error margin", "0.01");
+    enter("Significance level", "0.01");
     expect(shown()).not.toContain("3,841");
     enter("Baseline conversion rate", "");
     expect(shown()).toContain("Enter a number in every field.");
+    expect(shown()).not.toContain("Tests a move");
     enter("Baseline conversion rate", "95");
     expect(shown()).toContain("below a 100% conversion rate");
     expect(shown()).not.toMatch(/NaN|Infinity/);
+  });
+
+  it("explains the relative lift with a worked example", () => {
+    mount(<SampleSizeCalculator />);
+    expect(shown()).toContain("Tests a move from 4.0% to 4.6% conversion.");
+    expect(workedExample(0.033, 0.1)).toBe("Tests a move from 3.3% to 3.63% conversion.");
+    expect(workedExample(0.01, 0.001)).toBe("Tests a move from 1.0% to 1.001% conversion.");
+  });
+
+  it("names the field to fix when the lift or significance level is out of range", () => {
+    const valid = {
+      baselineRate: 0.04,
+      mdeRelative: 0.15,
+      alpha: 0.05,
+      power: 0.8,
+      dailyTraffic: 2000,
+    };
+    expect(computeSampleSize({ ...valid, mdeRelative: 0 })).toEqual({
+      ok: false,
+      message: "Enter a relative lift above 0%.",
+    });
+    expect(computeSampleSize({ ...valid, alpha: 0.9 })).toEqual({
+      ok: false,
+      message: "Choose a significance level below the statistical power.",
+    });
   });
 
   it("labels every control and adds no KPI tiles", () => {
@@ -1034,6 +1066,20 @@ describe("cart sandbox catalog", () => {
     expect(shown()).not.toContain("gid://");
     expect(outputs()[0]).toContain("Variant #9100000000024");
     expect(container.querySelector(`p[aria-live] code[title="${offered}"]`)).not.toBeNull();
+  });
+
+  it("shortens whole Shopify ids only", () => {
+    const odd = "gid://shopify/ProductVariant/123abc";
+    const id = "gid://shopify/ProductVariant/123";
+    for (const kept of [odd, id + "-4", id + "_4", id + "/4", id + "?a=1", "x" + id])
+      expect(shortenIds(kept)).toBe(kept);
+    expect(shortenIds(`(cart includes variants ${id}, ${odd} or ${id})`)).toBe(
+      `(cart includes variants #123, ${odd} or #123)`,
+    );
+    expect(collectCatalogItems([{ variantIds: [odd, id] }]).map(({ label }) => label)).toEqual([
+      "Variant " + odd,
+      "Variant #123",
+    ]);
   });
 
   it("keeps the default mug behaviour", () => {

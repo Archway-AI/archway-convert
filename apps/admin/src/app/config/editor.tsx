@@ -300,7 +300,11 @@ export default function Editor({
           </>
         )}
         {!applyEnabled && (
-          <p>Apply is unavailable in preview. Connect a live store to publish changes.</p>
+          <p>
+            {workspace?.source === "live"
+              ? "Publishing is turned off in this environment."
+              : "Connect a live store to publish changes."}
+          </p>
         )}
         <div className="actions">
           <Button

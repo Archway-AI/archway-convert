@@ -109,6 +109,7 @@ it("renders the sample baseline as a disabled preview", () => {
     "Try changes on the sample store settings. Publishing stays off in preview.",
   );
   expect(markup).toContain("Sign in through Archway Console");
+  expect(markup).toContain("<p>Connect a live store to publish changes.</p>");
   expect(markup).toContain(review(sample).desiredDigest);
   expect(markup).toMatch(/<button[^>]+disabled[^>]*>Apply<\/button>/);
   expect(markup).toMatch(/data-variant="secondary"[^>]*>Validate</);
@@ -128,7 +129,14 @@ it("renders the live baseline version", () => {
   // Nothing has changed yet, so there is nothing to count.
   expect(markup).toContain("Your store settings are up to date.");
   expect(markup).not.toMatch(/\d+ (added|updated|removed)/);
-  expect(markup).not.toContain("Apply is unavailable");
+  expect(markup).not.toContain("<p>Publishing is turned off in this environment.</p>");
+  expect(markup).not.toContain("Connect a live store to publish changes.");
+});
+
+it("never asks a connected read-only store to connect", () => {
+  const markup = renderToStaticMarkup(<ConfigView baseline={{ ...live, applyEnabled: false }} />);
+  expect(markup).toContain("<p>Publishing is turned off in this environment.</p>");
+  expect(markup).not.toContain("Connect a live store to publish changes.");
 });
 
 const live = { source: "live", version: 7, digest, profile: sample, applyEnabled: true } as const;
@@ -159,6 +167,10 @@ it("opens source JSON for ?view=source only", async () => {
   for (const view of [undefined, "other"])
     expect(await renderPage(view)).not.toContain("<details open");
 });
+
+const changed = (path: string, before: string, after: string) =>
+  `<li><strong>${path}</strong><dl class="change-values">` +
+  `<div><dt>Before</dt><dd>${before}</dd></div><div><dt>After</dt><dd>${after}</dd></div></dl></li>`;
 
 it("renders readable before and after values", () => {
   const [bar] = sample.promoPlacements!;
@@ -191,11 +203,11 @@ it("renders readable before and after values", () => {
   );
   for (const line of [
     "<h3>Promo placement</h3>",
-    "enabled: off to on",
-    "freeShippingThresholdCents: $50.00 to $75.00",
-    "messages[1]: One to Uno",
+    changed("enabled", "off", "on"),
+    changed("freeShippingThresholdCents", "$50.00", "$75.00"),
+    changed("messages[1]", "One", "Uno"),
     "<h3>Survey</h3>",
-    "options.social.label: Social media to Social & Creators",
+    changed("options.social.label", "Social media", "Social & Creators"),
     "<h3>Landing page</h3>",
     "Removed <code>studio</code>",
   ])
@@ -239,6 +251,13 @@ it("shows amounts in the entry currency, reorders, and differences past the leng
   const [long] = changeLines(change("body", "x".repeat(400) + "1", "x".repeat(400) + "2"));
   expect(long!.before).not.toBe(long!.after);
   expect(long!.before.length).toBeLessThan(200);
+});
+
+it("keeps sentences that contain the word to apart", () => {
+  const markup = renderToStaticMarkup(
+    <PlanChanges changes={[change("body", "Add $10 to unlock", "Go to checkout to save")]} />,
+  );
+  expect(markup).toContain(changed("body", "Add $10 to unlock", "Go to checkout to save"));
 });
 
 it("asks for sign-in when a plan is unauthorized", async () => {

@@ -62,7 +62,6 @@ function PromoCard({
   const targeting = targetingSummary(promo);
   const bar = promo.kind === "promo_bar" ? promo : null;
   const overlay = promo.kind === "promo_overlay" ? promo : null;
-  const currency = bar?.currencyCode ?? "USD";
   const more = bar ? bar.messages.length - 1 : 0;
   return (
     <Card className="panel">
@@ -82,7 +81,7 @@ function PromoCard({
       {targeting && <Detail label="Targeting">{targeting}</Detail>}
       {bar?.freeShippingThresholdCents !== undefined && (
         <Detail label="Free shipping threshold">
-          {formatMinorUnitsMoney(bar.freeShippingThresholdCents, currency)}
+          {formatMinorUnitsMoney(bar.freeShippingThresholdCents, bar.currencyCode ?? "USD")}
         </Detail>
       )}
       {bar?.completedMessage && <Detail label="When unlocked">{bar.completedMessage}</Detail>}
@@ -94,7 +93,7 @@ function PromoCard({
       )}
       {overlay && (
         <Detail label="Triggers">
-          {overlay.triggers.map((t) => triggerLabel(t, currency)).join(", ")}
+          {overlay.triggers.map((trigger) => triggerLabel(trigger)).join(", ")}
         </Detail>
       )}
       {experiment && (

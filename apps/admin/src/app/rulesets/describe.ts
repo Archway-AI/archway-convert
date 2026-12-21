@@ -24,16 +24,22 @@ function amount(noun: string, min: number | undefined, max: number | undefined) 
   return `any number of ${noun}s`;
 }
 
-/** "cart includes product a or b", "cart does not have tag gift" and so on. */
+/** "a", "a or b", "a, b or c". */
+const listed = (items: readonly string[], word: "and" | "or") =>
+  items.length > 1 ? `${items.slice(0, -1).join(", ")} ${word} ${items.at(-1)}` : items.join();
+
+/** "cart includes products a or b", "cart does not have tag gift" and so on. */
 function contains(
   [has, lacks]: readonly [has: string, lacks: string],
   operator: SetOperator,
   noun: string,
   items: readonly string[],
 ) {
-  if (operator === "none") return `${lacks} ${noun} ${items.join(" or ")}`;
-  if (operator === "all" && items.length > 1) return `${has} all of ${noun} ${items.join(", ")}`;
-  return `${has} ${noun} ${items.join(" or ")}`;
+  const many = items.length > 1;
+  const nouns = many ? noun + "s" : noun;
+  if (operator === "none") return `${lacks} ${nouns} ${listed(items, "or")}`;
+  if (operator === "all" && many) return `${has} all ${nouns} ${listed(items, "and")}`;
+  return `${has} ${nouns} ${listed(items, "or")}`;
 }
 const cartIncludes = ["cart includes", "cart does not include"] as const;
 const cartHas = ["cart has", "cart does not have"] as const;

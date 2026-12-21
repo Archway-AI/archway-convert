@@ -49,7 +49,7 @@ const routes = Object.entries({
   "/": "Traffic mismatch",
   "/rulesets": "linen-towel",
   "/blocks": "PCI-safe",
-  "/promos": "Fixed, active until Jan 11, 2027",
+  "/promos": "Free shipping on the studio collection",
   "/surveys": "Thank-you page, after details",
   "/landing-pages": "The studio collection",
   "/config": "convert-profile.json",
@@ -229,7 +229,7 @@ async function openSourceJson(page) {
 }
 const monoLoaded = () =>
   [...document.fonts].some((f) => f.status === "loaded" && f.family.includes("Geist Mono"));
-/** Raw ids start hidden, show when their disclosure opens, and hide again when it closes. */
+/** Raw ids start hidden. Enter opens their disclosure in the mono font, and Space closes it. */
 async function checkTechnicalDetails(page, values, label) {
   const main = page.getByRole("main");
   for (const value of values) {
@@ -239,14 +239,34 @@ async function checkTechnicalDetails(page, values, label) {
       .first();
     const code = details.locator("code", { hasText: value }).first();
     assert.equal(await code.isVisible(), false, `${value} starts hidden ${label}`);
-    await details.locator("summary").click();
+    const summary = details.locator("summary");
+    await summary.focus();
+    await page.keyboard.press("Enter");
     await code.waitFor({ state: "visible" });
+    assert.match(await code.evaluate((n) => getComputedStyle(n).fontFamily), mono);
     await page.waitForFunction(monoLoaded, null, { timeout: 5000 });
     const overflow = await page.evaluate(horizontalOverflow);
     assert(overflow <= 0, `Technical details overflow by ${overflow}px ${label}`);
-    await details.locator("summary").click();
+    await page.keyboard.press("Space");
     await code.waitFor({ state: "hidden" });
   }
+}
+/** One field of the change plan, with its name and both values in their own elements. */
+async function checkChange(page, scope, path, before, after) {
+  const line = scope
+    .locator(".changes > li")
+    .filter({ has: page.locator(`strong:text-is(${JSON.stringify(path)})`) });
+  await line.waitFor({ timeout: 5000 });
+  assert.deepEqual(
+    await line.locator("dt, dd").allTextContents(),
+    ["Before", before, "After", after],
+    "Change to " + path,
+  );
+}
+/** The dialog scrolls on its own, so page overflow does not cover it. */
+async function checkDialogOverflow(dialog, width) {
+  const overflow = await dialog.evaluate((n) => n.scrollWidth - n.clientWidth);
+  assert(overflow <= 0, `Review dialog overflows by ${overflow}px at ${width}`);
 }
 async function openTechnicalDetails(page) {
   await page.locator("summary", { hasText: "Technical details" }).click();
@@ -296,6 +316,8 @@ async function checkPromoControls(page, label) {
     const duplicate = main.getByRole("button", { name: "Duplicate " + key });
     assert(await duplicate.isVisible(), "Duplicate " + label);
   }
+  // The sample deadline passes in January 2027, so either state is correct.
+  assert.match(await main.innerText(), /Fixed, (?:active until|ended) Jan 11, 2027/);
   await checkTechnicalDetails(page, ["studio-weekend-shipping", "tableware-restock"], label);
   assert(await main.getByRole("link", { name: "+ New promo" }).isVisible(), "New promo " + label);
   assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
@@ -351,15 +373,14 @@ async function auditPromoEditor(page, width, prefix) {
 
   await bar.getByRole("button", { name: "Review and publish" }).click();
   const dialog = page.getByRole("dialog", { name: "Review and publish" });
-  await dialog
-    .getByText(`messages[1]: Free shipping on the studio collection to ${message}`)
-    .waitFor({ timeout: 5000 });
+  await checkChange(page, dialog, "messages[1]", "Free shipping on the studio collection", message);
   assert(
     await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
     "Preview apply",
   );
   assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
   await noOverflow("reviewing");
+  await checkDialogOverflow(dialog, width);
   await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
@@ -463,18 +484,19 @@ async function auditSurveyEditor(page, width, prefix) {
 
   await bar.getByRole("button", { name: "Review and publish" }).click();
   const dialog = page.getByRole("dialog", { name: "Review and publish" });
-  for (const line of [
-    `prompt: How did you first hear about Fieldwork Goods? to ${prompt}`,
-    "options.search.label: Search to Search engine",
-    "incentive.couponCode: not set to THANKS10",
+  for (const [path, before, after] of [
+    ["prompt", "How did you first hear about Fieldwork Goods?", prompt],
+    ["options.search.label", "Search", "Search engine"],
+    ["incentive.couponCode", "not set", "THANKS10"],
   ])
-    await dialog.getByText(line, { exact: true }).waitFor({ timeout: 5000 });
+    await checkChange(page, dialog, path, before, after);
   assert(
     await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
     "Preview apply",
   );
   assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
   await noOverflow("reviewing");
+  await checkDialogOverflow(dialog, width);
   await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
@@ -675,6 +697,7 @@ async function auditDefault() {
         assert.equal(await calculator.isVisible(), false, "Calculator starts collapsed");
         await page.locator("summary", { hasText: /^Plan experiment$/ }).click();
         await calculator.waitFor({ state: "visible" });
+        assert(await page.getByText("Tests a move from 4.0% to 4.6% conversion.").isVisible());
         await checkOverflow("opening Plan experiment");
         const wrapped = await page
           .locator('td[data-label="Lift"], td[data-label="p-value"], .range')
@@ -771,7 +794,7 @@ async function auditDefault() {
         profile.landingPages[0].enabled = false;
         await editor.fill(JSON.stringify(profile));
         await page.getByRole("button", { name: "Review changes", exact: true }).click();
-        await page.getByText("enabled: on to off").waitFor({ timeout: 5000 });
+        await checkChange(page, page.getByRole("main"), "enabled", "on", "off");
         await openTechnicalDetails(page);
         await page
           .locator("code")

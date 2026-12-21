@@ -23,8 +23,25 @@ it("prints fixed deadlines as the UTC day, whatever the time zone", () => {
 it("names triggers in plain words, with amounts in the given currency", () => {
   expect(triggerLabel({ type: "dwell_seconds", minSeconds: 15 })).toBe("After 15 seconds on page");
   expect(triggerLabel({ type: "dwell_seconds", minSeconds: 1 })).toBe("After 1 second on page");
-  expect(triggerLabel({ type: "cart_value", minCents: 5000 })).toBe("Cart value at least $50.00");
+  expect(triggerLabel({ type: "cart_value", minCents: 5000 }, "USD")).toBe(
+    "Cart value at least $50.00",
+  );
   expect(triggerLabel({ type: "cart_value", maxCents: 5000 }, "JPY")).toBe(
     "Cart value at most ¥5,000",
+  );
+});
+
+it("keeps amounts in minor units when no valid currency is given", () => {
+  expect(triggerLabel({ type: "cart_value", minCents: 5000 })).toBe(
+    "Cart value at least 5,000 minor units",
+  );
+  expect(triggerLabel({ type: "cart_value", minCents: 1, maxCents: 5000 }, "dollars")).toBe(
+    "Cart value at least 1 minor unit and at most 5,000 minor units",
+  );
+});
+
+it("reports a malformed fixed deadline instead of throwing", () => {
+  expect(countdownSummary({ mode: "fixed", endsAtIso: "next Friday" }, 0)).toBe(
+    "Fixed, invalid deadline",
   );
 });

@@ -24,9 +24,17 @@ const day = new Intl.DateTimeFormat("en-US", {
   timeZone: "UTC",
 });
 
+const count = new Intl.NumberFormat("en-US");
+
+/** Overlays have no currency setting, so an amount without one stays in minor units. */
+const amount = (minor: number, currency?: string) =>
+  currency && /^[A-Z]{3}$/.test(currency)
+    ? formatMinorUnitsMoney(minor, currency)
+    : `${count.format(minor)} minor ${minor === 1 ? "unit" : "units"}`;
+
 export function triggerLabel(
   trigger: Extract<Placement, { kind: "promo_overlay" }>["triggers"][number],
-  currency = "USD",
+  currency?: string,
 ) {
   switch (trigger.type) {
     case "exit_intent":
@@ -37,9 +45,10 @@ export function triggerLabel(
       return `After ${counted(trigger.minSeconds, "second")} on page`;
     case "cart_value": {
       const bounds = [];
-      const money = (minor: number) => formatMinorUnitsMoney(minor, currency);
-      if (trigger.minCents !== undefined) bounds.push(`at least ${money(trigger.minCents)}`);
-      if (trigger.maxCents !== undefined) bounds.push(`at most ${money(trigger.maxCents)}`);
+      if (trigger.minCents !== undefined)
+        bounds.push(`at least ${amount(trigger.minCents, currency)}`);
+      if (trigger.maxCents !== undefined)
+        bounds.push(`at most ${amount(trigger.maxCents, currency)}`);
       return `Cart value ${bounds.join(" and ")}`;
     }
   }
@@ -77,6 +86,7 @@ export function targetingSummary(promo: Placement) {
 export function countdownSummary(timer: Countdown, now: number) {
   if (timer.mode === "fixed") {
     const endsAt = Date.parse(timer.endsAtIso);
+    if (Number.isNaN(endsAt)) return "Fixed, invalid deadline";
     return `Fixed, ${endsAt <= now ? "ended" : "active until"} ${day.format(endsAt)}`;
   }
   const { startedAtMs, durationSeconds } = timer;

@@ -15,6 +15,7 @@ import { gatewayAuthorization } from "../http";
 import { formatMinorUnitsMoney } from "../money";
 import { loadReport, type LiveOverviewResponse } from "../live-data";
 import { PageHeader } from "../page-header";
+import { Sep } from "../sep";
 import { ReportError } from "../report-error";
 import { parseWindowDays } from "../window";
 import { DateWindow } from "./date-window";
@@ -199,7 +200,15 @@ export default async function Dashboard(props?: DashboardProps) {
   const currency = live?.currencyCode ?? "USD";
   const money = (minor: number, signed = false) => formatMinorUnitsMoney(minor, currency, signed);
   const aov = checkout?.aovLiftCents;
-  const checkoutName = checkout?.experiment.name ?? "No checkout test";
+  const checkoutScope = checkout ? (
+    <>
+      {checkout.experiment.name}
+      <Sep />
+      {checkout.treatment.variantKey}
+    </>
+  ) : (
+    "No checkout test"
+  );
   const metrics = [
     [
       "Active experiments",
@@ -212,14 +221,14 @@ export default async function Dashboard(props?: DashboardProps) {
       "Checkout completion lift",
       checkout && checkout.hasSample ? points(checkout.result.lift) + " pts" : null,
       ShoppingBag,
-      checkoutName,
+      checkoutScope,
       undefined,
     ],
     [
       "Average order value lift",
       aov == null ? null : money(aov, true),
       ChartNoAxesCombined,
-      checkoutName,
+      checkoutScope,
       undefined,
     ],
     [
@@ -249,12 +258,12 @@ export default async function Dashboard(props?: DashboardProps) {
       </PageHeader>
       <p className="muted">Experiment performance in {currency}</p>
       <div className="metrics">
-        {metrics.map(([label, value, Icon, experimentName, emptyAction]) => (
+        {metrics.map(([label, value, Icon, scope, emptyAction]) => (
           <Card key={label}>
             <Icon size={19} />
             <p>{label}</p>
             <Metric value={value} {...(emptyAction ? { emptyAction } : {})} />
-            {experimentName && <span className="kpi-scope">{experimentName}</span>}
+            {scope && <span className="kpi-scope">{scope}</span>}
           </Card>
         ))}
       </div>

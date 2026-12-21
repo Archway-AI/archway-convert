@@ -543,7 +543,24 @@ async function stageMessage(message: string) {
 const messageInput = () =>
   container.querySelector<HTMLInputElement>("form input:not([type=checkbox])")!;
 
+/** The change plan in the open review, one [field, before, after] per setting. */
+const reviewedChanges = () =>
+  [...container.querySelectorAll("dialog .changes > li")].map((line) => [
+    line.querySelector("strong")!.textContent,
+    ...[...line.querySelectorAll("dl > div")].map((pair, i) => {
+      expect(pair.querySelector("dt")!.textContent).toBe(["Before", "After"][i]);
+      return pair.querySelector("dd")!.textContent;
+    }),
+  ]);
+
 describe("promos workspace", () => {
+  it("never shows an overlay cart value in a currency the store did not set", async () => {
+    const triggers = [{ type: "cart_value", minCents: 5000 }];
+    await mount(page({ profile: parsed([{ ...overlay, triggers }]) }));
+    expect(shown()).toContain("Triggers · Cart value at least 5,000 minor units");
+    expect(shown()).not.toContain("$50.00");
+  });
+
   it("stages, reviews and publishes an edit without leaving the page", async () => {
     const api = fakeApi(base);
     await mount(page({ initialEditKey: "winter-bar" }));
@@ -561,8 +578,9 @@ describe("promos workspace", () => {
     expect(container.querySelector("main .save-bar")).toBeNull();
 
     await click("Review and publish");
-    expect(shown("dialog")).toContain("Spend {remaining} more for free shipping");
-    expect(shown("dialog")).toContain("Only {remaining} to go");
+    expect(reviewedChanges()).toEqual([
+      ["messages[1]", "Spend {remaining} more for free shipping", "Only {remaining} to go"],
+    ]);
     expect(shown("dialog")).toContain("Version 7");
     await click("Apply 1 change");
     expect(api.applied).toHaveLength(1);

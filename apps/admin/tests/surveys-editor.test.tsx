@@ -640,6 +640,16 @@ function fakeApi(live: { version: number; digest: string; profile: Json }) {
 
 const toggleOther = () => act(async () => (field('Allow "Other"') as HTMLInputElement).click());
 
+/** The change plan in the open review, one [field, before, after] per setting. */
+const reviewedChanges = () =>
+  [...container.querySelectorAll("dialog .changes > li")].map((line) => [
+    line.querySelector("strong")!.textContent,
+    ...[...line.querySelectorAll("dl > div")].map((pair, i) => {
+      expect(pair.querySelector("dt")!.textContent).toBe(["Before", "After"][i]);
+      return pair.querySelector("dd")!.textContent;
+    }),
+  ]);
+
 describe("surveys workspace", () => {
   it("edits, previews, stages and publishes without touching advanced settings", async () => {
     const applied = fakeApi(base);
@@ -659,9 +669,9 @@ describe("surveys workspace", () => {
     expect(shown(".save-bar")).toContain("1 draft change");
     expect(container.querySelector("main .save-bar")).toBeNull();
     await click("Review and publish");
-    expect(shown("dialog")).toContain(
-      "prompt: How did you hear about us? to Where did you find us?",
-    );
+    expect(reviewedChanges()).toEqual([
+      ["prompt", "How did you hear about us?", "Where did you find us?"],
+    ]);
     await click("Apply 1 change");
     expect(applied[0]).toMatchObject({ expectedVersion: 7, expectedDigest: D1 });
     expect(findSurvey(applied[0]!["profile"] as Json, "post-delivery")).toEqual({
