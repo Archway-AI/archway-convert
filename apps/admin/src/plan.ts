@@ -8,6 +8,7 @@ import { authorizeAdminAuthorization, authorizeAdminRequest, consoleOidcMode } f
 import { sample } from "./sample";
 import {
   gatewayAuthorization,
+  isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
   rejectDualCredentials,
   trustedEndpoint,
@@ -75,7 +76,10 @@ export type ConfigBaseline =
       readonly notice?: string;
     })
   | {
-      /** Console OIDC is enabled but access or the live profile is unavailable: no profile at all. */
+      /**
+       * Access or the live profile is unavailable under Console OIDC, or the upstream API asked for
+       * a store selection in any mode: no profile at all.
+       */
       readonly source: "unavailable";
       readonly status: 401 | 403 | 502 | 503;
       readonly error: string;
@@ -143,7 +147,12 @@ export async function loadConfigBaseline(
       headers: { authorization: token, accept: "application/json" },
     });
     if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
+      if (response.status === 403) {
+        if (await isUpstreamStoreSelectionRequired(response))
+          return unavailable(403, "store_selection_required");
+      } else {
+        void response.body?.cancel().catch(() => {});
+      }
       throw new Error();
     }
     const parsedBody = await readJsonBodyWithLimit(response);

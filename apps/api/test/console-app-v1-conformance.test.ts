@@ -302,7 +302,12 @@ describe("mounted surfaces, OIDC hardening, dual-credential rejection, and HTTP 
     await h.db.drop();
   });
 
-  function buildOidcApp(overrides: { maxTokenTtlSeconds?: number } = {}) {
+  function buildOidcApp(
+    overrides: {
+      maxTokenTtlSeconds?: number;
+      bindings?: readonly { orgId: string; storeId: string; tenantId: string }[];
+    } = {},
+  ) {
     const validated = validateConsoleOidcConfig({
       CONSOLE_OIDC_ISSUER: ISSUER,
       CONSOLE_OIDC_AUDIENCE: AUDIENCE,
@@ -310,9 +315,11 @@ describe("mounted surfaces, OIDC hardening, dual-credential rejection, and HTTP 
       ...(overrides.maxTokenTtlSeconds !== undefined
         ? { CONSOLE_OIDC_MAX_TOKEN_TTL_SECONDS: String(overrides.maxTokenTtlSeconds) }
         : {}),
-      CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify([
-        { orgId: ORG_ID, storeId: STORE_UUID_UPPER, tenantId: tenantId.toUpperCase() },
-      ]),
+      CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify(
+        overrides.bindings ?? [
+          { orgId: ORG_ID, storeId: STORE_UUID_UPPER, tenantId: tenantId.toUpperCase() },
+        ],
+      ),
     });
     if (!validated.ok) throw new Error("Expected valid test OIDC config");
     const resolveAdminSession = createConsoleOidcResolver(validated.config, { jwks: localJwks });
@@ -590,6 +597,79 @@ describe("mounted surfaces, OIDC hardening, dual-credential rejection, and HTTP 
       expect(await res.json(), label).toEqual({ error: "forbidden" });
       assertAdminSecurityHeaders(res, label);
     }
+  });
+
+  describe("Better Auth 1.7.30 multi-store tokens (Console PR #32)", () => {
+    const SECOND_STORE_UUID = "22222222-2222-4222-8222-abcdef654321";
+    const exportConfig = (app: ReturnType<typeof buildOidcApp>, token: string) =>
+      app.request("/v1/config/export?format=v1", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+
+    /** The exact claim set Console signs; `store` is omitted when no active store resolves. */
+    function consoleWireClaims(store?: { store_id: string; store_role: string }) {
+      const issued = nowSec();
+      return {
+        iss: ISSUER,
+        aud: [AUDIENCE, `${ISSUER}/api/auth/oauth2/userinfo`],
+        azp: CLIENT_ID,
+        client_id: CLIENT_ID,
+        sub: "Zq3vT8mLx0RkP5sWn7YcB2hJd9GfA4Ue",
+        jti: randomUUID().replaceAll("-", ""),
+        sid: "Hc6yN1bVt4QwE8rKz2MxS7pLj5DgF0Ua",
+        scope: "openid offline_access",
+        iat: issued,
+        exp: issued + 900,
+        actor_kind: "person",
+        org_id: ORG_ID,
+        org_role: "owner",
+        ...store,
+      };
+    }
+
+    it("switches between two stores in one org and requires a selection once a refresh drops store_id", async () => {
+      const app = buildOidcApp({
+        bindings: [
+          { orgId: ORG_ID, storeId: STORE_UUID_LOWER, tenantId },
+          { orgId: ORG_ID, storeId: SECOND_STORE_UUID, tenantId: otherTenantId },
+        ],
+      });
+      for (const [store_id, store_role, expectedTenant, siblingTenant] of [
+        [STORE_UUID_LOWER, "owner", tenantId, otherTenantId],
+        [SECOND_STORE_UUID, "admin", otherTenantId, tenantId],
+      ] as const) {
+        const token = signJwt(consoleWireClaims({ store_id, store_role }));
+        const res = await exportConfig(app, token);
+        expect(res.status, store_role).toBe(200);
+        expect(await res.json(), store_role).toMatchObject({ tenantId: expectedTenant });
+        const sibling = await app.request(`/v1/analytics/overview?tenantId=${siblingTenant}`, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        expect(sibling.status, `${store_role} sibling store`).toBe(403);
+      }
+
+      const refreshed = await exportConfig(app, signJwt(consoleWireClaims()));
+      expect(refreshed.status).toBe(403);
+      expect(await refreshed.json()).toEqual({ error: "store_selection_required" });
+      assertAdminSecurityHeaders(refreshed, "refreshed without store_id");
+    });
+
+    it.each(["viewer", "member", "read_only"])(
+      "refuses store_role %s even for org owners and admins",
+      async (store_role) => {
+        const app = buildOidcApp();
+        for (const org_role of ["owner", "admin"]) {
+          const token = signJwt({
+            ...consoleWireClaims({ store_id: STORE_UUID_LOWER, store_role }),
+            org_role,
+          });
+          const res = await exportConfig(app, token);
+          expect(res.status, org_role).toBe(403);
+          expect(await res.json(), org_role).toEqual({ error: "forbidden" });
+          assertAdminSecurityHeaders(res, org_role);
+        }
+      },
+    );
   });
 
   it("enforces maxTokenTtlSeconds (default <= 3600 and configurable) and rejects dangerous JWS headers", async () => {

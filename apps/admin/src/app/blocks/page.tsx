@@ -20,7 +20,7 @@ export default async function Blocks() {
   const requestHeaders = hasLiveConfigSource() ? await headers() : undefined;
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
   const workspace = await loadWorkspaceProfile(authorization, requestHeaders);
-  if (workspace.source === "error") return <ReportError title="Blocks" />;
+  if (workspace.source === "error") return <ReportError title="Blocks" error={workspace.error} />;
   const { profile } = workspace;
 
   return (

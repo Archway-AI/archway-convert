@@ -53,7 +53,7 @@ export default async function Promos() {
   const requestHeaders = hasLiveConfigSource() ? await headers() : undefined;
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
   const workspace = await loadWorkspaceProfile(authorization, requestHeaders);
-  if (workspace.source === "error") return <ReportError title="Promos" />;
+  if (workspace.source === "error") return <ReportError title="Promos" error={workspace.error} />;
   const { promoPlacements = [], experiments } = workspace.profile;
   const now = Date.now();
 

@@ -62,7 +62,7 @@ export default async function Dashboard() {
     process.env.CONVERT_API_URL || consoleOidcMode() !== "off" ? await headers() : undefined;
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
   const report = await loadReport("analytics/overview", authorization, requestHeaders);
-  if (report.source === "error") return <ReportError title="Overview" />;
+  if (report.source === "error") return <ReportError title="Overview" error={report.error} />;
   const live = report.source === "live" ? report.data : null;
   const rows = live
     ? live.experiments.map((e) => ({

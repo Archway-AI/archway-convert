@@ -17,7 +17,7 @@ export default async function Surveys() {
     process.env.CONVERT_API_URL || consoleOidcMode() !== "off" ? await headers() : undefined;
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
   const report = await loadReport("surveys/summary", authorization, requestHeaders);
-  if (report.source === "error") return <ReportError title="Surveys" />;
+  if (report.source === "error") return <ReportError title="Surveys" error={report.error} />;
   if (report.source === "live")
     return (
       <>

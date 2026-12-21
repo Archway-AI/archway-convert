@@ -3,6 +3,7 @@ import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
   gatewayAuthorization,
+  isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
   rejectDualCredentials,
   trustedEndpoint,
@@ -216,7 +217,12 @@ async function read<P extends keyof Reports>(
       headers: { authorization, accept: "application/json" },
     });
     if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
+      if (response.status === 403) {
+        if (await isUpstreamStoreSelectionRequired(response))
+          return failure(403, "store_selection_required");
+      } else {
+        void response.body?.cancel().catch(() => {});
+      }
       const error = upstreamErrors[response.status];
       return error ? failure(response.status, error) : unavailable();
     }

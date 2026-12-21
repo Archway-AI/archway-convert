@@ -889,6 +889,179 @@ describe("authorized access (positive)", () => {
   });
 });
 
+describe("Better Auth 1.7.30 multi-store tokens (Console PR #32)", () => {
+  const STORE_A = "11111111-1111-4111-8111-abcdef123456";
+  const STORE_B = "22222222-2222-4222-8222-abcdef654321";
+  beforeEach(() =>
+    oidcEnv(
+      bindings([
+        { orgId: "org-1", storeId: STORE_A, tenantId: T1 },
+        { orgId: "org-1", storeId: STORE_B, tenantId: T2 },
+      ]),
+    ),
+  );
+
+  /** The exact token Console signs; `store` is omitted when no active store resolves. */
+  const consoleToken = (store: Claims = {}) =>
+    new SignJWT({
+      iss: issuer,
+      aud: [AUDIENCE, `${issuer}/api/auth/oauth2/userinfo`],
+      azp: "archway-console",
+      client_id: "archway-console",
+      sub: "Zq3vT8mLx0RkP5sWn7YcB2hJd9GfA4Ue",
+      jti: "Wb7nK2tXs9QeR4yVm1LpC6gHj3DfZ8Ua",
+      sid: "Hc6yN1bVt4QwE8rKz2MxS7pLj5DgF0Ua",
+      scope: "openid offline_access",
+      iat: now(),
+      exp: now() + 900,
+      actor_kind: "person",
+      org_id: "org-1",
+      org_role: "owner",
+      ...store,
+    })
+      .setProtectedHeader({ alg: "RS256", typ: "at+jwt", kid: "kid-a" })
+      .sign(keyA.privateKey);
+
+  it.each([
+    [STORE_A, "owner", T1],
+    [STORE_B, "admin", T2],
+  ])("serves store %s with store_role %s on every route", async (store_id, store_role, tenant) => {
+    const token = await consoleToken({ store_id, store_role });
+    expect(await authorizeAdminToken(token)).toMatchObject({
+      kind: "granted",
+      principal: {
+        actor: "console:Zq3vT8mLx0RkP5sWn7YcB2hJd9GfA4Ue",
+        storeId: store_id,
+        tenantId: tenant,
+      },
+    });
+    for (const [name, call] of routes)
+      expect((await call(withToken(token))).status, name).toBe(200);
+  });
+
+  it("requires a store selection once a refreshed token loses store_id", async () => {
+    const token = await consoleToken();
+    for (const [name, call] of routes) {
+      const response = await call(withToken(token));
+      expect(response.status, name).toBe(403);
+      expect(await response.json(), name).toEqual({ error: "store_selection_required" });
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each(["viewer", "member"])(
+    "refuses store_role %s even for an org owner",
+    async (store_role) => {
+      const token = await consoleToken({ store_id: STORE_A, store_role });
+      expect(await authorizeAdminToken(token)).toEqual({
+        kind: "denied",
+        status: 403,
+        error: "forbidden",
+      });
+      expect(upstream).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("upstream 403 store_selection_required passthrough", () => {
+  const selection = () => Response.json({ error: "store_selection_required" }, { status: 403 });
+  const oversized = JSON.stringify({ error: "store_selection_required", pad: "x".repeat(4096) });
+  const fixedForbidden: Record<string, string> = {
+    overview: "forbidden",
+    "surveys/summary": "forbidden",
+    "config/apply": "You do not have permission to modify this tenant.",
+    "promote-winner": "promotion_failed",
+    "sample-size": "forbidden",
+  };
+
+  const modes: [string, () => Promise<string>][] = [
+    [
+      "Console OIDC",
+      async () => {
+        oidcEnv();
+        return mint();
+      },
+    ],
+    [
+      "gateway",
+      async () => {
+        oidcEnv({ CONSOLE_OIDC_ENABLED: "false", CONVERT_TENANT_ID: T1 });
+        return "gateway-token";
+      },
+    ],
+  ];
+
+  it.each(modes)("%s: reaches every route and loader", async (_name, setup) => {
+    const token = await setup();
+    upstream.mockImplementation(async () => selection());
+    for (const [name, call] of routes) {
+      const response = await call(withToken(token));
+      expect(response.status, name).toBe(403);
+      expect(await response.json(), name).toEqual({ error: "store_selection_required" });
+      expect(response.headers.get("cache-control"), name).toBe("private, no-store");
+    }
+    const baseline = await loadConfigBaseline(bearer(token));
+    expect(baseline).toMatchObject({
+      source: "unavailable",
+      status: 403,
+      error: "store_selection_required",
+    });
+    expect(baseline).not.toHaveProperty("profile");
+    const denied = { source: "error", status: 403, error: "store_selection_required" };
+    expect(await loadWorkspaceProfile(bearer(token))).toEqual(denied);
+    expect(await loadReport("analytics/overview", bearer(token))).toEqual(denied);
+  });
+
+  it.each<[string, () => BodyInit | null]>([
+    ["another code", () => JSON.stringify({ error: "leaky upstream detail" })],
+    ["a near match", () => JSON.stringify({ error: "store_selection_required " })],
+    ["an array", () => JSON.stringify([{ error: "store_selection_required" }])],
+    ["null", () => "null"],
+    ["invalid JSON", () => "store_selection_required"],
+    ["no body", () => null],
+    ["an oversized body", () => oversized],
+    [
+      "a failing body",
+      () =>
+        new ReadableStream<Uint8Array>({
+          start: (controller) => controller.error(new Error("leaky upstream detail")),
+        }),
+    ],
+  ])("maps a 403 with %s to the fixed error", async (_name, body) => {
+    oidcEnv();
+    const token = await mint();
+    upstream.mockImplementation(async () => new Response(body(), { status: 403 }));
+    for (const [name, call] of routes) {
+      const response = await call(withToken(token));
+      if (name === "config/plan") {
+        expect(response.status, name).toBe(502);
+        expect(await response.json(), name).toEqual({ error: "api_unavailable" });
+      } else {
+        expect(response.status, name).toBe(403);
+        expect(await response.json(), name).toEqual({ error: fixedForbidden[name] });
+      }
+    }
+  });
+
+  it("cancels non-403 bodies without trusting their error code", async () => {
+    oidcEnv();
+    const token = await mint();
+    for (const [name, call] of routes) {
+      const cancelled = vi.fn();
+      const body = new ReadableStream<Uint8Array>({
+        start: (controller) =>
+          controller.enqueue(new TextEncoder().encode('{"error":"store_selection_required"}')),
+        cancel: cancelled,
+      });
+      upstream.mockResolvedValueOnce(new Response(body, { status: 503 }));
+      const response = await call(withToken(token));
+      expect(response.status, name).toBe(502);
+      expect(await response.text(), name).not.toContain("store_selection_required");
+      expect(cancelled, name).toHaveBeenCalledOnce();
+    }
+  });
+});
+
 describe("flag off preserves existing behavior", () => {
   for (const flag of [undefined, "false", ""]) {
     it(`CONSOLE_OIDC_ENABLED=${JSON.stringify(flag)} keeps preview, local and pilot paths`, async () => {
