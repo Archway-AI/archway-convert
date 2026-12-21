@@ -7,6 +7,8 @@ function recoveryMessage(error: string | undefined, status: number | undefined) 
     return "Your session sent conflicting credentials. Reload from Archway Console and try again.";
   if (error === "console_oidc_unavailable" || error === "auth_unavailable")
     return "Archway Console sign-in is temporarily unavailable. Wait a moment and refresh this page.";
+  if (error === "console_oidc_unconfigured")
+    return "Archway Console sign-in is not configured for this workspace.";
   if (error === "unauthorized" || status === 401)
     return "Your session expired. Sign in through Archway Console and refresh this page.";
   if (error === "forbidden" || status === 403)

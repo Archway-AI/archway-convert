@@ -12,6 +12,8 @@ export default function RouteError({
   /** Next's refresh-then-reset. A bare reset re-renders the same failed server payload. */
   retry?: () => void;
 }) {
+  const digest =
+    typeof error.digest === "string" && error.digest.trim().length > 0 ? error.digest.trim() : null;
   return (
     <>
       <WorkspaceStateSync state="unavailable" />
@@ -25,10 +27,10 @@ export default function RouteError({
         </Button>
       </div>
       {/* Never error.message: client exceptions can carry sensitive values. */}
-      {error.digest ? (
+      {digest !== null ? (
         <details className="technical">
           <summary>View technical details</summary>
-          <code>{error.digest}</code>
+          <code>{digest}</code>
         </details>
       ) : null}
     </>

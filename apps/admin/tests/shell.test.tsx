@@ -361,6 +361,11 @@ describe("recovery states", () => {
     ["forbidden", 403, "Your account does not have permission to view this store."],
     ["api_unconfigured", 503, "This workspace is not connected to a live configuration API yet."],
     [
+      "console_oidc_unconfigured",
+      503,
+      "Archway Console sign-in is not configured for this workspace.",
+    ],
+    [
       "console_oidc_unavailable",
       503,
       "Archway Console sign-in is temporarily unavailable. Wait a moment and refresh this page.",
@@ -436,6 +441,21 @@ it.each([
   expect(html).not.toContain("secret-value");
   expect(html.match(/<details/g) ?? []).toHaveLength(details);
   if (digest) expect(html).toContain(`<code>${digest}</code>`);
+});
+
+it.each([
+  ["a number", 123],
+  ["a boolean", true],
+  ["an object", { id: 123 }],
+  ["whitespace", " \t\n "],
+])("keeps the route error fallback up without details when the digest is %s", (_name, digest) => {
+  const error = Object.assign(new Error("raw message"), { digest }) as unknown as Error & {
+    digest?: string;
+  };
+  const html = render(<RouteError error={error} reset={() => {}} />);
+  expect(html).toContain("<h1>Something went wrong</h1>");
+  expect(html).toContain("Try again");
+  expect(html).not.toContain("<details");
 });
 
 describe("WorkspaceLink", () => {
