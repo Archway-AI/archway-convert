@@ -4,11 +4,18 @@ import { parseConvertProfile, type ConvertProfile } from "./schema.ts";
 export type ConfigDomain =
   "promoPlacements" | "host" | "rulesets" | "blocks" | "surveys" | "experiments" | "landingPages";
 
+export interface ProfileFieldChange {
+  readonly field: string;
+  readonly before: unknown;
+  readonly after: unknown;
+}
+
 export interface ProfileChange {
   readonly domain: ConfigDomain;
   readonly key: string;
   readonly action: "add" | "update" | "remove";
   readonly changedFields?: readonly string[] | undefined;
+  readonly fieldChanges?: readonly ProfileFieldChange[] | undefined;
 }
 
 export interface ProfileDiffSummary {
@@ -35,15 +42,13 @@ function stableJson(value: unknown): string {
 function changedTopLevelFields(
   before: Record<string, unknown>,
   after: Record<string, unknown>,
-): readonly string[] {
+): Required<Pick<ProfileChange, "changedFields" | "fieldChanges">> {
   const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
-  const changed: string[] = [];
-  for (const key of [...keys].toSorted(compareCodeUnits)) {
-    if (stableJson(before[key]) !== stableJson(after[key])) {
-      changed.push(key);
-    }
-  }
-  return changed;
+  const fieldChanges = [...keys]
+    .toSorted(compareCodeUnits)
+    .filter((key) => stableJson(before[key]) !== stableJson(after[key]))
+    .map((field) => ({ field, before: before[field], after: after[field] }));
+  return { changedFields: fieldChanges.map(({ field }) => field), fieldChanges };
 }
 
 function diffKeyedCollection<T extends Record<string, unknown>>(
@@ -89,7 +94,7 @@ function diffKeyedCollection<T extends Record<string, unknown>>(
           domain,
           key,
           action: "update",
-          changedFields: changedTopLevelFields(before, after),
+          ...changedTopLevelFields(before, after),
         });
       }
     }
@@ -139,7 +144,7 @@ export function planProfileDiff(
       domain: "host",
       key: "host",
       action: "update",
-      changedFields: changedTopLevelFields(
+      ...changedTopLevelFields(
         canonicalCurrent.host as Record<string, unknown>,
         canonicalDesired.host as Record<string, unknown>,
       ),

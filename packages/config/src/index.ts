@@ -9,6 +9,7 @@ export {
   type ProfileChange,
   type ProfileDiffPlan,
   type ProfileDiffSummary,
+  type ProfileFieldChange,
 } from "./diff.ts";
 export {
   AttributeBindingSchema,

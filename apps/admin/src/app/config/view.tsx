@@ -1,8 +1,14 @@
 import { serializeCanonicalProfile } from "@archwayai/convert-config";
 import { review, type ConfigBaseline } from "../../plan";
-import Editor from "./editor";
+import Editor, { type EditorView } from "./editor";
 
-export function ConfigView({ baseline }: { baseline: ConfigBaseline }) {
+export function ConfigView({
+  baseline,
+  initialView = "review",
+}: {
+  baseline: ConfigBaseline;
+  initialView?: EditorView;
+}) {
   if (baseline.source === "unavailable") {
     return (
       <>
@@ -33,6 +39,7 @@ export function ConfigView({ baseline }: { baseline: ConfigBaseline }) {
         currentVersion={baseline.version}
         currentDigest={baseline.digest}
         applyEnabled={baseline.applyEnabled}
+        initialView={initialView}
       />
     </>
   );

@@ -2,6 +2,7 @@ import { authorizeAdminRequest } from "../../../../auth";
 import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
+  DIGEST,
   gatewayAuthorization,
   isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
@@ -12,6 +13,13 @@ import {
 
 const NO_STORE = ADMIN_RESPONSE_HEADERS;
 const MAX_PROMOTE_BODY_BYTES = 4096;
+const allowed = new Set([
+  "experimentKey",
+  "winnerVariantKey",
+  "expectedTenantId",
+  "expectedVersion",
+  "expectedDigest",
+]);
 const fail = (status: number, error: string) =>
   Response.json({ error }, { status, headers: NO_STORE });
 const slug = (value: unknown): value is string =>
@@ -30,26 +38,43 @@ export async function POST(request: Request) {
   const body = await readJsonRequest(request, MAX_PROMOTE_BODY_BYTES, NO_STORE);
   if (!body.ok) return body.response;
   const draft = body.value;
-  // The dashboard cannot override the tenant or force a decision.
+  // The dashboard cannot override the tenant or force a decision. It can only state what it reviewed.
   if (
     !draft ||
     typeof draft !== "object" ||
     Array.isArray(draft) ||
-    Object.keys(draft).length !== 2 ||
-    !Object.hasOwn(draft, "experimentKey") ||
-    !Object.hasOwn(draft, "winnerVariantKey")
+    Object.keys(draft).some((key) => !allowed.has(key))
   )
     return fail(400, "invalid_request");
   const rec = draft as Record<string, unknown>;
   if (!slug(rec.experimentKey) || !slug(rec.winnerVariantKey)) return fail(400, "invalid_request");
-  const { experimentKey, winnerVariantKey } = rec;
+  const { experimentKey, winnerVariantKey, expectedTenantId, expectedVersion, expectedDigest } =
+    rec;
+  if (
+    (expectedTenantId !== undefined &&
+      (typeof expectedTenantId !== "string" || !UUID.test(expectedTenantId))) ||
+    (expectedVersion !== undefined &&
+      (!Number.isSafeInteger(expectedVersion) || (expectedVersion as number) < 0)) ||
+    (expectedDigest !== undefined &&
+      (typeof expectedDigest !== "string" || !DIGEST.test(expectedDigest)))
+  )
+    return fail(400, "invalid_request");
+  if (expectedTenantId !== undefined && expectedTenantId.toLowerCase() !== tenantId)
+    return fail(409, "tenant_mismatch");
   try {
     const response = await fetch(base.replace(/\/$/, "") + "/v1/experiments/promote-winner", {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(10000),
       headers: { authorization, "content-type": "application/json" },
-      body: JSON.stringify({ tenantId, experimentKey, winnerVariantKey }),
+      // JSON.stringify drops preconditions the dashboard did not send.
+      body: JSON.stringify({
+        tenantId,
+        experimentKey,
+        winnerVariantKey,
+        expectedVersion,
+        expectedDigest,
+      }),
     });
     if (!response.ok) {
       if (response.status === 403) {

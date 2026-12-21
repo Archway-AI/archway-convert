@@ -316,6 +316,58 @@ it("pins the tenant and disallows browser overrides, oversized and cross-origin 
   );
 });
 
+it("binds a promotion to the reviewed tenant and config version", async () => {
+  const { POST } = await import("../src/app/api/experiments/promote-winner/route");
+  const draft = { experimentKey: "pair", winnerVariantKey: "variant" };
+  const expected = { expectedVersion: 7, expectedDigest: "a".repeat(64) };
+  const send = (extra: object) =>
+    POST(
+      new Request("https://admin.example.org/api/experiments/promote-winner", {
+        method: "POST",
+        headers: authed({ "content-type": "application/json" }),
+        body: JSON.stringify({ ...draft, ...extra }),
+      }),
+    );
+  const mismatch = await send({
+    ...expected,
+    expectedTenantId: "2addbd77-1599-4bd3-953b-24a2e136b819",
+  });
+  expect(mismatch.status).toBe(409);
+  expect(await mismatch.json()).toEqual({ error: "tenant_mismatch" });
+  for (const invalid of [
+    { tenantId, expectedTenantId: tenantId },
+    { expectedTenantId: "store" },
+    { expectedTenantId: null },
+    { expectedVersion: -1 },
+    { expectedVersion: "7" },
+    { expectedDigest: "A".repeat(64) },
+  ])
+    expect((await send(invalid)).status, JSON.stringify(invalid)).toBe(400);
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  fetchMock.mockResolvedValueOnce(Response.json({ ...draft, status: "concluded" }));
+  expect((await send({ ...expected, expectedTenantId: tenantId.toUpperCase() })).status).toBe(200);
+  expect(JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))).toEqual({
+    tenantId,
+    ...draft,
+    ...expected,
+  });
+});
+
+it("passes valid config preconditions through the overview and rejects malformed ones", async () => {
+  const config = {
+    configVersion: 7,
+    configDigest: "a".repeat(64),
+    shopDomain: "live-merchant.myshopify.com",
+  };
+  fetchMock.mockResolvedValueOnce(Response.json({ ...report, ...config }));
+  expect(await (await overview(request())).json()).toEqual({ ...report, ...config });
+  for (const bad of [{ configVersion: -1 }, { configDigest: "short" }, { shopDomain: "" }]) {
+    fetchMock.mockResolvedValueOnce(Response.json({ ...report, ...config, ...bad }));
+    expect((await overview(request())).status, JSON.stringify(bad)).toBe(502);
+  }
+});
+
 it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/export and fails closed on errors", async () => {
   const liveProfile = {
     schemaVersion: "1.0.0" as const,

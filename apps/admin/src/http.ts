@@ -274,6 +274,7 @@ export function gatewayAuthorization(headers: Headers) {
 }
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const DIGEST = /^[a-f0-9]{64}$/;
 
 function parseIpv4Octets(ip: string): readonly [number, number, number, number] | null {
   const parts = ip.split(".");

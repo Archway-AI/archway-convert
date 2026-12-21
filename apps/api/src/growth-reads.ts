@@ -164,6 +164,9 @@ export async function loadAnalyticsOverview(client: DbClient, { tenantId, days }
     surveyResponses: number;
     experiments: Experiment[];
     counts: Array<Counts & { currencyCode: string }>;
+    configVersion?: number | null;
+    configDigest?: string | null;
+    shopDomain?: string | null;
   }>(
     `with arms as materialized (
        select experiment_key, variant_key, currency_code,
@@ -199,11 +202,25 @@ export async function loadAnalyticsOverview(client: DbClient, { tenantId, days }
        coalesce((select json_agg(x order by x.key)
          from (select key,name,surface,status,variants_json,guardrails_json
                from convert.experiments where tenant_id=$1) x), '[]'::json) as experiments,
-       coalesce((select json_agg(c) from counts c), '[]'::json) as counts`,
+       coalesce((select json_agg(c) from counts c), '[]'::json) as counts,
+       (select config_version::int from convert.tenants where tenant_id = $1) as "configVersion",
+       (select config_digest from convert.tenants where tenant_id = $1) as "configDigest",
+       (select shop_domain from convert.host_connections
+         where tenant_id = $1 and shop_domain is not null
+         order by (status = 'active') desc, created_at limit 1) as "shopDomain"`,
     [tenantId, days],
   );
-  const { experiments, counts, surveyImpressions, surveyResponses } = row!;
+  const {
+    experiments,
+    counts,
+    surveyImpressions,
+    surveyResponses,
+    configVersion,
+    configDigest,
+    shopDomain,
+  } = row!;
   return {
+    config: { configVersion, configDigest, shopDomain },
     experiments,
     counts,
     totals: {
@@ -220,6 +237,7 @@ export function presentAnalyticsOverview(
   data: Awaited<ReturnType<typeof loadAnalyticsOverview>>,
 ) {
   const { surveyImpressions, surveyResponses } = data.totals;
+  const { configVersion, configDigest, shopDomain } = data.config;
   let incremental = 0;
   const countsByKey = new Map(data.counts.map((r) => [`${r.experiment_key}\0${r.variant_key}`, r]));
   const experiments = data.experiments.flatMap((e) => {
@@ -293,6 +311,9 @@ export function presentAnalyticsOverview(
   return {
     ...query,
     ...data.totals,
+    ...(configVersion != null ? { configVersion } : {}),
+    ...(configDigest != null ? { configDigest } : {}),
+    ...(shopDomain != null ? { shopDomain } : {}),
     activeExperimentsCount: data.experiments.filter((e) => e.status === "running").length,
     incrementalRevenueCents: Math.round(incremental),
     surveyResponseRate: surveyImpressions > 0 ? ratio(surveyResponses, surveyImpressions) : null,

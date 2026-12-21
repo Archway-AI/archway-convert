@@ -335,6 +335,46 @@ describe("convert-profile.json schema, canonicalization & diff", () => {
     ]);
   });
 
+  it("reports before and after values for updated fields only", () => {
+    const current = makeSampleProfile();
+    const desired = makeSampleProfile();
+    desired.landingPages = [];
+    desired.host.shopDomain = "renamed.myshopify.com";
+    desired.surveys[0]!.prompt = "Where did you discover us?";
+    desired.surveys[0]!.enabled = !current.surveys[0]!.enabled;
+    desired.surveys[0]!.otherLabel = "Elsewhere";
+
+    const { changes } = planProfileDiff(current, desired);
+    const change = (domain: string) => changes.find((c) => c.domain === domain)!;
+    expect(change("landingPages")).toEqual({
+      domain: "landingPages",
+      action: "remove",
+      key: "lp_holiday_gift",
+    });
+    expect(change("host").fieldChanges).toEqual([
+      {
+        field: "shopDomain",
+        before: current.host.shopDomain,
+        after: "renamed.myshopify.com",
+      },
+    ]);
+    const survey = change("surveys");
+    expect(survey.fieldChanges).toEqual([
+      {
+        field: "enabled",
+        before: current.surveys[0]!.enabled,
+        after: !current.surveys[0]!.enabled,
+      },
+      { field: "otherLabel", before: current.surveys[0]!.otherLabel, after: "Elsewhere" },
+      {
+        field: "prompt",
+        before: current.surveys[0]!.prompt,
+        after: "Where did you discover us?",
+      },
+    ]);
+    expect(survey.changedFields).toEqual(survey.fieldChanges!.map((c) => c.field));
+  });
+
   it("rejects landing pages referencing an experiment on a non-landing-page surface", () => {
     const invalid = makeSampleProfile();
     invalid.landingPages[0]!.experimentKey = invalid.experiments[0]!.key;

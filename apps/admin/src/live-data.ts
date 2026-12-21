@@ -2,6 +2,7 @@ import { authorizeAdminAuthorization, authorizeAdminRequest, consoleOidcMode } f
 import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
+  DIGEST,
   gatewayAuthorization,
   isUpstreamStoreSelectionRequired,
   readJsonBodyWithLimit,
@@ -22,6 +23,9 @@ export interface LiveOverviewResponse extends Report {
   surveyImpressions: number;
   surveyResponses: number;
   surveyResponseRate: number | null;
+  configVersion?: number;
+  configDigest?: string;
+  shopDomain?: string;
   experiments: {
     experimentKey: string;
     name: string;
@@ -107,6 +111,9 @@ const sanitizers: { [K in keyof Reports]: (raw: unknown) => Reports[K] | null } 
       surveyImpressions: d.surveyImpressions,
       surveyResponses: d.surveyResponses,
       surveyResponseRate: d.surveyResponseRate,
+      ...(d.configVersion !== undefined ? { configVersion: d.configVersion } : {}),
+      ...(d.configDigest !== undefined ? { configDigest: d.configDigest } : {}),
+      ...(d.shopDomain !== undefined ? { shopDomain: d.shopDomain } : {}),
       experiments: d.experiments.map((e) => ({
         experimentKey: e.experimentKey,
         name: e.name,
@@ -265,6 +272,12 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
       d.surveyResponses,
     ) &&
     nullable(d.surveyResponseRate) &&
+    (d.configVersion === undefined ||
+      (Number.isSafeInteger(d.configVersion) && d.configVersion >= 0)) &&
+    (d.configDigest === undefined ||
+      (typeof d.configDigest === "string" && DIGEST.test(d.configDigest))) &&
+    (d.shopDomain === undefined ||
+      (typeof d.shopDomain === "string" && d.shopDomain.trim() !== "")) &&
     Array.isArray(d.experiments) &&
     d.experiments.every(
       (e) =>
