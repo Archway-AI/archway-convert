@@ -348,10 +348,11 @@ export function buildExperimentEntry(
       return fail(`Block ${target} no longer exists. Choose another checkout upsell block.`);
     if (block && isEnabledUpsell(block, surface, slot)) {
       const owner = str(block["experimentKey"]);
-      if (!owner)
+      // Only checkout looks a treatment's block up by its owner, so only checkout binds one.
+      if (!owner && surface === "checkout")
         blockPatch = { key: target, entry: { ...block, experimentKey: form.key }, base: block };
       // An unchanged binding can stay on a shared block, but only the owner may run on it.
-      else if (owner !== form.key && (!kept || moved || form.status === "running"))
+      else if (owner && owner !== form.key && (!kept || moved || form.status === "running"))
         return fail(
           `Block ${target} is already bound to experiment ${owner}. Choose another block or unbind it first.`,
         );
@@ -360,7 +361,7 @@ export function buildExperimentEntry(
   }
   if (
     form.status === "running" &&
-    !(blockPatch && surface === "checkout") &&
+    !blockPatch &&
     !hasRequiredBlock(profile, { key: form.key, surface, slot })
   )
     return fail(

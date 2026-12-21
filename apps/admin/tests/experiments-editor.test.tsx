@@ -877,6 +877,94 @@ describe("Codex R3 binding regressions", () => {
   });
 });
 
+describe("Codex R4 binding regressions", () => {
+  it("keeps a rebased draft storable after a heading edit on the block the store unbound", () => {
+    const draft = rebound();
+    expect(draft.blocks).toEqual({});
+    const paused = withEntry(
+      liveBlock("pair", { experimentKey: undefined }).profile,
+      "experiments",
+      { ...saved, status: "paused" },
+    );
+    const fresh = live(paused);
+    const result = reconcileDraftWithBaseline(draft, fresh);
+    expect(result.status).toBe("reapplicable");
+    expect(result.draft.experiments["checkout-pair"]).not.toHaveProperty("autoBound");
+    const before = findBlock(paused, "pair")!;
+    const next = stageDomainEdit(
+      result.draft,
+      "blocks",
+      fresh,
+      createDomainEdit("blocks", { ...before, heading: "Mine" }, before),
+    )!;
+    expect(next.blocks["pair"]!.changedFields).toEqual({ heading: "Mine" });
+    expect(next.experiments["checkout-pair"]!.changedFields).toEqual({ name: "Renamed" });
+    expect(restored(next)).toEqual(next);
+  });
+
+  it("drops a stale binding when any block edit is staged", () => {
+    const draft = rebound();
+    // A binding left over from before a rebase, as an older session may have stored it.
+    const unbound = findBlock(store, "pair")!;
+    const { experimentKey: _owner, ...free } = unbound;
+    const next = stageDomainEdit(
+      draft,
+      "blocks",
+      base,
+      createDomainEdit("blocks", { ...free, heading: "Mine" }, free),
+    )!;
+    expect(next.experiments["checkout-pair"]).not.toHaveProperty("autoBound");
+    expect(restored(next)).toEqual(next);
+  });
+
+  it("never binds a block when renaming a Thank-you page experiment", () => {
+    const offer: Json = {
+      key: "ty-offer",
+      surface: "thank_you",
+      slot: "thank_you_after_details",
+      blockType: "upsell_offer",
+      heading: "One more thing",
+      ctaLabel: "Add",
+      rulesetKey: "pairings",
+      maxItems: 1,
+    };
+    const thanks: Json = {
+      key: "ty-test",
+      name: "Thank-you offer",
+      surface: "thank_you",
+      slot: "thank_you_after_details",
+      status: "paused",
+      variants: armsOf(saved).map((variant) =>
+        variant["isHoldout"] === true
+          ? { variantKey: variant["variantKey"], weight: variant["weight"], isHoldout: true }
+          : { ...variant, blockKey: "ty-offer" },
+      ),
+    };
+    const checked = parseConvertProfile({
+      ...sample,
+      blocks: [...sample.blocks, offer],
+      experiments: [...sample.experiments, thanks],
+    });
+    if (!checked.ok) throw new Error(checked.errors.join("\n"));
+    const from = checked.value as unknown as Json;
+    const result = built(thanks, { name: "Renamed" }, from);
+    expect(result.blockPatch).toBeUndefined();
+    const at = { version: 7, digest: D1, profile: from };
+    const draft = stageDomainEdit(
+      null,
+      "experiments",
+      at,
+      createDomainEdit("experiments", result.entry, thanks),
+    )!;
+    // Even a caller that asks for a binding cannot record one outside checkout.
+    const asked = stageBlockBinding(draft, at, "ty-offer", "ty-test")!;
+    expect(asked.experiments["ty-test"]).not.toHaveProperty("autoBound");
+    expect(asked.blocks).toEqual({});
+    expect(restored(draft)).toEqual(draft);
+    expect(restored(asked)).toEqual(asked);
+  });
+});
+
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {

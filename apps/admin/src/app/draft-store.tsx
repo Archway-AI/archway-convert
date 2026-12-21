@@ -357,7 +357,9 @@ export function stageDomainEdit(
   // Choosing a block's experiment by hand settles it, so removing an experiment leaves it alone.
   const before = (stagedDomainEdit(draft, domain, edit.key)?.entry ?? edit.baseEntry)?.[OWNER];
   const rebound = draft && domain === "blocks" && edit.entry[OWNER] !== before;
-  return putEdit(rebound ? forgetBinding(draft, edit.key) : draft, domain, base, edit);
+  const next = putEdit(rebound ? forgetBinding(draft, edit.key) : draft, domain, base, edit);
+  // Any block edit can contradict a binding a rebase left in place, so it is checked again here.
+  return next && domain === "blocks" ? pruneStaleBindings(next) : next;
 }
 
 /** Stages an edit without settling anything an experiment bound. */
@@ -494,8 +496,11 @@ export function stageBlockBinding(
   const published = staged ? staged.baseEntry : (findBlock(base.profile, blockKey) ?? null);
   const current = staged?.entry ?? published;
   if (!current) return draft;
-  const before = findBlock(applyStagedDraft(base.profile, draft), blockKey)?.[OWNER];
   const experiment = stagedDomainEdit(draft, "experiments", experimentKey);
+  // Only checkout looks a treatment's block up by its owner, so only checkout binds one.
+  const surface = (experiment?.entry ?? findExperiment(base.profile, experimentKey))?.["surface"];
+  if (surface !== "checkout") return draft;
+  const before = findBlock(applyStagedDraft(base.profile, draft), blockKey)?.[OWNER];
   const recorded =
     draft && experiment && before !== experimentKey
       ? replaceEdit(draft, "experiments", experimentKey, {
@@ -1098,7 +1103,7 @@ export function reconcileDraftWithBaseline(
   // An entry that is already in question is settled first, which can also fix what points to it.
   const pending = new Set(asked.map(conflictPage));
   const open = [...asked, ...linked.conflicts.filter((item) => !pending.has(conflictPage(item)))];
-  const rebasedDraft = pruneStaleBindings(linked.draft);
+  const rebasedDraft = pruneStaleBindings(linked.draft, profile);
   return open.length
     ? { status: "conflict", conflicts: open, draft: rebasedDraft }
     : { status: "reapplicable", draft: rebasedDraft };
@@ -1124,7 +1129,7 @@ export function withoutPublished(
         .reduce((next, { key }) => unstageDomainEdit(next, domain, key), rest),
     draft,
   );
-  return left && pruneStaleBindings(left);
+  return left && pruneStaleBindings(left, profile);
 }
 
 /* Storage: one sessionStorage entry per workspace scope. */
@@ -1167,11 +1172,17 @@ function bindingFits({ key, entry, autoBound }: StagedEdit, blocks: StagedEdits)
 /**
  * The draft without bindings that live changes have made stale, such as a block the store unbound
  * or moved to the holdout, so a draft rebased onto the store or left after publishing still reads
- * back from storage.
+ * back from storage. With `profile`, a bound block with no edit of its own must still belong to
+ * the experiment there, so a later edit to that block cannot contradict the binding.
  */
-function pruneStaleBindings(draft: WorkspaceDraft): WorkspaceDraft {
+function pruneStaleBindings(draft: WorkspaceDraft, profile?: Json): WorkspaceDraft {
+  const ownedInStore = ({ key, autoBound }: StagedEdit) =>
+    !profile ||
+    !autoBound ||
+    draft.blocks[autoBound.blockKey] !== undefined ||
+    findBlock(profile, autoBound.blockKey)?.[OWNER] === key;
   const stale = stagedDomainEdits(draft, "experiments").filter(
-    (edit) => !bindingFits(edit, draft.blocks),
+    (edit) => !bindingFits(edit, draft.blocks) || !ownedInStore(edit),
   );
   return stale.reduce(
     (next, edit) => replaceEdit(next, "experiments", edit.key, withoutAutoBound(edit)),
