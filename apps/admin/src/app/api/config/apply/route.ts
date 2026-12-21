@@ -1,4 +1,4 @@
-import { authorizeAdminRequest, gatewayTenantMismatch } from "../../../../auth";
+import { authorizeAdminRequest, gatewayTenantMismatch, isShopifyPrincipal } from "../../../../auth";
 import { canonicalizeProfile, parseConvertProfile } from "@archwayai/convert-config";
 import {
   ADMIN_RESPONSE_HEADERS,
@@ -9,7 +9,7 @@ import {
   readJsonBodyWithLimit,
   readJsonRequest,
 } from "../../../../http";
-import { configApi } from "../../../../plan";
+import { configApi, principalTenant } from "../../../../plan";
 
 const NO_STORE = ADMIN_RESPONSE_HEADERS;
 const MAX_UPSTREAM_BYTES = 1_048_576;
@@ -104,7 +104,7 @@ export async function POST(request: Request) {
   const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (!granted && authorization && gatewayTenantMismatch(request))
     return fail(403, "tenant_mismatch");
-  const api = configApi(granted?.tenantId);
+  const api = configApi(principalTenant(granted, request), isShopifyPrincipal(granted));
   if (!api) return fail(503, "Apply is unavailable.");
   if (!authorization) return fail(401, "Sign in to apply changes.");
   if (!granted && crossOrigin(request)) return fail(403, "Cross-origin request rejected.");

@@ -1,7 +1,22 @@
 import { WorkspaceStateSync } from "./app/workspace";
 
 /** What the merchant can do about a failed load. */
-export function recoveryMessage(error: string | undefined, status: number | undefined) {
+export function recoveryMessage(
+  error: string | undefined,
+  status: number | undefined,
+  surface: "console" | "shopify" = "console",
+) {
+  if (error === "app_bridge_unavailable")
+    return "Open Convert from Shopify Admin to load this workspace.";
+  if (error === "shopify_admin_auth_unconfigured")
+    return "Shopify Admin sign-in is not configured for this workspace.";
+  // Checked before any status: this code arrives as a 401 but needs its own recovery step.
+  if (surface === "shopify" && error === "dual_credentials_rejected")
+    return "Your session sent conflicting credentials. Reload Convert from Shopify Admin and try again.";
+  if (surface === "shopify" && (error === "unauthorized" || status === 401))
+    return "Your Shopify session could not be verified. Reload Convert from Shopify Admin.";
+  if (surface === "shopify" && (error === "forbidden" || status === 403))
+    return "This store is not connected to Convert, or your account cannot view it.";
   if (error === "store_selection_required")
     return "Select a store in Archway Console to load this workspace.";
   if (error === "dual_credentials_rejected")
@@ -25,19 +40,22 @@ export function ReportError({
   error,
   status,
   consoleUrl,
+  surface,
 }: {
   title: string;
   error?: string | undefined;
   status?: number | undefined;
   /** Pre-validated by `parseConsoleReturnUrl`. */
   consoleUrl?: string | undefined;
+  /** Where the merchant opened Convert, so the recovery step names the right place. */
+  surface?: "console" | "shopify" | undefined;
 }) {
   return (
     <>
       <WorkspaceStateSync state="unavailable" />
       <h1>{title}</h1>
       <div role="alert" className="warning">
-        {recoveryMessage(error, status)}
+        {recoveryMessage(error, status, surface)}
         {error === "store_selection_required" && consoleUrl && (
           <a href={consoleUrl} rel="noopener noreferrer">
             Open Archway Console

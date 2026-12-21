@@ -33,7 +33,12 @@ import { withTenantTransaction } from "@archwayai/convert-db";
 import { Hono, type Context } from "hono";
 import type pg from "pg";
 import { z } from "zod";
-import { canAdminTenant, type AdminEnv } from "../admin-auth.ts";
+import {
+  canAdminTenant,
+  resolveAdminTenant,
+  withDefaultAdminTenant,
+  type AdminEnv,
+} from "../admin-auth.ts";
 import {
   APPROVAL_TOKEN_HEADER,
   authorizeLiveMutation,
@@ -189,7 +194,9 @@ async function readBody<T extends { readonly tenantId: string }>(
   schema: z.ZodType<T, unknown>,
 ): Promise<{ ok: true; value: T } | { ok: false; response: Response }> {
   const body = parseJsonBody(await c.req.text());
-  const parsed = schema.safeParse(body.ok ? body.value : undefined);
+  const parsed = schema.safeParse(
+    body.ok ? withDefaultAdminTenant(c.var.admin, body.value) : undefined,
+  );
   if (!body.ok || !parsed.success) {
     return {
       ok: false,
@@ -250,23 +257,16 @@ function revisionHeaders(revision: string, contentSha256: string): Record<string
 
 type TenantResolution = { ok: true; tenantId: string } | { ok: false; response: Response };
 
-/**
- * An explicit tenant must be one the principal administers. An omitted tenant defaults only for a principal bound to
- * exactly one tenant (such as a Console OIDC store session); it never widens scope.
- */
 function resolveTenant(c: AdminContext, requested: string | undefined): TenantResolution {
-  const allowed = c.var.admin.allowedTenantIds;
-  if (requested === undefined) {
-    if (allowed !== "all" && allowed.length === 1) {
-      return { ok: true, tenantId: allowed[0]!.toLowerCase() };
-    }
-    return {
-      ok: false,
-      response: c.json({ error: "tenant_required", message: "tenantId is required" }, 400),
-    };
-  }
-  if (!canAdminTenant(c.var.admin, requested)) return { ok: false, response: forbidden(c) };
-  return { ok: true, tenantId: requested };
+  const tenant = resolveAdminTenant(c.var.admin, requested);
+  if (tenant.ok) return tenant;
+  return {
+    ok: false,
+    response:
+      tenant.status === 403
+        ? forbidden(c)
+        : c.json({ error: "tenant_required", message: "tenantId is required" }, 400),
+  };
 }
 
 function optionalTenantId(
@@ -446,7 +446,9 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
         return configError(c, error);
       }
     }
-    const tenantId = TenantIdSchema.safeParse(c.req.query("tenantId"));
+    const requested = c.req.query("tenantId");
+    const fallback = requested === undefined ? resolveAdminTenant(c.var.admin) : undefined;
+    const tenantId = TenantIdSchema.safeParse(fallback?.ok ? fallback.tenantId : requested);
     if (!tenantId.success) {
       return c.json({ error: "invalid_request", issues: zodIssues(tenantId.error) }, 400);
     }

@@ -1,4 +1,5 @@
-import { authorizeAdminRequest } from "../../../../auth";
+import { authorizeAdminRequest, isShopifyPrincipal } from "../../../../auth";
+import { principalTenant } from "../../../../plan";
 import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
@@ -30,8 +31,11 @@ export async function POST(request: Request) {
   if (oidc.kind === "denied") return fail(oidc.status, oidc.error);
   const granted = oidc.kind === "granted" ? oidc.principal : null;
   const base = trustedEndpoint(process.env.CONVERT_API_URL);
-  const tenantId = granted ? granted.tenantId : process.env.CONVERT_TENANT_ID?.toLowerCase();
-  if (!base || !tenantId || !UUID.test(tenantId)) return fail(503, "api_unconfigured");
+  const shopify = isShopifyPrincipal(granted);
+  const pinned = granted
+    ? principalTenant(granted, request)
+    : process.env.CONVERT_TENANT_ID?.toLowerCase();
+  if (!base || (!shopify && (!pinned || !UUID.test(pinned)))) return fail(503, "api_unconfigured");
   const authorization = granted ? granted.authorization : gatewayAuthorization(request.headers);
   if (!authorization) return fail(401, "unauthorized");
   if (!granted && crossOrigin(request)) return fail(403, "cross_origin");
@@ -59,8 +63,11 @@ export async function POST(request: Request) {
       (typeof expectedDigest !== "string" || !DIGEST.test(expectedDigest)))
   )
     return fail(400, "invalid_request");
-  if (expectedTenantId !== undefined && expectedTenantId.toLowerCase() !== tenantId)
+  const expected = expectedTenantId?.toLowerCase();
+  if (expected !== undefined && pinned !== undefined && expected !== pinned)
     return fail(409, "tenant_mismatch");
+  // A Shopify session without a narrowed tenant forwards what it reviewed and lets apps/api match it to the shop.
+  const tenantId = pinned ?? expected;
   try {
     const response = await fetch(base.replace(/\/$/, "") + "/v1/experiments/promote-winner", {
       method: "POST",

@@ -19,7 +19,7 @@ import {
 import { Hono, type Context } from "hono";
 import type pg from "pg";
 import { z } from "zod";
-import { canAdminTenant, type AdminEnv } from "../admin-auth.ts";
+import { canAdminTenant, withDefaultAdminTenant, type AdminEnv } from "../admin-auth.ts";
 import { activeWorkspace, liveEdges } from "../cache.ts";
 import { EvaluationContextSchema, KeySchema, TenantIdSchema, zodIssues } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
@@ -525,7 +525,9 @@ async function readBody<S extends z.ZodType<{ tenantId: string }>>(
   schema: S,
 ): Promise<{ ok: true; value: z.output<S> } | { ok: false; response: Response }> {
   const raw = parseJsonBody(await c.req.text());
-  const parsed = schema.safeParse(raw.ok ? raw.value : undefined);
+  const parsed = schema.safeParse(
+    raw.ok ? withDefaultAdminTenant(c.var.admin, raw.value) : undefined,
+  );
   if (!raw.ok || !parsed.success) {
     return {
       ok: false,

@@ -7,6 +7,7 @@ import type pg from "pg";
 import { MAX_CONFIG_BODY_BYTES } from "@archwayai/convert-config";
 import {
   adminSession,
+  composeAlgPartitionedAdminResolvers,
   requireAdminScope,
   type AdminEnv,
   type AdminSessionResolver,
@@ -55,6 +56,7 @@ import { webhooksRoutes, type WebhooksConfig } from "./routes/webhooks.ts";
 import {
   SHOPIFY_CHECKOUT_EXTENSION_PATHS,
   SHOPIFY_POST_PURCHASE_EXTENSION_PATHS,
+  createShopifyAdminSessionResolver,
   shopifyCheckoutOrSignedRequests,
   shopifyExtensionCors,
   shopifyPostPurchaseOrSignedRequests,
@@ -130,7 +132,13 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   /** Keys experiment bucketing, exposure hashes, and cart token hashes. */
   readonly subjectHashKey: Secret;
   /** Authenticates Config-as-Code admin bearer tokens and binds the audit actor and tenant scope. */
-  readonly resolveAdminSession: AdminSessionResolver;
+  readonly resolveAdminSession?: AdminSessionResolver | undefined;
+  /**
+   * Accepts embedded Shopify Admin App Bridge session tokens (HS256) as admin bearers bound to the shop's tenant.
+   * Alongside `resolveAdminSession`, tokens are partitioned by JWT `alg`: RS256 to it, HS256 to Shopify.
+   */
+  readonly shopifyAdminSessionAuth?:
+    { readonly apiKey: string; readonly appSecret: Secret } | undefined;
   /** Render budget, clamped to at most 800 ms. */
   readonly renderTimeoutMs?: number | undefined;
   /** Defaults to true. Only an explicit `false` accepts untimestamped (replayable) requests. */
@@ -309,6 +317,28 @@ function setResponseHeaders(c: Context, headers: Readonly<Record<string, string>
   }
 }
 
+function adminResolver(deps: ApiDeps): AdminSessionResolver {
+  const auth = deps.shopifyAdminSessionAuth;
+  if (auth === undefined) {
+    if (deps.resolveAdminSession === undefined) {
+      throw new Error("A resolveAdminSession or shopifyAdminSessionAuth is required");
+    }
+    return deps.resolveAdminSession;
+  }
+  if (!isStrongSecret(auth.appSecret)) {
+    throw new Error(`shopifyAdminSessionAuth.appSecret must be at least ${MIN_SECRET_BYTES} bytes`);
+  }
+  const shopify = createShopifyAdminSessionResolver({
+    apiKey: auth.apiKey,
+    appSecret: auth.appSecret,
+    pool: deps.pool,
+    now: deps.now,
+  });
+  return deps.resolveAdminSession === undefined
+    ? shopify
+    : composeAlgPartitionedAdminResolvers({ oidc: deps.resolveAdminSession, shopify });
+}
+
 export function createApp(deps: ApiDeps): Hono {
   if (!isStrongSecret(deps.subjectHashKey)) {
     throw new Error(`subjectHashKey must be at least ${MIN_SECRET_BYTES} bytes`);
@@ -332,6 +362,7 @@ export function createApp(deps: ApiDeps): Hono {
       "Set webhooks.shopifyReceiver or webhooks.resolveShopifyWebhookTenant, not both",
     );
   }
+  const resolveAdminSession = adminResolver(deps);
   const app = new Hono();
   const { snapshotCache } = withSnapshotCache(
     deps.snapshotCache === undefined
@@ -513,7 +544,7 @@ export function createApp(deps: ApiDeps): Hono {
   const perPrincipal = (group: keyof RouteRateLimits): MiddlewareHandler<AdminEnv> =>
     principalLimits.get(group) ?? passThrough;
   const admin = (): MiddlewareHandler<AdminEnv> =>
-    every(adminSession(deps.resolveAdminSession), perPrincipal("adminPrincipal"));
+    every(adminSession(resolveAdminSession), perPrincipal("adminPrincipal"));
   const routeDeps: ApiDeps = { ...deps, telemetry, checkTenantRateLimit };
   const limitedCachedDeps = { ...cachedDeps, checkTenantRateLimit };
 

@@ -110,7 +110,10 @@ export async function bootConvertApiServer(
       ...(config.resolveProviderSecret
         ? { resolveProviderSecret: config.resolveProviderSecret }
         : { providerSecret: config.providerSecret }),
-      resolveAdminSession: config.resolveAdminSession,
+      ...(config.resolveAdminSession ? { resolveAdminSession: config.resolveAdminSession } : {}),
+      ...(config.shopifyAdminSessionAuth
+        ? { shopifyAdminSessionAuth: config.shopifyAdminSessionAuth }
+        : {}),
       renderTimeoutMs: config.renderTimeoutMs,
       rateLimits: { trustedProxyHops: config.trustedProxyHops },
       resolveCommerceTenant:

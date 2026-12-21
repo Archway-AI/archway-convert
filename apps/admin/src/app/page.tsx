@@ -1,5 +1,6 @@
 import { headers } from "next/headers";
 import type { ReactNode } from "react";
+import { needsShopifyClientHydration } from "../auth";
 import { parseConsoleReturnUrl } from "../chrome";
 import { gatewayAuthorization } from "../http";
 import { loadReport } from "../live-data";
@@ -10,6 +11,7 @@ import { sample } from "../sample";
 import { parseWindowDays } from "../window";
 import { OverviewWorkspace } from "./experiments/overview-workspace";
 import { OverviewReport, reportRows, type OverviewRow } from "./overview-report";
+import { ShopifyWorkspaceLoader } from "./shopify-workspace-loader";
 
 /** Synthetic completions and exposures per arm: [control, treatment]. */
 const telemetry: Record<string, readonly [readonly [number, number], readonly [number, number]]> = {
@@ -80,6 +82,10 @@ export default async function Dashboard(props?: DashboardProps) {
   }
 
   const requestHeaders = await headers();
+  if (needsShopifyClientHydration(requestHeaders))
+    return (
+      <ShopifyWorkspaceLoader page="overview" {...editor} days={parseWindowDays(query?.days)} />
+    );
   const authorization = gatewayAuthorization(requestHeaders);
   if (editor.initialEditKey !== undefined || editor.initialNew) {
     const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);

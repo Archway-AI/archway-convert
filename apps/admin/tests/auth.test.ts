@@ -8,7 +8,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLocalJWKSet, SignJWT, type JWK } from "jose";
-import { computeProfileDigest } from "@archwayai/convert-config";
+import { computeProfileDigest, serializeCanonicalProfile } from "@archwayai/convert-config";
 import {
   authorizeAdminRequest,
   authorizeAdminToken,
@@ -1163,8 +1163,10 @@ describe("GET /api/config/baseline", () => {
       version: 7,
       digest,
       profile: JSON.parse(JSON.stringify(sample)),
+      canonicalProfile: serializeCanonicalProfile(sample),
       applyEnabled: true,
       shopDomain: "example.myshopify.com",
+      tenantId: T1,
     });
   });
 

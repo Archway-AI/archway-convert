@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { scanForSecretsOrPii } from "@archwayai/convert-config";
 import { resolveActiveShopifyTenant, withTenantTransaction } from "@archwayai/convert-db";
 import type { Secret } from "@archwayai/convert-host";
 import {
@@ -8,6 +9,7 @@ import {
 } from "@archwayai/convert-post-purchase";
 import type { Context, MiddlewareHandler } from "hono";
 import type pg from "pg";
+import type { AdminScope, AdminSessionResolver } from "./admin-auth.ts";
 import { TenantIdSchema } from "./contract.ts";
 import { parseJsonBody, type JsonBody } from "./json.ts";
 import { SIGNATURE_HEADER, TENANT_HEADER, type SignedEnv } from "./signature.ts";
@@ -122,15 +124,18 @@ function issuerMatchesShop(iss: unknown, shopDomain: string): boolean {
   );
 }
 
-/**
- * Verifies a Shopify checkout UI or customer account extension session token (HS256, signed with the app secret).
- * `iss` is optional (Shopify omits it on these surfaces) but must match `dest` when present. Returns the shop,
- * audience, token id and, when Shopify sent one, the customer `sub`; the raw token never leaves this function.
- */
-export function verifyShopifyCheckoutSessionToken(
+interface VerifiedHs256Token {
+  readonly header: Record<string, unknown>;
+  readonly claims: Record<string, unknown>;
+  readonly aud: string;
+  readonly jti: string;
+}
+
+/** The signature, header, audience, lifetime and `jti` checks every Shopify App Bridge HS256 session token shares. */
+function verifyHs256SessionToken(
   token: string,
   options: CheckoutSessionTokenOptions,
-): VerifiedCheckoutSession {
+): VerifiedHs256Token {
   const secret = options.appSecret.reveal();
   if (!secret.trim() || Buffer.byteLength(secret, "utf8") < MIN_APP_SECRET_BYTES) {
     throw new ShopifySessionTokenError("Invalid app secret");
@@ -158,8 +163,10 @@ export function verifyShopifyCheckoutSessionToken(
   }
   const claims = decodeJson(body);
 
-  const { aud, exp, nbf, iat, jti, dest, iss, sub } = claims;
-  if (aud !== options.apiKey) throw new ShopifySessionTokenError("Invalid audience");
+  const { aud, exp, nbf, iat, jti } = claims;
+  if (typeof aud !== "string" || aud !== options.apiKey) {
+    throw new ShopifySessionTokenError("Invalid audience");
+  }
   const now = Math.floor(nowMs / 1000);
   if (
     !isTime(exp) ||
@@ -174,6 +181,20 @@ export function verifyShopifyCheckoutSessionToken(
     throw new ShopifySessionTokenError("Invalid token lifetime");
   }
   if (!isJti(jti)) throw new ShopifySessionTokenError("Invalid token id");
+  return { header, claims, aud, jti };
+}
+
+/**
+ * Verifies a Shopify checkout UI or customer account extension session token (HS256, signed with the app secret).
+ * `iss` is optional (Shopify omits it on these surfaces) but must match `dest` when present. Returns the shop,
+ * audience, token id and, when Shopify sent one, the customer `sub`; the raw token never leaves this function.
+ */
+export function verifyShopifyCheckoutSessionToken(
+  token: string,
+  options: CheckoutSessionTokenOptions,
+): VerifiedCheckoutSession {
+  const { claims, aud, jti } = verifyHs256SessionToken(token, options);
+  const { dest, iss, sub } = claims;
   const shopDomain = parseShopDomainClaim(dest);
   if (shopDomain === undefined) throw new ShopifySessionTokenError("Invalid destination");
   // Shopify's documented checkout UI and customer account session tokens carry no `iss`; the signature, `aud` and
@@ -183,6 +204,114 @@ export function verifyShopifyCheckoutSessionToken(
   }
   if (sub !== undefined && !isJti(sub)) throw new ShopifySessionTokenError("Invalid subject");
   return sub === undefined ? { shopDomain, aud, jti } : { shopDomain, aud, jti, sub };
+}
+
+export const MAX_ADMIN_SESSION_TOKEN_LENGTH = 8192;
+const MYSHOPIFY_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
+const ADMIN_SUBJECT_RE = /^[A-Za-z0-9._:-]{1,120}$/;
+
+export interface VerifiedAdminSession {
+  readonly shopDomain: string;
+  readonly aud: string;
+  readonly jti: string;
+  /** The Shopify staff user id the embedded Admin session belongs to. */
+  readonly sub: string;
+}
+
+/** `https://<shop>.myshopify.com` with an optional trailing `/` and nothing else, or `undefined`. */
+function parseAdminDestination(dest: unknown): string | undefined {
+  if (typeof dest !== "string" || !dest.startsWith("https://") || !URL.canParse(dest)) {
+    return undefined;
+  }
+  const url = new URL(dest);
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.port !== "" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    url.pathname !== "/" ||
+    (dest !== url.origin && dest !== url.origin + "/") ||
+    !MYSHOPIFY_HOST_RE.test(url.hostname)
+  ) {
+    return undefined;
+  }
+  return url.hostname;
+}
+
+/**
+ * Verifies a Shopify App Bridge session token minted for the embedded Admin (HS256, signed with the app secret).
+ * Unlike checkout and customer account tokens it must carry `iss: https://<shop>/admin` for exactly its `dest` shop
+ * and a staff `sub`, so no storefront-side token can ever authenticate an Admin operator.
+ */
+export function verifyShopifyAdminSessionToken(
+  token: string,
+  options: CheckoutSessionTokenOptions,
+): VerifiedAdminSession {
+  if (token.length === 0 || token.length > MAX_ADMIN_SESSION_TOKEN_LENGTH) {
+    throw new ShopifySessionTokenError("Malformed token");
+  }
+  const { header, claims, aud, jti } = verifyHs256SessionToken(token, options);
+  if (header["crit"] !== undefined) throw new ShopifySessionTokenError("Unsupported header");
+  const shopDomain = parseAdminDestination(claims["dest"]);
+  if (shopDomain === undefined) throw new ShopifySessionTokenError("Invalid destination");
+  if (claims["iss"] !== `https://${shopDomain}/admin`) {
+    throw new ShopifySessionTokenError("Invalid issuer");
+  }
+  const sub = claims["sub"];
+  if (
+    typeof sub !== "string" ||
+    !ADMIN_SUBJECT_RE.test(sub) ||
+    scanForSecretsOrPii({ actor: `shopify:${sub}` }).length > 0
+  ) {
+    throw new ShopifySessionTokenError("Invalid subject");
+  }
+  return { shopDomain, aud, jti, sub };
+}
+
+export interface ShopifyAdminSessionResolverOptions {
+  readonly apiKey: string;
+  readonly appSecret: Secret;
+  readonly pool: pg.Pool;
+  readonly now?: (() => Date) | undefined;
+}
+
+/** Scopes an embedded Shopify Admin operator holds on its own shop's tenant. Never break-glass force. */
+export const SHOPIFY_ADMIN_SCOPES = [
+  "config:read",
+  "config:write",
+  "experiments:promote",
+] as const satisfies readonly AdminScope[];
+
+/**
+ * Maps a verified Shopify Admin session token to a person principal bound to the single active tenant that holds an
+ * active connection to the token's shop. An invalid token is `null` (401); an unknown or inactive shop is 403.
+ */
+export function createShopifyAdminSessionResolver(
+  options: ShopifyAdminSessionResolverOptions,
+): AdminSessionResolver {
+  return async (token) => {
+    let verified: VerifiedAdminSession;
+    try {
+      verified = verifyShopifyAdminSessionToken(token, {
+        apiKey: options.apiKey,
+        appSecret: options.appSecret,
+        nowMs: (options.now?.() ?? new Date()).getTime(),
+      });
+    } catch (error) {
+      if (error instanceof ShopifySessionTokenError) return null;
+      throw error;
+    }
+    const tenantId = await resolveActiveShopifyTenant(options.pool, verified.shopDomain);
+    if (tenantId === null) return { kind: "denied", status: 403, error: "forbidden" };
+    return {
+      actor: `shopify:${verified.sub}`,
+      allowedTenantIds: [tenantId.toLowerCase()],
+      actorKind: "person",
+      scopes: [...SHOPIFY_ADMIN_SCOPES],
+    };
+  };
 }
 
 /**

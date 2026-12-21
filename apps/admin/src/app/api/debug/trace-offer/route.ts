@@ -1,4 +1,4 @@
-import { authorizeAdminRequest, gatewayTenantMismatch } from "../../../../auth";
+import { authorizeAdminRequest, gatewayTenantMismatch, isShopifyPrincipal } from "../../../../auth";
 import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
@@ -10,6 +10,7 @@ import {
   UUID,
 } from "../../../../http";
 import { parseTraceRequest, sanitizeOfferTrace } from "../../../../offer-trace";
+import { answeredTenant, principalTenant } from "../../../../plan";
 
 const MAX_TRACE_BODY_BYTES = 16_384;
 const fail = (status: number, error: string) =>
@@ -33,8 +34,12 @@ export async function POST(request: Request) {
   if (!granted && authorization && gatewayTenantMismatch(request))
     return fail(403, "tenant_mismatch");
   const base = trustedEndpoint(process.env.CONVERT_API_URL);
-  const tenantId = granted ? granted.tenantId : process.env.CONVERT_TENANT_ID?.toLowerCase();
-  if (!base || !tenantId || !UUID.test(tenantId)) return fail(503, "api_unconfigured");
+  const shopify = isShopifyPrincipal(granted);
+  const tenantId = granted
+    ? principalTenant(granted, request)
+    : process.env.CONVERT_TENANT_ID?.toLowerCase();
+  if (!base || (!shopify && (!tenantId || !UUID.test(tenantId))))
+    return fail(503, "api_unconfigured");
   if (!authorization) return fail(401, "unauthorized");
   if (!granted && crossOrigin(request)) return fail(403, "cross_origin");
   const body = await readJsonRequest(request, MAX_TRACE_BODY_BYTES, ADMIN_RESPONSE_HEADERS);
@@ -48,7 +53,7 @@ export async function POST(request: Request) {
       redirect: "error",
       signal: AbortSignal.timeout(10_000),
       headers: { authorization, "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ ...trace, tenantId }),
+      body: JSON.stringify(tenantId ? { ...trace, tenantId } : trace),
     });
     if (!response.ok) {
       if (response.status === 403) {
@@ -61,10 +66,15 @@ export async function POST(request: Request) {
       return error ? fail(response.status, error) : fail(502, "api_unavailable");
     }
     const parsed = await readJsonBodyWithLimit(response);
+    const traced =
+      parsed.ok && parsed.value && typeof parsed.value === "object"
+        ? answeredTenant(tenantId, (parsed.value as Record<string, unknown>)["tenantId"])
+        : undefined;
     const clean =
       parsed.ok &&
+      traced !== undefined &&
       sanitizeOfferTrace(parsed.value, {
-        tenantId,
+        tenantId: traced,
         rulesetId: trace.rulesetId,
         blockKey: trace["blockKey"],
       });

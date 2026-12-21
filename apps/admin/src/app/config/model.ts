@@ -1,5 +1,6 @@
 import type { ProfileDiffPlan } from "@archwayai/convert-config";
-import { adminFetch } from "../admin-fetch";
+import { recoveryMessage } from "../../report-error";
+import { adminFetch, hasAppBridge } from "../admin-fetch";
 
 export type Tracked = { readonly version: number; readonly digest: string };
 
@@ -36,8 +37,17 @@ export const forTenant = (url: string, tenantId: string | undefined) =>
 /** Routes send either readable copy or one of the codes above. */
 const errorMessage = (error: unknown, fallback: string) => {
   const text = String(error ?? fallback);
+  if (text === "dual_credentials_rejected" && hasAppBridge())
+    return recoveryMessage(text, undefined, "shopify");
   return Object.hasOwn(errorMessages, text) ? errorMessages[text]! : text;
 };
+
+/**
+ * What to do after the session was refused. Inside Shopify Admin the merchant reloads from there;
+ * elsewhere they sign in through Archway Console, as `consoleMessage` says.
+ */
+const signInMessage = (consoleMessage: string) =>
+  hasAppBridge() ? recoveryMessage("unauthorized", 401, "shopify") : consoleMessage;
 
 async function json(response: Response): Promise<Record<string, unknown>> {
   return response.json().catch(() => ({}));
@@ -56,7 +66,7 @@ export async function submitPlan(
   )
     return {
       ok: false,
-      message: "Sign in through Archway Console to review changes.",
+      message: signInMessage("Sign in through Archway Console to review changes."),
     };
   return response.ok
     ? { ok: true, plan: data as unknown as ProfileDiffPlan }
@@ -89,7 +99,7 @@ export async function publishProfile(
     if (response.status === 401 && data.error !== "dual_credentials_rejected")
       return settled({
         ok: false,
-        message: "Sign in through Archway Console to apply changes.",
+        message: signInMessage("Sign in through Archway Console to apply changes."),
       });
     if (response.ok && (data.applied === true || data.noOp === true)) {
       const next = { version: Number(data.version), digest: String(data.digest) };
@@ -124,6 +134,10 @@ export type FreshBaseline = Tracked & {
   readonly profile: { readonly [key: string]: unknown };
   readonly applyEnabled: boolean;
   readonly shopDomain: string | null;
+  /** The verified store the baseline belongs to, when it came from a live source. */
+  readonly tenantId?: string;
+  /** The server's canonical Source JSON for `profile`. */
+  readonly canonicalProfile?: string;
 };
 
 /** The current baseline, for rebasing a draft after the store changed underneath it. */
@@ -139,7 +153,7 @@ export async function fetchBaseline(
   if (response.status === 401 && data.error !== "dual_credentials_rejected")
     return {
       ok: false,
-      message: "Sign in through Archway Console to load the latest version.",
+      message: signInMessage("Sign in through Archway Console to load the latest version."),
     };
   const complete =
     Number.isSafeInteger(data.version) &&

@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { request as httpsRequest, type RequestOptions } from "node:https";
@@ -13,6 +14,7 @@ import {
   type JWTPayload,
   type JWTVerifyGetKey,
 } from "jose";
+import { parseShopifyApiKey } from "./chrome";
 import {
   CONFLICTING_ADMIN_CREDENTIAL_HEADERS,
   createPinnedLookup,
@@ -84,7 +86,8 @@ export type ConsoleOidcConfigResult =
   | { readonly ok: true; readonly config: ConsoleOidcConfig }
   | { readonly ok: false; readonly error: string };
 
-export type AdminPrincipal = {
+export type ConsoleAdminPrincipal = {
+  readonly kind?: "console";
   /** Zero-PII audit actor formatted as `console:<sub>`. */
   readonly actor: string;
   readonly subject: string;
@@ -95,6 +98,27 @@ export type AdminPrincipal = {
   /** The verified `Bearer <jwt>` header, the only credential forwarded downstream. */
   readonly authorization: string;
 };
+
+/**
+ * A staff member in the embedded Shopify Admin. The shop's tenant is resolved by apps/api from the verified token, so
+ * this side never holds a tenant id; callers learn it from the API's answer.
+ */
+export type ShopifyAdminPrincipal = {
+  readonly kind: "shopify";
+  /** Zero-PII audit actor formatted as `shopify:<sub>`. */
+  readonly actor: string;
+  readonly subject: string;
+  readonly shopDomain: string;
+  /** The verified `Bearer <session token>` header, the only credential forwarded downstream. */
+  readonly authorization: string;
+  readonly tenantId?: undefined;
+};
+
+export type AdminPrincipal = ConsoleAdminPrincipal | ShopifyAdminPrincipal;
+
+export const isShopifyPrincipal = (
+  principal: AdminPrincipal | null | undefined,
+): principal is ShopifyAdminPrincipal => principal?.kind === "shopify";
 
 export type AdminAuthorization =
   | { readonly kind: "disabled" }
@@ -125,6 +149,23 @@ export function consoleOidcMode(env: Env = process.env): "off" | "on" | "invalid
   return flag === "true" ? "on" : "invalid";
 }
 
+/** `off` keeps every existing path; `on` accepts embedded Shopify Admin session tokens; `invalid` fails closed. */
+export function shopifyAdminAuthMode(env: Env = process.env): "off" | "on" | "invalid" {
+  const flag = Object.prototype.hasOwnProperty.call(env, "CONVERT_SHOPIFY_ADMIN_AUTH_ENABLED")
+    ? env.CONVERT_SHOPIFY_ADMIN_AUTH_ENABLED
+    : undefined;
+  if (flag === undefined || flag === "" || flag === "false") return "off";
+  return flag === "true" ? "on" : "invalid";
+}
+
+/** Whether any operator sign-in (Console OIDC or Shopify Admin) is on, and `invalid` when either flag is malformed. */
+export function adminAuthMode(env: Env = process.env): "off" | "on" | "invalid" {
+  const oidc = consoleOidcMode(env);
+  const shopify = shopifyAdminAuthMode(env);
+  if (oidc === "invalid" || shopify === "invalid") return "invalid";
+  return oidc === "on" || shopify === "on" ? "on" : "off";
+}
+
 function hasActiveStaticAdminSecret(env: Env): boolean {
   for (const key of STATIC_ADMIN_SECRET_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(env, key)) continue;
@@ -140,6 +181,7 @@ const deny = (status: 401 | 403 | 503, error: string): AdminAuthorization => ({
   error,
 });
 const unconfigured = () => deny(503, "console_oidc_unconfigured");
+const shopifyUnconfigured = () => deny(503, "shopify_admin_auth_unconfigured");
 
 function loopbackAllowed(env: Env) {
   if (env.NODE_ENV === "production") return false;
@@ -244,6 +286,191 @@ export function validateConsoleOidcConfig(env: Env = process.env): ConsoleOidcCo
       bindings,
     },
   };
+}
+
+export type ShopifyAdminAuthConfig = {
+  /** The Shopify app client id the session token audience must equal. */
+  readonly apiKey: string;
+  readonly apiSecret: string;
+};
+
+export type ShopifyAdminAuthConfigResult =
+  | { readonly ok: true; readonly config: ShopifyAdminAuthConfig }
+  | { readonly ok: false; readonly error: "shopify_admin_auth_unconfigured" };
+
+const MIN_SHOPIFY_SECRET_BYTES = 16;
+const MIN_PROD_SHOPIFY_SECRET_BYTES = 32;
+
+export function validateShopifyAdminAuthConfig(
+  env: Env = process.env,
+): ShopifyAdminAuthConfigResult {
+  const bad = { ok: false, error: "shopify_admin_auth_unconfigured" } as const;
+  if (hasActiveStaticAdminSecret(env)) return bad;
+  const apiKey = parseShopifyApiKey(env.CONVERT_SHOPIFY_API_KEY);
+  if (apiKey === undefined) return bad;
+  const apiSecret = env.CONVERT_SHOPIFY_API_SECRET;
+  const floor =
+    env.NODE_ENV === "production" ? MIN_PROD_SHOPIFY_SECRET_BYTES : MIN_SHOPIFY_SECRET_BYTES;
+  if (
+    typeof apiSecret !== "string" ||
+    /\s/.test(apiSecret) ||
+    Buffer.byteLength(apiSecret, "utf8") < floor
+  ) {
+    return bad;
+  }
+  return { ok: true, config: { apiKey, apiSecret } };
+}
+
+const SHOPIFY_SESSION_MAX_TTL_SECONDS = 600;
+const SHOPIFY_SESSION_SKEW_SECONDS = 10;
+const MAX_JTI_CHARS = 128;
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+const MYSHOPIFY_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+export type VerifiedShopifyAdminSession = {
+  readonly shopDomain: string;
+  readonly subject: string;
+  readonly jti: string;
+};
+
+function decodeJwtJson(segment: string): Record<string, unknown> | null {
+  if (!BASE64URL.test(segment)) return null;
+  const bytes = Buffer.from(segment, "base64url");
+  if (bytes.toString("base64url") !== segment) return null;
+  try {
+    const value: unknown = JSON.parse(STRICT_UTF8.decode(bytes));
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+const isSeconds = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function isJti(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_JTI_CHARS) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  return true;
+}
+
+/** `https://<shop>.myshopify.com` with an optional trailing `/` and nothing else, or `undefined`. */
+function parseShopifyAdminDestination(dest: unknown): string | undefined {
+  if (typeof dest !== "string" || !dest.startsWith("https://") || !URL.canParse(dest)) {
+    return undefined;
+  }
+  const url = new URL(dest);
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.port !== "" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    url.pathname !== "/" ||
+    (dest !== url.origin && dest !== url.origin + "/") ||
+    !MYSHOPIFY_HOST.test(url.hostname)
+  ) {
+    return undefined;
+  }
+  return url.hostname;
+}
+
+/**
+ * Verifies a Shopify App Bridge session token minted for the embedded Admin: HS256 under the app secret, `aud` equal
+ * to the app client id, `dest` exactly `https://<shop>.myshopify.com`, `iss` exactly `https://<shop>/admin`, a safe
+ * staff `sub`, a `jti`, and a lifetime of at most ten minutes. Checkout and customer account tokens, which carry no
+ * Admin `iss`, never pass. Returns `null` on any defect without saying which.
+ */
+export function verifyShopifyAdminSessionToken(
+  token: string,
+  config: ShopifyAdminAuthConfig,
+  nowMs: number = Date.now(),
+): VerifiedShopifyAdminSession | null {
+  if (token.length === 0 || token.length > MAX_TOKEN_CHARS) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts.every((part) => BASE64URL.test(part))) return null;
+  const [head, body, mac] = parts as [string, string, string];
+  const received = Buffer.from(mac, "base64url");
+  const expected = createHmac("sha256", config.apiSecret).update(`${head}.${body}`).digest();
+  if (
+    received.toString("base64url") !== mac ||
+    received.length !== expected.length ||
+    !timingSafeEqual(received, expected)
+  ) {
+    return null;
+  }
+  const header = decodeJwtJson(head);
+  const claims = decodeJwtJson(body);
+  if (!header || !claims) return null;
+  if (
+    header.alg !== "HS256" ||
+    (header.typ !== undefined && header.typ !== "JWT") ||
+    header.crit !== undefined
+  ) {
+    return null;
+  }
+  const { aud, dest, iss, sub, jti, exp, nbf, iat } = claims;
+  if (typeof aud !== "string" || aud !== config.apiKey) return null;
+  const shopDomain = parseShopifyAdminDestination(dest);
+  if (shopDomain === undefined || iss !== `https://${shopDomain}/admin`) return null;
+  if (
+    typeof sub !== "string" ||
+    !SUBJECT.test(sub) ||
+    scanForSecretsOrPii({ actor: `shopify:${sub}` }).length > 0
+  ) {
+    return null;
+  }
+  if (!isJti(jti)) return null;
+  const now = Math.floor(nowMs / 1000);
+  const skew = SHOPIFY_SESSION_SKEW_SECONDS;
+  if (
+    !isSeconds(exp) ||
+    !isSeconds(nbf) ||
+    !isSeconds(iat) ||
+    now >= exp + skew ||
+    now + skew < nbf ||
+    iat > now + skew ||
+    exp <= iat ||
+    exp - iat > SHOPIFY_SESSION_MAX_TTL_SECONDS
+  ) {
+    return null;
+  }
+  return { shopDomain, subject: sub, jti };
+}
+
+function verifyShopify(
+  authorization: string | null,
+  config: ShopifyAdminAuthConfig,
+): AdminAuthorization {
+  const token = authorization?.match(BEARER)?.[1];
+  const verified = token ? verifyShopifyAdminSessionToken(token, config) : null;
+  if (!token || !verified) return deny(401, "unauthorized");
+  return {
+    kind: "granted",
+    principal: {
+      kind: "shopify",
+      actor: `shopify:${verified.subject}`,
+      subject: verified.subject,
+      shopDomain: verified.shopDomain,
+      authorization: `Bearer ${token}`,
+    },
+  };
+}
+
+/** The JWT header `alg` of a `Bearer` credential, read without trusting anything else in the token. */
+function bearerAlgorithm(authorization: string | null): unknown {
+  const token = authorization?.match(BEARER)?.[1];
+  if (!token || token.length > MAX_TOKEN_CHARS) return undefined;
+  const parts = token.split(".");
+  if (parts.length !== 3) return undefined;
+  return decodeJwtJson(parts[0]!)?.alg;
 }
 
 class JwksUnavailableError extends Error {}
@@ -641,29 +868,91 @@ async function verify(
   }
 }
 
+type AdminAuthModes =
+  | { readonly kind: "disabled" }
+  | { readonly kind: "denied"; readonly denial: AdminAuthorization }
+  | {
+      readonly kind: "enabled";
+      readonly oidc: ConsoleOidcConfig | undefined;
+      readonly shopify: ShopifyAdminAuthConfig | undefined;
+    };
+
+/** The enabled operator sign-in paths and their settings, or the 503 that a malformed one fails closed with. */
+function adminAuthModes(env: Env): AdminAuthModes {
+  const oidcMode = consoleOidcMode(env);
+  const shopifyMode = shopifyAdminAuthMode(env);
+  if (oidcMode === "invalid") return { kind: "denied", denial: unconfigured() };
+  if (shopifyMode === "invalid") return { kind: "denied", denial: shopifyUnconfigured() };
+  if (oidcMode === "off" && shopifyMode === "off") return { kind: "disabled" };
+  let oidc: ConsoleOidcConfig | undefined;
+  if (oidcMode === "on") {
+    const result = validateConsoleOidcConfig(env);
+    if (!result.ok) return { kind: "denied", denial: unconfigured() };
+    oidc = result.config;
+  }
+  let shopify: ShopifyAdminAuthConfig | undefined;
+  if (shopifyMode === "on") {
+    const result = validateShopifyAdminAuthConfig(env);
+    if (!result.ok) return { kind: "denied", denial: shopifyUnconfigured() };
+    shopify = result.config;
+  }
+  return { kind: "enabled", oidc, shopify };
+}
+
 /**
  * Authorizes a bearer credential supplied as a string (server loaders and route handlers alike).
- * `requestedTenantId` may only narrow the verified binding, never widen it.
+ * With both Console OIDC and Shopify Admin sign-in on, the JWT header `alg` picks exactly one verifier
+ * (`RS256` Console, `HS256` Shopify) with no fallback. `requestedTenantId` may only narrow a Console
+ * binding; for a Shopify session it must be a UUID, and apps/api enforces that it is the shop's tenant.
  */
 export async function authorizeAdminAuthorization(
   authorization: string | null,
   options: AdminAuthOptions & { readonly requestedTenantId?: string | null } = {},
 ): Promise<AdminAuthorization> {
-  const env = options.env ?? process.env;
-  const mode = consoleOidcMode(env);
-  if (mode === "off") return { kind: "disabled" };
-  if (mode === "invalid") return unconfigured();
-  const config = validateConsoleOidcConfig(env);
-  if (!config.ok) return unconfigured();
-  const result = await verify(authorization, config.config, options);
-  if (
-    result.kind === "granted" &&
-    options.requestedTenantId !== undefined &&
-    options.requestedTenantId !== null &&
-    options.requestedTenantId.toLowerCase() !== result.principal.tenantId
-  )
-    return deny(403, "tenant_mismatch");
-  return result;
+  const modes = adminAuthModes(options.env ?? process.env);
+  if (modes.kind === "disabled") return { kind: "disabled" };
+  if (modes.kind === "denied") return modes.denial;
+  const { oidc, shopify } = modes;
+  let result: AdminAuthorization;
+  if (oidc && shopify) {
+    const alg = bearerAlgorithm(authorization);
+    result =
+      alg === "RS256"
+        ? await verify(authorization, oidc, options)
+        : alg === "HS256"
+          ? verifyShopify(authorization, shopify)
+          : deny(401, "unauthorized");
+  } else if (shopify) {
+    result = verifyShopify(authorization, shopify);
+  } else {
+    result = await verify(authorization, oidc!, options);
+  }
+  const requested = options.requestedTenantId;
+  if (result.kind !== "granted" || requested === undefined || requested === null) return result;
+  const narrowed = isShopifyPrincipal(result.principal)
+    ? UUID.test(requested)
+    : requested.toLowerCase() === result.principal.tenantId;
+  return narrowed ? result : deny(403, "tenant_mismatch");
+}
+
+/**
+ * True for a top-level document load inside Shopify Admin: Shopify Admin sign-in is on and the browser sent no
+ * `Authorization` header (it never does on navigation). The page then hydrates on the client with an App Bridge token.
+ */
+export function needsShopifyClientHydration(
+  requestHeaders: Headers,
+  env: Env = process.env,
+): boolean {
+  return shopifyAdminAuthMode(env) === "on" && !requestHeaders.has("authorization");
+}
+
+/**
+ * The `?tenantId=` a request narrows to, lower-cased, or `undefined` when it names none. For a Shopify
+ * session `authorizeAdminRequest` has already refused anything but a UUID.
+ */
+export function requestedTenantId(request: Request | undefined): string | undefined {
+  const value = request ? new URL(request.url).searchParams.get("tenantId") : null;
+  return value ? value.toLowerCase() : undefined;
 }
 
 /**
@@ -678,20 +967,18 @@ export function gatewayTenantMismatch(request: Request): boolean {
 
 /**
  * Authorizes a request: rejects dual credentials in all modes (including gateway/pilot mode),
- * enforces Console OIDC when enabled, rejects cross-origin calls, and applies `?tenantId=` narrowing.
+ * enforces Console OIDC and Shopify Admin sign-in when enabled, rejects cross-origin calls, and
+ * applies `?tenantId=` narrowing.
  */
 export async function authorizeAdminRequest(
   request: Request,
   options: AdminAuthOptions = {},
 ): Promise<AdminAuthorization> {
-  const env = options.env ?? process.env;
-  const mode = consoleOidcMode(env);
-  if (mode === "invalid" || (mode === "on" && !validateConsoleOidcConfig(env).ok)) {
-    return unconfigured();
-  }
+  const modes = adminAuthModes(options.env ?? process.env);
+  if (modes.kind === "denied") return modes.denial;
   const dual = rejectDualCredentials(request.headers);
   if (!dual.ok) return deny(dual.status, dual.error);
-  if (mode === "off") return { kind: "disabled" };
+  if (modes.kind === "disabled") return { kind: "disabled" };
   const authorization = gatewayAuthorization(request.headers);
   if (!authorization) return deny(401, "unauthorized");
   if (crossOrigin(request)) return deny(403, "cross_origin");

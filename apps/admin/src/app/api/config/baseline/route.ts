@@ -1,4 +1,5 @@
-import { consoleOidcMode } from "../../../../auth";
+import { serializeCanonicalProfile } from "@archwayai/convert-config";
+import { adminAuthMode } from "../../../../auth";
 import {
   ADMIN_RESPONSE_HEADERS,
   crossOrigin,
@@ -14,7 +15,7 @@ const json = (body: unknown, status = 200) =>
 export async function GET(request: Request) {
   const authorization = gatewayAuthorization(request.headers);
   // With Console OIDC on, `loadConfigBaseline` runs these checks through `authorizeAdminRequest`.
-  if (consoleOidcMode() === "off") {
+  if (adminAuthMode() === "off") {
     const dual = rejectDualCredentials(request.headers);
     if (!dual.ok) return json({ error: dual.error }, dual.status);
     if (configExportApi() && !authorization) return json({ error: "unauthorized" }, 401);
@@ -31,7 +32,10 @@ export async function GET(request: Request) {
     version,
     digest,
     profile,
+    // The exact Source JSON server rendering shows, so a client-loaded editor matches it byte for byte.
+    canonicalProfile: serializeCanonicalProfile(profile),
     applyEnabled,
     shopDomain: profile.host.shopDomain ?? null,
+    ...(baseline.source === "live" && baseline.tenantId ? { tenantId: baseline.tenantId } : {}),
   });
 }

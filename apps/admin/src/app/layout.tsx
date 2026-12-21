@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { headers } from "next/headers";
 import "@fontsource-variable/instrument-sans";
 import "@fontsource-variable/geist-mono";
-import { consoleOidcMode } from "../auth";
+import { adminAuthMode } from "../auth";
 import {
   parseConsoleReturnUrl,
   parseEmbeddedMode,
@@ -55,7 +55,7 @@ export default async function Layout({ children }: { children: ReactNode }) {
       </head>
       <body>
         <Shell
-          reportingConfigured={Boolean(process.env.CONVERT_API_URL) || consoleOidcMode() !== "off"}
+          reportingConfigured={Boolean(process.env.CONVERT_API_URL) || adminAuthMode() !== "off"}
           workspaceConfigured={hasLiveConfigSource()}
           envEmbedded={envEmbedded}
           initialQueryEmbedded={initialQueryEmbedded}
