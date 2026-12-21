@@ -29,6 +29,13 @@ const variantKeys = new Set([
 ]);
 const productKeys = new Set(["productId", "productIds", "requiredProductIds"]);
 
+/**
+ * What the engine sees when nobody chose a currency. ISO 4217 reserves this code for "no currency",
+ * so no rule that asks for a real one can match by accident.
+ */
+const NO_CURRENCY = "XXX";
+export const cartCurrencyCode = (currency: string | null) => currency ?? NO_CURRENCY;
+
 export function collectCatalogItems(sections: readonly unknown[]): CatalogPreviewItem[] {
   const variants = new Map<string, string>();
   const products = new Set<string>();
@@ -69,11 +76,12 @@ export function previewCart(
   countryCode: string,
   item: CatalogPreviewItem = mugItem,
   unitPriceCents: number = mugPriceCents,
+  currency: string | null = "USD",
 ) {
   return evaluateRuleset(ruleset, {
     countryCode,
     cart: {
-      currencyCode: "USD",
+      currencyCode: cartCurrencyCode(currency),
       subtotalCents: unitPriceCents * quantity,
       lines: [
         {

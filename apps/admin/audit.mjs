@@ -559,9 +559,20 @@ const checkLandingPageControls = (page, label) =>
     label,
   );
 
+const checkRulesetControls = (page, label) =>
+  checkEntryControls(
+    page,
+    {
+      keys: ["pairings", "wrapping"],
+      codes: ["pairings", "linen", "coasters"],
+      create: "+ New ruleset",
+    },
+    label,
+  );
+
 /** Edit, preview, stage, review, discard and duplicate one entry, ending back on a clean list. */
 async function auditEntryEditor(page, width, prefix, editor) {
-  const { key, list, noun, preview, change, reviewed, checkControls } = editor;
+  const { key, list, noun, preview, change, reviewed, checkControls, devices = true } = editor;
   const noOverflow = async (state) => {
     const overflow = await page.evaluate(horizontalOverflow);
     assert(overflow <= 0, `${noun} editor overflows by ${overflow}px ${state} at ${width}`);
@@ -583,18 +594,22 @@ async function auditEntryEditor(page, width, prefix, editor) {
 
   const frames = page.locator(".preview-frame");
   await change(page, frames);
-  await page.getByRole("button", { name: "Compare devices" }).click();
-  assert.equal(await frames.count(), 2, "Compare devices shows both frames");
-  const [desktop, mobile] = await Promise.all([0, 1].map((i) => frames.nth(i).boundingBox()));
-  if (width >= 1200) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
-  else assert(mobile.y >= desktop.y + desktop.height, "Devices stacked");
-  assert(mobile.width <= 390, "Phone frame width " + mobile.width);
-  // The frame clips its content, so page overflow does not cover it.
-  const clipped = await frames.evaluateAll((nodes) =>
-    nodes.map((n) => n.scrollWidth - n.clientWidth),
-  );
-  assert(Math.max(...clipped) <= 0, `${noun} preview clips its content by ${clipped} at ${width}`);
-  await noOverflow("comparing devices");
+  await noOverflow("after changes");
+  // A simulator has no device frames to compare.
+  if (devices) {
+    await page.getByRole("button", { name: "Compare devices" }).click();
+    assert.equal(await frames.count(), 2, "Compare devices shows both frames");
+    const [desktop, mobile] = await Promise.all([0, 1].map((i) => frames.nth(i).boundingBox()));
+    if (width >= 1200) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
+    else assert(mobile.y >= desktop.y + desktop.height, "Devices stacked");
+    assert(mobile.width <= 390, "Phone frame width " + mobile.width);
+    // The frame clips its content, so page overflow does not cover it.
+    const clipped = await frames.evaluateAll((nodes) =>
+      nodes.map((n) => n.scrollWidth - n.clientWidth),
+    );
+    assert(Math.max(...clipped) <= 0, `${noun} preview clips content by ${clipped} at ${width}`);
+    await noOverflow("comparing devices");
+  }
 
   await page.getByRole("button", { name: "Save draft" }).click();
   const bar = page.locator(".save-bar");
@@ -686,6 +701,80 @@ const auditLandingPageEditor = (page, width, prefix) =>
     ],
     checkControls: checkLandingPageControls,
   });
+
+/** The outcome of the simulated cart, once it reads as expected. */
+const simulated = (page, text) =>
+  page.locator('.promo-preview p[aria-live="polite"]', { hasText: text }).waitFor();
+
+async function auditRulesetEditor(page, width, prefix) {
+  await auditEntryEditor(page, width, prefix, {
+    key: "pairings",
+    list: "Rulesets",
+    noun: "ruleset",
+    preview: "Live rule simulator",
+    devices: false,
+    async change(editor) {
+      await simulated(editor, "linen-towel via linen");
+      const minimum = editor.getByLabel("Minimum subtotal (USD)").first();
+      assert.equal(await minimum.inputValue(), "50.00");
+      await minimum.fill("100");
+      await simulated(editor, "coaster-set via coasters");
+      const country = editor.getByRole("combobox", { name: "Country", exact: true });
+      await country.selectOption("CA");
+      await simulated(editor, "No rule matched this simulated cart.");
+      await country.selectOption("US");
+      await editor.getByText("More cart and customer inputs").click();
+    },
+    reviewed: [["rules.linen.conditions[1].minCents", "5,000 minor units", "10,000 minor units"]],
+    checkControls: checkRulesetControls,
+  });
+
+  // A new ruleset saves to the draft, reopens with the same settings, and Discard removes it.
+  const main = page.getByRole("main");
+  const start = page.url();
+  await main.getByRole("link", { name: "+ New ruleset" }).click();
+  await page.getByRole("heading", { level: 1, name: "New ruleset" }).waitFor();
+  await page.getByLabel("Ruleset ID", { exact: true }).fill("audit-rules");
+  await page.getByLabel("Name", { exact: true }).fill("Audit rules");
+  await page.getByLabel("Recommended variant IDs").fill("teapot");
+  await simulated(page, "teapot via rule-1");
+  await page.getByRole("button", { name: "+ Add rule", exact: true }).click();
+  await page.getByText("1 rule is not finished").waitFor();
+  const second = page.getByRole("group", { name: "Rule 2", exact: true });
+  await second.getByLabel("Condition type").selectOption("customer_tag");
+  await second.getByRole("textbox", { name: "Customer tags" }).fill("vip");
+  await second.getByLabel("Action type").selectOption("no_products");
+  await page.getByRole("button", { name: "Move up rule 2" }).click();
+  await page.getByText("More cart and customer inputs").click();
+  await page.getByLabel("Shopper tags").fill("vip");
+  await simulated(page, "turns off recommendations for this cart");
+  const overflow = await page.evaluate(horizontalOverflow);
+  assert(overflow <= 0, `New ruleset overflows by ${overflow}px at ${width}`);
+  await page.screenshot({ path: join(folder, `${prefix}-new-${width}.png`), fullPage: true });
+  await page.getByRole("button", { name: "Save draft" }).click();
+  await page.waitForURL((url) => url.searchParams.get("edit") === "audit-rules");
+  const { entry } = (await storedDraft(page)).rulesets["audit-rules"];
+  assert.deepEqual(
+    entry.rules.map(({ priority, action }) => [priority, action.type]),
+    [
+      [1, "no_products"],
+      [2, "static_variants"],
+    ],
+  );
+  await main.getByRole("link", { name: "Rulesets", exact: true }).click();
+  await page.waitForURL(start);
+  await main.getByRole("link", { name: "Edit audit-rules", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Edit ruleset" }).waitFor();
+  assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "Audit rules");
+  assert.equal(await page.getByRole("textbox", { name: "Customer tags" }).inputValue(), "vip");
+  assert.equal(await page.getByLabel("Recommended variant IDs").inputValue(), "teapot");
+  assert.equal(await main.getByRole("alert").count(), 0, "Problem on the reopened ruleset");
+  await page.locator(".save-bar").getByRole("button", { name: "Discard" }).click();
+  await page.waitForURL(start);
+  await page.locator(".save-bar").waitFor({ state: "detached" });
+  assert.equal(await storedDraft(page), null, "Draft left in storage");
+  await checkRulesetControls(page, "after the new ruleset at " + width);
+}
 
 /** Every type of new block fits the page while its settings are filled in. */
 async function auditNewBlock(page, width, prefix) {
@@ -1099,6 +1188,8 @@ async function auditDefault() {
         await page.getByLabel("Country").selectOption("CA");
         assert.match(await output.innerText(), /No match/);
         await checkOverflow("country change");
+        await checkRulesetControls(page, "at " + width);
+        await auditRulesetEditor(page, width, "ruleset-editor");
       }
       if (route === "/config") {
         assert.deepEqual(
@@ -1180,10 +1271,11 @@ async function auditDefault() {
   assert(/<aside\b/i.test(spoofed), "Spoofed embed header must be ignored");
   console.log("embedded SSR ok");
 
+  const darkRoutes = ["/", "/surveys", "/rulesets?edit=pairings", "/config"];
   let darkPassed = 0;
   for (const [width, height] of viewports.slice(0, 2)) {
     const { context, page } = await openContext(width, height, { colorScheme: "dark" });
-    for (const route of ["/", "/surveys", "/config"]) {
+    for (const route of darkRoutes) {
       console.log("Checking dark", width, route);
       const response = await page.goto(origin + route, { waitUntil: "networkidle" });
       assert.equal(response.status(), 200);
@@ -1198,6 +1290,17 @@ async function auditDefault() {
       assert.deepEqual(await page.evaluate(stoneFills, STONE_900), [], "Stone-900 fill");
       assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font");
       assert((await page.evaluate(horizontalOverflow)) <= 0, `${route} dark overflow at ${width}`);
+      if (route.includes("?edit=")) {
+        // Focused editing hides the navigation and theme switch that the other routes check.
+        await simulated(page, "linen-towel via linen");
+        await checkAxe(page);
+        await page.screenshot({
+          path: join(folder, `dark-ruleset-editor-${width}.png`),
+          fullPage: true,
+        });
+        darkPassed++;
+        continue;
+      }
       await checkAccessibility(page);
       if (route === "/config") {
         await openSourceJson(page);
@@ -1242,9 +1345,17 @@ async function auditDefault() {
     }
     await closeContext(context);
   }
-  console.log(`${darkPassed}/6 dark route checks passed`);
+  console.log(`${darkPassed}/${2 * darkRoutes.length} dark route checks passed`);
 
-  const embeddedRoutes = ["/", "/promos", "/surveys", "/blocks", "/landing-pages", "/config"];
+  const embeddedRoutes = [
+    "/",
+    "/promos",
+    "/surveys",
+    "/blocks",
+    "/rulesets",
+    "/landing-pages",
+    "/config",
+  ];
 
   let embeddedPassed = 0;
   for (const [width, height] of viewports) {
@@ -1277,6 +1388,10 @@ async function auditDefault() {
       if (route === "/surveys") {
         await checkSurveyControls(page, "embedded at " + width);
         await auditSurveyEditor(page, width, "embedded-survey-editor");
+      }
+      if (route === "/rulesets") {
+        await checkRulesetControls(page, "embedded at " + width);
+        await auditRulesetEditor(page, width, "embedded-ruleset-editor");
       }
       if (route === "/landing-pages") {
         await checkLandingPageControls(page, "embedded at " + width);
@@ -1369,7 +1484,15 @@ async function auditEnvEmbedded() {
   }
   console.log("env-embedded SSR ok");
 
-  const embeddedRoutes = ["/", "/promos", "/surveys", "/blocks", "/landing-pages", "/config"];
+  const embeddedRoutes = [
+    "/",
+    "/promos",
+    "/surveys",
+    "/blocks",
+    "/rulesets",
+    "/landing-pages",
+    "/config",
+  ];
 
   let envPassed = 0;
   for (const [width, height] of viewports) {
@@ -1398,6 +1521,10 @@ async function auditEnvEmbedded() {
       if (route === "/surveys") {
         await checkSurveyControls(page, "env-embedded at " + width);
         await auditSurveyEditor(page, width, "env-survey-editor");
+      }
+      if (route === "/rulesets") {
+        await checkRulesetControls(page, "env-embedded at " + width);
+        await auditRulesetEditor(page, width, "env-ruleset-editor");
       }
       if (route === "/landing-pages") {
         await checkLandingPageControls(page, "env-embedded at " + width);

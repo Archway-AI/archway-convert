@@ -510,14 +510,21 @@ describe("live check on Rulesets", () => {
           cart={request.context}
           tenantId={tenantId}
           configDigest={DIGEST_A}
+          currency="USD"
         />,
       ),
     );
+  const inDollars = {
+    ...sample,
+    promoPlacements: sample.promoPlacements!.map((placement) =>
+      placement.kind === "promo_bar" ? { ...placement, currencyCode: "USD" } : placement,
+    ),
+  };
   /** The whole Rulesets page, loaded for one live store. */
   const openPage = async (tenantId: string) => {
     vi.stubEnv("CONVERT_TENANT_ID", tenantId);
     fetchMock.mockImplementation(async () =>
-      Response.json({ tenantId, version: 1, digest: DIGEST_A, profile: sample }),
+      Response.json({ tenantId, version: 1, digest: DIGEST_A, profile: inDollars }),
     );
     const page = await Rulesets();
     await act(async () => root.render(page));

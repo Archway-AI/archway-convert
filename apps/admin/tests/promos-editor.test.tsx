@@ -244,6 +244,17 @@ describe("conflict recovery", () => {
           draftValue: newMessages,
         },
       ],
+      // The open conflict keeps the draft value on top of the newer baseline.
+      draft: {
+        ...draftOf(
+          createEdit(
+            { ...bar, messages: newMessages, completedMessage: "Mine" },
+            findPromo(fresh.profile, "winter-bar")!,
+          ),
+        ),
+        baseVersion: 8,
+        baseDigest: D2,
+      },
     });
     for (const [choice, messages] of [
       ["draft", newMessages],

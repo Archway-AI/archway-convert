@@ -49,6 +49,7 @@ const domainNames = {
   surveys: { page: "Surveys", list: "surveys", entry: "survey" },
   blocks: { page: "Blocks", list: "blocks", entry: "block" },
   landingPages: { page: "Landing pages", list: "landingPages", entry: "landing page" },
+  rulesets: { page: "Rulesets", list: "rulesets", entry: "ruleset" },
 } as const satisfies Record<DraftDomain, unknown>;
 
 /** "A", "A and B" or "A, B and C". */
@@ -88,12 +89,13 @@ function handoffWarning(
       if (unresolved.length) {
         const currency = unresolved.some(({ reason }) => reason === "currency_dependency");
         const keys = unresolved.some(({ reason }) => reason === undefined);
+        const id = unresolved.every(({ domain }) => domain === "rulesets") ? "ID" : "key";
         return [
           ...unresolved.map(describeUnresolved),
-          ...(keys ? ["The discarded changes may still be there under another key."] : []),
+          ...(keys ? [`The discarded changes may still be there under another ${id}.`] : []),
           ...(currency ? ["Discarding now would put those amounts in the wrong currency."] : []),
           "Apply stays off until this is settled.",
-          ...(keys ? ["Make each key name exactly one entry."] : []),
+          ...(keys ? [`Make each ${id} name exactly one entry.`] : []),
           ...(currency
             ? ["Set the currency back to what it was before load and check the amounts."]
             : []),

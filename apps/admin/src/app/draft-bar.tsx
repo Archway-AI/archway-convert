@@ -1,5 +1,7 @@
 "use client";
 import type { ProfileDiffPlan } from "@archwayai/convert-config";
+import { RuleActionSchema, RuleSchema } from "@archwayai/convert-config/schema";
+import type { Rule, RuleAction } from "@archwayai/convert-rules-engine/types";
 import { Button } from "@archwayai/ui/ui";
 import { usePathname, useRouter } from "next/navigation";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
@@ -10,6 +12,7 @@ import { blockSurfaceLabel, blockTypeLabel, rewardTypeLabel } from "./config/blo
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
 import { display, entryCurrency, PlanChanges } from "./config/plan-changes";
 import { isObject, objects, str, type Json } from "./config/promo-builder";
+import { resolveRulesetCurrency, ruleCurrency } from "./config/ruleset-currency";
 import { questionTypeLabel } from "./config/survey-builder";
 import { blockTitle, readBlock } from "./blocks/describe";
 import {
@@ -20,7 +23,6 @@ import {
   findPromo,
   reconcileDraftWithBaseline,
   sameJson,
-  stagedDomainEdit,
   useDraftStore,
   WHOLE_ENTRY,
   withoutPublished,
@@ -32,6 +34,7 @@ import {
   type WorkspaceDraft,
 } from "./draft-store";
 import { landingPageEditHref } from "./landing-pages/describe";
+import { describeAction, describeRule } from "./rulesets/describe";
 import { EmbeddedContext, WorkspaceLink } from "./workspace";
 
 export const countChanges = (count: number) => `${count} ${count === 1 ? "change" : "changes"}`;
@@ -118,6 +121,11 @@ const fieldLabels: Readonly<Record<string, string>> = {
   sellingPlanId: "Selling plan",
   attributeBinding: "Line attribute rules",
   flowBindings: "Configurator links",
+  name: "Name",
+  maxResults: "Maximum recommendations",
+  rules: "Rules",
+  fallbackAction: "Fallback offer",
+  version: "Ruleset version",
 };
 /** Settings that only appear inside a tier, step, offer slot or targeting rule. */
 const partLabels: Readonly<Record<string, string>> = {
@@ -139,6 +147,7 @@ const wholeLabels = {
   surveys: "Whole survey",
   blocks: "Whole block",
   landingPages: "Whole landing page",
+  rulesets: "Whole ruleset",
 } as const satisfies Record<DraftDomain, string>;
 
 /** Each option with its key, which stays the same when the label changes. */
@@ -214,6 +223,23 @@ const slotList = (value: unknown) =>
     )
     .join("; ");
 
+/** Each rule in the order it runs. One that cannot be read is named rather than left out. */
+const ruleList = (value: unknown, currency: string | null) =>
+  objects(value)
+    .toSorted((a, b) => Number(a["priority"] ?? 0) - Number(b["priority"] ?? 0))
+    .map((entry, index) => {
+      const rule = RuleSchema.safeParse(entry);
+      return `Rule ${index + 1}, ${rule.success ? describeRule(rule.data as Rule, ruleCurrency(entry, currency)) : `${str(entry["id"])}: not valid`}`;
+    })
+    .join("; ");
+
+function fallbackOffer(value: unknown, currency: string | null) {
+  const action = RuleActionSchema.safeParse(value);
+  if (!action.success) return "not valid";
+  const text = describeAction(action.data as RuleAction, currency);
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 function fieldValue(domain: DraftDomain, field: string, value: unknown, currency?: string) {
   if (domain === "blocks") {
     if (typeof value === "string") {
@@ -231,6 +257,12 @@ function fieldValue(domain: DraftDomain, field: string, value: unknown, currency
     if (field === "offerBindings" && Array.isArray(value) && value.length) return slotList(value);
     if (field === "targeting" && isObject(value)) return parts(value).join("; ") || "none";
   }
+  if (domain === "rulesets") {
+    if (field === "rules" && Array.isArray(value) && value.length)
+      return ruleList(value, currency ?? null);
+    if (field === "fallbackAction" && isObject(value))
+      return fallbackOffer(value, currency ?? null);
+  }
   if (domain === "surveys") {
     if (Array.isArray(value) && value.length) {
       if (field === "options") return optionList(value);
@@ -246,6 +278,7 @@ function fieldValue(domain: DraftDomain, field: string, value: unknown, currency
 function entrySummary(domain: DraftDomain, value: unknown) {
   if (!isObject(value)) return "Removed from the store";
   if (domain === "surveys") return str(value["prompt"]) || str(value["key"]);
+  if (domain === "rulesets") return str(value["name"]) || str(value["id"]);
   if (domain === "landingPages")
     return str(value["title"]) || str(value["slug"]) || str(value["key"]);
   if (domain === "blocks") {
@@ -258,29 +291,15 @@ function entrySummary(domain: DraftDomain, value: unknown) {
   return str(value["heading"]) || str(message) || str(value["key"]);
 }
 
-/** Amounts are in the currency of their own live entry. A block without one stays without one. */
-function conflictCurrency({ domain, key }: FieldConflict, live: Json) {
-  if (domain === "promos") return entryCurrency(findPromo(live, key));
-  if (domain === "blocks") return entryCurrency(findBlock(live, key));
+/**
+ * Amounts are in the currency of their own entry in `profile`. A block without one stays without
+ * one, and a ruleset uses the one its store spells out.
+ */
+function conflictCurrency({ domain, key }: FieldConflict, profile: Json, sample: boolean) {
+  if (domain === "rulesets") return resolveRulesetCurrency(profile, undefined, sample) ?? undefined;
+  if (domain === "promos") return entryCurrency(findPromo(profile, key));
+  if (domain === "blocks") return entryCurrency(findBlock(profile, key));
   return undefined;
-}
-
-/** The currency a kept draft amount would be in: the draft's own if it changed it, or the live one. */
-function draftCurrency(
-  conflict: FieldConflict,
-  live: Json,
-  draft: WorkspaceDraft,
-  choices: Readonly<Record<string, ConflictChoice>>,
-) {
-  const { domain, key } = conflict;
-  const edit = stagedDomainEdit(draft, domain, key);
-  const changed =
-    edit !== undefined &&
-    (Object.hasOwn(edit.changedFields, "currencyCode") ||
-      edit.removedFields.includes("currencyCode"));
-  return changed && choices[conflictId({ domain, key, field: "currencyCode" })] !== "live"
-    ? entryCurrency(edit.entry)
-    : conflictCurrency(conflict, live);
 }
 
 function ConflictValues({ live, draft }: { live: string; draft: string }) {
@@ -298,8 +317,30 @@ function ConflictValues({ live, draft }: { live: string; draft: string }) {
   );
 }
 
+function FullValues({ live, draft }: { live: string; draft: string }) {
+  return (
+    <details className="technical">
+      <summary>View full live and draft values</summary>
+      <h4>Live store value</h4>
+      <pre>{live}</pre>
+      <h4>Your draft value</h4>
+      <pre>{draft}</pre>
+    </details>
+  );
+}
+
 /** Every setting that differs between two versions of an entry, then both versions in full. */
-function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
+function EntryDifferences({
+  conflict: { domain, liveValue, draftValue },
+  liveCurrency,
+  mineCurrency,
+}: {
+  conflict: FieldConflict;
+  liveCurrency: string | undefined;
+  mineCurrency: string | undefined;
+}) {
+  // Only rulesets have amounts without a currency of their own.
+  const shared = domain === "rulesets";
   const both = isObject(liveValue) && isObject(draftValue);
   const fields = both
     ? [...new Set([...Object.keys(liveValue), ...Object.keys(draftValue)])].filter(
@@ -313,8 +354,18 @@ function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
           <div key={field} role="group" aria-label={`${fieldLabels[field] ?? field} difference`}>
             <h4>{fieldLabels[field] ?? field}</h4>
             <ConflictValues
-              live={fieldValue(domain, field, liveValue[field], entryCurrency(liveValue))}
-              draft={fieldValue(domain, field, draftValue[field], entryCurrency(draftValue))}
+              live={fieldValue(
+                domain,
+                field,
+                liveValue[field],
+                shared ? liveCurrency : entryCurrency(liveValue),
+              )}
+              draft={fieldValue(
+                domain,
+                field,
+                draftValue[field],
+                shared ? mineCurrency : entryCurrency(draftValue),
+              )}
             />
           </div>
         ))
@@ -324,13 +375,10 @@ function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
           draft={entrySummary(domain, draftValue)}
         />
       )}
-      <details className="technical">
-        <summary>View full live and draft values</summary>
-        <h4>Live store value</h4>
-        <pre>{liveValue ? JSON.stringify(liveValue, null, 2) : "Removed from the store"}</pre>
-        <h4>Your draft value</h4>
-        <pre>{JSON.stringify(draftValue, null, 2)}</pre>
-      </details>
+      <FullValues
+        live={liveValue ? JSON.stringify(liveValue, null, 2) : "Removed from the store"}
+        draft={JSON.stringify(draftValue, null, 2)}
+      />
     </>
   );
 }
@@ -359,7 +407,11 @@ function Conflict({
         <code>{key}</code>
       </p>
       {whole ? (
-        <EntryDifferences {...conflict} />
+        <EntryDifferences
+          conflict={conflict}
+          liveCurrency={liveCurrency}
+          mineCurrency={mineCurrency}
+        />
       ) : (
         <ConflictValues
           live={
@@ -368,6 +420,12 @@ function Conflict({
               : `Used by landing page ${collidingKey} (${str(draftValue)})`
           }
           draft={fieldValue(domain, field, draftValue, mineCurrency)}
+        />
+      )}
+      {domain === "rulesets" && (field === "rules" || field === "fallbackAction") && (
+        <FullValues
+          live={JSON.stringify(liveValue, null, 2) ?? "not set"}
+          draft={JSON.stringify(draftValue, null, 2) ?? "not set"}
         />
       )}
       {collidingKey === undefined ? (
@@ -427,6 +485,7 @@ function ReviewDialog({
   const request = useRef<AbortController | null>(null);
   const [phase, setPhase] = useState<Phase>({ step: "planning" });
   const { scope, tenantId, applyEnabled } = workspace;
+  const sample = !scope.startsWith("live:");
 
   /** Runs one step at a time. A newer step or closing the dialog cancels the previous one. */
   async function run(step: (signal: AbortSignal) => Promise<Phase | null>) {
@@ -548,6 +607,15 @@ function ReviewDialog({
       ? `${changed} Choose which value to keep for each setting changed in both places.`
       : `${changed} Your edits do not conflict with the latest changes.`;
   };
+  // What the store would hold with the choices made so far, so a kept draft amount reads in the
+  // currency it would run in.
+  const settled =
+    phase.step === "drift"
+      ? applyStagedDraft(
+          phase.fresh.profile,
+          reconcileDraftWithBaseline(draft, phase.fresh, phase.choices).draft,
+        )
+      : {};
   const reviewed = phase.step === "ready" || applying ? phase : null;
   const discard = (
     <Button variant="secondary" disabled={applying} onClick={onDiscard}>
@@ -610,8 +678,8 @@ function ReviewDialog({
           <Conflict
             key={conflictId(conflict)}
             conflict={conflict}
-            liveCurrency={conflictCurrency(conflict, phase.fresh.profile)}
-            mineCurrency={draftCurrency(conflict, phase.fresh.profile, draft, phase.choices)}
+            liveCurrency={conflictCurrency(conflict, phase.fresh.profile, sample)}
+            mineCurrency={conflictCurrency(conflict, settled, sample)}
             onChoose={(choice) =>
               reapply(phase.fresh, { ...phase.choices, [conflictId(conflict)]: choice })
             }

@@ -1,56 +1,46 @@
-import { Badge } from "@archwayai/ui/ui";
 import { headers } from "next/headers";
+import type { ReactNode } from "react";
 import { parseConsoleReturnUrl } from "../../chrome";
 import { gatewayAuthorization } from "../../http";
-import { PageHeader } from "../../page-header";
-import { hasLiveConfigSource, loadWorkspaceProfile } from "../../plan";
+import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { ReportError } from "../../report-error";
-import { placementsByRuleset } from "../blocks/describe";
-import { OffersTabs } from "../offers-tabs";
-import { collectCatalogItems } from "./preview";
-import Sandbox from "./sandbox";
+import { RulesetsWorkspace } from "./rulesets-workspace";
 
 export const dynamic = "force-dynamic";
 
-export default async function Rulesets() {
-  const requestHeaders = hasLiveConfigSource() ? await headers() : undefined;
+type Param = string | string[] | undefined;
+type RulesetsProps = { searchParams?: Promise<{ edit?: Param; new?: Param }> };
+const single = (value: Param) => (typeof value === "string" && value ? value : undefined);
+
+// Next rejects a page whose props argument may be undefined, so "no props" is a separate overload.
+export default async function Rulesets(): Promise<ReactNode>;
+export default async function Rulesets(props: RulesetsProps): Promise<ReactNode>;
+export default async function Rulesets(props?: RulesetsProps) {
+  const query = await props?.searchParams;
+  const live = hasLiveConfigSource();
+  const requestHeaders = live ? await headers() : undefined;
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
-  const workspace = await loadWorkspaceProfile(authorization, requestHeaders);
-  if (workspace.source === "error")
+  const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
+  // A configured store never falls back to editable sample rulesets.
+  if (baseline.source === "unavailable" || (live && baseline.source !== "live"))
     return (
       <ReportError
         title="Rulesets"
-        error={workspace.error}
-        status={workspace.status}
+        error={baseline.source === "unavailable" ? baseline.error : undefined}
+        status={baseline.source === "unavailable" ? baseline.status : undefined}
         consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
       />
     );
-
   return (
-    <>
-      <PageHeader
-        title="Rulesets"
-        sample={workspace.source === "preview"}
-        shopDomain={workspace.profile.host.shopDomain}
-      >
-        {workspace.source === "live" && <Badge>Version {workspace.version}</Badge>}
-      </PageHeader>
-      <OffersTabs active="rulesets" />
-      <p className="muted">Rules run in priority order. The first eligible offer wins.</p>
-      <Sandbox
-        key={workspace.source === "live" ? workspace.tenantId : "preview"}
-        rulesets={workspace.profile.rulesets}
-        usedBy={placementsByRuleset(workspace.profile.blocks, workspace.profile.landingPages)}
-        blocks={workspace.profile.blocks}
-        tenantId={workspace.source === "live" ? workspace.tenantId : undefined}
-        configDigest={workspace.source === "live" ? workspace.digest : undefined}
-        isPreview={workspace.source === "preview"}
-        catalogItems={collectCatalogItems([
-          workspace.profile.rulesets,
-          workspace.profile.blocks,
-          workspace.profile.landingPages,
-        ])}
-      />
-    </>
+    <RulesetsWorkspace
+      source={baseline.source}
+      version={baseline.version}
+      digest={baseline.digest}
+      profile={baseline.profile}
+      applyEnabled={baseline.applyEnabled}
+      tenantId={baseline.source === "live" ? baseline.tenantId : undefined}
+      initialEditKey={single(query?.edit)}
+      initialNew={query?.new === "1"}
+    />
   );
 }

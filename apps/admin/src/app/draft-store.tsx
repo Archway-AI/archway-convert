@@ -3,6 +3,7 @@ import {
   BlockSchema,
   LandingPageSchema,
   PromoPlacementSchema,
+  RulesetSchema,
   SurveySchema,
 } from "@archwayai/convert-config/schema";
 import {
@@ -26,6 +27,7 @@ import {
   str,
   type Json,
 } from "./config/promo-builder";
+import { hasRulesetList } from "./config/ruleset-builder";
 import {
   hasReservedOption,
   hasSurveyList,
@@ -37,11 +39,15 @@ import { draftScope } from "./draft-scope";
 /* Draft model: pure functions over field-level patches of profile entries. */
 
 /** The parts of the profile that have a focused editor. */
-export type DraftDomain = "promos" | "surveys" | "blocks" | "landingPages";
+export type DraftDomain = "promos" | "surveys" | "blocks" | "landingPages" | "rulesets";
+
+type IdField = "key" | "id";
 
 interface DomainRules {
   /** The profile list that holds the entries. */
-  readonly collection: "promoPlacements" | "surveys" | "blocks" | "landingPages";
+  readonly collection: "promoPlacements" | "surveys" | "blocks" | "landingPages" | "rulesets";
+  /** The field that names an entry. */
+  readonly idField: IdField;
   readonly hasList: (profile: Json) => boolean;
   /** What decides which fields an entry has. Edits made for one type never merge into another. */
   readonly typeOf: (entry: Json) => unknown;
@@ -59,6 +65,7 @@ const surveyProblems: readonly ((survey: Json) => boolean)[] = [
 const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
   promos: {
     collection: "promoPlacements",
+    idField: "key",
     hasList: hasPromoList,
     typeOf: (entry) => entry["kind"],
     isValid: (entry) => PromoPlacementSchema.safeParse(entry).success,
@@ -66,6 +73,7 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
   },
   surveys: {
     collection: "surveys",
+    idField: "key",
     hasList: hasSurveyList,
     typeOf: questionTypeOf,
     isValid: (entry) => SurveySchema.safeParse(entry).success,
@@ -75,6 +83,7 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
   },
   blocks: {
     collection: "blocks",
+    idField: "key",
     hasList: hasBlockList,
     typeOf: (entry) => entry["blockType"],
     isValid: (entry) => BlockSchema.safeParse(entry).success,
@@ -86,10 +95,19 @@ const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
   },
   landingPages: {
     collection: "landingPages",
+    idField: "key",
     hasList: hasLandingPageList,
     typeOf: () => "landing_page",
     isValid: (entry) => LandingPageSchema.safeParse(entry).success,
     canMerge: (merged) => LandingPageSchema.safeParse(merged).success,
+  },
+  rulesets: {
+    collection: "rulesets",
+    idField: "id",
+    hasList: hasRulesetList,
+    typeOf: () => "ruleset",
+    isValid: (entry) => RulesetSchema.safeParse(entry).success,
+    canMerge: (merged) => RulesetSchema.safeParse(merged).success,
   },
 };
 const DOMAINS = [
@@ -97,6 +115,7 @@ const DOMAINS = [
   "surveys",
   "blocks",
   "landingPages",
+  "rulesets",
 ] as const satisfies readonly DraftDomain[];
 
 export interface StagedEdit {
@@ -120,6 +139,7 @@ export interface WorkspaceDraft {
   readonly surveys: StagedEdits;
   readonly blocks: StagedEdits;
   readonly landingPages: StagedEdits;
+  readonly rulesets: StagedEdits;
 }
 export type PromoDraft = WorkspaceDraft;
 
@@ -156,7 +176,12 @@ const conflictPage = ({ domain, key }: FieldConflict) => `${domain}:${key}`;
 
 export type Reconciliation =
   | { readonly status: "reapplicable"; readonly draft: WorkspaceDraft }
-  | { readonly status: "conflict"; readonly conflicts: readonly FieldConflict[] };
+  | {
+      readonly status: "conflict";
+      readonly conflicts: readonly FieldConflict[];
+      /** The draft with every settled choice applied. Open conflicts keep their draft values. */
+      readonly draft: WorkspaceDraft;
+    };
 
 const PREFIX = "archway-convert:draft:v1:";
 
@@ -179,17 +204,23 @@ const own = (record: Json, key: string): unknown =>
 
 const entriesOf = (profile: Json, domain: DraftDomain): readonly Json[] =>
   entries(profile, domainRules[domain].collection).filter(isObject);
-const findIn = (profile: Json, domain: DraftDomain, key: string) =>
-  findEntry(profile, domainRules[domain].collection, key);
+/** The key of an entry, or its ID when it is a ruleset. */
+export const entryIdOf = (domain: DraftDomain, entry: Json) =>
+  str(entry[domainRules[domain].idField]);
+export const findDomainEntry = (profile: Json, domain: DraftDomain, key: string) =>
+  findEntry(profile, domainRules[domain].collection, key, domainRules[domain].idField);
 
 export const promosOf = (profile: Json) => entriesOf(profile, "promos");
-export const findPromo = (profile: Json, key: string) => findIn(profile, "promos", key);
+export const findPromo = (profile: Json, key: string) => findDomainEntry(profile, "promos", key);
 export const surveysOf = (profile: Json) => entriesOf(profile, "surveys");
-export const findSurvey = (profile: Json, key: string) => findIn(profile, "surveys", key);
+export const findSurvey = (profile: Json, key: string) => findDomainEntry(profile, "surveys", key);
 export const blocksOf = (profile: Json) => entriesOf(profile, "blocks");
-export const findBlock = (profile: Json, key: string) => findIn(profile, "blocks", key);
+export const findBlock = (profile: Json, key: string) => findDomainEntry(profile, "blocks", key);
 export const landingPagesOf = (profile: Json) => entriesOf(profile, "landingPages");
-export const findLandingPage = (profile: Json, key: string) => findIn(profile, "landingPages", key);
+export const findLandingPage = (profile: Json, key: string) =>
+  findDomainEntry(profile, "landingPages", key);
+export const rulesetsOf = (profile: Json) => entriesOf(profile, "rulesets");
+export const findRuleset = (profile: Json, id: string) => findDomainEntry(profile, "rulesets", id);
 
 export const stagedDomainEdits = (
   draft: WorkspaceDraft | null,
@@ -213,14 +244,18 @@ export const stagedEdits = (draft: WorkspaceDraft | null) => stagedDomainEdits(d
 export const stagedEdit = (draft: WorkspaceDraft | null, key: string) =>
   stagedDomainEdit(draft, "promos", key);
 
-export function createEdit(entry: Json, baseEntry: Json | null): StagedEdit {
+export function createEdit(
+  entry: Json,
+  baseEntry: Json | null,
+  idField: IdField = "key",
+): StagedEdit {
   const base = baseEntry ?? {};
   const changed = Object.entries(entry).filter(
     ([field, value]) => value !== undefined && !sameJson(value, own(base, field)),
   );
   return {
     mode: baseEntry ? "edit" : "create",
-    key: str(entry["key"]),
+    key: str(entry[idField]),
     entry,
     baseEntry,
     changedFields: Object.fromEntries(changed),
@@ -229,6 +264,9 @@ export function createEdit(entry: Json, baseEntry: Json | null): StagedEdit {
     ),
   };
 }
+
+export const createDomainEdit = (domain: DraftDomain, entry: Json, baseEntry: Json | null) =>
+  createEdit(entry, baseEntry, domainRules[domain].idField);
 
 const isNoop = (edit: StagedEdit) =>
   edit.baseEntry !== null && !Object.keys(edit.changedFields).length && !edit.removedFields.length;
@@ -248,6 +286,7 @@ function withDomainEdits(
     surveys: {},
     blocks: {},
     landingPages: {},
+    rulesets: {},
     ...draft,
     baseVersion: version,
     baseDigest: digest,
@@ -311,12 +350,12 @@ function applyDomain(profile: Json, draft: WorkspaceDraft | null, domain: DraftD
   const { collection, hasList } = domainRules[domain];
   const edits = stagedDomainEdits(draft, domain);
   if (!edits.length || !hasList(profile)) return profile;
-  const known = new Set(entriesOf(profile, domain).map((entry) => entry["key"]));
+  const known = new Set(entriesOf(profile, domain).map((entry) => entryIdOf(domain, entry)));
   return {
     ...profile,
     [collection]: [
       ...entries(profile, collection).map((entry) => {
-        const edit = isObject(entry) && stagedDomainEdit(draft, domain, str(entry["key"]));
+        const edit = isObject(entry) && stagedDomainEdit(draft, domain, entryIdOf(domain, entry));
         return edit ? patch(domain, edit, entry) : entry;
       }),
       ...edits.filter(({ key }) => !known.has(key)).map(({ entry }) => entry),
@@ -398,7 +437,9 @@ function revertDomain(
   const { collection } = domainRules[domain];
   if (!stagedDomainEdits(draft, domain).length) return profile;
   const kept = entries(profile, collection).flatMap((entry) => {
-    const edit = isObject(entry) ? stagedDomainEdit(draft, domain, str(entry["key"])) : undefined;
+    const edit = isObject(entry)
+      ? stagedDomainEdit(draft, domain, entryIdOf(domain, entry))
+      : undefined;
     if (!edit) return [entry];
     const reverted = unpatch(domain, edit, entry as Json);
     return reverted ? [reverted] : [];
@@ -452,7 +493,7 @@ export function revertStagedDraft(profile: Json, draft: WorkspaceDraft, before: 
   const unresolved = DOMAINS.flatMap((domain) =>
     stagedDomainEdits(draft, domain).flatMap((edit): UnresolvedEdit[] => {
       const { key } = edit;
-      const found = entriesOf(profile, domain).filter((entry) => entry["key"] === key);
+      const found = entriesOf(profile, domain).filter((entry) => entryIdOf(domain, entry) === key);
       const [current] = found;
       const matches = found.length;
       if (!current || matches !== 1) return [{ domain, key, matches }];
@@ -483,7 +524,7 @@ function rebaseEdit(
     if (fresh && sameJson(fresh, entry)) return { conflicts: [], edit: null };
     const choice = choiceFor(WHOLE_ENTRY);
     if (choice === "live") return { conflicts: [], edit: null };
-    const rebased = createEdit(entry, fresh ?? null);
+    const rebased = createDomainEdit(domain, entry, fresh ?? null);
     if (choice === "draft") return { conflicts: [], edit: rebased };
     const conflict = {
       domain,
@@ -549,7 +590,7 @@ function rebaseEdit(
   // With a drafted currency, the amounts must come from the side whose currency the entry ends up in.
   const mixed = touched.has(CURRENCY) && mixesCurrencies(merged, [fresh, entry]);
   if (!conflicts.length && (mixed || !canMerge(merged, fresh, entry))) return wholeEntry();
-  const rebased = createEdit(merged, fresh);
+  const rebased = createDomainEdit(domain, merged, fresh);
   return { conflicts, edit: isNoop(rebased) ? null : rebased };
 }
 
@@ -612,7 +653,12 @@ export function reconcileDraftWithBaseline(
   const rebase = (domain: DraftDomain) =>
     byKey(
       stagedDomainEdits(draft, domain).flatMap((staged) => {
-        const result = rebaseEdit(domain, staged, findIn(profile, domain, staged.key), choices);
+        const result = rebaseEdit(
+          domain,
+          staged,
+          findDomainEntry(profile, domain, staged.key),
+          choices,
+        );
         conflicts.push(...result.conflicts);
         return result.edit ? [result.edit] : [];
       }),
@@ -624,6 +670,7 @@ export function reconcileDraftWithBaseline(
     surveys: rebase("surveys"),
     blocks: rebase("blocks"),
     landingPages: rebase("landingPages"),
+    rulesets: rebase("rulesets"),
   };
   const settled = settleSlugs(profile, rebased, choices);
   // A page that is in question as a whole is settled first. A collision replaces a plain path choice.
@@ -634,7 +681,7 @@ export function reconcileDraftWithBaseline(
   const replaced = new Set(collisions.map(conflictId));
   const open = [...conflicts.filter((item) => !replaced.has(conflictId(item))), ...collisions];
   return open.length
-    ? { status: "conflict", conflicts: open }
+    ? { status: "conflict", conflicts: open, draft: settled.draft }
     : { status: "reapplicable", draft: settled.draft };
 }
 
@@ -644,7 +691,7 @@ export function withoutPublished(
   profile: Json,
 ): WorkspaceDraft | null {
   const isDone = (domain: DraftDomain, { key, changedFields, removedFields }: StagedEdit) => {
-    const live = findIn(profile, domain, key);
+    const live = findDomainEntry(profile, domain, key);
     return (
       live !== undefined &&
       Object.entries(changedFields).every(([field, value]) => sameJson(value, own(live, field))) &&
@@ -668,7 +715,7 @@ export function withoutPublished(
  */
 const isStoredEntry = (domain: DraftDomain, value: unknown, key: string): value is Json =>
   isObject(value) &&
-  value["key"] === key &&
+  entryIdOf(domain, value) === key &&
   typeof value["enabled"] === "boolean" &&
   domainRules[domain].isValid(value);
 
@@ -687,7 +734,7 @@ function parseEdits(domain: DraftDomain, value: unknown): StagedEdits | null {
     )
       return null;
     // Derived again rather than trusted, so the patch always matches the two entries.
-    edits.push(createEdit(edit["entry"], base as Json | null));
+    edits.push(createDomainEdit(domain, edit["entry"], base as Json | null));
   }
   return byKey(edits);
 }
@@ -709,13 +756,14 @@ export function parseDraft(text: string | null): WorkspaceDraft | null {
   const promos = parseEdits("promos", value["promos"]);
   const added = (domain: DraftDomain) =>
     parseEdits(domain, value[domain] === undefined ? {} : value[domain]);
-  const [surveys, blocks, landingPages] = [
+  const [surveys, blocks, landingPages, rulesets] = [
     added("surveys"),
     added("blocks"),
     added("landingPages"),
+    added("rulesets"),
   ];
-  if (!promos || !surveys || !blocks || !landingPages) return null;
-  const draft = { baseVersion, baseDigest, promos, surveys, blocks, landingPages };
+  if (!promos || !surveys || !blocks || !landingPages || !rulesets) return null;
+  const draft = { baseVersion, baseDigest, promos, surveys, blocks, landingPages, rulesets };
   return allStagedEdits(draft).length ? draft : null;
 }
 

@@ -1,7 +1,24 @@
-import type { Condition, SetOperator } from "@archwayai/convert-rules-engine/types";
+import { RulesetSchema } from "@archwayai/convert-config/schema";
+import type {
+  Condition,
+  Rule,
+  RuleAction,
+  Ruleset,
+  SetOperator,
+} from "@archwayai/convert-rules-engine/types";
+import { formatAmount } from "../../money";
+import type { Json } from "../config/promo-builder";
 
-const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-const money = (cents: number) => usd.format(cents / 100);
+export const rulesetEditHref = (id: string) => "/rulesets?edit=" + encodeURIComponent(id);
+
+/** The first candidate that is a complete ruleset, with every setting it leaves out filled in. */
+export function readRuleset(...candidates: readonly (Json | undefined)[]): Ruleset | null {
+  for (const candidate of candidates) {
+    const parsed = RulesetSchema.safeParse(candidate);
+    if (parsed.success) return parsed.data as Ruleset;
+  }
+  return null;
+}
 
 function range(
   label: string,
@@ -57,7 +74,9 @@ const operand = (operator: string, value?: string, list?: readonly string[]) =>
     ? (operators[operator] ?? operator)
     : `${operators[operator] ?? operator} ${values(value, list)}`;
 
-export function describeCondition(condition: Condition): string {
+/** `currency` is what the amounts are in. Null shows them in minor units instead of guessing. */
+export function describeCondition(condition: Condition, currency: string | null = "USD"): string {
+  const money = (cents: number) => formatAmount(cents, currency);
   switch (condition.type) {
     case "date_window":
       return `date is ${[
@@ -125,9 +144,122 @@ export function describeCondition(condition: Condition): string {
       return `line attribute ${condition.key} ${operand(condition.operator, condition.value, condition.values)}`;
     case "group": {
       const inner = condition.conditions
-        .map(describeCondition)
-        .join(condition.match === "any" ? " or " : " and ");
+        .map((child) => describeCondition(child, currency))
+        // A "not" group matches only when none of its conditions do.
+        .join(condition.match === "all" ? " and " : " or ");
       return condition.match === "not" ? `not (${inner})` : `(${inner})`;
     }
   }
+}
+
+/** Every setting of an action by name, so two versions that differ never read the same. */
+const settingLabels: Readonly<Record<string, string>> = {
+  excludeInCart: "leave out items in the cart",
+  includeUnavailable: "include unavailable items",
+  discountPercent: "percent off",
+  badge: "badge",
+  sortBy: "sorted by",
+  limit: "maximum products",
+  source: "based on",
+  minConfidence: "minimum confidence",
+  minSupport: "minimum support",
+  minPriceCents: "minimum price",
+  maxPriceCents: "maximum price",
+  referenceType: "refers to",
+  copyOverride: "copy",
+  attributeBinding: "line attribute rules",
+  customAttributes: "custom line attributes",
+  ctaLabel: "button label",
+  requiredKeys: "required",
+  optionalKeys: "optional",
+  sourceStrategy: "taken from",
+  configuratorFlowKey: "configurator",
+  presetKey: "preset",
+  missingPolicy: "when missing",
+  fromVariantId: "from variant",
+  fromProductTag: "from tag",
+  toVariantId: "to variant",
+  priceDeltaCents: "price difference",
+};
+
+/** Fixed choices whose saved names are not words a merchant would use. */
+const choiceLabels: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  mode: {
+    static: "static",
+    inherit_from_cart: "inherit from cart",
+    requires_configuration: "requires configuration",
+  },
+  sourceStrategy: {
+    trigger_line: "trigger line",
+    primary_line: "primary line",
+    any_matching_line: "any matching line",
+  },
+};
+
+function settingValue(name: string, value: unknown, currency: string | null): string {
+  if (typeof value === "boolean") return value ? "on" : "off";
+  if (typeof value === "number")
+    return name.endsWith("Cents") ? formatAmount(value, currency) : String(value);
+  if (Array.isArray(value))
+    return value.map((item) => settingValue(name, item, currency)).join(", ");
+  if (typeof value === "object" && value !== null) return `(${settings(value, currency)})`;
+  const choice = choiceLabels[name]?.[String(value)];
+  if (choice) return choice;
+  // Only fixed choices such as price_asc are single words with underscores in lowercase.
+  return name === "sortBy" || name === "source" || name === "missingPolicy"
+    ? String(value).replaceAll("_", " ")
+    : String(value);
+}
+const settings = (named: object, currency: string | null): string =>
+  Object.entries(named)
+    .filter(([, setting]) => setting !== undefined)
+    .map(
+      ([name, setting]) =>
+        `${settingLabels[name] ?? name} ${settingValue(name, setting, currency)}`,
+    )
+    .join(", ");
+
+/** "recommend linen-towel (badge New)" and so on. */
+export function describeAction(action: RuleAction, currency: string | null = "USD"): string {
+  const withSettings = (offer: string, { type: _type, ...rest }: { readonly type: string }) => {
+    const extra = settings(rest, currency);
+    return extra ? `${offer} (${extra})` : offer;
+  };
+  switch (action.type) {
+    case "static_variants": {
+      const { variantIds, ...rest } = action;
+      return withSettings(`recommend ${variantIds.join(", ")}`, rest);
+    }
+    case "collection_filter": {
+      const { collectionId, ...rest } = action;
+      return withSettings(`recommend products from collection ${collectionId}`, rest);
+    }
+    case "metafield_references": {
+      const { namespace, key, ...rest } = action;
+      return withSettings(`recommend products listed in metafield ${namespace}.${key}`, rest);
+    }
+    case "variant_upgrade": {
+      const { upgrades, ...rest } = action;
+      return withSettings(
+        `offer upgrades ${upgrades.map((upgrade) => settingValue("upgrades", upgrade, currency)).join(", ")}`,
+        rest,
+      );
+    }
+    case "copurchase":
+      return withSettings("recommend products often bought together", action);
+    case "no_products":
+      return withSettings("recommend no products", action);
+  }
+}
+
+/** One rule in full: when it applies, what it recommends and how it runs. */
+export function describeRule(rule: Rule, currency: string | null = "USD"): string {
+  const when = rule.conditions
+    .map((condition) => describeCondition(condition, currency))
+    .join(rule.match === "all" ? " and " : " or ");
+  return [
+    `${rule.name ? `${rule.name} (${rule.id})` : rule.id}: ${when ? `when ${when}, ` : "always "}${describeAction(rule.action, currency)}`,
+    `priority ${rule.priority ?? 0}`,
+    ...(rule.stopOnMatch ? ["stops after a match"] : []),
+  ].join(", ");
 }

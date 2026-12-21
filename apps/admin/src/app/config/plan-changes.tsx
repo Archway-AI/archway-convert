@@ -118,7 +118,7 @@ export function entryCurrency(entry: unknown): string | undefined {
 function draftEntry(draft: unknown, { domain, key }: ProfileChange): Json {
   const items = isObject(draft) ? draft[domain] : undefined;
   const entry = Array.isArray(items)
-    ? items.find((item) => isObject(item) && item["key"] === key)
+    ? items.find((item) => isObject(item) && (item["key"] === key || item["id"] === key))
     : undefined;
   return isObject(entry) ? entry : {};
 }
