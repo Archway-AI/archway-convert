@@ -348,7 +348,133 @@ async function auditPromoEditor(page, width, prefix) {
   await page.getByRole("heading", { level: 1, name: "Promos" }).waitFor();
   await bar.waitFor({ state: "detached" });
   assert.equal(await page.evaluate(() => sessionStorage.length), 0, "Draft left in storage");
+
+  // A duplicate opens in the editor, and going back lists it without opening it again.
+  await page.getByRole("button", { name: "Duplicate tableware-restock" }).click();
+  await page.waitForURL((url) => url.searchParams.get("edit") === "tableware-restock-copy");
+  await page.getByRole("heading", { level: 1, name: "Edit promo" }).waitFor();
+  await back.click();
+  await page.waitForURL(start);
+  await page.getByRole("button", { name: "Remove draft of tableware-restock-copy" }).waitFor();
+  await noOverflow("listing a draft");
+  await bar.getByRole("button", { name: "Discard" }).click();
+  await bar.waitFor({ state: "detached" });
   await checkPromoControls(page, "after Discard at " + width);
+  await noOverflow("after Discard");
+}
+
+/** The sample survey can be edited and duplicated in place, and nothing is staged yet. */
+async function checkSurveyControls(page, label) {
+  const main = page.getByRole("main");
+  assert(await main.getByRole("link", { name: "Edit discovery" }).isVisible(), "Edit " + label);
+  assert(
+    await main.getByRole("button", { name: "Duplicate discovery" }).isVisible(),
+    "Duplicate " + label,
+  );
+  assert(await main.getByRole("link", { name: "+ New survey" }).isVisible(), "New survey " + label);
+  assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
+}
+
+/** Edit, preview, stage, review and discard one survey, ending back on a clean /surveys. */
+async function auditSurveyEditor(page, width, prefix) {
+  const noOverflow = async (state) => {
+    const overflow = await page.evaluate(horizontalOverflow);
+    assert(overflow <= 0, `Survey editor overflows by ${overflow}px ${state} at ${width}`);
+  };
+  const shot = (name) =>
+    page.screenshot({ path: join(folder, `${prefix}-${name}-${width}.png`), fullPage: true });
+  const start = page.url();
+  const prompt = "Where did you find our studio?";
+
+  await page.getByRole("link", { name: "Edit discovery" }).click();
+  await page.getByRole("heading", { level: 1, name: "Edit survey" }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("edit"), "discovery");
+  const back = page.getByRole("main").getByRole("link", { name: "Surveys", exact: true });
+  assert(await back.isVisible(), "Missing back link");
+  assert.equal(await back.locator("svg").count(), 1, "Back link icon");
+  assert.equal(await page.locator("aside").isVisible(), false, "Rail visible while editing");
+  await page.getByRole("heading", { name: "Simulated checkout survey preview" }).waitFor();
+  await noOverflow("on open");
+
+  const frames = page.locator(".preview-frame");
+  await page.getByLabel("Prompt", { exact: true }).fill(prompt);
+  await frames.getByText(prompt).waitFor();
+  await page.getByLabel("Option 1", { exact: true }).fill("Search engine");
+  await page.getByRole("button", { name: "+ Add option" }).click();
+  await page.getByLabel("Option 5", { exact: true }).fill("Trade show");
+  await frames.getByText("Trade show").waitFor();
+  await page.getByLabel("Incentive coupon code (optional)").fill("THANKS10");
+  await page.getByLabel("Incentive label (optional)").fill("10% off your next order");
+  const type = page.getByLabel("Question type");
+  for (const [value, control] of [
+    ["multi_response", "[type=checkbox]"],
+    ["nps", ".preview-scores button"],
+    ["open_ended", "textarea"],
+    ["date", "[type=date]"],
+    ["single_choice", "[type=radio]"],
+  ]) {
+    await type.selectOption(value);
+    await frames.locator(control).first().waitFor();
+    await noOverflow("previewing " + value);
+  }
+  await page.getByRole("button", { name: "Compare devices" }).click();
+  assert.equal(await frames.count(), 2, "Compare devices shows both frames");
+  const [desktop, mobile] = await Promise.all([0, 1].map((i) => frames.nth(i).boundingBox()));
+  if (width >= 1200) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
+  else assert(mobile.y >= desktop.y + desktop.height, "Devices stacked");
+  assert(mobile.width <= 390, "Phone frame width " + mobile.width);
+  await noOverflow("comparing devices");
+  await page.getByLabel("Shopper state").selectOption("submitted");
+  await frames.nth(1).getByText("THANKS10").waitFor();
+  await noOverflow("after submitting");
+  await page.getByLabel("Shopper state").selectOption("before");
+
+  await page.getByRole("button", { name: "Stage changes" }).click();
+  const bar = page.locator(".save-bar");
+  await bar.getByText("1 unsaved change", { exact: true }).waitFor();
+  assert.equal(await page.locator("main .save-bar").count(), 0, "Save bar inside main");
+  await noOverflow("with the save bar");
+  await shot("staged");
+  assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font in survey editor");
+  for (const role of ["button", "link", "textbox", "combobox", "checkbox", "radio"])
+    assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
+
+  await bar.getByRole("button", { name: "Review & publish" }).click();
+  const dialog = page.getByRole("dialog", { name: "Review and publish" });
+  for (const line of [
+    `prompt: How did you first hear about Fieldwork Goods? -> ${prompt}`,
+    "options.search.label: Search -> Search engine",
+    "incentive.couponCode: not set -> THANKS10",
+  ])
+    await dialog.getByText(line, { exact: true }).waitFor({ timeout: 5000 });
+  assert(
+    await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
+    "Preview apply",
+  );
+  assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
+  await noOverflow("reviewing");
+  await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+
+  await bar.getByRole("button", { name: "Discard" }).click();
+  await page.waitForURL(start);
+  await page.getByRole("heading", { level: 1, name: "Surveys" }).waitFor();
+  await bar.waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => sessionStorage.length), 0, "Draft left in storage");
+
+  // A duplicate opens in the editor, and going back lists it without opening it again.
+  await page.getByRole("button", { name: "Duplicate discovery" }).click();
+  await page.waitForURL((url) => url.searchParams.get("edit") === "discovery-copy");
+  await page.getByRole("heading", { level: 1, name: "Edit survey" }).waitFor();
+  await back.click();
+  await page.waitForURL(start);
+  await page.getByRole("button", { name: "Remove draft of discovery-copy" }).waitFor();
+  await noOverflow("listing a draft");
+  await shot("list-draft");
+  await bar.getByRole("button", { name: "Discard" }).click();
+  await bar.waitFor({ state: "detached" });
+  await checkSurveyControls(page, "after Discard at " + width);
   await noOverflow("after Discard");
 }
 
@@ -504,7 +630,11 @@ async function auditDefault() {
         await checkOverflow("rendering promo controls");
         await auditPromoEditor(page, width, "promo-editor");
       }
-      if (["/blocks", "/surveys", "/landing-pages"].includes(route)) {
+      if (route === "/surveys") {
+        await checkSurveyControls(page, "at " + width);
+        await auditSurveyEditor(page, width, "survey-editor");
+      }
+      if (["/blocks", "/landing-pages"].includes(route)) {
         assert.equal(
           await page.locator("main form, main button").count(),
           0,
@@ -639,7 +769,7 @@ async function auditDefault() {
   let darkPassed = 0;
   for (const [width, height] of viewports.slice(0, 2)) {
     const { context, page } = await openContext(width, height, { colorScheme: "dark" });
-    for (const route of ["/", "/config"]) {
+    for (const route of ["/", "/surveys", "/config"]) {
       console.log("Checking dark", width, route);
       const response = await page.goto(origin + route, { waitUntil: "networkidle" });
       assert.equal(response.status(), 200);
@@ -698,9 +828,9 @@ async function auditDefault() {
     }
     await closeContext(context);
   }
-  console.log(`${darkPassed}/4 dark route checks passed`);
+  console.log(`${darkPassed}/6 dark route checks passed`);
 
-  const embeddedRoutes = ["/", "/promos", "/blocks", "/config"];
+  const embeddedRoutes = ["/", "/promos", "/surveys", "/blocks", "/config"];
 
   let embeddedPassed = 0;
   for (const [width, height] of viewports) {
@@ -729,6 +859,10 @@ async function auditDefault() {
       if (route === "/promos") {
         await checkPromoControls(page, "embedded at " + width);
         await auditPromoEditor(page, width, "embedded-promo-editor");
+      }
+      if (route === "/surveys") {
+        await checkSurveyControls(page, "embedded at " + width);
+        await auditSurveyEditor(page, width, "embedded-survey-editor");
       }
       if (route === "/") {
         // Primary nav keeps the host-provided embedded mode.
@@ -808,7 +942,7 @@ async function auditEnvEmbedded() {
   }
   console.log("env-embedded SSR ok");
 
-  const embeddedRoutes = ["/", "/promos", "/blocks", "/config"];
+  const embeddedRoutes = ["/", "/promos", "/surveys", "/blocks", "/config"];
 
   let envPassed = 0;
   for (const [width, height] of viewports) {
@@ -833,6 +967,10 @@ async function auditEnvEmbedded() {
       if (route === "/promos") {
         await checkPromoControls(page, "env-embedded at " + width);
         await auditPromoEditor(page, width, "env-promo-editor");
+      }
+      if (route === "/surveys") {
+        await checkSurveyControls(page, "env-embedded at " + width);
+        await auditSurveyEditor(page, width, "env-survey-editor");
       }
       if (route === "/") {
         await page.getByRole("link", { name: /Inspect offers/ }).click();

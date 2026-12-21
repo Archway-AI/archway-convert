@@ -1,5 +1,5 @@
 "use client";
-import { PromoPlacementSchema } from "@archwayai/convert-config/schema";
+import { PromoPlacementSchema, SurveySchema } from "@archwayai/convert-config/schema";
 import {
   createContext,
   useCallback,
@@ -10,27 +10,81 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { entries, hasPromoList, isObject, str, type Json } from "./config/promo-builder";
+import {
+  entries,
+  findEntry,
+  hasPromoList,
+  isObject,
+  list,
+  str,
+  type Json,
+} from "./config/promo-builder";
+import { hasSurveyList, questionTypeOf } from "./config/survey-builder";
 import { draftScope } from "./draft-scope";
 
-/* Draft model: pure functions over field-level promo patches. */
+/* Draft model: pure functions over field-level patches of promos and surveys. */
 
-export interface StagedPromoEdit {
+/** The parts of the profile that have a focused editor. */
+export type DraftDomain = "promos" | "surveys";
+
+interface DomainRules {
+  /** The profile list that holds the entries. */
+  readonly collection: "promoPlacements" | "surveys";
+  readonly hasList: (profile: Json) => boolean;
+  /** What decides which fields an entry has. Edits made for one type never merge into another. */
+  readonly typeOf: (entry: Json) => unknown;
+  readonly isValid: (entry: unknown) => boolean;
+  /** Whether a field-level merge produced a usable entry, given the two entries it came from. */
+  readonly canMerge: (merged: Json, live: Json, draft: Json) => boolean;
+}
+
+/** `SurveySchema` accepts a selection limit above the number of options, which nobody can reach. */
+const exceedsOptions = (survey: Json) => {
+  const limit = survey["maxSelections"];
+  return typeof limit === "number" && limit > list(survey["options"]).length;
+};
+
+const domainRules: Readonly<Record<DraftDomain, DomainRules>> = {
+  promos: {
+    collection: "promoPlacements",
+    hasList: hasPromoList,
+    typeOf: (entry) => entry["kind"],
+    isValid: (entry) => PromoPlacementSchema.safeParse(entry).success,
+    canMerge: () => true,
+  },
+  surveys: {
+    collection: "surveys",
+    hasList: hasSurveyList,
+    typeOf: questionTypeOf,
+    isValid: (entry) => SurveySchema.safeParse(entry).success,
+    canMerge: (merged, live, draft) =>
+      SurveySchema.safeParse(merged).success &&
+      (!exceedsOptions(merged) || exceedsOptions(live) || exceedsOptions(draft)),
+  },
+};
+const DOMAINS = ["promos", "surveys"] as const satisfies readonly DraftDomain[];
+
+export interface StagedEdit {
   readonly mode: "create" | "edit";
   readonly key: string;
-  /** The full edited placement, including every setting the form does not show. */
+  /** The full edited entry, including every setting the form does not show. */
   readonly entry: Json;
-  /** The placement when editing started, or null for a new one. */
+  /** The entry when editing started, or null for a new one. */
   readonly baseEntry: Json | null;
   readonly changedFields: Json;
   readonly removedFields: readonly string[];
 }
+export type StagedPromoEdit = StagedEdit;
 
-export interface PromoDraft {
+type StagedEdits = Readonly<Record<string, StagedEdit>>;
+
+export interface WorkspaceDraft {
   readonly baseVersion: number;
   readonly baseDigest: string;
-  readonly promos: Readonly<Record<string, StagedPromoEdit>>;
+  readonly promos: StagedEdits;
+  readonly surveys: StagedEdits;
 }
+export type PromoDraft = WorkspaceDraft;
 
 export interface Baseline {
   readonly version: number;
@@ -38,10 +92,12 @@ export interface Baseline {
   readonly profile: Json;
 }
 
-/** The conflict field for a promo that was added, removed or replaced as a whole. */
-export const WHOLE_PROMO = "*";
+/** The conflict field for an entry that was added, removed or replaced as a whole. */
+export const WHOLE_ENTRY = "*";
+export const WHOLE_PROMO = WHOLE_ENTRY;
 
 export interface FieldConflict {
+  readonly domain: DraftDomain;
   readonly key: string;
   readonly field: string;
   readonly baseValue: unknown;
@@ -50,11 +106,15 @@ export interface FieldConflict {
 }
 
 export type ConflictChoice = "draft" | "live";
-export const conflictId = ({ key, field }: Pick<FieldConflict, "key" | "field">) =>
-  `${key}:${field}`;
+/** Names the domain, because a promo and a survey can share a key. */
+export const conflictId = ({
+  domain,
+  key,
+  field,
+}: Pick<FieldConflict, "domain" | "key" | "field">) => `${domain}:${key}:${field}`;
 
 export type Reconciliation =
-  | { readonly status: "reapplicable"; readonly draft: PromoDraft }
+  | { readonly status: "reapplicable"; readonly draft: WorkspaceDraft }
   | { readonly status: "conflict"; readonly conflicts: readonly FieldConflict[] };
 
 const PREFIX = "archway-convert:draft:v1:";
@@ -72,21 +132,43 @@ export function sameJson(a: unknown, b: unknown): boolean {
   );
 }
 
-/** Own properties only: promo keys such as `constructor` are valid. */
+/** Own properties only: entry keys such as `constructor` are valid. */
 const own = (record: Json, key: string): unknown =>
   Object.hasOwn(record, key) ? record[key] : undefined;
 
-export const promosOf = (profile: Json): readonly Json[] =>
-  entries(profile, "promoPlacements").filter(isObject);
-export const findPromo = (profile: Json, key: string): Json | undefined =>
-  promosOf(profile).find((promo) => promo["key"] === key);
+const entriesOf = (profile: Json, domain: DraftDomain): readonly Json[] =>
+  entries(profile, domainRules[domain].collection).filter(isObject);
+const findIn = (profile: Json, domain: DraftDomain, key: string) =>
+  findEntry(profile, domainRules[domain].collection, key);
 
-export const stagedEdits = (draft: PromoDraft | null): readonly StagedPromoEdit[] =>
-  draft ? Object.values(draft.promos) : [];
-export const stagedEdit = (draft: PromoDraft | null, key: string): StagedPromoEdit | undefined =>
-  stagedEdits(draft).find((edit) => edit.key === key);
+export const promosOf = (profile: Json) => entriesOf(profile, "promos");
+export const findPromo = (profile: Json, key: string) => findIn(profile, "promos", key);
+export const surveysOf = (profile: Json) => entriesOf(profile, "surveys");
+export const findSurvey = (profile: Json, key: string) => findIn(profile, "surveys", key);
 
-export function createEdit(entry: Json, baseEntry: Json | null): StagedPromoEdit {
+export const stagedDomainEdits = (
+  draft: WorkspaceDraft | null,
+  domain: DraftDomain,
+): readonly StagedEdit[] => (draft ? Object.values(draft[domain]) : []);
+export const stagedDomainEdit = (draft: WorkspaceDraft | null, domain: DraftDomain, key: string) =>
+  stagedDomainEdits(draft, domain).find((edit) => edit.key === key);
+export const allStagedEdits = (draft: WorkspaceDraft | null): readonly StagedEdit[] =>
+  DOMAINS.flatMap((domain) => stagedDomainEdits(draft, domain));
+/** The domains a draft changes. */
+export const stagedDomains = (draft: WorkspaceDraft | null): readonly DraftDomain[] =>
+  DOMAINS.filter((domain) => stagedDomainEdits(draft, domain).length > 0);
+/** The profile lists the draft would change that hold something other than a list. */
+export const malformedLists = (profile: Json, draft: WorkspaceDraft): readonly string[] =>
+  stagedDomains(draft)
+    .map((domain) => domainRules[domain])
+    .filter(({ hasList }) => !hasList(profile))
+    .map(({ collection }) => collection);
+
+export const stagedEdits = (draft: WorkspaceDraft | null) => stagedDomainEdits(draft, "promos");
+export const stagedEdit = (draft: WorkspaceDraft | null, key: string) =>
+  stagedDomainEdit(draft, "promos", key);
+
+export function createEdit(entry: Json, baseEntry: Json | null): StagedEdit {
   const base = baseEntry ?? {};
   const changed = Object.entries(entry).filter(
     ([field, value]) => value !== undefined && !sameJson(value, own(base, field)),
@@ -103,47 +185,74 @@ export function createEdit(entry: Json, baseEntry: Json | null): StagedPromoEdit
   };
 }
 
-const isNoop = (edit: StagedPromoEdit) =>
+const isNoop = (edit: StagedEdit) =>
   edit.baseEntry !== null && !Object.keys(edit.changedFields).length && !edit.removedFields.length;
 
-const withEdits = (
+const byKey = (edits: readonly StagedEdit[]): StagedEdits =>
+  Object.fromEntries(edits.map((edit) => [edit.key, edit]));
+
+/** The draft with the edits of one domain replaced, or null once nothing is staged at all. */
+function withDomainEdits(
+  draft: WorkspaceDraft | null,
   { version, digest }: Pick<Baseline, "version" | "digest">,
-  edits: readonly StagedPromoEdit[],
-): PromoDraft => ({
-  baseVersion: version,
-  baseDigest: digest,
-  promos: Object.fromEntries(edits.map((edit) => [edit.key, edit])),
-});
+  domain: DraftDomain,
+  edits: readonly StagedEdit[],
+): WorkspaceDraft | null {
+  const next: WorkspaceDraft = {
+    promos: {},
+    surveys: {},
+    ...draft,
+    baseVersion: version,
+    baseDigest: digest,
+    [domain]: byKey(edits),
+  };
+  return allStagedEdits(next).length ? next : null;
+}
 
 /**
- * Adds an edit made against `base`, or drops the promo when nothing differs. A draft keeps its
+ * Adds an edit made against `base`, or drops the entry when nothing differs. A draft keeps its
  * oldest base, so publishing always checks each edit against changes made since.
  */
-export function stageEdit(
-  draft: PromoDraft | null,
+export function stageDomainEdit(
+  draft: WorkspaceDraft | null,
+  domain: DraftDomain,
   base: Pick<Baseline, "version" | "digest">,
-  edit: StagedPromoEdit,
-): PromoDraft | null {
-  const others = stagedEdits(draft).filter(({ key }) => key !== edit.key);
-  const edits = isNoop(edit) ? others : [...others, edit];
-  if (!edits.length) return null;
+  edit: StagedEdit,
+): WorkspaceDraft | null {
+  const others = stagedDomainEdits(draft, domain).filter(({ key }) => key !== edit.key);
   const from =
     draft && draft.baseVersion <= base.version
       ? { version: draft.baseVersion, digest: draft.baseDigest }
       : base;
-  return withEdits(from, edits);
+  return withDomainEdits(draft, from, domain, isNoop(edit) ? others : [...others, edit]);
 }
 
-export function unstageEdit(draft: PromoDraft | null, key: string): PromoDraft | null {
-  const edits = stagedEdits(draft).filter((edit) => edit.key !== key);
-  return draft && edits.length
-    ? withEdits({ version: draft.baseVersion, digest: draft.baseDigest }, edits)
-    : null;
+export function unstageDomainEdit(
+  draft: WorkspaceDraft | null,
+  domain: DraftDomain,
+  key: string,
+): WorkspaceDraft | null {
+  if (!draft) return null;
+  return withDomainEdits(
+    draft,
+    { version: draft.baseVersion, digest: draft.baseDigest },
+    domain,
+    stagedDomainEdits(draft, domain).filter((edit) => edit.key !== key),
+  );
 }
 
-/** One edit on top of the current promo. Only touched fields change on a promo that still exists. */
-function patch(edit: StagedPromoEdit, current: Json | undefined): Json {
-  if (!current || !edit.baseEntry || current["kind"] !== edit.baseEntry["kind"]) return edit.entry;
+export const stageEdit = (
+  draft: WorkspaceDraft | null,
+  base: Pick<Baseline, "version" | "digest">,
+  edit: StagedEdit,
+) => stageDomainEdit(draft, "promos", base, edit);
+export const unstageEdit = (draft: WorkspaceDraft | null, key: string) =>
+  unstageDomainEdit(draft, "promos", key);
+
+/** One edit on top of the current entry. Only touched fields change on an entry that still exists. */
+function patch(domain: DraftDomain, edit: StagedEdit, current: Json | undefined): Json {
+  const { typeOf } = domainRules[domain];
+  if (!current || !edit.baseEntry || typeOf(current) !== typeOf(edit.baseEntry)) return edit.entry;
   return Object.fromEntries(
     Object.entries({ ...current, ...edit.changedFields }).filter(
       ([field]) => !edit.removedFields.includes(field),
@@ -151,28 +260,37 @@ function patch(edit: StagedPromoEdit, current: Json | undefined): Json {
   );
 }
 
-/** The candidate profile: staged promos on top of any baseline, with every other domain untouched. */
-export function applyStagedPromos(profile: Json, draft: PromoDraft | null): Json {
-  const edits = stagedEdits(draft);
-  if (!edits.length || !hasPromoList(profile)) return profile;
-  const current = entries(profile, "promoPlacements");
-  const known = new Set(promosOf(profile).map((promo) => promo["key"]));
+function applyDomain(profile: Json, draft: WorkspaceDraft | null, domain: DraftDomain): Json {
+  const { collection, hasList } = domainRules[domain];
+  const edits = stagedDomainEdits(draft, domain);
+  if (!edits.length || !hasList(profile)) return profile;
+  const known = new Set(entriesOf(profile, domain).map((entry) => entry["key"]));
   return {
     ...profile,
-    promoPlacements: [
-      ...current.map((promo) => {
-        const edit = isObject(promo) && stagedEdit(draft, str(promo["key"]));
-        return edit ? patch(edit, promo) : promo;
+    [collection]: [
+      ...entries(profile, collection).map((entry) => {
+        const edit = isObject(entry) && stagedDomainEdit(draft, domain, str(entry["key"]));
+        return edit ? patch(domain, edit, entry) : entry;
       }),
       ...edits.filter(({ key }) => !known.has(key)).map(({ entry }) => entry),
     ],
   };
 }
 
+export const applyStagedPromos = (profile: Json, draft: WorkspaceDraft | null) =>
+  applyDomain(profile, draft, "promos");
+/** The candidate profile: staged edits on top of any baseline, with everything else untouched. */
+export const applyStagedDraft = (profile: Json, draft: WorkspaceDraft | null) =>
+  DOMAINS.reduce((next, domain) => applyDomain(next, draft, domain), profile);
+
 /** One loaded edit taken back out. Settings the edit did not touch keep their current values. */
-function unpatch({ baseEntry, changedFields, removedFields }: StagedPromoEdit, current: Json) {
+function unpatch(domain: DraftDomain, edit: StagedEdit, current: Json) {
+  const { typeOf } = domainRules[domain];
+  const { baseEntry, changedFields, removedFields } = edit;
   if (!baseEntry) return null;
-  if (current["kind"] !== baseEntry["kind"]) return baseEntry;
+  // The edit itself may have changed the type. Any other type was typed in by hand.
+  if (typeOf(current) !== typeOf(baseEntry) && typeOf(current) !== typeOf(edit.entry))
+    return baseEntry;
   const touched = new Set([...Object.keys(changedFields), ...removedFields]);
   const reverted = Object.fromEntries([
     ...Object.entries(current).filter(([field]) => !touched.has(field)),
@@ -181,51 +299,67 @@ function unpatch({ baseEntry, changedFields, removedFields }: StagedPromoEdit, c
   return sameJson(reverted, baseEntry) ? baseEntry : reverted;
 }
 
-/**
- * Undoes `applyStagedPromos(before, draft)` on a profile that was edited since. `draft` must be based
- * on `before`. Every other domain, promo and setting is left as it is now.
- */
-export function revertStagedPromos(profile: Json, draft: PromoDraft, before: Json): Json {
-  if (!hasPromoList(profile)) return profile;
-  const { promoPlacements: _promos, ...rest } = profile;
-  const promoPlacements = entries(profile, "promoPlacements").flatMap((promo) => {
-    const edit = isObject(promo) ? stagedEdit(draft, str(promo["key"])) : undefined;
-    if (!edit) return [promo];
-    const reverted = unpatch(edit, promo as Json);
+function revertDomain(
+  profile: Json,
+  draft: WorkspaceDraft,
+  before: Json,
+  domain: DraftDomain,
+): Json {
+  const { collection, hasList } = domainRules[domain];
+  if (!stagedDomainEdits(draft, domain).length || !hasList(profile)) return profile;
+  const kept = entries(profile, collection).flatMap((entry) => {
+    const edit = isObject(entry) ? stagedDomainEdit(draft, domain, str(entry["key"])) : undefined;
+    if (!edit) return [entry];
+    const reverted = unpatch(domain, edit, entry as Json);
     return reverted ? [reverted] : [];
   });
-  return promoPlacements.length || before["promoPlacements"] !== undefined
-    ? { ...profile, promoPlacements }
-    : rest;
+  if (kept.length || before[collection] !== undefined) return { ...profile, [collection]: kept };
+  const { [collection]: _added, ...rest } = profile;
+  return rest;
 }
+
+/**
+ * Undoes `applyStagedDraft(before, draft)` on a profile that was edited since. `draft` must be based
+ * on `before`. Everything the draft did not touch is left as it is now.
+ */
+export const revertStagedDraft = (profile: Json, draft: WorkspaceDraft, before: Json) =>
+  DOMAINS.reduce((next, domain) => revertDomain(next, draft, before, domain), profile);
+export const revertStagedPromos = (profile: Json, draft: WorkspaceDraft, before: Json) =>
+  revertDomain(profile, draft, before, "promos");
 
 /** Fields whose meaning depends on another one: an amount in cents depends on its currency. */
 const dependsOn: Readonly<Record<string, string>> = { freeShippingThresholdCents: "currencyCode" };
 
 function rebaseEdit(
-  edit: StagedPromoEdit,
+  domain: DraftDomain,
+  edit: StagedEdit,
   fresh: Json | undefined,
   choices: Readonly<Record<string, ConflictChoice>>,
-): { readonly conflicts: readonly FieldConflict[]; readonly edit: StagedPromoEdit | null } {
+): { readonly conflicts: readonly FieldConflict[]; readonly edit: StagedEdit | null } {
+  const { typeOf, canMerge } = domainRules[domain];
   const { key, entry, baseEntry: base } = edit;
-  const choiceFor = (field: string) => own(choices, conflictId({ key, field }));
+  const choiceFor = (field: string) => own(choices, conflictId({ domain, key, field }));
 
-  const intact = base ? fresh?.["kind"] === base["kind"] : fresh === undefined;
-  if (!intact) {
+  /** Settles the entry as one piece, for when its fields cannot be merged one by one. */
+  const wholeEntry = () => {
     if (fresh && sameJson(fresh, entry)) return { conflicts: [], edit: null };
-    const choice = choiceFor(WHOLE_PROMO);
+    const choice = choiceFor(WHOLE_ENTRY);
     if (choice === "live") return { conflicts: [], edit: null };
     const rebased = createEdit(entry, fresh ?? null);
     if (choice === "draft") return { conflicts: [], edit: rebased };
     const conflict = {
+      domain,
       key,
-      field: WHOLE_PROMO,
+      field: WHOLE_ENTRY,
       baseValue: base,
       liveValue: fresh ?? null,
       draftValue: entry,
     };
     return { conflicts: [conflict], edit: rebased };
-  }
+  };
+
+  const intact = base ? fresh !== undefined && typeOf(fresh) === typeOf(base) : !fresh;
+  if (!intact) return wholeEntry();
   if (!base || !fresh) return { conflicts: [], edit };
 
   const conflicts: FieldConflict[] = [];
@@ -242,16 +376,20 @@ function rebaseEdit(
     if (!moved || agreed) continue;
     const choice = choiceFor(field);
     if (choice === "live") keepLive.add(field);
-    else if (choice !== "draft") conflicts.push({ key, field, baseValue, liveValue, draftValue });
+    else if (choice !== "draft")
+      conflicts.push({ domain, key, field, baseValue, liveValue, draftValue });
   }
-  const kept: StagedPromoEdit = {
+  const kept: StagedEdit = {
     ...edit,
     changedFields: Object.fromEntries(
       Object.entries(edit.changedFields).filter(([field]) => !keepLive.has(field)),
     ),
     removedFields: edit.removedFields.filter((field) => !keepLive.has(field)),
   };
-  const rebased = createEdit(patch(kept, fresh), fresh);
+  const merged = patch(domain, kept, fresh);
+  // Checked once every field is settled, because a choice can also be what makes the merge work.
+  if (!conflicts.length && !canMerge(merged, fresh, entry)) return wholeEntry();
+  const rebased = createEdit(merged, fresh);
   return { conflicts, edit: isNoop(rebased) ? null : rebased };
 }
 
@@ -260,47 +398,85 @@ function rebaseEdit(
  * both sides is reported until `choices` settles it, so no edit is ever dropped silently.
  */
 export function reconcileDraftWithBaseline(
-  draft: PromoDraft,
+  draft: WorkspaceDraft,
   freshBaseline: Baseline,
   choices: Readonly<Record<string, ConflictChoice>> = {},
 ): Reconciliation {
-  const results = stagedEdits(draft).map((edit) =>
-    rebaseEdit(edit, findPromo(freshBaseline.profile, edit.key), choices),
-  );
-  const conflicts = results.flatMap((result) => result.conflicts);
-  if (conflicts.length) return { status: "conflict", conflicts };
-  const edits = results.flatMap(({ edit }) => (edit ? [edit] : []));
-  return { status: "reapplicable", draft: withEdits(freshBaseline, edits) };
+  const { version, digest, profile } = freshBaseline;
+  const conflicts: FieldConflict[] = [];
+  const rebase = (domain: DraftDomain) =>
+    byKey(
+      stagedDomainEdits(draft, domain).flatMap((staged) => {
+        const result = rebaseEdit(domain, staged, findIn(profile, domain, staged.key), choices);
+        conflicts.push(...result.conflicts);
+        return result.edit ? [result.edit] : [];
+      }),
+    );
+  const [promos, surveys] = [rebase("promos"), rebase("surveys")];
+  return conflicts.length
+    ? { status: "conflict", conflicts }
+    : {
+        status: "reapplicable",
+        draft: { baseVersion: version, baseDigest: digest, promos, surveys },
+      };
 }
 
 /** The draft left after `profile` was published: edits it already contains are done. */
-export function withoutPublished(draft: PromoDraft | null, profile: Json): PromoDraft | null {
-  return stagedEdits(draft).reduce<PromoDraft | null>((rest, edit) => {
-    const live = findPromo(profile, edit.key);
-    const done =
+export function withoutPublished(
+  draft: WorkspaceDraft | null,
+  profile: Json,
+): WorkspaceDraft | null {
+  const isDone = (domain: DraftDomain, { key, changedFields, removedFields }: StagedEdit) => {
+    const live = findIn(profile, domain, key);
+    return (
       live !== undefined &&
-      Object.entries(edit.changedFields).every(([field, value]) =>
-        sameJson(value, own(live, field)),
-      ) &&
-      edit.removedFields.every((field) => own(live, field) === undefined);
-    return done ? unstageEdit(rest, edit.key) : rest;
-  }, draft);
+      Object.entries(changedFields).every(([field, value]) => sameJson(value, own(live, field))) &&
+      removedFields.every((field) => own(live, field) === undefined)
+    );
+  };
+  return DOMAINS.reduce<WorkspaceDraft | null>(
+    (rest, domain) =>
+      stagedDomainEdits(draft, domain)
+        .filter((edit) => isDone(domain, edit))
+        .reduce((left, { key }) => unstageDomainEdit(left, domain, key), rest),
+    draft,
+  );
 }
 
 /* Storage: one sessionStorage entry per workspace scope. */
 
 /**
- * The published schema decides what a promo is, so a restored one cannot break the promo pages.
- * `enabled` is checked too: the schema fills it in, but the stored entry is used as it is.
+ * The published schema decides what an entry is, so a restored one cannot break its pages. `enabled`
+ * is checked too: the schema fills it in, but the stored entry is used as it is.
  */
-const isPromo = (value: unknown, key: string): value is Json =>
+const isStoredEntry = (domain: DraftDomain, value: unknown, key: string): value is Json =>
   isObject(value) &&
   value["key"] === key &&
   typeof value["enabled"] === "boolean" &&
-  PromoPlacementSchema.safeParse(value).success;
+  domainRules[domain].isValid(value);
 
-/** Reads a stored draft, or null when it is not a draft of valid promos. */
-export function parseDraft(text: string | null): PromoDraft | null {
+/** The stored edits of one domain, or null when any of them is not valid. */
+function parseEdits(domain: DraftDomain, value: unknown): StagedEdits | null {
+  if (!isObject(value)) return null;
+  const edits: StagedEdit[] = [];
+  for (const [key, edit] of Object.entries(value)) {
+    if (!isObject(edit) || edit["key"] !== key || !isStoredEntry(domain, edit["entry"], key))
+      return null;
+    const base = edit["baseEntry"];
+    if (
+      edit["mode"] === "create"
+        ? base !== null
+        : edit["mode"] !== "edit" || !isStoredEntry(domain, base, key)
+    )
+      return null;
+    // Derived again rather than trusted, so the patch always matches the two entries.
+    edits.push(createEdit(edit["entry"], base as Json | null));
+  }
+  return byKey(edits);
+}
+
+/** Reads a stored draft, or null when it is not one. Drafts from before surveys hold only promos. */
+export function parseDraft(text: string | null): WorkspaceDraft | null {
   if (!text) return null;
   let value: unknown;
   try {
@@ -308,24 +484,19 @@ export function parseDraft(text: string | null): PromoDraft | null {
   } catch {
     return null;
   }
-  if (!isObject(value) || !isObject(value["promos"])) return null;
-  const { baseVersion, baseDigest, promos } = value;
+  if (!isObject(value)) return null;
+  const { baseVersion, baseDigest } = value;
   if (typeof baseVersion !== "number" || !Number.isSafeInteger(baseVersion) || baseVersion < 0)
     return null;
   if (typeof baseDigest !== "string" || !/^[a-f0-9]{64}$/.test(baseDigest)) return null;
-  const edits: StagedPromoEdit[] = [];
-  for (const [key, edit] of Object.entries(promos as Json)) {
-    if (!isObject(edit) || edit["key"] !== key || !isPromo(edit["entry"], key)) return null;
-    const base = edit["baseEntry"];
-    if (edit["mode"] === "create" ? base !== null : edit["mode"] !== "edit" || !isPromo(base, key))
-      return null;
-    // Derived again rather than trusted, so the patch always matches the two entries.
-    edits.push(createEdit(edit["entry"], base as Json | null));
-  }
-  return edits.length ? withEdits({ version: baseVersion, digest: baseDigest }, edits) : null;
+  const promos = parseEdits("promos", value["promos"]);
+  const surveys = parseEdits("surveys", value["surveys"] === undefined ? {} : value["surveys"]);
+  if (!promos || !surveys) return null;
+  const draft = { baseVersion, baseDigest, promos, surveys };
+  return allStagedEdits(draft).length ? draft : null;
 }
 
-export function readStoredDraft(scope: string): PromoDraft | null {
+export function readStoredDraft(scope: string): WorkspaceDraft | null {
   try {
     return parseDraft(sessionStorage.getItem(draftStorageKey(scope)));
   } catch {
@@ -333,7 +504,7 @@ export function readStoredDraft(scope: string): PromoDraft | null {
   }
 }
 
-function writeStoredDraft(scope: string, draft: PromoDraft | null) {
+function writeStoredDraft(scope: string, draft: WorkspaceDraft | null) {
   try {
     if (draft) sessionStorage.setItem(draftStorageKey(scope), JSON.stringify(draft));
     else sessionStorage.removeItem(draftStorageKey(scope));
@@ -357,18 +528,18 @@ export interface DraftWorkspace extends Baseline {
 
 interface DraftState {
   readonly workspace: DraftWorkspace | null;
-  readonly draft: PromoDraft | null;
+  readonly draft: WorkspaceDraft | null;
 }
 
 export interface DraftStore extends DraftState {
   register(workspace: DraftWorkspace): () => void;
   /** Changes the draft of `scope`. Ignored when that workspace is no longer the active one. */
-  update(scope: string, change: (draft: PromoDraft | null) => PromoDraft | null): void;
+  update(scope: string, change: (draft: WorkspaceDraft | null) => WorkspaceDraft | null): void;
   /** Records a newer baseline, and optionally the draft that now sits on top of it. */
   advance(
     scope: string,
     baseline: Baseline,
-    change?: (draft: PromoDraft | null) => PromoDraft | null,
+    change?: (draft: WorkspaceDraft | null) => WorkspaceDraft | null,
   ): void;
 }
 
@@ -385,7 +556,7 @@ export function DraftProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState(EMPTY);
   // The synchronous copy, so two updates in one event build on each other.
   const latest = useRef(EMPTY);
-  const memory = useRef(new Map<string, PromoDraft | null>());
+  const memory = useRef(new Map<string, WorkspaceDraft | null>());
 
   const set = useCallback((next: DraftState) => {
     latest.current = next;

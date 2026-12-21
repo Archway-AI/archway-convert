@@ -861,6 +861,218 @@ it("shows each cart value trigger bound in cents, including zero", async () => {
   );
 });
 
+const query = <T extends object>(searchParams: T) => ({
+  searchParams: Promise.resolve(searchParams),
+});
+const plainText = (html: string) => html.replace(/<[^>]+>/g, "").replace(/\s+/g, " ");
+
+describe("date windows", () => {
+  /** Reports for whichever window was asked for, and no configuration export. */
+  const upstream = (body: LiveOverviewResponse | LiveSurveysSummaryResponse) =>
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      return url.pathname.endsWith("/export")
+        ? new Response(null, { status: 503 })
+        : Response.json({ ...body, days: Number(url.searchParams.get("days")) });
+    });
+  const reportUrls = () =>
+    fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => !url.includes("/export"));
+
+  it.each([
+    ["Overview", Dashboard, report, "/"],
+    ["Surveys", Surveys, surveys, "/surveys"],
+  ] as const)(
+    "forwards a valid ?days= from %s and falls back to 30",
+    async (_name, Page, body, path) => {
+      upstream(body);
+      for (const [days, sent] of [
+        ["7", 7],
+        ["90", 90],
+        ["45", 45],
+        ["365", 365],
+        ["366", 30],
+        ["999", 30],
+        ["0", 30],
+        ["07", 30],
+        ["7d", 30],
+        [["7", "14"], 30],
+        [undefined, 30],
+      ] as const) {
+        fetchMock.mockClear();
+        const html = render(await Page(query({ days: days as string | string[] | undefined })));
+        expect(reportUrls()).toHaveLength(1);
+        expect(reportUrls()[0], String(days)).toMatch(new RegExp(`&days=${sent}$`));
+        const current = [...html.matchAll(/<a[^>]*aria-current="true"[^>]*>/g)].map(([tag]) => tag);
+        const preset = [7, 14, 30, 90].includes(sent);
+        expect(current).toHaveLength(preset ? 1 : 0);
+        if (preset) expect(current[0]).toContain(`aria-label="Last ${sent} days"`);
+        else expect(html).toMatch(new RegExp(`data-slot="badge"[^>]*>Last ${sent} days<`));
+        expect(html).toContain(`href="${path}?days=7"`);
+        expect(html).not.toContain("days=30");
+      }
+    },
+  );
+
+  it("shows no window links in preview", async () => {
+    vi.stubEnv("CONVERT_API_URL", undefined);
+    for (const Page of [Dashboard, Surveys]) {
+      const html = render(await Page(query({ days: "7" })));
+      expect(html).toContain("Last 30 days");
+      expect(html).not.toMatch(/Date range|Last 7 days/);
+    }
+  });
+
+  it("only offers promotion in the 30-day decision window", async () => {
+    const ready = {
+      ...experiment,
+      srmWarning: false,
+      guardrailsPassed: true,
+      guardrailReasons: [],
+      statusLabel: "Significant",
+    };
+    upstream({ ...report, surveyImpressions: 0, surveyResponseRate: null, experiments: [ready] });
+    const decision = render(await Dashboard());
+    expect(decision).toMatch(/>Ready</);
+    expect(decision).toContain("Promote winner variant for pair");
+    expect(decision).not.toContain("decision window");
+    expect(decision).toContain('href="/surveys">View surveys');
+
+    for (const days of ["7", "45", "90"]) {
+      const html = render(await Dashboard(query({ days })));
+      expect(html).not.toMatch(/>Ready<|Promote winner|All guardrails passed|Guardrails pending/);
+      expect(html).toContain("Promotion uses the 30-day decision window.");
+      expect(html).toContain('<a href="/">Switch to 30 days</a>');
+      expect(html).toContain("<summary>View sample counts</summary>");
+      expect(html).toContain("Treatment exposures: 200");
+      expect(html).toContain(`href="/surveys?days=${days}">View surveys`);
+    }
+
+    upstream({ ...report, experiments: [{ ...ready, status: "concluded" }] });
+    const concluded = render(await Dashboard(query({ days: "7" })));
+    expect(concluded).toContain("<div>Concluded</div>");
+    expect(concluded).not.toContain("decision window");
+  });
+});
+
+describe("survey revenue", () => {
+  const [first] = surveys.surveys;
+  const option = first!.options[0]!;
+  const panel = (change: Partial<typeof first>, cents: number | null = 0) =>
+    plainText(
+      render(
+        <SurveyPanels
+          summary={{
+            ...first!,
+            options: [{ ...option, attributedRevenueCents: cents }],
+            ...change,
+          }}
+        />,
+      ),
+    );
+
+  it("tells zero revenue, unavailable revenue and unknown currencies apart", () => {
+    expect(panel({ currencyCode: "USD" })).toContain("$0.00");
+    expect(panel({ currencyCode: "JPY" }, 1250)).toContain("¥1,250");
+    const unavailable = panel({ currencyCode: "USD" }, null);
+    expect(unavailable).toContain("Revenue unavailable");
+    expect(unavailable).not.toContain("$");
+    for (const change of [{ currencyCode: null }, {}]) {
+      const mixed = panel(change, 1250);
+      expect(mixed).toContain("Attributed revenue unavailable (mixed or missing currency).");
+      expect(mixed).not.toMatch(/\$|12\.50/);
+    }
+    expect(panel({ currencyCode: null, responses: 0 })).not.toContain("Attributed revenue");
+    expect(panel({ currencyCode: null, options: [] })).not.toContain("Attributed revenue");
+  });
+
+  it("discloses that multiple-choice revenue overlaps", () => {
+    const note =
+      "Multiple-choice answers each receive full order subtotal attribution; totals overlap and do not sum to store revenue.";
+    expect(panel({ questionType: "multi_response", currencyCode: "USD" })).toContain(note);
+    expect(panel({ currencyCode: "USD" })).not.toContain(note);
+    const survey = { ...sample.surveys[0]!, questionType: "multi_response" as const };
+    expect(plainText(render(<SurveyPanels survey={survey} counts={[1]} />))).toContain(note);
+  });
+
+  it("passes a valid currency through surveys/summary and rejects a malformed one", async () => {
+    const withCurrency = (currencyCode: unknown) => ({
+      ...surveys,
+      surveys: [{ ...first, currencyCode }],
+    });
+    for (const valid of ["CAD", null]) {
+      fetchMock.mockResolvedValueOnce(Response.json(withCurrency(valid)));
+      expect(await (await summary(request())).json()).toEqual(withCurrency(valid));
+    }
+    for (const invalid of ["usd", "", 123, "USDX", ["USD"]]) {
+      fetchMock.mockResolvedValueOnce(Response.json(withCurrency(invalid)));
+      expect((await summary(request())).status, JSON.stringify(invalid)).toBe(502);
+    }
+  });
+});
+
+describe("surveys page sources", () => {
+  const liveProfile = {
+    ...sample,
+    surveys: [{ ...sample.surveys[0]!, key: "first", prompt: "Saved question?" }],
+    blocks: sample.blocks.filter((block) => block.blockType !== "survey_card"),
+  };
+  const exported = {
+    tenantId,
+    version: 5,
+    digest: computeProfileDigest(liveProfile),
+    profile: liveProfile,
+  };
+  const serve = (config: () => Response) =>
+    fetchMock.mockImplementation(async (input) =>
+      String(input).includes("/config/export") ? config() : Response.json(surveys),
+    );
+
+  it("combines the editable configuration with live responses", async () => {
+    serve(() => Response.json(exported));
+    const html = render(await Surveys());
+    for (const text of ["Saved question?", "Radio", "Version 5", 'aria-label="Date range"'])
+      expect(html).toContain(text);
+    expect(html).toContain('href="/surveys?edit=first"');
+    expect(html).toContain('href="/surveys?new=1"');
+    // The report's own copy of the prompt is not listed as a second survey.
+    expect(html).not.toMatch(/Where did you find us\?|Sample data/);
+  });
+
+  it("stays read-only when only the report is available", async () => {
+    serve(() => new Response(null, { status: 503 }));
+    const html = render(await Surveys());
+    expect(html).toContain("Where did you find us?");
+    expect(html).toContain("Editing is unavailable");
+    expect(html).not.toMatch(/<button|\?edit=|\?new=|Sample data|Fieldwork Goods/);
+  });
+
+  it("edits surveys without a reporting API, and claims no responses", async () => {
+    vi.stubEnv("CONVERT_API_URL", undefined);
+    vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", "https://export.example.org/v1/config/export");
+    serve(() => Response.json(exported));
+    const html = render(await Surveys());
+    expect(html).toContain('href="/surveys?edit=first"');
+    expect(html).toContain("Response analytics unavailable");
+    expect(html).not.toMatch(/Date range|Sample data|42%/);
+  });
+
+  it("opens the editor from the configuration alone and fails closed without it", async () => {
+    serve(() => Response.json(exported));
+    expect(render(await Surveys(query({ edit: "first" })))).toContain("Edit survey");
+    expect(render(await Surveys(query({ new: "1" })))).toContain("New survey");
+    expect(fetchMock.mock.calls.every(([url]) => String(url).includes("/config/export"))).toBe(
+      true,
+    );
+
+    serve(() => new Response(null, { status: 503 }));
+    for (const params of [{ edit: "discovery" }, { new: "1" }]) {
+      const html = render(await Surveys(query(params)));
+      expect(html).toContain('role="alert"');
+      expect(html).not.toMatch(/<form|Edit survey|New survey|Sample data|Fieldwork Goods/);
+    }
+  });
+});
+
 describe("multi-store Console OIDC", () => {
   const ISSUER = "http://127.0.0.1:4010";
   const AUDIENCE = "https://convert.example.org";
@@ -966,7 +1178,8 @@ describe("multi-store Console OIDC", () => {
       Response.json({ error: "store_selection_required" }, { status: 403 }),
     );
     await expectSelectStoreOnEveryPage();
-    expect(upstream).toHaveBeenCalledTimes(6);
+    // Surveys asks for its report and for the configuration it can edit.
+    expect(upstream).toHaveBeenCalledTimes(7);
   });
 
   it.each(["owner", "admin"])("renders live reports for store_role %s", async (store_role) => {

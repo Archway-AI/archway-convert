@@ -1,8 +1,8 @@
 "use client";
 
-import { Badge, Button } from "@archwayai/ui/ui";
+import { Button } from "@archwayai/ui/ui";
 import { useId, useState } from "react";
-import { Choice, placementKinds, PromoFields, Text, Toggle } from "./form-fields";
+import { Choice, OptionRows, placementKinds, PromoFields, Text, Toggle } from "./form-fields";
 import {
   buildPromo,
   entries,
@@ -19,7 +19,6 @@ import {
   promoDefaults,
   promoFormFromEntry,
   readDraft,
-  slug,
   splitList,
   str,
   upsert,
@@ -28,6 +27,13 @@ import {
   type Failure,
   type Json,
 } from "./promo-builder";
+import {
+  buildSurvey,
+  isChoice,
+  questionTypes,
+  surveyDefaults,
+  surveyFormFromEntry,
+} from "./survey-builder";
 
 export {
   buildPromo,
@@ -38,142 +44,22 @@ export {
   type Built,
   type PromoForm,
 } from "./promo-builder";
+export {
+  buildSurvey,
+  buildSurveyEntry,
+  duplicateSurvey,
+  hasSurveyList,
+  isChoice,
+  questionTypes,
+  surveyAdvancedSettings,
+  surveyDefaults,
+  surveyFormFromEntry,
+  surveySlots,
+  type OptionRow,
+  type SurveyForm,
+} from "./survey-builder";
 
 const OFFER_BLOCK_TYPES = new Set(["upsell_offer", "smart_cart_cross_sell", "smart_cart_addon"]);
-
-export const questionTypes = [
-  ["single_choice", "Single choice"],
-  ["multi_response", "Multiple choice"],
-  ["nps", "Net Promoter Score"],
-  ["open_ended", "Open ended"],
-  ["date", "Date"],
-] as const;
-
-type OptionRow = { readonly key?: string; readonly label: string };
-
-export interface SurveyForm {
-  readonly key: string;
-  readonly enabled?: boolean;
-  readonly prompt: string;
-  readonly questionType: (typeof questionTypes)[number][0];
-  readonly options: string;
-  /** Takes precedence over `options`. A row's `key` is permanent, so its label can change freely. */
-  readonly optionRows?: readonly OptionRow[];
-  readonly couponCode: string;
-}
-
-export const surveyDefaults: SurveyForm = {
-  key: "new-survey",
-  prompt: "What brought you to the store today?",
-  questionType: "single_choice",
-  options: "Search, Social media, Friend or family",
-  couponCode: "",
-};
-
-const isChoice = (type: unknown) => type === "single_choice" || type === "multi_response";
-
-/** Pairs comma-separated labels with saved options so recorded answers keep their keys. */
-function matchOptions(labels: readonly string[], saved: readonly Json[]): OptionRow[] {
-  const free = new Map(saved.map((option) => [str(option["key"]), str(option["label"])]));
-  const matched = labels.map((label): OptionRow => {
-    const hit = [...free].find(([, name]) => name.toLowerCase() === label.toLowerCase());
-    if (!hit) return { label };
-    free.delete(hit[0]);
-    return { key: hit[0], label };
-  });
-  return matched.map((row) => {
-    if (row.key !== undefined) return row;
-    const id = slug(row.label);
-    const keys = [...free.keys()].filter(Boolean);
-    const key =
-      id &&
-      (keys.find((k) => k === id) ??
-        keys
-          .filter((k) => id.startsWith(k + "-") || k.startsWith(id + "-"))
-          .toSorted((a, b) => b.length - a.length)[0]);
-    if (!key) return row;
-    free.delete(key);
-    return { key, label: row.label };
-  });
-}
-
-function surveyOptions(form: SurveyForm, existing: Json | undefined): Json[] | Failure {
-  const rows =
-    form.optionRows ?? matchOptions(splitList(form.options), objects(existing?.["options"]));
-  if (rows.length < 2 || rows.length > 20)
-    return fail(
-      form.optionRows ? "Add 2 to 20 options." : "List 2 to 20 options separated by commas.",
-    );
-  const options: Json[] = [];
-  for (const row of rows) {
-    const label = plain(row.label, "each option", 80);
-    if (failed(label)) return label;
-    options.push({ key: row.key || slug(label), label });
-  }
-  const keys = options.map((option) => str(option["key"]));
-  if (keys.some((key) => !KEY_RE.test(key)) || new Set(keys).size !== keys.length)
-    return fail("Give each option distinct letters or numbers.");
-  return options;
-}
-
-/** A follow-up whose parent answer is no longer offered. Dropping it silently would lose data. */
-function orphanedFollowUp(entry: Json): Failure | null {
-  const choice = isChoice(entry["questionType"]);
-  const parents = new Set(objects(entry["options"]).map((option) => option["key"]));
-  if (choice && entry["allowOther"] !== false) parents.add("other");
-  const orphan = objects(entry["followUpQuestions"]).find(
-    (followUp) => !parents.has(followUp["parentOptionKey"]),
-  );
-  return orphan
-    ? fail(
-        `A follow-up question depends on option ${str(orphan["parentOptionKey"])}. Keep that option or remove the follow-up in Source JSON first.`,
-      )
-    : null;
-}
-
-export function buildSurvey(profile: Json, form: SurveyForm): Built {
-  if (!KEY_RE.test(form.key))
-    return fail("Use a key of lowercase letters, numbers, hyphens or underscores.");
-  const prompt = plain(form.prompt, "a prompt", 200);
-  if (failed(prompt)) return prompt;
-  const existing = findEntry(profile, "surveys", form.key);
-  const entry: Json = { ...existing, key: form.key, prompt, questionType: form.questionType };
-  if (typeof form.enabled === "boolean") entry["enabled"] = form.enabled;
-  if (isChoice(form.questionType)) {
-    const options = surveyOptions(form, existing);
-    if (failed(options)) return options;
-    entry["options"] = options;
-  } else if (form.questionType !== existing?.["questionType"]) delete entry["options"];
-  // The schema only accepts maxSelections on multiple choice questions.
-  if (form.questionType !== "multi_response") delete entry["maxSelections"];
-  const orphan = orphanedFollowUp(entry);
-  if (orphan) return orphan;
-  if (form.couponCode.trim()) {
-    const couponCode = plain(form.couponCode, "the coupon code", 64);
-    if (failed(couponCode)) return couponCode;
-    const incentive = existing?.["incentive"];
-    entry["incentive"] = { ...(isObject(incentive) ? incentive : {}), couponCode };
-  } else delete entry["incentive"];
-  return { ok: true, profile: upsert(profile, "surveys", entry) };
-}
-
-export function surveyFormFromEntry(entry: Json): SurveyForm {
-  const optionRows = objects(entry["options"]).map((option) => ({
-    key: str(option["key"]),
-    label: str(option["label"]),
-  }));
-  const incentive = entry["incentive"];
-  return {
-    key: str(entry["key"]),
-    enabled: entry["enabled"] !== false,
-    prompt: str(entry["prompt"]),
-    questionType:
-      questionTypes.find(([type]) => type === entry["questionType"])?.[0] ?? "single_choice",
-    options: optionRows.map(({ label }) => label).join(", "),
-    optionRows,
-    couponCode: isObject(incentive) ? str(incentive["couponCode"]) : "",
-  };
-}
 
 export interface OfferForm {
   readonly blockKey: string;
@@ -574,47 +460,6 @@ function ModePicker({
         </>
       )}
     </>
-  );
-}
-
-function OptionRows({
-  rows,
-  onChange,
-}: {
-  rows: readonly OptionRow[];
-  onChange: (rows: readonly OptionRow[]) => void;
-}) {
-  return (
-    <fieldset className="option-rows">
-      <legend>Options</legend>
-      <p className="muted">
-        Keys stay fixed so recorded answers keep matching. Labels can change at any time.
-      </p>
-      {rows.map((row, index) => (
-        <div className="row" key={row.key ?? `new-${index}`}>
-          <Text
-            label={`Option ${index + 1}`}
-            value={row.label}
-            onChange={(label) => onChange(rows.with(index, { ...row, label }))}
-          />
-          {row.key ? <Badge>{row.key}</Badge> : <span className="muted">New option</span>}
-          <Button
-            variant="secondary"
-            aria-label={`Remove option ${row.label || index + 1}`}
-            onClick={() => onChange(rows.toSpliced(index, 1))}
-          >
-            Remove
-          </Button>
-        </div>
-      ))}
-      <Button
-        variant="secondary"
-        disabled={rows.length >= 20}
-        onClick={() => onChange([...rows, { label: "" }])}
-      >
-        + Add option
-      </Button>
-    </fieldset>
   );
 }
 

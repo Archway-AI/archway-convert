@@ -114,6 +114,7 @@ it("counts one respondent per order, retaining full attribution per selected opt
         questionType: "multi_response",
         responses: 2,
         medianSubmitDeltaMs: 300.5,
+        currencyCode: "USD",
         options: [
           expect.objectContaining({
             key: "a",
@@ -210,10 +211,86 @@ it("does not add different currencies together or round unsafe revenue totals", 
     surveys: expect.arrayContaining([
       expect.objectContaining({
         surveyKey: "amounts",
+        currencyCode: null,
         options: ["a", "b"].map((key) =>
           expect.objectContaining({ key, count: 2, attributedRevenueCents: null }),
         ),
       }),
     ]),
   });
+});
+
+it("names a survey currency only when every response with revenue shares it", async () => {
+  const cases: [string, string | null, [string, string | null, number | null][]][] = [
+    // Mixed across options: each option keeps a total, but the survey has no single currency.
+    [
+      "across",
+      null,
+      [
+        ["a", "USD", 200],
+        ["b", "CAD", 300],
+      ],
+    ],
+    [
+      "missing",
+      null,
+      [
+        ["a", "USD", 200],
+        ["b", null, 300],
+      ],
+    ],
+    // Responses without revenue never decide the currency of the ones that have it.
+    [
+      "zeros",
+      "EUR",
+      [
+        ["a", "EUR", 200],
+        ["b", "CAD", 0],
+        ["b", null, null],
+      ],
+    ],
+    [
+      "unpaid",
+      "GBP",
+      [
+        ["a", "GBP", 0],
+        ["b", null, null],
+      ],
+    ],
+    [
+      "unpaid-mixed",
+      null,
+      [
+        ["a", "GBP", 0],
+        ["b", "USD", 0],
+      ],
+    ],
+  ];
+  await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+    for (const [key, , rows] of cases) {
+      await client.query(
+        `insert into convert.survey_questions(tenant_id,key,prompt,options_json,allow_other)
+         values ($1,$2,'Currency?','[{"key":"a","label":"A"},{"key":"b","label":"B"}]',false)`,
+        [tenantId, key],
+      );
+      for (const [i, [option, currency, cents]] of rows.entries())
+        await client.query(
+          `insert into convert.survey_responses
+             (tenant_id,survey_key,order_id,selected_option_key,currency_code,attributed_revenue_cents)
+           values ($1,$2,$3,$4,$5,$6)`,
+          [tenantId, key, String(i + 1), option, currency, cents],
+        );
+    }
+  });
+  const { surveys } = (await summary()) as {
+    surveys: {
+      surveyKey: string;
+      currencyCode: string | null;
+      options: { attributedRevenueCents: number | null }[];
+    }[];
+  };
+  const found = new Map(surveys.map((survey) => [survey.surveyKey, survey]));
+  for (const [key, currency] of cases) expect(found.get(key)?.currencyCode, key).toBe(currency);
+  expect(found.get("across")?.options.map((o) => o.attributedRevenueCents)).toEqual([200, 300]);
+  expect(found.get("missing")?.options.map((o) => o.attributedRevenueCents)).toEqual([200, null]);
 });

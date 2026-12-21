@@ -227,6 +227,7 @@ describe("conflict recovery", () => {
       status: "conflict",
       conflicts: [
         {
+          domain: "promos",
           key: "winter-bar",
           field: "messages",
           baseValue: bar["messages"],
@@ -239,7 +240,9 @@ describe("conflict recovery", () => {
       ["draft", newMessages],
       ["live", ["Agent"]],
     ] as const) {
-      const result = reconcileDraftWithBaseline(both, fresh, { "winter-bar:messages": choice });
+      const result = reconcileDraftWithBaseline(both, fresh, {
+        "promos:winter-bar:messages": choice,
+      });
       if (result.status !== "reapplicable") throw new Error("Unexpected conflict");
       expect(findPromo(applyStagedPromos(fresh.profile, result.draft), "winter-bar")).toEqual({
         ...bar,
@@ -266,7 +269,9 @@ describe("conflict recovery", () => {
       status: "conflict",
       conflicts: [{ field: "*", liveValue: null }],
     });
-    const restored = reconcileDraftWithBaseline(draft, removed, { "winter-bar:*": "draft" });
+    const restored = reconcileDraftWithBaseline(draft, removed, {
+      "promos:winter-bar:*": "draft",
+    });
     expect(restored).toMatchObject({ draft: { promos: { "winter-bar": { mode: "create" } } } });
 
     const mine = { ...overlay, key: "fresh", heading: "Mine" };
@@ -277,7 +282,7 @@ describe("conflict recovery", () => {
       status: "conflict",
       conflicts: [{ key: "fresh", liveValue: theirs, draftValue: mine }],
     });
-    expect(reconcileDraftWithBaseline(created, taken, { "fresh:*": "live" })).toMatchObject({
+    expect(reconcileDraftWithBaseline(created, taken, { "promos:fresh:*": "live" })).toMatchObject({
       draft: { promos: {} },
     });
   });
@@ -654,6 +659,8 @@ describe("promos workspace", () => {
     expect(shown("h1")).toBe("Edit promo");
     expect(button("Stage changes").disabled).toBe(true);
     await mount(page());
+    // Going back must list the draft, not open it again.
+    expect(router.push).toHaveBeenCalledOnce();
     await click("Remove draft of winter-bar-copy");
     expect(container.querySelector(".save-bar")).toBeNull();
   });

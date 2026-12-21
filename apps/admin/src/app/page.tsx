@@ -7,7 +7,7 @@ import {
   Banknote,
 } from "lucide-react";
 import { headers } from "next/headers";
-import type { ComponentProps } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { WorkspaceLink } from "./workspace";
 import { consoleOidcMode } from "../auth";
 import { parseConsoleReturnUrl } from "../chrome";
@@ -16,6 +16,8 @@ import { formatMinorUnitsMoney } from "../money";
 import { loadReport, type LiveOverviewResponse } from "../live-data";
 import { PageHeader } from "../page-header";
 import { ReportError } from "../report-error";
+import { parseWindowDays } from "../window";
+import { DateWindow } from "./date-window";
 import { sample } from "../sample";
 import { PromoteWinner } from "./promote-winner";
 import { SampleSizeCalculator } from "./sample-size-calculator";
@@ -86,12 +88,31 @@ function Interval({ low, lift, high }: { low: number; lift: number; high: number
 
 function Decision({
   decision: e,
+  windowDays,
   ...binding
-}: { decision: LiveOverviewResponse["experiments"][number] } & Pick<
+}: { decision: LiveOverviewResponse["experiments"][number]; windowDays: number } & Pick<
   ComponentProps<typeof PromoteWinner>,
   "expectedTenantId" | "expectedVersion" | "expectedDigest" | "storeLabel"
 >) {
   if (e.status === "concluded") return <div>Concluded</div>;
+  const samples = (
+    <>
+      <p>Control exposures: {count.format(e.controlExposures)}</p>
+      <p>Treatment exposures: {count.format(e.treatmentExposures)}</p>
+    </>
+  );
+  // Picking the window that happens to pass is how false winners get promoted.
+  if (windowDays !== 30)
+    return (
+      <>
+        <p className="muted">Promotion uses the 30-day decision window.</p>
+        <WorkspaceLink href="/">Switch to 30 days</WorkspaceLink>
+        <details className="guardrails">
+          <summary>View sample counts</summary>
+          {samples}
+        </details>
+      </>
+    );
   const ready = e.guardrailsPassed && !e.srmWarning;
   const pending = e.guardrailReasons.length;
   return (
@@ -110,8 +131,7 @@ function Decision({
         ) : (
           ready && <p>All guardrails passed</p>
         )}
-        <p>Control exposures: {count.format(e.controlExposures)}</p>
-        <p>Treatment exposures: {count.format(e.treatmentExposures)}</p>
+        {samples}
       </details>
       {ready && ["running", "paused"].includes(e.status) && (
         <PromoteWinner
@@ -126,11 +146,19 @@ function Decision({
   );
 }
 
-export default async function Dashboard() {
+type DashboardProps = {
+  searchParams?: Promise<{ days?: string | string[] | undefined }>;
+};
+
+// Next rejects a page whose props argument may be undefined, so "no props" is a separate overload.
+export default async function Dashboard(): Promise<ReactNode>;
+export default async function Dashboard(props: DashboardProps): Promise<ReactNode>;
+export default async function Dashboard(props?: DashboardProps) {
+  const days = parseWindowDays((await props?.searchParams)?.days);
   const requestHeaders =
     process.env.CONVERT_API_URL || consoleOidcMode() !== "off" ? await headers() : undefined;
   const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
-  const report = await loadReport("analytics/overview", authorization, requestHeaders);
+  const report = await loadReport("analytics/overview", authorization, requestHeaders, days);
   if (report.source === "error")
     return (
       <ReportError
@@ -205,13 +233,16 @@ export default async function Dashboard() {
         : null,
       MessageSquareText,
       undefined,
-      { href: "/surveys", label: "View surveys" },
+      {
+        href: live && live.days !== 30 ? `/surveys?days=${live.days}` : "/surveys",
+        label: "View surveys",
+      },
     ],
   ] as const;
   return (
     <>
       <PageHeader title="Overview" sample={!live} shopDomain={live?.shopDomain}>
-        <Badge>Last {live?.days ?? 30} days</Badge>
+        {live ? <DateWindow basePath="/" days={live.days} /> : <Badge>Last 30 days</Badge>}
       </PageHeader>
       <p className="muted">Experiment performance in {currency}</p>
       <div className="metrics">
@@ -305,13 +336,14 @@ export default async function Dashboard() {
                       {decision && hasSample && (
                         <div>{formatWinProbability(decision.bayesianWinProbability)}</div>
                       )}
-                      {decision && (
+                      {live && decision && (
                         <Decision
                           decision={decision}
-                          expectedTenantId={live?.tenantId}
-                          expectedVersion={live?.configVersion}
-                          expectedDigest={live?.configDigest}
-                          storeLabel={live?.shopDomain}
+                          windowDays={live.days}
+                          expectedTenantId={live.tenantId}
+                          expectedVersion={live.configVersion}
+                          expectedDigest={live.configDigest}
+                          storeLabel={live.shopDomain}
                         />
                       )}
                     </div>

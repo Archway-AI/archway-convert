@@ -233,3 +233,16 @@ it("offers in-place editing on every sample promo and a focused editor by URL", 
   expect(await open({ new: "1" })).toContain("New promo");
   expect(await open({ edit: ["a", "b"] })).toContain("Get the next restock announcement");
 });
+
+it("offers in-place editing on the sample survey and a focused editor by URL", async () => {
+  const index = render(await Surveys());
+  expect(index).toContain('href="/surveys?edit=discovery"');
+  expect(index).toContain('aria-label="Duplicate discovery"');
+  expect(index).toMatch(/href="\/surveys\?new=1"[^>]*>\+ New survey<\/a>/);
+
+  const open = async (searchParams: { edit?: string | string[]; new?: string }) =>
+    text(render(await Surveys({ searchParams: Promise.resolve(searchParams) })));
+  expect(await open({ edit: "discovery" })).toMatch(/Surveys.*Edit survey.*discovery/);
+  expect(await open({ new: "1" })).toContain("New survey");
+  expect(await open({ edit: ["a", "b"] })).toContain("How did you first hear about");
+});

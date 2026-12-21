@@ -1,16 +1,36 @@
 import { Badge, Card } from "@archwayai/ui/ui";
 import type { ProfileSurvey } from "@archwayai/convert-config";
+import type { ReactNode } from "react";
+import type { LiveSurveysSummaryResponse } from "../../live-data";
+import { formatMinorUnitsMoney } from "../../money";
 import { Sep } from "../../sep";
 import { formatSlot } from "../../slots";
-import type { LiveSurveysSummaryResponse } from "../../live-data";
+import { isChoice } from "../config/survey-builder";
 
-type Summary = LiveSurveysSummaryResponse["surveys"][number];
-type Preview = { survey: ProfileSurvey; counts: readonly number[] };
+export type SurveySummary = LiveSurveysSummaryResponse["surveys"][number];
 
-function previewChannels({ survey, counts }: Preview) {
+type SurveyPanelsProps = (
+  | {
+      /** The saved or drafted settings, shown in place of the copy the report carries. */
+      survey: ProfileSurvey;
+      summary?: SurveySummary | undefined;
+    }
+  | { survey?: undefined; summary: SurveySummary }
+) & {
+  /** Synthetic responses per option, then Other. Preview only. */
+  counts?: readonly number[] | undefined;
+  days?: number;
+  /** Shown in place of a breakdown when there is nothing to report. */
+  emptyNote?: string;
+  staged?: boolean;
+  actions?: ReactNode;
+};
+
+function previewChannels(survey: ProfileSurvey, counts: readonly number[]) {
+  if (!isChoice(survey.questionType ?? "single_choice")) return [];
   const channels = [
     ...survey.options.map((o) => o.label),
-    ...(survey.allowOther ? ["Other"] : []),
+    ...(survey.allowOther ? [survey.otherLabel ?? "Other"] : []),
   ].map((label, i) => ({ label, n: counts[i] ?? 0 }));
   const total = channels.reduce((sum, { n }) => sum + n, 0);
   return channels.map(({ label, n }) => ({
@@ -19,67 +39,91 @@ function previewChannels({ survey, counts }: Preview) {
     count: n,
     sharePct: total ? Math.round((n / total) * 100) : 0,
     clarificationsCount: null,
+    attributedRevenueCents: null,
   }));
 }
 
-export function SurveyPanels(props: Preview | { summary: Summary; days?: number }) {
-  const summary = "summary" in props ? props.summary : null;
-  const days = "summary" in props ? (props.days ?? 30) : 30;
-  const survey = "summary" in props ? props.summary : props.survey;
-  const channels = "summary" in props ? props.summary.options : previewChannels(props);
+function SummaryMetrics({ summary }: { summary: SurveySummary }) {
+  return (
+    <dl>
+      {[
+        ["Impressions", summary.impressions],
+        ["Responses", summary.responses],
+        [
+          "Response rate",
+          summary.impressions && summary.responseRatePct !== null
+            ? summary.responseRatePct.toFixed(1) + "%"
+            : "-",
+        ],
+        ["2-step clarifications", summary.clarificationsCount],
+      ].map(([label, value]) => (
+        <div className="between channel" key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function SurveySettings({ survey }: { survey: ProfileSurvey }) {
+  return (
+    <>
+      <p>
+        Randomize options
+        <Sep />
+        {survey.randomizeOptions ? "On" : "Off"}
+      </p>
+      <p>
+        Other option
+        <Sep />
+        {survey.allowOther ? "On" : "Off"}
+      </p>
+      <div className="entry">
+        <p>Metafield target</p>
+        <code>
+          {survey.metafieldNamespace}.{survey.metafieldKey}
+        </code>
+      </div>
+    </>
+  );
+}
+
+export function SurveyPanels({
+  survey,
+  summary,
+  counts,
+  days = 30,
+  emptyNote = "No responses yet",
+  staged = false,
+  actions,
+}: SurveyPanelsProps) {
+  const settings = survey ?? summary;
+  const channels = summary?.options ?? (counts && survey ? previewChannels(survey, counts) : []);
   const total = summary?.responses ?? channels.reduce((sum, c) => sum + c.count, 0);
+  const answeredType = (summary ?? settings).questionType;
+  const currency = summary?.currencyCode;
   return (
     <div className="columns">
       <Card className="panel">
-        <Badge tone={survey.enabled ? "ok" : "neutral"}>
-          {survey.enabled ? "Enabled" : "Disabled"}
-        </Badge>
-        <Badge>{(survey.questionType ?? "single_choice").replaceAll("_", " ")}</Badge>
-        <h2 className="prompt">{survey.prompt}</h2>
+        <div className="row">
+          <Badge tone={settings.enabled ? "ok" : "neutral"}>
+            {settings.enabled ? "Enabled" : "Disabled"}
+          </Badge>
+          <Badge>{(settings.questionType ?? "single_choice").replaceAll("_", " ")}</Badge>
+          {staged && <Badge tone="warn">Unsaved draft</Badge>}
+          {survey && <code>{survey.key}</code>}
+        </div>
+        <h2 className="prompt">{settings.prompt}</h2>
         <p>
-          {formatSlot(survey.slot)} <code className="muted">{survey.slot}</code>
+          {formatSlot(settings.slot)} <code className="muted">{settings.slot}</code>
         </p>
-        {"summary" in props ? (
-          <>
-            <dl>
-              {[
-                ["Impressions", props.summary.impressions],
-                ["Responses", props.summary.responses],
-                [
-                  "Response rate",
-                  props.summary.impressions && props.summary.responseRatePct !== null
-                    ? props.summary.responseRatePct.toFixed(1) + "%"
-                    : "-",
-                ],
-                ["2-step clarifications", props.summary.clarificationsCount],
-              ].map(([label, value]) => (
-                <div className="between channel" key={label}>
-                  <dt>{label}</dt>
-                  <dd>{value}</dd>
-                </div>
-              ))}
-            </dl>
-          </>
+        {summary ? (
+          <SummaryMetrics summary={summary} />
         ) : (
-          <>
-            <p>
-              Randomize options
-              <Sep />
-              {props.survey.randomizeOptions ? "On" : "Off"}
-            </p>
-            <p>
-              Other option
-              <Sep />
-              {props.survey.allowOther ? "On" : "Off"}
-            </p>
-            <div className="entry">
-              <p>Metafield target</p>
-              <code>
-                {props.survey.metafieldNamespace}.{props.survey.metafieldKey}
-              </code>
-            </div>
-          </>
+          survey && <SurveySettings survey={survey} />
         )}
+        {actions}
       </Card>
       <Card className="panel">
         {summary?.nps ? (
@@ -102,31 +146,56 @@ export function SurveyPanels(props: Preview | { summary: Summary; days?: number 
         ) : (
           <h2>{channels.length ? "Channel breakdown" : "Response summary"}</h2>
         )}
-        <p className="muted">
-          {total} responses
-          <Sep />
-          Last {days} days
-        </p>
-        {channels.map(({ key, label, count: n, sharePct, clarificationsCount }) => (
-          <div className="channel" key={key}>
-            <div className="between">
-              {label}
-              <span>
-                {n}
-                <Sep />
-                {Number(sharePct.toFixed(1))}%
-                {clarificationsCount !== null && clarificationsCount > 0 && (
-                  <>
-                    <Sep />
-                    {clarificationsCount}{" "}
-                    {clarificationsCount === 1 ? "clarification" : "clarifications"}
-                  </>
-                )}
-              </span>
+        {summary || counts ? (
+          <p className="muted">
+            {total} responses
+            <Sep />
+            Last {days} days
+          </p>
+        ) : (
+          <p className="muted">{emptyNote}</p>
+        )}
+        {summary && summary.responses > 0 && !currency && channels.length > 0 && (
+          <p className="muted">Attributed revenue unavailable (mixed or missing currency).</p>
+        )}
+        {answeredType === "multi_response" && (
+          <p className="muted">
+            Multiple-choice answers each receive full order subtotal attribution; totals overlap and
+            do not sum to store revenue.
+          </p>
+        )}
+        {channels.map((channel) => {
+          const { key, label, count: n, sharePct, clarificationsCount } = channel;
+          const revenue = channel.attributedRevenueCents;
+          return (
+            <div className="channel" key={key}>
+              <div className="between">
+                {label}
+                <span>
+                  {n}
+                  <Sep />
+                  {Number(sharePct.toFixed(1))}%
+                  {typeof currency === "string" && (
+                    <>
+                      <Sep />
+                      {revenue === null
+                        ? "Revenue unavailable"
+                        : formatMinorUnitsMoney(revenue, currency)}
+                    </>
+                  )}
+                  {clarificationsCount !== null && clarificationsCount > 0 && (
+                    <>
+                      <Sep />
+                      {clarificationsCount}{" "}
+                      {clarificationsCount === 1 ? "clarification" : "clarifications"}
+                    </>
+                  )}
+                </span>
+              </div>
+              <meter aria-label={label} value={sharePct} max={100} />
             </div>
-            <meter aria-label={label} value={sharePct} max={100} />
-          </div>
-        ))}
+          );
+        })}
       </Card>
     </div>
   );

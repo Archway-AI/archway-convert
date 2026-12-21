@@ -1,6 +1,8 @@
 "use client";
 
+import { Badge, Button } from "@archwayai/ui/ui";
 import type { PromoForm } from "./promo-builder";
+import type { OptionRow } from "./survey-builder";
 
 export function Text({
   label,
@@ -196,3 +198,45 @@ export const placementKinds = [
   ["promo_bar", "Promo bar"],
   ["promo_overlay", "Overlay"],
 ] as const;
+
+/** The answers of a choice survey, shared by the guided builder and the focused survey editor. */
+export function OptionRows({
+  rows,
+  onChange,
+}: {
+  rows: readonly OptionRow[];
+  onChange: (rows: readonly OptionRow[]) => void;
+}) {
+  return (
+    <fieldset className="option-rows">
+      <legend>Options</legend>
+      <p className="muted">
+        Keys stay fixed so recorded answers keep matching. Labels can change at any time.
+      </p>
+      {rows.map((row, index) => (
+        <div className="row" key={row.key ?? `new-${index}`}>
+          <Text
+            label={`Option ${index + 1}`}
+            value={row.label}
+            onChange={(label) => onChange(rows.with(index, { ...row, label }))}
+          />
+          {row.key ? <Badge>{row.key}</Badge> : <span className="muted">New option</span>}
+          <Button
+            variant="secondary"
+            aria-label={`Remove option ${row.label || index + 1}`}
+            onClick={() => onChange(rows.toSpliced(index, 1))}
+          >
+            Remove
+          </Button>
+        </div>
+      ))}
+      <Button
+        variant="secondary"
+        disabled={rows.length >= 20}
+        onClick={() => onChange([...rows, { label: "" }])}
+      >
+        + Add option
+      </Button>
+    </fieldset>
+  );
+}

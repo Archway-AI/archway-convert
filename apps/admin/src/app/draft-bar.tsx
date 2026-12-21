@@ -5,23 +5,25 @@ import { usePathname, useRouter } from "next/navigation";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { withEmbeddedQuery } from "../chrome";
 import { Sep } from "../sep";
+import { formatSlot } from "../slots";
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
 import { display, PlanChanges } from "./config/plan-changes";
-import { isObject, str, type Json } from "./config/promo-builder";
+import { isObject, objects, str, type Json } from "./config/promo-builder";
+import { questionTypes } from "./config/survey-builder";
 import {
-  applyStagedPromos,
+  allStagedEdits,
+  applyStagedDraft,
   conflictId,
   findPromo,
   reconcileDraftWithBaseline,
-  stagedEdits,
   useDraftStore,
-  WHOLE_PROMO,
+  WHOLE_ENTRY,
   withoutPublished,
   type Baseline,
   type ConflictChoice,
   type DraftWorkspace,
   type FieldConflict,
-  type PromoDraft,
+  type WorkspaceDraft,
 } from "./draft-store";
 import { EmbeddedContext } from "./workspace";
 
@@ -43,7 +45,6 @@ type Phase =
   | { readonly step: "error"; readonly message: string };
 
 const fieldLabels: Readonly<Record<string, string>> = {
-  [WHOLE_PROMO]: "Whole promo",
   enabled: "Enabled",
   messages: "Messages",
   completedMessage: "Completed message",
@@ -52,14 +53,41 @@ const fieldLabels: Readonly<Record<string, string>> = {
   heading: "Heading",
   triggers: "Triggers",
   leadCapture: "Lead capture",
+  prompt: "Prompt",
+  questionType: "Question type",
+  slot: "Placement slot",
+  options: "Options",
+  allowOther: "Other option",
+  otherLabel: "Other label",
+  randomizeOptions: "Randomize options",
+  skipReturningCustomers: "Skip returning customers",
+  maxSelections: "Max selections",
+  incentive: "Incentive",
 };
+const wholeLabels = { promos: "Whole promo", surveys: "Whole survey" } as const;
 
-function conflictValue({ field }: FieldConflict, value: unknown, currency: string) {
-  if (field !== WHOLE_PROMO) return display(field, value, currency);
-  if (!isObject(value)) return "Removed from the store";
-  const [message] = Array.isArray(value["messages"]) ? value["messages"] : [];
-  return str(value["heading"]) || str(message) || str(value["key"]);
+function conflictValue({ domain, field }: FieldConflict, value: unknown, currency: string) {
+  if (field === WHOLE_ENTRY) {
+    if (!isObject(value)) return "Removed from the store";
+    if (domain === "surveys") return str(value["prompt"]) || str(value["key"]);
+    const [message] = Array.isArray(value["messages"]) ? value["messages"] : [];
+    return str(value["heading"]) || str(message) || str(value["key"]);
+  }
+  if (domain === "surveys") {
+    if (field === "options" && Array.isArray(value) && value.length)
+      return objects(value)
+        .map((option) => str(option["label"]))
+        .join(", ");
+    if (field === "questionType" && value !== undefined)
+      return questionTypes.find(([type]) => type === value)?.[1] ?? str(value);
+    if (field === "slot" && typeof value === "string") return formatSlot(value);
+  }
+  return display(field, value, currency);
 }
+
+/** Only promos carry amounts, each in the currency of its own live entry. */
+const conflictCurrency = ({ domain, key }: FieldConflict, live: Json) =>
+  (domain === "promos" && str(findPromo(live, key)?.["currencyCode"])) || "USD";
 
 function Conflict({
   conflict,
@@ -70,7 +98,10 @@ function Conflict({
   currency: string;
   onChoose: (choice: ConflictChoice) => void;
 }) {
-  const label = fieldLabels[conflict.field] ?? conflict.field;
+  const label =
+    conflict.field === WHOLE_ENTRY
+      ? wholeLabels[conflict.domain]
+      : (fieldLabels[conflict.field] ?? conflict.field);
   return (
     <div className="entry" role="group" aria-label={`${label} of ${conflict.key}`}>
       <h3>{label}</h3>
@@ -110,7 +141,7 @@ function ReviewDialog({
   onPublished,
 }: {
   workspace: DraftWorkspace;
-  draft: PromoDraft;
+  draft: WorkspaceDraft;
   onClose: () => void;
   onDiscard: () => void;
   onPublished: (message: string) => void;
@@ -131,8 +162,8 @@ function ReviewDialog({
     if (next && !signal.aborted) setPhase(next);
   }
 
-  const plan = async (from: PromoDraft, baseline: Baseline, signal: AbortSignal) => {
-    const candidate = applyStagedPromos(baseline.profile, from);
+  const plan = async (from: WorkspaceDraft, baseline: Baseline, signal: AbortSignal) => {
+    const candidate = applyStagedDraft(baseline.profile, from);
     const result = await submitPlan(JSON.stringify(candidate), signal, tenantId);
     return result.ok
       ? ({ step: "ready", plan: result.plan, candidate } as const)
@@ -140,7 +171,7 @@ function ReviewDialog({
   };
 
   /** Loads the latest baseline, then rebases the draft or asks about it. */
-  const recover = async (from: PromoDraft, signal: AbortSignal): Promise<Phase | null> => {
+  const recover = async (from: WorkspaceDraft, signal: AbortSignal): Promise<Phase | null> => {
     const result = await fetchBaseline(signal, tenantId);
     if (signal.aborted) return null;
     if (!result.ok) return { step: "error", message: result.message };
@@ -161,7 +192,7 @@ function ReviewDialog({
     };
   };
 
-  const review = (from: PromoDraft, baseline: Baseline) =>
+  const review = (from: WorkspaceDraft, baseline: Baseline) =>
     run(async (signal) => {
       if (baseline.version !== from.baseVersion || baseline.digest !== from.baseDigest)
         return recover(from, signal);
@@ -190,7 +221,7 @@ function ReviewDialog({
       setPhase({ step: "drift", fresh, conflicts: result.conflicts, choices });
       return;
     }
-    if (!stagedEdits(result.draft).length) {
+    if (!allStagedEdits(result.draft).length) {
       advance(scope, fresh, () => null);
       onPublished(`Nothing left to publish. Version ${fresh.version} is current.`);
       return;
@@ -218,7 +249,7 @@ function ReviewDialog({
     else setPhase({ step: "error", message: outcome.message });
   }
 
-  const count = stagedEdits(draft).length;
+  const count = allStagedEdits(draft).length;
   const applying = phase.step === "applying";
   const reviewed = phase.step === "ready" || applying ? phase : null;
   const discard = (
@@ -288,7 +319,7 @@ function ReviewDialog({
           <Conflict
             key={conflictId(conflict)}
             conflict={conflict}
-            currency={str(findPromo(phase.fresh.profile, conflict.key)?.["currencyCode"]) || "USD"}
+            currency={conflictCurrency(conflict, phase.fresh.profile)}
             onChoose={(choice) =>
               reapply(phase.fresh, { ...phase.choices, [conflictId(conflict)]: choice })
             }
@@ -327,7 +358,7 @@ function SaveBar({
   onNotice,
 }: {
   workspace: DraftWorkspace;
-  draft: PromoDraft | null;
+  draft: WorkspaceDraft | null;
   notice: string | null;
   onNotice: (message: string | null) => void;
 }) {
@@ -336,12 +367,12 @@ function SaveBar({
   const router = useRouter();
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
-  const count = stagedEdits(draft).length;
+  const count = allStagedEdits(draft).length;
 
   function discard() {
     setOpen(false);
     update(workspace.scope, () => null);
-    // An open editor may be showing a promo that only existed in the draft.
+    // An open editor may be showing an entry that only existed in the draft.
     router.push(withEmbeddedQuery(pathname, queryEmbedded));
   }
 

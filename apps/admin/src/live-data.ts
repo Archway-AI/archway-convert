@@ -70,6 +70,8 @@ export interface LiveSurveysSummaryResponse extends Report {
     responses: number;
     responseRatePct: number | null;
     clarificationsCount: number;
+    /** The one currency of the attributed revenue. Null when it is mixed or missing. */
+    currencyCode?: string | null;
     options: {
       key: string;
       label: string;
@@ -173,6 +175,7 @@ const sanitizers: { [K in keyof Reports]: (raw: unknown) => Reports[K] | null } 
         responses: s.responses,
         responseRatePct: s.responseRatePct,
         clarificationsCount: s.clarificationsCount,
+        ...(s.currencyCode !== undefined ? { currencyCode: s.currencyCode } : {}),
         options: s.options.map((o) => ({
           key: o.key,
           label: o.label,
@@ -195,6 +198,7 @@ async function read<P extends keyof Reports>(
   path: P,
   authorization: string | null,
   request?: Request,
+  defaultDays = 30,
 ): Promise<{ status: number; body: unknown }> {
   const oidc = await (request
     ? authorizeAdminRequest(request)
@@ -213,7 +217,7 @@ async function read<P extends keyof Reports>(
   const query = request && new URL(request.url).searchParams;
   if (query?.has("tenantId") && query.get("tenantId")?.toLowerCase() !== tenantId)
     return failure(403, "tenant_mismatch");
-  const days = query?.get("days") ?? "30";
+  const days = query?.get("days") ?? String(defaultDays);
   if (!/^[1-9]\d{0,2}$/.test(days) || Number(days) > 365) return failure(400, "invalid_days");
   const url = new URL(base.replace(/\/$/, "") + "/v1/" + path);
   url.search = new URLSearchParams({ tenantId, days }).toString();
@@ -335,6 +339,9 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
         typeof s.enabled === "boolean" &&
         numeric(s.impressions, s.responses, s.clarificationsCount) &&
         nullable(s.responseRatePct) &&
+        (s.currencyCode === undefined ||
+          s.currencyCode === null ||
+          (typeof s.currencyCode === "string" && /^[A-Z]{3}$/.test(s.currencyCode))) &&
         Array.isArray(s.options) &&
         s.options.every(
           (o) =>
@@ -349,6 +356,7 @@ export async function loadReport<P extends keyof Reports>(
   path: P,
   authorization: string | null,
   requestHeaders?: Headers,
+  days = 30,
 ): Promise<ReadResult<Reports[P]>> {
   const mode = consoleOidcMode();
   if (mode !== "invalid") {
@@ -361,7 +369,7 @@ export async function loadReport<P extends keyof Reports>(
     }
   }
   if (mode === "off" && !process.env.CONVERT_API_URL) return { source: "preview" };
-  const { status, body } = await read(path, authorization);
+  const { status, body } = await read(path, authorization, undefined, days);
   if (status === 200) {
     return { source: "live", data: body as Reports[P] };
   }
