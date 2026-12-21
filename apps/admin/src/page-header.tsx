@@ -1,8 +1,12 @@
 import type { ReactNode } from "react";
 import { Badge } from "@archwayai/ui/ui";
 import { Store } from "lucide-react";
+import { WorkspaceStateSync } from "./app/workspace";
 
-/** The page title bar: the verified store on live pages, "Sample data" on preview ones. */
+/**
+ * The page title bar: the verified store on live pages, "Sample data" on preview ones. Pages render
+ * it only once their data has loaded, so it also reports that state to the shell's header.
+ */
 export function PageHeader({
   title,
   sample,
@@ -16,6 +20,7 @@ export function PageHeader({
 }) {
   return (
     <div className="between">
+      <WorkspaceStateSync state={sample ? "sample" : "live"} />
       <h1>{title}</h1>
       <div className="row">
         {sample && <Badge>Sample data</Badge>}

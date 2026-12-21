@@ -1,5 +1,6 @@
 import type { ConvertProfile } from "@archwayai/convert-config";
 
+type LandingPage = ConvertProfile["landingPages"][number];
 type Block = ConvertProfile["blocks"][number];
 
 /** The name a merchant would recognize: shopper-facing copy first, then the kind of block. */
@@ -30,13 +31,27 @@ export function blockRulesetKeys(block: Block): string[] {
 export interface Placement {
   readonly key: string;
   readonly label: string;
+  /** The page that lists it. */
+  readonly href: "/blocks" | "/landing-pages";
 }
 
-/** Ruleset id -> the blocks that use it. */
-export function placementsByRuleset(blocks: readonly Block[]): Record<string, Placement[]> {
+/** Ruleset id -> the blocks, then the landing pages, that use it. */
+export function placementsByRuleset(
+  blocks: readonly Block[],
+  landingPages: readonly LandingPage[],
+): Record<string, Placement[]> {
   const usage = new Map<string, Placement[]>();
+  const add = (id: string, placement: Placement) =>
+    usage.set(id, [...(usage.get(id) ?? []), placement]);
   for (const block of blocks)
     for (const id of blockRulesetKeys(block))
-      usage.set(id, [...(usage.get(id) ?? []), { key: block.key, label: blockTitle(block) }]);
+      add(id, { key: block.key, label: blockTitle(block), href: "/blocks" });
+  for (const page of landingPages)
+    if (page.rulesetKey !== undefined)
+      add(page.rulesetKey, {
+        key: page.key,
+        label: page.title || page.slug,
+        href: "/landing-pages",
+      });
   return Object.fromEntries(usage);
 }

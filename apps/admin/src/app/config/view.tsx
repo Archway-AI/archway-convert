@@ -24,8 +24,6 @@ export function ConfigView({
   }
   return (
     <>
-      {/* A configured workspace can still fall back to the sample profile. */}
-      {baseline.source === "sample" && <WorkspaceStateSync state="sample" />}
       <PageHeader
         title="Configuration"
         sample={baseline.source === "sample"}

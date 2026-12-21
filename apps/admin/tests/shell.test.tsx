@@ -18,6 +18,7 @@ import {
 } from "../src/app/workspace";
 import RouteError from "../src/app/error";
 import Loading from "../src/app/loading";
+import { PageHeader } from "../src/page-header";
 import { ReportError } from "../src/report-error";
 
 const routeCount = (html: string) =>
@@ -82,7 +83,7 @@ it("omits the console link unless a validated URL is provided", () => {
     </ConvertShell>,
   );
   expect(html).not.toContain("Archway Console");
-  expect(html).toContain("Live workspace");
+  expect(html).toContain("Store workspace");
 });
 
 it("renders the env-embedded workspace without a sidebar and with clean links", () => {
@@ -177,19 +178,21 @@ describe("standalone <-> embedded toggles", () => {
   });
 });
 
-describe("store selection hydration", () => {
-  it.each([
-    ["/", "Overview"],
-    ["/surveys", "Surveys"],
-  ])("hydrates %s without mismatches", async (path, title) => {
+describe("workspace status hydration", () => {
+  /** Server-renders a configured page, hydrates it, and fails on any hydration warning. */
+  async function hydrate(
+    path: string,
+    children: ReactNode,
+    check: (container: HTMLElement, serverHtml: string, serverMain: Element) => void,
+  ) {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     pathnameMock.mockReturnValue(path);
     window.history.replaceState({}, "", path);
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const onRecoverableError = vi.fn();
     const page = (
-      <ConvertShell reportingConfigured={true} workspaceConfigured={true}>
-        <ReportError title={title} error="store_selection_required" />
+      <ConvertShell reportingConfigured workspaceConfigured>
+        {children}
       </ConvertShell>
     );
     const container = document.createElement("div");
@@ -201,34 +204,63 @@ describe("store selection hydration", () => {
       const html = renderToString(page);
       vi.stubGlobal("window", browserWindow);
       container.innerHTML = html;
-      // The server cannot know the page failed yet, so the first paint must match it exactly.
-      expect(container.querySelector("header")!.textContent).toContain("Live workspace");
-      const serverAlert = container.querySelector('[role="alert"]');
-      expect(serverAlert).not.toBeNull();
+      const serverMain = container.querySelector("main")!.firstElementChild!;
       await act(async () => {
         root = hydrateRoot(container, page, { onRecoverableError });
       });
       expect(onRecoverableError).not.toHaveBeenCalled();
       expect(consoleError).not.toHaveBeenCalled();
-      const header = container.querySelector("header")!.textContent;
-      expect(header).toContain("Workspace unavailable");
-      expect(header).not.toContain("Live workspace");
-      expect(header).toContain("Convert / " + title);
-      expect(container.querySelector("h1")!.textContent).toBe(title);
-      const alert = container.querySelector('[role="alert"]');
-      expect(alert).toBe(serverAlert); // hydrated in place, not re-rendered on the client
-      expect(alert!.textContent).toBe("Select a store in Archway Console to load this workspace.");
+      check(container, html, serverMain);
     } finally {
       await act(async () => root?.unmount());
       container.remove();
       consoleError.mockRestore();
       window.history.replaceState({}, "", "/");
     }
+  }
+
+  it.each([
+    ["/", "Overview"],
+    ["/surveys", "Surveys"],
+    ["/promos", "Promos"],
+  ])("never calls a failed %s live, before or after hydration", async (path, title) => {
+    await hydrate(
+      path,
+      <ReportError title={title} error="store_selection_required" />,
+      (container, serverHtml, serverMain) => {
+        expect(serverHtml).toContain("Store workspace");
+        expect(serverHtml).not.toContain("Live workspace");
+        const header = container.querySelector("header")!.textContent;
+        expect(header).toContain("Workspace unavailable");
+        expect(container.textContent).not.toContain("Live workspace");
+        expect(header).toContain("Convert / " + title);
+        // Hydrated in place, not re-rendered on the client.
+        expect(container.querySelector("main")!.firstElementChild).toBe(serverMain);
+        expect(container.querySelector("h1")!.textContent).toBe(title);
+        expect(container.querySelector('[role="alert"]')!.textContent).toBe(
+          "Select a store in Archway Console to load this workspace.",
+        );
+      },
+    );
+  });
+
+  it("calls a healthy page live once it has loaded", async () => {
+    await hydrate(
+      "/promos",
+      <PageHeader title="Promos" sample={false} shopDomain="studio.example.com" />,
+      (container, serverHtml) => {
+        expect(serverHtml).toContain("Store workspace");
+        expect(serverHtml).not.toContain("Live workspace");
+        const header = container.querySelector("header")!.textContent;
+        expect(header).toContain("Live workspace");
+        expect(header).not.toContain("Store workspace");
+      },
+    );
   });
 });
 
 describe("mobile menu", () => {
-  it("toggles, and closes on Escape, link clicks and navigation", () => {
+  it("toggles, and closes on Escape, link clicks and navigation, there and back", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const container = document.createElement("div");
     document.body.append(container);
@@ -276,6 +308,9 @@ describe("mobile menu", () => {
       pathnameMock.mockReturnValue("/blocks");
       draw();
       expect(state()).toEqual(["false", false]);
+      pathnameMock.mockReturnValue("/promos");
+      draw();
+      expect(state()).toEqual(["false", false]); // returning to the route it was opened on
       expect(container.querySelector("main button")).toBeNull();
     } finally {
       act(() => root.unmount());
@@ -299,10 +334,13 @@ describe("workspace status", () => {
       );
       return container.querySelector(".workspace-status")!.textContent;
     };
-    expect(status(<p>page</p>)).toBe("Live workspace");
+    expect(status(<p>page</p>)).toBe("Store workspace");
+    expect(status(<WorkspaceStateSync state="live" />)).toBe("Live workspace");
     expect(status(<ReportError title="Promos" status={502} />)).toBe("Workspace unavailable");
     expect(status(<WorkspaceStateSync state="sample" />)).toBe("Sample workspace");
-    expect(status(<p>page</p>)).toBe("Live workspace");
+    expect(status(<PageHeader title="Promos" sample />)).toBe("Sample workspace");
+    expect(status(<PageHeader title="Promos" sample={false} />)).toBe("Live workspace");
+    expect(status(<p>page</p>)).toBe("Store workspace");
     act(() => root.unmount());
   });
 });
@@ -323,6 +361,16 @@ describe("recovery states", () => {
     ["forbidden", 403, "Your account does not have permission to view this store."],
     ["api_unconfigured", 503, "This workspace is not connected to a live configuration API yet."],
     [
+      "console_oidc_unavailable",
+      503,
+      "Archway Console sign-in is temporarily unavailable. Wait a moment and refresh this page.",
+    ],
+    [
+      "auth_unavailable",
+      503,
+      "Archway Console sign-in is temporarily unavailable. Wait a moment and refresh this page.",
+    ],
+    [
       "api_unavailable",
       502,
       "Couldn&#x27;t reach the Convert API right now. Check the connection and refresh this page.",
@@ -339,7 +387,9 @@ describe("recovery states", () => {
   it("maps a bare status, omits empty details and links to the Console only for store selection", () => {
     expect(render(<ReportError title="x" status={401} />)).toContain("Your session expired");
     expect(render(<ReportError title="x" status={403} />)).toContain("does not have permission");
-    expect(render(<ReportError title="x" status={503} />)).toContain("not connected");
+    expect(render(<ReportError title="x" status={503} />)).toContain(
+      "The Convert service is temporarily unavailable. Wait a moment and refresh this page.",
+    );
     expect(render(<ReportError title="x" />)).not.toContain("<details");
     const consoleUrl = "https://console.example.org";
     const link = `href="${consoleUrl}"`;
@@ -371,6 +421,21 @@ describe("recovery states", () => {
     expect(reset).toHaveBeenCalledOnce();
     act(() => root.unmount());
   });
+});
+
+it.each([
+  ["a digest", "2847193", 1],
+  ["an empty digest", "", 0],
+  ["no digest", undefined, 0],
+])("never renders the raw route error message with %s", (_name, digest, details) => {
+  const error = Object.assign(
+    new Error("token=secret-value"),
+    digest === undefined ? {} : { digest },
+  );
+  const html = render(<RouteError error={error} reset={() => {}} />);
+  expect(html).not.toContain("secret-value");
+  expect(html.match(/<details/g) ?? []).toHaveLength(details);
+  if (digest) expect(html).toContain(`<code>${digest}</code>`);
 });
 
 describe("WorkspaceLink", () => {

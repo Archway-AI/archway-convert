@@ -87,14 +87,33 @@ it("counts rulesets used by post-purchase steps and survives odd ruleset ids", (
     heading: "Step " + i,
     rulesetKey,
   }));
-  const usage = placementsByRuleset([{ ...funnel, steps }]);
-  const placement = [{ key: "final-offer", label: "Step 0" }];
+  const usage = placementsByRuleset([{ ...funnel, steps }], []);
+  const placement = [{ key: "final-offer", label: "Step 0", href: "/blocks" }];
   expect(Object.entries(usage)).toEqual([
     ["constructor", placement],
     ["tea", placement],
   ]);
   const ruleset = { ...sample.rulesets[0]!, id: "constructor" };
   expect(render(<Sandbox rulesets={[ruleset]} />)).toContain("Not used in any placement");
+});
+
+it("falls back to the slug for an untitled landing page and links each kind of usage", () => {
+  const [page] = sample.landingPages;
+  const [block] = sample.blocks.filter((b) => b.rulesetKey === "pairings");
+  const usedBy = placementsByRuleset(
+    [block!],
+    [
+      { ...page!, rulesetKey: "pairings" },
+      { ...page!, key: "untitled", title: "", slug: "winter-edit", rulesetKey: "pairings" },
+      { ...page!, key: "unrelated", title: "Unrelated page" },
+    ],
+  );
+  const html = render(<Sandbox rulesets={[sample.rulesets[0]!]} usedBy={usedBy} />);
+  expect(html).toContain('<a href="/blocks">Used in 1 placement</a>: ');
+  expect(html).toContain(
+    '<a href="/landing-pages">Used in 2 landing pages</a>: The studio collection, winter-edit',
+  );
+  expect(html).not.toMatch(/Unrelated page|Not used in any placement/);
 });
 
 it("formats slots for merchants", () => {

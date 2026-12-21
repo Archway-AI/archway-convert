@@ -55,16 +55,25 @@ function offerMessage(
   );
 }
 
+const usageKinds = [
+  ["/blocks", "placement", "placements"],
+  ["/landing-pages", "landing page", "landing pages"],
+] as const;
+
 function Usage({ placements }: { placements: readonly Placement[] }) {
   if (!placements.length) return <p className="muted">Not used in any placement</p>;
-  return (
-    <p className="muted">
-      <WorkspaceLink href="/blocks">
-        Used in {placements.length} {placements.length === 1 ? "placement" : "placements"}
-      </WorkspaceLink>
-      : {placements.map(({ label }) => label).join(", ")}
-    </p>
-  );
+  return usageKinds.map(([href, one, many]) => {
+    const used = placements.filter((placement) => placement.href === href);
+    if (!used.length) return null;
+    return (
+      <p key={href} className="muted">
+        <WorkspaceLink href={href}>
+          Used in {used.length} {used.length === 1 ? one : many}
+        </WorkspaceLink>
+        : {used.map(({ label }) => label).join(", ")}
+      </p>
+    );
+  });
 }
 
 export default function Sandbox({
@@ -75,7 +84,7 @@ export default function Sandbox({
 }: {
   rulesets: readonly Ruleset[];
   catalogItems?: readonly CatalogPreviewItem[];
-  /** Ruleset id -> the blocks that use it. */
+  /** Ruleset id -> the blocks and landing pages that use it. */
   usedBy?: Readonly<Record<string, readonly Placement[]>>;
   isPreview?: boolean;
 }) {

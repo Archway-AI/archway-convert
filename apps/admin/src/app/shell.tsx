@@ -14,27 +14,29 @@ import {
   routes,
   useQueryEmbedded,
   useSidebarCollapsed,
-  type WorkspaceState,
+  useWorkspaceState,
 } from "./workspace";
 
 export { AppWorkspace };
 
 function Rail({ pathname }: { pathname: string }) {
-  // The menu belongs to the page it was opened on, so any navigation closes it.
-  const [openOn, setOpenOn] = useState<string | null>(null);
-  const open = openOn === pathname;
+  const [menuOpen, setMenuOpen] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
+  // Back/forward and in-page links change the route without a click in this menu.
   useEffect(() => {
-    if (!open) return;
+    setMenuOpen(false);
+  }, [pathname]);
+  useEffect(() => {
+    if (!menuOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      setOpenOn(null);
+      setMenuOpen(false);
       toggle.current?.focus();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open]);
-  const Icon = open ? X : Menu;
+  }, [menuOpen]);
+  const Icon = menuOpen ? X : Menu;
   return (
     <aside className="aui-shell__rail" aria-label="Workspace navigation">
       <div>
@@ -45,14 +47,14 @@ function Rail({ pathname }: { pathname: string }) {
         ref={toggle}
         type="button"
         className="btn-secondary mobile-nav-toggle"
-        aria-expanded={open}
+        aria-expanded={menuOpen}
         aria-controls="primary-nav"
-        onClick={() => setOpenOn(open ? null : pathname)}
+        onClick={() => setMenuOpen(!menuOpen)}
       >
         <Icon size={17} aria-hidden="true" />
         Menu
       </button>
-      <nav aria-label="Primary" id="primary-nav" data-open={open ? "true" : undefined}>
+      <nav aria-label="Primary" id="primary-nav" data-open={menuOpen ? "true" : undefined}>
         {routes.map(([href, label, Icon]) => {
           const active = pathname === href;
           return (
@@ -62,7 +64,7 @@ function Rail({ pathname }: { pathname: string }) {
               className="aui-shell__nav-item"
               data-active={active ? "true" : undefined}
               aria-current={active ? "page" : undefined}
-              onClick={() => setOpenOn(null)}
+              onClick={() => setMenuOpen(false)}
             >
               <Icon size={18} aria-hidden="true" />
               <span>{label}</span>
@@ -129,8 +131,7 @@ export function ConvertShell({
   const queryEmbedded = useQueryEmbedded(initialQueryEmbedded);
   const isReportingRoute = pathname === "/" || pathname === "/surveys";
   const configured = isReportingRoute ? reportingConfigured : workspaceConfigured;
-  const [reported, setReported] = useState<WorkspaceState | null>(null);
-  const state = reported ?? (configured ? "live" : "sample");
+  const [state, reportState] = useWorkspaceState(configured);
   const embedded = envEmbedded || queryEmbedded;
   const context = useMemo(
     () => ({ embedded, queryEmbedded: embedded && !envEmbedded }),
@@ -139,7 +140,7 @@ export function ConvertShell({
 
   return (
     <EmbeddedContext.Provider value={context}>
-      <WorkspaceStateContext.Provider value={setReported}>
+      <WorkspaceStateContext.Provider value={reportState}>
         <WorkspaceLayout
           embedded={embedded}
           rail={<Rail pathname={pathname} />}

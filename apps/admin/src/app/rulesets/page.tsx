@@ -37,7 +37,7 @@ export default async function Rulesets() {
       <p className="muted">Rules run in priority order. The first eligible offer wins.</p>
       <Sandbox
         rulesets={workspace.profile.rulesets}
-        usedBy={placementsByRuleset(workspace.profile.blocks)}
+        usedBy={placementsByRuleset(workspace.profile.blocks, workspace.profile.landingPages)}
         isPreview={workspace.source === "preview"}
         catalogItems={collectCatalogItems([
           workspace.profile.rulesets,

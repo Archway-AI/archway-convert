@@ -491,6 +491,28 @@ it("explains empty block surfaces and landing pages without a fake creator", asy
   expect(render(await Rulesets())).toContain("Not used in any placement");
 });
 
+it("counts a ruleset used only by a landing page as used", async () => {
+  const profile = {
+    ...sample,
+    rulesets: [sample.rulesets[0]!],
+    blocks: [],
+    experiments: [],
+    promoPlacements: [],
+    landingPages: [
+      { ...sample.landingPages[0]!, experimentKey: undefined, rulesetKey: "pairings" },
+    ],
+  };
+  fetchMock.mockImplementation(async () =>
+    Response.json({ tenantId, version: 3, digest: computeProfileDigest(profile), profile }),
+  );
+  const html = render(await Rulesets());
+  expect(html).toContain(
+    '<a href="/landing-pages">Used in 1 landing page</a>: The studio collection',
+  );
+  expect(html).not.toContain("Not used in any placement");
+  expect(html).not.toContain('href="/blocks"');
+});
+
 it("binds a promotion to the reviewed tenant and config version", async () => {
   const { POST } = await import("../src/app/api/experiments/promote-winner/route");
   const draft = { experimentKey: "pair", winnerVariantKey: "variant" };
@@ -670,7 +692,7 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
   expect(render(await Landing())).toContain('role="alert"');
 });
 
-it("shows Live workspace in the top bar across configured routes and keeps variant keys single-line on desktop", async () => {
+it("claims nothing in the top bar before a configured page loads and keeps variant keys single-line on desktop", async () => {
   for (const route of [
     "/",
     "/rulesets",
@@ -686,7 +708,8 @@ it("shows Live workspace in the top bar across configured routes and keeps varia
         <div />
       </Shell>,
     );
-    expect(liveHtml, route).toContain("Live workspace");
+    expect(liveHtml, route).toContain("Store workspace");
+    expect(liveHtml, route).not.toContain("Live workspace");
     if (route === "/promos") expect(liveHtml).toContain('href="/promos"');
     expect(liveHtml, route).not.toContain("Sample workspace");
 
@@ -882,6 +905,18 @@ describe("multi-store Console OIDC", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
+  it("reports a Console sign-in outage on all six pages when the keys cannot be fetched", async () => {
+    await signIn({ store_id: STORE_A, store_role: "owner" });
+    fetchMock.mockImplementation(async () => new Response(null, { status: 503 }));
+    for (const [name, Page] of Object.entries(pages)) {
+      resetConsoleOidcKeyCache();
+      const html = render(await Page());
+      expect(html, name).toContain("Archway Console sign-in is temporarily unavailable.");
+      expect(html, name).toContain("<code>console_oidc_unavailable</code>");
+      expect(html, name).not.toContain("not connected to a live configuration API");
+    }
+  });
+
   it("links all six pages back to the validated Console URL", async () => {
     await signIn();
     vi.stubEnv("CONVERT_CONSOLE_URL", "https://console.example.org/");
@@ -920,11 +955,13 @@ describe("multi-store Console OIDC", () => {
   );
 
   it.each(["/", "/surveys"])(
-    "marks %s live in the layout without CONVERT_API_URL",
+    "marks %s configured in the layout without CONVERT_API_URL",
     async (path) => {
       pathnameMock.mockReturnValue(path);
       vi.stubEnv("CONVERT_API_URL", undefined);
-      expect(render(await Layout({ children: null }))).toContain("Live workspace");
+      const html = render(await Layout({ children: null }));
+      expect(html).toContain("Store workspace");
+      expect(html).not.toContain("Live workspace");
       vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
       expect(render(await Layout({ children: null }))).toContain("Sample workspace");
     },
