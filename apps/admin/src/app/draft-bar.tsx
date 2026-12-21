@@ -1,5 +1,7 @@
 "use client";
 import type { ProfileDiffPlan } from "@archwayai/convert-config";
+import { RuleActionSchema, RuleSchema } from "@archwayai/convert-config/schema";
+import type { Rule, RuleAction } from "@archwayai/convert-rules-engine/types";
 import { Button } from "@archwayai/ui/ui";
 import { usePathname, useRouter } from "next/navigation";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
@@ -32,6 +34,7 @@ import {
   type WorkspaceDraft,
 } from "./draft-store";
 import { landingPageEditHref } from "./landing-pages/describe";
+import { describeAction, describeRule } from "./rulesets/describe";
 import { EmbeddedContext, WorkspaceLink } from "./workspace";
 
 export const countChanges = (count: number) => `${count} ${count === 1 ? "change" : "changes"}`;
@@ -118,6 +121,11 @@ const fieldLabels: Readonly<Record<string, string>> = {
   sellingPlanId: "Selling plan",
   attributeBinding: "Line attribute rules",
   flowBindings: "Configurator links",
+  name: "Name",
+  maxResults: "Maximum recommendations",
+  rules: "Rules",
+  fallbackAction: "Fallback offer",
+  version: "Ruleset version",
 };
 /** Settings that only appear inside a tier, step, offer slot or targeting rule. */
 const partLabels: Readonly<Record<string, string>> = {
@@ -139,6 +147,7 @@ const wholeLabels = {
   surveys: "Whole survey",
   blocks: "Whole block",
   landingPages: "Whole landing page",
+  rulesets: "Whole ruleset",
 } as const satisfies Record<DraftDomain, string>;
 
 /** Each option with its key, which stays the same when the label changes. */
@@ -214,6 +223,23 @@ const slotList = (value: unknown) =>
     )
     .join("; ");
 
+/** Each rule in the order it runs. One that cannot be read is named rather than left out. */
+const ruleList = (value: unknown) =>
+  objects(value)
+    .toSorted((a, b) => Number(a["priority"] ?? 0) - Number(b["priority"] ?? 0))
+    .map((entry, index) => {
+      const rule = RuleSchema.safeParse(entry);
+      return `Rule ${index + 1}, ${rule.success ? describeRule(rule.data as Rule) : `${str(entry["id"])}: not valid`}`;
+    })
+    .join("; ");
+
+function fallbackOffer(value: unknown) {
+  const action = RuleActionSchema.safeParse(value);
+  if (!action.success) return "not valid";
+  const text = describeAction(action.data as RuleAction);
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 function fieldValue(domain: DraftDomain, field: string, value: unknown, currency?: string) {
   if (domain === "blocks") {
     if (typeof value === "string") {
@@ -231,6 +257,10 @@ function fieldValue(domain: DraftDomain, field: string, value: unknown, currency
     if (field === "offerBindings" && Array.isArray(value) && value.length) return slotList(value);
     if (field === "targeting" && isObject(value)) return parts(value).join("; ") || "none";
   }
+  if (domain === "rulesets") {
+    if (field === "rules" && Array.isArray(value) && value.length) return ruleList(value);
+    if (field === "fallbackAction" && isObject(value)) return fallbackOffer(value);
+  }
   if (domain === "surveys") {
     if (Array.isArray(value) && value.length) {
       if (field === "options") return optionList(value);
@@ -246,6 +276,7 @@ function fieldValue(domain: DraftDomain, field: string, value: unknown, currency
 function entrySummary(domain: DraftDomain, value: unknown) {
   if (!isObject(value)) return "Removed from the store";
   if (domain === "surveys") return str(value["prompt"]) || str(value["key"]);
+  if (domain === "rulesets") return str(value["name"]) || str(value["id"]);
   if (domain === "landingPages")
     return str(value["title"]) || str(value["slug"]) || str(value["key"]);
   if (domain === "blocks") {
@@ -298,6 +329,18 @@ function ConflictValues({ live, draft }: { live: string; draft: string }) {
   );
 }
 
+function FullValues({ live, draft }: { live: string; draft: string }) {
+  return (
+    <details className="technical">
+      <summary>View full live and draft values</summary>
+      <h4>Live store value</h4>
+      <pre>{live}</pre>
+      <h4>Your draft value</h4>
+      <pre>{draft}</pre>
+    </details>
+  );
+}
+
 /** Every setting that differs between two versions of an entry, then both versions in full. */
 function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
   const both = isObject(liveValue) && isObject(draftValue);
@@ -324,13 +367,10 @@ function EntryDifferences({ domain, liveValue, draftValue }: FieldConflict) {
           draft={entrySummary(domain, draftValue)}
         />
       )}
-      <details className="technical">
-        <summary>View full live and draft values</summary>
-        <h4>Live store value</h4>
-        <pre>{liveValue ? JSON.stringify(liveValue, null, 2) : "Removed from the store"}</pre>
-        <h4>Your draft value</h4>
-        <pre>{JSON.stringify(draftValue, null, 2)}</pre>
-      </details>
+      <FullValues
+        live={liveValue ? JSON.stringify(liveValue, null, 2) : "Removed from the store"}
+        draft={JSON.stringify(draftValue, null, 2)}
+      />
     </>
   );
 }
@@ -368,6 +408,12 @@ function Conflict({
               : `Used by landing page ${collidingKey} (${str(draftValue)})`
           }
           draft={fieldValue(domain, field, draftValue, mineCurrency)}
+        />
+      )}
+      {domain === "rulesets" && (field === "rules" || field === "fallbackAction") && (
+        <FullValues
+          live={JSON.stringify(liveValue, null, 2) ?? "not set"}
+          draft={JSON.stringify(draftValue, null, 2) ?? "not set"}
         />
       )}
       {collidingKey === undefined ? (

@@ -33,6 +33,7 @@ import {
   findBlock,
   findLandingPage,
   findPromo,
+  findRuleset,
   findSurvey,
   readStoredDraft,
   reconcileDraftWithBaseline,
@@ -248,11 +249,13 @@ const edits: Readonly<Record<DraftDomain, readonly [Json, Json]>> = (() => {
   const promo = findPromo(base.profile, "tableware-restock")!;
   const survey = findSurvey(base.profile, "discovery")!;
   const block = findBlock(base.profile, "care")!;
+  const ruleset = findRuleset(base.profile, "pairings")!;
   return {
     promos: [{ ...promo, heading: "Edited promo" }, promo],
     surveys: [{ ...survey, prompt: "Edited survey?" }, survey],
     blocks: [{ ...block, title: "Edited block" }, block],
     landingPages: [{ ...saved, title: "Edited page" }, saved],
+    rulesets: [{ ...ruleset, name: "Edited ruleset" }, ruleset],
   };
 })();
 const draftOf = (...domains: DraftDomain[]) =>

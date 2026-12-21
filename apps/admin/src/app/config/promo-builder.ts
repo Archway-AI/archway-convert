@@ -44,10 +44,11 @@ export const findEntry = (
   profile: Json | null,
   collection: string,
   key: string,
+  field = "key",
 ): Json | undefined =>
   profile
     ? entries(profile, collection).find(
-        (item): item is Json => isObject(item) && item["key"] === key,
+        (item): item is Json => isObject(item) && item[field] === key,
       )
     : undefined;
 
@@ -141,11 +142,12 @@ export const promoDefaults: PromoForm = {
   slotRef: "",
 };
 
+const pad = (value: number, width = 2) => String(value).padStart(width, "0");
+
 /** `datetime-local` value for an ISO instant, in the browser's time zone. */
 function localDateTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
-  const pad = (value: number, width = 2) => String(value).padStart(width, "0");
   return (
     [pad(date.getFullYear(), 4), pad(date.getMonth() + 1), pad(date.getDate())].join("-") +
     `T${pad(date.getHours())}:${pad(date.getMinutes())}`
@@ -375,10 +377,11 @@ export function duplicatePromo(entry: Json, taken: readonly string[]): Json {
   };
 }
 
+const extra = (count: number, noun: string) =>
+  count > 0 ? [`${count} extra ${noun}${count === 1 ? "" : "s"}`] : [];
+
 /** Settings of a saved placement that the promo form keeps but does not show. */
 export function advancedSettings(entry: Json): readonly string[] {
-  const extra = (count: number, noun: string) =>
-    count > 0 ? [`${count} extra ${noun}${count === 1 ? "" : "s"}`] : [];
   const capture = entry["leadCapture"];
   return [
     ...(

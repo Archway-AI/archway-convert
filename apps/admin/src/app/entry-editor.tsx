@@ -4,10 +4,12 @@ import { ArrowLeft } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { PageHeader } from "../page-header";
 import type { SetField } from "./config/form-fields";
-import { findEntry, objects, str, type BuiltEntry, type Json } from "./config/promo-builder";
+import { objects, str, type BuiltEntry, type Json } from "./config/promo-builder";
 import {
   applyStagedDraft,
-  createEdit,
+  createDomainEdit,
+  entryIdOf,
+  findDomainEntry,
   sameJson,
   stagedDomainEdit,
   stagedDomainEdits,
@@ -19,11 +21,15 @@ import { FocusModeSync, WorkspaceLink } from "./workspace";
 
 export type Workspace = ReturnType<typeof useWorkspaceDraft>;
 
+const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
 /** What sets one kind of entry apart. Everything else about focused editing is the same. */
 export interface EntryKind<F extends { readonly key: string }> {
-  readonly domain: "blocks" | "landingPages";
+  readonly domain: "blocks" | "landingPages" | "rulesets";
   /** Lowercase, such as "landing page". */
   readonly noun: string;
+  /** What names an entry, such as "ID". Defaults to "key". */
+  readonly idLabel?: string;
   readonly listLabel: string;
   readonly listHref: string;
   readonly editHref: (key: string) => string;
@@ -88,7 +94,7 @@ function sourceFor(
   if (key === undefined) return { current: undefined, base: null, version, digest };
   const staged = stagedDomainEdit(draft, domain, key);
   if (staged) return { current: staged.entry, base: staged.baseEntry, version, digest };
-  const live = findEntry(profile, domain, key);
+  const live = findDomainEntry(profile, domain, key);
   return live ? { current: live, base: live, version, digest } : null;
 }
 
@@ -100,11 +106,11 @@ function EditorForm<F extends { readonly key: string }>({
   renderFields,
   renderPreview,
 }: Omit<EntryEditorProps<F>, "sample" | "shopDomain"> & { source: Source }) {
-  const { domain, noun, build, buildPreview = build } = kind;
+  const { domain, noun, idLabel = "key", build, buildPreview = build } = kind;
   const { baseline, draft, update } = workspace;
   const profile = applyStagedDraft(baseline.profile, draft);
   const takenKeys = [
-    ...kind.entriesOf(baseline.profile).map((entry) => str(entry["key"])),
+    ...kind.entriesOf(baseline.profile).map((entry) => entryIdOf(domain, entry)),
     ...stagedDomainEdits(draft, domain).map(({ key }) => key),
   ];
 
@@ -137,10 +143,10 @@ function EditorForm<F extends { readonly key: string }>({
     setSession(start(source));
 
   const built = build(session.source.current, form, session.source.base);
-  const others = kind.entriesOf(profile).filter((entry) => entry["key"] !== form.key);
+  const others = kind.entriesOf(profile).filter((entry) => entryIdOf(domain, entry) !== form.key);
   const problem =
     creating && !target && takenKeys.includes(form.key)
-      ? `Key ${form.key} already exists. Choose another key.`
+      ? `${capitalize(idLabel)} ${form.key} already exists. Choose another ${idLabel}.`
       : built.ok
         ? (kind.clash?.(form, others) ?? null)
         : built.message;
@@ -159,21 +165,19 @@ function EditorForm<F extends { readonly key: string }>({
     const { base } = session.source;
     // An edit started on an older copy of this entry keeps that version, so publishing rechecks it.
     const { version, digest } = sameJson(base, source.base) ? source : session.source;
-    const edit = createEdit(built.entry, base);
+    const edit = createDomainEdit(domain, built.entry, base);
     update((current) => stageDomainEdit(current, domain, { version, digest }, edit));
     if (creating) setTarget(kind.editHref(form.key));
     else setSession(start({ ...session.source, current: built.entry }));
   }
 
   const { current } = session.source;
-  const advanced = current ? kind.advanced(current) : [];
+  // A setting that this edit removes is not unchanged.
+  const advanced = current ? kind.advanced(built.ok ? built.entry : current) : [];
   return (
     <div className="promo-editor">
       {target && <Navigate href={target} replace />}
-      <section
-        className="panel"
-        aria-label={`${noun.charAt(0).toUpperCase() + noun.slice(1)} settings`}
-      >
+      <section className="panel" aria-label={`${capitalize(noun)} settings`}>
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -256,7 +260,8 @@ export function EntryEditor<F extends { readonly key: string }>({
       ) : (
         <div className="warning" role="status">
           <span>
-            No {kind.noun} uses the key <code>{editKey}</code>. It may have been removed or renamed.
+            No {kind.noun} uses the {kind.idLabel ?? "key"} <code>{editKey}</code>. It may have been
+            removed or renamed.
           </span>
           <WorkspaceLink href={kind.listHref}>
             View all {kind.listLabel.toLowerCase()}
@@ -357,7 +362,7 @@ export function RowList<T>({
   onChange: (rows: readonly T[]) => void;
   children: (row: T, change: (values: Partial<T>) => void) => ReactNode;
 }) {
-  const title = noun.charAt(0).toUpperCase() + noun.slice(1);
+  const title = capitalize(noun);
   return (
     <fieldset className="option-rows">
       <legend>{legend}</legend>

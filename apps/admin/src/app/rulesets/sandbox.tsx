@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { Badge } from "@archwayai/ui/ui";
 import type { Rule, Ruleset } from "@archwayai/convert-rules-engine/types";
 import type { Block, Placement } from "../blocks/describe";
@@ -12,8 +12,8 @@ import { formatVariantId, shortenIds } from "../../ids";
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
-const CUSTOM = "custom";
-const VARIANT_ID_RE = /^\S{1,256}$/;
+export const CUSTOM = "custom";
+export const VARIANT_ID_RE = /^\S{1,256}$/;
 
 function selectItem(
   choice: string,
@@ -40,7 +40,7 @@ function invalidMessage(flags: {
   return "Enter a variant ID without spaces.";
 }
 
-const VariantIds = ({ ids }: { ids: readonly string[] }) => (
+export const VariantIds = ({ ids }: { ids: readonly string[] }) => (
   <code title={ids.join(", ")}>{ids.map(formatVariantId).join(", ")}</code>
 );
 
@@ -52,7 +52,7 @@ const actionLabels: Record<Exclude<Rule["action"]["type"], "static_variants">, s
   no_products: "no products",
 };
 
-function RuleSentence({ rule: { action, conditions, match } }: { rule: Rule }) {
+export function RuleSentence({ rule: { action, conditions, match } }: { rule: Rule }) {
   const when = conditions.map(describeCondition).join(match === "all" ? " and " : " or ");
   return (
     <p>
@@ -77,7 +77,7 @@ function offerMessage(
   valid: boolean,
   offer: { variantId: string; sourceRuleId: string } | undefined,
 ) {
-  if (!enabled) return "Enable the ruleset in the profile to show offers.";
+  if (!enabled) return "Enable the ruleset to show offers.";
   if (!valid) return "Check the cart item and quantity.";
   if (!offer)
     return "No match for this simulated cart. Try a different item, quantity, price, or country.";
@@ -117,6 +117,11 @@ export default function Sandbox({
   tenantId,
   configDigest,
   isPreview = true,
+  stagedIds,
+  renderActions,
+  liveRulesets = rulesets,
+  liveBlocks = blocks,
+  hasDrafts = false,
 }: {
   rulesets: readonly Ruleset[];
   catalogItems?: readonly CatalogPreviewItem[];
@@ -129,6 +134,14 @@ export default function Sandbox({
   /** The published configuration these rulesets came from. Absent in preview. */
   configDigest?: string | undefined;
   isPreview?: boolean;
+  /** The rulesets with draft changes. */
+  stagedIds?: ReadonlySet<string>;
+  /** Controls for one ruleset. */
+  renderActions?: (ruleset: Ruleset) => ReactNode;
+  /** The published rulesets and blocks, which are all a live check can see. */
+  liveRulesets?: readonly Ruleset[];
+  liveBlocks?: readonly Block[];
+  hasDrafts?: boolean;
 }) {
   // Client-side navigation uses pushState, which never updates the CSS :target element.
   const hash = useSyncExternalStore(
@@ -248,10 +261,13 @@ export default function Sandbox({
             : invalidMessage({ quantityValid, priceValid, productValid })}
         </p>
       </section>
-      {!isPreview && rulesets.length > 0 && (
+      {!isPreview && liveRulesets.length > 0 && hasDrafts && (
+        <p className="muted">Live checks test the published store settings.</p>
+      )}
+      {!isPreview && liveRulesets.length > 0 && (
         <OfferTracer
-          rulesets={rulesets}
-          blocks={blocks}
+          rulesets={liveRulesets}
+          blocks={liveBlocks}
           tenantId={tenantId}
           configDigest={configDigest}
           cart={
@@ -296,6 +312,7 @@ export default function Sandbox({
                 <Badge tone={ruleset.enabled ? "ok" : "neutral"}>
                   {ruleset.enabled ? "Enabled" : "Disabled"}
                 </Badge>
+                {stagedIds?.has(ruleset.id) && <Badge tone="warn">Draft changes</Badge>}
               </div>
               <Usage placements={Object.hasOwn(usedBy, ruleset.id) ? usedBy[ruleset.id]! : []} />
               {ruleset.rules
@@ -308,6 +325,18 @@ export default function Sandbox({
                 ))}
               <h3>Offer preview</h3>
               <p aria-live="polite">{offerMessage(ruleset.enabled, valid, offer)}</p>
+              {renderActions?.(ruleset)}
+              <details className="technical">
+                <summary>Technical details</summary>
+                <p className="slot">
+                  <span>ID</span> <code>{ruleset.id}</code>
+                </p>
+                {ruleset.rules.map(({ id }) => (
+                  <p key={id} className="slot">
+                    <span>Rule</span> <code>{id}</code>
+                  </p>
+                ))}
+              </details>
             </section>
           );
         })}

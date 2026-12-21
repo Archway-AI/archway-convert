@@ -69,13 +69,13 @@ const label = (labels: Readonly<Record<string, string>>, code: string) =>
   Object.hasOwn(labels, code) ? labels[code]! : code.replaceAll("_", " ");
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
-const statusBadges: Record<TraceRule["status"], readonly ["ok" | "neutral", string]> = {
+export const statusBadges: Record<TraceRule["status"], readonly ["ok" | "neutral", string]> = {
   matched: ["ok", "Matched"],
   not_matched: ["neutral", "Did not match"],
   skipped_max_results: ["neutral", "Not checked"],
   skipped_after_stop: ["neutral", "Not checked"],
 };
-const statusNotes: Partial<Record<TraceRule["status"], string>> = {
+export const statusNotes: Partial<Record<TraceRule["status"], string>> = {
   skipped_max_results: "Earlier rules already filled the offer limit.",
   skipped_after_stop: "An earlier rule stopped the check.",
 };

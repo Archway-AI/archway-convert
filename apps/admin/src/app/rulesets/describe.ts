@@ -1,4 +1,24 @@
-import type { Condition, SetOperator } from "@archwayai/convert-rules-engine/types";
+import { RulesetSchema } from "@archwayai/convert-config/schema";
+import type {
+  Condition,
+  Rule,
+  RuleAction,
+  Ruleset,
+  SetOperator,
+} from "@archwayai/convert-rules-engine/types";
+import { formatMinorUnitsMoney } from "../../money";
+import type { Json } from "../config/promo-builder";
+
+export const rulesetEditHref = (id: string) => "/rulesets?edit=" + encodeURIComponent(id);
+
+/** The first candidate that is a complete ruleset, with every setting it leaves out filled in. */
+export function readRuleset(...candidates: readonly (Json | undefined)[]): Ruleset | null {
+  for (const candidate of candidates) {
+    const parsed = RulesetSchema.safeParse(candidate);
+    if (parsed.success) return parsed.data as Ruleset;
+  }
+  return null;
+}
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const money = (cents: number) => usd.format(cents / 100);
@@ -130,4 +150,95 @@ export function describeCondition(condition: Condition): string {
       return condition.match === "not" ? `not (${inner})` : `(${inner})`;
     }
   }
+}
+
+/** Every setting of an action by name, so two versions that differ never read the same. */
+const settingLabels: Readonly<Record<string, string>> = {
+  excludeInCart: "leave out items in the cart",
+  includeUnavailable: "include unavailable items",
+  discountPercent: "percent off",
+  badge: "badge",
+  sortBy: "sorted by",
+  limit: "maximum products",
+  source: "based on",
+  minConfidence: "minimum confidence",
+  minSupport: "minimum support",
+  minPriceCents: "minimum price",
+  maxPriceCents: "maximum price",
+  referenceType: "refers to",
+  copyOverride: "copy",
+  attributeBinding: "line attribute rules",
+  customAttributes: "custom line attributes",
+  ctaLabel: "button label",
+  requiredKeys: "required",
+  optionalKeys: "optional",
+  sourceStrategy: "taken from",
+  configuratorFlowKey: "configurator",
+  presetKey: "preset",
+  missingPolicy: "when missing",
+  fromVariantId: "from variant",
+  fromProductTag: "from tag",
+  toVariantId: "to variant",
+  priceDeltaCents: "price difference",
+};
+
+function settingValue(name: string, value: unknown): string {
+  if (typeof value === "boolean") return value ? "on" : "off";
+  if (typeof value === "number")
+    return name.endsWith("Cents") ? formatMinorUnitsMoney(value, "USD") : String(value);
+  if (Array.isArray(value)) return value.map((item) => settingValue(name, item)).join(", ");
+  if (typeof value === "object" && value !== null) return `(${settings(value)})`;
+  // Only fixed choices such as price_asc are single words with underscores in lowercase.
+  return name === "sortBy" || name === "source" || name === "missingPolicy"
+    ? String(value).replaceAll("_", " ")
+    : String(value);
+}
+const settings = (named: object): string =>
+  Object.entries(named)
+    .filter(([, setting]) => setting !== undefined)
+    .map(([name, setting]) => `${settingLabels[name] ?? name} ${settingValue(name, setting)}`)
+    .join(", ");
+
+function withSettings(offer: string, { type: _type, ...rest }: { readonly type: string }) {
+  const extra = settings(rest);
+  return extra ? `${offer} (${extra})` : offer;
+}
+
+/** "recommend linen-towel (badge New)" and so on. */
+export function describeAction(action: RuleAction): string {
+  switch (action.type) {
+    case "static_variants": {
+      const { variantIds, ...rest } = action;
+      return withSettings(`recommend ${variantIds.join(", ")}`, rest);
+    }
+    case "collection_filter": {
+      const { collectionId, ...rest } = action;
+      return withSettings(`recommend products from collection ${collectionId}`, rest);
+    }
+    case "metafield_references": {
+      const { namespace, key, ...rest } = action;
+      return withSettings(`recommend products listed in metafield ${namespace}.${key}`, rest);
+    }
+    case "variant_upgrade": {
+      const { upgrades, ...rest } = action;
+      return withSettings(
+        `offer upgrades ${upgrades.map((upgrade) => settingValue("upgrades", upgrade)).join(", ")}`,
+        rest,
+      );
+    }
+    case "copurchase":
+      return withSettings("recommend products often bought together", action);
+    case "no_products":
+      return withSettings("recommend no products", action);
+  }
+}
+
+/** One rule in full: when it applies, what it recommends and how it runs. */
+export function describeRule(rule: Rule): string {
+  const when = rule.conditions.map(describeCondition).join(rule.match === "all" ? " and " : " or ");
+  return [
+    `${rule.name ? `${rule.name} (${rule.id})` : rule.id}: ${when ? `when ${when}, ` : "always "}${describeAction(rule.action)}`,
+    `priority ${rule.priority ?? 0}`,
+    ...(rule.stopOnMatch ? ["stops after a match"] : []),
+  ].join(", ");
 }

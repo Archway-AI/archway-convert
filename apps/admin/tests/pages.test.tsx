@@ -274,7 +274,7 @@ it("offers in-place editing on the sample survey and a focused editor by URL", a
 });
 
 const openPage = async (
-  Page: typeof Blocks | typeof Landing,
+  Page: typeof Blocks | typeof Landing | typeof Rulesets,
   searchParams: { edit?: string | string[]; new?: string },
 ) => text(render(await Page({ searchParams: Promise.resolve(searchParams) })));
 
@@ -303,4 +303,20 @@ it("offers in-place editing on the sample landing page and a focused editor by U
   );
   expect(await openPage(Landing, { new: "1" })).toContain("New landing page");
   expect(await openPage(Landing, { edit: ["a", "b"] })).toContain("The studio collection");
+});
+
+it("offers in-place editing on every sample ruleset and a focused editor by URL", async () => {
+  const index = render(await Rulesets());
+  for (const { id } of sample.rulesets) {
+    expect(index).toContain(`href="/rulesets?edit=${id}"`);
+    expect(index).toContain(`aria-label="Edit ${id}"`);
+    expect(index).toContain(`aria-label="Duplicate ${id}"`);
+  }
+  expect(index).toMatch(/href="\/rulesets\?new=1"[^>]*>\+ New ruleset<\/a>/);
+
+  expect(await openPage(Rulesets, { edit: "pairings" })).toMatch(
+    /Rulesets.*Edit ruleset.*pairings/,
+  );
+  expect(await openPage(Rulesets, { new: "1" })).toContain("New ruleset");
+  expect(await openPage(Rulesets, { edit: ["a", "b"] })).toContain("Tableware pairings");
 });
