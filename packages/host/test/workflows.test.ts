@@ -53,6 +53,7 @@ describe("Archway Convert durable workflows (workflow-kit PG18 SKIP LOCKED runne
       rollupExperimentLiftDaily: "rollup_experiment_lift_daily",
       backfillSurveyOrderMetafields: "backfill_survey_order_metafields",
       exportSurveyResponses: "export_survey_responses",
+      purgeExpiredPostPurchaseState: "purge_expired_post_purchase_state",
     });
   });
 

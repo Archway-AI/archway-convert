@@ -7,7 +7,7 @@ import {
   resolveActiveShopifyTenant,
   withTenantTransaction,
 } from "../src/index.ts";
-import { createTestDb, type TestDb } from "./support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 
 const shop = () => `shop-${randomUUID().slice(0, 8)}.myshopify.com`;
 
@@ -189,11 +189,13 @@ describe("security wave S1 on a freshly migrated database", () => {
 
   beforeAll(async () => {
     admin = new pg.Client({ connectionString: inject("pgAdminUrl") });
+    // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+    admin.on("error", () => {});
     await admin.connect();
     await admin.query(`create database ${name}`);
     const url = new URL(inject("pgAdminUrl"));
     url.pathname = `/${name}`;
-    pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+    pool = new TestPool({ connectionString: url.toString(), max: 2 });
     await migrate(pool);
   });
 

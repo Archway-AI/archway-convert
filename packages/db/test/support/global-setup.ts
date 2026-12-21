@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import pg from "pg";
 import type { TestProject } from "vitest/node";
 import { migrate } from "../../src/migrate.ts";
+import { TestPool } from "./test-pool.ts";
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -191,11 +192,13 @@ export default async function setup(project: TestProject): Promise<() => Promise
 
   const template = `convert_template_${process.pid}_${Date.now()}`;
   const admin = new pg.Client({ connectionString: adminUrl });
+  // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+  admin.on("error", () => {});
   await admin.connect();
   await admin.query(`create database ${template}`);
   const url = new URL(adminUrl);
   url.pathname = `/${template}`;
-  const templatePool = new pg.Pool({ connectionString: url.toString(), max: 1 });
+  const templatePool = new TestPool({ connectionString: url.toString(), max: 1 });
   try {
     await migrate(templatePool);
   } catch (error) {

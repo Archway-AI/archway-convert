@@ -7,7 +7,8 @@ import {
 import { createHmac, randomUUID } from "node:crypto";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { POST_PURCHASE_MAX_DEPTH } from "@archwayai/convert-post-purchase";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type pg from "pg";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { mapShopifyPostPurchaseInput } from "../../../extensions/shopify-post-purchase/src/shopify-runtime.ts";
 import { createHarness, readSigned, SUBJECT_KEY, V, P, type Harness } from "./support/harness.ts";
 
@@ -822,6 +823,126 @@ describe("post-purchase funnel state (H-5)", () => {
       );
     }
     expect((await sign(ref, offer)).status).toBe(200);
+  });
+
+  describe("against shop/redact", () => {
+    const TENANT_LOCK = "hashtextextended('convert.post_purchase_tenant:' || $1::uuid::text, 0)";
+    const inactive = { error: "tenant_inactive" };
+
+    async function untilBlocked(sessions: number): Promise<void> {
+      for (let waited = 0; ; waited += 10) {
+        const blocked = await h.db.pool.query(
+          `select 1 from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'`,
+        );
+        if (blocked.rowCount === sessions) return;
+        if (waited > 4_000) throw new Error(`saw ${blocked.rowCount} of ${sessions} blocked`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    /** shop/redact's own sequence (`purgeShop`, packages/host) from its second lock on. */
+    async function redactRest(client: pg.PoolClient) {
+      await client.query(`select pg_advisory_xact_lock(${TENANT_LOCK})`, [tenantId]);
+      await client.query("update convert.tenants set status = 'uninstalled' where tenant_id = $1", [
+        tenantId,
+      ]);
+      const ledger = await client.query(
+        "delete from convert.post_purchase_changeset_ledger where tenant_id = $1",
+        [tenantId],
+      );
+      await client.query("delete from convert.post_purchase_funnel_state where tenant_id = $1", [
+        tenantId,
+      ]);
+      return ledger.rowCount ?? 0;
+    }
+    const lockTenantRow = (client: pg.PoolClient) =>
+      client.query("select status from convert.tenants where tenant_id = $1 for update", [
+        tenantId,
+      ]);
+    async function rows(ref: string): Promise<number> {
+      const res = await h.db.pool.query<{ n: number }>(
+        `select (select count(*) from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2)::int
+              + (select count(*) from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = $2)::int as n`,
+        [tenantId, ref],
+      );
+      return res.rows[0]!.n;
+    }
+    afterEach(async () => {
+      await h.db.pool.query("update convert.tenants set status = 'active' where tenant_id = $1", [
+        tenantId,
+      ]);
+    });
+
+    it.each(["paused", "uninstalled"])("never starts a funnel for a %s tenant", async (status) => {
+      await h.db.pool.query("update convert.tenants set status = $2 where tenant_id = $1", [
+        tenantId,
+        status,
+      ]);
+      const ref = randomUUID();
+      expect(await step(ref)).toEqual(complete);
+      expect(await rows(ref)).toBe(0);
+    });
+
+    it("an offer and a signature that wait behind the redaction write nothing after it", async () => {
+      const [entering, signing] = [randomUUID(), randomUUID()];
+      const { offer } = await step(signing);
+      const pending = await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+        await lockTenantRow(client);
+        // Both calls read an active tenant first, then queue on its row.
+        const calls = Promise.all([step(entering), sign(signing, offer)]);
+        await untilBlocked(2);
+        await redactRest(client);
+        return { calls };
+      });
+      const [entered, signed] = await pending.calls;
+      expect(entered).toEqual(complete);
+      expect(signed.status).toBe(403);
+      expect(JSON.parse(await readSigned(signed))).toEqual(inactive);
+      expect(await rows(entering)).toBe(0);
+      expect(await rows(signing)).toBe(0);
+    });
+
+    it.each(["offer", "sign-changeset"])(
+      "an in-flight %s holds the tenant row and shared tenant lock before its purchase lock, so the redaction waits and erases it",
+      async (route) => {
+        const ref = randomUUID();
+        const offer = route === "offer" ? undefined : (await step(ref)).offer;
+        const holder = await h.db.pool.connect();
+        let call: Promise<unknown>;
+        let redaction: Promise<number>;
+        try {
+          await holder.query("begin");
+          await holder.query(
+            "select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2, 0))",
+            [tenantId, ref],
+          );
+          call = offer === undefined ? step(ref) : sign(ref, offer).then((r) => r.status);
+          await untilBlocked(1);
+          const shared = await h.db.pool.query(
+            `select mode from pg_locks where locktype = 'advisory' and granted
+               and database = (select oid from pg_database where datname = current_database())
+               and ((classid::bigint << 32) | objid::bigint) = ${TENANT_LOCK}`,
+            [tenantId],
+          );
+          expect(shared.rows).toEqual([{ mode: "ShareLock" }]);
+          redaction = withTenantTransaction(h.db.pool, tenantId, async (client) => {
+            await lockTenantRow(client);
+            return redactRest(client);
+          });
+          await untilBlocked(2);
+        } finally {
+          await holder.query("rollback");
+          holder.release();
+        }
+        const [answer, ledgerRows] = await Promise.all([call, redaction]);
+        if (route === "offer") expect(answer).toMatchObject({ decision: "show" });
+        else {
+          expect(answer).toBe(200);
+          expect(ledgerRows).toBeGreaterThan(0);
+        }
+        expect(await rows(ref)).toBe(0);
+      },
+    );
   });
 });
 

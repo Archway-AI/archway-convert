@@ -268,9 +268,27 @@ async function markUninstalled(client: DbClient, tenantId: string): Promise<void
   );
 }
 
-/** Deletes inside the tenant's own transaction; FORCE RLS keeps every statement to this tenant's rows. */
+/**
+ * Waits for every post-purchase writer of this tenant to finish and keeps new ones out until commit. The post-purchase
+ * API, orders/create linking, customers/redact and the retention purge all hold this lock shared before they lock a
+ * purchase, so one exclusive lock covers a shop of any size. The caller already holds the tenant row `for update`,
+ * the level above it in the lock order migration 0016 documents.
+ */
+async function lockShopPostPurchase(client: DbClient, tenantId: string): Promise<void> {
+  await client.query(
+    `select pg_catalog.pg_advisory_xact_lock(
+       pg_catalog.hashtextextended('convert.post_purchase_tenant:' || $1::uuid::pg_catalog.text, 0))`,
+    [tenantId],
+  );
+}
+
+/**
+ * Deletes inside the tenant's own transaction; FORCE RLS keeps every statement to this tenant's rows. Post-purchase
+ * rows go under the exclusive tenant post-purchase lock, ledger rows before funnel rows.
+ */
 async function purgeShop(client: DbClient, tenantId: string): Promise<readonly string[]> {
   await markUninstalled(client, tenantId);
+  await lockShopPostPurchase(client, tenantId);
   for (const table of SHOP_REDACT_TABLES) {
     await client.query(`delete from convert.${table} where tenant_id = $1`, [tenantId]);
   }

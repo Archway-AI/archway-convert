@@ -4,7 +4,7 @@ import { join } from "node:path";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
-import { createTestDb, type TestDb } from "./support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 
 async function tenant(db: { pool: pg.Pool }, shopId: string) {
   return provisionTenant(db.pool, {
@@ -102,12 +102,14 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
     const adminUrl = inject("pgAdminUrl");
     const name = `t_upg_${Math.random().toString(16).slice(2, 10)}`;
     const admin = new pg.Client({ connectionString: adminUrl });
+    // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+    admin.on("error", () => {});
     await admin.connect();
     await admin.query(`create database ${name}`);
     await admin.end();
     const url = new URL(adminUrl);
     url.pathname = `/${name}`;
-    const pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+    const pool = new TestPool({ connectionString: url.toString(), max: 2 });
     const legacyDir = mkdtempSync(join(tmpdir(), "convert-mig-0007-"));
     try {
       const source = new URL("../migrations/", import.meta.url);
@@ -135,6 +137,7 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         "0013",
         "0014",
         "0015",
+        "0016",
       ]);
       const counters = await pool.query<{
         tenant_id: string;
@@ -156,6 +159,8 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
     } finally {
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });
+      // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+      cleanup.on("error", () => {});
       await cleanup.connect();
       await cleanup.query(`drop database if exists ${name} with (force)`);
       await cleanup.end();

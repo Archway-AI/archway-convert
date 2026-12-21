@@ -313,6 +313,61 @@ Still required before a live Plus deployment:
      itself. They still read through `FORCE ROW LEVEL SECURITY`.
    - Any other role is refused with `42501` before `0015` changes anything.
 
+   Migration `0016_post_purchase_retention.sql` adds
+   `convert.purge_expired_post_purchase_rows`, the cross-tenant post-purchase
+   retention purge. It is also `SECURITY DEFINER` with
+   `SET row_security = off`, and its ownership follows the same rules:
+   - Before any other change, `0016` validates an existing
+     `convert_retention_owner` for every migration role, a `SUPERUSER`
+     included: one that can log in, is a superuser or lacks `BYPASSRLS` is
+     refused with `42501`. `0016` never alters an existing role's attributes.
+   - A `SUPERUSER` creates `convert_retention_owner` only when it is absent,
+     as a `NOLOGIN NOSUPERUSER BYPASSRLS` role without `TEMP` that can only
+     read and delete `convert.post_purchase_funnel_state` and
+     `convert.post_purchase_changeset_ledger`, and hands the purge to it.
+   - A role holding `SET` on a pre-provisioned `convert_retention_owner`
+     hands the purge to it. Provision that role before `0016` runs, as a
+     dedicated role used for nothing else:
+
+     ```sql
+     CREATE ROLE convert_retention_owner NOLOGIN NOSUPERUSER BYPASSRLS NOREPLICATION;
+     GRANT USAGE ON SCHEMA convert TO convert_retention_owner;
+     GRANT SELECT, DELETE ON convert.post_purchase_funnel_state,
+       convert.post_purchase_changeset_ledger TO convert_retention_owner;
+     GRANT convert_retention_owner TO migration_role WITH SET TRUE;
+     ```
+
+     It must be `NOLOGIN`, `NOSUPERUSER` and `BYPASSRLS`. Migration `0016`
+     refuses with `42501`, before it changes anything, a pre-provisioned
+     `convert_retention_owner` that can log in, is a superuser or lacks
+     `BYPASSRLS`, whichever role runs the migration. It needs only
+     `USAGE` on schema `convert` and `SELECT` and `DELETE` on the two
+     post-purchase tables; `0016` grants those again and revokes `TEMP`. Never
+     grant it `UPDATE`, `INSERT` or any other table.
+
+   - A `NOSUPERUSER` migration role with its own `BYPASSRLS` attribute and no
+     `SET` on `convert_retention_owner` keeps ownership of the purge.
+   - Any other role, including one granted `WITH SET FALSE`, is refused with
+     `42501` before `0016` changes anything.
+
+   The purge deletes whole purchases only. It tries the shared tenant
+   post-purchase lock and then the per-purchase lock, and never waits: a
+   tenant under `shop/redact` and a purchase whose lock is held are skipped.
+   It refuses a cutoff less than 24 elapsed hours old.
+   Migration `0016` also replaces `convert.link_post_purchase_orders` and
+   `convert.redact_customer_orders` (same signatures, owner and grants) so
+   that both take the tenant row, the shared tenant lock and then the lock of
+   each purchase they touch, including one `customers/redact` matches only by
+   order ID with no receipt. `convert_app` has no `EXECUTE` on
+   `convert.lock_post_purchase_references`: `shop/redact` takes one exclusive
+   tenant lock instead. See the lock order in
+   [deployment.md](deployment.md).
+
+   Only `convert_workflow_worker` may execute the purge; `PUBLIC` and
+   `convert_app` may not. Migration `0016` grants it `EXECUTE` and `USAGE` on
+   schema `convert`, so a worker login that already holds
+   `convert_workflow_worker` needs no new grant.
+
    A `__ARCHWAY_CONVERT_POST_PURCHASE_CONFIG__` global
    (`{ apiBaseUrl, tenantId?, funnelKey? }`) or a per-call
    `inputData.extension.config` may add a `tenantId` and `funnelKey`, but when

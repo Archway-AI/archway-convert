@@ -133,6 +133,14 @@ const environment = z.object({
   CONVERT_WORKER_POLL_MS: integer(100, 60000).default(1000),
   CONVERT_WORKER_CONCURRENCY: integer(1, 32).default(4),
   CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY: integer(1, 32).optional(),
+  CONVERT_POST_PURCHASE_RETENTION_DAYS: integer(1, 365).default(30),
+  // 0 disables the sweep. Otherwise at least a minute, at most a day.
+  CONVERT_POST_PURCHASE_SWEEP_INTERVAL_MS: z
+    .string()
+    .regex(/^\d+$/)
+    .transform(Number)
+    .pipe(z.union([z.literal(0), z.int().min(60_000).max(86_400_000)]))
+    .default(3_600_000),
   CONVERT_TRUSTED_PROXY_HOPS: integer(0, 10).default(0),
   CONVERT_RUN_MIGRATIONS: z.enum(["true", "false"]).default("false"),
 });
@@ -478,6 +486,8 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     workerPollMs: values.CONVERT_WORKER_POLL_MS,
     workerConcurrency: values.CONVERT_WORKER_CONCURRENCY,
     workerMaxPerTenantConcurrency: values.CONVERT_WORKER_MAX_PER_TENANT_CONCURRENCY,
+    postPurchaseRetentionDays: values.CONVERT_POST_PURCHASE_RETENTION_DAYS,
+    postPurchaseSweepIntervalMs: values.CONVERT_POST_PURCHASE_SWEEP_INTERVAL_MS,
     trustedProxyHops: values.CONVERT_TRUSTED_PROXY_HOPS,
     runMigrations: values.CONVERT_RUN_MIGRATIONS === "true",
     commerce,
@@ -496,6 +506,8 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     workerPollMs: config.workerPollMs,
     workerConcurrency: config.workerConcurrency,
     workerMaxPerTenantConcurrency: config.workerMaxPerTenantConcurrency,
+    postPurchaseRetentionDays: config.postPurchaseRetentionDays,
+    postPurchaseSweepIntervalMs: config.postPurchaseSweepIntervalMs,
     runMigrations: config.runMigrations,
     providerKeyMode: config.providerKeyMode,
     approvalSigningEnabled: config.approvalSigningKey !== undefined,

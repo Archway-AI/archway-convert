@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
-import { createTestDb, type TestDb } from "./support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 
 const WORKFLOW_TABLES = ["workflow_runs", "workflow_steps", "workflow_signals"] as const;
 const NEW_FUNCTIONS = {
@@ -859,11 +859,13 @@ describe("security wave S4 on a freshly migrated database", () => {
 
   beforeAll(async () => {
     admin = new pg.Client({ connectionString: inject("pgAdminUrl") });
+    // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+    admin.on("error", () => {});
     await admin.connect();
     await admin.query(`create database ${name}`);
     const url = new URL(inject("pgAdminUrl"));
     url.pathname = `/${name}`;
-    pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+    pool = new TestPool({ connectionString: url.toString(), max: 2 });
     await migrate(pool);
   });
 
@@ -899,6 +901,8 @@ describe("migration 0015 role contract (L-3)", () => {
 
   beforeAll(async () => {
     admin = new pg.Client({ connectionString: inject("pgAdminUrl") });
+    // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+    admin.on("error", () => {});
     await admin.connect();
   });
 
@@ -926,8 +930,8 @@ describe("migration 0015 role contract (L-3)", () => {
       `create role ${user.name} login nosuperuser ${attributes} password '${user.password}'`,
     );
     await admin.query(`create database ${database} owner ${user.name}`);
-    const asRole = new pg.Pool({ connectionString: urlFor(database, user), max: 1 });
-    const asAdmin = new pg.Pool({ connectionString: urlFor(database), max: 2 });
+    const asRole = new TestPool({ connectionString: urlFor(database, user), max: 1 });
+    const asAdmin = new TestPool({ connectionString: urlFor(database), max: 2 });
     cleanups.push(async () => {
       await asRole.end();
       await asAdmin.end();
@@ -937,16 +941,19 @@ describe("migration 0015 role contract (L-3)", () => {
     return { user, database, asRole, asAdmin };
   }
 
-  /** Migrations 0001 through 0014 only, as an existing deployment has them before this upgrade. */
-  function migrationsBefore0015(): string {
-    const dir = mkdtempSync(join(tmpdir(), "convert-pre-0015-"));
+  /** Migrations before `bound` only, as an existing deployment has them before an upgrade. */
+  function migrationsBefore(bound: string): string {
+    const dir = mkdtempSync(join(tmpdir(), `convert-pre-${bound}-`));
     for (const file of readdirSync(MIGRATIONS)) {
-      if (file.endsWith(".sql") && file < "0015")
+      if (file.endsWith(".sql") && file < bound)
         copyFileSync(join(MIGRATIONS, file), join(dir, file));
     }
     cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
     return dir;
   }
+  const migrationsBefore0015 = () => migrationsBefore("0015");
+  // 0016 has its own role contract (post-purchase-retention.test.ts); these upgrades stop at 0015.
+  const migrationsThrough0015 = () => migrationsBefore("0016");
 
   async function owners(pool: pg.Pool): Promise<string[]> {
     const res = await pool.query<{ owner: string }>(
@@ -1005,7 +1012,7 @@ describe("migration 0015 role contract (L-3)", () => {
   it("as SUPERUSER hands both lookups to convert_shop_lookup_owner, and they answer", async () => {
     const database = `s4_super_${randomBytes(5).toString("hex")}`;
     await admin.query(`create database ${database}`);
-    const pool = new pg.Pool({ connectionString: urlFor(database), max: 2 });
+    const pool = new TestPool({ connectionString: urlFor(database), max: 2 });
     cleanups.push(async () => {
       await pool.end();
       await admin.query(`drop database if exists ${database} with (force)`);
@@ -1037,7 +1044,7 @@ describe("migration 0015 role contract (L-3)", () => {
     await admin.query(
       `grant convert_shop_lookup_owner to ${user.name} with inherit true, set false`,
     );
-    await expect(migrate(asRole)).rejects.toMatchObject({
+    await expect(migrate(asRole, migrationsThrough0015())).rejects.toMatchObject({
       code: "42501",
       message: expect.stringContaining("hold SET on a BYPASSRLS convert_shop_lookup_owner"),
     });
@@ -1047,7 +1054,9 @@ describe("migration 0015 role contract (L-3)", () => {
     expect(recorded.rows).toEqual([{ n: 0 }]);
 
     await admin.query(`grant convert_shop_lookup_owner to ${user.name} with set true`);
-    expect((await migrate(asRole)).applied).toEqual(["0015_security_wave_s4.sql"]);
+    expect((await migrate(asRole, migrationsThrough0015())).applied).toEqual([
+      "0015_security_wave_s4.sql",
+    ]);
     expect(await owners(asAdmin)).toEqual(["convert_shop_lookup_owner"]);
     await exerciseLookups(asAdmin);
   });
@@ -1056,7 +1065,7 @@ describe("migration 0015 role contract (L-3)", () => {
     const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
     await migrate(asRole, migrationsBefore0015());
     await admin.query(`alter role ${user.name} nobypassrls`);
-    await expect(migrate(asRole)).rejects.toMatchObject({
+    await expect(migrate(asRole, migrationsThrough0015())).rejects.toMatchObject({
       code: "42501",
       message: expect.stringContaining("0015_security_wave_s4: the migration role must be"),
     });
@@ -1071,7 +1080,9 @@ describe("migration 0015 role contract (L-3)", () => {
 
     // A pre-provisioned NOLOGIN BYPASSRLS owner the migration role is a member of.
     await admin.query(`grant convert_shop_lookup_owner to ${user.name}`);
-    expect((await migrate(asRole)).applied).toEqual(["0015_security_wave_s4.sql"]);
+    expect((await migrate(asRole, migrationsThrough0015())).applied).toEqual([
+      "0015_security_wave_s4.sql",
+    ]);
     expect(await owners(asAdmin)).toEqual(["convert_shop_lookup_owner"]);
     const schema = await asAdmin.query<{ create: boolean }>(
       "select has_schema_privilege('convert_shop_lookup_owner', 'convert', 'CREATE') as create",

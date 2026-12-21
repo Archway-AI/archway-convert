@@ -1,7 +1,7 @@
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { provisionTenant, withTenantTransaction } from "../src/rls.ts";
-import { createTestDb, type TestDb } from "./support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 
 describe("PG18 single physical connection reuse across tenants", () => {
   let db: TestDb;
@@ -29,7 +29,7 @@ describe("PG18 single physical connection reuse across tenants", () => {
       );
     }
     // One socket: every transaction below provably runs on the same backend.
-    single = new pg.Pool({ connectionString: db.connectionString, max: 1 });
+    single = new TestPool({ connectionString: db.connectionString, max: 1 });
   });
 
   afterAll(async () => {

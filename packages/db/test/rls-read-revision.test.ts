@@ -1,7 +1,7 @@
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { provisionTenant, readTenantRevision, withTenantTransaction } from "../src/rls.ts";
-import { createTestDb, type TestDb } from "./support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 
 describe("PG18 readTenantRevision", () => {
   let db: TestDb;
@@ -94,7 +94,7 @@ describe("PG18 readTenantRevision", () => {
     const url = new URL(db.connectionString);
     url.username = "rev_login";
     url.password = "rev-login";
-    const login = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    const login = new TestPool({ connectionString: url.toString(), max: 1 });
     try {
       expect(await readTenantRevision(login, tenantA, { switchRole: false })).toMatchObject({
         status: "active",
@@ -109,7 +109,7 @@ describe("PG18 readTenantRevision", () => {
   });
 
   it("times out under statementTimeoutMs and returns a clean connection to the pool", async () => {
-    const single = new pg.Pool({ connectionString: db.connectionString, max: 1 });
+    const single = new TestPool({ connectionString: db.connectionString, max: 1 });
     const locker = new pg.Client({ connectionString: db.connectionString });
     await locker.connect();
     try {

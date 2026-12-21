@@ -31,6 +31,7 @@ export const CONVERT_WORKFLOW_NAMES = {
   rollupExperimentLiftDaily: "rollup_experiment_lift_daily",
   backfillSurveyOrderMetafields: "backfill_survey_order_metafields",
   exportSurveyResponses: "export_survey_responses",
+  purgeExpiredPostPurchaseState: "purge_expired_post_purchase_state",
 } as const;
 
 const TenantIdSchema = z
@@ -80,6 +81,29 @@ export interface BackfillSurveyMetafieldsResult {
   readonly pendingApproval: number;
   readonly failed: number;
   readonly skipped: number;
+}
+
+export const PurgeExpiredPostPurchaseInputSchema = z.strictObject({
+  tenantId: TenantIdSchema,
+  runKey: KeySchema,
+  retentionDays: z.int().min(1).max(365).default(30),
+  batchLimit: z.int().min(1).max(10_000).default(1_000),
+  dryRun: z.boolean().default(false),
+});
+
+export type PurgeExpiredPostPurchaseInput = z.input<typeof PurgeExpiredPostPurchaseInputSchema>;
+export interface PurgeExpiredPostPurchaseResult {
+  readonly dryRun: boolean;
+  readonly retentionDays: number;
+  readonly cutoffIso: string;
+  /**
+   * Rows deleted, or on a dry run the rows a run would delete. Whole purchases only, so each count stays within
+   * `batchLimit` unless the batch's first purchase alone exceeds it.
+   */
+  readonly deletedFunnelRows: number;
+  readonly deletedLedgerRows: number;
+  /** An expired purchase may remain: one past the batch limit, or one skipped while it or the tenant was busy. */
+  readonly hasMore: boolean;
 }
 
 export type RebuildCopurchaseMatrixInput = z.infer<typeof RebuildInputSchema>;
@@ -746,7 +770,178 @@ async function exportByPage(
 }
 
 /**
- * Registers Convert's four workflows. Every step reads and writes only its run's own tenant, and any error a step
+ * This tenant's expired purchases, oldest first by (oldest row, reference_id). A purchase is expired only while every
+ * funnel row is older than the cutoff by `updated_at` and every ledger row by `signed_at`. $1 tenant, $2 cutoff. The
+ * same rule as `convert.purge_expired_post_purchase_rows` (migration 0016).
+ */
+const EXPIRED_PURCHASES_SQL = `select e.reference_id
+   from (select x.reference_id from convert.post_purchase_funnel_state x
+          where x.tenant_id = $1 and x.updated_at < $2::timestamptz
+         union
+         select x.reference_id from convert.post_purchase_changeset_ledger x
+          where x.tenant_id = $1 and x.signed_at < $2::timestamptz) e
+  cross join lateral (
+    select min(x.updated_at) as oldest,
+           coalesce(bool_or(x.updated_at >= $2::timestamptz), false) as recent
+      from convert.post_purchase_funnel_state x
+     where x.tenant_id = $1 and x.reference_id = e.reference_id) f
+  cross join lateral (
+    select min(x.signed_at) as oldest,
+           coalesce(bool_or(x.signed_at >= $2::timestamptz), false) as recent
+      from convert.post_purchase_changeset_ledger x
+     where x.tenant_id = $1 and x.reference_id = e.reference_id) l
+  where not f.recent and not l.recent
+  order by least(f.oldest, l.oldest), e.reference_id`;
+
+/** Rows of one purchase, read under its lock; `recent` is any row at or after the cutoff. $1 tenant, $2 reference. */
+const PURCHASE_UNDER_LOCK_SQL = `select
+    (select count(*)::int from convert.post_purchase_funnel_state
+      where tenant_id = $1 and reference_id = $2) as funnel_rows,
+    (select count(*)::int from convert.post_purchase_changeset_ledger
+      where tenant_id = $1 and reference_id = $2) as ledger_rows,
+    exists (select 1 from convert.post_purchase_funnel_state
+             where tenant_id = $1 and reference_id = $2 and updated_at >= $3::timestamptz)
+    or exists (select 1 from convert.post_purchase_changeset_ledger
+                where tenant_id = $1 and reference_id = $2 and signed_at >= $3::timestamptz) as recent`;
+
+/** The per-purchase lock `lockPurchase` (apps/api) and `convert.lock_post_purchase_references` (0015) take. */
+const TRY_LOCK_PURCHASE_SQL =
+  "select pg_try_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2, 0)) as locked";
+
+/** The tenant post-purchase lock every writer holds shared and `shop/redact` holds exclusive (migration 0016). */
+const TRY_SHARE_TENANT_SQL = `select pg_catalog.pg_try_advisory_xact_lock_shared(
+    pg_catalog.hashtextextended('convert.post_purchase_tenant:' || $1::uuid::pg_catalog.text, 0)) as acquired`;
+
+const EXPIRED_PURCHASES_PAGE = 200;
+
+interface ExpiredPurchase {
+  readonly reference_id: string;
+}
+
+/**
+ * Deletes, or on a dry run counts, one batch of this tenant's expired purchases as `convert_app`. FORCE RLS confines
+ * every statement to the tenant, and the cutoff comes from the database clock in elapsed hours. A purchase leaves both
+ * tables together or not at all, so a batch never splits one: purchases are admitted oldest first while their funnel
+ * rows and their ledger rows each stay within `batchLimit`, and the first one is always admitted.
+ * It first tries the tenant post-purchase lock, shared: while `shop/redact` holds it, the run deletes nothing and
+ * reports `hasMore`. Each purchase is then taken with the per-purchase lock the post-purchase API, orders/create
+ * linking and customers/redact take, without waiting: a busy purchase is skipped and the scan moves on. A dry run takes
+ * the same locks, so it counts exactly what a run would delete. Under the lock the purchase is read again, so a step
+ * the API committed after the scan keeps it, and only those live counts decide the batch boundary: a purchase refreshed
+ * or deleted since the scan neither ends the batch nor sets `hasMore`. Ledger rows go before funnel rows, the order
+ * linking and redaction use.
+ */
+async function purgeExpiredPostPurchaseState(
+  { pool }: ConvertWorkflowDeps,
+  {
+    tenantId,
+    retentionDays,
+    batchLimit,
+    dryRun,
+  }: z.output<typeof PurgeExpiredPostPurchaseInputSchema>,
+): Promise<PurgeExpiredPostPurchaseResult> {
+  return withTenantTransaction(
+    pool,
+    tenantId,
+    async (client) => {
+      const tenant = await client.query("select 1 from convert.tenants where tenant_id = $1", [
+        tenantId,
+      ]);
+      if ((tenant.rowCount ?? 0) === 0) {
+        throw new WorkflowFailure("Post-purchase retention refused: unknown tenant");
+      }
+      // Elapsed hours, as the database floor counts them: a calendar day is 23 hours across spring-forward.
+      // The text form keeps microseconds, so every statement below compares against the exact same instant.
+      const clock = await client.query<{ cutoff: string; cutoff_at: Date }>(
+        `select c::text as cutoff, c as cutoff_at
+           from (select now() - make_interval(hours => $1 * 24) as c) t`,
+        [retentionDays],
+      );
+      const { cutoff, cutoff_at: cutoffAt } = clock.rows[0]!;
+      const cutoffIso = cutoffAt.toISOString();
+      const shared = await client.query<{ acquired: boolean }>(TRY_SHARE_TENANT_SQL, [tenantId]);
+      if (!shared.rows[0]!.acquired) {
+        return {
+          dryRun,
+          retentionDays,
+          cutoffIso,
+          deletedFunnelRows: 0,
+          deletedLedgerRows: 0,
+          hasMore: true,
+        };
+      }
+      const selected: string[] = [];
+      let funnelRows = 0;
+      let ledgerRows = 0;
+      let overflow = false;
+      let skippedBusy = false;
+      await client.query(
+        `declare expired_purchases no scroll cursor for ${EXPIRED_PURCHASES_SQL}`,
+        [tenantId, cutoff],
+      );
+      scan: for (;;) {
+        const page = await client.query<ExpiredPurchase>(
+          `fetch ${EXPIRED_PURCHASES_PAGE} from expired_purchases`,
+        );
+        for (const candidate of page.rows) {
+          const lock = await client.query<{ locked: boolean }>(TRY_LOCK_PURCHASE_SQL, [
+            tenantId,
+            candidate.reference_id,
+          ]);
+          if (!lock.rows[0]!.locked) {
+            skippedBusy = true;
+            continue;
+          }
+          const current = await client.query<{
+            funnel_rows: number;
+            ledger_rows: number;
+            recent: boolean;
+          }>(PURCHASE_UNDER_LOCK_SQL, [tenantId, candidate.reference_id, cutoff]);
+          const row = current.rows[0]!;
+          if (row.recent || row.funnel_rows + row.ledger_rows === 0) continue;
+          if (
+            selected.length > 0 &&
+            (funnelRows + row.funnel_rows > batchLimit || ledgerRows + row.ledger_rows > batchLimit)
+          ) {
+            overflow = true;
+            break scan;
+          }
+          selected.push(candidate.reference_id);
+          funnelRows += row.funnel_rows;
+          ledgerRows += row.ledger_rows;
+        }
+        if (page.rows.length < EXPIRED_PURCHASES_PAGE) break;
+      }
+      await client.query("close expired_purchases");
+      if (!dryRun && selected.length > 0) {
+        const ledger = await client.query(
+          `delete from convert.post_purchase_changeset_ledger
+            where tenant_id = $1 and reference_id = any($2::text[])`,
+          [tenantId, selected],
+        );
+        const funnel = await client.query(
+          `delete from convert.post_purchase_funnel_state
+            where tenant_id = $1 and reference_id = any($2::text[])`,
+          [tenantId, selected],
+        );
+        funnelRows = funnel.rowCount ?? 0;
+        ledgerRows = ledger.rowCount ?? 0;
+      }
+      return {
+        dryRun,
+        retentionDays,
+        cutoffIso,
+        deletedFunnelRows: funnelRows,
+        deletedLedgerRows: ledgerRows,
+        hasMore: overflow || skippedBusy,
+      };
+    },
+    SHORT_TX,
+  );
+}
+
+/**
+ * Registers Convert's five workflows. Every step reads and writes only its run's own tenant, and any error a step
  * throws is stored as a safe static message.
  */
 export function registerConvertWorkflows(
@@ -818,6 +1013,21 @@ export function registerConvertWorkflows(
       () => (pageSink ? exportByPage(deps, pageSink, input) : exportAllAtOnce(deps, input)),
       { sideEffect: true },
     );
+  });
+
+  // Any existing tenant, paused or uninstalled included, still clears its expired post-purchase rows.
+  // A destructive purge is a side effect: a run interrupted after its transaction commits halts as
+  // unknown_interrupted instead of deleting a second batch. A dry run deletes nothing and may retry.
+  runner.register(CONVERT_WORKFLOW_NAMES.purgeExpiredPostPurchaseState, async (raw, ctx) => {
+    const input = parsePurgeInput(raw);
+    if (input.tenantId !== ctx.workspaceId.toLowerCase()) {
+      throw new WorkflowFailure(
+        "Invalid workflow input: tenantId does not match the run's workspace",
+      );
+    }
+    return safeStep(ctx, "purge", () => purgeExpiredPostPurchaseState(deps, input), {
+      sideEffect: !input.dryRun,
+    });
   });
 }
 
@@ -926,6 +1136,31 @@ export async function startBackfillSurveyOrderMetafields(
     workspaceId: parsed.tenantId,
     workflowName: CONVERT_WORKFLOW_NAMES.backfillSurveyOrderMetafields,
     idempotencyKey: `${CONVERT_WORKFLOW_NAMES.backfillSurveyOrderMetafields}:${parsed.runKey}`,
+    input: parsed,
+  });
+}
+
+/**
+ * Parses purge input with a static error: a Zod issue can echo a caller's unknown property name, which must never
+ * reach `workflow_runs.error_message`.
+ */
+function parsePurgeInput(input: unknown): z.output<typeof PurgeExpiredPostPurchaseInputSchema> {
+  const parsed = PurgeExpiredPostPurchaseInputSchema.safeParse(input);
+  if (!parsed.success) {
+    throw new WorkflowFailure("Invalid purge_expired_post_purchase_state input");
+  }
+  return parsed.data;
+}
+
+export async function startPurgeExpiredPostPurchaseState(
+  port: WorkflowPort,
+  input: PurgeExpiredPostPurchaseInput,
+): Promise<StartWorkflowResult> {
+  const parsed = parsePurgeInput(input);
+  return port.start({
+    workspaceId: parsed.tenantId,
+    workflowName: CONVERT_WORKFLOW_NAMES.purgeExpiredPostPurchaseState,
+    idempotencyKey: `${CONVERT_WORKFLOW_NAMES.purgeExpiredPostPurchaseState}:${parsed.runKey}`,
     input: parsed,
   });
 }

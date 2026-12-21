@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import pg from "pg";
 import { inject } from "vitest";
+import { TestPool } from "./test-pool.ts";
+
+export { TestPool };
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -21,6 +24,8 @@ export async function createTestDb(maxConnections = 4): Promise<TestDb> {
   const template = inject("pgTemplate");
   const name = `t_${randomBytes(6).toString("hex")}`;
   const admin = new pg.Client({ connectionString: adminUrl });
+  // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+  admin.on("error", () => {});
   await admin.connect();
   await admin.query(`create database ${name} template ${template}`);
   await admin.end();
@@ -28,22 +33,16 @@ export async function createTestDb(maxConnections = 4): Promise<TestDb> {
   const url = new URL(adminUrl);
   url.pathname = `/${name}`;
   const connectionString = url.toString();
-  const pool = new pg.Pool({ connectionString, max: maxConnections });
-  // `drop database ... with (force)` terminates sockets the pool is still closing, which surfaces as
-  // 57P01 on idle clients. Swallow only that, only during drop(); any other pool error fails the run.
-  let dropping = false;
-  pool.on("error", (error) => {
-    if (dropping && (error as { code?: string }).code === "57P01") return;
-    throw error;
-  });
+  const pool = new TestPool({ connectionString, max: maxConnections });
 
   return {
     pool,
     connectionString,
     async drop() {
-      dropping = true;
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });
+      // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.
+      cleanup.on("error", () => {});
       await cleanup.connect();
       await cleanup.query(`drop database if exists ${name} with (force)`);
       await cleanup.end();

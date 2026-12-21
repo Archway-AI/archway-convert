@@ -277,9 +277,32 @@ export function shopifySessionContext(
 }
 
 /**
- * Serializes every funnel-state and ledger transition for one purchase, including the first, before any state row
- * exists. Taken first in the tenant transaction and released at commit.
+ * Takes the locks every funnel-state and ledger write needs, first in its transaction and held to commit, in the order
+ * migration 0016 documents: the tenant row (shared), the tenant post-purchase lock (shared), then the purchase itself.
+ * `shop/redact` takes the first two exclusively in the same order, so it and this never deadlock. The purchase lock
+ * serializes every transition of one purchase, including the first, before any state row exists.
+ * Returns false, with nothing past the tenant row locked, when the tenant is not active: a redacted or uninstalled shop
+ * never gains post-purchase state.
  */
+async function lockActivePurchase(
+  client: pg.PoolClient,
+  tenantId: string,
+  referenceId: string,
+): Promise<boolean> {
+  const tenant = await client.query<{ status: string }>(
+    "select status from convert.tenants where tenant_id = $1 for share",
+    [tenantId],
+  );
+  if (tenant.rows[0]?.status !== "active") return false;
+  await client.query(
+    `select pg_catalog.pg_advisory_xact_lock_shared(
+       pg_catalog.hashtextextended('convert.post_purchase_tenant:' || $1::uuid::pg_catalog.text, 0))`,
+    [tenantId],
+  );
+  await lockPurchase(client, tenantId, referenceId);
+  return true;
+}
+
 async function lockPurchase(client: pg.PoolClient, tenantId: string, referenceId: string) {
   // The key convert.lock_post_purchase_references takes, so orders/create links under the same lock.
   await client.query(
@@ -336,9 +359,9 @@ const toState = (row: FunnelStateRow): FunnelState => ({
 
 /**
  * Moves the purchase's persisted funnel position to the requested step, or returns null when that move is not
- * allowed. A purchase enters at the funnel's first step and stays on the funnel it entered. Re-requesting the
- * current step keeps its original start, so a refresh never resets the countdown. Advancing follows the current
- * step's accept branch only once its changeset was signed and its decline branch only while none was.
+ * allowed or the tenant is no longer active. A purchase enters at the funnel's first step and stays on the funnel it
+ * entered. Re-requesting the current step keeps its original start, so a refresh never resets the countdown. Advancing
+ * follows the current step's accept branch only once its changeset was signed and its decline branch only while none was.
  */
 async function advanceFunnelState(
   deps: ApiDeps,
@@ -354,7 +377,7 @@ async function advanceFunnelState(
     deps.pool,
     tenantId,
     async (client) => {
-      await lockPurchase(client, tenantId, referenceId);
+      if (!(await lockActivePurchase(client, tenantId, referenceId))) return null;
       const select = async () =>
         (
           await client.query<FunnelStateRow>(
@@ -629,15 +652,11 @@ export function postPurchaseRoutes(deps: ApiDeps) {
       throw error;
     }
     // One signed changeset per (reference, funnel, step), at most POST_PURCHASE_MAX_DEPTH per reference, and only for
-    // the purchase's active step while its countdown runs. The share lock on the active tenant row serializes against
-    // shop/redact, which flips status first, so a concurrent uninstall never gains a ledger row after the redaction.
+    // the purchase's active step while its countdown runs. The locks serialize against uninstall and shop/redact, so
+    // neither is ever followed by a new ledger row.
     const claimed = await withTenantTransaction(deps.pool, tenantId, async (client) => {
-      await lockPurchase(client, tenantId, referenceId);
-      const active = await client.query(
-        "select 1 from convert.tenants where tenant_id = $1 and status = 'active' for share",
-        [tenantId],
-      );
-      if (active.rowCount !== 1) return "tenant_inactive" as const;
+      if (!(await lockActivePurchase(client, tenantId, referenceId)))
+        return "tenant_inactive" as const;
       const state = (
         await client.query<FunnelStateRow>(
           `select ${STATE_COLUMNS} from convert.post_purchase_funnel_state
