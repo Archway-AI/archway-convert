@@ -468,14 +468,18 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
       const parsed = RedactCustomerBody.safeParse(c.get("shellBody"));
       const key = parsed.success ? shopTenantKey(parsed.data.shopId) : undefined;
       if (!parsed.success || key === undefined) return fail(c, 400, "invalid_request");
-      const keys = customerRedactOrderKeys(parsed.data.ordersToRedact);
-      if (keys.length === 0) {
-        return c.json({ status: "redacted", deletedRows: 0 }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
-      }
       const tenantId = await locateTenant(pool, parsed.data.shopDomain, key);
       if (tenantId === undefined) {
         return c.json(
           { status: "skipped_unknown_tenant", deletedRows: 0 },
+          200,
+          SHOPIFY_SHELL_SECURITY_HEADERS,
+        );
+      }
+      const keys = customerRedactOrderKeys(parsed.data.ordersToRedact);
+      if (keys.length === 0) {
+        return c.json(
+          { status: "redacted", tenantId, deletedRows: 0 },
           200,
           SHOPIFY_SHELL_SECURITY_HEADERS,
         );

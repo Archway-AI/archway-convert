@@ -723,15 +723,56 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       expect(await again.json()).toEqual({ status: "redacted", tenantId, deletedRows: 0 });
     });
 
-    it("deletes nothing for an unknown shop or an empty key list", async () => {
-      expect(
-        await (await shell("redact-customer", { ...newShop(), ordersToRedact: ["123"] })).json(),
-      ).toEqual({ status: "skipped_unknown_tenant", deletedRows: 0 });
-      expect(
-        await (
-          await shell("redact-customer", { ...newShop(), ordersToRedact: ["", "nope"] })
-        ).json(),
-      ).toEqual({ status: "redacted", deletedRows: 0 });
+    it("skips an unknown shop whatever orders it names", async () => {
+      for (const ordersToRedact of [["123"], ["", "nope"], []]) {
+        const res = await shell("redact-customer", { ...newShop(), ordersToRedact });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ status: "skipped_unknown_tenant", deletedRows: 0 });
+      }
+    });
+
+    it("deletes nothing for a known shop with no usable order keys", async () => {
+      const shop = newShop();
+      const { tenantId } = await provision(shop);
+      await seedOrder(tenantId, "gid://shopify/Order/7001");
+      const before = await counts(tenantId);
+      for (const ordersToRedact of [[], ["", "nope"]]) {
+        const res = await shell("redact-customer", { ...shop, ordersToRedact });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ status: "redacted", tenantId, deletedRows: 0 });
+      }
+      expect(await counts(tenantId)).toEqual(before);
+    });
+
+    it("erases rows from every 1,000-key batch", async () => {
+      const shop = newShop();
+      const { tenantId } = await provision(shop);
+      // 501 numeric ids normalize to 1,002 keys: batch 1 holds keys 0-999, batch 2 keys 1,000-1,001.
+      const orders = Array.from({ length: 501 }, (_, i) => String(8_000_001 + i));
+      const first = orders[0]!;
+      const last = orders[500]!;
+      await seedOrder(tenantId, `gid://shopify/Order/${first}`);
+      await seedOrder(tenantId, last);
+      await seedOrder(tenantId, "gid://shopify/Order/9000001");
+
+      const res = await shell("redact-customer", { ...shop, ordersToRedact: orders });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ status: "redacted", tenantId, deletedRows: 8 });
+
+      const remaining = await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+        const out: Record<string, string[]> = {};
+        for (const table of ORDER_TABLES) {
+          const rows = await client.query<{ order_id: string }>(
+            `select order_id from convert.${table} where tenant_id = $1 order by order_id`,
+            [tenantId],
+          );
+          out[table] = rows.rows.map((row) => row.order_id);
+        }
+        return out;
+      });
+      for (const table of ORDER_TABLES) {
+        expect(remaining[table]).toEqual(["gid://shopify/Order/9000001"]);
+      }
     });
 
     it("refuses more than 10,000 orders or an over-long id", async () => {
