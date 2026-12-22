@@ -289,6 +289,35 @@ describe("Shopify Admin session auth through createApp", () => {
     expect(await resolve("not-a-token")).toBeNull();
   });
 
+  it("auto-provisions a new Shopify shop idempotently when autoProvision is enabled and serves /v1/config/export", async () => {
+    const freshShop = `managed-fresh-${randomUUID().slice(0, 8)}.myshopify.com`;
+    const resolve = createShopifyAdminSessionResolver({
+      ...shopifyAuth,
+      pool: h.db.pool,
+      autoProvision: true,
+    });
+    const token = adminToken({}, { nowMs: live(), shop: freshShop });
+    const [a, b, c] = await Promise.all([resolve(token), resolve(token), resolve(token)]);
+    expect(a).not.toBeNull();
+    expect(a && "allowedTenantIds" in a).toBe(true);
+    expect(b).toEqual(a);
+    expect(c).toEqual(a);
+    const provisionedTenantId = a && "allowedTenantIds" in a ? a.allowedTenantIds[0] : undefined;
+    expect(provisionedTenantId).toBeTruthy();
+
+    const app = createApp({
+      pool: h.db.pool,
+      hostPort: h.hostPort,
+      subjectHashKey: SUBJECT_KEY,
+      providerSecret: PROVIDER_SECRET,
+      rateLimits: false,
+      shopifyAdminSessionAuth: { ...shopifyAuth, autoProvision: true },
+    });
+    const exported = await send(app, "GET", "/v1/config/export", token);
+    expect(exported.status).toBe(200);
+    expect(((await exported.json()) as { tenantId: string }).tenantId).toBe(provisionedTenantId);
+  });
+
   it("serves every operator route for a Shopify principal without a tenantId", async () => {
     const app = makeApp();
     const token = adminToken({}, { nowMs: live() });
@@ -608,5 +637,31 @@ describe("SHOPIFY_ADMIN_SESSION_AUTH_ENABLED runtime configuration", () => {
     expect(
       parseRuntimeEnv({ ...prod, SHOPIFY_APP_SECRET: "x".repeat(32) }).shopifyAdminSessionAuth,
     ).toBeDefined();
+  });
+
+  it("parses SHOPIFY_ADMIN_SESSION_AUTO_PROVISION fail-closed and rejects invalid values", () => {
+    const off = parseRuntimeEnv({
+      ...required,
+      ...shopify,
+      SHOPIFY_ADMIN_SESSION_AUTH_ENABLED: "true",
+    });
+    expect(off.shopifyAdminSessionAuth?.autoProvision).toBe(false);
+
+    const on = parseRuntimeEnv({
+      ...required,
+      ...shopify,
+      SHOPIFY_ADMIN_SESSION_AUTH_ENABLED: "true",
+      SHOPIFY_ADMIN_SESSION_AUTO_PROVISION: "true",
+    });
+    expect(on.shopifyAdminSessionAuth?.autoProvision).toBe(true);
+
+    expect(() =>
+      parseRuntimeEnv({
+        ...required,
+        ...shopify,
+        SHOPIFY_ADMIN_SESSION_AUTH_ENABLED: "true",
+        SHOPIFY_ADMIN_SESSION_AUTO_PROVISION: "yes",
+      }),
+    ).toThrow("Invalid SHOPIFY_ADMIN_SESSION_AUTO_PROVISION");
   });
 });

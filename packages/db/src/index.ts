@@ -3,6 +3,7 @@ export {
   assertValidTenantId,
   CONVERT_APP_ROLE,
   CONVERT_SHOP_LOOKUP_ROLE,
+  ensureManagedShopifyTenant,
   isPgError,
   isValidUuid,
   provisionTenant,

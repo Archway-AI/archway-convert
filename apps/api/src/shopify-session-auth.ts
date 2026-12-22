@@ -1,6 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { scanForSecretsOrPii } from "@archwayai/convert-config";
-import { resolveActiveShopifyTenant, withTenantTransaction } from "@archwayai/convert-db";
+import {
+  ensureManagedShopifyTenant,
+  resolveActiveShopifyTenant,
+  withTenantTransaction,
+} from "@archwayai/convert-db";
 import type { Secret } from "@archwayai/convert-host";
 import {
   ShopifyTokenError,
@@ -275,6 +279,7 @@ export interface ShopifyAdminSessionResolverOptions {
   readonly appSecret: Secret;
   readonly pool: pg.Pool;
   readonly now?: (() => Date) | undefined;
+  readonly autoProvision?: boolean | undefined;
 }
 
 /** Scopes an embedded Shopify Admin operator holds on its own shop's tenant. Never break-glass force. */
@@ -303,7 +308,10 @@ export function createShopifyAdminSessionResolver(
       if (error instanceof ShopifySessionTokenError) return null;
       throw error;
     }
-    const tenantId = await resolveActiveShopifyTenant(options.pool, verified.shopDomain);
+    let tenantId = await resolveActiveShopifyTenant(options.pool, verified.shopDomain);
+    if (tenantId === null && options.autoProvision === true) {
+      tenantId = await ensureManagedShopifyTenant(options.pool, verified.shopDomain);
+    }
     if (tenantId === null) return { kind: "denied", status: 403, error: "forbidden" };
     return {
       actor: `shopify:${verified.sub}`,
