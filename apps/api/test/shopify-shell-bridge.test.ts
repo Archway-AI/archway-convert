@@ -925,6 +925,8 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       const bTenant = (await provision(b)).tenantId;
       expect(bTenant).toBe(deriveOAuthTenantId(keyFor(b.shopId)));
       const bBefore = await tenantRow(bTenant);
+      const shopABefore = await tenantRow(managedId);
+      const shopAConnsBefore = await connections(managedId);
 
       const res = await shell("provision", {
         shopDomain: a.shopDomain,
@@ -935,10 +937,14 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       expect(await res.json()).toEqual({ error: "shop_claimed_by_other_tenant" });
       expect(await tenantRow(bTenant)).toEqual(bBefore);
       expect(bBefore.connection).toMatchObject({ status: "active", shop_domain: b.shopDomain });
-      expect((await tenantRow(managedId)).tenant).toMatchObject({
-        status: "uninstalled",
-        shop_id: a.shopId,
+      expect(await tenantRow(managedId)).toEqual(shopABefore);
+      expect(await connections(managedId)).toEqual(shopAConnsBefore);
+      expect(shopABefore.tenant).toMatchObject({ status: "uninstalled", shop_id: a.shopId });
+      expect(shopABefore.connection).toMatchObject({
+        status: "disconnected",
+        shop_domain: a.shopDomain,
       });
+      expect(shopAConnsBefore).toHaveLength(1);
     });
   });
 });
