@@ -1,0 +1,588 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import {
+  managedShopifyTenantId,
+  resolveActiveShopifyTenant,
+  withTenantTransaction,
+  type DbClient,
+} from "@archwayai/convert-db";
+import {
+  customerRedactOrderKeys,
+  deriveOAuthTenantId,
+  markUninstalled,
+  parseTenantKey,
+  purgeShop,
+  requireReinstallAllowed,
+  SHOPIFY_DEPLOYMENT,
+  ShopRedactionIncompleteError,
+  tenantKeyToString,
+  type Secret,
+  type TenantKey,
+} from "@archwayai/convert-host";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import type pg from "pg";
+import { z } from "zod";
+import { SUPPORTED_SHOPIFY_API_VERSION } from "../runtime/env.ts";
+import {
+  createReplayGuard,
+  DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
+  REPLAY_GUARD_MAX_ENTRIES,
+  REPLAY_GUARD_RETRY_AFTER_SECONDS,
+  type ReplayGuard,
+} from "../signature.ts";
+
+/**
+ * Server-to-server lifecycle bridge for the flagship Shopify App (`https://shopify.archwayai.com`). The app already
+ * verified Shopify's install, uninstall and GDPR webhooks; it forwards each one here signed with
+ * `SHOPIFY_SHELL_PROVISIONING_SECRET` so Convert provisions and retires tenants without manual rows or admin tokens.
+ */
+export const SHOPIFY_SHELL_BRIDGE_CONTEXT = "shopify-shell-bridge-v1";
+export const SHOPIFY_SHELL_BRIDGE_PREFIX = "/v1/host/shopify/shell";
+export const MAX_SHOPIFY_SHELL_BODY_BYTES = 64 * 1024;
+export const SHOPIFY_SHELL_NONCE_HEADER = "x-archway-nonce";
+export const SHOPIFY_SHELL_TIMESTAMP_HEADER = "x-archway-timestamp";
+export const SHOPIFY_SHELL_SIGNATURE_HEADER = "x-archway-signature";
+
+/** Set on every bridge response, errors and 404s included. */
+export const SHOPIFY_SHELL_SECURITY_HEADERS = {
+  "cache-control": "private, no-store",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+} as const;
+
+const TIMESTAMP_RE = /^\d{1,12}$/;
+const NONCE_RE = /^[a-f0-9]{32,128}$/;
+const SIGNATURE_RE = /^v2=([a-f0-9]{64})$/;
+const SHOP_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
+const SCOPE_RE = /^[a-z_]{1,64}$/;
+const CONTROL_CHARS_RE = /\p{Cc}/u;
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+/** `convert.redact_customer_orders` takes at most this many order keys per call. */
+const REDACT_ORDER_KEYS_PER_CALL = 1_000;
+const REPLAY_SCOPE = "shopify-shell";
+const UNIQUE_VIOLATION = "23505";
+const ACTIVE_SHOP_INDEX = "uq_convert_host_connections_shopify_active_shop";
+const TENANT_KEY_CONSTRAINT = "tenants_tenant_key_key";
+
+export interface ShopifyShellBridgeSigningInput {
+  /** Defaults to `POST`, the only method the bridge serves. */
+  readonly method?: string | undefined;
+  /** The exact request pathname, for example `/v1/host/shopify/shell/provision`. */
+  readonly path: string;
+  readonly timestamp: string;
+  readonly nonce: string;
+  readonly body: string | Uint8Array;
+}
+
+/**
+ * `v2=<hex>` HMAC-SHA256 over
+ * `["shopify-shell-bridge-v1", METHOD, pathname, timestamp, nonce, rawBody].join("\n")`.
+ */
+export function signShopifyShellBridgePayload(
+  secret: Secret,
+  input: ShopifyShellBridgeSigningInput,
+): string {
+  const hmac = createHmac("sha256", secret.reveal());
+  hmac.update(
+    [
+      SHOPIFY_SHELL_BRIDGE_CONTEXT,
+      (input.method ?? "POST").toUpperCase(),
+      input.path,
+      input.timestamp,
+      input.nonce,
+      "",
+    ].join("\n"),
+  );
+  hmac.update(input.body);
+  return `v2=${hmac.digest("hex")}`;
+}
+
+interface LifecycleTenantCache {
+  invalidate(tenantId: string): void;
+}
+
+interface LifecycleSnapshotCache {
+  invalidateTenant(tenantId: string): unknown;
+}
+
+export interface ShopifyShellBridgeOptions {
+  readonly pool: pg.Pool;
+  readonly secret: Secret;
+  readonly activeTenants?: LifecycleTenantCache | undefined;
+  readonly snapshotCache?: LifecycleSnapshotCache | false | undefined;
+  /** Accepted clock skew either way, in seconds. Default 300. */
+  readonly toleranceSeconds?: number | undefined;
+  /** Only an explicit `false` turns replay rejection off (tests that resend identical bytes). */
+  readonly dedupeReplays?: boolean | undefined;
+  /** Defaults to a dedicated guard holding at most 50,000 live requests. */
+  readonly replayGuard?: ReplayGuard | undefined;
+  /** Per-IP limiter run before any other check. */
+  readonly rateLimit?: MiddlewareHandler | undefined;
+  readonly now?: (() => Date) | undefined;
+}
+
+interface BridgeEnv {
+  Variables: { shellBody: unknown };
+}
+
+type ErrorStatus = 400 | 401 | 409 | 413 | 415 | 500 | 503;
+
+/** A refusal decided inside a tenant transaction; thrown so the transaction rolls back. */
+class BridgeRefusal extends Error {
+  readonly status: 409 | 500;
+  readonly code: string;
+  constructor(status: 409 | 500, code: string) {
+    super(code);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const shopDomain = z.string().max(253).regex(SHOP_DOMAIN_RE);
+const shopId = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((value) => value === value.trim() && !CONTROL_CHARS_RE.test(value));
+
+const ProvisionBody = z.strictObject({
+  shopDomain,
+  shopId,
+  scopes: z
+    .array(z.string().regex(SCOPE_RE))
+    .max(64)
+    .refine((scopes) => new Set(scopes).size === scopes.length),
+  displayName: z
+    .string()
+    .max(200)
+    .refine((value) => !CONTROL_CHARS_RE.test(value))
+    .optional(),
+});
+const UninstallBody = z.strictObject({ shopDomain, shopId });
+const RedactShopBody = z.strictObject({ shopDomain, shopId, confirmedNotLive: z.boolean() });
+const RedactCustomerBody = z.strictObject({
+  shopDomain,
+  shopId,
+  ordersToRedact: z.array(z.string().max(128)).max(10_000),
+});
+
+function fail(c: Context, status: ErrorStatus, error: string, headers?: Record<string, string>) {
+  return c.json({ error }, status, { ...SHOPIFY_SHELL_SECURITY_HEADERS, ...headers });
+}
+
+const securityHeaders: MiddlewareHandler = async (c, next) => {
+  await next();
+  for (const [name, value] of Object.entries(SHOPIFY_SHELL_SECURITY_HEADERS)) {
+    c.res.headers.set(name, value);
+  }
+};
+
+const requireJson: MiddlewareHandler = async (c, next) => {
+  const mediaType = c.req.header("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  if (mediaType !== "application/json") return fail(c, 415, "invalid_content_type");
+  await next();
+};
+
+const sizeLimit = bodyLimit({
+  maxSize: MAX_SHOPIFY_SHELL_BODY_BYTES,
+  onError: (c) => fail(c, 413, "payload_too_large"),
+});
+
+function hmacMatches(
+  secret: Secret,
+  received: string,
+  input: ShopifyShellBridgeSigningInput,
+): boolean {
+  const expected = Buffer.from(signShopifyShellBridgePayload(secret, input).slice(3), "hex");
+  const actual = Buffer.from(received, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function authenticate(options: ShopifyShellBridgeOptions): MiddlewareHandler<BridgeEnv> {
+  const tolerance = options.toleranceSeconds ?? DEFAULT_TIMESTAMP_TOLERANCE_SECONDS;
+  if (!Number.isSafeInteger(tolerance) || tolerance < 1) {
+    throw new RangeError("toleranceSeconds must be a positive integer");
+  }
+  const guard =
+    options.dedupeReplays === false
+      ? undefined
+      : (options.replayGuard ??
+        createReplayGuard({
+          maxEntries: REPLAY_GUARD_MAX_ENTRIES,
+          maxPerTenant: REPLAY_GUARD_MAX_ENTRIES,
+        }));
+  return async (c, next) => {
+    const timestamp = c.req.header(SHOPIFY_SHELL_TIMESTAMP_HEADER);
+    const nonce = c.req.header(SHOPIFY_SHELL_NONCE_HEADER);
+    const signature = SIGNATURE_RE.exec(c.req.header(SHOPIFY_SHELL_SIGNATURE_HEADER) ?? "")?.[1];
+    if (timestamp === undefined || !TIMESTAMP_RE.test(timestamp)) {
+      return fail(c, 401, "invalid_timestamp");
+    }
+    if (nonce === undefined || !NONCE_RE.test(nonce) || signature === undefined) {
+      return fail(c, 401, "invalid_signature");
+    }
+    const nowMs = (options.now?.() ?? new Date()).getTime();
+    if (Math.abs(nowMs / 1000 - Number(timestamp)) > tolerance) {
+      return fail(c, 401, "stale_timestamp");
+    }
+    const raw = new Uint8Array(await c.req.arrayBuffer());
+    if (raw.byteLength > MAX_SHOPIFY_SHELL_BODY_BYTES) return fail(c, 413, "payload_too_large");
+    const path = new URL(c.req.raw.url).pathname;
+    if (
+      !hmacMatches(options.secret, signature, {
+        method: c.req.method,
+        path,
+        timestamp,
+        nonce,
+        body: raw,
+      })
+    ) {
+      return fail(c, 401, "invalid_signature");
+    }
+    if (guard !== undefined) {
+      const key = createHash("sha256")
+        .update([timestamp, nonce, signature].join("\0"))
+        .digest("hex");
+      const claim = guard.claim(key, REPLAY_SCOPE, nowMs + tolerance * 2 * 1000, nowMs);
+      if (claim === "replay") return fail(c, 401, "replayed_request");
+      if (claim === "capacity") {
+        return fail(c, 503, "replay_guard_saturated", {
+          "retry-after": String(REPLAY_GUARD_RETRY_AFTER_SECONDS),
+        });
+      }
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(UTF8.decode(raw));
+    } catch {
+      return fail(c, 400, "invalid_request");
+    }
+    c.set("shellBody", body);
+    await next();
+  };
+}
+
+/** The shop's tenant key, or `undefined` when `shopId` is not a Shopify shop id. */
+function shopTenantKey(id: string): TenantKey | undefined {
+  const parsed = parseTenantKey({
+    kind: "shop",
+    host: "shopify",
+    deployment: SHOPIFY_DEPLOYMENT,
+    shopId: id,
+  });
+  return parsed.ok ? parsed.value : undefined;
+}
+
+/** The deployment `ensureManagedShopifyTenant` (Managed Install first visit) binds its tenants to. */
+const MANAGED_DEPLOYMENT = "default";
+
+/**
+ * A tenant row is this shop's when it is a Shopify tenant not bound to another shop id, and it carries either the
+ * shop's standard OAuth / shell key on the `shopify` deployment or the Managed Install key `shopify:default:<domain>`
+ * on the `default` deployment. `matches` is false for an existing row bound elsewhere; no row means no such tenant.
+ */
+const MATCH_BINDING = `select status, deployment,
+       (host = 'shopify' and (shop_id is null or shop_id = $2)
+         and ((tenant_key = $3 and deployment = $4)
+           or (tenant_key = 'shopify:default:' || $5 and deployment = '${MANAGED_DEPLOYMENT}'))) as matches
+   from convert.tenants
+  where tenant_id = $1`;
+
+interface Binding {
+  readonly status: string;
+  readonly deployment: string;
+}
+
+function bindingParams(tenantId: string, domain: string, key: TenantKey) {
+  return [
+    tenantId,
+    key.kind === "shop" ? key.shopId : null,
+    tenantKeyToString(key),
+    SHOPIFY_DEPLOYMENT,
+    domain,
+  ];
+}
+
+type BindingState = "match" | "conflict" | "absent";
+
+/** Whether `tenantId` is this shop's Shopify tenant. Read-only, inside the tenant's own RLS scope. */
+async function bindingState(
+  pool: pg.Pool,
+  tenantId: string,
+  domain: string,
+  key: TenantKey,
+): Promise<BindingState> {
+  return withTenantTransaction(
+    pool,
+    tenantId,
+    async (client) => {
+      const row = (
+        await client.query<{ matches: boolean }>(
+          MATCH_BINDING,
+          bindingParams(tenantId, domain, key),
+        )
+      ).rows[0];
+      if (row === undefined) return "absent";
+      return row.matches ? "match" : "conflict";
+    },
+    { readOnly: true },
+  );
+}
+
+async function tenantMatchesKey(
+  pool: pg.Pool,
+  tenantId: string,
+  domain: string,
+  key: TenantKey,
+): Promise<boolean> {
+  return (await bindingState(pool, tenantId, domain, key)) === "match";
+}
+
+/**
+ * Locks the tenant row and returns its status and the deployment it is bound to, or refuses when the binding no
+ * longer matches the shop.
+ */
+async function lockBinding(
+  client: DbClient,
+  tenantId: string,
+  domain: string,
+  key: TenantKey,
+): Promise<Binding> {
+  const row = (
+    await client.query<Binding & { matches: boolean }>(
+      `${MATCH_BINDING} for update`,
+      bindingParams(tenantId, domain, key),
+    )
+  ).rows[0];
+  if (row === undefined || !row.matches) throw new BridgeRefusal(409, "tenant_binding_conflict");
+  return { status: row.status, deployment: row.deployment };
+}
+
+/** The shop's key on the deployment its tenant is actually bound to. */
+function keyOn(key: TenantKey, deployment: string): TenantKey {
+  return { ...key, deployment } as TenantKey;
+}
+
+/**
+ * The shop's existing tenant, each candidate only if its binding matches: the active one for its domain, else the
+ * derived standard one, else the Managed Install one, which an uninstalled or redacted Managed Install still holds.
+ */
+async function locateTenant(
+  pool: pg.Pool,
+  domain: string,
+  key: TenantKey,
+): Promise<string | undefined> {
+  const active = await resolveActiveShopifyTenant(pool, domain);
+  if (active !== null && (await tenantMatchesKey(pool, active, domain, key))) return active;
+  const derived = deriveOAuthTenantId(key);
+  if (derived !== active && (await tenantMatchesKey(pool, derived, domain, key))) return derived;
+  const managed = managedShopifyTenantId(domain);
+  if (managed !== active && (await tenantMatchesKey(pool, managed, domain, key))) return managed;
+  return undefined;
+}
+
+/**
+ * The tenant `/provision` binds: the domain's active tenant when it is this shop, else its existing derived or
+ * Managed Install tenant, else a new derived one. Refuses when the active or Managed Install tenant is another shop's,
+ * whether or not this shop already has a derived tenant.
+ */
+async function provisionTarget(pool: pg.Pool, domain: string, key: TenantKey): Promise<string> {
+  const derived = deriveOAuthTenantId(key);
+  const active = await resolveActiveShopifyTenant(pool, domain);
+  if (active !== null) {
+    // A legacy tenant created before ids were derived keeps its id when it is this same shop.
+    if (active === derived || (await tenantMatchesKey(pool, active, domain, key))) return active;
+    throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
+  }
+  // The domain's Managed Install tenant, even uninstalled, still belongs to its shop: refuse before this shop's own
+  // derived tenant could be bound to a domain another shop holds.
+  const managed = managedShopifyTenantId(domain);
+  const managedState = await bindingState(pool, managed, domain, key);
+  if (managedState === "conflict") throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
+  if (await tenantMatchesKey(pool, derived, domain, key)) return derived;
+  return managedState === "match" ? managed : derived;
+}
+
+function isUniqueViolation(error: unknown, constraint: string): boolean {
+  const pgError = error as { code?: unknown; constraint?: unknown } | null;
+  return pgError?.code === UNIQUE_VIOLATION && pgError.constraint === constraint;
+}
+
+export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Hono<BridgeEnv> {
+  const { pool } = options;
+  const app = new Hono<BridgeEnv>();
+  const invalidate = (tenantId: string): void => {
+    options.activeTenants?.invalidate(tenantId);
+    if (options.snapshotCache) options.snapshotCache.invalidateTenant(tenantId);
+  };
+  const auth = authenticate(options);
+  const passThrough: MiddlewareHandler = (_c, next) => next();
+
+  app.use("*", securityHeaders);
+  for (const path of ["/provision", "/uninstall", "/redact-shop", "/redact-customer"]) {
+    app.post(path, options.rateLimit ?? passThrough, requireJson, sizeLimit, auth);
+  }
+
+  /** Runs `handler`, turning a bridge refusal or an unexpected redaction gap into its JSON answer. */
+  const answer = async (c: Context<BridgeEnv>, handler: () => Promise<Response>) => {
+    try {
+      return await handler();
+    } catch (error) {
+      if (error instanceof BridgeRefusal) return fail(c, error.status, error.code);
+      if (error instanceof ShopRedactionIncompleteError) {
+        return fail(c, 409, "redaction_incomplete");
+      }
+      if (isUniqueViolation(error, ACTIVE_SHOP_INDEX)) {
+        return fail(c, 409, "shop_claimed_by_other_tenant");
+      }
+      if (isUniqueViolation(error, TENANT_KEY_CONSTRAINT)) {
+        return fail(c, 409, "tenant_binding_conflict");
+      }
+      throw error;
+    }
+  };
+
+  app.post("/provision", (c) =>
+    answer(c, async () => {
+      const parsed = ProvisionBody.safeParse(c.get("shellBody"));
+      const key = parsed.success ? shopTenantKey(parsed.data.shopId) : undefined;
+      if (!parsed.success || key === undefined) return fail(c, 400, "invalid_request");
+      const { shopDomain: domain, shopId: id, scopes, displayName = "" } = parsed.data;
+      const tenantId = await provisionTarget(pool, domain, key);
+      const created = await withTenantTransaction(pool, tenantId, async (client) => {
+        const inserted = await client.query(
+          `insert into convert.tenants
+             (tenant_id, tenant_key, host, deployment, shop_id, client_id, display_name, status)
+           values ($1, $2, 'shopify', $3, $4, null, $5, 'uninstalled')
+           on conflict (tenant_id) do nothing
+           returning tenant_id`,
+          [tenantId, tenantKeyToString(key), SHOPIFY_DEPLOYMENT, id, displayName],
+        );
+        const { status, deployment } = await lockBinding(client, tenantId, domain, key);
+        if (status === "uninstalled") {
+          await requireReinstallAllowed(client, tenantId, keyOn(key, deployment));
+        }
+        const taken = await client.query<{ taken: boolean }>(
+          "select convert.is_shopify_shop_claimed_by_other_tenant($1, $2) as taken",
+          [tenantId, domain],
+        );
+        if (taken.rows[0]?.taken === true) {
+          throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
+        }
+        await client.query(
+          `update convert.tenants
+              set status = 'active', shop_id = coalesce(shop_id, $2),
+                  display_name = case when $3 <> '' then $3 else display_name end,
+                  updated_at = now()
+            where tenant_id = $1`,
+          [tenantId, id, displayName],
+        );
+        await client.query(
+          `insert into convert.host_connections
+             (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)
+           values ($1, 'shopify', $2, $3, $4, $5, 'active', now())
+           on conflict (tenant_id, host, deployment) do update
+             set shop_domain = excluded.shop_domain, api_version = excluded.api_version,
+                 scopes = excluded.scopes, status = 'active', installed_at = now(),
+                 uninstalled_at = null, updated_at = now()`,
+          [tenantId, deployment, domain, SUPPORTED_SHOPIFY_API_VERSION, scopes],
+        );
+        return inserted.rowCount === 1;
+      });
+      invalidate(tenantId);
+      return c.json(
+        { status: "active", tenantId, shopDomain: domain, created },
+        200,
+        SHOPIFY_SHELL_SECURITY_HEADERS,
+      );
+    }),
+  );
+
+  app.post("/uninstall", (c) =>
+    answer(c, async () => {
+      const parsed = UninstallBody.safeParse(c.get("shellBody"));
+      const key = parsed.success ? shopTenantKey(parsed.data.shopId) : undefined;
+      if (!parsed.success || key === undefined) return fail(c, 400, "invalid_request");
+      const tenantId = await locateTenant(pool, parsed.data.shopDomain, key);
+      if (tenantId === undefined) {
+        return c.json({ status: "skipped_unknown_tenant" }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+      }
+      await withTenantTransaction(pool, tenantId, async (client) => {
+        await lockBinding(client, tenantId, parsed.data.shopDomain, key);
+        await markUninstalled(client, tenantId);
+      });
+      invalidate(tenantId);
+      return c.json({ status: "uninstalled", tenantId }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+    }),
+  );
+
+  app.post("/redact-shop", (c) =>
+    answer(c, async () => {
+      const parsed = RedactShopBody.safeParse(c.get("shellBody"));
+      const key = parsed.success ? shopTenantKey(parsed.data.shopId) : undefined;
+      if (!parsed.success || key === undefined) return fail(c, 400, "invalid_request");
+      const tenantId = await locateTenant(pool, parsed.data.shopDomain, key);
+      if (tenantId === undefined) {
+        return c.json({ status: "skipped_unknown_tenant" }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+      }
+      const retained = await withTenantTransaction(pool, tenantId, async (client) => {
+        const { status } = await lockBinding(client, tenantId, parsed.data.shopDomain, key);
+        // A delayed shop/redact must never purge a shop that reinstalled after its uninstall.
+        if (!parsed.data.confirmedNotLive && status !== "uninstalled") {
+          throw new BridgeRefusal(409, "shop_is_active");
+        }
+        return purgeShop(client, tenantId);
+      });
+      invalidate(tenantId);
+      if (retained.length > 0) return fail(c, 500, "redaction_incomplete");
+      return c.json({ status: "redacted", tenantId }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+    }),
+  );
+
+  app.post("/redact-customer", (c) =>
+    answer(c, async () => {
+      const parsed = RedactCustomerBody.safeParse(c.get("shellBody"));
+      const key = parsed.success ? shopTenantKey(parsed.data.shopId) : undefined;
+      if (!parsed.success || key === undefined) return fail(c, 400, "invalid_request");
+      const tenantId = await locateTenant(pool, parsed.data.shopDomain, key);
+      if (tenantId === undefined) {
+        return c.json(
+          { status: "skipped_unknown_tenant", deletedRows: 0 },
+          200,
+          SHOPIFY_SHELL_SECURITY_HEADERS,
+        );
+      }
+      const keys = customerRedactOrderKeys(parsed.data.ordersToRedact);
+      if (keys.length === 0) {
+        return c.json(
+          { status: "redacted", tenantId, deletedRows: 0 },
+          200,
+          SHOPIFY_SHELL_SECURITY_HEADERS,
+        );
+      }
+      const deletedRows = await withTenantTransaction(
+        pool,
+        tenantId,
+        async (client) => {
+          let total = 0;
+          for (let start = 0; start < keys.length; start += REDACT_ORDER_KEYS_PER_CALL) {
+            const res = await client.query<{ n: number }>(
+              "select convert.redact_customer_orders($1, $2) as n",
+              [tenantId, keys.slice(start, start + REDACT_ORDER_KEYS_PER_CALL)],
+            );
+            total += res.rows[0]?.n ?? 0;
+          }
+          return total;
+        },
+        { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000 },
+      );
+      return c.json(
+        { status: "redacted", tenantId, deletedRows },
+        200,
+        SHOPIFY_SHELL_SECURITY_HEADERS,
+      );
+    }),
+  );
+
+  return app;
+}

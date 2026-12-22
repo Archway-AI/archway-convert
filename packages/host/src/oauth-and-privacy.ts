@@ -156,7 +156,7 @@ async function lifecycleTenantId(
   const resolved = await deps.resolveTenantId(key);
   if (resolved !== undefined) return resolved;
   // The host can uninstall after OAuth commits but before onInstalled publishes the binding.
-  const candidate = oauthTenantId(key);
+  const candidate = deriveOAuthTenantId(key);
   return withTenantTransaction(
     deps.pool,
     candidate,
@@ -255,7 +255,8 @@ export function createConvertCustomerRedactHandler(
   };
 }
 
-async function markUninstalled(client: DbClient, tenantId: string): Promise<void> {
+/** Marks the tenant uninstalled and its connections disconnected. Call with the tenant row locked `for update`. */
+export async function markUninstalled(client: DbClient, tenantId: string): Promise<void> {
   await client.query(
     "update convert.tenants set status = 'uninstalled', updated_at = now() where tenant_id = $1",
     [tenantId],
@@ -284,9 +285,10 @@ async function lockShopPostPurchase(client: DbClient, tenantId: string): Promise
 
 /**
  * Deletes inside the tenant's own transaction; FORCE RLS keeps every statement to this tenant's rows. Post-purchase
- * rows go under the exclusive tenant post-purchase lock, ledger rows before funnel rows.
+ * rows go under the exclusive tenant post-purchase lock, ledger rows before funnel rows. Call with the tenant row
+ * locked `for update`. Returns the tables that still hold rows (empty when the purge is complete).
  */
-async function purgeShop(client: DbClient, tenantId: string): Promise<readonly string[]> {
+export async function purgeShop(client: DbClient, tenantId: string): Promise<readonly string[]> {
   await markUninstalled(client, tenantId);
   await lockShopPostPurchase(client, tenantId);
   for (const table of SHOP_REDACT_TABLES) {
@@ -485,8 +487,11 @@ function withCookies(response: Response, setCookie: readonly string[]): Response
 const failure = (status: number, error: string): Response =>
   withCookies(Response.json({ error }, { status }), []);
 
-/** UUIDv8 for a new, host-verified tenant. Retry uses the same RLS scope even if indexing failed. */
-function oauthTenantId(key: TenantKey): string {
+/**
+ * UUIDv8 for a new, host-verified tenant. Retry uses the same RLS scope even if indexing failed. Every install path
+ * (OAuth here, the Shopify shell bridge in `apps/api`) must use this one derivation so a shop maps to one tenant id.
+ */
+export function deriveOAuthTenantId(key: TenantKey): string {
   const bytes = createHash("sha256")
     .update("archway-convert:oauth-tenant:v1\0")
     .update(tenantKeyToString(key))
@@ -497,8 +502,19 @@ function oauthTenantId(key: TenantKey): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/** An ordinary uninstall keeps its disconnected binding. Redaction removes it. */
-async function requireReinstallAllowed(
+/** A reinstall refused because an earlier `shop/redact` left receipts behind without a disconnected binding. */
+export class ShopRedactionIncompleteError extends Error {
+  override name = "ShopRedactionIncompleteError";
+  constructor() {
+    super("Shop redaction incomplete");
+  }
+}
+
+/**
+ * An ordinary uninstall keeps its disconnected binding. Redaction removes it. Throws `ShopRedactionIncompleteError`
+ * when a redacted shop still holds receipts. Call with the tenant row already locked `for update`.
+ */
+export async function requireReinstallAllowed(
   client: DbClient,
   tenantId: string,
   key: TenantKey,
@@ -511,7 +527,7 @@ async function requireReinstallAllowed(
      ) limit 1`,
     [tenantId, key.host, key.deployment],
   );
-  if (pending.rowCount) throw new Error("Shop redaction incomplete");
+  if (pending.rowCount) throw new ShopRedactionIncompleteError();
 }
 
 async function activateTenant(
@@ -562,7 +578,7 @@ function installCustody(
         throw new Error("Install tenant mismatch");
       }
       const resolved = await deps.resolveTenantId(key);
-      const tenantId = resolved ?? oauthTenantId(key);
+      const tenantId = resolved ?? deriveOAuthTenantId(key);
       // Host-kit retains a re-consent with insufficient scopes but refuses the install.
       const activate = scopesSatisfy(record.scopes, host.scopes);
       const missed = new Error("Grant changed during install");

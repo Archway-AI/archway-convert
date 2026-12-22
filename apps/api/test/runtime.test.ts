@@ -66,6 +66,7 @@ describe("standalone runtime configuration", () => {
       commerceEnabled: false,
       shopifyEnabled: false,
       shopifyAdminSessionAuthEnabled: false,
+      shopifyShellBridgeEnabled: false,
     });
   });
 
@@ -533,6 +534,64 @@ describe("standalone runtime configuration", () => {
     ["COMMERCE_ORG_ID", randomUUID()],
   ])("rejects invalid or conflicting %s", (key, value) => {
     expect(() => parseRuntimeEnv({ ...env, [key]: value })).toThrow();
+  });
+});
+
+describe("SHOPIFY_SHELL_PROVISIONING_SECRET", () => {
+  const prod = {
+    ...env,
+    NODE_ENV: "production",
+    DATABASE_URL: "postgresql://db.internal/convert?sslmode=verify-full",
+    CONVERT_SUBJECT_HASH_KEY: "k".repeat(32),
+    CONVERT_PROVIDER_SECRET: "p".repeat(32),
+    CONVERT_ADMIN_TOKEN: "a".repeat(32),
+  };
+
+  it("is off by default and enables the bridge when set", () => {
+    const off = parseRuntimeEnv(env);
+    expect(off.shopifyShellProvisioningSecret).toBeUndefined();
+    expect(summarizeRuntimeConfig(off).shopifyShellBridgeEnabled).toBe(false);
+    const on = parseRuntimeEnv({ ...env, SHOPIFY_SHELL_PROVISIONING_SECRET: "s".repeat(16) });
+    expect(on.shopifyShellProvisioningSecret?.reveal()).toBe("s".repeat(16));
+    expect(summarizeRuntimeConfig(on).shopifyShellBridgeEnabled).toBe(true);
+    expect(JSON.stringify(summarizeRuntimeConfig(on))).not.toContain("s".repeat(16));
+  });
+
+  it("refuses a weak or whitespace-padded secret without quoting it", () => {
+    for (const value of ["weak-canary", " ".repeat(20), " weak-canary-pad "]) {
+      const parse = () => parseRuntimeEnv({ ...env, SHOPIFY_SHELL_PROVISIONING_SECRET: value });
+      expect(parse).toThrow(/SHOPIFY_SHELL_PROVISIONING_SECRET/);
+      expect(parse).not.toThrow(/canary/);
+    }
+  });
+
+  it("enforces the 32-byte trimmed floor in production", () => {
+    expect(
+      parseRuntimeEnv({ ...prod, SHOPIFY_SHELL_PROVISIONING_SECRET: "s".repeat(32) })
+        .shopifyShellProvisioningSecret,
+    ).toBeDefined();
+    for (const value of ["s".repeat(20), "s".repeat(24) + " ".repeat(12)]) {
+      expect(() => parseRuntimeEnv({ ...prod, SHOPIFY_SHELL_PROVISIONING_SECRET: value })).toThrow(
+        /SHOPIFY_SHELL_PROVISIONING_SECRET must be at least 32 bytes in production/,
+      );
+    }
+  });
+
+  it("works alongside Shopify Admin session auth with no static admin token", () => {
+    const { CONVERT_ADMIN_TOKEN: _token, CONVERT_ADMIN_TENANT_IDS: _ids, ...base } = env;
+    const config = parseRuntimeEnv({
+      ...base,
+      SHOPIFY_API_KEY: "shopify-api-key",
+      SHOPIFY_APP_SECRET: "shopify-app-secret-" + randomUUID(),
+      SHOPIFY_APP_ORIGIN: "https://shopify.archwayai.com",
+      SHOPIFY_ADMIN_SESSION_AUTH_ENABLED: "true",
+      SHOPIFY_SHELL_PROVISIONING_SECRET: "s".repeat(32),
+    });
+    expect(summarizeRuntimeConfig(config)).toMatchObject({
+      shopifyAdminSessionAuthEnabled: true,
+      shopifyShellBridgeEnabled: true,
+    });
+    expect(config.resolveAdminSession).toBeUndefined();
   });
 });
 

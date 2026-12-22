@@ -114,6 +114,9 @@ export async function bootConvertApiServer(
       ...(config.shopifyAdminSessionAuth
         ? { shopifyAdminSessionAuth: config.shopifyAdminSessionAuth }
         : {}),
+      ...(config.shopifyShellProvisioningSecret
+        ? { shopifyShellProvisioningSecret: config.shopifyShellProvisioningSecret }
+        : {}),
       renderTimeoutMs: config.renderTimeoutMs,
       rateLimits: { trustedProxyHops: config.trustedProxyHops },
       resolveCommerceTenant:

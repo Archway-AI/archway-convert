@@ -335,7 +335,11 @@ export async function provisionTenant(
 const MANAGED_SHOPIFY_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
 const MANAGED_SHOPIFY_API_VERSION = "2026-10";
 
-function managedShopifyTenantId(domain: string): string {
+/**
+ * The deterministic tenant id `ensureManagedShopifyTenant` gives a Managed Install's `*.myshopify.com` domain
+ * (tenant key `shopify:default:<domain>`, deployment `default`). Pass the lowercased domain.
+ */
+export function managedShopifyTenantId(domain: string): string {
   const bytes = createHash("sha256").update(`archway-convert:managed-shopify:${domain}`).digest();
   bytes[6] = (bytes[6]! & 0x0f) | 0x50;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;

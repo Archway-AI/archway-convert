@@ -51,7 +51,7 @@ Signed requests are also replay-protected. The replay key is the tenant, timesta
 
 With `NODE_ENV=production` (set by the image):
 
-- `CONVERT_SUBJECT_HASH_KEY`, every provider secret, `CONVERT_STOREFRONT_SESSION_SECRET`, `CONVERT_POST_PURCHASE_SIGNING_KEY`, `CONVERT_APPROVAL_SIGNING_KEY` and every admin token must be at least 32 bytes.
+- `CONVERT_SUBJECT_HASH_KEY`, every provider secret, `CONVERT_STOREFRONT_SESSION_SECRET`, `CONVERT_POST_PURCHASE_SIGNING_KEY`, `CONVERT_APPROVAL_SIGNING_KEY`, `SHOPIFY_SHELL_PROVISIONING_SECRET` and every admin token must be at least 32 bytes.
 - A `DATABASE_URL` host other than `localhost`, `127.0.0.1` or `::1` must carry `sslmode=require`, `verify-ca` or `verify-full`. Set `CONVERT_DATABASE_SSL_OPTIONAL=true` only for a private network that terminates TLS elsewhere.
 - `bootConvertApiServer` refuses to start without an injected `hostPort`. The standalone `serve.js` has none, so set `CONVERT_ALLOW_UNBOUND_HOST=true` only for an API that deliberately has no host grant.
 - Pooled connections carry `statement_timeout` of 30 s and `idle_in_transaction_session_timeout` of 15 s.
@@ -156,6 +156,27 @@ Set `CONVERT_ADMIN_FRAME_ANCESTORS` to a comma-separated or space-separated list
 For a single Commerce binding, set all four of `COMMERCE_ORG_ID` (the provisioned Convert tenant UUID), `COMMERCE_CLIENT_ID`, `COMMERCE_CLIENT_SECRET` (at least 16 bytes) and `COMMERCE_SHOP_DOMAIN` (hostname only). The client secret verifies Commerce renders and webhooks. Use a distinct secret per shop.
 
 Standalone processes have no outbound host grant or survey destination. For live host operations, inject an authorized `hostPort` into the boot functions. For exports, inject a `surveyExportSink` into `bootConvertWorker` that returns an opaque reference. The worker fails an export whose reference is empty, longer than 256 characters, or holds control characters, credentials, secrets or PII. An export over 100,000 rows fails before any row reaches the sink. With a `surveyExportPageSink`, the worker reads the export's ordered response IDs in one repeatable-read snapshot first, so a row committed later can neither push the export over the cap after pages have gone out nor shift rows between pages. Before each page and before `complete` it rechecks that the tenant is active, and stops without calling the sink again when it is not. A response erased by `customers/redact` mid-export is left out. Keep live backfills and exports off queues consumed by unconfigured workers, which will fail those jobs. Workflow runs store only static error messages and SQLSTATE codes, never driver or connection text.
+
+### Shopify shell provisioning bridge
+
+Set `SHOPIFY_SHELL_PROVISIONING_SECRET` to let the flagship Shopify App (`https://shopify.archwayai.com`) provision and retire Shopify tenants itself. The key needs at least 16 bytes after trimming whitespace, and at least 32 bytes in production. Store the same value only in the Shopify App's secret store. Without the key, every `/v1/host/shopify/shell/*` path returns 404. The bridge needs no static admin token and works alongside `SHOPIFY_ADMIN_SESSION_AUTH_ENABLED=true` and `CONSOLE_OIDC_ENABLED=true`.
+
+The Shopify App sends `POST` requests with `Content-Type: application/json` and a body of at most 64 KiB. Each request carries three headers:
+
+- `X-Archway-Timestamp`: Unix seconds, within 300 seconds of the server clock.
+- `X-Archway-Nonce`: 32 to 128 lowercase hex characters, fresh for every request.
+- `X-Archway-Signature`: `v2=<hex>`, the HMAC-SHA256 of `["shopify-shell-bridge-v1", "POST", pathname, timestamp, nonce, rawBody].join("\n")`. Use `signShopifyShellBridgePayload` from `@archwayai/convert-api`.
+
+Each process refuses a repeated request inside the window with 401 `replayed_request`, and answers 503 `replay_guard_saturated` with `Retry-After: 5` when it holds 50,000 live requests. Every response is `Cache-Control: private, no-store`.
+
+| Route              | Body                                                      | Effect                                                                                                                                                                                                                                                   |
+| ------------------ | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/provision`       | `shopDomain`, `shopId`, `scopes`, optional `displayName`  | Creates or reactivates the shop's tenant (the same UUIDv8 an OAuth install derives, or an existing tenant with the same tenant key) and its active connection. The Shopify Admin session token works at once. A domain held by another shop returns 409. |
+| `/uninstall`       | `shopDomain`, `shopId`                                    | Marks the tenant `uninstalled` and its connection `disconnected`. Admin session tokens for the shop return 403 at once.                                                                                                                                  |
+| `/redact-shop`     | `shopDomain`, `shopId`, `confirmedNotLive`                | Runs the same purge as `shop/redact`. With `confirmedNotLive: false` it refuses a tenant that is not uninstalled with 409 `shop_is_active`, so a delayed redaction cannot purge a shop that reinstalled.                                                 |
+| `/redact-customer` | `shopDomain`, `shopId`, `ordersToRedact` (at most 10,000) | Runs the same erasure as `customers/redact` and returns `deletedRows`. Send order IDs as strings so IDs above 2^53 stay exact.                                                                                                                           |
+
+`shopDomain` must be a lowercase `*.myshopify.com` host and `shopId` the numeric Shopify shop ID. Uninstall and both redactions answer 200 `skipped_unknown_tenant` for a shop Convert never provisioned. Every call is safe to repeat.
 
 ## Optional integrations
 

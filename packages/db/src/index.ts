@@ -6,6 +6,7 @@ export {
   ensureManagedShopifyTenant,
   isPgError,
   isValidUuid,
+  managedShopifyTenantId,
   provisionTenant,
   readTenantRevision,
   resolveActiveShopifyTenant,
