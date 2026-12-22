@@ -138,7 +138,12 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
    * Alongside `resolveAdminSession`, tokens are partitioned by JWT `alg`: RS256 to it, HS256 to Shopify.
    */
   readonly shopifyAdminSessionAuth?:
-    { readonly apiKey: string; readonly appSecret: Secret } | undefined;
+    | {
+        readonly apiKey: string;
+        readonly appSecret: Secret;
+        readonly autoProvision?: boolean | undefined;
+      }
+    | undefined;
   /** Render budget, clamped to at most 800 ms. */
   readonly renderTimeoutMs?: number | undefined;
   /** Defaults to true. Only an explicit `false` accepts untimestamped (replayable) requests. */
@@ -333,6 +338,7 @@ function adminResolver(deps: ApiDeps): AdminSessionResolver {
     appSecret: auth.appSecret,
     pool: deps.pool,
     now: deps.now,
+    ...(auth.autoProvision === undefined ? {} : { autoProvision: auth.autoProvision }),
   });
   return deps.resolveAdminSession === undefined
     ? shopify
