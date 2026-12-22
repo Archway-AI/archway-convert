@@ -36,6 +36,23 @@ const APPLY_URL = `${API}/v1/config/apply`;
 const ORIGIN = "https://shopify.archwayai.com";
 const digest = computeProfileDigest(sample);
 
+// The exact shape `GET /v1/config/export` returns for a first-visit Managed Install tenant.
+const managedProfile = (deployment: string) => ({
+  schemaVersion: "1.0.0",
+  host: {
+    adapter: "shopify",
+    apiVersion: "2026-10",
+    deployment,
+    scopes: [],
+    shopDomain: SHOP,
+  },
+  blocks: [],
+  experiments: [],
+  landingPages: [],
+  rulesets: [],
+  surveys: [],
+});
+
 const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
@@ -624,6 +641,29 @@ describe("admin API routes with a Shopify session and no CONVERT_TENANT_ID bindi
     expect(await loadConfigAudit(token)).toEqual({ source: "live", entries: [] });
     expect(await loadConfigBaseline(null)).toMatchObject({ source: "unavailable", status: 401 });
     upstream.mockImplementation(async () => new Response("down", { status: 500 }));
+    expect(await loadConfigBaseline(token)).toMatchObject({ source: "unavailable", status: 502 });
+  });
+
+  it("loads the live baseline a freshly auto-provisioned Managed Install shop exports", async () => {
+    const token = `Bearer ${shopifyToken()}`;
+    const exportAs = (deployment: string) =>
+      upstream.mockImplementationOnce(async () =>
+        Response.json({
+          tenantId: SHOP_TENANT,
+          version: 0,
+          digest: "1e5462e6205e1acdfc8ef75ddbfdd649223849fcfec50368ab16afad5957905d",
+          profile: managedProfile(deployment),
+        }),
+      );
+    exportAs("shopify");
+    expect(await loadConfigBaseline(token)).toMatchObject({
+      source: "live",
+      version: 0,
+      tenantId: SHOP_TENANT,
+      profile: { host: { adapter: "shopify", deployment: "shopify", scopes: [] } },
+    });
+    // The pre-fix `default` deployment is what turned the whole Studio into 502 api_unavailable.
+    exportAs("default");
     expect(await loadConfigBaseline(token)).toMatchObject({ source: "unavailable", status: 502 });
   });
 });

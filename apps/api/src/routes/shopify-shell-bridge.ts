@@ -273,18 +273,23 @@ function shopTenantKey(id: string): TenantKey | undefined {
   return parsed.ok ? parsed.value : undefined;
 }
 
-/** The deployment `ensureManagedShopifyTenant` (Managed Install first visit) binds its tenants to. */
-const MANAGED_DEPLOYMENT = "default";
+/**
+ * The deployment Managed Install tenants created before they bound `shopify` still carry. `/provision` moves such a
+ * row onto `shopify`; uninstall and redaction serve it as it is.
+ */
+const LEGACY_MANAGED_DEPLOYMENT = "default";
 
 /**
  * A tenant row is this shop's when it is a Shopify tenant not bound to another shop id, and it carries either the
  * shop's standard OAuth / shell key on the `shopify` deployment or the Managed Install key `shopify:default:<domain>`
- * on the `default` deployment. `matches` is false for an existing row bound elsewhere; no row means no such tenant.
+ * on the `shopify` deployment or the legacy `default` one. `matches` is false for an existing row bound elsewhere; no
+ * row means no such tenant.
  */
 const MATCH_BINDING = `select status, deployment,
        (host = 'shopify' and (shop_id is null or shop_id = $2)
          and ((tenant_key = $3 and deployment = $4)
-           or (tenant_key = 'shopify:default:' || $5 and deployment = '${MANAGED_DEPLOYMENT}'))) as matches
+           or (tenant_key = 'shopify:default:' || $5
+               and deployment in ($4, '${LEGACY_MANAGED_DEPLOYMENT}')))) as matches
    from convert.tenants
   where tenant_id = $1`;
 
@@ -356,6 +361,13 @@ async function lockBinding(
   ).rows[0];
   if (row === undefined || !row.matches) throw new BridgeRefusal(409, "tenant_binding_conflict");
   return { status: row.status, deployment: row.deployment };
+}
+
+/** The bound refs a legacy Managed Install connection carries onto `shopify`. */
+interface LegacyConnectionRefs {
+  readonly secret_slot_ref: string | null;
+  readonly webhook_secret_slot_ref: string | null;
+  readonly checkout_block_provider_id: string | null;
 }
 
 /** The shop's key on the deployment its tenant is actually bound to. */
@@ -469,23 +481,51 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
         if (taken.rows[0]?.taken === true) {
           throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
         }
+        let legacy: LegacyConnectionRefs | undefined;
+        if (deployment !== SHOPIFY_DEPLOYMENT) {
+          // A legacy Managed Install row moves onto `shopify`; its old connection would hold the shop's active index,
+          // so it is removed and its bound refs carried onto the `shopify` connection.
+          const moved = await client.query<LegacyConnectionRefs>(
+            `delete from convert.host_connections
+             where tenant_id = $1 and host = 'shopify' and deployment = $2
+             returning secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id`,
+            [tenantId, deployment],
+          );
+          legacy = moved.rows[0];
+        }
         await client.query(
           `update convert.tenants
-              set status = 'active', shop_id = coalesce(shop_id, $2),
+              set status = 'active', shop_id = coalesce(shop_id, $2), deployment = $4,
                   display_name = case when $3 <> '' then $3 else display_name end,
                   updated_at = now()
             where tenant_id = $1`,
-          [tenantId, id, displayName],
+          [tenantId, id, displayName, SHOPIFY_DEPLOYMENT],
         );
+        // Scopes are the shop's live grant; bound refs are never cleared and an existing `shopify` row's refs win.
         await client.query(
           `insert into convert.host_connections
-             (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)
-           values ($1, 'shopify', $2, $3, $4, $5, 'active', now())
+             (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at,
+              secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id)
+           values ($1, 'shopify', $2, $3, $4, $5, 'active', now(), $6, $7, $8)
            on conflict (tenant_id, host, deployment) do update
              set shop_domain = excluded.shop_domain, api_version = excluded.api_version,
                  scopes = excluded.scopes, status = 'active', installed_at = now(),
+                 secret_slot_ref = coalesce(convert.host_connections.secret_slot_ref, excluded.secret_slot_ref),
+                 webhook_secret_slot_ref = coalesce(
+                   convert.host_connections.webhook_secret_slot_ref, excluded.webhook_secret_slot_ref),
+                 checkout_block_provider_id = coalesce(
+                   convert.host_connections.checkout_block_provider_id, excluded.checkout_block_provider_id),
                  uninstalled_at = null, updated_at = now()`,
-          [tenantId, deployment, domain, SUPPORTED_SHOPIFY_API_VERSION, scopes],
+          [
+            tenantId,
+            SHOPIFY_DEPLOYMENT,
+            domain,
+            SUPPORTED_SHOPIFY_API_VERSION,
+            scopes,
+            legacy?.secret_slot_ref ?? null,
+            legacy?.webhook_secret_slot_ref ?? null,
+            legacy?.checkout_block_provider_id ?? null,
+          ],
         );
         return inserted.rowCount === 1;
       });

@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { parseConvertProfile } from "@archwayai/convert-config";
 import {
   ensureManagedShopifyTenant,
   managedShopifyTenantId,
@@ -806,6 +807,109 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
     });
   });
 
+  /** The shop's exported profile parses, plans valid and applies: what the Admin Studio needs. */
+  async function expectAppliableProfile(shopDomain: string, tenantId: string): Promise<void> {
+    const exported = await admin(shopDomain, "GET", "/v1/config/export");
+    expect(exported.status).toBe(200);
+    const config = (await exported.json()) as {
+      tenantId: string;
+      profile: { host: { adapter: string; deployment: string } };
+      version: number;
+      digest: string;
+    };
+    expect(config.tenantId).toBe(tenantId);
+    expect(config.profile.host).toMatchObject({ adapter: "shopify", deployment: "shopify" });
+    const parsed = parseConvertProfile(config.profile);
+    expect(parsed.ok, JSON.stringify(parsed)).toBe(true);
+    expect((await admin(shopDomain, "GET", "/v1/config/export?format=v1")).status).toBe(200);
+    const plan = await admin(shopDomain, "POST", "/v1/config/plan", { profile: config.profile });
+    expect(plan.status).toBe(200);
+    expect(((await plan.json()) as { plan: { valid: boolean } }).plan.valid).toBe(true);
+    const applied = await admin(shopDomain, "PUT", "/v1/config/apply", {
+      profile: config.profile,
+      expectedVersion: config.version,
+      expectedDigest: config.digest,
+    });
+    expect(applied.status).toBe(200);
+  }
+
+  /**
+   * Seeds a Managed Install tenant as PR #62 created it, on the legacy `default` deployment, optionally with a
+   * `default` connection in the given status.
+   */
+  async function seedLegacyManaged(
+    shopDomain: string,
+    status: "active" | "uninstalled",
+    connection?: "active" | "disconnected",
+    metadata: Partial<ConnectionMetadata> = {},
+  ): Promise<string> {
+    const tenantId = managedShopifyTenantId(shopDomain);
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query(
+        `insert into convert.tenants (tenant_id, tenant_key, host, deployment, display_name, status)
+         values ($1, $2, 'shopify', 'default', $3, $4)`,
+        [tenantId, `shopify:default:${shopDomain}`, shopDomain, status],
+      );
+    });
+    if (connection !== undefined) {
+      await seedConnection(tenantId, shopDomain, "default", connection, metadata);
+    }
+    return tenantId;
+  }
+
+  interface ConnectionMetadata {
+    scopes: string[];
+    secret_slot_ref: string | null;
+    webhook_secret_slot_ref: string | null;
+    checkout_block_provider_id: string | null;
+  }
+
+  async function seedConnection(
+    tenantId: string,
+    shopDomain: string,
+    deployment: string,
+    status: "active" | "disconnected",
+    metadata: Partial<ConnectionMetadata> = {},
+  ): Promise<void> {
+    await withTenantTransaction(h.db.pool, tenantId, (client) =>
+      client.query(
+        `insert into convert.host_connections
+           (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at, uninstalled_at,
+            secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id)
+         values ($1, 'shopify', $3, $2, '2026-10', $5, $4, now(),
+                 case when $4 = 'disconnected' then now() end, $6, $7, $8)`,
+        [
+          tenantId,
+          shopDomain,
+          deployment,
+          status,
+          metadata.scopes ?? [],
+          metadata.secret_slot_ref ?? null,
+          metadata.webhook_secret_slot_ref ?? null,
+          metadata.checkout_block_provider_id ?? null,
+        ],
+      ),
+    );
+  }
+
+  async function connectionMetadata(tenantId: string) {
+    return withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      const res = await client.query<ConnectionMetadata & { deployment: string; status: string }>(
+        `select deployment, status, scopes, secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id
+           from convert.host_connections where tenant_id = $1 order by deployment`,
+        [tenantId],
+      );
+      return res.rows;
+    });
+  }
+
+  const LEGACY_METADATA: ConnectionMetadata = {
+    scopes: ["read_products", "read_orders"],
+    secret_slot_ref: "doppler:convert/prd:LEGACY_SHOPIFY_TOKEN",
+    webhook_secret_slot_ref: "doppler:convert/prd:LEGACY_SHOPIFY_WEBHOOK",
+    checkout_block_provider_id: "legacy-checkout-block",
+  };
+
   describe("Managed Install tenants (ensureManagedShopifyTenant)", () => {
     it("binds, redacts, uninstalls and purges a first-visit Managed Install tenant in place", async () => {
       const shop = newShop();
@@ -813,10 +917,11 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       expect(await ensureManagedShopifyTenant(h.db.pool, shop.shopDomain)).toBe(managedId);
       expect((await tenantRow(managedId)).tenant).toMatchObject({
         tenant_key: `shopify:default:${shop.shopDomain}`,
-        deployment: "default",
+        deployment: "shopify",
         shop_id: null,
         status: "active",
       });
+      await expectAppliableProfile(shop.shopDomain, managedId);
 
       const res = await shell("provision", { ...shop, scopes: ["read_products", "write_orders"] });
       expect(res.status).toBe(200);
@@ -828,16 +933,16 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       });
       expect((await tenantRow(managedId)).tenant).toMatchObject({
         tenant_key: `shopify:default:${shop.shopDomain}`,
-        deployment: "default",
+        deployment: "shopify",
         shop_id: shop.shopId,
         status: "active",
       });
       expect(await connections(managedId)).toEqual([
-        { deployment: "default", status: "active", scopes: ["read_products", "write_orders"] },
+        { deployment: "shopify", status: "active", scopes: ["read_products", "write_orders"] },
       ]);
       // No second tenant under the derived id.
       expect((await tenantRow(deriveOAuthTenantId(keyFor(shop.shopId)))).tenant).toBeUndefined();
-      expect((await admin(shop.shopDomain, "GET", "/v1/config/export")).status).toBe(200);
+      await expectAppliableProfile(shop.shopDomain, managedId);
 
       // Another shop id may not take this domain.
       const hijack = await shell("provision", {
@@ -862,7 +967,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       expect(await uninstalled.json()).toEqual({ status: "uninstalled", tenantId: managedId });
       expect((await tenantRow(managedId)).tenant?.status).toBe("uninstalled");
       expect(await connections(managedId)).toMatchObject([
-        { deployment: "default", status: "disconnected" },
+        { deployment: "shopify", status: "disconnected" },
       ]);
       expect((await admin(shop.shopDomain, "GET", "/v1/config/export")).status).toBe(403);
 
@@ -882,13 +987,13 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         status: "uninstalled",
         shop_id: null,
         display_name: "",
-        deployment: "default",
+        deployment: "shopify",
       });
 
       // A reinstall reuses the Managed Install tenant on its own deployment.
       expect(await provision(shop)).toMatchObject({ tenantId: managedId, created: false });
       expect(await connections(managedId)).toMatchObject([
-        { deployment: "default", status: "active" },
+        { deployment: "shopify", status: "active" },
       ]);
       expect((await tenantRow(deriveOAuthTenantId(keyFor(shop.shopId)))).tenant).toBeUndefined();
     });
@@ -945,6 +1050,230 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         shop_domain: a.shopDomain,
       });
       expect(shopAConnsBefore).toHaveLength(1);
+    });
+  });
+  describe("legacy Managed Install tenants on the default deployment", () => {
+    it("adopts an active legacy row in place and moves tenant and connection onto shopify", async () => {
+      const shop = newShop();
+      const managedId = await seedLegacyManaged(shop.shopDomain, "active", "active");
+      // The broken pre-fix state: Admin Studio cannot parse this profile.
+      const before = (await (await admin(shop.shopDomain, "GET", "/v1/config/export")).json()) as {
+        profile: unknown;
+      };
+      expect(parseConvertProfile(before.profile).ok).toBe(false);
+
+      const res = await shell("provision", { ...shop, scopes: ["read_products", "write_orders"] });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        status: "active",
+        tenantId: managedId,
+        shopDomain: shop.shopDomain,
+        created: false,
+      });
+      expect((await tenantRow(managedId)).tenant).toMatchObject({
+        tenant_key: `shopify:default:${shop.shopDomain}`,
+        deployment: "shopify",
+        shop_id: shop.shopId,
+        status: "active",
+      });
+      expect(await connections(managedId)).toEqual([
+        { deployment: "shopify", status: "active", scopes: ["read_products", "write_orders"] },
+      ]);
+      expect((await tenantRow(deriveOAuthTenantId(keyFor(shop.shopId)))).tenant).toBeUndefined();
+      await expectAppliableProfile(shop.shopDomain, managedId);
+    });
+
+    it("refuses a legacy uninstalled row whose receipts outlived its connection", async () => {
+      const shop = newShop();
+      const managedId = await seedLegacyManaged(shop.shopDomain, "uninstalled");
+      await seedOrder(managedId, "gid://shopify/Order/9200001");
+
+      expect(await ensureManagedShopifyTenant(h.db.pool, shop.shopDomain)).toBeNull();
+      const res = await shell("provision", { ...shop, scopes: ["read_products"] });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "redaction_incomplete" });
+      expect((await tenantRow(managedId)).tenant).toMatchObject({
+        deployment: "default",
+        status: "uninstalled",
+        shop_id: null,
+      });
+      expect(await connections(managedId)).toEqual([]);
+    });
+
+    it("reactivates a legacy uninstalled row with a disconnected default connection onto shopify", async () => {
+      const viaEnsure = newShop();
+      const ensuredId = await seedLegacyManaged(
+        viaEnsure.shopDomain,
+        "uninstalled",
+        "disconnected",
+      );
+      await seedOrder(ensuredId, "gid://shopify/Order/9300001");
+      expect(await ensureManagedShopifyTenant(h.db.pool, viaEnsure.shopDomain)).toBe(ensuredId);
+      expect((await tenantRow(ensuredId)).tenant).toMatchObject({
+        deployment: "shopify",
+        status: "active",
+      });
+      expect(await connections(ensuredId)).toEqual([
+        { deployment: "shopify", status: "active", scopes: [] },
+      ]);
+      await expectAppliableProfile(viaEnsure.shopDomain, ensuredId);
+
+      const viaBridge = newShop();
+      const bridgedId = await seedLegacyManaged(
+        viaBridge.shopDomain,
+        "uninstalled",
+        "disconnected",
+      );
+      await seedOrder(bridgedId, "gid://shopify/Order/9300002");
+      expect(await provision(viaBridge)).toMatchObject({ tenantId: bridgedId, created: false });
+      expect((await tenantRow(bridgedId)).tenant).toMatchObject({
+        deployment: "shopify",
+        status: "active",
+        shop_id: viaBridge.shopId,
+      });
+      expect(await connections(bridgedId)).toEqual([
+        { deployment: "shopify", status: "active", scopes: ["read_products"] },
+      ]);
+      await expectAppliableProfile(viaBridge.shopDomain, bridgedId);
+    });
+
+    it("moves a legacy row with no active connection onto shopify on first visit", async () => {
+      const shop = newShop();
+      const managedId = await seedLegacyManaged(shop.shopDomain, "active");
+      expect(await ensureManagedShopifyTenant(h.db.pool, shop.shopDomain)).toBe(managedId);
+      expect((await tenantRow(managedId)).tenant?.deployment).toBe("shopify");
+      expect(await connections(managedId)).toEqual([
+        { deployment: "shopify", status: "active", scopes: [] },
+      ]);
+    });
+
+    it("uninstalls and redacts a legacy row without a provision first", async () => {
+      const shop = newShop();
+      const managedId = await seedLegacyManaged(shop.shopDomain, "active", "active");
+      await seedOrder(managedId, "gid://shopify/Order/9400001");
+
+      const uninstalled = await shell("uninstall", shop);
+      expect(uninstalled.status).toBe(200);
+      expect(await uninstalled.json()).toEqual({ status: "uninstalled", tenantId: managedId });
+      expect(await connections(managedId)).toMatchObject([
+        { deployment: "default", status: "disconnected" },
+      ]);
+
+      const purged = await shell("redact-shop", { ...shop, confirmedNotLive: false });
+      expect(purged.status).toBe(200);
+      expect(await purged.json()).toEqual({ status: "redacted", tenantId: managedId });
+      expect(await counts(managedId)).toEqual({
+        survey_responses: 0,
+        survey_impressions: 0,
+        experiment_exposures: 0,
+        order_receipts: 0,
+        host_connections: 0,
+      });
+      expect((await tenantRow(managedId)).tenant).toMatchObject({
+        tenant_key: `shopify:default:${shop.shopDomain}`,
+        status: "uninstalled",
+        deployment: "default",
+      });
+
+      // The redacted legacy row reinstalls cleanly onto shopify.
+      expect(await provision(shop)).toMatchObject({ tenantId: managedId, created: false });
+      expect((await tenantRow(managedId)).tenant?.deployment).toBe("shopify");
+      expect(await connections(managedId)).toMatchObject([
+        { deployment: "shopify", status: "active" },
+      ]);
+    });
+
+    it("keeps a legacy connection's slot refs and provider id when provision moves it onto shopify", async () => {
+      const shop = newShop();
+      const managedId = await seedLegacyManaged(
+        shop.shopDomain,
+        "active",
+        "active",
+        LEGACY_METADATA,
+      );
+
+      const res = await shell("provision", { ...shop, scopes: ["write_orders"] });
+      expect(res.status).toBe(200);
+      expect((await tenantRow(managedId)).tenant?.deployment).toBe("shopify");
+      expect(await connectionMetadata(managedId)).toEqual([
+        { ...LEGACY_METADATA, deployment: "shopify", status: "active", scopes: ["write_orders"] },
+      ]);
+
+      const exported = await admin(shop.shopDomain, "GET", "/v1/config/export");
+      expect(exported.status).toBe(200);
+      const config = (await exported.json()) as {
+        profile: { host: Record<string, unknown> };
+      };
+      expect(config.profile.host).toMatchObject({
+        deployment: "shopify",
+        scopes: ["write_orders"],
+        secretSlotRef: LEGACY_METADATA.secret_slot_ref,
+        webhookSecretSlotRef: LEGACY_METADATA.webhook_secret_slot_ref,
+        checkoutBlockProviderId: LEGACY_METADATA.checkout_block_provider_id,
+      });
+      await expectAppliableProfile(shop.shopDomain, managedId);
+    });
+
+    it("keeps all four legacy connection fields when ensureManagedShopifyTenant moves an uninstalled row", async () => {
+      const shop = newShop();
+      const managedId = await seedLegacyManaged(
+        shop.shopDomain,
+        "uninstalled",
+        "disconnected",
+        LEGACY_METADATA,
+      );
+      expect(await ensureManagedShopifyTenant(h.db.pool, shop.shopDomain)).toBe(managedId);
+      expect((await tenantRow(managedId)).tenant).toMatchObject({
+        deployment: "shopify",
+        status: "active",
+      });
+      expect(await connectionMetadata(managedId)).toEqual([
+        { ...LEGACY_METADATA, deployment: "shopify", status: "active" },
+      ]);
+      await expectAppliableProfile(shop.shopDomain, managedId);
+    });
+
+    it("prefers an existing shopify connection's bound fields and fills only its gaps from the legacy row", async () => {
+      const destination: Partial<ConnectionMetadata> = {
+        scopes: ["read_customers"],
+        secret_slot_ref: "doppler:convert/prd:SHOPIFY_TOKEN",
+      };
+      const legacy: Partial<ConnectionMetadata> = {
+        scopes: ["read_products"],
+        secret_slot_ref: "doppler:convert/prd:LEGACY_SHOPIFY_TOKEN",
+        webhook_secret_slot_ref: "doppler:convert/prd:LEGACY_SHOPIFY_WEBHOOK",
+      };
+      const expected = {
+        secret_slot_ref: destination.secret_slot_ref,
+        webhook_secret_slot_ref: legacy.webhook_secret_slot_ref,
+        checkout_block_provider_id: null,
+      };
+
+      const viaEnsure = newShop();
+      const ensuredId = await seedLegacyManaged(
+        viaEnsure.shopDomain,
+        "uninstalled",
+        "disconnected",
+        legacy,
+      );
+      await seedConnection(ensuredId, viaEnsure.shopDomain, "shopify", "disconnected", destination);
+      expect(await ensureManagedShopifyTenant(h.db.pool, viaEnsure.shopDomain)).toBe(ensuredId);
+      expect(await connectionMetadata(ensuredId)).toEqual([
+        { ...expected, deployment: "shopify", status: "active", scopes: ["read_customers"] },
+      ]);
+
+      const viaBridge = newShop();
+      const bridgedId = await seedLegacyManaged(
+        viaBridge.shopDomain,
+        "uninstalled",
+        "disconnected",
+        legacy,
+      );
+      await seedConnection(bridgedId, viaBridge.shopDomain, "shopify", "disconnected", destination);
+      expect(await provision(viaBridge)).toMatchObject({ tenantId: bridgedId, created: false });
+      expect(await connectionMetadata(bridgedId)).toEqual([
+        { ...expected, deployment: "shopify", status: "active", scopes: ["read_products"] },
+      ]);
     });
   });
 });
