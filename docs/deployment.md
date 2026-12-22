@@ -159,7 +159,7 @@ Standalone processes have no outbound host grant or survey destination. For live
 
 ### Shopify shell provisioning bridge
 
-Set `SHOPIFY_SHELL_PROVISIONING_SECRET` to let the flagship Shopify App (`https://shopify.archwayai.com`) provision and retire Shopify tenants itself. The key needs at least 16 bytes after trimming whitespace, and at least 32 bytes in production. Store the same value only in the Shopify App's secret store. Without the key, every `/v1/host/shopify/shell/*` path returns 404. The bridge needs no static admin token and works alongside `SHOPIFY_ADMIN_SESSION_AUTH_ENABLED=true` and `CONSOLE_OIDC_ENABLED=true`.
+Set `SHOPIFY_SHELL_PROVISIONING_SECRET` to let the flagship Shopify App (`https://growthkit.archwayai.com`) provision and retire Shopify tenants itself. The key needs at least 16 bytes after trimming whitespace, and at least 32 bytes in production. Store the same value only in the Shopify App's secret store. Without the key, every `/v1/host/shopify/shell/*` path returns 404. The bridge needs no static admin token and works alongside `SHOPIFY_ADMIN_SESSION_AUTH_ENABLED=true` and `CONSOLE_OIDC_ENABLED=true`.
 
 The Shopify App sends `POST` requests with `Content-Type: application/json` and a body of at most 64 KiB. Each request carries three headers:
 

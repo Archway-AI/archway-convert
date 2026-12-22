@@ -583,7 +583,7 @@ describe("SHOPIFY_SHELL_PROVISIONING_SECRET", () => {
       ...base,
       SHOPIFY_API_KEY: "shopify-api-key",
       SHOPIFY_APP_SECRET: "shopify-app-secret-" + randomUUID(),
-      SHOPIFY_APP_ORIGIN: "https://shopify.archwayai.com",
+      SHOPIFY_APP_ORIGIN: "https://growthkit.archwayai.com",
       SHOPIFY_ADMIN_SESSION_AUTH_ENABLED: "true",
       SHOPIFY_SHELL_PROVISIONING_SECRET: "s".repeat(32),
     });

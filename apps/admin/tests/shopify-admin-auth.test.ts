@@ -33,7 +33,7 @@ const PINNED_TENANT = "7d1a3b1e-4c53-4b0a-9d0e-0b1f7a0c9a11";
 const OTHER_TENANT = "c0ffee00-1111-4222-8333-444455556666";
 const API = "https://api.example.org";
 const APPLY_URL = `${API}/v1/config/apply`;
-const ORIGIN = "https://shopify.archwayai.com";
+const ORIGIN = "https://growthkit.archwayai.com";
 const digest = computeProfileDigest(sample);
 
 // The exact shape `GET /v1/config/export` returns for a first-visit Managed Install tenant.
