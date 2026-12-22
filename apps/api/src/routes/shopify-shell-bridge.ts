@@ -383,7 +383,8 @@ async function locateTenant(
 
 /**
  * The tenant `/provision` binds: the domain's active tenant when it is this shop, else its existing derived or
- * Managed Install tenant, else a new derived one. Refuses when the active or Managed Install tenant is another shop's.
+ * Managed Install tenant, else a new derived one. Refuses when the active or Managed Install tenant is another shop's,
+ * whether or not this shop already has a derived tenant.
  */
 async function provisionTarget(pool: pg.Pool, domain: string, key: TenantKey): Promise<string> {
   const derived = deriveOAuthTenantId(key);
@@ -393,12 +394,13 @@ async function provisionTarget(pool: pg.Pool, domain: string, key: TenantKey): P
     if (active === derived || (await tenantMatchesKey(pool, active, domain, key))) return active;
     throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
   }
-  if (await tenantMatchesKey(pool, derived, domain, key)) return derived;
+  // The domain's Managed Install tenant, even uninstalled, still belongs to its shop: refuse before this shop's own
+  // derived tenant could be bound to a domain another shop holds.
   const managed = managedShopifyTenantId(domain);
   const managedState = await bindingState(pool, managed, domain, key);
-  if (managedState === "match") return managed;
   if (managedState === "conflict") throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
-  return derived;
+  if (await tenantMatchesKey(pool, derived, domain, key)) return derived;
+  return managedState === "match" ? managed : derived;
 }
 
 function isUniqueViolation(error: unknown, constraint: string): boolean {

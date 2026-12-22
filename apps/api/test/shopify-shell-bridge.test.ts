@@ -913,5 +913,32 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         shop_id: shop.shopId,
       });
     });
+
+    it("refuses a shop with its own derived tenant on another shop's uninstalled Managed Install domain", async () => {
+      const a = newShop();
+      const managedId = managedShopifyTenantId(a.shopDomain);
+      await ensureManagedShopifyTenant(h.db.pool, a.shopDomain);
+      await provision(a);
+      expect((await shell("uninstall", a)).status).toBe(200);
+
+      const b = newShop();
+      const bTenant = (await provision(b)).tenantId;
+      expect(bTenant).toBe(deriveOAuthTenantId(keyFor(b.shopId)));
+      const bBefore = await tenantRow(bTenant);
+
+      const res = await shell("provision", {
+        shopDomain: a.shopDomain,
+        shopId: b.shopId,
+        scopes: ["read_products"],
+      });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "shop_claimed_by_other_tenant" });
+      expect(await tenantRow(bTenant)).toEqual(bBefore);
+      expect(bBefore.connection).toMatchObject({ status: "active", shop_domain: b.shopDomain });
+      expect((await tenantRow(managedId)).tenant).toMatchObject({
+        status: "uninstalled",
+        shop_id: a.shopId,
+      });
+    });
   });
 });
