@@ -273,18 +273,23 @@ function shopTenantKey(id: string): TenantKey | undefined {
   return parsed.ok ? parsed.value : undefined;
 }
 
-/** The deployment `ensureManagedShopifyTenant` (Managed Install first visit) binds its tenants to. */
-const MANAGED_DEPLOYMENT = "default";
+/**
+ * The deployment Managed Install tenants created before they bound `shopify` still carry. `/provision` moves such a
+ * row onto `shopify`; uninstall and redaction serve it as it is.
+ */
+const LEGACY_MANAGED_DEPLOYMENT = "default";
 
 /**
  * A tenant row is this shop's when it is a Shopify tenant not bound to another shop id, and it carries either the
  * shop's standard OAuth / shell key on the `shopify` deployment or the Managed Install key `shopify:default:<domain>`
- * on the `default` deployment. `matches` is false for an existing row bound elsewhere; no row means no such tenant.
+ * on the `shopify` deployment or the legacy `default` one. `matches` is false for an existing row bound elsewhere; no
+ * row means no such tenant.
  */
 const MATCH_BINDING = `select status, deployment,
        (host = 'shopify' and (shop_id is null or shop_id = $2)
          and ((tenant_key = $3 and deployment = $4)
-           or (tenant_key = 'shopify:default:' || $5 and deployment = '${MANAGED_DEPLOYMENT}'))) as matches
+           or (tenant_key = 'shopify:default:' || $5
+               and deployment in ($4, '${LEGACY_MANAGED_DEPLOYMENT}')))) as matches
    from convert.tenants
   where tenant_id = $1`;
 
@@ -469,13 +474,20 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
         if (taken.rows[0]?.taken === true) {
           throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
         }
+        if (deployment !== SHOPIFY_DEPLOYMENT) {
+          // A legacy Managed Install row moves onto `shopify`; its old connection would hold the shop's active index.
+          await client.query(
+            "delete from convert.host_connections where tenant_id = $1 and host = 'shopify' and deployment = $2",
+            [tenantId, deployment],
+          );
+        }
         await client.query(
           `update convert.tenants
-              set status = 'active', shop_id = coalesce(shop_id, $2),
+              set status = 'active', shop_id = coalesce(shop_id, $2), deployment = $4,
                   display_name = case when $3 <> '' then $3 else display_name end,
                   updated_at = now()
             where tenant_id = $1`,
-          [tenantId, id, displayName],
+          [tenantId, id, displayName, SHOPIFY_DEPLOYMENT],
         );
         await client.query(
           `insert into convert.host_connections
@@ -485,7 +497,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
              set shop_domain = excluded.shop_domain, api_version = excluded.api_version,
                  scopes = excluded.scopes, status = 'active', installed_at = now(),
                  uninstalled_at = null, updated_at = now()`,
-          [tenantId, deployment, domain, SUPPORTED_SHOPIFY_API_VERSION, scopes],
+          [tenantId, SHOPIFY_DEPLOYMENT, domain, SUPPORTED_SHOPIFY_API_VERSION, scopes],
         );
         return inserted.rowCount === 1;
       });

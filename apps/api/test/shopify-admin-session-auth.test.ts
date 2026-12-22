@@ -1,4 +1,5 @@
 import { createHmac, randomUUID } from "node:crypto";
+import { parseConvertProfile } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { Secret } from "@archwayai/convert-host";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -313,9 +314,29 @@ describe("Shopify Admin session auth through createApp", () => {
       rateLimits: false,
       shopifyAdminSessionAuth: { ...shopifyAuth, autoProvision: true },
     });
-    const exported = await send(app, "GET", "/v1/config/export", token);
-    expect(exported.status).toBe(200);
-    expect(((await exported.json()) as { tenantId: string }).tenantId).toBe(provisionedTenantId);
+    const exportedRes = await send(app, "GET", "/v1/config/export", token);
+    expect(exportedRes.status).toBe(200);
+    const exported = (await exportedRes.json()) as {
+      tenantId: string;
+      profile: { host: { adapter: string; deployment: string } };
+      version: number;
+      digest: string;
+    };
+    expect(exported.tenantId).toBe(provisionedTenantId);
+    // A Managed Install tenant must export a profile the Admin Studio can parse and apply.
+    expect(exported.profile.host).toMatchObject({ adapter: "shopify", deployment: "shopify" });
+    const parsedProfile = parseConvertProfile(exported.profile);
+    expect(parsedProfile.ok, JSON.stringify(parsedProfile)).toBe(true);
+    expect((await send(app, "GET", "/v1/config/export?format=v1", token)).status).toBe(200);
+    const plan = await send(app, "POST", "/v1/config/plan", token, { profile: exported.profile });
+    expect(plan.status).toBe(200);
+    expect(((await plan.json()) as { plan: { valid: boolean } }).plan.valid).toBe(true);
+    const applied = await send(app, "PUT", "/v1/config/apply", token, {
+      profile: exported.profile,
+      expectedVersion: exported.version,
+      expectedDigest: exported.digest,
+    });
+    expect(applied.status).toBe(200);
   });
 
   it("serves every operator route for a Shopify principal without a tenantId", async () => {
