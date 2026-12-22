@@ -27,3 +27,7 @@ pnpm verify
 See `docs/deployment.md` and `docs/shopify-plus-deploy.md`.
 
 Licensed under Apache-2.0 (`LICENSE`).
+
+## Design
+
+[DESIGN.md](DESIGN.md) says how Convert uses the shared Archway frame, sign-in and design rules. Read it before you change a screen.
