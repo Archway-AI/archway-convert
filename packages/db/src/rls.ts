@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type pg from "pg";
 
 export type DbClient = pg.PoolClient;
@@ -329,6 +330,102 @@ export async function provisionTenant(
     },
     input.switchRole === undefined ? {} : { switchRole: input.switchRole },
   );
+}
+
+const MANAGED_SHOPIFY_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
+const MANAGED_SHOPIFY_API_VERSION = "2026-10";
+
+/**
+ * The deterministic tenant id `ensureManagedShopifyTenant` gives a Managed Install's `*.myshopify.com` domain
+ * (tenant key `shopify:default:<domain>`, deployment `default`). Pass the lowercased domain.
+ */
+export function managedShopifyTenantId(domain: string): string {
+  const bytes = createHash("sha256").update(`archway-convert:managed-shopify:${domain}`).digest();
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex", 0, 16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * Resolves the active Shopify tenant for an already-verified Shopify Admin session shop domain,
+ * idempotently provisioning a `convert.tenants` + `convert.host_connections` pair on first visit
+ * for Managed Installs (`use_legacy_install_flow = false`). Runs entirely under `convert_app`
+ * PG18 FORCE RLS, never unpauses a paused tenant, and refuses to reactivate a tenant with
+ * incomplete order-receipt redaction.
+ */
+export async function ensureManagedShopifyTenant(
+  pool: pg.Pool,
+  shopDomain: string,
+  options: Pick<TenantTransactionOptions, "switchRole" | "statementTimeoutMs"> = {},
+): Promise<string | null> {
+  const domain = shopDomain.trim().toLowerCase();
+  if (!MANAGED_SHOPIFY_DOMAIN_RE.test(domain)) return null;
+
+  const active = await resolveActiveShopifyTenant(pool, domain, options);
+  if (active !== null) return active;
+
+  const tenantId = managedShopifyTenantId(domain);
+  try {
+    return await withTenantTransaction(
+      pool,
+      tenantId,
+      async (client) => {
+        const existing = await client.query<{ status: string }>(
+          "select status from convert.tenants where tenant_id = $1 for update",
+          [tenantId],
+        );
+        const row = existing.rows[0];
+        if (row !== undefined) {
+          if (row.status === "paused") return null;
+          if (row.status === "uninstalled") {
+            const pending = await client.query(
+              `select 1 from convert.order_receipts
+               where tenant_id = $1 and not exists (
+                 select 1 from convert.host_connections
+                 where tenant_id = $1 and host = 'shopify' and deployment = 'default' and status = 'disconnected'
+               ) limit 1`,
+              [tenantId],
+            );
+            if (pending.rowCount) return null;
+            await client.query(
+              "update convert.tenants set status = 'active', updated_at = now() where tenant_id = $1",
+              [tenantId],
+            );
+          }
+        } else {
+          await client.query(
+            `insert into convert.tenants
+              (tenant_id, tenant_key, host, deployment, display_name, status)
+             values ($1, $2, 'shopify', 'default', $3, 'active')`,
+            [tenantId, `shopify:default:${domain}`, domain],
+          );
+        }
+
+        await client.query(
+          `insert into convert.host_connections
+            (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)
+           values ($1, 'shopify', 'default', $2, $3, '{}', 'active', now())
+           on conflict (tenant_id, host, deployment) do update
+             set shop_domain = excluded.shop_domain,
+                 api_version = excluded.api_version,
+                 status = 'active',
+                 installed_at = now(),
+                 uninstalled_at = null,
+                 updated_at = now()`,
+          [tenantId, domain, MANAGED_SHOPIFY_API_VERSION],
+        );
+
+        return tenantId;
+      },
+      options,
+    );
+  } catch (error) {
+    if (isPgError(error, "23505")) {
+      return resolveActiveShopifyTenant(pool, domain, options);
+    }
+    throw error;
+  }
 }
 
 export function isPgError(error: unknown, code: string): boolean {

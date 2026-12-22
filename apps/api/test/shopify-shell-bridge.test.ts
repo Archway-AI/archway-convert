@@ -1,5 +1,10 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
+import {
+  ensureManagedShopifyTenant,
+  managedShopifyTenantId,
+  provisionTenant,
+  withTenantTransaction,
+} from "@archwayai/convert-db";
 import {
   deriveOAuthTenantId,
   parseTenantKey,
@@ -163,6 +168,16 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         [tenantId],
       );
       return { tenant: tenant.rows[0], connection: connection.rows[0] };
+    });
+  }
+
+  async function connections(tenantId: string) {
+    return withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      const res = await client.query<{ deployment: string; status: string; scopes: string[] }>(
+        "select deployment, status, scopes from convert.host_connections where tenant_id = $1",
+        [tenantId],
+      );
+      return res.rows;
     });
   }
 
@@ -788,6 +803,115 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
           })
         ).status,
       ).toBe(400);
+    });
+  });
+
+  describe("Managed Install tenants (ensureManagedShopifyTenant)", () => {
+    it("binds, redacts, uninstalls and purges a first-visit Managed Install tenant in place", async () => {
+      const shop = newShop();
+      const managedId = managedShopifyTenantId(shop.shopDomain);
+      expect(await ensureManagedShopifyTenant(h.db.pool, shop.shopDomain)).toBe(managedId);
+      expect((await tenantRow(managedId)).tenant).toMatchObject({
+        tenant_key: `shopify:default:${shop.shopDomain}`,
+        deployment: "default",
+        shop_id: null,
+        status: "active",
+      });
+
+      const res = await shell("provision", { ...shop, scopes: ["read_products", "write_orders"] });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        status: "active",
+        tenantId: managedId,
+        shopDomain: shop.shopDomain,
+        created: false,
+      });
+      expect((await tenantRow(managedId)).tenant).toMatchObject({
+        tenant_key: `shopify:default:${shop.shopDomain}`,
+        deployment: "default",
+        shop_id: shop.shopId,
+        status: "active",
+      });
+      expect(await connections(managedId)).toEqual([
+        { deployment: "default", status: "active", scopes: ["read_products", "write_orders"] },
+      ]);
+      // No second tenant under the derived id.
+      expect((await tenantRow(deriveOAuthTenantId(keyFor(shop.shopId)))).tenant).toBeUndefined();
+      expect((await admin(shop.shopDomain, "GET", "/v1/config/export")).status).toBe(200);
+
+      // Another shop id may not take this domain.
+      const hijack = await shell("provision", {
+        shopDomain: shop.shopDomain,
+        shopId: newShop().shopId,
+        scopes: ["read_products"],
+      });
+      expect(hijack.status).toBe(409);
+      expect(await hijack.json()).toEqual({ error: "shop_claimed_by_other_tenant" });
+      expect((await tenantRow(managedId)).tenant?.shop_id).toBe(shop.shopId);
+
+      await seedOrder(managedId, "gid://shopify/Order/9100001");
+      await seedOrder(managedId, "gid://shopify/Order/9100002");
+      const redacted = await shell("redact-customer", { ...shop, ordersToRedact: ["9100001"] });
+      expect(redacted.status).toBe(200);
+      const redactedBody = (await redacted.json()) as { tenantId: string; deletedRows: number };
+      expect(redactedBody.tenantId).toBe(managedId);
+      expect(redactedBody.deletedRows).toBeGreaterThan(0);
+
+      const uninstalled = await shell("uninstall", shop);
+      expect(uninstalled.status).toBe(200);
+      expect(await uninstalled.json()).toEqual({ status: "uninstalled", tenantId: managedId });
+      expect((await tenantRow(managedId)).tenant?.status).toBe("uninstalled");
+      expect(await connections(managedId)).toMatchObject([
+        { deployment: "default", status: "disconnected" },
+      ]);
+      expect((await admin(shop.shopDomain, "GET", "/v1/config/export")).status).toBe(403);
+
+      // Found again through the Managed Install id once the domain has no active tenant.
+      const purged = await shell("redact-shop", { ...shop, confirmedNotLive: false });
+      expect(purged.status).toBe(200);
+      expect(await purged.json()).toEqual({ status: "redacted", tenantId: managedId });
+      expect(await counts(managedId)).toEqual({
+        survey_responses: 0,
+        survey_impressions: 0,
+        experiment_exposures: 0,
+        order_receipts: 0,
+        host_connections: 0,
+      });
+      expect((await tenantRow(managedId)).tenant).toEqual({
+        tenant_key: `shopify:default:${shop.shopDomain}`,
+        status: "uninstalled",
+        shop_id: null,
+        display_name: "",
+        deployment: "default",
+      });
+
+      // A reinstall reuses the Managed Install tenant on its own deployment.
+      expect(await provision(shop)).toMatchObject({ tenantId: managedId, created: false });
+      expect(await connections(managedId)).toMatchObject([
+        { deployment: "default", status: "active" },
+      ]);
+      expect((await tenantRow(deriveOAuthTenantId(keyFor(shop.shopId)))).tenant).toBeUndefined();
+    });
+
+    it("refuses another shop id for an uninstalled Managed Install tenant bound to its shop", async () => {
+      const shop = newShop();
+      const managedId = managedShopifyTenantId(shop.shopDomain);
+      await ensureManagedShopifyTenant(h.db.pool, shop.shopDomain);
+      await provision(shop);
+      expect((await shell("uninstall", shop)).status).toBe(200);
+
+      const other = { shopDomain: shop.shopDomain, shopId: newShop().shopId };
+      const res = await shell("provision", { ...other, scopes: ["read_products"] });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "shop_claimed_by_other_tenant" });
+      expect(await (await shell("uninstall", other)).json()).toEqual({
+        status: "skipped_unknown_tenant",
+      });
+      expect((await tenantRow(deriveOAuthTenantId(keyFor(other.shopId)))).tenant).toBeUndefined();
+      expect((await tenantRow(managedId)).tenant).toMatchObject({
+        status: "uninstalled",
+        shop_id: shop.shopId,
+      });
     });
   });
 });

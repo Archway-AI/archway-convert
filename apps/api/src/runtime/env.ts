@@ -74,6 +74,13 @@ function parseShopifyAdminSessionAuthEnabled(env: Record<string, string | undefi
   throw new Error("Invalid SHOPIFY_ADMIN_SESSION_AUTH_ENABLED");
 }
 
+function parseShopifyAdminSessionAutoProvision(env: Record<string, string | undefined>): boolean {
+  const raw = env.SHOPIFY_ADMIN_SESSION_AUTO_PROVISION;
+  if (raw === undefined || raw === "" || raw === "false") return false;
+  if (raw === "true") return true;
+  throw new Error("Invalid SHOPIFY_ADMIN_SESSION_AUTO_PROVISION");
+}
+
 /**
  * The bearer resolvers for admin routes. With Shopify Admin session auth on, static admin tokens are refused and
  * Console OIDC is optional; otherwise exactly one of Console OIDC or static tokens is required, as before.
@@ -479,6 +486,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   const commerce = parseCommerce(env);
   const shopify = parseShopify(env);
   const shopifyAdminSessionAuthEnabled = parseShopifyAdminSessionAuthEnabled(env);
+  const shopifyAdminSessionAutoProvision = parseShopifyAdminSessionAutoProvision(env);
   if (shopifyAdminSessionAuthEnabled && shopify === undefined) {
     throw new Error(
       "SHOPIFY_ADMIN_SESSION_AUTH_ENABLED=true requires the SHOPIFY binding (SHOPIFY_API_KEY, SHOPIFY_APP_SECRET, SHOPIFY_APP_ORIGIN)",
@@ -512,7 +520,11 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     resolveAdminSession,
     shopifyAdminSessionAuth:
       shopifyAdminSessionAuthEnabled && shopify !== undefined
-        ? { apiKey: shopify.apiKey, appSecret: shopify.appSecret }
+        ? {
+            apiKey: shopify.apiKey,
+            appSecret: shopify.appSecret,
+            autoProvision: shopifyAdminSessionAutoProvision,
+          }
         : undefined,
     host: values.HOST,
     port: values.PORT,

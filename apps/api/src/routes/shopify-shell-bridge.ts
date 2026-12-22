@@ -1,5 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import {
+  managedShopifyTenantId,
   resolveActiveShopifyTenant,
   withTenantTransaction,
   type DbClient,
@@ -272,53 +273,132 @@ function shopTenantKey(id: string): TenantKey | undefined {
   return parsed.ok ? parsed.value : undefined;
 }
 
-const MATCH_BINDING = `select status from convert.tenants
-   where tenant_id = $1 and tenant_key = $2 and host = 'shopify' and deployment = $3
-     and (shop_id is null or shop_id = $4)`;
+/** The deployment `ensureManagedShopifyTenant` (Managed Install first visit) binds its tenants to. */
+const MANAGED_DEPLOYMENT = "default";
 
-function bindingParams(tenantId: string, key: TenantKey) {
+/**
+ * A tenant row is this shop's when it is a Shopify tenant not bound to another shop id, and it carries either the
+ * shop's standard OAuth / shell key on the `shopify` deployment or the Managed Install key `shopify:default:<domain>`
+ * on the `default` deployment. `matches` is false for an existing row bound elsewhere; no row means no such tenant.
+ */
+const MATCH_BINDING = `select status, deployment,
+       (host = 'shopify' and (shop_id is null or shop_id = $2)
+         and ((tenant_key = $3 and deployment = $4)
+           or (tenant_key = 'shopify:default:' || $5 and deployment = '${MANAGED_DEPLOYMENT}'))) as matches
+   from convert.tenants
+  where tenant_id = $1`;
+
+interface Binding {
+  readonly status: string;
+  readonly deployment: string;
+}
+
+function bindingParams(tenantId: string, domain: string, key: TenantKey) {
   return [
     tenantId,
+    key.kind === "shop" ? key.shopId : null,
     tenantKeyToString(key),
     SHOPIFY_DEPLOYMENT,
-    key.kind === "shop" ? key.shopId : null,
+    domain,
   ];
 }
 
-/** True when `tenantId` is this shop's Shopify tenant. Read-only, inside the tenant's own RLS scope. */
-async function tenantMatchesKey(pool: pg.Pool, tenantId: string, key: TenantKey): Promise<boolean> {
+type BindingState = "match" | "conflict" | "absent";
+
+/** Whether `tenantId` is this shop's Shopify tenant. Read-only, inside the tenant's own RLS scope. */
+async function bindingState(
+  pool: pg.Pool,
+  tenantId: string,
+  domain: string,
+  key: TenantKey,
+): Promise<BindingState> {
   return withTenantTransaction(
     pool,
     tenantId,
-    async (client) =>
-      ((await client.query(MATCH_BINDING, bindingParams(tenantId, key))).rowCount ?? 0) > 0,
+    async (client) => {
+      const row = (
+        await client.query<{ matches: boolean }>(
+          MATCH_BINDING,
+          bindingParams(tenantId, domain, key),
+        )
+      ).rows[0];
+      if (row === undefined) return "absent";
+      return row.matches ? "match" : "conflict";
+    },
     { readOnly: true },
   );
 }
 
-/** Locks the tenant row and returns its status, or refuses when the binding no longer matches the shop. */
-async function lockBinding(client: DbClient, tenantId: string, key: TenantKey): Promise<string> {
-  const row = (
-    await client.query<{ status: string }>(
-      `${MATCH_BINDING} for update`,
-      bindingParams(tenantId, key),
-    )
-  ).rows[0];
-  if (row === undefined) throw new BridgeRefusal(409, "tenant_binding_conflict");
-  return row.status;
+async function tenantMatchesKey(
+  pool: pg.Pool,
+  tenantId: string,
+  domain: string,
+  key: TenantKey,
+): Promise<boolean> {
+  return (await bindingState(pool, tenantId, domain, key)) === "match";
 }
 
-/** The shop's existing tenant: the active one for its domain, else the derived one, each only if its key matches. */
+/**
+ * Locks the tenant row and returns its status and the deployment it is bound to, or refuses when the binding no
+ * longer matches the shop.
+ */
+async function lockBinding(
+  client: DbClient,
+  tenantId: string,
+  domain: string,
+  key: TenantKey,
+): Promise<Binding> {
+  const row = (
+    await client.query<Binding & { matches: boolean }>(
+      `${MATCH_BINDING} for update`,
+      bindingParams(tenantId, domain, key),
+    )
+  ).rows[0];
+  if (row === undefined || !row.matches) throw new BridgeRefusal(409, "tenant_binding_conflict");
+  return { status: row.status, deployment: row.deployment };
+}
+
+/** The shop's key on the deployment its tenant is actually bound to. */
+function keyOn(key: TenantKey, deployment: string): TenantKey {
+  return { ...key, deployment } as TenantKey;
+}
+
+/**
+ * The shop's existing tenant, each candidate only if its binding matches: the active one for its domain, else the
+ * derived standard one, else the Managed Install one, which an uninstalled or redacted Managed Install still holds.
+ */
 async function locateTenant(
   pool: pg.Pool,
   domain: string,
   key: TenantKey,
 ): Promise<string | undefined> {
   const active = await resolveActiveShopifyTenant(pool, domain);
-  if (active !== null && (await tenantMatchesKey(pool, active, key))) return active;
+  if (active !== null && (await tenantMatchesKey(pool, active, domain, key))) return active;
   const derived = deriveOAuthTenantId(key);
-  if (derived !== active && (await tenantMatchesKey(pool, derived, key))) return derived;
+  if (derived !== active && (await tenantMatchesKey(pool, derived, domain, key))) return derived;
+  const managed = managedShopifyTenantId(domain);
+  if (managed !== active && (await tenantMatchesKey(pool, managed, domain, key))) return managed;
   return undefined;
+}
+
+/**
+ * The tenant `/provision` binds: the domain's active tenant when it is this shop, else its existing derived or
+ * Managed Install tenant, else a new derived one. Refuses when the active or Managed Install tenant is another shop's.
+ */
+async function provisionTarget(pool: pg.Pool, domain: string, key: TenantKey): Promise<string> {
+  const derived = deriveOAuthTenantId(key);
+  const active = await resolveActiveShopifyTenant(pool, domain);
+  if (active !== null) {
+    // A legacy tenant created before ids were derived keeps its id when it is this same shop.
+    if (active === derived || (await tenantMatchesKey(pool, active, domain, key))) return active;
+    throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
+  }
+  if (await tenantMatchesKey(pool, derived, domain, key)) return derived;
+  const managed = managedShopifyTenantId(domain);
+  const managedState = await bindingState(pool, managed, domain, key);
+  if (managedState === "match") return managed;
+  if (managedState === "conflict") throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
+  return derived;
 }
 
 function isUniqueViolation(error: unknown, constraint: string): boolean {
@@ -366,15 +446,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
       const key = parsed.success ? shopTenantKey(parsed.data.shopId) : undefined;
       if (!parsed.success || key === undefined) return fail(c, 400, "invalid_request");
       const { shopDomain: domain, shopId: id, scopes, displayName = "" } = parsed.data;
-      let tenantId = deriveOAuthTenantId(key);
-      const active = await resolveActiveShopifyTenant(pool, domain);
-      if (active !== null && active !== tenantId) {
-        // A legacy tenant created before ids were derived keeps its id when it is this same shop.
-        if (!(await tenantMatchesKey(pool, active, key))) {
-          return fail(c, 409, "shop_claimed_by_other_tenant");
-        }
-        tenantId = active;
-      }
+      const tenantId = await provisionTarget(pool, domain, key);
       const created = await withTenantTransaction(pool, tenantId, async (client) => {
         const inserted = await client.query(
           `insert into convert.tenants
@@ -384,8 +456,10 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
            returning tenant_id`,
           [tenantId, tenantKeyToString(key), SHOPIFY_DEPLOYMENT, id, displayName],
         );
-        const status = await lockBinding(client, tenantId, key);
-        if (status === "uninstalled") await requireReinstallAllowed(client, tenantId, key);
+        const { status, deployment } = await lockBinding(client, tenantId, domain, key);
+        if (status === "uninstalled") {
+          await requireReinstallAllowed(client, tenantId, keyOn(key, deployment));
+        }
         const taken = await client.query<{ taken: boolean }>(
           "select convert.is_shopify_shop_claimed_by_other_tenant($1, $2) as taken",
           [tenantId, domain],
@@ -409,7 +483,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
              set shop_domain = excluded.shop_domain, api_version = excluded.api_version,
                  scopes = excluded.scopes, status = 'active', installed_at = now(),
                  uninstalled_at = null, updated_at = now()`,
-          [tenantId, SHOPIFY_DEPLOYMENT, domain, SUPPORTED_SHOPIFY_API_VERSION, scopes],
+          [tenantId, deployment, domain, SUPPORTED_SHOPIFY_API_VERSION, scopes],
         );
         return inserted.rowCount === 1;
       });
@@ -432,7 +506,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
         return c.json({ status: "skipped_unknown_tenant" }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
       }
       await withTenantTransaction(pool, tenantId, async (client) => {
-        await lockBinding(client, tenantId, key);
+        await lockBinding(client, tenantId, parsed.data.shopDomain, key);
         await markUninstalled(client, tenantId);
       });
       invalidate(tenantId);
@@ -450,7 +524,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
         return c.json({ status: "skipped_unknown_tenant" }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
       }
       const retained = await withTenantTransaction(pool, tenantId, async (client) => {
-        const status = await lockBinding(client, tenantId, key);
+        const { status } = await lockBinding(client, tenantId, parsed.data.shopDomain, key);
         // A delayed shop/redact must never purge a shop that reinstalled after its uninstall.
         if (!parsed.data.confirmedNotLive && status !== "uninstalled") {
           throw new BridgeRefusal(409, "shop_is_active");
