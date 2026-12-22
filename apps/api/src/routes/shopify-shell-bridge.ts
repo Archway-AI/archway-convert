@@ -363,6 +363,13 @@ async function lockBinding(
   return { status: row.status, deployment: row.deployment };
 }
 
+/** The bound refs a legacy Managed Install connection carries onto `shopify`. */
+interface LegacyConnectionRefs {
+  readonly secret_slot_ref: string | null;
+  readonly webhook_secret_slot_ref: string | null;
+  readonly checkout_block_provider_id: string | null;
+}
+
 /** The shop's key on the deployment its tenant is actually bound to. */
 function keyOn(key: TenantKey, deployment: string): TenantKey {
   return { ...key, deployment } as TenantKey;
@@ -474,12 +481,17 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
         if (taken.rows[0]?.taken === true) {
           throw new BridgeRefusal(409, "shop_claimed_by_other_tenant");
         }
+        let legacy: LegacyConnectionRefs | undefined;
         if (deployment !== SHOPIFY_DEPLOYMENT) {
-          // A legacy Managed Install row moves onto `shopify`; its old connection would hold the shop's active index.
-          await client.query(
-            "delete from convert.host_connections where tenant_id = $1 and host = 'shopify' and deployment = $2",
+          // A legacy Managed Install row moves onto `shopify`; its old connection would hold the shop's active index,
+          // so it is removed and its bound refs carried onto the `shopify` connection.
+          const moved = await client.query<LegacyConnectionRefs>(
+            `delete from convert.host_connections
+             where tenant_id = $1 and host = 'shopify' and deployment = $2
+             returning secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id`,
             [tenantId, deployment],
           );
+          legacy = moved.rows[0];
         }
         await client.query(
           `update convert.tenants
@@ -489,15 +501,31 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
             where tenant_id = $1`,
           [tenantId, id, displayName, SHOPIFY_DEPLOYMENT],
         );
+        // Scopes are the shop's live grant; bound refs are never cleared and an existing `shopify` row's refs win.
         await client.query(
           `insert into convert.host_connections
-             (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)
-           values ($1, 'shopify', $2, $3, $4, $5, 'active', now())
+             (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at,
+              secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id)
+           values ($1, 'shopify', $2, $3, $4, $5, 'active', now(), $6, $7, $8)
            on conflict (tenant_id, host, deployment) do update
              set shop_domain = excluded.shop_domain, api_version = excluded.api_version,
                  scopes = excluded.scopes, status = 'active', installed_at = now(),
+                 secret_slot_ref = coalesce(convert.host_connections.secret_slot_ref, excluded.secret_slot_ref),
+                 webhook_secret_slot_ref = coalesce(
+                   convert.host_connections.webhook_secret_slot_ref, excluded.webhook_secret_slot_ref),
+                 checkout_block_provider_id = coalesce(
+                   convert.host_connections.checkout_block_provider_id, excluded.checkout_block_provider_id),
                  uninstalled_at = null, updated_at = now()`,
-          [tenantId, SHOPIFY_DEPLOYMENT, domain, SUPPORTED_SHOPIFY_API_VERSION, scopes],
+          [
+            tenantId,
+            SHOPIFY_DEPLOYMENT,
+            domain,
+            SUPPORTED_SHOPIFY_API_VERSION,
+            scopes,
+            legacy?.secret_slot_ref ?? null,
+            legacy?.webhook_secret_slot_ref ?? null,
+            legacy?.checkout_block_provider_id ?? null,
+          ],
         );
         return inserted.rowCount === 1;
       });

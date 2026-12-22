@@ -350,6 +350,21 @@ export function managedShopifyTenantId(domain: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/** The bound metadata a legacy `default` Managed Install connection carries onto `shopify`. */
+interface LegacyConnection {
+  readonly scopes: string[];
+  readonly secret_slot_ref: string | null;
+  readonly webhook_secret_slot_ref: string | null;
+  readonly checkout_block_provider_id: string | null;
+}
+
+const NO_LEGACY_CONNECTION: LegacyConnection = {
+  scopes: [],
+  secret_slot_ref: null,
+  webhook_secret_slot_ref: null,
+  checkout_block_provider_id: null,
+};
+
 /**
  * Resolves the active Shopify tenant for an already-verified Shopify Admin session shop domain,
  * idempotently provisioning a `convert.tenants` + `convert.host_connections` pair on first visit
@@ -380,6 +395,7 @@ export async function ensureManagedShopifyTenant(
           [tenantId],
         );
         const row = existing.rows[0];
+        let legacy: LegacyConnection = NO_LEGACY_CONNECTION;
         if (row !== undefined) {
           if (row.status === "paused") return null;
           if (row.status === "uninstalled") {
@@ -395,11 +411,15 @@ export async function ensureManagedShopifyTenant(
             if (pending.rowCount) return null;
           }
           if (row.deployment !== MANAGED_SHOPIFY_DEPLOYMENT) {
-            // A legacy `default` binding moves to `shopify`; its old connection would hold the shop's active index.
-            await client.query(
-              "delete from convert.host_connections where tenant_id = $1 and host = 'shopify' and deployment = $2",
+            // A legacy `default` binding moves to `shopify`; its old connection would hold the shop's active index,
+            // so it is removed and its bound metadata carried onto the `shopify` connection.
+            const moved = await client.query<LegacyConnection>(
+              `delete from convert.host_connections
+               where tenant_id = $1 and host = 'shopify' and deployment = $2
+               returning scopes, secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id`,
               [tenantId, row.deployment],
             );
+            legacy = moved.rows[0] ?? NO_LEGACY_CONNECTION;
             await client.query(
               "update convert.tenants set status = 'active', deployment = $2, updated_at = now() where tenant_id = $1",
               [tenantId, MANAGED_SHOPIFY_DEPLOYMENT],
@@ -419,18 +439,36 @@ export async function ensureManagedShopifyTenant(
           );
         }
 
+        // An existing `shopify` connection's bound metadata wins; the legacy connection only fills its gaps.
         await client.query(
           `insert into convert.host_connections
-            (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)
-           values ($1, 'shopify', $4, $2, $3, '{}', 'active', now())
+            (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at,
+             secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id)
+           values ($1, 'shopify', $4, $2, $3, $5, 'active', now(), $6, $7, $8)
            on conflict (tenant_id, host, deployment) do update
              set shop_domain = excluded.shop_domain,
                  api_version = excluded.api_version,
+                 scopes = case when cardinality(convert.host_connections.scopes) > 0
+                               then convert.host_connections.scopes else excluded.scopes end,
+                 secret_slot_ref = coalesce(convert.host_connections.secret_slot_ref, excluded.secret_slot_ref),
+                 webhook_secret_slot_ref = coalesce(
+                   convert.host_connections.webhook_secret_slot_ref, excluded.webhook_secret_slot_ref),
+                 checkout_block_provider_id = coalesce(
+                   convert.host_connections.checkout_block_provider_id, excluded.checkout_block_provider_id),
                  status = 'active',
                  installed_at = now(),
                  uninstalled_at = null,
                  updated_at = now()`,
-          [tenantId, domain, MANAGED_SHOPIFY_API_VERSION, MANAGED_SHOPIFY_DEPLOYMENT],
+          [
+            tenantId,
+            domain,
+            MANAGED_SHOPIFY_API_VERSION,
+            MANAGED_SHOPIFY_DEPLOYMENT,
+            legacy.scopes,
+            legacy.secret_slot_ref,
+            legacy.webhook_secret_slot_ref,
+            legacy.checkout_block_provider_id,
+          ],
         );
 
         return tenantId;
