@@ -50,6 +50,11 @@ import { debugRoutes } from "./routes/debug.ts";
 import { mcpRoutes } from "./routes/mcp.ts";
 import { offersRoutes } from "./routes/offers.ts";
 import { postPurchaseRoutes } from "./routes/post-purchase.ts";
+import {
+  SHOPIFY_SHELL_BRIDGE_PREFIX,
+  SHOPIFY_SHELL_SECURITY_HEADERS,
+  shopifyShellBridgeRoutes,
+} from "./routes/shopify-shell-bridge.ts";
 import { promosRoutes } from "./routes/promos.ts";
 import { commerceSurveyRoutes, surveyRoutes } from "./routes/surveys.ts";
 import { webhooksRoutes, type WebhooksConfig } from "./routes/webhooks.ts";
@@ -139,6 +144,11 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
    */
   readonly shopifyAdminSessionAuth?:
     { readonly apiKey: string; readonly appSecret: Secret } | undefined;
+  /**
+   * Verifies the flagship Shopify App's signed `/v1/host/shopify/shell/*` lifecycle calls (provision, uninstall,
+   * redact-shop, redact-customer). Unset: every one of those paths is a 404.
+   */
+  readonly shopifyShellProvisioningSecret?: Secret | undefined;
   /** Render budget, clamped to at most 800 ms. */
   readonly renderTimeoutMs?: number | undefined;
   /** Defaults to true. Only an explicit `false` accepts untimestamped (replayable) requests. */
@@ -202,6 +212,8 @@ const ADMIN_ERROR_SECURITY_HEADERS = {
 
 /** Hono's `onError`, `notFound`, and `bodyLimit` build fresh responses, so set the header there too. */
 function storefrontNoStore(path: string): Record<string, string> | undefined {
+  if (/^\/v1\/host\/shopify\/shell(?:\/|$)/.test(path))
+    return { ...SHOPIFY_SHELL_SECURITY_HEADERS };
   if (
     /^\/v1\/(?:config|debug|mcp|metrics|analytics|experiments)(?:\/|$)|^\/v1\/surveys\/summary(?:\/|$)/.test(
       path,
@@ -351,6 +363,9 @@ export function createApp(deps: ApiDeps): Hono {
   }
   if (deps.shopifyAppSecret && !isStrongSecret(deps.shopifyAppSecret)) {
     throw new Error(`shopifyAppSecret must be at least ${MIN_SECRET_BYTES} bytes`);
+  }
+  if (deps.shopifyShellProvisioningSecret && !isStrongSecret(deps.shopifyShellProvisioningSecret)) {
+    throw new Error(`shopifyShellProvisioningSecret must be at least ${MIN_SECRET_BYTES} bytes`);
   }
   if (deps.webhooks?.commerceReceiver && deps.webhooks.resolveCommerceWebhookTenant) {
     throw new Error(
@@ -514,6 +529,7 @@ export function createApp(deps: ApiDeps): Hono {
       "postPurchase",
       "oauth",
       "webhooks",
+      "shopifyShell",
       "adminPreAuth",
     ] as const) {
       preAuthLimits.set(
@@ -585,6 +601,22 @@ export function createApp(deps: ApiDeps): Hono {
   const lifecycle = hostLifecycleRoutes(deps, activeTenants, snapshotCache);
   app.route("/v1/host", lifecycle);
   app.route("/", lifecycle);
+  // Signed S2S lifecycle bridge for the flagship Shopify App. Unconfigured: never mounted, so every path is a 404.
+  if (deps.shopifyShellProvisioningSecret !== undefined) {
+    app.route(
+      SHOPIFY_SHELL_BRIDGE_PREFIX,
+      shopifyShellBridgeRoutes({
+        pool: deps.pool,
+        secret: deps.shopifyShellProvisioningSecret,
+        activeTenants,
+        snapshotCache,
+        toleranceSeconds: deps.timestampToleranceSeconds,
+        dedupeReplays: deps.dedupeReplays,
+        rateLimit: preAuth("shopifyShell"),
+        now: deps.now,
+      }),
+    );
+  }
   // Exact signed mounts: an unknown subpath is a plain 404 that never consumes a replay claim or gets signed.
   for (const path of [
     "/v1/checkout-blocks/commerce-render",

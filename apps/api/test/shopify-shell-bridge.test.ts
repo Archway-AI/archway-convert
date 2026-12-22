@@ -1,0 +1,752 @@
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
+import {
+  deriveOAuthTenantId,
+  parseTenantKey,
+  Secret,
+  SHOPIFY_DEPLOYMENT,
+  type TenantKey,
+} from "@archwayai/convert-host";
+import { Hono } from "hono";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  createApp,
+  MAX_SHOPIFY_SHELL_BODY_BYTES,
+  shopifyShellBridgeRoutes,
+  signShopifyShellBridgePayload,
+} from "../src/index.ts";
+import { createReplayGuard } from "../src/signature.ts";
+import { createHarness, PROVIDER_SECRET, SUBJECT_KEY, type Harness } from "./support/harness.ts";
+
+const SHELL_SECRET = new Secret("shell-provisioning-secret-" + randomUUID());
+const API_KEY = "shell-bridge-api-key-0123456789ab";
+const APP_SECRET = "shopify-app-secret-" + randomUUID();
+const PREFIX = "/v1/host/shopify/shell";
+const SECURITY_HEADERS = {
+  "cache-control": "private, no-store",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
+
+const nonce = (): string => randomBytes(16).toString("hex");
+const nowSeconds = (): string => String(Math.floor(Date.now() / 1000));
+let shopSeq = 0;
+/** A fresh shop: a unique Shopify numeric id and its `*.myshopify.com` domain. */
+function newShop(): { shopId: string; shopDomain: string } {
+  shopSeq += 1;
+  const shopId = String(70_000_000_000 + Math.floor(Math.random() * 1_000_000) * 100 + shopSeq);
+  return { shopId, shopDomain: `shell-${shopId}.myshopify.com` };
+}
+function keyFor(shopId: string): TenantKey {
+  const parsed = parseTenantKey({
+    kind: "shop",
+    host: "shopify",
+    deployment: SHOPIFY_DEPLOYMENT,
+    shopId,
+  });
+  if (!parsed.ok) throw new Error("bad shop id");
+  return parsed.value;
+}
+
+interface ShellInit {
+  readonly secret?: Secret;
+  readonly timestamp?: string;
+  readonly nonce?: string;
+  /** Signs this path instead of the one requested. */
+  readonly signPath?: string;
+  readonly signMethod?: string;
+  /** Signs these bytes instead of the ones sent. */
+  readonly signBody?: string;
+  readonly contentType?: string | null;
+  readonly signature?: string | null;
+  readonly headers?: Record<string, string>;
+}
+
+function shellRequest(
+  route: string,
+  body: unknown,
+  init: ShellInit = {},
+): { path: string; init: RequestInit } {
+  const path = route.startsWith("/v1/") ? route : `${PREFIX}/${route}`;
+  const raw = typeof body === "string" ? body : JSON.stringify(body);
+  const timestamp = init.timestamp ?? nowSeconds();
+  const n = init.nonce ?? nonce();
+  const signature =
+    init.signature === undefined
+      ? signShopifyShellBridgePayload(init.secret ?? SHELL_SECRET, {
+          method: init.signMethod,
+          path: init.signPath ?? path,
+          timestamp,
+          nonce: n,
+          body: init.signBody ?? raw,
+        })
+      : init.signature;
+  const headers: Record<string, string> = {
+    "x-archway-timestamp": timestamp,
+    "x-archway-nonce": n,
+    ...(signature === null ? {} : { "x-archway-signature": signature }),
+    ...(init.contentType === null
+      ? {}
+      : { "content-type": init.contentType ?? "application/json" }),
+    ...init.headers,
+  };
+  return { path, init: { method: "POST", headers, body: raw } };
+}
+
+const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+/** A Shopify App Bridge HS256 session token for the embedded Admin of `shop`. */
+function adminToken(shop: string): string {
+  const iat = Math.floor(Date.now() / 1000) - 5;
+  const input =
+    b64({ alg: "HS256", typ: "JWT" }) +
+    "." +
+    b64({
+      iss: `https://${shop}/admin`,
+      dest: `https://${shop}`,
+      aud: API_KEY,
+      sub: "42",
+      exp: iat + 60,
+      nbf: iat,
+      iat,
+      jti: randomUUID(),
+      sid: "session-id",
+    });
+  return input + "." + createHmac("sha256", APP_SECRET).update(input).digest("base64url");
+}
+
+function expectSecured(res: Response): void {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    expect(res.headers.get(name), name).toBe(value);
+  }
+}
+
+describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
+  let h: Harness;
+  let app: Hono;
+
+  const shell = async (route: string, body: unknown, init?: ShellInit) => {
+    const request = shellRequest(route, body, init);
+    const res = await app.request(request.path, request.init);
+    expectSecured(res);
+    return res;
+  };
+  const admin = (shop: string, method: string, path: string, body?: unknown) =>
+    app.request(path, {
+      method,
+      headers: {
+        authorization: `Bearer ${adminToken(shop)}`,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+
+  async function tenantRow(tenantId: string) {
+    return withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      const tenant = await client.query<{
+        tenant_key: string;
+        status: string;
+        shop_id: string | null;
+        display_name: string;
+        deployment: string;
+      }>(
+        "select tenant_key, status, shop_id, display_name, deployment from convert.tenants where tenant_id = $1",
+        [tenantId],
+      );
+      const connection = await client.query<{
+        status: string;
+        shop_domain: string;
+        scopes: string[];
+        api_version: string;
+        uninstalled_at: Date | null;
+      }>(
+        "select status, shop_domain, scopes, api_version, uninstalled_at from convert.host_connections where tenant_id = $1",
+        [tenantId],
+      );
+      return { tenant: tenant.rows[0], connection: connection.rows[0] };
+    });
+  }
+
+  async function provision(shop: { shopId: string; shopDomain: string }, extra = {}) {
+    const res = await shell("provision", { ...shop, scopes: ["read_products"], ...extra });
+    expect(res.status).toBe(200);
+    return (await res.json()) as { tenantId: string; created: boolean; status: string };
+  }
+
+  beforeAll(async () => {
+    h = await createHarness({
+      shopifyAdminSessionAuth: { apiKey: API_KEY, appSecret: new Secret(APP_SECRET) },
+      shopifyShellProvisioningSecret: SHELL_SECRET,
+      dedupeReplays: true,
+    });
+    app = h.app;
+  });
+
+  afterAll(async () => {
+    await h.db.drop();
+  });
+
+  describe("fail-closed mounting", () => {
+    it("answers 404 on every shell path when the secret is unset", async () => {
+      const unconfigured = createApp({
+        pool: h.db.pool,
+        hostPort: h.hostPort,
+        subjectHashKey: SUBJECT_KEY,
+        providerSecret: PROVIDER_SECRET,
+        resolveAdminSession: () => null,
+        rateLimits: false,
+      });
+      for (const route of ["provision", "uninstall", "redact-shop", "redact-customer", "nope"]) {
+        const request = shellRequest(route, { ...newShop(), scopes: [] });
+        const res = await unconfigured.request(request.path, request.init);
+        expect(res.status, route).toBe(404);
+        expectSecured(res);
+      }
+      const get = await unconfigured.request(`${PREFIX}/provision`);
+      expect(get.status).toBe(404);
+      expectSecured(get);
+    });
+
+    it("refuses a weak secret at startup", () => {
+      expect(() =>
+        createApp({
+          pool: h.db.pool,
+          hostPort: h.hostPort,
+          subjectHashKey: SUBJECT_KEY,
+          providerSecret: PROVIDER_SECRET,
+          resolveAdminSession: () => null,
+          shopifyShellProvisioningSecret: new Secret("short"),
+        }),
+      ).toThrow(/shopifyShellProvisioningSecret must be at least 16 bytes/);
+    });
+
+    it("answers 404 on an unknown subpath or method without authenticating", async () => {
+      expect((await shell("other", {})).status).toBe(404);
+      const get = await app.request(`${PREFIX}/provision`);
+      expect(get.status).toBe(404);
+      expectSecured(get);
+    });
+  });
+
+  describe("request authentication", () => {
+    const body = () => ({ ...newShop(), scopes: [] });
+
+    it("requires an application/json media type", async () => {
+      for (const contentType of [null, "text/plain", "application/jsonx", "multipart/form-data"]) {
+        const res = await shell("provision", body(), { contentType });
+        expect(res.status, String(contentType)).toBe(415);
+        expect(await res.json()).toEqual({ error: "invalid_content_type" });
+      }
+      expect(
+        (await shell("provision", body(), { contentType: "Application/JSON; charset=utf-8" }))
+          .status,
+      ).toBe(200);
+    });
+
+    it("refuses a missing, malformed or wrong-key signature", async () => {
+      const good = shellRequest("provision", body()).init.headers as Record<string, string>;
+      for (const signature of [
+        null,
+        "",
+        "v1=" + "a".repeat(64),
+        "v2=" + "A".repeat(64),
+        "v2=" + "a".repeat(63),
+        good["x-archway-signature"]!.replace(/.$/, (ch) => (ch === "0" ? "1" : "0")),
+      ]) {
+        const res = await shell("provision", body(), { signature });
+        expect(res.status, String(signature)).toBe(401);
+      }
+      const wrongKey = await shell("provision", body(), {
+        secret: new Secret("another-secret-0123456789abcdef"),
+      });
+      expect(wrongKey.status).toBe(401);
+      expect(await wrongKey.json()).toEqual({ error: "invalid_signature" });
+    });
+
+    it("binds the body, path, method, timestamp and nonce", async () => {
+      const shop = body();
+      const cases: ShellInit[] = [
+        { signBody: JSON.stringify({ ...shop, scopes: ["write_orders"] }) },
+        { signPath: `${PREFIX}/uninstall` },
+        { signPath: `${PREFIX}/provision/` },
+        { signMethod: "PUT" },
+      ];
+      for (const init of cases) {
+        expect((await shell("provision", shop, init)).status, JSON.stringify(init)).toBe(401);
+      }
+      // A signature computed for one timestamp or nonce does not verify with another.
+      const ts = nowSeconds();
+      const n = nonce();
+      const signature = signShopifyShellBridgePayload(SHELL_SECRET, {
+        path: `${PREFIX}/provision`,
+        timestamp: ts,
+        nonce: n,
+        body: JSON.stringify(shop),
+      });
+      expect(
+        (await shell("provision", shop, { timestamp: String(Number(ts) - 1), nonce: n, signature }))
+          .status,
+      ).toBe(401);
+      expect(
+        (await shell("provision", shop, { timestamp: ts, nonce: nonce(), signature })).status,
+      ).toBe(401);
+      expect((await shell("provision", shop, { timestamp: ts, nonce: n, signature })).status).toBe(
+        200,
+      );
+    });
+
+    it("refuses malformed headers and timestamps outside the window", async () => {
+      const now = Math.floor(Date.now() / 1000);
+      for (const timestamp of [
+        String(now - 301),
+        String(now + 301),
+        "",
+        "1e9",
+        `${now}.0`,
+        "-1",
+        "1".repeat(13),
+      ]) {
+        expect((await shell("provision", body(), { timestamp })).status, timestamp).toBe(401);
+      }
+      const stale = await shell("provision", body(), { timestamp: String(now - 301) });
+      expect(await stale.json()).toEqual({ error: "stale_timestamp" });
+      for (const n of ["A".repeat(32), "a".repeat(31), "a".repeat(129), "g".repeat(32)]) {
+        expect((await shell("provision", body(), { nonce: n })).status, n).toBe(401);
+      }
+      expect((await shell("provision", body(), { timestamp: String(now - 299) })).status).toBe(200);
+    });
+
+    it("rejects a replayed request", async () => {
+      const request = shellRequest("provision", body());
+      const first = await app.request(request.path, request.init);
+      expect(first.status).toBe(200);
+      const again = await app.request(request.path, request.init);
+      expect(again.status).toBe(401);
+      expect(await again.json()).toEqual({ error: "replayed_request" });
+      expectSecured(again);
+    });
+
+    it("refuses a body over 64 KiB before verifying it", async () => {
+      const big = JSON.stringify({
+        ...body(),
+        scopes: [],
+        pad: "x".repeat(MAX_SHOPIFY_SHELL_BODY_BYTES),
+      });
+      const res = await shell("provision", big);
+      expect(res.status).toBe(413);
+      expect(await res.json()).toEqual({ error: "payload_too_large" });
+    });
+
+    it("answers 400 for a verified but invalid body", async () => {
+      const shop = newShop();
+      for (const bad of [
+        "not json",
+        [],
+        { ...shop },
+        { ...shop, scopes: [], extra: true },
+        { ...shop, scopes: ["Bad Scope"] },
+        { ...shop, scopes: ["read_products", "read_products"] },
+        { ...shop, scopes: Array.from({ length: 65 }, (_, i) => `s${"a".repeat(i % 60)}`) },
+        { ...shop, scopes: [], displayName: "x".repeat(201) },
+        { ...shop, scopes: [], displayName: "bad\u0007name" },
+        { ...shop, shopDomain: "Shell.myshopify.com", scopes: [] },
+        { ...shop, shopDomain: "shell.example.com", scopes: [] },
+        { ...shop, shopDomain: "https://shell.myshopify.com", scopes: [] },
+        { ...shop, shopId: "", scopes: [] },
+        { ...shop, shopId: " 123", scopes: [] },
+        { ...shop, shopId: "gid://shopify/Shop/1", scopes: [] },
+        { ...shop, shopId: "12\u0000", scopes: [] },
+      ]) {
+        const res = await shell("provision", bad);
+        expect(res.status, JSON.stringify(bad)).toBe(400);
+      }
+    });
+
+    it("answers 503 with Retry-After when the replay window is full", async () => {
+      const bridge = new Hono();
+      bridge.route(
+        PREFIX,
+        shopifyShellBridgeRoutes({
+          pool: h.db.pool,
+          secret: SHELL_SECRET,
+          replayGuard: createReplayGuard({ maxEntries: 1 }),
+        }),
+      );
+      const send = async () => {
+        const request = shellRequest("redact-customer", { ...newShop(), ordersToRedact: [] });
+        return bridge.request(request.path, request.init);
+      };
+      expect((await send()).status).toBe(200);
+      const saturated = await send();
+      expect(saturated.status).toBe(503);
+      expect(saturated.headers.get("retry-after")).toBe("5");
+      expect(await saturated.json()).toEqual({ error: "replay_guard_saturated" });
+      expectSecured(saturated);
+    });
+  });
+
+  describe("provision", () => {
+    it("creates a deterministic tenant whose Shopify Admin session works at once", async () => {
+      const shop = newShop();
+      expect((await admin(shop.shopDomain, "GET", "/v1/config/export")).status).toBe(403);
+      const res = await shell("provision", {
+        ...shop,
+        scopes: ["read_products", "write_orders"],
+        displayName: "Shell Shop",
+      });
+      expect(res.status).toBe(200);
+      const tenantId = deriveOAuthTenantId(keyFor(shop.shopId));
+      expect(tenantId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(await res.json()).toEqual({
+        status: "active",
+        tenantId,
+        shopDomain: shop.shopDomain,
+        created: true,
+      });
+      expect(await tenantRow(tenantId)).toMatchObject({
+        tenant: {
+          tenant_key: `shop:shopify:shopify:${shop.shopId}`,
+          status: "active",
+          shop_id: shop.shopId,
+          display_name: "Shell Shop",
+          deployment: "shopify",
+        },
+        connection: {
+          status: "active",
+          shop_domain: shop.shopDomain,
+          scopes: ["read_products", "write_orders"],
+          api_version: "2026-10",
+          uninstalled_at: null,
+        },
+      });
+
+      const exported = await admin(shop.shopDomain, "GET", "/v1/config/export");
+      expect(exported.status).toBe(200);
+      const config = (await exported.json()) as {
+        tenantId: string;
+        profile: unknown;
+        version: number;
+        digest: string;
+      };
+      expect(config.tenantId).toBe(tenantId);
+      expect((await admin(shop.shopDomain, "GET", "/v1/analytics/overview?days=7")).status).toBe(
+        200,
+      );
+      const applied = await admin(shop.shopDomain, "PUT", "/v1/config/apply", {
+        profile: config.profile,
+        expectedVersion: config.version,
+        expectedDigest: config.digest,
+      });
+      expect(applied.status).toBe(200);
+    });
+
+    it("is idempotent: a repeat updates scopes, keeps the name unless given, and reports created false", async () => {
+      const shop = newShop();
+      const first = await provision(shop, { displayName: "First" });
+      expect(first.created).toBe(true);
+      const again = await shell("provision", {
+        ...shop,
+        scopes: ["read_orders", "write_discounts"],
+      });
+      expect(again.status).toBe(200);
+      expect(await again.json()).toMatchObject({ tenantId: first.tenantId, created: false });
+      expect(await tenantRow(first.tenantId)).toMatchObject({
+        tenant: { display_name: "First", status: "active" },
+        connection: { scopes: ["read_orders", "write_discounts"], status: "active" },
+      });
+    });
+
+    it("adopts a legacy random-id tenant that is the same shop", async () => {
+      const shop = newShop();
+      const legacy = await provisionTenant(h.db.pool, {
+        tenantKey: `shop:shopify:shopify:${shop.shopId}`,
+        host: "shopify",
+        deployment: "shopify",
+        shopId: shop.shopId,
+      });
+      await withTenantTransaction(h.db.pool, legacy.tenantId, (client) =>
+        client.query(
+          `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+           values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
+          [legacy.tenantId, shop.shopDomain],
+        ),
+      );
+      expect(legacy.tenantId).not.toBe(deriveOAuthTenantId(keyFor(shop.shopId)));
+      const res = await provision(shop);
+      expect(res).toMatchObject({ tenantId: legacy.tenantId, created: false });
+    });
+
+    it("refuses to hand a shop domain to a different shop id", async () => {
+      const victim = newShop();
+      const { tenantId } = await provision(victim);
+      const attacker = newShop();
+      const res = await shell("provision", {
+        shopDomain: victim.shopDomain,
+        shopId: attacker.shopId,
+        scopes: ["read_products"],
+      });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "shop_claimed_by_other_tenant" });
+      expect(await tenantRow(deriveOAuthTenantId(keyFor(attacker.shopId)))).toEqual({
+        tenant: undefined,
+        connection: undefined,
+      });
+      expect((await tenantRow(tenantId)).connection?.status).toBe("active");
+    });
+
+    it("refuses when the domain's active shop is a different shop even after the claimant exists", async () => {
+      const a = newShop();
+      const b = newShop();
+      await provision(a);
+      const { tenantId: bTenant } = await provision(b);
+      // b's tenant now asks for a's domain: the active claimant differs and is not b's shop.
+      const res = await shell("provision", {
+        shopDomain: a.shopDomain,
+        shopId: b.shopId,
+        scopes: [],
+      });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "shop_claimed_by_other_tenant" });
+      expect((await tenantRow(bTenant)).connection?.shop_domain).toBe(b.shopDomain);
+    });
+  });
+
+  describe("uninstall and reinstall", () => {
+    it("uninstalls, cuts off the Admin session at once, and reinstalls cleanly", async () => {
+      const shop = newShop();
+      const { tenantId } = await provision(shop);
+      expect((await admin(shop.shopDomain, "GET", "/v1/config/export")).status).toBe(200);
+
+      const res = await shell("uninstall", shop);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ status: "uninstalled", tenantId });
+      const after = await tenantRow(tenantId);
+      expect(after.tenant?.status).toBe("uninstalled");
+      expect(after.connection?.status).toBe("disconnected");
+      expect(after.connection?.uninstalled_at).toBeInstanceOf(Date);
+      const denied = await admin(shop.shopDomain, "GET", "/v1/config/export");
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ error: "forbidden" });
+
+      // A repeated delivery still finds the derived tenant.
+      expect(await (await shell("uninstall", shop)).json()).toEqual({
+        status: "uninstalled",
+        tenantId,
+      });
+
+      const reinstall = await provision(shop);
+      expect(reinstall).toMatchObject({ tenantId, created: false, status: "active" });
+      expect((await tenantRow(tenantId)).connection?.status).toBe("active");
+      expect((await admin(shop.shopDomain, "GET", "/v1/config/export")).status).toBe(200);
+    });
+
+    it("skips a shop Convert never provisioned", async () => {
+      const res = await shell("uninstall", newShop());
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ status: "skipped_unknown_tenant" });
+    });
+
+    it("invalidates the tenant's active and snapshot caches", async () => {
+      const activeTenants = { invalidate: vi.fn() };
+      const snapshotCache = { invalidateTenant: vi.fn() };
+      const bridge = new Hono();
+      bridge.route(
+        PREFIX,
+        shopifyShellBridgeRoutes({
+          pool: h.db.pool,
+          secret: SHELL_SECRET,
+          activeTenants,
+          snapshotCache,
+        }),
+      );
+      const send = async (route: string, body: unknown) => {
+        const request = shellRequest(route, body);
+        const res = await bridge.request(request.path, request.init);
+        expect(res.status).toBe(200);
+        return (await res.json()) as { tenantId: string };
+      };
+      const shop = newShop();
+      const { tenantId } = await send("provision", { ...shop, scopes: [] });
+      await send("uninstall", shop);
+      await send("redact-shop", { ...shop, confirmedNotLive: false });
+      expect(activeTenants.invalidate.mock.calls).toEqual([[tenantId], [tenantId], [tenantId]]);
+      expect(snapshotCache.invalidateTenant.mock.calls).toEqual([
+        [tenantId],
+        [tenantId],
+        [tenantId],
+      ]);
+    });
+  });
+
+  async function seedOrder(tenantId: string, orderKey: string): Promise<void> {
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query(
+        `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key)
+         values ($1, 'srv', $2, 'opt')`,
+        [tenantId, orderKey],
+      );
+      await client.query(
+        "insert into convert.survey_impressions (tenant_id, survey_key, order_id) values ($1, 'srv', $2)",
+        [tenantId, orderKey],
+      );
+      await client.query(
+        `insert into convert.experiment_exposures
+           (tenant_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
+         values ($1, 'exp', 'a', $2, 'slot', $2)`,
+        [tenantId, orderKey],
+      );
+      await client.query(
+        `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+         values ($1, $2, '[]', 100, 'USD', now())`,
+        [tenantId, orderKey],
+      );
+    });
+  }
+
+  const ORDER_TABLES = [
+    "survey_responses",
+    "survey_impressions",
+    "experiment_exposures",
+    "order_receipts",
+  ] as const;
+
+  async function counts(tenantId: string): Promise<Record<string, number>> {
+    return withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      const out: Record<string, number> = {};
+      for (const table of [...ORDER_TABLES, "host_connections"]) {
+        const res = await client.query<{ n: number }>(
+          `select count(*)::int as n from convert.${table} where tenant_id = $1`,
+          [tenantId],
+        );
+        out[table] = res.rows[0]!.n;
+      }
+      return out;
+    });
+  }
+
+  describe("redact-shop", () => {
+    it("refuses an active shop unless the caller confirms it is not live", async () => {
+      const shop = newShop();
+      const { tenantId } = await provision(shop);
+      await seedOrder(tenantId, "gid://shopify/Order/5001");
+      const before = await counts(tenantId);
+      const res = await shell("redact-shop", { ...shop, confirmedNotLive: false });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "shop_is_active" });
+      expect(await counts(tenantId)).toEqual(before);
+      expect((await tenantRow(tenantId)).tenant?.status).toBe("active");
+    });
+
+    it("purges an uninstalled shop, keeps its key, and allows a clean reinstall", async () => {
+      const shop = newShop();
+      const { tenantId } = await provision(shop, { displayName: "To Redact" });
+      await seedOrder(tenantId, "gid://shopify/Order/6001");
+      expect((await shell("uninstall", shop)).status).toBe(200);
+      const res = await shell("redact-shop", { ...shop, confirmedNotLive: false });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ status: "redacted", tenantId });
+      expect(await counts(tenantId)).toEqual({
+        survey_responses: 0,
+        survey_impressions: 0,
+        experiment_exposures: 0,
+        order_receipts: 0,
+        host_connections: 0,
+      });
+      expect((await tenantRow(tenantId)).tenant).toEqual({
+        tenant_key: `shop:shopify:shopify:${shop.shopId}`,
+        status: "uninstalled",
+        shop_id: null,
+        display_name: "",
+        deployment: "shopify",
+      });
+      // A redelivered shop/redact finds the same tenant through its key and changes nothing.
+      expect(
+        await (await shell("redact-shop", { ...shop, confirmedNotLive: false })).json(),
+      ).toEqual({ status: "redacted", tenantId });
+      const reinstall = await provision(shop);
+      expect(reinstall).toMatchObject({ tenantId, created: false });
+      expect((await tenantRow(tenantId)).tenant).toMatchObject({
+        status: "active",
+        shop_id: shop.shopId,
+      });
+      expect((await admin(shop.shopDomain, "GET", "/v1/config/export")).status).toBe(200);
+    });
+
+    it("purges an active shop when the caller confirms it is not live", async () => {
+      const shop = newShop();
+      const { tenantId } = await provision(shop);
+      await seedOrder(tenantId, "gid://shopify/Order/7001");
+      const res = await shell("redact-shop", { ...shop, confirmedNotLive: true });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ status: "redacted", tenantId });
+      expect((await counts(tenantId)).order_receipts).toBe(0);
+      expect((await tenantRow(tenantId)).tenant?.status).toBe("uninstalled");
+      expect((await admin(shop.shopDomain, "GET", "/v1/config/export")).status).toBe(403);
+    });
+
+    it("skips an unknown shop", async () => {
+      const res = await shell("redact-shop", { ...newShop(), confirmedNotLive: true });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ status: "skipped_unknown_tenant" });
+    });
+  });
+
+  describe("redact-customer", () => {
+    // Both above 2^53: a lossy JSON number would round them to a neighbouring order.
+    const GID_ORDER = "9007199254740993";
+    const LEGACY_ORDER = "9007199254740995";
+
+    it("erases order-linked rows under both key forms, losslessly, and is idempotent", async () => {
+      const shop = newShop();
+      const { tenantId } = await provision(shop);
+      await seedOrder(tenantId, `gid://shopify/Order/${GID_ORDER}`);
+      await seedOrder(tenantId, LEGACY_ORDER);
+      // Neighbours a rounded id would hit must survive.
+      await seedOrder(tenantId, "gid://shopify/Order/9007199254740992");
+      await seedOrder(tenantId, "9007199254740996");
+
+      const res = await shell("redact-customer", {
+        ...shop,
+        ordersToRedact: [GID_ORDER, `gid://shopify/Order/${LEGACY_ORDER}`, "not-an-order"],
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ status: "redacted", tenantId, deletedRows: 8 });
+      expect(await counts(tenantId)).toMatchObject({
+        survey_responses: 2,
+        survey_impressions: 2,
+        experiment_exposures: 2,
+        order_receipts: 2,
+      });
+
+      const again = await shell("redact-customer", { ...shop, ordersToRedact: [GID_ORDER] });
+      expect(await again.json()).toEqual({ status: "redacted", tenantId, deletedRows: 0 });
+    });
+
+    it("deletes nothing for an unknown shop or an empty key list", async () => {
+      expect(
+        await (await shell("redact-customer", { ...newShop(), ordersToRedact: ["123"] })).json(),
+      ).toEqual({ status: "skipped_unknown_tenant", deletedRows: 0 });
+      expect(
+        await (
+          await shell("redact-customer", { ...newShop(), ordersToRedact: ["", "nope"] })
+        ).json(),
+      ).toEqual({ status: "redacted", deletedRows: 0 });
+    });
+
+    it("refuses more than 10,000 orders or an over-long id", async () => {
+      const shop = newShop();
+      expect(
+        (await shell("redact-customer", { ...shop, ordersToRedact: ["1".repeat(129)] })).status,
+      ).toBe(400);
+      expect(
+        (
+          await shell("redact-customer", {
+            ...shop,
+            ordersToRedact: Array.from({ length: 10_001 }, () => "1"),
+          })
+        ).status,
+      ).toBe(400);
+    });
+  });
+});

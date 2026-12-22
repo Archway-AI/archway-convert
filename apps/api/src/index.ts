@@ -159,6 +159,15 @@ export {
   type PromoLeadWebhookTarget,
 } from "./routes/promo-leads.ts";
 export { hostLifecycleRoutes } from "./routes/host-lifecycle.ts";
+export {
+  MAX_SHOPIFY_SHELL_BODY_BYTES,
+  SHOPIFY_SHELL_BRIDGE_CONTEXT,
+  SHOPIFY_SHELL_BRIDGE_PREFIX,
+  shopifyShellBridgeRoutes,
+  signShopifyShellBridgePayload,
+  type ShopifyShellBridgeOptions,
+  type ShopifyShellBridgeSigningInput,
+} from "./routes/shopify-shell-bridge.ts";
 export * from "./storefront-auth.ts";
 export * from "./runtime/index.ts";
 export {

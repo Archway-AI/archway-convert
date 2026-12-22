@@ -337,6 +337,8 @@ export interface RouteRateLimits {
   readonly oauth?: TokenBucketConfig | undefined;
   /** `/v1/webhooks/*`, per client IP. */
   readonly webhooks?: TokenBucketConfig | undefined;
+  /** `POST /v1/host/shopify/shell/*` (the flagship Shopify App's signed lifecycle calls), per client IP. */
+  readonly shopifyShell?: TokenBucketConfig | undefined;
   /** Admin, MCP, debug, analytics, experiment and metrics routes: per client IP before auth. */
   readonly adminPreAuth?: TokenBucketConfig | undefined;
   /** The same admin routes per authenticated principal. */
@@ -354,6 +356,7 @@ export const DEFAULT_ROUTE_RATE_LIMITS: Required<{
   postPurchase: { capacity: 600, refillPerSecond: 100 },
   oauth: { capacity: 60, refillPerSecond: 1 },
   webhooks: { capacity: 3_000, refillPerSecond: 1_000 },
+  shopifyShell: { capacity: 600, refillPerSecond: 50 },
   adminPreAuth: { capacity: 1_200, refillPerSecond: 200 },
   adminPrincipal: { capacity: 600, refillPerSecond: 100 },
   debugTrace: { capacity: 30, refillPerSecond: 0.5 },

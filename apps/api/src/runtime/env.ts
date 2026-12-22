@@ -164,6 +164,8 @@ const environment = z.object({
     .default(3_600_000),
   CONVERT_TRUSTED_PROXY_HOPS: integer(0, 10).default(0),
   CONVERT_RUN_MIGRATIONS: z.enum(["true", "false"]).default("false"),
+  /** Signs the flagship Shopify App's `/v1/host/shopify/shell/*` lifecycle calls. Unset: those routes are 404. */
+  SHOPIFY_SHELL_PROVISIONING_SECRET: secret.optional(),
 });
 
 const commerceBinding = z.object({
@@ -493,6 +495,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     COMMERCE_CLIENT_SECRET: [commerce?.clientSecret],
     SHOPIFY_APP_SECRET: [shopify?.appSecret],
     CONVERT_LEAD_TARGETS_JSON: leadTargets?.secrets ?? [],
+    SHOPIFY_SHELL_PROVISIONING_SECRET: [values.SHOPIFY_SHELL_PROVISIONING_SECRET],
   });
   return {
     databaseUrl: values.DATABASE_URL,
@@ -524,6 +527,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     runMigrations: values.CONVERT_RUN_MIGRATIONS === "true",
     commerce,
     shopify,
+    shopifyShellProvisioningSecret: values.SHOPIFY_SHELL_PROVISIONING_SECRET,
   } as const;
 }
 
@@ -547,5 +551,6 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     commerceEnabled: config.commerce !== undefined,
     shopifyEnabled: config.shopify !== undefined,
     shopifyAdminSessionAuthEnabled: config.shopifyAdminSessionAuth !== undefined,
+    shopifyShellBridgeEnabled: config.shopifyShellProvisioningSecret !== undefined,
   };
 }
