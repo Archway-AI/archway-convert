@@ -54,6 +54,12 @@ export const blockTones = [
   ["neutral", "Neutral"],
 ] as const;
 
+export const upsellModes = [
+  ["new_checkout", "New checkout"],
+  ["one_click_order_amend", "One-click order amend"],
+] as const;
+export type UpsellMode = (typeof upsellModes)[number][0];
+
 export const rewardTypes = [
   ["free_shipping", "Free shipping"],
   ["free_gift", "Free gift"],
@@ -201,6 +207,7 @@ export interface BlockForm {
   readonly rulesetKey: string;
   readonly heading: string;
   readonly ctaLabel: string;
+  readonly mode: UpsellMode;
   readonly maxItems: string;
   /** Comma separated. */
   readonly variantIds: string;
@@ -251,6 +258,7 @@ export const blockDefaults: BlockForm = {
   rulesetKey: "",
   heading: "Complete the set",
   ctaLabel: "Add to order",
+  mode: "new_checkout",
   maxItems: "3",
   variantIds: "",
   experimentKey: "",
@@ -561,6 +569,13 @@ function applyStructured(
   published: BlockForm | undefined,
 ): Failure | null {
   const { blockType } = form;
+  if (blockType === "upsell_offer") {
+    if (form.surface === "thank_you" && form.mode === "one_click_order_amend") {
+      entry["mode"] = "one_click_order_amend";
+    } else {
+      delete entry["mode"];
+    }
+  }
   if (blockType === "callout_banner" && form.tone !== initial?.tone) entry["tone"] = form.tone;
   for (const flag of flagsByType[blockType] ?? [])
     // These default to off, so a new block only names one that is on.
@@ -645,6 +660,7 @@ export function blockFormFromEntry(entry: Json): BlockForm {
     rulesetKey: field("rulesetKey"),
     heading: field("heading"),
     ctaLabel: field("ctaLabel"),
+    mode: known(upsellModes, entry["mode"], "new_checkout"),
     maxItems: numeric(entry["maxItems"], "3"),
     variantIds: list(entry["variantIds"]).join(", "),
     experimentKey: field("experimentKey"),

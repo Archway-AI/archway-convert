@@ -16,6 +16,7 @@ import {
   rewardTypes,
   surfacesForType,
   typeDefaults,
+  upsellModes,
   type BlockForm,
 } from "../config/block-builder";
 import { Choice, Text, Toggle } from "../config/form-fields";
@@ -80,6 +81,9 @@ function PlacementFields({ form, set, change, creating, profile }: Fields) {
         onChange={(next) =>
           change({
             surface: next,
+            ...(next !== "thank_you" && form.mode !== "new_checkout"
+              ? { mode: "new_checkout" }
+              : {}),
             // A slot someone chose stays. The usual one follows the location.
             ...(form.slot === defaultSlotForType(blockType, surface)
               ? { slot: defaultSlotForType(blockType, next) }
@@ -367,6 +371,14 @@ function TypeFields(props: Fields) {
             />
             {form.blockType === "upsell_offer" ? (
               <>
+                {form.surface === "thank_you" && (
+                  <Choice
+                    label="Accept mode"
+                    value={form.mode}
+                    options={upsellModes}
+                    onChange={set("mode")}
+                  />
+                )}
                 <Text
                   label="Featured variant IDs (optional, up to 3)"
                   placeholder="Separate with commas"

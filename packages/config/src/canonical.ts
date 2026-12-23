@@ -29,6 +29,10 @@ function canonicalizeBlock(block: ProfileBlock): ProfileBlock {
       tiers: block.tiers.toSorted((a, b) => a.thresholdCents - b.thresholdCents),
     };
   }
+  if (block.blockType === "upsell_offer" && block.mode === "new_checkout") {
+    const { mode: _defaultMode, ...rest } = block;
+    return rest;
+  }
   return block;
 }
 

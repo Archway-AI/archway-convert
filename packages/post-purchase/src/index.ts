@@ -14,6 +14,7 @@ import {
   type PostPurchaseOffer,
 } from "./terms.ts";
 export { OfferSchema, type PostPurchaseOffer } from "./terms.ts";
+export * from "./commerce-charge-port.ts";
 export * from "./shopify-changeset.ts";
 
 type Funnel = Extract<ProfileBlock, { blockType: "post_purchase_funnel" }>;
