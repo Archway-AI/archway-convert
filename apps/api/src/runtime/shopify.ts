@@ -54,6 +54,10 @@ export interface ShopifyRuntimeAdapterDeps {
   /** Test seam for the Admin GraphQL transport. */
   readonly admin?: AdminGraphql | undefined;
   readonly now?: (() => Date) | undefined;
+  readonly shadowMode?: boolean | undefined;
+  readonly shadowSinkUrl?: string | undefined;
+  readonly shadowFetch?: typeof fetch | undefined;
+  readonly shadowLog?: ((line: string) => void) | undefined;
 }
 
 export interface ShopifyRuntimeAdapters {
@@ -98,11 +102,20 @@ export function createShopifyRuntimeAdapters(
     const found = await deps.resolveShopGrant(tenantId);
     return found && { ...found, host };
   };
+  const shadowFlags = deps.shadowMode
+    ? {
+        shadowMode: true as const,
+        shadowSinkUrl: deps.shadowSinkUrl,
+        shadowFetch: deps.shadowFetch,
+        shadowLog: deps.shadowLog,
+      }
+    : {};
   const hostPort = createHostKitPort({
     resolveGrant,
     custody: deps.custody,
     analytics: deps.analytics,
     admin: deps.admin,
+    ...shadowFlags,
   });
   const oauthHandler = createConvertOAuthHandler({
     pool: deps.pool,
@@ -141,6 +154,7 @@ export function createShopifyRuntimeAdapters(
     custody: deps.custody,
     admin: deps.admin,
     now: deps.now,
+    ...shadowFlags,
   });
   return { host, hostPort, oauthHandler, webhooks: { shopifyReceiver }, reconcileFunctions };
 }

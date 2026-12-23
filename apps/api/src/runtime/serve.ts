@@ -1,8 +1,13 @@
 import { pathToFileURL } from "node:url";
 import { migrate } from "@archwayai/convert-db";
-import { HostPortError, type ConvertHostPort } from "@archwayai/convert-host";
+import {
+  HostPortError,
+  wrapHostPortWithShadowFence,
+  type ConvertHostPort,
+} from "@archwayai/convert-host";
 import pg from "pg";
 import { createApp, type ApiDeps } from "../app.ts";
+import { createShadowLeadSender } from "../routes/promo-leads.ts";
 import { createSignedStorefrontSessionResolver } from "../storefront-auth.ts";
 import { serveApi } from "../server.ts";
 import { parseRuntimeEnv, type RuntimeConfig } from "./env.ts";
@@ -83,10 +88,14 @@ export async function bootConvertApiServer(
   }
   const config = parseRuntimeEnv(env);
   const { commerce } = config;
+  const baseHostPort = overrides.hostPort ?? unboundHost;
+  const hostPort = config.shadowMode
+    ? wrapHostPortWithShadowFence(baseHostPort, { sinkUrl: config.shadowSinkUrl })
+    : baseHostPort;
   const runtime = await withRuntimePool(config, async (pool) => {
     const app = createApp({
       pool,
-      hostPort: overrides.hostPort ?? unboundHost,
+      hostPort,
       subjectHashKey: config.subjectHashKey,
       ...(config.postPurchaseSigningKey
         ? { postPurchaseSigningKey: config.postPurchaseSigningKey }
@@ -105,6 +114,13 @@ export async function bootConvertApiServer(
           }
         : {}),
       resolveLeadWebhookTarget: config.resolveLeadWebhookTarget,
+      ...(config.shadowMode
+        ? {
+            shadowMode: true,
+            shadowSinkUrl: config.shadowSinkUrl,
+            sendLead: createShadowLeadSender({ sinkUrl: config.shadowSinkUrl }),
+          }
+        : {}),
       oauthHandler: overrides.oauthHandler,
       reconcileFunctions: overrides.reconcileFunctions,
       ...(config.resolveProviderSecret

@@ -10,6 +10,7 @@ import {
 import { parseDecimalMoneyToMinorUnits } from "@archwayai/convert-config";
 import type { ArchwayEventV1 } from "./events.ts";
 import { normalizeOrderId } from "./order-id.ts";
+import { shadowWriteOrderMetafield } from "./shadow-fence.ts";
 
 export type MetafieldType = "single_line_text_field" | "json";
 
@@ -158,6 +159,11 @@ export interface HostKitPortDeps {
   readonly catalogCacheMaxEntries?: number | undefined;
   /** Clock override for deterministic TTL testing. */
   readonly now?: (() => number) | undefined;
+  /** When enabled, fences `writeOrderMetafield` through the shadow sink with 0 live host mutations. */
+  readonly shadowMode?: boolean | undefined;
+  readonly shadowSinkUrl?: string | undefined;
+  readonly shadowFetch?: typeof fetch | undefined;
+  readonly shadowLog?: ((line: string) => void) | undefined;
 }
 
 const METAFIELDS_SET = `mutation ConvertOrderMetafield($metafields: [MetafieldsSetInput!]!) {
@@ -738,6 +744,13 @@ export function createHostKitPort(deps: HostKitPortDeps): ConvertHostPort {
 
   return {
     async writeOrderMetafield(input) {
+      if (deps.shadowMode) {
+        return shadowWriteOrderMetafield(input, {
+          sinkUrl: deps.shadowSinkUrl,
+          fetchImpl: deps.shadowFetch,
+          log: deps.shadowLog,
+        });
+      }
       const ownerId = normalizeOrderId(input.orderId);
       if (!ownerId) {
         return { status: "failed", reason: "invalid_order_id" };
