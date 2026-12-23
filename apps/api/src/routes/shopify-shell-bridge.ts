@@ -176,6 +176,12 @@ const RedactCustomerBody = z.strictObject({
   shopId,
   ordersToRedact: z.array(z.string().max(128)).max(10_000),
 });
+const DataRequestBody = z.strictObject({
+  shopDomain,
+  shopId,
+  ordersRequested: z.array(z.string().max(128)).max(10_000),
+});
+const DATA_REQUEST_ROW_LIMIT = 1_000;
 
 const StorefrontSessionMintBody = z.strictObject({
   shopDomain,
@@ -462,6 +468,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
     "/redact-shop",
     "/redact-customer",
     "/storefront-session",
+    "/data-request",
   ]) {
     app.post(path, options.rateLimit ?? passThrough, requireJson, sizeLimit, auth);
   }
@@ -685,6 +692,219 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
       SHOPIFY_SHELL_SECURITY_HEADERS,
     );
   });
+
+  app.post("/data-request", (c) =>
+    answer(c, async () => {
+      const parsed = DataRequestBody.safeParse(c.get("shellBody"));
+      const key = parsed.success ? shopTenantKey(parsed.data.shopId) : undefined;
+      if (!parsed.success || key === undefined) return fail(c, 400, "invalid_request");
+      const empty = {
+        orderReceipts: [],
+        surveyResponses: [],
+        surveyImpressions: [],
+        experimentExposures: [],
+        postPurchaseFunnels: [],
+        postPurchaseLedger: [],
+        hostedSurveySubmissions: [],
+      };
+      const tenantId = await locateTenant(pool, parsed.data.shopDomain, key);
+      if (tenantId === undefined) {
+        return c.json(
+          { status: "skipped_unknown_tenant", ...empty },
+          200,
+          SHOPIFY_SHELL_SECURITY_HEADERS,
+        );
+      }
+      const keys = customerRedactOrderKeys(parsed.data.ordersRequested);
+      if (keys.length === 0) {
+        return c.json({ status: "ok", tenantId, ...empty }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+      }
+      const exported = await withTenantTransaction(
+        pool,
+        tenantId,
+        async (client) => {
+          const receiptsRes = await client.query<{
+            order_id: string;
+            subtotal_cents: string | number;
+            currency_code: string;
+            ordered_at: Date | string;
+            lines_json: unknown;
+            checkout_token: string | null;
+            order_token: string | null;
+          }>(
+            `select order_id, subtotal_cents, currency_code, ordered_at, lines_json, checkout_token, order_token
+               from convert.order_receipts
+              where tenant_id = $1 and order_id = any($2::text[])
+              order by ordered_at asc, order_id asc
+              limit $3`,
+            [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
+          );
+          const tokens = [
+            ...new Set(
+              receiptsRes.rows
+                .flatMap((r) => [r.checkout_token, r.order_token])
+                .filter((t): t is string => typeof t === "string" && t.length > 0),
+            ),
+          ];
+          const surveysRes = await client.query<{
+            order_id: string;
+            survey_key: string;
+            selected_option_key: string;
+            other_text: string | null;
+            follow_up_option_key: string | null;
+            follow_up_text: string | null;
+            submitted_at: Date | string;
+          }>(
+            `select order_id, survey_key, selected_option_key, other_text,
+                    follow_up_option_key, follow_up_text, submitted_at
+               from convert.survey_responses
+              where tenant_id = $1 and order_id = any($2::text[])
+              order by submitted_at asc, order_id asc
+              limit $3`,
+            [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
+          );
+          const impressionsRes = await client.query<{
+            order_id: string;
+            survey_key: string;
+            surface: string;
+            slot: string;
+            impressed_at: Date | string;
+          }>(
+            `select order_id, survey_key, surface, slot, impressed_at
+               from convert.survey_impressions
+              where tenant_id = $1 and order_id = any($2::text[])
+              order by impressed_at asc, order_id asc
+              limit $3`,
+            [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
+          );
+          const exposuresRes = await client.query<{
+            order_id: string;
+            experiment_key: string;
+            variant_key: string;
+            slot: string;
+            currency_code: string | null;
+            subtotal_cents: string | number | null;
+            exposed_at: Date | string;
+            converted_at: Date | string | null;
+          }>(
+            `select order_id, experiment_key, variant_key, slot, currency_code,
+                    subtotal_cents, exposed_at, converted_at
+               from convert.experiment_exposures
+              where tenant_id = $1 and order_id = any($2::text[])
+              order by exposed_at asc, order_id asc
+              limit $3`,
+            [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
+          );
+          const funnelsRes = await client.query<{
+            order_id: string | null;
+            funnel_key: string;
+            current_step_key: string;
+            step_history: unknown;
+            accepted_variant_ids: unknown;
+            created_at: Date | string;
+          }>(
+            `select order_id, funnel_key, current_step_key, step_history, accepted_variant_ids, created_at
+               from convert.post_purchase_funnel_state
+              where tenant_id = $1
+                and (order_id = any($2::text[]) or reference_id = any($2::text[]) or reference_id = any($3::text[]))
+              order by created_at asc
+              limit $4`,
+            [tenantId, keys, tokens, DATA_REQUEST_ROW_LIMIT],
+          );
+          const ledgerRes = await client.query<{
+            order_id: string | null;
+            funnel_key: string;
+            step_key: string;
+            signed_at: Date | string;
+          }>(
+            `select order_id, funnel_key, step_key, signed_at
+               from convert.post_purchase_changeset_ledger
+              where tenant_id = $1
+                and (order_id = any($2::text[]) or reference_id = any($2::text[]) or reference_id = any($3::text[]))
+              order by signed_at asc
+              limit $4`,
+            [tenantId, keys, tokens, DATA_REQUEST_ROW_LIMIT],
+          );
+
+          // Only stored rows carry an answer; a claimed row is an in-flight link reservation with no shopper data.
+          const hostedRes = await client.query<{
+            order_id: string;
+            survey_key: string;
+            answer_json: unknown;
+            created_at: Date | string;
+          }>(
+            `select order_id, survey_key, answer_json, created_at
+               from convert.hosted_survey_submissions
+              where tenant_id = $1 and status = 'stored' and order_id = any($2::text[])
+              order by created_at asc, order_id asc
+              limit $3`,
+            [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
+          );
+
+          const iso = (v: Date | string | null): string | null =>
+            v === null ? null : v instanceof Date ? v.toISOString() : String(v);
+
+          return {
+            orderReceipts: receiptsRes.rows.map((r) => ({
+              orderId: r.order_id,
+              subtotalCents: Number(r.subtotal_cents),
+              currencyCode: r.currency_code,
+              orderedAt: iso(r.ordered_at),
+              lines: r.lines_json,
+            })),
+            surveyResponses: surveysRes.rows.map((r) => ({
+              orderId: r.order_id,
+              surveyKey: r.survey_key,
+              selectedOptionKey: r.selected_option_key,
+              otherText: r.other_text,
+              followUpOptionKey: r.follow_up_option_key,
+              followUpText: r.follow_up_text,
+              submittedAt: iso(r.submitted_at),
+            })),
+            surveyImpressions: impressionsRes.rows.map((r) => ({
+              orderId: r.order_id,
+              surveyKey: r.survey_key,
+              surface: r.surface,
+              slot: r.slot,
+              impressedAt: iso(r.impressed_at),
+            })),
+            experimentExposures: exposuresRes.rows.map((r) => ({
+              orderId: r.order_id,
+              experimentKey: r.experiment_key,
+              variantKey: r.variant_key,
+              slot: r.slot,
+              currencyCode: r.currency_code,
+              subtotalCents: r.subtotal_cents === null ? null : Number(r.subtotal_cents),
+              exposedAt: iso(r.exposed_at),
+              convertedAt: iso(r.converted_at),
+            })),
+            postPurchaseFunnels: funnelsRes.rows.map((r) => ({
+              orderId: r.order_id,
+              funnelKey: r.funnel_key,
+              currentStepKey: r.current_step_key,
+              stepHistory: r.step_history,
+              acceptedVariantIds: r.accepted_variant_ids,
+              createdAt: iso(r.created_at),
+            })),
+            postPurchaseLedger: ledgerRes.rows.map((r) => ({
+              orderId: r.order_id,
+              funnelKey: r.funnel_key,
+              stepKey: r.step_key,
+              signedAt: iso(r.signed_at),
+            })),
+            hostedSurveySubmissions: hostedRes.rows.map((r) => ({
+              orderId: r.order_id,
+              surveyKey: r.survey_key,
+              answer: r.answer_json,
+              submittedAt: iso(r.created_at),
+            })),
+          };
+        },
+        { readOnly: true, statementTimeoutMs: 15_000 },
+      );
+      return c.json({ status: "ok", tenantId, ...exported }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+    }),
+  );
 
   return app;
 }

@@ -620,6 +620,22 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
     });
   }
 
+  async function seedHostedSubmission(
+    tenantId: string,
+    jti: string,
+    orderKey: string,
+    status: "claimed" | "stored",
+  ): Promise<void> {
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query(
+        `insert into convert.hosted_survey_submissions
+           (tenant_id, token_jti, survey_key, order_id, status, answer_json)
+         values ($1, $2, 'srv', $3, $4, $5::jsonb)`,
+        [tenantId, jti, orderKey, status, status === "stored" ? '{"optionKey":"opt"}' : null],
+      );
+    });
+  }
+
   const ORDER_TABLES = [
     "survey_responses",
     "survey_impressions",
@@ -801,6 +817,120 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
           await shell("redact-customer", {
             ...shop,
             ordersToRedact: Array.from({ length: 10_001 }, () => "1"),
+          })
+        ).status,
+      ).toBe(400);
+    });
+  });
+
+  describe("data-request", () => {
+    const GID_ORDER = "9007199254740993";
+    const LEGACY_ORDER = "9007199254740995";
+
+    it("exports only the requested shopper's order-linked records under strict RLS, excludes neighbors and other shops, and returns empty after redact-customer", async () => {
+      const shop = newShop();
+      const otherShop = newShop();
+      const { tenantId } = await provision(shop);
+      const { tenantId: otherTenantId } = await provision(otherShop);
+
+      await seedOrder(tenantId, `gid://shopify/Order/${GID_ORDER}`);
+      await seedOrder(tenantId, LEGACY_ORDER);
+      await seedOrder(tenantId, "gid://shopify/Order/9007199254740992");
+      await seedOrder(otherTenantId, `gid://shopify/Order/${GID_ORDER}`);
+      await seedHostedSubmission(tenantId, "jti-requested", LEGACY_ORDER, "stored");
+      await seedHostedSubmission(tenantId, "jti-claimed", LEGACY_ORDER, "claimed");
+      await seedHostedSubmission(
+        tenantId,
+        "jti-neighbor",
+        "gid://shopify/Order/9007199254740992",
+        "stored",
+      );
+      await seedHostedSubmission(otherTenantId, "jti-other-shop", LEGACY_ORDER, "stored");
+
+      const res = await shell("data-request", {
+        ...shop,
+        ordersRequested: [GID_ORDER, `gid://shopify/Order/${LEGACY_ORDER}`],
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        status: string;
+        tenantId: string;
+        orderReceipts: Array<{ orderId: string }>;
+        surveyResponses: Array<{ orderId: string }>;
+        surveyImpressions: Array<{ orderId: string }>;
+        experimentExposures: Array<{ orderId: string }>;
+        hostedSurveySubmissions: Array<{ orderId: string; surveyKey: string; answer: unknown }>;
+      };
+      expect(body.status).toBe("ok");
+      expect(body.hostedSurveySubmissions).toEqual([
+        expect.objectContaining({
+          orderId: LEGACY_ORDER,
+          surveyKey: "srv",
+          answer: { optionKey: "opt" },
+        }),
+      ]);
+      expect(body.tenantId).toBe(tenantId);
+      const sortIds = (rows: Array<{ orderId: string }>) => rows.map((r) => r.orderId).sort();
+      expect(sortIds(body.orderReceipts)).toEqual([
+        LEGACY_ORDER,
+        `gid://shopify/Order/${GID_ORDER}`,
+      ]);
+      expect(sortIds(body.surveyResponses)).toEqual([
+        LEGACY_ORDER,
+        `gid://shopify/Order/${GID_ORDER}`,
+      ]);
+      expect(sortIds(body.surveyImpressions)).toEqual([
+        LEGACY_ORDER,
+        `gid://shopify/Order/${GID_ORDER}`,
+      ]);
+      expect(sortIds(body.experimentExposures)).toEqual([
+        LEGACY_ORDER,
+        `gid://shopify/Order/${GID_ORDER}`,
+      ]);
+
+      // Unknown shop returns skipped_unknown_tenant with empty arrays.
+      const unknownRes = await shell("data-request", {
+        ...newShop(),
+        ordersRequested: [GID_ORDER],
+      });
+      expect(unknownRes.status).toBe(200);
+      expect(await unknownRes.json()).toMatchObject({
+        status: "skipped_unknown_tenant",
+        orderReceipts: [],
+        surveyResponses: [],
+      });
+
+      // After redact-customer, a subsequent data-request returns empty arrays.
+      await shell("redact-customer", {
+        ...shop,
+        ordersToRedact: [GID_ORDER, LEGACY_ORDER],
+      });
+      const afterRedact = await shell("data-request", {
+        ...shop,
+        ordersRequested: [GID_ORDER, LEGACY_ORDER],
+      });
+      expect(afterRedact.status).toBe(200);
+      expect(await afterRedact.json()).toMatchObject({
+        status: "ok",
+        tenantId,
+        orderReceipts: [],
+        surveyResponses: [],
+        surveyImpressions: [],
+        experimentExposures: [],
+        hostedSurveySubmissions: [],
+      });
+    });
+
+    it("refuses malformed requests and >10,000 orders", async () => {
+      const shop = newShop();
+      expect(
+        (await shell("data-request", { ...shop, ordersRequested: ["1".repeat(129)] })).status,
+      ).toBe(400);
+      expect(
+        (
+          await shell("data-request", {
+            ...shop,
+            ordersRequested: Array.from({ length: 10_001 }, () => "1"),
           })
         ).status,
       ).toBe(400);
