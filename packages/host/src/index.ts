@@ -102,6 +102,22 @@ export {
   type SettledOrderLine,
 } from "./net-margin-lift.ts";
 export {
+  attachReviewProofToOffers,
+  createReviewsProofClient,
+  REVIEW_SNIPPET_MAX_CHARS,
+  REVIEWS_BATCH_SIZE,
+  REVIEWS_MAX_TIMEOUT_MS,
+  sanitizeReviewSnippet,
+  type AttachReviewProofOptions,
+  type OfferReviewProof,
+  type ReviewsFailureReason,
+  type ReviewsProofClient,
+  type ReviewsProofClientOptions,
+  type ReviewsProofStats,
+  type ReviewSummary,
+  type ReviewSummaryMap,
+} from "./reviews-client.ts";
+export {
   backgroundCopurchaseRefresh,
   CHECKOUT_EXPERIMENTS_ATTRIBUTE,
   consumeOrderCreated,

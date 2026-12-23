@@ -205,7 +205,9 @@ function validateArm(arm: NetMarginArm): Ledger {
   const net = safe(settled - BigInt(arm.discountCostCents) - BigInt(arm.cogsCents));
   if (squaresInput !== undefined) {
     const squares = BigInt(squaresInput);
-    if (squares * BigInt(arm.exposures) < net * net || (arm.orders === 0 && squares !== 0n)) {
+    // Cauchy-Schwarz over the at most `orders` converting exposures (the rest add zero):
+    // orders * sum(x^2) >= (sum x)^2. Anything less implies a negative sample variance.
+    if (squares * BigInt(arm.orders) < net * net || (arm.orders === 0 && squares !== 0n)) {
       fail("Invalid squared net contribution");
     }
   }
@@ -375,7 +377,10 @@ function compare(
   const netC = perExposure(control, c.net);
   const grossLift = grossT - grossC;
   const netLift = netT - netC;
-  const projected = both ? Number(safe(t.net - divRoundHalfAwayFromZero(nt * c.net, nc))) : null;
+  // Round the exact rational t.net - nt * c.net / nc once, so a half-cent lift rounds away from zero.
+  const projected = both
+    ? Number(safe(divRoundHalfAwayFromZero(t.net * nc - nt * c.net, nc)))
+    : null;
 
   const vt = varianceOfMean(treatment, t);
   const vc = varianceOfMean(control, c);
@@ -423,6 +428,11 @@ export function computeNetMarginLift(input: NetMarginInput): NetMarginLiftResult
   checkShape(input);
   const guardrails = input.guardrails ?? {};
   const { control, treatments } = input;
+  for (const count of [guardrails.minExposuresPerArm, guardrails.minConversionsPerArm]) {
+    if (count !== undefined && !Number.isSafeInteger(count)) {
+      fail("Net margin counts and amounts must be safe integers");
+    }
+  }
   const minWin = guardrails.minWinProbability;
   if (present(minWin) && !(minWin >= 0 && minWin <= 1)) {
     fail("minWinProbability must be in [0, 1]");
@@ -453,6 +463,11 @@ export function computeNetMarginLift(input: NetMarginInput): NetMarginLiftResult
     let chiSquare = -0;
     for (const arm of arms) {
       const expected = (total * (present(arm.weight) ? arm.weight : 1)) / weights;
+      // Mirrors the gross lift kernel: a tiny weight can underflow the expected count to zero.
+      if (expected <= 0) {
+        chiSquare += arm.exposures === 0 ? 0 : Number.POSITIVE_INFINITY;
+        continue;
+      }
       const diff = arm.exposures - expected;
       chiSquare += (diff * diff) / expected;
     }

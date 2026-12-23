@@ -249,3 +249,6 @@ export function createConnectionsZpdSink(options: ConnectionsZpdSinkOptions): {
     },
   };
 }
+
+/** The `createArchway*Sink` name the other Archway sinks use. */
+export const createArchwayConnectionsZpdSink = createConnectionsZpdSink;

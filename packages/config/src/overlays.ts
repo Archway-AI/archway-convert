@@ -10,6 +10,7 @@ import {
 import { jsonShapeErrors } from "./json-shape.ts";
 import {
   cartTransformBundlesHaveAmounts,
+  type CartTransformBundle,
   HostBindingSchema,
   parseConvertProfile,
   scanForSecretsOrPii,
@@ -67,15 +68,30 @@ const ThresholdOverrideSchema = z
   .strictObject({
     tierThresholdsCents: z.array(z.int().positive()).min(1).max(5).optional(),
     freeShippingThresholdCents: z.int().nonnegative().optional(),
+    /** Replacement `discountCents`, one per fixed_discount tier, in ascending threshold order. */
+    tierDiscountCents: z.array(z.int().positive()).min(1).max(5).optional(),
   })
   .refine(
-    (o) => o.tierThresholdsCents !== undefined || o.freeShippingThresholdCents !== undefined,
-    "Threshold override must set tierThresholdsCents or freeShippingThresholdCents",
+    (o) =>
+      o.tierThresholdsCents !== undefined ||
+      o.freeShippingThresholdCents !== undefined ||
+      o.tierDiscountCents !== undefined,
+    "Threshold override must set tierThresholdsCents, freeShippingThresholdCents or tierDiscountCents",
   )
   .refine(
     (o) => (o.tierThresholdsCents ?? []).every((c, i, all) => i === 0 || all[i - 1]! < c),
     "tierThresholdsCents must be strictly ascending",
   );
+
+/**
+ * Replacement Cart Transform fixed prices, one entry per bundle in the block's `cartTransformBundles` order. A
+ * priced `lines_merge` bundle takes `fixedBundlePriceCents`; a `line_expand` bundle takes `fixedUnitPriceCents`,
+ * one per fixed-price component in order; an unpriced bundle takes `{}`.
+ */
+const BundlePriceOverrideSchema = z.strictObject({
+  fixedBundlePriceCents: z.int().nonnegative().optional(),
+  fixedUnitPriceCents: z.array(z.int().nonnegative()).min(1).max(150).optional(),
+});
 
 const CopyOverrideEntrySchema = z
   .strictObject({
@@ -95,6 +111,9 @@ export const ConvertOverlaySchema = z.strictObject({
   host: OverlayHostSchema.optional(),
   currencyCode: CurrencyCode.optional(),
   thresholdOverrides: z.record(TargetRef, ThresholdOverrideSchema).optional(),
+  cartTransformPriceOverrides: z
+    .record(TargetRef, z.array(BundlePriceOverrideSchema).min(1))
+    .optional(),
   targetingOverrides: z
     .strictObject({
       countries: z
@@ -219,21 +238,47 @@ function ascendingTierOrder(tiers: ReadonlyArray<{ readonly thresholdCents: numb
     .map(({ index }) => index);
 }
 
+/** Domain-qualified keys whose monetary amounts the overlay replaced in full, for currency switch checks. */
+interface MoneyCoverage {
+  /** Progress bars with every tier threshold replaced; promo bars with their free-shipping threshold replaced. */
+  readonly thresholds: Set<string>;
+  /** Progress bars with every fixed_discount `discountCents` replaced. */
+  readonly tierDiscounts: Set<string>;
+  /** Cart offer blocks with every Cart Transform fixed price replaced. */
+  readonly bundlePrices: Set<string>;
+}
+
+/**
+ * Thresholds follow the market's minor units, so they must be replaced when the digits change. Fixed monetary
+ * amounts (fixed_discount rewards, Cart Transform fixed prices) are wrong in any other currency, so they must be
+ * replaced on any currency change. An amount whose source currency is unknown always needs replacing.
+ */
 function applyCurrency(
   profile: Profile,
   currencyCode: string,
-  thresholdTargets: ReadonlySet<string>,
+  covered: MoneyCoverage,
   errors: string[],
 ): void {
   const digits = currencyDigitsOrUndefined(currencyCode);
   const rescaled = (from: string | undefined): boolean =>
-    from !== undefined && from !== currencyCode && currencyDigitsOrUndefined(from) !== digits;
+    from === undefined || (from !== currencyCode && currencyDigitsOrUndefined(from) !== digits);
+  const path = "$overlay.currencyCode";
 
   profile.blocks = profile.blocks.map((block): Block => {
     if (block.blockType === "smart_cart_progress_bar") {
-      if (rescaled(block.currencyCode) && !thresholdTargets.has(`blocks:${block.key}`)) {
+      const from = block.currencyCode;
+      if (rescaled(from) && !covered.thresholds.has(`blocks:${block.key}`)) {
         errors.push(
-          `$overlay.currencyCode: ${block.currencyCode} -> ${currencyCode} changes minor-unit digits; set thresholdOverrides for block "${block.key}"`,
+          `${path}: ${from} -> ${currencyCode} changes minor-unit digits; set thresholdOverrides for block "${block.key}" with tierThresholdsCents covering every tier`,
+        );
+      }
+      if (
+        from !== currencyCode &&
+        block.tiers.some((tier) => tier.rewardType === "fixed_discount") &&
+        !covered.tierDiscounts.has(`blocks:${block.key}`)
+      ) {
+        errors.push(
+          `${path}: ${from} -> ${currencyCode} would carry fixed_discount amounts across currencies; set thresholdOverrides for block "${block.key}" with tierDiscountCents`,
         );
       }
       return { ...block, currencyCode };
@@ -247,9 +292,9 @@ function applyCurrency(
         cartTransformBundlesHaveAmounts(block.cartTransformBundles);
       const from = "currencyCode" in block ? block.currencyCode : undefined;
       if (from === undefined && !priced) return block;
-      if (priced && rescaled(from)) {
+      if (priced && from !== currencyCode && !covered.bundlePrices.has(`blocks:${block.key}`)) {
         errors.push(
-          `$overlay.currencyCode: ${from} -> ${currencyCode} changes minor-unit digits of priced cartTransformBundles on block "${block.key}"`,
+          `${path}: ${from ?? "(no currencyCode)"} -> ${currencyCode} would carry Cart Transform fixed prices across currencies; set cartTransformPriceOverrides for block "${block.key}"`,
         );
       }
       return { ...block, currencyCode } as Block;
@@ -266,10 +311,12 @@ function applyCurrency(
       if (
         promo.freeShippingThresholdCents !== undefined &&
         rescaled(promo.currencyCode) &&
-        !thresholdTargets.has(`promoPlacements:${promo.key}`)
+        !covered.thresholds.has(`promoPlacements:${promo.key}`)
       ) {
         errors.push(
-          `$overlay.currencyCode: ${promo.currencyCode} -> ${currencyCode} changes minor-unit digits; set thresholdOverrides for promo "${promo.key}"`,
+          promo.currencyCode === undefined
+            ? `${path}: promo "${promo.key}" has freeShippingThresholdCents but no currencyCode, so it cannot move to ${currencyCode}; set thresholdOverrides for promo "${promo.key}"`
+            : `${path}: ${promo.currencyCode} -> ${currencyCode} changes minor-unit digits; set thresholdOverrides for promo "${promo.key}"`,
         );
       }
       return { ...promo, currencyCode };
@@ -281,6 +328,7 @@ function applyThresholds(
   profile: Profile,
   overrides: ConvertOverlay["thresholdOverrides"],
   errors: string[],
+  covered: MoneyCoverage,
 ): void {
   for (const [ref, override] of sortedEntries(overrides)) {
     const path = `$overlay.thresholdOverrides.${ref}`;
@@ -326,6 +374,27 @@ function applyThresholds(
         }
         shipping[0]!.thresholdCents = override.freeShippingThresholdCents;
       }
+      if (override.tierDiscountCents !== undefined) {
+        const fixed = order.filter(
+          (tierIndex) => tiers[tierIndex]!.rewardType === "fixed_discount",
+        );
+        if (fixed.length !== override.tierDiscountCents.length) {
+          errors.push(
+            `${path}.tierDiscountCents: expected ${fixed.length} amounts for the fixed_discount tiers of block "${block.key}", got ${override.tierDiscountCents.length}`,
+          );
+          continue;
+        }
+        fixed.forEach((tierIndex, i) => {
+          tiers[tierIndex]!.discountCents = override.tierDiscountCents![i]!;
+        });
+        covered.tierDiscounts.add(`blocks:${block.key}`);
+      }
+      if (
+        override.tierThresholdsCents !== undefined ||
+        (override.freeShippingThresholdCents !== undefined && tiers.length === 1)
+      ) {
+        covered.thresholds.add(`blocks:${block.key}`);
+      }
       profile.blocks[target.index] = { ...block, tiers };
     } else {
       const promo = profile.promoPlacements![target.index]!;
@@ -333,15 +402,102 @@ function applyThresholds(
         errors.push(`${path}: promo "${promo.key}" is a ${promo.kind}, not a promo_bar`);
         continue;
       }
-      if (override.tierThresholdsCents !== undefined) {
-        errors.push(`${path}.tierThresholdsCents: promo bars have no tiers`);
+      if (override.tierThresholdsCents !== undefined || override.tierDiscountCents !== undefined) {
+        errors.push(
+          `${path}.${override.tierThresholdsCents !== undefined ? "tierThresholdsCents" : "tierDiscountCents"}: promo bars have no tiers`,
+        );
         continue;
       }
+      if (override.freeShippingThresholdCents === undefined) continue;
+      covered.thresholds.add(`promoPlacements:${promo.key}`);
       profile.promoPlacements![target.index] = {
         ...promo,
-        freeShippingThresholdCents: override.freeShippingThresholdCents!,
+        freeShippingThresholdCents: override.freeShippingThresholdCents,
       };
     }
+  }
+}
+
+type Bundle = z.output<typeof CartTransformBundle>;
+type BundlePriceOverride = z.infer<typeof BundlePriceOverrideSchema>;
+
+/** Replaces one bundle's fixed prices; every fixed price must be replaced and nothing unpriced gains one. */
+function overrideBundlePrices(
+  bundle: Bundle,
+  entry: BundlePriceOverride,
+  path: string,
+  errors: string[],
+): Bundle {
+  if (bundle.type === "lines_merge") {
+    if (entry.fixedUnitPriceCents !== undefined) {
+      errors.push(`${path}.fixedUnitPriceCents: lines_merge bundles have no fixedUnitPriceCents`);
+    }
+    if (bundle.fixedBundlePriceCents === undefined) {
+      if (entry.fixedBundlePriceCents !== undefined) {
+        errors.push(
+          `${path}.fixedBundlePriceCents: bundle has no fixedBundlePriceCents to replace`,
+        );
+      }
+      return bundle;
+    }
+    if (entry.fixedBundlePriceCents === undefined) {
+      errors.push(`${path}: set fixedBundlePriceCents to replace the bundle's fixed price`);
+      return bundle;
+    }
+    return { ...bundle, fixedBundlePriceCents: entry.fixedBundlePriceCents };
+  }
+  if (entry.fixedBundlePriceCents !== undefined) {
+    errors.push(`${path}.fixedBundlePriceCents: line_expand bundles have no fixedBundlePriceCents`);
+  }
+  const fixedCount = bundle.components.filter((part) => "fixedUnitPriceCents" in part).length;
+  const prices = entry.fixedUnitPriceCents ?? [];
+  if (prices.length !== fixedCount) {
+    errors.push(
+      `${path}.fixedUnitPriceCents: expected ${fixedCount} prices for the bundle's fixed-price components, got ${prices.length}`,
+    );
+    return bundle;
+  }
+  let next = 0;
+  return {
+    ...bundle,
+    components: bundle.components.map((part) =>
+      "fixedUnitPriceCents" in part ? { ...part, fixedUnitPriceCents: prices[next++]! } : part,
+    ),
+  };
+}
+
+function applyBundlePrices(
+  profile: Profile,
+  overrides: ConvertOverlay["cartTransformPriceOverrides"],
+  errors: string[],
+  covered: MoneyCoverage,
+): void {
+  for (const [ref, entries] of sortedEntries(overrides)) {
+    const path = `$overlay.cartTransformPriceOverrides.${ref}`;
+    const target = resolveTarget(profile, ref, ["blocks"]);
+    if (typeof target === "string") {
+      errors.push(`${path}: ${target}`);
+      continue;
+    }
+    const block = profile.blocks[target.index]!;
+    const bundles = "cartTransformBundles" in block ? block.cartTransformBundles : undefined;
+    if (!bundles || bundles.length === 0) {
+      errors.push(`${path}: block "${block.key}" has no cartTransformBundles`);
+      continue;
+    }
+    if (entries.length !== bundles.length) {
+      errors.push(
+        `${path}: expected ${bundles.length} entries for block "${block.key}", got ${entries.length}`,
+      );
+      continue;
+    }
+    const before = errors.length;
+    const next = bundles.map((bundle, i) =>
+      overrideBundlePrices(bundle, entries[i]!, `${path}.${i}`, errors),
+    );
+    if (errors.length > before) continue;
+    profile.blocks[target.index] = { ...block, cartTransformBundles: next } as Block;
+    covered.bundlePrices.add(`blocks:${block.key}`);
   }
 }
 
@@ -513,16 +669,6 @@ function applyEnableFlags(
   }
 }
 
-/** The domain-qualified keys an overlay's thresholdOverrides resolve to, for currency rescale checks. */
-function thresholdTargetKeys(profile: Profile, overlay: ConvertOverlay): Set<string> {
-  const keys = new Set<string>();
-  for (const [ref] of sortedEntries(overlay.thresholdOverrides)) {
-    const target = resolveTarget(profile, ref, ["blocks", "promoPlacements"]);
-    if (typeof target !== "string") keys.add(`${target.domain}:${target.key}`);
-  }
-  return keys;
-}
-
 /**
  * Compiles `baseProfile` + `overlay` into one validated, canonical profile, its digest, and its
  * `archway.convert.config.v1` envelope. Pure and deterministic; never mutates its inputs.
@@ -552,11 +698,15 @@ export function resolveProfileOverlay(
   const profile = structuredClone(canonicalizeProfile(base.value));
   const errors: string[] = [];
   if (spec.host) applyHost(profile, spec.host);
-  // Thresholds first, so a currency switch sees the market's own amounts.
-  applyThresholds(profile, spec.thresholdOverrides, errors);
-  if (spec.currencyCode !== undefined) {
-    applyCurrency(profile, spec.currencyCode, thresholdTargetKeys(profile, spec), errors);
-  }
+  // Monetary overrides first, so a currency switch sees the market's own amounts.
+  const covered: MoneyCoverage = {
+    thresholds: new Set(),
+    tierDiscounts: new Set(),
+    bundlePrices: new Set(),
+  };
+  applyThresholds(profile, spec.thresholdOverrides, errors, covered);
+  applyBundlePrices(profile, spec.cartTransformPriceOverrides, errors, covered);
+  if (spec.currencyCode !== undefined) applyCurrency(profile, spec.currencyCode, covered, errors);
   if (spec.targetingOverrides) applyTargeting(profile, spec.targetingOverrides);
   applyCopy(profile, spec.copyOverrides, errors);
   applyEnableFlags(profile, spec.enableFlags, errors);

@@ -216,12 +216,14 @@ describe("currency and targeting", () => {
         overlayKey: "ca",
         currencyCode: "CAD",
         thresholdOverrides: { promo_free_shipping: { freeShippingThresholdCents: 6500 } },
+        cartTransformPriceOverrides: { blk_cart_cross_sell: [{ fixedBundlePriceCents: 5200 }] },
       },
       base,
     );
     expect(progressBar(profile).currencyCode).toBe("CAD");
     expect(profile.blocks.find((b) => b.key === "blk_cart_cross_sell")).toMatchObject({
       currencyCode: "CAD",
+      cartTransformBundles: [{ fixedBundlePriceCents: 5200 }],
     });
     expect(profile.promoPlacements?.[0]).toMatchObject({
       currencyCode: "CAD",
@@ -245,6 +247,194 @@ describe("currency and targeting", () => {
     expect(progressBar(fixed.profile).tiers.map((t) => t.thresholdCents)).toEqual([
       6000, 10000, 15000,
     ]);
+  });
+
+  it("refuses a shipping-only override on a digit-changing switch: every tier threshold must be replaced", () => {
+    const errors = errorsOf({
+      overlayKey: "jp",
+      currencyCode: "JPY",
+      thresholdOverrides: { blk_cart_free_shipping_bar: { freeShippingThresholdCents: 6000 } },
+    });
+    expect(errors).toEqual([
+      '$overlay.currencyCode: USD -> JPY changes minor-unit digits; set thresholdOverrides for block "blk_cart_free_shipping_bar" with tierThresholdsCents covering every tier',
+    ]);
+  });
+
+  it("accepts a shipping-only override on a single-tier bar, since it replaces every tier", () => {
+    const base = structuredClone(BASE) as { blocks: Array<Record<string, unknown>> };
+    const bar = base.blocks.find((b) => b["key"] === "blk_cart_free_shipping_bar")!;
+    bar["tiers"] = [(bar["tiers"] as unknown[])[0]];
+    const { profile } = compile(
+      {
+        overlayKey: "jp",
+        currencyCode: "JPY",
+        thresholdOverrides: { blk_cart_free_shipping_bar: { freeShippingThresholdCents: 6000 } },
+      },
+      base,
+    );
+    expect(progressBar(profile).tiers.map((t) => t.thresholdCents)).toEqual([6000]);
+  });
+
+  /** The pilot with its percent tier swapped for a $5 fixed_discount tier. */
+  function fixedDiscountBase(): Record<string, unknown> {
+    const base = structuredClone(BASE) as { blocks: Array<Record<string, unknown>> };
+    const bar = base.blocks.find((b) => b["key"] === "blk_cart_free_shipping_bar")!;
+    const tiers = bar["tiers"] as Array<Record<string, unknown>>;
+    tiers[1] = {
+      thresholdCents: tiers[1]!["thresholdCents"],
+      rewardType: "fixed_discount",
+      discountCents: 500,
+      label: "$5 Off",
+    };
+    return base;
+  }
+
+  it("refuses carrying fixed_discount amounts across any currency change unless tierDiscountCents is set", () => {
+    const errors = errorsOf({ overlayKey: "ca", currencyCode: "CAD" }, fixedDiscountBase());
+    expect(errors).toEqual([
+      '$overlay.currencyCode: USD -> CAD would carry fixed_discount amounts across currencies; set thresholdOverrides for block "blk_cart_free_shipping_bar" with tierDiscountCents',
+    ]);
+    const jp = errorsOf(
+      {
+        overlayKey: "jp",
+        currencyCode: "JPY",
+        thresholdOverrides: {
+          blk_cart_free_shipping_bar: { tierThresholdsCents: [6000, 10000, 15000] },
+        },
+      },
+      fixedDiscountBase(),
+    );
+    expect(jp.join("\n")).toMatch(/USD -> JPY would carry fixed_discount amounts/);
+    const { profile } = compile(
+      {
+        overlayKey: "ca",
+        currencyCode: "CAD",
+        thresholdOverrides: { blk_cart_free_shipping_bar: { tierDiscountCents: [700] } },
+      },
+      fixedDiscountBase(),
+    );
+    expect(progressBar(profile).tiers.map((t) => t.discountCents)).toEqual([
+      undefined,
+      700,
+      undefined,
+    ]);
+    expect(compile({ overlayKey: "us", currencyCode: "USD" }, fixedDiscountBase()).ok).toBe(true);
+  });
+
+  it("refuses tierDiscountCents whose count does not match the fixed_discount tiers", () => {
+    expect(
+      errorsOf({
+        overlayKey: "x",
+        thresholdOverrides: { blk_cart_free_shipping_bar: { tierDiscountCents: [700] } },
+      }),
+    ).toEqual([
+      '$overlay.thresholdOverrides.blk_cart_free_shipping_bar.tierDiscountCents: expected 0 amounts for the fixed_discount tiers of block "blk_cart_free_shipping_bar", got 1',
+    ]);
+  });
+
+  /** The pilot cross-sell with a fixed-price merge bundle and a fixed-unit-price expand bundle in USD. */
+  function pricedBundleBase(): Record<string, unknown> {
+    const base = structuredClone(BASE) as { blocks: Array<Record<string, unknown>> };
+    const crossSell = base.blocks.find((b) => b["key"] === "blk_cart_cross_sell")!;
+    crossSell["currencyCode"] = "USD";
+    crossSell["cartTransformBundles"] = [
+      {
+        type: "lines_merge",
+        parentVariantId: "gid://shopify/ProductVariant/1000000020",
+        title: "Story Pair",
+        components: [{ variantId: "gid://shopify/ProductVariant/1000000021", quantity: 2 }],
+        fixedBundlePriceCents: 3900,
+      },
+      {
+        type: "line_expand",
+        parentVariantId: "gid://shopify/ProductVariant/1000000030",
+        components: [
+          {
+            merchandiseId: "gid://shopify/ProductVariant/1000000031",
+            quantity: 1,
+            fixedUnitPriceCents: 1500,
+          },
+          {
+            merchandiseId: "gid://shopify/ProductVariant/1000000032",
+            quantity: 1,
+            fixedUnitPriceCents: 900,
+          },
+        ],
+      },
+    ];
+    return base;
+  }
+
+  it("refuses carrying Cart Transform fixed prices across any currency change unless overridden", () => {
+    for (const currencyCode of ["CAD", "JPY"]) {
+      expect(errorsOf({ overlayKey: "x", currencyCode }, pricedBundleBase())).toContain(
+        `$overlay.currencyCode: USD -> ${currencyCode} would carry Cart Transform fixed prices across currencies; set cartTransformPriceOverrides for block "blk_cart_cross_sell"`,
+      );
+    }
+    const { profile } = compile(
+      {
+        overlayKey: "jp",
+        currencyCode: "JPY",
+        thresholdOverrides: {
+          blk_cart_free_shipping_bar: { tierThresholdsCents: [6000, 10000, 15000] },
+        },
+        cartTransformPriceOverrides: {
+          blk_cart_cross_sell: [
+            { fixedBundlePriceCents: 5800 },
+            { fixedUnitPriceCents: [2200, 1300] },
+          ],
+        },
+      },
+      pricedBundleBase(),
+    );
+    const crossSell = profile.blocks.find((b) => b.key === "blk_cart_cross_sell");
+    expect(crossSell).toMatchObject({
+      currencyCode: "JPY",
+      cartTransformBundles: [
+        { fixedBundlePriceCents: 5800 },
+        { components: [{ fixedUnitPriceCents: 2200 }, { fixedUnitPriceCents: 1300 }] },
+      ],
+    });
+  });
+
+  it("refuses partial or mismatched cartTransformPriceOverrides", () => {
+    const errors = (cartTransformPriceOverrides: unknown) =>
+      errorsOf(
+        { overlayKey: "x", currencyCode: "CAD", cartTransformPriceOverrides },
+        pricedBundleBase(),
+      );
+    expect(errors({ blk_cart_cross_sell: [{ fixedBundlePriceCents: 5800 }] })[0]).toBe(
+      '$overlay.cartTransformPriceOverrides.blk_cart_cross_sell: expected 2 entries for block "blk_cart_cross_sell", got 1',
+    );
+    expect(
+      errors({ blk_cart_cross_sell: [{}, { fixedUnitPriceCents: [2200] }] }).slice(0, 2),
+    ).toEqual([
+      "$overlay.cartTransformPriceOverrides.blk_cart_cross_sell.0: set fixedBundlePriceCents to replace the bundle's fixed price",
+      "$overlay.cartTransformPriceOverrides.blk_cart_cross_sell.1.fixedUnitPriceCents: expected 2 prices for the bundle's fixed-price components, got 1",
+    ]);
+    expect(errors({ blk_cart_free_shipping_bar: [{}] })[0]).toBe(
+      '$overlay.cartTransformPriceOverrides.blk_cart_free_shipping_bar: block "blk_cart_free_shipping_bar" has no cartTransformBundles',
+    );
+  });
+
+  it("refuses moving a promo bar threshold that names no source currency unless overridden", () => {
+    const base = richBase() as { promoPlacements: Array<Record<string, unknown>> };
+    delete base.promoPlacements[0]!["currencyCode"];
+    expect(errorsOf({ overlayKey: "ca", currencyCode: "CAD" }, base)).toEqual([
+      '$overlay.currencyCode: promo "promo_free_shipping" has freeShippingThresholdCents but no currencyCode, so it cannot move to CAD; set thresholdOverrides for promo "promo_free_shipping"',
+    ]);
+    const { profile } = compile(
+      {
+        overlayKey: "ca",
+        currencyCode: "CAD",
+        thresholdOverrides: { promo_free_shipping: { freeShippingThresholdCents: 6500 } },
+      },
+      base,
+    );
+    expect(profile.promoPlacements?.[0]).toMatchObject({
+      currencyCode: "CAD",
+      freeShippingThresholdCents: 6500,
+    });
   });
 
   it("refuses unknown currency codes", () => {

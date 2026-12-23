@@ -56,6 +56,8 @@ import {
   shopifyShellBridgeRoutes,
 } from "./routes/shopify-shell-bridge.ts";
 import { promosRoutes } from "./routes/promos.ts";
+import { hostedSurveyRoutes, type HostedSurveyDeps } from "./routes/hosted-surveys.ts";
+import { quizzesRoutes, type QuizRouteDeps } from "./routes/quizzes.ts";
 import { commerceSurveyRoutes, surveyRoutes } from "./routes/surveys.ts";
 import { webhooksRoutes, type WebhooksConfig } from "./routes/webhooks.ts";
 import {
@@ -119,6 +121,14 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   ) => Promise<StorefrontSession | null> | StorefrontSession | null;
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
+  /** Mounts the signed-link hosted survey pages under `/v1/surveys/hosted`; unset = never mounted (404). */
+  readonly hostedSurveyDeps?: HostedSurveyDeps | undefined;
+  /**
+   * Mounts the guided-selling quiz routes under `/v1/quizzes`; unset = never mounted (404). Storefront session
+   * auth, the per-tenant rate limit, the clock and the host port come from these `ApiDeps`.
+   */
+  readonly quizDeps?:
+    Pick<QuizRouteDeps, "resolveQuiz" | "resolveRuleset" | "onQuizCompleted"> | undefined;
   /**
    * One key that signs and verifies CHECKOUTBLOCKS1 traffic for every tenant. Set exactly one of this and
    * `resolveProviderSecret`.
@@ -226,7 +236,7 @@ function storefrontNoStore(path: string): Record<string, string> | undefined {
   ) {
     return { ...ADMIN_ERROR_SECURITY_HEADERS };
   }
-  return /^\/v1\/(?:offers|promos|checkout-blocks|surveys|post-purchase)(?:\/|$)|^\/(?:v1\/host\/)?oauth(?:\/|$)/.test(
+  return /^\/v1\/(?:offers|promos|checkout-blocks|surveys|post-purchase|quizzes)(?:\/|$)|^\/(?:v1\/host\/)?oauth(?:\/|$)/.test(
     path,
   )
     ? { "cache-control": NO_STORE_CACHE_CONTROL }
@@ -659,6 +669,14 @@ export function createApp(deps: ApiDeps): Hono {
   }
   app.route("/v1/surveys", surveyRoutes(routeDeps));
   app.route("/v1/surveys", commerceSurveyRoutes(routeDeps));
+  if (deps.hostedSurveyDeps !== undefined) {
+    app.use("/v1/surveys/hosted/*", limit);
+    app.route("/v1", hostedSurveyRoutes(deps.hostedSurveyDeps));
+  }
+  if (deps.quizDeps !== undefined) {
+    app.use("/v1/quizzes/*", noStore, limit);
+    app.route("/v1/quizzes", quizzesRoutes({ ...routeDeps, ...deps.quizDeps }));
+  }
   app.route("/", publicConfigRoutes());
   app.use(
     "/v1/config/*",

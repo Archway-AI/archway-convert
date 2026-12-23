@@ -8,6 +8,7 @@ import {
   BlockSchema,
   ConvertProfileSchema,
   ExperimentSchema,
+  scanForSecretsOrPii,
   type ConvertProfile,
   type ProfileBlock,
   type ProfileExperiment,
@@ -47,7 +48,10 @@ export interface HoldoutProofPlan {
   readonly block: ProfileBlock;
   readonly experiment: ProfileExperiment;
   readonly sampleSize: SampleSizeResult;
-  /** Days of `dailyTraffic` until both arms reach the required sample. */
+  /**
+   * Days of `dailyTraffic` until both arms can pass the guardrails: each arm, the holdout included, reaches
+   * `minExposuresPerArm` and enough exposures to expect `minConversionsPerArm` conversions at the baseline rate.
+   */
   readonly estimatedDays: number;
   /** True when the proof reads out inside the first week. */
   readonly fitsWeekOne: boolean;
@@ -72,6 +76,11 @@ function derivedKey(base: string, suffix: string): string {
 export function createHoldoutProofPlan(input: HoldoutProofPlanInput): HoldoutProofPlan {
   const { kernel, profile, ...rest } = input;
   const params = HoldoutProofInputSchema.parse(rest);
+  // A standalone plan never passes through ConvertProfileSchema, so it gets the same secret/PII guard here.
+  const leaks = scanForSecretsOrPii(params);
+  if (leaks.length > 0) {
+    throw new RangeError(`holdout proof input contains secrets or PII: ${leaks.join("; ")}`);
+  }
   const experimentKey = params.experimentKey ?? derivedKey(params.existingBlockKey, "w1-holdout");
   const holdoutBlockKey = derivedKey(experimentKey, "control");
   const treatmentWeight = 100 - params.holdoutWeight;
@@ -83,7 +92,19 @@ export function createHoldoutProofPlan(input: HoldoutProofPlanInput): HoldoutPro
     treatmentWeight,
     dailyTraffic: params.dailyTraffic,
   });
-  const estimatedDays = sampleSize.estimatedDays!;
+  // One per-arm minimum guards both arms, so it must be the larger arm's requirement: the smaller one would let the
+  // larger arm pass under-powered.
+  const minExposuresPerArm = Math.max(sampleSize.controlExposures, sampleSize.treatmentExposures);
+  const perArmNeeded = Math.max(
+    minExposuresPerArm,
+    Math.ceil(HOLDOUT_PROOF_MIN_CONVERSIONS_PER_ARM / params.baselineRate),
+  );
+  // The smaller-weight arm is the last to get there. Exact integer ceil(needed * 100 / (traffic * weight)).
+  const slowestWeight = BigInt(Math.min(params.holdoutWeight, treatmentWeight));
+  const estimatedDays = Number(
+    (BigInt(perArmNeeded) * 100n + BigInt(params.dailyTraffic) * slowestWeight - 1n) /
+      (BigInt(params.dailyTraffic) * slowestWeight),
+  );
 
   const block = BlockSchema.parse({
     key: holdoutBlockKey,
@@ -114,8 +135,7 @@ export function createHoldoutProofPlan(input: HoldoutProofPlanInput): HoldoutPro
       },
     ],
     guardrails: {
-      // The holdout is the smaller arm; both arms must reach its required sample.
-      minExposuresPerArm: Math.min(sampleSize.controlExposures, sampleSize.treatmentExposures),
+      minExposuresPerArm,
       minConversionsPerArm: HOLDOUT_PROOF_MIN_CONVERSIONS_PER_ARM,
       minWinProbability: HOLDOUT_PROOF_MIN_WIN_PROBABILITY,
     },

@@ -15,6 +15,12 @@ export interface SettledOrderLine {
 export interface SettledOrder {
   readonly orderId: string;
   readonly variantKey: string;
+  /**
+   * The ordering subject's `exposureHash`. Observed variance is per exposed subject, so a repeat buyer's orders are
+   * summed before squaring; when any order lacks it, `sumSquaredNetContributionCents` is omitted and the kernel uses
+   * its conservative fallback.
+   */
+  readonly exposureHash?: string | undefined;
   readonly currencyCode: string;
   /** Order revenue before refunds, in minor units. */
   readonly grossRevenueCents: number;
@@ -135,7 +141,8 @@ interface ArmTotals {
   refunded: bigint;
   discount: bigint;
   cogs: bigint;
-  squares: bigint;
+  /** Net contribution per ordering subject, squared and summed only once every order is folded in. */
+  netBySubject: Map<string, bigint>;
 }
 
 /**
@@ -145,8 +152,9 @@ interface ArmTotals {
  * a mixed currency throws `currency_mismatch` rather than corrupting the sums.
  *
  * Refunds reduce settled revenue but not COGS (shipped goods stay a cost). Refunds of orders outside the cohort are
- * ignored. Each order's net contribution is also squared and summed, so the kernel can use observed variance; that
- * input is omitted when the sum leaves the safe integer range.
+ * ignored. Each subject's net contribution (all of a repeat buyer's orders together) is also squared and summed, so
+ * the kernel can use observed variance; that input is omitted when an order carries no `exposureHash` or the sum
+ * leaves the safe integer range.
  */
 export function aggregateNetMarginArms(
   exposures: readonly NetMarginExposure[],
@@ -167,7 +175,7 @@ export function aggregateNetMarginArms(
         refunded: 0n,
         discount: 0n,
         cogs: 0n,
-        squares: 0n,
+        netBySubject: new Map(),
       };
       arms.set(variantKey, totals);
     }
@@ -211,6 +219,7 @@ export function aggregateNetMarginArms(
     );
   }
 
+  let subjectsKnown = true;
   for (const order of orders) {
     const totals = armFor(text(order.variantKey, "order variantKey"));
     const gross = amount(order.grossRevenueCents, "grossRevenueCents");
@@ -224,26 +233,37 @@ export function aggregateNetMarginArms(
       cogs += unitCogs(unitCogsByVariantId, text(line.variantId, "line variantId")) * quantity;
     }
     const net = gross - refunded - discount - cogs;
+    if (order.exposureHash === undefined) subjectsKnown = false;
+    else {
+      const subject = text(order.exposureHash, "order exposureHash");
+      totals.netBySubject.set(subject, (totals.netBySubject.get(subject) ?? 0n) + net);
+    }
     totals.orders += 1;
     totals.gross += gross;
     totals.refunded += refunded;
     totals.discount += discount;
     totals.cogs += cogs;
-    totals.squares += net * net;
   }
 
-  return [...arms].map(([variantKey, totals]) => ({
-    variantKey,
-    currencyCode: currency,
-    ...(totals.weight === undefined ? {} : { weight: totals.weight }),
-    exposures: totals.subjects.size,
-    orders: totals.orders,
-    grossRevenueCents: toSafeNumber(totals.gross, `${variantKey} grossRevenueCents`),
-    refundedCents: toSafeNumber(totals.refunded, `${variantKey} refundedCents`),
-    discountCostCents: toSafeNumber(totals.discount, `${variantKey} discountCostCents`),
-    cogsCents: toSafeNumber(totals.cogs, `${variantKey} cogsCents`),
-    ...(totals.squares <= MAX_SAFE
-      ? { sumSquaredNetContributionCents: Number(totals.squares) }
-      : {}),
-  }));
+  const sumOfSquares = (totals: ArmTotals): bigint | undefined => {
+    if (!subjectsKnown) return undefined;
+    let squares = 0n;
+    for (const net of totals.netBySubject.values()) squares += net * net;
+    return squares <= MAX_SAFE ? squares : undefined;
+  };
+  return [...arms].map(([variantKey, totals]) => {
+    const squares = sumOfSquares(totals);
+    return {
+      variantKey,
+      currencyCode: currency,
+      ...(totals.weight === undefined ? {} : { weight: totals.weight }),
+      exposures: totals.subjects.size,
+      orders: totals.orders,
+      grossRevenueCents: toSafeNumber(totals.gross, `${variantKey} grossRevenueCents`),
+      refundedCents: toSafeNumber(totals.refunded, `${variantKey} refundedCents`),
+      discountCostCents: toSafeNumber(totals.discount, `${variantKey} discountCostCents`),
+      cogsCents: toSafeNumber(totals.cogs, `${variantKey} cogsCents`),
+      ...(squares === undefined ? {} : { sumSquaredNetContributionCents: Number(squares) }),
+    };
+  });
 }

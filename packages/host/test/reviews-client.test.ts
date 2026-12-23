@@ -169,6 +169,38 @@ describe("createReviewsProofClient", () => {
     expect(client.stats().failuresByReason.http_error).toBe(1);
   });
 
+  it("returns the 50 summaries of a finished batch when the next batch times out", async () => {
+    const impl: typeof fetch = (_input, init) => {
+      const ids = (JSON.parse(String(init?.body)) as { productIds: string[] }).productIds;
+      if (ids.length === 50) {
+        return Promise.resolve(allFound(ids));
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      });
+    };
+    const client = createReviewsProofClient({
+      apiBaseUrl: BASE,
+      tenantId: "t",
+      fetchImpl: impl,
+      timeoutMs: 50,
+    });
+    const ids = Array.from({ length: 51 }, (_, i) => `p${i}`);
+    const result = await client.getSummaries(ids);
+    expect(Object.keys(result)).toHaveLength(50);
+    expect(result.p50).toBeUndefined();
+    expect(client.stats()).toMatchObject({
+      failures: 1,
+      failuresByReason: { timeout: 1 },
+      cacheEntries: 50,
+    });
+    const again = await client.getSummaries(ids.slice(0, 50));
+    expect(Object.keys(again)).toHaveLength(50);
+    expect(client.stats().requests).toBe(2);
+  });
+
   it("ignores summaries for products it did not ask about", async () => {
     const { impl } = fakeFetch(() => json({ summaries: [summaryFor("p1"), summaryFor("other")] }));
     const client = createReviewsProofClient({ apiBaseUrl: BASE, tenantId: "t", fetchImpl: impl });

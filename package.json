@@ -19,7 +19,8 @@
     "boundaries:check": "node scripts/check-boundaries.mjs",
     "schema:check": "pnpm --filter @archwayai/convert-config run schema:check",
     "wasm:check": "node crates/convert-kernel/wasm-manifest.mjs --check",
-    "verify": "pnpm build && pnpm typecheck && pnpm lint && pnpm boundaries:check && pnpm schema:check && pnpm wasm:check && pnpm test"
+    "perf:check": "node scripts/check-perf-budgets.mjs",
+    "verify": "pnpm build && pnpm typecheck && pnpm lint && pnpm boundaries:check && pnpm schema:check && pnpm wasm:check && pnpm perf:check && pnpm test"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

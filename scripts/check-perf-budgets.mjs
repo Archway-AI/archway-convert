@@ -14,11 +14,13 @@ const json = process.argv.includes("--json");
 
 /** Hard ceilings. Change one only with a measured reason recorded in docs/performance-budgets.md. */
 export const BUDGETS = Object.freeze({
-  // 785,666 bytes measured at 83e189f; the 256 KiB goal is tracked in the doc. 800 KiB leaves ~4% headroom.
+  // 808,779 bytes measured with the net-margin kernel (785,666 at 83e189f); the 256 KiB goal is tracked in the doc.
   wasmBytes: 800 * 1024,
   // 15 emitted core modules: 65,217 raw / 21,438 gzip bytes measured on this branch (~10% headroom each).
   sdkCoreRawBytes: 70 * 1024,
   sdkCoreGzipBytes: 23 * 1024,
+  // 4 opt-in subpath core modules (review-proof, onsite-survey, configurable, quiz): 7,214 gzip bytes measured.
+  sdkOptInGzipBytes: 8 * 1024,
   rulesP99Ms: 2.0,
   bucketingP99Ms: 0.5,
 });
@@ -94,28 +96,58 @@ if (existsSync(wasmPath)) {
   fail(`missing ${wasmPath}`);
 }
 
-const sdkCore = join(root, "packages/sdk/dist/core");
+// `--sdk-core <dir>` measures another build output (the regression test points it at an empty directory).
+const sdkCoreArg = process.argv.indexOf("--sdk-core");
+const sdkCore =
+  sdkCoreArg === -1
+    ? join(root, "packages/sdk/dist/core")
+    : resolve(process.argv[sdkCoreArg + 1] ?? "");
+/** Modules shipped only through their own opt-in subpath export; budgeted apart so they never inflate the root. */
+export const SDK_OPT_IN_SUBPATH_MODULES = Object.freeze([
+  "configurable-pack.js",
+  "onsite-survey.js",
+  "quiz.js",
+  "review-proof.js",
+]);
 if (existsSync(sdkCore)) {
-  const files = readdirSync(sdkCore).filter((name) => name.endsWith(".js"));
-  let raw = 0;
-  let gzip = 0;
-  for (const name of files) {
-    const bytes = readFileSync(join(sdkCore, name));
-    raw += bytes.byteLength;
-    gzip += gzipSync(bytes, { level: 9 }).byteLength;
-  }
-  record("@archway/convert-sdk core ESM (raw)", raw, BUDGETS.sdkCoreRawBytes, "bytes", {
-    files: files.length,
-  });
-  record(
-    "@archway/convert-sdk core ESM (gzip -9, per module)",
-    gzip,
-    BUDGETS.sdkCoreGzipBytes,
-    "bytes",
-    {
+  const all = readdirSync(sdkCore).filter((name) => name.endsWith(".js"));
+  const files = all.filter((name) => !SDK_OPT_IN_SUBPATH_MODULES.includes(name));
+  const optIn = all.filter((name) => SDK_OPT_IN_SUBPATH_MODULES.includes(name));
+  if (files.length === 0) {
+    // An empty or wiped dist would otherwise measure 0 bytes and pass every size budget.
+    fail("packages/sdk/dist/core has no .js files: run pnpm --filter @archway/convert-sdk build");
+  } else {
+    const sizes = (names) => {
+      let raw = 0;
+      let gzip = 0;
+      for (const name of names) {
+        const bytes = readFileSync(join(sdkCore, name));
+        raw += bytes.byteLength;
+        gzip += gzipSync(bytes, { level: 9 }).byteLength;
+      }
+      return { raw, gzip };
+    };
+    const core = sizes(files);
+    record("@archway/convert-sdk core ESM (raw)", core.raw, BUDGETS.sdkCoreRawBytes, "bytes", {
       files: files.length,
-    },
-  );
+    });
+    record(
+      "@archway/convert-sdk core ESM (gzip -9, per module)",
+      core.gzip,
+      BUDGETS.sdkCoreGzipBytes,
+      "bytes",
+      { files: files.length },
+    );
+    const missing = SDK_OPT_IN_SUBPATH_MODULES.filter((name) => !optIn.includes(name));
+    if (missing.length > 0) fail(`packages/sdk/dist/core is missing ${missing.join(", ")}`);
+    record(
+      "@archway/convert-sdk opt-in subpath ESM (gzip -9, per module)",
+      sizes(optIn).gzip,
+      BUDGETS.sdkOptInGzipBytes,
+      "bytes",
+      { files: optIn.length },
+    );
+  }
 } else {
   fail("missing packages/sdk/dist/core: run pnpm --filter @archway/convert-sdk build");
 }

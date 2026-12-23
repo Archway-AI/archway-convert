@@ -339,39 +339,42 @@ export function createReviewsProofClient(options: ReviewsProofClientOptions): Re
       batches.push(missing.slice(i, i + REVIEWS_BATCH_SIZE));
     }
     const controller = new AbortController();
+    let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<"timeout">((resolve) => {
       timer = setTimeout(() => {
+        timedOut = true;
         controller.abort();
         resolve("timeout");
       }, timeoutMs);
     });
-    const settled = Promise.allSettled(
-      batches.map((ids) => fetchBatch(endpoint, ids, controller.signal)),
+    // Each batch lands in the result and cache as soon as it succeeds, so a failed or timed-out batch never
+    // discards summaries another batch already fetched. The caller gets a snapshot taken at the deadline.
+    const settled = Promise.all(
+      batches.map(async (ids) => {
+        try {
+          const found = await fetchBatch(endpoint, ids, controller.signal);
+          for (const id of ids) {
+            const summary = found.get(id) ?? null;
+            remember(id, summary);
+            if (summary !== null) {
+              result[id] = summary;
+            }
+          }
+        } catch (error) {
+          if (!timedOut) {
+            recordFailure(error instanceof BatchFailure ? error.reason : "network_error");
+          }
+        }
+      }),
     );
     try {
       // A fetch that ignores its signal still cannot hold the caller past the deadline.
       const outcome = await Promise.race([settled, deadline]);
       if (outcome === "timeout") {
         recordFailure("timeout");
-        return result;
       }
-      outcome.forEach((batch, index) => {
-        if (batch.status === "rejected") {
-          recordFailure(
-            batch.reason instanceof BatchFailure ? batch.reason.reason : "network_error",
-          );
-          return;
-        }
-        for (const id of batches[index] ?? []) {
-          const summary = batch.value.get(id) ?? null;
-          remember(id, summary);
-          if (summary !== null) {
-            result[id] = summary;
-          }
-        }
-      });
-      return result;
+      return { ...result };
     } finally {
       clearTimeout(timer);
       controller.abort();

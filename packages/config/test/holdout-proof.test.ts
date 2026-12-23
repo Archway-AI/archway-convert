@@ -51,8 +51,10 @@ describe("createHoldoutProofPlan", () => {
       dailyTraffic: 4000,
     });
     expect(plan.sampleSize).toEqual(expected);
-    expect(plan.estimatedDays).toBe(expected.estimatedDays);
-    expect(plan.fitsWeekOne).toBe(expected.estimatedDays! <= 7);
+    // The 20% holdout must itself reach the larger (treatment) arm's sample.
+    const needed = Math.max(expected.treatmentExposures, Math.ceil(30 / 0.08));
+    expect(plan.estimatedDays).toBe(Math.ceil((needed * 100) / (4000 * 20)));
+    expect(plan.fitsWeekOne).toBe(plan.estimatedDays <= 7);
     expect(plan.experimentKey).toBe("thank-you-upsell-w1-holdout");
     expect(plan.block).toEqual(
       BlockSchema.parse({
@@ -78,7 +80,7 @@ describe("createHoldoutProofPlan", () => {
         { variantKey: "treatment", weight: 80, isHoldout: false, blockKey: "thank-you-upsell" },
       ],
       guardrails: {
-        minExposuresPerArm: expected.controlExposures,
+        minExposuresPerArm: Math.max(expected.controlExposures, expected.treatmentExposures),
         minConversionsPerArm: HOLDOUT_PROOF_MIN_CONVERSIONS_PER_ARM,
         minWinProbability: 0.95,
       },
@@ -93,6 +95,42 @@ describe("createHoldoutProofPlan", () => {
     expect(slow.estimatedDays).toBeGreaterThan(7);
     const wide = createHoldoutProofPlan({ ...base, holdoutWeight: 50 });
     expect(wide.sampleSize.controlExposures).toBe(wide.sampleSize.treatmentExposures);
+  });
+
+  it("guards the larger arm's sample and needs both exposures and conversions to fit week one", () => {
+    const plan = createHoldoutProofPlan(base);
+    const { controlExposures, treatmentExposures } = plan.sampleSize;
+    expect(treatmentExposures).toBeGreaterThan(controlExposures);
+    expect(plan.experiment.guardrails?.minExposuresPerArm).toBe(treatmentExposures);
+    // At the kernel's own estimate the holdout has only its own (smaller) sample, so the guardrail cannot pass yet.
+    expect(plan.estimatedDays).toBeGreaterThan(plan.sampleSize.estimatedDays!);
+    const holdoutAtReadout = (plan.estimatedDays * base.dailyTraffic * 20) / 100;
+    expect(holdoutAtReadout).toBeGreaterThanOrEqual(treatmentExposures);
+
+    // Exposure sample is tiny (huge MDE) but 30 conversions at a 0.1% baseline need 30,000 exposures per arm:
+    // 30000 / (1000 * 50%) = 60 days, so it does not fit week one.
+    const rare = createHoldoutProofPlan({
+      ...base,
+      baselineRate: 0.001,
+      mdeRelative: 50,
+      dailyTraffic: 1000,
+      holdoutWeight: 50,
+    });
+    expect(rare.sampleSize.estimatedDays!).toBeLessThanOrEqual(7);
+    expect(rare.estimatedDays).toBe(60);
+    expect(rare.fitsWeekOne).toBe(false);
+  });
+
+  it("rejects secrets and PII in a standalone plan without a profile", () => {
+    for (const slot of [
+      "jane.doe@example.com",
+      "call +1 (415) 555-0134",
+      "sk_live_51HxAbCdEfGhIjKlMnOpQrSt",
+    ]) {
+      expect(() => createHoldoutProofPlan({ ...base, slot })).toThrow(/secrets or PII/);
+    }
+    // The same plan with a clean slot still builds.
+    expect(createHoldoutProofPlan(base).block.slot).toBe(base.slot);
   });
 
   it("merges into a profile that passes ConvertProfileSchema", () => {

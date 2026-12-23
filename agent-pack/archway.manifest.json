@@ -58,6 +58,12 @@
       "mediaType": "text/markdown"
     },
     {
+      "path": "convert/skills/weekly-cro-loop/SKILL.md",
+      "sha256": "0049731b7bbae8ba869d118a7f12acdb46d4d57bf10a054364d3c823c4ed1c6a",
+      "bytes": 4887,
+      "mediaType": "text/markdown"
+    },
+    {
       "path": "mcp.json",
       "sha256": "7bbbb547bde94022d53746f03838d001d9ba81bad1bc43a765e4bed044173828",
       "bytes": 828,

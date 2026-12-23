@@ -22,6 +22,14 @@
     "./sinks": {
       "types": "./dist/sinks/index.d.ts",
       "import": "./dist/sinks/index.js"
+    },
+    "./reviews": {
+      "types": "./dist/reviews-client.d.ts",
+      "import": "./dist/reviews-client.js"
+    },
+    "./net-margin-lift": {
+      "types": "./dist/net-margin-lift.d.ts",
+      "import": "./dist/net-margin-lift.js"
     }
   },
   "files": [

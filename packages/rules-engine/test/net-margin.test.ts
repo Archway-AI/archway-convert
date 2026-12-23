@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   computeExperimentLiftWasm,
@@ -60,6 +61,38 @@ function expectParity(wasm: unknown, reference: unknown, path = "$"): void {
     return;
   }
   expect(reference, path).toEqual(wasm);
+}
+
+/** The raw WASM ABI, skipping the loader's pre-validation, so the kernel's own error reason is visible. */
+const raw = await (async () => {
+  const bytes = readFileSync(new URL("../wasm/convert_kernel.wasm", import.meta.url));
+  const { instance } = await WebAssembly.instantiate(bytes);
+  const abi = instance.exports as {
+    alloc: (size: number) => number;
+    dealloc: (ptr: number, len: number) => void;
+    compute_net_margin_lift_json: (ptr: number, len: number) => bigint;
+    memory: WebAssembly.Memory;
+  };
+  return (input: unknown): unknown => {
+    const body = new TextEncoder().encode(JSON.stringify(input));
+    const ptr = abi.alloc(body.length);
+    new Uint8Array(abi.memory.buffer, ptr, body.length).set(body);
+    const packed = abi.compute_net_margin_lift_json(ptr, body.length);
+    abi.dealloc(ptr, body.length);
+    const start = Number(packed >> 32n);
+    const len = Number(packed & 0xffffffffn);
+    const json = new TextDecoder().decode(new Uint8Array(abi.memory.buffer, start, len));
+    abi.dealloc(start, len);
+    return JSON.parse(json);
+  };
+})();
+
+/** The kernel's own reason (raw ABI) and the direct TS reference's reason must be identical. */
+function kernelAndReferenceFail(input: unknown): string {
+  const reference = errorOf(() => computeNetMarginLift(input as NetMarginInput));
+  expect(raw(input)).toEqual({ error: reference });
+  expect(reference).not.toBe("no error");
+  return reference;
 }
 
 function both(input: NetMarginInput): NetMarginLiftResult {
@@ -322,6 +355,99 @@ describe("computeNetMarginLift", () => {
       projectedIncrementalNetProfitCents: -max,
       marginBps: 0,
     });
+  });
+});
+
+const supplied = (key: string, squares: number, exposures = 1000, net = 60_000) =>
+  arm(key, exposures, 100, net + 40_000, 0, 0, 40_000, {
+    sumSquaredNetContributionCents: squares,
+  });
+
+const projected = (control: NetMarginArm, treatment: NetMarginArm) =>
+  both({ control, treatments: [treatment] }).treatments[0]!.projectedIncrementalNetProfitCents;
+
+describe("computeNetMarginLift review regressions", () => {
+  it("fails closed on an impossible supplied second moment instead of reporting certainty", () => {
+    const treatment = supplied("t", 100 * 700 * 700, 1000, 70_000);
+    // n * sum(x^2) < (sum x)^2: a negative sample variance.
+    expect(
+      kernelAndReferenceFail({ control: supplied("c", 3_599_999), treatments: [treatment] }),
+    ).toBe("Invalid squared net contribution");
+    expect(bothFail({ control: supplied("c", 3_599_999), treatments: [treatment] })).toBe(
+      "Invalid squared net contribution",
+    );
+    // n * sum(x^2) == (sum x)^2 with 900 non-converting exposures is still impossible: it used to yield p = 1.
+    expect(
+      kernelAndReferenceFail({ control: supplied("c", 3_600_000), treatments: [treatment] }),
+    ).toBe("Invalid squared net contribution");
+    // The tightest feasible second moment keeps a positive variance and a probability below one.
+    const ok = both({ control: supplied("c", 100 * 600 * 600), treatments: [treatment] });
+    expect(ok.treatments[0]!.probNetProfitPositive!).toBeLessThan(1);
+    expect(ok.treatments[0]!.probNetProfitPositive!).toBeGreaterThan(0.5);
+  });
+
+  it("rounds a half-cent projected lift away from zero in both directions", () => {
+    // 1 - 1 * 1 / 2 = 0.5 -> 1, and 1 - 1 * 3 / 2 = -0.5 -> -1.
+    expect(projected(arm("c", 2, 1, 1), arm("t", 1, 1, 1))).toBe(1);
+    expect(projected(arm("c", 2, 2, 3), arm("t", 1, 1, 1))).toBe(-1);
+    // 2 - 3 * 1 / 2 = 0.5 -> 1, not 2 - round(1.5) = 0.
+    expect(projected(arm("c", 2, 1, 1), arm("t", 3, 1, 2))).toBe(1);
+  });
+
+  it("guards an underflowed SRM expected count exactly like the gross lift kernel", () => {
+    for (const treatmentExposures of [0, 1]) {
+      const result = both({
+        control: arm("c", 5, 0, 0, 0, 0, 0, { weight: 100 }),
+        treatments: [arm("t", treatmentExposures, 0, 0, 0, 0, 0, { weight: 5e-324 })],
+      });
+      const gross = computeExperimentLiftWasm(kernel, {
+        control: {
+          variantKey: "c",
+          exposures: 5,
+          orders: 0,
+          accepts: 0,
+          revenueCents: 0,
+          weight: 100,
+        },
+        treatments: [
+          {
+            variantKey: "t",
+            exposures: treatmentExposures,
+            orders: 0,
+            accepts: 0,
+            revenueCents: 0,
+            weight: 5e-324,
+          },
+        ],
+      });
+      expect(Number.isNaN(result.srmPValue)).toBe(false);
+      expect(result.srmPValue).toBe(gross.srmPValue);
+      expect(result.srmDetected).toBe(gross.srmDetected);
+      expect(result.srmDetected).toBe(treatmentExposures === 1);
+    }
+  });
+
+  it("rejects unsafe guardrail counts with the kernel's reason", () => {
+    for (const key of ["minExposuresPerArm", "minConversionsPerArm"] as const) {
+      const input = (value: number): NetMarginInput => ({
+        control: arm("c", 10, 1, 100),
+        treatments: [arm("t", 10, 1, 100)],
+        guardrails: { [key]: value },
+      });
+      expect(kernelAndReferenceFail(input(2 ** 53))).toBe(
+        "Net margin counts and amounts must be safe integers",
+      );
+      // The loader also refuses before entering WASM.
+      expect(() => computeNetMarginLiftWasm(kernel, input(2 ** 53))).toThrow(/safe integers/);
+      both(input(Number.MAX_SAFE_INTEGER));
+    }
+    // Out-of-range arm amounts carry the same reason on both sides too.
+    expect(
+      kernelAndReferenceFail({
+        control: arm("c", 10, 1, 100, 0, 0, 2 ** 53),
+        treatments: [arm("t", 10, 1, 100)],
+      }),
+    ).toBe("Net margin counts and amounts must be safe integers");
   });
 });
 

@@ -116,11 +116,11 @@ impl NetMarginArm {
         let net =
             safe(settled - i128::from(self.discount_cost_cents) - i128::from(self.cogs_cents))?;
         if let Some(squares) = self.sum_squared_net_contribution_cents {
-            // Cauchy-Schwarz over exposures: n * sum(x^2) >= (sum x)^2, and no orders means no contribution.
+            // Cauchy-Schwarz over the at most `orders` converting exposures (the rest add zero):
+            // orders * sum(x^2) >= (sum x)^2. Anything less implies a negative sample variance, which would otherwise
+            // clamp to zero and report certainty. No orders means no contribution.
             let squares = i128::from(squares);
-            if squares * i128::from(self.exposures) < net * net
-                || (self.orders == 0 && squares != 0)
-            {
+            if squares * i128::from(self.orders) < net * net || (self.orders == 0 && squares != 0) {
                 return Err("Invalid squared net contribution".into());
             }
         }
@@ -337,7 +337,8 @@ fn compare(
     let gross_lift = gross_rps.0 - gross_rps.1;
     let net_lift = net_rate.0 - net_rate.1;
     let projected = if both {
-        Some(safe(t.net - div_round(nt * c.net, nc))? as i64)
+        // Round the exact rational t.net - nt * c.net / nc once, so a half-cent lift rounds away from zero.
+        Some(safe(div_round(t.net * nc - nt * c.net, nc))? as i64)
     } else {
         None
     };
@@ -399,6 +400,15 @@ pub fn compute_net_margin_lift<'de>(
         treatments,
     } = NetMarginInput::deserialize(input)
         .map_err(|e| crate::input_error(e, "Invalid net margin input"))?;
+    if [
+        guardrails.min_exposures_per_arm,
+        guardrails.min_conversions_per_arm,
+    ]
+    .iter()
+    .any(|&v| i128::from(v) > MAX_SAFE)
+    {
+        return Err("Net margin counts and amounts must be safe integers".into());
+    }
     if guardrails
         .min_win_probability
         .is_some_and(|p| !(0.0..=1.0).contains(&p))
@@ -440,6 +450,14 @@ pub fn compute_net_margin_lift<'de>(
             .iter()
             .map(|arm| {
                 let expected = total * arm.weight.unwrap_or(1.) / weights;
+                // Mirrors the gross lift kernel: a tiny weight can underflow the expected count to zero.
+                if expected <= 0. {
+                    return if arm.exposures == 0 {
+                        0.
+                    } else {
+                        f64::INFINITY
+                    };
+                }
                 (arm.exposures as f64 - expected).powi(2) / expected
             })
             .sum();
@@ -804,6 +822,98 @@ mod tests {
             -(max as i64)
         );
         assert_eq!(out["treatments"][0]["marginBps"], 0);
+    }
+
+    #[test]
+    fn impossible_supplied_variance_fails_closed() {
+        // n * sum(x^2) < (sum x)^2: a negative sample variance, which used to clamp to zero and report certainty.
+        let mut input = json!({"control":arm("c",1000,100,100_000,0,0,40_000),"treatments":[arm("t",1000,100,110_000,0,0,40_000)]});
+        input["control"]["sumSquaredNetContributionCents"] = json!(3_599_999); // 60000^2 / 1000 - 1
+        input["treatments"][0]["sumSquaredNetContributionCents"] = json!(100u64 * 700 * 700);
+        assert_eq!(
+            run(input.clone()).unwrap_err(),
+            "Invalid squared net contribution"
+        );
+        // Exactly n * sum(x^2) == (sum x)^2 still implies every exposure, converting or not, netted the same,
+        // which is impossible with 900 non-converting exposures: fail closed instead of probability 1.
+        input["control"]["sumSquaredNetContributionCents"] = json!(3_600_000);
+        assert_eq!(
+            run(input.clone()).unwrap_err(),
+            "Invalid squared net contribution"
+        );
+        // The tightest feasible second moment (every order nets the same) is accepted with positive variance.
+        input["control"]["sumSquaredNetContributionCents"] = json!(100u64 * 600 * 600);
+        let p = run(input).unwrap()["treatments"][0]["probNetProfitPositive"]
+            .as_f64()
+            .unwrap();
+        assert!(p > 0.5 && p < 1., "{p}");
+    }
+
+    #[test]
+    fn projected_profit_rounds_the_exact_half_cent_lift() {
+        // Exact lift: 1 - 1 * 1 / 2 = 0.5 cents, which rounds to 1; mirrored it rounds to -1.
+        let out = run(json!({"control":arm("c",2,1,1,0,0,0),"treatments":[arm("t",1,1,1,0,0,0)]}))
+            .unwrap();
+        assert_eq!(
+            out["treatments"][0]["projectedIncrementalNetProfitCents"],
+            1
+        );
+        let out = run(json!({"control":arm("c",2,2,3,0,0,0),"treatments":[arm("t",1,1,1,0,0,0)]}))
+            .unwrap();
+        assert_eq!(
+            out["treatments"][0]["projectedIncrementalNetProfitCents"],
+            -1
+        );
+        // 3 * 1 / 2 = 1.5 subtracted from 2: 0.5 -> 1, not 2 - round(1.5) = 0.
+        let out = run(json!({"control":arm("c",2,1,1,0,0,0),"treatments":[arm("t",3,1,2,0,0,0)]}))
+            .unwrap();
+        assert_eq!(
+            out["treatments"][0]["projectedIncrementalNetProfitCents"],
+            1
+        );
+    }
+
+    #[test]
+    fn srm_expected_count_underflow_matches_the_gross_lift_kernel() {
+        let tiny = 5e-324;
+        for treatment_exposures in [0u64, 1] {
+            let mut control = arm("c", 5, 0, 0, 0, 0, 0);
+            let mut treatment = arm("t", treatment_exposures, 0, 0, 0, 0, 0);
+            control["weight"] = json!(100.);
+            treatment["weight"] = json!(tiny);
+            let net = run(json!({"control":control,"treatments":[treatment]})).unwrap();
+            let g = |k: &str, n: u64, w: f64| json!({"variantKey":k,"exposures":n,"orders":0,"accepts":0,"revenueCents":0,"weight":w});
+            let gross = compute_experiment_lift(
+                json!({"control":g("c",5,100.),"treatments":[g("t",treatment_exposures,tiny)]}),
+            )
+            .unwrap();
+            assert!(net["srmPValue"].is_f64(), "{}", net["srmPValue"]);
+            assert_eq!(net["srmPValue"], gross["srmPValue"]);
+            assert_eq!(net["srmDetected"], gross["srmDetected"]);
+            assert_eq!(net["srmDetected"], treatment_exposures == 1);
+        }
+    }
+
+    #[test]
+    fn guardrail_counts_must_be_safe_integers() {
+        for key in ["minExposuresPerArm", "minConversionsPerArm"] {
+            let mut guardrails = json!({});
+            guardrails[key] = json!(9_007_199_254_740_992u64);
+            let out = run(
+                json!({"control":arm("c",10,1,100,0,0,0),"treatments":[arm("t",10,1,100,0,0,0)],
+                "guardrails":guardrails}),
+            );
+            assert_eq!(
+                out.unwrap_err(),
+                "Net margin counts and amounts must be safe integers"
+            );
+            guardrails[key] = json!(9_007_199_254_740_991u64);
+            let out = run(
+                json!({"control":arm("c",10,1,100,0,0,0),"treatments":[arm("t",10,1,100,0,0,0)],
+                "guardrails":guardrails}),
+            );
+            assert!(out.is_ok());
+        }
     }
 
     #[test]

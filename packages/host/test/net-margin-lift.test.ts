@@ -21,7 +21,16 @@ const order = (
   discountCents: number,
   lines: SettledOrder["lines"],
   currencyCode = "USD",
-): SettledOrder => ({ orderId, variantKey, currencyCode, grossRevenueCents, discountCents, lines });
+  exposureHash?: string,
+): SettledOrder => ({
+  orderId,
+  variantKey,
+  currencyCode,
+  grossRevenueCents,
+  discountCents,
+  lines,
+  ...(exposureHash === undefined ? {} : { exposureHash }),
+});
 
 const refund = (
   refundId: string,
@@ -56,12 +65,20 @@ describe("aggregateNetMarginArms", () => {
     const arms = aggregateNetMarginArms(
       [...exposures("control", 4), ...exposures("gwp", 4)],
       [
-        order("1", "control", 2000, 0, [{ variantId: "tee", quantity: 2 }]),
-        order("2", "gwp", 2000, 0, [
-          { variantId: "tee", quantity: 2 },
-          { variantId: "gift", quantity: 1 },
-        ]),
-        order("3", "gwp", 1500, 200, [{ variantId: "mug", quantity: 3 }]),
+        order("1", "control", 2000, 0, [{ variantId: "tee", quantity: 2 }], "USD", "control-0"),
+        order(
+          "2",
+          "gwp",
+          2000,
+          0,
+          [
+            { variantId: "tee", quantity: 2 },
+            { variantId: "gift", quantity: 1 },
+          ],
+          "USD",
+          "gwp-0",
+        ),
+        order("3", "gwp", 1500, 200, [{ variantId: "mug", quantity: 3 }], "USD", "gwp-1"),
       ],
       [refund("r1", "3", 500)],
       cogs,
@@ -204,7 +221,7 @@ describe("aggregateNetMarginArms", () => {
     // A huge single order still aggregates exactly, without the unsafe squared-net variance input.
     const [arm] = aggregateNetMarginArms(
       exposures("t", 1),
-      [order("1", "t", max, 0, [])],
+      [order("1", "t", max, 0, [], "USD", "t-0")],
       [],
       cogs,
     );
@@ -216,14 +233,32 @@ describe("aggregateNetMarginArms", () => {
     const kernel = await loadConvertKernelWasm(undefined, "wasm");
     const orders: SettledOrder[] = [];
     for (let i = 0; i < 40; i++) {
-      orders.push(order(`c${i}`, "control", 2000, 0, [{ variantId: "tee", quantity: 1 }]));
+      orders.push(
+        order(
+          `c${i}`,
+          "control",
+          2000,
+          0,
+          [{ variantId: "tee", quantity: 1 }],
+          "USD",
+          `control-${i}`,
+        ),
+      );
     }
     for (let i = 0; i < 48; i++) {
       orders.push(
-        order(`g${i}`, "gwp", 2000, 0, [
-          { variantId: "tee", quantity: 1 },
-          { variantId: "gift", quantity: 2 },
-        ]),
+        order(
+          `g${i}`,
+          "gwp",
+          2000,
+          0,
+          [
+            { variantId: "tee", quantity: 1 },
+            { variantId: "gift", quantity: 2 },
+          ],
+          "USD",
+          `gwp-${i}`,
+        ),
       );
     }
     const [control, gwp] = aggregateNetMarginArms(
@@ -240,5 +275,41 @@ describe("aggregateNetMarginArms", () => {
     });
     expect(result.treatments[0]!.grossLiftPct).toBeGreaterThan(0);
     expect(result.treatments[0]!.projectedIncrementalNetProfitCents).toBeLessThan(0);
+  });
+
+  it("squares each repeat buyer's summed net contribution, not each order", async () => {
+    const kernel = await loadConvertKernelWasm(undefined, "wasm");
+    const tee = [{ variantId: "tee", quantity: 1 }];
+    // Control: 10 one-time buyers each netting 1200. Treatment: 4 subjects each place 3 orders netting 1200.
+    const orders: SettledOrder[] = [];
+    for (let i = 0; i < 10; i++)
+      orders.push(order(`c${i}`, "control", 2000, 0, tee, "USD", `control-${i}`));
+    for (let i = 0; i < 12; i++) {
+      orders.push(order(`t${i}`, "t", 2000, 0, tee, "USD", `t-${i % 4}`));
+    }
+    const [control, treatment] = aggregateNetMarginArms(
+      [...exposures("control", 100), ...exposures("t", 100)],
+      orders,
+      [],
+      cogs,
+    );
+    expect(control!.sumSquaredNetContributionCents).toBe(10 * 1200 * 1200);
+    // Per subject: 4 * 3600^2. Per order would understate the spread at 12 * 1200^2.
+    expect(treatment!.sumSquaredNetContributionCents).toBe(4 * 3600 * 3600);
+    const p = computeNetMarginLiftWasm(kernel, { control: control!, treatments: [treatment!] })
+      .treatments[0]!.probNetProfitPositive!;
+    const perOrder = computeNetMarginLiftWasm(kernel, {
+      control: control!,
+      treatments: [{ ...treatment!, sumSquaredNetContributionCents: 12 * 1200 * 1200 }],
+    }).treatments[0]!.probNetProfitPositive!;
+    expect(p).toBeLessThan(perOrder);
+    // Without every order's subject the observed variance is unknown: fall back instead of guessing.
+    const anonymous = aggregateNetMarginArms(
+      exposures("t", 100),
+      [...orders.filter((o) => o.variantKey === "t"), order("x", "t", 2000, 0, tee)],
+      [],
+      cogs,
+    );
+    expect(anonymous[0]).not.toHaveProperty("sumSquaredNetContributionCents");
   });
 });

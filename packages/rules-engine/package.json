@@ -42,6 +42,14 @@
     "./quiz": {
       "types": "./dist/quiz.d.ts",
       "import": "./dist/quiz.js"
+    },
+    "./binding-diagnostics": {
+      "types": "./dist/binding-diagnostics.d.ts",
+      "import": "./dist/binding-diagnostics.js"
+    },
+    "./net-margin": {
+      "types": "./dist/net-margin.d.ts",
+      "import": "./dist/net-margin.js"
     }
   },
   "files": [
