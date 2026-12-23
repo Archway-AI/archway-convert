@@ -1,0 +1,347 @@
+{
+  "blocks": [
+    {
+      "autoRemoveOrphan": true,
+      "blockType": "smart_cart_addon",
+      "ctaLabel": "Add gift wrap",
+      "customAttributes": [
+        {
+          "key": "_gift_wrap",
+          "value": "true"
+        }
+      ],
+      "defaultEnabled": false,
+      "description": "Hand-tied ribbon and tissue for every personalized piece.",
+      "displayOrder": 2,
+      "enabled": true,
+      "heading": "Add keepsake gift wrap",
+      "key": "blk_cart_gift_wrap_addon",
+      "requiredTags": [
+        "personalizable"
+      ],
+      "slot": "cart_drawer_addons",
+      "surface": "cart",
+      "variantId": "gid://shopify/ProductVariant/2000000005"
+    },
+    {
+      "attributeBinding": {
+        "configuratorFlowKey": "engrave_companion",
+        "missingPolicy": "launch_configurator",
+        "mode": "inherit_from_cart",
+        "optionalKeys": [
+          "Dedication"
+        ],
+        "presetKey": "match_original",
+        "requiredKeys": [
+          "Engraving",
+          "FontStyle"
+        ],
+        "sourceStrategy": "any_matching_line"
+      },
+      "blockType": "smart_cart_cross_sell",
+      "ctaLabel": "Add matching piece",
+      "displayOrder": 1,
+      "enabled": true,
+      "flowBindings": {
+        "default": {
+          "configuratorFlowKey": "engrave_companion",
+          "entryRoute": "/pages/personalize",
+          "presetKey": "match_original",
+          "returnToCart": true
+        }
+      },
+      "heading": "Make it a matching set",
+      "key": "blk_cart_personalized_companion",
+      "maxItems": 2,
+      "rulesetKey": "rs_cart_personalized_companion",
+      "slot": "cart_drawer_footer",
+      "surface": "cart"
+    },
+    {
+      "blockType": "smart_cart_progress_bar",
+      "currencyCode": "USD",
+      "displayOrder": 0,
+      "enabled": true,
+      "key": "blk_cart_gifting_progress",
+      "slot": "cart_drawer_top",
+      "surface": "cart",
+      "tiers": [
+        {
+          "completedLabel": "Free shipping unlocked",
+          "label": "Free shipping",
+          "rewardType": "free_shipping",
+          "thresholdCents": 5000
+        },
+        {
+          "completedLabel": "10% bundle savings unlocked",
+          "discountPercent": 10,
+          "label": "10% off your gift bundle",
+          "rewardType": "percent_discount",
+          "thresholdCents": 9000
+        },
+        {
+          "completedLabel": "Free monogrammed gift box unlocked",
+          "giftVariantId": "gid://shopify/ProductVariant/2000000009",
+          "label": "Free monogrammed gift box",
+          "rewardType": "free_gift",
+          "thresholdCents": 15000
+        }
+      ]
+    },
+    {
+      "blockType": "upsell_offer",
+      "ctaLabel": "Upgrade",
+      "displayOrder": 0,
+      "enabled": true,
+      "heading": "Upgrade to the Deluxe Keepsake edition?",
+      "key": "blk_checkout_deluxe_upgrade",
+      "maxItems": 1,
+      "rulesetKey": "rs_checkout_deluxe_upgrade",
+      "slot": "after_order_summary",
+      "surface": "checkout"
+    },
+    {
+      "blockType": "post_purchase_funnel",
+      "displayOrder": 0,
+      "enabled": true,
+      "key": "blk_post_purchase_accessory",
+      "slot": "post_purchase_page",
+      "steps": [
+        {
+          "attributeBinding": {
+            "mode": "static"
+          },
+          "discountPercent": 15,
+          "heading": "Keep it shining",
+          "stepKey": "accessory_polish_cloth",
+          "subheading": "Add a polishing cloth to your order in one click.",
+          "variantId": "gid://shopify/ProductVariant/2000000006"
+        }
+      ],
+      "surface": "post_purchase"
+    },
+    {
+      "blockType": "control_holdout",
+      "displayOrder": 0,
+      "enabled": true,
+      "experimentKey": "exp_thank_you_gift_reorder_v1",
+      "key": "blk_thank_you_reorder_holdout",
+      "label": "Thank-you reorder holdout",
+      "slot": "thank_you_after_details",
+      "surface": "thank_you"
+    },
+    {
+      "blockType": "upsell_offer",
+      "ctaLabel": "Add to order",
+      "displayOrder": 0,
+      "enabled": true,
+      "experimentKey": "exp_thank_you_gift_reorder_v1",
+      "heading": "Add a ready-to-gift card holder",
+      "key": "blk_thank_you_reorder_offer",
+      "maxItems": 1,
+      "slot": "thank_you_after_details",
+      "surface": "thank_you",
+      "variantIds": [
+        "gid://shopify/ProductVariant/2000000007"
+      ]
+    },
+    {
+      "blockType": "survey_card",
+      "displayOrder": 1,
+      "enabled": true,
+      "key": "blk_thank_you_occasion_survey",
+      "slot": "thank_you_after_details",
+      "surface": "thank_you",
+      "surveyKey": "srv_gifting_occasion"
+    }
+  ],
+  "experiments": [
+    {
+      "key": "exp_thank_you_gift_reorder_v1",
+      "name": "Thank-you gift reorder offer vs holdout",
+      "slot": "thank_you_after_details",
+      "status": "running",
+      "surface": "thank_you",
+      "variants": [
+        {
+          "blockKey": "blk_thank_you_reorder_holdout",
+          "isHoldout": true,
+          "variantKey": "control",
+          "weight": 20
+        },
+        {
+          "blockKey": "blk_thank_you_reorder_offer",
+          "isHoldout": false,
+          "variantKey": "reorder_offer",
+          "weight": 80
+        }
+      ]
+    }
+  ],
+  "host": {
+    "adapter": "shopify",
+    "apiVersion": "2026-10",
+    "checkoutBlockProviderId": "archway_convert_checkout_provider",
+    "deployment": "shopify",
+    "scopes": [
+      "read_orders",
+      "read_products",
+      "write_orders"
+    ],
+    "shopDomain": "keepsake-gifting-example.myshopify.com",
+    "shopId": "100000002"
+  },
+  "landingPages": [],
+  "rulesets": [
+    {
+      "enabled": true,
+      "id": "rs_cart_personalized_companion",
+      "maxResults": 2,
+      "name": "Engraved companion piece",
+      "rules": [
+        {
+          "action": {
+            "badge": "Matches your engraving",
+            "customAttributes": [
+              {
+                "key": "_companion_offer",
+                "value": "true"
+              }
+            ],
+            "excludeInCart": true,
+            "type": "static_variants",
+            "variantIds": [
+              "gid://shopify/ProductVariant/2000000003",
+              "gid://shopify/ProductVariant/2000000004"
+            ]
+          },
+          "conditions": [
+            {
+              "key": "Engraving",
+              "operator": "exists",
+              "scope": "any_line",
+              "type": "line_attribute"
+            },
+            {
+              "operator": "any",
+              "tags": [
+                "personalizable"
+              ],
+              "type": "cart_contains_tag"
+            }
+          ],
+          "id": "r_companion_for_engraved_line",
+          "match": "all",
+          "priority": 10,
+          "stopOnMatch": true
+        }
+      ],
+      "version": 1
+    },
+    {
+      "enabled": true,
+      "id": "rs_checkout_deluxe_upgrade",
+      "maxResults": 1,
+      "name": "Standard to Deluxe Keepsake upgrade",
+      "rules": [
+        {
+          "action": {
+            "customAttributes": [
+              {
+                "key": "_upgrade_source",
+                "value": "checkout_deluxe"
+              }
+            ],
+            "excludeInCart": true,
+            "type": "variant_upgrade",
+            "upgrades": [
+              {
+                "fromVariantId": "gid://shopify/ProductVariant/2000000001",
+                "label": "Upgrade to Deluxe Keepsake",
+                "priceDeltaCents": 2000,
+                "toVariantId": "gid://shopify/ProductVariant/2000000002"
+              }
+            ]
+          },
+          "conditions": [
+            {
+              "operator": "any",
+              "tags": [
+                "keepsake_standard"
+              ],
+              "type": "cart_contains_tag"
+            }
+          ],
+          "id": "r_upgrade_standard_keepsake",
+          "match": "all",
+          "priority": 10,
+          "stopOnMatch": true
+        }
+      ],
+      "version": 1
+    }
+  ],
+  "schemaVersion": "1.0.0",
+  "surveys": [
+    {
+      "allowOther": true,
+      "enabled": true,
+      "followUpQuestions": [
+        {
+          "allowFreeText": false,
+          "metafieldKey": "gifting_wedding_recipient",
+          "options": [
+            {
+              "key": "couple",
+              "label": "The couple"
+            },
+            {
+              "key": "wedding_party",
+              "label": "Wedding party"
+            },
+            {
+              "key": "parents",
+              "label": "Parents"
+            }
+          ],
+          "parentOptionKey": "wedding",
+          "prompt": "Who is the gift for?"
+        }
+      ],
+      "key": "srv_gifting_occasion",
+      "metafieldKey": "gifting_occasion",
+      "metafieldNamespace": "archway_convert",
+      "options": [
+        {
+          "key": "birthday",
+          "label": "Birthday"
+        },
+        {
+          "key": "wedding",
+          "label": "Wedding"
+        },
+        {
+          "key": "anniversary",
+          "label": "Anniversary"
+        },
+        {
+          "key": "new_baby",
+          "label": "New baby"
+        },
+        {
+          "key": "holiday",
+          "label": "Holiday"
+        },
+        {
+          "key": "just_because",
+          "label": "Just because"
+        }
+      ],
+      "otherLabel": "Something else",
+      "prompt": "What is the occasion for this gift?",
+      "randomizeOptions": true,
+      "skipReturningCustomers": false,
+      "slot": "thank_you_after_details"
+    }
+  ]
+}
