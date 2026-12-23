@@ -1,0 +1,12 @@
+{
+  "overlayKey": "us-production",
+  "description": "US production store: USD, US-only targeting, base thresholds.",
+  "host": {
+    "shopDomain": "pilot-storybook-us.myshopify.com",
+    "shopId": "100000101",
+    "secretSlotRef": "doppler:client-pilot-example/prd_us:SHOPIFY_ADMIN_TOKEN",
+    "webhookSecretSlotRef": "doppler:client-pilot-example/prd_us:SHOPIFY_WEBHOOK_HMAC"
+  },
+  "currencyCode": "USD",
+  "targetingOverrides": { "countries": ["US"], "replaceCountries": true }
+}

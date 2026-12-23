@@ -1,0 +1,399 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { computeProfileDigest } from "../src/canonical.ts";
+import { validateConvertConfigV1 } from "../src/envelope-v1.ts";
+import { parseConvertOverlay, planOverlayMatrix, resolveProfileOverlay } from "../src/overlays.ts";
+import { parseConvertProfile, type ConvertProfile } from "../src/schema.ts";
+
+const ROOT = resolve(import.meta.dirname, "../../..");
+const readJson = (path: string): Record<string, unknown> =>
+  JSON.parse(readFileSync(resolve(ROOT, path), "utf8")) as Record<string, unknown>;
+
+const BASE = readJson("examples/merchant-pilot.convert-profile.json");
+const US = readJson("agent-pack/convert/overlays/us-production.example.json");
+const CA = readJson("agent-pack/convert/overlays/ca-production.example.json");
+const COMMERCE = readJson("agent-pack/convert/overlays/commerce-migration.example.json");
+
+function compile(overlay: unknown, base: unknown = BASE) {
+  const result = resolveProfileOverlay(base, overlay);
+  if (!result.ok) throw new Error(result.errors.join("\n"));
+  return result;
+}
+
+const progressBar = (profile: ConvertProfile) => {
+  const block = profile.blocks.find((b) => b.key === "blk_cart_free_shipping_bar");
+  if (block?.blockType !== "smart_cart_progress_bar") throw new Error("missing progress bar");
+  return block;
+};
+
+/** The pilot plus a promo bar and a targeted survey, so currency and country rewrites have targets. */
+function richBase(): Record<string, unknown> {
+  const base = structuredClone(BASE) as Record<string, unknown> & {
+    surveys: Array<Record<string, unknown>>;
+  };
+  base["promoPlacements"] = [
+    {
+      key: "promo_free_shipping",
+      kind: "promo_bar",
+      messages: ["Free shipping over $50"],
+      freeShippingThresholdCents: 5000,
+      currencyCode: "USD",
+      targeting: { countries: ["US"] },
+    },
+  ];
+  base.surveys[0]!["targetCountries"] = ["US"];
+  return base;
+}
+
+const matrixTargets = () => [
+  { storeKey: "us", overlay: US },
+  { storeKey: "ca", overlay: CA },
+  { storeKey: "commerce", overlay: COMMERCE },
+  { storeKey: "pilot", overlay: { overlayKey: "noop" }, currentProfile: BASE },
+];
+
+const errorsOf = (overlay: unknown, base: unknown = BASE): readonly string[] => {
+  const result = resolveProfileOverlay(base, overlay);
+  if (result.ok) throw new Error("expected refusal");
+  return result.errors;
+};
+
+describe("example overlays", () => {
+  it.each([
+    ["us-production", US],
+    ["ca-production", CA],
+    ["commerce-migration", COMMERCE],
+  ])("%s parses strictly and compiles against the pilot profile", (key, overlay) => {
+    expect(parseConvertOverlay(overlay).ok).toBe(true);
+    const result = compile(overlay);
+    expect(result.overlayKey).toBe(key);
+    expect(parseConvertProfile(result.profile).ok).toBe(true);
+    const envelope = validateConvertConfigV1(result.envelopeV1);
+    expect(envelope.valid ? [] : envelope.errors).toEqual([]);
+    expect(envelope.valid && envelope.content_sha256).toBe(result.envelopeV1.content_sha256);
+    expect(result.digest).toBe(computeProfileDigest(result.profile));
+    expect(result.digest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("CA rewrites currency, thresholds, tier copy, targeting and flags", () => {
+    const { profile } = compile(CA);
+    const bar = progressBar(profile);
+    expect(bar.currencyCode).toBe("CAD");
+    expect(bar.tiers.map((t) => [t.thresholdCents, t.label])).toEqual([
+      [6500, "Free Canada Shipping"],
+      [11500, "10% Off 2+ Books"],
+      [16000, "Free Keepsake Bookmark"],
+    ]);
+    expect(bar.tiers[0]!.completedLabel).toBe("Free Canada Shipping unlocked");
+    expect(profile.landingPages[0]!.targeting.countries).toEqual(["CA"]);
+    expect(profile.blocks.find((b) => b.key === "blk_cart_gift_wrap_addon")?.enabled).toBe(false);
+    expect(profile.rulesets.find((r) => r.id === "rs_cart_gift_wrap")?.enabled).toBe(false);
+    expect(profile.host).toMatchObject({
+      adapter: "shopify",
+      shopDomain: "pilot-storybook-ca.myshopify.com",
+      shopId: "100000102",
+      secretSlotRef: "doppler:client-pilot-example/prd_ca:SHOPIFY_ADMIN_TOKEN",
+    });
+  });
+
+  it("does not mutate the base profile or the overlay", () => {
+    const base = structuredClone(BASE);
+    const overlay = structuredClone(CA);
+    compile(overlay, base);
+    expect(base).toEqual(BASE);
+    expect(overlay).toEqual(CA);
+  });
+});
+
+describe("planOverlayMatrix", () => {
+  it("compiles a US/CA/Commerce matrix and plans each store's diff", () => {
+    const matrix = planOverlayMatrix(BASE, matrixTargets());
+    expect(matrix.ok).toBe(true);
+    expect(matrix.summary).toEqual({ stores: 4, compiled: 4, failed: 0, withChanges: 3 });
+    expect(matrix.entries.map((e) => e.storeKey)).toEqual(["ca", "commerce", "pilot", "us"]);
+    const byStore = new Map(matrix.entries.map((e) => [e.storeKey, e]));
+    const ca = byStore.get("ca")!;
+    const pilot = byStore.get("pilot")!;
+    if (!ca.ok || !pilot.ok) throw new Error("expected compiled entries");
+    expect(ca.plan.currentDigest).toBeNull();
+    expect(ca.plan.changes.every((c) => c.action === "add")).toBe(true);
+    expect(pilot.plan.hasChanges).toBe(false);
+    expect(pilot.digest).toBe(matrix.baseDigest);
+    expect(new Set(matrix.entries.map((e) => e.ok && e.digest)).size).toBe(4);
+  });
+
+  it("plans a CA promotion against the current US profile", () => {
+    const us = compile(US).profile;
+    const matrix = planOverlayMatrix(BASE, [{ storeKey: "ca", overlay: CA, currentProfile: us }]);
+    const [entry] = matrix.entries;
+    if (!entry?.ok) throw new Error("expected compiled entry");
+    const updated = entry.plan.changes.map((c) => `${c.domain}:${c.key}`);
+    expect(updated).toEqual([
+      "blocks:blk_cart_free_shipping_bar",
+      "blocks:blk_cart_gift_wrap_addon",
+      "host:host",
+      "landingPages:lp_personalized_storybook_gift",
+      "rulesets:rs_cart_gift_wrap",
+      "surveys:srv_post_purchase_attribution",
+    ]);
+    expect(entry.plan.changes.find((c) => c.domain === "host")?.changedFields).toEqual([
+      "secretSlotRef",
+      "shopDomain",
+      "shopId",
+      "webhookSecretSlotRef",
+    ]);
+  });
+
+  it("is deterministic regardless of target order", () => {
+    const a = planOverlayMatrix(BASE, matrixTargets());
+    const b = planOverlayMatrix(BASE, matrixTargets().toReversed());
+    expect(JSON.stringify(b)).toBe(JSON.stringify(a));
+  });
+
+  it("reports per-store failures without hiding the stores that compiled", () => {
+    const matrix = planOverlayMatrix(BASE, [
+      { storeKey: "us", overlay: US },
+      { storeKey: "eu", overlay: { overlayKey: "eu", enableFlags: { blk_missing: true } } },
+    ]);
+    expect(matrix.ok).toBe(false);
+    expect(matrix.summary).toMatchObject({ compiled: 1, failed: 1 });
+    const eu = matrix.entries.find((e) => e.storeKey === "eu");
+    expect(eu?.ok === false && eu.errors).toEqual([
+      '$overlay.enableFlags.blk_missing: unknown target key "blk_missing"',
+    ]);
+  });
+
+  it("refuses duplicate or malformed store keys and an invalid base", () => {
+    expect(
+      planOverlayMatrix(BASE, [
+        { storeKey: "us", overlay: US },
+        { storeKey: "us", overlay: CA },
+      ]).errors,
+    ).toEqual(['storeKey "us": duplicate store']);
+    expect(planOverlayMatrix(BASE, [{ storeKey: "US!", overlay: US }]).ok).toBe(false);
+    const bad = planOverlayMatrix({ ...BASE, schemaVersion: "0.9" }, [
+      { storeKey: "us", overlay: US },
+    ]);
+    expect(bad.ok).toBe(false);
+    expect(bad.errors[0]).toMatch(/^base: /);
+  });
+});
+
+describe("determinism", () => {
+  it("produces identical digests and envelopes across runs and key orders", () => {
+    const a = compile(CA);
+    const reordered = Object.fromEntries(Object.entries(structuredClone(CA)).toReversed());
+    const shuffledBase = Object.fromEntries(Object.entries(structuredClone(BASE)).toReversed());
+    const b = compile(reordered, shuffledBase);
+    expect(b.digest).toBe(a.digest);
+    expect(JSON.stringify(b.envelopeV1)).toBe(JSON.stringify(a.envelopeV1));
+  });
+
+  it("an empty overlay compiles to the base digest", () => {
+    const base = parseConvertProfile(BASE);
+    if (!base.ok) throw new Error("base invalid");
+    expect(compile({ overlayKey: "noop" }).digest).toBe(computeProfileDigest(base.value));
+  });
+});
+
+describe("currency and targeting", () => {
+  it("rewrites progress bar, promo bar and Cart Transform currencies together", () => {
+    const base = richBase() as { blocks: Array<Record<string, unknown>> };
+    const crossSell = base.blocks.find((b) => b["key"] === "blk_cart_cross_sell")!;
+    crossSell["currencyCode"] = "USD";
+    crossSell["cartTransformBundles"] = [
+      {
+        type: "lines_merge",
+        parentVariantId: "gid://shopify/ProductVariant/1000000020",
+        title: "Story Pair",
+        components: [{ variantId: "gid://shopify/ProductVariant/1000000021", quantity: 2 }],
+        fixedBundlePriceCents: 3900,
+      },
+    ];
+    const { profile } = compile(
+      {
+        overlayKey: "ca",
+        currencyCode: "CAD",
+        thresholdOverrides: { promo_free_shipping: { freeShippingThresholdCents: 6500 } },
+      },
+      base,
+    );
+    expect(progressBar(profile).currencyCode).toBe("CAD");
+    expect(profile.blocks.find((b) => b.key === "blk_cart_cross_sell")).toMatchObject({
+      currencyCode: "CAD",
+    });
+    expect(profile.promoPlacements?.[0]).toMatchObject({
+      currencyCode: "CAD",
+      freeShippingThresholdCents: 6500,
+    });
+  });
+
+  it("refuses a currency whose minor units differ unless thresholds are overridden", () => {
+    const result = resolveProfileOverlay(BASE, { overlayKey: "jp", currencyCode: "JPY" });
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.errors.join("\n")).toMatch(
+      /USD -> JPY changes minor-unit digits; set thresholdOverrides for block "blk_cart_free_shipping_bar"/,
+    );
+    const fixed = compile({
+      overlayKey: "jp",
+      currencyCode: "JPY",
+      thresholdOverrides: {
+        blk_cart_free_shipping_bar: { tierThresholdsCents: [6000, 10000, 15000] },
+      },
+    });
+    expect(progressBar(fixed.profile).tiers.map((t) => t.thresholdCents)).toEqual([
+      6000, 10000, 15000,
+    ]);
+  });
+
+  it("refuses unknown currency codes", () => {
+    const result = resolveProfileOverlay(BASE, { overlayKey: "xx", currencyCode: "ZZZ" });
+    expect(!result.ok && result.errors).toEqual([
+      "$overlay.currencyCode: Unknown ISO-4217 currency code",
+    ]);
+  });
+
+  it("merges countries into targeted resources and leaves global resources global", () => {
+    const base = richBase();
+    (base["surveys"] as Array<Record<string, unknown>>)[0]!["targetCountries"] = undefined;
+    const { profile } = compile(
+      { overlayKey: "uk", targetingOverrides: { countries: ["GB"] } },
+      base,
+    );
+    expect(profile.landingPages[0]!.targeting.countries).toEqual(["CA", "GB", "US"]);
+    expect(profile.promoPlacements?.[0]?.targeting?.countries).toEqual(["GB", "US"]);
+    expect(profile.surveys[0]!.targetCountries).toBeUndefined();
+  });
+
+  it("replaceCountries pins every country-targetable resource", () => {
+    const { profile } = compile(
+      { overlayKey: "uk", targetingOverrides: { countries: ["GB"], replaceCountries: true } },
+      richBase(),
+    );
+    expect(profile.landingPages[0]!.targeting.countries).toEqual(["GB"]);
+    expect(profile.promoPlacements?.[0]?.targeting?.countries).toEqual(["GB"]);
+    expect(profile.surveys[0]!.targetCountries).toEqual(["GB"]);
+  });
+
+  it("toggles experiments by status and refuses concluded ones", () => {
+    const { profile } = compile({
+      overlayKey: "eu",
+      enableFlags: { exp_thank_you_monetize_v1: false },
+    });
+    expect(profile.experiments[0]!.status).toBe("paused");
+    const concluded = structuredClone(BASE) as { experiments: Array<Record<string, unknown>> };
+    concluded.experiments[0]!["status"] = "concluded";
+    concluded.experiments[0]!["winnerVariantKey"] = "control";
+    const result = resolveProfileOverlay(concluded, {
+      overlayKey: "eu",
+      enableFlags: { exp_thank_you_monetize_v1: true },
+    });
+    expect(!result.ok && result.errors[0]).toMatch(/is concluded and cannot be toggled/);
+  });
+});
+
+describe("fail-closed refusals", () => {
+  it.each([
+    ["enableFlags", { enableFlags: { blk_does_not_exist: false } }],
+    ["copyOverrides", { copyOverrides: { lp_missing: { heading: "Hi" } } }],
+    [
+      "thresholdOverrides",
+      { thresholdOverrides: { blk_missing: { freeShippingThresholdCents: 1 } } },
+    ],
+  ])("refuses unknown target keys in %s", (field, patch) => {
+    const errors = errorsOf({ overlayKey: "x", ...patch });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(new RegExp(`^\\$overlay\\.${field}\\..*: unknown target key`));
+  });
+
+  it("refuses unknown overlay fields and unknown host fields", () => {
+    expect(errorsOf({ overlayKey: "x", blocks: [] })[0]).toMatch(/Unrecognized key/);
+    expect(errorsOf({ overlayKey: "x", host: { region: "eu" } })[0]).toMatch(
+      /^\$overlay\.host: Unrecognized key/,
+    );
+  });
+
+  it("refuses copy fields the target does not have and targets of the wrong type", () => {
+    expect(
+      errorsOf({ overlayKey: "x", copyOverrides: { blk_cart_cross_sell: { body: "Hi" } } }),
+    ).toEqual([
+      '$overlay.copyOverrides.blk_cart_cross_sell.body: blocks "blk_cart_cross_sell" has no body copy',
+    ]);
+    expect(
+      errorsOf({
+        overlayKey: "x",
+        thresholdOverrides: { blk_cart_cross_sell: { freeShippingThresholdCents: 5 } },
+      })[0],
+    ).toMatch(/is a smart_cart_cross_sell, not a smart_cart_progress_bar/);
+    expect(
+      errorsOf({
+        overlayKey: "x",
+        thresholdOverrides: { blk_cart_free_shipping_bar: { tierThresholdsCents: [100, 200] } },
+      })[0],
+    ).toMatch(/expected 3 thresholds/);
+  });
+
+  it("refuses ambiguous keys unless domain-qualified", () => {
+    const base = structuredClone(BASE) as {
+      surveys: Array<Record<string, unknown>>;
+      blocks: Array<Record<string, unknown>>;
+    };
+    base.surveys[0]!["key"] = "blk_cart_cross_sell";
+    base.blocks.find((b) => b["key"] === "blk_thank_you_attribution_survey")!["surveyKey"] =
+      "blk_cart_cross_sell";
+    expect(
+      errorsOf({ overlayKey: "x", enableFlags: { blk_cart_cross_sell: false } }, base)[0],
+    ).toMatch(/ambiguous target key "blk_cart_cross_sell" matches blocks, surveys/);
+    const { profile } = compile(
+      { overlayKey: "x", enableFlags: { "surveys:blk_cart_cross_sell": false } },
+      base,
+    );
+    expect(profile.surveys[0]!.enabled).toBe(false);
+    expect(profile.blocks.find((b) => b.key === "blk_cart_cross_sell")?.enabled).toBe(true);
+  });
+
+  it("refuses prototype-polluting keys", () => {
+    const overlay = JSON.parse('{"overlayKey":"x","enableFlags":{"__proto__":true}}') as unknown;
+    expect(errorsOf(overlay)[0]).toMatch(/forbidden key "__proto__"/);
+  });
+
+  it.each([
+    [
+      "Shopify Admin token in copy",
+      { copyOverrides: { blk_cart_cross_sell: { heading: "shpat_0123456789abcdef0123456789" } } },
+    ],
+    [
+      "email PII in copy",
+      { copyOverrides: { blk_cart_cross_sell: { heading: "Write to jane.doe@example.com" } } },
+    ],
+    ["phone PII in description", { description: "Call +1 (415) 555-0134 for help" }],
+    ["plaintext secret in host", { host: { secretSlotRef: "shpat_0123456789abcdef0123456789" } }],
+    ["secret-bearing key", { host: { apiToken: "doppler:x/y:Z" } }],
+  ])("refuses %s", (_label, patch) => {
+    const errors = errorsOf({ overlayKey: "x", ...patch });
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.join("\n")).toMatch(
+      /plaintext secret|PII detected|secret-bearing key|secret reference URI/,
+    );
+  });
+
+  it("refuses an overlay whose result fails the profile schema", () => {
+    const errors = errorsOf({
+      overlayKey: "x",
+      host: { adapter: "commerce", deployment: "shopify", shopDomain: "localhost" },
+    });
+    expect(errors.join("\n")).toMatch(/shopDomain must be a lowercase public hostname/);
+    const commerceOnShopify = errorsOf({
+      overlayKey: "x",
+      host: { shopDomain: "shop.pilot.example" },
+    });
+    expect(commerceOnShopify.join("\n")).toMatch(
+      /^\(after overlay\) host\.shopDomain: shopify adapter requires/m,
+    );
+  });
+
+  it("refuses an invalid base profile before touching the overlay", () => {
+    expect(errorsOf(US, { ...BASE, host: { adapter: "shopify" } })[0]).toMatch(/^base: /);
+  });
+});

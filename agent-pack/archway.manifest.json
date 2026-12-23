@@ -22,9 +22,27 @@
       "mediaType": "application/json"
     },
     {
+      "path": "convert/overlays/ca-production.example.json",
+      "sha256": "d2484c55806484db919df8031d560e094613e7a08e4c4046b190e002c590a5aa",
+      "bytes": 1024,
+      "mediaType": "application/json"
+    },
+    {
+      "path": "convert/overlays/commerce-migration.example.json",
+      "sha256": "fa9569a7d6d173517bba42f8b7081069c29fc710045c7da31947ec665050d994",
+      "bytes": 525,
+      "mediaType": "application/json"
+    },
+    {
       "path": "convert/overlays/staging.example.json",
       "sha256": "58cfc09d0e5306547a500ac708f3e08a03d2fabdbddb0e883ec8ab11d819e294",
       "bytes": 319,
+      "mediaType": "application/json"
+    },
+    {
+      "path": "convert/overlays/us-production.example.json",
+      "sha256": "7fb93e09abe8af310f1e1f365eac2cc0c66dbaa6349a91421f856798eae74ac8",
+      "bytes": 483,
       "mediaType": "application/json"
     },
     {
