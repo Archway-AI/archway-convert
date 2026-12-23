@@ -21,6 +21,7 @@ import { Navigate } from "../promos/navigate";
 import { WorkspaceLink } from "../workspace";
 import { BlockEditor } from "./block-editor";
 import { blockEditHref, blockRulesetKeys, blockTitle, readBlock, type Block } from "./describe";
+import { ShopifySetup } from "./shopify-setup";
 
 export interface BlocksWorkspaceProps {
   readonly source: "live" | "sample";
@@ -124,6 +125,7 @@ export function BlocksWorkspace({
     const block = readBlock(entry, edit?.entry);
     return block ? [{ entry, block, edit }] : [];
   });
+  const saved = blocksOf(baseline.profile).flatMap((entry) => readBlock(entry) ?? []);
   const rulesetNames = new Map(profile.rulesets.map(({ id, name }) => [id, name]));
   // Takes a staged entry as it was drafted. Merged with newer live values it could mix currencies.
   const duplicate = (entry: Json) => {
@@ -146,6 +148,7 @@ export function BlocksWorkspace({
       </PageHeader>
       <OffersTabs active="blocks" />
       <p className="muted">Where offers and content appear in your store.</p>
+      {live && loaded.tenantId && <ShopifySetup tenantId={loaded.tenantId} blocks={saved} />}
       <div className="columns">
         {blockSurfaces.map(([surface, label]) => {
           const shown = blocks.filter(({ block }) => block.surface === surface);

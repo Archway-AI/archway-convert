@@ -1406,6 +1406,44 @@ describe("configuration handoff for blocks", () => {
   });
 });
 
+describe("Shopify setup", () => {
+  const block = (type: BlockType, key: string): Json => ({ ...full[type], key });
+  const withBlocks = (...blocks: Json[]) =>
+    page({ profile: { ...profile, blocks: blocks.map((block) => BlockSchema.parse(block)) } });
+
+  it("shows the workspace ID and each saved slot the checkout extension draws", async () => {
+    await mount(
+      withBlocks(
+        block("callout_banner", "care"),
+        { ...block("callout_banner", "care-two"), displayOrder: 5 },
+        { ...block("callout_banner", "hidden"), slot: "order_status_hidden", enabled: false },
+        block("smart_cart_progress_bar", "progress"),
+      ),
+    );
+    const values = [...container.querySelectorAll("#shopify-setup code")].map((n) => n.textContent);
+    expect(values).toEqual([STORE, defaultSlotForType("callout_banner")]);
+  });
+
+  it("copies the exact ID, and says so when the browser refuses", async () => {
+    const writeText = vi.fn<(value: string) => Promise<void>>().mockResolvedValueOnce();
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    await mount(withBlocks(block("callout_banner", "care")));
+    await click("Copy Archway workspace ID");
+    expect(writeText).toHaveBeenCalledWith(STORE);
+    expect(shown("#shopify-setup")).toContain("Copied");
+    writeText.mockRejectedValueOnce(new Error("denied"));
+    await click("Copy Archway workspace ID");
+    expect(shown("#shopify-setup")).toContain("Couldn't copy. Select the text and copy it.");
+  });
+
+  it("stays hidden for sample data and for stores with only cart blocks", async () => {
+    await mount(withBlocks(block("smart_cart_progress_bar", "progress")));
+    expect(container.querySelector("#shopify-setup")).toBeNull();
+    await mount(page({ source: "sample", tenantId: undefined }));
+    expect(container.querySelector("#shopify-setup")).toBeNull();
+  });
+});
+
 it("never offers an editable sample when a configured store cannot be loaded", async () => {
   vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", "https://export.example.org/v1/config/export");
   vi.stubEnv("CONVERT_TENANT_ID", STORE);

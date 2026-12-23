@@ -108,6 +108,12 @@ export function SurveysWorkspace({
           First-order attribution
         </p>
       )}
+      {live && entries.length > 0 && (
+        <p className="muted">
+          A survey shows in your store after you place its block.{" "}
+          <WorkspaceLink href="/blocks">Get the workspace ID and placement slot</WorkspaceLink>
+        </p>
+      )}
       {entries.length + unlisted.length === 0 && <p>No surveys for this workspace.</p>}
       {entries.map((entry) => {
         const key = str(entry["key"]);
