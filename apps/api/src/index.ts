@@ -210,6 +210,7 @@ export {
   type ShopifyShellBridgeSigningInput,
 } from "./routes/shopify-shell-bridge.ts";
 export * from "./storefront-auth.ts";
+export * from "./storefront-cors.ts";
 export * from "./runtime/index.ts";
 export {
   CLIENT_ID_HEADER,

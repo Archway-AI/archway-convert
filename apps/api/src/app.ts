@@ -31,6 +31,7 @@ import {
   TokenBucketLimiter,
   type TokenBucketConfig,
 } from "./rate-limit.ts";
+import { storefrontCors } from "./storefront-cors.ts";
 import { ConvertTelemetry, createTelemetryMiddleware } from "./telemetry.ts";
 import { checkoutBlocksRoutes, commerceCheckoutBlocksRoutes } from "./routes/checkout-blocks.ts";
 import {
@@ -432,6 +433,30 @@ export function createApp(deps: ApiDeps): Hono {
       app.use(path, cors);
     }
   }
+  // Browser storefront routes: same credential-free model, outermost so preflights, errors and 429s carry CORS.
+  // Optional mounts get CORS only when configured, so an unconfigured path stays a plain 404.
+  const storefrontPost = storefrontCors("POST, OPTIONS");
+  const storefrontGetPost = storefrontCors("GET, POST, OPTIONS");
+  const storefrontCorsMounts: Array<[string, MiddlewareHandler]> = [
+    ["/v1/offers", storefrontPost],
+    ["/v1/offers/*", storefrontPost],
+    ["/v1/promos", storefrontPost],
+    ["/v1/promos/*", storefrontPost],
+  ];
+  if (deps.quizDeps !== undefined) {
+    // `GET /v1/quizzes/:quizKey` serves the quiz definition to the browser, so GET is allowed too.
+    storefrontCorsMounts.push(
+      ["/v1/quizzes", storefrontGetPost],
+      ["/v1/quizzes/*", storefrontGetPost],
+    );
+  }
+  if (deps.hostedSurveyDeps !== undefined) {
+    storefrontCorsMounts.push(
+      ["/v1/surveys/hosted", storefrontGetPost],
+      ["/v1/surveys/hosted/*", storefrontGetPost],
+    );
+  }
+  for (const [path, cors] of storefrontCorsMounts) app.use(path, cors);
   // Extension and survey routes are per-buyer: mark every response private before any rate limit, size limit or
   // auth middleware can answer early (400/401/403/413/429), and onError/notFound use storefrontNoStore as well.
   for (const path of ["/v1/checkout-blocks/*", "/v1/surveys/*", "/v1/post-purchase/*"]) {
