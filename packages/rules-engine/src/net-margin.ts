@@ -23,6 +23,14 @@ export interface NetMarginArm {
   readonly discountCostCents: number;
   /** Item and gift-with-purchase cost of goods. */
   readonly cogsCents: number;
+  /**
+   * Distinct exposed subjects with at least one settled order. `orders` counts transactions, so a repeat buyer makes
+   * `orders` exceed this and may make it exceed `exposures`. When supplied it must satisfy
+   * `convertingExposures <= exposures`, `convertingExposures <= orders`, and be zero exactly when `orders` is zero; it
+   * is the conversion numerator and bounds the second moment. Omitted, it defaults to `orders` and the arm must keep
+   * `orders <= exposures` (the pre-repeat-buyer contract).
+   */
+  readonly convertingExposures?: number | undefined;
   /** Sum over exposures of each exposure's squared net contribution; non-converting exposures add zero. */
   readonly sumSquaredNetContributionCents?: number | undefined;
 }
@@ -46,6 +54,9 @@ export interface NetMarginArmMetrics {
   readonly variantKey: string;
   readonly exposures: number;
   readonly orders: number;
+  /** Distinct converting exposures: `convertingExposures` when supplied, otherwise `orders`. */
+  readonly convertingExposures: number;
+  /** convertingExposures / exposures: repeat purchases do not inflate it. */
   readonly conversionRate: number;
   /** Gross minus refunds; negative when refunds exceed gross. */
   readonly settledRevenueCents: number;
@@ -150,7 +161,8 @@ function checkShape(input: unknown): asserts input is NetMarginInput {
       typeof arm.variantKey !== "string" ||
       typeof arm.currencyCode !== "string" ||
       !isOptional(arm.weight, isNumber) ||
-      !isOptional(arm.sumSquaredNetContributionCents, isU64)
+      !isOptional(arm.sumSquaredNetContributionCents, isU64) ||
+      !isOptional(arm.convertingExposures, isU64)
     ) {
       fail(INVALID_INPUT);
     }
@@ -170,6 +182,10 @@ function checkShape(input: unknown): asserts input is NetMarginInput {
 const present = <T>(value: T | null | undefined): value is T =>
   value !== undefined && value !== null;
 
+/** Distinct converting exposures: the conversion numerator. Defaults to `orders` when not supplied. */
+const buyers = (arm: NetMarginArm): number =>
+  present(arm.convertingExposures) ? arm.convertingExposures : arm.orders;
+
 function validateArm(arm: NetMarginArm): Ledger {
   const amounts = [
     arm.exposures,
@@ -183,16 +199,20 @@ function validateArm(arm: NetMarginArm): Ledger {
     ? arm.sumSquaredNetContributionCents
     : undefined;
   if (
-    [...amounts, ...(squaresInput === undefined ? [] : [squaresInput])].some(
-      (v) => !Number.isSafeInteger(v),
-    )
+    [
+      ...amounts,
+      ...(squaresInput === undefined ? [] : [squaresInput]),
+      ...(present(arm.convertingExposures) ? [arm.convertingExposures] : []),
+    ].some((v) => !Number.isSafeInteger(v))
   ) {
     fail("Net margin counts and amounts must be safe integers");
   }
   if (!/^[A-Z]{3}$/.test(arm.currencyCode)) fail("currencyCode must be an ISO 4217 code");
   if (
     arm.variantKey.trim() === "" ||
-    arm.orders > arm.exposures ||
+    buyers(arm) > arm.exposures ||
+    buyers(arm) > arm.orders ||
+    (buyers(arm) === 0) !== (arm.orders === 0) ||
     (arm.orders === 0 && amounts.slice(2).some((v) => v !== 0))
   ) {
     fail("Invalid net margin arm");
@@ -205,9 +225,10 @@ function validateArm(arm: NetMarginArm): Ledger {
   const net = safe(settled - BigInt(arm.discountCostCents) - BigInt(arm.cogsCents));
   if (squaresInput !== undefined) {
     const squares = BigInt(squaresInput);
-    // Cauchy-Schwarz over the at most `orders` converting exposures (the rest add zero):
-    // orders * sum(x^2) >= (sum x)^2. Anything less implies a negative sample variance.
-    if (squares * BigInt(arm.orders) < net * net || (arm.orders === 0 && squares !== 0n)) {
+    // Cauchy-Schwarz over the converting exposures (the rest add zero), each squaring one buyer's summed net
+    // contribution: buyers * sum(x^2) >= (sum x)^2. Anything less implies a negative sample variance.
+    const converting = BigInt(buyers(arm));
+    if (squares * converting < net * net || (converting === 0n && squares !== 0n)) {
       fail("Invalid squared net contribution");
     }
   }
@@ -226,7 +247,8 @@ function metrics(arm: NetMarginArm, ledger: Ledger): NetMarginArmMetrics {
     variantKey: arm.variantKey,
     exposures: arm.exposures,
     orders: arm.orders,
-    conversionRate: perExposure(arm, arm.orders),
+    convertingExposures: buyers(arm),
+    conversionRate: perExposure(arm, buyers(arm)),
     settledRevenueCents: Number(ledger.settled),
     netContributionCents: Number(ledger.net),
     grossRpsCents: perExposure(arm, arm.grossRevenueCents),
@@ -247,18 +269,18 @@ function varianceOfMean(
   if (present(arm.sumSquaredNetContributionCents)) {
     squares = BigInt(arm.sumSquaredNetContributionCents) * n;
     source = "supplied";
-  } else if (arm.orders === 0) {
+  } else if (buyers(arm) === 0) {
     squares = 0n;
     source = "order_fallback";
   } else {
-    // Conservative fallback: every cent that moved, spread evenly over orders with a coefficient of variation of one.
+    // Conservative fallback: every cent that moved, spread evenly over buyers with a coefficient of variation of one.
     const moved = Number(
       BigInt(arm.grossRevenueCents) +
         BigInt(arm.refundedCents) +
         BigInt(arm.discountCostCents) +
         BigInt(arm.cogsCents),
     );
-    const scaled = ((2 * moved * moved) / arm.orders) * nf;
+    const scaled = ((2 * moved * moved) / buyers(arm)) * nf;
     const net = Number(ledger.net);
     const centered = Math.max(scaled - net * net, 0) / nf;
     return [centered / (nf * (nf - 1)), "order_fallback"];
@@ -343,8 +365,8 @@ function reasons(
   if (control.exposures === 0 || treatment.exposures === 0) out.push("missing_exposures");
   if (control.exposures < minExposures) out.push("insufficient_control_exposures");
   if (treatment.exposures < minExposures) out.push("insufficient_treatment_exposures");
-  if (control.orders < minConversions) out.push("insufficient_control_conversions");
-  if (treatment.orders < minConversions) out.push("insufficient_treatment_conversions");
+  if (buyers(control) < minConversions) out.push("insufficient_control_conversions");
+  if (buyers(treatment) < minConversions) out.push("insufficient_treatment_conversions");
   const minimum = guardrails.minWinProbability;
   if (present(minimum) && (probability === null || probability < minimum)) {
     out.push("below_min_win_probability");
@@ -367,7 +389,7 @@ function compare(
   // Signs come from exact cross-multiplication, never from rounded per-exposure floats.
   const grossUp =
     both && BigInt(treatment.grossRevenueCents) * nc > BigInt(control.grossRevenueCents) * nt;
-  const ordersUp = both && BigInt(treatment.orders) * nc > BigInt(control.orders) * nt;
+  const ordersUp = both && BigInt(buyers(treatment)) * nc > BigInt(buyers(control)) * nt;
   const netDown = both && t.net * nc < c.net * nt;
   const valueDestroying = (grossUp || ordersUp) && netDown;
 
@@ -410,7 +432,7 @@ function compare(
     grossRpsLiftCents: both ? grossLift : null,
     grossLiftPct: both && grossC > 0 ? (grossLift / grossC) * 100 : null,
     conversionLiftAbs: both
-      ? perExposure(treatment, treatment.orders) - perExposure(control, control.orders)
+      ? perExposure(treatment, buyers(treatment)) - perExposure(control, buyers(control))
       : null,
     netProfitLiftCentsPerExposure: both ? netLift : null,
     netProfitLiftPct: both && netC !== 0 ? (netLift / Math.abs(netC)) * 100 : null,

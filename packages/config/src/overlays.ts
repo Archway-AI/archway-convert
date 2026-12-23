@@ -93,6 +93,48 @@ const BundlePriceOverrideSchema = z.strictObject({
   fixedUnitPriceCents: z.array(z.int().nonnegative()).min(1).max(150).optional(),
 });
 
+/**
+ * Replacement amounts for one quantity-break ladder, one entry per tier in `minQuantity` order: a `percentOff` tier
+ * takes `{}`, a `fixedCentsOff` tier takes `{ fixedCentsOff }`, a `fixedUnitPriceCents` tier takes
+ * `{ fixedUnitPriceCents }`. Fixed amounts are only meaningful in one currency, so any currency change needs them.
+ */
+const QuantityBreakAmountSchema = z.union([
+  z.strictObject({}),
+  z.strictObject({ fixedCentsOff: z.int().min(1) }),
+  z.strictObject({ fixedUnitPriceCents: z.int().nonnegative() }),
+]);
+const QuantityBreakLadderSchema = z.array(QuantityBreakAmountSchema).min(1).max(100);
+const StepKey = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/, "Expected a post-purchase stepKey");
+const QuantityBreakOverrideSchema = z
+  .strictObject({
+    /** The block's own `quantityBreakTiers` (upsell, cross-sell and add-on offers). */
+    quantityBreakTiers: QuantityBreakLadderSchema.optional(),
+    /** Per post-purchase step `quantityBreakTiers`, keyed by `stepKey` (post_purchase_funnel blocks). */
+    steps: z.record(StepKey, QuantityBreakLadderSchema).optional(),
+  })
+  .refine(
+    (o) => o.quantityBreakTiers !== undefined || Object.keys(o.steps ?? {}).length > 0,
+    "Quantity break override must set quantityBreakTiers or steps",
+  );
+
+/**
+ * Any other minor-unit field (rule condition ranges, collection price filters, upgrade price deltas, promo
+ * `cart_value` triggers, ...), addressed as `<domain>:<key>/<segment>/.../<field>Cents`. Nested array elements are
+ * addressed by their `id` or `stepKey` when every sibling has a unique one, otherwise by index. The currency-change
+ * diagnostic prints the exact address to use.
+ */
+const MonetaryPath = z
+  .string()
+  .max(512)
+  .regex(
+    /^(?:rulesets|blocks|promoPlacements|surveys|experiments|landingPages):[a-z0-9_][a-z0-9_.-]{0,127}(?:\/[A-Za-z0-9_.-]{1,128})+Cents$/,
+    "Expected <domain>:<key>/<path>/<field>Cents",
+  )
+  .refine(
+    (path) => !path.split(/[:/]/).some((segment) => FORBIDDEN_REF_KEYS.has(segment)),
+    "Forbidden key",
+  );
+
 const CopyOverrideEntrySchema = z
   .strictObject({
     heading: OverlayText.optional(),
@@ -114,6 +156,8 @@ export const ConvertOverlaySchema = z.strictObject({
   cartTransformPriceOverrides: z
     .record(TargetRef, z.array(BundlePriceOverrideSchema).min(1))
     .optional(),
+  quantityBreakOverrides: z.record(TargetRef, QuantityBreakOverrideSchema).optional(),
+  monetaryOverrides: z.record(MonetaryPath, z.int()).optional(),
   targetingOverrides: z
     .strictObject({
       countries: z
@@ -246,6 +290,10 @@ interface MoneyCoverage {
   readonly tierDiscounts: Set<string>;
   /** Cart offer blocks with every Cart Transform fixed price replaced. */
   readonly bundlePrices: Set<string>;
+  /** `blocks:<key>` (own ladder) or `blocks:<key>/steps/<stepKey>` with every quantity-break amount replaced. */
+  readonly quantityBreaks: Set<string>;
+  /** Monetary paths replaced through `monetaryOverrides`. */
+  readonly monetaryPaths: Set<string>;
 }
 
 /**
@@ -321,6 +369,265 @@ function applyCurrency(
       }
       return { ...promo, currencyCode };
     });
+  }
+}
+
+/** The one currency every block and promo bar names, or undefined when they name none or disagree. */
+function sourceCurrencyOf(profile: Profile): string | undefined {
+  const codes = new Set<string>();
+  for (const block of profile.blocks) {
+    if ("currencyCode" in block && typeof block.currencyCode === "string")
+      codes.add(block.currencyCode);
+  }
+  for (const promo of profile.promoPlacements ?? []) {
+    if ("currencyCode" in promo && typeof promo.currencyCode === "string")
+      codes.add(promo.currencyCode);
+  }
+  return codes.size === 1 ? [...codes][0] : undefined;
+}
+
+type QuantityBreakTier = NonNullable<
+  Extract<Block, { blockType: "upsell_offer" }>["quantityBreakTiers"]
+>[number];
+type QuantityBreakAmount = z.infer<typeof QuantityBreakAmountSchema>;
+
+const hasFixedBreak = (tiers: readonly QuantityBreakTier[] | undefined): boolean =>
+  (tiers ?? []).some((tier) => "fixedCentsOff" in tier || "fixedUnitPriceCents" in tier);
+
+/** First fixed quantity-break amount, as `<index>/<field>`, for diagnostics. */
+function firstFixedBreak(tiers: readonly QuantityBreakTier[]): string {
+  const index = tiers.findIndex((tier) => "fixedCentsOff" in tier || "fixedUnitPriceCents" in tier);
+  return `${index}/${"fixedCentsOff" in tiers[index]! ? "fixedCentsOff" : "fixedUnitPriceCents"}`;
+}
+
+/** Replaces every amount in one ladder; tier count and kinds must match exactly, `minQuantity` never changes. */
+function overrideBreakLadder(
+  tiers: readonly QuantityBreakTier[] | undefined,
+  amounts: readonly QuantityBreakAmount[],
+  path: string,
+  errors: string[],
+): QuantityBreakTier[] | undefined {
+  if (!tiers || tiers.length === 0) {
+    errors.push(`${path}: target has no quantityBreakTiers to replace`);
+    return undefined;
+  }
+  if (amounts.length !== tiers.length) {
+    errors.push(
+      `${path}: expected ${tiers.length} entries, one per quantity break tier, got ${amounts.length}`,
+    );
+    return undefined;
+  }
+  const next: QuantityBreakTier[] = [];
+  for (const [i, tier] of tiers.entries()) {
+    const amount = amounts[i]!;
+    if ("fixedCentsOff" in tier) {
+      if (!("fixedCentsOff" in amount)) {
+        errors.push(
+          `${path}.${i}: tier ${i} is fixedCentsOff; set { "fixedCentsOff": <minor units> }`,
+        );
+        return undefined;
+      }
+      next.push({ minQuantity: tier.minQuantity, fixedCentsOff: amount.fixedCentsOff });
+    } else if ("fixedUnitPriceCents" in tier) {
+      if (!("fixedUnitPriceCents" in amount)) {
+        errors.push(
+          `${path}.${i}: tier ${i} is fixedUnitPriceCents; set { "fixedUnitPriceCents": <minor units> }`,
+        );
+        return undefined;
+      }
+      next.push({ minQuantity: tier.minQuantity, fixedUnitPriceCents: amount.fixedUnitPriceCents });
+    } else {
+      if (Object.keys(amount).length > 0) {
+        errors.push(`${path}.${i}: tier ${i} is percentOff and takes {}`);
+        return undefined;
+      }
+      next.push({ ...tier });
+    }
+  }
+  return next;
+}
+
+function applyQuantityBreaks(
+  profile: Profile,
+  overrides: ConvertOverlay["quantityBreakOverrides"],
+  errors: string[],
+  covered: MoneyCoverage,
+): void {
+  for (const [ref, entry] of sortedEntries(overrides)) {
+    const path = `$overlay.quantityBreakOverrides.${ref}`;
+    const target = resolveTarget(profile, ref, ["blocks"]);
+    if (typeof target === "string") {
+      errors.push(`${path}: ${target}`);
+      continue;
+    }
+    const block = profile.blocks[target.index]! as Block & Record<string, unknown>;
+    const before = errors.length;
+    let next: Record<string, unknown> = block;
+    if (entry.quantityBreakTiers !== undefined) {
+      if (!("quantityBreakTiers" in block)) {
+        errors.push(
+          `${path}.quantityBreakTiers: block "${block.key}" is a ${block.blockType} and has no quantityBreakTiers`,
+        );
+      } else {
+        const tiers = overrideBreakLadder(
+          block["quantityBreakTiers"] as QuantityBreakTier[] | undefined,
+          entry.quantityBreakTiers,
+          `${path}.quantityBreakTiers`,
+          errors,
+        );
+        if (tiers) next = { ...next, quantityBreakTiers: tiers };
+      }
+    }
+    const stepEntries = sortedEntries(entry.steps);
+    if (stepEntries.length > 0) {
+      if (block.blockType !== "post_purchase_funnel") {
+        errors.push(
+          `${path}.steps: block "${block.key}" is a ${block.blockType}, not a post_purchase_funnel`,
+        );
+      } else {
+        const steps = block.steps.map((step) => ({ ...step }));
+        for (const [stepKey, amounts] of stepEntries) {
+          const step = steps.find((s) => s.stepKey === stepKey);
+          if (!step) {
+            errors.push(`${path}.steps.${stepKey}: unknown stepKey in block "${block.key}"`);
+            continue;
+          }
+          const tiers = overrideBreakLadder(
+            step.quantityBreakTiers,
+            amounts,
+            `${path}.steps.${stepKey}`,
+            errors,
+          );
+          if (tiers) step.quantityBreakTiers = tiers;
+        }
+        next = { ...next, steps };
+      }
+    }
+    if (errors.length > before) continue;
+    profile.blocks[target.index] = next as Block;
+    if (entry.quantityBreakTiers !== undefined) covered.quantityBreaks.add(`blocks:${block.key}`);
+    for (const [stepKey] of stepEntries) {
+      covered.quantityBreaks.add(`blocks:${block.key}/steps/${stepKey}`);
+    }
+  }
+}
+
+interface MonetaryLeaf {
+  readonly holder: Record<string, unknown>;
+  readonly field: string;
+}
+
+/** Subtrees whose amounts have their own override and currency check. */
+const DEDICATED_MONEY_KEYS = new Set(["cartTransformBundles", "quantityBreakTiers"]);
+
+/**
+ * Every minor-unit (`*Cents`) number in the overlay domains that no dedicated override covers, keyed by the
+ * address `monetaryOverrides` uses. Progress bar tiers, promo bar free-shipping thresholds, Cart Transform prices
+ * and quantity breaks are checked by their own rules and left out.
+ */
+function monetaryLeaves(profile: Profile): Map<string, MonetaryLeaf> {
+  const leaves = new Map<string, MonetaryLeaf>();
+  const walk = (node: unknown, path: string, skip: ReadonlySet<string>): void => {
+    if (Array.isArray(node)) {
+      const ids = node.map((item) => {
+        const record = item as Record<string, unknown> | null;
+        const id = record?.["id"] ?? record?.["stepKey"];
+        return typeof id === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(id) ? id : undefined;
+      });
+      const byId = ids.every((id) => id !== undefined) && new Set(ids).size === ids.length;
+      node.forEach((item, i) => walk(item, `${path}/${byId ? ids[i]! : i}`, new Set()));
+      return;
+    }
+    if (node === null || typeof node !== "object") return;
+    const record = node as Record<string, unknown>;
+    for (const [field, value] of Object.entries(record)) {
+      if (skip.has(field) || DEDICATED_MONEY_KEYS.has(field)) continue;
+      if (typeof value === "number" && field.endsWith("Cents")) {
+        leaves.set(`${path}/${field}`, { holder: record, field });
+      } else if (value !== null && typeof value === "object") {
+        walk(value, `${path}/${field}`, new Set());
+      }
+    }
+  };
+  for (const domain of OVERLAY_DOMAINS) {
+    const keys = keysOf(profile, domain);
+    collectionOf(profile, domain).forEach((resource, i) => {
+      const skip = new Set<string>();
+      if (resource["blockType"] === "smart_cart_progress_bar") skip.add("tiers");
+      if (resource["kind"] === "promo_bar") skip.add("freeShippingThresholdCents");
+      walk(resource, `${domain}:${keys[i]!}`, skip);
+    });
+  }
+  return leaves;
+}
+
+function applyMonetaryOverrides(
+  profile: Profile,
+  overrides: ConvertOverlay["monetaryOverrides"],
+  errors: string[],
+  covered: MoneyCoverage,
+): void {
+  const entries = sortedEntries(overrides);
+  if (entries.length === 0) return;
+  const leaves = monetaryLeaves(profile);
+  for (const [address, value] of entries) {
+    const leaf = leaves.get(address);
+    if (!leaf) {
+      errors.push(
+        `$overlay.monetaryOverrides.${address}: no such monetary field (quantity breaks, Cart Transform prices and progress/promo bar thresholds use their dedicated overrides)`,
+      );
+      continue;
+    }
+    leaf.holder[leaf.field] = value;
+    covered.monetaryPaths.add(address);
+  }
+}
+
+const fromLabel = (from: string | undefined): string => from ?? "(unknown currency)";
+
+/**
+ * Quantity-break fixed amounts and every remaining `*Cents` field are wrong in any other currency, so on any
+ * currency change each must be replaced explicitly; nothing source-currency leaks into the target market. Zero
+ * amounts mean the same in every currency and pass. The source currency is the block's own `currencyCode`, else
+ * the one currency the profile names; an unknown source always counts as a change.
+ */
+function auditMonetaryFields(
+  profile: Profile,
+  sourceCurrency: string | undefined,
+  currencyCode: string,
+  covered: MoneyCoverage,
+  errors: string[],
+): void {
+  const path = "$overlay.currencyCode";
+  for (const block of profile.blocks) {
+    if ("quantityBreakTiers" in block && hasFixedBreak(block.quantityBreakTiers)) {
+      const from = ("currencyCode" in block ? block.currencyCode : undefined) ?? sourceCurrency;
+      if (from !== currencyCode && !covered.quantityBreaks.has(`blocks:${block.key}`)) {
+        errors.push(
+          `${path}: ${fromLabel(from)} -> ${currencyCode} would carry blocks:${block.key}/quantityBreakTiers/${firstFixedBreak(block.quantityBreakTiers!)} across currencies; set quantityBreakOverrides for block "${block.key}" with quantityBreakTiers`,
+        );
+      }
+    }
+    if (block.blockType === "post_purchase_funnel") {
+      for (const step of block.steps) {
+        if (!hasFixedBreak(step.quantityBreakTiers)) continue;
+        if (
+          sourceCurrency !== currencyCode &&
+          !covered.quantityBreaks.has(`blocks:${block.key}/steps/${step.stepKey}`)
+        ) {
+          errors.push(
+            `${path}: ${fromLabel(sourceCurrency)} -> ${currencyCode} would carry blocks:${block.key}/steps/${step.stepKey}/quantityBreakTiers/${firstFixedBreak(step.quantityBreakTiers!)} across currencies; set quantityBreakOverrides for block "${block.key}" with steps.${step.stepKey}`,
+          );
+        }
+      }
+    }
+  }
+  if (sourceCurrency === currencyCode) return;
+  for (const [address, leaf] of monetaryLeaves(profile)) {
+    if (leaf.holder[leaf.field] === 0 || covered.monetaryPaths.has(address)) continue;
+    errors.push(
+      `${path}: ${fromLabel(sourceCurrency)} -> ${currencyCode} would carry ${leaf.field} at ${address} across currencies; set monetaryOverrides["${address}"]`,
+    );
   }
 }
 
@@ -703,10 +1010,18 @@ export function resolveProfileOverlay(
     thresholds: new Set(),
     tierDiscounts: new Set(),
     bundlePrices: new Set(),
+    quantityBreaks: new Set(),
+    monetaryPaths: new Set(),
   };
+  const sourceCurrency = sourceCurrencyOf(profile);
   applyThresholds(profile, spec.thresholdOverrides, errors, covered);
   applyBundlePrices(profile, spec.cartTransformPriceOverrides, errors, covered);
-  if (spec.currencyCode !== undefined) applyCurrency(profile, spec.currencyCode, covered, errors);
+  applyQuantityBreaks(profile, spec.quantityBreakOverrides, errors, covered);
+  applyMonetaryOverrides(profile, spec.monetaryOverrides, errors, covered);
+  if (spec.currencyCode !== undefined) {
+    auditMonetaryFields(profile, sourceCurrency, spec.currencyCode, covered, errors);
+    applyCurrency(profile, spec.currencyCode, covered, errors);
+  }
   if (spec.targetingOverrides) applyTargeting(profile, spec.targetingOverrides);
   applyCopy(profile, spec.copyOverrides, errors);
   applyEnableFlags(profile, spec.enableFlags, errors);

@@ -64,17 +64,34 @@ export function verifyHostedSurveyToken(
   return { ok: true, claims: claims.data };
 }
 
+/**
+ * Single-use token ledger. `claimSubmission` reserves the token before the answer is stored;
+ * `releaseSubmission` gives it back when the answer could not be persisted, so the shopper can
+ * retry with the same link. A reservation that is never released is the committed claim.
+ */
+export interface HostedSurveySubmissionLedger {
+  claimSubmission(tenantId: string, jti: string, expMs: number): Promise<boolean>;
+  releaseSubmission(tenantId: string, jti: string): Promise<unknown> | unknown;
+}
+
+const ledgerKey = (tenantId: string, jti: string) => `${tenantId}\u0000${jti}`;
+
 export function createInMemorySubmissionLedger(
   now: () => number = Date.now,
-): HostedSurveyDeps["claimSubmission"] {
+): HostedSurveySubmissionLedger {
   const claimed = new Map<string, number>();
-  return async (tenantId, jti, expMs) => {
-    const current = now();
-    for (const [key, until] of claimed) if (until <= current) claimed.delete(key);
-    const key = `${tenantId}\u0000${jti}`;
-    if (claimed.has(key)) return false;
-    claimed.set(key, expMs);
-    return true;
+  return {
+    async claimSubmission(tenantId, jti, expMs) {
+      const current = now();
+      for (const [key, until] of claimed) if (until <= current) claimed.delete(key);
+      const key = ledgerKey(tenantId, jti);
+      if (claimed.has(key)) return false;
+      claimed.set(key, expMs);
+      return true;
+    },
+    releaseSubmission(tenantId, jti) {
+      claimed.delete(ledgerKey(tenantId, jti));
+    },
   };
 }
 
@@ -101,12 +118,15 @@ export interface HostedSurveyAnswer {
   readonly followUpFreeText: string | null;
 }
 
-export interface HostedSurveyDeps {
+export interface HostedSurveyDeps extends HostedSurveySubmissionLedger {
   readonly signingKey: string;
   loadSurvey(tenantId: string, surveyKey: string): Promise<ProfileSurvey | undefined>;
-  claimSubmission(tenantId: string, jti: string, expMs: number): Promise<boolean>;
+  /** Durable answer store. A throw or rejection means the answer was not persisted. */
+  storeAnswer(answer: HostedSurveyAnswer): Promise<unknown> | unknown;
+  /** Best-effort downstream delivery, run only after the answer is durably stored. */
   onZpdEmit?(event: HostedSurveyZpdEvent): Promise<unknown> | unknown;
-  storeAnswer?(answer: HostedSurveyAnswer): Promise<unknown> | unknown;
+  /** Reports storage, release and delivery failures; never affects the response. */
+  onError?(stage: "store_answer" | "release_submission" | "zpd_emit", error: unknown): void;
   now?(): number;
 }
 
@@ -239,8 +259,15 @@ export function hostedSurveyRoutes(deps: HostedSurveyDeps): Hono {
       return c.json({ error: "already_submitted" }, 409);
     }
 
+    const report = (stage: Parameters<NonNullable<HostedSurveyDeps["onError"]>>[0], e: unknown) => {
+      try {
+        deps.onError?.(stage, e);
+      } catch {
+        // Reporting must never change the response.
+      }
+    };
     try {
-      await deps.storeAnswer?.({
+      await deps.storeAnswer({
         claims,
         selectedOptionKeys: keys,
         ...(req.npsScore === undefined ? {} : { npsScore: req.npsScore }),
@@ -251,8 +278,15 @@ export function hostedSurveyRoutes(deps: HostedSurveyDeps): Hono {
           : { followUpOptionKey: req.followUp.optionKey }),
         followUpFreeText: sanitizeSurveyFreeText(req.followUp?.freeText),
       });
-    } catch {
-      // A failed answer store must not turn an accepted answer into an error.
+    } catch (error) {
+      report("store_answer", error);
+      // The answer was not persisted: give the single-use token back so the shopper can retry.
+      try {
+        await deps.releaseSubmission(claims.tenantId, claims.jti);
+      } catch (releaseError) {
+        report("release_submission", releaseError);
+      }
+      return c.json({ error: "answer_persistence_failed" }, 503);
     }
     try {
       await deps.onZpdEmit?.({
@@ -269,8 +303,9 @@ export function hostedSurveyRoutes(deps: HostedSurveyDeps): Hono {
         ...(claims.orderId === undefined ? {} : { orderId: claims.orderId }),
         occurredAtIso: new Date(now()).toISOString(),
       });
-    } catch {
-      // ZPD delivery must never fail a customer's answer.
+    } catch (error) {
+      // The answer is already durable; ZPD delivery is retried independently.
+      report("zpd_emit", error);
     }
     const incentive = publicIncentive(survey.incentive);
     return c.json({

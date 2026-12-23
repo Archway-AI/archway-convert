@@ -11,6 +11,10 @@
   "thresholdOverrides": {
     "blk_cart_free_shipping_bar": { "tierThresholdsCents": [6500, 11500, 16000] }
   },
+  "monetaryOverrides": {
+    "rulesets:rs_checkout_hardcover_upgrade/rules/r_upgrade_softcover_book/action/upgrades/0/priceDeltaCents": 1300,
+    "rulesets:rs_thank_you_monetize/rules/r_personalized_copurchase/conditions/1/minCents": 3500
+  },
   "targetingOverrides": { "countries": ["CA"], "replaceCountries": true },
   "copyOverrides": {
     "blk_cart_free_shipping_bar": {

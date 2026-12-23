@@ -47,7 +47,7 @@ function setup(overrides: Partial<ProfileSurvey> = {}, extra: Record<string, unk
   const app = hostedSurveyRoutes({
     signingKey: KEY,
     loadSurvey: async () => ({ ...survey, ...overrides }),
-    claimSubmission: createInMemorySubmissionLedger(() => NOW),
+    ...createInMemorySubmissionLedger(() => NOW),
     onZpdEmit: (event) => void events.push(event),
     storeAnswer: (answer) => void answers.push(answer),
     now: () => NOW,
@@ -270,10 +270,48 @@ describe("POST /surveys/hosted/:surveyKey/submit", () => {
     expect(emitted).not.toContain("my sister");
   });
 
-  it("still returns 200 when onZpdEmit throws", async () => {
+  it("returns 503 on a storage failure, keeps the token usable and persists the retry", async () => {
+    const stored: HostedSurveyAnswer[] = [];
+    let storageUp = false;
+    const storeAnswer = vi.fn(async (answer: HostedSurveyAnswer) => {
+      if (!storageUp) throw new Error("db down");
+      stored.push(answer);
+    });
+    const onError = vi.fn();
+    const { token, submit, events } = setup(
+      { questionType: "date", options: [] },
+      { storeAnswer, onError },
+    );
+    const t = token();
+    const failed = await submit({ token: t, date: "2026-02-28" });
+    expect(failed.status).toBe(503);
+    const body = await failed.json();
+    expect(body).toEqual({ error: "answer_persistence_failed" });
+    expect(body).not.toHaveProperty("accepted");
+    expect(events).toHaveLength(0);
+    expect(onError).toHaveBeenCalledWith("store_answer", expect.any(Error));
+
+    storageUp = true;
+    const retry = await submit({ token: t, date: "2026-02-28" });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ accepted: true });
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ date: "2026-02-28", claims: { jti: expect.any(String) } });
+    expect(events).toHaveLength(1);
+    expect((await submit({ token: t, date: "2026-02-28" })).status).toBe(409);
+  });
+
+  it("accepts a durably stored answer when downstream event emission fails", async () => {
     const onZpdEmit = vi.fn().mockRejectedValue(new Error("down"));
-    const { token, submit } = setup({}, { onZpdEmit });
-    expect((await submit({ token: token(), selectedOptionKey: "ad" })).status).toBe(200);
+    const onError = vi.fn();
+    const { token, submit, answers } = setup({}, { onZpdEmit, onError });
+    const t = token();
+    const res = await submit({ token: t, selectedOptionKey: "ad" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ accepted: true });
+    expect(answers).toHaveLength(1);
     expect(onZpdEmit).toHaveBeenCalledOnce();
+    expect(onError).toHaveBeenCalledWith("zpd_emit", expect.any(Error));
+    expect((await submit({ token: t, selectedOptionKey: "ad" })).status).toBe(409);
   });
 });

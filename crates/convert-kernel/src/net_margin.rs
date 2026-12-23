@@ -47,6 +47,10 @@ struct NetMarginArm {
     refunded_cents: u64,
     discount_cost_cents: u64,
     cogs_cents: u64,
+    /// Distinct exposed subjects with at least one settled order. `orders` counts transactions, so a repeat buyer
+    /// makes `orders` exceed this and may make it exceed `exposures`. Omitted, it defaults to `orders` and the arm
+    /// must keep `orders <= exposures` (the pre-repeat-buyer contract).
+    converting_exposures: Option<u64>,
     /// Sum over exposures of each exposure's squared net contribution (non-converting exposures add zero).
     sum_squared_net_contribution_cents: Option<u64>,
 }
@@ -93,6 +97,7 @@ impl NetMarginArm {
         if amounts
             .iter()
             .chain(self.sum_squared_net_contribution_cents.iter())
+            .chain(self.converting_exposures.iter())
             .any(|&v| i128::from(v) > MAX_SAFE)
         {
             return Err("Net margin counts and amounts must be safe integers".into());
@@ -101,7 +106,9 @@ impl NetMarginArm {
             return Err("currencyCode must be an ISO 4217 code".into());
         }
         if blank(&self.variant_key)
-            || self.orders > self.exposures
+            || self.buyers() > self.exposures
+            || self.buyers() > self.orders
+            || (self.buyers() == 0) != (self.orders == 0)
             || (self.orders == 0 && amounts[2..].iter().any(|&v| v != 0))
         {
             return Err("Invalid net margin arm".into());
@@ -116,15 +123,21 @@ impl NetMarginArm {
         let net =
             safe(settled - i128::from(self.discount_cost_cents) - i128::from(self.cogs_cents))?;
         if let Some(squares) = self.sum_squared_net_contribution_cents {
-            // Cauchy-Schwarz over the at most `orders` converting exposures (the rest add zero):
-            // orders * sum(x^2) >= (sum x)^2. Anything less implies a negative sample variance, which would otherwise
-            // clamp to zero and report certainty. No orders means no contribution.
+            // Cauchy-Schwarz over the converting exposures (the rest add zero), each squaring one buyer's summed net
+            // contribution: buyers * sum(x^2) >= (sum x)^2. Anything less implies a negative sample variance, which
+            // would otherwise clamp to zero and report certainty. No buyers means no contribution.
             let squares = i128::from(squares);
-            if squares * i128::from(self.orders) < net * net || (self.orders == 0 && squares != 0) {
+            let buyers = i128::from(self.buyers());
+            if squares * buyers < net * net || (buyers == 0 && squares != 0) {
                 return Err("Invalid squared net contribution".into());
             }
         }
         Ok(Ledger { settled, net })
+    }
+
+    /// Distinct converting exposures: the conversion numerator. Defaults to `orders` when not supplied.
+    fn buyers(&self) -> u64 {
+        self.converting_exposures.unwrap_or(self.orders)
     }
 
     fn per_exposure(&self, amount: i128) -> f64 {
@@ -141,7 +154,8 @@ impl NetMarginArm {
             "variantKey": self.variant_key,
             "exposures": self.exposures,
             "orders": self.orders,
-            "conversionRate": self.per_exposure(i128::from(self.orders)),
+            "convertingExposures": self.buyers(),
+            "conversionRate": self.per_exposure(i128::from(self.buyers())),
             "settledRevenueCents": ledger.settled as i64,
             "netContributionCents": ledger.net as i64,
             "grossRpsCents": self.per_exposure(i128::from(self.gross_revenue_cents)),
@@ -159,18 +173,18 @@ impl NetMarginArm {
         let (squares, source) = match self.sum_squared_net_contribution_cents {
             Some(s) => (i128::from(s) * n, "supplied"),
             None => {
-                if self.orders == 0 {
+                if self.buyers() == 0 {
                     (0, "order_fallback")
                 } else {
                     // Conservative fallback: spread every cent that moved (revenue, refunds, discounts, COGS)
-                    // evenly over orders with a coefficient of variation of one, so E[x^2] = 2 * mean^2.
+                    // evenly over buyers with a coefficient of variation of one, so E[x^2] = 2 * mean^2.
                     let moved = i128::from(self.gross_revenue_cents)
                         + i128::from(self.refunded_cents)
                         + i128::from(self.discount_cost_cents)
                         + i128::from(self.cogs_cents);
-                    let orders = i128::from(self.orders);
-                    // n * 2 * moved^2 / orders, kept in floats past i128 range.
-                    let scaled = 2. * (moved as f64) * (moved as f64) / orders as f64 * n as f64;
+                    let buyers = i128::from(self.buyers());
+                    // n * 2 * moved^2 / buyers, kept in floats past i128 range.
+                    let scaled = 2. * (moved as f64) * (moved as f64) / buyers as f64 * n as f64;
                     let net_squared = (ledger.net as f64) * (ledger.net as f64);
                     let nf = self.exposures as f64;
                     let centered = (scaled - net_squared).max(0.) / nf;
@@ -292,10 +306,10 @@ impl Guardrails {
         if treatment.exposures < self.min_exposures_per_arm {
             reasons.push("insufficient_treatment_exposures");
         }
-        if control.orders < self.min_conversions_per_arm {
+        if control.buyers() < self.min_conversions_per_arm {
             reasons.push("insufficient_control_conversions");
         }
-        if treatment.orders < self.min_conversions_per_arm {
+        if treatment.buyers() < self.min_conversions_per_arm {
             reasons.push("insufficient_treatment_conversions");
         }
         if let Some(minimum) = self.min_win_probability
@@ -325,7 +339,7 @@ fn compare(
     let gross_up = both
         && i128::from(treatment.gross_revenue_cents) * nc
             > i128::from(control.gross_revenue_cents) * nt;
-    let orders_up = both && i128::from(treatment.orders) * nc > i128::from(control.orders) * nt;
+    let orders_up = both && i128::from(treatment.buyers()) * nc > i128::from(control.buyers()) * nt;
     let net_down = both && t.net * nc < c.net * nt;
     let value_destroying = (gross_up || orders_up) && net_down;
 
@@ -375,8 +389,8 @@ fn compare(
     result["grossLiftPct"] =
         json!((both && gross_rps.1 > 0.).then(|| gross_lift / gross_rps.1 * 100.));
     result["conversionLiftAbs"] = json!(both.then(|| {
-        treatment.per_exposure(i128::from(treatment.orders))
-            - control.per_exposure(i128::from(control.orders))
+        treatment.per_exposure(i128::from(treatment.buyers()))
+            - control.per_exposure(i128::from(control.buyers()))
     }));
     result["netProfitLiftCentsPerExposure"] = json!(both.then_some(net_lift));
     result["netProfitLiftPct"] =
@@ -914,6 +928,76 @@ mod tests {
             );
             assert!(out.is_ok());
         }
+    }
+
+    #[test]
+    fn repeat_buyer_with_two_orders_is_one_conversion() {
+        // One exposed subject placed two orders: orders exceed exposures, but there is one buyer.
+        let mut treatment = arm("t", 1, 2, 20, 0, 0, 0);
+        treatment["convertingExposures"] = json!(1);
+        treatment["sumSquaredNetContributionCents"] = json!(400);
+        let out =
+            run(json!({"control":arm("c",1,0,0,0,0,0),"treatments":[treatment.clone()]})).unwrap();
+        let t = &out["treatments"][0];
+        assert_eq!(t["orders"], 2);
+        assert_eq!(t["convertingExposures"], 1);
+        close(&t["conversionRate"], 1.);
+        assert_eq!(t["netContributionCents"], 20);
+        // Without the distinct-buyer count the old contract still refuses orders > exposures.
+        treatment
+            .as_object_mut()
+            .unwrap()
+            .remove("convertingExposures");
+        assert_eq!(
+            run(json!({"control":arm("c",1,0,0,0,0,0),"treatments":[treatment]})).unwrap_err(),
+            "Invalid net margin arm"
+        );
+    }
+
+    #[test]
+    fn repeat_purchases_do_not_inflate_conversion_guardrails() {
+        // 10 exposures, 2 distinct buyers placing 5 orders each: conversion is 0.2, not 1.0.
+        let mut treatment = arm("t", 10, 10, 1000, 0, 0, 0);
+        treatment["convertingExposures"] = json!(2);
+        let control = arm("c", 10, 2, 1000, 0, 0, 0);
+        let out = run(json!({"control":control,"treatments":[treatment],
+            "guardrails":{"minConversionsPerArm":3}}))
+        .unwrap();
+        let t = &out["treatments"][0];
+        close(&t["conversionRate"], 0.2);
+        close(&t["conversionLiftAbs"], 0.);
+        assert_eq!(
+            t["guardrailReasons"],
+            json!([
+                "insufficient_control_conversions",
+                "insufficient_treatment_conversions"
+            ])
+        );
+        // Buyers may not exceed exposures or orders, and orders need at least one buyer.
+        for (orders, buyers) in [(12u64, 11u64), (2, 3), (2, 0)] {
+            let mut bad = arm("t", 10, orders, 1000, 0, 0, 0);
+            bad["convertingExposures"] = json!(buyers);
+            assert_eq!(
+                run(json!({"control":arm("c",10,2,1000,0,0,0),"treatments":[bad]})).unwrap_err(),
+                "Invalid net margin arm",
+                "orders {orders} buyers {buyers}"
+            );
+        }
+    }
+
+    #[test]
+    fn impossible_second_moment_against_buyers_fails_closed() {
+        // 2 buyers netting 1000 in total need sum(x^2) >= 1000^2 / 2 = 500000, though 10 orders would allow 100000.
+        let mut treatment = arm("t", 10, 10, 1000, 0, 0, 0);
+        treatment["convertingExposures"] = json!(2);
+        treatment["sumSquaredNetContributionCents"] = json!(499_999);
+        let input = |t: &Value| json!({"control":arm("c",10,2,1000,0,0,0),"treatments":[t]});
+        assert_eq!(
+            run(input(&treatment)).unwrap_err(),
+            "Invalid squared net contribution"
+        );
+        treatment["sumSquaredNetContributionCents"] = json!(500_000);
+        assert!(run(input(&treatment)).is_ok());
     }
 
     #[test]

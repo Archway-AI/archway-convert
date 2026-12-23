@@ -67,6 +67,44 @@ describe("planVariantUpgradePreservingAttributes", () => {
     expect(byMatch).toMatchObject({ kind: "update_line", lineId: "b" });
   });
 
+  it("requires an explicit lineId between a subscription line and a one-time line with identical attributes", () => {
+    const attributes = engraved("a", "Same").attributes;
+    const lines = [
+      { ...engraved("sub", "Same"), attributes, quantity: 1, sellingPlanId: "monthly" },
+      { ...engraved("once", "Same"), attributes, quantity: 3 },
+    ];
+    expect(
+      planVariantUpgradePreservingAttributes(lines, {
+        fromVariantId: "std",
+        toVariantId: "deluxe",
+      }),
+    ).toEqual({ kind: "ambiguous_target", matchingLineIds: ["sub", "once"] });
+    const sameQuantity = [lines[0]!, { ...lines[1]!, quantity: 1 }];
+    expect(
+      planVariantUpgradePreservingAttributes(sameQuantity, {
+        fromVariantId: "std",
+        toVariantId: "deluxe",
+      }),
+    ).toMatchObject({ kind: "ambiguous_target" });
+    const sameSellingPlan = [
+      { ...lines[0]!, quantity: 3 },
+      { ...lines[1]!, sellingPlanId: "monthly" },
+    ];
+    expect(
+      planVariantUpgradePreservingAttributes(sameSellingPlan.toReversed(), {
+        fromVariantId: "std",
+        toVariantId: "deluxe",
+      }),
+    ).toMatchObject({ kind: "update_line", lineId: "once" });
+    expect(
+      planVariantUpgradePreservingAttributes(lines, {
+        fromVariantId: "std",
+        toVariantId: "deluxe",
+        lineId: "once",
+      }),
+    ).toMatchObject({ kind: "update_line", lineId: "once", quantity: 3 });
+  });
+
   it("picks the first of identical lines deterministically", () => {
     const lines = [
       engraved("a", "Same"),

@@ -16,9 +16,12 @@ export interface SettledOrder {
   readonly orderId: string;
   readonly variantKey: string;
   /**
-   * The ordering subject's `exposureHash`. Observed variance is per exposed subject, so a repeat buyer's orders are
-   * summed before squaring; when any order lacks it, `sumSquaredNetContributionCents` is omitted and the kernel uses
-   * its conservative fallback.
+   * The ordering subject's `exposureHash`; it must be one of the arm's exposures. When every order carries it, a
+   * repeat buyer's orders are summed before squaring and the arm reports `convertingExposures` (distinct buyers), so
+   * `orders` may exceed `exposures` without inflating conversion. When any order lacks it, both
+   * `sumSquaredNetContributionCents` and `convertingExposures` are omitted: the kernel then falls back to its
+   * conservative variance and counts each order as a conversion, which requires `orders <= exposures` per arm (else
+   * `unattributed_repeat_orders`).
    */
   readonly exposureHash?: string | undefined;
   readonly currencyCode: string;
@@ -52,7 +55,11 @@ export type NetMarginAggregationErrorCode =
   | "conflicting_refund"
   | "missing_unit_cogs"
   | "invalid_record"
-  | "amount_overflow";
+  | "amount_overflow"
+  /** An order's `exposureHash` is not one of its arm's exposures. */
+  | "unexposed_order"
+  /** An arm has more orders than exposures but not every order names its subject, so buyers cannot be counted. */
+  | "unattributed_repeat_orders";
 
 export class NetMarginAggregationError extends Error {
   readonly code: NetMarginAggregationErrorCode;
@@ -154,7 +161,9 @@ interface ArmTotals {
  * Refunds reduce settled revenue but not COGS (shipped goods stay a cost). Refunds of orders outside the cohort are
  * ignored. Each subject's net contribution (all of a repeat buyer's orders together) is also squared and summed, so
  * the kernel can use observed variance; that input is omitted when an order carries no `exposureHash` or the sum
- * leaves the safe integer range.
+ * leaves the safe integer range. `orders` stays the settled transaction count (all revenue, refunds and COGS are
+ * kept) and `convertingExposures` counts distinct buyers when every order names its subject; see
+ * `SettledOrder.exposureHash` for the fallback when one does not.
  */
 export function aggregateNetMarginArms(
   exposures: readonly NetMarginExposure[],
@@ -236,6 +245,12 @@ export function aggregateNetMarginArms(
     if (order.exposureHash === undefined) subjectsKnown = false;
     else {
       const subject = text(order.exposureHash, "order exposureHash");
+      if (!totals.subjects.has(subject)) {
+        fail(
+          "unexposed_order",
+          `order ${order.orderId} names subject ${subject}, which has no ${order.variantKey} exposure`,
+        );
+      }
       totals.netBySubject.set(subject, (totals.netBySubject.get(subject) ?? 0n) + net);
     }
     totals.orders += 1;
@@ -253,16 +268,28 @@ export function aggregateNetMarginArms(
   };
   return [...arms].map(([variantKey, totals]) => {
     const squares = sumOfSquares(totals);
+    const amounts = {
+      grossRevenueCents: toSafeNumber(totals.gross, `${variantKey} grossRevenueCents`),
+      refundedCents: toSafeNumber(totals.refunded, `${variantKey} refundedCents`),
+      discountCostCents: toSafeNumber(totals.discount, `${variantKey} discountCostCents`),
+      cogsCents: toSafeNumber(totals.cogs, `${variantKey} cogsCents`),
+    };
+    // Every order is attributed to an exposed subject, so distinct subjects <= exposures by construction.
+    if (!subjectsKnown && totals.orders > totals.subjects.size) {
+      fail(
+        "unattributed_repeat_orders",
+        `${variantKey} has ${totals.orders} orders for ${totals.subjects.size} exposures; ` +
+          "give every order its exposureHash so repeat buyers can be counted once",
+      );
+    }
     return {
       variantKey,
       currencyCode: currency,
       ...(totals.weight === undefined ? {} : { weight: totals.weight }),
       exposures: totals.subjects.size,
       orders: totals.orders,
-      grossRevenueCents: toSafeNumber(totals.gross, `${variantKey} grossRevenueCents`),
-      refundedCents: toSafeNumber(totals.refunded, `${variantKey} refundedCents`),
-      discountCostCents: toSafeNumber(totals.discount, `${variantKey} discountCostCents`),
-      cogsCents: toSafeNumber(totals.cogs, `${variantKey} cogsCents`),
+      ...amounts,
+      ...(subjectsKnown ? { convertingExposures: totals.netBySubject.size } : {}),
       ...(squares === undefined ? {} : { sumSquaredNetContributionCents: Number(squares) }),
     };
   });

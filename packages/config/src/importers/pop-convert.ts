@@ -11,7 +11,7 @@ import {
   inRange,
   keepValid,
   safeLabel,
-  toCents,
+  toMinorUnits,
   type ImportMigrationResult,
   type ImportOptions,
   type PromoInput,
@@ -133,7 +133,7 @@ export function importPopConvertExport(
   const data = parsed.data;
   const ctx = new ImportContext("pop-convert", "popconvert");
   auditRawExport(ctx, raw);
-  const currencyCode = currencyOf(data.store?.currency, options);
+  const currencyCode = currencyOf("pop-convert", data.store?.currency, options);
 
   const promos: PromoInput[] = [];
   data.bars.forEach((bar, i) => {
@@ -143,7 +143,7 @@ export function importPopConvertExport(
   });
   data.popups.forEach((popup, i) => {
     const at = `$.popups[${i}]`;
-    const mapped = mapPopup(ctx, popup, at);
+    const mapped = mapPopup(ctx, popup, at, currencyCode);
     if (mapped && keepValid(ctx, PromoPlacementSchema, mapped, at)) promos.push(mapped);
   });
 
@@ -190,7 +190,10 @@ function mapBar(
     enabled: bar.enabled ?? true,
     messages,
     ...(bar.freeShipping
-      ? { freeShippingThresholdCents: toCents(bar.freeShipping.threshold), currencyCode }
+      ? {
+          freeShippingThresholdCents: toMinorUnits(bar.freeShipping.threshold, currencyCode),
+          currencyCode,
+        }
       : {}),
     ...(completedMessage ? { completedMessage } : {}),
     ...(bar.dismissible !== undefined ? { dismissible: bar.dismissible } : {}),
@@ -235,12 +238,19 @@ function mapCountdown(
   return undefined;
 }
 
-function mapPopup(ctx: ImportContext, popup: Popup, path: string): OverlayInput | undefined {
+function mapPopup(
+  ctx: ImportContext,
+  popup: Popup,
+  path: string,
+  currencyCode: string,
+): OverlayInput | undefined {
   if (popup.type === "spin_wheel" || popup.type === "spin_to_win") {
     ctx.unmapped("Pop Convert Spin-to-Win wheel", path, "Convert has no gamified discount wheel");
     return undefined;
   }
-  const triggers = popup.triggers.flatMap((t, i) => mapTrigger(ctx, t, `${path}.triggers[${i}]`));
+  const triggers = popup.triggers.flatMap((t, i) =>
+    mapTrigger(ctx, t, `${path}.triggers[${i}]`, currencyCode),
+  );
   if (triggers.length === 0) {
     ctx.warn("dropped", path, "Popup has no trigger Convert supports");
     return undefined;
@@ -294,7 +304,12 @@ function mapPopup(ctx: ImportContext, popup: Popup, path: string): OverlayInput 
   };
 }
 
-function mapTrigger(ctx: ImportContext, t: Trigger, path: string): OverlayInput["triggers"] {
+function mapTrigger(
+  ctx: ImportContext,
+  t: Trigger,
+  path: string,
+  currencyCode: string,
+): OverlayInput["triggers"] {
   switch (t.type) {
     case "exit_intent":
       return [{ type: "exit_intent" }];
@@ -311,8 +326,8 @@ function mapTrigger(ctx: ImportContext, t: Trigger, path: string): OverlayInput[
       }
       break;
     case "cart_value": {
-      const min = t.min === undefined ? undefined : toCents(t.min);
-      const max = t.max === undefined ? undefined : toCents(t.max);
+      const min = t.min === undefined ? undefined : toMinorUnits(t.min, currencyCode);
+      const max = t.max === undefined ? undefined : toMinorUnits(t.max, currencyCode);
       if (
         (min !== undefined || max !== undefined) &&
         (min === undefined || max === undefined || min <= max)

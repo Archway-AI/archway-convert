@@ -201,6 +201,48 @@ describe("createReviewsProofClient", () => {
     expect(client.stats().requests).toBe(2);
   });
 
+  it("never lets a timed-out batch that resolves late overwrite a fresher cached summary", async () => {
+    let releaseStale: ((response: Response) => void) | undefined;
+    let call = 0;
+    const impl: typeof fetch = (_input, init) => {
+      call += 1;
+      const ids = (JSON.parse(String(init?.body)) as { productIds: string[] }).productIds;
+      if (ids.length === 50) {
+        return Promise.resolve(allFound(ids));
+      }
+      if (call === 2) {
+        // Batch 2 of the first lookup hangs past the deadline and ignores its abort signal.
+        return new Promise<Response>((resolve) => {
+          releaseStale = resolve;
+        });
+      }
+      return Promise.resolve(
+        json({ summaries: ids.map((id) => summaryFor(id, { reviewCount: 42 })) }),
+      );
+    };
+    const client = createReviewsProofClient({
+      apiBaseUrl: BASE,
+      tenantId: "t",
+      fetchImpl: impl,
+      timeoutMs: 50,
+    });
+    const ids = Array.from({ length: 51 }, (_, i) => `p${i}`);
+    const first = await client.getSummaries(ids);
+    expect(Object.keys(first)).toHaveLength(50);
+    expect(first.p50).toBeUndefined();
+
+    const fresh = await client.getSummaries(["p50"]);
+    expect(fresh.p50?.reviewCount).toBe(42);
+
+    releaseStale?.(json({ summaries: [summaryFor("p50", { reviewCount: 1 })] }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const cachedAgain = await client.getSummaries(["p50"]);
+    expect(cachedAgain.p50?.reviewCount).toBe(42);
+    expect(client.stats()).toMatchObject({ failures: 1, failuresByReason: { timeout: 1 } });
+    expect(client.stats().requests).toBe(3);
+  });
+
   it("ignores summaries for products it did not ask about", async () => {
     const { impl } = fakeFetch(() => json({ summaries: [summaryFor("p1"), summaryFor("other")] }));
     const client = createReviewsProofClient({ apiBaseUrl: BASE, tenantId: "t", fetchImpl: impl });

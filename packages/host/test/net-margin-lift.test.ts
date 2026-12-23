@@ -100,6 +100,7 @@ describe("aggregateNetMarginArms", () => {
         refundedCents: 0,
         discountCostCents: 0,
         cogsCents: 1600,
+        convertingExposures: 1,
         sumSquaredNetContributionCents: 400 * 400,
       },
       {
@@ -112,6 +113,7 @@ describe("aggregateNetMarginArms", () => {
         refundedCents: 500,
         discountCostCents: 200,
         cogsCents: 1600 + 450 + 900,
+        convertingExposures: 2,
         // Order 2 nets -50, order 3 nets 1500 - 500 - 200 - 900 = -100.
         sumSquaredNetContributionCents: 50 * 50 + 100 * 100,
       },
@@ -300,7 +302,14 @@ describe("aggregateNetMarginArms", () => {
       .treatments[0]!.probNetProfitPositive!;
     const perOrder = computeNetMarginLiftWasm(kernel, {
       control: control!,
-      treatments: [{ ...treatment!, sumSquaredNetContributionCents: 12 * 1200 * 1200 }],
+      // Per-order squares are infeasible for 4 buyers, so compare as if each order were its own buyer.
+      treatments: [
+        {
+          ...treatment!,
+          convertingExposures: undefined,
+          sumSquaredNetContributionCents: 12 * 1200 * 1200,
+        },
+      ],
     }).treatments[0]!.probNetProfitPositive!;
     expect(p).toBeLessThan(perOrder);
     // Without every order's subject the observed variance is unknown: fall back instead of guessing.
@@ -311,5 +320,101 @@ describe("aggregateNetMarginArms", () => {
       cogs,
     );
     expect(anonymous[0]).not.toHaveProperty("sumSquaredNetContributionCents");
+    expect(anonymous[0]).not.toHaveProperty("convertingExposures");
+  });
+
+  it("accepts a single exposed subject placing two orders as one conversion", async () => {
+    const kernel = await loadConvertKernelWasm(undefined, "wasm");
+    const free = [] as const;
+    const [control, treatment] = aggregateNetMarginArms(
+      [...exposures("control", 1), ...exposures("t", 1)],
+      [order("a", "t", 10, 0, free, "USD", "t-0"), order("b", "t", 10, 0, free, "USD", "t-0")],
+      [],
+      cogs,
+      { currencyCode: "USD" },
+    );
+    expect(treatment).toMatchObject({
+      exposures: 1,
+      orders: 2,
+      convertingExposures: 1,
+      grossRevenueCents: 20,
+      sumSquaredNetContributionCents: 400,
+    });
+    const result = computeNetMarginLiftWasm(kernel, {
+      control: control!,
+      treatments: [treatment!],
+    });
+    expect(result.treatments[0]).toMatchObject({ orders: 2, convertingExposures: 1 });
+    expect(result.treatments[0]!.conversionRate).toBe(1);
+  });
+
+  it("does not let repeat purchases inflate conversion guardrails", async () => {
+    const kernel = await loadConvertKernelWasm(undefined, "wasm");
+    const tee = [{ variantId: "tee", quantity: 1 }];
+    // 10 exposures; 2 distinct buyers place 5 orders each.
+    const orders = Array.from({ length: 10 }, (_, i) =>
+      order(`t${i}`, "t", 2000, 0, tee, "USD", `t-${i % 2}`),
+    );
+    orders.push(order("c0", "control", 2000, 0, tee, "USD", "control-0"));
+    orders.push(order("c1", "control", 2000, 0, tee, "USD", "control-1"));
+    const [control, treatment] = aggregateNetMarginArms(
+      [...exposures("control", 10), ...exposures("t", 10)],
+      orders,
+      [],
+      cogs,
+      { variants: [{ variantKey: "control" }, { variantKey: "t" }] },
+    );
+    expect(treatment).toMatchObject({ orders: 10, convertingExposures: 2 });
+    const result = computeNetMarginLiftWasm(kernel, {
+      control: control!,
+      treatments: [treatment!],
+      guardrails: { minConversionsPerArm: 3 },
+    });
+    expect(result.treatments[0]!.conversionRate).toBe(0.2);
+    expect(result.treatments[0]!.guardrailReasons).toContain("insufficient_treatment_conversions");
+  });
+
+  it("fails closed on unexposed or unattributable repeat orders", async () => {
+    const kernel = await loadConvertKernelWasm(undefined, "wasm");
+    // A settled order whose subject was never exposed to its arm.
+    expect(
+      codeOf(() =>
+        aggregateNetMarginArms(
+          exposures("t", 1),
+          [order("a", "t", 10, 0, [], "USD", "x")],
+          [],
+          cogs,
+        ),
+      ),
+    ).toBe("unexposed_order");
+    // Without every exposureHash, orders > exposures cannot be told apart from impossible data.
+    expect(
+      codeOf(() =>
+        aggregateNetMarginArms(
+          exposures("t", 1),
+          [order("a", "t", 10, 0, [], "USD", "t-0"), order("b", "t", 10, 0, [])],
+          [],
+          cogs,
+        ),
+      ),
+    ).toBe("unattributed_repeat_orders");
+    // An impossible second moment against the distinct buyers is still refused by the kernel.
+    const [control, treatment] = aggregateNetMarginArms(
+      [...exposures("control", 10), ...exposures("t", 10)],
+      [
+        order("c", "control", 10, 0, [], "USD", "control-0"),
+        ...Array.from({ length: 10 }, (_, i) =>
+          order(`t${i}`, "t", 100, 0, [], "USD", `t-${i % 2}`),
+        ),
+      ],
+      [],
+      cogs,
+    );
+    expect(() =>
+      computeNetMarginLiftWasm(kernel, {
+        control: control!,
+        treatments: [{ ...treatment!, sumSquaredNetContributionCents: 499_999 }],
+      }),
+    ).toThrow("Invalid squared net contribution");
   });
 });

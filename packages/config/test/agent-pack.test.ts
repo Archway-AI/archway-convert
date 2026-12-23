@@ -142,6 +142,21 @@ describe("agent-pack", () => {
     expect(skill).not.toMatch(/\bsurfaces?\b/);
   });
 
+  it("keeps weekly-cro-loop on draft fields the tool accepts and asks for real net-margin proof", () => {
+    const skill = readFileSync(join(PACK, "convert/skills/weekly-cro-loop/SKILL.md"), "utf8");
+    const draft = CONVERT_MCP_TOOLS.find((tool) => tool.name === "convert_draft_experiment");
+    const schema = draft?.inputSchema as
+      { properties: Record<string, unknown>; additionalProperties: unknown } | undefined;
+    expect(schema?.additionalProperties).toBe(false);
+    expect(schema?.properties).not.toHaveProperty("status");
+    expect(skill).not.toMatch(/status:\s*"draft"/);
+    expect(skill).not.toMatch(/net-margin lift with `convert_experiment_promote_plan`/);
+    expect(skill).toMatch(/`convert_experiment_promote_plan`[^\n]*no revenue, cost of goods/);
+    expect(skill).toContain("aggregateNetMarginArms");
+    expect(skill).toContain("computeNetMarginLift");
+    expect(skill).toMatch(/report net-margin evidence as unavailable/);
+  });
+
   it("wires stdio and Streamable HTTP for the archway-convert server", () => {
     const wiring = readJson("mcp.json") as {
       schema: string;

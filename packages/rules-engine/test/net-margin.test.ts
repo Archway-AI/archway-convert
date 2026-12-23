@@ -451,6 +451,75 @@ describe("computeNetMarginLift review regressions", () => {
   });
 });
 
+describe("computeNetMarginLift repeat buyers (convertingExposures)", () => {
+  it("accepts one exposed subject placing two orders as one conversion in TS and WASM", () => {
+    const input: NetMarginInput = {
+      control: arm("c", 1, 0, 0),
+      treatments: [
+        arm("t", 1, 2, 20, 0, 0, 0, {
+          convertingExposures: 1,
+          sumSquaredNetContributionCents: 400,
+        }),
+      ],
+    };
+    const t = both(input).treatments[0]!;
+    expect(raw(input)).not.toHaveProperty("error");
+    expect(t).toMatchObject({ orders: 2, convertingExposures: 1, netContributionCents: 20 });
+    expect(t.conversionRate).toBe(1);
+    // Without the distinct-buyer count the backwards-compatible contract still refuses orders > exposures.
+    expect(
+      kernelAndReferenceFail({
+        control: arm("c", 1, 0, 0),
+        treatments: [arm("t", 1, 2, 20, 0, 0, 0, { sumSquaredNetContributionCents: 400 })],
+      }),
+    ).toBe("Invalid net margin arm");
+  });
+
+  it("does not let repeat purchases inflate conversion rate or conversion guardrails", () => {
+    // 10 exposures, 2 distinct buyers placing 5 orders each: conversion is 0.2, not 1.0.
+    const result = both({
+      control: arm("c", 10, 2, 1000),
+      treatments: [arm("t", 10, 10, 1000, 0, 0, 0, { convertingExposures: 2 })],
+      guardrails: { minConversionsPerArm: 3 },
+    });
+    const t = result.treatments[0]!;
+    expect(t.conversionRate).toBe(0.2);
+    expect(t.conversionLiftAbs).toBe(0);
+    expect(t.guardrailReasons).toEqual([
+      "insufficient_control_conversions",
+      "insufficient_treatment_conversions",
+    ]);
+    for (const [orders, buyers] of [
+      [12, 11],
+      [2, 3],
+      [2, 0],
+    ] as const) {
+      expect(
+        kernelAndReferenceFail({
+          control: arm("c", 10, 2, 1000),
+          treatments: [arm("t", 10, orders, 1000, 0, 0, 0, { convertingExposures: buyers })],
+        }),
+      ).toBe("Invalid net margin arm");
+    }
+  });
+
+  it("fails closed on a second moment impossible for the distinct buyers", () => {
+    // 2 buyers netting 1000 need sum(x^2) >= 500000, though 10 orders alone would allow 100000.
+    const input = (squares: number): NetMarginInput => ({
+      control: arm("c", 10, 2, 1000),
+      treatments: [
+        arm("t", 10, 10, 1000, 0, 0, 0, {
+          convertingExposures: 2,
+          sumSquaredNetContributionCents: squares,
+        }),
+      ],
+    });
+    expect(kernelAndReferenceFail(input(499_999))).toBe("Invalid squared net contribution");
+    expect(bothFail(input(499_999))).toBe("Invalid squared net contribution");
+    expect(both(input(500_000)).treatments[0]!.probNetProfitPositive).not.toBeNull();
+  });
+});
+
 describe("numeric helpers", () => {
   it("rounds half away from zero", () => {
     expect(divRoundHalfAwayFromZero(5n, 2n)).toBe(3n);

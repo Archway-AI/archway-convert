@@ -175,33 +175,40 @@ export function diagnoseProfileBindings(profile: ProfileLike): BindingDiagnostic
     return anchorsOf(addonByVariant.get(from)!.block).some((next) => reaches(next, to, seen));
   }
 
+  // Runtime accepts any eligible variant in requiredVariantIds, so a dead reference only blocks publishing when
+  // no ordinary merchandise anchor is left in the list; otherwise the add-on still anchors and it is a warning.
   for (const { block, b } of addons) {
     const path = `blocks[${b}].requiredVariantIds`;
-    const orphanNote =
-      block.autoRemoveOrphan === false
-        ? ""
-        : " and autoRemoveOrphan will strip it on every cart update";
+    const hasMerchandiseAnchor = (block.requiredVariantIds ?? []).some(
+      (id) => !addonByVariant.has(id),
+    );
+    const severity = hasMerchandiseAnchor ? "warning" : "error";
+    const outcome = hasMerchandiseAnchor
+      ? "; that reference is dead, but the other required variants can still anchor it"
+      : block.autoRemoveOrphan === false
+        ? ", and no other required variant is ordinary merchandise, so it can never be anchored"
+        : ", and no other required variant is ordinary merchandise, so it can never be anchored and autoRemoveOrphan will strip it on every cart update";
     for (const anchor of anchorsOf(block)) {
       if (anchor === block.variantId)
         report({
-          severity: "error",
+          severity,
           code: "addon_self_anchor",
           path,
-          message: `add-on "${block.key}" requires its own variant "${anchor}", so it can never be anchored${orphanNote}`,
+          message: `add-on "${block.key}" requires its own variant "${anchor}"${outcome}`,
         });
       else if (reaches(anchor, block.variantId!))
         report({
-          severity: "error",
+          severity,
           code: "addon_anchor_cycle",
           path,
-          message: `add-on "${block.key}" requires add-on "${addonByVariant.get(anchor)!.block.key}", which leads back to it, so no add-on in this cycle can ever be anchored${orphanNote}`,
+          message: `add-on "${block.key}" requires add-on "${addonByVariant.get(anchor)!.block.key}", which leads back to it${outcome}`,
         });
       else
         report({
-          severity: "warning",
+          severity,
           code: "addon_anchored_to_addon",
           path,
-          message: `add-on "${block.key}" requires add-on variant "${anchor}", which never counts as an anchor`,
+          message: `add-on "${block.key}" requires add-on variant "${anchor}", which never counts as an anchor${outcome}`,
         });
     }
   }

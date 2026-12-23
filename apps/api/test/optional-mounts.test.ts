@@ -62,7 +62,8 @@ describe("optional hosted survey and quiz mounts", () => {
         signingKey: KEY,
         loadSurvey: async (tenantId, key) =>
           tenantId === "t1" && key === "how_heard" ? survey : undefined,
-        claimSubmission: createInMemorySubmissionLedger(() => NOW),
+        ...createInMemorySubmissionLedger(() => NOW),
+        storeAnswer: () => undefined,
         now: () => NOW,
       },
     });

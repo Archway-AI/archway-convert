@@ -45,12 +45,15 @@ function nonblank(value: string, name: string) {
   if (!value.trim()) throw new RangeError(`Expected a nonempty ${name}`);
 }
 
-function attributeSignature(line: UpgradeLine) {
-  return JSON.stringify(
+/** Two lines are interchangeable only when attributes, selling plan and quantity all match. */
+function lineSignature(line: UpgradeLine) {
+  return JSON.stringify([
     (line.attributes ?? [])
       .map(({ key, value }) => [key, value])
       .toSorted(([a], [b]) => (a! < b! ? -1 : a! > b! ? 1 : 0)),
-  );
+    line.sellingPlanId ?? null,
+    line.quantity,
+  ]);
 }
 
 function hasAttributes(line: UpgradeLine, wanted: readonly LineAttribute[]) {
@@ -61,7 +64,7 @@ function hasAttributes(line: UpgradeLine, wanted: readonly LineAttribute[]) {
 
 /**
  * Plans a variant swap on one cart line without losing its personalization.
- * Lines that share `fromVariantId` but differ in attributes are never guessed between.
+ * Lines that share `fromVariantId` but differ in attributes, selling plan or quantity are never guessed between.
  */
 export function planVariantUpgradePreservingAttributes(
   cartLines: readonly UpgradeLine[],
@@ -90,9 +93,10 @@ export function planVariantUpgradePreservingAttributes(
     );
     const [first] = candidates;
     if (!first) return { kind: "not_eligible", reason: "no_matching_line" };
-    // Identical lines are interchangeable, so the first one is safe; distinct personalization is not.
-    const signature = attributeSignature(first);
-    if (candidates.some((line) => attributeSignature(line) !== signature))
+    // Identical lines are interchangeable, so the first one is safe; distinct personalization, a different
+    // selling plan (subscription vs one-time) or a different quantity is not.
+    const signature = lineSignature(first);
+    if (candidates.some((line) => lineSignature(line) !== signature))
       return { kind: "ambiguous_target", matchingLineIds: candidates.map((line) => line.lineId) };
     target = first;
   }

@@ -167,6 +167,7 @@ export {
   type HostedSurveyAnswer,
   type HostedSurveyClaims,
   type HostedSurveyDeps,
+  type HostedSurveySubmissionLedger,
   type HostedSurveyVerifyResult,
   type HostedSurveyZpdEvent,
 } from "./routes/hosted-surveys.ts";

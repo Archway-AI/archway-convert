@@ -11,7 +11,7 @@ import {
   inRange,
   keepValid,
   safeLabel,
-  toCents,
+  toMinorUnits,
   type ActionInput,
   type BlockInput,
   type ConditionInput,
@@ -149,13 +149,13 @@ export function importRebuyExport(
   const data = parsed.data;
   const ctx = new ImportContext("rebuy", "rebuy");
   auditRawExport(ctx, raw);
-  const currencyCode = currencyOf(data.shop?.currency, options);
+  const currencyCode = currencyOf("rebuy", data.shop?.currency, options);
 
   const rulesets: RulesetInput[] = [];
   const rulesetBySource = new Map<string, string>();
   data.dataSources.forEach((source, i) => {
     const at = `$.dataSources[${i}]`;
-    const ruleset = keepValid(ctx, RulesetSchema, mapDataSource(ctx, source, at), at);
+    const ruleset = keepValid(ctx, RulesetSchema, mapDataSource(ctx, source, at, currencyCode), at);
     if (!ruleset) return;
     rulesets.push(ruleset);
     rulesetBySource.set(source.id, ruleset.id);
@@ -195,7 +195,7 @@ function mapSmartCart(
     .flatMap((tier) => {
       const path = `$.smartCart.tiers[${cart.tiers.indexOf(tier)}]`;
       const rewardType = TIER_REWARDS[tier.type as keyof typeof TIER_REWARDS];
-      const thresholdCents = toCents(tier.minimum);
+      const thresholdCents = toMinorUnits(tier.minimum, currencyCode);
       if (!rewardType) {
         ctx.warn(
           "dropped",
@@ -230,7 +230,9 @@ function mapSmartCart(
           ...(completedLabel ? { completedLabel } : {}),
           ...(rewardType === "free_gift" ? { giftVariantId: tier.variantId } : {}),
           ...(rewardType === "percent_discount" ? { discountPercent: tier.percentage } : {}),
-          ...(rewardType === "fixed_discount" ? { discountCents: toCents(tier.amount ?? 0) } : {}),
+          ...(rewardType === "fixed_discount"
+            ? { discountCents: toMinorUnits(tier.amount ?? 0, currencyCode) }
+            : {}),
         },
       ];
     });
@@ -261,6 +263,7 @@ function mapDataSource(
   ctx: ImportContext,
   source: z.output<typeof DataSourceSchema>,
   path: string,
+  currencyCode: string,
 ): RulesetInput {
   const rules: RuleInput[] = [];
   let usesAi = false;
@@ -268,7 +271,7 @@ function mapDataSource(
   source.rules.forEach((rule, r) => {
     const rulePath = `${path}.rules[${r}]`;
     const conditions = rule.conditions.map((c, k) =>
-      mapCondition(ctx, c, `${rulePath}.conditions[${k}]`),
+      mapCondition(ctx, c, `${rulePath}.conditions[${k}]`, currencyCode),
     );
     if (conditions.some((c) => c === undefined)) {
       // Dropping one condition would widen the rule, so the whole rule goes.
@@ -362,12 +365,13 @@ function mapCondition(
   ctx: ImportContext,
   c: RebuyCondition,
   path: string,
+  currencyCode: string,
 ): ConditionInput | undefined {
   const strings = stringValues(c);
   const set = setOperator(c.operator);
   switch (c.type) {
     case "cart_subtotal": {
-      const range = centsRange(c);
+      const range = centsRange(c, currencyCode);
       if (!range) break;
       return { type: "cart_subtotal", ...range };
     }
@@ -466,8 +470,14 @@ function numbers(c: RebuyCondition): number[] {
 }
 
 /** Rebuy compares major units; `greater_than 50` means at least 50.01. */
-function centsRange(c: RebuyCondition): { minCents?: number; maxCents?: number } | undefined {
-  const range = rangeOf(c.operator, numbers(c).map(toCents));
+function centsRange(
+  c: RebuyCondition,
+  currencyCode: string,
+): { minCents?: number; maxCents?: number } | undefined {
+  const range = rangeOf(
+    c.operator,
+    numbers(c).map((major) => toMinorUnits(major, currencyCode)),
+  );
   return (
     range && {
       ...(range.min !== undefined ? { minCents: range.min } : {}),

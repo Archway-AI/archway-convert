@@ -23,8 +23,8 @@
     },
     {
       "path": "convert/overlays/ca-production.example.json",
-      "sha256": "d2484c55806484db919df8031d560e094613e7a08e4c4046b190e002c590a5aa",
-      "bytes": 1024,
+      "sha256": "362897f99f0cc6d4eb3b1df335c0de3d808ee67c05d82ec1065387776ba10f85",
+      "bytes": 1268,
       "mediaType": "application/json"
     },
     {
@@ -59,8 +59,8 @@
     },
     {
       "path": "convert/skills/weekly-cro-loop/SKILL.md",
-      "sha256": "0049731b7bbae8ba869d118a7f12acdb46d4d57bf10a054364d3c823c4ed1c6a",
-      "bytes": 4887,
+      "sha256": "4688d8cb221b88ca666299a9ff152173c09ff6dc6d777f7482f6dc680260eaa7",
+      "bytes": 5665,
       "mediaType": "text/markdown"
     },
     {

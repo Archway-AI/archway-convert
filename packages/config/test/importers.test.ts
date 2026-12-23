@@ -696,3 +696,112 @@ describe("importVendorConfig and formatMigrationReport", () => {
     );
   });
 });
+
+describe("currency-aware minor units", () => {
+  const rebuyIn = (
+    currency: string,
+    minimum: number | string,
+    amount: number,
+    subtotal: number,
+  ) => ({
+    shop: { currency },
+    smartCart: {
+      tiers: [
+        { type: "free_shipping", minimum, label: "Free shipping" },
+        { type: "fixed_amount", minimum: 2 * Number(minimum), label: "Off", amount },
+      ],
+    },
+    dataSources: [
+      {
+        id: 1,
+        name: "Big carts",
+        rules: [
+          {
+            name: "Big",
+            conditions: [{ type: "cart_subtotal", operator: "at_least", value: subtotal }],
+            output: { type: "products", variantIds: ["gid://shopify/ProductVariant/1"] },
+          },
+        ],
+      },
+    ],
+  });
+  const popIn = (currency: string, threshold: number | string, cartMin: number) => ({
+    store: { currency },
+    bars: [{ id: "b", message: "Free shipping", freeShipping: { threshold } }],
+    popups: [
+      {
+        id: "p",
+        name: "Big cart",
+        headline: "Gift",
+        triggers: [{ type: "cart_value", min: cartMin }],
+        form: { fields: ["email"] },
+      },
+    ],
+  });
+  const rebuyAmounts = (result: ImportMigrationResult) => {
+    const bar = result.profile.blocks?.[0] as {
+      currencyCode: string;
+      tiers: Array<{ thresholdCents: number; discountCents?: number }>;
+    };
+    const condition = result.profile.rulesets?.[0]?.rules[0]?.conditions[0] as {
+      minCents: number;
+    };
+    return {
+      currencyCode: bar.currencyCode,
+      thresholds: bar.tiers.map((t) => t.thresholdCents),
+      discount: bar.tiers[1]?.discountCents,
+      subtotalMin: condition.minCents,
+    };
+  };
+  const popAmounts = (result: ImportMigrationResult) => {
+    const [bar, popup] = result.profile.promoPlacements as Array<Record<string, unknown>>;
+    return {
+      currencyCode: bar?.currencyCode,
+      freeShipping: bar?.freeShippingThresholdCents,
+      cartMin: (popup?.triggers as Array<{ minCents?: number }> | undefined)?.[0]?.minCents,
+    };
+  };
+
+  it("Rebuy: 0-decimal JPY keeps 5000 JPY as 5000 minor units", () => {
+    expect(rebuyAmounts(importRebuyExport(rebuyIn("JPY", 5000, 500, 3000)))).toEqual({
+      currencyCode: "JPY",
+      thresholds: [5000, 10000],
+      discount: 500,
+      subtotalMin: 3000,
+    });
+  });
+
+  it("Rebuy: 3-decimal KWD and BHD scale 12.345 to 12345 minor units", () => {
+    for (const currency of ["KWD", "BHD"]) {
+      expect(rebuyAmounts(importRebuyExport(rebuyIn(currency, "12.345", 1.5, 7.25)))).toEqual({
+        currencyCode: currency,
+        thresholds: [12345, 24690],
+        discount: 1500,
+        subtotalMin: 7250,
+      });
+    }
+  });
+
+  it("Pop Convert: 0-decimal JPY threshold 5000 stays 5000, not 500000", () => {
+    expect(popAmounts(importPopConvertExport(popIn("JPY", 5000, 8000)))).toEqual({
+      currencyCode: "JPY",
+      freeShipping: 5000,
+      cartMin: 8000,
+    });
+  });
+
+  it("Pop Convert: 3-decimal KWD and BHD scale 12.345 to 12345 minor units", () => {
+    for (const currency of ["KWD", "BHD"]) {
+      expect(popAmounts(importPopConvertExport(popIn(currency, "12.345", 20.5)))).toEqual({
+        currencyCode: currency,
+        freeShipping: 12345,
+        cartMin: 20500,
+      });
+    }
+  });
+
+  it("refuses an unknown currency code instead of guessing two decimals", () => {
+    expect(() => importPopConvertExport(popIn("ZZZ", 50, 10))).toThrow(ImportInputError);
+    expect(() => importRebuyExport(rebuyIn("QQQ", 50, 5, 10))).toThrow(/unknown ISO-4217/);
+  });
+});

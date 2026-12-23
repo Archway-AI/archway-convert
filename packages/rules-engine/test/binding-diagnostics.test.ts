@@ -144,13 +144,45 @@ describe("diagnoseProfileBindings", () => {
       ],
     });
     expect(diagnostics.map((d) => [d.severity, d.code, d.path])).toEqual([
-      ["error", "addon_self_anchor", "blocks[0].requiredVariantIds"],
+      ["warning", "addon_self_anchor", "blocks[0].requiredVariantIds"],
       ["error", "addon_anchor_cycle", "blocks[1].requiredVariantIds"],
       ["error", "addon_anchor_cycle", "blocks[2].requiredVariantIds"],
       ["error", "addon_anchor_cycle", "blocks[3].requiredVariantIds"],
       ["warning", "addon_anchored_to_addon", "blocks[4].requiredVariantIds"],
     ]);
     expect(diagnostics[1]!.message).toContain("autoRemoveOrphan");
+  });
+
+  it("warns, without blocking, about a dead self-reference next to an ordinary merchandise anchor", () => {
+    const diagnostics = diagnoseProfileBindings({
+      blocks: [addon("self", "v-self", ["v-self", "mug"])],
+    });
+    expect(diagnostics.map((d) => [d.severity, d.code])).toEqual([
+      ["warning", "addon_self_anchor"],
+    ]);
+    expect(diagnostics.filter((d) => d.severity === "error")).toHaveLength(0);
+    expect(diagnostics[0]!.message).toContain("can still anchor");
+  });
+
+  it("blocks a self-only anchor set and a pure add-on cycle with no ordinary merchandise", () => {
+    const selfOnly = diagnoseProfileBindings({ blocks: [addon("self", "v-self", ["v-self"])] });
+    expect(selfOnly.map((d) => [d.severity, d.code])).toEqual([["error", "addon_self_anchor"]]);
+    expect(selfOnly[0]!.message).toContain("autoRemoveOrphan");
+
+    const cycle = diagnoseProfileBindings({
+      blocks: [addon("a", "v-a", ["v-b"]), addon("b", "v-b", ["v-a"])],
+    });
+    expect(cycle.map((d) => [d.severity, d.code, d.path])).toEqual([
+      ["error", "addon_anchor_cycle", "blocks[0].requiredVariantIds"],
+      ["error", "addon_anchor_cycle", "blocks[1].requiredVariantIds"],
+    ]);
+
+    const onlyAddonAnchors = diagnoseProfileBindings({
+      blocks: [addon("ok", "v-ok", ["mug"]), addon("rider", "v-rider", ["v-ok"])],
+    });
+    expect(onlyAddonAnchors.map((d) => [d.severity, d.code])).toEqual([
+      ["error", "addon_anchored_to_addon"],
+    ]);
   });
 
   it("handles an empty profile", () => {

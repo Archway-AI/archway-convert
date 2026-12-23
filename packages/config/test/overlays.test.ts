@@ -46,6 +46,13 @@ function richBase(): Record<string, unknown> {
   return base;
 }
 
+/** The pilot's non-threshold minor-unit amounts, replaced so currency tests isolate the check under test. */
+const UPGRADE_DELTA =
+  "rulesets:rs_checkout_hardcover_upgrade/rules/r_upgrade_softcover_book/action/upgrades/0/priceDeltaCents";
+const COPURCHASE_MIN =
+  "rulesets:rs_thank_you_monetize/rules/r_personalized_copurchase/conditions/1/minCents";
+const PILOT_MONEY = { [UPGRADE_DELTA]: 1300, [COPURCHASE_MIN]: 3500 };
+
 const matrixTargets = () => [
   { storeKey: "us", overlay: US },
   { storeKey: "ca", overlay: CA },
@@ -135,6 +142,8 @@ describe("planOverlayMatrix", () => {
       "host:host",
       "landingPages:lp_personalized_storybook_gift",
       "rulesets:rs_cart_gift_wrap",
+      "rulesets:rs_checkout_hardcover_upgrade",
+      "rulesets:rs_thank_you_monetize",
       "surveys:srv_post_purchase_attribution",
     ]);
     expect(entry.plan.changes.find((c) => c.domain === "host")?.changedFields).toEqual([
@@ -215,6 +224,7 @@ describe("currency and targeting", () => {
       {
         overlayKey: "ca",
         currencyCode: "CAD",
+        monetaryOverrides: PILOT_MONEY,
         thresholdOverrides: { promo_free_shipping: { freeShippingThresholdCents: 6500 } },
         cartTransformPriceOverrides: { blk_cart_cross_sell: [{ fixedBundlePriceCents: 5200 }] },
       },
@@ -232,7 +242,11 @@ describe("currency and targeting", () => {
   });
 
   it("refuses a currency whose minor units differ unless thresholds are overridden", () => {
-    const result = resolveProfileOverlay(BASE, { overlayKey: "jp", currencyCode: "JPY" });
+    const result = resolveProfileOverlay(BASE, {
+      overlayKey: "jp",
+      currencyCode: "JPY",
+      monetaryOverrides: PILOT_MONEY,
+    });
     expect(result.ok).toBe(false);
     expect(!result.ok && result.errors.join("\n")).toMatch(
       /USD -> JPY changes minor-unit digits; set thresholdOverrides for block "blk_cart_free_shipping_bar"/,
@@ -240,6 +254,7 @@ describe("currency and targeting", () => {
     const fixed = compile({
       overlayKey: "jp",
       currencyCode: "JPY",
+      monetaryOverrides: PILOT_MONEY,
       thresholdOverrides: {
         blk_cart_free_shipping_bar: { tierThresholdsCents: [6000, 10000, 15000] },
       },
@@ -253,6 +268,7 @@ describe("currency and targeting", () => {
     const errors = errorsOf({
       overlayKey: "jp",
       currencyCode: "JPY",
+      monetaryOverrides: PILOT_MONEY,
       thresholdOverrides: { blk_cart_free_shipping_bar: { freeShippingThresholdCents: 6000 } },
     });
     expect(errors).toEqual([
@@ -268,6 +284,7 @@ describe("currency and targeting", () => {
       {
         overlayKey: "jp",
         currencyCode: "JPY",
+        monetaryOverrides: PILOT_MONEY,
         thresholdOverrides: { blk_cart_free_shipping_bar: { freeShippingThresholdCents: 6000 } },
       },
       base,
@@ -290,7 +307,10 @@ describe("currency and targeting", () => {
   }
 
   it("refuses carrying fixed_discount amounts across any currency change unless tierDiscountCents is set", () => {
-    const errors = errorsOf({ overlayKey: "ca", currencyCode: "CAD" }, fixedDiscountBase());
+    const errors = errorsOf(
+      { overlayKey: "ca", currencyCode: "CAD", monetaryOverrides: PILOT_MONEY },
+      fixedDiscountBase(),
+    );
     expect(errors).toEqual([
       '$overlay.currencyCode: USD -> CAD would carry fixed_discount amounts across currencies; set thresholdOverrides for block "blk_cart_free_shipping_bar" with tierDiscountCents',
     ]);
@@ -298,6 +318,7 @@ describe("currency and targeting", () => {
       {
         overlayKey: "jp",
         currencyCode: "JPY",
+        monetaryOverrides: PILOT_MONEY,
         thresholdOverrides: {
           blk_cart_free_shipping_bar: { tierThresholdsCents: [6000, 10000, 15000] },
         },
@@ -309,6 +330,7 @@ describe("currency and targeting", () => {
       {
         overlayKey: "ca",
         currencyCode: "CAD",
+        monetaryOverrides: PILOT_MONEY,
         thresholdOverrides: { blk_cart_free_shipping_bar: { tierDiscountCents: [700] } },
       },
       fixedDiscountBase(),
@@ -367,7 +389,12 @@ describe("currency and targeting", () => {
 
   it("refuses carrying Cart Transform fixed prices across any currency change unless overridden", () => {
     for (const currencyCode of ["CAD", "JPY"]) {
-      expect(errorsOf({ overlayKey: "x", currencyCode }, pricedBundleBase())).toContain(
+      expect(
+        errorsOf(
+          { overlayKey: "x", currencyCode, monetaryOverrides: PILOT_MONEY },
+          pricedBundleBase(),
+        ),
+      ).toContain(
         `$overlay.currencyCode: USD -> ${currencyCode} would carry Cart Transform fixed prices across currencies; set cartTransformPriceOverrides for block "blk_cart_cross_sell"`,
       );
     }
@@ -375,6 +402,7 @@ describe("currency and targeting", () => {
       {
         overlayKey: "jp",
         currencyCode: "JPY",
+        monetaryOverrides: PILOT_MONEY,
         thresholdOverrides: {
           blk_cart_free_shipping_bar: { tierThresholdsCents: [6000, 10000, 15000] },
         },
@@ -400,7 +428,12 @@ describe("currency and targeting", () => {
   it("refuses partial or mismatched cartTransformPriceOverrides", () => {
     const errors = (cartTransformPriceOverrides: unknown) =>
       errorsOf(
-        { overlayKey: "x", currencyCode: "CAD", cartTransformPriceOverrides },
+        {
+          overlayKey: "x",
+          currencyCode: "CAD",
+          monetaryOverrides: PILOT_MONEY,
+          cartTransformPriceOverrides,
+        },
         pricedBundleBase(),
       );
     expect(errors({ blk_cart_cross_sell: [{ fixedBundlePriceCents: 5800 }] })[0]).toBe(
@@ -420,13 +453,16 @@ describe("currency and targeting", () => {
   it("refuses moving a promo bar threshold that names no source currency unless overridden", () => {
     const base = richBase() as { promoPlacements: Array<Record<string, unknown>> };
     delete base.promoPlacements[0]!["currencyCode"];
-    expect(errorsOf({ overlayKey: "ca", currencyCode: "CAD" }, base)).toEqual([
+    expect(
+      errorsOf({ overlayKey: "ca", currencyCode: "CAD", monetaryOverrides: PILOT_MONEY }, base),
+    ).toEqual([
       '$overlay.currencyCode: promo "promo_free_shipping" has freeShippingThresholdCents but no currencyCode, so it cannot move to CAD; set thresholdOverrides for promo "promo_free_shipping"',
     ]);
     const { profile } = compile(
       {
         overlayKey: "ca",
         currencyCode: "CAD",
+        monetaryOverrides: PILOT_MONEY,
         thresholdOverrides: { promo_free_shipping: { freeShippingThresholdCents: 6500 } },
       },
       base,
@@ -435,6 +471,188 @@ describe("currency and targeting", () => {
       currencyCode: "CAD",
       freeShippingThresholdCents: 6500,
     });
+  });
+
+  /** The pilot with USD fixed quantity breaks on a checkout offer and on a nested post-purchase step. */
+  function quantityBreakBase(): Record<string, unknown> {
+    const base = structuredClone(BASE) as { blocks: Array<Record<string, unknown>> };
+    const upgrade = base.blocks.find((b) => b["key"] === "blk_checkout_hardcover_upgrade")!;
+    upgrade["quantityBreakTiers"] = [
+      { minQuantity: 2, percentOff: 5 },
+      { minQuantity: 3, fixedCentsOff: 500 },
+      { minQuantity: 5, fixedUnitPriceCents: 1000 },
+    ];
+    base.blocks.push({
+      key: "blk_pp_funnel",
+      surface: "post_purchase",
+      slot: "post_purchase_primary",
+      displayOrder: 1,
+      enabled: true,
+      blockType: "post_purchase_funnel",
+      steps: [
+        {
+          stepKey: "pp_bundle",
+          heading: "Add another book",
+          variantId: "gid://shopify/ProductVariant/1000000003",
+          quantityBreakTiers: [{ minQuantity: 2, fixedUnitPriceCents: 1000 }],
+        },
+      ],
+    });
+    return base;
+  }
+
+  it("refuses carrying USD quantity-break fixed amounts (offer and post-purchase step) into CAD unless overridden", () => {
+    const errors = errorsOf(
+      { overlayKey: "ca", currencyCode: "CAD", monetaryOverrides: PILOT_MONEY },
+      quantityBreakBase(),
+    );
+    expect(errors).toEqual([
+      '$overlay.currencyCode: USD -> CAD would carry blocks:blk_checkout_hardcover_upgrade/quantityBreakTiers/1/fixedCentsOff across currencies; set quantityBreakOverrides for block "blk_checkout_hardcover_upgrade" with quantityBreakTiers',
+      '$overlay.currencyCode: USD -> CAD would carry blocks:blk_pp_funnel/steps/pp_bundle/quantityBreakTiers/0/fixedUnitPriceCents across currencies; set quantityBreakOverrides for block "blk_pp_funnel" with steps.pp_bundle',
+    ]);
+    // Overriding only the offer still refuses the nested step.
+    expect(
+      errorsOf(
+        {
+          overlayKey: "ca",
+          currencyCode: "CAD",
+          monetaryOverrides: PILOT_MONEY,
+          quantityBreakOverrides: {
+            blk_checkout_hardcover_upgrade: {
+              quantityBreakTiers: [{}, { fixedCentsOff: 700 }, { fixedUnitPriceCents: 1400 }],
+            },
+          },
+        },
+        quantityBreakBase(),
+      ),
+    ).toEqual([errors[1]]);
+
+    const { profile } = compile(
+      {
+        overlayKey: "ca",
+        currencyCode: "CAD",
+        monetaryOverrides: PILOT_MONEY,
+        quantityBreakOverrides: {
+          blk_checkout_hardcover_upgrade: {
+            quantityBreakTiers: [{}, { fixedCentsOff: 700 }, { fixedUnitPriceCents: 1400 }],
+          },
+          blk_pp_funnel: { steps: { pp_bundle: [{ fixedUnitPriceCents: 1350 }] } },
+        },
+      },
+      quantityBreakBase(),
+    );
+    expect(profile.blocks.find((b) => b.key === "blk_checkout_hardcover_upgrade")).toMatchObject({
+      quantityBreakTiers: [
+        { minQuantity: 2, percentOff: 5 },
+        { minQuantity: 3, fixedCentsOff: 700 },
+        { minQuantity: 5, fixedUnitPriceCents: 1400 },
+      ],
+    });
+    const funnel = profile.blocks.find((b) => b.key === "blk_pp_funnel");
+    expect(funnel?.blockType === "post_purchase_funnel" && funnel.steps[0]).toMatchObject({
+      quantityBreakTiers: [{ minQuantity: 2, fixedUnitPriceCents: 1350 }],
+    });
+    // Same currency: nothing to replace.
+    expect(compile({ overlayKey: "us", currencyCode: "USD" }, quantityBreakBase()).ok).toBe(true);
+  });
+
+  it("refuses quantity-break overrides whose tier count or kinds do not match", () => {
+    const errors = (quantityBreakOverrides: unknown) =>
+      errorsOf(
+        {
+          overlayKey: "ca",
+          currencyCode: "CAD",
+          monetaryOverrides: PILOT_MONEY,
+          quantityBreakOverrides,
+        },
+        quantityBreakBase(),
+      );
+    expect(
+      errors({
+        blk_checkout_hardcover_upgrade: { quantityBreakTiers: [{ fixedCentsOff: 700 }] },
+      })[0],
+    ).toBe(
+      "$overlay.quantityBreakOverrides.blk_checkout_hardcover_upgrade.quantityBreakTiers: expected 3 entries, one per quantity break tier, got 1",
+    );
+    expect(
+      errors({
+        blk_checkout_hardcover_upgrade: {
+          quantityBreakTiers: [{}, { fixedUnitPriceCents: 700 }, { fixedUnitPriceCents: 1400 }],
+        },
+      })[0],
+    ).toBe(
+      '$overlay.quantityBreakOverrides.blk_checkout_hardcover_upgrade.quantityBreakTiers.1: tier 1 is fixedCentsOff; set { "fixedCentsOff": <minor units> }',
+    );
+    expect(errors({ blk_pp_funnel: { steps: { pp_missing: [{}] } } })[0]).toBe(
+      '$overlay.quantityBreakOverrides.blk_pp_funnel.steps.pp_missing: unknown stepKey in block "blk_pp_funnel"',
+    );
+  });
+
+  it("refuses uncovered monetary fields (subtotal ranges, price filters, upgrade deltas) on a currency change", () => {
+    const base = structuredClone(BASE) as {
+      rulesets: Array<{
+        id: string;
+        rules: Array<{ id: string; action: Record<string, unknown> }>;
+      }>;
+    };
+    const monetize = base.rulesets.find((r) => r.id === "rs_thank_you_monetize")!;
+    const backfill = monetize.rules.find((r) => r.id === "r_bestsellers_backfill")!;
+    // A zero amount means the same in every currency, so only maxPriceCents needs replacing.
+    backfill.action["minPriceCents"] = 0;
+    backfill.action["maxPriceCents"] = 4500;
+    const PRICE_FILTER =
+      "rulesets:rs_thank_you_monetize/rules/r_bestsellers_backfill/action/maxPriceCents";
+
+    const errors = errorsOf({ overlayKey: "ca", currencyCode: "CAD" }, base);
+    expect(errors).toEqual([
+      `$overlay.currencyCode: USD -> CAD would carry priceDeltaCents at ${UPGRADE_DELTA} across currencies; set monetaryOverrides["${UPGRADE_DELTA}"]`,
+      `$overlay.currencyCode: USD -> CAD would carry minCents at ${COPURCHASE_MIN} across currencies; set monetaryOverrides["${COPURCHASE_MIN}"]`,
+      `$overlay.currencyCode: USD -> CAD would carry maxPriceCents at ${PRICE_FILTER} across currencies; set monetaryOverrides["${PRICE_FILTER}"]`,
+    ]);
+    // A partial override still refuses whatever it left out.
+    expect(
+      errorsOf(
+        { overlayKey: "ca", currencyCode: "CAD", monetaryOverrides: { [UPGRADE_DELTA]: 1300 } },
+        base,
+      ),
+    ).toEqual(errors.slice(1));
+
+    const { profile } = compile(
+      {
+        overlayKey: "ca",
+        currencyCode: "CAD",
+        monetaryOverrides: { ...PILOT_MONEY, [PRICE_FILTER]: 2000 },
+      },
+      base,
+    );
+    const ruleset = profile.rulesets.find((r) => r.id === "rs_thank_you_monetize")!;
+    expect(ruleset.rules.find((r) => r.id === "r_bestsellers_backfill")?.action).toMatchObject({
+      minPriceCents: 0,
+      maxPriceCents: 2000,
+    });
+    expect(ruleset.rules.find((r) => r.id === "r_personalized_copurchase")?.conditions[1]).toEqual({
+      type: "cart_subtotal",
+      minCents: 3500,
+    });
+    const upgrade = profile.rulesets.find((r) => r.id === "rs_checkout_hardcover_upgrade")!;
+    expect(upgrade.rules[0]!.action).toMatchObject({ upgrades: [{ priceDeltaCents: 1300 }] });
+  });
+
+  it("refuses monetaryOverrides that name no monetary field", () => {
+    expect(
+      errorsOf({
+        overlayKey: "ca",
+        monetaryOverrides: { "rulesets:rs_cart_gift_wrap/rules/nope/minCents": 1 },
+      }),
+    ).toEqual([
+      "$overlay.monetaryOverrides.rulesets:rs_cart_gift_wrap/rules/nope/minCents: no such monetary field (quantity breaks, Cart Transform prices and progress/promo bar thresholds use their dedicated overrides)",
+    ]);
+    expect(
+      parseConvertOverlay({
+        overlayKey: "x",
+        monetaryOverrides: { "rulesets:a/__proto__/minCents": 1 },
+      }).ok,
+    ).toBe(false);
   });
 
   it("refuses unknown currency codes", () => {

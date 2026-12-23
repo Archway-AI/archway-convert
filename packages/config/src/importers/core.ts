@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { isKnownCurrencyCode, parseDecimalMoneyToMinorUnits } from "../currency.ts";
 import {
   BlockSchema,
   HostBindingSchema,
@@ -238,14 +239,36 @@ export function safeLabel(value: string): string {
   return value.replace(/[^A-Za-z0-9_ -]/g, "").slice(0, 40) || "unknown";
 }
 
-export function toCents(major: number): number {
-  return Math.round(major * 100);
+/**
+ * Converts a vendor major-unit amount to the currency's ISO-4217 minor units (5000 JPY -> 5000,
+ * 12.345 KWD -> 12345, 12.34 USD -> 1234), rounding half up past the currency's exponent. Delegates to the
+ * shared `parseDecimalMoneyToMinorUnits`, so importers never assume two decimal places.
+ * Throws a RangeError for an unknown currency or an amount that cannot be represented exactly.
+ */
+export function toMinorUnits(major: number, currencyCode: string): number {
+  const minor =
+    Number.isFinite(major) && major >= 0
+      ? parseDecimalMoneyToMinorUnits(major.toFixed(6), currencyCode, { roundHalfUp: true })
+      : undefined;
+  if (minor === undefined) {
+    throw new RangeError(`Cannot convert ${major} to ${currencyCode} minor units`);
+  }
+  return minor;
 }
 
-export function currencyOf(value: unknown, options: ImportOptions): string {
-  const code = typeof value === "string" ? value.trim().toUpperCase() : "";
-  if (/^[A-Z]{3}$/.test(code)) return code;
-  return options.currencyCode ?? "USD";
+/**
+ * The export's currency, else `options.currencyCode`, else USD. Fails closed on an unknown ISO-4217 code, because
+ * every money amount is scaled by that currency's minor-unit exponent.
+ */
+export function currencyOf(vendor: ImportVendor, value: unknown, options: ImportOptions): string {
+  const raw = typeof value === "string" ? value.trim().toUpperCase() : "";
+  const code = /^[A-Z]{3}$/.test(raw) ? raw : (options.currencyCode ?? "USD");
+  if (!isKnownCurrencyCode(code)) {
+    throw new ImportInputError(vendor, [
+      `currency: unknown ISO-4217 currency code "${safeLabel(code)}"`,
+    ]);
+  }
+  return code;
 }
 
 export function countryList(values: readonly string[] | undefined): string[] | undefined {

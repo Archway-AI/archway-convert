@@ -354,6 +354,11 @@ export function createReviewsProofClient(options: ReviewsProofClientOptions): Re
       batches.map(async (ids) => {
         try {
           const found = await fetchBatch(endpoint, ids, controller.signal);
+          // A batch that resolves after the deadline (its fetch ignored the abort) is stale: a newer lookup may
+          // already have cached fresher summaries for these ids, so it must not touch the result or the cache.
+          if (timedOut || controller.signal.aborted) {
+            return;
+          }
           for (const id of ids) {
             const summary = found.get(id) ?? null;
             remember(id, summary);
