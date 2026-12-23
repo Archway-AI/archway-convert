@@ -17,3 +17,9 @@ export {
   type TenantRevisionRow,
   type TenantTransactionOptions,
 } from "./rls.ts";
+export {
+  claimHostedSurveySubmission,
+  releaseHostedSurveySubmission,
+  storeHostedSurveyAnswer,
+  type HostedSurveyClaimMeta,
+} from "./hosted-surveys.ts";

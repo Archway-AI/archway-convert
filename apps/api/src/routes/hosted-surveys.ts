@@ -70,8 +70,19 @@ export function verifyHostedSurveyToken(
  * retry with the same link. A reservation that is never released is the committed claim.
  */
 export interface HostedSurveySubmissionLedger {
-  claimSubmission(tenantId: string, jti: string, expMs: number): Promise<boolean>;
+  claimSubmission(
+    tenantId: string,
+    jti: string,
+    expMs: number,
+    meta: HostedSurveyClaimMeta,
+  ): Promise<boolean>;
   releaseSubmission(tenantId: string, jti: string): Promise<unknown> | unknown;
+}
+
+/** What the claimed link answers, for a ledger that records it. */
+export interface HostedSurveyClaimMeta {
+  readonly surveyKey: string;
+  readonly orderId?: string | undefined;
 }
 
 const ledgerKey = (tenantId: string, jti: string) => `${tenantId}\u0000${jti}`;
@@ -255,7 +266,11 @@ export function hostedSurveyRoutes(deps: HostedSurveyDeps): Hono {
       return c.json({ error: "invalid_answer" }, 422);
     }
 
-    if (!(await deps.claimSubmission(claims.tenantId, claims.jti, claims.exp * 1000))) {
+    const claimed = await deps.claimSubmission(claims.tenantId, claims.jti, claims.exp * 1000, {
+      surveyKey: claims.surveyKey,
+      orderId: claims.orderId,
+    });
+    if (!claimed) {
       return c.json({ error: "already_submitted" }, 409);
     }
 

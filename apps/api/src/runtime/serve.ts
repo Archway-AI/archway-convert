@@ -11,6 +11,8 @@ import { createShadowLeadSender } from "../routes/promo-leads.ts";
 import { createSignedStorefrontSessionResolver } from "../storefront-auth.ts";
 import { serveApi } from "../server.ts";
 import { parseRuntimeEnv, type RuntimeConfig } from "./env.ts";
+import { createPgHostedSurveyDeps } from "./hosted-survey-pg.ts";
+import { createPgQuizDeps } from "./quiz-pg.ts";
 
 const unboundHost: ConvertHostPort = {
   async writeOrderMetafield() {
@@ -131,8 +133,21 @@ export async function bootConvertApiServer(
         ? { shopifyAdminSessionAuth: config.shopifyAdminSessionAuth }
         : {}),
       ...(config.shopifyShellProvisioningSecret
-        ? { shopifyShellProvisioningSecret: config.shopifyShellProvisioningSecret }
+        ? {
+            shopifyShellProvisioningSecret: config.shopifyShellProvisioningSecret,
+            storefrontSessionSecret: config.storefrontSessionSecret,
+          }
         : {}),
+      // Opt-in storefront surfaces: unset flags leave them unmounted, so every path stays a 404.
+      ...(config.enableHostedSurveys && config.hostedSurveySigningSecret
+        ? {
+            hostedSurveyDeps: createPgHostedSurveyDeps({
+              pool,
+              signingKey: config.hostedSurveySigningSecret.reveal(),
+            }),
+          }
+        : {}),
+      ...(config.enableQuizzes ? { quizDeps: createPgQuizDeps({ pool }) } : {}),
       renderTimeoutMs: config.renderTimeoutMs,
       rateLimits: { trustedProxyHops: config.trustedProxyHops },
       resolveCommerceTenant:

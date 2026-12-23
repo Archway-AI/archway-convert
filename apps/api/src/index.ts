@@ -165,6 +165,7 @@ export {
   mintHostedSurveyToken,
   verifyHostedSurveyToken,
   type HostedSurveyAnswer,
+  type HostedSurveyClaimMeta,
   type HostedSurveyClaims,
   type HostedSurveyDeps,
   type HostedSurveySubmissionLedger,
@@ -201,7 +202,10 @@ export {
   type WarrantContext,
 } from "./action-ledger-v2.ts";
 export {
+  DEFAULT_SHELL_STOREFRONT_SESSION_TTL_SECONDS,
+  MAX_SHELL_STOREFRONT_SESSION_TTL_SECONDS,
   MAX_SHOPIFY_SHELL_BODY_BYTES,
+  MIN_SHELL_STOREFRONT_SESSION_TTL_SECONDS,
   SHOPIFY_SHELL_BRIDGE_CONTEXT,
   SHOPIFY_SHELL_BRIDGE_PREFIX,
   shopifyShellBridgeRoutes,

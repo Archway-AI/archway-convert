@@ -166,6 +166,11 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
    * redact-shop, redact-customer). Unset: every one of those paths is a 404.
    */
   readonly shopifyShellProvisioningSecret?: Secret | undefined;
+  /**
+   * Signs the storefront session tokens `POST /v1/host/shopify/shell/storefront-session` mints. Only read when the
+   * shell bridge is mounted; unset there, that path answers 503.
+   */
+  readonly storefrontSessionSecret?: Secret | undefined;
   /** Render budget, clamped to at most 800 ms. */
   readonly renderTimeoutMs?: number | undefined;
   /** Defaults to true. Only an explicit `false` accepts untimestamped (replayable) requests. */
@@ -386,6 +391,9 @@ export function createApp(deps: ApiDeps): Hono {
   }
   if (deps.shopifyShellProvisioningSecret && !isStrongSecret(deps.shopifyShellProvisioningSecret)) {
     throw new Error(`shopifyShellProvisioningSecret must be at least ${MIN_SECRET_BYTES} bytes`);
+  }
+  if (deps.storefrontSessionSecret && !isStrongSecret(deps.storefrontSessionSecret)) {
+    throw new Error(`storefrontSessionSecret must be at least ${MIN_SECRET_BYTES} bytes`);
   }
   if (deps.webhooks?.commerceReceiver && deps.webhooks.resolveCommerceWebhookTenant) {
     throw new Error(
@@ -677,6 +685,7 @@ export function createApp(deps: ApiDeps): Hono {
         dedupeReplays: deps.dedupeReplays,
         rateLimit: preAuth("shopifyShell"),
         now: deps.now,
+        storefrontSessionSecret: deps.storefrontSessionSecret,
       }),
     );
   }

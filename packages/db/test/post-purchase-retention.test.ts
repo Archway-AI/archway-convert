@@ -1135,6 +1135,9 @@ describe("migration 0016 role contract", () => {
     return dir;
   }
 
+  /** Every migration up to and including 0016, so these assertions stay about 0016 as later migrations land. */
+  const through0016 = (): string => migrationsBefore("0017");
+
   async function owner(pool: pg.Pool): Promise<string> {
     const res = await pool.query<{ owner: string }>(
       "select proowner::regrole::text as owner from pg_proc where oid = $1::regprocedure",
@@ -1169,7 +1172,9 @@ describe("migration 0016 role contract", () => {
 
   it("applies on a fresh database as SUPERUSER and hands the purge to convert_retention_owner without TEMP", async () => {
     const pool = await freshDatabase();
-    expect((await migrate(pool)).applied.at(-1)).toBe("0016_post_purchase_retention.sql");
+    expect((await migrate(pool, through0016())).applied.at(-1)).toBe(
+      "0016_post_purchase_retention.sql",
+    );
     expect(await owner(pool)).toBe("convert_retention_owner");
     const temp = await pool.query(
       "select has_database_privilege('convert_retention_owner', current_database(), 'TEMP') as temp",
@@ -1193,7 +1198,9 @@ describe("migration 0016 role contract", () => {
     });
     await seedReference(pool, tenant, "live", { funnel: "1 hour", ledger: "1 hour" });
 
-    expect((await migrate(pool)).applied).toEqual(["0016_post_purchase_retention.sql"]);
+    expect((await migrate(pool, through0016())).applied).toEqual([
+      "0016_post_purchase_retention.sql",
+    ]);
     const after = await pool.query<{ name: string; checksum: string }>(
       "select name, checksum from public.convert_schema_migrations where name < '0016' order by name",
     );
@@ -1212,7 +1219,9 @@ describe("migration 0016 role contract", () => {
 
   it("as a NOSUPERUSER BYPASSRLS managed role keeps the purge, and it answers through FORCE RLS", async () => {
     const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
-    expect((await migrate(asRole)).applied).toContain("0016_post_purchase_retention.sql");
+    expect((await migrate(asRole, through0016())).applied).toContain(
+      "0016_post_purchase_retention.sql",
+    );
     expect(await owner(asAdmin)).toBe(user.name);
     await exercisePurge(asAdmin);
   });
@@ -1221,7 +1230,7 @@ describe("migration 0016 role contract", () => {
     const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
     await migrate(asRole, migrationsBefore("0016"));
     await admin.query(`alter role ${user.name} nobypassrls`);
-    await expect(migrate(asRole)).rejects.toMatchObject({
+    await expect(migrate(asRole, through0016())).rejects.toMatchObject({
       code: "42501",
       message: expect.stringContaining("0016_post_purchase_retention: the migration role must be"),
     });
@@ -1234,7 +1243,7 @@ describe("migration 0016 role contract", () => {
     await admin.query(`alter role ${user.name} nobypassrls`);
     // Membership that inherits privileges but cannot SET ROLE, so ALTER ... OWNER TO would fail.
     await admin.query(`grant convert_retention_owner to ${user.name} with inherit true, set false`);
-    await expect(migrate(asRole)).rejects.toMatchObject({
+    await expect(migrate(asRole, through0016())).rejects.toMatchObject({
       code: "42501",
       message: expect.stringContaining(
         "hold SET on a NOLOGIN NOSUPERUSER BYPASSRLS convert_retention_owner",
@@ -1243,7 +1252,9 @@ describe("migration 0016 role contract", () => {
     expect(await recorded0016(asAdmin)).toEqual({ recorded: 0, indexes: 0, purge: false });
 
     await admin.query(`grant convert_retention_owner to ${user.name} with set true`);
-    expect((await migrate(asRole)).applied).toEqual(["0016_post_purchase_retention.sql"]);
+    expect((await migrate(asRole, through0016())).applied).toEqual([
+      "0016_post_purchase_retention.sql",
+    ]);
     expect(await owner(asAdmin)).toBe("convert_retention_owner");
     const schema = await asAdmin.query(
       "select has_schema_privilege('convert_retention_owner', 'convert', 'CREATE') as create",
@@ -1259,7 +1270,7 @@ describe("migration 0016 role contract", () => {
     // convert_retention_owner is cluster-wide, so the LOGIN window stays as short as the refused migration.
     await admin.query("alter role convert_retention_owner login");
     try {
-      await expect(migrate(asRole)).rejects.toMatchObject({
+      await expect(migrate(asRole, through0016())).rejects.toMatchObject({
         code: "42501",
         message: expect.stringContaining(
           "the existing convert_retention_owner role must be NOLOGIN NOSUPERUSER BYPASSRLS",
@@ -1269,7 +1280,9 @@ describe("migration 0016 role contract", () => {
       await admin.query("alter role convert_retention_owner nologin");
     }
     expect(await recorded0016(asAdmin)).toEqual({ recorded: 0, indexes: 0, purge: false });
-    expect((await migrate(asRole)).applied).toEqual(["0016_post_purchase_retention.sql"]);
+    expect((await migrate(asRole, through0016())).applied).toEqual([
+      "0016_post_purchase_retention.sql",
+    ]);
     expect(await owner(asAdmin)).toBe("convert_retention_owner");
   });
 
