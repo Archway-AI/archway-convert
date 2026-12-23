@@ -807,6 +807,102 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
     });
   });
 
+  describe("data-request", () => {
+    const GID_ORDER = "9007199254740993";
+    const LEGACY_ORDER = "9007199254740995";
+
+    it("exports only the requested shopper's order-linked records under strict RLS, excludes neighbors and other shops, and returns empty after redact-customer", async () => {
+      const shop = newShop();
+      const otherShop = newShop();
+      const { tenantId } = await provision(shop);
+      const { tenantId: otherTenantId } = await provision(otherShop);
+
+      await seedOrder(tenantId, `gid://shopify/Order/${GID_ORDER}`);
+      await seedOrder(tenantId, LEGACY_ORDER);
+      await seedOrder(tenantId, "gid://shopify/Order/9007199254740992");
+      await seedOrder(otherTenantId, `gid://shopify/Order/${GID_ORDER}`);
+
+      const res = await shell("data-request", {
+        ...shop,
+        ordersRequested: [GID_ORDER, `gid://shopify/Order/${LEGACY_ORDER}`],
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        status: string;
+        tenantId: string;
+        orderReceipts: Array<{ orderId: string }>;
+        surveyResponses: Array<{ orderId: string }>;
+        surveyImpressions: Array<{ orderId: string }>;
+        experimentExposures: Array<{ orderId: string }>;
+      };
+      expect(body.status).toBe("ok");
+      expect(body.tenantId).toBe(tenantId);
+      const sortIds = (rows: Array<{ orderId: string }>) => rows.map((r) => r.orderId).sort();
+      expect(sortIds(body.orderReceipts)).toEqual([
+        LEGACY_ORDER,
+        `gid://shopify/Order/${GID_ORDER}`,
+      ]);
+      expect(sortIds(body.surveyResponses)).toEqual([
+        LEGACY_ORDER,
+        `gid://shopify/Order/${GID_ORDER}`,
+      ]);
+      expect(sortIds(body.surveyImpressions)).toEqual([
+        LEGACY_ORDER,
+        `gid://shopify/Order/${GID_ORDER}`,
+      ]);
+      expect(sortIds(body.experimentExposures)).toEqual([
+        LEGACY_ORDER,
+        `gid://shopify/Order/${GID_ORDER}`,
+      ]);
+
+      // Unknown shop returns skipped_unknown_tenant with empty arrays.
+      const unknownRes = await shell("data-request", {
+        ...newShop(),
+        ordersRequested: [GID_ORDER],
+      });
+      expect(unknownRes.status).toBe(200);
+      expect(await unknownRes.json()).toMatchObject({
+        status: "skipped_unknown_tenant",
+        orderReceipts: [],
+        surveyResponses: [],
+      });
+
+      // After redact-customer, a subsequent data-request returns empty arrays.
+      await shell("redact-customer", {
+        ...shop,
+        ordersToRedact: [GID_ORDER, LEGACY_ORDER],
+      });
+      const afterRedact = await shell("data-request", {
+        ...shop,
+        ordersRequested: [GID_ORDER, LEGACY_ORDER],
+      });
+      expect(afterRedact.status).toBe(200);
+      expect(await afterRedact.json()).toMatchObject({
+        status: "ok",
+        tenantId,
+        orderReceipts: [],
+        surveyResponses: [],
+        surveyImpressions: [],
+        experimentExposures: [],
+      });
+    });
+
+    it("refuses malformed requests and >10,000 orders", async () => {
+      const shop = newShop();
+      expect(
+        (await shell("data-request", { ...shop, ordersRequested: ["1".repeat(129)] })).status,
+      ).toBe(400);
+      expect(
+        (
+          await shell("data-request", {
+            ...shop,
+            ordersRequested: Array.from({ length: 10_001 }, () => "1"),
+          })
+        ).status,
+      ).toBe(400);
+    });
+  });
+
   /** The shop's exported profile parses, plans valid and applies: what the Admin Studio needs. */
   async function expectAppliableProfile(shopDomain: string, tenantId: string): Promise<void> {
     const exported = await admin(shopDomain, "GET", "/v1/config/export");
