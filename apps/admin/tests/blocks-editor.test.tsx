@@ -1080,7 +1080,7 @@ describe("blocks workspace", () => {
     };
     const applied = fakeApi({ ...base, profile: paused as Json });
     await mount(page({ profile: paused, initialEditKey: "pair" }));
-    expect(shown("h1")).toBe("Edit block");
+    expect(shown("h2")).toBe("Edit block");
     expect(container.querySelector('.back-link[href="/blocks"] svg')).not.toBeNull();
     expect(shown()).toContain("Unchanged advanced settings: bundles, custom line attributes");
     expect(button("Save draft").disabled).toBe(true);
@@ -1165,7 +1165,7 @@ describe("blocks workspace", () => {
 
   it("starts each new type in its own location and refuses a taken key", async () => {
     await mount(page({ initialNew: true }));
-    expect(shown("h1")).toBe("New block");
+    expect(shown("h2")).toBe("New block");
     await enter("Placement slot", "custom");
     await enter("Block type", "smart_cart_progress_bar");
     expect(field("Location")!.value).toBe("cart");
@@ -1197,7 +1197,7 @@ describe("blocks workspace", () => {
     expect(edit).toMatchObject({ mode: "create", entry: { enabled: false } });
     expect(edit!.entry).not.toHaveProperty("experimentKey");
     await mount(page({ initialEditKey: "pair-copy" }));
-    expect(shown("h1")).toBe("Edit block");
+    expect(shown("h2")).toBe("Edit block");
     await mount(page());
     expect(router.push).toHaveBeenCalledOnce();
     expect(shown("main")).toContain("DisabledDraft changes");

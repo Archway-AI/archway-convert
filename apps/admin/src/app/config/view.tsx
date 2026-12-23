@@ -1,6 +1,6 @@
 import { serializeCanonicalProfile } from "@archwayai/convert-config";
 import { review, type ConfigBaseline } from "../../plan";
-import { WorkspaceStateSync } from "../workspace";
+import { PageTitle, WorkspaceStateSync } from "../workspace";
 import { ConfigActivityView, ConfigReviewView, ConfigTabs } from "./config-views";
 import type { EditorView } from "./editor";
 
@@ -17,7 +17,7 @@ export function ConfigView({
     return (
       <>
         <WorkspaceStateSync state="unavailable" />
-        <h1>Configuration</h1>
+        <PageTitle>Configuration</PageTitle>
         <ConfigTabs active="review" />
         <p className="warning" role="status">
           {baseline.notice}

@@ -24,6 +24,7 @@ import Promos from "../src/app/promos/page";
 import Shell from "../src/app/shell";
 import Surveys from "../src/app/surveys/page";
 import { SurveyPanels } from "../src/app/surveys/survey-panels";
+import { GET as consoleFrame } from "../src/app/api/console/frame/route";
 import { GET as overview } from "../src/app/api/analytics/overview/route";
 import { GET as summary } from "../src/app/api/surveys/summary/route";
 import type { LiveOverviewResponse, LiveSurveysSummaryResponse } from "../src/live-data";
@@ -809,7 +810,7 @@ it("claims nothing in the top bar before a configured page loads and keeps varia
   ]) {
     pathnameMock.mockReturnValue(route);
     const liveHtml = render(
-      <Shell reportingConfigured workspaceConfigured>
+      <Shell reportingConfigured workspaceConfigured envEmbedded>
         <div />
       </Shell>,
     );
@@ -819,7 +820,7 @@ it("claims nothing in the top bar before a configured page loads and keeps varia
     expect(liveHtml, route).not.toContain("Sample workspace");
 
     const previewHtml = render(
-      <Shell reportingConfigured={false} workspaceConfigured={false}>
+      <Shell reportingConfigured={false} workspaceConfigured={false} envEmbedded>
         <div />
       </Shell>,
     );
@@ -1366,6 +1367,60 @@ describe("multi-store Console OIDC", () => {
     }
   });
 
+  describe("the shared menu's data", () => {
+    const frame = {
+      schema: "archway.console-frame.v1",
+      org: { id: "org-1", name: "Fieldwork Group", role: "owner" },
+      otherOrgs: [],
+      apps: [],
+      stores: [{ id: STORE_A, name: "Fieldwork Goods", host: "shopify" }],
+      attention: { total: 0, byApp: {}, incomplete: [] },
+      links: {
+        home: "/",
+        stores: "/stores",
+        attention: "/",
+        people: null,
+        orgSettings: null,
+        mySettings: "/account",
+      },
+    };
+    const ask = async () =>
+      consoleFrame(new Request(`${AUDIENCE}/api/console/frame`, { headers: await headerMock() }));
+
+    it("asks Console with the person's verified token", async () => {
+      await signIn({ store_id: STORE_A, store_role: "owner" });
+      upstream.mockImplementation(() => Response.json(frame));
+      const response = await ask();
+      expect(await response.json()).toEqual({ frame, consoleUrl: ISSUER });
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      expect(upstream.mock.calls).toEqual([[`${ISSUER}/api/apps/v1/frame`]]);
+      const [, init] = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/frame"))!;
+      const sent = (await headerMock()).get("authorization");
+      expect(new Headers(init?.headers).get("authorization")).toBe(sent);
+    });
+
+    it("never sends a token it could not verify", async () => {
+      headerMock.mockResolvedValue(new Headers({ authorization: "Bearer a.b.c" }));
+      expect((await ask()).status).toBe(401);
+      headerMock.mockResolvedValue(new Headers());
+      expect((await ask()).status).toBe(401);
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it("answers no frame when Console does not", async () => {
+      await signIn({ store_id: STORE_A, store_role: "owner" });
+      upstream.mockImplementation(() => new Response(null, { status: 503 }));
+      expect(await (await ask()).json()).toEqual({ frame: null, consoleUrl: null });
+    });
+
+    it("answers no frame, and calls nobody, without Console sign-in", async () => {
+      headerMock.mockResolvedValue(new Headers());
+      vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+      expect(await (await ask()).json()).toEqual({ frame: null, consoleUrl: null });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
   it("links all six pages back to the validated Console URL", async () => {
     await signIn();
     vi.stubEnv("CONVERT_CONSOLE_URL", "https://console.example.org/");
@@ -1409,6 +1464,7 @@ describe("multi-store Console OIDC", () => {
     async (path) => {
       pathnameMock.mockReturnValue(path);
       vi.stubEnv("CONVERT_API_URL", undefined);
+      vi.stubEnv("CONVERT_ADMIN_EMBEDDED", "1");
       const html = render(await Layout({ children: null }));
       expect(html).toContain("Store workspace");
       expect(html).not.toContain("Live workspace");

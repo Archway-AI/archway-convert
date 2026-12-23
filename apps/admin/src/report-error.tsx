@@ -1,4 +1,4 @@
-import { WorkspaceStateSync } from "./app/workspace";
+import { PageTitle, WorkspaceStateSync } from "./app/workspace";
 
 /** What the merchant can do about a failed load. */
 export function recoveryMessage(
@@ -53,7 +53,7 @@ export function ReportError({
   return (
     <>
       <WorkspaceStateSync state="unavailable" />
-      <h1>{title}</h1>
+      <PageTitle>{title}</PageTitle>
       <div role="alert" className="warning">
         {recoveryMessage(error, status, surface)}
         {error === "store_selection_required" && consoleUrl && (

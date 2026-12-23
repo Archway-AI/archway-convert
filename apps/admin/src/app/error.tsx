@@ -1,6 +1,6 @@
 "use client";
 import { Button } from "@archwayai/ui/ui";
-import { WorkspaceStateSync } from "./workspace";
+import { PageTitle, WorkspaceStateSync } from "./workspace";
 
 export default function RouteError({
   error,
@@ -17,7 +17,7 @@ export default function RouteError({
   return (
     <>
       <WorkspaceStateSync state="unavailable" />
-      <h1>Something went wrong</h1>
+      <PageTitle>Something went wrong</PageTitle>
       <div role="alert" className="warning">
         This page could not be displayed. Try again, or refresh the page if the problem continues.
       </div>

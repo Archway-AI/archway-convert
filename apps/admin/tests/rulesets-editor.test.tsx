@@ -1370,7 +1370,7 @@ describe("rulesets workspace", () => {
   it("edits, simulates, stages and publishes", async () => {
     const applied = fakeApi(base);
     await mount(page({ initialEditKey: "pairings" }));
-    expect(shown("h1")).toBe("Edit ruleset");
+    expect(shown("h2")).toBe("Edit ruleset");
     expect(button("Save draft").disabled).toBe(true);
     expect(outcome()).toBe("linen-towel via linen");
     await enter("Minimum subtotal", "100");
@@ -1412,7 +1412,7 @@ describe("rulesets workspace", () => {
 
   it("creates a ruleset and refuses an ID in use", async () => {
     await mount(page({ initialNew: true }));
-    expect(shown("h1")).toBe("New ruleset");
+    expect(shown("h2")).toBe("New ruleset");
     await enter("Recommended variant IDs", "teapot");
     await enter("Ruleset ID", "pairings");
     expect(shown('[role="alert"]')).toContain("ID pairings already exists.");

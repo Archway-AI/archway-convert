@@ -1,6 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
 import {
-  CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256,
   CONVERT_ADMIN_THEME_SCRIPT_SHA256,
   parseConsoleReturnUrl,
   parseEmbeddedMode,
@@ -46,7 +45,7 @@ function contentSecurityPolicy(nonce: string, ancestors: readonly string[]) {
     "base-uri 'self'",
     "form-action 'self'",
     "object-src 'none'",
-    `script-src 'self' 'nonce-${nonce}' 'sha256-${CONVERT_ADMIN_THEME_SCRIPT_SHA256}' 'sha256-${CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256}'${devEval}${appBridge ? " https://cdn.shopify.com" : ""}`,
+    `script-src 'self' 'nonce-${nonce}' 'sha256-${CONVERT_ADMIN_THEME_SCRIPT_SHA256}'${devEval}${appBridge ? " https://cdn.shopify.com" : ""}`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: https:",
     "font-src 'self' data:",

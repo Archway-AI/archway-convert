@@ -503,7 +503,7 @@ describe("ShopifyWorkspaceLoader query hydration", () => {
   it("opens a blank editor for ?new=1", async () => {
     serve({ "/api/config/baseline": ok(baselineBody) });
     const html = await mount(<ShopifyWorkspaceLoader page="blocks" initialNew />);
-    expect(html).toContain("<h1>New block</h1>");
+    expect(html).toContain("<h2>New block</h2>");
     expect(html).not.toContain('value="Live matching cups"');
   });
 

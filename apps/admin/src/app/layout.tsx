@@ -2,17 +2,18 @@ import type { ReactNode } from "react";
 import { headers } from "next/headers";
 import "@fontsource-variable/instrument-sans";
 import "@fontsource-variable/geist-mono";
-import { adminAuthMode } from "../auth";
+import { adminAuthMode, consoleOidcMode } from "../auth";
 import {
   parseConsoleReturnUrl,
   parseEmbeddedMode,
   parseShopifyApiKey,
-  sidebarPrePaintScript,
   themePrePaintScript,
 } from "../chrome";
 import { EMBED_QUERY_HEADER } from "../embed-header";
 import { hasLiveConfigSource } from "../plan";
 import Shell from "./shell";
+import "@archwayai/ui/styles.css";
+import "@archwayai/ui/shell.css";
 import "./admin.css";
 
 export const dynamic = "force-dynamic";
@@ -49,9 +50,8 @@ export default async function Layout({ children }: { children: ReactNode }) {
             />
           </>
         )}
-        {/* Static package constants with pinned CSP hashes (see CONVERT_ADMIN_*_SCRIPT_SHA256). */}
+        {/* A static package constant with a pinned CSP hash (CONVERT_ADMIN_THEME_SCRIPT_SHA256). */}
         <script dangerouslySetInnerHTML={{ __html: themePrePaintScript }} />
-        <script dangerouslySetInnerHTML={{ __html: sidebarPrePaintScript }} />
       </head>
       <body>
         <Shell
@@ -59,6 +59,7 @@ export default async function Layout({ children }: { children: ReactNode }) {
           workspaceConfigured={hasLiveConfigSource()}
           envEmbedded={envEmbedded}
           initialQueryEmbedded={initialQueryEmbedded}
+          consoleSignIn={consoleOidcMode() === "on"}
           consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
         >
           {children}

@@ -1258,7 +1258,7 @@ describe("experiment editor", () => {
   it("edits the split and checks, previews, stages and publishes", async () => {
     const applied = fakeApi(base);
     await mount(page({ initialEditKey: "checkout-pair" }));
-    expect(shown("h1")).toBe("Edit experiment");
+    expect(shown("h2")).toBe("Edit experiment");
     expect(button("Save draft").disabled).toBe(true);
     expect([...(field("Status") as HTMLSelectElement).options].map(({ value }) => value)).toEqual([
       "draft",
