@@ -52,6 +52,8 @@ const UPGRADE_DELTA =
 const COPURCHASE_MIN =
   "rulesets:rs_thank_you_monetize/rules/r_personalized_copurchase/conditions/1/minCents";
 const PILOT_MONEY = { [UPGRADE_DELTA]: 1300, [COPURCHASE_MIN]: 3500 };
+/** CAD replacements for the pilot progress bar's USD tiers, which any currency change must replace. */
+const CAD_BAR = { blk_cart_free_shipping_bar: { tierThresholdsCents: [6500, 11500, 16000] } };
 
 const matrixTargets = () => [
   { storeKey: "us", overlay: US },
@@ -225,7 +227,10 @@ describe("currency and targeting", () => {
         overlayKey: "ca",
         currencyCode: "CAD",
         monetaryOverrides: PILOT_MONEY,
-        thresholdOverrides: { promo_free_shipping: { freeShippingThresholdCents: 6500 } },
+        thresholdOverrides: {
+          ...CAD_BAR,
+          promo_free_shipping: { freeShippingThresholdCents: 6500 },
+        },
         cartTransformPriceOverrides: { blk_cart_cross_sell: [{ fixedBundlePriceCents: 5200 }] },
       },
       base,
@@ -238,6 +243,71 @@ describe("currency and targeting", () => {
     expect(profile.promoPlacements?.[0]).toMatchObject({
       currencyCode: "CAD",
       freeShippingThresholdCents: 6500,
+    });
+  });
+
+  it("refuses a same-precision USD -> CAD switch that would carry USD bar and promo thresholds", () => {
+    const errors = errorsOf(
+      { overlayKey: "ca", currencyCode: "CAD", monetaryOverrides: PILOT_MONEY },
+      richBase(),
+    );
+    expect(errors).toEqual([
+      '$overlay.currencyCode: USD -> CAD would carry thresholds across currencies; set thresholdOverrides for block "blk_cart_free_shipping_bar" with tierThresholdsCents covering every tier',
+      '$overlay.currencyCode: USD -> CAD would carry thresholds across currencies; set thresholdOverrides for promo "promo_free_shipping"',
+    ]);
+    // A shipping-only override does not replace a multi-tier bar's other USD tiers.
+    expect(
+      errorsOf(
+        {
+          overlayKey: "ca",
+          currencyCode: "CAD",
+          monetaryOverrides: PILOT_MONEY,
+          thresholdOverrides: {
+            blk_cart_free_shipping_bar: { freeShippingThresholdCents: 6500 },
+            promo_free_shipping: { freeShippingThresholdCents: 6500 },
+          },
+        },
+        richBase(),
+      ),
+    ).toEqual([errors[0]]);
+  });
+
+  it("rewrites both USD thresholds to explicit CAD values on a USD -> CAD switch", () => {
+    const { profile } = compile(
+      {
+        overlayKey: "ca",
+        currencyCode: "CAD",
+        monetaryOverrides: PILOT_MONEY,
+        thresholdOverrides: {
+          ...CAD_BAR,
+          promo_free_shipping: { freeShippingThresholdCents: 6500 },
+        },
+      },
+      richBase(),
+    );
+    expect(progressBar(profile)).toMatchObject({ currencyCode: "CAD" });
+    expect(progressBar(profile).tiers.map((t) => t.thresholdCents)).toEqual([6500, 11500, 16000]);
+    expect(profile.promoPlacements?.[0]).toMatchObject({
+      currencyCode: "CAD",
+      freeShippingThresholdCents: 6500,
+    });
+  });
+
+  it("carries a zero promo threshold across a currency switch without an override", () => {
+    const base = richBase() as { promoPlacements: Array<Record<string, unknown>> };
+    base.promoPlacements[0]!["freeShippingThresholdCents"] = 0;
+    const { profile } = compile(
+      {
+        overlayKey: "ca",
+        currencyCode: "CAD",
+        monetaryOverrides: PILOT_MONEY,
+        thresholdOverrides: CAD_BAR,
+      },
+      base,
+    );
+    expect(profile.promoPlacements?.[0]).toMatchObject({
+      currencyCode: "CAD",
+      freeShippingThresholdCents: 0,
     });
   });
 
@@ -308,7 +378,12 @@ describe("currency and targeting", () => {
 
   it("refuses carrying fixed_discount amounts across any currency change unless tierDiscountCents is set", () => {
     const errors = errorsOf(
-      { overlayKey: "ca", currencyCode: "CAD", monetaryOverrides: PILOT_MONEY },
+      {
+        overlayKey: "ca",
+        currencyCode: "CAD",
+        monetaryOverrides: PILOT_MONEY,
+        thresholdOverrides: CAD_BAR,
+      },
       fixedDiscountBase(),
     );
     expect(errors).toEqual([
@@ -331,7 +406,12 @@ describe("currency and targeting", () => {
         overlayKey: "ca",
         currencyCode: "CAD",
         monetaryOverrides: PILOT_MONEY,
-        thresholdOverrides: { blk_cart_free_shipping_bar: { tierDiscountCents: [700] } },
+        thresholdOverrides: {
+          blk_cart_free_shipping_bar: {
+            ...CAD_BAR.blk_cart_free_shipping_bar,
+            tierDiscountCents: [700],
+          },
+        },
       },
       fixedDiscountBase(),
     );
@@ -454,7 +534,15 @@ describe("currency and targeting", () => {
     const base = richBase() as { promoPlacements: Array<Record<string, unknown>> };
     delete base.promoPlacements[0]!["currencyCode"];
     expect(
-      errorsOf({ overlayKey: "ca", currencyCode: "CAD", monetaryOverrides: PILOT_MONEY }, base),
+      errorsOf(
+        {
+          overlayKey: "ca",
+          currencyCode: "CAD",
+          monetaryOverrides: PILOT_MONEY,
+          thresholdOverrides: CAD_BAR,
+        },
+        base,
+      ),
     ).toEqual([
       '$overlay.currencyCode: promo "promo_free_shipping" has freeShippingThresholdCents but no currencyCode, so it cannot move to CAD; set thresholdOverrides for promo "promo_free_shipping"',
     ]);
@@ -463,7 +551,10 @@ describe("currency and targeting", () => {
         overlayKey: "ca",
         currencyCode: "CAD",
         monetaryOverrides: PILOT_MONEY,
-        thresholdOverrides: { promo_free_shipping: { freeShippingThresholdCents: 6500 } },
+        thresholdOverrides: {
+          ...CAD_BAR,
+          promo_free_shipping: { freeShippingThresholdCents: 6500 },
+        },
       },
       base,
     );
@@ -503,7 +594,12 @@ describe("currency and targeting", () => {
 
   it("refuses carrying USD quantity-break fixed amounts (offer and post-purchase step) into CAD unless overridden", () => {
     const errors = errorsOf(
-      { overlayKey: "ca", currencyCode: "CAD", monetaryOverrides: PILOT_MONEY },
+      {
+        overlayKey: "ca",
+        currencyCode: "CAD",
+        monetaryOverrides: PILOT_MONEY,
+        thresholdOverrides: CAD_BAR,
+      },
       quantityBreakBase(),
     );
     expect(errors).toEqual([
@@ -517,6 +613,7 @@ describe("currency and targeting", () => {
           overlayKey: "ca",
           currencyCode: "CAD",
           monetaryOverrides: PILOT_MONEY,
+          thresholdOverrides: CAD_BAR,
           quantityBreakOverrides: {
             blk_checkout_hardcover_upgrade: {
               quantityBreakTiers: [{}, { fixedCentsOff: 700 }, { fixedUnitPriceCents: 1400 }],
@@ -532,6 +629,7 @@ describe("currency and targeting", () => {
         overlayKey: "ca",
         currencyCode: "CAD",
         monetaryOverrides: PILOT_MONEY,
+        thresholdOverrides: CAD_BAR,
         quantityBreakOverrides: {
           blk_checkout_hardcover_upgrade: {
             quantityBreakTiers: [{}, { fixedCentsOff: 700 }, { fixedUnitPriceCents: 1400 }],
@@ -603,7 +701,10 @@ describe("currency and targeting", () => {
     const PRICE_FILTER =
       "rulesets:rs_thank_you_monetize/rules/r_bestsellers_backfill/action/maxPriceCents";
 
-    const errors = errorsOf({ overlayKey: "ca", currencyCode: "CAD" }, base);
+    const errors = errorsOf(
+      { overlayKey: "ca", currencyCode: "CAD", thresholdOverrides: CAD_BAR },
+      base,
+    );
     expect(errors).toEqual([
       `$overlay.currencyCode: USD -> CAD would carry priceDeltaCents at ${UPGRADE_DELTA} across currencies; set monetaryOverrides["${UPGRADE_DELTA}"]`,
       `$overlay.currencyCode: USD -> CAD would carry minCents at ${COPURCHASE_MIN} across currencies; set monetaryOverrides["${COPURCHASE_MIN}"]`,
@@ -612,7 +713,12 @@ describe("currency and targeting", () => {
     // A partial override still refuses whatever it left out.
     expect(
       errorsOf(
-        { overlayKey: "ca", currencyCode: "CAD", monetaryOverrides: { [UPGRADE_DELTA]: 1300 } },
+        {
+          overlayKey: "ca",
+          currencyCode: "CAD",
+          thresholdOverrides: CAD_BAR,
+          monetaryOverrides: { [UPGRADE_DELTA]: 1300 },
+        },
         base,
       ),
     ).toEqual(errors.slice(1));
@@ -621,6 +727,7 @@ describe("currency and targeting", () => {
       {
         overlayKey: "ca",
         currencyCode: "CAD",
+        thresholdOverrides: CAD_BAR,
         monetaryOverrides: { ...PILOT_MONEY, [PRICE_FILTER]: 2000 },
       },
       base,

@@ -27,6 +27,7 @@ import {
   STOREFRONT_LEADS_LIMIT,
   STOREFRONT_OFFERS_LIMIT,
   STOREFRONT_PROMOS_LIMIT,
+  STOREFRONT_QUIZZES_LIMIT,
   STOREFRONT_SURVEYS_LIMIT,
   TokenBucketLimiter,
   type TokenBucketConfig,
@@ -190,6 +191,8 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
         readonly promos?: TokenBucketConfig | undefined;
         readonly leads?: TokenBucketConfig | undefined;
         readonly surveys?: TokenBucketConfig | undefined;
+        /** Per-tenant bucket for `/v1/quizzes` (GET and POST); the per-IP pre-auth bucket is 10x this. */
+        readonly quizzes?: TokenBucketConfig | undefined;
         /** Buckets for every other route group; unset groups keep `DEFAULT_ROUTE_RATE_LIMITS`. */
         readonly routes?: RouteRateLimits | undefined;
       }
@@ -465,6 +468,7 @@ export function createApp(deps: ApiDeps): Hono {
   for (const path of ["/v1/offers/*", "/v1/promos/*"]) {
     app.use(path, noStore);
   }
+  if (deps.quizDeps !== undefined) app.use("/v1/quizzes/*", noStore);
   const limit = bodyLimit({
     maxSize: MAX_SIGNED_BODY_BYTES,
     onError: (c) => c.json({ error: "payload_too_large" }, 413, storefrontNoStore(c.req.path)),
@@ -544,6 +548,24 @@ export function createApp(deps: ApiDeps): Hono {
           keyExtractor: (c) => clientRateLimitKey(c, keyOptions),
           onDecision: (_key, decision) =>
             telemetry.recordRateLimit({ route, allowed: decision.allowed }),
+        }),
+      );
+    }
+    // Quizzes serve GET and POST, and are mounted only when configured so an unconfigured path stays a plain 404.
+    const quizzes = deps.rateLimits?.quizzes ?? STOREFRONT_QUIZZES_LIMIT;
+    tenantLimiters.set("/v1/quizzes", new TokenBucketLimiter(quizzes));
+    if (deps.quizDeps !== undefined) {
+      app.use(
+        "/v1/quizzes/*",
+        createRateLimitMiddleware({
+          limiter: new TokenBucketLimiter({
+            ...quizzes,
+            capacity: quizzes.capacity * PRE_AUTH_BURST_MULTIPLIER,
+            refillPerSecond: quizzes.refillPerSecond * PRE_AUTH_BURST_MULTIPLIER,
+          }),
+          keyExtractor: (c) => clientRateLimitKey(c, keyOptions),
+          onDecision: (_key, decision) =>
+            telemetry.recordRateLimit({ route: "/v1/quizzes", allowed: decision.allowed }),
         }),
       );
     }
@@ -699,7 +721,7 @@ export function createApp(deps: ApiDeps): Hono {
     app.route("/v1", hostedSurveyRoutes(deps.hostedSurveyDeps));
   }
   if (deps.quizDeps !== undefined) {
-    app.use("/v1/quizzes/*", noStore, limit);
+    app.use("/v1/quizzes/*", limit);
     app.route("/v1/quizzes", quizzesRoutes({ ...routeDeps, ...deps.quizDeps }));
   }
   app.route("/", publicConfigRoutes());

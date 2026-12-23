@@ -97,4 +97,61 @@ describe("optional hosted survey and quiz mounts", () => {
     });
     expect(missing.status).toBe(404);
   });
+
+  it("enforces the configured per-tenant quiz bucket on mounted GET and POST quiz routes", async () => {
+    const app = base({
+      resolveStorefrontSession: (req) =>
+        req.headers.get("authorization") === "Bearer ok" ? { tenantId: TENANT } : null,
+      quizDeps: { resolveQuiz: () => null, resolveRuleset: () => null },
+      rateLimits: { quizzes: { capacity: 2, refillPerSecond: 0.001 } },
+    });
+    const auth = { authorization: "Bearer ok", "content-type": "application/json" };
+    const first = await app.request("/v1/quizzes/skin", { headers: auth });
+    const second = await app.request("/v1/quizzes/skin/evaluate", {
+      method: "POST",
+      headers: auth,
+      body: "{}",
+    });
+    for (const [res, remaining] of [
+      [first, "1"],
+      [second, "0"],
+    ] as const) {
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ error: "quiz_not_found" });
+      expect(res.headers.get("x-ratelimit-limit")).toBe("2");
+      expect(res.headers.get("x-ratelimit-remaining")).toBe(remaining);
+    }
+    const third = await app.request("/v1/quizzes/skin", { headers: auth });
+    expect(third.status).toBe(429);
+    expect(await third.json()).toEqual({ error: "rate_limited" });
+    expect(third.headers.get("retry-after")).not.toBeNull();
+    expect(third.headers.get("x-ratelimit-limit")).toBe("2");
+    expect(third.headers.get("access-control-allow-origin")).toBe("*");
+    expect(third.headers.get("cache-control")).toBe("private, no-store");
+  });
+
+  it("sheds unauthenticated quiz floods with the pre-auth IP bucket before auth", async () => {
+    const app = base({
+      resolveStorefrontSession: () => null,
+      quizDeps: { resolveQuiz: () => null, resolveRuleset: () => null },
+      rateLimits: { quizzes: { capacity: 1, refillPerSecond: 0.001 } },
+    });
+    // Pre-auth budget is 10x the per-tenant bucket.
+    for (let i = 0; i < 10; i++) {
+      expect((await app.request("/v1/quizzes/skin")).status).toBe(401);
+    }
+    const shed = await app.request("/v1/quizzes/skin/evaluate", { method: "POST", body: "{}" });
+    expect(shed.status).toBe(429);
+    expect(shed.headers.get("access-control-allow-origin")).toBe("*");
+    expect(shed.headers.get("cache-control")).toBe("private, no-store");
+  });
+
+  it("keeps unconfigured quiz paths a plain 404, never 429, under a tight quiz bucket", async () => {
+    const app = base({ rateLimits: { quizzes: { capacity: 1, refillPerSecond: 0.001 } } });
+    for (let i = 0; i < 15; i++) {
+      const res = await app.request("/v1/quizzes/skin/evaluate", { method: "POST", body: "{}" });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-ratelimit-limit")).toBeNull();
+    }
+  });
 });

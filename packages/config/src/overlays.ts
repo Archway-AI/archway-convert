@@ -297,9 +297,9 @@ interface MoneyCoverage {
 }
 
 /**
- * Thresholds follow the market's minor units, so they must be replaced when the digits change. Fixed monetary
- * amounts (fixed_discount rewards, Cart Transform fixed prices) are wrong in any other currency, so they must be
- * replaced on any currency change. An amount whose source currency is unknown always needs replacing.
+ * Every nonzero monetary amount, thresholds included, is denominated in its source currency, so it must be replaced
+ * explicitly on any currency change (USD -> CAD as much as USD -> JPY). Zero thresholds mean the same in every
+ * currency and carry over. An amount whose source currency is unknown always needs replacing.
  */
 function applyCurrency(
   profile: Profile,
@@ -308,16 +308,24 @@ function applyCurrency(
   errors: string[],
 ): void {
   const digits = currencyDigitsOrUndefined(currencyCode);
-  const rescaled = (from: string | undefined): boolean =>
-    from === undefined || (from !== currencyCode && currencyDigitsOrUndefined(from) !== digits);
+  const changed = (from: string | undefined): boolean =>
+    from === undefined || from !== currencyCode;
+  const why = (from: string | undefined): string =>
+    from !== undefined && currencyDigitsOrUndefined(from) !== digits
+      ? "changes minor-unit digits"
+      : "would carry thresholds across currencies";
   const path = "$overlay.currencyCode";
 
   profile.blocks = profile.blocks.map((block): Block => {
     if (block.blockType === "smart_cart_progress_bar") {
       const from = block.currencyCode;
-      if (rescaled(from) && !covered.thresholds.has(`blocks:${block.key}`)) {
+      if (
+        changed(from) &&
+        block.tiers.some((tier) => tier.thresholdCents > 0) &&
+        !covered.thresholds.has(`blocks:${block.key}`)
+      ) {
         errors.push(
-          `${path}: ${from} -> ${currencyCode} changes minor-unit digits; set thresholdOverrides for block "${block.key}" with tierThresholdsCents covering every tier`,
+          `${path}: ${from} -> ${currencyCode} ${why(from)}; set thresholdOverrides for block "${block.key}" with tierThresholdsCents covering every tier`,
         );
       }
       if (
@@ -358,13 +366,14 @@ function applyCurrency(
       }
       if (
         promo.freeShippingThresholdCents !== undefined &&
-        rescaled(promo.currencyCode) &&
+        promo.freeShippingThresholdCents > 0 &&
+        changed(promo.currencyCode) &&
         !covered.thresholds.has(`promoPlacements:${promo.key}`)
       ) {
         errors.push(
           promo.currencyCode === undefined
             ? `${path}: promo "${promo.key}" has freeShippingThresholdCents but no currencyCode, so it cannot move to ${currencyCode}; set thresholdOverrides for promo "${promo.key}"`
-            : `${path}: ${promo.currencyCode} -> ${currencyCode} changes minor-unit digits; set thresholdOverrides for promo "${promo.key}"`,
+            : `${path}: ${promo.currencyCode} -> ${currencyCode} ${why(promo.currencyCode)}; set thresholdOverrides for promo "${promo.key}"`,
         );
       }
       return { ...promo, currencyCode };

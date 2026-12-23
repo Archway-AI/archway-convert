@@ -1,4 +1,8 @@
-import { computeNetMarginLiftWasm, loadConvertKernelWasm } from "@archwayai/convert-rules-engine";
+import {
+  computeNetMarginLift,
+  computeNetMarginLiftWasm,
+  loadConvertKernelWasm,
+} from "@archwayai/convert-rules-engine";
 import { describe, expect, it } from "vitest";
 import {
   aggregateNetMarginArms,
@@ -312,10 +316,10 @@ describe("aggregateNetMarginArms", () => {
       ],
     }).treatments[0]!.probNetProfitPositive!;
     expect(p).toBeLessThan(perOrder);
-    // Without every order's subject the observed variance is unknown: fall back instead of guessing.
+    // Without the orders' subjects the observed variance is unknown: fall back instead of guessing.
     const anonymous = aggregateNetMarginArms(
       exposures("t", 100),
-      [...orders.filter((o) => o.variantKey === "t"), order("x", "t", 2000, 0, tee)],
+      orders.filter((o) => o.variantKey === "t").map((o) => order(o.orderId, "t", 2000, 0, tee)),
       [],
       cogs,
     );
@@ -387,12 +391,12 @@ describe("aggregateNetMarginArms", () => {
         ),
       ),
     ).toBe("unexposed_order");
-    // Without every exposureHash, orders > exposures cannot be told apart from impossible data.
+    // Without exposureHash, orders > exposures cannot be told apart from impossible data.
     expect(
       codeOf(() =>
         aggregateNetMarginArms(
           exposures("t", 1),
-          [order("a", "t", 10, 0, [], "USD", "t-0"), order("b", "t", 10, 0, [])],
+          [order("a", "t", 10, 0, []), order("b", "t", 10, 0, [])],
           [],
           cogs,
         ),
@@ -416,5 +420,63 @@ describe("aggregateNetMarginArms", () => {
         treatments: [{ ...treatment!, sumSquaredNetContributionCents: 499_999 }],
       }),
     ).toThrow("Invalid squared net contribution");
+  });
+
+  it("judges attribution per arm: an unattributed control order does not inflate treatment conversions", async () => {
+    const kernel = await loadConvertKernelWasm(undefined, "wasm");
+    const tee = [{ variantId: "tee", quantity: 1 }];
+    // 2 exposures per arm. Treatment: one attributed buyer places 2 orders. Control: 1 order with no exposureHash.
+    const [control, treatment] = aggregateNetMarginArms(
+      [...exposures("control", 2), ...exposures("t", 2)],
+      [
+        order("t0", "t", 2000, 0, tee, "USD", "t-0"),
+        order("t1", "t", 2000, 0, tee, "USD", "t-0"),
+        order("c0", "control", 2000, 0, tee),
+      ],
+      [],
+      cogs,
+      { variants: [{ variantKey: "control" }, { variantKey: "t" }] },
+    );
+    expect(treatment).toMatchObject({
+      exposures: 2,
+      orders: 2,
+      convertingExposures: 1,
+      sumSquaredNetContributionCents: 2400 * 2400,
+    });
+    expect(control).toMatchObject({ exposures: 2, orders: 1 });
+    expect(control).not.toHaveProperty("convertingExposures");
+    expect(control).not.toHaveProperty("sumSquaredNetContributionCents");
+    const input = {
+      control: control!,
+      treatments: [treatment!],
+      guardrails: { minConversionsPerArm: 2 },
+    };
+    for (const result of [computeNetMarginLift(input), computeNetMarginLiftWasm(kernel, input)]) {
+      expect(result.treatments[0]).toMatchObject({
+        convertingExposures: 1,
+        guardrailsPassed: false,
+      });
+      expect(result.treatments[0]!.conversionRate).toBe(0.5);
+      expect(result.treatments[0]!.guardrailReasons).toContain(
+        "insufficient_treatment_conversions",
+      );
+    }
+  });
+
+  it("fails closed when one arm mixes attributed and unattributed orders", () => {
+    expect(
+      codeOf(() =>
+        aggregateNetMarginArms(
+          [...exposures("control", 2), ...exposures("t", 2)],
+          [
+            order("c0", "control", 10, 0, [], "USD", "control-0"),
+            order("a", "t", 10, 0, [], "USD", "t-0"),
+            order("b", "t", 10, 0, []),
+          ],
+          [],
+          cogs,
+        ),
+      ),
+    ).toBe("mixed_order_attribution");
   });
 });

@@ -22,6 +22,8 @@ export interface SettledOrder {
    * `sumSquaredNetContributionCents` and `convertingExposures` are omitted: the kernel then falls back to its
    * conservative variance and counts each order as a conversion, which requires `orders <= exposures` per arm (else
    * `unattributed_repeat_orders`).
+   * Attribution is judged per arm: an arm with no unattributed orders keeps both fields whatever other arms do, and
+   * an arm that mixes attributed and unattributed orders fails with `mixed_order_attribution`.
    */
   readonly exposureHash?: string | undefined;
   readonly currencyCode: string;
@@ -59,7 +61,9 @@ export type NetMarginAggregationErrorCode =
   /** An order's `exposureHash` is not one of its arm's exposures. */
   | "unexposed_order"
   /** An arm has more orders than exposures but not every order names its subject, so buyers cannot be counted. */
-  | "unattributed_repeat_orders";
+  | "unattributed_repeat_orders"
+  /** An arm mixes orders with and without `exposureHash`, so its distinct buyers cannot be counted. */
+  | "mixed_order_attribution";
 
 export class NetMarginAggregationError extends Error {
   readonly code: NetMarginAggregationErrorCode;
@@ -150,6 +154,9 @@ interface ArmTotals {
   cogs: bigint;
   /** Net contribution per ordering subject, squared and summed only once every order is folded in. */
   netBySubject: Map<string, bigint>;
+  /** Orders in this arm that name their subject, and those that do not. Attribution is judged per arm. */
+  attributedOrders: number;
+  unattributedOrders: number;
 }
 
 /**
@@ -160,7 +167,7 @@ interface ArmTotals {
  *
  * Refunds reduce settled revenue but not COGS (shipped goods stay a cost). Refunds of orders outside the cohort are
  * ignored. Each subject's net contribution (all of a repeat buyer's orders together) is also squared and summed, so
- * the kernel can use observed variance; that input is omitted when an order carries no `exposureHash` or the sum
+ * the kernel can use observed variance; that input is omitted when an arm's orders carry no `exposureHash` or the sum
  * leaves the safe integer range. `orders` stays the settled transaction count (all revenue, refunds and COGS are
  * kept) and `convertingExposures` counts distinct buyers when every order names its subject; see
  * `SettledOrder.exposureHash` for the fallback when one does not.
@@ -185,6 +192,8 @@ export function aggregateNetMarginArms(
         discount: 0n,
         cogs: 0n,
         netBySubject: new Map(),
+        attributedOrders: 0,
+        unattributedOrders: 0,
       };
       arms.set(variantKey, totals);
     }
@@ -228,7 +237,6 @@ export function aggregateNetMarginArms(
     );
   }
 
-  let subjectsKnown = true;
   for (const order of orders) {
     const totals = armFor(text(order.variantKey, "order variantKey"));
     const gross = amount(order.grossRevenueCents, "grossRevenueCents");
@@ -242,8 +250,9 @@ export function aggregateNetMarginArms(
       cogs += unitCogs(unitCogsByVariantId, text(line.variantId, "line variantId")) * quantity;
     }
     const net = gross - refunded - discount - cogs;
-    if (order.exposureHash === undefined) subjectsKnown = false;
+    if (order.exposureHash === undefined) totals.unattributedOrders += 1;
     else {
+      totals.attributedOrders += 1;
       const subject = text(order.exposureHash, "order exposureHash");
       if (!totals.subjects.has(subject)) {
         fail(
@@ -261,12 +270,20 @@ export function aggregateNetMarginArms(
   }
 
   const sumOfSquares = (totals: ArmTotals): bigint | undefined => {
-    if (!subjectsKnown) return undefined;
+    if (totals.unattributedOrders > 0) return undefined;
     let squares = 0n;
     for (const net of totals.netBySubject.values()) squares += net * net;
     return squares <= MAX_SAFE ? squares : undefined;
   };
   return [...arms].map(([variantKey, totals]) => {
+    if (totals.attributedOrders > 0 && totals.unattributedOrders > 0) {
+      fail(
+        "mixed_order_attribution",
+        `${variantKey} has ${totals.attributedOrders} orders with an exposureHash and ` +
+          `${totals.unattributedOrders} without; give every order its exposureHash so buyers can be counted`,
+      );
+    }
+    const subjectsKnown = totals.unattributedOrders === 0;
     const squares = sumOfSquares(totals);
     const amounts = {
       grossRevenueCents: toSafeNumber(totals.gross, `${variantKey} grossRevenueCents`),
