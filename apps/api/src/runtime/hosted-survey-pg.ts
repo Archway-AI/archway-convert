@@ -1,6 +1,7 @@
 import { scanForSecretsOrPii, SurveySchema, type ProfileSurvey } from "@archwayai/convert-config";
 import {
   claimHostedSurveySubmission,
+  commitHostedSurveySubmission,
   isValidUuid,
   releaseHostedSurveySubmission,
   storeHostedSurveyAnswer,
@@ -84,7 +85,9 @@ function answerJson(answer: HostedSurveyAnswer): Record<string, unknown> {
 /**
  * `HostedSurveyDeps` on PostgreSQL 18: the single-use ledger and the answers live in
  * `convert.hosted_survey_submissions`, and surveys come from the tenant's published `convert.survey_questions`, every
- * statement inside the tenant's own FORCE RLS transaction. An inactive tenant has no hosted surveys.
+ * statement inside the tenant's own FORCE RLS transaction. An inactive tenant has no hosted surveys. Submissions go
+ * through `commitSubmission`, which spends the token and stores the answer in one insert, so a failure never strands
+ * a `claimed` row; the claim/store/release primitives stay for callers that still use the two-step ledger.
  */
 export function createPgHostedSurveyDeps(options: PgHostedSurveyDepsOptions): HostedSurveyDeps {
   const { pool } = options;
@@ -128,6 +131,19 @@ export function createPgHostedSurveyDeps(options: PgHostedSurveyDepsOptions): Ho
       const { tenantId, jti } = answer.claims;
       await withTenantTransaction(pool, tenantId, (client) =>
         storeHostedSurveyAnswer(client, tenantId, jti, answerJson(answer)),
+      );
+    },
+    async commitSubmission(answer) {
+      const { tenantId, jti, surveyKey, orderId } = answer.claims;
+      if (!isValidUuid(tenantId)) throw new Error("Hosted survey tenant id is not a UUID");
+      return withTenantTransaction(pool, tenantId, (client) =>
+        commitHostedSurveySubmission(client, {
+          tenantId,
+          jti,
+          surveyKey,
+          orderId,
+          answer: answerJson(answer),
+        }),
       );
     },
     async releaseSubmission(tenantId, jti) {

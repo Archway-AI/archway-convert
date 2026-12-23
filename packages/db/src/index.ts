@@ -19,7 +19,9 @@ export {
 } from "./rls.ts";
 export {
   claimHostedSurveySubmission,
+  commitHostedSurveySubmission,
   releaseHostedSurveySubmission,
   storeHostedSurveyAnswer,
   type HostedSurveyClaimMeta,
+  type HostedSurveySubmissionInput,
 } from "./hosted-surveys.ts";

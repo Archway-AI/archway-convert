@@ -13,7 +13,7 @@ export interface PgQuizDepsOptions extends SnapshotDeps {
 /**
  * `ApiDeps["quizDeps"]` on PostgreSQL 18: a quiz is the tenant's enabled `convert.quizzes` row and its ruleset comes
  * from the tenant's active published workspace snapshot, each read inside the tenant's own FORCE RLS transaction, so a
- * quiz or ruleset is never served across tenants. An inactive tenant has none. Without an explicit `snapshotCache`,
+ * quiz or ruleset is never served across tenants. A quiz whose ruleset is not in that snapshot is not served at all. An inactive tenant has none. Without an explicit `snapshotCache`,
  * this shares the pool's default snapshot cache with `createApp`, so profile applies invalidate both.
  */
 export function createPgQuizDeps(options: PgQuizDepsOptions): PgQuizDeps {
@@ -34,9 +34,23 @@ export function createPgQuizDeps(options: PgQuizDepsOptions): PgQuizDeps {
               where q.tenant_id = $1 and q.key = $2 and q.enabled`,
             [tenantId, quizKey],
           );
-          return res.rows[0]?.definition_json ?? null;
+          const definition = res.rows[0]?.definition_json;
+          if (definition === undefined || definition === null) return null;
+          // Serve the quiz only when its ruleset is in the tenant's active published snapshot, read in this same
+          // snapshot, so GET never offers a quiz that evaluate would then reject as ruleset_not_found.
+          const rulesetKey = (definition as { rulesetKey?: unknown }).rulesetKey;
+          if (typeof rulesetKey !== "string") return definition;
+          const workspace = await activeWorkspace(
+            client,
+            tenantId,
+            snapshotCache,
+            options.telemetry,
+          );
+          return workspace && Object.hasOwn(workspace.rulesetsByKey, rulesetKey)
+            ? definition
+            : null;
         },
-        { readOnly: true },
+        { readOnly: true, isolationLevel: "repeatable read" },
       );
     },
     async resolveRuleset(tenantId, rulesetKey) {

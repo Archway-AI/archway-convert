@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { withTenantTransaction } from "@archwayai/convert-db";
+import { applyProfile } from "@archwayai/convert-config";
+import { commitHostedSurveySubmission, withTenantTransaction } from "@archwayai/convert-db";
 import { Secret } from "@archwayai/convert-host";
 import type { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -20,6 +21,7 @@ import {
   createHarness,
   PROVIDER_SECRET,
   SUBJECT_KEY,
+  loadPilotProfile,
   type Harness,
 } from "./support/harness.ts";
 
@@ -64,6 +66,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
   let tenantB: string;
   let deps: HostedSurveyDeps;
   let failNextStore = false;
+  let failNextCommit = false;
 
   const appWith = (extra: Partial<ApiDeps>): Hono =>
     createApp({
@@ -76,6 +79,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
       ...extra,
     });
   let app: Hono;
+  let twoStepApp: Hono;
 
   const token = (tenantId: string, orderId: string = randomUUID()) =>
     mintHostedSurveyToken(SIGNING_KEY, {
@@ -87,8 +91,8 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     });
   const jtiOf = (t: string) =>
     (JSON.parse(Buffer.from(t.split(".")[0]!, "base64url").toString()) as { jti: string }).jti;
-  const submit = (t: string, selectedOptionKey = "instagram") =>
-    app.request(`/v1/surveys/hosted/${SURVEY}/submit`, {
+  const submit = (t: string, selectedOptionKey = "instagram", via: Hono = app) =>
+    via.request(`/v1/surveys/hosted/${SURVEY}/submit`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ token: t, selectedOptionKey }),
@@ -112,6 +116,34 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     app = appWith({
       hostedSurveyDeps: {
         ...pg,
+        async commitSubmission(answer) {
+          if (failNextCommit) {
+            failNextCommit = false;
+            // The insert runs, then the transaction rolls back: no release step exists or runs.
+            await withTenantTransaction(h.db.pool, answer.claims.tenantId, async (client) => {
+              await commitHostedSurveySubmission(client, {
+                tenantId: answer.claims.tenantId,
+                jti: answer.claims.jti,
+                surveyKey: answer.claims.surveyKey,
+                orderId: answer.claims.orderId,
+                answer: { selectedOptionKeys: answer.selectedOptionKeys },
+              });
+              throw new Error("simulated failure after insert");
+            });
+          }
+          return pg.commitSubmission!(answer);
+        },
+        async releaseSubmission() {
+          throw new Error("the atomic path must never release");
+        },
+      },
+      resolveStorefrontSession: createSignedStorefrontSessionResolver({ secret: SESSION_SECRET }),
+      quizDeps: createPgQuizDeps({ pool: h.db.pool }),
+    });
+    const { commitSubmission: _atomic, ...twoStep } = pg;
+    twoStepApp = appWith({
+      hostedSurveyDeps: {
+        ...twoStep,
         async storeAnswer(answer) {
           if (failNextStore) {
             failNextStore = false;
@@ -120,8 +152,6 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
           await pg.storeAnswer(answer);
         },
       },
-      resolveStorefrontSession: createSignedStorefrontSessionResolver({ secret: SESSION_SECRET }),
-      quizDeps: createPgQuizDeps({ pool: h.db.pool }),
     });
     await withTenantTransaction(h.db.pool, tenantA, (client) =>
       client.query(
@@ -164,17 +194,41 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     });
   });
 
-  it("releases the claim when storage fails (503) so the same link succeeds on retry", async () => {
+  it("commits atomically: a rolled-back write (503) leaves no row, the retry stores, the replay is 409", async () => {
     const t = token(tenantA);
-    failNextStore = true;
+    failNextCommit = true;
     const failed = await submit(t);
     expect(failed.status).toBe(503);
     expect(await failed.json()).toEqual({ error: "answer_persistence_failed" });
+    expect(failNextCommit).toBe(false);
     expect(await rowAs(tenantA, tenantA, jtiOf(t))).toBeUndefined();
 
     const retry = await submit(t);
     expect(retry.status).toBe(200);
+    expect(await rowAs(tenantA, tenantA, jtiOf(t))).toMatchObject({
+      status: "stored",
+      answer_json: expect.objectContaining({ selectedOptionKeys: ["instagram"] }),
+    });
+
+    const replay = await submit(t, "facebook");
+    expect(replay.status).toBe(409);
+    expect((await rowAs(tenantA, tenantA, jtiOf(t)))?.answer_json).toMatchObject({
+      selectedOptionKeys: ["instagram"],
+    });
+  });
+
+  it("two-step ledger: releases the claim when storage fails (503) so the same link succeeds on retry", async () => {
+    const t = token(tenantA);
+    failNextStore = true;
+    const failed = await submit(t, "instagram", twoStepApp);
+    expect(failed.status).toBe(503);
+    expect(await failed.json()).toEqual({ error: "answer_persistence_failed" });
+    expect(await rowAs(tenantA, tenantA, jtiOf(t))).toBeUndefined();
+
+    const retry = await submit(t, "instagram", twoStepApp);
+    expect(retry.status).toBe(200);
     expect((await rowAs(tenantA, tenantA, jtiOf(t)))?.status).toBe("stored");
+    expect((await submit(t, "instagram", twoStepApp)).status).toBe(409);
   });
 
   it("never releases a stored answer, and only stores onto a claimed row", async () => {
@@ -279,6 +333,49 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     });
     expect(other.status).toBe(404);
     expect(await other.json()).toEqual({ error: "quiz_not_found" });
+  });
+
+  it("hides a quiz whose ruleset is not in the active published profile until a profile publishes it", async () => {
+    const tenantC = await h.provisionTenant("97104", true);
+    const lateKey = "late-quiz";
+    const lateRuleset = "rs_quiz_late";
+    await withTenantTransaction(h.db.pool, tenantC, (client) =>
+      client.query(
+        "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, $2, $3)",
+        [tenantC, lateKey, JSON.stringify({ ...quiz, key: lateKey, rulesetKey: lateRuleset })],
+      ),
+    );
+    const auth = {
+      authorization: `Bearer ${signStorefrontSessionToken(SESSION_SECRET, { tenantId: tenantC })}`,
+    };
+    const hidden = await app.request(`/v1/quizzes/${lateKey}`, { headers: auth });
+    expect(hidden.status).toBe(404);
+    expect(await hidden.json()).toEqual({ error: "quiz_not_found" });
+    const evaluateHidden = await app.request(`/v1/quizzes/${lateKey}/evaluate`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ answers: {}, context }),
+    });
+    expect(evaluateHidden.status).toBe(404);
+    expect(await evaluateHidden.json()).toEqual({ error: "quiz_not_found" });
+
+    const pilot = loadPilotProfile() as { rulesets: { id: string }[] };
+    await applyProfile(
+      h.db.pool,
+      tenantC,
+      { ...pilot, rulesets: [...pilot.rulesets, { ...pilot.rulesets[0]!, id: lateRuleset }] },
+      { expectedVersion: 1, actor: "test-operator" },
+    );
+    const served = await app.request(`/v1/quizzes/${lateKey}`, { headers: auth });
+    expect(served.status).toBe(200);
+    expect(await served.json()).toMatchObject({ key: lateKey });
+    const evaluate = await app.request(`/v1/quizzes/${lateKey}/evaluate`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ answers: {}, context }),
+    });
+    expect(evaluate.status).toBe(200);
+    expect(await evaluate.json()).toMatchObject({ status: "in_progress", quizKey: lateKey });
   });
 });
 

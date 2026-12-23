@@ -54,3 +54,34 @@ export async function releaseHostedSurveySubmission(
   );
   return res.rowCount === 1;
 }
+
+/** A hosted survey answer committed in one statement, together with the single-use token it spends. */
+export interface HostedSurveySubmissionInput extends HostedSurveyClaimMeta {
+  readonly tenantId: string;
+  readonly jti: string;
+  readonly answer: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Spends the link's single-use token and stores its answer in one insert, so no `claimed` row ever exists: a failed or
+ * rolled-back transaction leaves nothing behind and needs no release. `duplicate` when the token was already used. Run
+ * inside the tenant's own transaction (`withTenantTransaction`), so FORCE RLS scopes it.
+ */
+export async function commitHostedSurveySubmission(
+  client: DbClient,
+  input: HostedSurveySubmissionInput,
+): Promise<"stored" | "duplicate"> {
+  const res = await client.query(
+    `insert into convert.hosted_survey_submissions (tenant_id, token_jti, survey_key, order_id, status, answer_json)
+     values ($1, $2, $3, $4, 'stored', $5::jsonb)
+     on conflict (tenant_id, token_jti) do nothing`,
+    [
+      input.tenantId,
+      input.jti,
+      input.surveyKey,
+      input.orderId ?? null,
+      JSON.stringify(input.answer),
+    ],
+  );
+  return res.rowCount === 1 ? "stored" : "duplicate";
+}
