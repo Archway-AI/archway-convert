@@ -104,6 +104,11 @@ endpoint!(
     compute_sample_size_json,
     crate::experiments::compute_sample_size
 );
+#[cfg(feature = "experiments")]
+endpoint!(
+    compute_net_margin_lift_json,
+    crate::net_margin::compute_net_margin_lift
+);
 #[cfg(feature = "discounts")]
 shopify_endpoint!(
     cartLinesDiscountsGenerateRun,

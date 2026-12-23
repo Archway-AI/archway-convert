@@ -34,12 +34,24 @@ it("keeps the compiled promo controller below 16 KiB with only local browser hel
     expect(["./money.js", "./cart.js", "./progress-bar.js"]).toContain(fileName);
 });
 
+/**
+ * Modules shipped only through their own opt-in subpath (`./review-proof`, `./onsite-survey`, `./configurable`,
+ * `./quiz` and their `/react` twins). They are not reachable from the root, core or react entries, so the
+ * per-directory budgets below leave them out and each one gets its own budget instead.
+ */
+const OPT_IN_SUBPATH_MODULES = new Set([
+  "review-proof.js",
+  "onsite-survey.js",
+  "configurable-pack.js",
+  "quiz.js",
+]);
+
 /** Sum of level-9 gzipped sizes for each emitted ESM file independently (matching separate module delivery). */
 function gzippedBytes(dir: string, only?: string): number {
   const names = only
     ? [only]
     : readdirSync(dir)
-        .filter((name) => name.endsWith(".js"))
+        .filter((name) => name.endsWith(".js") && !OPT_IN_SUBPATH_MODULES.has(name))
         .toSorted();
   return names.reduce(
     (total, name) => total + gzipSync(readFileSync(join(dir, name)), { level: 9 }).byteLength,
@@ -55,6 +67,25 @@ it("keeps gzipped wire size within budget for every entry point", () => {
   expect(gzippedBytes(join(dist, "core"))).toBeLessThan(21 * 1024);
   expect(gzippedBytes(join(dist, "react"))).toBeLessThan(11 * 1024);
   expect(gzippedBytes(dist, "index.js")).toBeLessThan(1024);
+});
+
+// Measured at 0.7 / 1.8 / 2.1 / 2.3 KiB (core) and 0.4 / 1.3 / 2.0 KiB (react) when these budgets were set.
+it("keeps every opt-in subpath module within its own gzip budget and off the root entries", () => {
+  const dist = join(import.meta.dirname, "../dist");
+  for (const name of OPT_IN_SUBPATH_MODULES) {
+    expect(gzippedBytes(join(dist, "core"), name), `core/${name}`).toBeLessThan(3 * 1024);
+  }
+  for (const name of ["review-proof.js", "onsite-survey.js", "quiz.js"]) {
+    expect(gzippedBytes(join(dist, "react"), name), `react/${name}`).toBeLessThan(3 * 1024);
+  }
+  const rootGraphs = [
+    ...importGraph(join(dist, "index.js")),
+    ...importGraph(join(dist, "core/index.js")),
+    ...importGraph(join(dist, "react/index.js")),
+  ];
+  for (const file of rootGraphs) {
+    expect(OPT_IN_SUBPATH_MODULES.has(file.split("/").at(-1) ?? ""), file).toBe(false);
+  }
 });
 
 /** Every module reachable from a public entry through relative imports. */

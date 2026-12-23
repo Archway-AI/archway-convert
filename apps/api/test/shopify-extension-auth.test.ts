@@ -1302,12 +1302,15 @@ describe("Shopify extension session-token auth", () => {
     expect(denied.status).toBe(401);
     expect(denied.headers.get("access-control-allow-origin")).toBe("*");
     expect(denied.headers.get("access-control-allow-credentials")).toBeNull();
-    // Offers stay outside the extension CORS policy.
+    // Offers use the storefront CORS policy (storefront token headers), not the extension one.
     const offers = await h.app.request("/v1/offers", {
       method: "OPTIONS",
       headers: { origin: SHOPIFY_EXTENSION_ORIGIN },
     });
-    expect(offers.headers.get("access-control-allow-origin")).toBeNull();
+    expect(offers.headers.get("access-control-allow-headers")).toContain(
+      "X-Archway-Storefront-Token",
+    );
+    expect(offers.headers.get("access-control-allow-credentials")).toBeNull();
   });
 });
 

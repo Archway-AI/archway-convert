@@ -5,6 +5,7 @@ export * from "./types.ts";
 export * from "./http-guard.ts";
 export * from "./pixel-sink.ts";
 export * from "./campaigns-sink.ts";
+export * from "./connections-zpd.ts";
 
 export interface CompositeEventSink extends ConvertEventSink {
   /** Per-sink results, in sink order. */

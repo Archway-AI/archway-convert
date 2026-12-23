@@ -13,6 +13,11 @@ import type {
   SampleSizeInput,
   SampleSizeResult,
 } from "./types.ts";
+import {
+  computeNetMarginLift,
+  type NetMarginInput,
+  type NetMarginLiftResult,
+} from "./net-margin.ts";
 
 const endpoints = [
   "eval_ruleset_json",
@@ -22,13 +27,17 @@ const endpoints = [
   "compute_sample_size_json",
   "eval_cart_transform_json",
 ] as const;
-type Endpoint = (typeof endpoints)[number];
-type Abi = Record<Endpoint, (ptr: number, len: number) => bigint> & {
-  memory: WebAssembly.Memory;
-  alloc: (len: number) => number;
-  dealloc: (ptr: number, len: number) => void;
-  kernel_version: () => bigint;
-};
+/** Exports a kernel may lack (older or stripped builds); calling one that is missing throws. */
+const optionalEndpoints = ["compute_net_margin_lift_json"] as const;
+type RequiredEndpoint = (typeof endpoints)[number];
+type Endpoint = RequiredEndpoint | (typeof optionalEndpoints)[number];
+type Abi = Record<RequiredEndpoint, (ptr: number, len: number) => bigint> &
+  Partial<Record<(typeof optionalEndpoints)[number], (ptr: number, len: number) => bigint>> & {
+    memory: WebAssembly.Memory;
+    alloc: (len: number) => number;
+    dealloc: (ptr: number, len: number) => void;
+    kernel_version: () => bigint;
+  };
 export type KernelMode = "auto" | "wasm" | "ts";
 const call = Symbol("kernel call");
 export interface ConvertKernel {
@@ -65,7 +74,7 @@ function validateKernelNumbers(value: unknown, endpoint: Endpoint, key = "", dep
       throw new RangeError("Amounts and quantities must be safe integers");
     }
     if (
-      endpoint === "compute_lift_json" &&
+      (endpoint === "compute_lift_json" || endpoint === "compute_net_margin_lift_json") &&
       key !== "weight" &&
       key !== "srmAlpha" &&
       key !== "minWinProbability" &&
@@ -115,6 +124,8 @@ function invoke(
   telemetry: { wasmEntries: number },
 ): unknown {
   // Validate numbers in JS first so JSON.stringify/JSON.parse use V8's fast C++ path without replacer/reviver deopts.
+  const entry = abi[endpoint];
+  if (typeof entry !== "function") throw new Error(`Kernel does not export ${endpoint}`);
   validateKernelNumbers(input, endpoint);
   const bytes = encoder.encode(JSON.stringify(input));
   const ptr = abi.alloc(bytes.length) >>> 0;
@@ -122,7 +133,7 @@ function invoke(
   try {
     new Uint8Array(abi.memory.buffer, ptr, bytes.length).set(bytes);
     telemetry.wasmEntries++;
-    const packed = BigInt.asUintN(64, abi[endpoint](ptr, bytes.length));
+    const packed = BigInt.asUintN(64, entry(ptr, bytes.length));
     const start = Number(packed >> 32n);
     const len = Number(packed & 0xffffffffn);
     try {
@@ -325,3 +336,24 @@ export function evaluateCartTransformWasm(
 ): { readonly operations: readonly unknown[] } {
   return kernel[call]("eval_cart_transform_json", input);
 }
+
+/**
+ * Net incremental profit and margin lift per treatment (settled revenue minus discount cost and COGS, in exact
+ * integer minor units), flagging value-destroying promos. Falls back to the TS reference on a TS-backend kernel.
+ */
+export function computeNetMarginLiftWasm(
+  kernel: ConvertKernel,
+  input: NetMarginInput,
+): NetMarginLiftResult {
+  return kernel[call]("compute_net_margin_lift_json", input, () => computeNetMarginLift(input));
+}
+export {
+  computeNetMarginLift,
+  type NetMarginArm,
+  type NetMarginArmMetrics,
+  type NetMarginGuardrailReason,
+  type NetMarginGuardrails,
+  type NetMarginInput,
+  type NetMarginLiftResult,
+  type NetMarginTreatmentMetrics,
+} from "./net-margin.ts";

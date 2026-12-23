@@ -155,3 +155,47 @@ export {
   type JsonRpcResponse,
   type ParsedJsonRpcRequest,
 } from "./mcp.ts";
+export {
+  createHoldoutProofPlan,
+  HOLDOUT_PROOF_DEFAULT_WEIGHT,
+  HOLDOUT_PROOF_MIN_CONVERSIONS_PER_ARM,
+  HOLDOUT_PROOF_MIN_WIN_PROBABILITY,
+  HOLDOUT_PROOF_WEEK_DAYS,
+  type HoldoutProofPlan,
+  type HoldoutProofPlanInput,
+} from "./holdout-proof.ts";
+export {
+  formatMigrationReport,
+  IMPORT_VENDORS,
+  ImportInputError,
+  ImportValidationError,
+  importOkendoSurveysExport,
+  importPopConvertExport,
+  importRebuyExport,
+  importVendorConfig,
+  type ImportMigrationResult,
+  type ImportOptions,
+  type ImportSummary,
+  type ImportVendor,
+  type ImportWarning,
+  type ImportWarningCode,
+} from "./importers/index.ts";
+export {
+  ConvertOverlaySchema,
+  parseConvertOverlay,
+  planOverlayMatrix,
+  resolveProfileOverlay,
+  type ConvertOverlay,
+  type OverlayDomain,
+  type OverlayMatrixEntry,
+  type OverlayMatrixPlan,
+  type OverlayMatrixTarget,
+  type ParseOverlayResult,
+  type ResolveOverlayResult,
+} from "./overlays.ts";
+export {
+  verifyHostPortability,
+  type HostPortabilityReport,
+  type PortabilityFinding,
+  type PortabilityFindingCode,
+} from "./dual-host-check.ts";

@@ -1,0 +1,30 @@
+{
+  "overlayKey": "ca-production",
+  "description": "Canada production store: CAD thresholds, Canada-only targeting, no gift wrap add-on.",
+  "host": {
+    "shopDomain": "pilot-storybook-ca.myshopify.com",
+    "shopId": "100000102",
+    "secretSlotRef": "doppler:client-pilot-example/prd_ca:SHOPIFY_ADMIN_TOKEN",
+    "webhookSecretSlotRef": "doppler:client-pilot-example/prd_ca:SHOPIFY_WEBHOOK_HMAC"
+  },
+  "currencyCode": "CAD",
+  "thresholdOverrides": {
+    "blk_cart_free_shipping_bar": { "tierThresholdsCents": [6500, 11500, 16000] }
+  },
+  "monetaryOverrides": {
+    "rulesets:rs_checkout_hardcover_upgrade/rules/r_upgrade_softcover_book/action/upgrades/0/priceDeltaCents": 1300,
+    "rulesets:rs_thank_you_monetize/rules/r_personalized_copurchase/conditions/1/minCents": 3500
+  },
+  "targetingOverrides": { "countries": ["CA"], "replaceCountries": true },
+  "copyOverrides": {
+    "blk_cart_free_shipping_bar": {
+      "tierLabels": ["Free Canada Shipping", "10% Off 2+ Books", "Free Keepsake Bookmark"],
+      "tierCompletedLabels": [
+        "Free Canada Shipping unlocked",
+        "10% Bundle Savings unlocked",
+        "Free Keepsake Bookmark unlocked"
+      ]
+    }
+  },
+  "enableFlags": { "blk_cart_gift_wrap_addon": false, "rs_cart_gift_wrap": false }
+}

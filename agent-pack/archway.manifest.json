@@ -22,9 +22,27 @@
       "mediaType": "application/json"
     },
     {
+      "path": "convert/overlays/ca-production.example.json",
+      "sha256": "362897f99f0cc6d4eb3b1df335c0de3d808ee67c05d82ec1065387776ba10f85",
+      "bytes": 1268,
+      "mediaType": "application/json"
+    },
+    {
+      "path": "convert/overlays/commerce-migration.example.json",
+      "sha256": "fa9569a7d6d173517bba42f8b7081069c29fc710045c7da31947ec665050d994",
+      "bytes": 525,
+      "mediaType": "application/json"
+    },
+    {
       "path": "convert/overlays/staging.example.json",
       "sha256": "58cfc09d0e5306547a500ac708f3e08a03d2fabdbddb0e883ec8ab11d819e294",
       "bytes": 319,
+      "mediaType": "application/json"
+    },
+    {
+      "path": "convert/overlays/us-production.example.json",
+      "sha256": "7fb93e09abe8af310f1e1f365eac2cc0c66dbaa6349a91421f856798eae74ac8",
+      "bytes": 483,
       "mediaType": "application/json"
     },
     {
@@ -37,6 +55,12 @@
       "path": "convert/skills/build-convert-funnel/SKILL.md",
       "sha256": "c2777f3345702978c8d828eddbecdd657c4ea06d7991645570900ed6fe33445c",
       "bytes": 3830,
+      "mediaType": "text/markdown"
+    },
+    {
+      "path": "convert/skills/weekly-cro-loop/SKILL.md",
+      "sha256": "4688d8cb221b88ca666299a9ff152173c09ff6dc6d777f7482f6dc680260eaa7",
+      "bytes": 5665,
       "mediaType": "text/markdown"
     },
     {

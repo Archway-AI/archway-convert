@@ -6,6 +6,8 @@ pub mod discounts;
 pub mod experiments;
 #[cfg(feature = "experiments")]
 pub mod lift_contract;
+#[cfg(feature = "experiments")]
+pub mod net_margin;
 #[cfg(feature = "rules")]
 pub mod rules;
 #[cfg(any(feature = "discounts", feature = "cart-transform"))]

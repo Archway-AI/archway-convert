@@ -27,10 +27,12 @@ import {
   STOREFRONT_LEADS_LIMIT,
   STOREFRONT_OFFERS_LIMIT,
   STOREFRONT_PROMOS_LIMIT,
+  STOREFRONT_QUIZZES_LIMIT,
   STOREFRONT_SURVEYS_LIMIT,
   TokenBucketLimiter,
   type TokenBucketConfig,
 } from "./rate-limit.ts";
+import { storefrontCors } from "./storefront-cors.ts";
 import { ConvertTelemetry, createTelemetryMiddleware } from "./telemetry.ts";
 import { checkoutBlocksRoutes, commerceCheckoutBlocksRoutes } from "./routes/checkout-blocks.ts";
 import {
@@ -56,6 +58,8 @@ import {
   shopifyShellBridgeRoutes,
 } from "./routes/shopify-shell-bridge.ts";
 import { promosRoutes } from "./routes/promos.ts";
+import { hostedSurveyRoutes, type HostedSurveyDeps } from "./routes/hosted-surveys.ts";
+import { quizzesRoutes, type QuizRouteDeps } from "./routes/quizzes.ts";
 import { commerceSurveyRoutes, surveyRoutes } from "./routes/surveys.ts";
 import { webhooksRoutes, type WebhooksConfig } from "./routes/webhooks.ts";
 import {
@@ -119,6 +123,14 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
   ) => Promise<StorefrontSession | null> | StorefrontSession | null;
   readonly pool: pg.Pool;
   readonly hostPort: ConvertHostPort;
+  /** Mounts the signed-link hosted survey pages under `/v1/surveys/hosted`; unset = never mounted (404). */
+  readonly hostedSurveyDeps?: HostedSurveyDeps | undefined;
+  /**
+   * Mounts the guided-selling quiz routes under `/v1/quizzes`; unset = never mounted (404). Storefront session
+   * auth, the per-tenant rate limit, the clock and the host port come from these `ApiDeps`.
+   */
+  readonly quizDeps?:
+    Pick<QuizRouteDeps, "resolveQuiz" | "resolveRuleset" | "onQuizCompleted"> | undefined;
   /**
    * One key that signs and verifies CHECKOUTBLOCKS1 traffic for every tenant. Set exactly one of this and
    * `resolveProviderSecret`.
@@ -179,6 +191,8 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
         readonly promos?: TokenBucketConfig | undefined;
         readonly leads?: TokenBucketConfig | undefined;
         readonly surveys?: TokenBucketConfig | undefined;
+        /** Per-tenant bucket for `/v1/quizzes` (GET and POST); the per-IP pre-auth bucket is 10x this. */
+        readonly quizzes?: TokenBucketConfig | undefined;
         /** Buckets for every other route group; unset groups keep `DEFAULT_ROUTE_RATE_LIMITS`. */
         readonly routes?: RouteRateLimits | undefined;
       }
@@ -226,7 +240,7 @@ function storefrontNoStore(path: string): Record<string, string> | undefined {
   ) {
     return { ...ADMIN_ERROR_SECURITY_HEADERS };
   }
-  return /^\/v1\/(?:offers|promos|checkout-blocks|surveys|post-purchase)(?:\/|$)|^\/(?:v1\/host\/)?oauth(?:\/|$)/.test(
+  return /^\/v1\/(?:offers|promos|checkout-blocks|surveys|post-purchase|quizzes)(?:\/|$)|^\/(?:v1\/host\/)?oauth(?:\/|$)/.test(
     path,
   )
     ? { "cache-control": NO_STORE_CACHE_CONTROL }
@@ -422,6 +436,30 @@ export function createApp(deps: ApiDeps): Hono {
       app.use(path, cors);
     }
   }
+  // Browser storefront routes: same credential-free model, outermost so preflights, errors and 429s carry CORS.
+  // Optional mounts get CORS only when configured, so an unconfigured path stays a plain 404.
+  const storefrontPost = storefrontCors("POST, OPTIONS");
+  const storefrontGetPost = storefrontCors("GET, POST, OPTIONS");
+  const storefrontCorsMounts: Array<[string, MiddlewareHandler]> = [
+    ["/v1/offers", storefrontPost],
+    ["/v1/offers/*", storefrontPost],
+    ["/v1/promos", storefrontPost],
+    ["/v1/promos/*", storefrontPost],
+  ];
+  if (deps.quizDeps !== undefined) {
+    // `GET /v1/quizzes/:quizKey` serves the quiz definition to the browser, so GET is allowed too.
+    storefrontCorsMounts.push(
+      ["/v1/quizzes", storefrontGetPost],
+      ["/v1/quizzes/*", storefrontGetPost],
+    );
+  }
+  if (deps.hostedSurveyDeps !== undefined) {
+    storefrontCorsMounts.push(
+      ["/v1/surveys/hosted", storefrontGetPost],
+      ["/v1/surveys/hosted/*", storefrontGetPost],
+    );
+  }
+  for (const [path, cors] of storefrontCorsMounts) app.use(path, cors);
   // Extension and survey routes are per-buyer: mark every response private before any rate limit, size limit or
   // auth middleware can answer early (400/401/403/413/429), and onError/notFound use storefrontNoStore as well.
   for (const path of ["/v1/checkout-blocks/*", "/v1/surveys/*", "/v1/post-purchase/*"]) {
@@ -430,6 +468,7 @@ export function createApp(deps: ApiDeps): Hono {
   for (const path of ["/v1/offers/*", "/v1/promos/*"]) {
     app.use(path, noStore);
   }
+  if (deps.quizDeps !== undefined) app.use("/v1/quizzes/*", noStore);
   const limit = bodyLimit({
     maxSize: MAX_SIGNED_BODY_BYTES,
     onError: (c) => c.json({ error: "payload_too_large" }, 413, storefrontNoStore(c.req.path)),
@@ -509,6 +548,24 @@ export function createApp(deps: ApiDeps): Hono {
           keyExtractor: (c) => clientRateLimitKey(c, keyOptions),
           onDecision: (_key, decision) =>
             telemetry.recordRateLimit({ route, allowed: decision.allowed }),
+        }),
+      );
+    }
+    // Quizzes serve GET and POST, and are mounted only when configured so an unconfigured path stays a plain 404.
+    const quizzes = deps.rateLimits?.quizzes ?? STOREFRONT_QUIZZES_LIMIT;
+    tenantLimiters.set("/v1/quizzes", new TokenBucketLimiter(quizzes));
+    if (deps.quizDeps !== undefined) {
+      app.use(
+        "/v1/quizzes/*",
+        createRateLimitMiddleware({
+          limiter: new TokenBucketLimiter({
+            ...quizzes,
+            capacity: quizzes.capacity * PRE_AUTH_BURST_MULTIPLIER,
+            refillPerSecond: quizzes.refillPerSecond * PRE_AUTH_BURST_MULTIPLIER,
+          }),
+          keyExtractor: (c) => clientRateLimitKey(c, keyOptions),
+          onDecision: (_key, decision) =>
+            telemetry.recordRateLimit({ route: "/v1/quizzes", allowed: decision.allowed }),
         }),
       );
     }
@@ -659,6 +716,14 @@ export function createApp(deps: ApiDeps): Hono {
   }
   app.route("/v1/surveys", surveyRoutes(routeDeps));
   app.route("/v1/surveys", commerceSurveyRoutes(routeDeps));
+  if (deps.hostedSurveyDeps !== undefined) {
+    app.use("/v1/surveys/hosted/*", limit);
+    app.route("/v1", hostedSurveyRoutes(deps.hostedSurveyDeps));
+  }
+  if (deps.quizDeps !== undefined) {
+    app.use("/v1/quizzes/*", limit);
+    app.route("/v1/quizzes", quizzesRoutes({ ...routeDeps, ...deps.quizDeps }));
+  }
   app.route("/", publicConfigRoutes());
   app.use(
     "/v1/config/*",

@@ -29,6 +29,34 @@
     "./promo/react": {
       "types": "./dist/react/promo-kit.d.ts",
       "import": "./dist/react/promo-kit.js"
+    },
+    "./review-proof": {
+      "types": "./dist/core/review-proof.d.ts",
+      "import": "./dist/core/review-proof.js"
+    },
+    "./review-proof/react": {
+      "types": "./dist/react/review-proof.d.ts",
+      "import": "./dist/react/review-proof.js"
+    },
+    "./onsite-survey": {
+      "types": "./dist/core/onsite-survey.d.ts",
+      "import": "./dist/core/onsite-survey.js"
+    },
+    "./onsite-survey/react": {
+      "types": "./dist/react/onsite-survey.d.ts",
+      "import": "./dist/react/onsite-survey.js"
+    },
+    "./configurable": {
+      "types": "./dist/core/configurable-pack.d.ts",
+      "import": "./dist/core/configurable-pack.js"
+    },
+    "./quiz": {
+      "types": "./dist/core/quiz.d.ts",
+      "import": "./dist/core/quiz.js"
+    },
+    "./quiz/react": {
+      "types": "./dist/react/quiz.d.ts",
+      "import": "./dist/react/quiz.js"
     }
   },
   "scripts": {

@@ -322,6 +322,7 @@ export const STOREFRONT_OFFERS_LIMIT: TokenBucketConfig = { capacity: 60, refill
 export const STOREFRONT_PROMOS_LIMIT: TokenBucketConfig = { capacity: 120, refillPerSecond: 60 };
 export const STOREFRONT_LEADS_LIMIT: TokenBucketConfig = { capacity: 10, refillPerSecond: 1 / 6 };
 export const STOREFRONT_SURVEYS_LIMIT: TokenBucketConfig = { capacity: 30, refillPerSecond: 3 };
+export const STOREFRONT_QUIZZES_LIMIT: TokenBucketConfig = { capacity: 30, refillPerSecond: 3 };
 
 /** Per-IP pre-auth buckets for the routes outside the storefront set, and per-principal buckets for admin routes. */
 export interface RouteRateLimits {

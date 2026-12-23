@@ -99,6 +99,32 @@ export {
 } from "./exposures.ts";
 export { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift, type LiftKey } from "./lift.ts";
 export {
+  aggregateNetMarginArms,
+  NetMarginAggregationError,
+  type AggregateNetMarginOptions,
+  type NetMarginAggregationErrorCode,
+  type NetMarginExposure,
+  type OrderRefund,
+  type SettledOrder,
+  type SettledOrderLine,
+} from "./net-margin-lift.ts";
+export {
+  attachReviewProofToOffers,
+  createReviewsProofClient,
+  REVIEW_SNIPPET_MAX_CHARS,
+  REVIEWS_BATCH_SIZE,
+  REVIEWS_MAX_TIMEOUT_MS,
+  sanitizeReviewSnippet,
+  type AttachReviewProofOptions,
+  type OfferReviewProof,
+  type ReviewsFailureReason,
+  type ReviewsProofClient,
+  type ReviewsProofClientOptions,
+  type ReviewsProofStats,
+  type ReviewSummary,
+  type ReviewSummaryMap,
+} from "./reviews-client.ts";
+export {
   backgroundCopurchaseRefresh,
   CHECKOUT_EXPERIMENTS_ATTRIBUTE,
   consumeOrderCreated,

@@ -1,0 +1,13 @@
+{
+  "overlayKey": "commerce-migration",
+  "description": "Moves the pilot profile from the Shopify host to Archway Commerce; only host changes.",
+  "host": {
+    "adapter": "commerce",
+    "deployment": "archway-commerce",
+    "shopDomain": "shop.pilot-storybook.example",
+    "shopId": null,
+    "checkoutBlockProviderId": null,
+    "secretSlotRef": "doppler:client-pilot-example/commerce:ARCHWAY_COMMERCE_ADMIN_TOKEN",
+    "webhookSecretSlotRef": "doppler:client-pilot-example/commerce:ARCHWAY_COMMERCE_WEBHOOK_HMAC"
+  }
+}
