@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
 import {
   createConvertWorker,
+  wrapHostPortWithShadowFence,
   type ConvertHostPort,
   type SurveyExportPageSink,
   type SurveyExportSink,
@@ -20,10 +21,14 @@ export async function bootConvertWorker(
   } = {},
 ) {
   const config = parseRuntimeEnv(env);
+  const hostPort =
+    config.shadowMode && overrides.hostPort
+      ? wrapHostPortWithShadowFence(overrides.hostPort, { sinkUrl: config.shadowSinkUrl })
+      : overrides.hostPort;
   const runtime = await withRuntimePool(config, async (pool) => {
     const handle = createConvertWorker({
       pool,
-      hostPort: overrides.hostPort,
+      hostPort,
       surveyExportSink:
         overrides.surveyExportSink ??
         (async () => {

@@ -323,16 +323,23 @@ export interface ConfigRouteOptions {
   readonly reconcileFunctions?: ((input: ReconcileFunctionsInput) => Promise<unknown>) | undefined;
   /** Verifies human approval warrants for agent principals; without it every agent write is refused. */
   readonly approvals?: HumanApprovalVerifier | undefined;
+  /** When enabled, forces `reconcileFunctions` into `dryRun: true` so 0 live Shopify function mutations run. */
+  readonly shadowMode?: boolean | undefined;
+  readonly shadowSinkUrl?: string | undefined;
 }
 
 export class FunctionSyncError extends Error {}
 
 /** Runs `reconcileFunctions` inside the apply transaction and keeps its result for the response. */
-export function reconcileHook(reconcile: ConfigRouteOptions["reconcileFunctions"]): {
+export function reconcileHook(
+  reconcile: ConfigRouteOptions["reconcileFunctions"],
+  options?: { readonly shadowMode?: boolean | undefined },
+): {
   beforeCommit: ApplyProfileOptions["beforeCommit"];
   readonly functionSync: () => unknown;
 } {
   let functionSync: unknown;
+  const forceDryRun = options?.shadowMode === true;
   return {
     beforeCommit:
       reconcile &&
@@ -343,7 +350,7 @@ export function reconcileHook(reconcile: ConfigRouteOptions["reconcileFunctions"
             profile: canonical,
             version: pending.version,
             digest: pending.digest,
-            dryRun: pending.dryRun,
+            dryRun: forceDryRun ? true : pending.dryRun,
             noOp: pending.noOp,
           });
         } catch {
@@ -601,7 +608,7 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
 
     try {
       const reconcile = options?.reconcileFunctions;
-      const hook = reconcileHook(reconcile);
+      const hook = reconcileHook(reconcile, { shadowMode: options?.shadowMode });
       const receipt = await applyConfigV1(pool, tenantId, value.config, {
         actor: c.var.admin.actor,
         dryRun,

@@ -1,5 +1,5 @@
 import { isValidUuid } from "@archwayai/convert-db";
-import { Secret } from "@archwayai/convert-host";
+import { parseConvertShadowSinkUrl, Secret } from "@archwayai/convert-host";
 import { z } from "zod";
 import { ADMIN_SCOPES, adminTokenMap, type AdminSessionResolver } from "../admin-auth.ts";
 import {
@@ -66,6 +66,15 @@ const STATIC_ADMIN_KEYS = [
   "CONVERT_ADMIN_TENANT_IDS",
   "CONVERT_ADMIN_TOKENS_JSON",
 ] as const;
+
+function parseShadowMode(env: Record<string, string | undefined>): boolean {
+  const raw = env.CONVERT_SHADOW_MODE;
+  if (raw === undefined || raw === "") return false;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true") return true;
+  if (normalized === "0" || normalized === "false") return false;
+  throw new Error("Invalid CONVERT_SHADOW_MODE");
+}
 
 function parseShopifyAdminSessionAuthEnabled(env: Record<string, string | undefined>): boolean {
   const raw = env.SHOPIFY_ADMIN_SESSION_AUTH_ENABLED;
@@ -485,6 +494,8 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   const mcpAllowedOrigins = parseMcpAllowedOrigins(values.CONVERT_MCP_ALLOWED_ORIGINS);
   const commerce = parseCommerce(env);
   const shopify = parseShopify(env);
+  const shadowMode = parseShadowMode(env);
+  const shadowSinkUrl = parseConvertShadowSinkUrl(env.CONVERT_SHADOW_SINK_URL);
   const shopifyAdminSessionAuthEnabled = parseShopifyAdminSessionAuthEnabled(env);
   const shopifyAdminSessionAutoProvision = parseShopifyAdminSessionAutoProvision(env);
   if (shopifyAdminSessionAuthEnabled && shopify === undefined) {
@@ -537,6 +548,8 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     postPurchaseSweepIntervalMs: values.CONVERT_POST_PURCHASE_SWEEP_INTERVAL_MS,
     trustedProxyHops: values.CONVERT_TRUSTED_PROXY_HOPS,
     runMigrations: values.CONVERT_RUN_MIGRATIONS === "true",
+    shadowMode,
+    shadowSinkUrl,
     commerce,
     shopify,
     shopifyShellProvisioningSecret: values.SHOPIFY_SHELL_PROVISIONING_SECRET,
@@ -564,5 +577,8 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     shopifyEnabled: config.shopify !== undefined,
     shopifyAdminSessionAuthEnabled: config.shopifyAdminSessionAuth !== undefined,
     shopifyShellBridgeEnabled: config.shopifyShellProvisioningSecret !== undefined,
+    ...(config.shadowMode
+      ? { shadowMode: true, shadowSinkConfigured: config.shadowSinkUrl !== undefined }
+      : {}),
   };
 }

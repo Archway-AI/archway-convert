@@ -28,6 +28,13 @@ export {
 } from "./host-port.ts";
 export { normalizeOrderId } from "./order-id.ts";
 export {
+  parseConvertShadowSinkUrl,
+  postConvertShadowAction,
+  shadowWriteOrderMetafield,
+  wrapHostPortWithShadowFence,
+  type ConvertShadowOptions,
+} from "./shadow-fence.ts";
+export {
   AUTOMATIC_APP_DISCOUNT_SEARCH,
   CART_TRANSFORM_CONFIG_METAFIELD_KEY,
   CONVERT_METAFIELD_NAMESPACE,

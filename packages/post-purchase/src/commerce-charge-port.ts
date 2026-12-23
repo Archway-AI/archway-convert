@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { ChargeOutcome, ChargeRequest, PostPurchaseChargePort } from "./index.ts";
 
@@ -72,6 +73,39 @@ export interface ArchwayCommercePostPurchaseChargePortOptions {
   readonly fetch?: typeof fetch | undefined;
   readonly timeoutMs?: number | undefined;
   readonly allowInsecureLoopback?: boolean | undefined;
+  /** When enabled (or when CONVERT_SHADOW_MODE=1|true), fences all charges with synthetic `shdw_charge_*` receipts. */
+  readonly shadowMode?: boolean | undefined;
+  readonly shadowSinkUrl?: string | undefined;
+  readonly shadowLog?: ((line: string) => void) | undefined;
+}
+
+function isConvertShadowEnvActive(): boolean {
+  const raw = process.env.CONVERT_SHADOW_MODE?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+function normalizeShadowSinkUrl(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("shadowSinkUrl must be a valid URL");
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error(
+      "shadowSinkUrl must be http:// or https:// without credentials, query, or hash",
+    );
+  }
+  return trimmed.replace(/\/+$/, "");
 }
 
 function normalizeOrigin(raw: string, label: string, allowInsecureLoopback: boolean): string {
@@ -204,6 +238,10 @@ export class ArchwayCommercePostPurchaseChargePort implements PostPurchaseCharge
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly allowInsecureLoopback: boolean;
+  private readonly shadowMode: boolean;
+  private readonly shadowSinkUrl: string | undefined;
+  private readonly shadowLog: (line: string) => void;
+  private readonly shadowOffersByKey = new Map<string, CommercePostPurchaseOfferRecord>();
 
   constructor(options: ArchwayCommercePostPurchaseChargePortOptions) {
     this.allowInsecureLoopback = options.allowInsecureLoopback === true;
@@ -218,6 +256,11 @@ export class ArchwayCommercePostPurchaseChargePort implements PostPurchaseCharge
     this.resolveAcceptSession = options.resolveAcceptSession;
     this.fetchImpl = options.fetch ?? fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.shadowMode = options.shadowMode ?? isConvertShadowEnvActive();
+    this.shadowSinkUrl = normalizeShadowSinkUrl(
+      options.shadowSinkUrl ?? (this.shadowMode ? process.env.CONVERT_SHADOW_SINK_URL : undefined),
+    );
+    this.shadowLog = options.shadowLog ?? ((line) => console.info(line));
   }
 
   async addOrderLineAndChargeOffSession(request: ChargeRequest): Promise<ChargeOutcome> {
@@ -253,6 +296,80 @@ export class ArchwayCommercePostPurchaseChargePort implements PostPurchaseCharge
       return "declined";
     }
 
+    if (this.shadowMode) {
+      const existing = this.shadowOffersByKey.get(request.idempotencyKey);
+      if (existing) {
+        return mapCommerceOfferStatus(existing.status);
+      }
+      const nowIso = new Date().toISOString();
+      const chargeId = `shdw_charge_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      const record: CommercePostPurchaseOfferRecord = {
+        id: chargeId,
+        orderId: this.normalizedOrderId,
+        checkoutId: sessionId,
+        blockId: "shadow_post_purchase",
+        variantId: request.variantId,
+        quantity: request.quantity,
+        idempotencyKey: request.idempotencyKey,
+        unitMinor: String(request.expectedChargeCents),
+        taxMinor: "0",
+        totalMinor: String(request.expectedChargeCents),
+        currency: request.currencyCode,
+        status: "charged",
+        provider: "shadow",
+        providerPaymentId: chargeId,
+        orderLineId: `shdw_line_${chargeId.slice(-8)}`,
+        editId: `shdw_edit_${chargeId.slice(-8)}`,
+        errorCode: null,
+        createdAt: nowIso,
+        completedAt: nowIso,
+      };
+      const envelope = {
+        shadow: true,
+        app: "convert",
+        action: "post-purchase-charge",
+        chargeId,
+        tenantId: request.tenantId,
+        orderId: request.orderId,
+        idempotencyKey: request.idempotencyKey,
+        variantId: request.variantId,
+        quantity: request.quantity,
+        discountPercent: request.discountPercent,
+        currencyCode: request.currencyCode,
+        expectedChargeCents: request.expectedChargeCents,
+        status: "charged",
+        recordedAt: nowIso,
+      };
+      if (this.shadowSinkUrl) {
+        try {
+          const response = await this.fetchImpl(
+            `${this.shadowSinkUrl}/webhook/convert/post-purchase-charge`,
+            {
+              method: "POST",
+              redirect: "error",
+              signal: AbortSignal.timeout(this.timeoutMs),
+              headers: {
+                "content-type": "application/json",
+                "x-archway-shadow-sink": "1",
+                "x-archway-shadow-action": "post-purchase-charge",
+              },
+              body: JSON.stringify(envelope),
+            },
+          );
+          await response.body?.cancel().catch(() => undefined);
+          if (!response.ok) return "transient_error";
+        } catch {
+          return "transient_error";
+        }
+      } else {
+        this.shadowLog(
+          JSON.stringify({ level: "info", event: "convert_shadow_fenced", ...envelope }),
+        );
+      }
+      this.shadowOffersByKey.set(request.idempotencyKey, record);
+      return "succeeded";
+    }
+
     try {
       const response = await this.fetchImpl(`${checkoutOrigin}/checkouts/blocks`, {
         method: "POST",
@@ -277,6 +394,9 @@ export class ArchwayCommercePostPurchaseChargePort implements PostPurchaseCharge
   }
 
   async listOffers(): Promise<readonly CommercePostPurchaseOfferRecord[]> {
+    if (this.shadowMode) {
+      return [...this.shadowOffersByKey.values()];
+    }
     return listCommercePostPurchaseOffers({
       adminBaseUrl: this.adminOrigin,
       adminToken: this.adminToken,
@@ -291,6 +411,10 @@ export class ArchwayCommercePostPurchaseChargePort implements PostPurchaseCharge
   async reconcile(idempotencyKey: string): Promise<ChargeOutcome | "not_found"> {
     if (!IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
       return "transient_error";
+    }
+    if (this.shadowMode) {
+      const matched = this.shadowOffersByKey.get(idempotencyKey);
+      return matched ? mapCommerceOfferStatus(matched.status) : "not_found";
     }
     try {
       const offers = await this.listOffers();
