@@ -20,25 +20,22 @@ import {
   Settings2,
   Sun,
   Workflow,
+  type LucideIcon,
 } from "lucide-react";
-import {
-  SIDEBAR_STORAGE_KEY,
-  THEME_STORAGE_KEY,
-  parseEmbeddedMode,
-  withEmbeddedQuery,
-} from "../chrome";
+import type { FrameIconName } from "@archwayai/ui/frame";
+import { THEME_STORAGE_KEY, withEmbeddedQuery } from "../chrome";
 
 export type Mode = "light" | "dark";
 
 export const routes = [
-  ["/", "Overview", LayoutDashboard],
-  ["/rulesets", "Rulesets", Workflow],
-  ["/blocks", "Blocks", Blocks],
-  ["/promos", "Promos", Megaphone],
-  ["/surveys", "Surveys", MessagesSquare],
-  ["/landing-pages", "Landing pages", PanelsTopLeft],
-  ["/config", "Configuration", Settings2],
-] as const;
+  ["/", "Overview", LayoutDashboard, "home"],
+  ["/rulesets", "Rulesets", Workflow, "flow"],
+  ["/blocks", "Blocks", Blocks, "grid"],
+  ["/promos", "Promos", Megaphone, "bag"],
+  ["/surveys", "Surveys", MessagesSquare, "people"],
+  ["/landing-pages", "Landing pages", PanelsTopLeft, "route"],
+  ["/config", "Configuration", Settings2, "gear"],
+] as const satisfies readonly (readonly [string, string, LucideIcon, FrameIconName])[];
 
 /** Whether `pathname` is `href` or a page below it. Overview (`/`) matches only itself. */
 export const isRouteActive = (pathname: string, href: string) =>
@@ -81,7 +78,6 @@ export function htmlAttributeStore(attribute: string, storageKey: string) {
 }
 
 const theme = htmlAttributeStore("data-ds-mode", THEME_STORAGE_KEY);
-const sidebar = htmlAttributeStore("data-sidebar", SIDEBAR_STORAGE_KEY);
 
 export function useThemeMode(): [Mode, () => void] {
   const mode: Mode = useSyncExternalStore(
@@ -90,22 +86,6 @@ export function useThemeMode(): [Mode, () => void] {
     () => "light",
   );
   return [mode, () => theme.write(mode === "dark" ? "light" : "dark")];
-}
-
-export function useSidebarCollapsed(): [boolean, () => void] {
-  const collapsed = useSyncExternalStore(
-    sidebar.subscribe,
-    () => sidebar.read() === "collapsed",
-    () => false,
-  );
-  return [collapsed, () => sidebar.write(collapsed ? "expanded" : "collapsed")];
-}
-
-/** `?embedded=1` on the current URL. */
-export function readQueryEmbedded(): boolean {
-  return parseEmbeddedMode({
-    searchEmbedded: new URLSearchParams(window.location.search).get("embedded"),
-  });
 }
 
 type HistoryMethod = History["pushState"];
@@ -167,14 +147,6 @@ export function subscribeLocation(listener: () => void): () => void {
       history.replaceState = historyPatch.originalReplace;
     historyPatch = undefined;
   };
-}
-
-/**
- * `?embedded=1` on the current URL, tracking client-side history changes. `initial` is the
- * request-time value from the proxy, so hydration matches the server-rendered chrome.
- */
-export function useQueryEmbedded(initial: boolean): boolean {
-  return useSyncExternalStore(subscribeLocation, readQueryEmbedded, () => initial);
 }
 
 export interface EmbeddedState {
@@ -249,8 +221,8 @@ export function WorkspaceStateSync({ state }: { state: LoadedWorkspaceState }) {
 export const FocusModeContext = createContext<(active: boolean) => void>(() => {});
 
 /**
- * Collapses the standalone rail while a focused editor is open. Like `WorkspaceStateSync`, it runs
- * after mount, so hydration markup stays identical.
+ * Gives a focused editor a wider page while it is open. Like `WorkspaceStateSync`, it runs after
+ * mount, so hydration markup stays identical.
  */
 export function FocusModeSync({ active }: { active: boolean }) {
   const report = useContext(FocusModeContext);
@@ -288,58 +260,14 @@ export function EmbeddedNav({ pathname }: { pathname: string }) {
   );
 }
 
-/**
- * The one layout tree behind both the standalone shell and the Tier-1 embedded workspace. Every
- * slot keeps its position whichever mode is showing, so toggling `?embedded=1` never remounts the
- * page and its local state (drafts, open panels) survives. Controls live in the header, never in
- * `<main>`, so read-only pages stay read-only.
- */
-export function WorkspaceLayout({
-  embedded,
-  rail,
-  header,
-  footer,
-  focusMode = false,
-  children,
-}: {
-  embedded: boolean;
-  /** Standalone navigation rail; never rendered when embedded. */
-  rail?: ReactNode;
-  header: ReactNode;
-  /** Workspace actions such as the save bar, kept out of `<main>` like the header controls. */
-  footer?: ReactNode;
-  /** A focused editor is open, so the rail gives up its space. */
-  focusMode?: boolean;
-  children: ReactNode;
-}) {
-  const [mode] = useThemeMode();
-  return (
-    <div
-      className={embedded ? "convert-embedded-workspace" : "aui-shell"}
-      data-embedded={embedded ? "true" : undefined}
-      data-focus-mode={focusMode ? "true" : undefined}
-      data-ds-theme="archway"
-      data-ds-surface="app"
-      data-ds-preset="teal"
-      data-ds-mode={mode}
-    >
-      <a className="aui-shell__skip" href="#main-content">
-        Skip to main content
-      </a>
-      {embedded ? null : rail}
-      <div className="aui-shell__body">
-        <header className={embedded ? "embedded-header" : "aui-shell__header"}>{header}</header>
-        <main
-          id="main-content"
-          tabIndex={-1}
-          className={embedded ? "embedded-main" : "aui-shell__main"}
-        >
-          {children}
-        </main>
-        {footer}
-      </div>
-    </div>
-  );
+/** The title the shared menu shows for this page, or null where the page draws its own. */
+export const FrameTitleContext = createContext<string | null>(null);
+
+/** A page's title. The shared menu already shows the area's name, so it is not said twice. */
+export function PageTitle({ children }: { children: string }) {
+  const frameTitle = useContext(FrameTitleContext);
+  if (frameTitle === null) return <h1>{children}</h1>;
+  return children === frameTitle ? null : <h2>{children}</h2>;
 }
 
 /** Header content for the embedded workspace: compact nav plus status and theme controls. */
@@ -357,23 +285,51 @@ export function EmbeddedHeader({ pathname, state }: { pathname: string; state: W
 
 /**
  * Tier-1 shell-free workspace for hosts that draw their own chrome (Commerce GR-16, Shopify App
- * Bridge): a horizontal primary nav and the page, with no rail and no nested sidebar.
+ * Bridge): a horizontal primary nav and the page, with no rail and no nested sidebar. Controls live
+ * in the header and footer, never in `<main>`, so read-only pages stay read-only.
  */
 export function AppWorkspace({
   pathname,
   live,
+  focusMode = false,
+  footer,
   children,
 }: {
   pathname: string;
   live: boolean;
+  focusMode?: boolean;
+  /** Workspace actions such as the save bar. */
+  footer?: ReactNode;
   children: ReactNode;
 }) {
+  const [mode] = useThemeMode();
   const [state, reportState] = useWorkspaceState(live);
   return (
     <WorkspaceStateContext.Provider value={reportState}>
-      <WorkspaceLayout embedded header={<EmbeddedHeader pathname={pathname} state={state} />}>
-        {children}
-      </WorkspaceLayout>
+      <div
+        className="convert-embedded-workspace"
+        data-embedded="true"
+        data-ds-theme="archway"
+        data-ds-surface="app"
+        data-ds-preset="teal"
+        data-ds-mode={mode}
+      >
+        <a className="skip-link" href="#main-content">
+          Skip to main content
+        </a>
+        <header className="embedded-header">
+          <EmbeddedHeader pathname={pathname} state={state} />
+        </header>
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="embedded-main convert-page"
+          data-focus-mode={focusMode ? "true" : undefined}
+        >
+          {children}
+        </main>
+        {footer}
+      </div>
     </WorkspaceStateContext.Provider>
   );
 }

@@ -588,7 +588,7 @@ describe("promos workspace", () => {
   it("stages, reviews and publishes an edit without leaving the page", async () => {
     const api = fakeApi(base);
     await mount(page({ initialEditKey: "winter-bar" }));
-    expect(container.querySelector(".aui-shell")!.hasAttribute("data-focus-mode")).toBe(true);
+    expect(container.querySelector(".convert-page")!.hasAttribute("data-focus-mode")).toBe(true);
     expect(container.querySelector('.back-link[href="/promos"] svg')).not.toBeNull();
     expect(shown()).toContain(
       "Unchanged advanced settings: experiment key, targeting, currency, 2 extra messages.",
@@ -599,7 +599,7 @@ describe("promos workspace", () => {
     await click("Save draft");
     expect(shown(".save-bar")).toContain("1 draft change");
     expect(shown(".save-bar")).toContain("example.myshopify.com");
-    expect(container.querySelector("main .save-bar")).toBeNull();
+    expect(container.querySelector(".convert-page .save-bar")).toBeNull();
 
     await click("Review and publish");
     expect(reviewedChanges()).toEqual([
@@ -755,7 +755,7 @@ describe("promos workspace", () => {
   it("duplicates into a staged, disabled copy and opens it", async () => {
     await mount(page({}, { initialQueryEmbedded: true }));
     await click("Duplicate winter-bar");
-    expect(router.push).toHaveBeenCalledWith("/promos?edit=winter-bar-copy");
+    expect(router.push).toHaveBeenCalledWith("/promos?edit=winter-bar-copy&embedded=1");
     const [edit] = stagedEdits(readStoredDraft(`live:${STORE_A}`));
     expect(edit).toMatchObject({ mode: "create", entry: { enabled: false } });
     expect(edit!.entry).not.toHaveProperty("experimentKey");
@@ -785,7 +785,7 @@ describe("promos workspace", () => {
 
   it("creates a promo and refuses a key that is taken", async () => {
     await mount(page({ initialNew: true }));
-    expect(shown("h1")).toBe("New promo");
+    expect(shown("h2")).toBe("New promo");
     await enter("Placement key", "winter-bar");
     expect(shown()).toContain("Key winter-bar already exists. Choose another key.");
     expect(button("Save draft").disabled).toBe(true);

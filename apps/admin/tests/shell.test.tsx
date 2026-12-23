@@ -14,7 +14,6 @@ import {
   WorkspaceStateSync,
   htmlAttributeStore,
   isRouteActive,
-  readQueryEmbedded,
   subscribeLocation,
 } from "../src/app/workspace";
 import { OffersTabs } from "../src/app/offers-tabs";
@@ -53,39 +52,66 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("renders the standalone shell with header-only utilities", () => {
+it("draws the shared menu in its own window, without Console", () => {
   const html = render(
-    <ConvertShell
-      reportingConfigured={false}
-      workspaceConfigured={false}
-      consoleUrl="https://console.archwayai.com"
-    >
-      <p>page</p>
+    <ConvertShell reportingConfigured={false} workspaceConfigured={false}>
+      <PageHeader title="Promos" sample />
     </ConvertShell>,
   );
   expect(Shell).toBe(ConvertShell);
-  expect(html).toContain("<aside");
-  expect(routeCount(html)).toBe(7);
-  expect(html).toContain('aria-label="Switch to dark mode"');
-  expect(html).toContain('aria-label="Collapse sidebar"');
-  expect(html).toContain('aria-expanded="true"');
-  expect(html).toContain("Sample workspace");
-  expect(html).toMatch(
-    /<header[^>]*>.*href="https:\/\/console\.archwayai\.com" rel="noopener noreferrer">Archway Console/,
-  );
-  const main = html.slice(html.indexOf("<main"));
-  expect(main).not.toContain("<button");
-  expect(main).not.toContain("Archway Console");
+  expect(html).toContain('class="aui-frame"');
+  expect(html).not.toContain("data-embedded");
+  for (const href of [
+    "/",
+    "/rulesets",
+    "/blocks",
+    "/promos",
+    "/surveys",
+    "/landing-pages",
+    "/config",
+  ])
+    expect(html).toContain(`href="${href}"`);
+  // The menu says the page's name once, and the page still names its sample data.
+  expect(html.match(/>Promos<\/h[12]>/g)).toHaveLength(1);
+  expect(html).toContain("Sample data");
+  expect(html).not.toContain("Organization unavailable");
 });
 
-it("omits the console link unless a validated URL is provided", () => {
-  const html = render(
-    <ConvertShell reportingConfigured workspaceConfigured>
-      <p>page</p>
-    </ConvertShell>,
-  );
-  expect(html).not.toContain("Archway Console");
-  expect(html).toContain("Store workspace");
+it("offers a way back to Console from the account menu", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const accountMenu = (consoleUrl?: string) => {
+    act(() =>
+      root.render(
+        <ConvertShell
+          key={consoleUrl}
+          reportingConfigured
+          workspaceConfigured
+          consoleUrl={consoleUrl}
+        >
+          <p>page</p>
+        </ConvertShell>,
+      ),
+    );
+    const button = container.querySelector<HTMLElement>('[aria-label^="Account"]')!;
+    act(() => {
+      button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      button.click();
+    });
+    return document.body;
+  };
+  try {
+    const link = 'a[href="https://console.archwayai.com"]';
+    expect(accountMenu("https://console.archwayai.com").querySelector(link)).not.toBeNull();
+    const without = accountMenu();
+    expect(without.textContent).toContain("Use dark mode");
+    expect(without.textContent).not.toContain("Archway Console");
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+  }
 });
 
 it("renders the env-embedded workspace without a sidebar and with clean links", () => {
@@ -146,68 +172,64 @@ it("matches a route and the pages below it, and Overview only exactly", () => {
     const current = html.match(/<a [^>]*aria-current="page"[^>]*>/g);
     expect(current).toHaveLength(1);
     expect(current![0]).toContain('href="/rulesets"');
-    if (!envEmbedded) expect(html).toContain("<strong>Rulesets</strong>");
+    if (!envEmbedded) expect(html).toMatch(/<h1[^>]*>Rulesets<\/h1>/);
   }
 });
 
-describe("standalone <-> embedded toggles", () => {
-  it("keeps the page mounted with its draft state across history-driven toggles", async () => {
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    window.history.replaceState({}, "", "/promos");
-    let mounts = 0;
-    function Draft() {
-      const [value, setValue] = useState("");
-      useEffect(() => {
-        mounts += 1;
-      }, []);
-      return <input aria-label="Draft" value={value} onChange={(e) => setValue(e.target.value)} />;
-    }
-    const container = document.createElement("div");
-    document.body.append(container);
-    const root = createRoot(container);
-    try {
-      act(() =>
-        root.render(
-          <ConvertShell reportingConfigured={false} workspaceConfigured={false}>
-            <Draft />
-          </ConvertShell>,
-        ),
-      );
-      const draft = () => container.querySelector<HTMLInputElement>('input[aria-label="Draft"]')!;
-      const firstInput = draft();
-      act(() => {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-        setter.call(firstInput, "edited draft");
-        firstInput.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-      expect(container.querySelectorAll("aside")).toHaveLength(1);
-
-      const go = async (url: string) => {
-        await act(async () => {
-          window.history.pushState({}, "", url);
-          await flush();
-        });
-      };
-      for (const [url, embedded] of [
-        ["/promos?embedded=1", true],
-        ["/promos", false],
-        ["/promos?embedded=1", true],
-      ] as const) {
-        await go(url);
-        expect(container.querySelectorAll("aside")).toHaveLength(embedded ? 0 : 1);
-        expect(container.querySelectorAll('[data-embedded="true"]')).toHaveLength(embedded ? 1 : 0);
-        expect(container.querySelectorAll("main#main-content")).toHaveLength(1);
-        expect(draft()).toBe(firstInput);
-        expect(draft().value).toBe("edited draft");
-        expect(mounts).toBe(1);
+describe("the layout a window opens with", () => {
+  it.each([false, true])(
+    "keeps the page and its draft when the address changes",
+    async (opened) => {
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      let mounts = 0;
+      function Draft() {
+        const [value, setValue] = useState("");
+        useEffect(() => {
+          mounts += 1;
+        }, []);
+        return (
+          <input aria-label="Draft" value={value} onChange={(e) => setValue(e.target.value)} />
+        );
       }
-      expect(container.querySelector("main button, main form")).toBeNull();
-    } finally {
-      act(() => root.unmount());
-      container.remove();
-      window.history.replaceState({}, "", "/");
-    }
-  });
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      const draw = (initialQueryEmbedded: boolean) =>
+        act(() =>
+          root.render(
+            <ConvertShell
+              reportingConfigured={false}
+              workspaceConfigured={false}
+              initialQueryEmbedded={initialQueryEmbedded}
+            >
+              <Draft />
+            </ConvertShell>,
+          ),
+        );
+      try {
+        draw(opened);
+        const draft = () => container.querySelector<HTMLInputElement>('input[aria-label="Draft"]')!;
+        const firstInput = draft();
+        act(() => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+          setter.call(firstInput, "edited draft");
+          firstInput.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        for (const embedded of [!opened, opened]) {
+          draw(embedded);
+          expect(container.querySelectorAll('[data-embedded="true"]')).toHaveLength(opened ? 1 : 0);
+          expect(container.querySelectorAll("main#main-content")).toHaveLength(1);
+          expect(draft()).toBe(firstInput);
+          expect(draft().value).toBe("edited draft");
+          expect(mounts).toBe(1);
+        }
+        expect(container.querySelector("main button, main form")).toBeNull();
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+      }
+    },
+  );
 });
 
 /** Server-renders a configured page, hydrates it, and fails on any hydration warning. */
@@ -215,6 +237,7 @@ async function hydrate(
   path: string,
   children: ReactNode,
   check: (container: HTMLElement, serverHtml: string, serverMain: Element) => void,
+  envEmbedded = true,
 ) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   pathnameMock.mockReturnValue(path);
@@ -222,7 +245,7 @@ async function hydrate(
   const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
   const onRecoverableError = vi.fn();
   const page = (
-    <ConvertShell reportingConfigured workspaceConfigured>
+    <ConvertShell reportingConfigured workspaceConfigured envEmbedded={envEmbedded}>
       {children}
     </ConvertShell>
   );
@@ -265,7 +288,6 @@ describe("workspace status hydration", () => {
         const header = container.querySelector("header")!.textContent;
         expect(header).toContain("Workspace unavailable");
         expect(container.textContent).not.toContain("Live workspace");
-        expect(header).toContain("Convert / " + title);
         // Hydrated in place, not re-rendered on the client.
         expect(container.querySelector("main")!.firstElementChild).toBe(serverMain);
         expect(container.querySelector("h1")!.textContent).toBe(title);
@@ -273,6 +295,24 @@ describe("workspace status hydration", () => {
           "Select a store in Archway Console to load this workspace.",
         );
       },
+    );
+  });
+
+  it("hydrates a failed page in the shared menu", async () => {
+    await hydrate(
+      "/promos",
+      <ReportError title="Promos" error="store_selection_required" />,
+      (container, serverHtml, serverMain) => {
+        expect(serverHtml).toContain('class="aui-frame"');
+        expect(container.querySelector("main")!.firstElementChild).toBe(serverMain);
+        expect([...container.querySelectorAll("h1")].map((h1) => h1.textContent)).toEqual([
+          "Promos",
+        ]);
+        expect(container.querySelector('[role="alert"]')!.textContent).toBe(
+          "Select a store in Archway Console to load this workspace.",
+        );
+      },
+      false,
     );
   });
 
@@ -291,66 +331,6 @@ describe("workspace status hydration", () => {
   });
 });
 
-describe("mobile menu", () => {
-  it("toggles, and closes on Escape, link clicks and navigation, there and back", () => {
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    const container = document.createElement("div");
-    document.body.append(container);
-    const root = createRoot(container);
-    const draw = () =>
-      act(() =>
-        root.render(
-          <ConvertShell reportingConfigured={false} workspaceConfigured={false}>
-            <p>page</p>
-          </ConvertShell>,
-        ),
-      );
-    try {
-      draw();
-      const toggle = container.querySelector<HTMLButtonElement>("aside button")!;
-      const nav = container.querySelector("#primary-nav")!;
-      const state = () => [toggle.getAttribute("aria-expanded"), nav.hasAttribute("data-open")];
-      const open = () => {
-        act(() => toggle.click());
-        expect(state()).toEqual(["true", true]);
-      };
-      expect(toggle.textContent).toBe("Menu");
-      expect(toggle.getAttribute("aria-controls")).toBe("primary-nav");
-      expect(nav.getAttribute("aria-label")).toBe("Primary");
-      expect(state()).toEqual(["false", false]);
-
-      open();
-      act(() => toggle.click());
-      expect(state()).toEqual(["false", false]);
-
-      open();
-      act(() => {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-      });
-      expect(state()).toEqual(["false", false]);
-      expect(document.activeElement).toBe(toggle);
-
-      open();
-      const link = nav.querySelector<HTMLAnchorElement>('a[href="/promos"]')!;
-      link.addEventListener("click", (event) => event.preventDefault());
-      act(() => link.click());
-      expect(state()).toEqual(["false", false]);
-
-      open();
-      pathnameMock.mockReturnValue("/blocks");
-      draw();
-      expect(state()).toEqual(["false", false]);
-      pathnameMock.mockReturnValue("/promos");
-      draw();
-      expect(state()).toEqual(["false", false]); // returning to the route it was opened on
-      expect(container.querySelector("main button")).toBeNull();
-    } finally {
-      act(() => root.unmount());
-      container.remove();
-    }
-  });
-});
-
 describe("workspace status", () => {
   it("follows the page state and resets when the page leaves", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -359,7 +339,7 @@ describe("workspace status", () => {
     const status = (page: ReactNode) => {
       act(() =>
         root.render(
-          <ConvertShell reportingConfigured workspaceConfigured>
+          <ConvertShell reportingConfigured workspaceConfigured envEmbedded>
             {page}
           </ConvertShell>,
         ),
@@ -524,20 +504,13 @@ describe("WorkspaceLink", () => {
   });
 });
 
-describe("query embedding store", () => {
-  it("reads ?embedded= from the current location", () => {
-    const { location } = fakeWindow("?embedded=1");
-    expect(readQueryEmbedded()).toBe(true);
-    location.search = "?embedded=0";
-    expect(readQueryEmbedded()).toBe(false);
-  });
-
+describe("location changes", () => {
   it("notifies on pushState, replaceState and popstate, then restores history", async () => {
     const { win, location, history } = fakeWindow("?embedded=1");
     const originalPush = history.pushState;
     const originalReplace = history.replaceState;
     const seen: boolean[] = [];
-    const listener = () => seen.push(readQueryEmbedded());
+    const listener = () => seen.push(location.search === "?embedded=1");
 
     const unsubscribe = subscribeLocation(listener);
     expect(win.history.pushState).not.toBe(originalPush);

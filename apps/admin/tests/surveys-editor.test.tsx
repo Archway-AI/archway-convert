@@ -654,8 +654,8 @@ describe("surveys workspace", () => {
   it("edits, previews, stages and publishes without touching advanced settings", async () => {
     const applied = fakeApi(base);
     await mount(page(editing));
-    expect(shown("h1")).toBe("Edit survey");
-    expect(container.querySelector(".aui-shell")!.hasAttribute("data-focus-mode")).toBe(true);
+    expect(shown("h2")).toBe("Edit survey");
+    expect(container.querySelector(".convert-page")!.hasAttribute("data-focus-mode")).toBe(true);
     expect(container.querySelector('.back-link[href="/surveys"] svg')).not.toBeNull();
     expect(shown()).toContain("Unchanged advanced settings: follow-up questions, target countries");
     await enter("Prompt", "Where did you find us?");
@@ -667,7 +667,7 @@ describe("surveys workspace", () => {
     await enter("Prompt", "Where did you find us?");
     await click("Save draft");
     expect(shown(".save-bar")).toContain("1 draft change");
-    expect(container.querySelector("main .save-bar")).toBeNull();
+    expect(container.querySelector(".convert-page .save-bar")).toBeNull();
     await click("Review and publish");
     expect(reviewedChanges()).toEqual([
       ["prompt", "How did you hear about us?", "Where did you find us?"],
@@ -742,7 +742,7 @@ describe("surveys workspace", () => {
 
   it("creates a survey and refuses a key that is taken", async () => {
     await mount(page({ initialNew: true, summaries: undefined }));
-    expect(shown("h1")).toBe("New survey");
+    expect(shown("h2")).toBe("New survey");
     expect(field("Max selections")).toBeUndefined();
     await enter("Question type", "multi_response");
     expect(field("Max selections")).toBeDefined();
@@ -809,7 +809,7 @@ describe("surveys workspace", () => {
     expect(shown("main")).toContain("No responses yet");
     expect(shown("main")).toContain("Draft changes");
     await mount(page({ initialEditKey: "post-delivery-copy" }));
-    expect(shown("h1")).toBe("Edit survey");
+    expect(shown("h2")).toBe("Edit survey");
     await mount(page(list));
     // Going back must list the draft, not open it again.
     expect(router.push).toHaveBeenCalledOnce();

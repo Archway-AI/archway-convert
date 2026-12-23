@@ -2,21 +2,15 @@
  * Pure Convert Studio chrome helpers: no React or Next imports, so hosts, gateways and tests can
  * use them directly.
  */
-import { sidebarPrePaintScriptSha256, themePrePaintScriptSha256 } from "@archwayai/ui/persistence";
+import { themePrePaintScriptSha256 } from "@archwayai/ui/persistence";
 
-export {
-  SIDEBAR_STORAGE_KEY,
-  THEME_STORAGE_KEY,
-  sidebarPrePaintScript,
-  themePrePaintScript,
-} from "@archwayai/ui/persistence";
+export { THEME_STORAGE_KEY, themePrePaintScript } from "@archwayai/ui/persistence";
 
 /**
- * Base64 SHA-256 digests of the two inline pre-paint scripts. List each as a `'sha256-<digest>'`
- * CSP source so hosts need no `unsafe-inline`.
+ * Base64 SHA-256 digest of the inline pre-paint script. List it as a `'sha256-<digest>'` CSP source
+ * so hosts need no `unsafe-inline`.
  */
 export const CONVERT_ADMIN_THEME_SCRIPT_SHA256 = themePrePaintScriptSha256;
-export const CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256 = sidebarPrePaintScriptSha256;
 
 const enabled = (value: string | null | undefined) => {
   const flag = value?.trim().toLowerCase();

@@ -1,15 +1,12 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { sidebarPrePaintScriptSha256, themePrePaintScriptSha256 } from "@archwayai/ui/persistence";
+import { themePrePaintScriptSha256 } from "@archwayai/ui/persistence";
 import {
-  CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256,
   CONVERT_ADMIN_THEME_SCRIPT_SHA256,
-  SIDEBAR_STORAGE_KEY,
   THEME_STORAGE_KEY,
   parseConsoleReturnUrl,
   parseEmbeddedMode,
-  sidebarPrePaintScript,
   themePrePaintScript,
   withEmbeddedQuery,
 } from "../src/chrome";
@@ -117,17 +114,14 @@ describe("parseConsoleReturnUrl", () => {
   });
 });
 
-describe("CSP pre-paint scripts", () => {
+describe("CSP pre-paint script", () => {
   it("re-exports the pinned @archwayai/ui persistence constants", () => {
     expect(THEME_STORAGE_KEY).toBe("archway-shell:theme");
-    expect(SIDEBAR_STORAGE_KEY).toBe("archway-shell:sidebar");
     expect(CONVERT_ADMIN_THEME_SCRIPT_SHA256).toBe(themePrePaintScriptSha256);
-    expect(CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256).toBe(sidebarPrePaintScriptSha256);
   });
 
-  it("pins hashes that match the exact inline script text", () => {
+  it("pins a hash that matches the exact inline script text", () => {
     expect(sha256(themePrePaintScript)).toBe(CONVERT_ADMIN_THEME_SCRIPT_SHA256);
-    expect(sha256(sidebarPrePaintScript)).toBe(CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256);
   });
 });
 

@@ -1,10 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { getScriptNonceFromHeader } from "next/dist/server/app-render/get-script-nonce-from-header";
-import {
-  CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256,
-  CONVERT_ADMIN_THEME_SCRIPT_SHA256,
-} from "../src/chrome";
+import { CONVERT_ADMIN_THEME_SCRIPT_SHA256 } from "../src/chrome";
 import { EMBED_QUERY_HEADER } from "../src/embed-header";
 import { config, proxy } from "../src/proxy";
 
@@ -68,7 +65,7 @@ const page = (url = "http://127.0.0.1/", headers?: Record<string, string>) =>
   proxy(new NextRequest(url, headers ? { headers } : undefined));
 
 describe("proxy security headers", () => {
-  it("sends a fresh nonce and both pinned pre-paint hashes in script-src", () => {
+  it("sends a fresh nonce and the pinned pre-paint hash in script-src", () => {
     const [first, second] = [page(), page()];
     const scripts = policy(first)["script-src"]!;
     const nonce = scripts.find((source) => source.startsWith("'nonce-"))!.slice(7, -1);
@@ -78,7 +75,6 @@ describe("proxy security headers", () => {
       "'self'",
       `'nonce-${nonce}'`,
       `'sha256-${CONVERT_ADMIN_THEME_SCRIPT_SHA256}'`,
-      `'sha256-${CONVERT_ADMIN_SIDEBAR_SCRIPT_SHA256}'`,
     ]);
     expect(policy(first)).toMatchObject({
       "default-src": ["'self'"],

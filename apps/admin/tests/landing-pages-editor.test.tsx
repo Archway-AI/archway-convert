@@ -496,7 +496,7 @@ describe("landing pages workspace", () => {
   it("edits, previews, stages and publishes without touching advanced settings", async () => {
     const applied = fakeApi(base);
     await mount(page({ initialEditKey: "studio" }));
-    expect(shown("h1")).toBe("Edit landing page");
+    expect(shown("h2")).toBe("Edit landing page");
     expect(shown()).toContain("selling plan for slot featured");
     expect(button("Save draft").disabled).toBe(true);
     await enter("Title", "Winter studio");
@@ -520,7 +520,7 @@ describe("landing pages workspace", () => {
     await enter("Page path", "winter");
     await click("Save draft");
     await mount(page({ initialNew: true }));
-    expect(shown("h1")).toBe("New landing page");
+    expect(shown("h2")).toBe("New landing page");
     // The page still shows while its first slot has no variant.
     expect(shown(".preview-frame")).toContain("New collection");
     await enter("Variant ID", "mug");

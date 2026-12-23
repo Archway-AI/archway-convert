@@ -75,13 +75,16 @@ try {
 
 async function checkAccessibility(page) {
   const main = page.getByRole("main");
-  const nav = page.getByRole("navigation", { name: "Primary" });
   assert(await main.isVisible(), "Missing main landmark");
-  assert(await main.getByRole("heading", { level: 1, name: /\S/ }).isVisible(), "Missing named h1");
-  const mobileMenu = await checkMobileMenu(page);
-  if (mobileMenu) await mobileMenu.open();
-  assert(await nav.isVisible(), "Missing primary navigation");
-  assert.equal(await nav.getByRole("link", { name: /\S/ }).count(), routes.length);
+  const h1 = page.getByRole("heading", { level: 1, name: /\S/ });
+  assert.equal(await h1.count(), 1, "One named h1");
+  assert(await h1.isVisible(), "Missing named h1");
+  if (await isFramed(page)) await checkFrameMenu(page);
+  else {
+    const nav = page.getByRole("navigation", { name: "Primary" });
+    assert(await nav.isVisible(), "Missing primary navigation");
+    assert.equal(await nav.getByRole("link", { name: /\S/ }).count(), routes.length);
+  }
   for (const role of [
     "button",
     "link",
@@ -95,7 +98,6 @@ async function checkAccessibility(page) {
     assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
   }
   await checkAxe(page);
-  if (mobileMenu) await mobileMenu.close();
 }
 
 async function checkAxe(page) {
@@ -107,48 +109,35 @@ async function checkAxe(page) {
   assert.deepEqual(violations, []);
 }
 
-/**
- * At <= 930px the standalone rail collapses to a compact bar with a Menu toggle. Checks the closed
- * bar and returns the open/close steps, or null where the nav is always visible.
- */
-async function checkMobileMenu(page) {
+/** The shared menu, in served HTML. */
+const FRAME = /class="aui-frame"/;
+const isFramed = async (page) => (await page.locator(".aui-frame").count()) > 0;
+
+/** The shared menu lists every page: in the left column, or under the title on a phone. */
+async function checkFrameMenu(page) {
   const { width } = page.viewportSize();
-  const aside = page.locator("aside");
-  const toggle = page.locator("button.mobile-nav-toggle");
-  if (width > 930 || (await aside.count()) === 0) {
-    assert.equal(await toggle.isVisible(), false, "Menu toggle outside mobile at " + width);
-    return null;
+  const phone = width < 768;
+  if (phone) await page.locator(".aui-frame__title-menu").click();
+  const menu = page.locator(phone ? ".aui-frame-title-menu" : ".aui-frame__column");
+  await menu.waitFor();
+  for (const [path, label] of Object.entries(routeLabels)) {
+    const link = menu.locator(`a[href="${path}"]`);
+    assert(await link.isVisible(), `Missing ${label} in the menu at ${width}`);
+    assert((await link.innerText()).includes(label), `${label} label at ${width}`);
   }
-  const nav = page.locator("#primary-nav");
-  const named = page.getByRole("button", { name: "Menu", exact: true });
-  assert(await named.isVisible(), "Missing mobile menu toggle");
-  assert.equal(await toggle.getAttribute("aria-controls"), "primary-nav");
-  const expectClosed = async (state) => {
-    assert.equal(await toggle.getAttribute("aria-expanded"), "false", "Menu expanded " + state);
-    assert.equal(await nav.isVisible(), false, "Menu visible " + state);
-    const { height } = await aside.boundingBox();
-    assert(height <= 110, `Mobile rail is ${height}px tall ${state}`);
-  };
-  await expectClosed("at rest");
-  return {
-    async open() {
-      await toggle.click();
-      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
-      assert.equal(await nav.getAttribute("aria-label"), "Primary");
-      const links = nav.getByRole("link");
-      assert.equal(await links.count(), routes.length);
-      for (const link of await links.all()) assert(await link.isVisible(), "Hidden menu link");
-      const overflow = await page.evaluate(horizontalOverflow);
-      assert(overflow <= 0, `Open menu overflows by ${overflow}px at ${width}`);
-    },
-    async close() {
-      await page.keyboard.press("Escape");
-      await expectClosed("after Escape");
-      await toggle.click();
-      await toggle.click();
-      await expectClosed("after toggling");
-    },
-  };
+  const overflow = await page.evaluate(horizontalOverflow);
+  assert(overflow <= 0, `Menu overflows by ${overflow}px at ${width}`);
+  if (!phone) return;
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "detached" });
+}
+
+/** Switches light and dark, from the account menu or the embedded header. */
+async function switchMode(page, mode) {
+  if (await isFramed(page)) {
+    await page.getByRole("button", { name: /^Account/ }).click();
+    await page.getByText(`Use ${mode} mode`, { exact: true }).click();
+  } else await page.getByRole("button", { name: `Switch to ${mode} mode` }).click();
 }
 
 function horizontalOverflow() {
@@ -276,7 +265,7 @@ async function openTechnicalDetails(page) {
   await page.locator("code.digest").waitFor({ state: "visible" });
 }
 
-const asideCount = (page) => page.locator("aside").count();
+const frameCount = (page) => page.locator(".aui-frame").count();
 /** Every in-app link on the page must carry ?embedded=1. */
 const unsuffixedLinks = (page) =>
   page
@@ -299,16 +288,22 @@ const suffixedLinks = (page) =>
 
 async function expectEmbedded(page, label) {
   await page.locator('[data-embedded="true"] h1').first().waitFor();
-  assert.equal(await asideCount(page), 0, "Sidebar " + label);
+  assert.equal(await frameCount(page), 0, "Shared menu " + label);
   assert.deepEqual(await unsuffixedLinks(page), [], "Link drops ?embedded=1 " + label);
 }
 
 async function expectEnvEmbedded(page, label) {
   await page.locator('[data-embedded="true"] h1').first().waitFor();
   assert(await page.locator('[data-embedded="true"]').isVisible(), "Workspace " + label);
-  assert.equal(await page.locator("aside").count(), 0, "Sidebar " + label);
+  assert.equal(await frameCount(page), 0, "Shared menu " + label);
   assert.equal(new URL(page.url()).searchParams.has("embedded"), false, "URL " + label);
   assert.deepEqual(await suffixedLinks(page), [], "Link carries embedded= " + label);
+}
+
+/** Back on an area's list: its title shows, and no editor is open. */
+async function expectList(page, name) {
+  await page.getByRole("heading", { level: 1, name }).waitFor();
+  await page.locator(".back-link").waitFor({ state: "detached" });
 }
 
 /** The stored draft of the sample workspace, or null when there is none. */
@@ -342,12 +337,11 @@ async function auditPromoEditor(page, width, prefix) {
   const message = "Free shipping ends Sunday";
 
   await page.getByRole("link", { name: "Edit studio-weekend-shipping" }).click();
-  await page.getByRole("heading", { level: 1, name: "Edit promo" }).waitFor();
+  await page.getByRole("heading", { name: "Edit promo" }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("edit"), "studio-weekend-shipping");
   const back = page.getByRole("main").getByRole("link", { name: "Promos", exact: true });
   assert(await back.isVisible(), "Missing back link");
   assert.equal(await back.locator("svg").count(), 1, "Back link icon");
-  assert.equal(await page.locator("aside").isVisible(), false, "Rail visible while editing");
   await page.getByRole("heading", { name: "Storefront preview" }).waitFor();
   await noOverflow("on open");
 
@@ -371,7 +365,11 @@ async function auditPromoEditor(page, width, prefix) {
   await page.getByRole("button", { name: "Save draft" }).click();
   const bar = page.locator(".save-bar");
   await bar.getByText("1 draft change", { exact: true }).waitFor();
-  assert.equal(await page.locator("main .save-bar").count(), 0, "Save bar inside main");
+  assert.equal(
+    await page.locator(".convert-page .save-bar").count(),
+    0,
+    "Save bar inside the page",
+  );
   await noOverflow("with the save bar");
   await shot("staged");
   assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font in promo editor");
@@ -394,14 +392,14 @@ async function auditPromoEditor(page, width, prefix) {
 
   await bar.getByRole("button", { name: "Discard" }).click();
   await page.waitForURL(start);
-  await page.getByRole("heading", { level: 1, name: "Promos" }).waitFor();
+  await expectList(page, "Promos");
   await bar.waitFor({ state: "detached" });
   assert.equal(await storedDraft(page), null, "Draft left in storage");
 
   // A duplicate opens in the editor, and going back lists it without opening it again.
   await page.getByRole("button", { name: "Duplicate tableware-restock" }).click();
   await page.waitForURL((url) => url.searchParams.get("edit") === "tableware-restock-copy");
-  await page.getByRole("heading", { level: 1, name: "Edit promo" }).waitFor();
+  await page.getByRole("heading", { name: "Edit promo" }).waitFor();
   await back.click();
   await page.waitForURL(start);
   await page.getByRole("button", { name: "Remove draft of tableware-restock-copy" }).waitFor();
@@ -437,12 +435,11 @@ async function auditSurveyEditor(page, width, prefix) {
   const prompt = "Where did you find our studio?";
 
   await page.getByRole("link", { name: "Edit discovery" }).click();
-  await page.getByRole("heading", { level: 1, name: "Edit survey" }).waitFor();
+  await page.getByRole("heading", { name: "Edit survey" }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("edit"), "discovery");
   const back = page.getByRole("main").getByRole("link", { name: "Surveys", exact: true });
   assert(await back.isVisible(), "Missing back link");
   assert.equal(await back.locator("svg").count(), 1, "Back link icon");
-  assert.equal(await page.locator("aside").isVisible(), false, "Rail visible while editing");
   await page.getByRole("heading", { name: "Checkout survey preview" }).waitFor();
   await noOverflow("on open");
 
@@ -482,7 +479,11 @@ async function auditSurveyEditor(page, width, prefix) {
   await page.getByRole("button", { name: "Save draft" }).click();
   const bar = page.locator(".save-bar");
   await bar.getByText("1 draft change", { exact: true }).waitFor();
-  assert.equal(await page.locator("main .save-bar").count(), 0, "Save bar inside main");
+  assert.equal(
+    await page.locator(".convert-page .save-bar").count(),
+    0,
+    "Save bar inside the page",
+  );
   await noOverflow("with the save bar");
   await shot("staged");
   assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font in survey editor");
@@ -510,14 +511,14 @@ async function auditSurveyEditor(page, width, prefix) {
 
   await bar.getByRole("button", { name: "Discard" }).click();
   await page.waitForURL(start);
-  await page.getByRole("heading", { level: 1, name: "Surveys" }).waitFor();
+  await expectList(page, "Surveys");
   await bar.waitFor({ state: "detached" });
   assert.equal(await storedDraft(page), null, "Draft left in storage");
 
   // A duplicate opens in the editor, and going back lists it without opening it again.
   await page.getByRole("button", { name: "Duplicate discovery" }).click();
   await page.waitForURL((url) => url.searchParams.get("edit") === "discovery-copy");
-  await page.getByRole("heading", { level: 1, name: "Edit survey" }).waitFor();
+  await page.getByRole("heading", { name: "Edit survey" }).waitFor();
   await back.click();
   await page.waitForURL(start);
   await page.getByRole("button", { name: "Remove draft of discovery-copy" }).waitFor();
@@ -584,13 +585,12 @@ async function auditEntryEditor(page, width, prefix, editor) {
   const main = page.getByRole("main");
 
   await main.getByRole("link", { name: "Edit " + key, exact: true }).click();
-  await page.getByRole("heading", { level: 1, name: "Edit " + noun }).waitFor();
+  await page.getByRole("heading", { name: "Edit " + noun }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("edit"), key);
   checkUrl("editing " + key);
   const back = main.getByRole("link", { name: list, exact: true });
   assert(await back.isVisible(), "Missing back link");
   assert.equal(await back.locator("svg").count(), 1, "Back link icon");
-  assert.equal(await page.locator("aside").isVisible(), false, "Rail visible while editing");
   await page.getByRole("heading", { name: preview }).waitFor();
   await noOverflow("on open");
 
@@ -616,7 +616,11 @@ async function auditEntryEditor(page, width, prefix, editor) {
   await page.getByRole("button", { name: "Save draft" }).click();
   const bar = page.locator(".save-bar");
   await bar.getByText("1 draft change", { exact: true }).waitFor();
-  assert.equal(await page.locator("main .save-bar").count(), 0, "Save bar inside main");
+  assert.equal(
+    await page.locator(".convert-page .save-bar").count(),
+    0,
+    "Save bar inside the page",
+  );
   await noOverflow("with the save bar");
   await shot("staged");
   assert.deepEqual(await page.evaluate(bannedFonts), [], `Banned font in ${noun} editor`);
@@ -641,7 +645,7 @@ async function auditEntryEditor(page, width, prefix, editor) {
 
   await bar.getByRole("button", { name: "Discard" }).click();
   await page.waitForURL(start);
-  await page.getByRole("heading", { level: 1, name: list }).waitFor();
+  await expectList(page, list);
   await bar.waitFor({ state: "detached" });
   assert.equal(await storedDraft(page), null, "Draft left in storage");
 
@@ -649,7 +653,7 @@ async function auditEntryEditor(page, width, prefix, editor) {
   const copy = key + "-copy";
   await page.getByRole("button", { name: "Duplicate " + key, exact: true }).click();
   await page.waitForURL((url) => url.searchParams.get("edit") === copy);
-  await page.getByRole("heading", { level: 1, name: "Edit " + noun }).waitFor();
+  await page.getByRole("heading", { name: "Edit " + noun }).waitFor();
   checkUrl("editing " + copy);
   await back.click();
   await page.waitForURL(start);
@@ -736,7 +740,7 @@ async function auditRulesetEditor(page, width, prefix) {
   const main = page.getByRole("main");
   const start = page.url();
   await main.getByRole("link", { name: "+ New ruleset" }).click();
-  await page.getByRole("heading", { level: 1, name: "New ruleset" }).waitFor();
+  await page.getByRole("heading", { name: "New ruleset" }).waitFor();
   await page.getByLabel("Ruleset ID", { exact: true }).fill("audit-rules");
   await page.getByLabel("Name", { exact: true }).fill("Audit rules");
   await page.getByLabel("Recommended variant IDs").fill("teapot");
@@ -767,7 +771,7 @@ async function auditRulesetEditor(page, width, prefix) {
   await main.getByRole("link", { name: "Rulesets", exact: true }).click();
   await page.waitForURL(start);
   await main.getByRole("link", { name: "Edit audit-rules", exact: true }).click();
-  await page.getByRole("heading", { level: 1, name: "Edit ruleset" }).waitFor();
+  await page.getByRole("heading", { name: "Edit ruleset" }).waitFor();
   assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "Audit rules");
   assert.equal(await page.getByRole("textbox", { name: "Customer tags" }).inputValue(), "vip");
   assert.equal(await page.getByLabel("Recommended variant IDs").inputValue(), "teapot");
@@ -861,7 +865,7 @@ async function auditExperimentEditor(page, width, prefix, embedded) {
 
   // A new experiment saves to the draft, reopens with the same settings, and Discard removes it.
   await main.getByRole("link", { name: "+ New experiment" }).click();
-  await page.getByRole("heading", { level: 1, name: "New experiment" }).waitFor();
+  await page.getByRole("heading", { name: "New experiment" }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("new"), "1");
   checkUrl("on a new experiment");
   await page.getByLabel("Experiment key", { exact: true }).fill("audit-test");
@@ -887,7 +891,7 @@ async function auditExperimentEditor(page, width, prefix, embedded) {
   await main.getByRole("heading", { name: "Draft and other experiments" }).waitFor();
   await noOverflow("listing a new experiment");
   await main.getByRole("link", { name: "Edit audit-test", exact: true }).click();
-  await page.getByRole("heading", { level: 1, name: "Edit experiment" }).waitFor();
+  await page.getByRole("heading", { name: "Edit experiment" }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("edit"), "audit-test");
   checkUrl("reopening a new experiment");
   assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "Audit test");
@@ -904,7 +908,7 @@ async function auditExperimentEditor(page, width, prefix, embedded) {
 async function auditNewBlock(page, width, prefix) {
   const frames = page.locator(".preview-frame");
   await page.getByRole("main").getByRole("link", { name: "+ New block" }).click();
-  await page.getByRole("heading", { level: 1, name: "New block" }).waitFor();
+  await page.getByRole("heading", { name: "New block" }).waitFor();
   const type = page.getByLabel("Block type");
   const steps = [
     ["callout_banner", [], "Good to know"],
@@ -979,7 +983,7 @@ async function auditSavedBlocks(page, width, prefix, { back, list }) {
   ];
   for (const [index, { key, type, fields, saved, row }] of created.entries()) {
     await main.getByRole("link", { name: "+ New block" }).click();
-    await page.getByRole("heading", { level: 1, name: "New block" }).waitFor();
+    await page.getByRole("heading", { name: "New block" }).waitFor();
     await page.getByLabel("Block type").selectOption(type);
     await page.getByLabel("Block key", { exact: true }).fill(key);
     for (const [label, value] of fields) await page.getByLabel(label, { exact: true }).fill(value);
@@ -998,7 +1002,7 @@ async function auditSavedBlocks(page, width, prefix, { back, list }) {
     await back.click();
     await list.waitFor();
     await main.getByRole("link", { name: "Edit " + key, exact: true }).click();
-    await page.getByRole("heading", { level: 1, name: "Edit block" }).waitFor();
+    await page.getByRole("heading", { name: "Edit block" }).waitFor();
     for (const [label, value] of [["Placement slot", saved.slot], ...fields])
       assert.equal(
         await page.getByLabel(label, { exact: true }).inputValue(),
@@ -1140,13 +1144,8 @@ async function auditDefault() {
       await page.locator('[data-ds-surface="app"] h1').first().waitFor();
       const body = await page.locator("body").innerText();
       assert(body.includes(content), route);
-      assert(body.includes("Sample workspace"), "Expected preview workspace");
       assert(body.includes("Sample data"), "Preview badge on " + route);
-      assert.equal(
-        await page.locator("header .breadcrumb").textContent(),
-        "Convert / " + routeLabels[route],
-        "Breadcrumb",
-      );
+      assert.equal(await page.locator("h1").innerText(), routeLabels[route], "Title");
       assert(!excluded.some((pattern) => pattern.test(body)), "Excluded brand on " + route);
       assert.equal(await page.evaluate(() => innerWidth), width);
       await checkAccessibility(page);
@@ -1190,7 +1189,7 @@ async function auditDefault() {
             Object.entries({
               body: "body",
               h1: "h1",
-              nav: "nav a",
+              nav: 'nav a[aria-current="page"]',
               badge: '[data-slot="badge"]',
             }).map(([name, selector]) => {
               const node = document.querySelector(selector);
@@ -1239,8 +1238,10 @@ async function auditDefault() {
       }
       if (route === "/promos") {
         assert(body.includes("Get the next restock announcement"), "Missing preview overlay");
-        const current = page.locator('nav[aria-label="Primary"] a[aria-current="page"]');
-        assert.equal(await current.textContent(), "Promos");
+        if (width >= 768) {
+          const current = page.locator('.aui-frame__column a[aria-current="page"]');
+          assert.equal(await current.innerText(), "Promos");
+        }
         await checkPromoControls(page, "at " + width);
         await checkOverflow("rendering promo controls");
         await auditPromoEditor(page, width, "promo-editor");
@@ -1295,11 +1296,11 @@ async function auditDefault() {
         );
         assert.match(await target.innerText(), /Used in 2 placements/);
         await checkOverflow("following a ruleset link");
-        if (width <= 930) {
-          await page.getByRole("button", { name: "Menu", exact: true }).click();
-          await page.locator("#primary-nav a", { hasText: "Blocks" }).click();
+        if (width < 768) {
+          await page.locator(".aui-frame__title-menu").click();
+          await page.locator(".aui-frame-title-menu a", { hasText: "Blocks" }).click();
           await page.waitForURL(origin + "/blocks");
-          assert.equal(await page.locator("#primary-nav").isVisible(), false, "Menu after link");
+          await page.locator(".aui-frame-title-menu").waitFor({ state: "detached" });
         }
         await checkOffersTabs(page);
       }
@@ -1386,15 +1387,15 @@ async function auditDefault() {
 
   await checkIcon();
 
-  // The proxy resolves ?embedded=1 before render, so no sidebar is ever served; a caller cannot
+  // The proxy resolves ?embedded=1 before render, so no shared menu is ever served; a caller cannot
   // fake the forwarded header.
   const rawEmbedded = await (await fetch(origin + "/?embedded=1")).text();
-  assert(!/<aside\b/i.test(rawEmbedded), "SSR sidebar for ?embedded=1");
+  assert(!FRAME.test(rawEmbedded), "SSR shared menu for ?embedded=1");
   assert(rawEmbedded.includes('data-embedded="true"'), "SSR embedded workspace");
   const spoofed = await (
     await fetch(origin + "/", { headers: { "x-archway-convert-embed-query": "1" } })
   ).text();
-  assert(/<aside\b/i.test(spoofed), "Spoofed embed header must be ignored");
+  assert(FRAME.test(spoofed), "Spoofed embed header must be ignored");
   console.log("embedded SSR ok");
 
   const darkRoutes = [
@@ -1453,31 +1454,13 @@ async function auditDefault() {
         fullPage: true,
       });
 
-      await page.getByRole("button", { name: "Switch to light mode" }).click();
+      await switchMode(page, "light");
       assert.equal(await htmlMode(page), "light");
       assert.equal(await background(page, "body"), "rgb(248, 247, 245)");
-      await page.getByRole("button", { name: "Switch to dark mode" }).click();
+      await switchMode(page, "dark");
       assert.equal(await htmlMode(page), "dark");
       assert.equal(await background(page, "body"), "rgb(9, 9, 11)");
       assert.equal(await page.evaluate(() => localStorage.getItem("archway-shell:theme")), "dark");
-
-      if (width === 1440 && route === "/") {
-        const toggle = page.getByRole("button", { name: "Collapse sidebar" });
-        assert.equal(await toggle.getAttribute("aria-expanded"), "true");
-        await toggle.click();
-        const rail = () => page.locator("aside").evaluate((n) => n.getBoundingClientRect().width);
-        assert.equal(await page.locator("html").getAttribute("data-sidebar"), "collapsed");
-        assert.equal(await rail(), 72);
-        await page.reload({ waitUntil: "networkidle" });
-        assert.equal(await page.locator("html").getAttribute("data-sidebar"), "collapsed");
-        assert.equal(await rail(), 72, "Collapsed rail persists");
-        await checkAccessibility(page);
-        const expand = page.getByRole("button", { name: "Expand sidebar" });
-        assert.equal(await expand.getAttribute("aria-expanded"), "false");
-        await expand.click();
-        assert.equal(await page.locator("html").getAttribute("data-sidebar"), "expanded");
-        assert.equal(await rail(), 248);
-      }
       darkPassed++;
     }
     await closeContext(context);
@@ -1503,7 +1486,7 @@ async function auditDefault() {
         waitUntil: "networkidle",
       });
       assert.equal(response.status(), 200);
-      assert(!/<aside\b/i.test(await response.text()), `SSR sidebar on ${route} at ${width}`);
+      assert(!FRAME.test(await response.text()), `SSR shared menu on ${route} at ${width}`);
       await expectEmbedded(page, route);
       const body = await page.locator("body").innerText();
       assert(body.includes(routes.find(([path]) => path === route)[1]), route);
@@ -1555,30 +1538,25 @@ async function auditDefault() {
         await page.reload({ waitUntil: "networkidle" });
         await expectEmbedded(page, "after reload");
 
-        // Dropping the query client-side restores the standalone shell without a reload.
+        // The layout a window opened with stays when the address changes.
         await page.goto(origin + "/?embedded=1", { waitUntil: "networkidle" });
         await expectEmbedded(page, "before pushState");
         await page.evaluate(() => history.pushState({}, "", "/"));
-        await page.locator("aside").waitFor({ timeout: 2000 });
-        assert.equal(await asideCount(page), 1, "Standalone sidebar after pushState");
-        assert.equal(await page.locator('[data-embedded="true"]').count(), 0);
+        await expectEmbedded(page, "after pushState");
         assert((await page.evaluate(horizontalOverflow)) <= 0, `pushState overflow at ${width}`);
       }
       if (route === "/config") {
-        // Toggling embedding client-side must keep the page mounted, so an unsaved draft survives.
+        // A changed address must keep the page mounted, so an unsaved draft survives.
         await openSourceJson(page);
         const editor = page.locator("#profile");
         const draft = (await editor.inputValue()).replace(/\s*$/, "\n") + "unsaved draft " + width;
         await editor.fill(draft);
-        await page.evaluate(() => history.pushState({}, "", "/config"));
-        await page.locator("aside").waitFor({ timeout: 2000 });
-        assert.equal(await asideCount(page), 1, "Standalone sidebar after pushState on /config");
-        assert.equal(await editor.inputValue(), draft, "Draft lost entering standalone");
-        await page.evaluate(() => history.pushState({}, "", "/config?embedded=1"));
-        await page.locator("aside").waitFor({ state: "detached", timeout: 2000 });
-        assert.equal(await asideCount(page), 0, "Sidebar after returning to ?embedded=1");
-        assert.equal(await editor.inputValue(), draft, "Draft lost re-entering embedded");
-        console.log("config draft preserved across embedded toggles at", width);
+        for (const url of ["/config", "/config?embedded=1"]) {
+          await page.evaluate((to) => history.pushState({}, "", to), url);
+          await expectEmbedded(page, "after pushState to " + url);
+          assert.equal(await editor.inputValue(), draft, "Draft lost at " + url);
+        }
+        console.log("config draft preserved across address changes at", width);
         await checkConfigActivity(page, width, "embedded-", true);
       }
       if (route === "/blocks") {
@@ -1620,7 +1598,7 @@ async function auditEnvEmbedded() {
   await checkIcon();
   for (const route of ["/", "/blocks"]) {
     const raw = await (await fetch(origin + route)).text();
-    assert(!/<aside\b/i.test(raw), "SSR sidebar on " + route);
+    assert(!FRAME.test(raw), "SSR shared menu on " + route);
     assert(raw.includes('data-embedded="true"'), "SSR embedded workspace on " + route);
   }
   console.log("env-embedded SSR ok");
@@ -1642,7 +1620,7 @@ async function auditEnvEmbedded() {
       console.log("Checking env-embedded", width, route);
       const response = await page.goto(origin + route, { waitUntil: "networkidle" });
       assert.equal(response.status(), 200);
-      assert(!/<aside\b/i.test(await response.text()), `SSR sidebar on ${route} at ${width}`);
+      assert(!FRAME.test(await response.text()), `SSR shared menu on ${route} at ${width}`);
       await expectEnvEmbedded(page, route);
       const body = await page.locator("body").innerText();
       assert(body.includes(routes.find(([path]) => path === route)[1]), route);

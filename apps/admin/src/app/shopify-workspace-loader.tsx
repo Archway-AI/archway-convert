@@ -15,6 +15,7 @@ import { reportRows } from "./overview-report";
 import { PromosWorkspace } from "./promos/promos-workspace";
 import { RulesetsWorkspace } from "./rulesets/rulesets-workspace";
 import { SurveysWorkspace } from "./surveys/surveys-workspace";
+import { PageTitle } from "./workspace";
 
 export type ShopifyWorkspacePage =
   | "overview"
@@ -291,7 +292,7 @@ function ShopifyWorkspaceLoaderInner(props: ShopifyWorkspaceLoaderProps) {
     );
   return (
     <>
-      <h1>{TITLES[page]}</h1>
+      <PageTitle>{TITLES[page]}</PageTitle>
       <div className="card" role="status" aria-live="polite">
         <p className="muted">Loading store workspace...</p>
       </div>
