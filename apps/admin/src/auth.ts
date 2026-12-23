@@ -14,6 +14,18 @@ import {
   type JWTPayload,
   type JWTVerifyGetKey,
 } from "jose";
+import {
+  buildSignInStartPath,
+  createConvertSignIn,
+  hasConsoleSessionCookie,
+  readConsoleSessionAccessToken,
+  resolveBrowserSignInConfig,
+  signInDisabledResponse,
+  signInUnavailableResponse,
+  type ConsoleBrowserSignInConfig,
+  type ConsoleBrowserSignInResolution,
+  type ConsoleSignInRuntimeOptions,
+} from "./console-sign-in";
 import { parseShopifyApiKey } from "./chrome";
 import {
   CONFLICTING_ADMIN_CREDENTIAL_HEADERS,
@@ -163,7 +175,27 @@ export function adminAuthMode(env: Env = process.env): "off" | "on" | "invalid" 
   const oidc = consoleOidcMode(env);
   const shopify = shopifyAdminAuthMode(env);
   if (oidc === "invalid" || shopify === "invalid") return "invalid";
+  if (consoleBrowserSignInMode(env) === "invalid") return "invalid";
   return oidc === "on" || shopify === "on" ? "on" : "off";
+}
+
+/**
+ * `off` when `CONVERT_SIGN_IN_COOKIE_KEYS` is unset/empty; `on` when Console OIDC, origin, and
+ * cookie keys are all valid; `invalid` when keys are set with malformed or incomplete settings.
+ */
+export function consoleBrowserSignInMode(env: Env = process.env): "off" | "on" | "invalid" {
+  const oidcMode = consoleOidcMode(env);
+  const oidc = oidcMode === "on" ? validateConsoleOidcConfig(env) : null;
+  const resolved = resolveBrowserSignInConfig(oidc?.ok ? oidc.config : null, env);
+  return resolved.kind;
+}
+
+export function validateConsoleBrowserSignIn(
+  env: Env = process.env,
+): ConsoleBrowserSignInResolution {
+  const oidcMode = consoleOidcMode(env);
+  const oidc = oidcMode === "on" ? validateConsoleOidcConfig(env) : null;
+  return resolveBrowserSignInConfig(oidc?.ok ? oidc.config : null, env);
 }
 
 function hasActiveStaticAdminSecret(env: Env): boolean {
@@ -873,8 +905,9 @@ type AdminAuthModes =
   | { readonly kind: "denied"; readonly denial: AdminAuthorization }
   | {
       readonly kind: "enabled";
-      readonly oidc: ConsoleOidcConfig | undefined;
-      readonly shopify: ShopifyAdminAuthConfig | undefined;
+      readonly oidc?: ConsoleOidcConfig | undefined;
+      readonly shopify?: ShopifyAdminAuthConfig | undefined;
+      readonly browserSignIn?: ConsoleBrowserSignInConfig | undefined;
     };
 
 /** The enabled operator sign-in paths and their settings, or the 503 that a malformed one fails closed with. */
@@ -883,20 +916,27 @@ function adminAuthModes(env: Env): AdminAuthModes {
   const shopifyMode = shopifyAdminAuthMode(env);
   if (oidcMode === "invalid") return { kind: "denied", denial: unconfigured() };
   if (shopifyMode === "invalid") return { kind: "denied", denial: shopifyUnconfigured() };
-  if (oidcMode === "off" && shopifyMode === "off") return { kind: "disabled" };
   let oidc: ConsoleOidcConfig | undefined;
   if (oidcMode === "on") {
     const result = validateConsoleOidcConfig(env);
     if (!result.ok) return { kind: "denied", denial: unconfigured() };
     oidc = result.config;
   }
+  const browser = resolveBrowserSignInConfig(oidc ?? null, env);
+  if (browser.kind === "invalid") return { kind: "denied", denial: unconfigured() };
+  if (oidcMode === "off" && shopifyMode === "off") return { kind: "disabled" };
   let shopify: ShopifyAdminAuthConfig | undefined;
   if (shopifyMode === "on") {
     const result = validateShopifyAdminAuthConfig(env);
     if (!result.ok) return { kind: "denied", denial: shopifyUnconfigured() };
     shopify = result.config;
   }
-  return { kind: "enabled", oidc, shopify };
+  return {
+    kind: "enabled",
+    oidc,
+    shopify,
+    ...(browser.kind === "on" ? { browserSignIn: browser.config } : {}),
+  };
 }
 
 /**
@@ -937,13 +977,96 @@ export async function authorizeAdminAuthorization(
 
 /**
  * True for a top-level document load inside Shopify Admin: Shopify Admin sign-in is on and the browser sent no
- * `Authorization` header (it never does on navigation). The page then hydrates on the client with an App Bridge token.
+ * `Authorization` header (it never does on navigation) and no standalone Console sign-in session cookie.
  */
 export function needsShopifyClientHydration(
   requestHeaders: Headers,
   env: Env = process.env,
 ): boolean {
-  return shopifyAdminAuthMode(env) === "on" && !requestHeaders.has("authorization");
+  if (shopifyAdminAuthMode(env) !== "on" || requestHeaders.has("authorization")) return false;
+  const browser = validateConsoleBrowserSignIn(env);
+  if (
+    browser.kind === "on" &&
+    hasConsoleSessionCookie(requestHeaders, browser.config.oidc.clientId, browser.config.secure)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export type ServerPageAuthResolution =
+  | { readonly kind: "authorized"; readonly authorization: string | null }
+  | { readonly kind: "redirect"; readonly location: string }
+  | { readonly kind: "denied"; readonly status: 401 | 503; readonly error: string };
+
+/**
+ * Resolves the bearer credential for a Server Component page load: keeps explicit gateway bearer
+ * headers, rejects dual credentials (header + Console session cookie), opens the sealed Console
+ * session cookie when standalone browser sign-in is enabled, or signals a redirect to `/auth/start`.
+ */
+export async function resolveServerPageAuthorization(
+  requestHeaders: Headers,
+  returnTo: string,
+  options: AdminAuthOptions & { readonly fetch?: typeof fetch; readonly nowMs?: () => number } = {},
+): Promise<ServerPageAuthResolution> {
+  const env = options.env ?? process.env;
+  const browser = validateConsoleBrowserSignIn(env);
+  if (browser.kind === "invalid") {
+    return { kind: "denied", status: 503, error: "console_oidc_unconfigured" };
+  }
+  const dual = rejectDualCredentials(requestHeaders);
+  if (!dual.ok) return { kind: "denied", status: dual.status, error: dual.error };
+  if (requestHeaders.has("authorization")) {
+    if (
+      browser.kind === "on" &&
+      hasConsoleSessionCookie(requestHeaders, browser.config.oidc.clientId, browser.config.secure)
+    ) {
+      return { kind: "denied", status: 401, error: "dual_credentials_rejected" };
+    }
+    return { kind: "authorized", authorization: gatewayAuthorization(requestHeaders) };
+  }
+  if (browser.kind === "on") {
+    const token = await readConsoleSessionAccessToken(requestHeaders, browser.config, {
+      env,
+      fetch: options.fetch,
+      fetchJwks: options.fetchJwks,
+      resolveHost: options.resolveHost,
+      nowMs: options.nowMs,
+    });
+    if (token) return { kind: "authorized", authorization: token };
+    return { kind: "redirect", location: buildSignInStartPath(returnTo, env) };
+  }
+  return { kind: "authorized", authorization: null };
+}
+
+export async function handleConsoleSignInStart(
+  request: Request,
+  options: ConsoleSignInRuntimeOptions = {},
+): Promise<Response> {
+  const resolved = validateConsoleBrowserSignIn(options.env ?? process.env);
+  if (resolved.kind === "off") return signInDisabledResponse();
+  if (resolved.kind === "invalid") return signInUnavailableResponse();
+  return createConvertSignIn(resolved.config, options).start(request);
+}
+
+export async function handleConsoleSignInCallback(
+  request: Request,
+  options: ConsoleSignInRuntimeOptions = {},
+): Promise<Response> {
+  const resolved = validateConsoleBrowserSignIn(options.env ?? process.env);
+  if (resolved.kind === "off") return signInDisabledResponse();
+  if (resolved.kind === "invalid") return signInUnavailableResponse();
+  return createConvertSignIn(resolved.config, options).callback(request);
+}
+
+export async function handleConsoleSignOut(
+  request: Request,
+  options: ConsoleSignInRuntimeOptions = {},
+): Promise<Response> {
+  const resolved = validateConsoleBrowserSignIn(options.env ?? process.env);
+  if (resolved.kind === "off") return signInDisabledResponse();
+  if (resolved.kind === "invalid") return signInUnavailableResponse();
+  return createConvertSignIn(resolved.config, options).signOut(request);
 }
 
 /**
@@ -972,14 +1095,32 @@ export function gatewayTenantMismatch(request: Request): boolean {
  */
 export async function authorizeAdminRequest(
   request: Request,
-  options: AdminAuthOptions = {},
+  options: AdminAuthOptions & { readonly nowMs?: () => number } = {},
 ): Promise<AdminAuthorization> {
-  const modes = adminAuthModes(options.env ?? process.env);
+  const env = options.env ?? process.env;
+  const modes = adminAuthModes(env);
   if (modes.kind === "denied") return modes.denial;
   const dual = rejectDualCredentials(request.headers);
   if (!dual.ok) return deny(dual.status, dual.error);
   if (modes.kind === "disabled") return { kind: "disabled" };
-  const authorization = gatewayAuthorization(request.headers);
+  const browser = modes.browserSignIn;
+  if (
+    browser &&
+    request.headers.has("authorization") &&
+    hasConsoleSessionCookie(request.headers, browser.oidc.clientId, browser.secure)
+  ) {
+    return deny(401, "dual_credentials_rejected");
+  }
+  let authorization = gatewayAuthorization(request.headers);
+  if (!authorization && browser) {
+    if (crossOrigin(request)) return deny(403, "cross_origin");
+    authorization = await readConsoleSessionAccessToken(request, browser, {
+      env,
+      fetchJwks: options.fetchJwks,
+      resolveHost: options.resolveHost,
+      nowMs: options.nowMs,
+    });
+  }
   if (!authorization) return deny(401, "unauthorized");
   if (crossOrigin(request)) return deny(403, "cross_origin");
   const query = new URL(request.url).searchParams;

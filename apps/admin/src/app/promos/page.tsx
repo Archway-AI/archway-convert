@@ -1,7 +1,7 @@
 import { headers } from "next/headers";
-import { needsShopifyClientHydration } from "../../auth";
+import { redirect } from "next/navigation";
+import { needsShopifyClientHydration, resolveServerPageAuthorization } from "../../auth";
 import { parseConsoleReturnUrl } from "../../chrome";
-import { gatewayAuthorization } from "../../http";
 import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { ReportError } from "../../report-error";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
@@ -26,7 +26,21 @@ export default async function Promos(props: {
         initialNew={query?.new === "1"}
       />
     );
-  const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
+  let authorization: string | null = null;
+  if (requestHeaders) {
+    const auth = await resolveServerPageAuthorization(requestHeaders, "/promos");
+    if (auth.kind === "redirect") redirect(auth.location);
+    if (auth.kind === "denied")
+      return (
+        <ReportError
+          title="Promos"
+          error={auth.error}
+          status={auth.status}
+          consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
+        />
+      );
+    authorization = auth.authorization;
+  }
   const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
   // A configured store never falls back to editable sample promos.
   if (baseline.source === "unavailable" || (live && baseline.source === "sample"))

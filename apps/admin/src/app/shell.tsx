@@ -18,6 +18,8 @@ export interface ShellProps {
   initialQueryEmbedded?: boolean;
   /** People sign in through Console, so Console can be asked for the shared menu's data. */
   consoleSignIn?: boolean;
+  /** Standalone browser OIDC sign-in is enabled, so the account menu offers Sign out. */
+  browserSignIn?: boolean;
   /** Pre-validated by `parseConsoleReturnUrl`. */
   consoleUrl?: string | undefined;
 }
@@ -29,6 +31,7 @@ export function ConvertShell({
   envEmbedded = false,
   initialQueryEmbedded = false,
   consoleSignIn = false,
+  browserSignIn = false,
   consoleUrl,
 }: ShellProps) {
   const pathname = usePathname();
@@ -58,6 +61,7 @@ export function ConvertShell({
             <ConvertFrame
               pathname={pathname}
               consoleSignIn={consoleSignIn}
+              browserSignIn={browserSignIn}
               consoleUrl={consoleUrl}
               focusMode={focusMode}
               footer={<DraftBar />}

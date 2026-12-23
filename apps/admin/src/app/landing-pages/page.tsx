@@ -1,8 +1,8 @@
 import { headers } from "next/headers";
+import { redirect } from "next/navigation";
 import type { ReactNode } from "react";
-import { needsShopifyClientHydration } from "../../auth";
+import { needsShopifyClientHydration, resolveServerPageAuthorization } from "../../auth";
 import { parseConsoleReturnUrl } from "../../chrome";
-import { gatewayAuthorization } from "../../http";
 import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { ReportError } from "../../report-error";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
@@ -29,7 +29,21 @@ export default async function Landing(props?: LandingProps) {
         initialNew={query?.new === "1"}
       />
     );
-  const authorization = requestHeaders ? gatewayAuthorization(requestHeaders) : null;
+  let authorization: string | null = null;
+  if (requestHeaders) {
+    const auth = await resolveServerPageAuthorization(requestHeaders, "/landing-pages");
+    if (auth.kind === "redirect") redirect(auth.location);
+    if (auth.kind === "denied")
+      return (
+        <ReportError
+          title="Landing pages"
+          error={auth.error}
+          status={auth.status}
+          consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
+        />
+      );
+    authorization = auth.authorization;
+  }
   const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
   // A configured store never falls back to editable sample landing pages.
   if (baseline.source === "unavailable" || (live && baseline.source !== "live"))

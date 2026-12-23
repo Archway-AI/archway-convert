@@ -125,6 +125,15 @@ Two optional Convert Studio settings control the configuration endpoints:
 
 You can also serve both behind one origin with path routing.
 
+#### Standalone browser sign-in (`CONVERT_SIGN_IN_COOKIE_KEYS`)
+
+Set `CONVERT_SIGN_IN_COOKIE_KEYS` on Convert Studio to enable standalone browser OIDC PKCE sign-in without a gateway proxy injecting `Authorization` headers. Supply one or more comma-separated base64 keys of at least 32 random bytes each (`openssl rand -base64 32`). The first key seals new session and pending-sign-in cookies; every listed key opens existing cookies during rotation.
+
+- Requires `CONSOLE_OIDC_ENABLED=true`, valid `CONSOLE_OIDC_*` settings, and a canonical `CONVERT_ADMIN_ORIGIN`. Any malformed or incomplete combination fails closed with HTTP 503 `console_oidc_unconfigured`.
+- Register `${CONVERT_ADMIN_ORIGIN}${CONVERT_ADMIN_BASE_PATH}/auth/callback` as the OAuth client's redirect URI in Archway Console.
+- Browser navigation starts at `GET /auth/start`, returns to `GET /auth/callback` (which seals the verified access token in an HttpOnly AES-256-GCM cookie), and signs out via same-origin `POST /auth/sign-out`.
+- Sending both an `Authorization` header and a Console session cookie on the same request is refused with HTTP 401 `dual_credentials_rejected`. When `CONVERT_SIGN_IN_COOKIE_KEYS` is unset, `/auth/*` returns 404 and existing gateway or Shopify App Bridge flows are unchanged.
+
 ### Agent principals and human approval
 
 An `agent` principal can never use `force: true`. Every live write from an agent also needs a single-use approval token. Live writes are `convert_config_apply` with `dry_run: false`, `POST /v1/config/apply` and `PUT /v1/config/apply` without a dry run, and both promote-winner paths.

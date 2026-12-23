@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { headers } from "next/headers";
 import "@fontsource-variable/instrument-sans";
 import "@fontsource-variable/geist-mono";
-import { adminAuthMode, consoleOidcMode } from "../auth";
+import { adminAuthMode, consoleBrowserSignInMode, consoleOidcMode } from "../auth";
 import {
   parseConsoleReturnUrl,
   parseEmbeddedMode,
@@ -60,6 +60,7 @@ export default async function Layout({ children }: { children: ReactNode }) {
           envEmbedded={envEmbedded}
           initialQueryEmbedded={initialQueryEmbedded}
           consoleSignIn={consoleOidcMode() === "on"}
+          browserSignIn={consoleBrowserSignInMode() === "on"}
           consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
         >
           {children}
