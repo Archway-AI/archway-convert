@@ -136,6 +136,7 @@ type CommerceContentBlock =
       heading: string; // <= 100 chars
       variantIds: string[]; // 1..3 variant GIDs
       ctaLabel: string; // <= 40 chars
+      mode?: "new_checkout" | "one_click_order_amend"; // "one_click_order_amend" only on thank_you_after_details with orderId
       customAttributes?: { key: string; value: string }[]; // <= 5
       experiment?: { experimentId: string; variantKey: string };
     }

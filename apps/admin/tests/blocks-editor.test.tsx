@@ -1251,6 +1251,52 @@ describe("blocks workspace", () => {
     expect(shown("main")).toContain("No block uses the key nope.");
     expect(container.querySelector('.warning a[href="/blocks"]')).not.toBeNull();
   });
+
+  it("edits one_click_order_amend on Thank-You upsells and strips mode off Checkout", async () => {
+    const tyEntry = build(
+      undefined,
+      fresh("upsell_offer", {
+        key: "ty-one-click",
+        surface: "thank_you",
+        slot: "thank_you_after_details",
+        mode: "one_click_order_amend",
+      }),
+    );
+    expect(tyEntry["mode"]).toBe("one_click_order_amend");
+    expect(blockFormFromEntry(tyEntry).mode).toBe("one_click_order_amend");
+
+    const movedToCheckout = build(tyEntry, {
+      ...blockFormFromEntry(tyEntry),
+      surface: "checkout",
+      slot: "after_items",
+    });
+    expect(movedToCheckout).not.toHaveProperty("mode");
+
+    await mount(page({ initialNew: true }));
+    expect(field("Accept mode")).toBeUndefined();
+    await enter("Location", "thank_you");
+    expect(field("Accept mode")).toBeDefined();
+    await enter("Accept mode", "one_click_order_amend");
+    expect(shown(frame)).toContain("One-click order amend");
+    await enter("Location", "checkout");
+    expect(field("Accept mode")).toBeUndefined();
+    expect(shown(frame)).not.toContain("One-click order amend");
+    await enter("Location", "thank_you");
+    expect(field("Accept mode")!.value).toBe("new_checkout");
+    await enter("Accept mode", "one_click_order_amend");
+    expect(shown(frame)).toContain("One-click order amend");
+    await enter("Block key", "ty-one-click-ui");
+    await click("Save draft");
+    expect(stagedDomainEdits(readStoredDraft(SCOPE), "blocks")[0]).toMatchObject({
+      mode: "create",
+      entry: {
+        key: "ty-one-click-ui",
+        surface: "thank_you",
+        slot: "thank_you_after_details",
+        mode: "one_click_order_amend",
+      },
+    });
+  });
 });
 
 const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 20))));

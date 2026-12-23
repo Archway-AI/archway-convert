@@ -2305,6 +2305,13 @@
                 "minLength": 1,
                 "maxLength": 40
               },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "new_checkout",
+                  "one_click_order_amend"
+                ]
+              },
               "customAttributes": {
                 "maxItems": 64,
                 "type": "array",

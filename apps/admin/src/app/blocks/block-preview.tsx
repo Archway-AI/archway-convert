@@ -64,6 +64,11 @@ function ProductOffers({
   return (
     <div className="preview-block">
       <h3>{block.heading}</h3>
+      {block.blockType === "upsell_offer" && block.mode === "one_click_order_amend" && (
+        <p className="row">
+          <Badge tone="accent">One-click order amend</Badge>
+        </p>
+      )}
       <QuantityBreaks block={block} />
       {!variants.length && (
         <p className="muted">

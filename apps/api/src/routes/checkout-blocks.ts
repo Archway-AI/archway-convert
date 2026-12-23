@@ -677,6 +677,7 @@ function upsellBlock(
     blockKey: block.key,
     heading: effectiveCopy?.heading ?? block.heading,
     ctaLabel: effectiveCopy?.ctaLabel ?? block.ctaLabel,
+    ...(block.mode !== undefined ? { mode: block.mode } : {}),
     ...(effectiveCopy ? { copyOverride: effectiveCopy } : {}),
     ...(effectiveCopy?.subheading ? { subheading: effectiveCopy.subheading } : {}),
     ...(effectiveCopy?.badge ? { badge: effectiveCopy.badge } : {}),
@@ -1595,11 +1596,18 @@ function selectCommerceRenderMatch(
       }
       if (uniqueIds.size === 0) continue;
       const customAttributes = [...acceptedAttrs.entries()].map(([key, value]) => ({ key, value }));
+      const oneClickMode =
+        slot === COMMERCE_SURVEY_SLOT &&
+        options.hasOrderId === true &&
+        block.mode === "one_click_order_amend"
+          ? ("one_click_order_amend" as const)
+          : undefined;
       content = {
         type: "upsell_offer",
         heading,
         variantIds: [...uniqueIds],
         ctaLabel,
+        ...(oneClickMode ? { mode: oneClickMode } : {}),
         ...(customAttributes.length > 0 ? { customAttributes } : {}),
         ...(experiment ? { experiment } : {}),
       };

@@ -591,3 +591,72 @@ describe("cart transform bundle currency (H-1)", () => {
     }
   });
 });
+
+describe("upsell_offer one_click_order_amend mode", () => {
+  const thankYouUpsell = (extra: Record<string, unknown> = {}) => ({
+    key: "blk_thank_you_one_click",
+    surface: "thank_you",
+    slot: "thank_you_after_details",
+    blockType: "upsell_offer",
+    displayOrder: 1,
+    enabled: true,
+    heading: "Add a travel pouch?",
+    variantIds: ["gid://shopify/ProductVariant/101"],
+    maxItems: 3,
+    ctaLabel: "Add in one click",
+    ...extra,
+  });
+
+  it("allows one_click_order_amend only on thank_you and rejects it on checkout and order_status", () => {
+    expect(BlockSchema.safeParse(thankYouUpsell({ mode: "one_click_order_amend" })).success).toBe(
+      true,
+    );
+    expect(BlockSchema.safeParse(thankYouUpsell({ mode: "new_checkout" })).success).toBe(true);
+    expect(BlockSchema.safeParse(thankYouUpsell({ mode: "instant" })).success).toBe(false);
+
+    for (const surface of ["checkout", "order_status"] as const) {
+      const oneClick = thankYouUpsell({
+        surface,
+        slot: "after_items",
+        mode: "one_click_order_amend",
+      });
+      expect(BlockSchema.safeParse(oneClick).success).toBe(false);
+      const profile = makeSampleProfile();
+      profile.blocks.push(oneClick as never);
+      const res = parseConvertProfile(profile);
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.errors.join("\n")).toMatch(/one_click_order_amend|thank_you/);
+
+      expect(
+        BlockSchema.safeParse(
+          thankYouUpsell({ surface, slot: "after_items", mode: "new_checkout" }),
+        ).success,
+      ).toBe(true);
+    }
+  });
+
+  it("canonicalizes default new_checkout mode to preserve legacy digests and diffs one_click_order_amend", () => {
+    const base = makeSampleProfile();
+    base.blocks.push(thankYouUpsell() as never);
+    const explicitDefault = makeSampleProfile();
+    explicitDefault.blocks.push(thankYouUpsell({ mode: "new_checkout" }) as never);
+    const oneClick = makeSampleProfile();
+    oneClick.blocks.push(thankYouUpsell({ mode: "one_click_order_amend" }) as never);
+
+    expect(parseConvertProfile(oneClick).ok).toBe(true);
+    expect(computeProfileDigest(explicitDefault)).toBe(computeProfileDigest(base));
+    expect(computeProfileDigest(oneClick)).not.toBe(computeProfileDigest(base));
+
+    const diff = planProfileDiff(base, oneClick);
+    expect(diff.valid).toBe(true);
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.changes).toContainEqual(
+      expect.objectContaining({
+        domain: "blocks",
+        key: "blk_thank_you_one_click",
+        action: "update",
+        changedFields: ["mode"],
+      }),
+    );
+  });
+});

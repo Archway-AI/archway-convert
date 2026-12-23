@@ -1843,4 +1843,161 @@ describe("CHECKOUTBLOCKS1B bound placements, survey safety, and exposure backfil
     expect(huge.headers.get(SIGNATURE_HEADER)).toBeNull();
     expect(await huge.json()).toEqual({ error: "payload_too_large" });
   });
+
+  it("projects one_click_order_amend mode only on thank_you_after_details with an orderId", async () => {
+    const sampleOneClickBlock: CheckoutBlock = {
+      type: "upsell_offer",
+      blockKey: "one_click_upsell",
+      heading: "Add a pouch?",
+      ctaLabel: "Add now",
+      mode: "one_click_order_amend",
+      offers: [{ variantId: V(4), customAttributes: [] }],
+    };
+    const sampleNewCheckoutBlock: CheckoutBlock = {
+      ...sampleOneClickBlock,
+      mode: "new_checkout",
+    };
+
+    expect(
+      selectCommerceContentBlock([sampleOneClickBlock], THANK_YOU, { hasOrderId: true }),
+    ).toEqual({
+      type: "upsell_offer",
+      heading: "Add a pouch?",
+      variantIds: [V(4)],
+      ctaLabel: "Add now",
+      mode: "one_click_order_amend",
+    });
+    expect(
+      selectCommerceContentBlock([sampleOneClickBlock], THANK_YOU, { hasOrderId: false }),
+    ).toEqual({
+      type: "upsell_offer",
+      heading: "Add a pouch?",
+      variantIds: [V(4)],
+      ctaLabel: "Add now",
+    });
+    expect(
+      selectCommerceContentBlock([sampleOneClickBlock], "before_pay_button", { hasOrderId: true }),
+    ).toEqual({
+      type: "upsell_offer",
+      heading: "Add a pouch?",
+      variantIds: [V(4)],
+      ctaLabel: "Add now",
+    });
+    expect(
+      selectCommerceContentBlock([sampleNewCheckoutBlock], THANK_YOU, { hasOrderId: true }),
+    ).toEqual({
+      type: "upsell_offer",
+      heading: "Add a pouch?",
+      variantIds: [V(4)],
+      ctaLabel: "Add now",
+    });
+
+    const tenant = await h.provisionTenant("98605", false);
+    await applyProfile(
+      h.db.pool,
+      tenant,
+      {
+        schemaVersion: "1.0.0",
+        host: { adapter: "shopify", deployment: "shopify" },
+        rulesets: [
+          {
+            id: "picks",
+            name: "Picks",
+            rules: [
+              {
+                id: "all",
+                match: "all",
+                conditions: [],
+                action: { type: "static_variants", variantIds: [V(4)] },
+              },
+            ],
+          },
+        ],
+        blocks: [
+          {
+            key: "blk_one_click_ty",
+            surface: "thank_you",
+            slot: THANK_YOU,
+            blockType: "upsell_offer",
+            rulesetKey: "picks",
+            heading: "Add a matching case?",
+            ctaLabel: "Add to order",
+            mode: "one_click_order_amend",
+          },
+        ],
+      },
+      { actor: "test", expectedVersion: 0 },
+    );
+
+    const common = {
+      orgId: tenant,
+      clientId: CLIENT,
+      slot: THANK_YOU,
+      cartToken: "one_click_cart_1",
+      cartLines: [{ productId: P(1), variantId: V(1), quantity: 1 }],
+      subtotal: "49.99",
+      countryCode: "US",
+      currencyCode: "USD",
+    };
+
+    const withOrder = await post(tenant, {
+      ...common,
+      orderId: "gid://shopify/Order/96050",
+    });
+    expect(withOrder.status).toBe(200);
+    const withOrderRaw = await withOrder.text();
+    expect(
+      verifySignature({
+        secret: PROVIDER_SECRET,
+        rawBody: withOrderRaw,
+        signature: withOrder.headers.get(SIGNATURE_HEADER) ?? undefined,
+        timestamp: withOrder.headers.get(TIMESTAMP_HEADER) ?? undefined,
+        now: new Date(),
+      }),
+    ).toEqual({ ok: true, version: "v1" });
+    const withOrderJson = JSON.parse(withOrderRaw) as Record<string, unknown>;
+    for (const forbidden of FORBIDDEN_PLACEMENT_KEYS) {
+      expect(Object.hasOwn(withOrderJson, forbidden)).toBe(false);
+    }
+    expect(withOrderJson).toEqual({
+      type: "upsell_offer",
+      heading: "Add a matching case?",
+      variantIds: [V(4)],
+      ctaLabel: "Add to order",
+      mode: "one_click_order_amend",
+    });
+
+    const withoutOrder = await post(tenant, common);
+    expect(withoutOrder.status).toBe(200);
+    expect(await withoutOrder.json()).toEqual({
+      type: "upsell_offer",
+      heading: "Add a matching case?",
+      variantIds: [V(4)],
+      ctaLabel: "Add to order",
+    });
+
+    const standardRender = await h.signedPost("/v1/checkout-blocks/render", {
+      tenantId: tenant,
+      slot: THANK_YOU,
+      cartToken: "one_click_cart_2",
+      orderId: "gid://shopify/Order/96050",
+      cartLines: [
+        { lineId: "l1", productId: P(1), variantId: V(1), quantity: 1, unitPriceCents: 4999 },
+      ],
+      subtotalCents: 4999,
+      countryCode: "US",
+      currencyCode: "USD",
+    });
+    expect(standardRender.status).toBe(200);
+    expect(await standardRender.json()).toMatchObject({
+      failOpen: false,
+      blocks: [
+        {
+          type: "upsell_offer",
+          blockKey: "blk_one_click_ty",
+          mode: "one_click_order_amend",
+        },
+      ],
+    });
+  });
 });

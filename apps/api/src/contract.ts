@@ -5,6 +5,8 @@ import {
   EvaluationMetadataSchema,
   MAX_LINE_ATTRIBUTES,
   ProductSignalFields,
+  UpsellOfferModeSchema,
+  type UpsellOfferMode,
 } from "@archwayai/convert-config";
 import { parseDecimalMoneyToMinorUnits as parseMoney } from "@archwayai/convert-config";
 import { COMMERCE_SURVEY_IDENTIFIER_RE } from "@archwayai/convert-config/survey-delivery";
@@ -182,6 +184,7 @@ export type CommerceContentBlock =
       readonly heading: string;
       readonly variantIds: readonly string[];
       readonly ctaLabel: string;
+      readonly mode?: UpsellOfferMode;
       readonly customAttributes?: ReadonlyArray<{ readonly key: string; readonly value: string }>;
       readonly experiment?: CommerceExperimentMetadata;
     }
@@ -247,6 +250,7 @@ export const CheckoutBlockSchema = z.discriminatedUnion("type", [
       badge: z.string().optional(),
       copyOverride: CopyOverrideSchema.optional(),
       ctaLabel: z.string(),
+      mode: UpsellOfferModeSchema.optional(),
       flowBindings: FlowBindingsSchema.optional(),
       offers: z.array(UpsellOfferSchema).min(1).max(MAX_UPSELL_OFFERS),
       experiment: ExperimentTagSchema.optional(),

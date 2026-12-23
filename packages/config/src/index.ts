@@ -44,6 +44,7 @@ export {
   scanForSecretsOrPii,
   SCHEMA_VERSION,
   SurveySchema,
+  UpsellOfferModeSchema,
   type ConvertProfile,
   type HostBinding,
   type ParseProfileResult,
@@ -53,6 +54,7 @@ export {
   type ProfileLandingPage,
   type ProfileRuleset,
   type ProfileSurvey,
+  type UpsellOfferMode,
 } from "./schema.ts";
 export { sanitizeSurveyFreeText } from "./survey-text.ts";
 export {

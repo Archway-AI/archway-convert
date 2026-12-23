@@ -814,6 +814,9 @@ const PostPurchaseStepSchema = z
     }
   });
 
+export const UpsellOfferModeSchema = z.enum(["new_checkout", "one_click_order_amend"]);
+export type UpsellOfferMode = z.infer<typeof UpsellOfferModeSchema>;
+
 export const BlockSchema = z.discriminatedUnion("blockType", [
   z
     .object({
@@ -824,10 +827,21 @@ export const BlockSchema = z.discriminatedUnion("blockType", [
       variantIds: z.array(z.string().min(1)).max(3).optional(),
       maxItems: z.number().int().min(1).max(3).default(3),
       ctaLabel: safeText(40),
+      mode: UpsellOfferModeSchema.optional(),
       customAttributes: LineAttributes.optional(),
       experimentKey: z.string().regex(KEY_SLUG_RE).optional(),
     })
-    .strict(),
+    .strict()
+    .superRefine((block, ctx) => {
+      if (block.mode === "one_click_order_amend" && block.surface !== "thank_you") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["mode"],
+          message:
+            'upsell_offer mode "one_click_order_amend" is only permitted on surface "thank_you"',
+        });
+      }
+    }),
   z
     .object({
       ...BaseBlockFields,

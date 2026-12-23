@@ -445,6 +445,9 @@ function bundleProfile(
           ...(existing.blockType === "upsell_offer" && existing.experimentKey
             ? { experimentKey: existing.experimentKey }
             : {}),
+          ...(existing.blockType === "upsell_offer" && existing.mode
+            ? { mode: existing.mode }
+            : {}),
         }
       : {};
   const offer = {

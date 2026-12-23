@@ -1,5 +1,6 @@
 import { expectTypeOf, it } from "vitest";
 import type {
+  ArchwayCommercePostPurchaseChargePort,
   ChargeRequest,
   FunnelEvent,
   LedgerRecord,
@@ -12,6 +13,7 @@ import { FakeChargePort } from "../src/testing.ts";
 
 it("pins order edits to a single unit and typed steps", () => {
   expectTypeOf<FakeChargePort>().toExtend<PostPurchaseChargePort>();
+  expectTypeOf<ArchwayCommercePostPurchaseChargePort>().toExtend<PostPurchaseChargePort>();
   expectTypeOf<
     Parameters<PostPurchaseChargePort["addOrderLineAndChargeOffSession"]>[0]["quantity"]
   >().toEqualTypeOf<1>();
