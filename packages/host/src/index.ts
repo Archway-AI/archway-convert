@@ -92,6 +92,16 @@ export {
 } from "./exposures.ts";
 export { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift, type LiftKey } from "./lift.ts";
 export {
+  aggregateNetMarginArms,
+  NetMarginAggregationError,
+  type AggregateNetMarginOptions,
+  type NetMarginAggregationErrorCode,
+  type NetMarginExposure,
+  type OrderRefund,
+  type SettledOrder,
+  type SettledOrderLine,
+} from "./net-margin-lift.ts";
+export {
   backgroundCopurchaseRefresh,
   CHECKOUT_EXPERIMENTS_ATTRIBUTE,
   consumeOrderCreated,

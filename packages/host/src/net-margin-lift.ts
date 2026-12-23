@@ -1,0 +1,249 @@
+import type { NetMarginArm } from "@archwayai/convert-rules-engine";
+
+/** One exposure of one subject to one variant. `exposureHash` is the subject's HMAC, never a raw token. */
+export interface NetMarginExposure {
+  readonly variantKey: string;
+  readonly exposureHash: string;
+}
+
+export interface SettledOrderLine {
+  readonly variantId: string;
+  readonly quantity: number;
+}
+
+/** An attributed order once payment settled. Gift-with-purchase lines are ordinary lines here: they carry COGS. */
+export interface SettledOrder {
+  readonly orderId: string;
+  readonly variantKey: string;
+  readonly currencyCode: string;
+  /** Order revenue before refunds, in minor units. */
+  readonly grossRevenueCents: number;
+  /** Merchant-funded discount on the order, in minor units. */
+  readonly discountCents: number;
+  readonly lines: readonly SettledOrderLine[];
+}
+
+export interface OrderRefund {
+  /** The refund transaction ID; replays of the same transaction count once. */
+  readonly refundId: string;
+  readonly orderId: string;
+  readonly currencyCode: string;
+  readonly amountCents: number;
+}
+
+export interface AggregateNetMarginOptions {
+  /** Arms to emit, in order (control first) and with their weights. Variants seen only in the data follow. */
+  readonly variants?: readonly { readonly variantKey: string; readonly weight?: number }[];
+  /** The currency every order and refund must carry. Defaults to the first order's. */
+  readonly currencyCode?: string;
+}
+
+export type NetMarginAggregationErrorCode =
+  | "currency_mismatch"
+  | "missing_currency"
+  | "conflicting_exposure"
+  | "conflicting_order"
+  | "conflicting_refund"
+  | "missing_unit_cogs"
+  | "invalid_record"
+  | "amount_overflow";
+
+export class NetMarginAggregationError extends Error {
+  readonly code: NetMarginAggregationErrorCode;
+  constructor(code: NetMarginAggregationErrorCode, message: string) {
+    super(`${code}: ${message}`);
+    this.name = "NetMarginAggregationError";
+    this.code = code;
+  }
+}
+
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+function fail(code: NetMarginAggregationErrorCode, message: string): never {
+  throw new NetMarginAggregationError(code, message);
+}
+
+function text(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim() === "")
+    fail("invalid_record", `${field} must be a non-empty string`);
+  return value;
+}
+
+function amount(value: unknown, field: string): bigint {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    fail("invalid_record", `${field} must be a non-negative safe integer`);
+  }
+  return BigInt(value);
+}
+
+function toSafeNumber(value: bigint, field: string): number {
+  if (value > MAX_SAFE || value < -MAX_SAFE)
+    fail("amount_overflow", `${field} exceeds the safe integer range`);
+  return Number(value);
+}
+
+/** Key-order-independent fingerprint, so a replayed record with reordered keys is still the same record. */
+function fingerprint(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(fingerprint).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .toSorted()
+      .map((key) => `${JSON.stringify(key)}:${fingerprint(record[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function dedupe<T extends object>(
+  records: readonly T[],
+  id: (record: T) => string,
+  code: "conflicting_order" | "conflicting_refund",
+): T[] {
+  const seen = new Map<string, { record: T; print: string }>();
+  for (const record of records) {
+    const key = id(record);
+    const print = fingerprint(record);
+    const first = seen.get(key);
+    if (!first) seen.set(key, { record, print });
+    else if (first.print !== print)
+      fail(code, `${key} was delivered twice with different contents`);
+  }
+  return [...seen.values()].map(({ record }) => record);
+}
+
+function unitCogs(
+  table: ReadonlyMap<string, number> | Readonly<Record<string, number>>,
+  variantId: string,
+): bigint {
+  const cost =
+    table instanceof Map
+      ? table.get(variantId)
+      : Object.hasOwn(table, variantId)
+        ? (table as Readonly<Record<string, number>>)[variantId]
+        : undefined;
+  if (cost === undefined) fail("missing_unit_cogs", `no unit COGS for variant ${variantId}`);
+  return amount(cost, `unit COGS of ${variantId}`);
+}
+
+interface ArmTotals {
+  weight: number | undefined;
+  subjects: Set<string>;
+  orders: number;
+  gross: bigint;
+  refunded: bigint;
+  discount: bigint;
+  cogs: bigint;
+  squares: bigint;
+}
+
+/**
+ * Folds raw exposures, settled orders and refund transactions into exact per-arm `NetMarginArm`s for
+ * `computeNetMarginLiftWasm`. Pure and idempotent: a replayed exposure, order or refund transaction counts once, and
+ * a replay that disagrees with the first delivery throws instead of picking one. Every amount is summed in BigInt;
+ * a mixed currency throws `currency_mismatch` rather than corrupting the sums.
+ *
+ * Refunds reduce settled revenue but not COGS (shipped goods stay a cost). Refunds of orders outside the cohort are
+ * ignored. Each order's net contribution is also squared and summed, so the kernel can use observed variance; that
+ * input is omitted when the sum leaves the safe integer range.
+ */
+export function aggregateNetMarginArms(
+  exposures: readonly NetMarginExposure[],
+  settledOrders: readonly SettledOrder[],
+  refunds: readonly OrderRefund[],
+  unitCogsByVariantId: ReadonlyMap<string, number> | Readonly<Record<string, number>>,
+  options: AggregateNetMarginOptions = {},
+): NetMarginArm[] {
+  const arms = new Map<string, ArmTotals>();
+  const armFor = (variantKey: string): ArmTotals => {
+    let totals = arms.get(variantKey);
+    if (!totals) {
+      totals = {
+        weight: undefined,
+        subjects: new Set(),
+        orders: 0,
+        gross: 0n,
+        refunded: 0n,
+        discount: 0n,
+        cogs: 0n,
+        squares: 0n,
+      };
+      arms.set(variantKey, totals);
+    }
+    return totals;
+  };
+  for (const { variantKey, weight } of options.variants ?? []) {
+    armFor(text(variantKey, "variantKey")).weight = weight;
+  }
+
+  const subjectVariant = new Map<string, string>();
+  for (const exposure of exposures) {
+    const variantKey = text(exposure.variantKey, "exposure variantKey");
+    const hash = text(exposure.exposureHash, "exposureHash");
+    const prior = subjectVariant.get(hash);
+    if (prior !== undefined && prior !== variantKey) {
+      fail("conflicting_exposure", `subject ${hash} was exposed to ${prior} and ${variantKey}`);
+    }
+    subjectVariant.set(hash, variantKey);
+    armFor(variantKey).subjects.add(hash);
+  }
+
+  const orders = dedupe(settledOrders, (o) => text(o.orderId, "orderId"), "conflicting_order");
+  const uniqueRefunds = dedupe(refunds, (r) => text(r.refundId, "refundId"), "conflicting_refund");
+  const currency =
+    options.currencyCode ?? orders[0]?.currencyCode ?? uniqueRefunds[0]?.currencyCode;
+  if (currency === undefined)
+    fail("missing_currency", "no order, refund or option names a currency");
+  const checkCurrency = (code: unknown, what: string) => {
+    const value = text(code, `${what} currencyCode`);
+    if (value !== currency)
+      fail("currency_mismatch", `${what} is in ${value}, expected ${currency}`);
+  };
+  for (const order of orders) checkCurrency(order.currencyCode, `order ${order.orderId}`);
+  const refundsByOrder = new Map<string, bigint>();
+  for (const refund of uniqueRefunds) {
+    checkCurrency(refund.currencyCode, `refund ${refund.refundId}`);
+    const orderId = text(refund.orderId, "refund orderId");
+    refundsByOrder.set(
+      orderId,
+      (refundsByOrder.get(orderId) ?? 0n) + amount(refund.amountCents, "refund amountCents"),
+    );
+  }
+
+  for (const order of orders) {
+    const totals = armFor(text(order.variantKey, "order variantKey"));
+    const gross = amount(order.grossRevenueCents, "grossRevenueCents");
+    const discount = amount(order.discountCents, "discountCents");
+    const refunded = refundsByOrder.get(order.orderId) ?? 0n;
+    if (!Array.isArray(order.lines))
+      fail("invalid_record", `order ${order.orderId} lines must be an array`);
+    let cogs = 0n;
+    for (const line of order.lines) {
+      const quantity = amount(line.quantity, "line quantity");
+      cogs += unitCogs(unitCogsByVariantId, text(line.variantId, "line variantId")) * quantity;
+    }
+    const net = gross - refunded - discount - cogs;
+    totals.orders += 1;
+    totals.gross += gross;
+    totals.refunded += refunded;
+    totals.discount += discount;
+    totals.cogs += cogs;
+    totals.squares += net * net;
+  }
+
+  return [...arms].map(([variantKey, totals]) => ({
+    variantKey,
+    currencyCode: currency,
+    ...(totals.weight === undefined ? {} : { weight: totals.weight }),
+    exposures: totals.subjects.size,
+    orders: totals.orders,
+    grossRevenueCents: toSafeNumber(totals.gross, `${variantKey} grossRevenueCents`),
+    refundedCents: toSafeNumber(totals.refunded, `${variantKey} refundedCents`),
+    discountCostCents: toSafeNumber(totals.discount, `${variantKey} discountCostCents`),
+    cogsCents: toSafeNumber(totals.cogs, `${variantKey} cogsCents`),
+    ...(totals.squares <= MAX_SAFE
+      ? { sumSquaredNetContributionCents: Number(totals.squares) }
+      : {}),
+  }));
+}

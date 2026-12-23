@@ -155,3 +155,12 @@ export {
   type JsonRpcResponse,
   type ParsedJsonRpcRequest,
 } from "./mcp.ts";
+export {
+  createHoldoutProofPlan,
+  HOLDOUT_PROOF_DEFAULT_WEIGHT,
+  HOLDOUT_PROOF_MIN_CONVERSIONS_PER_ARM,
+  HOLDOUT_PROOF_MIN_WIN_PROBABILITY,
+  HOLDOUT_PROOF_WEEK_DAYS,
+  type HoldoutProofPlan,
+  type HoldoutProofPlanInput,
+} from "./holdout-proof.ts";

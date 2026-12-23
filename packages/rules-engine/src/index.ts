@@ -79,6 +79,7 @@ export {
   evaluateDiscountsWasm,
   assignExperimentBucketWasm,
   computeExperimentLiftWasm,
+  computeNetMarginLiftWasm,
   type ConvertKernel,
   type KernelMode,
 } from "./wasm-loader.ts";
@@ -92,3 +93,13 @@ export {
   type SampleSizeContractRequest,
   type SampleSizeContractResponse,
 } from "./lift-contract.ts";
+export {
+  computeNetMarginLift,
+  type NetMarginArm,
+  type NetMarginArmMetrics,
+  type NetMarginGuardrailReason,
+  type NetMarginGuardrails,
+  type NetMarginInput,
+  type NetMarginLiftResult,
+  type NetMarginTreatmentMetrics,
+} from "./net-margin.ts";
