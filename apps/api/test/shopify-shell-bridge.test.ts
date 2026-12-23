@@ -620,6 +620,22 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
     });
   }
 
+  async function seedHostedSubmission(
+    tenantId: string,
+    jti: string,
+    orderKey: string,
+    status: "claimed" | "stored",
+  ): Promise<void> {
+    await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+      await client.query(
+        `insert into convert.hosted_survey_submissions
+           (tenant_id, token_jti, survey_key, order_id, status, answer_json)
+         values ($1, $2, 'srv', $3, $4, $5::jsonb)`,
+        [tenantId, jti, orderKey, status, status === "stored" ? '{"optionKey":"opt"}' : null],
+      );
+    });
+  }
+
   const ORDER_TABLES = [
     "survey_responses",
     "survey_impressions",
@@ -821,6 +837,15 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       await seedOrder(tenantId, LEGACY_ORDER);
       await seedOrder(tenantId, "gid://shopify/Order/9007199254740992");
       await seedOrder(otherTenantId, `gid://shopify/Order/${GID_ORDER}`);
+      await seedHostedSubmission(tenantId, "jti-requested", LEGACY_ORDER, "stored");
+      await seedHostedSubmission(tenantId, "jti-claimed", LEGACY_ORDER, "claimed");
+      await seedHostedSubmission(
+        tenantId,
+        "jti-neighbor",
+        "gid://shopify/Order/9007199254740992",
+        "stored",
+      );
+      await seedHostedSubmission(otherTenantId, "jti-other-shop", LEGACY_ORDER, "stored");
 
       const res = await shell("data-request", {
         ...shop,
@@ -834,8 +859,16 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         surveyResponses: Array<{ orderId: string }>;
         surveyImpressions: Array<{ orderId: string }>;
         experimentExposures: Array<{ orderId: string }>;
+        hostedSurveySubmissions: Array<{ orderId: string; surveyKey: string; answer: unknown }>;
       };
       expect(body.status).toBe("ok");
+      expect(body.hostedSurveySubmissions).toEqual([
+        expect.objectContaining({
+          orderId: LEGACY_ORDER,
+          surveyKey: "srv",
+          answer: { optionKey: "opt" },
+        }),
+      ]);
       expect(body.tenantId).toBe(tenantId);
       const sortIds = (rows: Array<{ orderId: string }>) => rows.map((r) => r.orderId).sort();
       expect(sortIds(body.orderReceipts)).toEqual([
@@ -884,6 +917,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         surveyResponses: [],
         surveyImpressions: [],
         experimentExposures: [],
+        hostedSurveySubmissions: [],
       });
     });
 

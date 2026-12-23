@@ -50,7 +50,8 @@ export interface SignStorefrontSessionTokenInput {
   readonly now?: Date | undefined;
 }
 
-function isSafeSubject(value: string): boolean {
+/** A storefront session `sub`: non-blank plain text of at most 256 characters, with no control or format characters. */
+export function isSafeStorefrontSubject(value: string): boolean {
   return (
     value.length > 0 &&
     value.length <= MAX_SUBJECT_LENGTH &&
@@ -98,7 +99,7 @@ export function signStorefrontSessionToken(
       `Storefront session ttlSeconds must be an integer in (0, ${MAX_STOREFRONT_TOKEN_TTL_SECONDS}]`,
     );
   }
-  if (input.subjectToken !== undefined && !isSafeSubject(input.subjectToken)) {
+  if (input.subjectToken !== undefined && !isSafeStorefrontSubject(input.subjectToken)) {
     throw new Error("Storefront session subjectToken must be non-blank plain text");
   }
   const nowMs = (input.now ?? new Date()).getTime();
@@ -144,7 +145,7 @@ function parseClaims(payload: string): StorefrontSessionClaims | null {
     return null;
   if (!isEpochSeconds(iat) || !isEpochSeconds(exp) || exp <= iat) return null;
   if (exp - iat > MAX_STOREFRONT_TOKEN_TTL_SECONDS) return null;
-  if (sub !== undefined && (typeof sub !== "string" || !isSafeSubject(sub))) return null;
+  if (sub !== undefined && (typeof sub !== "string" || !isSafeStorefrontSubject(sub))) return null;
   const claims: StorefrontSessionClaims = {
     tenantId,
     iat,

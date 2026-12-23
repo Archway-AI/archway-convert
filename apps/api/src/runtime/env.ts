@@ -182,6 +182,16 @@ const environment = z.object({
   CONVERT_RUN_MIGRATIONS: z.enum(["true", "false"]).default("false"),
   /** Signs the flagship Shopify App's `/v1/host/shopify/shell/*` lifecycle calls. Unset: those routes are 404. */
   SHOPIFY_SHELL_PROVISIONING_SECRET: secret.optional(),
+  /** Mounts `/v1/surveys/hosted/*` on PostgreSQL; needs CONVERT_HOSTED_SURVEY_SIGNING_SECRET. Default off (404). */
+  CONVERT_ENABLE_HOSTED_SURVEYS: z.enum(["true", "false"]).default("false"),
+  /** Signs hosted survey links. The link signer needs at least 32 bytes in every mode. */
+  CONVERT_HOSTED_SURVEY_SIGNING_SECRET: z
+    .string()
+    .refine((value) => isStrongForMode(value, true))
+    .transform((value) => new Secret(value))
+    .optional(),
+  /** Mounts `/v1/quizzes/*` on PostgreSQL; needs CONVERT_STOREFRONT_SESSION_SECRET. Default off (404). */
+  CONVERT_ENABLE_QUIZZES: z.enum(["true", "false"]).default("false"),
 });
 
 const commerceBinding = z.object({
@@ -504,6 +514,16 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     );
   }
   const resolveAdminSession = parseAdminSession(env, shopifyAdminSessionAuthEnabled);
+  const enableHostedSurveys = values.CONVERT_ENABLE_HOSTED_SURVEYS === "true";
+  const enableQuizzes = values.CONVERT_ENABLE_QUIZZES === "true";
+  if (enableHostedSurveys && values.CONVERT_HOSTED_SURVEY_SIGNING_SECRET === undefined) {
+    throw new Error(
+      "CONVERT_ENABLE_HOSTED_SURVEYS=true requires CONVERT_HOSTED_SURVEY_SIGNING_SECRET",
+    );
+  }
+  if (enableQuizzes && values.CONVERT_STOREFRONT_SESSION_SECRET === undefined) {
+    throw new Error("CONVERT_ENABLE_QUIZZES=true requires CONVERT_STOREFRONT_SESSION_SECRET");
+  }
   assertProductionHardening(env, {
     CONVERT_SUBJECT_HASH_KEY: [values.CONVERT_SUBJECT_HASH_KEY],
     CONVERT_PROVIDER_SECRET: [values.CONVERT_PROVIDER_SECRET, ...providerKeys.all],
@@ -515,6 +535,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     SHOPIFY_APP_SECRET: [shopify?.appSecret],
     CONVERT_LEAD_TARGETS_JSON: leadTargets?.secrets ?? [],
     SHOPIFY_SHELL_PROVISIONING_SECRET: [values.SHOPIFY_SHELL_PROVISIONING_SECRET],
+    CONVERT_HOSTED_SURVEY_SIGNING_SECRET: [values.CONVERT_HOSTED_SURVEY_SIGNING_SECRET],
   });
   return {
     databaseUrl: values.DATABASE_URL,
@@ -553,6 +574,9 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     commerce,
     shopify,
     shopifyShellProvisioningSecret: values.SHOPIFY_SHELL_PROVISIONING_SECRET,
+    enableHostedSurveys,
+    hostedSurveySigningSecret: values.CONVERT_HOSTED_SURVEY_SIGNING_SECRET,
+    enableQuizzes,
   } as const;
 }
 
@@ -577,6 +601,8 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     shopifyEnabled: config.shopify !== undefined,
     shopifyAdminSessionAuthEnabled: config.shopifyAdminSessionAuth !== undefined,
     shopifyShellBridgeEnabled: config.shopifyShellProvisioningSecret !== undefined,
+    hostedSurveysEnabled: config.enableHostedSurveys,
+    quizzesEnabled: config.enableQuizzes,
     ...(config.shadowMode
       ? { shadowMode: true, shadowSinkConfigured: config.shadowSinkUrl !== undefined }
       : {}),

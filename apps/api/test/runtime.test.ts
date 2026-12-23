@@ -67,6 +67,8 @@ describe("standalone runtime configuration", () => {
       shopifyEnabled: false,
       shopifyAdminSessionAuthEnabled: false,
       shopifyShellBridgeEnabled: false,
+      hostedSurveysEnabled: false,
+      quizzesEnabled: false,
     });
   });
 

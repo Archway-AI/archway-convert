@@ -1,5 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import {
+  isValidUuid,
   managedShopifyTenantId,
   resolveActiveShopifyTenant,
   withTenantTransaction,
@@ -23,6 +24,7 @@ import { bodyLimit } from "hono/body-limit";
 import type pg from "pg";
 import { z } from "zod";
 import { SUPPORTED_SHOPIFY_API_VERSION } from "../runtime/env.ts";
+import { isSafeStorefrontSubject, signStorefrontSessionToken } from "../storefront-auth.ts";
 import {
   createReplayGuard,
   DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
@@ -42,6 +44,10 @@ export const MAX_SHOPIFY_SHELL_BODY_BYTES = 64 * 1024;
 export const SHOPIFY_SHELL_NONCE_HEADER = "x-archway-nonce";
 export const SHOPIFY_SHELL_TIMESTAMP_HEADER = "x-archway-timestamp";
 export const SHOPIFY_SHELL_SIGNATURE_HEADER = "x-archway-signature";
+/** Storefront session tokens minted by `/storefront-session` live this long unless the caller asks otherwise. */
+export const DEFAULT_SHELL_STOREFRONT_SESSION_TTL_SECONDS = 900;
+export const MIN_SHELL_STOREFRONT_SESSION_TTL_SECONDS = 60;
+export const MAX_SHELL_STOREFRONT_SESSION_TTL_SECONDS = 3_600;
 
 /** Set on every bridge response, errors and 404s included. */
 export const SHOPIFY_SHELL_SECURITY_HEADERS = {
@@ -119,13 +125,18 @@ export interface ShopifyShellBridgeOptions {
   /** Per-IP limiter run before any other check. */
   readonly rateLimit?: MiddlewareHandler | undefined;
   readonly now?: (() => Date) | undefined;
+  /**
+   * Signs the `v1.` storefront session tokens `/storefront-session` mints (`CONVERT_STOREFRONT_SESSION_SECRET`). Unset:
+   * that path answers 503 `storefront_session_not_configured`.
+   */
+  readonly storefrontSessionSecret?: Secret | undefined;
 }
 
 interface BridgeEnv {
   Variables: { shellBody: unknown };
 }
 
-type ErrorStatus = 400 | 401 | 409 | 413 | 415 | 500 | 503;
+type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 415 | 500 | 503;
 
 /** A refusal decided inside a tenant transaction; thrown so the transaction rolls back. */
 class BridgeRefusal extends Error {
@@ -171,6 +182,20 @@ const DataRequestBody = z.strictObject({
   ordersRequested: z.array(z.string().max(128)).max(10_000),
 });
 const DATA_REQUEST_ROW_LIMIT = 1_000;
+
+const StorefrontSessionMintBody = z.strictObject({
+  shopDomain,
+  tenantId: z
+    .string()
+    .refine((value) => isValidUuid(value) && value === value.toLowerCase())
+    .optional(),
+  subjectToken: z.string().refine(isSafeStorefrontSubject).optional(),
+  ttlSeconds: z
+    .int()
+    .min(MIN_SHELL_STOREFRONT_SESSION_TTL_SECONDS)
+    .max(MAX_SHELL_STOREFRONT_SESSION_TTL_SECONDS)
+    .default(DEFAULT_SHELL_STOREFRONT_SESSION_TTL_SECONDS),
+});
 
 function fail(c: Context, status: ErrorStatus, error: string, headers?: Record<string, string>) {
   return c.json({ error }, status, { ...SHOPIFY_SHELL_SECURITY_HEADERS, ...headers });
@@ -442,6 +467,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
     "/uninstall",
     "/redact-shop",
     "/redact-customer",
+    "/storefront-session",
     "/data-request",
   ]) {
     app.post(path, options.rateLimit ?? passThrough, requireJson, sizeLimit, auth);
@@ -636,6 +662,37 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
     }),
   );
 
+  // Mints a short-lived storefront session token for an installed shop's active tenant, so the Shopify App can hand
+  // its storefront surfaces a credential without holding the storefront signing secret itself.
+  app.post("/storefront-session", async (c) => {
+    const parsed = StorefrontSessionMintBody.safeParse(c.get("shellBody"));
+    if (!parsed.success) return fail(c, 400, "invalid_request");
+    const secret = options.storefrontSessionSecret;
+    if (secret === undefined) return fail(c, 503, "storefront_session_not_configured");
+    const { shopDomain: domain, tenantId: claimed, subjectToken, ttlSeconds } = parsed.data;
+    const tenantId = await resolveActiveShopifyTenant(pool, domain);
+    if (tenantId === null) return fail(c, 404, "unknown_tenant");
+    if (claimed !== undefined && claimed !== tenantId.toLowerCase()) {
+      return fail(c, 403, "tenant_mismatch");
+    }
+    const now = options.now?.() ?? new Date();
+    const token = signStorefrontSessionToken(secret, {
+      tenantId,
+      subjectToken,
+      ttlSeconds,
+      scoped: true,
+      now,
+    });
+    const expiresAtIso = new Date(
+      (Math.floor(now.getTime() / 1000) + ttlSeconds) * 1000,
+    ).toISOString();
+    return c.json(
+      { status: "minted", token, tenantId, expiresAtIso },
+      200,
+      SHOPIFY_SHELL_SECURITY_HEADERS,
+    );
+  });
+
   app.post("/data-request", (c) =>
     answer(c, async () => {
       const parsed = DataRequestBody.safeParse(c.get("shellBody"));
@@ -648,6 +705,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
         experimentExposures: [],
         postPurchaseFunnels: [],
         postPurchaseLedger: [],
+        hostedSurveySubmissions: [],
       };
       const tenantId = await locateTenant(pool, parsed.data.shopDomain, key);
       if (tenantId === undefined) {
@@ -768,6 +826,21 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
             [tenantId, keys, tokens, DATA_REQUEST_ROW_LIMIT],
           );
 
+          // Only stored rows carry an answer; a claimed row is an in-flight link reservation with no shopper data.
+          const hostedRes = await client.query<{
+            order_id: string;
+            survey_key: string;
+            answer_json: unknown;
+            created_at: Date | string;
+          }>(
+            `select order_id, survey_key, answer_json, created_at
+               from convert.hosted_survey_submissions
+              where tenant_id = $1 and status = 'stored' and order_id = any($2::text[])
+              order by created_at asc, order_id asc
+              limit $3`,
+            [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
+          );
+
           const iso = (v: Date | string | null): string | null =>
             v === null ? null : v instanceof Date ? v.toISOString() : String(v);
 
@@ -818,6 +891,12 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
               funnelKey: r.funnel_key,
               stepKey: r.step_key,
               signedAt: iso(r.signed_at),
+            })),
+            hostedSurveySubmissions: hostedRes.rows.map((r) => ({
+              orderId: r.order_id,
+              surveyKey: r.survey_key,
+              answer: r.answer_json,
+              submittedAt: iso(r.created_at),
             })),
           };
         },

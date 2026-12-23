@@ -7,3 +7,5 @@ export {
   type ShopifyRuntimeAdapterDeps,
   type ShopifyRuntimeAdapters,
 } from "./shopify.ts";
+export { createPgHostedSurveyDeps, type PgHostedSurveyDepsOptions } from "./hosted-survey-pg.ts";
+export { createPgQuizDeps, type PgQuizDeps, type PgQuizDepsOptions } from "./quiz-pg.ts";

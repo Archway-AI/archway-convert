@@ -70,8 +70,19 @@ export function verifyHostedSurveyToken(
  * retry with the same link. A reservation that is never released is the committed claim.
  */
 export interface HostedSurveySubmissionLedger {
-  claimSubmission(tenantId: string, jti: string, expMs: number): Promise<boolean>;
+  claimSubmission(
+    tenantId: string,
+    jti: string,
+    expMs: number,
+    meta: HostedSurveyClaimMeta,
+  ): Promise<boolean>;
   releaseSubmission(tenantId: string, jti: string): Promise<unknown> | unknown;
+}
+
+/** What the claimed link answers, for a ledger that records it. */
+export interface HostedSurveyClaimMeta {
+  readonly surveyKey: string;
+  readonly orderId?: string | undefined;
 }
 
 const ledgerKey = (tenantId: string, jti: string) => `${tenantId}\u0000${jti}`;
@@ -123,6 +134,12 @@ export interface HostedSurveyDeps extends HostedSurveySubmissionLedger {
   loadSurvey(tenantId: string, surveyKey: string): Promise<ProfileSurvey | undefined>;
   /** Durable answer store. A throw or rejection means the answer was not persisted. */
   storeAnswer(answer: HostedSurveyAnswer): Promise<unknown> | unknown;
+  /**
+   * Spends the single-use token and stores the answer in one atomic step. When present it replaces
+   * `claimSubmission` + `storeAnswer` + `releaseSubmission`: `duplicate` means the token was already used, and a
+   * throw or rejection means nothing was persisted, so there is no claim to give back.
+   */
+  commitSubmission?(answer: HostedSurveyAnswer): Promise<"stored" | "duplicate">;
   /** Best-effort downstream delivery, run only after the answer is durably stored. */
   onZpdEmit?(event: HostedSurveyZpdEvent): Promise<unknown> | unknown;
   /** Reports storage, release and delivery failures; never affects the response. */
@@ -255,10 +272,6 @@ export function hostedSurveyRoutes(deps: HostedSurveyDeps): Hono {
       return c.json({ error: "invalid_answer" }, 422);
     }
 
-    if (!(await deps.claimSubmission(claims.tenantId, claims.jti, claims.exp * 1000))) {
-      return c.json({ error: "already_submitted" }, 409);
-    }
-
     const report = (stage: Parameters<NonNullable<HostedSurveyDeps["onError"]>>[0], e: unknown) => {
       try {
         deps.onError?.(stage, e);
@@ -266,27 +279,48 @@ export function hostedSurveyRoutes(deps: HostedSurveyDeps): Hono {
         // Reporting must never change the response.
       }
     };
-    try {
-      await deps.storeAnswer({
-        claims,
-        selectedOptionKeys: keys,
-        ...(req.npsScore === undefined ? {} : { npsScore: req.npsScore }),
-        ...(req.date === undefined ? {} : { date: req.date }),
-        freeText: sanitizeSurveyFreeText(req.freeText),
-        ...(req.followUp?.optionKey === undefined
-          ? {}
-          : { followUpOptionKey: req.followUp.optionKey }),
-        followUpFreeText: sanitizeSurveyFreeText(req.followUp?.freeText),
-      });
-    } catch (error) {
-      report("store_answer", error);
-      // The answer was not persisted: give the single-use token back so the shopper can retry.
+    const answer: HostedSurveyAnswer = {
+      claims,
+      selectedOptionKeys: keys,
+      ...(req.npsScore === undefined ? {} : { npsScore: req.npsScore }),
+      ...(req.date === undefined ? {} : { date: req.date }),
+      freeText: sanitizeSurveyFreeText(req.freeText),
+      ...(req.followUp?.optionKey === undefined
+        ? {}
+        : { followUpOptionKey: req.followUp.optionKey }),
+      followUpFreeText: sanitizeSurveyFreeText(req.followUp?.freeText),
+    };
+
+    if (deps.commitSubmission) {
+      let outcome: "stored" | "duplicate";
       try {
-        await deps.releaseSubmission(claims.tenantId, claims.jti);
-      } catch (releaseError) {
-        report("release_submission", releaseError);
+        outcome = await deps.commitSubmission(answer);
+      } catch (error) {
+        // Nothing was committed, so the same link can simply be retried.
+        report("store_answer", error);
+        return c.json({ error: "answer_persistence_failed" }, 503);
       }
-      return c.json({ error: "answer_persistence_failed" }, 503);
+      if (outcome !== "stored") return c.json({ error: "already_submitted" }, 409);
+    } else {
+      const claimed = await deps.claimSubmission(claims.tenantId, claims.jti, claims.exp * 1000, {
+        surveyKey: claims.surveyKey,
+        orderId: claims.orderId,
+      });
+      if (!claimed) {
+        return c.json({ error: "already_submitted" }, 409);
+      }
+      try {
+        await deps.storeAnswer(answer);
+      } catch (error) {
+        report("store_answer", error);
+        // The answer was not persisted: give the single-use token back so the shopper can retry.
+        try {
+          await deps.releaseSubmission(claims.tenantId, claims.jti);
+        } catch (releaseError) {
+          report("release_submission", releaseError);
+        }
+        return c.json({ error: "answer_persistence_failed" }, 503);
+      }
     }
     try {
       await deps.onZpdEmit?.({
