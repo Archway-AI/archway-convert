@@ -32,7 +32,7 @@ import {
 } from "../signature.ts";
 
 /**
- * Server-to-server lifecycle bridge for the flagship Shopify App (`https://shopify.archwayai.com`). The app already
+ * Server-to-server lifecycle bridge for the flagship Shopify App (`https://growthkit.archwayai.com`). The app already
  * verified Shopify's install, uninstall and GDPR webhooks; it forwards each one here signed with
  * `SHOPIFY_SHELL_PROVISIONING_SECRET` so Convert provisions and retires tenants without manual rows or admin tokens.
  */
