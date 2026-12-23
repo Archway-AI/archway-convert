@@ -5,6 +5,7 @@ import {
   parseEmbeddedMode,
   parseShopifyApiKey,
 } from "./chrome";
+import { hasBrowserSignInCookieKeysEnv } from "./console-sign-in";
 import { EMBED_QUERY_HEADER } from "./embed-header";
 
 const HTTPS_ORIGIN =
@@ -79,6 +80,7 @@ export function proxy(request: NextRequest) {
 
   response.headers.set("content-security-policy", csp);
   for (const [name, value] of Object.entries(RESPONSE_HEADERS)) response.headers.set(name, value);
+  if (hasBrowserSignInCookieKeysEnv()) response.headers.set("vary", "Authorization, Cookie");
   if (!ancestors.length) response.headers.set("x-frame-options", "DENY");
   if (production || request.nextUrl.protocol === "https:")
     response.headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");

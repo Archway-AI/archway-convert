@@ -1,8 +1,8 @@
 import { headers } from "next/headers";
+import { redirect } from "next/navigation";
 import type { ReactNode } from "react";
-import { needsShopifyClientHydration } from "../../auth";
+import { needsShopifyClientHydration, resolveServerPageAuthorization } from "../../auth";
 import { parseConsoleReturnUrl } from "../../chrome";
-import { gatewayAuthorization } from "../../http";
 import { loadReport } from "../../live-data";
 import { PageHeader } from "../../page-header";
 import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
@@ -50,7 +50,10 @@ export default async function Surveys(props?: SurveysProps) {
     return (
       <ShopifyWorkspaceLoader page="surveys" {...editor} days={parseWindowDays(query?.days)} />
     );
-  const authorization = gatewayAuthorization(requestHeaders);
+  const auth = await resolveServerPageAuthorization(requestHeaders, "/surveys");
+  if (auth.kind === "redirect") redirect(auth.location);
+  if (auth.kind === "denied") return failed(auth);
+  const { authorization } = auth;
   if (editor.initialEditKey !== undefined || editor.initialNew) {
     const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
     // A configured store never falls back to an editable sample survey.

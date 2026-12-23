@@ -2,6 +2,7 @@
 import type { ComponentProps, ReactNode } from "react";
 import Link from "next/link";
 import { AppFrame, type FrameNavItem } from "@archwayai/ui/frame";
+import { adminApiPath } from "./admin-fetch";
 import { useConsoleFrame } from "./console-frame";
 import { FrameTitleContext, isRouteActive, routes, useThemeMode } from "./workspace";
 
@@ -20,10 +21,20 @@ const items: readonly FrameNavItem[] = routes.map(([href, label, , icon]) => ({
 const pages = items.filter(({ id }) => id !== "/config");
 const settings = items.find(({ id }) => id === "/config")!;
 
+function submitSignOut() {
+  if (typeof document === "undefined") return;
+  const form = document.createElement("form");
+  form.method = "post";
+  form.action = adminApiPath("/auth/sign-out");
+  document.body.appendChild(form);
+  form.submit();
+}
+
 /** The shared Archway menu around Convert in its own window, with or without Console. */
 export function ConvertFrame({
   pathname,
   consoleSignIn,
+  browserSignIn = false,
   consoleUrl,
   focusMode,
   footer,
@@ -31,6 +42,7 @@ export function ConvertFrame({
 }: {
   pathname: string;
   consoleSignIn: boolean;
+  browserSignIn?: boolean;
   consoleUrl: string | undefined;
   focusMode: boolean;
   /** Workspace actions such as the save bar, after the page. */
@@ -56,6 +68,7 @@ export function ConvertFrame({
             ? [{ label: "Archway Console", href: consoleUrl }]
             : []),
           { label: mode === "dark" ? "Use light mode" : "Use dark mode", onSelect: toggleMode },
+          ...(browserSignIn ? [{ label: "Sign out", onSelect: submitSignOut }] : []),
         ],
       }}
       LinkComponent={FrameLink}
