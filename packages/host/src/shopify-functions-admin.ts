@@ -21,6 +21,7 @@ import {
   type TokenCustody,
 } from "@archwayai/host-kit";
 import type { AdminGraphql, TenantGrant } from "./host-port.ts";
+import { postConvertShadowAction } from "./shadow-fence.ts";
 
 /** The app-owned metafield namespace. Only this app can write `$app:` metafields, so it marks what Convert manages. */
 export const CONVERT_METAFIELD_NAMESPACE = "$app:convert";
@@ -70,6 +71,11 @@ export interface ShopifyFunctionAdminPortDeps {
   readonly discountFunctionHandle?: string | undefined;
   readonly cartTransformFunctionHandle?: string | undefined;
   readonly now?: (() => Date) | undefined;
+  /** When enabled, forces dryRun: true and fences all Shopify Function mutations to the shadow sink. */
+  readonly shadowMode?: boolean | undefined;
+  readonly shadowSinkUrl?: string | undefined;
+  readonly shadowFetch?: typeof fetch | undefined;
+  readonly shadowLog?: ((line: string) => void) | undefined;
 }
 
 const GRANTED_SCOPES = `query ConvertGrantedScopes {
@@ -361,6 +367,15 @@ export function createShopifyFunctionAdminPort(
       "metafieldsSet",
     );
 
+  const shadowAction = (action: string, payload: Record<string, unknown>) =>
+    postConvertShadowAction({
+      sinkUrl: deps.shadowSinkUrl,
+      fetchImpl: deps.shadowFetch,
+      log: deps.shadowLog,
+      action,
+      payload: { tenantId: deps.tenantId, ...payload },
+    });
+
   return {
     async grantedScopes() {
       const data = await query(GRANTED_SCOPES);
@@ -397,6 +412,14 @@ export function createShopifyFunctionAdminPort(
     },
 
     async createDiscount(config) {
+      if (deps.shadowMode) {
+        await shadowAction("reconcile-functions", {
+          operation: "createDiscount",
+          key: config.key,
+          digest: config.manifest.digest,
+        });
+        return;
+      }
       await mutate(
         CREATE_DISCOUNT,
         {
@@ -419,6 +442,15 @@ export function createShopifyFunctionAdminPort(
     },
 
     async updateDiscount(config) {
+      if (deps.shadowMode) {
+        await shadowAction("reconcile-functions", {
+          operation: "updateDiscount",
+          id: config.id,
+          key: config.key,
+          digest: config.manifest.digest,
+        });
+        return;
+      }
       // The manifest goes first: a reactivated discount must never run with the stale one.
       await setConfig(
         config.id,
@@ -451,6 +483,14 @@ export function createShopifyFunctionAdminPort(
     },
 
     async expireDiscount(node) {
+      if (deps.shadowMode) {
+        await shadowAction("reconcile-functions", {
+          operation: "expireDiscount",
+          id: node.id,
+          key: node.key,
+        });
+        return;
+      }
       // Shopify refuses `endsAt` before `startsAt`, so a not-yet-started discount is started and ended at once.
       const nowIso = now().toISOString();
       const startNow = notStarted(node.id, node.status);
@@ -483,6 +523,13 @@ export function createShopifyFunctionAdminPort(
     },
 
     async createCartTransform(manifest: CartTransformManifest) {
+      if (deps.shadowMode) {
+        await shadowAction("reconcile-functions", {
+          operation: "createCartTransform",
+          digest: manifest.digest,
+        });
+        return;
+      }
       await mutate(
         CREATE_CART_TRANSFORM,
         {
@@ -495,10 +542,25 @@ export function createShopifyFunctionAdminPort(
     },
 
     async updateCartTransform(id, manifest) {
+      if (deps.shadowMode) {
+        await shadowAction("reconcile-functions", {
+          operation: "updateCartTransform",
+          id,
+          digest: manifest.digest,
+        });
+        return;
+      }
       await setConfig(id, CART_TRANSFORM_CONFIG_METAFIELD_KEY, manifest);
     },
 
     async deleteCartTransform(id) {
+      if (deps.shadowMode) {
+        await shadowAction("reconcile-functions", {
+          operation: "deleteCartTransform",
+          id,
+        });
+        return;
+      }
       await mutate(DELETE_CART_TRANSFORM, { id }, "cartTransformDelete");
     },
   };
@@ -525,11 +587,29 @@ export function createShopifyFunctionsReconciler(
   return async ({ tenantId, profile, dryRun }) => {
     const grant = await deps.resolveGrant(tenantId);
     if (grant === undefined) throw new ShopifyFunctionAdminError("unknown_tenant");
-    if (grant.host.id !== "shopify") return { skipped: "non_shopify_host", dryRun };
-    return reconcileProfileFunctions({
+    const effectiveDryRun = deps.shadowMode ? true : dryRun;
+    if (grant.host.id !== "shopify") {
+      return { skipped: "non_shopify_host", dryRun: effectiveDryRun };
+    }
+    const summary = await reconcileProfileFunctions({
       profile,
       hostPort: createShopifyFunctionAdminPort({ ...deps, tenantId }),
-      dryRun,
+      dryRun: effectiveDryRun,
     });
+    if (deps.shadowMode) {
+      await postConvertShadowAction({
+        sinkUrl: deps.shadowSinkUrl,
+        fetchImpl: deps.shadowFetch,
+        log: deps.shadowLog,
+        action: "reconcile-functions",
+        payload: {
+          tenantId,
+          requestedDryRun: dryRun,
+          effectiveDryRun: true,
+          summary,
+        },
+      });
+    }
+    return summary;
   };
 }

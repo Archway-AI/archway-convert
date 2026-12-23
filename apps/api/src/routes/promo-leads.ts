@@ -3,7 +3,11 @@ import { request as httpsRequest } from "node:https";
 import { isIP, type LookupFunction } from "node:net";
 import { PromoPlacementSchema } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
-import type { Secret } from "@archwayai/convert-host";
+import {
+  postConvertShadowAction,
+  type ConvertShadowOptions,
+  type Secret,
+} from "@archwayai/convert-host";
 import { isBlockedAddress } from "@archwayai/convert-host/sinks";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -352,6 +356,44 @@ export function createPinnedHttpsSender(options: PinnedHttpsSenderOptions = {}):
       return { ok: false, reason: error instanceof DeadlineExceeded ? "timeout" : "network_error" };
     } finally {
       clearTimeout(timer);
+    }
+  };
+}
+
+/** Shadow-mode lead sender that forwards promo-lead webhooks to `${sinkUrl}/webhook/convert/promo-lead` without touching live targets or logging PII. */
+export function createShadowLeadSender(options: ConvertShadowOptions = {}): PinnedHttpsSender {
+  return async (request) => {
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const raw = JSON.parse(request.body) as unknown;
+      if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+    const payload: Record<string, unknown> = options.sinkUrl
+      ? {
+          intendedUrl: request.url,
+          tenantId: typeof parsed?.["tenantId"] === "string" ? parsed["tenantId"] : null,
+          promoKey: typeof parsed?.["promoKey"] === "string" ? parsed["promoKey"] : null,
+          body: parsed ?? request.body,
+        }
+      : {
+          intendedUrl: request.url,
+          tenantId: typeof parsed?.["tenantId"] === "string" ? parsed["tenantId"] : null,
+          promoKey: typeof parsed?.["promoKey"] === "string" ? parsed["promoKey"] : null,
+          bodyBytes: Buffer.byteLength(request.body, "utf8"),
+        };
+    try {
+      await postConvertShadowAction({
+        ...options,
+        action: "promo-lead",
+        payload,
+      });
+      return { ok: true, status: 202 };
+    } catch {
+      return { ok: false, reason: "network_error" };
     }
   };
 }
