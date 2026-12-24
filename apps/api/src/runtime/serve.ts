@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
-import { migrate } from "@archwayai/convert-db";
+import { migrate, withTenantTransaction } from "@archwayai/convert-db";
 import {
+  createShopifyShellCatalogHostPort,
   HostPortError,
   wrapHostPortWithShadowFence,
   type ConvertHostPort,
@@ -89,19 +90,59 @@ export async function bootConvertApiServer(
   if (
     env.NODE_ENV === "production" &&
     !overrides.hostPort &&
-    env.CONVERT_ALLOW_UNBOUND_HOST !== "true"
+    env.CONVERT_ALLOW_UNBOUND_HOST !== "true" &&
+    env.CONVERT_SHOPIFY_CATALOG_BRIDGE_URL === undefined
   ) {
     throw new Error(
       "Production startup requires a bound hostPort (or explicit CONVERT_ALLOW_UNBOUND_HOST=true)",
     );
   }
   const config = parseRuntimeEnv(env);
+  const hasCatalogBridge =
+    config.shopifyCatalogBridgeUrl !== undefined &&
+    config.shopifyShellProvisioningSecret !== undefined;
+  if (
+    env.NODE_ENV === "production" &&
+    !overrides.hostPort &&
+    !hasCatalogBridge &&
+    env.CONVERT_ALLOW_UNBOUND_HOST !== "true"
+  ) {
+    throw new Error(
+      "Production startup requires a bound hostPort (or explicit CONVERT_ALLOW_UNBOUND_HOST=true)",
+    );
+  }
   const { commerce } = config;
-  const baseHostPort = overrides.hostPort ?? unboundHost;
-  const hostPort = config.shadowMode
-    ? wrapHostPortWithShadowFence(baseHostPort, { sinkUrl: config.shadowSinkUrl })
-    : baseHostPort;
   const runtime = await withRuntimePool(config, async (pool) => {
+    const baseHostPort =
+      overrides.hostPort ??
+      (config.shopifyCatalogBridgeUrl !== undefined &&
+      config.shopifyShellProvisioningSecret !== undefined
+        ? createShopifyShellCatalogHostPort({
+            bridgeOrigin: config.shopifyCatalogBridgeUrl,
+            secret: config.shopifyShellProvisioningSecret,
+            resolveShopDomain: (tenantId) =>
+              withTenantTransaction(
+                pool,
+                tenantId,
+                async (client) => {
+                  const { rows } = await client.query<{ shop_domain: string | null }>(
+                    `select shop_domain
+                       from convert.host_connections
+                      where tenant_id = $1 and host = 'shopify' and status = 'active'
+                      limit 1`,
+                    [tenantId],
+                  );
+                  const domain = rows[0]?.shop_domain?.trim().toLowerCase();
+                  return domain || undefined;
+                },
+                { readOnly: true, statementTimeoutMs: 1_000 },
+              ),
+            fallback: unboundHost,
+          })
+        : unboundHost);
+    const hostPort = config.shadowMode
+      ? wrapHostPortWithShadowFence(baseHostPort, { sinkUrl: config.shadowSinkUrl })
+      : baseHostPort;
     const telemetry = config.snapshotListenEnabled ? new ConvertTelemetry() : undefined;
     const snapshotCache = config.snapshotListenEnabled
       ? createTenantSnapshotCache<WorkspaceSnapshot>({

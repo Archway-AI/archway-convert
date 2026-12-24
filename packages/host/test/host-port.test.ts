@@ -351,6 +351,7 @@ describe("createHostKitPort (dual-host adapter over @archwayai/host-kit)", () =>
         variantId: "gid://shopify/ProductVariant/1",
         productId: "gid://shopify/Product/10",
         title: "Story - Hardcover",
+        variantTitle: "Hardcover",
         priceCents: 3450,
         currencyCode: "USD",
         available: true,
@@ -359,9 +360,272 @@ describe("createHostKitPort (dual-host adapter over @archwayai/host-kit)", () =>
         variantId: "gid://shopify/ProductVariant/2",
         productId: "gid://shopify/Product/11",
         title: "Story - Softcover",
+        variantTitle: "Softcover",
         priceCents: 1999,
         currencyCode: "USD",
         available: false,
+      },
+    ]);
+  });
+
+  it("extracts variantTitle and safe HTTPS imageUrl across variant, collection and product queries", async () => {
+    const { world, grant } = await installedGrant("shopify");
+    const calls: RecordedCall[] = [];
+    const port = createHostKitPort({
+      resolveGrant: async () => grant,
+      custody: world.custody,
+      analytics: async () => {},
+      catalogCacheTtlMs: 0,
+      admin: scriptedAdmin((query) => {
+        if (query.includes("on Collection")) {
+          return {
+            ok: true,
+            value: {
+              data: {
+                shop: { currencyCode: "USD" },
+                nodes: [
+                  {
+                    id: "col_img",
+                    products: {
+                      nodes: [
+                        {
+                          id: "gid://shopify/Product/20",
+                          title: "Mug",
+                          featuredImage: { url: "https://cdn.shopify.com/s/files/1/mug.jpg" },
+                          variants: {
+                            nodes: [
+                              {
+                                id: "gid://shopify/ProductVariant/201",
+                                title: "Default Title",
+                                price: "18.00",
+                                availableForSale: true,
+                                image: null,
+                              },
+                              {
+                                id: "gid://shopify/ProductVariant/202",
+                                title: "Blue",
+                                price: "20.00",
+                                availableForSale: true,
+                                image: {
+                                  url: "https://cdn.shopify.com/s/files/1/mug-blue.jpg?v=2",
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        if (query.includes("on Product {")) {
+          return {
+            ok: true,
+            value: {
+              data: {
+                shop: { currencyCode: "USD" },
+                nodes: [
+                  {
+                    id: "gid://shopify/Product/30",
+                    title: "Hat",
+                    featuredImage: { url: "https://cdn.shopify.com/s/files/1/hat.png" },
+                    variants: {
+                      nodes: [
+                        {
+                          id: "gid://shopify/ProductVariant/301",
+                          title: "One Size",
+                          price: "25.00",
+                          availableForSale: true,
+                          image: { url: "http://insecure.example/hat.png" },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            data: {
+              shop: { currencyCode: "USD" },
+              nodes: [
+                {
+                  id: "gid://shopify/ProductVariant/101",
+                  title: "Large",
+                  price: "40.00",
+                  availableForSale: true,
+                  image: { url: "https://cdn.shopify.com/s/files/1/large.jpg" },
+                  product: {
+                    id: "gid://shopify/Product/10",
+                    title: "Tee",
+                    featuredImage: { url: "https://cdn.shopify.com/s/files/1/tee.jpg" },
+                  },
+                },
+                {
+                  id: "gid://shopify/ProductVariant/102",
+                  title: "Default Title",
+                  price: "35.00",
+                  availableForSale: true,
+                  image: { url: "https://user:pass@cdn.shopify.com/bad.jpg" },
+                  product: {
+                    id: "gid://shopify/Product/11",
+                    title: "Cap",
+                    featuredImage: { url: "https://cdn.shopify.com/s/files/1/cap.jpg" },
+                  },
+                },
+                {
+                  id: "gid://shopify/ProductVariant/103",
+                  title: "  ",
+                  price: "15.00",
+                  availableForSale: true,
+                  image: { url: "javascript:alert(1)" },
+                  product: {
+                    id: "gid://shopify/Product/12",
+                    title: "Pin",
+                    featuredImage: { url: "https://cdn.shopify.com/bad\nline.jpg" },
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }, calls),
+    });
+
+    const resolved = await port.resolveCatalogVariants({
+      tenantId: TENANT_ID,
+      variantIds: [
+        "gid://shopify/ProductVariant/101",
+        "gid://shopify/ProductVariant/102",
+        "gid://shopify/ProductVariant/103",
+      ],
+    });
+    expect(calls[0]!.query).toContain("image { url }");
+    expect(calls[0]!.query).toContain("featuredImage { url }");
+    expect(resolved).toEqual([
+      {
+        variantId: "gid://shopify/ProductVariant/101",
+        productId: "gid://shopify/Product/10",
+        title: "Tee - Large",
+        variantTitle: "Large",
+        priceCents: 4000,
+        currencyCode: "USD",
+        available: true,
+        imageUrl: "https://cdn.shopify.com/s/files/1/large.jpg",
+      },
+      {
+        variantId: "gid://shopify/ProductVariant/102",
+        productId: "gid://shopify/Product/11",
+        title: "Cap",
+        priceCents: 3500,
+        currencyCode: "USD",
+        available: true,
+        imageUrl: "https://cdn.shopify.com/s/files/1/cap.jpg",
+      },
+      {
+        variantId: "gid://shopify/ProductVariant/103",
+        productId: "gid://shopify/Product/12",
+        title: "Pin",
+        priceCents: 1500,
+        currencyCode: "USD",
+        available: true,
+      },
+    ]);
+
+    const fromCol = await port.resolveCollectionVariants!({
+      tenantId: TENANT_ID,
+      collectionIds: ["col_img"],
+    });
+    expect(calls[1]!.query).toContain("featuredImage { url }");
+    expect(calls[1]!.query).toContain("image { url }");
+    expect(fromCol).toEqual([
+      {
+        variantId: "gid://shopify/ProductVariant/201",
+        productId: "gid://shopify/Product/20",
+        title: "Mug",
+        priceCents: 1800,
+        currencyCode: "USD",
+        available: true,
+        imageUrl: "https://cdn.shopify.com/s/files/1/mug.jpg",
+        collectionIds: ["col_img"],
+        manualOrder: 0,
+      },
+      {
+        variantId: "gid://shopify/ProductVariant/202",
+        productId: "gid://shopify/Product/20",
+        title: "Mug - Blue",
+        variantTitle: "Blue",
+        priceCents: 2000,
+        currencyCode: "USD",
+        available: true,
+        imageUrl: "https://cdn.shopify.com/s/files/1/mug-blue.jpg?v=2",
+        collectionIds: ["col_img"],
+        manualOrder: 1,
+      },
+    ]);
+
+    const fromProd = await port.resolveProductVariants!({
+      tenantId: TENANT_ID,
+      productIds: ["gid://shopify/Product/30"],
+    });
+    expect(calls[2]!.query).toContain("featuredImage { url }");
+    expect(calls[2]!.query).toContain("image { url }");
+    // Insecure variant image falls back to safe product featuredImage.
+    expect(fromProd).toEqual([
+      {
+        variantId: "gid://shopify/ProductVariant/301",
+        productId: "gid://shopify/Product/30",
+        title: "Hat - One Size",
+        variantTitle: "One Size",
+        priceCents: 2500,
+        currencyCode: "USD",
+        available: true,
+        imageUrl: "https://cdn.shopify.com/s/files/1/hat.png",
+      },
+    ]);
+  });
+
+  it("preserves variantTitle and imageUrl when merging catalog variants", async () => {
+    const { mergeCatalogVariants } = await import("../src/index.ts");
+    const merged = mergeCatalogVariants([
+      {
+        variantId: "v1",
+        productId: "p1",
+        title: "Tee - Large",
+        priceCents: 2500,
+        currencyCode: "USD",
+        available: true,
+        collectionIds: ["c1"],
+      },
+      {
+        variantId: "v1",
+        productId: "p1",
+        title: "Tee - Large",
+        variantTitle: "Large",
+        priceCents: 2500,
+        currencyCode: "USD",
+        available: true,
+        imageUrl: "https://cdn.shopify.com/s/files/1/large.jpg",
+        collectionIds: ["c2"],
+      },
+    ]);
+    expect(merged).toEqual([
+      {
+        variantId: "v1",
+        productId: "p1",
+        title: "Tee - Large",
+        variantTitle: "Large",
+        priceCents: 2500,
+        currencyCode: "USD",
+        available: true,
+        imageUrl: "https://cdn.shopify.com/s/files/1/large.jpg",
+        collectionIds: ["c1", "c2"],
       },
     ]);
   });

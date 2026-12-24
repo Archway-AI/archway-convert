@@ -87,6 +87,55 @@ export function Toggle({
 
 export type SetField<T> = <K extends keyof T>(key: K) => (value: T[K]) => void;
 
+function PromoAppearanceFields({ form, set }: { form: PromoForm; set: SetField<PromoForm> }) {
+  return (
+    <fieldset className="promo-style-fields">
+      <legend>Appearance (optional)</legend>
+      <div className="row">
+        <Text
+          label="Background color"
+          placeholder="#1c1917"
+          value={form.styleBgColor}
+          onChange={set("styleBgColor")}
+        />
+        <Text
+          label="Text color"
+          placeholder="#ffffff"
+          value={form.styleTextColor}
+          onChange={set("styleTextColor")}
+        />
+        <Text
+          label="Accent color"
+          placeholder="#d97706"
+          value={form.styleAccentColor}
+          onChange={set("styleAccentColor")}
+        />
+        <Text
+          label="Accent text color"
+          placeholder="#ffffff"
+          value={form.styleAccentTextColor}
+          onChange={set("styleAccentTextColor")}
+        />
+      </div>
+      <div className="row">
+        <Text
+          label="Corner radius (px)"
+          type="number"
+          placeholder="0-32"
+          value={form.styleBorderRadiusPx}
+          onChange={set("styleBorderRadiusPx")}
+        />
+        <Text
+          label="Image URL (HTTPS)"
+          placeholder="https://cdn.example.com/promo.jpg"
+          value={form.styleImageUrl}
+          onChange={set("styleImageUrl")}
+        />
+      </div>
+    </fieldset>
+  );
+}
+
 /** The promo settings shared by the guided builder and the focused promo editor. */
 export function PromoFields({
   form,
@@ -108,6 +157,15 @@ export function PromoFields({
           value={form.secondMessage}
           onChange={set("secondMessage")}
         />
+        {(form.secondMessage.trim().length > 0 || form.rotationSeconds.trim().length > 0) && (
+          <Text
+            label="Rotation interval (seconds)"
+            type="number"
+            placeholder="3-60"
+            value={form.rotationSeconds}
+            onChange={set("rotationSeconds")}
+          />
+        )}
         <Text
           label="Completed message (optional)"
           value={form.completedMessage}
@@ -148,11 +206,18 @@ export function PromoFields({
           />
         )}
       </div>
+      <PromoAppearanceFields form={form} set={set} />
     </>
   ) : (
     <>
       <div className="row">
         <Text label="Heading" value={form.heading} onChange={set("heading")} />
+        <Text
+          label="Teaser pill label (optional)"
+          placeholder="Get 15% off"
+          value={form.teaserLabel}
+          onChange={set("teaserLabel")}
+        />
         <Choice
           label="Trigger"
           value={form.trigger}
@@ -182,6 +247,13 @@ export function PromoFields({
         <div className="row">
           <Toggle label="Email" checked={form.email} onChange={set("email")} />
           <Toggle label="SMS" checked={form.sms} onChange={set("sms")} />
+          {form.email && form.sms && (
+            <Toggle
+              label="Two-step capture (email then SMS)"
+              checked={form.twoStepCapture}
+              onChange={set("twoStepCapture")}
+            />
+          )}
           <Text label="Consent text" value={form.consentText} onChange={set("consentText")} />
           <Text label="Submit label" value={form.submitLabel} onChange={set("submitLabel")} />
           <Text
@@ -192,6 +264,7 @@ export function PromoFields({
           />
         </div>
       )}
+      <PromoAppearanceFields form={form} set={set} />
     </>
   );
 }

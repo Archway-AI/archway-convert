@@ -529,4 +529,122 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
     expect(afterTamper.status).toBe(200);
     expect(JSON.stringify(await afterTamper.json())).not.toContain("admin@example.com");
   });
+
+  it("forwards promo style, rotationSeconds, teaserLabel, and twoStepCapture while enforcing secret/PII scanning", async () => {
+    const styledTenant = await h.provisionTenant("88109", false);
+    const pilot = loadPilotProfile();
+    const styledProfile = {
+      ...pilot,
+      promoPlacements: [
+        {
+          key: "bar_styled_rot",
+          kind: "promo_bar",
+          enabled: true,
+          messages: ["Free shipping over $50", "New seasonal drop live"],
+          rotationSeconds: 8,
+          style: {
+            bgColor: "#1c1917",
+            textColor: "#ffffff",
+            accentColor: "#d97706",
+            accentTextColor: "#111111",
+            borderRadiusPx: 6,
+            imageUrl: "https://cdn.shopify.com/s/files/1/bar.png",
+          },
+        },
+        {
+          key: "overlay_styled_two_step",
+          kind: "promo_overlay",
+          enabled: true,
+          heading: "Unlock 15% Off",
+          teaserLabel: "Get 15% off",
+          twoStepCapture: true,
+          triggers: [{ type: "exit_intent" }],
+          style: {
+            bgColor: "#fafaf9",
+            textColor: "#1c1917",
+            accentColor: "#0f766e",
+            accentTextColor: "#ffffff",
+            borderRadiusPx: 14,
+            imageUrl: "https://cdn.shopify.com/s/files/1/overlay.jpg",
+          },
+          leadCapture: {
+            channels: ["email", "sms"],
+            consentRequired: true,
+            consentText: "I agree to email and SMS marketing.",
+            submitLabel: "Continue",
+          },
+        },
+      ],
+    };
+
+    const applyRes = await fetch(`${origin}/v1/config/apply`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN.reveal()}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ tenantId: styledTenant, profile: styledProfile, expectedVersion: 0 }),
+    });
+    expect(applyRes.status).toBe(200);
+
+    const sdkClient = createConvertApiClient({
+      baseUrl: origin,
+      tenantId: styledTenant,
+      headers: { authorization: `Bearer storefront:${styledTenant}` },
+    });
+    const promos = await sdkClient.fetchPromos();
+    expect(promos).toEqual([
+      {
+        kind: "promo_bar",
+        config: expect.objectContaining({
+          key: "bar_styled_rot",
+          rotationSeconds: 8,
+          style: {
+            bgColor: "#1c1917",
+            textColor: "#ffffff",
+            accentColor: "#d97706",
+            accentTextColor: "#111111",
+            borderRadiusPx: 6,
+            imageUrl: "https://cdn.shopify.com/s/files/1/bar.png",
+          },
+        }),
+      },
+      {
+        kind: "promo_overlay",
+        config: expect.objectContaining({
+          key: "overlay_styled_two_step",
+          teaserLabel: "Get 15% off",
+          twoStepCapture: true,
+          style: {
+            bgColor: "#fafaf9",
+            textColor: "#1c1917",
+            accentColor: "#0f766e",
+            accentTextColor: "#ffffff",
+            borderRadiusPx: 14,
+            imageUrl: "https://cdn.shopify.com/s/files/1/overlay.jpg",
+          },
+        }),
+      },
+    ]);
+
+    // Tampered SQL row with PII in teaserLabel is dropped by preparePromoBase's scanForSecretsOrPii check.
+    const { projectPromoPlacement } = await import("../src/routes/promos.ts");
+    expect(
+      projectPromoPlacement(
+        {
+          key: "overlay_pii_teaser",
+          kind: "promo_overlay",
+          enabled: true,
+          heading: "Hello",
+          teaserLabel: "Email ceo@example.com",
+          triggers: [{ type: "exit_intent" }],
+        },
+        {
+          tenantId: styledTenant,
+          tenantSecret: SUBJECT_KEY.reveal(),
+          experiments: new Map(),
+        },
+      ),
+    ).toBeNull();
+  });
 });

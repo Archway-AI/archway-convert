@@ -383,6 +383,7 @@ interface PromoRow {
 
 interface WorkspaceRows {
   readonly blocks: readonly ProfileBlock[];
+  readonly smart_cart_blocks?: readonly ProfileBlock[];
   readonly all_block_keys: readonly string[];
   readonly rulesets: readonly { readonly key: string; readonly definition_json: Ruleset }[];
   readonly experiments: readonly ExperimentRow[];
@@ -422,6 +423,7 @@ export interface WorkspaceSnapshot extends Pick<
 > {
   readonly revision: string;
   readonly blocksBySlot: Readonly<Partial<Record<string, readonly ProfileBlock[]>>>;
+  readonly smartCartBlocks: readonly ProfileBlock[];
   readonly rulesetsByKey: Readonly<Partial<Record<string, Ruleset>>>;
   readonly rulesetCopurchaseMode: Readonly<Partial<Record<string, CopurchaseMode>>>;
   readonly experimentsByKey: Readonly<Partial<Record<string, ExperimentRow>>>;
@@ -478,6 +480,9 @@ async function loadWorkspace(
       coalesce((select json_agg(config_json || jsonb_build_object('slot',slot) order by display_order,key)
         from convert.blocks where tenant_id=$1 and enabled
         and surface in ('checkout','thank_you','order_status')), '[]') as blocks,
+      coalesce((select json_agg(config_json || jsonb_build_object('slot',slot) order by display_order,key)
+        from convert.blocks where tenant_id=$1 and enabled
+        and surface = 'cart'), '[]') as smart_cart_blocks,
       coalesce((select json_agg(key) from convert.blocks where tenant_id=$1), '[]') as all_block_keys,
       coalesce((select json_agg(r) from (select key,definition_json from convert.rulesets
         where tenant_id=$1 and enabled) r), '[]') as rulesets,
@@ -517,6 +522,7 @@ async function loadWorkspace(
   return freezeJson({
     revision,
     blocksBySlot,
+    smartCartBlocks: (row.smart_cart_blocks ?? []).filter(safeDefinition),
     rulesetsByKey,
     rulesetCopurchaseMode,
     knownBlockKeys,

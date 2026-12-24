@@ -22,11 +22,20 @@ interface Experiment {
   experimentId: string;
   variantKey: string;
 }
+export interface PromoStyle {
+  readonly bgColor?: string | undefined;
+  readonly textColor?: string | undefined;
+  readonly accentColor?: string | undefined;
+  readonly accentTextColor?: string | undefined;
+  readonly borderRadiusPx?: number | undefined;
+  readonly imageUrl?: string | undefined;
+}
 interface Promotion {
   key: string;
   enabled: boolean;
   ctaLabel?: string | undefined;
   ctaHref?: string | undefined;
+  style?: PromoStyle | undefined;
   experiment?: Experiment | undefined;
 }
 export interface SmartBarConfig extends Promotion, ProgressBarExclusions {
@@ -36,6 +45,7 @@ export interface SmartBarConfig extends Promotion, ProgressBarExclusions {
   currencyCode?: string | undefined;
   locale?: string | undefined;
   dismissible?: boolean | undefined;
+  rotationSeconds?: number | undefined;
   targeting?: (Targeting & { pathPrefixes?: readonly string[] | undefined }) | undefined;
 }
 export interface SmartBarInput {
@@ -90,6 +100,8 @@ export interface PromoOverlayConfig extends Promotion {
   heading: string;
   body?: string | undefined;
   badge?: string | undefined;
+  teaserLabel?: string | undefined;
+  twoStepCapture?: boolean | undefined;
   triggers: readonly OverlayTrigger[];
   targeting?: (Targeting & { includePathPrefixes?: readonly string[] | undefined }) | undefined;
   frequency?:

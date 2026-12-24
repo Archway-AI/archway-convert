@@ -1,5 +1,9 @@
 import { isValidUuid } from "@archwayai/convert-db";
-import { parseConvertShadowSinkUrl, Secret } from "@archwayai/convert-host";
+import {
+  parseConvertShadowSinkUrl,
+  parseShopifyCatalogBridgeUrl,
+  Secret,
+} from "@archwayai/convert-host";
 import { z } from "zod";
 import { ADMIN_SCOPES, adminTokenMap, type AdminSessionResolver } from "../admin-auth.ts";
 import {
@@ -500,6 +504,16 @@ function assertProductionHardening(
   assertProductionDatabaseUrl(env, "CONVERT_SNAPSHOT_LISTEN_DATABASE_URL");
 }
 
+function parseShopifyCatalogBridge(env: Record<string, string | undefined>): string | undefined {
+  const raw = env.CONVERT_SHOPIFY_CATALOG_BRIDGE_URL;
+  if (raw === undefined) return undefined;
+  const origin = parseShopifyCatalogBridgeUrl(raw);
+  if (origin === undefined) {
+    throw new Error("Invalid CONVERT_SHOPIFY_CATALOG_BRIDGE_URL");
+  }
+  return origin;
+}
+
 export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   const result = environment.safeParse(env);
   if (!result.success) {
@@ -520,6 +534,15 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
   const mcpAllowedOrigins = parseMcpAllowedOrigins(values.CONVERT_MCP_ALLOWED_ORIGINS);
   const commerce = parseCommerce(env);
   const shopify = parseShopify(env);
+  const shopifyCatalogBridgeUrl = parseShopifyCatalogBridge(env);
+  if (
+    shopifyCatalogBridgeUrl !== undefined &&
+    values.SHOPIFY_SHELL_PROVISIONING_SECRET === undefined
+  ) {
+    throw new Error(
+      "CONVERT_SHOPIFY_CATALOG_BRIDGE_URL requires SHOPIFY_SHELL_PROVISIONING_SECRET",
+    );
+  }
   const shadowMode = parseShadowMode(env);
   const shadowSinkUrl = parseConvertShadowSinkUrl(env.CONVERT_SHADOW_SINK_URL);
   const shopifyAdminSessionAuthEnabled = parseShopifyAdminSessionAuthEnabled(env);
@@ -590,6 +613,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     commerce,
     shopify,
     shopifyShellProvisioningSecret: values.SHOPIFY_SHELL_PROVISIONING_SECRET,
+    shopifyCatalogBridgeUrl,
     enableHostedSurveys,
     hostedSurveySigningSecret: values.CONVERT_HOSTED_SURVEY_SIGNING_SECRET,
     enableQuizzes,
@@ -620,6 +644,7 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     shopifyEnabled: config.shopify !== undefined,
     shopifyAdminSessionAuthEnabled: config.shopifyAdminSessionAuth !== undefined,
     shopifyShellBridgeEnabled: config.shopifyShellProvisioningSecret !== undefined,
+    shopifyCatalogBridgeEnabled: config.shopifyCatalogBridgeUrl !== undefined,
     hostedSurveysEnabled: config.enableHostedSurveys,
     quizzesEnabled: config.enableQuizzes,
     snapshotListenEnabled: config.snapshotListenEnabled,

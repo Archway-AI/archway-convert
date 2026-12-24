@@ -179,18 +179,30 @@ async function settle(
   }
 }
 
+export interface HydratedCatalog {
+  readonly catalog: readonly CatalogCandidate[];
+  readonly variantsById: ReadonlyMap<string, CatalogVariant>;
+}
+
+const POSITIVE_INT_RE = /^[1-9]\d{0,19}$/;
+
+/** Canonical comparison key for Shopify GIDs and numeric IDs without mutating stored config or responses. */
+export function canonicalShopifyId(
+  kind: "ProductVariant" | "Product" | "Collection",
+  id: string,
+): string {
+  return POSITIVE_INT_RE.test(id) ? `gid://shopify/${kind}/${id}` : id;
+}
+
 /**
- * Resolves a ruleset's catalog needs from the host under one shared deadline. A source that fails or times out
- * contributes nothing, so the rules that depend on it fail closed. Inventory ids are Tier 1 and spend the
- * 200-variant budget first; whatever remains is filled in evaluator order (primary rules by priority, fallback
- * last), so a lower-priority rule can never displace a higher-priority one. With no budget left, no collection or
- * product query is dispatched at all.
+ * Resolves a ruleset's catalog needs from the host under one shared deadline and retains the resolved host
+ * `CatalogVariant` map so callers can enrich display metadata without re-fetching variants already loaded here.
  */
-export async function hydrateCatalog(
+export async function hydrateCatalogDetailed(
   hostPort: ConvertHostPort,
   tenantId: string,
   needs: CatalogNeeds,
-): Promise<readonly CatalogCandidate[]> {
+): Promise<HydratedCatalog> {
   const signal = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
   const inventoryIds = [...new Set(needs.inventoryVariantIds)].slice(0, MAX_HYDRATED_VARIANTS);
   const remainingBudget = MAX_HYDRATED_VARIANTS - inventoryIds.length;
@@ -199,15 +211,24 @@ export async function hydrateCatalog(
     ...new Set(actionNeeds.flatMap((need) => (need.kind === "variant" ? [need.id] : []))),
   ];
   const collectionIds = [
-    ...new Set(actionNeeds.flatMap((need) => (need.kind === "collection" ? [need.id] : []))),
+    ...new Set(
+      actionNeeds.flatMap((need) =>
+        need.kind === "collection" ? [canonicalShopifyId("Collection", need.id)] : [],
+      ),
+    ),
   ].slice(0, MAX_COLLECTIONS);
   const productIds = [
-    ...new Set(actionNeeds.flatMap((need) => (need.kind === "product" ? [need.id] : []))),
+    ...new Set(
+      actionNeeds.flatMap((need) =>
+        need.kind === "product" ? [canonicalShopifyId("Product", need.id)] : [],
+      ),
+    ),
   ].slice(0, MAX_REFERENCED_PRODUCTS);
-  const variantIds = [...new Set([...inventoryIds, ...referencedIds])].slice(
-    0,
-    MAX_HYDRATED_VARIANTS,
-  );
+  const variantIds = [
+    ...new Set(
+      [...inventoryIds, ...referencedIds].map((id) => canonicalShopifyId("ProductVariant", id)),
+    ),
+  ].slice(0, MAX_HYDRATED_VARIANTS);
   const [byVariant, byCollection, byProduct] = await Promise.all([
     variantIds.length === 0
       ? []
@@ -229,33 +250,65 @@ export async function hydrateCatalog(
 
   // One entry per variant, with `collectionIds` unioned across every source that returned it.
   const merged = mergeCatalogVariants([...byVariant, ...byCollection, ...byProduct]);
-  const variantById = new Map(merged.map((variant) => [variant.variantId, variant]));
+  const variantById = new Map<string, CatalogVariant>();
+  for (const variant of merged) {
+    variantById.set(variant.variantId, variant);
+    variantById.set(canonicalShopifyId("ProductVariant", variant.variantId), variant);
+  }
+  const lookupVariant = (id: string): CatalogVariant | undefined =>
+    variantById.get(id) ?? variantById.get(canonicalShopifyId("ProductVariant", id));
   const ordered: CatalogVariant[] = [];
   const seen = new Set<string>();
   const take = (variant: CatalogVariant | undefined): void => {
-    if (variant && ordered.length < MAX_HYDRATED_VARIANTS && !seen.has(variant.variantId)) {
-      seen.add(variant.variantId);
+    if (!variant || ordered.length >= MAX_HYDRATED_VARIANTS) return;
+    const key = canonicalShopifyId("ProductVariant", variant.variantId);
+    if (!seen.has(key)) {
+      seen.add(key);
       ordered.push(variant);
     }
   };
-  for (const id of inventoryIds) take(variantById.get(id));
+  for (const id of inventoryIds) take(lookupVariant(id));
   for (const need of actionNeeds) {
     if (need.kind === "variant") {
-      take(variantById.get(need.id));
+      take(lookupVariant(need.id));
     } else if (need.kind === "collection") {
+      const needKey = canonicalShopifyId("Collection", need.id);
       for (const variant of byCollection) {
-        if (variant.collectionIds?.includes(need.id)) take(variantById.get(variant.variantId));
+        if (
+          variant.collectionIds?.some((cid) => canonicalShopifyId("Collection", cid) === needKey)
+        ) {
+          take(lookupVariant(variant.variantId));
+        }
       }
     } else {
+      const needKey = canonicalShopifyId("Product", need.id);
       for (const variant of byProduct) {
-        if (variant.productId === need.id) take(variantById.get(variant.variantId));
+        if (canonicalShopifyId("Product", variant.productId) === needKey) {
+          take(lookupVariant(variant.variantId));
+        }
       }
     }
   }
-  return ordered.flatMap((variant) => {
+  const catalog = ordered.flatMap((variant) => {
     const candidate = sanitize(variant);
     return candidate ? [candidate] : [];
   });
+  return { catalog, variantsById: variantById };
+}
+
+/**
+ * Resolves a ruleset's catalog needs from the host under one shared deadline. A source that fails or times out
+ * contributes nothing, so the rules that depend on it fail closed. Inventory ids are Tier 1 and spend the
+ * 200-variant budget first; whatever remains is filled in evaluator order (primary rules by priority, fallback
+ * last), so a lower-priority rule can never displace a higher-priority one. With no budget left, no collection or
+ * product query is dispatched at all.
+ */
+export async function hydrateCatalog(
+  hostPort: ConvertHostPort,
+  tenantId: string,
+  needs: CatalogNeeds,
+): Promise<readonly CatalogCandidate[]> {
+  return (await hydrateCatalogDetailed(hostPort, tenantId, needs)).catalog;
 }
 
 /** Replaces shopper-supplied stock levels with the host's: a line carries one only when the host reported it. */
@@ -263,9 +316,14 @@ export function withHostInventory(
   lines: readonly CartLine[],
   catalog: readonly CatalogCandidate[],
 ): CartLine[] {
-  const stock = new Map(catalog.map((item) => [item.variantId, item.inventoryQuantity]));
+  const stock = new Map<string, number | null | undefined>();
+  for (const item of catalog) {
+    stock.set(item.variantId, item.inventoryQuantity);
+    stock.set(canonicalShopifyId("ProductVariant", item.variantId), item.inventoryQuantity);
+  }
   return lines.map(({ inventoryQuantity: _shopperClaim, ...line }) => {
-    const hostQuantity = stock.get(line.variantId);
+    const hostQuantity =
+      stock.get(line.variantId) ?? stock.get(canonicalShopifyId("ProductVariant", line.variantId));
     return hostQuantity === undefined ? line : { ...line, inventoryQuantity: hostQuantity };
   });
 }
