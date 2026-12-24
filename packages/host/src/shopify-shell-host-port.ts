@@ -507,6 +507,8 @@ export function createShopifyShellCatalogHostPort(
     return ids.map((id) => answers.get(id) ?? []);
   }
 
+  const getOrderSummary = deps.fallback?.getOrderSummary?.bind(deps.fallback);
+
   return {
     async writeOrderMetafield(input) {
       if (deps.fallback?.writeOrderMetafield) {
@@ -707,11 +709,7 @@ export function createShopifyShellCatalogHostPort(
       return "unavailable";
     },
 
-    async getOrderSummary(input) {
-      if (deps.fallback?.getOrderSummary) {
-        return deps.fallback.getOrderSummary(input);
-      }
-      return { status: "unavailable" };
-    },
+    // Left out when nothing can answer it: callers then check the order with `confirmOrderOwnership` instead.
+    ...(getOrderSummary ? { getOrderSummary: (input) => getOrderSummary(input) } : {}),
   };
 }
