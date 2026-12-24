@@ -10,6 +10,7 @@ import {
   handleConsoleSignOut,
   needsShopifyClientHydration,
   resolveServerPageAuthorization,
+  namedStoreRedirect,
 } from "../src/auth";
 import {
   consoleSessionCookieName,
@@ -311,9 +312,11 @@ describe("standalone browser Console OIDC PKCE sign-in", () => {
     ).toBe(404);
 
     vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", "");
-    expect(proxy(new NextRequest("http://127.0.0.1/")).headers.get("vary")).toBe("Authorization");
+    expect((await proxy(new NextRequest("http://127.0.0.1/"))).headers.get("vary")).toBe(
+      "Authorization",
+    );
     vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", KEY_1);
-    expect(proxy(new NextRequest("http://127.0.0.1/")).headers.get("vary")).toBe(
+    expect((await proxy(new NextRequest("http://127.0.0.1/"))).headers.get("vary")).toBe(
       "Authorization, Cookie",
     );
   });
@@ -330,5 +333,122 @@ describe("standalone browser Console OIDC PKCE sign-in", () => {
     ).toBe(false);
     expect(needsShopifyClientHydration(new Headers(), env)).toBe(true);
     expect(needsShopifyClientHydration(new Headers({ cookie: `${name}=sealed` }), env)).toBe(false);
+  });
+});
+
+describe("when Console opens Convert for a store", () => {
+  const STORE_A = "6f2c3b1a-1111-4222-8333-aaaaaaaaaaaa";
+  const STORE_B = "6f2c3b1a-1111-4222-8333-bbbbbbbbbbbb";
+  const env = baseEnv({
+    CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify([
+      { orgId: "org_1", storeId: STORE_A, tenantId: TENANT_ID },
+      { orgId: "org_1", storeId: STORE_B, tenantId: "22222222-2222-4222-8222-222222222222" },
+    ]),
+  });
+  const sessionName = consoleSessionCookieName(CLIENT_ID, true);
+
+  function stubProduction(overrides: Record<string, string> = {}) {
+    for (const [name, value] of Object.entries({ ...env, ...overrides })) vi.stubEnv(name, value!);
+  }
+
+  /** Where the proxy sends a visit, or null when the page is drawn. */
+  async function sentTo(path: string, init?: ConstructorParameters<typeof NextRequest>[1]) {
+    const response = await proxy(new NextRequest(ADMIN_ORIGIN + path, init));
+    return response.headers.get("location");
+  }
+
+  /** Follows a sign-in start through Console, which answers with a token with these claims. */
+  async function signInThrough(startUrl: string, claims: Record<string, unknown>) {
+    const started = await handleConsoleSignInStart(new Request(startUrl), { env });
+    const authorize = new URL(started.headers.get("location")!);
+    const state = authorize.searchParams.get("state")!;
+    const answer = await handleConsoleSignInCallback(
+      new Request(
+        `${ADMIN_ORIGIN}/auth/callback?code=c&state=${state}&iss=${encodeURIComponent(ISSUER)}`,
+        { headers: { cookie: cookiePair(started.headers.getSetCookie()[0]!) } },
+      ),
+      {
+        env,
+        fetch: async () => Response.json({ access_token: mintAccessToken(claims) }),
+        fetchJwks: jwksFetch,
+      },
+    );
+    const set = answer.headers.getSetCookie().filter((c) => c.startsWith(`${sessionName}=`));
+    return { asked: authorize.searchParams.get("store_id"), answer, set };
+  }
+
+  const startFor = (path: string) =>
+    `${ADMIN_ORIGIN}/auth/start?returnTo=${encodeURIComponent(path)}`;
+
+  it("starts the sign-in before a page whose address names a store", async () => {
+    stubProduction();
+    const page = `/blocks?org_id=org_1&store_id=${STORE_A}`;
+    expect(await sentTo(page)).toBe(startFor(page));
+  });
+
+  it("draws the page for any other request", async () => {
+    stubProduction();
+    const named = `?store_id=${STORE_A}`;
+    for (const path of [
+      "/blocks",
+      "/blocks?store_id=store_1",
+      `/blocks${named}&store_id=${STORE_B}`,
+      `/api/analytics/overview${named}`,
+      `/auth/callback${named}`,
+      `/${named}&embedded=1`,
+      `/${named}&shop=demo.myshopify.com`,
+    ]) {
+      expect(await sentTo(path), path).toBeNull();
+    }
+    expect(await sentTo(`/${named}`, { headers: { "sec-fetch-dest": "iframe" } })).toBeNull();
+    expect(await sentTo(`/${named}`, { headers: { authorization: "Bearer a.b.c" } })).toBeNull();
+    expect(await sentTo(`/${named}`, { method: "POST" })).toBeNull();
+    vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", "");
+    expect(await sentTo(`/${named}`)).toBeNull();
+  });
+
+  it("asks Console for that store, then drops the names or signs in for another store", async () => {
+    const page = `/blocks?store_id=${STORE_A.toUpperCase()}`;
+    const { asked, answer, set } = await signInThrough(startFor(page), { store_id: STORE_A });
+    expect(asked).toBe(STORE_A);
+    expect(answer.status).toBe(302);
+    expect(answer.headers.get("location")).toBe(ADMIN_ORIGIN + page);
+
+    const visit = (path: string) =>
+      namedStoreRedirect(
+        new Request(ADMIN_ORIGIN + path, { headers: { cookie: cookiePair(set[0]!) } }),
+        path,
+        { env, fetchJwks: jwksFetch },
+      );
+    expect(await visit(page)).toBe(`${ADMIN_ORIGIN}/blocks`);
+    expect(await visit(`/?org_id=org_1&store_id=${STORE_A}&days=7`)).toBe(
+      `${ADMIN_ORIGIN}/?days=7`,
+    );
+    expect(await visit(`//other.test/x?store_id=${STORE_A}`)).toBe(`${ADMIN_ORIGIN}//other.test/x`);
+    expect(await visit(`/?store_id=${STORE_B}`)).toBe(startFor(`/?store_id=${STORE_B}`));
+    const long = `/config?store_id=${STORE_B}&q=${"x".repeat(1_100)}`;
+    expect(await visit(long)).toBe(startFor(`/?store_id=${STORE_B}`));
+  });
+
+  it.each([
+    ["another store", { store_id: STORE_B }],
+    ["no store", { store_id: undefined }],
+  ])("refuses a token for %s and keeps no session", async (_, claims) => {
+    const { answer, set } = await signInThrough(startFor(`/?store_id=${STORE_A}`), claims);
+    expect(answer.status).toBe(403);
+    expect(answer.headers.get("location")).toBeNull();
+    expect(set).toEqual([expect.stringMatching(/=; .*Max-Age=0$/)]);
+    const html = await answer.text();
+    expect(html).toContain("Convert must be on for the store, and you must be an owner or admin.");
+    expect(html).toContain(`href="${ISSUER}/stores"`);
+  });
+
+  it("drops the earlier session when Convert does not accept the answer", async () => {
+    const { answer, set } = await signInThrough(startFor(`/?store_id=${STORE_A}`), {
+      store_id: STORE_A,
+      org_role: "member",
+    });
+    expect(answer.status).toBe(403);
+    expect(set).toEqual([expect.stringMatching(/=; .*Max-Age=0$/)]);
   });
 });

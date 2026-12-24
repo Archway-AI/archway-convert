@@ -11,6 +11,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - Inside another host (`?embedded=1` or `CONVERT_ADMIN_EMBEDDED=1`) it draws no Archway frame, only its own links. A window keeps the layout it opened with.
 - Pages follow their own width, not the window's, because the menu takes some of it. Use `@container convert-page` in `admin.css`.
 - There is no sign-in page. A first visit says that the session expired.
+- With Console sign-in, an address that names a store opens that store: the sign-in asks Console for it before the page is drawn. A sign-in that does not get it shows "Console did not open this store", keeps no session and links to the stores in Console.
 - The server receives and forwards the Console token.
 
 ## Where it is in the code
