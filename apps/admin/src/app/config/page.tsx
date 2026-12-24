@@ -51,9 +51,8 @@ export default async function Page(props: {
       loading,
       loadConfigAudit(authorization, requestHeaders),
     ]);
-    const live = baseline.source === "live" ? baseline : undefined;
-    const shopDomain = live?.profile.host.shopDomain;
-    return <ConfigActivityView audit={audit} shopDomain={shopDomain} tenantId={live?.tenantId} />;
+    const shopDomain = baseline.source === "live" ? baseline.profile.host.shopDomain : undefined;
+    return <ConfigActivityView audit={audit} shopDomain={shopDomain} />;
   }
   return (
     <ConfigView baseline={await loading} initialView={view === "source" ? "source" : "review"} />

@@ -4,7 +4,13 @@ import { usePathname } from "next/navigation";
 import { ConvertFrame } from "./convert-frame";
 import { DraftBar } from "./draft-bar";
 import { DraftProvider } from "./draft-store";
-import { AppWorkspace, EmbeddedContext, FocusModeContext, isRouteActive } from "./workspace";
+import {
+  AppWorkspace,
+  EmbeddedContext,
+  FocusModeContext,
+  isRouteActive,
+  ShownStoreContext,
+} from "./workspace";
 
 export { AppWorkspace };
 
@@ -38,6 +44,7 @@ export function ConvertShell({
   // Decided once for the window. A later change would remount the page and drop unsaved edits.
   const [embedded] = useState(envEmbedded || initialQueryEmbedded);
   const [focusMode, setFocusMode] = useState(false);
+  const [shownStore, setShownStore] = useState<string>();
   const context = useMemo(
     () => ({ embedded, queryEmbedded: embedded && !envEmbedded }),
     [embedded, envEmbedded],
@@ -61,12 +68,15 @@ export function ConvertShell({
             <ConvertFrame
               pathname={pathname}
               consoleSignIn={consoleSignIn}
+              shownStore={shownStore}
               browserSignIn={browserSignIn}
               consoleUrl={consoleUrl}
               focusMode={focusMode}
               footer={<DraftBar />}
             >
-              {children}
+              <ShownStoreContext.Provider value={setShownStore}>
+                {children}
+              </ShownStoreContext.Provider>
             </ConvertFrame>
           )}
         </DraftProvider>

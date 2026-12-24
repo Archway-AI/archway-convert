@@ -122,9 +122,9 @@ it("reads again for a view that shows a store and edits nothing", async () => {
     await show(<Page tenantId={ALPHA} />);
     expect(container.textContent).toContain("Alpha Group");
 
-    // Another tab signed in to Beta, and this one goes to the publish history.
+    // Another tab signed in to Beta, and this one goes to the publish history. Only the history loads.
     signedIn = BETA;
-    await show(<ConfigActivityView audit={{ source: "live", entries: [] }} tenantId={BETA} />);
+    await show(<ConfigActivityView audit={{ source: "live", tenantId: BETA, entries: [] }} />);
     expect(container.textContent).not.toContain("Alpha Group");
     expect(container.textContent).toContain("Beta Group");
   } finally {

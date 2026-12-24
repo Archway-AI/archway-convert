@@ -537,6 +537,28 @@ describe("when Console opens Convert for a store", () => {
     expect(session).toHaveLength(cleared);
   });
 
+  it.each([
+    [429, 0],
+    [408, 0],
+    [425, 0],
+    [400, 1],
+  ])("on %i for the token clears the earlier session %i times", async (status, cleared) => {
+    const started = await handleConsoleSignInStart(new Request(startFor(`/?store_id=${STORE_B}`)), {
+      env,
+    });
+    const state = new URL(started.headers.get("location")!).searchParams.get("state");
+    const answer = await handleConsoleSignInCallback(
+      new Request(
+        `${ADMIN_ORIGIN}/auth/callback?code=c&state=${state}&iss=${encodeURIComponent(ISSUER)}`,
+        { headers: { cookie: cookiePair(started.headers.getSetCookie()[0]!) } },
+      ),
+      { env, fetch: async () => Response.json({ error: "refused" }, { status }) },
+    );
+    expect(answer.status).toBe(cleared ? 403 : 503);
+    const session = answer.headers.getSetCookie().filter((c) => c.startsWith(`${sessionName}=`));
+    expect(session).toHaveLength(cleared);
+  });
+
   describe("whatever else the address says", () => {
     const HOST = "https://host.example.test";
     const variants = [

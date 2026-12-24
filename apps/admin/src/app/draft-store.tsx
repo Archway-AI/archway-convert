@@ -1409,17 +1409,3 @@ export function useWorkspaceDraft(loaded: LoadedBaseline, saveBar: boolean) {
     },
   };
 }
-
-const NOTHING_LOADED = {
-  source: "live",
-  version: 0,
-  digest: "",
-  profile: {},
-  applyEnabled: false,
-} as const;
-
-/** Says which store a view without a draft shows, so that the menu names that store's organization. */
-export function ShownStore({ tenantId }: { tenantId: string | undefined }) {
-  useWorkspaceDraft({ ...NOTHING_LOADED, tenantId }, false);
-  return null;
-}

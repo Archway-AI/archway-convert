@@ -2,9 +2,8 @@ import type { ConvertProfile, ProfileDiffPlan } from "@archwayai/convert-config"
 import type { ConfigAuditResult } from "../../plan";
 import { PageHeader } from "../../page-header";
 import { draftScope } from "../draft-scope";
-import { ShownStore } from "../draft-store";
 import { PeerTabs } from "../peer-tabs";
-import { PageTitle, WorkspaceStateSync } from "../workspace";
+import { PageTitle, ShownStore, WorkspaceStateSync } from "../workspace";
 import { ConfigActivity } from "./activity";
 import Editor, { type EditorView } from "./editor";
 
@@ -24,16 +23,14 @@ export function ConfigTabs({ active }: { active: "review" | "activity" }) {
 export function ConfigActivityView({
   audit,
   shopDomain,
-  tenantId,
 }: {
   audit: ConfigAuditResult;
   /** The verified store. Absent in preview or when the profile did not load. */
   shopDomain?: string | undefined;
-  tenantId?: string | undefined;
 }) {
   return (
     <>
-      <ShownStore tenantId={tenantId} />
+      {audit.source === "live" && <ShownStore tenantId={audit.tenantId} />}
       {audit.source === "error" ? (
         <>
           <WorkspaceStateSync state="unavailable" />

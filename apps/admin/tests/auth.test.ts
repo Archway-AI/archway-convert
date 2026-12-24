@@ -848,7 +848,11 @@ describe("authorized access (positive)", () => {
       version: 1,
       tenantId: T3,
     });
-    expect(await loadConfigAudit(token)).toEqual({ source: "live", entries: [] });
+    expect(await loadConfigAudit(token)).toEqual({
+      source: "live",
+      tenantId: T3,
+      entries: [],
+    });
     for (const [input] of upstream.mock.calls)
       expect(new URL(String(input)).searchParams.get("tenantId")).toBe(T3);
   });

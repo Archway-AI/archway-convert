@@ -309,7 +309,12 @@ export interface ConfigAuditEntry {
 
 export type ConfigAuditResult =
   | { readonly source: "preview" }
-  | { readonly source: "live"; readonly entries: readonly ConfigAuditEntry[] }
+  | {
+      readonly source: "live";
+      /** The store that the entries belong to. */
+      readonly tenantId?: string | undefined;
+      readonly entries: readonly ConfigAuditEntry[];
+    }
   | { readonly source: "error"; readonly status: number; readonly error: string };
 
 /** The read endpoint for GET /v1/config/audit, next to whichever export endpoint is configured. */
@@ -460,6 +465,6 @@ export async function loadConfigAudit(
   if (!hasLiveConfigSource()) return { source: "preview" };
   const { status, body } = await readConfigAudit(authorization, String(limit));
   return status === 200
-    ? { source: "live", entries: (body as { entries: ConfigAuditEntry[] }).entries }
+    ? { source: "live", ...(body as { tenantId: string; entries: ConfigAuditEntry[] }) }
     : { source: "error", status, error: (body as { error: string }).error };
 }

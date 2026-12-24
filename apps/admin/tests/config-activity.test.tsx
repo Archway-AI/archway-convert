@@ -106,6 +106,7 @@ describe("loadConfigAudit", () => {
   it("asks for the configured store with the caller's credential", async () => {
     expect(await loadConfigAudit(token, undefined, 5)).toEqual({
       source: "live",
+      tenantId: T1,
       entries: [entry()],
     });
     const [url, init] = auditCalls()[0]!;

@@ -9,9 +9,9 @@ import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { ReportError } from "../../report-error";
 import { parseWindowDays } from "../../window";
 import { DateWindow } from "../date-window";
-import { ShownStore } from "../draft-store";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
 import { SurveyPanels } from "./survey-panels";
+import { ShownStore } from "../workspace";
 import { SurveysWorkspace } from "./surveys-workspace";
 
 /** Synthetic aggregated responses per option, then Other. */

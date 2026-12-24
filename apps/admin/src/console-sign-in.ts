@@ -19,6 +19,8 @@ export const SIGN_OUT_PATH = "/auth/sign-out";
 const RETURN_PATH_RE = /^\/(?!\/)[^\s\p{Cc}\\]*$/u;
 const MAX_RETURN_PATH = 1_024;
 const MIN_COOKIE_KEY_BYTES = 32;
+/** Answers that say Console is busy, which the kit takes for a refusal of the person. */
+const BUSY_STATUSES = new Set([408, 425, 429]);
 
 export interface ConvertOidcSettings {
   readonly issuer: string;
@@ -286,7 +288,12 @@ export function createConvertSignIn(
     redirectUri: config.redirectUri,
     cookieKeys: config.cookieKeys,
     homePath: config.homePath,
-    ...(options.fetch ? { fetch: options.fetch } : {}),
+    fetch: async (input, init) => {
+      const answer = await (options.fetch ?? fetch)(input, init);
+      if (!BUSY_STATUSES.has(answer.status)) return answer;
+      await answer.body?.cancel().catch(() => {});
+      throw new Error(`Console is busy (${answer.status})`);
+    },
     ...(verifier ? { verifier } : {}),
   });
 }

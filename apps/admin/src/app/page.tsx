@@ -9,8 +9,8 @@ import { hasLiveConfigSource, loadConfigBaseline } from "../plan";
 import { ReportError } from "../report-error";
 import { sample } from "../sample";
 import { parseWindowDays } from "../window";
-import { ShownStore } from "./draft-store";
 import { OverviewWorkspace } from "./experiments/overview-workspace";
+import { ShownStore } from "./workspace";
 import { OverviewReport, reportRows, type OverviewRow } from "./overview-report";
 import { ShopifyWorkspaceLoader } from "./shopify-workspace-loader";
 
