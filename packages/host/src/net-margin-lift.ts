@@ -118,16 +118,22 @@ function dedupe<T extends object>(
   id: (record: T) => string,
   code: "conflicting_order" | "conflicting_refund",
 ): T[] {
-  const seen = new Map<string, { record: T; print: string }>();
+  const seen = new Map<string, { record: T; print: string | undefined }>();
   for (const record of records) {
     const key = id(record);
-    const print = fingerprint(record);
     const first = seen.get(key);
-    if (!first) seen.set(key, { record, print });
-    else if (first.print !== print)
-      fail(code, `${key} was delivered twice with different contents`);
+    if (!first) {
+      seen.set(key, { record, print: undefined });
+    } else {
+      first.print ??= fingerprint(first.record);
+      if (first.print !== fingerprint(record)) {
+        fail(code, `${key} was delivered twice with different contents`);
+      }
+    }
   }
-  return [...seen.values()].map(({ record }) => record);
+  const out: T[] = [];
+  for (const entry of seen.values()) out.push(entry.record);
+  return out;
 }
 
 function unitCogs(

@@ -130,7 +130,11 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
    * auth, the per-tenant rate limit, the clock and the host port come from these `ApiDeps`.
    */
   readonly quizDeps?:
-    Pick<QuizRouteDeps, "resolveQuiz" | "resolveRuleset" | "onQuizCompleted"> | undefined;
+    | Pick<
+        QuizRouteDeps,
+        "resolveQuiz" | "resolveRuleset" | "resolveQuizWithRuleset" | "onQuizCompleted"
+      >
+    | undefined;
   /**
    * One key that signs and verifies CHECKOUTBLOCKS1 traffic for every tenant. Set exactly one of this and
    * `resolveProviderSecret`.

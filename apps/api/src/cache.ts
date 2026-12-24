@@ -316,6 +316,7 @@ interface WorkspaceRows {
   readonly experiments: readonly ExperimentRow[];
   readonly surveys: readonly SurveyDefinition[];
   readonly promos: readonly PromoRow[];
+  readonly quizzes?: readonly { readonly key: string; readonly definition_json: unknown }[];
 }
 
 /** How a ruleset reads co-purchase edges: never, only through its fallback action, or from a primary rule. */
@@ -352,6 +353,7 @@ export interface WorkspaceSnapshot extends Pick<
   readonly rulesetsByKey: Readonly<Partial<Record<string, Ruleset>>>;
   readonly rulesetCopurchaseMode: Readonly<Partial<Record<string, CopurchaseMode>>>;
   readonly experimentsByKey: Readonly<Partial<Record<string, ExperimentRow>>>;
+  readonly quizzesByKey: Readonly<Partial<Record<string, unknown>>>;
   /** Every configured block key on any surface and slot, enabled or not. A Commerce placement naming one stays bound. */
   readonly knownBlockKeys: Readonly<Record<string, true>>;
 }
@@ -413,7 +415,9 @@ async function loadWorkspace(
         allow_other,other_label,skip_returning_customers,exclude_order_tags,target_product_ids,target_countries
         from convert.survey_questions where tenant_id=$1 and enabled) q), '[]') as surveys,
       coalesce((select json_agg(p order by p.key) from (select key,kind,enabled,config_json from convert.promo_placements
-        where tenant_id=$1 and enabled) p), '[]') as promos`,
+        where tenant_id=$1 and enabled) p), '[]') as promos,
+      coalesce((select json_agg(qz) from (select key,definition_json from convert.quizzes
+        where tenant_id=$1 and enabled) qz), '[]') as quizzes`,
     [tenantId],
   );
   const row = rows[0]!;
@@ -433,6 +437,10 @@ async function loadWorkspace(
   const experiments = row.experiments.filter(safeDefinition);
   const experimentsByKey: Record<string, ExperimentRow> = Object.create(null);
   for (const experiment of experiments) experimentsByKey[experiment.key] = experiment;
+  const quizzesByKey: Record<string, unknown> = Object.create(null);
+  for (const quiz of row.quizzes ?? []) {
+    quizzesByKey[quiz.key] = quiz.definition_json;
+  }
   return freezeJson({
     revision,
     blocksBySlot,
@@ -441,6 +449,7 @@ async function loadWorkspace(
     knownBlockKeys,
     experiments,
     experimentsByKey,
+    quizzesByKey,
     surveys: row.surveys.filter(safeDefinition),
     promos: row.promos.filter(safeDefinition),
   });

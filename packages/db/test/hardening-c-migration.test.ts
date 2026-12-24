@@ -140,6 +140,7 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         "0016",
         "0017",
         "0018",
+        "0019",
       ]);
       const counters = await pool.query<{
         tenant_id: string;
