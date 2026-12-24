@@ -18,6 +18,7 @@ export {
   assignExperimentBucket,
   computeBucket,
   computeExposureHash,
+  pickBucketVariant,
   validateExperimentVariants,
 } from "./bucketing.ts";
 export type {

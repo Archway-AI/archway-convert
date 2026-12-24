@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { validateExperimentVariants } from "./experiment-variants.ts";
-import type { BucketAssignment, BucketAssignmentInput } from "./types.ts";
+import type { BucketAssignment, BucketAssignmentInput, ExperimentVariant } from "./types.ts";
 
 export { validateExperimentVariants };
 
@@ -65,6 +65,22 @@ export function computeExposureHash(
 }
 
 /**
+ * Walks prevalidated experiment variants whose weights sum to 100 and returns the variant owning `bucket` in [0, 99].
+ */
+export function pickBucketVariant(
+  variants: readonly ExperimentVariant[],
+  bucket: number,
+): ExperimentVariant {
+  let cursor = 0;
+  for (const variant of variants) {
+    cursor += variant.weight;
+    if (bucket < cursor) return variant;
+  }
+  // Unreachable when weights sum to 100 and bucket is in [0, 99].
+  throw new Error(`Bucket ${bucket} fell outside cumulative variant weight ${cursor}`);
+}
+
+/**
  * Assigns a session or cart token deterministically to an experiment variant (including `control_holdout`).
  */
 export function assignExperimentBucket(input: BucketAssignmentInput): BucketAssignment {
@@ -120,22 +136,14 @@ export function assignExperimentBucket(input: BucketAssignmentInput): BucketAssi
     subjectToken,
   );
 
-  let cursor = 0;
-  for (const variant of experiment.variants) {
-    cursor += variant.weight;
-    if (bucket < cursor) {
-      return {
-        assigned: true,
-        experimentId: experiment.experimentId,
-        variantKey: variant.variantKey,
-        isHoldout: variant.isHoldout,
-        bucket,
-        exposureHash,
-        ...(variant.blockKey !== undefined ? { blockKey: variant.blockKey } : {}),
-      };
-    }
-  }
-
-  // Unreachable when weights sum to 100 and bucket is in [0, 99].
-  throw new Error(`Bucket ${bucket} fell outside cumulative variant weight ${cursor}`);
+  const variant = pickBucketVariant(experiment.variants, bucket);
+  return {
+    assigned: true,
+    experimentId: experiment.experimentId,
+    variantKey: variant.variantKey,
+    isHoldout: variant.isHoldout,
+    bucket,
+    exposureHash,
+    ...(variant.blockKey !== undefined ? { blockKey: variant.blockKey } : {}),
+  };
 }

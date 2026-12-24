@@ -14,7 +14,12 @@ import {
 } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { hashCartToken, recordExposure } from "@archwayai/convert-host";
-import { assignExperimentBucket, computeExposureHash } from "@archwayai/convert-rules-engine";
+import {
+  computeBucket,
+  computeExposureHash,
+  pickBucketVariant,
+  validateExperimentVariants,
+} from "@archwayai/convert-rules-engine";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import type { ApiDeps, StorefrontSession } from "../app.ts";
@@ -83,6 +88,69 @@ export interface PromoExperimentRow {
 }
 
 const experimentMaps = new WeakMap<WorkspaceSnapshot, ReadonlyMap<string, ExperimentRow>>();
+const validatedExperimentRows = new WeakSet<PromoExperimentRow>();
+
+interface PreparedPromo {
+  readonly base: StorefrontPromo;
+  readonly experimentKey: string | undefined;
+}
+
+const preparedPromos = new WeakMap<object, PreparedPromo | null>();
+
+function preparePromoBase(raw: unknown): PreparedPromo | null {
+  const parsed = PromoPlacementSchema.safeParse(raw);
+  if (!parsed.success || !parsed.data.enabled) return null;
+  const placement = parsed.data;
+  let base: StorefrontPromo;
+  if (placement.kind === "promo_bar") {
+    const { kind: _kind, experimentKey: _ek, countdown, ...rest } = placement;
+    base = {
+      kind: "promo_bar",
+      config: { ...rest },
+      ...(countdown ? { countdown } : {}),
+    };
+  } else {
+    const { kind: _kind, experimentKey: _ek, leadCapture, incentive, ...rest } = placement;
+    let publicLeadCapture: StorefrontPromoOverlayLeadCapture | undefined;
+    if (leadCapture) {
+      const { campaignsWebhookSlotRef: _secretRef, ...safeLead } = leadCapture;
+      publicLeadCapture = safeLead;
+    }
+    base = {
+      kind: "promo_overlay",
+      config: {
+        ...rest,
+        // A lead-gated reward is revealed only by `POST /v1/promos/leads` after a relayed submission.
+        ...(publicLeadCapture
+          ? { leadCapture: publicLeadCapture }
+          : incentive
+            ? { incentive }
+            : {}),
+      },
+    };
+  }
+  // Defense in depth: never serve a promo carrying secrets or PII over the storefront endpoint.
+  if (scanForSecretsOrPii(base).length > 0) return null;
+  return { base, experimentKey: placement.experimentKey };
+}
+
+function attachExperiment(
+  base: StorefrontPromo,
+  experiment: StorefrontPromoExperiment | undefined,
+): StorefrontPromo {
+  if (!experiment) return base;
+  if (base.kind === "promo_bar") {
+    return {
+      kind: "promo_bar",
+      config: { ...base.config, experiment },
+      ...(base.countdown ? { countdown: base.countdown } : {}),
+    };
+  }
+  return {
+    kind: "promo_overlay",
+    config: { ...base.config, experiment },
+  };
+}
 
 /** Built once per immutable snapshot rather than once per request. */
 function experimentMapOf(snapshot: WorkspaceSnapshot): ReadonlyMap<string, ExperimentRow> {
@@ -108,20 +176,25 @@ function resolvePromoExperiment(
   if (row.status === "running") {
     // Never bypass an active holdout when no visitor/cart subject token was provided.
     if (subjectToken === undefined) return { show: false };
-    const assignment = assignExperimentBucket({
-      tenantSecret,
-      tenantId,
-      subjectToken,
-      experiment: {
-        experimentId: row.key,
-        status: row.status,
-        variants: row.variants_json,
-      },
-    });
-    if (!assignment.assigned || assignment.isHoldout) return { show: false };
+    if (!validatedExperimentRows.has(row)) {
+      const variantErrors = validateExperimentVariants(row.variants_json);
+      if (variantErrors.length > 0) {
+        throw new Error(`Invalid experiment variants (${row.key}): ${variantErrors.join("; ")}`);
+      }
+      if (
+        Object.isFrozen(row) &&
+        Object.isFrozen(row.variants_json) &&
+        row.variants_json.every((variant) => Object.isFrozen(variant))
+      ) {
+        validatedExperimentRows.add(row);
+      }
+    }
+    const bucket = computeBucket(tenantSecret, tenantId, row.key, subjectToken);
+    const variant = pickBucketVariant(row.variants_json, bucket);
+    if (variant.isHoldout) return { show: false };
     return {
       show: true,
-      experiment: { experimentId: row.key, variantKey: assignment.variantKey },
+      experiment: { experimentId: row.key, variantKey: variant.variantKey },
     };
   }
 
@@ -146,55 +219,19 @@ export function projectPromoPlacement(
     readonly experiments: ReadonlyMap<string, PromoExperimentRow>;
   },
 ): StorefrontPromo | null {
-  const parsed = PromoPlacementSchema.safeParse(raw);
-  if (!parsed.success || !parsed.data.enabled) return null;
-  const placement = parsed.data;
+  const prepared = preparePromoBase(raw);
+  if (!prepared) return null;
 
   const expDecision = resolvePromoExperiment(
-    placement.experimentKey,
+    prepared.experimentKey,
     options.experiments,
     options.tenantId,
     options.subjectToken,
     options.tenantSecret,
   );
   if (!expDecision.show) return null;
-
-  let projected: StorefrontPromo;
-  if (placement.kind === "promo_bar") {
-    const { kind: _kind, experimentKey: _ek, countdown, ...rest } = placement;
-    projected = {
-      kind: "promo_bar",
-      config: {
-        ...rest,
-        ...(expDecision.experiment ? { experiment: expDecision.experiment } : {}),
-      },
-      ...(countdown ? { countdown } : {}),
-    };
-  } else {
-    const { kind: _kind, experimentKey: _ek, leadCapture, incentive, ...rest } = placement;
-    let publicLeadCapture: StorefrontPromoOverlayLeadCapture | undefined;
-    if (leadCapture) {
-      const { campaignsWebhookSlotRef: _secretRef, ...safeLead } = leadCapture;
-      publicLeadCapture = safeLead;
-    }
-    projected = {
-      kind: "promo_overlay",
-      config: {
-        ...rest,
-        // A lead-gated reward is revealed only by `POST /v1/promos/leads` after a relayed submission.
-        ...(publicLeadCapture
-          ? { leadCapture: publicLeadCapture }
-          : incentive
-            ? { incentive }
-            : {}),
-        ...(expDecision.experiment ? { experiment: expDecision.experiment } : {}),
-      },
-    };
-  }
-
-  // Defense in depth: never serve a promo carrying secrets or PII over the storefront endpoint.
-  if (scanForSecretsOrPii(projected).length > 0) return null;
-  return projected;
+  if (expDecision.experiment && scanForSecretsOrPii(expDecision.experiment).length > 0) return null;
+  return attachExperiment(prepared.base, expDecision.experiment);
 }
 
 const NO_STORE = { "cache-control": "private, no-store" } as const;
@@ -215,7 +252,6 @@ type PromoEnv = { Variables: { storefront: StorefrontSession } };
 
 export function promosRoutes(options: ApiDeps & SnapshotDeps) {
   const deps = withSnapshotCache(options);
-  const staticPromos = new WeakMap<object, StorefrontPromo | null>();
   const app = new Hono<PromoEnv>();
   const authenticate: MiddlewareHandler<PromoEnv> = async (c, next) => {
     // Fail closed unless an explicit storefront session resolver authenticates the caller.
@@ -335,22 +371,27 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
     const tenantSecret = deps.subjectHashKey.reveal();
     const promos = snapshot.promos.flatMap((row) => {
       if (kind && row.kind !== kind) return [];
-      const cached = staticPromos.get(row);
-      if (cached !== undefined) return cached ? [cached] : [];
-      const merged = {
-        ...row.config_json,
-        key: row.key,
-        kind: row.kind,
-        enabled: row.enabled,
-      };
-      const projected = projectPromoPlacement(merged, {
+      let prepared = preparedPromos.get(row);
+      if (prepared === undefined) {
+        prepared = preparePromoBase({
+          ...row.config_json,
+          key: row.key,
+          kind: row.kind,
+          enabled: row.enabled,
+        });
+        preparedPromos.set(row, prepared);
+      }
+      if (prepared === null) return [];
+      if (prepared.experimentKey === undefined) return [prepared.base];
+      const expDecision = resolvePromoExperiment(
+        prepared.experimentKey,
+        experiments,
         tenantId,
         subjectToken,
         tenantSecret,
-        experiments,
-      });
-      if (!("experimentKey" in row.config_json)) staticPromos.set(row, projected);
-      return projected ? [projected] : [];
+      );
+      if (!expDecision.show) return [];
+      return [attachExperiment(prepared.base, expDecision.experiment)];
     });
 
     return c.json({ promos }, 200, NO_STORE);

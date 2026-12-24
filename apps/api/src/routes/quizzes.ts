@@ -47,6 +47,17 @@ export interface QuizRouteDeps extends Pick<
     tenantId: string,
     rulesetKey: string,
   ) => Promise<Ruleset | null | undefined> | Ruleset | null | undefined;
+  /** Optional combined snapshot lookup so evaluate resolves quiz + ruleset in a single snapshot read. */
+  readonly resolveQuizWithRuleset?:
+    | ((
+        tenantId: string,
+        quizKey: string,
+      ) =>
+        | Promise<{ readonly quiz: unknown; readonly ruleset: Ruleset | null } | null | undefined>
+        | { readonly quiz: unknown; readonly ruleset: Ruleset | null }
+        | null
+        | undefined)
+    | undefined;
   /** Called once per completed, unlocked session. Failures never affect the shopper's response. */
   readonly onQuizCompleted?: ((event: QuizCompletionEvent) => unknown) | undefined;
 }
@@ -107,14 +118,70 @@ function namedVariantIds(ruleset: Ruleset): string[] {
   });
 }
 
+const MAX_FROZEN_CHECK_NODES = 16_384;
+
+function isDeeplyFrozen(root: unknown): boolean {
+  const seen = new WeakSet<object>();
+  const stack: unknown[] = [root];
+  let visited = 0;
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (value === null || typeof value !== "object" || seen.has(value)) continue;
+    if (++visited > MAX_FROZEN_CHECK_NODES || !Object.isFrozen(value)) return false;
+    seen.add(value);
+    for (const child of Array.isArray(value) ? value : Object.values(value)) stack.push(child);
+  }
+  return true;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+const parsedQuizCache = new WeakMap<object, GuidedQuiz | null>();
+const disabledRulesetCache = new WeakMap<Ruleset, Ruleset>();
+
+function parseStoredQuiz(stored: unknown): GuidedQuiz | null {
+  if (stored !== null && typeof stored === "object") {
+    const cached = parsedQuizCache.get(stored);
+    if (cached !== undefined) return cached;
+    if (isDeeplyFrozen(stored)) {
+      const parsed = GuidedQuizSchema.safeParse(stored);
+      const result = parsed.success ? deepFreeze(parsed.data) : null;
+      parsedQuizCache.set(stored, result);
+      return result;
+    }
+  }
+  const parsed = GuidedQuizSchema.safeParse(stored);
+  return parsed.success ? parsed.data : null;
+}
+
+function getDisabledRuleset(ruleset: Ruleset): Ruleset {
+  const cached = disabledRulesetCache.get(ruleset);
+  if (cached) return cached;
+  if (!isDeeplyFrozen(ruleset)) return { ...ruleset, enabled: false };
+  const disabled = Object.freeze({ ...ruleset, enabled: false });
+  disabledRulesetCache.set(ruleset, disabled);
+  return disabled;
+}
+
 type Loaded =
-  | { readonly ok: true; readonly tenantId: string; readonly quiz: GuidedQuiz }
+  | {
+      readonly ok: true;
+      readonly tenantId: string;
+      readonly quiz: GuidedQuiz;
+      readonly prefetchedRuleset?: Ruleset | null | undefined;
+    }
   | { readonly ok: false; readonly response: Response };
 
 export function quizzesRoutes(deps: QuizRouteDeps) {
   const app = new Hono();
 
-  const load = async (c: Context): Promise<Loaded> => {
+  const load = async (c: Context, withRuleset = false): Promise<Loaded> => {
     const fail = (body: { error: string }, status: 401 | 403 | 404 | 500) => ({
       ok: false as const,
       response: c.json(body, status, NO_STORE),
@@ -133,12 +200,21 @@ export function quizzesRoutes(deps: QuizRouteDeps) {
     if (limited) return { ok: false, response: limited };
     const quizKey = KeySchema.safeParse(c.req.param("quizKey"));
     if (!quizKey.success) return fail({ error: "quiz_not_found" }, 404);
-    const stored = await deps.resolveQuiz(tenantId, quizKey.data);
+    let stored: unknown;
+    let prefetchedRuleset: Ruleset | null | undefined;
+    if (withRuleset && deps.resolveQuizWithRuleset) {
+      const bundle = await deps.resolveQuizWithRuleset(tenantId, quizKey.data);
+      if (bundle === null || bundle === undefined) return fail({ error: "quiz_not_found" }, 404);
+      stored = bundle.quiz;
+      prefetchedRuleset = bundle.ruleset;
+    } else {
+      stored = await deps.resolveQuiz(tenantId, quizKey.data);
+    }
     if (stored === null || stored === undefined) return fail({ error: "quiz_not_found" }, 404);
-    const parsed = GuidedQuizSchema.safeParse(stored);
-    if (!parsed.success) return fail({ error: "quiz_invalid" }, 500);
-    if (parsed.data.key !== quizKey.data) return fail({ error: "quiz_not_found" }, 404);
-    return { ok: true, tenantId, quiz: parsed.data };
+    const quiz = parseStoredQuiz(stored);
+    if (!quiz) return fail({ error: "quiz_invalid" }, 500);
+    if (quiz.key !== quizKey.data) return fail({ error: "quiz_not_found" }, 404);
+    return { ok: true, tenantId, quiz, prefetchedRuleset };
   };
 
   app.get("/:quizKey", async (c) => {
@@ -148,9 +224,9 @@ export function quizzesRoutes(deps: QuizRouteDeps) {
   });
 
   app.post("/:quizKey/evaluate", async (c) => {
-    const loaded = await load(c);
+    const loaded = await load(c, true);
     if (!loaded.ok) return loaded.response;
-    const { tenantId, quiz } = loaded;
+    const { tenantId, quiz, prefetchedRuleset } = loaded;
     const raw = parseJsonBody(await c.req.text());
     const parsed = QuizEvaluateRequest.safeParse(raw.ok ? raw.value : null);
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400, NO_STORE);
@@ -159,13 +235,16 @@ export function quizzesRoutes(deps: QuizRouteDeps) {
     const { catalog: _catalog, copurchaseEdges: _edges, ...shopper } = parsed.data.context;
     const context: EvaluationContext = shopper;
 
-    const ruleset = await deps.resolveRuleset(tenantId, quiz.rulesetKey);
+    const ruleset =
+      prefetchedRuleset !== undefined
+        ? prefetchedRuleset
+        : await deps.resolveRuleset(tenantId, quiz.rulesetKey);
     if (!ruleset) return c.json({ error: "ruleset_not_found" }, 404, NO_STORE);
 
     // Walk the path first without touching the host, so in-progress steps cost no catalog reads.
     let session;
     try {
-      session = evaluateQuizSession(quiz, answers, { ...ruleset, enabled: false }, context);
+      session = evaluateQuizSession(quiz, answers, getDisabledRuleset(ruleset), context);
     } catch {
       return c.json({ error: "ruleset_invalid" }, 500, NO_STORE);
     }

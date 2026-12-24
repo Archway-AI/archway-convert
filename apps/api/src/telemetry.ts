@@ -145,6 +145,7 @@ export class ConvertTelemetry {
   readonly #reservoirSize: number;
   readonly #maxRoutes: number;
   readonly #routes = new Map<string, RouteState>();
+  readonly #knownRoutes = new Set<string>();
   readonly #failOpen = new Map<string, number>();
   readonly #caches = new Map<string, { hits: number; misses: number }>();
   readonly #limits = new Map<string, { allowed: number; limited: number }>();
@@ -323,11 +324,14 @@ export class ConvertTelemetry {
   }
 
   #routeKey(route: string): string {
-    const clean = sanitizeRouteLabel(route);
+    const clean = this.#knownRoutes.has(route) ? route : sanitizeRouteLabel(route);
     if (clean === OTHER_LABEL) return clean;
-    const known = new Set([...this.#routes.keys()].map((k) => k.slice(k.indexOf(" ") + 1)));
-    for (const k of this.#limits.keys()) known.add(k);
-    return known.has(clean) || known.size < this.#maxRoutes ? clean : OTHER_LABEL;
+    if (this.#knownRoutes.has(clean)) return clean;
+    if (this.#knownRoutes.size < this.#maxRoutes) {
+      this.#knownRoutes.add(clean);
+      return clean;
+    }
+    return OTHER_LABEL;
   }
 }
 
