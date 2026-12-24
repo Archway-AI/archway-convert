@@ -3862,6 +3862,37 @@
                 "type": "string",
                 "maxLength": 2048
               },
+              "style": {
+                "type": "object",
+                "properties": {
+                  "bgColor": {
+                    "type": "string",
+                    "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+                  },
+                  "textColor": {
+                    "type": "string",
+                    "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+                  },
+                  "accentColor": {
+                    "type": "string",
+                    "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+                  },
+                  "accentTextColor": {
+                    "type": "string",
+                    "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+                  },
+                  "borderRadiusPx": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 32
+                  },
+                  "imageUrl": {
+                    "type": "string",
+                    "maxLength": 2048
+                  }
+                },
+                "additionalProperties": false
+              },
               "kind": {
                 "type": "string",
                 "const": "promo_bar"
@@ -3948,6 +3979,11 @@
               },
               "dismissible": {
                 "type": "boolean"
+              },
+              "rotationSeconds": {
+                "type": "integer",
+                "minimum": 3,
+                "maximum": 60
               },
               "excludedVariantIds": {
                 "maxItems": 200,
@@ -4080,6 +4116,37 @@
                 "type": "string",
                 "maxLength": 2048
               },
+              "style": {
+                "type": "object",
+                "properties": {
+                  "bgColor": {
+                    "type": "string",
+                    "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+                  },
+                  "textColor": {
+                    "type": "string",
+                    "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+                  },
+                  "accentColor": {
+                    "type": "string",
+                    "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+                  },
+                  "accentTextColor": {
+                    "type": "string",
+                    "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$"
+                  },
+                  "borderRadiusPx": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 32
+                  },
+                  "imageUrl": {
+                    "type": "string",
+                    "maxLength": 2048
+                  }
+                },
+                "additionalProperties": false
+              },
               "kind": {
                 "type": "string",
                 "const": "promo_overlay"
@@ -4149,6 +4216,14 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 400
+              },
+              "teaserLabel": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40
+              },
+              "twoStepCapture": {
+                "type": "boolean"
               },
               "triggers": {
                 "minItems": 1,

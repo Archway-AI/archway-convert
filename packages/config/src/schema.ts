@@ -986,12 +986,30 @@ const TargetingFields = {
 // Storewide promos can use other experiments, but only this surface records promo impressions.
 export const PROMO_IMPRESSION_SURFACE = "landing_page";
 
+const PromoImageUrl = PromoHref.refine(
+  (v) => v.startsWith("https://"),
+  "Expected a public HTTPS image URL",
+);
+export const HexColorSchema = z
+  .string()
+  .regex(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/, "Expected a 3- or 6-digit hex color");
+export const PromoStyleSchema = z.strictObject({
+  bgColor: HexColorSchema.optional(),
+  textColor: HexColorSchema.optional(),
+  accentColor: HexColorSchema.optional(),
+  accentTextColor: HexColorSchema.optional(),
+  borderRadiusPx: z.int().min(0).max(32).optional(),
+  imageUrl: PromoImageUrl.optional(),
+});
+export type PromoStyle = z.infer<typeof PromoStyleSchema>;
+
 const PromoFields = {
   key: z.string().regex(KEY_SLUG_RE),
   enabled: z.boolean().default(true),
   experimentKey: z.string().regex(KEY_SLUG_RE).optional(),
   ctaLabel: CopyField,
   ctaHref: PromoHref.optional(),
+  style: PromoStyleSchema.optional(),
 };
 const CountdownFields = {
   message: CopyField,
@@ -1021,6 +1039,7 @@ export const PromoPlacementSchema = z.discriminatedUnion("kind", [
     currencyCode: z.string().regex(ISO_CURRENCY_RE).optional(),
     locale: safeText(64).optional(),
     dismissible: z.boolean().optional(),
+    rotationSeconds: z.int().min(3).max(60).optional(),
     excludedVariantIds: z.array(safeText(256)).max(200).optional(),
     excludedTags: z.array(safeText(256)).max(200).optional(),
     countdown: z
@@ -1047,6 +1066,8 @@ export const PromoPlacementSchema = z.discriminatedUnion("kind", [
     heading: safeText(200),
     body: safeText(2000).optional(),
     badge: CopyField,
+    teaserLabel: safeText(40).optional(),
+    twoStepCapture: z.boolean().optional(),
     triggers: z.array(PromoTrigger).min(1).max(10),
     frequency: z
       .strictObject({

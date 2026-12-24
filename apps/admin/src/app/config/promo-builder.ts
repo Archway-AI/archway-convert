@@ -1,4 +1,5 @@
 import { currencyDigitsOrUndefined } from "@archwayai/convert-config/currency";
+import { HexColorSchema, PromoStyleSchema } from "@archwayai/convert-config/schema";
 
 export type Json = { [key: string]: unknown };
 export type Built = { readonly ok: true; readonly profile: Json } | Failure;
@@ -104,20 +105,29 @@ export interface PromoForm {
   readonly key: string;
   readonly message: string;
   readonly secondMessage: string;
+  readonly rotationSeconds: string;
   readonly completedMessage: string;
   readonly freeShippingThreshold: string;
   readonly countdown: "none" | "fixed" | "evergreen";
   readonly endsAt: string;
   readonly durationHours: string;
   readonly heading: string;
+  readonly teaserLabel: string;
   readonly trigger: PromoTrigger;
   readonly triggerValue: string;
   readonly leadCapture: boolean;
   readonly email: boolean;
   readonly sms: boolean;
+  readonly twoStepCapture: boolean;
   readonly consentText: string;
   readonly submitLabel: string;
   readonly slotRef: string;
+  readonly styleBgColor: string;
+  readonly styleTextColor: string;
+  readonly styleAccentColor: string;
+  readonly styleAccentTextColor: string;
+  readonly styleBorderRadiusPx: string;
+  readonly styleImageUrl: string;
 }
 
 export const promoDefaults: PromoForm = {
@@ -126,20 +136,29 @@ export const promoDefaults: PromoForm = {
   key: "new-promo",
   message: "Free shipping on orders over $50",
   secondMessage: "",
+  rotationSeconds: "",
   completedMessage: "You unlocked free shipping",
   freeShippingThreshold: "50",
   countdown: "none",
   endsAt: "",
   durationHours: "48",
   heading: "Get early access to the next drop",
+  teaserLabel: "",
   trigger: "exit_intent",
   triggerValue: "50",
   leadCapture: false,
   email: true,
   sms: false,
+  twoStepCapture: false,
   consentText: "I agree to receive marketing messages. Unsubscribe anytime.",
   submitLabel: "Notify me",
   slotRef: "",
+  styleBgColor: "",
+  styleTextColor: "",
+  styleAccentColor: "",
+  styleAccentTextColor: "",
+  styleBorderRadiusPx: "",
+  styleImageUrl: "",
 };
 
 const pad = (value: number, width = 2) => String(value).padStart(width, "0");
@@ -172,6 +191,41 @@ function countdownBase(existing: Json | undefined, mode: string): Json {
   return { ...copy, mode };
 }
 
+function buildStyle(form: PromoForm, existing: unknown): Json | undefined | Failure {
+  const style: Json = isObject(existing) ? { ...existing } : {};
+  for (const [key, raw, label] of [
+    ["bgColor", form.styleBgColor, "background color"],
+    ["textColor", form.styleTextColor, "text color"],
+    ["accentColor", form.styleAccentColor, "accent color"],
+    ["accentTextColor", form.styleAccentTextColor, "accent text color"],
+  ] as const) {
+    const value = raw.trim();
+    if (!value) {
+      delete style[key];
+      continue;
+    }
+    if (!HexColorSchema.safeParse(value).success) {
+      return fail(`Enter ${label} as a 3- or 6-digit hex color such as #1c1917.`);
+    }
+    style[key] = value;
+  }
+  if (form.styleBorderRadiusPx.trim()) {
+    const radius = wholeNumber(form.styleBorderRadiusPx, "corner radius", 0, 32);
+    if (failed(radius)) return radius;
+    style["borderRadiusPx"] = radius;
+  } else delete style["borderRadiusPx"];
+
+  const imageUrl = form.styleImageUrl.trim();
+  if (imageUrl) {
+    if (!PromoStyleSchema.shape.imageUrl.safeParse(imageUrl).success) {
+      return fail("Enter image URL as a public HTTPS URL.");
+    }
+    style["imageUrl"] = imageUrl;
+  } else delete style["imageUrl"];
+
+  return Object.keys(style).length > 0 ? style : undefined;
+}
+
 function promoBar(form: PromoForm, existing: Json | undefined): Json | Failure {
   if (!KEY_RE.test(form.key))
     return fail("Use a key of lowercase letters, numbers, hyphens or underscores.");
@@ -187,6 +241,11 @@ function promoBar(form: PromoForm, existing: Json | undefined): Json | Failure {
   }
   messages.push(...list(existing?.["messages"]).slice(2));
   const entry: Json = { ...existing, kind: "promo_bar", key: form.key, messages };
+  if (form.rotationSeconds.trim()) {
+    const seconds = wholeNumber(form.rotationSeconds, "rotation interval", 3, 60);
+    if (failed(seconds)) return seconds;
+    entry["rotationSeconds"] = seconds;
+  } else delete entry["rotationSeconds"];
   if (form.completedMessage.trim()) {
     const text = plain(form.completedMessage, "the completed message", 500);
     if (failed(text)) return text;
@@ -213,6 +272,10 @@ function promoBar(form: PromoForm, existing: Json | undefined): Json | Failure {
       return fail("Enter an evergreen duration from 1 second up to 168 hours.");
     entry["countdown"] = { ...countdownBase(existing, "evergreen"), durationSeconds: seconds };
   } else delete entry["countdown"];
+  const style = buildStyle(form, existing?.["style"]);
+  if (failed(style)) return style;
+  if (style) entry["style"] = style;
+  else delete entry["style"];
   return entry;
 }
 
@@ -277,12 +340,28 @@ function promoOverlay(form: PromoForm, existing: Json | undefined): Json | Failu
     heading,
     triggers: [trigger, ...otherTriggers],
   };
+  if (form.teaserLabel.trim()) {
+    const teaser = plain(form.teaserLabel, "a teaser label", 40);
+    if (failed(teaser)) return teaser;
+    entry["teaserLabel"] = teaser;
+  } else delete entry["teaserLabel"];
   if (form.leadCapture) {
     const saved = existing?.["leadCapture"];
     const capture = leadCapture(form, isObject(saved) ? saved : undefined);
     if (failed(capture)) return capture;
     entry["leadCapture"] = capture;
   } else delete entry["leadCapture"];
+  if (form.leadCapture && form.email && form.sms && form.twoStepCapture) {
+    entry["twoStepCapture"] = true;
+  } else if (existing?.["twoStepCapture"] === false && !form.twoStepCapture) {
+    entry["twoStepCapture"] = false;
+  } else {
+    delete entry["twoStepCapture"];
+  }
+  const style = buildStyle(form, existing?.["style"]);
+  if (failed(style)) return style;
+  if (style) entry["style"] = style;
+  else delete entry["style"];
   return entry;
 }
 
@@ -309,7 +388,18 @@ export function buildPromo(profile: Json, form: PromoForm): Built {
 
 /** The saved values of a placement. Fields it does not set are blank, never the create defaults. */
 export function promoFormFromEntry(entry: Json): PromoForm {
-  const shared = { ...promoDefaults, key: str(entry["key"]), enabled: entry["enabled"] !== false };
+  const style = isObject(entry["style"]) ? entry["style"] : null;
+  const shared = {
+    ...promoDefaults,
+    key: str(entry["key"]),
+    enabled: entry["enabled"] !== false,
+    styleBgColor: str(style?.["bgColor"]),
+    styleTextColor: str(style?.["textColor"]),
+    styleAccentColor: str(style?.["accentColor"]),
+    styleAccentTextColor: str(style?.["accentTextColor"]),
+    styleBorderRadiusPx: numeric(style?.["borderRadiusPx"]),
+    styleImageUrl: str(style?.["imageUrl"]),
+  };
   if (entry["kind"] !== "promo_overlay") {
     const messages = list(entry["messages"]);
     const cents = entry["freeShippingThresholdCents"];
@@ -321,6 +411,7 @@ export function promoFormFromEntry(entry: Json): PromoForm {
       kind: "promo_bar",
       message: str(messages[0]),
       secondMessage: str(messages[1]),
+      rotationSeconds: numeric(entry["rotationSeconds"]),
       completedMessage: str(entry["completedMessage"]),
       freeShippingThreshold: typeof cents === "number" ? String(cents / minorUnits(entry)) : "",
       countdown: mode === "fixed" || mode === "evergreen" ? mode : "none",
@@ -337,6 +428,7 @@ export function promoFormFromEntry(entry: Json): PromoForm {
     ...shared,
     kind: "promo_overlay",
     heading: str(entry["heading"]),
+    teaserLabel: str(entry["teaserLabel"]),
     trigger:
       type === "scroll_percent" || type === "dwell_seconds" || type === "cart_value"
         ? type
@@ -346,6 +438,7 @@ export function promoFormFromEntry(entry: Json): PromoForm {
       promoDefaults.triggerValue,
     ),
     leadCapture: capture !== null,
+    twoStepCapture: entry["twoStepCapture"] === true,
     ...(capture
       ? {
           email: channels.includes("email"),

@@ -20,7 +20,9 @@ export {
   ProductMetafieldSchema,
   ProductSignalFields,
   PROMO_IMPRESSION_SURFACE,
+  HexColorSchema,
   PromoPlacementSchema,
+  PromoStyleSchema,
   SurveyIncentiveSchema,
   FlowBindingsSchema,
   GuardrailsSchema,
@@ -54,6 +56,7 @@ export {
   type ProfileLandingPage,
   type ProfileRuleset,
   type ProfileSurvey,
+  type PromoStyle,
   type UpsellOfferMode,
 } from "./schema.ts";
 export { sanitizeSurveyFreeText } from "./survey-text.ts";

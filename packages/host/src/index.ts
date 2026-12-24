@@ -13,6 +13,7 @@ export {
   createHostKitPort,
   HostPortError,
   mergeCatalogVariants,
+  sanitizeCatalogImageUrl,
   type AdminGraphql,
   type CatalogVariant,
   type ConvertHostPort,
@@ -26,6 +27,16 @@ export {
   type OrderSummaryResult,
   type TenantGrant,
 } from "./host-port.ts";
+export {
+  createShopifyShellCatalogHostPort,
+  MAX_SHOPIFY_SHELL_CATALOG_RESPONSE_BYTES,
+  parseShopifyCatalogBridgeUrl,
+  SHOPIFY_SHELL_CATALOG_PATH,
+  SHOPIFY_SHELL_CATALOG_SIGNATURE_CONTEXT,
+  signShopifyShellCatalogRequest,
+  type ShopifyShellCatalogHostPortDeps,
+  type ShopifyShellCatalogSignInput,
+} from "./shopify-shell-host-port.ts";
 export { normalizeOrderId } from "./order-id.ts";
 export {
   parseConvertShadowSinkUrl,

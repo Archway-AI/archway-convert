@@ -1,6 +1,7 @@
 "use client";
+import { PromoStyleSchema } from "@archwayai/convert-config/schema";
 import { Badge, Button } from "@archwayai/ui/ui";
-import { useId, useState } from "react";
+import { useId, useState, type CSSProperties } from "react";
 import { formatMinorUnitsMoney } from "../../money";
 import { Choice, Toggle } from "../config/form-fields";
 import { isObject, list, str, type Json } from "../config/promo-builder";
@@ -42,6 +43,35 @@ type Scenario = Omit<BarScenario, "device"> & {
   readonly overlay: OverlayState;
 };
 
+interface PreviewStyle {
+  readonly bgColor?: string | undefined;
+  readonly textColor?: string | undefined;
+  readonly accentColor?: string | undefined;
+  readonly accentTextColor?: string | undefined;
+  readonly borderRadiusPx?: number | undefined;
+  readonly imageUrl?: string | undefined;
+}
+
+function readPreviewStyle(entry: Json): PreviewStyle {
+  const parsed = PromoStyleSchema.safeParse(entry["style"]);
+  return parsed.success ? parsed.data : {};
+}
+
+function containerStyle(style: PreviewStyle): CSSProperties | undefined {
+  const out: CSSProperties = {};
+  if (style.bgColor) out.backgroundColor = style.bgColor;
+  if (style.textColor) out.color = style.textColor;
+  if (style.borderRadiusPx !== undefined) out.borderRadius = `${style.borderRadiusPx}px`;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function accentStyle(style: PreviewStyle): CSSProperties | undefined {
+  const out: CSSProperties = {};
+  if (style.accentColor) out.backgroundColor = style.accentColor;
+  if (style.accentTextColor) out.color = style.accentTextColor;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function BarPreview({
   entry,
   scenario,
@@ -57,11 +87,21 @@ function BarPreview({
   const timer = attempt(() => simulateCountdown(entry, scenario.countdown, now));
   if (!bar) return <Unavailable />;
   if (bar.suppressed) return <Suppressed reason={bar.suppressed} />;
+  const style = readPreviewStyle(entry);
+  const messages = list(entry["messages"]);
+  const rotation = entry["rotationSeconds"];
+  const ctaStyles = accentStyle(style);
   return (
-    <div className="preview-bar">
+    <div className="preview-bar" style={containerStyle(style)}>
+      {style.imageUrl && <img className="preview-bar-image" src={style.imageUrl} alt="" />}
       <span>{bar.message}</span>
       {bar.progressPercent !== undefined && (
-        <progress aria-label="Free shipping" max={100} value={bar.progressPercent} />
+        <progress
+          aria-label="Free shipping"
+          max={100}
+          value={bar.progressPercent}
+          style={style.accentColor ? { accentColor: style.accentColor } : undefined}
+        />
       )}
       {timer?.visible && (
         <span className="preview-timer">
@@ -69,21 +109,49 @@ function BarPreview({
           {!timer.expired && ` ${timer.formatted}`}
         </span>
       )}
-      {bar.ctaHref && <span className="preview-link">{bar.ctaLabel ?? bar.ctaHref}</span>}
+      {messages.length > 1 && typeof rotation === "number" && (
+        <span className="preview-rotation">Rotates every {rotation}s</span>
+      )}
+      {bar.ctaHref && (
+        <span className="preview-link" style={ctaStyles}>
+          {bar.ctaLabel ?? bar.ctaHref}
+        </span>
+      )}
     </div>
   );
 }
 
 const channelLabels: Readonly<Record<string, string>> = { email: "Email", sms: "SMS" };
 
-function LeadCapturePreview({ capture }: { capture: Json }) {
+function LeadCapturePreview({
+  capture,
+  twoStep,
+  buttonStyle,
+}: {
+  capture: Json;
+  twoStep: boolean;
+  buttonStyle?: CSSProperties | undefined;
+}) {
   const channels = list(capture["channels"]).map((channel) => str(channel));
+  const isTwoStep = twoStep && channels.includes("email") && channels.includes("sms");
   const [chosen, setChosen] = useState("");
   const [consented, setConsented] = useState(false);
-  const channel = channels.includes(chosen) ? chosen : (channels[0] ?? "email");
+  const [step, setStep] = useState<1 | 2>(1);
+  const channel = isTwoStep
+    ? step === 1
+      ? "email"
+      : "sms"
+    : channels.includes(chosen)
+      ? chosen
+      : (channels[0] ?? "email");
   return (
     <div className="preview-lead">
-      {channels.length > 1 && (
+      {isTwoStep && (
+        <p className="preview-step-indicator">
+          Step {step} of 2: {step === 1 ? "Email address" : "SMS phone number"}
+        </p>
+      )}
+      {!isTwoStep && channels.length > 1 && (
         <Choice
           label="Sign up by"
           value={channel}
@@ -100,7 +168,22 @@ function LeadCapturePreview({ capture }: { capture: Json }) {
         />
       </label>
       <Toggle label={str(capture["consentText"])} checked={consented} onChange={setConsented} />
-      <Button disabled={!consented}>{str(capture["submitLabel"]) || "Submit"}</Button>
+      {isTwoStep && step === 1 ? (
+        <Button disabled={!consented} style={buttonStyle} onClick={() => setStep(2)}>
+          Continue to SMS
+        </Button>
+      ) : (
+        <div className="row">
+          {isTwoStep && (
+            <Button variant="secondary" onClick={() => setStep(1)}>
+              Back
+            </Button>
+          )}
+          <Button disabled={!consented} style={buttonStyle}>
+            {str(capture["submitLabel"]) || "Submit"}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -120,32 +203,59 @@ function OverlayPreview({
   const overlay = attempt(() => simulateOverlay(entry, { device, state: scenario.overlay }, now));
   if (!overlay) return <Unavailable />;
   if (overlay.suppressed) return <Suppressed reason={overlay.suppressed} />;
+  const style = readPreviewStyle(entry);
+  const pillStyle = accentStyle(style);
+  const teaserLabel = str(entry["teaserLabel"]);
   if (!overlay.triggered)
     return (
-      <p className="preview-suppressed">
+      <div className="preview-suppressed">
         <Badge>Waiting for trigger</Badge>
         <span className="muted">The overlay opens once a trigger fires.</span>
-      </p>
+        {teaserLabel && (
+          <span className="preview-teaser-pill" style={pillStyle}>
+            {teaserLabel}
+          </span>
+        )}
+      </div>
     );
   const { leadCapture, incentive } = entry;
   return (
-    <section className="preview-overlay" aria-labelledby={title}>
-      {str(entry["badge"]) && <Badge tone="accent">{str(entry["badge"])}</Badge>}
-      <h3 id={title}>{str(entry["heading"])}</h3>
-      {str(entry["body"]) && <p>{str(entry["body"])}</p>}
-      {isObject(leadCapture) && <LeadCapturePreview capture={leadCapture} />}
-      {isObject(incentive) &&
-        (overlay.showIncentiveImmediately ? (
-          <p>
-            {str(incentive["label"])} <code>{str(incentive["couponCode"])}</code>
-          </p>
-        ) : (
-          <p className="muted">The coupon appears after signup.</p>
-        ))}
-      {str(entry["ctaHref"]) && (
-        <span className="preview-link">{str(entry["ctaLabel"]) || str(entry["ctaHref"])}</span>
+    <>
+      <section className="preview-overlay" aria-labelledby={title} style={containerStyle(style)}>
+        {style.imageUrl && <img className="preview-overlay-image" src={style.imageUrl} alt="" />}
+        {str(entry["badge"]) && <Badge tone="accent">{str(entry["badge"])}</Badge>}
+        <h3 id={title}>{str(entry["heading"])}</h3>
+        {str(entry["body"]) && <p>{str(entry["body"])}</p>}
+        {isObject(leadCapture) && (
+          <LeadCapturePreview
+            capture={leadCapture}
+            twoStep={entry["twoStepCapture"] === true}
+            buttonStyle={pillStyle}
+          />
+        )}
+        {isObject(incentive) &&
+          (overlay.showIncentiveImmediately ? (
+            <p>
+              {str(incentive["label"])} <code>{str(incentive["couponCode"])}</code>
+            </p>
+          ) : (
+            <p className="muted">The coupon appears after signup.</p>
+          ))}
+        {str(entry["ctaHref"]) && (
+          <span className="preview-link" style={pillStyle}>
+            {str(entry["ctaLabel"]) || str(entry["ctaHref"])}
+          </span>
+        )}
+      </section>
+      {teaserLabel && (
+        <div className="preview-teaser-row">
+          <span className="muted">Minimized teaser pill:</span>
+          <span className="preview-teaser-pill" style={pillStyle}>
+            {teaserLabel}
+          </span>
+        </div>
       )}
-    </section>
+    </>
   );
 }
 

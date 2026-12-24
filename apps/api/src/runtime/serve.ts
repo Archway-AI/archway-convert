@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
-import { migrate } from "@archwayai/convert-db";
+import { migrate, withTenantTransaction } from "@archwayai/convert-db";
 import {
+  createShopifyShellCatalogHostPort,
   HostPortError,
   wrapHostPortWithShadowFence,
   type ConvertHostPort,
@@ -90,18 +91,31 @@ export async function bootConvertApiServer(
   if (
     env.NODE_ENV === "production" &&
     !overrides.hostPort &&
-    env.CONVERT_ALLOW_UNBOUND_HOST !== "true"
+    env.CONVERT_ALLOW_UNBOUND_HOST !== "true" &&
+    env.CONVERT_SHOPIFY_CATALOG_BRIDGE_URL === undefined
   ) {
     throw new Error(
       "Production startup requires a bound hostPort (or explicit CONVERT_ALLOW_UNBOUND_HOST=true)",
     );
   }
   const config = parseRuntimeEnv(env);
-  const { commerce } = config;
-  const { shopify, shopifyShellProvisioningSecret } = config;
+  const hasCatalogBridge =
+    config.shopifyCatalogBridgeUrl !== undefined &&
+    config.shopifyShellProvisioningSecret !== undefined;
+  if (
+    env.NODE_ENV === "production" &&
+    !overrides.hostPort &&
+    !hasCatalogBridge &&
+    env.CONVERT_ALLOW_UNBOUND_HOST !== "true"
+  ) {
+    throw new Error(
+      "Production startup requires a bound hostPort (or explicit CONVERT_ALLOW_UNBOUND_HOST=true)",
+    );
+  }
+  const { commerce, shopify, shopifyShellProvisioningSecret } = config;
   const runtime = await withRuntimePool(config, async (pool) => {
-    // The Archway Shopify app holds the store's access, so it answers for orders when it manages this service.
-    const defaultHostPort =
+    // The Archway Shopify app holds the store's access, so it answers for orders and catalog when configured.
+    const orderLookupHostPort: ConvertHostPort =
       shopify && shopifyShellProvisioningSecret
         ? {
             ...unboundHost,
@@ -112,6 +126,31 @@ export async function bootConvertApiServer(
             }),
           }
         : unboundHost;
+    const defaultHostPort: ConvertHostPort =
+      config.shopifyCatalogBridgeUrl !== undefined && shopifyShellProvisioningSecret !== undefined
+        ? createShopifyShellCatalogHostPort({
+            bridgeOrigin: config.shopifyCatalogBridgeUrl,
+            secret: shopifyShellProvisioningSecret,
+            resolveShopDomain: (tenantId) =>
+              withTenantTransaction(
+                pool,
+                tenantId,
+                async (client) => {
+                  const { rows } = await client.query<{ shop_domain: string | null }>(
+                    `select shop_domain
+                       from convert.host_connections
+                      where tenant_id = $1 and host = 'shopify' and status = 'active'
+                      limit 1`,
+                    [tenantId],
+                  );
+                  const domain = rows[0]?.shop_domain?.trim().toLowerCase();
+                  return domain || undefined;
+                },
+                { readOnly: true, statementTimeoutMs: 1_000 },
+              ),
+            fallback: orderLookupHostPort,
+          })
+        : orderLookupHostPort;
     const baseHostPort = overrides.hostPort ?? defaultHostPort;
     const hostPort = config.shadowMode
       ? wrapHostPortWithShadowFence(baseHostPort, { sinkUrl: config.shadowSinkUrl })
