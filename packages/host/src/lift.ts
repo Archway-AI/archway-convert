@@ -14,11 +14,17 @@ export const EXPERIMENT_ROLLUP_BLOCK_KEY = "";
 
 /**
  * Experiment rollup rows are written under one global lock hierarchy, shared by render batches
- * (`recordExposuresBatchDetailed`), order attribution and the daily lift refresh:
+ * (`recordExposuresBatchDetailed`), order attribution, the daily lift refresh, and migration 0020's exposure
+ * rollup triggers:
  *
- *   1. `convert.experiment_exposures` rows, in (experiment_key, subject_token_hash) "C" order;
- *   2. one transaction advisory lock per touched (tenant, experiment, cohort day), in (experiment_key "C", day) order;
- *   3. `convert.events_rollup_daily` rows.
+ *   1.  `convert.experiment_exposures` rows, in (experiment_key, subject_token_hash) "C" order;
+ *   2a. `convert.rollup_tenant:<tenant>` transaction advisory lock: SHARED when touching 1..64 distinct
+ *       (experiment_key, cohort_day) keys, or EXCLUSIVE when touching > 64 keys (matching migration 0020's
+ *       triggers so neither side ever upgrades SHARED -> EXCLUSIVE and bulk operations such as `shop/redact`
+ *       use 1 lock slot instead of exhausting `max_locks_per_transaction` shared memory);
+ *   2b. one transaction advisory lock per touched (tenant, experiment, cohort day), in (experiment_key "C", day)
+ *       order, taken only when 2a is SHARED (1..64 keys);
+ *   3.  `convert.events_rollup_daily` and `convert.experiment_exposures_rollup_daily` rows.
  *
  * Step 2 serializes every write to an experiment-day's rollup rows whatever its currency and whether the rows exist
  * yet, so two writers never meet at step 3 holding rows of the same experiment-day.
@@ -28,16 +34,34 @@ export const EXPERIMENT_ROLLUP_BLOCK_KEY = "";
  * rollups with `cross join (select count(*) from rollup_locks)`; `materialized` keeps it from being inlined.
  */
 export function rollupLocksCte(tenantParam: string, source: string): string {
-  return `rollup_locks as materialized (
+  return `rollup_keys as materialized (
+       select k.experiment_key, k.cohort_day
+       from (select distinct experiment_key, to_char(cohort_date::date, 'YYYY-MM-DD') as cohort_day
+             from ${source}) k
+       order by k.experiment_key collate "C", k.cohort_day
+     ), rollup_key_stats as materialized (
+       select count(*)::bigint as key_count from rollup_keys
+     ), rollup_tenant_lock as materialized (
+       select case
+                when key_count > 64 then pg_advisory_xact_lock(hashtextextended(
+                  'convert.rollup_tenant:' || lower(${tenantParam}::uuid::text), 0))
+                else pg_advisory_xact_lock_shared(hashtextextended(
+                  'convert.rollup_tenant:' || lower(${tenantParam}::uuid::text), 0))
+              end as locked,
+              key_count
+       from rollup_key_stats
+       where key_count > 0
+     ), rollup_locks as materialized (
        select pg_advisory_xact_lock(hashtextextended(
                 'convert.rollup:' || lower(${tenantParam}::uuid::text) || ':' || d.experiment_key || ':' || d.cohort_day, 0))
                 as locked
-       from (
-         select k.experiment_key, k.cohort_day
-         from (select distinct experiment_key, to_char(cohort_date::date, 'YYYY-MM-DD') as cohort_day
-               from ${source}) k
-         order by k.experiment_key collate "C", k.cohort_day
-       ) d
+       from rollup_tenant_lock t
+       cross join rollup_keys d
+       where t.key_count <= 64
+       union all
+       select t.locked
+       from rollup_tenant_lock t
+       where t.key_count > 64
      )`;
 }
 

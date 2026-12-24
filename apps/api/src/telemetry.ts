@@ -1,7 +1,7 @@
 import type { Context, MiddlewareHandler } from "hono";
 
 export type FailOpenComponent =
-  "checkout_render" | "host_port" | "lead_sink" | "event_sink" | "wasm_kernel";
+  "checkout_render" | "host_port" | "lead_sink" | "event_sink" | "wasm_kernel" | "snapshot_listen";
 
 export interface RouteStats {
   readonly route: string;
@@ -60,6 +60,7 @@ const FAIL_OPEN_COMPONENTS: readonly FailOpenComponent[] = [
   "lead_sink",
   "event_sink",
   "wasm_kernel",
+  "snapshot_listen",
 ];
 const FAIL_OPEN_COMPONENT_SET: ReadonlySet<string> = new Set(FAIL_OPEN_COMPONENTS);
 function isFailOpenComponent(value: string): value is FailOpenComponent {

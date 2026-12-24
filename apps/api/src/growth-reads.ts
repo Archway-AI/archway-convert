@@ -193,18 +193,37 @@ export async function loadAnalyticsOverview(client: DbClient, { tenantId, days }
     configDigest?: string | null;
     shopDomain?: string | null;
   }>(
-    `with arms as materialized (
-       select experiment_key, variant_key, currency_code,
-              case when converted_at is not null
-                   then coalesce(attributed_currency_code, currency_code) end as conversion_currency,
-              case when converted_at is not null then monetary_unit_verified else true end as unit_verified,
-              count(*) as exposures, count(converted_at) as orders,
-              sum(attributed_revenue_cents) filter (where converted_at is not null) as revenue,
-              sum(attributed_revenue_cents::numeric * attributed_revenue_cents)
-                filter (where converted_at is not null) as squares
-       from convert.experiment_exposures
-       where tenant_id = $1 and exposed_at >= now() - make_interval(days => $2)
-       group by experiment_key, variant_key, currency_code, 4, 5
+    `with bounds as (
+       select cutoff,
+              (cutoff at time zone 'utc')::date as cutoff_date,
+              (((cutoff at time zone 'utc')::date + 1)::timestamp at time zone 'utc') as next_day_utc
+       from (select now() - make_interval(days => $2) as cutoff) b
+     ), raw_arms as (
+       select r.experiment_key, r.variant_key, r.currency_code,
+              r.conversion_currency, r.unit_verified,
+              r.exposures, r.orders, r.revenue_cents as revenue, r.sum_sq_revenue_cents as squares
+       from convert.experiment_exposures_rollup_daily r
+       cross join bounds b
+       where r.tenant_id = $1 and r.rollup_date > b.cutoff_date and r.exposures > 0
+       union all
+       select e.experiment_key, e.variant_key, e.currency_code,
+              case when e.converted_at is not null
+                   then coalesce(e.attributed_currency_code, e.currency_code) end as conversion_currency,
+              case when e.converted_at is not null then e.monetary_unit_verified else true end as unit_verified,
+              count(*) as exposures, count(e.converted_at) as orders,
+              coalesce(sum(e.attributed_revenue_cents) filter (where e.converted_at is not null), 0)::numeric as revenue,
+              coalesce(sum(e.attributed_revenue_cents::numeric * e.attributed_revenue_cents)
+                filter (where e.converted_at is not null), 0)::numeric as squares
+       from convert.experiment_exposures e
+       cross join bounds b
+       where e.tenant_id = $1 and e.exposed_at >= b.cutoff and e.exposed_at < b.next_day_utc
+       group by e.experiment_key, e.variant_key, e.currency_code, 4, 5
+     ), arms as materialized (
+       select experiment_key, variant_key, currency_code, conversion_currency, unit_verified,
+              sum(exposures) as exposures, sum(orders) as orders,
+              sum(revenue) as revenue, sum(squares) as squares
+       from raw_arms
+       group by experiment_key, variant_key, currency_code, conversion_currency, unit_verified
      ), reporting as (
        select coalesce((
          select currency_code from arms where currency_code is not null

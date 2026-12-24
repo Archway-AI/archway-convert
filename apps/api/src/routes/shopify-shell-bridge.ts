@@ -638,22 +638,24 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
           SHOPIFY_SHELL_SECURITY_HEADERS,
         );
       }
-      const deletedRows = await withTenantTransaction(
-        pool,
-        tenantId,
-        async (client) => {
-          let total = 0;
-          for (let start = 0; start < keys.length; start += REDACT_ORDER_KEYS_PER_CALL) {
+      // Commit each chunk in its own transaction so each transaction performs at most one exposure DELETE before
+      // acquiring rollup advisory locks (preserving global lock hierarchy 1 -> 2a -> 2b -> 3 across >1,000 keys).
+      let deletedRows = 0;
+      for (let start = 0; start < keys.length; start += REDACT_ORDER_KEYS_PER_CALL) {
+        const chunk = keys.slice(start, start + REDACT_ORDER_KEYS_PER_CALL);
+        deletedRows += await withTenantTransaction(
+          pool,
+          tenantId,
+          async (client) => {
             const res = await client.query<{ n: number }>(
               "select convert.redact_customer_orders($1, $2) as n",
-              [tenantId, keys.slice(start, start + REDACT_ORDER_KEYS_PER_CALL)],
+              [tenantId, chunk],
             );
-            total += res.rows[0]?.n ?? 0;
-          }
-          return total;
-        },
-        { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000 },
-      );
+            return res.rows[0]?.n ?? 0;
+          },
+          { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000 },
+        );
+      }
       return c.json(
         { status: "redacted", tenantId, deletedRows },
         200,

@@ -192,6 +192,16 @@ const environment = z.object({
     .optional(),
   /** Mounts `/v1/quizzes/*` on PostgreSQL; needs CONVERT_STOREFRONT_SESSION_SECRET. Default off (404). */
   CONVERT_ENABLE_QUIZZES: z.enum(["true", "false"]).default("false"),
+  /** Enables PG18 LISTEN/NOTIFY push invalidation for 0-RTT warm WorkspaceSnapshot hits (falls back to 1-RTT probe if disconnected). */
+  CONVERT_SNAPSHOT_LISTEN_ENABLED: z.enum(["true", "false"]).default("false"),
+  /** Optional direct PostgreSQL URL for LISTEN when DATABASE_URL routes through PgBouncer transaction pooling. */
+  CONVERT_SNAPSHOT_LISTEN_DATABASE_URL: z
+    .string()
+    .regex(/^postgres(?:ql)?:\/\//i)
+    .refine((value) => URL.canParse(value) && new URL(value).hostname !== "")
+    .optional(),
+  /** Maximum age (ms) of a LISTEN-validated snapshot before one 1-RTT safety revision probe refreshes it. */
+  CONVERT_SNAPSHOT_PROBE_TTL_MS: integer(1_000, 300_000).default(30_000),
 });
 
 const commerceBinding = z.object({
@@ -441,17 +451,22 @@ function parseProviderKeys(
   };
 }
 
-function assertProductionDatabaseUrl(env: Record<string, string | undefined>): void {
-  const url = new URL(env.DATABASE_URL ?? "");
+function assertProductionDatabaseUrl(
+  env: Record<string, string | undefined>,
+  key: "DATABASE_URL" | "CONVERT_SNAPSHOT_LISTEN_DATABASE_URL" = "DATABASE_URL",
+): void {
+  const raw = env[key];
+  if (raw === undefined) return;
+  const url = new URL(raw);
   const query = new Map<string, string[]>();
   const sslKeys: string[] = [];
-  for (const [key, value] of url.searchParams) {
-    const lower = key.toLowerCase();
-    if (lower === "sslmode") sslKeys.push(key);
+  for (const [paramKey, value] of url.searchParams) {
+    const lower = paramKey.toLowerCase();
+    if (lower === "sslmode") sslKeys.push(paramKey);
     query.set(lower, [...(query.get(lower) ?? []), value]);
   }
   const modes = query.get("sslmode") ?? [];
-  if (modes.length > 1) throw new Error("Ambiguous sslmode in DATABASE_URL");
+  if (modes.length > 1) throw new Error(`Ambiguous sslmode in ${key}`);
   // pg-connection-string reads `sslmode` and its value case-sensitively, so only the exact lowercase spelling
   // is guaranteed to enable TLS; any other casing would be silently ignored by the driver.
   if (modes[0] !== undefined && sslKeys[0] === "sslmode" && TLS_SSL_MODES.has(modes[0])) return;
@@ -461,7 +476,7 @@ function assertProductionDatabaseUrl(env: Record<string, string | undefined>): v
   const overridden = query.has("host") || query.has("hostaddr");
   if (overridden || !LOOPBACK_HOSTS.has(url.hostname.toLowerCase())) {
     throw new Error(
-      "Invalid runtime configuration: DATABASE_URL requires sslmode=require|verify-ca|verify-full in production",
+      `Invalid runtime configuration: ${key} requires sslmode=require|verify-ca|verify-full in production`,
     );
   }
 }
@@ -481,7 +496,8 @@ function assertProductionHardening(
       `Invalid runtime configuration: ${weak.join(", ")} must be at least ${MIN_PROD_SECRET_BYTES} bytes in production`,
     );
   }
-  assertProductionDatabaseUrl(env);
+  assertProductionDatabaseUrl(env, "DATABASE_URL");
+  assertProductionDatabaseUrl(env, "CONVERT_SNAPSHOT_LISTEN_DATABASE_URL");
 }
 
 export function parseRuntimeEnv(env: Record<string, string | undefined>) {
@@ -577,6 +593,9 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     enableHostedSurveys,
     hostedSurveySigningSecret: values.CONVERT_HOSTED_SURVEY_SIGNING_SECRET,
     enableQuizzes,
+    snapshotListenEnabled: values.CONVERT_SNAPSHOT_LISTEN_ENABLED === "true",
+    snapshotListenDatabaseUrl: values.CONVERT_SNAPSHOT_LISTEN_DATABASE_URL,
+    snapshotProbeTtlMs: values.CONVERT_SNAPSHOT_PROBE_TTL_MS,
   } as const;
 }
 
@@ -603,6 +622,9 @@ export function summarizeRuntimeConfig(config: RuntimeConfig) {
     shopifyShellBridgeEnabled: config.shopifyShellProvisioningSecret !== undefined,
     hostedSurveysEnabled: config.enableHostedSurveys,
     quizzesEnabled: config.enableQuizzes,
+    snapshotListenEnabled: config.snapshotListenEnabled,
+    snapshotListenDirectUrlConfigured: config.snapshotListenDatabaseUrl !== undefined,
+    snapshotProbeTtlMs: config.snapshotProbeTtlMs,
     ...(config.shadowMode
       ? { shadowMode: true, shadowSinkConfigured: config.shadowSinkUrl !== undefined }
       : {}),
