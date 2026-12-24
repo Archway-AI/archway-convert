@@ -83,9 +83,8 @@ function cookiePair(setCookieHeader: string): string {
 async function completeSignIn(
   env: Record<string, string | undefined>,
   returnTo = "/promos",
-  storeId = "store_1",
 ): Promise<{ readonly sessionCookie: string; readonly token: string; readonly location: string }> {
-  const startUrl = `${ADMIN_ORIGIN}/auth/start?returnTo=${encodeURIComponent(returnTo)}&store_id=${encodeURIComponent(storeId)}`;
+  const startUrl = `${ADMIN_ORIGIN}/auth/start?returnTo=${encodeURIComponent(returnTo)}`;
   const startRes = await handleConsoleSignInStart(new Request(startUrl), { env });
   expect(startRes.status).toBe(302);
   const authorizeUrl = new URL(startRes.headers.get("location")!);
@@ -94,7 +93,7 @@ async function completeSignIn(
   expect(authorizeUrl.searchParams.get("scope")).toBe("profile");
   expect(authorizeUrl.searchParams.get("resource")).toBe(AUDIENCE);
   expect(authorizeUrl.searchParams.get("code_challenge_method")).toBe("S256");
-  expect(authorizeUrl.searchParams.get("store_id")).toBe(storeId);
+  expect(authorizeUrl.searchParams.get("store_id")).toBeNull();
 
   const state = authorizeUrl.searchParams.get("state")!;
   const challenge = authorizeUrl.searchParams.get("code_challenge")!;
@@ -135,7 +134,10 @@ async function completeSignIn(
   };
 }
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
 describe("standalone browser Console OIDC PKCE sign-in", () => {
   it("completes PKCE S256 sign-in and authenticates subsequent same-origin requests and server pages", async () => {
@@ -347,7 +349,7 @@ describe("when Console opens Convert for a store", () => {
   });
   const sessionName = consoleSessionCookieName(CLIENT_ID, true);
 
-  function stubProduction(overrides: Record<string, string> = {}) {
+  function stubProduction(overrides: Record<string, string | undefined> = {}) {
     for (const [name, value] of Object.entries({ ...env, ...overrides })) vi.stubEnv(name, value!);
   }
 
@@ -358,18 +360,19 @@ describe("when Console opens Convert for a store", () => {
   }
 
   /** Follows a sign-in start through Console, which answers with a token with these claims. */
-  async function signInThrough(startUrl: string, claims: Record<string, unknown>) {
-    const started = await handleConsoleSignInStart(new Request(startUrl), { env });
+  async function signInThrough(startUrl: string, claims: Record<string, unknown>, settings = env) {
+    const iss = settings["CONSOLE_OIDC_ISSUER"]!;
+    const started = await handleConsoleSignInStart(new Request(startUrl), { env: settings });
     const authorize = new URL(started.headers.get("location")!);
     const state = authorize.searchParams.get("state")!;
     const answer = await handleConsoleSignInCallback(
       new Request(
-        `${ADMIN_ORIGIN}/auth/callback?code=c&state=${state}&iss=${encodeURIComponent(ISSUER)}`,
+        `${ADMIN_ORIGIN}/auth/callback?code=c&state=${state}&iss=${encodeURIComponent(iss)}`,
         { headers: { cookie: cookiePair(started.headers.getSetCookie()[0]!) } },
       ),
       {
-        env,
-        fetch: async () => Response.json({ access_token: mintAccessToken(claims) }),
+        env: settings,
+        fetch: async () => Response.json({ access_token: mintAccessToken({ iss, ...claims }) }),
         fetchJwks: jwksFetch,
       },
     );
@@ -395,12 +398,9 @@ describe("when Console opens Convert for a store", () => {
       `/blocks${named}&store_id=${STORE_B}`,
       `/api/analytics/overview${named}`,
       `/auth/callback${named}`,
-      `/${named}&embedded=1`,
-      `/${named}&shop=demo.myshopify.com`,
     ]) {
       expect(await sentTo(path), path).toBeNull();
     }
-    expect(await sentTo(`/${named}`, { headers: { "sec-fetch-dest": "iframe" } })).toBeNull();
     expect(await sentTo(`/${named}`, { headers: { authorization: "Bearer a.b.c" } })).toBeNull();
     expect(await sentTo(`/${named}`, { method: "POST" })).toBeNull();
     vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", "");
@@ -470,8 +470,141 @@ describe("when Console opens Convert for a store", () => {
     expect(answer.headers.get("location")).toBeNull();
     expect(set).toEqual([expect.stringMatching(/=; .*Max-Age=0$/)]);
     const html = await answer.text();
+    expect(html).toContain("<h1>Console did not open this store</h1>");
     expect(html).toContain("Convert must be on for the store, and you must be an owner or admin.");
     expect(html).toContain(`href="${ISSUER}/stores"`);
+    expect(html).toContain(`<a href="${ADMIN_ORIGIN}/?store_id=${STORE_A}">Try again</a>`);
+  });
+
+  it("speaks of no store when the sign-in named none, and offers to try again", async () => {
+    const { asked, answer, set } = await signInThrough(startFor("/blocks"), {
+      store_id: undefined,
+    });
+    expect(asked).toBeNull();
+    expect(answer.status).toBe(403);
+    expect(set).toEqual([expect.stringMatching(/=; .*Max-Age=0$/)]);
+    const html = await answer.text();
+    expect(html).not.toContain("this store");
+    expect(html).toContain(`<a href="${ADMIN_ORIGIN}/blocks">Try again</a>`);
+  });
+
+  it("asks for a store only when the sign-in goes back to a page that names it", async () => {
+    const asked = async (query: string) => {
+      const request = new Request(`${ADMIN_ORIGIN}/auth/start?${query}`);
+      const started = await handleConsoleSignInStart(request, { env });
+      return new URL(started.headers.get("location")!).searchParams.get("store_id");
+    };
+    const back = (path: string) => `returnTo=${encodeURIComponent(path)}`;
+    // A store beside the start address is no page's store.
+    expect(await asked(`store_id=${STORE_B}`)).toBeNull();
+    expect(await asked(`${back("/promos")}&store_id=${STORE_B}`)).toBeNull();
+    expect(await asked(`${back(`/?store_id=${STORE_A}`)}&store_id=${STORE_B}`)).toBe(STORE_A);
+
+    // The kit goes home in place of these, where nothing would check the store.
+    for (const replaced of [
+      `https://evil.example/?store_id=${STORE_B}`,
+      `//evil.example/?store_id=${STORE_B}`,
+      `/a%2fb?store_id=${STORE_B}`,
+      `/a\\b?store_id=${STORE_B}`,
+      `/?q=${"x".repeat(1_024)}&store_id=${STORE_B}`,
+    ]) {
+      const signedIn = await signInThrough(startFor(replaced), { store_id: STORE_A });
+      expect([signedIn.asked, signedIn.answer.headers.get("location")], replaced).toEqual([
+        null,
+        `${ADMIN_ORIGIN}/`,
+      ]);
+    }
+  });
+
+  it.each([
+    ["server_error", 0],
+    ["temporarily_unavailable", 0],
+    ["access_denied", 1],
+  ])("on %s from Console clears the earlier session %i times", async (error, cleared) => {
+    const started = await handleConsoleSignInStart(new Request(startFor(`/?store_id=${STORE_B}`)), {
+      env,
+    });
+    const state = new URL(started.headers.get("location")!).searchParams.get("state");
+    const answer = await handleConsoleSignInCallback(
+      new Request(
+        `${ADMIN_ORIGIN}/auth/callback?error=${error}&state=${state}&iss=${encodeURIComponent(ISSUER)}`,
+        { headers: { cookie: cookiePair(started.headers.getSetCookie()[0]!) } },
+      ),
+      { env },
+    );
+    expect(answer.status).toBe(403);
+    const session = answer.headers.getSetCookie().filter((c) => c.startsWith(`${sessionName}=`));
+    expect(session).toHaveLength(cleared);
+  });
+
+  describe("whatever else the address says", () => {
+    const HOST = "https://host.example.test";
+    const variants = [
+      ["?embedded=1", "&embedded=1", {}],
+      ["?shop=", "&shop=demo.myshopify.com", {}],
+      ["CONVERT_ADMIN_EMBEDDED", "", { CONVERT_ADMIN_EMBEDDED: "1" }],
+    ] as const;
+
+    /** A session for store A that the proxy can verify itself: it reads the keys over loopback http. */
+    async function signedInForA(overrides: Record<string, string> = {}) {
+      // Plain http keys are refused in production, so these cases run as a test server does.
+      const local = {
+        ...env,
+        NODE_ENV: "test",
+        CONSOLE_OIDC_ISSUER: "http://127.0.0.1:9",
+        CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "true",
+        CONVERT_ADMIN_FRAME_ANCESTORS: HOST,
+        ...overrides,
+      };
+      stubProduction(local);
+      vi.stubGlobal("fetch", jwksFetch);
+      const page = startFor(`/?store_id=${STORE_A}`);
+      const { set } = await signInThrough(page, { store_id: STORE_A }, local);
+      return cookiePair(set[0]!);
+    }
+    const visit = (path: string, headers: Record<string, string>) =>
+      proxy(new NextRequest(ADMIN_ORIGIN + path, { headers }));
+
+    it.each(variants)("opens the named store in its own window with %s", async (_, extra, set) => {
+      const cookie = await signedInForA(set);
+      const other = `/?store_id=${STORE_B}${extra}`;
+      expect(await sentTo(other, { headers: { cookie } })).toBe(startFor(other));
+      expect(await sentTo(`/?store_id=${STORE_A}${extra}`, { headers: { cookie } })).toBe(
+        `${ADMIN_ORIGIN}/${extra.replace("&", "?")}`,
+      );
+    });
+
+    it.each(variants)("draws no other store in a frame with %s", async (_, extra, set) => {
+      const headers = { cookie: await signedInForA(set), "sec-fetch-dest": "iframe" };
+      const response = await visit(`/blocks?store_id=${STORE_B}${extra}`, headers);
+      expect(response.headers.get("location")).toBeNull();
+      expect(response.headers.get("x-middleware-next")).toBeNull();
+      expect(response.headers.get("content-security-policy")).toContain(`frame-ancestors ${HOST}`);
+      const html = await response.text();
+      const [, href] = /<a href="([^"]+)" target="_blank"[^>]*>Open Convert in its own/.exec(html)!;
+      const kept = extra === "&embedded=1" ? "" : extra;
+      expect(href!.replace(/&amp;/g, "&")).toBe(
+        `${ADMIN_ORIGIN}/blocks?store_id=${STORE_B}${kept}`,
+      );
+      expect(html).not.toContain("org_1");
+
+      const same = await visit(`/blocks?store_id=${STORE_A}${extra}`, headers);
+      expect(same.headers.get("x-middleware-next")).toBe("1");
+    });
+
+    it("leaves a frame that Shopify or a bearer token opens as it was", async () => {
+      stubProduction();
+      const page = `/?store_id=${STORE_B}&embedded=1&shop=demo.myshopify.com`;
+      const drawn = async (headers: Record<string, string>) =>
+        (await visit(page, { "sec-fetch-dest": "iframe", ...headers })).headers.get(
+          "x-middleware-next",
+        );
+      // Nobody is signed in and Shopify sign-in is off, so Console sign-in would open this.
+      expect(await drawn({})).toBeNull();
+      expect(await drawn({ authorization: "Bearer a.b.c" })).toBe("1");
+      vi.stubEnv("CONVERT_SHOPIFY_ADMIN_AUTH_ENABLED", "true");
+      expect(await drawn({})).toBe("1");
+    });
   });
 
   it("drops the earlier session when Convert does not accept the answer", async () => {
