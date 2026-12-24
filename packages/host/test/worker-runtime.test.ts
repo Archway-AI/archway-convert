@@ -8,6 +8,7 @@ import {
   createConvertWorker,
   startPurgeExpiredPostPurchaseState,
   runPostPurchaseRetentionSweep,
+  runSurveyAnswerRetentionSweep,
   startBackfillSurveyOrderMetafields,
   startConvertWorker,
   startExportSurveyResponses,
@@ -490,6 +491,69 @@ describe("post-purchase retention sweep", () => {
       surveyExportSink: async () => ({ exportRef: "unused" }),
       ...overrides,
     });
+
+  it("deletes survey answers, views and hosted submissions older than 13 months for every store", async () => {
+    const { tenantId: other } = await provisionTenant(db.pool, {
+      tenantKey: "shop:shopify:shopify:9102",
+      host: "shopify",
+      deployment: "shopify",
+      shopId: "9102",
+    });
+    const seedSurvey = async (tenant: string, orderId: string, age: string) => {
+      await db.pool.query(
+        `insert into convert.survey_responses
+           (tenant_id, survey_key, order_id, selected_option_key, submitted_at)
+         values ($1, 'discovery', $2, 'friend', now() - $3::interval)`,
+        [tenant, orderId, age],
+      );
+      await db.pool.query(
+        `insert into convert.survey_impressions (tenant_id, survey_key, order_id, impressed_at)
+         values ($1, 'discovery', $2, now() - $3::interval)`,
+        [tenant, orderId, age],
+      );
+      await db.pool.query(
+        `insert into convert.hosted_survey_submissions
+           (tenant_id, token_jti, survey_key, order_id, status, answer_json, created_at)
+         values ($1, $2, 'discovery', $2, 'stored', '{}', now() - $3::interval)`,
+        [tenant, orderId, age],
+      );
+    };
+    const left = async () =>
+      (
+        await db.pool.query<{ order_id: string }>(
+          `select order_id from convert.survey_responses
+           union all select order_id from convert.survey_impressions
+           union all select order_id from convert.hosted_survey_submissions order by 1`,
+        )
+      ).rows.map((row) => row.order_id);
+
+    await seedSurvey(tenantId, "old-1", "13 months 1 day");
+    await seedSurvey(tenantId, "old-2", "2 years");
+    await seedSurvey(other, "old-3", "14 months");
+    await seedSurvey(tenantId, "recent", "12 months 27 days");
+    expect(await runSurveyAnswerRetentionSweep(workerPool, { batchLimit: 1 })).toBe(9);
+    expect(await left()).toEqual(["recent", "recent", "recent"]);
+    expect(await runSurveyAnswerRetentionSweep(workerPool)).toBe(0);
+
+    const grants = await db.pool.query(
+      `select has_function_privilege('convert_app', f, 'execute') as app,
+              has_function_privilege('convert_workflow_worker', f, 'execute') as worker,
+              (select proowner::regrole::text from pg_proc where oid = f::regprocedure) as owner
+         from (values ('convert.purge_expired_survey_answers(integer)')) as v(f)`,
+    );
+    expect(grants.rows).toEqual([{ app: false, worker: true, owner: "convert_retention_owner" }]);
+
+    await seedSurvey(other, "old-4", "14 months");
+    const handle = worker({ postPurchaseSweepIntervalMs: 1_000 });
+    try {
+      await handle.start();
+      await vi.waitFor(async () => expect(await left()).toEqual(["recent", "recent", "recent"]), {
+        timeout: 5_000,
+      });
+    } finally {
+      await handle.stop();
+    }
+  });
 
   it("loops bounded batches until one comes back short, as convert_workflow_worker", async () => {
     for (let i = 0; i < 5; i++) await seed(`${31 + i} days`, i % 2 === 0);

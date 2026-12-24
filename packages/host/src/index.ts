@@ -195,6 +195,7 @@ export {
   createConvertWorker,
   createFairClaimSqlClient,
   runPostPurchaseRetentionSweep,
+  runSurveyAnswerRetentionSweep,
   startConvertWorker,
   WorkflowKitClaimMismatchError,
   type ConvertWorkerDeps,
