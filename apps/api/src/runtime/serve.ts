@@ -20,6 +20,7 @@ import { ConvertTelemetry } from "../telemetry.ts";
 import { parseRuntimeEnv, type RuntimeConfig } from "./env.ts";
 import { createPgHostedSurveyDeps } from "./hosted-survey-pg.ts";
 import { createPgQuizDeps } from "./quiz-pg.ts";
+import { createShellOrderLookup } from "./shell-order-lookup.ts";
 
 const unboundHost: ConvertHostPort = {
   async writeOrderMetafield() {
@@ -97,11 +98,24 @@ export async function bootConvertApiServer(
   }
   const config = parseRuntimeEnv(env);
   const { commerce } = config;
-  const baseHostPort = overrides.hostPort ?? unboundHost;
-  const hostPort = config.shadowMode
-    ? wrapHostPortWithShadowFence(baseHostPort, { sinkUrl: config.shadowSinkUrl })
-    : baseHostPort;
+  const { shopify, shopifyShellProvisioningSecret } = config;
   const runtime = await withRuntimePool(config, async (pool) => {
+    // The Archway Shopify app holds the store's access, so it answers for orders when it manages this service.
+    const defaultHostPort =
+      shopify && shopifyShellProvisioningSecret
+        ? {
+            ...unboundHost,
+            confirmOrderOwnership: createShellOrderLookup({
+              pool,
+              appOrigin: shopify.appOrigin,
+              secret: shopifyShellProvisioningSecret,
+            }),
+          }
+        : unboundHost;
+    const baseHostPort = overrides.hostPort ?? defaultHostPort;
+    const hostPort = config.shadowMode
+      ? wrapHostPortWithShadowFence(baseHostPort, { sinkUrl: config.shadowSinkUrl })
+      : baseHostPort;
     const telemetry = config.snapshotListenEnabled ? new ConvertTelemetry() : undefined;
     const snapshotCache = config.snapshotListenEnabled
       ? createTenantSnapshotCache<WorkspaceSnapshot>({
