@@ -21,6 +21,7 @@ import { ConvertTelemetry } from "../telemetry.ts";
 import { parseRuntimeEnv, type RuntimeConfig } from "./env.ts";
 import { createPgHostedSurveyDeps } from "./hosted-survey-pg.ts";
 import { createPgQuizDeps } from "./quiz-pg.ts";
+import { createShellOrderLookup } from "./shell-order-lookup.ts";
 
 const unboundHost: ConvertHostPort = {
   async writeOrderMetafield() {
@@ -111,15 +112,25 @@ export async function bootConvertApiServer(
       "Production startup requires a bound hostPort (or explicit CONVERT_ALLOW_UNBOUND_HOST=true)",
     );
   }
-  const { commerce } = config;
+  const { commerce, shopify, shopifyShellProvisioningSecret } = config;
   const runtime = await withRuntimePool(config, async (pool) => {
-    const baseHostPort =
-      overrides.hostPort ??
-      (config.shopifyCatalogBridgeUrl !== undefined &&
-      config.shopifyShellProvisioningSecret !== undefined
+    // The Archway Shopify app holds the store's access, so it answers for orders and catalog when configured.
+    const orderLookupHostPort: ConvertHostPort =
+      shopify && shopifyShellProvisioningSecret
+        ? {
+            ...unboundHost,
+            confirmOrderOwnership: createShellOrderLookup({
+              pool,
+              appOrigin: shopify.appOrigin,
+              secret: shopifyShellProvisioningSecret,
+            }),
+          }
+        : unboundHost;
+    const defaultHostPort: ConvertHostPort =
+      config.shopifyCatalogBridgeUrl !== undefined && shopifyShellProvisioningSecret !== undefined
         ? createShopifyShellCatalogHostPort({
             bridgeOrigin: config.shopifyCatalogBridgeUrl,
-            secret: config.shopifyShellProvisioningSecret,
+            secret: shopifyShellProvisioningSecret,
             resolveShopDomain: (tenantId) =>
               withTenantTransaction(
                 pool,
@@ -137,9 +148,10 @@ export async function bootConvertApiServer(
                 },
                 { readOnly: true, statementTimeoutMs: 1_000 },
               ),
-            fallback: unboundHost,
+            fallback: orderLookupHostPort,
           })
-        : unboundHost);
+        : orderLookupHostPort;
+    const baseHostPort = overrides.hostPort ?? defaultHostPort;
     const hostPort = config.shadowMode
       ? wrapHostPortWithShadowFence(baseHostPort, { sinkUrl: config.shadowSinkUrl })
       : baseHostPort;
