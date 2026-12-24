@@ -24,6 +24,7 @@ import {
   namedStore,
   readConsoleSessionAccessToken,
   resolveBrowserSignInConfig,
+  RETURN_PATH_RE,
   signInDisabledResponse,
   signInUnavailableResponse,
   storeRefusedResponse,
@@ -1074,7 +1075,12 @@ export async function namedStoreRedirect(
     clean.search = address.search;
     return clean.href;
   }
-  const returnTo = page.length <= MAX_PAGE_LENGTH ? page : `/?store_id=${store}`;
+  // The sign-in goes home in place of an address that it will not carry, and the store would be lost.
+  const carried =
+    page.length <= MAX_PAGE_LENGTH &&
+    RETURN_PATH_RE.test(page) &&
+    !/%2f|%5c/i.test(page.split("?")[0]!);
+  const returnTo = carried ? page : `/?store_id=${store}`;
   return `${browser.config.adminOrigin}${buildSignInStartPath(returnTo, env)}`;
 }
 

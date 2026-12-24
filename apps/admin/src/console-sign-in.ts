@@ -16,7 +16,7 @@ export const SIGN_IN_START_PATH = "/auth/start";
 export const SIGN_IN_CALLBACK_PATH = "/auth/callback";
 export const SIGN_OUT_PATH = "/auth/sign-out";
 
-const RETURN_PATH_RE = /^\/(?!\/)[^\s\p{Cc}\\]*$/u;
+export const RETURN_PATH_RE = /^\/(?!\/)[^\s\p{Cc}\\]*$/u;
 const MAX_RETURN_PATH = 1_024;
 const MIN_COOKIE_KEY_BYTES = 32;
 

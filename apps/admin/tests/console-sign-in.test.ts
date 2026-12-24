@@ -431,6 +431,37 @@ describe("when Console opens Convert for a store", () => {
   });
 
   it.each([
+    `/rulesets?store_id=${STORE_A}&q=a\\b`,
+    `/a%2Fb?store_id=${STORE_A}`,
+    `//x?store_id=${STORE_A}`,
+  ])("still asks Console for the store when the sign-in cannot carry %s whole", async (page) => {
+    stubProduction();
+    expect(await sentTo(page)).toBe(startFor(`/?store_id=${STORE_A}`));
+  });
+
+  it("keeps the base path in both redirects", async () => {
+    const based = baseEnv({
+      CONSOLE_OIDC_STORE_BINDINGS_JSON: env["CONSOLE_OIDC_STORE_BINDINGS_JSON"]!,
+      CONVERT_ADMIN_BASE_PATH: "/convert",
+    });
+    const { set } = await signInThrough(startFor(`/?store_id=${STORE_A}`), { store_id: STORE_A });
+    const visit = (store: string) => {
+      const request = new NextRequest(`${ADMIN_ORIGIN}/convert/rulesets?store_id=${store}`, {
+        headers: { cookie: cookiePair(set[0]!) },
+        nextConfig: { basePath: "/convert" },
+      });
+      return namedStoreRedirect(request, request.nextUrl.pathname + request.nextUrl.search, {
+        env: based,
+        fetchJwks: jwksFetch,
+      });
+    };
+    expect(await visit(STORE_A)).toBe(`${ADMIN_ORIGIN}/convert/rulesets`);
+    expect(await visit(STORE_B)).toBe(
+      `${ADMIN_ORIGIN}/convert/auth/start?returnTo=${encodeURIComponent(`/convert/rulesets?store_id=${STORE_B}`)}`,
+    );
+  });
+
+  it.each([
     ["another store", { store_id: STORE_B }],
     ["no store", { store_id: undefined }],
   ])("refuses a token for %s and keeps no session", async (_, claims) => {
