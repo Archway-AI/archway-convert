@@ -26,5 +26,6 @@ export async function GET(request: Request): Promise<Response> {
     accessToken: auth.principal.authorization.slice("Bearer ".length),
     allowLoopbackHttp: settings.config.allowLoopbackHttp === true,
   });
-  return answer({ frame, consoleUrl: frame ? consoleUrl : null });
+  const { tenantId } = auth.principal;
+  return answer({ frame, consoleUrl: frame ? consoleUrl : null, tenantId });
 }

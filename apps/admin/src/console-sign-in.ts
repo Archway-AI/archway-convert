@@ -16,7 +16,7 @@ export const SIGN_IN_START_PATH = "/auth/start";
 export const SIGN_IN_CALLBACK_PATH = "/auth/callback";
 export const SIGN_OUT_PATH = "/auth/sign-out";
 
-export const RETURN_PATH_RE = /^\/(?!\/)[^\s\p{Cc}\\]*$/u;
+const RETURN_PATH_RE = /^\/(?!\/)[^\s\p{Cc}\\]*$/u;
 const MAX_RETURN_PATH = 1_024;
 const MIN_COOKIE_KEY_BYTES = 32;
 
@@ -153,45 +153,89 @@ export function namedStore(address: URL): string | null {
   return value && again === undefined && UUID.test(value) ? value.toLowerCase() : null;
 }
 
+/** A page of Convert's own, for an answer that must show nothing of a store. */
+function plainPage(
+  status: number,
+  title: string,
+  message: string,
+  links: string,
+  headers = new Headers(),
+): Response {
+  headers.set("content-type", "text/html; charset=utf-8");
+  headers.set(
+    "content-security-policy",
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+  );
+  headers.set("cache-control", "no-store");
+  headers.set("referrer-policy", "no-referrer");
+  headers.set("x-content-type-options", "nosniff");
+  return new Response(
+    `<!doctype html><html lang="en"><meta charset="utf-8">` +
+      `<meta name="viewport" content="width=device-width, initial-scale=1">` +
+      `<title>${title}</title><style>:root{color-scheme:light dark}` +
+      `body{font:100%/1.5 system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1.5rem}` +
+      `</style><main><h1>${title}</h1><p>${message}</p>${links}</main></html>`,
+    { status, headers },
+  );
+}
+
+const attribute = (value: string) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+
 /**
- * The answer to a sign-in that Console did not give a store for, or gave another one than asked. It drops
- * the session, so that nobody stays in the store they came from, and sends them nowhere by itself.
+ * The answer to a sign-in for a named store that Console did not open: it gave none, or another one. It
+ * drops the session, so that nobody stays in the store they came from, and sends them nowhere by itself.
+ * `asked` is the page that names the store.
  */
 export function storeRefusedResponse(
   config: ConsoleBrowserSignInConfig,
   answer: Response,
+  asked: URL,
 ): Response {
   const session = consoleSessionCookieName(config.oidc.clientId, config.secure);
-  const headers = new Headers({
-    "content-type": "text/html; charset=utf-8",
-    "content-security-policy":
-      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
-    "cache-control": "no-store",
-    "referrer-policy": "no-referrer",
-    "x-content-type-options": "nosniff",
-    [CONSOLE_SIGN_IN_ERROR_HEADER]: "store_refused",
-  });
+  const headers = new Headers({ [CONSOLE_SIGN_IN_ERROR_HEADER]: "store_refused" });
   // The kit's answer also ends the used sign-in attempt. A session that it set is not passed on.
   for (const cookie of answer.headers.getSetCookie()) {
     if (!cookie.startsWith(`${session}=`)) headers.append("set-cookie", cookie);
   }
   headers.append("set-cookie", clearSessionCookie(config));
-  const stores = new URL("/stores", config.oidc.issuer).href.replace(/"/g, "&quot;");
-  return new Response(
-    `<!doctype html><html lang="en"><meta charset="utf-8">` +
-      `<meta name="viewport" content="width=device-width, initial-scale=1">` +
-      `<title>Console did not open this store</title><style>:root{color-scheme:light dark}` +
-      `body{font:100%/1.5 system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1.5rem}` +
-      `</style><main><h1>Console did not open this store</h1>` +
-      `<p>Convert must be on for the store, and you must be an owner or admin.</p>` +
-      `<p><a href="${stores}">Choose another store in Console</a></p></main></html>`,
-    { status: 403, headers },
+  const stores = new URL("/stores", config.oidc.issuer).href;
+  return plainPage(
+    403,
+    "Console did not open this store",
+    "Convert must be on for the store, and you must be an owner or admin.",
+    `<p><a href="${attribute(stores)}">Choose another store in Console</a></p>` +
+      `<p><a href="${attribute(asked.href)}">Try again</a></p>`,
+    headers,
+  );
+}
+
+/** For a frame, where no sign-in can run. It names no data. */
+export function ownWindowResponse(address: string): Response {
+  return plainPage(
+    409,
+    "Convert cannot sign in inside a frame",
+    "This address names a store. Open Convert in its own window to work in it.",
+    `<p><a href="${attribute(address)}" target="_blank" rel="noopener">` +
+      `Open Convert in its own window</a></p>`,
   );
 }
 
 export function clearSessionCookie(config: ConsoleBrowserSignInConfig): string {
   const name = consoleSessionCookieName(config.oidc.clientId, config.secure);
   return `${name}=; Path=/; HttpOnly; SameSite=Lax${config.secure ? "; Secure" : ""}; Max-Age=0`;
+}
+
+/**
+ * The page that the kit brings a person back to, or `null` when it goes home instead. The kit's own rule.
+ */
+export function keptReturnPath(value: string | null, origin: string): string | null {
+  if (value === null || !RETURN_PATH_RE.test(value)) return null;
+  const url = new URL(value, origin);
+  if (url.origin !== origin || url.pathname.startsWith("//") || /%2f|%5c/i.test(url.pathname)) {
+    return null;
+  }
+  const path = `${url.pathname}${url.search}${url.hash}`;
+  return path.length > MAX_RETURN_PATH ? null : path;
 }
 
 /** Builds a safe relative `/auth/start?returnTo=...` target for an unauthenticated browser load. */

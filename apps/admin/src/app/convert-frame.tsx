@@ -4,6 +4,7 @@ import Link from "next/link";
 import { AppFrame, type FrameNavItem } from "@archwayai/ui/frame";
 import { adminApiPath } from "./admin-fetch";
 import { useConsoleFrame } from "./console-frame";
+import { useDraftStore } from "./draft-store";
 import { FrameTitleContext, isRouteActive, routes, useThemeMode } from "./workspace";
 
 function FrameLink({ href, ...rest }: ComponentProps<"a"> & { href: string }) {
@@ -49,7 +50,7 @@ export function ConvertFrame({
   footer: ReactNode;
   children: ReactNode;
 }) {
-  const consoleFrame = useConsoleFrame(consoleSignIn);
+  const consoleFrame = useConsoleFrame(consoleSignIn, useDraftStore().workspace?.tenantId);
   const [mode, toggleMode] = useThemeMode();
   const current = items.find(({ id }) => isRouteActive(pathname, id));
   const title = current?.label ?? "Convert";

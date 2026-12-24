@@ -21,10 +21,12 @@ import {
   consoleSessionCookieName,
   createConvertSignIn,
   hasConsoleSessionCookie,
+  keptReturnPath,
   namedStore,
+  ownWindowResponse,
   readConsoleSessionAccessToken,
   resolveBrowserSignInConfig,
-  RETURN_PATH_RE,
+  SIGN_IN_START_PATH,
   signInDisabledResponse,
   signInUnavailableResponse,
   storeRefusedResponse,
@@ -1048,6 +1050,14 @@ export async function resolveServerPageAuthorization(
 /** The longest page address that goes to Console and back with the sign-in. */
 const MAX_PAGE_LENGTH = 1_000;
 
+/** Path and query on Convert's own origin. They are set apart from it, so that "//host" stays a path. */
+function onOrigin(origin: string, address: URL): URL {
+  const own = new URL(origin);
+  own.pathname = address.pathname;
+  own.search = address.search;
+  return own;
+}
+
 /**
  * Where a page whose address names a store goes before it is drawn: to the sign-in for that store, or
  * to the same page without the names when the session is already for it. A store left in the address
@@ -1066,22 +1076,36 @@ export async function namedStoreRedirect(
   if (browser.kind !== "on") return null;
   const session = await createConvertSignIn(browser.config, options).read(request);
   if (session?.principal.storeId?.toLowerCase() === store) {
-    // Path and query are set apart from the origin, so that "//host" stays a path.
-    const clean = new URL(browser.config.adminOrigin);
     const address = new URL(request.url);
     address.searchParams.delete("org_id");
     address.searchParams.delete("store_id");
-    clean.pathname = address.pathname;
-    clean.search = address.search;
-    return clean.href;
+    return onOrigin(browser.config.adminOrigin, address).href;
   }
   // The sign-in goes home in place of an address that it will not carry, and the store would be lost.
   const carried =
-    page.length <= MAX_PAGE_LENGTH &&
-    RETURN_PATH_RE.test(page) &&
-    !/%2f|%5c/i.test(page.split("?")[0]!);
+    page.length <= MAX_PAGE_LENGTH && keptReturnPath(page, browser.config.adminOrigin) !== null;
   const returnTo = carried ? page : `/?store_id=${store}`;
   return `${browser.config.adminOrigin}${buildSignInStartPath(returnTo, env)}`;
+}
+
+/**
+ * The answer to a frame whose address names a store that the session is not for: no sign-in runs in a
+ * frame. `null` lets the frame draw. The session is then for the store, or Console sign-in is not what
+ * opens the page, as with Shopify and with a bearer token.
+ */
+export async function framedStoreResponse(
+  request: Request,
+  page: string,
+  options: ConsoleSignInRuntimeOptions = {},
+): Promise<Response | null> {
+  if (needsShopifyClientHydration(request.headers, options.env ?? process.env)) return null;
+  const target = await namedStoreRedirect(request, page, options);
+  // The other redirect only drops the names from an address that the session is already for.
+  if (!target || !new URL(target).pathname.endsWith(SIGN_IN_START_PATH)) return null;
+  const address = new URL(request.url);
+  // In its own window Convert draws its own menu.
+  address.searchParams.delete("embedded");
+  return ownWindowResponse(onOrigin(new URL(target).origin, address).href);
 }
 
 export async function handleConsoleSignInStart(
@@ -1091,13 +1115,26 @@ export async function handleConsoleSignInStart(
   const resolved = validateConsoleBrowserSignIn(options.env ?? process.env);
   if (resolved.kind === "off") return signInDisabledResponse();
   if (resolved.kind === "invalid") return signInUnavailableResponse();
-  // The kit sends Console the `store_id` of this request. The page to return to names it.
+  // The kit sends Console the `store_id` of this request. Only the page to return to may name it, and
+  // only when the sign-in goes back there: the callback has nothing else to hold the answer against.
   const address = new URL(request.url);
-  const returnTo = address.searchParams.get("returnTo") ?? "";
+  address.searchParams.delete("store_id");
   const origin = resolved.config.adminOrigin;
-  const store = URL.canParse(returnTo, origin) ? namedStore(new URL(returnTo, origin)) : null;
+  const returnTo = keptReturnPath(address.searchParams.get("returnTo"), origin);
+  const store = returnTo === null ? null : namedStore(new URL(returnTo, origin));
   if (store) address.searchParams.set("store_id", store);
   return createConvertSignIn(resolved.config, options).start(new Request(address, request));
+}
+
+/** Console errors that say it is busy and nothing about the person. */
+const BUSY_ERRORS = new Set(["server_error", "temporarily_unavailable"]);
+/** The refusals after which nobody stays in the store they came from. */
+const ENDING_REFUSALS = new Set(["console_refused", "store_selection_required", "token_refused"]);
+
+/** The page that a refused callback was for. Only the kit's page says it, as its first link. */
+async function refusedAddress(answer: Response, origin: string): Promise<URL | null> {
+  const href = /<a href="([^"]*)"/.exec(await answer.clone().text())?.[1]?.replace(/&amp;/g, "&");
+  return href && URL.canParse(href, origin) ? new URL(href, origin) : null;
 }
 
 export async function handleConsoleSignInCallback(
@@ -1111,13 +1148,19 @@ export async function handleConsoleSignInCallback(
   const signIn = createConvertSignIn(config, options);
   const answer = await signIn.callback(request);
   const refusal = answer.headers.get(CONSOLE_SIGN_IN_ERROR_HEADER);
-  if (refusal === "store_selection_required") return storeRefusedResponse(config, answer);
-  if (refusal === "console_refused" || refusal === "token_refused") {
+  if (refusal === "store_selection_required") {
+    const asked = await refusedAddress(answer, config.adminOrigin);
+    // A sign-in that named no store gets the kit's own page.
+    if (asked && namedStore(asked)) return storeRefusedResponse(config, answer, asked);
+  }
+  const busy = BUSY_ERRORS.has(new URL(request.url).searchParams.get("error") ?? "");
+  if (refusal && ENDING_REFUSALS.has(refusal) && !busy) {
     answer.headers.append("set-cookie", clearSessionCookie(config));
     return answer;
   }
   const location = answer.headers.get("location");
-  const asked = location ? namedStore(new URL(location)) : null;
+  const address = location ? new URL(location) : null;
+  const asked = address ? namedStore(address) : null;
   if (!asked) return answer;
   // Console must answer with the store that was asked for, and no other.
   const name = consoleSessionCookieName(config.oidc.clientId, config.secure);
@@ -1129,7 +1172,7 @@ export async function handleConsoleSignInCallback(
     : null;
   return session?.principal.storeId?.toLowerCase() === asked
     ? answer
-    : storeRefusedResponse(config, answer);
+    : storeRefusedResponse(config, answer, address!);
 }
 
 export async function handleConsoleSignOut(

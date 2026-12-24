@@ -9,6 +9,7 @@ import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { ReportError } from "../../report-error";
 import { parseWindowDays } from "../../window";
 import { DateWindow } from "../date-window";
+import { ShownStore } from "../draft-store";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
 import { SurveyPanels } from "./survey-panels";
 import { SurveysWorkspace } from "./surveys-workspace";
@@ -79,6 +80,7 @@ export default async function Surveys(props?: SurveysProps) {
     );
   return (
     <>
+      <ShownStore tenantId={tenantId} />
       <PageHeader title="Surveys" sample={false} shopDomain={shopDomain}>
         <DateWindow basePath="/surveys" days={report.data.days} />
       </PageHeader>

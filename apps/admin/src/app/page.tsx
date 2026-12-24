@@ -9,6 +9,7 @@ import { hasLiveConfigSource, loadConfigBaseline } from "../plan";
 import { ReportError } from "../report-error";
 import { sample } from "../sample";
 import { parseWindowDays } from "../window";
+import { ShownStore } from "./draft-store";
 import { OverviewWorkspace } from "./experiments/overview-workspace";
 import { OverviewReport, reportRows, type OverviewRow } from "./overview-report";
 import { ShopifyWorkspaceLoader } from "./shopify-workspace-loader";
@@ -123,6 +124,7 @@ export default async function Dashboard(props?: DashboardProps) {
       activeCount={data.activeExperimentsCount}
       notice={
         <p className="muted">
+          <ShownStore tenantId={data.tenantId} />
           Editing is unavailable because the configuration for this store could not be loaded.
         </p>
       }
