@@ -17,6 +17,7 @@ import { hashCartToken, recordExposure } from "@archwayai/convert-host";
 import {
   computeBucket,
   computeExposureHash,
+  pickBucketVariant,
   validateExperimentVariants,
 } from "@archwayai/convert-rules-engine";
 import { Hono, type MiddlewareHandler } from "hono";
@@ -189,18 +190,12 @@ function resolvePromoExperiment(
       }
     }
     const bucket = computeBucket(tenantSecret, tenantId, row.key, subjectToken);
-    let cursor = 0;
-    for (const variant of row.variants_json) {
-      cursor += variant.weight;
-      if (bucket < cursor) {
-        if (variant.isHoldout) return { show: false };
-        return {
-          show: true,
-          experiment: { experimentId: row.key, variantKey: variant.variantKey },
-        };
-      }
-    }
-    return { show: false };
+    const variant = pickBucketVariant(row.variants_json, bucket);
+    if (variant.isHoldout) return { show: false };
+    return {
+      show: true,
+      experiment: { experimentId: row.key, variantKey: variant.variantKey },
+    };
   }
 
   if (row.status === "concluded") {

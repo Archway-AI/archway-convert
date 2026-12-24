@@ -410,6 +410,26 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     );
     const deleted = await app.request(`/v1/quizzes/${extraKey}`, { headers: auth });
     expect(deleted.status).toBe(404);
+
+    // Quizzes with secrets or PII are dropped by WorkspaceSnapshot defense-in-depth, matching other workspace rows.
+    const secretKey = "secret-quiz";
+    await withTenantTransaction(h.db.pool, tenantC, (client) =>
+      client.query(
+        "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, $2, $3)",
+        [
+          tenantC,
+          secretKey,
+          JSON.stringify({
+            ...quiz,
+            key: secretKey,
+            title: "Contact ops@example.com for shpat_0123456789abcdef0123456789abcdef",
+            rulesetKey: lateRuleset,
+          }),
+        ],
+      ),
+    );
+    const filtered = await app.request(`/v1/quizzes/${secretKey}`, { headers: auth });
+    expect(filtered.status).toBe(404);
   });
 });
 

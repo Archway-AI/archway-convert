@@ -159,6 +159,14 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         order_count: "0",
         next_copurchase_refresh_at_order: "100",
       });
+      const revisions = await pool.query<{ tenant_id: string; snapshot_revision: string }>(
+        "select tenant_id::text, snapshot_revision::text from convert.tenants",
+      );
+      const revByTenant = new Map(
+        revisions.rows.map((row) => [row.tenant_id, BigInt(row.snapshot_revision)]),
+      );
+      expect((revByTenant.get(busy.tenantId) ?? 0n) > 0n).toBe(true);
+      expect((revByTenant.get(idle.tenantId) ?? 0n) > 0n).toBe(true);
     } finally {
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });

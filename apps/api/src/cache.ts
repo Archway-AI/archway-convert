@@ -439,6 +439,7 @@ async function loadWorkspace(
   for (const experiment of experiments) experimentsByKey[experiment.key] = experiment;
   const quizzesByKey: Record<string, unknown> = Object.create(null);
   for (const quiz of row.quizzes ?? []) {
+    if (!safeDefinition(quiz)) continue;
     quizzesByKey[quiz.key] = quiz.definition_json;
   }
   return freezeJson({
