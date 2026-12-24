@@ -156,7 +156,7 @@ beforeAll(async () => {
 afterAll(async () => h.db.drop());
 
 describe("GET /mcp/manifest", () => {
-  it("advertises both transports, the trace and MCP endpoints and all fourteen tools", async () => {
+  it("advertises both transports, the trace and MCP endpoints and all nineteen tools", async () => {
     const res = await h.app.request("/mcp/manifest");
     const body = (await res.json()) as { server: Row; endpoints: Row; tools: unknown };
     expect(body.server["transports"]).toEqual([
@@ -169,14 +169,16 @@ describe("GET /mcp/manifest", () => {
       tracePromo: { method: "POST", path: "/v1/debug/trace-promo", auth: "bearer" },
     });
     expect(names(body.tools)).toEqual(CONVERT_MCP_TOOLS.map((t) => t.name));
-    expect(CONVERT_MCP_TOOLS).toHaveLength(14);
+    expect(CONVERT_MCP_TOOLS).toHaveLength(19);
     expect(CONVERT_CONFIG_MCP_TOOLS.map((t) => t.name)).toEqual(
       CONVERT_MCP_TOOLS.slice(0, 4).map((t) => t.name),
     );
     for (const t of CONVERT_MCP_TOOLS) {
       expect(t.annotations.openWorldHint).toBe(false);
       expect(t.annotations.readOnlyHint).toBe(
-        t.name !== "convert_config_apply" && t.name !== "convert_experiment_promote_winner",
+        t.name !== "convert_config_apply" &&
+          t.name !== "convert_experiment_promote_winner" &&
+          t.name !== "convert_page_patch_apply",
       );
       expect(JSON.stringify(t.inputSchema)).not.toContain('"force"');
     }
@@ -274,7 +276,7 @@ describe("POST /v1/mcp protocol", () => {
 
   it("fails closed for a foreign or unknown tenant on every tenant-scoped tool", async () => {
     for (const t of CONVERT_MCP_TOOLS) {
-      if (t.name === "convert_config_validate") continue;
+      if (t.name === "convert_config_validate" || t.name === "convert_skills_get") continue;
       for (const tenantId of [tenantB, UNKNOWN_TENANT]) {
         const { body } = await rpc(
           "tools/call",
@@ -813,7 +815,7 @@ describe("POST /v1/debug", () => {
 });
 
 describe("archway-convert-config mcp --url (stdio proxy to /v1/mcp)", () => {
-  it("serves all fourteen tools over stdio with only a URL and an admin token", async () => {
+  it("serves all nineteen tools over stdio with only a URL and an admin token", async () => {
     const server = await new Promise<ServerType>((resolve) => {
       const s = serve({ fetch: h.app.fetch, port: 0, hostname: "127.0.0.1" }, () => resolve(s));
     });

@@ -273,6 +273,83 @@ export const CONVERT_GROWTH_MCP_TOOLS = [
   },
 ] as const;
 
+/** Block AST page-building, surgical patching, and live skills tools. */
+export const CONVERT_PAGE_AST_MCP_TOOLS = [
+  {
+    name: "convert_page_manifest_get",
+    description:
+      "Returns the tenant's active Convert archway-component-manifest/1 (Tier 1 CRO presets, Tier 2 primitives, slots, variants, props schemas, and Brand Kit tokens).",
+    inputSchema: tenantTool({ page_key: key }),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_page_document_get",
+    description:
+      "Returns a landing page's inline archway-page-block/1 AST, config revision, offerBindings, brandKit, and lock summary for page_key.",
+    inputSchema: tenantTool({ page_key: key }, ["page_key"]),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_page_patch_dry_run",
+    description:
+      "Applies an archway-ast-patch/1 request in memory against expected_revision, runs preflight lint (schema, locks, WCAG 2.1 contrast, showIf, single H1, alt text, safe URLs, secrets/PII, budgets) and HTML rendering, and returns diff, lintIssues, planHash, and previewHtmlBytes without writing.",
+    inputSchema: tenantTool(
+      {
+        page_key: key,
+        expected_revision: {
+          type: "string",
+          pattern: "^cfg_[0-9a-f]{16}$",
+          description: "Optional current config revision to check before planning.",
+        },
+        patch: object(
+          "An archway-ast-patch/1 request object (or single-level JSON string) with schemaVersion and ops.",
+        ),
+      },
+      ["page_key", "patch"],
+    ),
+    annotations: READ_ONLY,
+  },
+  {
+    name: "convert_page_patch_apply",
+    description:
+      "Applies a preflight-validated archway-ast-patch/1 patch to a landing page through governed config apply. Requires confirm: true, expected_revision, plan_hash from dry-run, idempotency_key, and approval_token for agent principals.",
+    inputSchema: tenantTool(
+      {
+        page_key: key,
+        patch: object(
+          "An archway-ast-patch/1 request object (or single-level JSON string) with schemaVersion and ops.",
+        ),
+        confirm: { type: "boolean", default: false },
+        expected_revision: { type: "string", pattern: "^cfg_[0-9a-f]{16}$" },
+        plan_hash: { type: "string", pattern: "^sha256:[0-9a-f]{64}$" },
+        idempotency_key: { type: "string", minLength: 1, maxLength: 128 },
+        approval_token: approvalToken,
+      },
+      ["page_key", "patch", "confirm", "expected_revision", "plan_hash", "idempotency_key"],
+    ),
+    annotations: GOVERNED_WRITE,
+  },
+  {
+    name: "convert_skills_get",
+    description:
+      "Lists available Convert page-building and Block AST patching skills when name is omitted, or fetches the live embedded SKILL.md for the named skill. Does not require tenant_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9_-]{0,63}$",
+          description: "Optional skill name. Omit to list all available skills.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+  },
+] as const;
+
 /** Every tool the remote `POST /v1/mcp` server exposes. `CONVERT_CONFIG_MCP_TOOLS` stays the stdio direct-DB subset. */
 export const CONVERT_MCP_TOOLS = [
   ...CONVERT_CONFIG_MCP_TOOLS.map((tool) =>
@@ -287,6 +364,7 @@ export const CONVERT_MCP_TOOLS = [
       : tool,
   ),
   ...CONVERT_GROWTH_MCP_TOOLS,
+  ...CONVERT_PAGE_AST_MCP_TOOLS,
 ] as const;
 
 export type ConvertMcpToolName = (typeof CONVERT_MCP_TOOLS)[number]["name"];
