@@ -1,6 +1,10 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { withTenantTransaction } from "@archwayai/convert-db";
-import { Secret, type ConvertHostPort } from "@archwayai/convert-host";
+import {
+  createShopifyShellCatalogHostPort,
+  Secret,
+  type ConvertHostPort,
+} from "@archwayai/convert-host";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 import { createShellOrderLookup } from "../src/runtime/shell-order-lookup.ts";
 import { createHarness, type Harness } from "./support/harness.ts";
@@ -23,13 +27,18 @@ beforeAll(async () => {
   h = await createHarness({
     shopifyApiKey: API_KEY,
     shopifyAppSecret: new Secret(APP_SECRET),
-    // Only what the live service has: no `getOrderSummary`, and no way to write order metafields.
-    hostPort: {
-      writeOrderMetafield: async () => ({ status: "failed", reason: "no_token" }),
-      resolveCatalogVariants: async () => [],
-      emitAnalyticsEvent: async () => undefined,
-      confirmOrderOwnership: (input) => lookup(input),
-    },
+    // Built as the live service builds it. The fallback has no `getOrderSummary` and cannot write order metafields.
+    hostPort: createShopifyShellCatalogHostPort({
+      bridgeOrigin: "https://app.example.com",
+      secret: new Secret(SHELL_SECRET),
+      resolveShopDomain: async () => SHOP,
+      fallback: {
+        writeOrderMetafield: async () => ({ status: "failed", reason: "no_token" }),
+        resolveCatalogVariants: async () => [],
+        emitAnalyticsEvent: async () => undefined,
+        confirmOrderOwnership: (input) => lookup(input),
+      },
+    }),
   });
   lookup = createShellOrderLookup({
     pool: h.db.pool,

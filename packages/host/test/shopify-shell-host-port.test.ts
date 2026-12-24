@@ -573,6 +573,7 @@ describe("createShopifyShellCatalogHostPort", () => {
     expect(await bare.confirmOrderOwnership({ tenantId: TENANT_A, orderId: "1" })).toBe(
       "unavailable",
     );
+    expect(bare.getOrderSummary).toBeUndefined();
     await expect(bare.emitAnalyticsEvent(ev)).rejects.toEqual(new HostPortError("refused"));
   });
 
