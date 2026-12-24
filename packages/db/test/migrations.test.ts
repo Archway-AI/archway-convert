@@ -15,6 +15,7 @@ const EXPECTED_TABLES = [
   "copurchase_variant_counts",
   "events_rollup_daily",
   "experiment_exposures",
+  "experiment_exposures_rollup_daily",
   "experiments",
   "gdpr_redaction_audit",
   "host_connections",

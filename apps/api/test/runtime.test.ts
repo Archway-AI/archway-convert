@@ -69,6 +69,9 @@ describe("standalone runtime configuration", () => {
       shopifyShellBridgeEnabled: false,
       hostedSurveysEnabled: false,
       quizzesEnabled: false,
+      snapshotListenEnabled: false,
+      snapshotListenDirectUrlConfigured: false,
+      snapshotProbeTtlMs: 30_000,
     });
   });
 

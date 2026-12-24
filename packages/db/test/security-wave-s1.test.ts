@@ -16,6 +16,10 @@ const HARDENED_FUNCTIONS = {
   "convert.redact_tenant_order_receipts(uuid)": "search_path=pg_catalog, convert, pg_temp",
   "convert.current_tenant_id()": "search_path=pg_catalog, pg_temp",
   "convert.mark_snapshot_changed()": "search_path=pg_catalog, pg_temp",
+  "convert.notify_snapshot_changed()": "search_path=pg_catalog, pg_temp",
+  "convert.sync_experiment_exposures_rollup_ins()": "search_path=pg_catalog, pg_temp",
+  "convert.sync_experiment_exposures_rollup_upd()": "search_path=pg_catalog, pg_temp",
+  "convert.sync_experiment_exposures_rollup_del()": "search_path=pg_catalog, pg_temp",
 } as const;
 
 describe("security wave S1 (migration 0013)", () => {

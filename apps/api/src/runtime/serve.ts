@@ -7,9 +7,16 @@ import {
 } from "@archwayai/convert-host";
 import pg from "pg";
 import { createApp, type ApiDeps } from "../app.ts";
+import {
+  createTenantSnapshotCache,
+  startSnapshotInvalidationListener,
+  type SnapshotInvalidationHandle,
+  type WorkspaceSnapshot,
+} from "../cache.ts";
 import { createShadowLeadSender } from "../routes/promo-leads.ts";
 import { createSignedStorefrontSessionResolver } from "../storefront-auth.ts";
 import { serveApi } from "../server.ts";
+import { ConvertTelemetry } from "../telemetry.ts";
 import { parseRuntimeEnv, type RuntimeConfig } from "./env.ts";
 import { createPgHostedSurveyDeps } from "./hosted-survey-pg.ts";
 import { createPgQuizDeps } from "./quiz-pg.ts";
@@ -95,80 +102,124 @@ export async function bootConvertApiServer(
     ? wrapHostPortWithShadowFence(baseHostPort, { sinkUrl: config.shadowSinkUrl })
     : baseHostPort;
   const runtime = await withRuntimePool(config, async (pool) => {
-    const app = createApp({
-      pool,
-      hostPort,
-      subjectHashKey: config.subjectHashKey,
-      ...(config.postPurchaseSigningKey
-        ? { postPurchaseSigningKey: config.postPurchaseSigningKey }
-        : {}),
-      ...(config.approvalSigningKey ? { approvalSigningKey: config.approvalSigningKey } : {}),
-      mcpAllowedOrigins: config.mcpAllowedOrigins,
-      ...(config.shopify
-        ? { shopifyApiKey: config.shopify.apiKey, shopifyAppSecret: config.shopify.appSecret }
-        : {}),
-      ...(config.storefrontSessionSecret
-        ? {
-            resolveStorefrontSession: createSignedStorefrontSessionResolver({
-              secret: config.storefrontSessionSecret,
-              previousSecrets: config.storefrontSessionPreviousSecrets,
-            }),
+    const telemetry = config.snapshotListenEnabled ? new ConvertTelemetry() : undefined;
+    const snapshotCache = config.snapshotListenEnabled
+      ? createTenantSnapshotCache<WorkspaceSnapshot>({
+          ttlMs: Math.max(config.snapshotProbeTtlMs * 5, 300_000),
+        })
+      : undefined;
+    const snapshotListener: SnapshotInvalidationHandle | undefined =
+      config.snapshotListenEnabled && snapshotCache
+        ? await startSnapshotInvalidationListener({
+            pool,
+            connectionString: config.snapshotListenDatabaseUrl ?? config.databaseUrl,
+            cache: snapshotCache,
+            safetyProbeTtlMs: config.snapshotProbeTtlMs,
+            telemetry,
+          })
+        : undefined;
+    try {
+      const app = createApp({
+        pool,
+        hostPort,
+        ...(snapshotCache ? { snapshotCache } : {}),
+        ...(telemetry ? { telemetry } : {}),
+        subjectHashKey: config.subjectHashKey,
+        ...(config.postPurchaseSigningKey
+          ? { postPurchaseSigningKey: config.postPurchaseSigningKey }
+          : {}),
+        ...(config.approvalSigningKey ? { approvalSigningKey: config.approvalSigningKey } : {}),
+        mcpAllowedOrigins: config.mcpAllowedOrigins,
+        ...(config.shopify
+          ? { shopifyApiKey: config.shopify.apiKey, shopifyAppSecret: config.shopify.appSecret }
+          : {}),
+        ...(config.storefrontSessionSecret
+          ? {
+              resolveStorefrontSession: createSignedStorefrontSessionResolver({
+                secret: config.storefrontSessionSecret,
+                previousSecrets: config.storefrontSessionPreviousSecrets,
+              }),
+            }
+          : {}),
+        resolveLeadWebhookTarget: config.resolveLeadWebhookTarget,
+        ...(config.shadowMode
+          ? {
+              shadowMode: true,
+              shadowSinkUrl: config.shadowSinkUrl,
+              sendLead: createShadowLeadSender({ sinkUrl: config.shadowSinkUrl }),
+            }
+          : {}),
+        oauthHandler: overrides.oauthHandler,
+        reconcileFunctions: overrides.reconcileFunctions,
+        ...(config.resolveProviderSecret
+          ? { resolveProviderSecret: config.resolveProviderSecret }
+          : { providerSecret: config.providerSecret }),
+        ...(config.resolveAdminSession ? { resolveAdminSession: config.resolveAdminSession } : {}),
+        ...(config.shopifyAdminSessionAuth
+          ? { shopifyAdminSessionAuth: config.shopifyAdminSessionAuth }
+          : {}),
+        ...(config.shopifyShellProvisioningSecret
+          ? {
+              shopifyShellProvisioningSecret: config.shopifyShellProvisioningSecret,
+              storefrontSessionSecret: config.storefrontSessionSecret,
+            }
+          : {}),
+        // Opt-in storefront surfaces: unset flags leave them unmounted, so every path stays a 404.
+        ...(config.enableHostedSurveys && config.hostedSurveySigningSecret
+          ? {
+              hostedSurveyDeps: createPgHostedSurveyDeps({
+                pool,
+                signingKey: config.hostedSurveySigningSecret.reveal(),
+              }),
+            }
+          : {}),
+        ...(config.enableQuizzes
+          ? {
+              quizDeps: createPgQuizDeps({
+                pool,
+                ...(snapshotCache ? { snapshotCache } : {}),
+                ...(telemetry ? { telemetry } : {}),
+              }),
+            }
+          : {}),
+        renderTimeoutMs: config.renderTimeoutMs,
+        rateLimits: { trustedProxyHops: config.trustedProxyHops },
+        resolveCommerceTenant:
+          commerce &&
+          (({ clientId, orgId }) =>
+            clientId === commerce.clientId && orgId?.toLowerCase() === commerce.orgId
+              ? { tenantId: commerce.orgId, secret: commerce.clientSecret }
+              : null),
+        webhooks:
+          !commerce || overrides.webhooks?.commerceReceiver
+            ? overrides.webhooks
+            : {
+                ...overrides.webhooks,
+                resolveCommerceWebhookTenant: ({ shopDomain }) =>
+                  shopDomain === commerce.shopDomain
+                    ? {
+                        tenantId: commerce.orgId,
+                        secret: commerce.clientSecret,
+                        proof: "signature",
+                      }
+                    : null,
+              },
+      });
+      const handle = await serveApi(app, { hostname: config.host, port: config.port });
+      return {
+        handle,
+        drain: async () => {
+          try {
+            await handle.close();
+          } finally {
+            await snapshotListener?.close();
           }
-        : {}),
-      resolveLeadWebhookTarget: config.resolveLeadWebhookTarget,
-      ...(config.shadowMode
-        ? {
-            shadowMode: true,
-            shadowSinkUrl: config.shadowSinkUrl,
-            sendLead: createShadowLeadSender({ sinkUrl: config.shadowSinkUrl }),
-          }
-        : {}),
-      oauthHandler: overrides.oauthHandler,
-      reconcileFunctions: overrides.reconcileFunctions,
-      ...(config.resolveProviderSecret
-        ? { resolveProviderSecret: config.resolveProviderSecret }
-        : { providerSecret: config.providerSecret }),
-      ...(config.resolveAdminSession ? { resolveAdminSession: config.resolveAdminSession } : {}),
-      ...(config.shopifyAdminSessionAuth
-        ? { shopifyAdminSessionAuth: config.shopifyAdminSessionAuth }
-        : {}),
-      ...(config.shopifyShellProvisioningSecret
-        ? {
-            shopifyShellProvisioningSecret: config.shopifyShellProvisioningSecret,
-            storefrontSessionSecret: config.storefrontSessionSecret,
-          }
-        : {}),
-      // Opt-in storefront surfaces: unset flags leave them unmounted, so every path stays a 404.
-      ...(config.enableHostedSurveys && config.hostedSurveySigningSecret
-        ? {
-            hostedSurveyDeps: createPgHostedSurveyDeps({
-              pool,
-              signingKey: config.hostedSurveySigningSecret.reveal(),
-            }),
-          }
-        : {}),
-      ...(config.enableQuizzes ? { quizDeps: createPgQuizDeps({ pool }) } : {}),
-      renderTimeoutMs: config.renderTimeoutMs,
-      rateLimits: { trustedProxyHops: config.trustedProxyHops },
-      resolveCommerceTenant:
-        commerce &&
-        (({ clientId, orgId }) =>
-          clientId === commerce.clientId && orgId?.toLowerCase() === commerce.orgId
-            ? { tenantId: commerce.orgId, secret: commerce.clientSecret }
-            : null),
-      webhooks:
-        !commerce || overrides.webhooks?.commerceReceiver
-          ? overrides.webhooks
-          : {
-              ...overrides.webhooks,
-              resolveCommerceWebhookTenant: ({ shopDomain }) =>
-                shopDomain === commerce.shopDomain
-                  ? { tenantId: commerce.orgId, secret: commerce.clientSecret, proof: "signature" }
-                  : null,
-            },
-    });
-    const handle = await serveApi(app, { hostname: config.host, port: config.port });
-    return { handle, drain: () => handle.close() };
+        },
+      };
+    } catch (error) {
+      await snapshotListener?.close().catch(() => {});
+      throw error;
+    }
   });
   return { server: runtime.handle, pool: runtime.pool, close: runtime.close };
 }
