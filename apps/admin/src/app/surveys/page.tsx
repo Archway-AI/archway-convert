@@ -11,6 +11,7 @@ import { parseWindowDays } from "../../window";
 import { DateWindow } from "../date-window";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
 import { SurveyPanels } from "./survey-panels";
+import { ShownStore } from "../workspace";
 import { SurveysWorkspace } from "./surveys-workspace";
 
 /** Synthetic aggregated responses per option, then Other. */
@@ -79,6 +80,7 @@ export default async function Surveys(props?: SurveysProps) {
     );
   return (
     <>
+      <ShownStore tenantId={tenantId} />
       <PageHeader title="Surveys" sample={false} shopDomain={shopDomain}>
         <DateWindow basePath="/surveys" days={report.data.days} />
       </PageHeader>

@@ -11,7 +11,7 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -1380,7 +1380,8 @@ export function useWorkspaceDraft(loaded: LoadedBaseline, saveBar: boolean) {
   const scope = draftScope(loaded);
   const { version, digest, profile, applyEnabled, tenantId } = loaded;
   const shopDomain = loaded.source === "live" ? loaded.shopDomain : undefined;
-  useEffect(() => {
+  // Before paint, so that the menu never shows the organization of the page before over this one.
+  useLayoutEffect(() => {
     if (!scope) return;
     return register({
       scope,

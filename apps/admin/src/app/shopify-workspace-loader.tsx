@@ -229,7 +229,7 @@ function render(props: ShopifyWorkspaceLoaderProps, loaded: Loaded): ReactNode {
     case "config-activity":
       return (
         <ConfigActivityView
-          audit={{ source: "live", entries: loaded.audit ?? [] }}
+          audit={{ source: "live", tenantId: baseline.tenantId, entries: loaded.audit ?? [] }}
           shopDomain={baseline.profile.host.shopDomain}
         />
       );

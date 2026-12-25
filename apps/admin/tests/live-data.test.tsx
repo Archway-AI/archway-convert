@@ -1391,7 +1391,8 @@ describe("multi-store Console OIDC", () => {
       await signIn({ store_id: STORE_A, store_role: "owner" });
       upstream.mockImplementation(() => Response.json(frame));
       const response = await ask();
-      expect(await response.json()).toEqual({ frame, consoleUrl: ISSUER });
+      // It also says which store it was read for, so that a page of another one reads again.
+      expect(await response.json()).toEqual({ frame, consoleUrl: ISSUER, tenantId });
       expect(response.headers.get("cache-control")).toContain("no-store");
       expect(upstream.mock.calls).toEqual([[`${ISSUER}/api/apps/v1/frame`]]);
       const [, init] = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/frame"))!;
@@ -1410,7 +1411,7 @@ describe("multi-store Console OIDC", () => {
     it("answers no frame when Console does not", async () => {
       await signIn({ store_id: STORE_A, store_role: "owner" });
       upstream.mockImplementation(() => new Response(null, { status: 503 }));
-      expect(await (await ask()).json()).toEqual({ frame: null, consoleUrl: null });
+      expect(await (await ask()).json()).toEqual({ frame: null, consoleUrl: null, tenantId });
     });
 
     it("answers no frame, and calls nobody, without Console sign-in", async () => {

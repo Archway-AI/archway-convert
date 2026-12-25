@@ -638,7 +638,11 @@ describe("admin API routes with a Shopify session and no CONVERT_TENANT_ID bindi
       source: "live",
       data: { tenantId: SHOP_TENANT },
     });
-    expect(await loadConfigAudit(token)).toEqual({ source: "live", entries: [] });
+    expect(await loadConfigAudit(token)).toEqual({
+      source: "live",
+      tenantId: SHOP_TENANT,
+      entries: [],
+    });
     expect(await loadConfigBaseline(null)).toMatchObject({ source: "unavailable", status: 401 });
     upstream.mockImplementation(async () => new Response("down", { status: 500 }));
     expect(await loadConfigBaseline(token)).toMatchObject({ source: "unavailable", status: 502 });

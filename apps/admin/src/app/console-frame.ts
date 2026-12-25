@@ -22,25 +22,35 @@ function withConsoleAddress(frame: ConsoleFrame, consoleUrl: string): ConsoleFra
   };
 }
 
-async function loadConsoleFrame(): Promise<ConsoleFrame | "unavailable"> {
+/** Console's answer, and the store of the sign-in that it was read with. */
+interface FrameRead {
+  readonly frame: ConsoleFrame | "unavailable";
+  readonly tenantId?: string | undefined;
+}
+
+async function loadConsoleFrame(): Promise<FrameRead> {
   try {
     const response = await adminFetch("/api/console/frame");
-    const { frame, consoleUrl } = (await response.json()) as {
+    const { frame, consoleUrl, tenantId } = (await response.json()) as {
       readonly frame?: ConsoleFrame | null;
       readonly consoleUrl?: string | null;
+      readonly tenantId?: string;
     };
-    return response.ok && frame && consoleUrl
-      ? withConsoleAddress(frame, consoleUrl)
-      : "unavailable";
+    const usable = response.ok && frame && consoleUrl;
+    return { frame: usable ? withConsoleAddress(frame, consoleUrl) : "unavailable", tenantId };
   } catch {
-    return "unavailable";
+    return { frame: "unavailable" };
   }
 }
 
-export function useConsoleFrame(consoleSignIn: boolean): ConsoleFrameState {
-  const [read, setRead] = useState<ConsoleFrame | "unavailable">();
+/** `tenantId` is the store of the page in the frame, when the page says one. */
+export function useConsoleFrame(consoleSignIn: boolean, tenantId?: string): ConsoleFrameState {
+  const [read, setRead] = useState<FrameRead>();
+  // Read once, and again for a page of another store than the frame on hand was read for. Another tab
+  // can sign this browser in to that store without reloading this one.
+  const due = !read ? "first" : tenantId && tenantId !== read.tenantId ? tenantId : "";
   useEffect(() => {
-    if (!consoleSignIn) return;
+    if (!consoleSignIn || !due) return;
     let current = true;
     void loadConsoleFrame().then((next) => {
       if (current) setRead(next);
@@ -48,6 +58,9 @@ export function useConsoleFrame(consoleSignIn: boolean): ConsoleFrameState {
     return () => {
       current = false;
     };
-  }, [consoleSignIn]);
-  return consoleSignIn ? (read ?? "loading") : "none";
+  }, [consoleSignIn, due]);
+  if (!consoleSignIn) return "none";
+  if (!read) return "loading";
+  // The frame of another store is not shown, since it may name another organization.
+  return due && read.frame !== "unavailable" ? "loading" : read.frame;
 }

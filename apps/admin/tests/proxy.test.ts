@@ -11,8 +11,8 @@ afterEach(() => vi.unstubAllEnvs());
  * The embed header value the app receives, or null. Next replaces the request headers with exactly
  * the `x-middleware-override-headers` set, so an unlisted header is deleted, not passed through.
  */
-function forwarded(url: string, init?: { headers?: Record<string, string> }) {
-  const response = proxy(new NextRequest(url, init));
+async function forwarded(url: string, init?: { headers?: Record<string, string> }) {
+  const response = await proxy(new NextRequest(url, init));
   const overridden = response.headers.get("x-middleware-override-headers");
   expect(overridden).not.toBeNull();
   if (!overridden!.split(",").includes(EMBED_QUERY_HEADER)) return null;
@@ -20,17 +20,17 @@ function forwarded(url: string, init?: { headers?: Record<string, string> }) {
 }
 
 describe("proxy", () => {
-  it.each(["/?embedded=1", "/rulesets?a=b&embedded=true"])("flags %s as embedded", (path) => {
-    expect(forwarded("http://127.0.0.1" + path)).toBe("1");
+  it.each(["/?embedded=1", "/rulesets?a=b&embedded=true"])("flags %s as embedded", async (path) => {
+    expect(await forwarded("http://127.0.0.1" + path)).toBe("1");
   });
 
-  it.each(["/", "/?embedded=0", "/?embedded=yes"])("leaves %s standalone", (path) => {
-    expect(forwarded("http://127.0.0.1" + path)).toBeNull();
+  it.each(["/", "/?embedded=0", "/?embedded=yes"])("leaves %s standalone", async (path) => {
+    expect(await forwarded("http://127.0.0.1" + path)).toBeNull();
   });
 
-  it("drops a caller-supplied embed header", () => {
+  it("drops a caller-supplied embed header", async () => {
     expect(
-      forwarded("http://127.0.0.1/promos", { headers: { [EMBED_QUERY_HEADER]: "1" } }),
+      await forwarded("http://127.0.0.1/promos", { headers: { [EMBED_QUERY_HEADER]: "1" } }),
     ).toBeNull();
   });
 
@@ -65,8 +65,8 @@ const page = (url = "http://127.0.0.1/", headers?: Record<string, string>) =>
   proxy(new NextRequest(url, headers ? { headers } : undefined));
 
 describe("proxy security headers", () => {
-  it("sends a fresh nonce and the pinned pre-paint hash in script-src", () => {
-    const [first, second] = [page(), page()];
+  it("sends a fresh nonce and the pinned pre-paint hash in script-src", async () => {
+    const [first, second] = [await page(), await page()];
     const scripts = policy(first)["script-src"]!;
     const nonce = scripts.find((source) => source.startsWith("'nonce-"))!.slice(7, -1);
     expect(Buffer.from(nonce, "base64")).toHaveLength(16);
@@ -88,8 +88,8 @@ describe("proxy security headers", () => {
     });
   });
 
-  it("forwards the policy so Next stamps the same nonce on its own inline scripts", () => {
-    const response = page("http://127.0.0.1/", {
+  it("forwards the policy so Next stamps the same nonce on its own inline scripts", async () => {
+    const response = await page("http://127.0.0.1/", {
       "content-security-policy": "script-src 'nonce-attacker'",
       "x-nonce": "attacker",
     });
@@ -100,19 +100,19 @@ describe("proxy security headers", () => {
     expect(forwardedHeader(response, "x-nonce")).toBe(nonce);
   });
 
-  it("denies framing by default with frame-ancestors 'none' and X-Frame-Options", () => {
-    const response = page();
+  it("denies framing by default with frame-ancestors 'none' and X-Frame-Options", async () => {
+    const response = await page();
     expect(policy(response)["frame-ancestors"]).toEqual(["'none'"]);
     expect(response.headers.get("x-frame-options")).toBe("DENY");
   });
 
-  it("lists valid configured frame ancestors and drops X-Frame-Options", () => {
+  it("lists valid configured frame ancestors and drops X-Frame-Options", async () => {
     vi.stubEnv(
       "CONVERT_ADMIN_FRAME_ANCESTORS",
       "https://console.example.com, https://admin.shopify.com/ http://localhost:3000 " +
         "http://evil.example https://*.example.com https://a.example.com/path https://x;y.com",
     );
-    const response = page();
+    const response = await page();
     expect(policy(response)["frame-ancestors"]).toEqual([
       "https://console.example.com",
       "https://admin.shopify.com",
@@ -121,28 +121,28 @@ describe("proxy security headers", () => {
     expect(response.headers.has("x-frame-options")).toBe(false);
   });
 
-  it("refuses loopback http frame ancestors in production", () => {
+  it("refuses loopback http frame ancestors in production", async () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("CONVERT_ADMIN_FRAME_ANCESTORS", "http://localhost:3000,http://127.0.0.1:4000");
-    const response = page();
+    const response = await page();
     expect(policy(response)["frame-ancestors"]).toEqual(["'none'"]);
     expect(response.headers.get("x-frame-options")).toBe("DENY");
   });
 
-  it("allows the Console origin to frame embedded mode only", () => {
+  it("allows the Console origin to frame embedded mode only", async () => {
     vi.stubEnv("CONVERT_CONSOLE_URL", "https://console.example.com/stores/convert");
-    expect(policy(page())["frame-ancestors"]).toEqual(["'none'"]);
-    const embedded = page("http://127.0.0.1/promos?embedded=1");
+    expect(policy(await page())["frame-ancestors"]).toEqual(["'none'"]);
+    const embedded = await page("http://127.0.0.1/promos?embedded=1");
     expect(policy(embedded)["frame-ancestors"]).toEqual(["https://console.example.com"]);
     expect(embedded.headers.has("x-frame-options")).toBe(false);
     vi.stubEnv("CONVERT_ADMIN_EMBEDDED", "1");
-    expect(policy(page())["frame-ancestors"]).toEqual(["https://console.example.com"]);
+    expect(policy(await page())["frame-ancestors"]).toEqual(["https://console.example.com"]);
     vi.stubEnv("CONVERT_CONSOLE_URL", "http://console.example.com");
-    expect(page().headers.get("x-frame-options")).toBe("DENY");
+    expect((await page()).headers.get("x-frame-options")).toBe("DENY");
   });
 
-  it("marks every response private, uncached, unsniffable and free of powerful features", () => {
-    const response = page("http://127.0.0.1/api/config/plan");
+  it("marks every response private, uncached, unsniffable and free of powerful features", async () => {
+    const response = await page("http://127.0.0.1/api/config/plan");
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
     expect(response.headers.get("permissions-policy")).toBe(
@@ -152,26 +152,28 @@ describe("proxy security headers", () => {
     expect(response.headers.get("vary")).toBe("Authorization");
   });
 
-  it("sends HSTS over https and in production only", () => {
+  it("sends HSTS over https and in production only", async () => {
     const hsts = "max-age=31536000; includeSubDomains";
-    expect(page().headers.has("strict-transport-security")).toBe(false);
-    expect(page("https://admin.example.com/").headers.get("strict-transport-security")).toBe(hsts);
+    expect((await page()).headers.has("strict-transport-security")).toBe(false);
+    expect(
+      (await page("https://admin.example.com/")).headers.get("strict-transport-security"),
+    ).toBe(hsts);
     vi.stubEnv("NODE_ENV", "production");
-    expect(page().headers.get("strict-transport-security")).toBe(hsts);
+    expect((await page()).headers.get("strict-transport-security")).toBe(hsts);
   });
 
-  it("leaves Shopify out of the policy without a valid App Bridge API key", () => {
+  it("leaves Shopify out of the policy without a valid App Bridge API key", async () => {
     for (const value of [undefined, "", "not-a-key", "0123456789abcdef"]) {
       vi.stubEnv("CONVERT_SHOPIFY_API_KEY", value);
-      const csp = page().headers.get("content-security-policy")!;
+      const csp = (await page()).headers.get("content-security-policy")!;
       expect(csp).not.toContain("shopify");
-      expect(policy(page())["connect-src"]).toEqual(["'self'"]);
+      expect(policy(await page())["connect-src"]).toEqual(["'self'"]);
     }
   });
 
-  it("allows the App Bridge script and Shopify APIs with a valid API key", () => {
+  it("allows the App Bridge script and Shopify APIs with a valid API key", async () => {
     vi.stubEnv("CONVERT_SHOPIFY_API_KEY", "0123456789abcdef0123456789abcdef");
-    const directives = policy(page());
+    const directives = policy(await page());
     expect(directives["script-src"]!.at(-1)).toBe("https://cdn.shopify.com");
     expect(directives["script-src"]!.filter((s) => s.includes("shopify"))).toHaveLength(1);
     expect(directives["connect-src"]).toEqual(["'self'", "https://*.shopify.com"]);

@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { framedStoreResponse, namedStoreRedirect } from "./auth";
 import {
   CONVERT_ADMIN_THEME_SCRIPT_SHA256,
   parseConsoleReturnUrl,
@@ -56,11 +57,30 @@ function contentSecurityPolicy(nonce: string, ancestors: readonly string[]) {
 }
 
 /**
+ * What a page whose address names a store gets instead of being drawn, or `null`. A frame cannot sign
+ * in, so it gets another answer than the person's own window.
+ */
+async function namedStoreAnswer(request: NextRequest) {
+  const { pathname, search } = request.nextUrl;
+  if (request.method !== "GET" || pathname.startsWith("/api/") || pathname.startsWith("/auth/")) {
+    return null;
+  }
+  if (/^(iframe|frame|embed|object)$/.test(request.headers.get("sec-fetch-dest") ?? "")) {
+    return framedStoreResponse(request, pathname + search);
+  }
+  const target = await namedStoreRedirect(request, pathname + search);
+  return target ? NextResponse.redirect(target, 303) : null;
+}
+
+/**
  * Sets the per-request CSP and security headers, and forwards `?embedded=1` to the root layout as
  * a trusted header (presentation only). Next reads the script nonce from the forwarded
  * `content-security-policy` request header and attaches it to its own inline scripts.
+ *
+ * A page whose address names a store is decided before it is drawn, so that nothing of another store
+ * shows: see `namedStoreRedirect` and `framedStoreResponse`.
  */
-export function proxy(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   const production = process.env.NODE_ENV === "production";
   const queryEmbedded = parseEmbeddedMode({
     searchEmbedded: request.nextUrl.searchParams.get("embedded"),
@@ -76,7 +96,7 @@ export function proxy(request: NextRequest) {
   if (queryEmbedded) headers.set(EMBED_QUERY_HEADER, "1");
   headers.set("x-nonce", nonce);
   headers.set("content-security-policy", csp);
-  const response = NextResponse.next({ request: { headers } });
+  const response = (await namedStoreAnswer(request)) ?? NextResponse.next({ request: { headers } });
 
   response.headers.set("content-security-policy", csp);
   for (const [name, value] of Object.entries(RESPONSE_HEADERS)) response.headers.set(name, value);

@@ -3,7 +3,7 @@ import type { ConfigAuditResult } from "../../plan";
 import { PageHeader } from "../../page-header";
 import { draftScope } from "../draft-scope";
 import { PeerTabs } from "../peer-tabs";
-import { PageTitle, WorkspaceStateSync } from "../workspace";
+import { PageTitle, ShownStore, WorkspaceStateSync } from "../workspace";
 import { ConfigActivity } from "./activity";
 import Editor, { type EditorView } from "./editor";
 
@@ -30,6 +30,7 @@ export function ConfigActivityView({
 }) {
   return (
     <>
+      {audit.source === "live" && <ShownStore tenantId={audit.tenantId} />}
       {audit.source === "error" ? (
         <>
           <WorkspaceStateSync state="unavailable" />

@@ -233,6 +233,21 @@ export function FocusModeSync({ active }: { active: boolean }) {
   return null;
 }
 
+export const ShownStoreContext = createContext<(tenantId: string | undefined) => void>(() => {});
+
+/**
+ * Says which store a view without a draft shows, so that the menu names that store's organization.
+ * It runs before paint, so the organization of the page before is never seen over this one.
+ */
+export function ShownStore({ tenantId }: { tenantId: string | undefined }) {
+  const report = useContext(ShownStoreContext);
+  useLayoutEffect(() => {
+    report(tenantId);
+    return () => report(undefined);
+  }, [report, tenantId]);
+  return null;
+}
+
 export function WorkspaceStatus({ state }: { state: WorkspaceState }) {
   return (
     <span className="row workspace-status" data-state={state}>

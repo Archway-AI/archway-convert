@@ -4,6 +4,7 @@ import Link from "next/link";
 import { AppFrame, type FrameNavItem } from "@archwayai/ui/frame";
 import { adminApiPath } from "./admin-fetch";
 import { useConsoleFrame } from "./console-frame";
+import { useDraftStore } from "./draft-store";
 import { FrameTitleContext, isRouteActive, routes, useThemeMode } from "./workspace";
 
 function FrameLink({ href, ...rest }: ComponentProps<"a"> & { href: string }) {
@@ -34,6 +35,7 @@ function submitSignOut() {
 export function ConvertFrame({
   pathname,
   consoleSignIn,
+  shownStore,
   browserSignIn = false,
   consoleUrl,
   focusMode,
@@ -42,6 +44,8 @@ export function ConvertFrame({
 }: {
   pathname: string;
   consoleSignIn: boolean;
+  /** The store of a view without a draft. The draft says it for the others. */
+  shownStore: string | undefined;
   browserSignIn?: boolean;
   consoleUrl: string | undefined;
   focusMode: boolean;
@@ -49,7 +53,10 @@ export function ConvertFrame({
   footer: ReactNode;
   children: ReactNode;
 }) {
-  const consoleFrame = useConsoleFrame(consoleSignIn);
+  const consoleFrame = useConsoleFrame(
+    consoleSignIn,
+    useDraftStore().workspace?.tenantId ?? shownStore,
+  );
   const [mode, toggleMode] = useThemeMode();
   const current = items.find(({ id }) => isRouteActive(pathname, id));
   const title = current?.label ?? "Convert";
