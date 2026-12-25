@@ -14,9 +14,17 @@
     "convert_experiment_sample_size",
     "convert_experiment_promote_plan",
     "convert_draft_bundle",
-    "convert_draft_experiment"
+    "convert_draft_experiment",
+    "convert_page_manifest_get",
+    "convert_page_document_get",
+    "convert_page_patch_dry_run",
+    "convert_skills_get"
   ],
-  "requireApproval": ["convert_config_apply", "convert_experiment_promote_winner"],
+  "requireApproval": [
+    "convert_config_apply",
+    "convert_experiment_promote_winner",
+    "convert_page_patch_apply"
+  ],
   "constraints": {
     "forbidSelfApproval": true,
     "requirePlanHashOnConfigApply": true,

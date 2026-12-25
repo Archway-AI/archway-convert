@@ -190,7 +190,10 @@ export async function readCurrentStateInTx(
     mdx_blocks_ref: string | null;
     ruleset_key: string | null;
     experiment_key: string | null;
-    bindings_json: Pick<ProfileLandingPage, "attributeBinding" | "flowBindings">;
+    bindings_json: Pick<
+      ProfileLandingPage,
+      "attributeBinding" | "flowBindings" | "pageAst" | "brandKit"
+    >;
     offer_bindings_json: ProfileLandingPage["offerBindings"];
     targeting_json: ProfileLandingPage["targeting"];
     enabled: boolean;
@@ -378,6 +381,8 @@ export async function readCurrentStateInTx(
     ...(row.experiment_key !== null ? { experimentKey: row.experiment_key } : {}),
     attributeBinding: row.bindings_json.attributeBinding,
     flowBindings: row.bindings_json.flowBindings,
+    ...(row.bindings_json.pageAst !== undefined ? { pageAst: row.bindings_json.pageAst } : {}),
+    ...(row.bindings_json.brandKit !== undefined ? { brandKit: row.bindings_json.brandKit } : {}),
     offerBindings: row.offer_bindings_json,
     targeting: row.targeting_json,
     enabled: row.enabled,
@@ -783,6 +788,8 @@ async function reconcileTenantProfileInTx(
         JSON.stringify({
           attributeBinding: page.attributeBinding,
           flowBindings: page.flowBindings,
+          ...(page.pageAst !== undefined ? { pageAst: page.pageAst } : {}),
+          ...(page.brandKit !== undefined ? { brandKit: page.brandKit } : {}),
         }),
       ],
     );

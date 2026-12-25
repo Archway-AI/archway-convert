@@ -59,6 +59,13 @@ export interface ApplyConfigV1Options extends DiffConfigV1Options {
   /** Required on a live apply: the `plan_hash` of the reviewed plan. */
   readonly planHash?: string | undefined;
   readonly idempotencyKey?: string | undefined;
+  /**
+   * Optional caller-level canonical fingerprint (e.g., `{ pageKey, patch }` for `convert_page_patch_apply`)
+   * mixed into `request_hash` so distinct operations cannot collide on the same idempotency key.
+   */
+  readonly idempotencyFingerprint?: string | undefined;
+  /** Optional policy hook evaluated inside the locked transaction after planning and before persistence. */
+  readonly validatePlan?: ((plan: ConvertConfigDiffPlan) => void) | undefined;
   readonly beforeCommit?: ApplyProfileOptions["beforeCommit"];
 }
 
@@ -264,8 +271,34 @@ function parseOptional(
   return parsed;
 }
 
-function parseIdempotencyKey(raw: string): string | null {
+export function parseIdempotencyKeyValue(raw: string): string | null {
   return IDEMPOTENCY_KEY_RE.test(raw) && scanForSecretsOrPii(raw).length === 0 ? raw : null;
+}
+
+export function computeConfigApplyRequestHash(input: {
+  readonly expectedRevision?: string | null | undefined;
+  readonly planHash?: string | null | undefined;
+  readonly prune: boolean;
+  readonly resources: unknown;
+  readonly specifiedSections: readonly string[];
+  readonly specifiedHostFields: readonly string[];
+  readonly idempotencyFingerprint?: string | undefined;
+}): string {
+  return sha256Hex(
+    canonicalCompactJson({
+      expected_revision: input.expectedRevision ?? null,
+      plan_hash: input.planHash ?? null,
+      prune: input.prune,
+      resources: input.resources,
+      specified_sections: input.specifiedSections,
+      // Field presence is part of the request: omitting `secret_slot_ref` keeps the current ref while an explicit
+      // `null` clears it, so reusing a key across the two must conflict rather than replay.
+      specified_host_fields: input.specifiedHostFields,
+      ...(input.idempotencyFingerprint !== undefined
+        ? { idempotency_fingerprint: input.idempotencyFingerprint }
+        : {}),
+    }),
+  );
 }
 
 /**
@@ -294,7 +327,7 @@ export async function applyConfigV1(
   );
   const idempotencyKey = parseOptional(
     options.idempotencyKey,
-    parseIdempotencyKey,
+    parseIdempotencyKeyValue,
     "idempotency_key must be 1-128 visible ASCII characters",
   );
   if (!dryRun && (expectedRevision === undefined || planHash === undefined)) {
@@ -312,18 +345,15 @@ export async function applyConfigV1(
         errors: validation.errors,
       });
     }
-    const requestHash = sha256Hex(
-      canonicalCompactJson({
-        expected_revision: expectedRevision ?? null,
-        plan_hash: planHash ?? null,
-        prune,
-        resources: validation.resources,
-        specified_sections: validation.specified_sections,
-        // Field presence is part of the request: omitting `secret_slot_ref` keeps the current ref while an explicit
-        // `null` clears it, so reusing a key across the two must conflict rather than replay.
-        specified_host_fields: validation.specified_host_fields,
-      }),
-    );
+    const requestHash = computeConfigApplyRequestHash({
+      expectedRevision: expectedRevision ?? null,
+      planHash: planHash ?? null,
+      prune,
+      resources: validation.resources,
+      specifiedSections: validation.specified_sections,
+      specifiedHostFields: validation.specified_host_fields,
+      idempotencyFingerprint: options.idempotencyFingerprint,
+    });
 
     return withTenantTransaction(
       pool,
@@ -367,6 +397,8 @@ export async function applyConfigV1(
             actual_plan_hash: plan.plan_hash,
           });
         }
+
+        options.validatePlan?.(plan);
 
         const desiredProfile = fromConvertConfigV1(plan.effective_desired);
         // Before any write or host reconciliation: an apply that cannot be rolled back must not happen.
