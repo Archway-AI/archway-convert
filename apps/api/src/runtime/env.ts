@@ -236,6 +236,49 @@ function parseCommerce(env: Record<string, string | undefined>) {
   };
 }
 
+const httpsOrigin = z.string().refine((raw) => {
+  if (!URL.canParse(raw)) return false;
+  const url = new URL(raw);
+  return url.protocol === "https:" && url.origin === raw;
+});
+
+const installedCommerceHost = z.object({
+  COMMERCE_HOST_ORIGIN: httpsOrigin,
+  CONVERT_APP_ORIGIN: httpsOrigin,
+  CONVERT_CUSTODY_ORIGIN: httpsOrigin,
+  CONVERT_CUSTODY_TOKEN: secret,
+  CONVERT_DISPATCH_ORIGIN: httpsOrigin,
+  CONVERT_DISPATCH_SECRET: z
+    .string()
+    .refine((value) => isStrongForMode(value, true))
+    .transform((value) => new Secret(value)),
+});
+
+function parseInstalledCommerceHost(
+  env: Record<string, string | undefined>,
+  commerce: ReturnType<typeof parseCommerce>,
+) {
+  if (Object.keys(installedCommerceHost.shape).every((key) => env[key] === undefined))
+    return undefined;
+  const result = installedCommerceHost.safeParse(env);
+  if (
+    !result.success ||
+    !commerce ||
+    !/^[a-z0-9][a-z0-9_-]*\.myshopify\.com$/.test(commerce.shopDomain)
+  ) {
+    throw new Error("Incomplete or invalid installed Commerce host");
+  }
+  return {
+    ...commerce,
+    origin: result.data.COMMERCE_HOST_ORIGIN,
+    appOrigin: result.data.CONVERT_APP_ORIGIN,
+    custodyOrigin: result.data.CONVERT_CUSTODY_ORIGIN,
+    custodyToken: result.data.CONVERT_CUSTODY_TOKEN,
+    dispatchOrigin: result.data.CONVERT_DISPATCH_ORIGIN,
+    dispatchSecret: result.data.CONVERT_DISPATCH_SECRET,
+  };
+}
+
 /** The Admin scopes Convert needs. Must match `shopify.app.toml` and `docs/shopify-plus-deploy.md`. */
 export const SHOPIFY_REQUIRED_SCOPES = [
   "read_products",
@@ -544,6 +587,13 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     );
   }
   const shadowMode = parseShadowMode(env);
+  const commerceHost = parseInstalledCommerceHost(env, commerce);
+  if (
+    commerceHost &&
+    (shadowMode || shopifyCatalogBridgeUrl || shopify || values.SHOPIFY_SHELL_PROVISIONING_SECRET)
+  ) {
+    throw new Error("An installed Commerce host requires its own non-shadow process");
+  }
   const shadowSinkUrl = parseConvertShadowSinkUrl(env.CONVERT_SHADOW_SINK_URL);
   const shopifyAdminSessionAuthEnabled = parseShopifyAdminSessionAuthEnabled(env);
   const shopifyAdminSessionAutoProvision = parseShopifyAdminSessionAutoProvision(env);
@@ -571,6 +621,8 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     CONVERT_POST_PURCHASE_SIGNING_KEY: [values.CONVERT_POST_PURCHASE_SIGNING_KEY],
     CONVERT_APPROVAL_SIGNING_KEY: [values.CONVERT_APPROVAL_SIGNING_KEY],
     COMMERCE_CLIENT_SECRET: [commerce?.clientSecret],
+    CONVERT_CUSTODY_TOKEN: [commerceHost?.custodyToken],
+    CONVERT_DISPATCH_SECRET: [commerceHost?.dispatchSecret],
     SHOPIFY_APP_SECRET: [shopify?.appSecret],
     CONVERT_LEAD_TARGETS_JSON: leadTargets?.secrets ?? [],
     SHOPIFY_SHELL_PROVISIONING_SECRET: [values.SHOPIFY_SHELL_PROVISIONING_SECRET],
@@ -611,6 +663,7 @@ export function parseRuntimeEnv(env: Record<string, string | undefined>) {
     shadowMode,
     shadowSinkUrl,
     commerce,
+    commerceHost,
     shopify,
     shopifyShellProvisioningSecret: values.SHOPIFY_SHELL_PROVISIONING_SECRET,
     shopifyCatalogBridgeUrl,

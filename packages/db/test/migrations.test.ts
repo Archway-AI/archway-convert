@@ -19,6 +19,7 @@ const EXPECTED_TABLES = [
   "experiments",
   "gdpr_redaction_audit",
   "host_connections",
+  "host_delivery_claims",
   "hosted_survey_submissions",
   "installed_app_extensions",
   "landing_pages",

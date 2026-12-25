@@ -21,6 +21,7 @@ import { ConvertTelemetry } from "../telemetry.ts";
 import { parseRuntimeEnv, type RuntimeConfig } from "./env.ts";
 import { createPgHostedSurveyDeps } from "./hosted-survey-pg.ts";
 import { createPgQuizDeps } from "./quiz-pg.ts";
+import { bindInstalledCommerceHost } from "./commerce.ts";
 import { createShellOrderLookup } from "./shell-order-lookup.ts";
 
 const unboundHost: ConvertHostPort = {
@@ -92,6 +93,7 @@ export async function bootConvertApiServer(
     env.NODE_ENV === "production" &&
     !overrides.hostPort &&
     env.CONVERT_ALLOW_UNBOUND_HOST !== "true" &&
+    env.COMMERCE_HOST_ORIGIN === undefined &&
     env.CONVERT_SHOPIFY_CATALOG_BRIDGE_URL === undefined
   ) {
     throw new Error(
@@ -106,6 +108,7 @@ export async function bootConvertApiServer(
     env.NODE_ENV === "production" &&
     !overrides.hostPort &&
     !hasCatalogBridge &&
+    !config.commerceHost &&
     env.CONVERT_ALLOW_UNBOUND_HOST !== "true"
   ) {
     throw new Error(
@@ -154,7 +157,8 @@ export async function bootConvertApiServer(
             fallback: orderLookupHostPort,
           })
         : orderLookupHostPort;
-    const baseHostPort = overrides.hostPort ?? defaultHostPort;
+    const installed = await bindInstalledCommerceHost(pool, config);
+    const baseHostPort = overrides.hostPort ?? installed?.hostPort ?? defaultHostPort;
     const hostPort = config.shadowMode
       ? wrapHostPortWithShadowFence(baseHostPort, { sinkUrl: config.shadowSinkUrl })
       : baseHostPort;
@@ -246,8 +250,9 @@ export async function bootConvertApiServer(
             clientId === commerce.clientId && orgId?.toLowerCase() === commerce.orgId
               ? { tenantId: commerce.orgId, secret: commerce.clientSecret }
               : null),
-        webhooks:
-          !commerce || overrides.webhooks?.commerceReceiver
+        webhooks: installed
+          ? { ...overrides.webhooks, commerceReceiver: installed.commerceReceiver }
+          : !commerce || overrides.webhooks?.commerceReceiver
             ? overrides.webhooks
             : {
                 ...overrides.webhooks,

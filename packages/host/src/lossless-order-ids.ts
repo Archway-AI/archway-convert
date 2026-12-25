@@ -196,3 +196,21 @@ export function losslessOrdersToRedact(
   }
   return exact.flatMap((id) => deletableOrderId(id) ?? []);
 }
+
+/** The receiver has verified the signature and topic. Recover exact numeric IDs from Node 24's JSON source tokens. */
+export function readDataRequestIds(rawBody: string) {
+  const body = JSON.parse(rawBody, (_key, value: unknown, context?: { source?: string }) => {
+    if (typeof value !== "number") return value;
+    if (!context?.source || !ORDER_NUMBER_RE.test(context.source)) {
+      throw new Error("Invalid numeric ID in customer data request");
+    }
+    return context.source;
+  }) as { customer: { id: string }; data_request: { id?: unknown }; orders_requested?: unknown };
+  return {
+    customerId: body.customer.id,
+    dataRequestId: typeof body.data_request.id === "string" ? body.data_request.id : undefined,
+    ordersRequested: Array.isArray(body.orders_requested)
+      ? body.orders_requested.filter((id): id is string => typeof id === "string")
+      : [],
+  };
+}

@@ -26,7 +26,7 @@ import {
 } from "@archwayai/host-kit";
 import type pg from "pg";
 import type { ConvertHostPort } from "./host-port.ts";
-import { losslessOrdersToRedact } from "./lossless-order-ids.ts";
+import { losslessOrdersToRedact, readDataRequestIds } from "./lossless-order-ids.ts";
 import { normalizeOrderId } from "./order-id.ts";
 import { backgroundCopurchaseRefresh, createOrdersCreateTopicHandler } from "./orders-consumer.ts";
 
@@ -116,6 +116,7 @@ export const SHOP_REDACT_TABLES = [
   "rulesets",
   "experiments",
   "landing_pages",
+  "host_delivery_claims",
   "host_connections",
 ] as const;
 
@@ -331,13 +332,13 @@ export function createConvertWebhookBridge(deps: ConvertWebhookBridgeDeps): Webh
   // went through JSON.parse; the signature-verified raw text keeps their exact digits.
   const deliveryBody = new AsyncLocalStorage<string | undefined>();
   const erase: ErasureHandler = async (request) => {
+    const rawBody = deliveryBody.getStore();
+    if (rawBody === undefined) throw new Error("Customer privacy body unavailable");
     // Order-linked surveys can contain free text. A host integration must resolve the actual records.
     if (request.kind === "customer_data_request") {
       if (!deps.onDataRequest) throw new Error("Data request handler unavailable");
-      return deps.onDataRequest(request);
+      return deps.onDataRequest({ ...request, ...readDataRequestIds(rawBody) });
     }
-    const rawBody = deliveryBody.getStore();
-    if (rawBody === undefined) throw new Error("customers/redact body unavailable");
     // Convert and the host integration erase the same exact orders.
     const correctedRequest = {
       ...request,

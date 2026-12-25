@@ -3,7 +3,7 @@ import { withTenantTransaction } from "@archwayai/convert-db";
 import { computeExposureHash } from "@archwayai/convert-rules-engine";
 import { createWebhookReceiver, Secret } from "@archwayai/host-kit";
 import { createFakeWorld } from "@archwayai/host-kit/testing";
-import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "../../db/test/support/db.ts";
 import {
   backgroundCopurchaseRefresh,
   consumeOrderCreated,
@@ -16,6 +16,7 @@ import {
   MAX_ORDER_NOTE_ATTRIBUTES,
   parseOrderWebhook,
   rebuildCopurchaseMatrix,
+  runOrderReceiptRetentionSweep,
   recordExposure,
   type OrderCreated,
 } from "../src/index.ts";
@@ -1211,6 +1212,92 @@ describe("co-purchase rebuild after customers/redact", () => {
         )
       ).rows,
     }));
+
+  it("expires 13-month-old receipts under the worker role and rejects replays after expiry", async () => {
+    const workerPool = new TestPool({
+      connectionString: db.connectionString,
+      options: "-c role=convert_workflow_worker",
+    });
+    try {
+      const { tenantId } = await provisionPilotTenant(db.pool, "4401");
+      const { tenantId: other } = await provisionPilotTenant(db.pool, "4402");
+      const deps = {
+        pool: db.pool,
+        hostPort: createInMemoryHostPort(),
+        subjectHashKey: SUBJECT_KEY,
+      };
+      const ingest = (tenant: string, id: number) =>
+        consumeOrderCreated(
+          deps,
+          tenant,
+          order({
+            orderId: `gid://shopify/Order/${id}`,
+            checkoutToken: `old-checkout-${id}`,
+            orderToken: `old-order-${id}`,
+            lines: [{ productId: P("1"), variantId: V("1"), quantity: 1 }],
+          }),
+        );
+      for (const tenant of [tenantId, other]) {
+        await ingest(tenant, 1);
+        await ingest(tenant, 2);
+      }
+      await db.pool.query(
+        `update convert.order_receipts set received_at = now() - interval '13 months' +
+           case when tenant_id = $1 and order_id = 'gid://shopify/Order/2'
+             then interval '1 hour' else interval '-1 hour' end
+         where tenant_id in ($1, $2)`,
+        [tenantId, other],
+      );
+      await db.pool.query(
+        `insert into convert.post_purchase_changeset_ledger
+         (tenant_id, reference_id, funnel_key, step_key) values ($1, 'old-checkout-1', 'flow', 'step')`,
+        [tenantId],
+      );
+      const grants = await db.pool.query(
+        `select has_function_privilege('convert_app', f, 'execute') as app,
+                has_function_privilege('convert_workflow_worker', f, 'execute') as worker,
+                (select proowner::regrole::text from pg_proc where oid = f::regprocedure) as owner
+         from (values ('convert.purge_expired_order_receipts(integer)')) as v(f)`,
+      );
+      expect(grants.rows).toEqual([{ app: false, worker: true, owner: "convert_retention_owner" }]);
+      await expect(
+        runOrderReceiptRetentionSweep(workerPool, { batchLimit: 1001 }),
+      ).rejects.toMatchObject({ code: "22023" });
+      expect(await runOrderReceiptRetentionSweep(workerPool, { batchLimit: 1 })).toBe(3);
+      expect(await runOrderReceiptRetentionSweep(workerPool)).toBe(0);
+      expect(await ingest(tenantId, 1)).toEqual({ status: "ignored_redacted_order" });
+      expect(await ingest(other, 2)).toEqual({ status: "ignored_redacted_order" });
+      expect(
+        (
+          await db.pool.query(
+            "select tenant_id, order_id from convert.order_receipts where tenant_id in ($1, $2)",
+            [tenantId, other],
+          )
+        ).rows,
+      ).toEqual([{ tenant_id: tenantId, order_id: "gid://shopify/Order/2" }]);
+      expect(
+        (
+          await db.pool.query(
+            "select 1 from convert.post_purchase_changeset_ledger where tenant_id = $1",
+            [tenantId],
+          )
+        ).rows,
+      ).toEqual([]);
+      expect(
+        (
+          await db.pool.query(
+            "select redaction_kind from convert.gdpr_redaction_audit where tenant_id = $1",
+            [tenantId],
+          )
+        ).rows,
+      ).toEqual([{ redaction_kind: "retention" }]);
+      expect((await matrix(tenantId)).counter).toMatchObject([
+        { order_count: 1, copurchase_rebuild_required: true },
+      ]);
+    } finally {
+      await workerPool.end();
+    }
+  });
 
   it("rebuilds the matrix from the surviving receipts on the next order, with no trace of the erased one", async () => {
     const { tenantId } = await provisionPilotTenant(db.pool, "4001");
