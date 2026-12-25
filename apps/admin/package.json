@@ -17,7 +17,7 @@
     "@archwayai/convert-config": "workspace:^",
     "@archwayai/convert-rules-engine": "workspace:^",
     "@archwayai/console-kit": "0.1.1",
-    "@archwayai/ui": "0.12.0",
+    "@archwayai/ui": "0.14.0",
     "@fontsource-variable/instrument-sans": "^5",
     "@fontsource-variable/geist-mono": "^5",
     "next": "16.4.x",
