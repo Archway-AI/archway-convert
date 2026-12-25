@@ -34,7 +34,6 @@
   --color-err-soft: #fdf0ef;
   --color-agent: #1d4ed8;
   --color-agent-soft: #f2f6ff;
-  --shadow-card: 0 2px 3px rgb(28 25 23 / 3%);
 }
 /* Obsidian/Carbon: no Stone-900 fills in dark mode. */
 :root[data-ds-mode="dark"] {
@@ -62,10 +61,6 @@
   --color-err-soft: rgb(253 164 175 / 14%);
   --color-agent: #93c5fd;
   --color-agent-soft: rgb(147 197 253 / 14%);
-}
-:root[data-ds-mode="dark"] .panel,
-:root[data-ds-mode="dark"] .metrics > div {
-  box-shadow: none;
 }
 * {
   box-sizing: border-box;
@@ -231,7 +226,6 @@ ui-nav-menu {
   background: var(--color-card);
   border-radius: 14px;
   border: 1px solid var(--color-rule);
-  box-shadow: var(--shadow-card);
   padding: 24px;
 }
 .convert-page > .panel,
