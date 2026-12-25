@@ -210,11 +210,7 @@ export function OverviewReport({
   ) : (
     "No checkout test"
   );
-  // Without an order in any comparison there is nothing to compare, which is not the same as no gain.
-  const hasRevenue =
-    report !== undefined &&
-    (report.incrementalRevenueCents !== 0 ||
-      report.experiments.some((e) => e.controlConversions + e.treatmentConversions > 0));
+  const revenue = report?.incrementalRevenueCents ?? null;
   const metrics = [
     ["Active experiments", String(activeCount), FlaskConical, undefined, undefined],
     [
@@ -233,9 +229,9 @@ export function OverviewReport({
     ],
     [
       "Incremental revenue",
-      hasRevenue ? money(report.incrementalRevenueCents) : sample ? "$12,480" : null,
+      revenue !== null ? money(revenue) : sample ? "$12,480" : null,
       Banknote,
-      report && !hasRevenue ? "No orders to compare yet" : undefined,
+      report && revenue === null ? "Nothing to compare yet" : undefined,
       undefined,
     ],
     [

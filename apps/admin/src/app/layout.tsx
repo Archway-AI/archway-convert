@@ -9,7 +9,7 @@ import {
   parseShopifyApiKey,
   themePrePaintScript,
 } from "../chrome";
-import { EMBED_QUERY_HEADER } from "../embed-header";
+import { EMBED_QUERY_HEADER, SHOPIFY_QUERY_HEADER } from "../embed-header";
 import { hasLiveConfigSource } from "../plan";
 import Shell from "./shell";
 import "@archwayai/ui/styles.css";
@@ -59,7 +59,7 @@ export default async function Layout({ children }: { children: ReactNode }) {
           workspaceConfigured={hasLiveConfigSource()}
           envEmbedded={envEmbedded}
           initialQueryEmbedded={initialQueryEmbedded}
-          shopify={Boolean(shopifyApiKey)}
+          shopify={Boolean(shopifyApiKey) && requestHeaders.get(SHOPIFY_QUERY_HEADER) === "1"}
           consoleSignIn={consoleOidcMode() === "on"}
           browserSignIn={consoleBrowserSignInMode() === "on"}
           consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}

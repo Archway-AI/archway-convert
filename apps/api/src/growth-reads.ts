@@ -287,7 +287,8 @@ export function presentAnalyticsOverview(
 ) {
   const { surveyImpressions, surveyResponses } = data.totals;
   const { configVersion, configDigest, shopDomain } = data.config;
-  let incremental = 0;
+  // Null until one comparison has an order to count. Zero then means "measured, and no gain".
+  let incremental: number | null = null;
   const countsByKey = new Map(data.counts.map((r) => [`${r.experiment_key}\0${r.variant_key}`, r]));
   const experiments = data.experiments.flatMap((e) => {
     const arm = ({ variantKey, weight }: ExperimentVariant): LiftArm => {
@@ -317,8 +318,8 @@ export function presentAnalyticsOverview(
           !treatmentRow?.mixed_currency &&
           Number.isSafeInteger(controlRow?.revenue ?? 0) &&
           Number.isSafeInteger(treatmentRow?.revenue ?? 0);
-        if (control.exposures && monetaryClean) {
-          incremental += metrics.rpsLiftCents * treatment.exposures;
+        if (control.exposures && monetaryClean && control.orders + treatment.orders > 0) {
+          incremental = (incremental ?? 0) + metrics.rpsLiftCents * treatment.exposures;
         }
         const significant = metrics.isStatisticallySignificant;
         const statusLabel = result.srmDetected
@@ -364,7 +365,7 @@ export function presentAnalyticsOverview(
     ...(configDigest != null ? { configDigest } : {}),
     ...(shopDomain != null ? { shopDomain } : {}),
     activeExperimentsCount: data.experiments.filter((e) => e.status === "running").length,
-    incrementalRevenueCents: Math.round(incremental),
+    incrementalRevenueCents: incremental === null ? null : Math.round(incremental),
     surveyResponseRate: surveyImpressions > 0 ? ratio(surveyResponses, surveyImpressions) : null,
     experiments,
   };

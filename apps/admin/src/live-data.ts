@@ -25,7 +25,8 @@ interface Report {
 export interface LiveOverviewResponse extends Report {
   currencyCode: string;
   activeExperimentsCount: number;
-  incrementalRevenueCents: number;
+  /** Null when no comparison has an order that could be counted. */
+  incrementalRevenueCents: number | null;
   surveyImpressions: number;
   surveyResponses: number;
   surveyResponseRate: number | null;
@@ -283,12 +284,8 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
   "analytics/overview": (d) =>
     typeof d.currencyCode === "string" &&
     /^[A-Z]{3}$/.test(d.currencyCode) &&
-    numeric(
-      d.activeExperimentsCount,
-      d.incrementalRevenueCents,
-      d.surveyImpressions,
-      d.surveyResponses,
-    ) &&
+    numeric(d.activeExperimentsCount, d.surveyImpressions, d.surveyResponses) &&
+    nullable(d.incrementalRevenueCents) &&
     nullable(d.surveyResponseRate) &&
     (d.configVersion === undefined ||
       (Number.isSafeInteger(d.configVersion) && d.configVersion >= 0)) &&

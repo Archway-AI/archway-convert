@@ -318,4 +318,5 @@ it("reports the config version, digest and configured store the overview was rea
   const bare = await readOverview(id);
   expect(bare).not.toHaveProperty("configDigest");
   expect(bare).not.toHaveProperty("shopDomain");
+  expect(bare.incrementalRevenueCents).toBeNull();
 });

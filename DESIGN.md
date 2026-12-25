@@ -9,7 +9,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - In its own window, Convert draws the shared menu, `AppFrame` from `@archwayai/ui/frame`, with its own pages in it. It does this with or without Console.
 - On a Commerce store it is not a tab in Commerce's menu yet, because `AppFrame` has no tab row.
 - Inside another host (`?embedded=1` or `CONVERT_ADMIN_EMBEDDED=1`) it draws no Archway frame, only its own links. Inside Shopify it draws no links either: Shopify Admin shows them in its menu, and "All apps" in the header goes back to the Archway app's first page. A window keeps the layout it opened with.
-- A number with nothing behind it is "-", not zero. Incremental revenue is "-" until a compared group has an order.
+- A number with nothing behind it is "-", not zero. Incremental revenue is "-" until a comparison has an order that can be counted; a test with orders in two currencies cannot be.
 - Pages follow their own width, not the window's, because the menu takes some of it. Use `@container convert-page` in `admin.css`.
 - There is no sign-in page. A first visit says that the session expired.
 - The server receives and forwards the Console token.

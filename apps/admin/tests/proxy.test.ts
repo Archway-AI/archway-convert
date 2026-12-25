@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { getScriptNonceFromHeader } from "next/dist/server/app-render/get-script-nonce-from-header";
 import { CONVERT_ADMIN_THEME_SCRIPT_SHA256 } from "../src/chrome";
-import { EMBED_QUERY_HEADER } from "../src/embed-header";
+import { EMBED_QUERY_HEADER, SHOPIFY_QUERY_HEADER } from "../src/embed-header";
 import { config, proxy } from "../src/proxy";
 
 afterEach(() => vi.unstubAllEnvs());
@@ -11,12 +11,16 @@ afterEach(() => vi.unstubAllEnvs());
  * The embed header value the app receives, or null. Next replaces the request headers with exactly
  * the `x-middleware-override-headers` set, so an unlisted header is deleted, not passed through.
  */
-function forwarded(url: string, init?: { headers?: Record<string, string> }) {
+function forwarded(
+  url: string,
+  init?: { headers?: Record<string, string> },
+  header = EMBED_QUERY_HEADER,
+) {
   const response = proxy(new NextRequest(url, init));
   const overridden = response.headers.get("x-middleware-override-headers");
   expect(overridden).not.toBeNull();
-  if (!overridden!.split(",").includes(EMBED_QUERY_HEADER)) return null;
-  return response.headers.get(`x-middleware-request-${EMBED_QUERY_HEADER}`);
+  if (!overridden!.split(",").includes(header)) return null;
+  return response.headers.get(`x-middleware-request-${header}`);
 }
 
 describe("proxy", () => {
@@ -32,6 +36,16 @@ describe("proxy", () => {
     expect(
       forwarded("http://127.0.0.1/promos", { headers: { [EMBED_QUERY_HEADER]: "1" } }),
     ).toBeNull();
+  });
+
+  it.each([
+    ["/?embedded=1&shop=fieldwork-goods.myshopify.com&host=YWRtaW4", "1"],
+    ["/?embedded=1", null],
+    ["/?embedded=1&shop=fieldwork-goods.myshopify.com", null],
+    ["/?embedded=1&shop=shop.example.com&host=YWRtaW4", null],
+  ])("tells Shopify Admin from another host: %s", (path, expected) => {
+    const init = { headers: { [SHOPIFY_QUERY_HEADER]: "1" } };
+    expect(forwarded("http://127.0.0.1" + path, init, SHOPIFY_QUERY_HEADER)).toBe(expected);
   });
 
   it("matches pages but not static assets", () => {

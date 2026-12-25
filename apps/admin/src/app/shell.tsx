@@ -16,7 +16,7 @@ export interface ShellProps {
   envEmbedded?: boolean;
   /** Request-time `?embedded=1` from the proxy. In-app links then carry it. */
   initialQueryEmbedded?: boolean;
-  /** App Bridge is loaded: an embedded window is inside Shopify Admin, which draws the menu. */
+  /** Shopify Admin opened this window and draws the menu. */
   shopify?: boolean;
   /** People sign in through Console, so Console can be asked for the shared menu's data. */
   consoleSignIn?: boolean;
@@ -40,6 +40,7 @@ export function ConvertShell({
   const pathname = usePathname();
   // Decided once for the window. A later change would remount the page and drop unsaved edits.
   const [embedded] = useState(envEmbedded || initialQueryEmbedded);
+  const [inShopify] = useState(shopify);
   const [focusMode, setFocusMode] = useState(false);
   const context = useMemo(
     () => ({ embedded, queryEmbedded: embedded && !envEmbedded }),
@@ -56,7 +57,7 @@ export function ConvertShell({
               pathname={pathname}
               live={isReportingRoute ? reportingConfigured : workspaceConfigured}
               focusMode={focusMode}
-              shopify={shopify}
+              shopify={inShopify}
               footer={<DraftBar />}
             >
               {children}

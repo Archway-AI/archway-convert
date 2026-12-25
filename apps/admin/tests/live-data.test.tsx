@@ -423,26 +423,21 @@ it("names the verified store in reporting headers without a store picker", async
   expect(render(await Dashboard())).not.toContain("Store: ");
 });
 
-it("shows no incremental revenue until a compared group has an order, and a measured zero after", () => {
-  const card = (change: Partial<LiveOverviewResponse>) =>
+it("shows a dash for incremental revenue that could not be counted, and a measured zero as zero", () => {
+  const card = (incrementalRevenueCents: number | null) =>
     plainText(
       render(
         <OverviewReport
           shopDomain={undefined}
-          report={{ ...report, ...change }}
+          report={{ ...report, incrementalRevenueCents }}
           rows={[]}
           activeCount={0}
         />,
       ),
     ).match(/Incremental revenue(.*?)Survey response rate/s)![1]!;
-  const [experiment] = report.experiments;
-  const orders = (count: number) => [
-    { ...experiment!, controlConversions: 0, treatmentConversions: count },
-  ];
-  expect(card({ incrementalRevenueCents: 0, experiments: [] })).toBe("-No orders to compare yet");
-  expect(card({ incrementalRevenueCents: 0, experiments: orders(0) })).toContain("No orders");
-  expect(card({ incrementalRevenueCents: 0, experiments: orders(1) })).toBe("€0.00");
-  expect(card({ incrementalRevenueCents: 34567, experiments: orders(1) })).toBe("€345.67");
+  expect(card(null)).toBe("-Nothing to compare yet");
+  expect(card(0)).toBe("€0.00");
+  expect(card(34567)).toBe("€345.67");
 });
 
 it("scopes the checkout KPIs to their experiment", async () => {
