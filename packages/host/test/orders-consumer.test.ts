@@ -1408,4 +1408,183 @@ describe("co-purchase rebuild after customers/redact", () => {
       warn.mockRestore();
     }
   });
+
+  it("W1B-P1-01: enforces exclusion visibility across both concurrent PostgreSQL 18 transaction orderings", async () => {
+    const { tenantId } = await provisionPilotTenant(db.pool, "4099");
+    const redact = createConvertCustomerRedactHandler({
+      pool: db.pool,
+      resolveTenantId: async () => tenantId,
+    });
+    const waitForAdvisoryWaiter = async (holderPid: number): Promise<void> => {
+      await vi.waitFor(
+        async () => {
+          const res = await db.pool.query(
+            `select 1
+               from pg_locks waiting
+               join pg_locks holder
+                 on holder.locktype = 'advisory'
+                and holder.database = waiting.database
+                and holder.classid = waiting.classid
+                and holder.objid = waiting.objid
+                and holder.objsubid = waiting.objsubid
+                and holder.granted
+                and holder.pid = $1
+              where waiting.locktype = 'advisory'
+                and not waiting.granted`,
+            [holderPid],
+          );
+          expect(res.rowCount).toBeGreaterThanOrEqual(1);
+        },
+        { timeout: 3_000, interval: 10 },
+      );
+    };
+
+    // Ordering 1: Connection A runs redact_customer_orders (acquiring the advisory lock and
+    // inserting the exclusion) and pauses BEFORE COMMIT while Connection B enters commitOrderBatch
+    // and blocks on the advisory lock. Once A commits, B MUST take a fresh READ COMMITTED snapshot
+    // after lock acquisition, observe the exclusion, return ignored_redacted_order, and write 0 receipts.
+    const connA = await db.pool.connect();
+    try {
+      await connA.query("begin");
+      await connA.query("set local role convert_app");
+      await connA.query("select set_config('app.current_tenant_id', $1, true)", [tenantId]);
+      const pidA = (await connA.query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0]!
+        .pid;
+      await connA.query("select convert.redact_customer_orders($1::uuid, $2::text[])", [
+        tenantId,
+        ["990011", "gid://shopify/Order/990011"],
+      ]);
+
+      const ingestB = consumeOrderCreated(
+        { pool: db.pool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY },
+        tenantId,
+        order({
+          orderId: "gid://shopify/Order/990011",
+          lines: [
+            { productId: P("R1"), variantId: V("r1"), quantity: 1 },
+            { productId: P("R2"), variantId: V("r2"), quantity: 1 },
+          ],
+        }),
+      );
+
+      await waitForAdvisoryWaiter(pidA);
+      await connA.query("commit");
+
+      expect(await ingestB).toEqual({ status: "ignored_redacted_order" });
+    } catch (err) {
+      await connA.query("rollback").catch(() => {});
+      throw err;
+    } finally {
+      connA.release();
+    }
+
+    const afterOrdering1 = await withTenantTransaction(db.pool, tenantId, async (client) => {
+      const receipts = await client.query(
+        "select order_id from convert.order_receipts where tenant_id = $1 and order_id = $2",
+        [tenantId, "gid://shopify/Order/990011"],
+      );
+      const exclusions = await client.query(
+        "select 1 from convert.redacted_orders where tenant_id = $1",
+        [tenantId],
+      );
+      return { receipts: receipts.rowCount, exclusions: exclusions.rowCount };
+    });
+    expect(afterOrdering1.receipts).toBe(0);
+    expect(afterOrdering1.exclusions).toBeGreaterThanOrEqual(2);
+
+    // Ordering 2: Connection B acquires the advisory lock FIRST and inserts an uncommitted receipt,
+    // pausing BEFORE COMMIT while Connection A calls redact_customer_orders and blocks on the lock.
+    // Once B commits, A acquires the lock, inserts the exclusion, erases the just-committed receipt,
+    // and any subsequent replay returns ignored_redacted_order with 0 surviving receipts.
+    let pidB = 0;
+    let signalReceiptInserted!: () => void;
+    const receiptInserted = new Promise<void>((resolve) => {
+      signalReceiptInserted = resolve;
+    });
+    let releaseIngestCommit!: () => void;
+    const ingestCommitGate = new Promise<void>((resolve) => {
+      releaseIngestCommit = resolve;
+    });
+    let pausedOnce = false;
+    const pausedPool = Object.assign(
+      Object.create(Object.getPrototypeOf(db.pool) as object),
+      db.pool,
+      {
+        async connect() {
+          const client = await db.pool.connect();
+          const origQuery = client.query.bind(client);
+          const wrappedClient = Object.assign(
+            Object.create(Object.getPrototypeOf(client) as object),
+            client,
+            {
+              query: (async (...args: unknown[]) => {
+                const sql = typeof args[0] === "string" ? args[0] : "";
+                const result = await (origQuery as (...a: unknown[]) => Promise<unknown>)(...args);
+                if (!pausedOnce && sql.includes("insert into convert.order_receipts")) {
+                  pausedOnce = true;
+                  pidB = (
+                    (await origQuery("select pg_backend_pid() as pid")) as {
+                      rows: Array<{ pid: number }>;
+                    }
+                  ).rows[0]!.pid;
+                  signalReceiptInserted();
+                  await ingestCommitGate;
+                }
+                return result;
+              }) as typeof client.query,
+              release: client.release.bind(client),
+            },
+          );
+          return wrappedClient;
+        },
+      },
+    ) as typeof db.pool;
+
+    const ingestFirst = consumeOrderCreated(
+      { pool: pausedPool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY },
+      tenantId,
+      order({
+        orderId: "gid://shopify/Order/990022",
+        lines: [
+          { productId: P("R3"), variantId: V("r3"), quantity: 1 },
+          { productId: P("R4"), variantId: V("r4"), quantity: 1 },
+        ],
+      }),
+    );
+
+    await receiptInserted;
+    const redactSecond = redact({
+      kind: "customer_redact",
+      tenant: { kind: "shop", host: "shopify", deployment: "shopify", shopId: "4099" },
+      webhookId: "w-concurrency-order2",
+      receivedAt: new Date(),
+      customerId: "9002",
+      ordersToRedact: ["990022"],
+    } as unknown as Parameters<typeof redact>[0]);
+
+    await waitForAdvisoryWaiter(pidB);
+    releaseIngestCommit();
+
+    const [firstResult] = await Promise.all([ingestFirst, redactSecond]);
+    expect(firstResult).toMatchObject({ status: "processed" });
+
+    const afterOrdering2 = await withTenantTransaction(db.pool, tenantId, (client) =>
+      client.query(
+        "select order_id from convert.order_receipts where tenant_id = $1 and order_id = $2",
+        [tenantId, "gid://shopify/Order/990022"],
+      ),
+    );
+    expect(afterOrdering2.rowCount).toBe(0);
+
+    // A subsequent replay of order 990022 is rejected cleanly by the persisted exclusion.
+    const replay = await consumeOrderCreated(
+      { pool: db.pool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY },
+      tenantId,
+      order({
+        orderId: "gid://shopify/Order/990022",
+        lines: [{ productId: P("R3"), variantId: V("r3"), quantity: 1 }],
+      }),
+    );
+    expect(replay).toEqual({ status: "ignored_redacted_order" });
+  });
 });
