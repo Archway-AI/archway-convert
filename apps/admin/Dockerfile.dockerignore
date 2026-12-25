@@ -1,0 +1,23 @@
+# Only what apps/admin/Dockerfile copies may enter the build context: no VCS, secrets, local builds or test code.
+.git
+.github
+.env*
+**/.env*
+*.dev.toml
+**/*.dev.toml
+node_modules
+**/node_modules
+target
+**/dist
+coverage
+**/coverage
+extensions
+apps/api
+crates
+docs
+examples
+*.md
+**/*.md
+**/*.test.*
+**/test
+**/tests
