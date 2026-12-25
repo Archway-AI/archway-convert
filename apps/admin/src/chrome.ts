@@ -90,6 +90,18 @@ export function requireBasePath(raw: string | undefined): string {
   return basePath;
 }
 
+/**
+ * Next writes the base path into links and browser requests at build time, but serves pages from the
+ * path set at start time. When the two differ, pages load and then every link and request fails, so
+ * the server must not start.
+ */
+export function requireBuiltBasePath(configured: string, built: unknown): void {
+  if (built === configured) return;
+  throw new Error(
+    `The admin was built for base path ${JSON.stringify(built)} but CONVERT_ADMIN_BASE_PATH is ${JSON.stringify(configured)}. Build again with the same value.`,
+  );
+}
+
 /** The Shopify app client ID for App Bridge: exactly 32 hex characters, lowercased, or undefined. */
 export function parseShopifyApiKey(raw: string | undefined): string | undefined {
   const value = raw?.trim();

@@ -217,6 +217,8 @@ Set `CONVERT_MCP_ALLOWED_ORIGINS` to a comma-separated list of exact `https:` or
 
 Set `CONVERT_ADMIN_ORIGIN` to the exact `http:` or `https:` origin that browsers use to reach the admin console, such as `https://admin.example.com`. Production requires it. Without it, the admin refuses every browser `POST` that sends an `Origin` header, including `/api/config/plan` and `/api/config/apply`, with 403. The admin never derives the origin from `X-Forwarded-Host` in production. Outside production it falls back to the request host.
 
+Set `CONVERT_ADMIN_BASE_PATH` when the admin runs below a path, such as `/modules/convert` inside the Shopify app. Set the same value when you build and when you start the admin: `CONVERT_ADMIN_BASE_PATH=/modules/convert pnpm --filter @archwayai/convert-admin build`. Next writes the path into links and browser requests at build time. The admin refuses to start when the two values differ.
+
 Set `CONVERT_ADMIN_FRAME_ANCESTORS` to a comma-separated or space-separated list of `https:` origins that may embed the admin in a frame. Loopback `http:` origins also work outside production. The admin drops invalid entries. In embedded mode the admin also allows the `CONVERT_CONSOLE_URL` origin. When the list is empty, the admin allows no framing.
 
 For a single Commerce binding, set all four of `COMMERCE_ORG_ID` (the provisioned Convert tenant UUID), `COMMERCE_CLIENT_ID`, `COMMERCE_CLIENT_SECRET` (at least 16 bytes) and `COMMERCE_SHOP_DOMAIN` (hostname only). The client secret verifies Commerce renders and webhooks. Use a distinct secret per shop.
