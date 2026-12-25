@@ -183,11 +183,11 @@ export function tryBuildFormBrandKit(
 
   const displayFont = form.brandDisplayFont.trim();
   if (!isSafeAstFontStack(displayFont)) {
-    return fail("Enter a safe display font stack such as Inter, system-ui, sans-serif.");
+    return fail("Enter a safe display font stack such as Instrument Sans, system-ui, sans-serif.");
   }
   const bodyFont = form.brandBodyFont.trim();
   if (!isSafeAstFontStack(bodyFont)) {
-    return fail("Enter a safe body font stack such as Inter, system-ui, sans-serif.");
+    return fail("Enter a safe body font stack such as Instrument Sans, system-ui, sans-serif.");
   }
 
   const radiusCardPx = finiteInRange(form.brandRadiusCardPx, "card corner radius", 0, 32);
