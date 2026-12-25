@@ -339,7 +339,10 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       for (const n of ["A".repeat(32), "a".repeat(31), "a".repeat(129), "g".repeat(32)]) {
         expect((await shell("provision", body(), { nonce: n })).status, n).toBe(401);
       }
-      expect((await shell("provision", body(), { timestamp: String(now - 299) })).status).toBe(200);
+      const freshNow = Math.floor(Date.now() / 1000);
+      expect((await shell("provision", body(), { timestamp: String(freshNow - 295) })).status).toBe(
+        200,
+      );
     });
 
     it("rejects a replayed request", async () => {
