@@ -673,17 +673,20 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
       });
 
       // Acquire the tenant co-purchase lock (the same lock `convert.redact_customer_orders` takes)
-      // and check durable redaction exclusions before inserting any receipts or linking post-purchase rows.
+      // in its own unconditional statement BEFORE reading redaction exclusions. Under PostgreSQL
+      // READ COMMITTED, each statement takes its snapshot when it begins, so acquiring the lock
+      // first guarantees any concurrent `convert.redact_customer_orders` that commits while we wait
+      // is visible to the exclusion query that follows.
+      await client.query(
+        "select pg_advisory_xact_lock(hashtextextended('convert.copurchase:' || lower($1::text), 0))",
+        [tenantId],
+      );
       const pendingHashes = pending.map(({ queued }) => hashRedactedOrderId(queued.order.orderId));
       const redactedRes = await client.query<{ order_id_hash: string }>(
-        `with locked as (
-           select pg_advisory_xact_lock(hashtextextended('convert.copurchase:' || lower($1::text), 0))
-         )
-         select r.order_id_hash
-           from locked
-           cross join convert.redacted_orders r
-          where r.tenant_id = $1::uuid
-            and r.order_id_hash = any($2::text[])`,
+        `select order_id_hash
+           from convert.redacted_orders
+          where tenant_id = $1::uuid
+            and order_id_hash = any($2::text[])`,
         [tenantId, pendingHashes],
       );
       const redactedHashes = new Set(redactedRes.rows.map((row) => row.order_id_hash));

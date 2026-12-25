@@ -62,6 +62,14 @@ export type ShopifyShellOrderTopic = (typeof SHOPIFY_SHELL_ORDER_TOPICS)[number]
 export const SHOPIFY_SHELL_NONCE_HEADER = "x-archway-nonce";
 export const SHOPIFY_SHELL_TIMESTAMP_HEADER = "x-archway-timestamp";
 export const SHOPIFY_SHELL_SIGNATURE_HEADER = "x-archway-signature";
+/**
+ * Optional capability header sent by v2 Shopify Shell senders (`"2"`) that understand the
+ * dedicated `ignored_redacted_order` terminal status on `/order-event`. Senders without this
+ * header (such as previous releases during mixed-version rolling deploys) receive the
+ * already-accepted `ignored_foreign_order` terminal status annotated with `reason: "redacted_order"`.
+ */
+export const SHOPIFY_SHELL_ORDER_BRIDGE_VERSION_HEADER = "x-archway-order-bridge-version";
+export const SHOPIFY_SHELL_ORDER_BRIDGE_V2 = "2";
 /** Storefront session tokens minted by `/storefront-session` live this long unless the caller asks otherwise. */
 export const DEFAULT_SHELL_STOREFRONT_SESSION_TTL_SECONDS = 900;
 export const MIN_SHELL_STOREFRONT_SESSION_TTL_SECONDS = 60;
@@ -1090,8 +1098,13 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
         return c.json({ status: "duplicate", tenantId }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
       }
       if (result.status === "ignored_redacted_order") {
+        const supportsRedactedStatus =
+          c.req.header(SHOPIFY_SHELL_ORDER_BRIDGE_VERSION_HEADER)?.trim() ===
+          SHOPIFY_SHELL_ORDER_BRIDGE_V2;
         return c.json(
-          { status: "ignored_redacted_order", tenantId },
+          supportsRedactedStatus
+            ? { status: "ignored_redacted_order", tenantId }
+            : { status: "ignored_foreign_order", reason: "redacted_order", tenantId },
           200,
           SHOPIFY_SHELL_SECURITY_HEADERS,
         );

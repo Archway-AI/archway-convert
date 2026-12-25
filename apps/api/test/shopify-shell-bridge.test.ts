@@ -1900,25 +1900,49 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       ).rejects.toMatchObject({ code: "42501" });
 
       // 3. Delayed replay of BOTH the previously ingested order and the pre-emptively redacted order are rejected cleanly.
-      const replayExisting = await shell("order-event", {
-        ...shopRedact,
-        topic: "orders/paid",
-        body: existingOrderBody,
-      });
+      // v2 senders (sending x-archway-order-bridge-version: 2) receive the dedicated `ignored_redacted_order` status.
+      const replayExisting = await shell(
+        "order-event",
+        {
+          ...shopRedact,
+          topic: "orders/paid",
+          body: existingOrderBody,
+        },
+        { headers: { "x-archway-order-bridge-version": "2" } },
+      );
       expect(replayExisting.status).toBe(200);
       expect(await replayExisting.json()).toEqual({
         status: "ignored_redacted_order",
         tenantId: tId,
       });
 
-      const replayPreemptive = await shell("order-event", {
-        ...shopRedact,
-        topic: "orders/paid",
-        body: delayedOrderBody,
-      });
+      const replayPreemptive = await shell(
+        "order-event",
+        {
+          ...shopRedact,
+          topic: "orders/paid",
+          body: delayedOrderBody,
+        },
+        { headers: { "x-archway-order-bridge-version": "2" } },
+      );
       expect(replayPreemptive.status).toBe(200);
       expect(await replayPreemptive.json()).toEqual({
         status: "ignored_redacted_order",
+        tenantId: tId,
+      });
+
+      // W1B-P2-07: Legacy v1 senders (without x-archway-order-bridge-version: 2, e.g. e0216487 during
+      // mixed-version rolling deploy) receive the already-accepted `ignored_foreign_order` terminal status
+      // annotated with `reason: "redacted_order"` so they neither reject the 200 nor retry indefinitely.
+      const replayLegacySender = await shell("order-event", {
+        ...shopRedact,
+        topic: "orders/paid",
+        body: existingOrderBody,
+      });
+      expect(replayLegacySender.status).toBe(200);
+      expect(await replayLegacySender.json()).toEqual({
+        status: "ignored_foreign_order",
+        reason: "redacted_order",
         tenantId: tId,
       });
 
