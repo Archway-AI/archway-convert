@@ -29,6 +29,16 @@ jobs:
           cache: pnpm
       - run: node crates/convert-kernel/wasm-manifest.mjs --check
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown --target wasm32-wasip1
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-convert-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-convert-${{ env.RUSTUP_TOOLCHAIN }}-
       - run: cargo fmt --all --check
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -52,8 +62,8 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts --filter @archwayai/convert-rules-engine...
       - run: pnpm --filter @archwayai/convert-rules-engine test
 
-  verify:
-    name: Verify (Node 24 + PG 18)
+  verify-core:
+    name: Verify core, benchmarks, and load test (Node 24 + PG 18)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -89,6 +99,22 @@ jobs:
           # Hosted x86 runners start cold; the local default stays 100ms. Contracts and per-route gates still apply.
           LOAD_TEST_P99_BUDGET_MS: 500
         run: node scripts/load-test.mjs --concurrency 10
+
+  verify-admin-audit:
+    name: Verify built admin preview (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm build
       - name: Install locked Playwright Chromium
         working-directory: apps/admin
         run: pnpm exec playwright install --with-deps chromium --only-shell
@@ -133,3 +159,16 @@ jobs:
           done
           echo "Admin preview readiness timed out" >&2
           exit 1
+
+  verify:
+    name: Verify (Node 24 + PG 18)
+    needs: [verify-core, verify-admin-audit]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require core verification and admin preview audit to pass
+        env:
+          CORE_RESULT: ${{ needs.verify-core.result }}
+          ADMIN_RESULT: ${{ needs.verify-admin-audit.result }}
+        run: test "$CORE_RESULT" = success && test "$ADMIN_RESULT" = success
