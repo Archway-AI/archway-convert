@@ -6,7 +6,7 @@ import {
   parseShopifyApiKey,
 } from "./chrome";
 import { hasBrowserSignInCookieKeysEnv } from "./console-sign-in";
-import { EMBED_QUERY_HEADER } from "./embed-header";
+import { EMBED_QUERY_HEADER, SHOPIFY_QUERY_HEADER, openedByShopify } from "./embed-header";
 
 const HTTPS_ORIGIN =
   /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::\d{1,5})?\/?$/;
@@ -74,6 +74,8 @@ export function proxy(request: NextRequest) {
   const headers = new Headers(request.headers);
   headers.delete(EMBED_QUERY_HEADER);
   if (queryEmbedded) headers.set(EMBED_QUERY_HEADER, "1");
+  headers.delete(SHOPIFY_QUERY_HEADER);
+  if (openedByShopify(request.nextUrl.searchParams)) headers.set(SHOPIFY_QUERY_HEADER, "1");
   headers.set("x-nonce", nonce);
   headers.set("content-security-policy", csp);
   const response = NextResponse.next({ request: { headers } });

@@ -9,6 +9,7 @@ vi.mock("next/navigation", () => ({ usePathname: pathnameMock }));
 
 import Shell, { AppWorkspace, ConvertShell } from "../src/app/shell";
 import {
+  AllAppsLink,
   EmbeddedContext,
   WorkspaceLink,
   WorkspaceStateSync,
@@ -129,6 +130,45 @@ it("renders the env-embedded workspace without a sidebar and with clean links", 
   expect(html).not.toContain("embedded=1");
   const main = html.slice(html.indexOf("<main"));
   expect(main).not.toContain("<button");
+});
+
+it("hands its links to Shopify's menu inside Shopify, under the mount, and leads back to the app", () => {
+  vi.stubEnv("NEXT_PUBLIC_CONVERT_BASE_PATH", "/modules/convert");
+  const html = render(
+    <ConvertShell reportingConfigured={false} workspaceConfigured={false} envEmbedded shopify>
+      <p>Page</p>
+    </ConvertShell>,
+  );
+  vi.unstubAllEnvs();
+  const menu = html.match(/<ui-nav-menu>(.*?)<\/ui-nav-menu>/)?.[1] ?? "";
+  expect(
+    [...menu.matchAll(/href="([^"]*)"[^>]*>([^<]*)</g)].map(([, href, label]) => [href, label]),
+  ).toEqual([
+    ["/", "Archway"],
+    ["/modules/convert", "Convert overview"],
+    ["/modules/convert/rulesets", "Rulesets"],
+    ["/modules/convert/blocks", "Blocks"],
+    ["/modules/convert/promos", "Promos"],
+    ["/modules/convert/surveys", "Surveys"],
+    ["/modules/convert/landing-pages", "Landing pages"],
+    ["/modules/convert/config", "Configuration"],
+  ]);
+  expect(html).not.toContain("embedded-nav");
+  expect(html).toContain("All apps");
+});
+
+it("goes back with the store and host only, never with Shopify's tokens", () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  act(() =>
+    root.render(
+      <AllAppsLink opened="?hmac=a&host=aG9zdA&id_token=secret&shop=fieldwork-goods.myshopify.com" />,
+    ),
+  );
+  expect(container.querySelector("a")?.getAttribute("href")).toBe(
+    "/?shop=fieldwork-goods.myshopify.com&host=aG9zdA",
+  );
+  act(() => root.unmount());
 });
 
 it("server-renders ?embedded=1 with no sidebar and query-preserving links", () => {

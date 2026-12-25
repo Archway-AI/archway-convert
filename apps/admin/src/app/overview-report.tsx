@@ -210,6 +210,7 @@ export function OverviewReport({
   ) : (
     "No checkout test"
   );
+  const revenue = report?.incrementalRevenueCents ?? null;
   const metrics = [
     ["Active experiments", String(activeCount), FlaskConical, undefined, undefined],
     [
@@ -228,9 +229,9 @@ export function OverviewReport({
     ],
     [
       "Incremental revenue",
-      report ? money(report.incrementalRevenueCents) : sample ? "$12,480" : null,
+      revenue !== null ? money(revenue) : sample ? "$12,480" : null,
       Banknote,
-      undefined,
+      report && revenue === null ? "Nothing to compare yet" : undefined,
       undefined,
     ],
     [

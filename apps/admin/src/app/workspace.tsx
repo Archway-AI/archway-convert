@@ -24,8 +24,18 @@ import {
 } from "lucide-react";
 import type { FrameIconName } from "@archwayai/ui/frame";
 import { THEME_STORAGE_KEY, withEmbeddedQuery } from "../chrome";
+import { adminApiPath } from "./admin-fetch";
 
 export type Mode = "light" | "dark";
+
+declare module "react" {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace JSX {
+    interface IntrinsicElements {
+      "ui-nav-menu": { children?: ReactNode };
+    }
+  }
+}
 
 export const routes = [
   ["/", "Overview", LayoutDashboard, "home"],
@@ -260,6 +270,45 @@ export function EmbeddedNav({ pathname }: { pathname: string }) {
   );
 }
 
+/** Shopify Admin shows these links in its own menu, below the app's name. */
+export function ShopifyNavMenu() {
+  return (
+    <ui-nav-menu>
+      {/* Shopify does not show this one. It is where the app's name leads. */}
+      <a href="/" rel="home">
+        Archway
+      </a>
+      {routes.map(([href, label]) => (
+        <a key={href} href={adminApiPath(href).replace(/(.)\/$/, "$1")}>
+          {href === "/" ? "Convert overview" : label}
+        </a>
+      ))}
+    </ui-nav-menu>
+  );
+}
+
+/** The address Shopify opened this window with. Moving between pages drops its query. */
+const openedWith = typeof window === "undefined" ? "" : window.location.search;
+
+/** Back to the Archway app's first page, which only opens in Shopify's frame with the store and host. */
+export function AllAppsLink({ opened = openedWith }: { opened?: string }) {
+  const [href, setHref] = useState("/");
+  useEffect(() => {
+    const query = new URLSearchParams();
+    const from = new URLSearchParams(opened);
+    for (const name of ["shop", "host"]) {
+      const value = from.get(name);
+      if (value) query.set(name, value);
+    }
+    if (query.size > 0) setHref(`/?${query}`);
+  }, [opened]);
+  return (
+    <a className="all-apps" href={href}>
+      ← All apps
+    </a>
+  );
+}
+
 /** The title the shared menu shows for this page, or null where the page draws its own. */
 export const FrameTitleContext = createContext<string | null>(null);
 
@@ -271,10 +320,25 @@ export function PageTitle({ children }: { children: string }) {
 }
 
 /** Header content for the embedded workspace: compact nav plus status and theme controls. */
-export function EmbeddedHeader({ pathname, state }: { pathname: string; state: WorkspaceState }) {
+export function EmbeddedHeader({
+  pathname,
+  state,
+  shopify = false,
+}: {
+  pathname: string;
+  state: WorkspaceState;
+  shopify?: boolean;
+}) {
   return (
     <>
-      <EmbeddedNav pathname={pathname} />
+      {shopify ? (
+        <>
+          <ShopifyNavMenu />
+          <AllAppsLink />
+        </>
+      ) : (
+        <EmbeddedNav pathname={pathname} />
+      )}
       <div className="shell-utilities">
         <WorkspaceStatus state={state} />
         <ThemeToggle />
@@ -285,19 +349,21 @@ export function EmbeddedHeader({ pathname, state }: { pathname: string; state: W
 
 /**
  * Tier-1 shell-free workspace for hosts that draw their own chrome (Commerce GR-16, Shopify App
- * Bridge): a horizontal primary nav and the page, with no rail and no nested sidebar. Controls live
+ * Bridge): the page with no rail and no nested sidebar, below a horizontal primary nav unless Shopify draws the menu. Controls live
  * in the header and footer, never in `<main>`, so read-only pages stay read-only.
  */
 export function AppWorkspace({
   pathname,
   live,
   focusMode = false,
+  shopify = false,
   footer,
   children,
 }: {
   pathname: string;
   live: boolean;
   focusMode?: boolean;
+  shopify?: boolean;
   /** Workspace actions such as the save bar. */
   footer?: ReactNode;
   children: ReactNode;
@@ -318,7 +384,7 @@ export function AppWorkspace({
           Skip to main content
         </a>
         <header className="embedded-header">
-          <EmbeddedHeader pathname={pathname} state={state} />
+          <EmbeddedHeader pathname={pathname} state={state} shopify={shopify} />
         </header>
         <main
           id="main-content"

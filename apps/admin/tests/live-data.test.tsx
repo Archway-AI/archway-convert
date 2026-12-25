@@ -17,6 +17,7 @@ import { computeProfileDigest } from "@archwayai/convert-config";
 import { resetConsoleOidcKeyCache } from "../src/auth";
 import Layout from "../src/app/layout";
 import Dashboard from "../src/app/page";
+import { OverviewReport } from "../src/app/overview-report";
 import Blocks from "../src/app/blocks/page";
 import Rulesets from "../src/app/rulesets/page";
 import Landing from "../src/app/landing-pages/page";
@@ -420,6 +421,23 @@ it("names the verified store in reporting headers without a store picker", async
   }
   fetchMock.mockResolvedValueOnce(Response.json(report));
   expect(render(await Dashboard())).not.toContain("Store: ");
+});
+
+it("shows a dash for incremental revenue that could not be counted, and a measured zero as zero", () => {
+  const card = (incrementalRevenueCents: number | null) =>
+    plainText(
+      render(
+        <OverviewReport
+          shopDomain={undefined}
+          report={{ ...report, incrementalRevenueCents }}
+          rows={[]}
+          activeCount={0}
+        />,
+      ),
+    ).match(/Incremental revenue(.*?)Survey response rate/s)![1]!;
+  expect(card(null)).toBe("-Nothing to compare yet");
+  expect(card(0)).toBe("€0.00");
+  expect(card(34567)).toBe("€345.67");
 });
 
 it("scopes the checkout KPIs to their experiment", async () => {

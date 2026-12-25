@@ -16,6 +16,8 @@ export interface ShellProps {
   envEmbedded?: boolean;
   /** Request-time `?embedded=1` from the proxy. In-app links then carry it. */
   initialQueryEmbedded?: boolean;
+  /** Shopify Admin opened this window and draws the menu. */
+  shopify?: boolean;
   /** People sign in through Console, so Console can be asked for the shared menu's data. */
   consoleSignIn?: boolean;
   /** Standalone browser OIDC sign-in is enabled, so the account menu offers Sign out. */
@@ -30,6 +32,7 @@ export function ConvertShell({
   workspaceConfigured,
   envEmbedded = false,
   initialQueryEmbedded = false,
+  shopify = false,
   consoleSignIn = false,
   browserSignIn = false,
   consoleUrl,
@@ -37,6 +40,7 @@ export function ConvertShell({
   const pathname = usePathname();
   // Decided once for the window. A later change would remount the page and drop unsaved edits.
   const [embedded] = useState(envEmbedded || initialQueryEmbedded);
+  const [inShopify] = useState(shopify);
   const [focusMode, setFocusMode] = useState(false);
   const context = useMemo(
     () => ({ embedded, queryEmbedded: embedded && !envEmbedded }),
@@ -53,6 +57,7 @@ export function ConvertShell({
               pathname={pathname}
               live={isReportingRoute ? reportingConfigured : workspaceConfigured}
               focusMode={focusMode}
+              shopify={inShopify}
               footer={<DraftBar />}
             >
               {children}

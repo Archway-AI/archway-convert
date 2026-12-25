@@ -60,7 +60,7 @@ const overview = async () => {
   });
   expect(res.status).toBe(200);
   return (await res.json()) as {
-    incrementalRevenueCents: number;
+    incrementalRevenueCents: number | null;
     currencyCode?: string;
     experiments: { experimentKey: string; aovLiftCents: number | null; aovPValue: number | null }[];
   };
@@ -107,6 +107,8 @@ it("keeps CAD order revenue out of USD revenue and AOV lift, while a USD to USD 
   await convert(mixedControl.slice(0, 5), 4000, "USD");
   await convert(mixedTreatment.slice(0, 4), 5000, "USD");
   await convert(mixedTreatment.slice(4, 5), 900_000, "CAD");
+  // The only comparison with orders mixes currencies, so there is no figure. Zero would claim "no gain".
+  expect((await overview()).incrementalRevenueCents).toBeNull();
 
   const cleanControl = await seedExposures("clean", "base", 10, "USD");
   const cleanTreatment = await seedExposures("clean", "offer", 10, "USD");
