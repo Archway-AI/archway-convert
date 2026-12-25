@@ -1,0 +1,197 @@
+name: Release Container Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional strict SemVer tag (e.g. v0.1.0 or v0.1.0-rc.1) published alongside sha-<12hex>"
+        required: false
+        type: string
+        default: ""
+      push_images:
+        description: "Push built images to GHCR (set false for a build-only verification run)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and publish ${{ matrix.name }} image
+    if: ${{ github.repository_owner == 'Archway-AI' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: api
+            image: ghcr.io/archway-ai/archway-convert-api
+            dockerfile: Dockerfile
+            target: api
+          - name: worker
+            image: ghcr.io/archway-ai/archway-convert-worker
+            dockerfile: Dockerfile
+            target: worker
+          - name: admin
+            image: ghcr.io/archway-ai/archway-convert-admin
+            dockerfile: apps/admin/Dockerfile
+            target: runtime
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute immutable image tags and OCI metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PUSH_IMAGES: ${{ inputs.push_images }}
+          IMAGE: ${{ matrix.image }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          SHORT_SHA="${COMMIT_SHA:0:12}"
+          if [[ ! "${SHORT_SHA}" =~ ^[0-9a-f]{12}$ ]]; then
+            echo "::error::Expected 12 lowercase hex characters from commit SHA, got '${SHORT_SHA}'" >&2
+            exit 1
+          fi
+
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          RELEASE_TAG=""
+          PUSH="true"
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            RELEASE_TAG="${REF_NAME}"
+            if [[ "${#RELEASE_TAG}" -gt 128 || ! "${RELEASE_TAG}" =~ ${SEMVER_RE} ]]; then
+              echo "::error::Tag '${RELEASE_TAG}' must be strict SemVer without build metadata (e.g. v0.1.0 or v0.1.0-rc.1, max 128 chars)" >&2
+              exit 1
+            fi
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            RELEASE_TAG="${INPUT_RELEASE_TAG#"${INPUT_RELEASE_TAG%%[![:space:]]*}"}"
+            RELEASE_TAG="${RELEASE_TAG%"${RELEASE_TAG##*[![:space:]]}"}"
+            if [[ -n "${RELEASE_TAG}" ]]; then
+              if [[ "${#RELEASE_TAG}" -gt 128 || "${RELEASE_TAG}" == *$'\n'* || "${RELEASE_TAG}" == *$'\r'* || ! "${RELEASE_TAG}" =~ ${SEMVER_RE} ]]; then
+                echo "::error::Input release_tag '${RELEASE_TAG}' must be strict SemVer without build metadata (e.g. v0.1.0 or v0.1.0-rc.1, max 128 chars)" >&2
+                exit 1
+              fi
+            fi
+            if [[ "${INPUT_PUSH_IMAGES}" != "true" ]]; then
+              PUSH="false"
+            fi
+          else
+            echo "::error::Unsupported event '${EVENT_NAME}'" >&2
+            exit 1
+          fi
+
+          CREATED="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          VERSION="${RELEASE_TAG:-sha-${SHORT_SHA}}"
+
+          {
+            echo "image=${IMAGE}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "version=${VERSION}"
+            echo "created=${CREATED}"
+            echo "push=${PUSH}"
+            echo "tags<<EOF"
+            echo "${IMAGE}:sha-${SHORT_SHA}"
+            if [[ -n "${RELEASE_TAG}" ]]; then
+              echo "${IMAGE}:${RELEASE_TAG}"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: ${{ steps.meta.outputs.push == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push container image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          provenance: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.vendor=Archway AI
+          cache-from: type=gha,scope=convert-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=convert-${{ matrix.name }}
+
+      - name: Write image digest summary
+        shell: bash
+        env:
+          TARGET_NAME: ${{ matrix.name }}
+          IMAGE: ${{ matrix.image }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          TARGET_STAGE: ${{ matrix.target }}
+          PUSH: ${{ steps.meta.outputs.push }}
+          COMMIT_SHA: ${{ github.sha }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${PUSH}" == "true" && -z "${DIGEST}" ]]; then
+            echo "::error::Expected image digest after pushing to GHCR" >&2
+            exit 1
+          fi
+
+          {
+            echo "### Archway Convert Container Image: \`${TARGET_NAME}\`"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Dockerfile | \`${DOCKERFILE}\` |"
+            echo "| Target | \`${TARGET_STAGE}\` |"
+            echo "| Pushed | \`${PUSH}\` |"
+            echo "| Revision | \`${COMMIT_SHA}\` |"
+            if [[ -n "${DIGEST}" ]]; then
+              echo "| Digest | \`${DIGEST}\` |"
+              echo "| Immutable Ref | \`${IMAGE}@${DIGEST}\` |"
+            else
+              echo "| Digest | \`n/a (not pushed)\` |"
+            fi
+            echo ""
+            echo "**Tags:**"
+            while IFS= read -r tag; do
+              if [[ -n "${tag}" ]]; then
+                echo "- \`${tag}\`"
+              fi
+            done <<< "${TAGS}"
+            echo ""
+          } >> "${GITHUB_STEP_SUMMARY}"
