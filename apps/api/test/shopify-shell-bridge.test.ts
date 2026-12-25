@@ -21,6 +21,7 @@ import {
   createApp,
   MAX_SHOPIFY_SHELL_BODY_BYTES,
   MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES,
+  MAX_SHOPIFY_SHELL_ORDER_PAYLOAD_BYTES,
   shopifyShellBridgeRoutes,
   signShopifyShellBridgePayload,
 } from "../src/index.ts";
@@ -338,7 +339,10 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       for (const n of ["A".repeat(32), "a".repeat(31), "a".repeat(129), "g".repeat(32)]) {
         expect((await shell("provision", body(), { nonce: n })).status, n).toBe(401);
       }
-      expect((await shell("provision", body(), { timestamp: String(now - 299) })).status).toBe(200);
+      const freshNow = Math.floor(Date.now() / 1000);
+      expect((await shell("provision", body(), { timestamp: String(freshNow - 295) })).status).toBe(
+        200,
+      );
     });
 
     it("rejects a replayed request", async () => {
@@ -1489,7 +1493,8 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         expect(await res.json()).toEqual({ error: "invalid_request" });
       }
 
-      // Real multi-item Shopify order webhooks routinely exceed the 64 KiB lifecycle cap.
+      // Real multi-item Shopify order webhooks routinely exceed the 64 KiB lifecycle cap, and a 1 MiB
+      // escape-heavy inner payload expands up to ~2 MiB inside the JSON envelope (P2-04 boundary).
       const largeOrder = sampleOrderJson({
         id: 550011223345,
         admin_graphql_api_id: "gid://shopify/Order/550011223345",
@@ -1503,6 +1508,55 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       });
       expect(largeRes.status).toBe(200);
       expect(await largeRes.json()).toMatchObject({ status: "processed" });
+
+      const baseOrderBytes = Buffer.byteLength(
+        sampleOrderJson({
+          id: 550011223347,
+          admin_graphql_api_id: "gid://shopify/Order/550011223347",
+          note: "",
+        }),
+        "utf8",
+      );
+      // Fill with escaped quotes (\" inside inner JSON -> \\\" inside outer JSON envelope) up to ~1 MiB inner.
+      const escapeCount = Math.floor(
+        (MAX_SHOPIFY_SHELL_ORDER_PAYLOAD_BYTES - baseOrderBytes - 512) / 2,
+      );
+      const escapeHeavyOrder = sampleOrderJson({
+        id: 550011223347,
+        admin_graphql_api_id: "gid://shopify/Order/550011223347",
+        note: '"'.repeat(escapeCount),
+      });
+      expect(Buffer.byteLength(escapeHeavyOrder, "utf8")).toBeGreaterThan(1024 * 1024 - 1024);
+      expect(Buffer.byteLength(escapeHeavyOrder, "utf8")).toBeLessThanOrEqual(
+        MAX_SHOPIFY_SHELL_ORDER_PAYLOAD_BYTES,
+      );
+      const escapePayload = { ...shop, topic: "orders/paid", body: escapeHeavyOrder };
+      expect(Buffer.byteLength(JSON.stringify(escapePayload), "utf8")).toBeGreaterThan(
+        1_536 * 1024,
+      );
+      expect(Buffer.byteLength(JSON.stringify(escapePayload), "utf8")).toBeLessThanOrEqual(
+        MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES,
+      );
+      const escapeHeavyRes = await shell("order-event", escapePayload);
+      expect(escapeHeavyRes.status).toBe(200);
+      expect(await escapeHeavyRes.json()).toMatchObject({ status: "processed" });
+
+      // Inner body exceeding 1 MiB (even if envelope stays under 2 MiB + 4 KiB) is refused with 400.
+      const overInner = sampleOrderJson({
+        id: 550011223348,
+        admin_graphql_api_id: "gid://shopify/Order/550011223348",
+        note: "a".repeat(MAX_SHOPIFY_SHELL_ORDER_PAYLOAD_BYTES),
+      });
+      expect(Buffer.byteLength(overInner, "utf8")).toBeGreaterThan(
+        MAX_SHOPIFY_SHELL_ORDER_PAYLOAD_BYTES,
+      );
+      const overInnerRes = await shell("order-event", {
+        ...shop,
+        topic: "orders/paid",
+        body: overInner,
+      });
+      expect(overInnerRes.status).toBe(400);
+      expect(await overInnerRes.json()).toEqual({ error: "invalid_request" });
 
       const oversized = "x".repeat(MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES + 1024);
       const tooBig = await shell("order-event", {
@@ -1694,6 +1748,113 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       });
       expect(malformed.status).toBe(200);
       expect(await malformed.json()).toEqual({ status: "ignored_malformed", tenantId: tenantA });
+    });
+
+    it("verifies Shopify order ownership before consumption (drops foreign orders, returns retryable 503 when lookup unavailable)", async () => {
+      const shopVictim = newShop();
+      const { tenantId: victimTenant } = await provision(shopVictim);
+      const victimCartToken = "cart-victim-cross-tenant-1";
+      await withTenantTransaction(h.db.pool, victimTenant, async (client) => {
+        await recordExposure(client, victimTenant, {
+          experimentKey: "exp_victim_isolation",
+          experimentId: null,
+          variantKey: "treatment",
+          isHoldout: false,
+          exposureHash: "exp-hash-victim-1",
+          cartTokenHash: hashCartToken(SUBJECT_KEY, victimTenant, victimCartToken),
+          orderId: null,
+          surface: "checkout",
+          slot: "checkout_upsell",
+          currencyCode: "USD",
+          subtotalCents: 9900,
+        });
+      });
+
+      const foreignOrderBody = sampleOrderJson({
+        id: 550077777771,
+        admin_graphql_api_id: "gid://shopify/Order/550077777771",
+        cart_token: victimCartToken,
+        subtotal_price: "99.00",
+      });
+
+      const ownershipSpy = vi.spyOn(h.hostPort, "confirmOrderOwnership");
+      try {
+        // 1. Foreign order (Shopify says not_found for victim shop): must NOT contaminate victim's receipts or attribution.
+        ownershipSpy.mockResolvedValueOnce("not_found");
+        const foreignRes = await shell("order-event", {
+          ...shopVictim,
+          topic: "orders/paid",
+          body: foreignOrderBody,
+        });
+        expect(foreignRes.status).toBe(200);
+        expect(await foreignRes.json()).toEqual({
+          status: "ignored_foreign_order",
+          tenantId: victimTenant,
+        });
+        expect(ownershipSpy).toHaveBeenCalledWith({
+          tenantId: victimTenant,
+          orderId: "gid://shopify/Order/550077777771",
+        });
+
+        // 2. Ownership lookup temporarily unavailable or throwing: retryable 503, zero rows written.
+        ownershipSpy.mockResolvedValueOnce("unavailable");
+        const unavailRes = await shell("order-event", {
+          ...shopVictim,
+          topic: "orders/paid",
+          body: foreignOrderBody,
+        });
+        expect(unavailRes.status).toBe(503);
+        expect(await unavailRes.json()).toEqual({ error: "order_ownership_unavailable" });
+
+        ownershipSpy.mockRejectedValueOnce(new Error("boom"));
+        const throwRes = await shell("order-event", {
+          ...shopVictim,
+          topic: "orders/paid",
+          body: foreignOrderBody,
+        });
+        expect(throwRes.status).toBe(503);
+        expect(await throwRes.json()).toEqual({ error: "order_ownership_unavailable" });
+
+        // Verify zero cross-tenant contamination across all three rejected attempts.
+        const untouched = await withTenantTransaction(h.db.pool, victimTenant, async (client) => {
+          const receipts = await client.query(
+            "select 1 from convert.order_receipts where tenant_id = $1",
+            [victimTenant],
+          );
+          const edges = await client.query(
+            "select 1 from convert.copurchase_edges where tenant_id = $1",
+            [victimTenant],
+          );
+          const exp = await client.query<{ converted_at: Date | null }>(
+            "select converted_at from convert.experiment_exposures where tenant_id = $1 and experiment_key = 'exp_victim_isolation'",
+            [victimTenant],
+          );
+          return {
+            receipts: receipts.rowCount,
+            edges: edges.rowCount,
+            convertedAt: exp.rows[0]?.converted_at,
+          };
+        });
+        expect(untouched).toEqual({ receipts: 0, edges: 0, convertedAt: null });
+
+        // 3. Once ownership is confirmed, the order is recorded and attributed cleanly.
+        ownershipSpy.mockResolvedValueOnce("confirmed");
+        const okRes = await shell("order-event", {
+          ...shopVictim,
+          topic: "orders/paid",
+          body: foreignOrderBody,
+        });
+        expect(okRes.status).toBe(200);
+        expect(await okRes.json()).toEqual({
+          status: "processed",
+          tenantId: victimTenant,
+          edgesUpdated: 2,
+          attributed: 1,
+          rejectedClaims: 0,
+        });
+      } finally {
+        ownershipSpy.mockRestore();
+      }
     });
   });
 });

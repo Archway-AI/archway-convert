@@ -155,6 +155,8 @@ export {
   OrderPayloadError,
   parseOrderWebhook,
   UnknownConvertTenantError,
+  type BackgroundCopurchaseRefreshFailure,
+  type BackgroundCopurchaseRefreshOptions,
   type OrderConsumeResult,
   type OrderCreated,
   type OrderLine,

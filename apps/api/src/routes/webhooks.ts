@@ -239,7 +239,14 @@ async function handleHostWebhook(
         hostPort: deps.hostPort,
         subjectHashKey: deps.subjectHashKey,
         activeInstall: authority,
-        scheduleCopurchaseRefresh: backgroundCopurchaseRefresh(deps.pool),
+        scheduleCopurchaseRefresh: backgroundCopurchaseRefresh(deps.pool, {
+          onError: (failure) => {
+            deps.telemetry?.recordFailOpen({
+              component: "copurchase_refresh",
+              reason: failure.errorCode ?? failure.errorName,
+            });
+          },
+        }),
       },
       tenantId,
       order,
