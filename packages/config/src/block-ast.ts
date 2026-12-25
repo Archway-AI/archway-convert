@@ -12,16 +12,22 @@ import {
   ArchwayPageDocumentV1Schema,
   ArchwayPageSectionSchema,
   AstPatchRequestSchema,
-  BRAND_KIT_SCHEMA_VERSION,
+  BRAND_KIT_MIN_CONTRAST_RATIO,
   COMPONENT_MANIFEST_SCHEMA_VERSION,
+  DEFAULT_BRAND_KIT,
   DEFAULT_COPY_EDITABLE_PROPS,
   PAGE_DOCUMENT_SCHEMA_VERSION,
   PageStyleOverridesSchema,
+  brandKitCssVars,
+  contrastRatio,
   hasDisallowedAstControlChar,
   isAstHexColor,
   isSafeAstPublicHttpsUrl,
   isSafeAstUrl,
+  parseSampledThemeBrandKit,
+  relativeLuminance,
   scanForSecretsOrPii,
+  validateBrandKitContrast,
   type ArchwayBrandKitV1,
   type ArchwayMdxInline,
   type ArchwayMdxVBlock,
@@ -32,10 +38,13 @@ import {
   type AstPatchRequest,
   type AstSemanticRole,
   type AstShowIfPredicate,
+  type BrandKitContrastPair,
+  type BrandKitContrastValidation,
   type NodeLockMode,
   type NodeLockPolicy,
   type PageSectionVariant,
   type PageStyleOverrides,
+  type ParseSampledThemeBrandKitResult,
   type ProfileLandingPage,
   type ThemeAdapter,
   type TokenOverrideKey,
@@ -212,6 +221,17 @@ export function computePagePatchFingerprint(pageKey: string, patch: AstPatchRequ
   return sha256CanonicalJson({ pageKey, patch });
 }
 
+export function computeBrandKitUpdateFingerprint(
+  pageKey: string,
+  brandKit: ArchwayBrandKitV1 | null,
+): string {
+  return sha256CanonicalJson({
+    tool: "convert_brand_kit_update",
+    pageKey,
+    brandKit,
+  });
+}
+
 function deepCloneJson<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map((item) => deepCloneJson(item)) as unknown as T;
@@ -246,51 +266,18 @@ function deepEqualJson(a: unknown, b: unknown): boolean {
 
 // --- Brand Kit & CSS Variable Compiler (`archway-brand-kit/1`) ---
 
-export const DEFAULT_BRAND_KIT: ArchwayBrandKitV1 = {
-  schemaVersion: BRAND_KIT_SCHEMA_VERSION,
-  colors: {
-    bg: "#ffffff",
-    surface: "#f8fafc",
-    fg: "#111827",
-    mutedFg: "#4b5563",
-    accent: "#1d4ed8",
-    accentFg: "#ffffff",
-    border: "#e5e7eb",
-  },
-  typography: {
-    displayFont: "Inter, system-ui, sans-serif",
-    bodyFont: "Inter, system-ui, sans-serif",
-    scale: "balanced",
-  },
-  shape: {
-    radiusCardPx: 12,
-    radiusButtonPx: 8,
-    density: "normal",
-  },
+export {
+  BRAND_KIT_MIN_CONTRAST_RATIO,
+  DEFAULT_BRAND_KIT,
+  brandKitCssVars,
+  contrastRatio,
+  parseSampledThemeBrandKit,
+  relativeLuminance,
+  validateBrandKitContrast,
+  type BrandKitContrastPair,
+  type BrandKitContrastValidation,
+  type ParseSampledThemeBrandKitResult,
 };
-
-export function brandKitCssVars(brandKit: ArchwayBrandKitV1): Readonly<Record<string, string>> {
-  const parsed = ArchwayBrandKitV1Schema.safeParse(brandKit);
-  if (!parsed.success) {
-    throw new Error(
-      `Invalid brand kit: ${parsed.error.issues.map((i) => `${i.path.join(".") || "$"}: ${i.message}`).join("; ")}`,
-    );
-  }
-  const bk = parsed.data;
-  return {
-    "--aw-bg": bk.colors.bg,
-    "--aw-surface": bk.colors.surface,
-    "--aw-fg": bk.colors.fg,
-    "--aw-muted-fg": bk.colors.mutedFg,
-    "--aw-accent": bk.colors.accent,
-    "--aw-accent-fg": bk.colors.accentFg,
-    "--aw-border": bk.colors.border,
-    "--aw-font-display": bk.typography.displayFont.trim(),
-    "--aw-font-body": bk.typography.bodyFont.trim(),
-    "--aw-radius-card": `${bk.shape.radiusCardPx}px`,
-    "--aw-radius-btn": `${bk.shape.radiusButtonPx}px`,
-  };
-}
 
 const UNSAFE_CSS_SELECTOR_RE = /[{};<>]|\/\*|\*\/|@import/i;
 
@@ -305,7 +292,11 @@ export function compileBrandKitCss(brandKit: ArchwayBrandKitV1, scopeSelector = 
     throw new RangeError("scopeSelector must be a safe non-empty CSS selector.");
   }
   const vars = brandKitCssVars(brandKit);
-  const lines = Object.entries(vars).map(([k, v]) => `  ${k}: ${v};`);
+  const entries = Object.entries(vars);
+  if (entries.length === 0) {
+    return "";
+  }
+  const lines = entries.map(([k, v]) => `  ${k}: ${v};`);
   return `${selector} {\n${lines.join("\n")}\n}\n`;
 }
 
@@ -966,8 +957,12 @@ export function buildConvertStarterManifest(
   ) {
     throw new RangeError("shopId must be a non-empty safe string up to 128 characters.");
   }
+  const parsedBrandKit =
+    brandKit !== undefined ? ArchwayBrandKitV1Schema.parse(brandKit) : undefined;
   const resolvedBrandKit =
-    brandKit !== undefined ? ArchwayBrandKitV1Schema.parse(brandKit) : DEFAULT_BRAND_KIT;
+    parsedBrandKit !== undefined && parsedBrandKit.mode !== "auto_theme"
+      ? parsedBrandKit
+      : DEFAULT_BRAND_KIT;
   return {
     schemaVersion: COMPONENT_MANIFEST_SCHEMA_VERSION,
     shopId: trimmedShopId,
@@ -2470,47 +2465,6 @@ export function predicatesContradict(a: AstShowIfPredicate, b: AstShowIfPredicat
   return false;
 }
 
-function parseHexChannels(hex: string): readonly [number, number, number] {
-  if (!isAstHexColor(hex)) {
-    throw new RangeError(`Invalid hex color "${hex}". Expected #RGB or #RRGGBB.`);
-  }
-  const raw = hex.slice(1);
-  if (raw.length === 3) {
-    return [
-      Number.parseInt(raw[0]! + raw[0]!, 16),
-      Number.parseInt(raw[1]! + raw[1]!, 16),
-      Number.parseInt(raw[2]! + raw[2]!, 16),
-    ];
-  }
-  return [
-    Number.parseInt(raw.slice(0, 2), 16),
-    Number.parseInt(raw.slice(2, 4), 16),
-    Number.parseInt(raw.slice(4, 6), 16),
-  ];
-}
-
-function linearizeSrgbChannel(channel255: number): number {
-  const s = channel255 / 255;
-  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-}
-
-export function relativeLuminance(hex: string): number {
-  const [r, g, b] = parseHexChannels(hex);
-  return (
-    0.2126 * linearizeSrgbChannel(r) +
-    0.7152 * linearizeSrgbChannel(g) +
-    0.0722 * linearizeSrgbChannel(b)
-  );
-}
-
-export function contrastRatio(hexA: string, hexB: string): number {
-  const l1 = relativeLuminance(hexA);
-  const l2 = relativeLuminance(hexB);
-  const lighter = Math.max(l1, l2);
-  const darker = Math.min(l1, l2);
-  return (lighter + 0.05) / (darker + 0.05);
-}
-
 function validatePropValue(
   value: unknown,
   schema: JsonSchemaProperty,
@@ -3060,7 +3014,15 @@ export function lintPageAstDocument(
   const componentUsageCounts = new Map<string, number>();
   const knownOfferSlots = options.offerSlotKeys ? new Set(options.offerSlotKeys) : null;
 
-  const baseBrandKit = options.brandKit ?? options.manifest?.brandKit;
+  // When `options.brandKit` is omitted (or `mode === "auto_theme"`), the page auto-matches live
+  // store theme CSS whose colors are unknown server-side. Never fall back to `manifest.brandKit`
+  // (`DEFAULT_BRAND_KIT`), so Auto pages and resets to Auto are not falsely contrast-linted
+  // against Archway's default light palette; explicit `themeOverride` / `styleOverrides` pairs
+  // where both foreground and background are provided are still checked below.
+  const baseBrandKit =
+    options.brandKit !== undefined && options.brandKit.mode !== "auto_theme"
+      ? options.brandKit
+      : undefined;
   const pageColors: Partial<ArchwayBrandKitV1["colors"]> = {
     ...(baseBrandKit ? baseBrandKit.colors : {}),
   };
@@ -4698,6 +4660,48 @@ export interface ConfigPlanPageAstInspection {
   readonly lintIssues: ReadonlyArray<PageAstLintIssue & { readonly pageKey: string }>;
 }
 
+export function collectBrandKitContrastIssues(
+  pageKey: string,
+  brandKit: ArchwayBrandKitV1,
+): Array<PageAstLintIssue & { readonly pageKey: string }> {
+  if (brandKit.mode === "auto_theme") return [];
+  const contrast = validateBrandKitContrast(brandKit);
+  if (contrast.ok) return [];
+  const issues: Array<PageAstLintIssue & { readonly pageKey: string }> = [];
+  for (const pair of contrast.pairs) {
+    if (pair.pass) continue;
+    issues.push({
+      pageKey,
+      severity: "error",
+      code:
+        pair.pair === "accentFg/accent" ? "insufficient_accent_contrast" : "insufficient_contrast",
+      nodeIds: [],
+      path: `page.brandKit.colors.${pair.pair}`,
+      message: `Page Brand Kit contrast ratio ${pair.ratio.toFixed(2)}:1 (${pair.pair}) is below WCAG 2.1 AA ${pair.required}:1.`,
+    });
+  }
+  return issues;
+}
+
+/**
+ * Checks WCAG 2.1 AA (>= 4.5:1) contrast for every landing page whose custom `brandKit` is added
+ * or changed in a config plan, regardless of whether the landing page has an inline `pageAst`.
+ */
+export function inspectConfigPlanBrandKitContrast(
+  plan: ConvertConfigDiffPlan,
+): ReadonlyArray<PageAstLintIssue & { readonly pageKey: string }> {
+  const issues: Array<PageAstLintIssue & { readonly pageKey: string }> = [];
+  for (const op of plan.operations) {
+    if (!op.resource.startsWith("landing_pages:") || op.action === "unchanged") continue;
+    const beforePage = op.before as ProfileLandingPage | null;
+    const afterPage = op.after as ProfileLandingPage | null;
+    if (afterPage?.brandKit === undefined || afterPage.brandKit.mode === "auto_theme") continue;
+    if (beforePage !== null && deepEqualJson(beforePage.brandKit, afterPage.brandKit)) continue;
+    issues.push(...collectBrandKitContrastIssues(afterPage.key, afterPage.brandKit));
+  }
+  return issues;
+}
+
 /**
  * Shared agent policy check across MCP and REST config applies. Skips lint when `pageAst`,
  * `brandKit`, and `offerBindings` are all unchanged so unrelated landing-page flips remain possible.
@@ -4715,32 +4719,41 @@ export function inspectConfigPlanPageAstTransitions(
     if (!op.resource.startsWith("landing_pages:") || op.action === "unchanged") continue;
     const beforePage = op.before as ProfileLandingPage | null;
     const afterPage = op.after as ProfileLandingPage | null;
-    if (beforePage?.pageAst === undefined && afterPage?.pageAst === undefined) continue;
+    const hasPageAst = beforePage?.pageAst !== undefined || afterPage?.pageAst !== undefined;
+    const brandKitChanged = !deepEqualJson(beforePage?.brandKit, afterPage?.brandKit);
+    if (!hasPageAst && !brandKitChanged) continue;
     if (
       beforePage !== null &&
       afterPage !== null &&
       deepEqualJson(beforePage.pageAst, afterPage.pageAst) &&
-      deepEqualJson(beforePage.brandKit, afterPage.brandKit) &&
+      !brandKitChanged &&
       deepEqualJson(beforePage.offerBindings, afterPage.offerBindings)
     ) {
       continue;
     }
     touchedPageAst = true;
     const pageKey = afterPage?.key ?? beforePage!.key;
-    const manifest = afterPage
-      ? buildConvertStarterManifest(shopId, afterPage.brandKit)
-      : undefined;
-    const check = validatePageAstTransition(beforePage?.pageAst, afterPage?.pageAst, {
-      manifest,
-      prevBrandKit: beforePage?.brandKit,
-      brandKit: afterPage?.brandKit,
-      prevOfferBindings: beforePage?.offerBindings,
-      offerBindings: afterPage?.offerBindings,
-      offerSlotKeys: afterPage?.offerBindings.map((b) => b.slotKey),
-      enforceLocks: true,
-    });
-    for (const v of check.lockViolations) lockViolations.push({ pageKey, ...v });
-    for (const issue of check.lintIssues) lintIssues.push({ pageKey, ...issue });
+
+    if (brandKitChanged && afterPage?.brandKit !== undefined) {
+      lintIssues.push(...collectBrandKitContrastIssues(pageKey, afterPage.brandKit));
+    }
+
+    if (hasPageAst) {
+      const manifest = afterPage
+        ? buildConvertStarterManifest(shopId, afterPage.brandKit)
+        : undefined;
+      const check = validatePageAstTransition(beforePage?.pageAst, afterPage?.pageAst, {
+        manifest,
+        prevBrandKit: beforePage?.brandKit,
+        brandKit: afterPage?.brandKit,
+        prevOfferBindings: beforePage?.offerBindings,
+        offerBindings: afterPage?.offerBindings,
+        offerSlotKeys: afterPage?.offerBindings.map((b) => b.slotKey),
+        enforceLocks: true,
+      });
+      for (const v of check.lockViolations) lockViolations.push({ pageKey, ...v });
+      for (const issue of check.lintIssues) lintIssues.push({ pageKey, ...issue });
+    }
   }
 
   const hasLintError = lintIssues.some((i) => i.severity === "error");
@@ -5207,6 +5220,41 @@ function renderComponentInnerHtml(
   return parts.join("");
 }
 
+const CSS_COLOR_VAR_BY_TOKEN: ReadonlyArray<readonly [keyof ArchwayBrandKitV1["colors"], string]> =
+  [
+    ["bg", "--aw-bg"],
+    ["surface", "--aw-surface"],
+    ["fg", "--aw-fg"],
+    ["mutedFg", "--aw-muted-fg"],
+    ["accent", "--aw-accent"],
+    ["accentFg", "--aw-accent-fg"],
+    ["border", "--aw-border"],
+  ];
+
+function compileThemeOverrideCss(
+  themeOverride: ArchwayPageDocumentV1["themeOverride"],
+  scopeSelector: string,
+): string {
+  const selector = scopeSelector.trim();
+  if (
+    selector.length === 0 ||
+    selector.length > 128 ||
+    hasDisallowedAstControlChar(selector) ||
+    UNSAFE_CSS_SELECTOR_RE.test(selector)
+  ) {
+    throw new RangeError("scopeSelector must be a safe non-empty CSS selector.");
+  }
+  if (!themeOverride) return "";
+  const lines: string[] = [];
+  for (const [token, cssVar] of CSS_COLOR_VAR_BY_TOKEN) {
+    const value = themeOverride[token];
+    if (value !== undefined && isAstHexColor(value)) {
+      lines.push(`  ${cssVar}: ${value};`);
+    }
+  }
+  return lines.length > 0 ? `${selector} {\n${lines.join("\n")}\n}\n` : "";
+}
+
 export function renderPageAstToHtml(
   page: ArchwayPageDocumentV1,
   options: RenderPageAstOptions = {},
@@ -5219,28 +5267,38 @@ export function renderPageAstToHtml(
   }
   const validPage = parsedPage.data;
   const revision = normalizeRevision(options.revision);
-  const baseBrandKit =
-    options.brandKit !== undefined
-      ? ArchwayBrandKitV1Schema.parse(options.brandKit)
-      : DEFAULT_BRAND_KIT;
-  const effectiveColors = { ...baseBrandKit.colors };
-  if (validPage.themeOverride) {
-    for (const key of ["bg", "surface", "fg", "mutedFg", "accent", "accentFg", "border"] as const) {
-      const value = validPage.themeOverride[key];
-      if (value !== undefined) effectiveColors[key] = value;
-    }
-  }
-  const effectiveBrandKit: ArchwayBrandKitV1 = {
-    ...baseBrandKit,
-    colors: effectiveColors,
-  };
+  const parsedBrandKit =
+    options.brandKit !== undefined ? ArchwayBrandKitV1Schema.parse(options.brandKit) : undefined;
+  const activeBrandKit =
+    parsedBrandKit !== undefined
+      ? parsedBrandKit.mode !== "auto_theme"
+        ? parsedBrandKit
+        : undefined
+      : options.includeBrandKitCss === true
+        ? DEFAULT_BRAND_KIT
+        : undefined;
 
   const scopeSelector =
     options.scopeSelector ?? `[data-archway-page="${escapeHtmlAttributeValue(validPage.pageKey)}"]`;
-  const styleBlock =
-    options.includeBrandKitCss === false
-      ? ""
-      : `<style>${compileBrandKitCss(effectiveBrandKit, scopeSelector)}</style>`;
+  let compiledBrandKitCss = "";
+  if (options.includeBrandKitCss !== false) {
+    if (activeBrandKit !== undefined) {
+      const effectiveColors = { ...activeBrandKit.colors };
+      if (validPage.themeOverride) {
+        for (const [token] of CSS_COLOR_VAR_BY_TOKEN) {
+          const value = validPage.themeOverride[token];
+          if (value !== undefined) effectiveColors[token] = value;
+        }
+      }
+      compiledBrandKitCss = compileBrandKitCss(
+        { ...activeBrandKit, colors: effectiveColors },
+        scopeSelector,
+      );
+    } else if (validPage.themeOverride !== undefined) {
+      compiledBrandKitCss = compileThemeOverrideCss(validPage.themeOverride, scopeSelector);
+    }
+  }
+  const styleBlock = compiledBrandKitCss.length > 0 ? `<style>${compiledBrandKitCss}</style>` : "";
 
   const sectionsHtml = validPage.sections
     .map((sec) => {

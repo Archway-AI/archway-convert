@@ -6,7 +6,9 @@ import {
   DEFAULT_BRAND_KIT,
   PAGE_DOCUMENT_SCHEMA_VERSION,
   applyProfile,
+  diffConvertConfigV1,
   exportConfigV1,
+  renderPageAstToHtml,
   type ArchwayBrandKitV1,
   type ArchwayPageDocumentV1,
   type ConvertProfile,
@@ -965,5 +967,735 @@ describe("Block AST MCP tools over POST /v1/mcp", () => {
       dry_run: true,
     });
     expect(toggleDryRun.isError, JSON.stringify(toggleDryRun.structuredContent)).toBe(false);
+  });
+
+  it("enforces CAS, WCAG 2.1 AA contrast, CRO locks, approval gate, audit trail, and null reset on convert_brand_kit_update", async () => {
+    const beforeLocked = await exportConfigV1(h.db.pool, tenantA);
+    const nextBrandKit: ArchwayBrandKitV1 = {
+      schemaVersion: BRAND_KIT_SCHEMA_VERSION,
+      mode: "custom",
+      colors: {
+        bg: "#fafaf9",
+        surface: "#f5f5f4",
+        fg: "#1c1917",
+        mutedFg: "#57534e",
+        accent: "#0f766e",
+        accentFg: "#ffffff",
+        border: "#e7e5e4",
+      },
+      typography: {
+        displayFont: "Instrument Sans, system-ui, sans-serif",
+        bodyFont: "Inter, system-ui, sans-serif",
+        scale: "editorial",
+      },
+      shape: {
+        radiusCardPx: 16,
+        radiusButtonPx: 999,
+        density: "airy",
+      },
+    };
+
+    // 1. Read-only agent refused before reading/mutating
+    const readOnlyRes = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantA,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeLocked.revision,
+        brand_kit: nextBrandKit,
+      },
+      READ_ONLY_AGENT,
+    );
+    expect(readOnlyRes.isError).toBe(true);
+    expect(readOnlyRes.structuredContent).toEqual({
+      error: "insufficient_scope",
+      required: "config:write",
+    });
+
+    // 2. Low-contrast Brand Kit refused with per-pair WCAG 2.1 diagnostics
+    const lowContrast = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantA,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeLocked.revision,
+        brand_kit: {
+          ...nextBrandKit,
+          colors: { ...nextBrandKit.colors, accent: "#fde68a", accentFg: "#ffffff" },
+        },
+      },
+      ADMIN_TOKEN,
+    );
+    expect(lowContrast.isError).toBe(true);
+    expect(lowContrast.structuredContent["error"]).toBe("insufficient_contrast");
+    expect(String(lowContrast.structuredContent["message"])).toContain("accentFg/accent");
+    expect(lowContrast.structuredContent["contrast"]).toMatchObject({ ok: false });
+
+    // 3. Invalid brand_kit structure & prototype keys refused
+    const protoKit = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantA,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeLocked.revision,
+        brand_kit: '{"__proto__":{"polluted":true},"schemaVersion":"archway-brand-kit/1"}',
+      },
+      ADMIN_TOKEN,
+    );
+    expect(protoKit.isError).toBe(true);
+    expect(protoKit.structuredContent["error"]).toBe("invalid_arguments");
+
+    // 3b. mode: "auto_theme" is rejected (callers must pass brand_kit: null to reset to auto-match)
+    const autoModeKit = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantA,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeLocked.revision,
+        brand_kit: { ...nextBrandKit, mode: "auto_theme" },
+      },
+      ADMIN_TOKEN,
+    );
+    expect(autoModeKit.isError).toBe(true);
+    expect(autoModeKit.structuredContent["error"]).toBe("invalid_brand_kit");
+    expect(String(autoModeKit.structuredContent["message"])).toContain("brand_kit: null");
+
+    // 4. Stale expected_revision refused with revision_conflict
+    const staleRev = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantA,
+        page_key: "lp_holiday_gift",
+        expected_revision: "cfg_0000000000000000",
+        brand_kit: nextBrandKit,
+      },
+      ADMIN_TOKEN,
+    );
+    expect(staleRev.isError).toBe(true);
+    expect(staleRev.structuredContent["error"]).toBe("revision_conflict");
+
+    // 5. CRO lock enforcement: tenantA's page has copy_only/locked sections, so BOTH update and null reset are blocked
+    const lockedUpdate = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantA,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeLocked.revision,
+        brand_kit: nextBrandKit,
+      },
+      AGENT_TOKEN,
+    );
+    expect(lockedUpdate.isError).toBe(true);
+    expect(lockedUpdate.structuredContent["error"]).toBe("page_ast_lock_violation");
+
+    const lockedReset = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantA,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeLocked.revision,
+        brand_kit: null,
+      },
+      AGENT_TOKEN,
+    );
+    expect(lockedReset.isError).toBe(true);
+    expect(lockedReset.structuredContent["error"]).toBe("page_ast_lock_violation");
+
+    // 6. Seed an unlocked page on tenantB so Brand Kit update + reset succeed with full audit trail
+    const unlockedAst: ArchwayPageDocumentV1 = {
+      ...INITIAL_PAGE_AST,
+      sections: INITIAL_PAGE_AST.sections.map(({ lock: _lock, ...sec }) => sec),
+    };
+    const baseB = makeAstProfile(tenantB);
+    await applyProfile(
+      h.db.pool,
+      tenantB,
+      {
+        ...baseB,
+        landingPages: [{ ...baseB.landingPages[0]!, pageAst: unlockedAst }],
+      },
+      { actor: "seed-unlocked", force: true },
+    );
+    const beforeUnlocked = await exportConfigV1(h.db.pool, tenantB);
+    const unlockedPage = beforeUnlocked.config.resources.landing_pages[0]!;
+
+    // Agent without approval_token refused
+    const noApproval = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeUnlocked.revision,
+        brand_kit: nextBrandKit,
+      },
+      AGENT_TOKEN,
+    );
+    expect(noApproval.isError).toBe(true);
+    expect(noApproval.structuredContent).toEqual({
+      error: "human_approval_required",
+      reason: "missing",
+    });
+
+    // Agent WITH human-minted approval token updates Brand Kit (also exercising single-level JSON-string coercion)
+    const expectedPlan = diffConvertConfigV1(
+      beforeUnlocked.config,
+      {
+        schema: CONVERT_CONFIG_SCHEMA_ID,
+        schema_version: CONVERT_CONFIG_SCHEMA_VERSION,
+        resources: { landing_pages: [{ ...unlockedPage, brandKit: nextBrandKit }] },
+      },
+      { prune: false },
+    );
+    const validApproval = approve(tenantB, {
+      action: "config_apply",
+      binding: {
+        expectedRevision: beforeUnlocked.revision,
+        planHash: expectedPlan.plan_hash,
+        prune: false,
+      },
+    });
+    invalidated.length = 0;
+    const updated = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeUnlocked.revision,
+        brand_kit: JSON.stringify(nextBrandKit),
+        idempotency_key: "brand-kit-update-1",
+        approval_token: validApproval,
+      },
+      AGENT_TOKEN,
+    );
+    expect(updated.isError, JSON.stringify(updated.structuredContent)).toBe(false);
+    expect(updated.content[0]?.text).toBe(UNTRUSTED_DATA_NOTICE);
+    expect(updated.structuredContent).toMatchObject({
+      applied: true,
+      idempotentReplay: false,
+      pageKey: "lp_holiday_gift",
+      brandKit: nextBrandKit,
+      contrast: { ok: true },
+    });
+    expect(updated.structuredContent["revision"]).toMatch(/^cfg_[0-9a-f]{16}$/);
+    expect(updated.structuredContent["version"]).toBe(beforeUnlocked.version + 1);
+    expect(invalidated).toEqual([tenantB]);
+
+    // Idempotent retry: unauthorized agent replay cannot bypass approval or probe key conflicts
+    const replayNoApproval = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeUnlocked.revision,
+        brand_kit: nextBrandKit,
+        idempotency_key: "brand-kit-update-1",
+      },
+      AGENT_TOKEN,
+    );
+    expect(replayNoApproval.isError).toBe(true);
+    expect(replayNoApproval.structuredContent).toEqual({
+      error: "human_approval_required",
+      reason: "missing",
+    });
+
+    // Probing an existing idempotency_key with a DIFFERENT brand_kit without approval (or with
+    // a bogus approval token) must refuse with human_approval_required BEFORE conflict inspection.
+    const probeMissingApproval = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeUnlocked.revision,
+        brand_kit: { ...nextBrandKit, colors: { ...nextBrandKit.colors, accent: "#1d4ed8" } },
+        idempotency_key: "brand-kit-update-1",
+      },
+      AGENT_TOKEN,
+    );
+    expect(probeMissingApproval.isError).toBe(true);
+    expect(probeMissingApproval.structuredContent).toEqual({
+      error: "human_approval_required",
+      reason: "missing",
+    });
+
+    const probeInvalidApproval = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeUnlocked.revision,
+        brand_kit: { ...nextBrandKit, colors: { ...nextBrandKit.colors, accent: "#1d4ed8" } },
+        idempotency_key: "brand-kit-update-1",
+        approval_token: "forged.token",
+      },
+      AGENT_TOKEN,
+    );
+    expect(probeInvalidApproval.isError).toBe(true);
+    expect(probeInvalidApproval.structuredContent).toEqual({
+      error: "human_approval_required",
+      reason: "invalid",
+    });
+
+    // Idempotent retry with SAME expected_revision, SAME idempotency_key, SAME brand_kit, and valid approval_token
+    // succeeds with idempotentReplay: true instead of revision_conflict (and does not re-invalidate cache)
+    invalidated.length = 0;
+    const replayApproval = approve(tenantB, {
+      action: "config_apply",
+      binding: {
+        expectedRevision: beforeUnlocked.revision,
+        planHash: expectedPlan.plan_hash,
+        prune: false,
+      },
+    });
+    const replayed = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeUnlocked.revision,
+        brand_kit: nextBrandKit,
+        idempotency_key: "brand-kit-update-1",
+        approval_token: replayApproval,
+      },
+      AGENT_TOKEN,
+    );
+    expect(replayed.isError, JSON.stringify(replayed.structuredContent)).toBe(false);
+    expect(replayed.structuredContent).toEqual({
+      applied: true,
+      idempotentReplay: true,
+      revision: updated.structuredContent["revision"],
+      version: beforeUnlocked.version + 1,
+      pageKey: "lp_holiday_gift",
+      brandKit: nextBrandKit,
+      contrast: { ok: true, pairs: expect.any(Array) },
+    });
+    expect(invalidated).toEqual([]);
+
+    // Reusing the SAME idempotency_key with a DIFFERENT brand_kit fails closed with idempotency_conflict
+    const conflictBrandKit = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeUnlocked.revision,
+        brand_kit: { ...nextBrandKit, colors: { ...nextBrandKit.colors, accent: "#1d4ed8" } },
+        idempotency_key: "brand-kit-update-1",
+      },
+      ADMIN_TOKEN,
+    );
+    expect(conflictBrandKit.isError).toBe(true);
+    expect(conflictBrandKit.structuredContent["error"]).toBe("idempotency_conflict");
+
+    // Reusing the SAME idempotency_key with a DIFFERENT page_key fails closed with idempotency_conflict
+    const conflictPageKey = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_other_page",
+        expected_revision: beforeUnlocked.revision,
+        brand_kit: nextBrandKit,
+        idempotency_key: "brand-kit-update-1",
+      },
+      ADMIN_TOKEN,
+    );
+    expect(conflictPageKey.isError).toBe(true);
+    expect(conflictPageKey.structuredContent["error"]).toBe("idempotency_conflict");
+
+    // Reusing the SAME idempotency_key with a DIFFERENT expected_revision fails closed with idempotency_conflict
+    const conflictRevision = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: updated.structuredContent["revision"] as string,
+        brand_kit: nextBrandKit,
+        idempotency_key: "brand-kit-update-1",
+      },
+      ADMIN_TOKEN,
+    );
+    expect(conflictRevision.isError).toBe(true);
+    expect(conflictRevision.structuredContent["error"]).toBe("idempotency_conflict");
+
+    // Audit log recorded the authenticated agent principal actor
+    const auditRes = await h.app.request(`/v1/config/audit?tenantId=${tenantB}&limit=1`, {
+      headers: { authorization: `Bearer ${ADMIN_TOKEN.reveal()}` },
+    });
+    expect(auditRes.status).toBe(200);
+    const auditBody = (await auditRes.json()) as { entries: Array<{ actor: string }> };
+    expect(auditBody.entries[0]?.actor).toBe(AGENT_ACTOR);
+
+    // Human operator resets brand_kit to null (default auto-match store theme CSS)
+    const afterUpdateRev = updated.structuredContent["revision"] as string;
+    const resetRes = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: afterUpdateRev,
+        brand_kit: null,
+      },
+      ADMIN_TOKEN,
+    );
+    expect(resetRes.isError, JSON.stringify(resetRes.structuredContent)).toBe(false);
+    expect(resetRes.structuredContent).toEqual({
+      applied: true,
+      idempotentReplay: false,
+      revision: expect.stringMatching(/^cfg_[0-9a-f]{16}$/),
+      version: beforeUnlocked.version + 2,
+      pageKey: "lp_holiday_gift",
+      brandKit: null,
+      contrast: null,
+    });
+
+    // Confirmed via convert_page_document_get
+    const docAfterReset = await callTool("convert_page_document_get", {
+      tenant_id: tenantB,
+      page_key: "lp_holiday_gift",
+    });
+    expect(docAfterReset.structuredContent["brandKit"]).toBeNull();
+  });
+
+  it("enforces WCAG 2.1 AA contrast across convert_config_apply and REST config apply, and supports legacy pages without pageAst", async () => {
+    // Seed a legacy landing page WITHOUT pageAst on tenantB
+    const baseB = makeAstProfile(tenantB);
+    const { pageAst: _omittedAst, brandKit: _omittedKit, ...legacyPage } = baseB.landingPages[0]!;
+    await applyProfile(
+      h.db.pool,
+      tenantB,
+      {
+        ...baseB,
+        landingPages: [legacyPage],
+      },
+      { actor: "seed-legacy-page", force: true },
+    );
+    const before = await exportConfigV1(h.db.pool, tenantB);
+    const currentPage = before.config.resources.landing_pages[0]!;
+    expect(currentPage.pageAst).toBeUndefined();
+
+    const lowContrastKit: ArchwayBrandKitV1 = {
+      ...DEFAULT_BRAND_KIT,
+      mode: "custom",
+      colors: { ...DEFAULT_BRAND_KIT.colors, accent: "#fde68a", accentFg: "#ffffff" },
+    };
+    const lowContrastConfig = {
+      schema: CONVERT_CONFIG_SCHEMA_ID,
+      schema_version: CONVERT_CONFIG_SCHEMA_VERSION,
+      resources: { landing_pages: [{ ...currentPage, brandKit: lowContrastKit }] },
+    };
+
+    // 1. convert_config_diff reports blocking WCAG 2.1 AA contrast failure even without pageAst
+    const diffRes = await callTool("convert_config_diff", {
+      tenant_id: tenantB,
+      config: lowContrastConfig,
+    });
+    expect(diffRes.isError, JSON.stringify(diffRes.structuredContent)).toBe(false);
+    expect(diffRes.structuredContent["page_ast_validation"]).toMatchObject({
+      valid: false,
+      blocking: true,
+    });
+    const planHash = diffRes.structuredContent["plan_hash"] as string;
+    const baseRevision = diffRes.structuredContent["base_revision"] as string;
+
+    // 2. convert_config_apply (dry_run and live with human approval token) refuses low-contrast brandKit
+    const dryRunRefusal = await callTool("convert_config_apply", {
+      tenant_id: tenantB,
+      config: lowContrastConfig,
+      dry_run: true,
+    });
+    expect(dryRunRefusal.isError).toBe(true);
+    expect(dryRunRefusal.structuredContent["error"]).toBe("page_ast_lint_failed");
+
+    const liveApproval = approve(tenantB, {
+      action: "config_apply",
+      binding: { expectedRevision: baseRevision, planHash, prune: false },
+    });
+    const liveRefusal = await callTool("convert_config_apply", {
+      tenant_id: tenantB,
+      config: lowContrastConfig,
+      dry_run: false,
+      confirm: true,
+      expected_revision: baseRevision,
+      plan_hash: planHash,
+      idempotency_key: "low-contrast-config-apply-1",
+      approval_token: liveApproval,
+    });
+    expect(liveRefusal.isError).toBe(true);
+    expect(liveRefusal.structuredContent["error"]).toBe("page_ast_lint_failed");
+
+    // 3. REST POST /v1/config/apply (human operator) refuses low-contrast brandKit with 422
+    const restPost = await h.app.request("/v1/config/apply", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ADMIN_TOKEN.reveal()}`,
+      },
+      body: JSON.stringify({
+        tenantId: tenantB,
+        config: lowContrastConfig,
+        dry_run: false,
+        prune: false,
+        expected_revision: baseRevision,
+        plan_hash: planHash,
+        idempotency_key: "rest-human-low-contrast-1",
+      }),
+    });
+    expect(restPost.status).toBe(422);
+    expect(((await restPost.json()) as Row)["error"]).toBe("insufficient_contrast");
+
+    // 4. REST PUT /v1/config/apply (human operator / Admin UI write path) refuses low-contrast brandKit with 422
+    const exportedProfileRes = await h.app.request(`/v1/config/export?tenantId=${tenantB}`, {
+      headers: { authorization: `Bearer ${ADMIN_TOKEN.reveal()}` },
+    });
+    const exportedProfile = (await exportedProfileRes.json()) as {
+      profile: ConvertProfile;
+      version: number;
+      digest: string;
+    };
+    const restPut = await h.app.request("/v1/config/apply", {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ADMIN_TOKEN.reveal()}`,
+      },
+      body: JSON.stringify({
+        tenantId: tenantB,
+        profile: {
+          ...exportedProfile.profile,
+          landingPages: [{ ...exportedProfile.profile.landingPages[0]!, brandKit: lowContrastKit }],
+        },
+        expectedVersion: exportedProfile.version,
+        expectedDigest: exportedProfile.digest,
+      }),
+    });
+    expect(restPut.status).toBe(422);
+    expect(((await restPut.json()) as Row)["error"]).toBe("insufficient_contrast");
+
+    // 5. convert_config_apply also refuses mode: "auto_theme" via schema validation
+    const autoThemeConfig = {
+      schema: CONVERT_CONFIG_SCHEMA_ID,
+      schema_version: CONVERT_CONFIG_SCHEMA_VERSION,
+      resources: {
+        landing_pages: [
+          { ...currentPage, brandKit: { ...DEFAULT_BRAND_KIT, mode: "auto_theme" as const } },
+        ],
+      },
+    };
+    const autoThemeRefusal = await callTool("convert_config_apply", {
+      tenant_id: tenantB,
+      config: autoThemeConfig,
+      dry_run: true,
+    });
+    expect(autoThemeRefusal.isError).toBe(true);
+    expect(autoThemeRefusal.structuredContent["error"]).toBe("validation_failed");
+
+    // 6. convert_brand_kit_update handles a legacy page WITHOUT pageAst cleanly (update + null reset)
+    const validKit: ArchwayBrandKitV1 = {
+      ...DEFAULT_BRAND_KIT,
+      mode: "custom",
+      colors: { ...DEFAULT_BRAND_KIT.colors, accent: "#0f766e" },
+    };
+    const legacyUpdated = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: currentPage.key,
+        expected_revision: before.revision,
+        brand_kit: validKit,
+        idempotency_key: "legacy-page-brand-kit-1",
+      },
+      ADMIN_TOKEN,
+    );
+    expect(legacyUpdated.isError, JSON.stringify(legacyUpdated.structuredContent)).toBe(false);
+    expect(legacyUpdated.structuredContent).toMatchObject({
+      applied: true,
+      idempotentReplay: false,
+      pageKey: currentPage.key,
+      brandKit: validKit,
+    });
+
+    const legacyReset = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: currentPage.key,
+        expected_revision: legacyUpdated.structuredContent["revision"] as string,
+        brand_kit: null,
+        idempotency_key: "legacy-page-brand-kit-reset-1",
+      },
+      ADMIN_TOKEN,
+    );
+    expect(legacyReset.isError, JSON.stringify(legacyReset.structuredContent)).toBe(false);
+    expect(legacyReset.structuredContent).toMatchObject({
+      applied: true,
+      idempotentReplay: false,
+      pageKey: currentPage.key,
+      brandKit: null,
+    });
+  });
+
+  it("omits DEFAULT_BRAND_KIT CSS on Auto-match dry-run preview and allows resetting dark-styled pages to Auto without false contrast lint", async () => {
+    // 1. Seed an unlocked Auto-match page (brandKit omitted) with pageAst on tenantB
+    const unlockedAst: ArchwayPageDocumentV1 = {
+      ...INITIAL_PAGE_AST,
+      sections: INITIAL_PAGE_AST.sections.map(({ lock: _lock, ...sec }) => sec),
+    };
+    const baseB = makeAstProfile(tenantB);
+    const { brandKit: _omittedBrandKit, ...autoLandingPage } = baseB.landingPages[0]!;
+    await applyProfile(
+      h.db.pool,
+      tenantB,
+      {
+        ...baseB,
+        landingPages: [{ ...autoLandingPage, pageAst: unlockedAst }],
+      },
+      { actor: "seed-auto-match-page", force: true },
+    );
+
+    const beforeAuto = await exportConfigV1(h.db.pool, tenantB);
+    expect(beforeAuto.config.resources.landing_pages[0]?.brandKit).toBeUndefined();
+
+    // convert_page_patch_dry_run previewHtml for an Auto page omits the hardcoded DEFAULT_BRAND_KIT <style> block
+    const dryRunAuto = await callTool("convert_page_patch_dry_run", {
+      tenant_id: tenantB,
+      page_key: "lp_holiday_gift",
+      expected_revision: beforeAuto.revision,
+      patch: {
+        schemaVersion: AST_PATCH_SCHEMA_VERSION,
+        ops: [
+          {
+            op: "update_section",
+            sectionId: "sec_hero",
+            propsPatch: { headline: "Auto Theme Hero" },
+          },
+        ],
+      },
+    });
+    expect(dryRunAuto.isError, JSON.stringify(dryRunAuto.structuredContent)).toBe(false);
+    expect(dryRunAuto.structuredContent["valid"]).toBe(true);
+
+    const expectedPatchedAst: ArchwayPageDocumentV1 = {
+      ...unlockedAst,
+      sections: [
+        {
+          ...unlockedAst.sections[0]!,
+          props: { ...unlockedAst.sections[0]!.props, headline: "Auto Theme Hero" },
+        },
+        unlockedAst.sections[1]!,
+        unlockedAst.sections[2]!,
+      ],
+    };
+    const nextAstRevision = Number(dryRunAuto.structuredContent["astNextRevision"]);
+    const expectedAutoHtml = renderPageAstToHtml(expectedPatchedAst, { revision: nextAstRevision });
+    const defaultBrandKitHtml = renderPageAstToHtml(expectedPatchedAst, {
+      brandKit: DEFAULT_BRAND_KIT,
+      revision: nextAstRevision,
+    });
+    expect(expectedAutoHtml).not.toContain("<style>");
+    expect(expectedAutoHtml).not.toContain("--aw-");
+    expect(expectedAutoHtml).not.toContain("#1d4ed8");
+    expect(dryRunAuto.structuredContent["previewHtmlBytes"]).toBe(
+      Buffer.byteLength(expectedAutoHtml, "utf8"),
+    );
+    expect(Number(dryRunAuto.structuredContent["previewHtmlBytes"])).toBeLessThan(
+      Buffer.byteLength(defaultBrandKitHtml, "utf8"),
+    );
+
+    // Patching a dark section override ({ bg, fg }, no surface) on an Auto page passes without
+    // falsely linting against DEFAULT_BRAND_KIT.colors.surface (#f8fafc), while explicit bad pairs still fail
+    const darkStyleDryRun = await callTool("convert_page_patch_dry_run", {
+      tenant_id: tenantB,
+      page_key: "lp_holiday_gift",
+      patch: {
+        schemaVersion: AST_PATCH_SCHEMA_VERSION,
+        ops: [
+          {
+            op: "update_section",
+            sectionId: "sec_faq",
+            styleOverrides: { bg: "#111827", fg: "#ffffff" },
+          },
+        ],
+      },
+    });
+    expect(darkStyleDryRun.isError).toBe(false);
+    expect(darkStyleDryRun.structuredContent["valid"]).toBe(true);
+    expect(darkStyleDryRun.structuredContent["lintIssues"]).toEqual([]);
+
+    const explicitBadPairDryRun = await callTool("convert_page_patch_dry_run", {
+      tenant_id: tenantB,
+      page_key: "lp_holiday_gift",
+      patch: {
+        schemaVersion: AST_PATCH_SCHEMA_VERSION,
+        ops: [
+          {
+            op: "update_section",
+            sectionId: "sec_faq",
+            styleOverrides: { bg: "#ffffff", fg: "#e5e7eb" },
+          },
+        ],
+      },
+    });
+    expect(explicitBadPairDryRun.isError).toBe(false);
+    expect(explicitBadPairDryRun.structuredContent["valid"]).toBe(false);
+    expect(
+      (explicitBadPairDryRun.structuredContent["lintIssues"] as Array<{ code: string }>).some(
+        (i) => i.code === "insufficient_contrast",
+      ),
+    ).toBe(true);
+
+    // 2. Seed a dark-styled page with a dark Custom Brand Kit + section styleOverrides ({ bg, fg }, no surface)
+    // and themeOverride ({ mutedFg: "#cbd5e1" }), then reset brand_kit: null -> MUST succeed cleanly!
+    const darkCustomKit: ArchwayBrandKitV1 = {
+      ...DEFAULT_BRAND_KIT,
+      mode: "custom",
+      colors: {
+        bg: "#0f172a",
+        surface: "#1f2937",
+        fg: "#f8fafc",
+        mutedFg: "#cbd5e1",
+        accent: "#0d9488",
+        accentFg: "#042f2e",
+        border: "#334155",
+      },
+    };
+    const darkStyledAst: ArchwayPageDocumentV1 = {
+      ...unlockedAst,
+      themeOverride: { mutedFg: "#cbd5e1" },
+      sections: [
+        unlockedAst.sections[0]!,
+        {
+          ...unlockedAst.sections[1]!,
+          styleOverrides: { bg: "#111827", fg: "#ffffff" },
+        },
+        unlockedAst.sections[2]!,
+      ],
+    };
+    await applyProfile(
+      h.db.pool,
+      tenantB,
+      {
+        ...baseB,
+        landingPages: [{ ...autoLandingPage, brandKit: darkCustomKit, pageAst: darkStyledAst }],
+      },
+      { actor: "seed-dark-custom-page", force: true },
+    );
+    const beforeDarkReset = await exportConfigV1(h.db.pool, tenantB);
+
+    const resetDarkToAuto = await callTool(
+      "convert_brand_kit_update",
+      {
+        tenant_id: tenantB,
+        page_key: "lp_holiday_gift",
+        expected_revision: beforeDarkReset.revision,
+        brand_kit: null,
+      },
+      ADMIN_TOKEN,
+    );
+    expect(resetDarkToAuto.isError, JSON.stringify(resetDarkToAuto.structuredContent)).toBe(false);
+    expect(resetDarkToAuto.structuredContent).toMatchObject({
+      applied: true,
+      idempotentReplay: false,
+      pageKey: "lp_holiday_gift",
+      brandKit: null,
+      contrast: null,
+    });
   });
 });

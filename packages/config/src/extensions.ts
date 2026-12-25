@@ -13,6 +13,7 @@ import {
   scanForSecretsOrPii,
   SCHEMA_VERSION,
   SurveySchema,
+  validateBrandKitContrast,
   type ConvertProfile,
   type ProfileBlock,
   type ProfileLandingPage,
@@ -903,6 +904,45 @@ function computeExtensionPlan(
     );
   }
   const canonicalCandidate = canonicalizeProfile(validated.value);
+
+  // Enforce WCAG 2.1 AA contrast on newly added or modified custom Brand Kits only, so stored
+  // fragments predating contrast enforcement remain readable and unchanged pages stay intact.
+  const existingSelfPages = new Map(
+    state.profile.landingPages
+      .filter((lp) => selfPageKeys.has(lp.key))
+      .map((lp) => [lp.key, lp] as const),
+  );
+  const contrastErrors: string[] = [];
+  for (const desiredPage of request.desired.landingPages) {
+    if (desiredPage.brandKit === undefined || desiredPage.brandKit.mode === "auto_theme") continue;
+    const prevPage = existingSelfPages.get(desiredPage.key);
+    if (
+      prevPage !== undefined &&
+      prevPage.brandKit !== undefined &&
+      canonicalCompactJson(prevPage.brandKit) === canonicalCompactJson(desiredPage.brandKit)
+    ) {
+      continue;
+    }
+    const contrast = validateBrandKitContrast(desiredPage.brandKit);
+    if (!contrast.ok) {
+      const failing = contrast.pairs
+        .filter((pair) => !pair.pass)
+        .map((pair) => `${pair.pair} (${pair.ratio.toFixed(2)}:1 < ${pair.required}:1)`)
+        .join(", ");
+      contrastErrors.push(
+        `landing_page "${desiredPage.key}".brandKit: fails WCAG 2.1 AA contrast (>= 4.5:1): ${failing}`,
+      );
+    }
+  }
+  if (contrastErrors.length > 0) {
+    throw new ExtensionError(
+      "INVALID_FRAGMENT",
+      "Extension landing page Brand Kit fails WCAG 2.1 AA contrast (>= 4.5:1)",
+      {
+        errors: contrastErrors,
+      },
+    );
+  }
 
   const added: string[] = [];
   const updated: string[] = [];

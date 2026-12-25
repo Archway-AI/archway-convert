@@ -23,7 +23,8 @@
   "requireApproval": [
     "convert_config_apply",
     "convert_experiment_promote_winner",
-    "convert_page_patch_apply"
+    "convert_page_patch_apply",
+    "convert_brand_kit_update"
   ],
   "constraints": {
     "forbidSelfApproval": true,

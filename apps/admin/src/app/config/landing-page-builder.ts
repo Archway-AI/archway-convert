@@ -1,10 +1,22 @@
-import { LandingPageSchema } from "@archwayai/convert-config/schema";
+import {
+  ArchwayBrandKitV1Schema,
+  BRAND_KIT_SCHEMA_VERSION,
+  DEFAULT_BRAND_KIT,
+  HexColorSchema,
+  LandingPageSchema,
+  isSafeAstFontStack,
+  validateBrandKitContrast,
+  type ArchwayBrandKitV1,
+  type BrandShapeDensity,
+  type BrandTypographyScale,
+} from "@archwayai/convert-config/schema";
 import {
   fail,
   failed,
   isObject,
   KEY_RE,
   list,
+  numeric,
   objects,
   plain,
   splitList,
@@ -29,6 +41,8 @@ export interface OfferBindingRow {
   readonly savedKey?: string;
 }
 
+export type BrandKitFormMode = "auto_theme" | "custom";
+
 /** List settings are comma separated. */
 export interface LandingPageForm {
   readonly key: string;
@@ -44,7 +58,38 @@ export interface LandingPageForm {
   readonly utmCampaigns: string;
   readonly countries: string;
   readonly customerTags: string;
+  readonly brandKitMode: BrandKitFormMode;
+  readonly brandBg: string;
+  readonly brandSurface: string;
+  readonly brandFg: string;
+  readonly brandMutedFg: string;
+  readonly brandAccent: string;
+  readonly brandAccentFg: string;
+  readonly brandBorder: string;
+  readonly brandDisplayFont: string;
+  readonly brandBodyFont: string;
+  readonly brandTypographyScale: BrandTypographyScale;
+  readonly brandRadiusCardPx: string;
+  readonly brandRadiusButtonPx: string;
+  readonly brandShapeDensity: BrandShapeDensity;
 }
+
+const DEFAULT_BRAND_KIT_FORM = {
+  brandKitMode: "auto_theme" as BrandKitFormMode,
+  brandBg: DEFAULT_BRAND_KIT.colors.bg,
+  brandSurface: DEFAULT_BRAND_KIT.colors.surface,
+  brandFg: DEFAULT_BRAND_KIT.colors.fg,
+  brandMutedFg: DEFAULT_BRAND_KIT.colors.mutedFg,
+  brandAccent: DEFAULT_BRAND_KIT.colors.accent,
+  brandAccentFg: DEFAULT_BRAND_KIT.colors.accentFg,
+  brandBorder: DEFAULT_BRAND_KIT.colors.border,
+  brandDisplayFont: DEFAULT_BRAND_KIT.typography.displayFont,
+  brandBodyFont: DEFAULT_BRAND_KIT.typography.bodyFont,
+  brandTypographyScale: DEFAULT_BRAND_KIT.typography.scale,
+  brandRadiusCardPx: String(DEFAULT_BRAND_KIT.shape.radiusCardPx),
+  brandRadiusButtonPx: String(DEFAULT_BRAND_KIT.shape.radiusButtonPx),
+  brandShapeDensity: DEFAULT_BRAND_KIT.shape.density,
+} as const;
 
 export const landingPageDefaults: LandingPageForm = {
   key: "new-landing-page",
@@ -60,7 +105,123 @@ export const landingPageDefaults: LandingPageForm = {
   utmCampaigns: "",
   countries: "",
   customerTags: "",
+  ...DEFAULT_BRAND_KIT_FORM,
 };
+
+const BRAND_KIT_FORM_KEYS = [
+  "brandKitMode",
+  "brandBg",
+  "brandSurface",
+  "brandFg",
+  "brandMutedFg",
+  "brandAccent",
+  "brandAccentFg",
+  "brandBorder",
+  "brandDisplayFont",
+  "brandBodyFont",
+  "brandTypographyScale",
+  "brandRadiusCardPx",
+  "brandRadiusButtonPx",
+  "brandShapeDensity",
+] as const satisfies readonly (keyof LandingPageForm)[];
+
+function sameBrandKitFields(a: LandingPageForm, b: LandingPageForm): boolean {
+  return BRAND_KIT_FORM_KEYS.every((key) => a[key] === b[key]);
+}
+
+function finiteInRange(raw: string, label: string, min: number, max: number): number | Failure {
+  const trimmed = raw.trim();
+  const value = Number(trimmed);
+  if (trimmed === "" || !Number.isFinite(value) || value < min || value > max) {
+    return fail(`Enter ${label} as a number from ${min} to ${max}.`);
+  }
+  return value;
+}
+
+/** Converts a validated Brand Kit into form values in Custom Brand Kit mode. */
+export function brandKitFormPatch(brandKit: ArchwayBrandKitV1): Partial<LandingPageForm> {
+  return {
+    brandKitMode: "custom",
+    brandBg: brandKit.colors.bg,
+    brandSurface: brandKit.colors.surface,
+    brandFg: brandKit.colors.fg,
+    brandMutedFg: brandKit.colors.mutedFg,
+    brandAccent: brandKit.colors.accent,
+    brandAccentFg: brandKit.colors.accentFg,
+    brandBorder: brandKit.colors.border,
+    brandDisplayFont: brandKit.typography.displayFont,
+    brandBodyFont: brandKit.typography.bodyFont,
+    brandTypographyScale: brandKit.typography.scale,
+    brandRadiusCardPx: String(brandKit.shape.radiusCardPx),
+    brandRadiusButtonPx: String(brandKit.shape.radiusButtonPx),
+    brandShapeDensity: brandKit.shape.density,
+  };
+}
+
+/** Builds and validates a Custom Brand Kit from the form fields, preserving any saved logo assets. */
+export function tryBuildFormBrandKit(
+  form: LandingPageForm,
+  existingBrandKit?: unknown,
+): { readonly ok: true; readonly brandKit: ArchwayBrandKitV1 } | Failure {
+  const colorFields = [
+    ["bg", form.brandBg, "background color"],
+    ["surface", form.brandSurface, "surface color"],
+    ["fg", form.brandFg, "text color"],
+    ["mutedFg", form.brandMutedFg, "muted text color"],
+    ["accent", form.brandAccent, "accent color"],
+    ["accentFg", form.brandAccentFg, "accent text color"],
+    ["border", form.brandBorder, "border color"],
+  ] as const;
+  const colors: Record<string, string> = {};
+  for (const [key, raw, label] of colorFields) {
+    const value = raw.trim();
+    if (!HexColorSchema.safeParse(value).success) {
+      return fail(`Enter ${label} as a 3- or 6-digit hex color such as #111827.`);
+    }
+    colors[key] = value;
+  }
+
+  const displayFont = form.brandDisplayFont.trim();
+  if (!isSafeAstFontStack(displayFont)) {
+    return fail("Enter a safe display font stack such as Inter, system-ui, sans-serif.");
+  }
+  const bodyFont = form.brandBodyFont.trim();
+  if (!isSafeAstFontStack(bodyFont)) {
+    return fail("Enter a safe body font stack such as Inter, system-ui, sans-serif.");
+  }
+
+  const radiusCardPx = finiteInRange(form.brandRadiusCardPx, "card corner radius", 0, 32);
+  if (failed(radiusCardPx)) return radiusCardPx;
+  const radiusButtonPx = finiteInRange(form.brandRadiusButtonPx, "button corner radius", 0, 999);
+  if (failed(radiusButtonPx)) return radiusButtonPx;
+
+  const savedAssets =
+    isObject(existingBrandKit) && isObject(existingBrandKit["assets"])
+      ? existingBrandKit["assets"]
+      : undefined;
+
+  const candidate = {
+    schemaVersion: BRAND_KIT_SCHEMA_VERSION,
+    mode: "custom" as const,
+    colors,
+    typography: {
+      displayFont,
+      bodyFont,
+      scale: form.brandTypographyScale,
+    },
+    shape: {
+      radiusCardPx,
+      radiusButtonPx,
+      density: form.brandShapeDensity,
+    },
+    ...(savedAssets ? { assets: savedAssets } : {}),
+  };
+
+  const parsed = ArchwayBrandKitV1Schema.safeParse(candidate);
+  return parsed.success
+    ? { ok: true, brandKit: parsed.data }
+    : fail(parsed.error.issues[0]?.message ?? "Check the Brand Kit theme settings.");
+}
 
 /** Whether landing pages can be merged in: a missing list is fine, any other value is not. */
 export const hasLandingPageList = (profile: Json) =>
@@ -160,10 +321,32 @@ function buildBindings(
     : fail(`Offer slot ${repeated} is listed twice. Give each slot its own key.`);
 }
 
+/** Returns an inline validation error when a Custom Brand Kit fails WCAG 2.1 AA (>= 4.5:1) contrast. */
+export function formatBrandKitContrastError(brandKit: ArchwayBrandKitV1): string | null {
+  const contrast = validateBrandKitContrast(brandKit);
+  if (contrast.ok) return null;
+  const failing = contrast.pairs
+    .filter((pair) => !pair.pass)
+    .map((pair) => `${pair.pair} (${pair.ratio.toFixed(2)}:1)`)
+    .join(", ");
+  return `Custom Brand Kit colors must meet WCAG 2.1 AA contrast (at least 4.5:1): ${failing}.`;
+}
+
+/** Whether a saved landing page entry carries custom Brand Kit logo URLs not edited in the form. */
+export function hasBrandKitLogoAssets(entry: Json | undefined): boolean {
+  const brandKit = entry?.["brandKit"];
+  return (
+    isObject(brandKit) &&
+    isObject(brandKit["assets"]) &&
+    Object.values(brandKit["assets"]).some((value) => typeof value === "string" && value.length > 0)
+  );
+}
+
 /** The page the form describes, patched onto `existing` so settings it does not show survive. */
 export function buildLandingPageEntry(
   existing: Json | undefined,
   form: LandingPageForm,
+  options?: { readonly enforceBrandKitContrast?: boolean | undefined },
 ): BuiltEntry {
   if (!KEY_RE.test(form.key))
     return fail("Use a key of lowercase letters, numbers, hyphens or underscores.");
@@ -188,6 +371,28 @@ export function buildLandingPageEntry(
   if (Object.keys(targeting).length || !existing || saved !== undefined)
     entry["targeting"] = targeting;
 
+  const enforceBrandKitContrast = options?.enforceBrandKitContrast ?? true;
+  const existingBrandKitIsLegacyAuto =
+    isObject(existing?.["brandKit"]) && existing["brandKit"]["mode"] === "auto_theme";
+  const untouchedBrandKit =
+    existing !== undefined &&
+    initial !== undefined &&
+    !existingBrandKitIsLegacyAuto &&
+    sameBrandKitFields(form, initial);
+  if (!untouchedBrandKit) {
+    if (form.brandKitMode === "auto_theme") {
+      delete entry["brandKit"];
+    } else {
+      const builtBrandKit = tryBuildFormBrandKit(form, existing?.["brandKit"]);
+      if (failed(builtBrandKit)) return builtBrandKit;
+      if (enforceBrandKitContrast) {
+        const contrastError = formatBrandKitContrastError(builtBrandKit.brandKit);
+        if (contrastError !== null) return fail(contrastError);
+      }
+      entry["brandKit"] = builtBrandKit.brandKit;
+    }
+  }
+
   const checked = LandingPageSchema.safeParse(entry);
   return checked.success
     ? { ok: true, entry }
@@ -198,6 +403,27 @@ export function buildLandingPageEntry(
 export function landingPageFormFromEntry(entry: Json): LandingPageForm {
   const targeting = isObject(entry["targeting"]) ? entry["targeting"] : {};
   const joined = (field: string) => list(targeting[field]).join(", ");
+  const savedBrandKit = ArchwayBrandKitV1Schema.safeParse(entry["brandKit"]);
+  const brandKitFields = savedBrandKit.success
+    ? {
+        brandKitMode: (savedBrandKit.data.mode === "auto_theme"
+          ? "auto_theme"
+          : "custom") as BrandKitFormMode,
+        brandBg: savedBrandKit.data.colors.bg,
+        brandSurface: savedBrandKit.data.colors.surface,
+        brandFg: savedBrandKit.data.colors.fg,
+        brandMutedFg: savedBrandKit.data.colors.mutedFg,
+        brandAccent: savedBrandKit.data.colors.accent,
+        brandAccentFg: savedBrandKit.data.colors.accentFg,
+        brandBorder: savedBrandKit.data.colors.border,
+        brandDisplayFont: savedBrandKit.data.typography.displayFont,
+        brandBodyFont: savedBrandKit.data.typography.bodyFont,
+        brandTypographyScale: savedBrandKit.data.typography.scale,
+        brandRadiusCardPx: numeric(savedBrandKit.data.shape.radiusCardPx),
+        brandRadiusButtonPx: numeric(savedBrandKit.data.shape.radiusButtonPx),
+        brandShapeDensity: savedBrandKit.data.shape.density,
+      }
+    : DEFAULT_BRAND_KIT_FORM;
   return {
     key: str(entry["key"]),
     // The schema treats a page without a status as a draft.
@@ -218,6 +444,7 @@ export function landingPageFormFromEntry(entry: Json): LandingPageForm {
     utmCampaigns: joined("utmCampaigns"),
     countries: joined("countries"),
     customerTags: joined("customerTags"),
+    ...brandKitFields,
   };
 }
 
@@ -260,9 +487,11 @@ export function landingPageAdvancedSettings(entry: Json): readonly string[] {
       const value = binding[field];
       return Array.isArray(value) ? value.length > 0 : value !== undefined;
     });
+  const hasBrandKitLogos = hasBrandKitLogoAssets(entry);
   return [
     ...(entry["attributeBinding"] === undefined ? [] : ["line attribute rules"]),
     ...(entry["flowBindings"] === undefined ? [] : ["configurator links"]),
+    ...(hasBrandKitLogos ? ["brand kit logos"] : []),
     ...commaLists.flatMap(([field, label]) =>
       hasCommaValue(entry, field) ? [`${label} with commas`] : [],
     ),

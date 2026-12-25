@@ -1,4 +1,9 @@
 import { createHmac, randomBytes } from "node:crypto";
+import {
+  ArchwayBrandKitV1Schema,
+  validateBrandKitContrast,
+  type ArchwayBrandKitV1,
+} from "@archwayai/convert-config/schema";
 import type { Secret } from "@archwayai/host-kit";
 import {
   abortable,
@@ -16,6 +21,10 @@ import {
 export const SHOPIFY_SHELL_CATALOG_PATH = "/v1/host/convert/catalog" as const;
 export const SHOPIFY_SHELL_CATALOG_SIGNATURE_CONTEXT = "shopify-shell-convert-catalog-v1" as const;
 export const MAX_SHOPIFY_SHELL_CATALOG_RESPONSE_BYTES = 512 * 1024;
+export const SHOPIFY_SHELL_BRAND_KIT_PATH = "/v1/host/convert/brand-kit" as const;
+export const SHOPIFY_SHELL_BRAND_KIT_SIGNATURE_CONTEXT =
+  "shopify-shell-convert-brand-kit-v1" as const;
+export const MAX_SHOPIFY_SHELL_BRAND_KIT_RESPONSE_BYTES = 64 * 1024;
 
 const DEFAULT_TIMEOUT_MS = 3_000;
 const MIN_TIMEOUT_MS = 100;
@@ -64,6 +73,34 @@ export function signShopifyShellCatalogRequest(input: ShopifyShellCatalogSignInp
         SHOPIFY_SHELL_CATALOG_SIGNATURE_CONTEXT,
         "POST",
         SHOPIFY_SHELL_CATALOG_PATH,
+        input.timestamp,
+        input.nonce,
+        input.rawBody,
+      ].join("\n"),
+    )
+    .digest("hex");
+  return `v2=${hmacHex}`;
+}
+
+export interface ShopifyShellBrandKitSignInput {
+  readonly secret: Secret;
+  readonly timestamp: string;
+  readonly nonce: string;
+  readonly rawBody: string;
+}
+
+/**
+ * Signs a server-to-server Shopify Shell Brand Kit sync request:
+ * `v2=<hex>` HMAC-SHA256 over
+ * `["shopify-shell-convert-brand-kit-v1", "POST", "/v1/host/convert/brand-kit", timestamp, nonce, rawBody].join("\n")`.
+ */
+export function signShopifyShellBrandKitRequest(input: ShopifyShellBrandKitSignInput): string {
+  const hmacHex = createHmac("sha256", input.secret.reveal())
+    .update(
+      [
+        SHOPIFY_SHELL_BRAND_KIT_SIGNATURE_CONTEXT,
+        "POST",
+        SHOPIFY_SHELL_BRAND_KIT_PATH,
         input.timestamp,
         input.nonce,
         input.rawBody,
@@ -245,11 +282,12 @@ function parseBridgeResponse(parsed: unknown): readonly CatalogVariant[] {
 async function readBoundedBytes(
   response: Response,
   callerSignal: AbortSignal | undefined,
+  maxBytes = MAX_SHOPIFY_SHELL_CATALOG_RESPONSE_BYTES,
 ): Promise<Uint8Array> {
   const declared = response.headers.get("content-length");
   if (declared !== null) {
     const parsedLength = Number(declared);
-    if (Number.isFinite(parsedLength) && parsedLength > MAX_SHOPIFY_SHELL_CATALOG_RESPONSE_BYTES) {
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
       void response.body?.cancel().catch(() => {});
       throw new HostPortError("graphql_error");
     }
@@ -262,7 +300,7 @@ async function readBoundedBytes(
     } catch {
       throw new HostPortError(callerSignal?.aborted ? "aborted" : "network_error");
     }
-    if (buffer.byteLength > MAX_SHOPIFY_SHELL_CATALOG_RESPONSE_BYTES) {
+    if (buffer.byteLength > maxBytes) {
       throw new HostPortError("graphql_error");
     }
     return new Uint8Array(buffer);
@@ -275,7 +313,7 @@ async function readBoundedBytes(
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > MAX_SHOPIFY_SHELL_CATALOG_RESPONSE_BYTES) {
+      if (total > maxBytes) {
         void reader.cancel().catch(() => {});
         throw new HostPortError("graphql_error");
       }
@@ -712,4 +750,217 @@ export function createShopifyShellCatalogHostPort(
     // Left out when nothing can answer it: callers then check the order with `confirmOrderOwnership` instead.
     ...(getOrderSummary ? { getOrderSummary: (input) => getOrderSummary(input) } : {}),
   };
+}
+
+export interface SyncConvertBrandKitInput {
+  readonly bridgeOrigin: string;
+  readonly secret: Secret;
+  readonly shopDomain: string;
+  readonly brandKit: ArchwayBrandKitV1 | null;
+  readonly pageKey?: string | undefined;
+  readonly revision?: string | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly now?: (() => number) | undefined;
+  readonly nonce?: (() => string) | undefined;
+  /** Clamped to `100..8000` ms. Default `3000`. */
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export type SyncConvertBrandKitErrorCode =
+  | "invalid_bridge_origin"
+  | "invalid_secret"
+  | "invalid_shop_domain"
+  | "invalid_brand_kit"
+  | "aborted"
+  | "timeout"
+  | "network_error"
+  | "http_error"
+  | "not_installed"
+  | "missing_scope"
+  | "refused"
+  | "invalid_response";
+
+export type SyncConvertBrandKitResult =
+  | { readonly ok: true; readonly status: number }
+  | { readonly ok: false; readonly code: SyncConvertBrandKitErrorCode };
+
+const BRAND_KIT_PAGE_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+const BRAND_KIT_REVISION_RE = /^cfg_[0-9a-f]{16}$/;
+
+/**
+ * Opt-in signed server-to-server helper that syncs a Convert Brand Kit (or `null` to reset to
+ * auto-match store theme CSS) to the configured Shopify Shell bridge (`POST /v1/host/convert/brand-kit`).
+ * Validates origin, shop domain, and Brand Kit before sending, never logs raw tokens, and never throws.
+ */
+export async function syncConvertBrandKitToShopifyShell(
+  input: SyncConvertBrandKitInput,
+): Promise<SyncConvertBrandKitResult> {
+  const origin = parseShopifyCatalogBridgeUrl(input.bridgeOrigin);
+  if (!origin) return { ok: false, code: "invalid_bridge_origin" };
+
+  let revealedSecret: string;
+  try {
+    revealedSecret = input.secret.reveal();
+  } catch {
+    return { ok: false, code: "invalid_secret" };
+  }
+  if (typeof revealedSecret !== "string" || revealedSecret.trim().length === 0) {
+    return { ok: false, code: "invalid_secret" };
+  }
+
+  if (typeof input.shopDomain !== "string") return { ok: false, code: "invalid_shop_domain" };
+  const shopDomain = input.shopDomain.trim().toLowerCase();
+  if (!SHOP_DOMAIN_RE.test(shopDomain)) return { ok: false, code: "invalid_shop_domain" };
+
+  let validatedBrandKit: ArchwayBrandKitV1 | null = null;
+  if (input.brandKit !== null) {
+    const parsedKit = ArchwayBrandKitV1Schema.safeParse(input.brandKit);
+    if (
+      !parsedKit.success ||
+      parsedKit.data.mode === "auto_theme" ||
+      !validateBrandKitContrast(parsedKit.data).ok
+    ) {
+      return { ok: false, code: "invalid_brand_kit" };
+    }
+    validatedBrandKit = parsedKit.data;
+  }
+
+  if (
+    input.pageKey !== undefined &&
+    (typeof input.pageKey !== "string" || !BRAND_KIT_PAGE_KEY_RE.test(input.pageKey))
+  ) {
+    return { ok: false, code: "invalid_brand_kit" };
+  }
+  if (
+    input.revision !== undefined &&
+    (typeof input.revision !== "string" || !BRAND_KIT_REVISION_RE.test(input.revision))
+  ) {
+    return { ok: false, code: "invalid_brand_kit" };
+  }
+
+  if (input.signal?.aborted) return { ok: false, code: "aborted" };
+
+  const payload: Record<string, unknown> = {
+    shopDomain,
+    brandKit: validatedBrandKit,
+    ...(input.pageKey !== undefined ? { pageKey: input.pageKey } : {}),
+    ...(input.revision !== undefined ? { revision: input.revision } : {}),
+  };
+  const rawBody = JSON.stringify(payload);
+  const now = input.now ?? Date.now;
+  const nextNonce = input.nonce ?? (() => randomBytes(16).toString("hex"));
+  const fetchImpl = input.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = clampTimeoutMs(input.timeoutMs);
+
+  const timestamp = String(Math.floor(now() / 1000));
+  const nonce = nextNonce();
+  const signature = signShopifyShellBrandKitRequest({
+    secret: input.secret,
+    timestamp,
+    nonce,
+    rawBody,
+  });
+
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = input.signal
+    ? AbortSignal.any([timeoutSignal, input.signal])
+    : timeoutSignal;
+
+  let response: Response;
+  try {
+    response = await fetchImpl(`${origin}${SHOPIFY_SHELL_BRAND_KIT_PATH}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-archway-timestamp": timestamp,
+        "x-archway-nonce": nonce,
+        "x-archway-signature": signature,
+      },
+      body: rawBody,
+      redirect: "error",
+      signal: combinedSignal,
+    });
+  } catch {
+    if (input.signal?.aborted) return { ok: false, code: "aborted" };
+    if (timeoutSignal.aborted) return { ok: false, code: "timeout" };
+    return { ok: false, code: "network_error" };
+  }
+
+  const parseRefusedCode = (
+    body: Readonly<Record<string, unknown>> | undefined,
+  ): "not_installed" | "missing_scope" | "refused" | null => {
+    if (!body || body["status"] !== "refused") return null;
+    if (body["reason"] === "not_installed") return "not_installed";
+    if (body["reason"] === "missing_scope") return "missing_scope";
+    return "refused";
+  };
+
+  if (response.status >= 400 && response.status < 500) {
+    let errorBytes: Uint8Array;
+    try {
+      errorBytes = await readBoundedBytes(
+        response,
+        combinedSignal,
+        MAX_SHOPIFY_SHELL_BRAND_KIT_RESPONSE_BYTES,
+      );
+    } catch {
+      if (input.signal?.aborted) return { ok: false, code: "aborted" };
+      if (timeoutSignal.aborted) return { ok: false, code: "timeout" };
+      return { ok: false, code: "http_error" };
+    }
+    try {
+      const errorBody = asRecord(JSON.parse(UTF8_FATAL.decode(errorBytes)));
+      const refusedCode = parseRefusedCode(errorBody);
+      if (refusedCode !== null) return { ok: false, code: refusedCode };
+    } catch {
+      // Non-JSON or malformed 4xx bodies fall back to generic http_error.
+    }
+    return { ok: false, code: "http_error" };
+  }
+
+  if (response.status < 200 || response.status >= 300) {
+    void response.body?.cancel().catch(() => {});
+    return { ok: false, code: "http_error" };
+  }
+
+  if (response.status === 204) {
+    return { ok: true, status: 204 };
+  }
+
+  let bytes: Uint8Array;
+  try {
+    bytes = await readBoundedBytes(
+      response,
+      combinedSignal,
+      MAX_SHOPIFY_SHELL_BRAND_KIT_RESPONSE_BYTES,
+    );
+  } catch (error) {
+    if (input.signal?.aborted) return { ok: false, code: "aborted" };
+    if (timeoutSignal.aborted) return { ok: false, code: "timeout" };
+    if (error instanceof HostPortError) {
+      if (error.reason === "aborted") return { ok: false, code: "aborted" };
+      if (error.reason === "network_error") return { ok: false, code: "network_error" };
+    }
+    return { ok: false, code: "invalid_response" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(UTF8_FATAL.decode(bytes));
+  } catch {
+    return { ok: false, code: "invalid_response" };
+  }
+
+  const body = asRecord(parsed);
+  if (!body) return { ok: false, code: "invalid_response" };
+  if (body["status"] === "ok") {
+    return { ok: true, status: response.status };
+  }
+  const refusedCode = parseRefusedCode(body);
+  if (refusedCode !== null) {
+    return { ok: false, code: refusedCode };
+  }
+  return { ok: false, code: "invalid_response" };
 }

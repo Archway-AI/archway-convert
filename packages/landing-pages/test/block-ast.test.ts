@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AST_PATCH_SCHEMA_VERSION,
+  BRAND_KIT_MODES,
   BRAND_KIT_SCHEMA_VERSION,
   DEFAULT_BRAND_KIT,
   DEFAULT_COPY_EDITABLE_PROPS,
@@ -14,9 +15,11 @@ import {
   lintPageAstDocument,
   pageBlockAttributes,
   pageSectionAttributes,
+  parseSampledThemeBrandKit,
   parseSignifierAttributes,
   predicatesContradict,
   renderPageAstToHtml,
+  validateBrandKitContrast,
   validatePageAstTransition,
   type ArchwayBrandKitV1,
   type ArchwayPageDocumentV1,
@@ -668,6 +671,7 @@ describe("lintPageAstDocument", () => {
     };
     const badSurfaceLint = lintPageAstDocument(badSurfacePage, {
       manifest,
+      brandKit: DEFAULT_BRAND_KIT,
       offerSlotKeys: ["hero_offer"],
     });
     expect(badSurfaceLint.ok).toBe(false);
@@ -811,10 +815,14 @@ describe("lintPageAstDocument", () => {
     expect(dupHeroLint.ok).toBe(false);
     expect(dupHeroLint.issues.some((i) => i.code === "max_per_page_exceeded")).toBe(true);
 
-    // Unreadable mutedFg fails contrast check
+    // Unreadable mutedFg fails contrast check against an explicit light Brand Kit
     const badMuted = makeBasePage();
     badMuted.themeOverride = { mutedFg: "#d1d5db" };
-    const mutedLint = lintPageAstDocument(badMuted, { manifest, offerSlotKeys: ["hero_offer"] });
+    const mutedLint = lintPageAstDocument(badMuted, {
+      manifest,
+      brandKit: DEFAULT_BRAND_KIT,
+      offerSlotKeys: ["hero_offer"],
+    });
     expect(mutedLint.ok).toBe(false);
     expect(
       mutedLint.issues.some(
@@ -837,6 +845,68 @@ describe("lintPageAstDocument", () => {
     });
     expect(secretLint.ok).toBe(false);
     expect(secretLint.issues.some((i) => i.code === "secret_detected")).toBe(true);
+  });
+
+  it("does not fall back to DEFAULT_BRAND_KIT for Auto-match pages (omitted brandKit) while still checking explicit color pairs", () => {
+    const manifest = buildConvertStarterManifest("shop_auto");
+    expect(manifest.brandKit).toEqual(DEFAULT_BRAND_KIT);
+
+    // Dark section styleOverrides without an explicit surface pass on an Auto-match target
+    // (must NOT falsely lint #ffffff fg against DEFAULT_BRAND_KIT.colors.surface #f8fafc).
+    const darkSectionAutoPage = makeBasePage();
+    darkSectionAutoPage.themeOverride = { mutedFg: "#cbd5e1" };
+    darkSectionAutoPage.sections[1] = {
+      ...darkSectionAutoPage.sections[1]!,
+      styleOverrides: { bg: "#111827", fg: "#ffffff" },
+    };
+    const autoLint = lintPageAstDocument(darkSectionAutoPage, {
+      manifest,
+      brandKit: undefined,
+      offerSlotKeys: ["hero_offer"],
+    });
+    expect(autoLint.ok, JSON.stringify(autoLint.issues)).toBe(true);
+
+    // Resetting an unlocked dark-styled page from a dark Custom Brand Kit to Auto (brandKit: undefined) succeeds cleanly
+    const unlockedDarkPage: ArchwayPageDocumentV1 = {
+      ...darkSectionAutoPage,
+      sections: darkSectionAutoPage.sections.map(({ lock: _lock, ...sec }) => sec),
+    };
+    const darkCustomKit: ArchwayBrandKitV1 = {
+      ...DEFAULT_BRAND_KIT,
+      mode: "custom",
+      colors: {
+        bg: "#0f172a",
+        surface: "#1f2937",
+        fg: "#f8fafc",
+        mutedFg: "#cbd5e1",
+        accent: "#0d9488",
+        accentFg: "#042f2e",
+        border: "#334155",
+      },
+    };
+    const resetTransition = validatePageAstTransition(unlockedDarkPage, unlockedDarkPage, {
+      manifest,
+      prevBrandKit: darkCustomKit,
+      brandKit: undefined,
+      offerSlotKeys: ["hero_offer"],
+      enforceLocks: true,
+    });
+    expect(resetTransition.ok, JSON.stringify(resetTransition)).toBe(true);
+
+    // Explicit low-contrast pairs where BOTH foreground and background are set STILL fail on Auto-match pages
+    const explicitBadPairPage = makeBasePage();
+    explicitBadPairPage.sections[1] = {
+      ...explicitBadPairPage.sections[1]!,
+      styleOverrides: { bg: "#ffffff", fg: "#e5e7eb", accent: "#fde68a", accentFg: "#ffffff" },
+    };
+    const badPairLint = lintPageAstDocument(explicitBadPairPage, {
+      manifest,
+      brandKit: undefined,
+      offerSlotKeys: ["hero_offer"],
+    });
+    expect(badPairLint.ok).toBe(false);
+    expect(badPairLint.issues.some((i) => i.code === "insufficient_contrast")).toBe(true);
+    expect(badPairLint.issues.some((i) => i.code === "insufficient_accent_contrast")).toBe(true);
   });
 });
 
@@ -1196,8 +1266,8 @@ describe("compileBrandKitCss, renderPageAstToHtml & DOM signifiers round-trip", 
       },
     };
 
-    const html1 = renderPageAstToHtml(page, { revision: 7 });
-    const html2 = renderPageAstToHtml(page, { revision: 7 });
+    const html1 = renderPageAstToHtml(page, { brandKit: DEFAULT_BRAND_KIT, revision: 7 });
+    const html2 = renderPageAstToHtml(page, { brandKit: DEFAULT_BRAND_KIT, revision: 7 });
     expect(html1).toBe(html2);
     expect(html1).not.toContain("<script>");
     expect(html1).not.toContain("javascript:");
@@ -1297,5 +1367,100 @@ describe("compileBrandKitCss, renderPageAstToHtml & DOM signifiers round-trip", 
     expect(rawMdxHtml).toContain(
       '<div data-archway-raw-mdx="true">&lt;OfferSlot slotKey=&quot;hero_offer&quot; /&gt;</div>',
     );
+  });
+
+  it("re-exports Brand Kit contrast validator and sampled theme importer cleanly", () => {
+    expect(BRAND_KIT_MODES).toEqual(["auto_theme", "custom"]);
+    const contrast = validateBrandKitContrast(DEFAULT_BRAND_KIT);
+    expect(contrast.ok).toBe(true);
+    expect(contrast.pairs).toHaveLength(5);
+
+    const parsed = parseSampledThemeBrandKit(
+      JSON.stringify({
+        colors: DEFAULT_BRAND_KIT.colors,
+        typography: { displayFont: "Inter, sans-serif", bodyFont: "Inter, sans-serif" },
+        shape: { radiusCardPx: 10, radiusButtonPx: 6 },
+      }),
+    );
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.brandKit.mode).toBe("custom");
+      expect(brandKitCssVars(parsed.brandKit)["--aw-radius-card"]).toBe("10px");
+    }
+  });
+
+  it("emits zero hardcoded DEFAULT_BRAND_KIT CSS on Auto-match pages (omitted brandKit or auto_theme) and scoped CSS for Custom Brand Kits", () => {
+    const page = makeBasePage();
+
+    // Auto-match (omitted brandKit — the persisted Auto representation): ZERO <style>, ZERO --aw-*, ZERO #1d4ed8
+    const autoOmittedHtml = renderPageAstToHtml(page, { revision: 4 });
+    expect(autoOmittedHtml).not.toContain("<style>");
+    expect(autoOmittedHtml).not.toContain("--aw-");
+    expect(autoOmittedHtml).not.toContain("#1d4ed8");
+    expect(autoOmittedHtml).toContain('data-archway-page="lp_summer_drop"');
+
+    const autoExplicitUndefinedHtml = renderPageAstToHtml(page, {
+      brandKit: undefined,
+      revision: 4,
+    });
+    expect(autoExplicitUndefinedHtml).toBe(autoOmittedHtml);
+
+    // Auto-match page with explicit themeOverride emits ONLY those override tokens, never DEFAULT_BRAND_KIT
+    const overrideAutoPage: ArchwayPageDocumentV1 = {
+      ...page,
+      themeOverride: { bg: "#111827", fg: "#ffffff" },
+    };
+    const overrideAutoHtml = renderPageAstToHtml(overrideAutoPage, { revision: 4 });
+    expect(overrideAutoHtml).toContain("--aw-bg: #111827;");
+    expect(overrideAutoHtml).toContain("--aw-fg: #ffffff;");
+    expect(overrideAutoHtml).not.toContain("--aw-accent");
+    expect(overrideAutoHtml).not.toContain("#1d4ed8");
+    expect(overrideAutoHtml).not.toContain("Inter");
+
+    // Custom Brand Kit emits its exact scoped --aw-* <style> block
+    const customKit: ArchwayBrandKitV1 = {
+      ...DEFAULT_BRAND_KIT,
+      mode: "custom",
+      colors: { ...DEFAULT_BRAND_KIT.colors, bg: "#fafaf9", accent: "#0f766e" },
+    };
+    const customHtml = renderPageAstToHtml(page, { brandKit: customKit, revision: 4 });
+    expect(customHtml).toContain('<style>[data-archway-page="lp_summer_drop"] {');
+    expect(customHtml).toContain("--aw-bg: #fafaf9;");
+    expect(customHtml).toContain("--aw-accent: #0f766e;");
+    expect(customHtml).not.toContain("#1d4ed8");
+
+    // Explicit opt-out (`includeBrandKitCss: false`) omits <style> even for a Custom Brand Kit
+    const suppressedHtml = renderPageAstToHtml(page, {
+      brandKit: customKit,
+      includeBrandKitCss: false,
+      revision: 4,
+    });
+    expect(suppressedHtml).not.toContain("<style>");
+    expect(suppressedHtml).not.toContain("--aw-");
+
+    // Explicit opt-in (`includeBrandKitCss: true`) with omitted brandKit renders DEFAULT_BRAND_KIT
+    const optInDefaultHtml = renderPageAstToHtml(page, {
+      includeBrandKitCss: true,
+      revision: 4,
+    });
+    expect(optInDefaultHtml).toContain("--aw-accent: #1d4ed8;");
+
+    // Defense-in-depth: legacy mode: "auto_theme" emits zero custom --aw-* tokens
+    const autoThemeKit: ArchwayBrandKitV1 = {
+      ...DEFAULT_BRAND_KIT,
+      mode: "auto_theme",
+      colors: { ...DEFAULT_BRAND_KIT.colors, bg: "#fafaf9", accent: "#0f766e" },
+    };
+
+    expect(brandKitCssVars(autoThemeKit)).toEqual({});
+    expect(compileBrandKitCss(autoThemeKit, '[data-archway-page="lp_summer_drop"]')).toBe("");
+
+    const rendered = renderPageAstToHtml(page, { brandKit: autoThemeKit, revision: 4 });
+    expect(rendered).not.toContain("<style>");
+    expect(rendered).not.toContain("--aw-");
+    expect(rendered).toContain('data-archway-page="lp_summer_drop"');
+
+    const manifest = buildConvertStarterManifest("shop_auto", autoThemeKit);
+    expect(manifest.brandKit).toEqual(DEFAULT_BRAND_KIT);
   });
 });

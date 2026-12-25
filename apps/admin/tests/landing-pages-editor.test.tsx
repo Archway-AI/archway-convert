@@ -3,7 +3,12 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LandingPageSchema, parseConvertProfile } from "@archwayai/convert-config/schema";
+import {
+  BRAND_KIT_SCHEMA_VERSION,
+  DEFAULT_BRAND_KIT,
+  LandingPageSchema,
+  parseConvertProfile,
+} from "@archwayai/convert-config/schema";
 
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }));
 const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
@@ -244,6 +249,73 @@ describe("landing page entries", () => {
     const edge = `${"a".repeat(125)}-b`;
     expect(uniqueSlug(edge, [edge])).toBe(`${"a".repeat(125)}-2`);
   });
+
+  it("preserves existing brandKit, builds custom tokens, resets to auto_theme, and reports logo assets", () => {
+    const legacyKit = {
+      schemaVersion: BRAND_KIT_SCHEMA_VERSION,
+      colors: {
+        bg: "#fafaf9",
+        surface: "#f5f5f4",
+        fg: "#1c1917",
+        mutedFg: "#57534e",
+        accent: "#0f766e",
+        accentFg: "#ffffff",
+        border: "#e7e5e4",
+      },
+      typography: {
+        displayFont: "Instrument Sans, sans-serif",
+        bodyFont: "Inter, sans-serif",
+        scale: "editorial",
+      },
+      shape: {
+        radiusCardPx: 14,
+        radiusButtonPx: 999,
+        density: "airy",
+      },
+      assets: {
+        logoUrl: "https://cdn.example.com/logo.svg",
+      },
+    };
+    const withKit = { ...saved, brandKit: legacyKit };
+    // Untouched edit keeps the exact saved brandKit (including omitted `mode` and `assets`)
+    expect(built({}, withKit)).toEqual(withKit);
+    expect(landingPageAdvancedSettings(withKit)).toContain("brand kit logos");
+
+    // Editing a Brand Kit field saves mode: "custom" and preserves logo assets
+    const updated = built({ brandAccent: "#1d4ed8", brandRadiusCardPx: "16" }, withKit);
+    expect(updated["brandKit"]).toEqual({
+      ...legacyKit,
+      mode: "custom",
+      colors: { ...legacyKit.colors, accent: "#1d4ed8" },
+      shape: { ...legacyKit.shape, radiusCardPx: 16 },
+    });
+
+    // Switching back to auto_theme clears brandKit so the page defaults to store theme CSS
+    const reset = built({ brandKitMode: "auto_theme" }, withKit);
+    expect(reset).not.toHaveProperty("brandKit");
+
+    // Creating a custom Brand Kit from an auto page validates colors, fonts, and radii
+    const customCreated = built({ brandKitMode: "custom", brandAccent: "#0f766e" });
+    expect(customCreated["brandKit"]).toEqual({
+      ...DEFAULT_BRAND_KIT,
+      mode: "custom",
+      colors: { ...DEFAULT_BRAND_KIT.colors, accent: "#0f766e" },
+    });
+    expect(refused({ brandKitMode: "custom", brandBg: "not-a-hex" })).toContain("hex color");
+    expect(
+      refused({ brandKitMode: "custom", brandDisplayFont: "url(https://evil.example)" }),
+    ).toContain("safe display font");
+    expect(refused({ brandKitMode: "custom", brandRadiusCardPx: "40" })).toContain("0 to 32");
+
+    // Failing WCAG 2.1 AA contrast blocks saving a custom Brand Kit
+    const lowContrastMessage = refused({ brandKitMode: "custom", brandAccent: "#fde68a" });
+    expect(lowContrastMessage).toContain("WCAG 2.1 AA contrast");
+    expect(lowContrastMessage).toContain("accentFg/accent");
+
+    // Legacy stored brandKit with mode: "auto_theme" is stripped on save so illegal state cannot persist
+    const legacyAuto = { ...saved, brandKit: { ...legacyKit, mode: "auto_theme" } };
+    expect(built({}, legacyAuto)).not.toHaveProperty("brandKit");
+  });
 });
 
 const edits: Readonly<Record<DraftDomain, readonly [Json, Json]>> = (() => {
@@ -453,6 +525,68 @@ it("previews the page with its address, targeting and offer slots", async () => 
   );
   expect(shown()).toContain("Shoppers cannot visit this page until you set it to Live.");
   expect(shown(frame)).toContain("No offer slots yet.");
+  expect(container.querySelector(".preview-page")?.getAttribute("data-brand-kit")).toBe("auto");
+
+  await mount(
+    <LandingPagePreview
+      entry={{
+        ...saved,
+        brandKit: {
+          ...DEFAULT_BRAND_KIT,
+          mode: "custom",
+          colors: { ...DEFAULT_BRAND_KIT.colors, bg: "#fafaf9", accent: "#0f766e" },
+          shape: { radiusCardPx: 16, radiusButtonPx: 999, density: "airy" },
+        },
+      }}
+      profile={base.profile}
+      domain="shop.example"
+    />,
+  );
+  const styledPreview = container.querySelector<HTMLElement>(".preview-page")!;
+  expect(styledPreview.getAttribute("data-brand-kit")).toBe("custom");
+  expect(styledPreview.getAttribute("data-brand-density")).toBe("airy");
+  expect(styledPreview.style.getPropertyValue("--aw-bg")).toBe("#fafaf9");
+  expect(styledPreview.style.getPropertyValue("--aw-accent")).toBe("#0f766e");
+  expect(styledPreview.style.getPropertyValue("--aw-radius-card")).toBe("16px");
+  expect(styledPreview.style.getPropertyValue("--aw-radius-btn")).toBe("999px");
+
+  // Legacy data with mode: "auto_theme" renders cleanly as Auto with zero custom CSS vars
+  await mount(
+    <LandingPagePreview
+      entry={{
+        ...saved,
+        brandKit: {
+          ...DEFAULT_BRAND_KIT,
+          mode: "auto_theme",
+          colors: { ...DEFAULT_BRAND_KIT.colors, bg: "#fafaf9", accent: "#0f766e" },
+        },
+      }}
+      profile={base.profile}
+      domain="shop.example"
+    />,
+  );
+  const legacyAutoPreview = container.querySelector<HTMLElement>(".preview-page")!;
+  expect(legacyAutoPreview.getAttribute("data-brand-kit")).toBe("auto");
+  expect(legacyAutoPreview.style.getPropertyValue("--aw-accent")).toBe("");
+
+  // Invalid or corrupt localStorage draft brandKit never crashes Admin preview and falls back to Auto
+  await mount(
+    <LandingPagePreview
+      entry={{
+        ...saved,
+        brandKit: {
+          schemaVersion: "archway-brand-kit/1",
+          colors: { bg: "not-a-hex" },
+        },
+      }}
+      profile={base.profile}
+      domain="shop.example"
+    />,
+  );
+  const corruptPreview = container.querySelector<HTMLElement>(".preview-page")!;
+  expect(corruptPreview.getAttribute("data-brand-kit")).toBe("auto");
+  expect(corruptPreview.style.getPropertyValue("--aw-accent")).toBe("");
+  expect(shown(frame)).toContain("Studio");
 });
 
 const page = (over: Partial<Parameters<typeof LandingPagesWorkspace>[0]> = {}) => (
@@ -674,6 +808,120 @@ describe("landing pages workspace", () => {
     await click("Review and publish");
     expect(shown("dialog h3")).toBe("Whole landing page");
     expect(shown("dialog")).toContain("Removed from the storeYour draft valueMine");
+  });
+
+  it("edits Brand Kit theme mode, displays live WCAG contrast badge, previews CSS vars, and imports sampled theme JSON", async () => {
+    await mount(page({ initialEditKey: "studio" }));
+    // Defaults to auto-match store theme CSS with 1-line helper
+    expect(shown(".brand-kit-fields")).toContain("Match store theme CSS (Auto)");
+    expect(shown(".brand-kit-fields")).toContain(
+      "automatically matches your store's theme colors, fonts, and button radius",
+    );
+    expect(container.querySelector(".preview-page")?.getAttribute("data-brand-kit")).toBe("auto");
+
+    // Switch to Custom Brand Kit
+    const customRadio = container.querySelector<HTMLInputElement>(
+      'input[type="radio"][value="custom"]',
+    )!;
+    await act(async () => customRadio.click());
+
+    // Live WCAG 2.1 AA pass badge and live preview custom CSS variables
+    expect(shown(".brand-kit-contrast")).toContain("WCAG 2.1 AA pass");
+    const previewEl = container.querySelector<HTMLElement>(".preview-page")!;
+    expect(previewEl.getAttribute("data-brand-kit")).toBe("custom");
+    expect(previewEl.style.getPropertyValue("--aw-accent")).toBe("#1d4ed8");
+
+    // Lower contrast triggers live WCAG 2.1 AA warning badge AND blocks saving with an inline error
+    await enter("Accent (accent)", "#fde68a");
+    expect(shown(".brand-kit-contrast")).toContain("WCAG 2.1 AA contrast issue");
+    expect(shown(".brand-kit-contrast")).toContain("accentFg/accent");
+    expect(shown('[role="alert"]')).toContain("WCAG 2.1 AA contrast");
+    expect(shown('[role="alert"]')).toContain("accentFg/accent");
+    expect(button("Save draft").disabled).toBe(true);
+
+    // Import live theme JSON rejects malformed JSON without breaking the form
+    const importArea = container.querySelector<HTMLTextAreaElement>(".brand-kit-import textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        importArea,
+        '{"__proto__":{"polluted":true}}',
+      );
+      importArea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("Import theme tokens");
+    expect(shown(".brand-kit-import")).toContain("Unsafe sampled theme JSON");
+
+    // Import valid sampled theme JSON populates all tokens, updates contrast badge and preview
+    const sampled = JSON.stringify({
+      colors: {
+        bg: "#fafaf9",
+        surface: "#f5f5f4",
+        fg: "#1c1917",
+        mutedFg: "#57534e",
+        accent: "#0f766e",
+        accentFg: "#ffffff",
+        border: "#e7e5e4",
+      },
+      typography: {
+        displayFont: "Instrument Sans, sans-serif",
+        bodyFont: "Inter, sans-serif",
+      },
+      shape: {
+        radiusCardPx: 14,
+        radiusButtonPx: 20,
+      },
+    });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        importArea,
+        sampled,
+      );
+      importArea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("Import theme tokens");
+    expect(shown(".brand-kit-contrast")).toContain("WCAG 2.1 AA pass");
+    expect(previewEl.style.getPropertyValue("--aw-bg")).toBe("#fafaf9");
+    expect(previewEl.style.getPropertyValue("--aw-accent")).toBe("#0f766e");
+    expect(previewEl.style.getPropertyValue("--aw-radius-card")).toBe("14px");
+    expect(previewEl.style.getPropertyValue("--aw-radius-btn")).toBe("20px");
+
+    // Save draft persists the imported Brand Kit once contrast passes
+    expect(button("Save draft").disabled).toBe(false);
+    await click("Save draft");
+    const [stagedEdit] = stagedDomainEdits(readStoredDraft(SCOPE), "landingPages");
+    expect(stagedEdit!.entry["brandKit"]).toMatchObject({
+      schemaVersion: BRAND_KIT_SCHEMA_VERSION,
+      mode: "custom",
+      colors: { bg: "#fafaf9", accent: "#0f766e" },
+      shape: { radiusCardPx: 14, radiusButtonPx: 20 },
+    });
+  });
+
+  it("warns before saving when switching from a custom Brand Kit with logo assets to Auto", async () => {
+    const withLogoKit = parseConvertProfile({
+      ...profile,
+      landingPages: [
+        {
+          ...full,
+          brandKit: {
+            ...DEFAULT_BRAND_KIT,
+            mode: "custom",
+            assets: { logoUrl: "https://cdn.example.com/logo.svg" },
+          },
+        },
+      ],
+    });
+    if (!withLogoKit.ok) throw new Error(withLogoKit.errors.join("\n"));
+    await mount(page({ profile: withLogoKit.value, initialEditKey: "studio" }));
+    expect(shown(".brand-kit-fields")).not.toContain("including its logo assets");
+
+    const autoRadio = container.querySelector<HTMLInputElement>(
+      'input[type="radio"][value="auto_theme"]',
+    )!;
+    await act(async () => autoRadio.click());
+    expect(shown(".brand-kit-fields")).toContain(
+      "Switching to Auto removes the saved custom Brand Kit, including its logo assets.",
+    );
   });
 });
 

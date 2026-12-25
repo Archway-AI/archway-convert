@@ -10,11 +10,16 @@ import {
   ArchwayPageDocumentV1Schema,
   AstPatchRequestSchema,
   AstShowIfPredicateSchema,
+  BRAND_KIT_MODES,
   BRAND_KIT_SCHEMA_VERSION,
+  DEFAULT_BRAND_KIT,
   LandingPageSchema,
   NodeLockPolicySchema,
   PAGE_DOCUMENT_SCHEMA_VERSION,
+  brandKitCssVars,
   parseConvertProfile,
+  parseSampledThemeBrandKit,
+  validateBrandKitContrast,
   type ArchwayBrandKitV1,
   type ArchwayPageDocumentV1,
 } from "../src/schema.ts";
@@ -364,6 +369,193 @@ describe("Block AST Zod schemas & LandingPageSchema backward compatibility", () 
     const parsedSecret = parseConvertProfile(withSecret);
     expect(parsedSecret.ok).toBe(false);
   });
+
+  it("supports optional mode on ArchwayBrandKitV1Schema while staying backward compatible", () => {
+    expect(BRAND_KIT_MODES).toEqual(["auto_theme", "custom"]);
+    // Existing Brand Kit without `mode` parses identically with mode omitted
+    const withoutMode = ArchwayBrandKitV1Schema.safeParse(VALID_BRAND_KIT);
+    expect(withoutMode.success).toBe(true);
+    if (withoutMode.success) expect(withoutMode.data.mode).toBeUndefined();
+
+    for (const mode of ["auto_theme", "custom"] as const) {
+      const parsed = ArchwayBrandKitV1Schema.safeParse({ ...VALID_BRAND_KIT, mode });
+      expect(parsed.success, mode).toBe(true);
+      if (parsed.success) expect(parsed.data.mode).toBe(mode);
+    }
+
+    expect(
+      ArchwayBrandKitV1Schema.safeParse({ ...VALID_BRAND_KIT, mode: "invalid_mode" }).success,
+    ).toBe(false);
+
+    // Persisted LandingPageSchema rejects mode: "auto_theme" (auto-match is represented by omitting brandKit)
+    const basePage = makeSampleProfile().landingPages[0]!;
+    const rejectedAuto = LandingPageSchema.safeParse({
+      ...basePage,
+      brandKit: { ...VALID_BRAND_KIT, mode: "auto_theme" },
+    });
+    expect(rejectedAuto.success).toBe(false);
+    if (!rejectedAuto.success) {
+      expect(
+        rejectedAuto.error.issues.some(
+          (issue) =>
+            issue.path.join(".") === "brandKit.mode" && issue.message.includes("auto_theme"),
+        ),
+      ).toBe(true);
+    }
+
+    // Defense-in-depth: brandKitCssVars emits zero custom tokens for mode: "auto_theme"
+    expect(brandKitCssVars({ ...VALID_BRAND_KIT, mode: "auto_theme" })).toEqual({});
+  });
+
+  it("validates WCAG 2.1 AA >= 4.5:1 contrast across all five Brand Kit pairs", () => {
+    const passing = validateBrandKitContrast(DEFAULT_BRAND_KIT);
+    expect(passing.ok).toBe(true);
+    expect(passing.pairs.map((p) => p.pair)).toEqual([
+      "fg/bg",
+      "fg/surface",
+      "mutedFg/bg",
+      "mutedFg/surface",
+      "accentFg/accent",
+    ]);
+    for (const pair of passing.pairs) {
+      expect(pair.required).toBe(4.5);
+      expect(pair.pass).toBe(true);
+      expect(pair.ratio).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // Fail each pair individually
+    const failingCases: Array<[string, Partial<ArchwayBrandKitV1["colors"]>, string]> = [
+      ["fg/bg", { bg: "#ffffff", fg: "#cccccc" }, "fg/bg"],
+      ["fg/surface", { surface: "#111827", fg: "#1f2937" }, "fg/surface"],
+      ["mutedFg/bg", { bg: "#ffffff", mutedFg: "#9ca3af" }, "mutedFg/bg"],
+      ["mutedFg/surface", { surface: "#e5e7eb", mutedFg: "#9ca3af" }, "mutedFg/surface"],
+      ["accentFg/accent", { accent: "#fbbf24", accentFg: "#ffffff" }, "accentFg/accent"],
+    ];
+    for (const [label, override, expectedPair] of failingCases) {
+      const res = validateBrandKitContrast({
+        ...DEFAULT_BRAND_KIT,
+        colors: { ...DEFAULT_BRAND_KIT.colors, ...override },
+      });
+      expect(res.ok, label).toBe(false);
+      const hit = res.pairs.find((p) => p.pair === expectedPair);
+      expect(hit?.pass, label).toBe(false);
+      expect(hit?.ratio ?? 99, label).toBeLessThan(4.5);
+    }
+  });
+
+  it("parses valid sampled theme JSON and fails closed on malformed, unsafe, or out-of-range inputs", () => {
+    // Full archway-brand-kit/1 payload
+    const fullRes = parseSampledThemeBrandKit(JSON.stringify(VALID_BRAND_KIT));
+    expect(fullRes.ok).toBe(true);
+    if (fullRes.ok) {
+      expect(fullRes.brandKit).toEqual({ ...VALID_BRAND_KIT, mode: "custom" });
+    }
+
+    // Compact payload sampled from window.ArchwayConvertTheme.sample() omitting schemaVersion/mode/scale/density
+    const compact = {
+      colors: {
+        bg: "#fafaf9",
+        surface: "#f5f5f4",
+        fg: "#1c1917",
+        mutedFg: "#57534e",
+        accent: "#0f766e",
+        accentFg: "#ffffff",
+        border: "#e7e5e4",
+      },
+      typography: {
+        displayFont: "'Instrument Sans', sans-serif",
+        bodyFont: "Inter, system-ui, sans-serif",
+      },
+      shape: {
+        radiusCardPx: 14,
+        radiusButtonPx: 999,
+      },
+    };
+    const compactRes = parseSampledThemeBrandKit(JSON.stringify(compact));
+    expect(compactRes.ok).toBe(true);
+    if (compactRes.ok) {
+      expect(compactRes.brandKit).toEqual({
+        schemaVersion: BRAND_KIT_SCHEMA_VERSION,
+        mode: "custom",
+        colors: compact.colors,
+        typography: { ...compact.typography, scale: "balanced" },
+        shape: { ...compact.shape, density: "normal" },
+      });
+    }
+
+    // Sampled payload carrying mode: "auto_theme" normalizes to mode: "custom"
+    const sampledAutoRes = parseSampledThemeBrandKit(
+      JSON.stringify({ ...compact, mode: "auto_theme" }),
+    );
+    expect(sampledAutoRes.ok).toBe(true);
+    if (sampledAutoRes.ok) {
+      expect(sampledAutoRes.brandKit.mode).toBe("custom");
+    }
+
+    // Fail-closed cases
+    const badInputs: Array<[string, string]> = [
+      ["empty", "   "],
+      ["malformed json", "{not json"],
+      ["array", "[]"],
+      ["null", "null"],
+      [
+        "root __proto__",
+        `{"__proto__":{"polluted":true},"colors":${JSON.stringify(compact.colors)},"typography":${JSON.stringify(compact.typography)},"shape":${JSON.stringify(compact.shape)}}`,
+      ],
+      [
+        "nested constructor key",
+        `{"colors":{"constructor":{"polluted":true},"bg":"#fff","surface":"#f8fafc","fg":"#111","mutedFg":"#4b5563","accent":"#1d4ed8","accentFg":"#fff","border":"#e5e7eb"},"typography":${JSON.stringify(compact.typography)},"shape":${JSON.stringify(compact.shape)}}`,
+      ],
+      [
+        "unsafe font stack (url)",
+        JSON.stringify({
+          ...compact,
+          typography: { ...compact.typography, displayFont: "url(https://evil.example/a.woff2)" },
+        }),
+      ],
+      [
+        "unsafe font stack (semicolon)",
+        JSON.stringify({
+          ...compact,
+          typography: { ...compact.typography, bodyFont: "Inter; color: red" },
+        }),
+      ],
+      [
+        "invalid hex color",
+        JSON.stringify({
+          ...compact,
+          colors: { ...compact.colors, accent: "rgb(15, 118, 110)" },
+        }),
+      ],
+      [
+        "out-of-range radiusCardPx",
+        JSON.stringify({
+          ...compact,
+          shape: { ...compact.shape, radiusCardPx: 48 },
+        }),
+      ],
+      [
+        "negative radiusButtonPx",
+        JSON.stringify({
+          ...compact,
+          shape: { ...compact.shape, radiusButtonPx: -4 },
+        }),
+      ],
+      [
+        "oversize radiusButtonPx",
+        JSON.stringify({
+          ...compact,
+          shape: { ...compact.shape, radiusButtonPx: 1000 },
+        }),
+      ],
+      ["unexpected top-level field", JSON.stringify({ ...compact, extraField: "nope" })],
+      ["oversize payload", `{"pad":"${"a".repeat(65 * 1024)}"}`],
+    ];
+    for (const [label, payload] of badInputs) {
+      const res = parseSampledThemeBrandKit(payload);
+      expect(res.ok, label).toBe(false);
+    }
+  });
 });
 
 describe("PG18 persistence round-trip & stdio MCP JSON-string coercion", () => {
@@ -565,6 +757,57 @@ describe("PG18 persistence round-trip & stdio MCP JSON-string coercion", () => {
       };
       expect(applyBypassRes.isError).toBe(true);
       expect(applyBypassRes.structuredContent["error"]).toBe("page_ast_lock_violation");
+
+      // Stdio MCP convert_config_diff and convert_config_apply refuse low-contrast Brand Kits even without pageAst
+      const lowContrastPage = {
+        ...makeSampleProfile().landingPages[0]!,
+        key: "lp_legacy_no_ast",
+        slug: "legacy-no-ast",
+        brandKit: {
+          ...VALID_BRAND_KIT,
+          mode: "custom" as const,
+          colors: { ...VALID_BRAND_KIT.colors, accent: "#fde68a", accentFg: "#ffffff" },
+        },
+      };
+      const lowContrastConfig = {
+        schema: CONVERT_CONFIG_SCHEMA_ID,
+        schema_version: CONVERT_CONFIG_SCHEMA_VERSION,
+        resources: { landing_pages: [lowContrastPage] },
+      };
+      const lowContrastDiff = await handler.handle({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "convert_config_diff",
+          arguments: { tenant_id: tenantId, config: lowContrastConfig },
+        },
+      });
+      const lowContrastDiffRes = lowContrastDiff?.result as {
+        isError: boolean;
+        structuredContent: Record<string, unknown>;
+      };
+      expect(lowContrastDiffRes.isError).toBe(false);
+      expect(lowContrastDiffRes.structuredContent["page_ast_validation"]).toMatchObject({
+        valid: false,
+        blocking: true,
+      });
+
+      const lowContrastApply = await handler.handle({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "convert_config_apply",
+          arguments: { tenant_id: tenantId, config: lowContrastConfig, dry_run: true },
+        },
+      });
+      const lowContrastApplyRes = lowContrastApply?.result as {
+        isError: boolean;
+        structuredContent: Record<string, unknown>;
+      };
+      expect(lowContrastApplyRes.isError).toBe(true);
+      expect(lowContrastApplyRes.structuredContent["error"]).toBe("page_ast_lint_failed");
     } finally {
       await handler.close();
     }

@@ -118,6 +118,7 @@ const fieldLabels: Readonly<Record<string, string>> = {
   cmsDocumentRef: "CMS document",
   mdxBlocksRef: "MDX blocks",
   offerBindings: "Offer slots",
+  brandKit: "Theme & brand styling",
   excludedVariantIds: "Excluded variants",
   excludedTags: "Excluded tags",
   requiredProductIds: "Required products",

@@ -330,6 +330,35 @@ export const CONVERT_PAGE_AST_MCP_TOOLS = [
     annotations: GOVERNED_WRITE,
   },
   {
+    name: "convert_brand_kit_update",
+    description:
+      "Updates a landing page's archway-brand-kit/1 Brand Kit or resets it to null (auto-match store theme CSS). Enforces optimistic CAS expected_revision, WCAG 2.1 AA >= 4.5:1 contrast, and merchant CRO lock policies.",
+    inputSchema: tenantTool(
+      {
+        page_key: key,
+        expected_revision: {
+          type: "string",
+          pattern: "^cfg_[0-9a-f]{16}$",
+          description: "Current config revision (cfg_<16 lowercase hex>) for optimistic CAS.",
+        },
+        brand_kit: {
+          type: ["object", "null"],
+          description:
+            'An archway-brand-kit/1 object with mode "custom" (or omitted) to customize theme tokens, or null to reset to auto-match store theme CSS. Do not pass mode "auto_theme"; pass null instead.',
+        },
+        idempotency_key: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Optional idempotency key for safe retries.",
+        },
+        approval_token: approvalToken,
+      },
+      ["page_key", "expected_revision", "brand_kit"],
+    ),
+    annotations: GOVERNED_WRITE,
+  },
+  {
     name: "convert_skills_get",
     description:
       "Lists available Convert page-building and Block AST patching skills when name is omitted, or fetches the live embedded SKILL.md for the named skill. Does not require tenant_id.",

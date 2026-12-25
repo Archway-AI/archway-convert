@@ -6161,6 +6161,13 @@
                     "type": "string",
                     "const": "archway-brand-kit/1"
                   },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "auto_theme",
+                      "custom"
+                    ]
+                  },
                   "colors": {
                     "type": "object",
                     "properties": {
@@ -6285,7 +6292,17 @@
                   "typography",
                   "shape"
                 ],
-                "additionalProperties": false
+                "additionalProperties": false,
+                "not": {
+                  "required": [
+                    "mode"
+                  ],
+                  "properties": {
+                    "mode": {
+                      "const": "auto_theme"
+                    }
+                  }
+                }
               },
               "enabled": {
                 "default": false,
