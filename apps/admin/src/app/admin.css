@@ -187,6 +187,17 @@ a:hover:where(:not([class*="aui-frame"])) {
 .between {
   justify-content: space-between;
 }
+/* Shopify Admin draws this menu. The page never does. */
+ui-nav-menu {
+  display: none;
+}
+.all-apps {
+  color: var(--color-muted);
+  font-weight: 500;
+}
+.all-apps:hover {
+  color: var(--color-ink);
+}
 .embedded-header {
   border-bottom: 1px solid var(--color-rule);
   padding: 19px 4%;

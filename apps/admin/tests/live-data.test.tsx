@@ -17,6 +17,7 @@ import { computeProfileDigest } from "@archwayai/convert-config";
 import { resetConsoleOidcKeyCache } from "../src/auth";
 import Layout from "../src/app/layout";
 import Dashboard from "../src/app/page";
+import { OverviewReport } from "../src/app/overview-report";
 import Blocks from "../src/app/blocks/page";
 import Rulesets from "../src/app/rulesets/page";
 import Landing from "../src/app/landing-pages/page";
@@ -420,6 +421,28 @@ it("names the verified store in reporting headers without a store picker", async
   }
   fetchMock.mockResolvedValueOnce(Response.json(report));
   expect(render(await Dashboard())).not.toContain("Store: ");
+});
+
+it("shows no incremental revenue until a compared group has an order, and a measured zero after", () => {
+  const card = (change: Partial<LiveOverviewResponse>) =>
+    plainText(
+      render(
+        <OverviewReport
+          shopDomain={undefined}
+          report={{ ...report, ...change }}
+          rows={[]}
+          activeCount={0}
+        />,
+      ),
+    ).match(/Incremental revenue(.*?)Survey response rate/s)![1]!;
+  const [experiment] = report.experiments;
+  const orders = (count: number) => [
+    { ...experiment!, controlConversions: 0, treatmentConversions: count },
+  ];
+  expect(card({ incrementalRevenueCents: 0, experiments: [] })).toBe("-No orders to compare yet");
+  expect(card({ incrementalRevenueCents: 0, experiments: orders(0) })).toContain("No orders");
+  expect(card({ incrementalRevenueCents: 0, experiments: orders(1) })).toBe("€0.00");
+  expect(card({ incrementalRevenueCents: 34567, experiments: orders(1) })).toBe("€345.67");
 });
 
 it("scopes the checkout KPIs to their experiment", async () => {

@@ -59,6 +59,7 @@ export default async function Layout({ children }: { children: ReactNode }) {
           workspaceConfigured={hasLiveConfigSource()}
           envEmbedded={envEmbedded}
           initialQueryEmbedded={initialQueryEmbedded}
+          shopify={Boolean(shopifyApiKey)}
           consoleSignIn={consoleOidcMode() === "on"}
           browserSignIn={consoleBrowserSignInMode() === "on"}
           consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}

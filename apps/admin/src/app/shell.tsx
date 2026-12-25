@@ -16,6 +16,8 @@ export interface ShellProps {
   envEmbedded?: boolean;
   /** Request-time `?embedded=1` from the proxy. In-app links then carry it. */
   initialQueryEmbedded?: boolean;
+  /** App Bridge is loaded: an embedded window is inside Shopify Admin, which draws the menu. */
+  shopify?: boolean;
   /** People sign in through Console, so Console can be asked for the shared menu's data. */
   consoleSignIn?: boolean;
   /** Standalone browser OIDC sign-in is enabled, so the account menu offers Sign out. */
@@ -30,6 +32,7 @@ export function ConvertShell({
   workspaceConfigured,
   envEmbedded = false,
   initialQueryEmbedded = false,
+  shopify = false,
   consoleSignIn = false,
   browserSignIn = false,
   consoleUrl,
@@ -53,6 +56,7 @@ export function ConvertShell({
               pathname={pathname}
               live={isReportingRoute ? reportingConfigured : workspaceConfigured}
               focusMode={focusMode}
+              shopify={shopify}
               footer={<DraftBar />}
             >
               {children}
