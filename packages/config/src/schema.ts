@@ -4,7 +4,7 @@ import { z } from "zod";
 import { validateRulesetAst } from "@archwayai/convert-rules-engine/evaluator";
 import { validateExperimentVariants } from "@archwayai/convert-rules-engine/experiment-variants";
 import type { Condition, Ruleset } from "@archwayai/convert-rules-engine/types";
-import { jsonShapeErrors } from "./json-shape.ts";
+import { isPlainObject, jsonShapeErrors } from "./json-shape.ts";
 
 export const SCHEMA_VERSION = "1.0.0" as const;
 
@@ -1317,6 +1317,7 @@ export const PAGE_KINDS = [
   "editorial",
 ] as const;
 export const THEME_ADAPTERS = ["shopify_os2", "archway_commerce_react", "campaigns_email"] as const;
+export const BRAND_KIT_MODES = ["auto_theme", "custom"] as const;
 export const BRAND_TYPOGRAPHY_SCALES = ["compact", "balanced", "editorial"] as const;
 export const BRAND_SHAPE_DENSITIES = ["tight", "normal", "airy"] as const;
 export const TOKEN_OVERRIDE_KEYS = [
@@ -1466,6 +1467,7 @@ export const NodeLockModeSchema = z.enum(NODE_LOCK_MODES);
 export const ShowOnModeSchema = z.enum(SHOW_ON_MODES);
 export const ShowIfOpSchema = z.enum(SHOW_IF_OPS);
 export const PageKindSchema = z.enum(PAGE_KINDS);
+export const BrandKitModeSchema = z.enum(BRAND_KIT_MODES);
 
 export const ArchwayBrandKitColorsSchema = z.strictObject({
   bg: HexColorSchema,
@@ -1479,6 +1481,7 @@ export const ArchwayBrandKitColorsSchema = z.strictObject({
 
 export const ArchwayBrandKitV1Schema = z.strictObject({
   schemaVersion: z.literal(BRAND_KIT_SCHEMA_VERSION),
+  mode: BrandKitModeSchema.optional(),
   colors: ArchwayBrandKitColorsSchema,
   typography: z.strictObject({
     displayFont: AstSafeFontStackSchema,
@@ -1886,12 +1889,221 @@ export type ShowIfOp = z.infer<typeof ShowIfOpSchema>;
 export type AstShowIfPredicate = z.infer<typeof AstShowIfPredicateSchema>;
 export type PageKind = z.infer<typeof PageKindSchema>;
 export type ThemeAdapter = (typeof THEME_ADAPTERS)[number];
+export type BrandKitMode = z.infer<typeof BrandKitModeSchema>;
 export type BrandTypographyScale = (typeof BRAND_TYPOGRAPHY_SCALES)[number];
 export type BrandShapeDensity = (typeof BRAND_SHAPE_DENSITIES)[number];
 export type TokenOverrideKey = (typeof TOKEN_OVERRIDE_KEYS)[number];
 export type UniversalRef = z.infer<typeof UniversalRefSchema>;
 export type ArchwayBrandKitColors = z.infer<typeof ArchwayBrandKitColorsSchema>;
 export type ArchwayBrandKitV1 = z.infer<typeof ArchwayBrandKitV1Schema>;
+
+// Browser-safe Brand Kit helpers (defaults, CSS custom properties, WCAG 2.1 contrast, live theme sampling).
+
+export const DEFAULT_BRAND_KIT: ArchwayBrandKitV1 = {
+  schemaVersion: BRAND_KIT_SCHEMA_VERSION,
+  colors: {
+    bg: "#ffffff",
+    surface: "#f8fafc",
+    fg: "#111827",
+    mutedFg: "#4b5563",
+    accent: "#1d4ed8",
+    accentFg: "#ffffff",
+    border: "#e5e7eb",
+  },
+  typography: {
+    displayFont: "Inter, system-ui, sans-serif",
+    bodyFont: "Inter, system-ui, sans-serif",
+    scale: "balanced",
+  },
+  shape: {
+    radiusCardPx: 12,
+    radiusButtonPx: 8,
+    density: "normal",
+  },
+};
+
+export function brandKitCssVars(brandKit: ArchwayBrandKitV1): Readonly<Record<string, string>> {
+  const parsed = ArchwayBrandKitV1Schema.safeParse(brandKit);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid brand kit: ${parsed.error.issues.map((i) => `${i.path.join(".") || "$"}: ${i.message}`).join("; ")}`,
+    );
+  }
+  const bk = parsed.data;
+  if (bk.mode === "auto_theme") {
+    return {};
+  }
+  return {
+    "--aw-bg": bk.colors.bg,
+    "--aw-surface": bk.colors.surface,
+    "--aw-fg": bk.colors.fg,
+    "--aw-muted-fg": bk.colors.mutedFg,
+    "--aw-accent": bk.colors.accent,
+    "--aw-accent-fg": bk.colors.accentFg,
+    "--aw-border": bk.colors.border,
+    "--aw-font-display": bk.typography.displayFont.trim(),
+    "--aw-font-body": bk.typography.bodyFont.trim(),
+    "--aw-radius-card": `${bk.shape.radiusCardPx}px`,
+    "--aw-radius-btn": `${bk.shape.radiusButtonPx}px`,
+  };
+}
+
+function parseHexChannels(hex: string): readonly [number, number, number] {
+  if (!isAstHexColor(hex)) {
+    throw new RangeError(`Invalid hex color "${hex}". Expected #RGB or #RRGGBB.`);
+  }
+  const raw = hex.slice(1);
+  if (raw.length === 3) {
+    return [
+      Number.parseInt(raw[0]! + raw[0]!, 16),
+      Number.parseInt(raw[1]! + raw[1]!, 16),
+      Number.parseInt(raw[2]! + raw[2]!, 16),
+    ];
+  }
+  return [
+    Number.parseInt(raw.slice(0, 2), 16),
+    Number.parseInt(raw.slice(2, 4), 16),
+    Number.parseInt(raw.slice(4, 6), 16),
+  ];
+}
+
+function linearizeSrgbChannel(channel255: number): number {
+  const s = channel255 / 255;
+  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+}
+
+export function relativeLuminance(hex: string): number {
+  const [r, g, b] = parseHexChannels(hex);
+  return (
+    0.2126 * linearizeSrgbChannel(r) +
+    0.7152 * linearizeSrgbChannel(g) +
+    0.0722 * linearizeSrgbChannel(b)
+  );
+}
+
+export function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+export const BRAND_KIT_MIN_CONTRAST_RATIO = 4.5 as const;
+
+export interface BrandKitContrastPair {
+  readonly pair: "fg/bg" | "fg/surface" | "mutedFg/bg" | "mutedFg/surface" | "accentFg/accent";
+  readonly ratio: number;
+  readonly required: 4.5;
+  readonly pass: boolean;
+}
+
+export interface BrandKitContrastValidation {
+  readonly ok: boolean;
+  readonly pairs: readonly BrandKitContrastPair[];
+}
+
+/** Checks WCAG 2.1 AA (>= 4.5:1) contrast on all five foreground/background Brand Kit token pairs. */
+export function validateBrandKitContrast(brandKit: ArchwayBrandKitV1): BrandKitContrastValidation {
+  const { colors } = brandKit;
+  const specs: ReadonlyArray<readonly [BrandKitContrastPair["pair"], string, string]> = [
+    ["fg/bg", colors.fg, colors.bg],
+    ["fg/surface", colors.fg, colors.surface],
+    ["mutedFg/bg", colors.mutedFg, colors.bg],
+    ["mutedFg/surface", colors.mutedFg, colors.surface],
+    ["accentFg/accent", colors.accentFg, colors.accent],
+  ];
+  const pairs: BrandKitContrastPair[] = specs.map(([pair, foreground, background]) => {
+    const ratio =
+      isAstHexColor(foreground) && isAstHexColor(background)
+        ? contrastRatio(foreground, background)
+        : 0;
+    return {
+      pair,
+      ratio,
+      required: BRAND_KIT_MIN_CONTRAST_RATIO,
+      pass: ratio >= BRAND_KIT_MIN_CONTRAST_RATIO,
+    };
+  });
+  return {
+    ok: pairs.every((entry) => entry.pass),
+    pairs,
+  };
+}
+
+export type ParseSampledThemeBrandKitResult =
+  | { readonly ok: true; readonly brandKit: ArchwayBrandKitV1 }
+  | { readonly ok: false; readonly message: string };
+
+const MAX_SAMPLED_THEME_JSON_CHARS = 64 * 1024;
+
+/**
+ * Safely parses and validates a JSON string captured from storefront `window.ArchwayConvertTheme.sample()`.
+ * Fails closed on malformed JSON, prototype pollution keys, unsafe font stacks, invalid hex colors,
+ * out-of-range radii, unexpected fields, or embedded secrets/PII.
+ */
+export function parseSampledThemeBrandKit(rawJson: string): ParseSampledThemeBrandKitResult {
+  if (typeof rawJson !== "string") {
+    return {
+      ok: false,
+      message: "Expected a JSON string captured from window.ArchwayConvertTheme.sample().",
+    };
+  }
+  const trimmed = rawJson.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, message: "Paste sampled theme JSON before importing." };
+  }
+  if (trimmed.length > MAX_SAMPLED_THEME_JSON_CHARS) {
+    return { ok: false, message: "Sampled theme JSON exceeds the 64 KB size limit." };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, message: "Malformed JSON: check syntax and try again." };
+  }
+  if (!isPlainObject(parsed)) {
+    return { ok: false, message: "Sampled theme JSON must be a plain JSON object." };
+  }
+  const shapeErrors = jsonShapeErrors(parsed, "sampledTheme");
+  if (shapeErrors.length > 0) {
+    return { ok: false, message: `Unsafe sampled theme JSON: ${shapeErrors[0]}` };
+  }
+  if (scanForSecretsOrPii(parsed).length > 0) {
+    return { ok: false, message: "Sampled theme JSON cannot contain secrets or personal data." };
+  }
+
+  const candidate: Record<string, unknown> = { ...parsed };
+  if (candidate["schemaVersion"] === undefined) {
+    candidate["schemaVersion"] = BRAND_KIT_SCHEMA_VERSION;
+  }
+  if (candidate["mode"] === undefined || candidate["mode"] === "auto_theme") {
+    candidate["mode"] = "custom";
+  }
+  if (isPlainObject(candidate["typography"])) {
+    const typography: Record<string, unknown> = { ...candidate["typography"] };
+    if (typography["scale"] === undefined) {
+      typography["scale"] = DEFAULT_BRAND_KIT.typography.scale;
+    }
+    candidate["typography"] = typography;
+  }
+  if (isPlainObject(candidate["shape"])) {
+    const shape: Record<string, unknown> = { ...candidate["shape"] };
+    if (shape["density"] === undefined) {
+      shape["density"] = DEFAULT_BRAND_KIT.shape.density;
+    }
+    candidate["shape"] = shape;
+  }
+
+  const checked = ArchwayBrandKitV1Schema.safeParse(candidate);
+  if (!checked.success) {
+    const detail = checked.error.issues
+      .map((issue) => `${issue.path.join(".") || "$"}: ${issue.message}`)
+      .join("; ");
+    return { ok: false, message: `Invalid Brand Kit tokens: ${detail}` };
+  }
+  return { ok: true, brandKit: checked.data };
+}
 export type ArchwayMdxInline = z.infer<typeof ArchwayMdxInlineSchema>;
 export type ArchwayMdxVBlock = z.infer<typeof ArchwayMdxVBlockSchema>;
 export type PageStyleOverrides = z.infer<typeof PageStyleOverridesSchema>;
@@ -1902,6 +2114,22 @@ export type ArchwayPageSeo = z.infer<typeof ArchwayPageSeoSchema>;
 export type ArchwayPageDocumentV1 = z.infer<typeof ArchwayPageDocumentV1Schema>;
 export type AstPatchOp = z.infer<typeof AstPatchOpSchema>;
 export type AstPatchRequest = z.infer<typeof AstPatchRequestSchema>;
+
+const PersistedBrandKitSchema = ArchwayBrandKitV1Schema.superRefine((brandKit, ctx) => {
+  if (brandKit.mode === "auto_theme") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["mode"],
+      message:
+        'brandKit.mode "auto_theme" cannot be persisted on a landing page; omit brandKit to auto-match store theme CSS',
+    });
+  }
+}).meta({
+  not: {
+    required: ["mode"],
+    properties: { mode: { const: "auto_theme" } },
+  },
+});
 
 export const LandingPageSchema = z
   .object({
@@ -1937,7 +2165,7 @@ export const LandingPageSchema = z
       .strict()
       .default({}),
     pageAst: ArchwayPageDocumentV1Schema.optional(),
-    brandKit: ArchwayBrandKitV1Schema.optional(),
+    brandKit: PersistedBrandKitSchema.optional(),
     enabled: z.boolean().default(false),
   })
   .strict()

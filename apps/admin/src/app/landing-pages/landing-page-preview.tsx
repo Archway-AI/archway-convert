@@ -1,5 +1,7 @@
 "use client";
+import { ArchwayBrandKitV1Schema, brandKitCssVars } from "@archwayai/convert-config/schema";
 import { Badge, Button } from "@archwayai/ui/ui";
+import type { CSSProperties } from "react";
 import { formatVariantId } from "../../ids";
 import { objects, str, type Json } from "../config/promo-builder";
 import { DevicePreview } from "../device-preview";
@@ -22,7 +24,25 @@ export function LandingPagePreview({
   profile: Json;
   domain: string;
 }) {
-  const page = readLandingPage(entry);
+  const rawBrandKit = entry["brandKit"];
+  const parsedRawBrandKit =
+    rawBrandKit !== undefined ? ArchwayBrandKitV1Schema.safeParse(rawBrandKit) : null;
+  const hasValidCustomRawBrandKit =
+    parsedRawBrandKit?.success === true && parsedRawBrandKit.data.mode !== "auto_theme";
+  const normalizedEntry =
+    rawBrandKit !== undefined && !hasValidCustomRawBrandKit
+      ? Object.fromEntries(Object.entries(entry).filter(([key]) => key !== "brandKit"))
+      : entry;
+  const page = readLandingPage(normalizedEntry);
+  const parsedBrandKit =
+    page?.brandKit !== undefined ? ArchwayBrandKitV1Schema.safeParse(page.brandKit) : null;
+  const customBrandKit =
+    parsedBrandKit?.success && parsedBrandKit.data.mode !== "auto_theme"
+      ? parsedBrandKit.data
+      : undefined;
+  const brandKitStyle = customBrandKit
+    ? (brandKitCssVars(customBrandKit) as CSSProperties)
+    : undefined;
   const nameOf = (list: string, id: string, key: string) =>
     str(objects(profile[list]).find((item) => item[id] === key)?.["name"]) || key;
   const targeting = targetingLabels.flatMap(([field, label]) => {
@@ -46,7 +66,13 @@ export function LandingPagePreview({
       }
     >
       {page && (
-        <div className="preview-block preview-page">
+        <div
+          className="preview-block preview-page"
+          data-brand-kit={customBrandKit ? "custom" : "auto"}
+          data-brand-density={customBrandKit?.shape.density}
+          data-brand-scale={customBrandKit?.typography.scale}
+          style={brandKitStyle}
+        >
           <h3>{page.title}</h3>
           {targeting.length > 0 && (
             <p className="row">

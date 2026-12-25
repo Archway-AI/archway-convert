@@ -3,12 +3,14 @@ import {
   scanForSecretsOrPii,
   applyConfigV1,
   applyProfile,
+  collectBrandKitContrastIssues,
   configRevision,
   ConfigV1Error,
   convertConfigMcpManifest,
   diffConfigV1,
   exportConfigV1,
   generateConvertConfigV1JsonSchema,
+  inspectConfigPlanBrandKitContrast,
   inspectConfigPlanPageAstTransitions,
   jsonShapeErrors,
   PAGE_AST_LOCK_VIOLATION_MESSAGE,
@@ -31,6 +33,8 @@ import {
   type ApplyProfileResult,
   type ConvertConfigDiffPlan,
   type ConvertProfile,
+  type PageAstLintIssue,
+  type ProfileDiffPlan,
 } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { Hono, type Context } from "hono";
@@ -72,11 +76,11 @@ type AdminContext = Context<AdminEnv>;
 
 class PageAstPolicyError extends Error {
   readonly status: 403 | 422;
-  readonly code: "page_ast_lock_violation" | "page_ast_lint_failed";
+  readonly code: "page_ast_lock_violation" | "page_ast_lint_failed" | "insufficient_contrast";
   readonly details: Record<string, unknown>;
   constructor(
     status: 403 | 422,
-    code: "page_ast_lock_violation" | "page_ast_lint_failed",
+    code: "page_ast_lock_violation" | "page_ast_lint_failed" | "insufficient_contrast",
     message: string,
     details: Record<string, unknown>,
   ) {
@@ -101,6 +105,44 @@ function assertAgentPageAstPlanAllowed(plan: ConvertConfigDiffPlan, tenantId: st
       "page_ast_lint_failed",
       "pageAst failed preflight lint checks",
       { issues: astCheck.lintIssues },
+    );
+  }
+}
+
+function assertBrandKitContrastAllowed(plan: ConvertConfigDiffPlan): void {
+  const contrastIssues = inspectConfigPlanBrandKitContrast(plan);
+  if (contrastIssues.length > 0) {
+    throw new PageAstPolicyError(
+      422,
+      "insufficient_contrast",
+      "Brand Kit fails WCAG 2.1 AA contrast (>= 4.5:1)",
+      { issues: contrastIssues },
+    );
+  }
+}
+
+function assertProfilePlanBrandKitContrastAllowed(
+  plan: ProfileDiffPlan,
+  canonical: ConvertProfile,
+): void {
+  const issues: Array<PageAstLintIssue & { readonly pageKey: string }> = [];
+  for (const change of plan.changes) {
+    if (change.domain !== "landingPages") continue;
+    const brandKitTouched =
+      change.action === "add" ||
+      (change.action === "update" &&
+        (change.changedFields === undefined || change.changedFields.includes("brandKit")));
+    if (!brandKitTouched) continue;
+    const page = canonical.landingPages.find((item) => item.key === change.key);
+    if (!page?.brandKit) continue;
+    issues.push(...collectBrandKitContrastIssues(page.key, page.brandKit));
+  }
+  if (issues.length > 0) {
+    throw new PageAstPolicyError(
+      422,
+      "insufficient_contrast",
+      "Brand Kit fails WCAG 2.1 AA contrast (>= 4.5:1)",
+      { issues },
     );
   }
 }
@@ -685,9 +727,10 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
         expectedRevision,
         planHash: value.plan_hash,
         idempotencyKey,
-        ...(c.var.admin.actorKind !== "person"
-          ? { validatePlan: (plan) => assertAgentPageAstPlanAllowed(plan, tenantId) }
-          : {}),
+        validatePlan:
+          c.var.admin.actorKind !== "person"
+            ? (plan) => assertAgentPageAstPlanAllowed(plan, tenantId)
+            : (plan) => assertBrandKitContrastAllowed(plan),
         beforeCommit: hook.beforeCommit,
       });
       if (!receipt.dry_run && receipt.applied && !receipt.idempotent_replay) {
@@ -740,7 +783,10 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
       const reconcile = options?.reconcileFunctions;
       const hook = reconcileHook(reconcile);
       const result = await applyProfile(pool, tenantId, profile, {
-        beforeCommit: hook.beforeCommit,
+        beforeCommit: async (pending, canonical) => {
+          assertProfilePlanBrandKitContrastAllowed(pending.plan, canonical);
+          await hook.beforeCommit?.(pending, canonical);
+        },
         actor: c.var.admin.actor,
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         ...(expectedDigest !== undefined ? { expectedDigest } : {}),

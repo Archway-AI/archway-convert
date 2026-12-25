@@ -1,15 +1,21 @@
 import { createHmac, randomUUID } from "node:crypto";
+import { DEFAULT_BRAND_KIT, type ArchwayBrandKitV1 } from "@archwayai/convert-config";
 import { describe, expect, it } from "vitest";
 import {
   createConvertEvent,
   createShopifyShellCatalogHostPort,
   HostPortError,
+  MAX_SHOPIFY_SHELL_BRAND_KIT_RESPONSE_BYTES,
   MAX_SHOPIFY_SHELL_CATALOG_RESPONSE_BYTES,
   parseShopifyCatalogBridgeUrl,
   Secret,
+  SHOPIFY_SHELL_BRAND_KIT_PATH,
+  SHOPIFY_SHELL_BRAND_KIT_SIGNATURE_CONTEXT,
   SHOPIFY_SHELL_CATALOG_PATH,
   SHOPIFY_SHELL_CATALOG_SIGNATURE_CONTEXT,
+  signShopifyShellBrandKitRequest,
   signShopifyShellCatalogRequest,
+  syncConvertBrandKitToShopifyShell,
   type CatalogVariant,
 } from "../src/index.ts";
 
@@ -638,5 +644,320 @@ describe("createShopifyShellCatalogHostPort", () => {
       productIds: ["42"],
     });
     expect(prod.map((v) => v.variantId)).toEqual(["gid://shopify/ProductVariant/999"]);
+  });
+});
+
+describe("syncConvertBrandKitToShopifyShell", () => {
+  const customBrandKit: ArchwayBrandKitV1 = {
+    ...DEFAULT_BRAND_KIT,
+    mode: "custom",
+    colors: { ...DEFAULT_BRAND_KIT.colors, accent: "#0f766e" },
+  };
+
+  it("signs brand-kit sync requests with canonical v2 HMAC-SHA256 and posts custom or null brandKit", async () => {
+    let nonceCounter = 0;
+    const { calls, fetchImpl } = makeRecorder(() => Response.json({ status: "ok" }));
+
+    const res = await syncConvertBrandKitToShopifyShell({
+      bridgeOrigin: "https://growthkit.archwayai.com/",
+      secret: SECRET,
+      shopDomain: "Alpha-Shop.myshopify.com",
+      brandKit: customBrandKit,
+      pageKey: "lp_holiday_gift",
+      revision: "cfg_0123456789abcdef",
+      fetchImpl,
+      now: () => 1_760_000_000_000,
+      nonce: () => String(++nonceCounter).padStart(32, "0"),
+    });
+    expect(res).toEqual({ ok: true, status: 200 });
+    expect(calls).toHaveLength(1);
+    const req = calls[0]!;
+    expect(req.url).toBe(`https://growthkit.archwayai.com${SHOPIFY_SHELL_BRAND_KIT_PATH}`);
+    expect(req.method).toBe("POST");
+    expect(req.redirect).toBe("error");
+    expect(req.headers["content-type"]).toBe("application/json");
+    expect(req.headers["accept"]).toBe("application/json");
+    expect(req.headers["x-archway-timestamp"]).toBe("1760000000");
+    expect(req.headers["x-archway-nonce"]).toBe("00000000000000000000000000000001");
+
+    const expectedHex = createHmac("sha256", SECRET.reveal())
+      .update(
+        [
+          SHOPIFY_SHELL_BRAND_KIT_SIGNATURE_CONTEXT,
+          "POST",
+          SHOPIFY_SHELL_BRAND_KIT_PATH,
+          "1760000000",
+          "00000000000000000000000000000001",
+          req.body,
+        ].join("\n"),
+      )
+      .digest("hex");
+    expect(req.headers["x-archway-signature"]).toBe(`v2=${expectedHex}`);
+    expect(
+      signShopifyShellBrandKitRequest({
+        secret: SECRET,
+        timestamp: "1760000000",
+        nonce: "00000000000000000000000000000001",
+        rawBody: req.body,
+      }),
+    ).toBe(`v2=${expectedHex}`);
+    expect(JSON.parse(req.body)).toEqual({
+      shopDomain: SHOP_A,
+      brandKit: customBrandKit,
+      pageKey: "lp_holiday_gift",
+      revision: "cfg_0123456789abcdef",
+    });
+
+    // Supports brandKit: null (reset to auto-match store theme CSS) and 204 No Content
+    const { calls: resetCalls, fetchImpl: resetFetch } = makeRecorder(
+      () => new Response(null, { status: 204 }),
+    );
+    const resetRes = await syncConvertBrandKitToShopifyShell({
+      bridgeOrigin: "http://127.0.0.1:4320",
+      secret: SECRET,
+      shopDomain: SHOP_A,
+      brandKit: null,
+      fetchImpl: resetFetch,
+    });
+    expect(resetRes).toEqual({ ok: true, status: 204 });
+    expect(JSON.parse(resetCalls[0]!.body)).toEqual({
+      shopDomain: SHOP_A,
+      brandKit: null,
+    });
+  });
+
+  it("validates bridgeOrigin, secret, shopDomain, brandKit, pageKey, and revision before calling fetch", async () => {
+    let fetchCalled = false;
+    const neverFetch: typeof fetch = async () => {
+      fetchCalled = true;
+      return Response.json({ status: "ok" });
+    };
+
+    expect(
+      await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "http://example.com:4320",
+        secret: SECRET,
+        shopDomain: SHOP_A,
+        brandKit: customBrandKit,
+        fetchImpl: neverFetch,
+      }),
+    ).toEqual({ ok: false, code: "invalid_bridge_origin" });
+
+    expect(
+      await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "https://growthkit.archwayai.com",
+        secret: new Secret("   "),
+        shopDomain: SHOP_A,
+        brandKit: customBrandKit,
+        fetchImpl: neverFetch,
+      }),
+    ).toEqual({ ok: false, code: "invalid_secret" });
+
+    expect(
+      await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "https://growthkit.archwayai.com",
+        secret: SECRET,
+        shopDomain: "not-a-shopify-domain.example",
+        brandKit: customBrandKit,
+        fetchImpl: neverFetch,
+      }),
+    ).toEqual({ ok: false, code: "invalid_shop_domain" });
+
+    expect(
+      await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "https://growthkit.archwayai.com",
+        secret: SECRET,
+        shopDomain: null as unknown as string,
+        brandKit: customBrandKit,
+        fetchImpl: neverFetch,
+      }),
+    ).toEqual({ ok: false, code: "invalid_shop_domain" });
+
+    expect(
+      await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "https://growthkit.archwayai.com",
+        secret: SECRET,
+        shopDomain: 12345 as unknown as string,
+        brandKit: customBrandKit,
+        fetchImpl: neverFetch,
+      }),
+    ).toEqual({ ok: false, code: "invalid_shop_domain" });
+
+    expect(
+      await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "https://growthkit.archwayai.com",
+        secret: SECRET,
+        shopDomain: SHOP_A,
+        brandKit: { ...customBrandKit, colors: { ...customBrandKit.colors, bg: "red" } },
+        fetchImpl: neverFetch,
+      }),
+    ).toEqual({ ok: false, code: "invalid_brand_kit" });
+
+    expect(
+      await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "https://growthkit.archwayai.com",
+        secret: SECRET,
+        shopDomain: SHOP_A,
+        brandKit: { ...customBrandKit, mode: "auto_theme" },
+        fetchImpl: neverFetch,
+      }),
+    ).toEqual({ ok: false, code: "invalid_brand_kit" });
+
+    expect(
+      await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "https://growthkit.archwayai.com",
+        secret: SECRET,
+        shopDomain: SHOP_A,
+        brandKit: {
+          ...customBrandKit,
+          colors: { ...customBrandKit.colors, accent: "#fde68a", accentFg: "#ffffff" },
+        },
+        fetchImpl: neverFetch,
+      }),
+    ).toEqual({ ok: false, code: "invalid_brand_kit" });
+
+    expect(
+      await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "https://growthkit.archwayai.com",
+        secret: SECRET,
+        shopDomain: SHOP_A,
+        brandKit: customBrandKit,
+        revision: "bad-revision",
+        fetchImpl: neverFetch,
+      }),
+    ).toEqual({ ok: false, code: "invalid_brand_kit" });
+
+    expect(fetchCalled).toBe(false);
+  });
+
+  it("maps refused, HTTP, malformed, oversized, network, timeout, and abort outcomes without throwing or leaking secrets", async () => {
+    const scenarios: Array<{
+      name: string;
+      respond: (req: RecordedFetch) => Promise<Response> | Response;
+      expected: string;
+    }> = [
+      {
+        name: "refused not_installed",
+        respond: () => Response.json({ status: "refused", reason: "not_installed" }),
+        expected: "not_installed",
+      },
+      {
+        name: "refused missing_scope",
+        respond: () => Response.json({ status: "refused", reason: "missing_scope" }),
+        expected: "missing_scope",
+      },
+      {
+        name: "refused generic",
+        respond: () => Response.json({ status: "refused", reason: "rate_limited" }),
+        expected: "refused",
+      },
+      {
+        name: "refused not_installed (404)",
+        respond: () =>
+          Response.json({ status: "refused", reason: "not_installed" }, { status: 404 }),
+        expected: "not_installed",
+      },
+      {
+        name: "refused missing_scope (403)",
+        respond: () =>
+          Response.json({ status: "refused", reason: "missing_scope" }, { status: 403 }),
+        expected: "missing_scope",
+      },
+      {
+        name: "refused generic (429)",
+        respond: () =>
+          Response.json({ status: "refused", reason: "rate_limited" }, { status: 429 }),
+        expected: "refused",
+      },
+      {
+        name: "HTTP 502",
+        respond: () => new Response("bad gateway", { status: 502 }),
+        expected: "http_error",
+      },
+      {
+        name: "HTTP 401",
+        respond: () => new Response("unauthorized", { status: 401 }),
+        expected: "http_error",
+      },
+      {
+        name: "invalid JSON",
+        respond: () => new Response("{bad-json", { status: 200 }),
+        expected: "invalid_response",
+      },
+      {
+        name: "unknown status payload",
+        respond: () => Response.json({ status: "pending" }),
+        expected: "invalid_response",
+      },
+      {
+        name: "oversized response",
+        respond: () =>
+          new Response("{}", {
+            status: 200,
+            headers: {
+              "content-length": String(MAX_SHOPIFY_SHELL_BRAND_KIT_RESPONSE_BYTES + 1),
+            },
+          }),
+        expected: "invalid_response",
+      },
+      {
+        name: "network error",
+        respond: () => {
+          throw new TypeError(`fetch failed using ${SECRET.reveal()}`);
+        },
+        expected: "network_error",
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const { fetchImpl } = makeRecorder(scenario.respond);
+      const outcome = await syncConvertBrandKitToShopifyShell({
+        bridgeOrigin: "https://growthkit.archwayai.com",
+        secret: SECRET,
+        shopDomain: SHOP_A,
+        brandKit: customBrandKit,
+        fetchImpl,
+      });
+      expect(outcome, scenario.name).toEqual({ ok: false, code: scenario.expected });
+      expect(JSON.stringify(outcome)).not.toContain(SECRET.reveal());
+    }
+
+    // Pre-aborted signal returns aborted cleanly without fetching
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await syncConvertBrandKitToShopifyShell({
+      bridgeOrigin: "https://growthkit.archwayai.com",
+      secret: SECRET,
+      shopDomain: SHOP_A,
+      brandKit: customBrandKit,
+      signal: controller.signal,
+      fetchImpl: async () => {
+        throw new Error("should not run");
+      },
+    });
+    expect(aborted).toEqual({ ok: false, code: "aborted" });
+
+    // Real request timeout via AbortSignal.timeout returns timeout (not network_error)
+    const timedOut = await syncConvertBrandKitToShopifyShell({
+      bridgeOrigin: "https://growthkit.archwayai.com",
+      secret: SECRET,
+      shopDomain: SHOP_A,
+      brandKit: customBrandKit,
+      timeoutMs: 100,
+      fetchImpl: (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error("missing signal"));
+            return;
+          }
+          if (signal.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+    });
+    expect(timedOut).toEqual({ ok: false, code: "timeout" });
   });
 });

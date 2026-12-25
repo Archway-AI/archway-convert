@@ -19,6 +19,7 @@ import {
   type InspectExtensionInput,
 } from "../src/extensions.ts";
 import { applyProfile, exportProfile } from "../src/service.ts";
+import { DEFAULT_BRAND_KIT } from "../src/schema.ts";
 import { makeSampleProfile } from "./support/fixtures.ts";
 
 const SHA_A = "a".repeat(64);
@@ -259,6 +260,29 @@ describe("parseExtensionFragments unit validation", () => {
       );
       expect(messages, label).toMatch(pattern);
     }
+  });
+
+  it("does not fail read-time parsing of stored fragments whose landing page has a legacy low-contrast brandKit", () => {
+    const legacyLowContrastKit = {
+      ...DEFAULT_BRAND_KIT,
+      mode: "custom" as const,
+      colors: { ...DEFAULT_BRAND_KIT.colors, accent: "#fde68a", accentFg: "#ffffff" },
+    };
+    const parsed = parseExtensionFragments([
+      {
+        path: "convert/legacy-pages.json",
+        content: {
+          landing_pages: [
+            {
+              ...makeAppLandingPage("lp_legacy_contrast", "legacy-contrast", "rs_a"),
+              brandKit: legacyLowContrastKit,
+            },
+          ],
+        },
+      },
+    ]);
+    expect(parsed.landingPages).toHaveLength(1);
+    expect(parsed.landingPages[0]?.brandKit).toEqual(legacyLowContrastKit);
   });
 });
 
@@ -896,5 +920,154 @@ describe("Convert app extensions service on PostgreSQL 18 with FORCE RLS", () =>
 
     // Extension remains installed and config remains valid.
     expect((await listInstalledExtensions(db.pool, depTenant.tenantId)).extensions).toHaveLength(1);
+  });
+
+  it("enforces WCAG 2.1 AA Brand Kit contrast on newly added or changed extension pages while keeping unchanged stored pages readable", async () => {
+    const contrastTenant = await provisionTenant(db.pool, {
+      tenantKey: "shop:shopify:shopify:5551004",
+      host: "shopify",
+      deployment: "shopify",
+      shopId: "5551004",
+      displayName: "Contrast Extension Tenant",
+    });
+    const lowContrastKit = {
+      ...DEFAULT_BRAND_KIT,
+      mode: "custom" as const,
+      colors: { ...DEFAULT_BRAND_KIT.colors, accent: "#fde68a", accentFg: "#ffffff" },
+    };
+    const lowContrastPage = {
+      ...makeAppLandingPage("lp_ext_contrast", "ext-contrast", "rs_ext_contrast"),
+      brandKit: lowContrastKit,
+    };
+
+    // 1. Inspecting and applying a brand-new extension with a low-contrast Brand Kit refuses with 422
+    const newLowContrastInput: InspectExtensionInput = {
+      appSlug: "contrast_app",
+      version: "1.0.0",
+      manifestSha256: SHA_A,
+      extension: {
+        configFragments: [
+          {
+            path: "convert/pages.json",
+            content: {
+              rulesets: [makeAppRuleset("rs_ext_contrast")],
+              landing_pages: [lowContrastPage],
+            },
+          },
+        ],
+      },
+    };
+    await expect(
+      inspectAppExtension(db.pool, contrastTenant.tenantId, newLowContrastInput),
+    ).rejects.toMatchObject({
+      code: "INVALID_FRAGMENT",
+      status: 422,
+    });
+    await expect(
+      applyAppExtension(db.pool, contrastTenant.tenantId, newLowContrastInput, {
+        actor: "person:alice",
+      }),
+    ).rejects.toMatchObject({
+      code: "INVALID_FRAGMENT",
+      status: 422,
+    });
+
+    // 2. Simulate an extension that was already installed BEFORE contrast enforcement: install a
+    // valid version first, then persist a legacy low-contrast brandKit directly via applyProfile
+    // (as existed prior to this PR), and verify re-inspecting / upgrading an unrelated ruleset
+    // succeeds when the stored landing page's brandKit is unchanged, while modifying it to a
+    // different low-contrast brandKit still fails with 422.
+    const validInstall = await applyAppExtension(
+      db.pool,
+      contrastTenant.tenantId,
+      {
+        appSlug: "contrast_app",
+        version: "1.0.0",
+        manifestSha256: SHA_A,
+        extension: {
+          configFragments: [
+            {
+              path: "convert/pages.json",
+              content: {
+                rulesets: [makeAppRuleset("rs_ext_contrast")],
+                landing_pages: [
+                  makeAppLandingPage("lp_ext_contrast", "ext-contrast", "rs_ext_contrast"),
+                ],
+              },
+            },
+          ],
+        },
+      },
+      { actor: "person:alice" },
+    );
+    expect(validInstall.applied).toBe(true);
+
+    const stored = await exportProfile(db.pool, contrastTenant.tenantId);
+    await applyProfile(
+      db.pool,
+      contrastTenant.tenantId,
+      {
+        ...stored.profile,
+        landingPages: stored.profile.landingPages.map((lp) =>
+          lp.key === "lp_ext_contrast" ? { ...lp, brandKit: lowContrastKit } : lp,
+        ),
+      },
+      { expectedVersion: stored.version, actor: "legacy-migration" },
+    );
+
+    // Re-inspecting & upgrading an unrelated ruleset while keeping the existing stored brandKit unchanged succeeds
+    const unchangedUpgrade = await applyAppExtension(
+      db.pool,
+      contrastTenant.tenantId,
+      {
+        appSlug: "contrast_app",
+        version: "1.1.0",
+        manifestSha256: SHA_B,
+        extension: {
+          configFragments: [
+            {
+              path: "convert/pages.json",
+              content: {
+                rulesets: [makeAppRuleset("rs_ext_contrast", "var_ext_2")],
+                landing_pages: [lowContrastPage],
+              },
+            },
+          ],
+        },
+      },
+      { actor: "person:alice" },
+    );
+    expect(unchangedUpgrade.applied).toBe(true);
+
+    // Changing the brandKit to a DIFFERENT low-contrast kit is still refused with 422
+    await expect(
+      inspectAppExtension(db.pool, contrastTenant.tenantId, {
+        appSlug: "contrast_app",
+        version: "1.2.0",
+        manifestSha256: SHA_C,
+        extension: {
+          configFragments: [
+            {
+              path: "convert/pages.json",
+              content: {
+                rulesets: [makeAppRuleset("rs_ext_contrast", "var_ext_2")],
+                landing_pages: [
+                  {
+                    ...lowContrastPage,
+                    brandKit: {
+                      ...lowContrastKit,
+                      colors: { ...lowContrastKit.colors, accent: "#fef08a" },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "INVALID_FRAGMENT",
+      status: 422,
+    });
   });
 });

@@ -29,13 +29,22 @@ export {
 } from "./host-port.ts";
 export {
   createShopifyShellCatalogHostPort,
+  MAX_SHOPIFY_SHELL_BRAND_KIT_RESPONSE_BYTES,
   MAX_SHOPIFY_SHELL_CATALOG_RESPONSE_BYTES,
   parseShopifyCatalogBridgeUrl,
+  SHOPIFY_SHELL_BRAND_KIT_PATH,
+  SHOPIFY_SHELL_BRAND_KIT_SIGNATURE_CONTEXT,
   SHOPIFY_SHELL_CATALOG_PATH,
   SHOPIFY_SHELL_CATALOG_SIGNATURE_CONTEXT,
+  signShopifyShellBrandKitRequest,
   signShopifyShellCatalogRequest,
+  syncConvertBrandKitToShopifyShell,
+  type ShopifyShellBrandKitSignInput,
   type ShopifyShellCatalogHostPortDeps,
   type ShopifyShellCatalogSignInput,
+  type SyncConvertBrandKitErrorCode,
+  type SyncConvertBrandKitInput,
+  type SyncConvertBrandKitResult,
 } from "./shopify-shell-host-port.ts";
 export { normalizeOrderId } from "./order-id.ts";
 export {

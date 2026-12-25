@@ -466,15 +466,57 @@ summary.btn-secondary {
   padding: 10px 14px;
 }
 .option-rows,
-.promo-style-fields {
+.promo-style-fields,
+.brand-kit-fields {
   margin: 20px 0;
   padding: 16px;
   border: 1px solid var(--color-rule);
   border-radius: 8px;
 }
 .option-rows .row,
-.promo-style-fields .row {
+.promo-style-fields .row,
+.brand-kit-fields .row {
   align-items: end;
+}
+.brand-kit-mode {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  margin-bottom: 10px;
+}
+.brand-kit-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.brand-kit-contrast {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 12px 0 16px;
+}
+.brand-kit-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.brand-kit-swatch {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1px solid var(--color-rule);
+}
+.brand-kit-import {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-rule);
+}
+.brand-kit-import textarea {
+  margin: 10px 0;
+  white-space: pre-wrap;
 }
 .prompt {
   margin: 20px 0;
@@ -785,14 +827,16 @@ a.btn-secondary:hover {
   gap: 16px;
 }
 .promo-editor form .option-rows .row,
-.promo-editor form .promo-style-fields .row {
+.promo-editor form .promo-style-fields .row,
+.promo-editor form .brand-kit-fields .row {
   display: flex;
   align-items: end;
   margin-block: 0 12px;
   gap: 10px;
 }
 .promo-editor .option-rows .row > label:not(:has(input[type="checkbox"])),
-.promo-editor .promo-style-fields .row > label:not(:has(input[type="checkbox"])) {
+.promo-editor .promo-style-fields .row > label:not(:has(input[type="checkbox"])),
+.promo-editor .brand-kit-fields .row > label:not(:has(input[type="checkbox"])) {
   flex: 1 1 100%;
 }
 /* Rules nest conditions and an offer, so their editor needs more room than a flat form. */
@@ -1132,6 +1176,57 @@ a.btn-secondary:hover {
 }
 .preview-page [data-slot="badge"] {
   white-space: normal;
+}
+.preview-page[data-brand-kit="custom"] {
+  background: var(--aw-bg);
+  color: var(--aw-fg);
+  border-color: var(--aw-border);
+  border-radius: var(--aw-radius-card);
+  font-family: var(--aw-font-body);
+}
+.preview-page[data-brand-kit="custom"] h3 {
+  font-family: var(--aw-font-display);
+  color: var(--aw-fg);
+}
+.preview-page[data-brand-kit="custom"] .muted {
+  color: var(--aw-muted-fg);
+}
+.preview-page[data-brand-kit="custom"] .preview-offer-card {
+  background: var(--aw-surface);
+  color: var(--aw-fg);
+  border-color: var(--aw-border);
+  border-radius: var(--aw-radius-card);
+}
+.preview-page[data-brand-kit="custom"] .preview-offer-card button,
+.preview-page[data-brand-kit="custom"] .preview-offer-card button:disabled {
+  background: var(--aw-accent);
+  color: var(--aw-accent-fg);
+  border-color: transparent;
+  border-radius: var(--aw-radius-btn);
+}
+.preview-page[data-brand-kit="custom"] [data-slot="badge"] {
+  background: var(--aw-surface);
+  color: var(--aw-muted-fg);
+  border-color: var(--aw-border);
+}
+.preview-page[data-brand-kit="custom"] [data-slot="badge"][data-tone="accent"] {
+  background: var(--aw-accent);
+  color: var(--aw-accent-fg);
+  border-color: transparent;
+}
+.preview-page[data-brand-kit="custom"][data-brand-density="tight"] {
+  gap: 10px;
+  padding: 16px;
+}
+.preview-page[data-brand-kit="custom"][data-brand-density="airy"] {
+  gap: 20px;
+  padding: 32px;
+}
+.preview-page[data-brand-kit="custom"][data-brand-scale="compact"] h3 {
+  font-size: 17px;
+}
+.preview-page[data-brand-kit="custom"][data-brand-scale="editorial"] h3 {
+  font-size: 24px;
 }
 .preview-frame[data-device="mobile"] .preview-block {
   margin: 16px;

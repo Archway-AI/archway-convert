@@ -169,7 +169,7 @@ describe("GET /mcp/manifest", () => {
       tracePromo: { method: "POST", path: "/v1/debug/trace-promo", auth: "bearer" },
     });
     expect(names(body.tools)).toEqual(CONVERT_MCP_TOOLS.map((t) => t.name));
-    expect(CONVERT_MCP_TOOLS).toHaveLength(19);
+    expect(CONVERT_MCP_TOOLS).toHaveLength(20);
     expect(CONVERT_CONFIG_MCP_TOOLS.map((t) => t.name)).toEqual(
       CONVERT_MCP_TOOLS.slice(0, 4).map((t) => t.name),
     );
@@ -178,10 +178,24 @@ describe("GET /mcp/manifest", () => {
       expect(t.annotations.readOnlyHint).toBe(
         t.name !== "convert_config_apply" &&
           t.name !== "convert_experiment_promote_winner" &&
-          t.name !== "convert_page_patch_apply",
+          t.name !== "convert_page_patch_apply" &&
+          t.name !== "convert_brand_kit_update",
       );
       expect(JSON.stringify(t.inputSchema)).not.toContain('"force"');
+      expect(t.inputSchema).not.toHaveProperty("anyOf");
+      expect(t.inputSchema).not.toHaveProperty("oneOf");
+      expect(t.inputSchema).not.toHaveProperty("allOf");
     }
+    const brandKitTool = CONVERT_MCP_TOOLS.find((t) => t.name === "convert_brand_kit_update")!;
+    const brandKitProp = (
+      brandKitTool.inputSchema.properties as Record<
+        string,
+        { type?: unknown; description?: string }
+      >
+    )["brand_kit"]!;
+    expect(brandKitProp.type).toEqual(["object", "null"]);
+    expect(brandKitProp.description).not.toContain("JSON string");
+    expect(brandKitProp.description).toContain("auto_theme");
   });
 });
 
