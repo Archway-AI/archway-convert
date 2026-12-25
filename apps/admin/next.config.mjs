@@ -1,10 +1,12 @@
-import { requireBasePath } from "./src/chrome.ts";
+import { readFileSync } from "node:fs";
+import { PHASE_PRODUCTION_SERVER } from "next/constants.js";
+import { requireBasePath, requireBuiltBasePath } from "./src/chrome.ts";
 
 const external = ["@archwayai/convert-config", "@archwayai/convert-db", "pg"];
 const basePath = requireBasePath(process.env.CONVERT_ADMIN_BASE_PATH);
 
 /** @type {import("next").NextConfig} */
-export default {
+const config = {
   distDir: "dist",
   poweredByHeader: false,
   ...(basePath ? { basePath } : {}),
@@ -19,3 +21,12 @@ export default {
     return config;
   },
 };
+
+/** @returns {import("next").NextConfig} */
+export default function nextConfig(phase) {
+  if (phase === PHASE_PRODUCTION_SERVER) {
+    const manifest = new URL("./dist/routes-manifest.json", import.meta.url);
+    requireBuiltBasePath(basePath, JSON.parse(readFileSync(manifest, "utf8")).basePath);
+  }
+  return config;
+}

@@ -7,6 +7,7 @@ import {
   THEME_STORAGE_KEY,
   parseConsoleReturnUrl,
   parseEmbeddedMode,
+  requireBuiltBasePath,
   themePrePaintScript,
   withEmbeddedQuery,
 } from "../src/chrome";
@@ -167,5 +168,18 @@ describe("favicon", () => {
     for (const banned of ["#0c0a09", "#141210", "#1c1917", "#24211f", "#292524"]) {
       expect(dark.toLowerCase(), banned).not.toContain(banned);
     }
+  });
+});
+
+describe("requireBuiltBasePath", () => {
+  it("accepts a build made for the path the server uses", () => {
+    expect(() => requireBuiltBasePath("/modules/convert", "/modules/convert")).not.toThrow();
+    expect(() => requireBuiltBasePath("", "")).not.toThrow();
+  });
+
+  it("refuses a build made for another path", () => {
+    expect(() => requireBuiltBasePath("/modules/convert", "")).toThrow(/Build again/);
+    expect(() => requireBuiltBasePath("", "/modules/convert")).toThrow(/Build again/);
+    expect(() => requireBuiltBasePath("/modules/convert", undefined)).toThrow(/Build again/);
   });
 });
