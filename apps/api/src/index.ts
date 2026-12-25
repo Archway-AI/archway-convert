@@ -205,13 +205,17 @@ export {
   DEFAULT_SHELL_STOREFRONT_SESSION_TTL_SECONDS,
   MAX_SHELL_STOREFRONT_SESSION_TTL_SECONDS,
   MAX_SHOPIFY_SHELL_BODY_BYTES,
+  MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES,
+  MAX_SHOPIFY_SHELL_ORDER_PAYLOAD_BYTES,
   MIN_SHELL_STOREFRONT_SESSION_TTL_SECONDS,
   SHOPIFY_SHELL_BRIDGE_CONTEXT,
   SHOPIFY_SHELL_BRIDGE_PREFIX,
+  SHOPIFY_SHELL_ORDER_TOPICS,
   shopifyShellBridgeRoutes,
   signShopifyShellBridgePayload,
   type ShopifyShellBridgeOptions,
   type ShopifyShellBridgeSigningInput,
+  type ShopifyShellOrderTopic,
 } from "./routes/shopify-shell-bridge.ts";
 export * from "./storefront-auth.ts";
 export * from "./storefront-cors.ts";

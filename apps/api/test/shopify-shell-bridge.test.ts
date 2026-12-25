@@ -8,7 +8,9 @@ import {
 } from "@archwayai/convert-db";
 import {
   deriveOAuthTenantId,
+  hashCartToken,
   parseTenantKey,
+  recordExposure,
   Secret,
   SHOPIFY_DEPLOYMENT,
   type TenantKey,
@@ -18,6 +20,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   createApp,
   MAX_SHOPIFY_SHELL_BODY_BYTES,
+  MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES,
   shopifyShellBridgeRoutes,
   signShopifyShellBridgePayload,
 } from "../src/index.ts";
@@ -211,7 +214,14 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         resolveAdminSession: () => null,
         rateLimits: false,
       });
-      for (const route of ["provision", "uninstall", "redact-shop", "redact-customer", "nope"]) {
+      for (const route of [
+        "provision",
+        "uninstall",
+        "redact-shop",
+        "redact-customer",
+        "order-event",
+        "nope",
+      ]) {
         const request = shellRequest(route, { ...newShop(), scopes: [] });
         const res = await unconfigured.request(request.path, request.init);
         expect(res.status, route).toBe(404);
@@ -1404,6 +1414,286 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       expect(await connectionMetadata(bridgedId)).toEqual([
         { ...expected, deployment: "shopify", status: "active", scopes: ["read_products"] },
       ]);
+    });
+  });
+
+  describe("order-event", () => {
+    const sampleOrderJson = (overrides: Record<string, unknown> = {}) =>
+      JSON.stringify({
+        id: 550011223344,
+        admin_graphql_api_id: "gid://shopify/Order/550011223344",
+        cart_token: "cart-token-shell-order-1",
+        checkout_token: "chk-token-shell-order-1",
+        token: "ord-token-shell-order-1",
+        subtotal_price: "79.50",
+        currency: "USD",
+        created_at: "2026-12-25T16:00:00Z",
+        customer: {
+          id: 999888,
+          email: "buyer-secret@example.com",
+          phone: "+15550199999",
+          first_name: "Private",
+        },
+        line_items: [
+          { product_id: 1001, variant_id: 2001, quantity: 1 },
+          { product_id: 1002, variant_id: 2002, quantity: 2 },
+        ],
+        ...overrides,
+      });
+
+    it("refuses unsigned, wrong-secret, tampered, replayed, and wrong-content-type order-event calls", async () => {
+      const shop = newShop();
+      await provision(shop);
+      const payload = {
+        ...shop,
+        topic: "orders/paid",
+        body: sampleOrderJson(),
+      };
+
+      const unsigned = await shell("order-event", payload, { signature: null });
+      expect(unsigned.status).toBe(401);
+      expect(await unsigned.json()).toEqual({ error: "invalid_signature" });
+
+      const wrongSecret = await shell("order-event", payload, {
+        secret: new Secret("wrong-shell-secret-0123456789abcdef"),
+      });
+      expect(wrongSecret.status).toBe(401);
+      expect(await wrongSecret.json()).toEqual({ error: "invalid_signature" });
+
+      const wrongPath = await shell("order-event", payload, { signPath: `${PREFIX}/provision` });
+      expect(wrongPath.status).toBe(401);
+
+      const badContentType = await shell("order-event", payload, { contentType: "text/plain" });
+      expect(badContentType.status).toBe(415);
+
+      const ts = nowSeconds();
+      const n = nonce();
+      const first = await shell("order-event", payload, { timestamp: ts, nonce: n });
+      expect(first.status).toBe(200);
+      const replay = await shell("order-event", payload, { timestamp: ts, nonce: n });
+      expect(replay.status).toBe(401);
+      expect(await replay.json()).toEqual({ error: "replayed_request" });
+    });
+
+    it("rejects malformed envelopes with 400 and oversized envelopes with 413 while accepting >64 KiB order webhooks", async () => {
+      const shop = newShop();
+      await provision(shop);
+      for (const bad of [
+        { ...shop, topic: "orders/updated", body: sampleOrderJson() },
+        { ...shop, topic: "orders/paid", body: "" },
+        { ...shop, topic: "orders/paid", body: sampleOrderJson(), extra: true },
+        { shopDomain: shop.shopDomain, shopId: "not-numeric", topic: "orders/paid", body: "{}" },
+      ]) {
+        const res = await shell("order-event", bad);
+        expect(res.status, JSON.stringify(bad)).toBe(400);
+        expect(await res.json()).toEqual({ error: "invalid_request" });
+      }
+
+      // Real multi-item Shopify order webhooks routinely exceed the 64 KiB lifecycle cap.
+      const largeOrder = sampleOrderJson({
+        id: 550011223345,
+        admin_graphql_api_id: "gid://shopify/Order/550011223345",
+        note: "x".repeat(MAX_SHOPIFY_SHELL_BODY_BYTES + 16 * 1024),
+      });
+      expect(Buffer.byteLength(largeOrder, "utf8")).toBeGreaterThan(MAX_SHOPIFY_SHELL_BODY_BYTES);
+      const largeRes = await shell("order-event", {
+        ...shop,
+        topic: "orders/paid",
+        body: largeOrder,
+      });
+      expect(largeRes.status).toBe(200);
+      expect(await largeRes.json()).toMatchObject({ status: "processed" });
+
+      const oversized = "x".repeat(MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES + 1024);
+      const tooBig = await shell("order-event", {
+        ...shop,
+        topic: "orders/paid",
+        body: oversized,
+      });
+      expect(tooBig.status).toBe(413);
+      expect(await tooBig.json()).toEqual({ error: "payload_too_large" });
+    });
+
+    it("answers 503 when mounted directly without hostPort or subjectHashKey", async () => {
+      const bare = new Hono();
+      bare.route(
+        PREFIX,
+        shopifyShellBridgeRoutes({
+          pool: h.db.pool,
+          secret: SHELL_SECRET,
+        }),
+      );
+      const req = shellRequest("order-event", {
+        ...newShop(),
+        topic: "orders/paid",
+        body: sampleOrderJson(),
+      });
+      const res = await bare.request(req.path, req.init);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: "order_event_not_configured" });
+      expectSecured(res);
+    });
+
+    it("returns skipped_unknown_tenant for unprovisioned shops and skipped_inactive_tenant for uninstalled shops", async () => {
+      const unknown = await shell("order-event", {
+        ...newShop(),
+        topic: "orders/paid",
+        body: sampleOrderJson(),
+      });
+      expect(unknown.status).toBe(200);
+      expect(await unknown.json()).toEqual({ status: "skipped_unknown_tenant" });
+
+      const shop = newShop();
+      const { tenantId } = await provision(shop);
+      expect((await shell("uninstall", shop)).status).toBe(200);
+
+      const inactive = await shell("order-event", {
+        ...shop,
+        topic: "orders/paid",
+        body: sampleOrderJson({
+          id: 550011223346,
+          admin_graphql_api_id: "gid://shopify/Order/550011223346",
+        }),
+      });
+      expect(inactive.status).toBe(200);
+      expect(await inactive.json()).toEqual({ status: "skipped_inactive_tenant", tenantId });
+
+      const receipts = await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+        const res = await client.query<{ c: string }>(
+          "select count(*)::text as c from convert.order_receipts where tenant_id = $1",
+          [tenantId],
+        );
+        return Number(res.rows[0]!.c);
+      });
+      expect(receipts).toBe(0);
+    });
+
+    it("records order_receipts, updates co-purchase edges, attributes experiment revenue, isolates tenants under FORCE RLS, and deduplicates retries", async () => {
+      const shopA = newShop();
+      const shopB = newShop();
+      const { tenantId: tenantA } = await provision(shopA);
+      const { tenantId: tenantB } = await provision(shopB);
+
+      const cartToken = "cart-shell-attribution-777";
+      await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+        await recordExposure(client, tenantA, {
+          experimentKey: "exp_shell_checkout",
+          experimentId: null,
+          variantKey: "treatment",
+          isHoldout: false,
+          exposureHash: "exp-hash-shell-777",
+          cartTokenHash: hashCartToken(SUBJECT_KEY, tenantA, cartToken),
+          orderId: null,
+          surface: "checkout",
+          slot: "checkout_upsell",
+          currencyCode: "USD",
+          subtotalCents: 7950,
+        });
+      });
+
+      const orderBody = sampleOrderJson({
+        id: 550099887766,
+        admin_graphql_api_id: "gid://shopify/Order/550099887766",
+        cart_token: cartToken,
+        subtotal_price: "79.50",
+        currency: "USD",
+      });
+
+      const res = await shell("order-event", {
+        ...shopA,
+        topic: "orders/paid",
+        body: orderBody,
+        webhookId: "wh-shell-order-1",
+      });
+      expect(res.status).toBe(200);
+      const responseText = await res.text();
+      // Zero customer PII leaks into the bridge response.
+      expect(responseText).not.toContain("buyer-secret@example.com");
+      expect(responseText).not.toContain("+15550199999");
+      expect(responseText).not.toContain("Private");
+      expect(JSON.parse(responseText)).toEqual({
+        status: "processed",
+        tenantId: tenantA,
+        edgesUpdated: 2,
+        attributed: 1,
+        rejectedClaims: 0,
+      });
+
+      // Verify PG18 FORCE RLS receipt, co-purchase edges, and attributed experiment revenue.
+      const stateA = await withTenantTransaction(h.db.pool, tenantA, async (client) => {
+        const receipt = await client.query<{
+          order_id: string;
+          subtotal_cents: string;
+          currency_code: string;
+          checkout_token: string | null;
+          order_token: string | null;
+        }>(
+          `select order_id, subtotal_cents::text, currency_code, checkout_token, order_token
+             from convert.order_receipts
+            where tenant_id = $1`,
+          [tenantA],
+        );
+        const edges = await client.query<{ c: string }>(
+          "select count(*)::text as c from convert.copurchase_edges where tenant_id = $1",
+          [tenantA],
+        );
+        const exposure = await client.query<{
+          order_id: string | null;
+          subtotal_cents: string | null;
+          converted_at: Date | null;
+        }>(
+          `select order_id, subtotal_cents::text, converted_at
+             from convert.experiment_exposures
+            where tenant_id = $1 and experiment_key = 'exp_shell_checkout'`,
+          [tenantA],
+        );
+        return {
+          receipts: receipt.rows,
+          edgeCount: Number(edges.rows[0]!.c),
+          exposures: exposure.rows,
+        };
+      });
+      expect(stateA.receipts).toEqual([
+        {
+          order_id: "gid://shopify/Order/550099887766",
+          subtotal_cents: "7950",
+          currency_code: "USD",
+          checkout_token: "chk-token-shell-order-1",
+          order_token: "ord-token-shell-order-1",
+        },
+      ]);
+      expect(stateA.edgeCount).toBe(2);
+      expect(stateA.exposures).toHaveLength(1);
+      expect(stateA.exposures[0]?.order_id).toBe("gid://shopify/Order/550099887766");
+      expect(stateA.exposures[0]?.subtotal_cents).toBe("7950");
+      expect(stateA.exposures[0]?.converted_at).toBeInstanceOf(Date);
+
+      // Tenant B sees zero rows under FORCE RLS.
+      const stateB = await withTenantTransaction(h.db.pool, tenantB, async (client) => {
+        const receipts = await client.query("select 1 from convert.order_receipts");
+        const edges = await client.query("select 1 from convert.copurchase_edges");
+        return { receipts: receipts.rowCount, edges: edges.rowCount };
+      });
+      expect(stateB).toEqual({ receipts: 0, edges: 0 });
+
+      // Idempotent duplicate delivery (fresh nonce/timestamp, same order ID, even via orders/create).
+      const dup = await shell("order-event", {
+        ...shopA,
+        topic: "orders/create",
+        body: orderBody,
+        webhookId: "wh-shell-order-2",
+      });
+      expect(dup.status).toBe(200);
+      expect(await dup.json()).toEqual({ status: "duplicate", tenantId: tenantA });
+
+      // Malformed inner order JSON returns 200 ignored_malformed rather than retrying forever.
+      const malformed = await shell("order-event", {
+        ...shopA,
+        topic: "orders/paid",
+        body: '{"id": 123, "missing_fields": true}',
+      });
+      expect(malformed.status).toBe(200);
+      expect(await malformed.json()).toEqual({ status: "ignored_malformed", tenantId: tenantA });
     });
   });
 });

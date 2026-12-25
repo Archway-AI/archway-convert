@@ -7,15 +7,23 @@ import {
   type DbClient,
 } from "@archwayai/convert-db";
 import {
+  backgroundCopurchaseRefresh,
+  consumeOrderCreated,
   customerRedactOrderKeys,
   deriveOAuthTenantId,
   markUninstalled,
+  OrderPayloadError,
+  parseOrderWebhook,
   parseTenantKey,
   purgeShop,
   requireReinstallAllowed,
   SHOPIFY_DEPLOYMENT,
   ShopRedactionIncompleteError,
   tenantKeyToString,
+  UnknownConvertTenantError,
+  type ConvertHostPort,
+  type OrderConsumeResult,
+  type OrderCreated,
   type Secret,
   type TenantKey,
 } from "@archwayai/convert-host";
@@ -41,6 +49,11 @@ import {
 export const SHOPIFY_SHELL_BRIDGE_CONTEXT = "shopify-shell-bridge-v1";
 export const SHOPIFY_SHELL_BRIDGE_PREFIX = "/v1/host/shopify/shell";
 export const MAX_SHOPIFY_SHELL_BODY_BYTES = 64 * 1024;
+/** Envelope cap for `/order-event`: holds a JSON-escaped 1 MiB Shopify order webhook cleanly. */
+export const MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES = 1_536 * 1024;
+export const MAX_SHOPIFY_SHELL_ORDER_PAYLOAD_BYTES = 1024 * 1024;
+export const SHOPIFY_SHELL_ORDER_TOPICS = ["orders/paid", "orders/create"] as const;
+export type ShopifyShellOrderTopic = (typeof SHOPIFY_SHELL_ORDER_TOPICS)[number];
 export const SHOPIFY_SHELL_NONCE_HEADER = "x-archway-nonce";
 export const SHOPIFY_SHELL_TIMESTAMP_HEADER = "x-archway-timestamp";
 export const SHOPIFY_SHELL_SIGNATURE_HEADER = "x-archway-signature";
@@ -114,6 +127,10 @@ interface LifecycleSnapshotCache {
 export interface ShopifyShellBridgeOptions {
   readonly pool: pg.Pool;
   readonly secret: Secret;
+  /** Used by `/order-event` to record order receipts, co-purchase edges, and experiment attribution. */
+  readonly hostPort?: ConvertHostPort | undefined;
+  /** Keys `hashCartToken` during `/order-event` attribution; must match the render API's key. */
+  readonly subjectHashKey?: Secret | undefined;
   readonly activeTenants?: LifecycleTenantCache | undefined;
   readonly snapshotCache?: LifecycleSnapshotCache | false | undefined;
   /** Accepted clock skew either way, in seconds. Default 300. */
@@ -181,6 +198,21 @@ const DataRequestBody = z.strictObject({
   shopId,
   ordersRequested: z.array(z.string().max(128)).max(10_000),
 });
+const OrderEventBody = z.strictObject({
+  shopDomain,
+  shopId,
+  topic: z.enum(SHOPIFY_SHELL_ORDER_TOPICS),
+  body: z
+    .string()
+    .min(2)
+    .refine((value) => Buffer.byteLength(value, "utf8") <= MAX_SHOPIFY_SHELL_ORDER_PAYLOAD_BYTES),
+  webhookId: z
+    .string()
+    .min(1)
+    .max(256)
+    .refine((value) => value === value.trim() && !CONTROL_CHARS_RE.test(value))
+    .optional(),
+});
 const DATA_REQUEST_ROW_LIMIT = 1_000;
 
 const StorefrontSessionMintBody = z.strictObject({
@@ -219,6 +251,11 @@ const sizeLimit = bodyLimit({
   onError: (c) => fail(c, 413, "payload_too_large"),
 });
 
+const orderEventSizeLimit = bodyLimit({
+  maxSize: MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES,
+  onError: (c) => fail(c, 413, "payload_too_large"),
+});
+
 function hmacMatches(
   secret: Secret,
   received: string,
@@ -229,19 +266,15 @@ function hmacMatches(
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-function authenticate(options: ShopifyShellBridgeOptions): MiddlewareHandler<BridgeEnv> {
+function authenticate(
+  options: ShopifyShellBridgeOptions,
+  maxBodyBytes: number,
+  guard: ReplayGuard | undefined,
+): MiddlewareHandler<BridgeEnv> {
   const tolerance = options.toleranceSeconds ?? DEFAULT_TIMESTAMP_TOLERANCE_SECONDS;
   if (!Number.isSafeInteger(tolerance) || tolerance < 1) {
     throw new RangeError("toleranceSeconds must be a positive integer");
   }
-  const guard =
-    options.dedupeReplays === false
-      ? undefined
-      : (options.replayGuard ??
-        createReplayGuard({
-          maxEntries: REPLAY_GUARD_MAX_ENTRIES,
-          maxPerTenant: REPLAY_GUARD_MAX_ENTRIES,
-        }));
   return async (c, next) => {
     const timestamp = c.req.header(SHOPIFY_SHELL_TIMESTAMP_HEADER);
     const nonce = c.req.header(SHOPIFY_SHELL_NONCE_HEADER);
@@ -257,7 +290,7 @@ function authenticate(options: ShopifyShellBridgeOptions): MiddlewareHandler<Bri
       return fail(c, 401, "stale_timestamp");
     }
     const raw = new Uint8Array(await c.req.arrayBuffer());
-    if (raw.byteLength > MAX_SHOPIFY_SHELL_BODY_BYTES) return fail(c, 413, "payload_too_large");
+    if (raw.byteLength > maxBodyBytes) return fail(c, 413, "payload_too_large");
     const path = new URL(c.req.raw.url).pathname;
     if (
       !hmacMatches(options.secret, signature, {
@@ -458,7 +491,16 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
     options.activeTenants?.invalidate(tenantId);
     if (options.snapshotCache) options.snapshotCache.invalidateTenant(tenantId);
   };
-  const auth = authenticate(options);
+  const guard =
+    options.dedupeReplays === false
+      ? undefined
+      : (options.replayGuard ??
+        createReplayGuard({
+          maxEntries: REPLAY_GUARD_MAX_ENTRIES,
+          maxPerTenant: REPLAY_GUARD_MAX_ENTRIES,
+        }));
+  const auth = authenticate(options, MAX_SHOPIFY_SHELL_BODY_BYTES, guard);
+  const orderEventAuth = authenticate(options, MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES, guard);
   const passThrough: MiddlewareHandler = (_c, next) => next();
 
   app.use("*", securityHeaders);
@@ -472,6 +514,13 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
   ]) {
     app.post(path, options.rateLimit ?? passThrough, requireJson, sizeLimit, auth);
   }
+  app.post(
+    "/order-event",
+    options.rateLimit ?? passThrough,
+    requireJson,
+    orderEventSizeLimit,
+    orderEventAuth,
+  );
 
   /** Runs `handler`, turning a bridge refusal or an unexpected redaction gap into its JSON answer. */
   const answer = async (c: Context<BridgeEnv>, handler: () => Promise<Response>) => {
@@ -905,6 +954,117 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
         { readOnly: true, statementTimeoutMs: 15_000 },
       );
       return c.json({ status: "ok", tenantId, ...exported }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+    }),
+  );
+
+  app.post("/order-event", (c) =>
+    answer(c, async () => {
+      const parsed = OrderEventBody.safeParse(c.get("shellBody"));
+      const key = parsed.success ? shopTenantKey(parsed.data.shopId) : undefined;
+      if (!parsed.success || key === undefined) return fail(c, 400, "invalid_request");
+      if (options.hostPort === undefined || options.subjectHashKey === undefined) {
+        return fail(c, 503, "order_event_not_configured");
+      }
+      const { shopDomain: domain, body: rawOrderBody } = parsed.data;
+      const tenantId = await locateTenant(pool, domain, key);
+      if (tenantId === undefined) {
+        return c.json({ status: "skipped_unknown_tenant" }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+      }
+      const authority = await withTenantTransaction(
+        pool,
+        tenantId,
+        async (client) => {
+          const res = await client.query<{
+            host: "shopify" | "commerce";
+            deployment: string;
+            tenantKey: string;
+            tenant_status: string;
+            connection_active: boolean;
+          }>(
+            `select t.host, t.deployment, t.tenant_key as "tenantKey", t.status as tenant_status,
+                    hc.status is not null as connection_active
+               from convert.tenants t
+               left join convert.host_connections hc
+                 on hc.tenant_id = t.tenant_id and hc.host = t.host and hc.deployment = t.deployment
+                and hc.status = 'active'
+              where t.tenant_id = $1`,
+            [tenantId],
+          );
+          return res.rows[0] ?? null;
+        },
+        { readOnly: true, isolationLevel: "repeatable read", statementTimeoutMs: 1_000 },
+      );
+      if (authority === null) {
+        return c.json({ status: "skipped_unknown_tenant" }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+      }
+      if (
+        authority.host !== "shopify" ||
+        authority.tenant_status !== "active" ||
+        !authority.connection_active
+      ) {
+        return c.json(
+          { status: "skipped_inactive_tenant", tenantId },
+          200,
+          SHOPIFY_SHELL_SECURITY_HEADERS,
+        );
+      }
+
+      let order: OrderCreated;
+      try {
+        order = parseOrderWebhook(rawOrderBody, { defaultNamespace: "shopify" });
+      } catch (error) {
+        if (error instanceof OrderPayloadError) {
+          return c.json(
+            { status: "ignored_malformed", tenantId },
+            200,
+            SHOPIFY_SHELL_SECURITY_HEADERS,
+          );
+        }
+        throw error;
+      }
+
+      let result: OrderConsumeResult;
+      try {
+        result = await consumeOrderCreated(
+          {
+            pool,
+            hostPort: options.hostPort,
+            subjectHashKey: options.subjectHashKey,
+            activeInstall: {
+              host: authority.host,
+              deployment: authority.deployment,
+              tenantKey: authority.tenantKey,
+            },
+            scheduleCopurchaseRefresh: backgroundCopurchaseRefresh(pool),
+          },
+          tenantId,
+          order,
+        );
+      } catch (error) {
+        if (error instanceof UnknownConvertTenantError) {
+          return c.json(
+            { status: "skipped_inactive_tenant", tenantId },
+            200,
+            SHOPIFY_SHELL_SECURITY_HEADERS,
+          );
+        }
+        throw error;
+      }
+
+      if (result.status === "duplicate") {
+        return c.json({ status: "duplicate", tenantId }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
+      }
+      return c.json(
+        {
+          status: "processed",
+          tenantId,
+          edgesUpdated: result.edgesUpdated,
+          attributed: result.attributed,
+          rejectedClaims: result.rejectedClaims,
+        },
+        200,
+        SHOPIFY_SHELL_SECURITY_HEADERS,
+      );
     }),
   );
 

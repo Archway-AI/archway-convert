@@ -685,6 +685,8 @@ export function createApp(deps: ApiDeps): Hono {
       shopifyShellBridgeRoutes({
         pool: deps.pool,
         secret: deps.shopifyShellProvisioningSecret,
+        hostPort: deps.hostPort,
+        subjectHashKey: deps.subjectHashKey,
         activeTenants,
         snapshotCache,
         toleranceSeconds: deps.timestampToleranceSeconds,
