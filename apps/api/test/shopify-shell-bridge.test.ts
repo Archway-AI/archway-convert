@@ -1856,5 +1856,104 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         ownershipSpy.mockRestore();
       }
     });
+
+    it("NEW-P1-02: prevents delayed order replay from recreating receipts after customers/redact (both post-ingest and pre-emptive redaction)", async () => {
+      const shopRedact = { shopDomain: "redact-tombstone.myshopify.com", shopId: "994411" };
+      const provRes = await shell("provision", { ...shopRedact, scopes: ["read_orders"] });
+      expect(provRes.status).toBe(200);
+      const { tenantId: tId } = (await provRes.json()) as { tenantId: string };
+
+      const existingOrderBody = sampleOrderJson({
+        id: 770011223344,
+        admin_graphql_api_id: "gid://shopify/Order/770011223344",
+        subtotal_price: "55.00",
+      });
+      const delayedOrderBody = sampleOrderJson({
+        id: 770011223355,
+        admin_graphql_api_id: "gid://shopify/Order/770011223355",
+        subtotal_price: "65.00",
+      });
+
+      // 1. Ingest existing order first, then redact BOTH the existing order AND a not-yet-arrived delayed order.
+      const firstRes = await shell("order-event", {
+        ...shopRedact,
+        topic: "orders/paid",
+        body: existingOrderBody,
+      });
+      expect(firstRes.status).toBe(200);
+      expect(await firstRes.json()).toMatchObject({ status: "processed", tenantId: tId });
+
+      const redactRes = await shell("redact-customer", {
+        ...shopRedact,
+        ordersToRedact: ["770011223344", "gid://shopify/Order/770011223355"],
+      });
+      expect(redactRes.status).toBe(200);
+
+      // 2. Direct convert_app writes to convert.redacted_orders are refused; FORCE RLS isolates tenants.
+      await expect(
+        withTenantTransaction(h.db.pool, tId, (client) =>
+          client.query(
+            "insert into convert.redacted_orders (tenant_id, order_id_hash) values ($1, repeat('a', 64))",
+            [tId],
+          ),
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
+
+      // 3. Delayed replay of BOTH the previously ingested order and the pre-emptively redacted order are rejected cleanly.
+      const replayExisting = await shell("order-event", {
+        ...shopRedact,
+        topic: "orders/paid",
+        body: existingOrderBody,
+      });
+      expect(replayExisting.status).toBe(200);
+      expect(await replayExisting.json()).toEqual({
+        status: "ignored_redacted_order",
+        tenantId: tId,
+      });
+
+      const replayPreemptive = await shell("order-event", {
+        ...shopRedact,
+        topic: "orders/paid",
+        body: delayedOrderBody,
+      });
+      expect(replayPreemptive.status).toBe(200);
+      expect(await replayPreemptive.json()).toEqual({
+        status: "ignored_redacted_order",
+        tenantId: tId,
+      });
+
+      // 4. Zero receipts or co-purchase edges exist for the redacted orders.
+      const counts = await withTenantTransaction(h.db.pool, tId, async (client) => {
+        const receipts = await client.query(
+          "select 1 from convert.order_receipts where tenant_id = $1",
+          [tId],
+        );
+        const edges = await client.query(
+          "select 1 from convert.copurchase_edges where tenant_id = $1",
+          [tId],
+        );
+        const exclusions = await client.query(
+          "select 1 from convert.redacted_orders where tenant_id = $1",
+          [tId],
+        );
+        return {
+          receipts: receipts.rowCount,
+          edges: edges.rowCount,
+          exclusions: exclusions.rowCount,
+        };
+      });
+      expect(counts.receipts).toBe(0);
+      expect(counts.edges).toBe(0);
+      expect(counts.exclusions).toBeGreaterThanOrEqual(2);
+
+      // 5. shop/redact purges convert.redacted_orders for the tenant.
+      expect((await shell("redact-shop", { ...shopRedact, confirmedNotLive: true })).status).toBe(
+        200,
+      );
+      const remainingExclusions = await withTenantTransaction(h.db.pool, tId, (client) =>
+        client.query("select 1 from convert.redacted_orders where tenant_id = $1", [tId]),
+      );
+      expect(remainingExclusions.rowCount).toBe(0);
+    });
   });
 });

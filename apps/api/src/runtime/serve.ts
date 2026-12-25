@@ -115,13 +115,16 @@ export async function bootConvertApiServer(
   const { commerce, shopify, shopifyShellProvisioningSecret } = config;
   const runtime = await withRuntimePool(config, async (pool) => {
     // The Archway Shopify app holds the store's access, so it answers for orders and catalog when configured.
+    // Both the full SHOPIFY binding (`SHOPIFY_APP_ORIGIN`) and the catalog-only bridge (`CONVERT_SHOPIFY_CATALOG_BRIDGE_URL`)
+    // point at that same Shopify shell app origin, so order ownership verification works in both configurations.
+    const orderLookupOrigin = shopify?.appOrigin ?? config.shopifyCatalogBridgeUrl;
     const orderLookupHostPort: ConvertHostPort =
-      shopify && shopifyShellProvisioningSecret
+      orderLookupOrigin !== undefined && shopifyShellProvisioningSecret !== undefined
         ? {
             ...unboundHost,
             confirmOrderOwnership: createShellOrderLookup({
               pool,
-              appOrigin: shopify.appOrigin,
+              appOrigin: orderLookupOrigin,
               secret: shopifyShellProvisioningSecret,
             }),
           }
