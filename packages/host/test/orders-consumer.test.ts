@@ -1,10 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { computeExposureHash } from "@archwayai/convert-rules-engine";
 import { createWebhookReceiver, Secret } from "@archwayai/host-kit";
 import { createFakeWorld } from "@archwayai/host-kit/testing";
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
+  backgroundCopurchaseRefresh,
   consumeOrderCreated,
   createConvertCustomerRedactHandler,
   createOrdersCreateTopicHandler,
@@ -1369,5 +1370,42 @@ describe("co-purchase rebuild after customers/redact", () => {
       { product_id: P("X"), order_count: 1 },
       { product_id: P("Y2"), order_count: 1 },
     ]);
+  });
+
+  it("logs and reports structured PII-free telemetry when a deferred background co-purchase refresh fails", async () => {
+    const failingPool = {
+      connect: async () => {
+        throw Object.assign(new Error("canceling statement due to lock timeout"), {
+          code: "55P03",
+        });
+      },
+    } as unknown as Parameters<typeof backgroundCopurchaseRefresh>[0];
+
+    const seen: Array<{ tenantId: string; errorName: string; errorCode: string | null }> = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const schedule = backgroundCopurchaseRefresh(failingPool, {
+        onError: (failure) => seen.push(failure),
+      });
+      schedule("01960000-0000-7000-8000-000000000001", 100);
+      await vi.waitFor(() => {
+        expect(seen).toHaveLength(1);
+      });
+      expect(seen[0]).toEqual({
+        tenantId: "01960000-0000-7000-8000-000000000001",
+        errorName: "Error",
+        errorCode: "55P03",
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      const logged = JSON.parse(String(warn.mock.calls[0]?.[0])) as Record<string, unknown>;
+      expect(logged).toEqual({
+        event: "copurchase_deferred_refresh_failed",
+        tenantId: "01960000-0000-7000-8000-000000000001",
+        errorName: "Error",
+        errorCode: "55P03",
+      });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

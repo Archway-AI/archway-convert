@@ -689,6 +689,7 @@ export function createApp(deps: ApiDeps): Hono {
         subjectHashKey: deps.subjectHashKey,
         activeTenants,
         snapshotCache,
+        telemetry,
         toleranceSeconds: deps.timestampToleranceSeconds,
         dedupeReplays: deps.dedupeReplays,
         rateLimit: preAuth("shopifyShell"),

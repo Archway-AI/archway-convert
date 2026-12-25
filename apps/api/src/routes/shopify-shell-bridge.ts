@@ -33,6 +33,7 @@ import type pg from "pg";
 import { z } from "zod";
 import { SUPPORTED_SHOPIFY_API_VERSION } from "../runtime/env.ts";
 import { isSafeStorefrontSubject, signStorefrontSessionToken } from "../storefront-auth.ts";
+import type { ConvertTelemetry } from "../telemetry.ts";
 import {
   createReplayGuard,
   DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
@@ -49,8 +50,12 @@ import {
 export const SHOPIFY_SHELL_BRIDGE_CONTEXT = "shopify-shell-bridge-v1";
 export const SHOPIFY_SHELL_BRIDGE_PREFIX = "/v1/host/shopify/shell";
 export const MAX_SHOPIFY_SHELL_BODY_BYTES = 64 * 1024;
-/** Envelope cap for `/order-event`: holds a JSON-escaped 1 MiB Shopify order webhook cleanly. */
-export const MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES = 1_536 * 1024;
+/**
+ * Envelope cap for `/order-event`: accommodates a 1 MiB inner Shopify order JSON payload even under worst-case
+ * quote/backslash JSON escaping (2x expansion = 2 MiB) plus envelope metadata (4 KiB), while keeping the six
+ * lifecycle/GDPR/session routes strictly capped at 64 KiB.
+ */
+export const MAX_SHOPIFY_SHELL_ORDER_EVENT_BODY_BYTES = 2 * 1024 * 1024 + 4_096;
 export const MAX_SHOPIFY_SHELL_ORDER_PAYLOAD_BYTES = 1024 * 1024;
 export const SHOPIFY_SHELL_ORDER_TOPICS = ["orders/paid", "orders/create"] as const;
 export type ShopifyShellOrderTopic = (typeof SHOPIFY_SHELL_ORDER_TOPICS)[number];
@@ -133,6 +138,7 @@ export interface ShopifyShellBridgeOptions {
   readonly subjectHashKey?: Secret | undefined;
   readonly activeTenants?: LifecycleTenantCache | undefined;
   readonly snapshotCache?: LifecycleSnapshotCache | false | undefined;
+  readonly telemetry?: ConvertTelemetry | undefined;
   /** Accepted clock skew either way, in seconds. Default 300. */
   readonly toleranceSeconds?: number | undefined;
   /** Only an explicit `false` turns replay rejection off (tests that resend identical bytes). */
@@ -1023,6 +1029,28 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
         throw error;
       }
 
+      // Always verify that Shopify's store actually owns this order before recording receipts or attribution,
+      // mirroring `POST /v1/webhooks/shopify`: a misplaced or forged shop header can never contaminate another tenant.
+      let ownership: Awaited<ReturnType<ConvertHostPort["confirmOrderOwnership"]>>;
+      try {
+        ownership = await options.hostPort.confirmOrderOwnership({
+          tenantId,
+          orderId: order.orderId,
+        });
+      } catch {
+        ownership = "unavailable";
+      }
+      if (ownership === "not_found") {
+        return c.json(
+          { status: "ignored_foreign_order", tenantId },
+          200,
+          SHOPIFY_SHELL_SECURITY_HEADERS,
+        );
+      }
+      if (ownership !== "confirmed") {
+        return fail(c, 503, "order_ownership_unavailable");
+      }
+
       let result: OrderConsumeResult;
       try {
         result = await consumeOrderCreated(
@@ -1035,7 +1063,14 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
               deployment: authority.deployment,
               tenantKey: authority.tenantKey,
             },
-            scheduleCopurchaseRefresh: backgroundCopurchaseRefresh(pool),
+            scheduleCopurchaseRefresh: backgroundCopurchaseRefresh(pool, {
+              onError: (failure) => {
+                options.telemetry?.recordFailOpen({
+                  component: "copurchase_refresh",
+                  reason: failure.errorCode ?? failure.errorName,
+                });
+              },
+            }),
           },
           tenantId,
           order,

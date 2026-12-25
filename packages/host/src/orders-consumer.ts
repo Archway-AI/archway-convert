@@ -236,12 +236,59 @@ export interface OrdersConsumerDeps {
     ((tenantId: string, orderCount: number) => Promise<void> | void) | undefined;
 }
 
-/** A scheduler that runs the deferred refresh on the pool in the background, swallowing its failures. */
+export interface BackgroundCopurchaseRefreshFailure {
+  readonly tenantId: string;
+  readonly errorName: string;
+  readonly errorCode: string | null;
+}
+
+export interface BackgroundCopurchaseRefreshOptions {
+  /** Called with bounded, PII-free error metadata whenever a deferred refresh fails. */
+  readonly onError?: ((failure: BackgroundCopurchaseRefreshFailure) => void) | undefined;
+}
+
+function extractRefreshFailure(
+  tenantId: string,
+  error: unknown,
+): BackgroundCopurchaseRefreshFailure {
+  const rawCode = (error as { code?: unknown } | null)?.code;
+  return {
+    tenantId,
+    errorName: error instanceof Error ? error.name : "UnknownError",
+    errorCode: typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode) : null,
+  };
+}
+
+function logRefreshFailure(failure: BackgroundCopurchaseRefreshFailure): void {
+  console.warn(
+    JSON.stringify({
+      event: "copurchase_deferred_refresh_failed",
+      tenantId: failure.tenantId,
+      errorName: failure.errorName,
+      errorCode: failure.errorCode,
+    }),
+  );
+}
+
+/**
+ * A scheduler that runs the deferred refresh on the pool in the background. Receipts remain committed on failure,
+ * while structured PII-free error telemetry is emitted (and forwarded to `onError` when supplied) so repeated lock
+ * timeouts or DB failures remain visible.
+ */
 export function backgroundCopurchaseRefresh(
   pool: pg.Pool,
+  options: BackgroundCopurchaseRefreshOptions = {},
 ): NonNullable<OrdersConsumerDeps["scheduleCopurchaseRefresh"]> {
   return (tenantId) => {
-    void runDeferredCopurchaseRefresh(pool, tenantId).catch(() => {});
+    void runDeferredCopurchaseRefresh(pool, tenantId).catch((error: unknown) => {
+      const failure = extractRefreshFailure(tenantId, error);
+      logRefreshFailure(failure);
+      try {
+        options.onError?.(failure);
+      } catch {
+        // Telemetry observers must never turn a committed order into an unhandled rejection.
+      }
+    });
   };
 }
 
@@ -794,9 +841,12 @@ function scheduleDeferredRefresh(batch: readonly QueuedOrder[], committed: Commi
   );
   const schedule = scheduler?.deps.scheduleCopurchaseRefresh;
   if (committed.refresh?.fullRefreshNeeded && scheduler && schedule) {
-    // Fire and forget: the receipts are committed, so a failing scheduler must not turn them into retries.
+    // Fire and forget: the receipts are committed, so a failing scheduler must not turn them into retries,
+    // but failures are logged with bounded PII-free metadata instead of silently discarded.
     void Promise.resolve(schedule(scheduler.tenantId, committed.refresh.orderCount)).catch(
-      () => {},
+      (error: unknown) => {
+        logRefreshFailure(extractRefreshFailure(scheduler.tenantId, error));
+      },
     );
   }
 }
