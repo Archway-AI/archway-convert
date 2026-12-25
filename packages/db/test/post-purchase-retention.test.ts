@@ -265,8 +265,11 @@ describe("post-purchase retention purge (migration 0016)", () => {
         order by c.relname`,
     );
     expect(tables.rows).toEqual([
+      { relname: "hosted_survey_submissions", privileges: ["DELETE", "SELECT"] },
       { relname: "post_purchase_changeset_ledger", privileges: ["DELETE", "SELECT"] },
       { relname: "post_purchase_funnel_state", privileges: ["DELETE", "SELECT"] },
+      { relname: "survey_impressions", privileges: ["DELETE", "SELECT"] },
+      { relname: "survey_responses", privileges: ["DELETE", "SELECT"] },
     ]);
   });
 
@@ -505,14 +508,17 @@ describe("post-purchase retention purge (migration 0016)", () => {
     expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
   });
 
-  it("lets convert_workflow_worker execute exactly one SECURITY DEFINER function in schema convert", async () => {
+  it("lets convert_workflow_worker execute only the two retention purges as SECURITY DEFINER functions in schema convert", async () => {
     const res = await db.pool.query<{ proname: string }>(
       `select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
         where n.nspname = 'convert' and p.prosecdef
           and has_function_privilege('convert_workflow_worker', p.oid, 'EXECUTE')
         order by p.proname`,
     );
-    expect(res.rows.map((r) => r.proname)).toEqual(["purge_expired_post_purchase_rows"]);
+    expect(res.rows.map((r) => r.proname)).toEqual([
+      "purge_expired_post_purchase_rows",
+      "purge_expired_survey_answers",
+    ]);
   });
 
   it("keeps a purchase whole: a ledger step signed after the cutoff keeps its expired steps and funnel row", async () => {

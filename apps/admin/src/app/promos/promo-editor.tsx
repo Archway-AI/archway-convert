@@ -123,7 +123,13 @@ function EditorForm({
     <K extends keyof PromoForm>(field: K) =>
     (value: PromoForm[K]) =>
       setSession((current) => {
-        const next = { ...current.form, [field]: value };
+        const next: PromoForm = {
+          ...current.form,
+          [field]: value,
+          ...((field === "leadCapture" || field === "email" || field === "sms") && !value
+            ? { twoStepCapture: false }
+            : {}),
+        };
         const result = buildPromoEntry(current.source.current, next);
         return { ...current, form: next, preview: result.ok ? result.entry : current.preview };
       });

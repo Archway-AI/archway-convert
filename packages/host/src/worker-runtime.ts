@@ -268,6 +268,44 @@ export async function runPostPurchaseRetentionSweep(
   return { deletedFunnelRows, deletedLedgerRows, batches, skipped };
 }
 
+/**
+ * Deletes survey answers, survey views and hosted survey submissions older than 13 months through
+ * `convert.purge_expired_survey_answers`, one bounded transaction per batch, and returns how many rows it deleted. The
+ * pool's role needs `convert_workflow_worker`.
+ */
+export async function runSurveyAnswerRetentionSweep(
+  pool: pg.Pool,
+  options: { readonly batchLimit?: number; readonly signal?: AbortSignal } = {},
+): Promise<number> {
+  let deleted = 0;
+  for (let batch = 0; batch < 10 && !options.signal?.aborted; batch++) {
+    const client = await pool.connect();
+    let destroyClient = false;
+    let count: number;
+    try {
+      await client.query("begin");
+      await client.query(`set local lock_timeout = '${RETENTION_SWEEP_LOCK_TIMEOUT}'`);
+      await client.query(`set local statement_timeout = '${RETENTION_SWEEP_STATEMENT_TIMEOUT}'`);
+      const res = await client.query<{ deleted: number }>(
+        "select convert.purge_expired_survey_answers($1) as deleted",
+        [options.batchLimit ?? 1_000],
+      );
+      await client.query("commit");
+      count = res.rows[0]!.deleted;
+    } catch (error) {
+      await client.query("rollback").catch(() => {
+        destroyClient = true;
+      });
+      throw error;
+    } finally {
+      client.release(destroyClient);
+    }
+    if (count === 0) break;
+    deleted += count;
+  }
+  return deleted;
+}
+
 /** A single-use worker. Each polling slot owns at most one active claim. */
 export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandle {
   const concurrency = z.int().min(1).max(32).default(4).parse(deps.concurrency);
@@ -303,15 +341,17 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
   }
 
   /** Sweeps once at start, then every `sweepIntervalMs`, until stop. */
-  async function sweepPostPurchaseRetention(): Promise<void> {
+  async function sweepRetention(): Promise<void> {
     while (!signal.aborted) {
-      try {
-        await runPostPurchaseRetentionSweep(deps.pool, { retentionDays, signal });
-      } catch {
-        console.error(
-          JSON.stringify({ service: "convert-worker", error: "retention_sweep_failed" }),
-        );
-      }
+      const results = await Promise.allSettled([
+        runPostPurchaseRetentionSweep(deps.pool, { retentionDays, signal }),
+        runSurveyAnswerRetentionSweep(deps.pool, { signal }),
+      ]);
+      ["retention_sweep_failed", "survey_retention_sweep_failed"].forEach((error, i) => {
+        if (results[i]!.status === "rejected") {
+          console.error(JSON.stringify({ service: "convert-worker", error }));
+        }
+      });
       await sleep(sweepIntervalMs, undefined, { signal }).catch(() => {});
     }
   }
@@ -324,7 +364,7 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
         return false;
       }),
     );
-    if (sweepIntervalMs > 0) tasks.push(sweepPostPurchaseRetention());
+    if (sweepIntervalMs > 0) tasks.push(sweepRetention());
     for (let slot = 0; slot < concurrency; slot++) {
       const workerId = randomUUID();
       tasks.push(poll(async () => (await runner.claimAndProcessOne(workerId)) !== null));

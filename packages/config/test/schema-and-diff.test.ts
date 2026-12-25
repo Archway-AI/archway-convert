@@ -660,3 +660,97 @@ describe("upsell_offer one_click_order_amend mode", () => {
     );
   });
 });
+
+describe("Promo styling, rotating bars, teaser pill, and 2-step lead capture", () => {
+  it("validates PromoStyleSchema, rotationSeconds, teaserLabel, and twoStepCapture", async () => {
+    const { PromoPlacementSchema } = await import("../src/index.ts");
+    const validBar = PromoPlacementSchema.safeParse({
+      key: "bar_styled",
+      kind: "promo_bar",
+      enabled: true,
+      messages: ["Free shipping over $50", "New arrivals just dropped"],
+      rotationSeconds: 6,
+      style: {
+        bgColor: "#1c1917",
+        textColor: "#fff",
+        accentColor: "#d97706",
+        accentTextColor: "#ffffff",
+        borderRadiusPx: 8,
+        imageUrl: "https://cdn.shopify.com/s/files/1/banner.png",
+      },
+    });
+    expect(validBar.success).toBe(true);
+
+    const validOverlay = PromoPlacementSchema.safeParse({
+      key: "overlay_two_step",
+      kind: "promo_overlay",
+      enabled: true,
+      heading: "Unlock 15% Off",
+      teaserLabel: "Get 15% off",
+      twoStepCapture: true,
+      triggers: [{ type: "exit_intent" }],
+      style: {
+        bgColor: "#fafaf9",
+        textColor: "#111827",
+        accentColor: "#0f766e",
+        accentTextColor: "#ffffff",
+        borderRadiusPx: 16,
+        imageUrl: "https://cdn.shopify.com/s/files/1/hero.jpg",
+      },
+      leadCapture: {
+        channels: ["email", "sms"],
+        consentRequired: true,
+        consentText: "I agree to receive email and SMS updates.",
+      },
+    });
+    expect(validOverlay.success).toBe(true);
+
+    // Invalid hex colors, out-of-bounds radius/rotation, unsafe imageUrl, overlong teaserLabel
+    for (const badStyle of [
+      { bgColor: "red" },
+      { bgColor: "#1234" },
+      { bgColor: "#12345g" },
+      { borderRadiusPx: -1 },
+      { borderRadiusPx: 33 },
+      { borderRadiusPx: 4.5 },
+      { imageUrl: "/relative/path.png" },
+      { imageUrl: "http://cdn.example.com/a.png" },
+      { imageUrl: "https://localhost/a.png" },
+      { imageUrl: "https://user:pass@cdn.example.com/a.png" },
+      { unknownKey: "#fff" },
+    ]) {
+      expect(
+        PromoPlacementSchema.safeParse({
+          key: "bar_bad_style",
+          kind: "promo_bar",
+          messages: ["Hi"],
+          style: badStyle,
+        }).success,
+        JSON.stringify(badStyle),
+      ).toBe(false);
+    }
+
+    for (const badRotation of [2, 61, 4.5]) {
+      expect(
+        PromoPlacementSchema.safeParse({
+          key: "bar_bad_rot",
+          kind: "promo_bar",
+          messages: ["Hi"],
+          rotationSeconds: badRotation,
+        }).success,
+      ).toBe(false);
+    }
+
+    for (const badTeaser of ["", "   ", "a".repeat(41), "<b>10% off</b>"]) {
+      expect(
+        PromoPlacementSchema.safeParse({
+          key: "overlay_bad_teaser",
+          kind: "promo_overlay",
+          heading: "Hi",
+          teaserLabel: badTeaser,
+          triggers: [{ type: "exit_intent" }],
+        }).success,
+      ).toBe(false);
+    }
+  });
+});

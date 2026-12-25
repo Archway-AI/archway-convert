@@ -71,8 +71,8 @@
     },
     {
       "path": "permissions.json",
-      "sha256": "e32bcc34c425d6bd741ec87e3fe0f3a984d8fa87c36a5c380568f7bcd4c6217e",
-      "bytes": 857,
+      "sha256": "2e54be59f6800cc89436cc93565b72d8b621b453fb8b0417c41139b82608d22e",
+      "bytes": 1027,
       "mediaType": "application/json"
     }
   ]

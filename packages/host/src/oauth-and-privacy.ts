@@ -98,6 +98,7 @@ export function createNoPiiPrivacyHandlers(
 /** Operational and configuration tables a `shop/redact` empties, children before parents. */
 export const SHOP_REDACT_TABLES = [
   "experiment_exposures",
+  "experiment_exposures_rollup_daily",
   "events_rollup_daily",
   "survey_responses",
   "survey_impressions",
@@ -237,22 +238,24 @@ export function createConvertCustomerRedactHandler(
     if (keys.length === 0) return { deletedRows: 0 };
     const tenantId = await deps.resolveTenantId(request.tenant);
     if (tenantId === undefined) return { deletedRows: 0 };
-    const deletedRows = await withTenantTransaction(
-      deps.pool,
-      tenantId,
-      async (client) => {
-        let total = 0;
-        for (let start = 0; start < keys.length; start += REDACT_ORDER_KEYS_PER_CALL) {
+    // Commit each chunk in its own transaction so each transaction performs at most one exposure DELETE before
+    // acquiring rollup advisory locks (preserving global lock hierarchy 1 -> 2a -> 2b -> 3 across >1,000 keys).
+    let deletedRows = 0;
+    for (let start = 0; start < keys.length; start += REDACT_ORDER_KEYS_PER_CALL) {
+      const chunk = keys.slice(start, start + REDACT_ORDER_KEYS_PER_CALL);
+      deletedRows += await withTenantTransaction(
+        deps.pool,
+        tenantId,
+        async (client) => {
           const res = await client.query<{ n: number }>(
             "select convert.redact_customer_orders($1, $2) as n",
-            [tenantId, keys.slice(start, start + REDACT_ORDER_KEYS_PER_CALL)],
+            [tenantId, chunk],
           );
-          total += res.rows[0]?.n ?? 0;
-        }
-        return total;
-      },
-      { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000 },
-    );
+          return res.rows[0]?.n ?? 0;
+        },
+        { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000 },
+      );
+    }
     return { deletedRows };
   };
 }

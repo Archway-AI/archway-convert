@@ -123,19 +123,7 @@ export async function readCurrentStateInTx(
   profile: ConvertProfile;
   digest: string;
 }> {
-  const lockClause = lockForUpdate ? " for update" : "";
-  const tenantRes = await client.query<TenantRow>(
-    `select tenant_id::text, host, deployment, shop_id, client_id, config_version, config_digest
-     from convert.tenants
-     where tenant_id = $1${lockClause}`,
-    [tenantId],
-  );
-  const tenant = tenantRes.rows[0];
-  if (!tenant) {
-    throw new TenantNotFoundError(tenantId);
-  }
-
-  const hostRes = await client.query<{
+  type HostRow = {
     host: "shopify" | "commerce";
     deployment: string;
     shop_domain: string | null;
@@ -144,16 +132,170 @@ export async function readCurrentStateInTx(
     secret_slot_ref: string | null;
     webhook_secret_slot_ref: string | null;
     checkout_block_provider_id: string | null;
-  }>(
-    `select host, deployment, shop_domain, api_version, scopes,
-            secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id
-     from convert.host_connections
-     where tenant_id = $1 and host = $2 and deployment = $3
-     limit 1`,
-    [tenantId, tenant.host, tenant.deployment],
-  );
+  };
+  type RulesetRow = {
+    key: string;
+    name: string;
+    version: number;
+    enabled: boolean;
+    definition_json: ProfileRuleset;
+  };
+  type BlockRow = {
+    key: string;
+    surface: ProfileBlock["surface"];
+    slot: string;
+    block_type: ProfileBlock["blockType"];
+    ruleset_key: string | null;
+    display_order: number;
+    enabled: boolean;
+    config_json: ProfileBlock;
+  };
+  type Promo = NonNullable<ConvertProfile["promoPlacements"]>[number];
+  type PromoRow = Pick<Promo, "key" | "kind" | "enabled"> & { config_json: Promo };
+  type SurveyRow = {
+    key: string;
+    slot: "thank_you_after_details" | "order_status_after_details";
+    prompt: string;
+    incentive_json: ProfileSurvey["incentive"] | null;
+    question_type: NonNullable<ProfileSurvey["questionType"]>;
+    target_product_ids: string[];
+    target_countries: string[];
+    max_selections: number | null;
+    options_json: Array<{ key: string; label: string }>;
+    follow_up_json: NonNullable<ProfileSurvey["followUpQuestions"]>;
+    exclude_order_tags: string[];
+    randomize_options: boolean;
+    allow_other: boolean;
+    other_label: string | null;
+    skip_returning_customers: boolean;
+    metafield_namespace: string;
+    metafield_key: string;
+    enabled: boolean;
+  };
+  type ExperimentRow = {
+    key: string;
+    name: string;
+    surface: ProfileExperiment["surface"];
+    slot: string;
+    status: ProfileExperiment["status"];
+    variants_json: ProfileExperiment["variants"];
+    guardrails_json: NonNullable<ProfileExperiment["guardrails"]>;
+    winner_variant_key: string | null;
+  };
+  type PageRow = {
+    key: string;
+    slug: string;
+    title: string;
+    cms_document_ref: string;
+    mdx_blocks_ref: string | null;
+    ruleset_key: string | null;
+    experiment_key: string | null;
+    bindings_json: Pick<
+      ProfileLandingPage,
+      "attributeBinding" | "flowBindings" | "pageAst" | "brandKit"
+    >;
+    offer_bindings_json: ProfileLandingPage["offerBindings"];
+    targeting_json: ProfileLandingPage["targeting"];
+    enabled: boolean;
+  };
+  type AggregatedStateRow = {
+    host_row: HostRow | null;
+    rulesets: RulesetRow[];
+    blocks: BlockRow[];
+    promos: PromoRow[];
+    surveys: SurveyRow[];
+    experiments: ExperimentRow[];
+    pages: PageRow[];
+  };
 
-  const hostRow = hostRes.rows[0];
+  let tenant: TenantRow | undefined;
+  let stateRow: AggregatedStateRow | undefined;
+
+  const aggregatedColumns = `
+      (select row_to_json(hc) from (
+         select host, deployment, shop_domain, api_version, scopes,
+                secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id
+         from convert.host_connections
+         where tenant_id = t.tenant_id and host = t.host and deployment = t.deployment
+         limit 1
+       ) hc) as host_row,
+      coalesce((select json_agg(r order by r.key asc) from (
+         select key, name, version, enabled, definition_json
+         from convert.rulesets
+         where tenant_id = t.tenant_id
+       ) r), '[]'::json) as rulesets,
+      coalesce((select json_agg(b order by b.surface asc, b.slot asc, b.display_order asc, b.key asc) from (
+         select key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json
+         from convert.blocks
+         where tenant_id = t.tenant_id
+       ) b), '[]'::json) as blocks,
+      coalesce((select json_agg(p order by p.key asc) from (
+         select key, kind, enabled, config_json
+         from convert.promo_placements
+         where tenant_id = t.tenant_id
+       ) p), '[]'::json) as promos,
+      coalesce((select json_agg(s order by s.key asc) from (
+         select key, slot, prompt, incentive_json, question_type, target_product_ids, target_countries, max_selections,
+                options_json, follow_up_json, exclude_order_tags, randomize_options, allow_other, other_label,
+                skip_returning_customers, metafield_namespace, metafield_key, enabled
+         from convert.survey_questions
+         where tenant_id = t.tenant_id
+       ) s), '[]'::json) as surveys,
+      coalesce((select json_agg(e order by e.key asc) from (
+         select key, name, surface, slot, status, variants_json, winner_variant_key, guardrails_json
+         from convert.experiments
+         where tenant_id = t.tenant_id
+       ) e), '[]'::json) as experiments,
+      coalesce((select json_agg(lp order by lp.key asc) from (
+         select key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
+                offer_bindings_json, targeting_json, enabled, bindings_json
+         from convert.landing_pages
+         where tenant_id = t.tenant_id
+       ) lp), '[]'::json) as pages`;
+
+  if (lockForUpdate) {
+    const tenantRes = await client.query<TenantRow>(
+      `select tenant_id::text, host, deployment, shop_id, client_id, config_version, config_digest
+       from convert.tenants
+       where tenant_id = $1 for update`,
+      [tenantId],
+    );
+    tenant = tenantRes.rows[0];
+    if (!tenant) {
+      throw new TenantNotFoundError(tenantId);
+    }
+    const aggRes = await client.query<AggregatedStateRow>(
+      `select ${aggregatedColumns}
+       from convert.tenants t
+       where t.tenant_id = $1`,
+      [tenantId],
+    );
+    stateRow = aggRes.rows[0];
+  } else {
+    const combinedRes = await client.query<TenantRow & AggregatedStateRow>(
+      `select t.tenant_id::text, t.host, t.deployment, t.shop_id, t.client_id, t.config_version, t.config_digest,
+              ${aggregatedColumns}
+       from convert.tenants t
+       where t.tenant_id = $1`,
+      [tenantId],
+    );
+    const combined = combinedRes.rows[0];
+    if (!combined) {
+      throw new TenantNotFoundError(tenantId);
+    }
+    tenant = {
+      tenant_id: combined.tenant_id,
+      host: combined.host,
+      deployment: combined.deployment,
+      shop_id: combined.shop_id,
+      client_id: combined.client_id,
+      config_version: combined.config_version,
+      config_digest: combined.config_digest,
+    };
+    stateRow = combined;
+  }
+
+  const hostRow = stateRow?.host_row ?? undefined;
   const host: HostBinding = {
     adapter: hostRow?.host ?? tenant.host,
     deployment: hostRow?.deployment ?? tenant.deployment,
@@ -173,108 +315,7 @@ export async function readCurrentStateInTx(
   };
 
   // Merge authoritative SQL columns onto JSONB bodies so column-level updates never drift from exports.
-  const rulesetsRes = await client.query<{
-    key: string;
-    name: string;
-    version: number;
-    enabled: boolean;
-    definition_json: ProfileRuleset;
-  }>(
-    `select key, name, version, enabled, definition_json
-     from convert.rulesets
-     where tenant_id = $1
-     order by key asc`,
-    [tenantId],
-  );
-  const blocksRes = await client.query<{
-    key: string;
-    surface: ProfileBlock["surface"];
-    slot: string;
-    block_type: ProfileBlock["blockType"];
-    ruleset_key: string | null;
-    display_order: number;
-    enabled: boolean;
-    config_json: ProfileBlock;
-  }>(
-    `select key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json
-     from convert.blocks
-     where tenant_id = $1
-     order by surface asc, slot asc, display_order asc, key asc`,
-    [tenantId],
-  );
-  type Promo = NonNullable<ConvertProfile["promoPlacements"]>[number];
-  const promos = await client.query<
-    Pick<Promo, "key" | "kind" | "enabled"> & { config_json: Promo }
-  >(
-    "select key,kind,enabled,config_json from convert.promo_placements where tenant_id=$1 order by key",
-    [tenantId],
-  );
-  const surveysRes = await client.query<{
-    key: string;
-    slot: "thank_you_after_details" | "order_status_after_details";
-    prompt: string;
-    incentive_json: ProfileSurvey["incentive"] | null;
-    question_type: NonNullable<ProfileSurvey["questionType"]>;
-    target_product_ids: string[];
-    target_countries: string[];
-    max_selections: number | null;
-    options_json: Array<{ key: string; label: string }>;
-    follow_up_json: NonNullable<ProfileSurvey["followUpQuestions"]>;
-    exclude_order_tags: string[];
-    randomize_options: boolean;
-    allow_other: boolean;
-    other_label: string | null;
-    skip_returning_customers: boolean;
-    metafield_namespace: string;
-    metafield_key: string;
-    enabled: boolean;
-  }>(
-    `select key, slot, prompt, incentive_json, question_type, target_product_ids, target_countries, max_selections,
-            options_json, follow_up_json, exclude_order_tags, randomize_options, allow_other, other_label,
-            skip_returning_customers, metafield_namespace, metafield_key, enabled
-     from convert.survey_questions
-     where tenant_id = $1
-     order by key asc`,
-    [tenantId],
-  );
-  const experimentsRes = await client.query<{
-    key: string;
-    name: string;
-    surface: ProfileExperiment["surface"];
-    slot: string;
-    status: ProfileExperiment["status"];
-    variants_json: ProfileExperiment["variants"];
-    guardrails_json: NonNullable<ProfileExperiment["guardrails"]>;
-    winner_variant_key: string | null;
-  }>(
-    `select key, name, surface, slot, status, variants_json, winner_variant_key, guardrails_json
-     from convert.experiments
-     where tenant_id = $1
-     order by key asc`,
-    [tenantId],
-  );
-  const pagesRes = await client.query<{
-    key: string;
-    slug: string;
-    title: string;
-    cms_document_ref: string;
-    mdx_blocks_ref: string | null;
-    ruleset_key: string | null;
-    experiment_key: string | null;
-    bindings_json: Pick<ProfileLandingPage, "attributeBinding" | "flowBindings">;
-    offer_bindings_json: ProfileLandingPage["offerBindings"];
-    targeting_json: ProfileLandingPage["targeting"];
-    enabled: boolean;
-  }>(
-    `select key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
-            offer_bindings_json, targeting_json, enabled, bindings_json
-     from convert.landing_pages
-     where tenant_id = $1
-     order by key asc`,
-    [tenantId],
-  );
-
-  const rulesets: ProfileRuleset[] = rulesetsRes.rows.map((row) => ({
+  const rulesets: ProfileRuleset[] = (stateRow?.rulesets ?? []).map((row) => ({
     ...row.definition_json,
     id: row.key,
     name: row.name,
@@ -282,7 +323,7 @@ export async function readCurrentStateInTx(
     enabled: row.enabled,
   }));
 
-  const blocks: ProfileBlock[] = blocksRes.rows.map((row) => {
+  const blocks: ProfileBlock[] = (stateRow?.blocks ?? []).map((row) => {
     const base = {
       ...row.config_json,
       key: row.key,
@@ -298,7 +339,7 @@ export async function readCurrentStateInTx(
     return withoutRuleset as ProfileBlock;
   });
 
-  const surveys: ProfileSurvey[] = surveysRes.rows.map((row) => ({
+  const surveys: ProfileSurvey[] = (stateRow?.surveys ?? []).map((row) => ({
     key: row.key,
     slot: row.slot,
     prompt: row.prompt,
@@ -319,7 +360,7 @@ export async function readCurrentStateInTx(
     enabled: row.enabled,
   }));
 
-  const experiments: ProfileExperiment[] = experimentsRes.rows.map((row) => ({
+  const experiments: ProfileExperiment[] = (stateRow?.experiments ?? []).map((row) => ({
     key: row.key,
     name: row.name,
     surface: row.surface,
@@ -330,7 +371,7 @@ export async function readCurrentStateInTx(
     ...(row.winner_variant_key !== null ? { winnerVariantKey: row.winner_variant_key } : {}),
   }));
 
-  const landingPages: ProfileLandingPage[] = pagesRes.rows.map((row) => ({
+  const landingPages: ProfileLandingPage[] = (stateRow?.pages ?? []).map((row) => ({
     key: row.key,
     slug: row.slug,
     title: row.title,
@@ -340,6 +381,8 @@ export async function readCurrentStateInTx(
     ...(row.experiment_key !== null ? { experimentKey: row.experiment_key } : {}),
     attributeBinding: row.bindings_json.attributeBinding,
     flowBindings: row.bindings_json.flowBindings,
+    ...(row.bindings_json.pageAst !== undefined ? { pageAst: row.bindings_json.pageAst } : {}),
+    ...(row.bindings_json.brandKit !== undefined ? { brandKit: row.bindings_json.brandKit } : {}),
     offerBindings: row.offer_bindings_json,
     targeting: row.targeting_json,
     enabled: row.enabled,
@@ -351,7 +394,7 @@ export async function readCurrentStateInTx(
     rulesets,
     blocks,
     surveys,
-    promoPlacements: promos.rows.map(({ config_json, ...columns }) =>
+    promoPlacements: (stateRow?.promos ?? []).map(({ config_json, ...columns }) =>
       PromoPlacementSchema.parse({
         ...config_json,
         ...columns,
@@ -745,6 +788,8 @@ async function reconcileTenantProfileInTx(
         JSON.stringify({
           attributeBinding: page.attributeBinding,
           flowBindings: page.flowBindings,
+          ...(page.pageAst !== undefined ? { pageAst: page.pageAst } : {}),
+          ...(page.brandKit !== undefined ? { brandKit: page.brandKit } : {}),
         }),
       ],
     );

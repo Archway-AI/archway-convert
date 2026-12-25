@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   scanForSecretsOrPii,
   type ProfileBlock,
@@ -6,13 +7,14 @@ import {
 } from "@archwayai/convert-config";
 import {
   isPgError,
+  isValidUuid,
   readTenantRevision,
   withTenantTransaction,
   type DbClient,
   type TenantRevisionRow,
 } from "@archwayai/convert-db";
 import type { CopurchaseEdge, EvaluationResult, Ruleset } from "@archwayai/convert-rules-engine";
-import type pg from "pg";
+import pg from "pg";
 import type { ConvertTelemetry } from "./telemetry.ts";
 
 export interface TenantSnapshotCacheOptions {
@@ -34,8 +36,20 @@ export interface TenantSnapshotCache<T> {
     tenantId: string,
     revisionKey: string | number,
     loader: () => Promise<T>,
-    options?: { readonly revisionTuple?: readonly [bigint, bigint]; readonly epoch?: number },
+    options?: {
+      readonly revisionTuple?: readonly [bigint, bigint];
+      readonly epoch?: number;
+      readonly listenGeneration?: number | undefined;
+      readonly verifiedAt?: number | undefined;
+    },
   ): Promise<{ readonly value: T; readonly hit: boolean }>;
+  /**
+   * Returns the latest unexpired snapshot for `tenantId` when confirmed within `maxAgeMs` under the active
+   * `listenGeneration`, allowing healthy `LISTEN/NOTIFY` push invalidation to skip the per-request revision probe.
+   */
+  getLatestIfFresh?(tenantId: string, maxAgeMs: number, listenGeneration: number): T | undefined;
+  /** Returns the cache's clock reading (ms) so callers timestamp revision probes on the same clock. */
+  now?(): number;
   /** Changes whenever `invalidateTenant(tenantId)` or `clear()` runs. */
   epoch(tenantId: string): number;
   invalidateTenant(tenantId: string): number;
@@ -81,12 +95,16 @@ export function createTenantSnapshotCache<T>({
   type Resolved = {
     tenantId: string;
     expires: number;
+    verifiedAt: number;
+    listenGeneration: number | undefined;
     value: T;
     bytes: number;
   };
   type Pending = { tenantId: string; seq: number; pending: Promise<T> };
   /** Only admitted, resolved snapshots live here; a starting load never evicts from it. */
   const entries = new Map<string, Resolved>();
+  /** Maps each tenant to its single latest admitted entry key for O(1) push-validated hits. */
+  const latestKeyByTenant = new Map<string, string>();
   /** Coalesces concurrent loads, bounded separately from `entries`. */
   const inFlight = new Map<string, Pending>();
   const maxInFlight = Math.max(maxEntries, 64);
@@ -100,8 +118,9 @@ export function createTenantSnapshotCache<T>({
   let clearedEpoch = 0;
   const tenantEpochs = new Map<string, number>();
   const latestRevision = new Map<string, readonly [bigint, bigint]>();
+  const normalizeTenantId = (tenantId: string) => tenantId.toLowerCase();
   const currentEpoch = (tenantId: string) =>
-    Math.max(tenantEpochs.get(tenantId) ?? 0, clearedEpoch);
+    Math.max(tenantEpochs.get(normalizeTenantId(tenantId)) ?? 0, clearedEpoch);
   let hits = 0,
     misses = 0,
     evictions = 0,
@@ -110,6 +129,7 @@ export function createTenantSnapshotCache<T>({
     const entry = entries.get(key);
     if (!entry) return false;
     entries.delete(key);
+    if (latestKeyByTenant.get(entry.tenantId) === key) latestKeyByTenant.delete(entry.tenantId);
     totalBytes -= entry.bytes;
     return true;
   };
@@ -123,15 +143,25 @@ export function createTenantSnapshotCache<T>({
     }
   };
   return {
-    async getOrLoad(tenantId, revisionKey, loader, options) {
+    async getOrLoad(rawTenantId, revisionKey, loader, options) {
+      const tenantId = normalizeTenantId(rawTenantId);
       const key = `${tenantId}:${revisionKey}`;
       const existing = entries.get(key);
       if (existing) {
-        if (existing.expires > nowMs()) {
+        const now = nowMs();
+        if (existing.expires > now) {
           hits++;
+          if (
+            options?.listenGeneration !== undefined &&
+            (options.epoch === undefined || options.epoch === currentEpoch(tenantId))
+          ) {
+            existing.verifiedAt = Math.min(options.verifiedAt ?? now, now);
+            existing.listenGeneration = options.listenGeneration;
+          }
           // Re-insert to mark most recently used.
           entries.delete(key);
           entries.set(key, existing);
+          latestKeyByTenant.set(tenantId, key);
           return { value: existing.value, hit: true };
         }
         removeEntry(key);
@@ -169,8 +199,17 @@ export function createTenantSnapshotCache<T>({
         const bytes = estimateBytes(value);
         // A snapshot over the cap (or with no TTL) is returned but never retained, and evicts nobody.
         if (bytes > maxBytes || ttlMs === 0) return { value, hit: false };
+        const now = nowMs();
         removeEntry(key);
-        entries.set(key, { tenantId, value, bytes, expires: nowMs() + ttlMs });
+        entries.set(key, {
+          tenantId,
+          value,
+          bytes,
+          expires: now + ttlMs,
+          verifiedAt: Math.min(options?.verifiedAt ?? now, now),
+          listenGeneration: options?.listenGeneration,
+        });
+        latestKeyByTenant.set(tenantId, key);
         totalBytes += bytes;
         if (tuple) latestRevision.set(tenantId, tuple);
         // Older revisions of this tenant can never be asked for again by a newer request.
@@ -182,8 +221,33 @@ export function createTenantSnapshotCache<T>({
         if (registered && inFlight.get(key) === entry) inFlight.delete(key);
       }
     },
+    getLatestIfFresh(rawTenantId, maxAgeMs, listenGeneration) {
+      const tenantId = normalizeTenantId(rawTenantId);
+      const key = latestKeyByTenant.get(tenantId);
+      if (!key) return undefined;
+      const existing = entries.get(key);
+      if (!existing) {
+        latestKeyByTenant.delete(tenantId);
+        return undefined;
+      }
+      const now = nowMs();
+      if (existing.expires <= now) {
+        removeEntry(key);
+        evictions++;
+        return undefined;
+      }
+      if (existing.listenGeneration !== listenGeneration || now - existing.verifiedAt >= maxAgeMs) {
+        return undefined;
+      }
+      hits++;
+      entries.delete(key);
+      entries.set(key, existing);
+      return existing.value;
+    },
+    now: () => nowMs(),
     epoch: currentEpoch,
-    invalidateTenant(tenantId) {
+    invalidateTenant(rawTenantId) {
+      const tenantId = normalizeTenantId(rawTenantId);
       let removed = 0;
       for (const [key, entry] of entries)
         if (entry.tenantId === tenantId && removeEntry(key)) removed++;
@@ -197,6 +261,7 @@ export function createTenantSnapshotCache<T>({
     },
     clear() {
       entries.clear();
+      latestKeyByTenant.clear();
       inFlight.clear();
       totalBytes = 0;
       tenantLatestSeq.clear();
@@ -244,16 +309,22 @@ export function createActiveTenantCache({
   const confirmedUntil = new Map<string, number>();
   const tenantGenerations = new Map<string, number>();
   let clearEpoch = 0;
+  const normalizeTenantId = (tenantId: string) => tenantId.toLowerCase();
   const cache: ActiveTenantCache = {
-    isKnownActive(tenantId) {
+    isKnownActive(rawTenantId) {
+      const tenantId = normalizeTenantId(rawTenantId);
       const until = confirmedUntil.get(tenantId);
       if (until === undefined) return false;
       if (until > nowMs()) return true;
       confirmedUntil.delete(tenantId);
       return false;
     },
-    generation: (tenantId) => `${clearEpoch}:${tenantGenerations.get(tenantId) ?? 0}`,
-    markActive(tenantId, generation) {
+    generation: (rawTenantId) => {
+      const tenantId = normalizeTenantId(rawTenantId);
+      return `${clearEpoch}:${tenantGenerations.get(tenantId) ?? 0}`;
+    },
+    markActive(rawTenantId, generation) {
+      const tenantId = normalizeTenantId(rawTenantId);
       if (generation !== undefined && generation !== cache.generation(tenantId)) return;
       confirmedUntil.delete(tenantId);
       if (confirmedUntil.size >= maxEntries) {
@@ -261,7 +332,8 @@ export function createActiveTenantCache({
       }
       confirmedUntil.set(tenantId, nowMs() + ttlMs);
     },
-    invalidate(tenantId) {
+    invalidate(rawTenantId) {
+      const tenantId = normalizeTenantId(rawTenantId);
       confirmedUntil.delete(tenantId);
       tenantGenerations.set(tenantId, (tenantGenerations.get(tenantId) ?? 0) + 1);
     },
@@ -311,11 +383,13 @@ interface PromoRow {
 
 interface WorkspaceRows {
   readonly blocks: readonly ProfileBlock[];
+  readonly smart_cart_blocks?: readonly ProfileBlock[];
   readonly all_block_keys: readonly string[];
   readonly rulesets: readonly { readonly key: string; readonly definition_json: Ruleset }[];
   readonly experiments: readonly ExperimentRow[];
   readonly surveys: readonly SurveyDefinition[];
   readonly promos: readonly PromoRow[];
+  readonly quizzes?: readonly { readonly key: string; readonly definition_json: unknown }[];
 }
 
 /** How a ruleset reads co-purchase edges: never, only through its fallback action, or from a primary rule. */
@@ -349,9 +423,11 @@ export interface WorkspaceSnapshot extends Pick<
 > {
   readonly revision: string;
   readonly blocksBySlot: Readonly<Partial<Record<string, readonly ProfileBlock[]>>>;
+  readonly smartCartBlocks: readonly ProfileBlock[];
   readonly rulesetsByKey: Readonly<Partial<Record<string, Ruleset>>>;
   readonly rulesetCopurchaseMode: Readonly<Partial<Record<string, CopurchaseMode>>>;
   readonly experimentsByKey: Readonly<Partial<Record<string, ExperimentRow>>>;
+  readonly quizzesByKey: Readonly<Partial<Record<string, unknown>>>;
   /** Every configured block key on any surface and slot, enabled or not. A Commerce placement naming one stays bound. */
   readonly knownBlockKeys: Readonly<Record<string, true>>;
 }
@@ -404,6 +480,9 @@ async function loadWorkspace(
       coalesce((select json_agg(config_json || jsonb_build_object('slot',slot) order by display_order,key)
         from convert.blocks where tenant_id=$1 and enabled
         and surface in ('checkout','thank_you','order_status')), '[]') as blocks,
+      coalesce((select json_agg(config_json || jsonb_build_object('slot',slot) order by display_order,key)
+        from convert.blocks where tenant_id=$1 and enabled
+        and surface = 'cart'), '[]') as smart_cart_blocks,
       coalesce((select json_agg(key) from convert.blocks where tenant_id=$1), '[]') as all_block_keys,
       coalesce((select json_agg(r) from (select key,definition_json from convert.rulesets
         where tenant_id=$1 and enabled) r), '[]') as rulesets,
@@ -413,7 +492,9 @@ async function loadWorkspace(
         allow_other,other_label,skip_returning_customers,exclude_order_tags,target_product_ids,target_countries
         from convert.survey_questions where tenant_id=$1 and enabled) q), '[]') as surveys,
       coalesce((select json_agg(p order by p.key) from (select key,kind,enabled,config_json from convert.promo_placements
-        where tenant_id=$1 and enabled) p), '[]') as promos`,
+        where tenant_id=$1 and enabled) p), '[]') as promos,
+      coalesce((select json_agg(qz) from (select key,definition_json from convert.quizzes
+        where tenant_id=$1 and enabled) qz), '[]') as quizzes`,
     [tenantId],
   );
   const row = rows[0]!;
@@ -433,14 +514,21 @@ async function loadWorkspace(
   const experiments = row.experiments.filter(safeDefinition);
   const experimentsByKey: Record<string, ExperimentRow> = Object.create(null);
   for (const experiment of experiments) experimentsByKey[experiment.key] = experiment;
+  const quizzesByKey: Record<string, unknown> = Object.create(null);
+  for (const quiz of row.quizzes ?? []) {
+    if (!safeDefinition(quiz)) continue;
+    quizzesByKey[quiz.key] = quiz.definition_json;
+  }
   return freezeJson({
     revision,
     blocksBySlot,
+    smartCartBlocks: (row.smart_cart_blocks ?? []).filter(safeDefinition),
     rulesetsByKey,
     rulesetCopurchaseMode,
     knownBlockKeys,
     experiments,
     experimentsByKey,
+    quizzesByKey,
     surveys: row.surveys.filter(safeDefinition),
     promos: row.promos.filter(safeDefinition),
   });
@@ -644,6 +732,401 @@ const edgeReads = new WeakMap<
   LinearizableCoalescer<string, LiveEdgesRead>
 >();
 
+/** PostgreSQL LISTEN/NOTIFY channel emitted by `convert.notify_snapshot_changed()` (migration 0020). */
+export const SNAPSHOT_NOTIFY_CHANNEL = "convert_snapshot_changed";
+/** Dedicated channel for end-to-end LISTEN delivery self-checks (catches PgBouncer transaction pooling). */
+export const SNAPSHOT_PING_CHANNEL = "convert_snapshot_listen_ping";
+export const DEFAULT_SNAPSHOT_PROBE_TTL_MS = 30_000;
+export const DEFAULT_SNAPSHOT_PING_TIMEOUT_MS = 5_000;
+const DEFAULT_SNAPSHOT_CLOSE_TIMEOUT_MS = 2_000;
+
+export interface SnapshotListenClient {
+  connect(): Promise<unknown>;
+  query(sql: string): Promise<unknown>;
+  end(): Promise<unknown>;
+  /** Force-closes an underlying half-open TCP socket when `end()` exceeds the shutdown deadline. */
+  destroy?(): void;
+  on(
+    event: "notification",
+    listener: (msg: { channel: string; payload?: string }) => void,
+  ): unknown;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  on(event: "end", listener: () => void): unknown;
+}
+
+export interface SnapshotInvalidationHandle {
+  /** True only while a dedicated connection holds `LISTEN convert_snapshot_changed` and delivery probes pass. */
+  isHealthy(): boolean;
+  /** Increments on every connect, disconnect, and reconnect so pre-reconnect cache entries cannot match. */
+  generation(): number;
+  readonly safetyProbeTtlMs: number;
+  /** Closes the listener connection, cancels reconnect/heartbeat timers, and detaches from the cache. */
+  close(): Promise<void>;
+}
+
+export interface SnapshotInvalidationOptions {
+  readonly cache: TenantSnapshotCache<WorkspaceSnapshot>;
+  /** Application pool used for end-to-end `pg_notify` delivery verification (and connection fallback). */
+  readonly pool?: pg.Pool | undefined;
+  /** Dedicated direct PostgreSQL URL for `LISTEN` (required when `DATABASE_URL` uses transaction pooling). */
+  readonly connectionString?: string | undefined;
+  readonly createClient?: (() => SnapshotListenClient) | undefined;
+  /** Emits a delivery self-check ping on `SNAPSHOT_PING_CHANNEL`; defaults to `pool.query("select pg_catalog.pg_notify($1, $2)")`. */
+  readonly sendPing?: ((channel: string, payload: string) => Promise<unknown>) | undefined;
+  /** Maximum age of a push-validated entry before one 1-RTT safety revision probe refreshes it. */
+  readonly safetyProbeTtlMs?: number | undefined;
+  /** Periodic liveness / delivery probe interval on the dedicated connection (`0` disables). */
+  readonly heartbeatIntervalMs?: number | undefined;
+  /** Deadline (ms) for each `pg_notify` delivery probe before failing safe to 1-RTT probes. */
+  readonly pingTimeoutMs?: number | undefined;
+  /** Deadline (ms) for `client.end()` on shutdown before destroying the socket. */
+  readonly closeTimeoutMs?: number | undefined;
+  readonly reconnectBaseMs?: number | undefined;
+  readonly reconnectMaxMs?: number | undefined;
+  readonly telemetry?: SnapshotDeps["telemetry"] | undefined;
+}
+
+const pushInvalidators = new WeakMap<
+  TenantSnapshotCache<WorkspaceSnapshot>,
+  SnapshotInvalidationHandle
+>();
+
+function wrapPgListenClient(client: pg.Client): SnapshotListenClient {
+  return {
+    connect: () => client.connect(),
+    query: (sql) => client.query(sql),
+    end: () => client.end(),
+    destroy: () => {
+      const stream = (client as unknown as { connection?: { stream?: { destroy?: () => void } } })
+        .connection?.stream;
+      stream?.destroy?.();
+    },
+    on(event: "notification" | "error" | "end", listener: (...args: never[]) => void) {
+      if (event === "notification") {
+        client.on("notification", listener as (msg: pg.Notification) => void);
+      } else if (event === "error") {
+        client.on("error", listener as (error: Error) => void);
+      } else {
+        client.on("end", listener as () => void);
+      }
+      return this;
+    },
+  };
+}
+
+function buildListenClient(options: SnapshotInvalidationOptions): SnapshotListenClient {
+  if (options.createClient) return options.createClient();
+  const base: pg.ClientConfig = {
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
+    connectionTimeoutMillis: 5_000,
+    query_timeout: 5_000,
+  };
+  if (options.connectionString) {
+    return wrapPgListenClient(
+      new pg.Client({ ...base, connectionString: options.connectionString }),
+    );
+  }
+  const poolOpts = (options.pool as { options?: pg.PoolConfig } | undefined)?.options;
+  if (!poolOpts) {
+    throw new Error(
+      "startSnapshotInvalidationListener requires connectionString, pool, or createClient",
+    );
+  }
+  return wrapPgListenClient(
+    new pg.Client({
+      ...base,
+      ...(poolOpts.connectionString !== undefined
+        ? { connectionString: poolOpts.connectionString }
+        : {}),
+      ...(poolOpts.host !== undefined ? { host: poolOpts.host } : {}),
+      ...(poolOpts.port !== undefined ? { port: poolOpts.port } : {}),
+      ...(poolOpts.user !== undefined ? { user: poolOpts.user } : {}),
+      ...(poolOpts.password !== undefined ? { password: poolOpts.password } : {}),
+      ...(poolOpts.database !== undefined ? { database: poolOpts.database } : {}),
+      ...(poolOpts.ssl !== undefined ? { ssl: poolOpts.ssl } : {}),
+    }),
+  );
+}
+
+/**
+ * Attaches a dedicated PostgreSQL `LISTEN convert_snapshot_changed` client to `cache`. Before advertising health
+ * (and on every heartbeat when a pool or `sendPing` is supplied), this verifies real end-to-end delivery through a
+ * nonce on `convert_snapshot_listen_ping` so PgBouncer transaction pooling cannot silently keep `isHealthy()` true.
+ * On any disconnect, error, or failed delivery probe, `isHealthy()` drops immediately and `loadActiveWorkspace`
+ * falls back to 1-RTT linearizable probes while preserving cached snapshots for revision-validated hits.
+ */
+export async function startSnapshotInvalidationListener(
+  options: SnapshotInvalidationOptions,
+): Promise<SnapshotInvalidationHandle> {
+  const safetyProbeTtlMs = options.safetyProbeTtlMs ?? DEFAULT_SNAPSHOT_PROBE_TTL_MS;
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 30_000;
+  const pingTimeoutMs = options.pingTimeoutMs ?? DEFAULT_SNAPSHOT_PING_TIMEOUT_MS;
+  const closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_SNAPSHOT_CLOSE_TIMEOUT_MS;
+  const reconnectBaseMs = options.reconnectBaseMs ?? 250;
+  const reconnectMaxMs = options.reconnectMaxMs ?? 10_000;
+  if (!Number.isFinite(safetyProbeTtlMs) || safetyProbeTtlMs < 100) {
+    throw new RangeError("safetyProbeTtlMs must be >= 100");
+  }
+  if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs < 0) {
+    throw new RangeError("heartbeatIntervalMs must be >= 0");
+  }
+  if (!Number.isFinite(pingTimeoutMs) || pingTimeoutMs < 20) {
+    throw new RangeError("pingTimeoutMs must be >= 20");
+  }
+  if (
+    !options.createClient &&
+    !options.connectionString &&
+    !(options.pool as { options?: pg.PoolConfig } | undefined)?.options
+  ) {
+    throw new Error(
+      "startSnapshotInvalidationListener requires connectionString, pool, or createClient",
+    );
+  }
+
+  const sendPing =
+    options.sendPing ??
+    (options.pool
+      ? (channel: string, payload: string) =>
+          options.pool!.query("select pg_catalog.pg_notify($1, $2)", [channel, payload])
+      : undefined);
+
+  let healthy = false;
+  let closed = false;
+  let gen = 0;
+  let attempt = 0;
+  let activeClient: SnapshotListenClient | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let connecting: Promise<void> | null = null;
+  let reconnectPending = false;
+  const pendingPings = new Map<string, () => void>();
+
+  const stopHeartbeat = () => {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
+  const stopReconnect = () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const endClientBounded = async (client: SnapshotListenClient) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        client.end().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            client.destroy?.();
+            resolve();
+          }, closeTimeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
+  const verifyDelivery = async (client: SnapshotListenClient): Promise<void> => {
+    if (!sendPing) {
+      await client.query("SELECT 1");
+      return;
+    }
+    const nonce = randomUUID();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const delivered = new Promise<void>((resolve, reject) => {
+      pendingPings.set(nonce, resolve);
+      timer = setTimeout(() => {
+        pendingPings.delete(nonce);
+        reject(new Error("ping_timeout"));
+      }, pingTimeoutMs);
+      timer.unref();
+    });
+    // Start ping and wait concurrently so a stalled sendPing still times out cleanly without an unhandled rejection.
+    const pingCall = Promise.resolve().then(() => sendPing(SNAPSHOT_PING_CHANNEL, nonce));
+    pingCall.catch(() => {});
+    try {
+      await Promise.all([pingCall, delivered]);
+    } finally {
+      pendingPings.delete(nonce);
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (closed || reconnectTimer !== null) return;
+    const delay = Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** Math.min(attempt, 10));
+    attempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void connectOnce();
+    }, delay);
+    reconnectTimer.unref();
+  };
+
+  const handleDisconnect = (client: SnapshotListenClient, reason: string) => {
+    if (client !== activeClient) return;
+    activeClient = null;
+    const wasHealthy = healthy;
+    healthy = false;
+    gen += 1;
+    stopHeartbeat();
+    // Bumping `gen` and clearing `healthy` blocks 0-RTT hits immediately while preserving cached snapshots
+    // for the fallback 1-RTT revision probe (avoiding a full workspace reload stampede on transient blips).
+    if (wasHealthy || reason === "connect_failed" || reason === "ping_timeout") {
+      options.telemetry?.recordFailOpen({ component: "snapshot_listen", reason });
+    }
+    void endClientBounded(client);
+    scheduleReconnect();
+  };
+
+  const connectOnce = async (): Promise<void> => {
+    if (closed) return;
+    if (connecting) {
+      reconnectPending = true;
+      return connecting;
+    }
+    const run = (async () => {
+      let client: SnapshotListenClient;
+      try {
+        client = buildListenClient(options);
+      } catch {
+        healthy = false;
+        gen += 1;
+        options.telemetry?.recordFailOpen({
+          component: "snapshot_listen",
+          reason: "connect_failed",
+        });
+        scheduleReconnect();
+        return;
+      }
+      activeClient = client;
+      client.on("notification", (msg) => {
+        if (closed || client !== activeClient) return;
+        if (msg.channel === SNAPSHOT_PING_CHANNEL) {
+          const resolver = msg.payload ? pendingPings.get(msg.payload) : undefined;
+          if (resolver) {
+            pendingPings.delete(msg.payload!);
+            resolver();
+          }
+          return;
+        }
+        if (msg.channel !== SNAPSHOT_NOTIFY_CHANNEL) return;
+        const payload = msg.payload?.trim();
+        if (payload && isValidUuid(payload)) {
+          options.cache.invalidateTenant(payload.toLowerCase());
+        } else {
+          options.cache.clear();
+        }
+      });
+      client.on("error", () => handleDisconnect(client, "disconnected"));
+      client.on("end", () => handleDisconnect(client, "disconnected"));
+      try {
+        await client.connect();
+        if (closed || client !== activeClient) {
+          await endClientBounded(client);
+          return;
+        }
+        await client.query(`LISTEN ${SNAPSHOT_NOTIFY_CHANNEL}`);
+        await client.query(`LISTEN ${SNAPSHOT_PING_CHANNEL}`);
+        if (closed || client !== activeClient) {
+          await endClientBounded(client);
+          return;
+        }
+        // Prove end-to-end delivery before advertising health (fails closed behind transaction pooling).
+        if (sendPing) {
+          await verifyDelivery(client);
+          if (closed || client !== activeClient) {
+            await endClientBounded(client);
+            return;
+          }
+        }
+        // Bump generation so pre-connect cache entries require one 1-RTT probe before qualifying for 0-RTT.
+        gen += 1;
+        attempt = 0;
+        healthy = true;
+        if (heartbeatIntervalMs > 0) {
+          stopHeartbeat();
+          let heartbeatInFlight = false;
+          heartbeatTimer = setInterval(() => {
+            if (closed || client !== activeClient) return;
+            if (heartbeatInFlight) {
+              handleDisconnect(client, "heartbeat_timeout");
+              return;
+            }
+            heartbeatInFlight = true;
+            void verifyDelivery(client)
+              .then(() => {
+                heartbeatInFlight = false;
+              })
+              .catch((err: unknown) => {
+                heartbeatInFlight = false;
+                const reason =
+                  err instanceof Error && err.message === "ping_timeout"
+                    ? "heartbeat_timeout"
+                    : "heartbeat_failed";
+                handleDisconnect(client, reason);
+              });
+          }, heartbeatIntervalMs);
+          heartbeatTimer.unref();
+        }
+      } catch (err: unknown) {
+        const reason =
+          err instanceof Error && err.message === "ping_timeout"
+            ? "ping_timeout"
+            : "connect_failed";
+        handleDisconnect(client, reason);
+      }
+    })().finally(() => {
+      if (connecting === run) connecting = null;
+      if (reconnectPending && !closed && !healthy) {
+        reconnectPending = false;
+        scheduleReconnect();
+      } else {
+        reconnectPending = false;
+      }
+    });
+    connecting = run;
+    return run;
+  };
+
+  const handle: SnapshotInvalidationHandle = {
+    isHealthy: () => healthy && !closed,
+    generation: () => gen,
+    safetyProbeTtlMs,
+    async close() {
+      if (closed) return;
+      closed = true;
+      healthy = false;
+      gen += 1;
+      pendingPings.clear();
+      stopReconnect();
+      stopHeartbeat();
+      if (pushInvalidators.get(options.cache) === handle) {
+        pushInvalidators.delete(options.cache);
+      }
+      const client = activeClient;
+      activeClient = null;
+      if (client) {
+        await endClientBounded(client);
+      }
+    },
+  };
+
+  const existing = pushInvalidators.get(options.cache);
+  if (existing) await existing.close();
+  pushInvalidators.set(options.cache, handle);
+  await connectOnce();
+  return handle;
+}
+
 /**
  * The cached workspace of an active tenant, or null. Checks the tenant's status and revision with one single
  * round-trip probe (coalesced linearizably across concurrent requests) and, on a hit, opens no transaction at all. A
@@ -685,7 +1168,21 @@ async function loadActiveWorkspaceOnce(
       transactionOptions,
     );
   if (!cache) return uncached();
+  const invalidator = pushInvalidators.get(cache);
+  if (invalidator?.isHealthy()) {
+    const fresh = cache.getLatestIfFresh?.(
+      tenantId,
+      invalidator.safetyProbeTtlMs,
+      invalidator.generation(),
+    );
+    if (fresh !== undefined) {
+      telemetry?.recordCacheEvent({ cache: "workspace_snapshot", hit: true });
+      return fresh;
+    }
+  }
   const startEpoch = cache.epoch(tenantId);
+  const probeStartedAt = cache.now?.() ?? Date.now();
+  const listenGeneration = invalidator?.isHealthy() ? invalidator.generation() : undefined;
   const probe = (budgetMs: number | undefined) =>
     readTenantRevision(pool, tenantId, { statementTimeoutMs: budgetMs });
   const tenant = canCoalesce(statementTimeoutMs)
@@ -720,6 +1217,8 @@ async function loadActiveWorkspaceOnce(
       {
         revisionTuple: [BigInt(tenant.config_version), BigInt(tenant.snapshot_revision)],
         epoch: startEpoch,
+        listenGeneration,
+        verifiedAt: probeStartedAt,
       },
     );
   } catch (error) {

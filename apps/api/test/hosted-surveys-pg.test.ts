@@ -376,6 +376,60 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     });
     expect(evaluate.status).toBe(200);
     expect(await evaluate.json()).toMatchObject({ status: "in_progress", quizKey: lateKey });
+
+    // Direct SQL INSERT, UPDATE, and DELETE on convert.quizzes all bump snapshot_revision via trigger 0019.
+    const extraKey = "extra-quiz-trigger";
+    await withTenantTransaction(h.db.pool, tenantC, (client) =>
+      client.query(
+        "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, $2, $3)",
+        [tenantC, extraKey, JSON.stringify({ ...quiz, key: extraKey, rulesetKey: lateRuleset })],
+      ),
+    );
+    const inserted = await app.request(`/v1/quizzes/${extraKey}`, { headers: auth });
+    expect(inserted.status).toBe(200);
+
+    await withTenantTransaction(h.db.pool, tenantC, (client) =>
+      client.query("update convert.quizzes set enabled = false where tenant_id = $1 and key = $2", [
+        tenantC,
+        lateKey,
+      ]),
+    );
+    const disabled = await app.request(`/v1/quizzes/${lateKey}/evaluate`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ answers: {}, context }),
+    });
+    expect(disabled.status).toBe(404);
+    expect(await disabled.json()).toEqual({ error: "quiz_not_found" });
+
+    await withTenantTransaction(h.db.pool, tenantC, (client) =>
+      client.query("delete from convert.quizzes where tenant_id = $1 and key = $2", [
+        tenantC,
+        extraKey,
+      ]),
+    );
+    const deleted = await app.request(`/v1/quizzes/${extraKey}`, { headers: auth });
+    expect(deleted.status).toBe(404);
+
+    // Quizzes with secrets or PII are dropped by WorkspaceSnapshot defense-in-depth, matching other workspace rows.
+    const secretKey = "secret-quiz";
+    await withTenantTransaction(h.db.pool, tenantC, (client) =>
+      client.query(
+        "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, $2, $3)",
+        [
+          tenantC,
+          secretKey,
+          JSON.stringify({
+            ...quiz,
+            key: secretKey,
+            title: "Contact ops@example.com for shpat_0123456789abcdef0123456789abcdef",
+            rulesetKey: lateRuleset,
+          }),
+        ],
+      ),
+    );
+    const filtered = await app.request(`/v1/quizzes/${secretKey}`, { headers: auth });
+    expect(filtered.status).toBe(404);
   });
 });
 

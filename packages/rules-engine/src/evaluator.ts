@@ -403,17 +403,70 @@ function matchStringOperator(
   }
 }
 
-function getLineAttributeValue(line: CartLine, key: string): string | undefined {
-  const attrs = line.attributes;
-  if (!attrs) {
-    return undefined;
-  }
-  for (const attr of attrs) {
-    if (attr.key === key) {
-      return attr.value;
+interface LineFieldSummary {
+  presentCount: number;
+  nonEmptyCount: number;
+  readonly values: Set<string>;
+}
+
+interface CompiledConditionMeta {
+  readonly afterInstant?: bigint | undefined;
+  readonly beforeInstant?: bigint | undefined;
+  readonly countriesUpper?: ReadonlySet<string> | undefined;
+  readonly currenciesUpper?: ReadonlySet<string> | undefined;
+  readonly codesLower?: readonly string[] | undefined;
+  readonly valuesSet?: ReadonlySet<string> | undefined;
+  readonly metafieldKey?: string | undefined;
+}
+
+const compiledConditionCache = new WeakMap<Condition, CompiledConditionMeta>();
+
+function compileConditionTree(conditions: readonly Condition[]): void {
+  for (const cond of conditions) {
+    switch (cond.type) {
+      case "date_window":
+        compiledConditionCache.set(cond, {
+          afterInstant: instant(cond.afterIso),
+          beforeInstant: instant(cond.beforeIso),
+        });
+        break;
+      case "country_code":
+        compiledConditionCache.set(cond, {
+          countriesUpper: new Set(cond.countries.map((c) => c.toUpperCase())),
+        });
+        break;
+      case "currency_code":
+        compiledConditionCache.set(cond, {
+          currenciesUpper: new Set(cond.currencies.map((c) => c.toUpperCase())),
+        });
+        break;
+      case "discount_code":
+        if (cond.codes !== undefined) {
+          compiledConditionCache.set(cond, {
+            codesLower: cond.codes.map(asciiLower),
+          });
+        }
+        break;
+      case "product_metafield":
+        compiledConditionCache.set(cond, {
+          metafieldKey: `${cond.namespace}\0${cond.key}`,
+          ...(cond.values !== undefined ? { valuesSet: new Set(cond.values) } : {}),
+        });
+        break;
+      case "line_attribute":
+      case "cart_attribute":
+      case "utm_param":
+        if (cond.values !== undefined) {
+          compiledConditionCache.set(cond, { valuesSet: new Set(cond.values) });
+        }
+        break;
+      case "group":
+        compileConditionTree(cond.conditions);
+        break;
+      default:
+        break;
     }
   }
-  return undefined;
 }
 
 export interface IndexedContext {
@@ -429,6 +482,284 @@ export interface IndexedContext {
   readonly upperCountryCode: string | undefined;
   readonly upperCurrencyCode: string;
   readonly copyTokenCache: Map<string, string | null>;
+  // Lazy O(1) lookup indexes built once per evaluation only when a condition/action needs them.
+  _nowInstantParsed?: boolean;
+  _nowInstant?: bigint | undefined;
+  _cartAttributesMap?: Map<string, string>;
+  _appliedDiscountsLower?: Set<string>;
+  _inventoryByVariantId?: Map<string, number | null | undefined>;
+  _lineAttrIndex?: Map<string, LineFieldSummary>;
+  _lineMetafieldIndex?: Map<string, LineFieldSummary>;
+  _catalogByVariantId?: Map<string, CatalogCandidate>;
+  _catalogByProductId?: Map<string, CatalogCandidate[]>;
+  _catalogByCollectionId?: Map<string, CatalogCandidate[]>;
+}
+
+function getNowInstant(idx: IndexedContext): bigint | undefined {
+  if (!idx._nowInstantParsed) {
+    idx._nowInstantParsed = true;
+    idx._nowInstant = instant(idx.raw.nowIso);
+  }
+  return idx._nowInstant;
+}
+
+function getCartAttributesMap(idx: IndexedContext): Map<string, string> {
+  if (idx._cartAttributesMap === undefined) {
+    const map = new Map<string, string>();
+    for (const attr of idx.raw.cartAttributes ?? []) {
+      if (!map.has(attr.key)) map.set(attr.key, attr.value);
+    }
+    idx._cartAttributesMap = map;
+  }
+  return idx._cartAttributesMap;
+}
+
+function getAppliedDiscountsLower(idx: IndexedContext): Set<string> {
+  if (idx._appliedDiscountsLower === undefined) {
+    const set = new Set<string>();
+    for (const code of idx.raw.appliedDiscountCodes ?? []) {
+      set.add(asciiLower(code));
+    }
+    idx._appliedDiscountsLower = set;
+  }
+  return idx._appliedDiscountsLower;
+}
+
+function getInventoryByVariantId(idx: IndexedContext): Map<string, number | null | undefined> {
+  if (idx._inventoryByVariantId === undefined) {
+    const map = new Map<string, number | null | undefined>();
+    // Catalog entry takes precedence over cart line even when catalog entry's inventoryQuantity is null/undefined.
+    for (const item of idx.raw.catalog ?? []) {
+      if (!map.has(item.variantId)) map.set(item.variantId, item.inventoryQuantity);
+    }
+    for (const line of idx.raw.cart.lines) {
+      if (!map.has(line.variantId)) map.set(line.variantId, line.inventoryQuantity);
+    }
+    idx._inventoryByVariantId = map;
+  }
+  return idx._inventoryByVariantId;
+}
+
+function getCatalogByVariantId(idx: IndexedContext): Map<string, CatalogCandidate> {
+  if (idx._catalogByVariantId === undefined) {
+    const map = new Map<string, CatalogCandidate>();
+    for (const item of idx.raw.catalog ?? []) {
+      if (!map.has(item.variantId)) map.set(item.variantId, item);
+    }
+    idx._catalogByVariantId = map;
+  }
+  return idx._catalogByVariantId;
+}
+
+function getCatalogByProductId(idx: IndexedContext): Map<string, CatalogCandidate[]> {
+  if (idx._catalogByProductId === undefined) {
+    const map = new Map<string, CatalogCandidate[]>();
+    for (const item of idx.raw.catalog ?? []) {
+      let bucket = map.get(item.productId);
+      if (bucket === undefined) {
+        bucket = [];
+        map.set(item.productId, bucket);
+      }
+      bucket.push(item);
+    }
+    idx._catalogByProductId = map;
+  }
+  return idx._catalogByProductId;
+}
+
+function getCatalogByCollectionId(idx: IndexedContext): Map<string, CatalogCandidate[]> {
+  if (idx._catalogByCollectionId === undefined) {
+    const map = new Map<string, CatalogCandidate[]>();
+    for (const item of idx.raw.catalog ?? []) {
+      const cols = item.collectionIds;
+      const seen = cols.length > 1 ? new Set<string>() : undefined;
+      for (const colId of cols) {
+        if (seen !== undefined) {
+          if (seen.has(colId)) continue;
+          seen.add(colId);
+        }
+        let bucket = map.get(colId);
+        if (bucket === undefined) {
+          bucket = [];
+          map.set(colId, bucket);
+        }
+        bucket.push(item);
+      }
+    }
+    idx._catalogByCollectionId = map;
+  }
+  return idx._catalogByCollectionId;
+}
+
+const EMPTY_LINE_FIELD_MAP = new Map<string, LineFieldSummary>();
+
+function getLineAttrIndex(idx: IndexedContext): Map<string, LineFieldSummary> {
+  if (idx._lineAttrIndex === undefined) {
+    let map: Map<string, LineFieldSummary> | undefined;
+    for (const line of idx.raw.cart.lines) {
+      const attrs = line.attributes;
+      if (!attrs || attrs.length === 0) continue;
+      map ??= new Map<string, LineFieldSummary>();
+      // Preserve first-match semantics per line matching Array.prototype.find.
+      const seenOnLine = attrs.length > 1 ? new Set<string>() : undefined;
+      for (const attr of attrs) {
+        if (seenOnLine !== undefined) {
+          if (seenOnLine.has(attr.key)) continue;
+          seenOnLine.add(attr.key);
+        }
+        let summary = map.get(attr.key);
+        if (summary === undefined) {
+          summary = { presentCount: 0, nonEmptyCount: 0, values: new Set<string>() };
+          map.set(attr.key, summary);
+        }
+        summary.presentCount += 1;
+        if (attr.value.length > 0) summary.nonEmptyCount += 1;
+        summary.values.add(attr.value);
+      }
+    }
+    idx._lineAttrIndex = map ?? EMPTY_LINE_FIELD_MAP;
+  }
+  return idx._lineAttrIndex;
+}
+
+function getLineMetafieldIndex(idx: IndexedContext): Map<string, LineFieldSummary> {
+  if (idx._lineMetafieldIndex === undefined) {
+    let map: Map<string, LineFieldSummary> | undefined;
+    for (const line of idx.raw.cart.lines) {
+      const fields = line.metafields;
+      if (!fields || fields.length === 0) continue;
+      map ??= new Map<string, LineFieldSummary>();
+      const seenOnLine = fields.length > 1 ? new Set<string>() : undefined;
+      for (const field of fields) {
+        const k = `${field.namespace}\0${field.key}`;
+        if (seenOnLine !== undefined) {
+          if (seenOnLine.has(k)) continue;
+          seenOnLine.add(k);
+        }
+        let summary = map.get(k);
+        if (summary === undefined) {
+          summary = { presentCount: 0, nonEmptyCount: 0, values: new Set<string>() };
+          map.set(k, summary);
+        }
+        summary.presentCount += 1;
+        if (field.value.length > 0) summary.nonEmptyCount += 1;
+        summary.values.add(field.value);
+      }
+    }
+    idx._lineMetafieldIndex = map ?? EMPTY_LINE_FIELD_MAP;
+  }
+  return idx._lineMetafieldIndex;
+}
+
+function matchLineFieldIndexed(
+  summary: LineFieldSummary | undefined,
+  lineCount: number,
+  scope: "any_line" | "all_lines" | "no_line",
+  operator: StringOperator,
+  value: string | undefined,
+  values: readonly string[] | undefined,
+  valuesSet: ReadonlySet<string> | undefined,
+): boolean {
+  const present = summary?.presentCount ?? 0;
+  const nonEmpty = summary?.nonEmptyCount ?? 0;
+  let anyMatch: boolean;
+  let allMatch: boolean;
+  switch (operator) {
+    case "exists":
+      anyMatch = nonEmpty > 0;
+      allMatch = lineCount > 0 && nonEmpty === lineCount;
+      break;
+    case "not_exists":
+      anyMatch = nonEmpty < lineCount;
+      allMatch = lineCount > 0 && nonEmpty === 0;
+      break;
+    case "equals":
+      if (value === undefined) {
+        anyMatch = false;
+        allMatch = false;
+      } else {
+        const hasVal = summary !== undefined && summary.values.has(value);
+        anyMatch = hasVal;
+        allMatch = lineCount > 0 && present === lineCount && summary!.values.size === 1 && hasVal;
+      }
+      break;
+    case "not_equals":
+      if (value === undefined) {
+        anyMatch = false;
+        allMatch = false;
+      } else {
+        const hasVal = summary !== undefined && summary.values.has(value);
+        anyMatch =
+          lineCount > 0 &&
+          (present < lineCount || !hasVal || (summary !== undefined && summary.values.size > 1));
+        allMatch = lineCount > 0 && !hasVal;
+      }
+      break;
+    case "contains":
+      if (value === undefined || summary === undefined) {
+        anyMatch = false;
+        allMatch = false;
+      } else {
+        let found = false;
+        let allContained = present === lineCount && lineCount > 0;
+        for (const v of summary.values) {
+          if (v.includes(value)) found = true;
+          else allContained = false;
+          if (found && !allContained) break;
+        }
+        anyMatch = found;
+        allMatch = allContained;
+      }
+      break;
+    case "in":
+      if (values === undefined || values.length === 0 || summary === undefined) {
+        anyMatch = false;
+        allMatch = false;
+      } else {
+        let found = false;
+        let allIn = present === lineCount && lineCount > 0;
+        if (valuesSet !== undefined && summary.values.size <= values.length) {
+          for (const v of summary.values) {
+            if (valuesSet.has(v)) found = true;
+            else allIn = false;
+            if (found && !allIn) break;
+          }
+        } else {
+          for (const v of values) {
+            if (summary.values.has(v)) {
+              found = true;
+              break;
+            }
+          }
+          if (allIn) {
+            if (!found) {
+              allIn = false;
+            } else {
+              const set = valuesSet ?? new Set(values);
+              for (const v of summary.values) {
+                if (!set.has(v)) {
+                  allIn = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        anyMatch = found;
+        allMatch = allIn;
+      }
+      break;
+  }
+  switch (scope) {
+    case "any_line":
+      return anyMatch;
+    case "all_lines":
+      return allMatch;
+    case "no_line":
+      return !anyMatch;
+    default:
+      return false;
+  }
 }
 
 export function validateInventory(
@@ -531,7 +862,17 @@ export function instant(value: string | undefined): bigint | undefined {
 }
 
 function asciiLower(value: string): string {
-  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  // Fast ASCII lowercase without RegExp callback allocations.
+  let out = "";
+  let start = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      out += value.slice(start, i) + String.fromCharCode(code + 32);
+      start = i + 1;
+    }
+  }
+  return start === 0 ? value : out + value.slice(start);
 }
 
 /**
@@ -574,29 +915,53 @@ export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: n
     case "cart_contains_sku":
       return matchSetOperator(idx.skus, cond.skus, cond.operator);
     case "date_window": {
-      const now = instant(idx.raw.nowIso);
+      const now = getNowInstant(idx);
       if (now === undefined) return false;
-      const after = instant(cond.afterIso);
-      const before = instant(cond.beforeIso);
+      const meta = compiledConditionCache.get(cond);
+      const after = meta !== undefined ? meta.afterInstant : instant(cond.afterIso);
+      const before = meta !== undefined ? meta.beforeInstant : instant(cond.beforeIso);
       return (
         (cond.afterIso === undefined || (after !== undefined && now > after)) &&
         (cond.beforeIso === undefined || (before !== undefined && now < before))
       );
     }
-    case "cart_attribute":
-      return matchStringOperator(
-        idx.raw.cartAttributes?.find((attr) => attr.key === cond.key)?.value,
-        cond.operator,
-        cond.value,
-        cond.values,
-      );
+    case "cart_attribute": {
+      const meta = compiledConditionCache.get(cond);
+      const actual = getCartAttributesMap(idx).get(cond.key);
+      if (cond.operator === "in" && meta?.valuesSet !== undefined) {
+        return actual !== undefined && meta.valuesSet.has(actual);
+      }
+      return matchStringOperator(actual, cond.operator, cond.value, cond.values);
+    }
     case "discount_code": {
-      const applied = idx.raw.appliedDiscountCodes ?? [];
-      if (cond.operator === "exists") return applied.length > 0;
-      if (cond.operator === "not_exists") return applied.length === 0;
-      const found = applied.some((code) =>
-        cond.codes?.some((candidate) => asciiLower(candidate) === asciiLower(code)),
-      );
+      const applied = idx.raw.appliedDiscountCodes;
+      if (cond.operator === "exists") return applied !== undefined && applied.length > 0;
+      if (cond.operator === "not_exists") return applied === undefined || applied.length === 0;
+      let found = false;
+      if (
+        applied !== undefined &&
+        applied.length > 0 &&
+        cond.codes !== undefined &&
+        cond.codes.length > 0
+      ) {
+        const appliedLower = getAppliedDiscountsLower(idx);
+        const meta = compiledConditionCache.get(cond);
+        if (meta?.codesLower !== undefined) {
+          for (const candidate of meta.codesLower) {
+            if (appliedLower.has(candidate)) {
+              found = true;
+              break;
+            }
+          }
+        } else {
+          for (const candidate of cond.codes) {
+            if (appliedLower.has(asciiLower(candidate))) {
+              found = true;
+              break;
+            }
+          }
+        }
+      }
       if (cond.operator === "in") return found;
       if (cond.operator === "not_in") return !found;
       return false;
@@ -641,51 +1006,68 @@ export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: n
     }
     case "inventory_level": {
       const lines = idx.raw.cart.lines;
-      const matches = (item: CartLine | CatalogCandidate | undefined): boolean => {
-        const qty = item?.inventoryQuantity;
-        return (
-          qty !== undefined &&
-          qty !== null &&
-          (cond.min === undefined || qty >= cond.min) &&
-          (cond.max === undefined || qty <= cond.max)
-        );
-      };
+      const min = cond.min;
+      const max = cond.max;
+      const matchesQty = (qty: number | null | undefined): boolean =>
+        qty !== undefined &&
+        qty !== null &&
+        (min === undefined || qty >= min) &&
+        (max === undefined || qty <= max);
       const all = cond.scope === "all_matching";
       if (cond.variantIds) {
-        const test = (id: string) =>
-          matches(
-            idx.raw.catalog?.find((item) => item.variantId === id) ??
-              lines.find((line) => line.variantId === id),
-          );
-        return all ? cond.variantIds.every(test) : cond.variantIds.some(test);
+        const invMap = getInventoryByVariantId(idx);
+        if (all) {
+          for (const id of cond.variantIds) {
+            if (!matchesQty(invMap.get(id))) return false;
+          }
+          return true;
+        }
+        for (const id of cond.variantIds) {
+          if (matchesQty(invMap.get(id))) return true;
+        }
+        return false;
       }
-      return all ? lines.length > 0 && lines.every(matches) : lines.some(matches);
+      if (all) {
+        if (lines.length === 0) return false;
+        for (const line of lines) {
+          if (!matchesQty(line.inventoryQuantity)) return false;
+        }
+        return true;
+      }
+      for (const line of lines) {
+        if (matchesQty(line.inventoryQuantity)) return true;
+      }
+      return false;
     }
-    case "product_metafield":
-    case "line_attribute": {
-      const lines = idx.raw.cart.lines;
+    case "product_metafield": {
       const scope = cond.scope ?? "any_line";
-      const predicate = (line: CartLine): boolean =>
-        matchStringOperator(
-          cond.type === "product_metafield"
-            ? line.metafields?.find(
-                (field) => field.namespace === cond.namespace && field.key === cond.key,
-              )?.value
-            : getLineAttributeValue(line, cond.key),
-          cond.operator,
-          cond.value,
-          cond.values,
-        );
-      switch (scope) {
-        case "any_line":
-          return lines.some(predicate);
-        case "all_lines":
-          return lines.length > 0 && lines.every(predicate);
-        case "no_line":
-          return lines.every((line) => !predicate(line));
-        default:
-          return false;
-      }
+      const meta = compiledConditionCache.get(cond);
+      const key = meta?.metafieldKey ?? `${cond.namespace}\0${cond.key}`;
+      return matchLineFieldIndexed(
+        getLineMetafieldIndex(idx).get(key),
+        idx.raw.cart.lines.length,
+        scope,
+        cond.operator,
+        cond.value,
+        cond.values,
+        meta?.valuesSet,
+      );
+    }
+    case "line_attribute": {
+      const scope = cond.scope ?? "any_line";
+      const attrMap = getLineAttrIndex(idx);
+      const summary = attrMap.size === 0 ? undefined : attrMap.get(cond.key);
+      const valuesSet =
+        cond.operator === "in" ? compiledConditionCache.get(cond)?.valuesSet : undefined;
+      return matchLineFieldIndexed(
+        summary,
+        idx.raw.cart.lines.length,
+        scope,
+        cond.operator,
+        cond.value,
+        cond.values,
+        valuesSet,
+      );
     }
     case "customer_tag":
       return matchSetOperator(idx.customerTags, cond.tags, cond.operator);
@@ -698,12 +1080,46 @@ export function evaluateCondition(cond: Condition, idx: IndexedContext, depth: n
       return true;
     }
     case "country_code": {
-      if (!idx.upperCountryCode) return undefined;
-      const allowed = cond.countries.some((c) => c.toUpperCase() === idx.upperCountryCode);
+      const upper = idx.upperCountryCode;
+      if (!upper) return undefined;
+      const list = cond.countries;
+      let allowed = false;
+      if (list.length <= 4) {
+        for (let i = 0; i < list.length; i++) {
+          const c = list[i]!;
+          if (c === upper || c.toUpperCase() === upper) {
+            allowed = true;
+            break;
+          }
+        }
+      } else {
+        const meta = compiledConditionCache.get(cond);
+        allowed =
+          meta?.countriesUpper !== undefined
+            ? meta.countriesUpper.has(upper)
+            : list.some((c) => c.toUpperCase() === upper);
+      }
       return cond.operator === "in" ? allowed : !allowed;
     }
     case "currency_code": {
-      const allowed = cond.currencies.some((c) => c.toUpperCase() === idx.upperCurrencyCode);
+      const upper = idx.upperCurrencyCode;
+      const list = cond.currencies;
+      let allowed = false;
+      if (list.length <= 4) {
+        for (let i = 0; i < list.length; i++) {
+          const c = list[i]!;
+          if (c === upper || c.toUpperCase() === upper) {
+            allowed = true;
+            break;
+          }
+        }
+      } else {
+        const meta = compiledConditionCache.get(cond);
+        allowed =
+          meta?.currenciesUpper !== undefined
+            ? meta.currenciesUpper.has(upper)
+            : list.some((c) => c.toUpperCase() === upper);
+      }
       return cond.operator === "in" ? allowed : !allowed;
     }
     case "utm_param": {
@@ -911,19 +1327,19 @@ export function metafieldReferenceIds(
 
 function* referencedVariants(
   action: Extract<RuleAction, { type: "metafield_references" }>,
-  context: EvaluationContext,
+  idx: IndexedContext,
 ): Generator<string> {
-  const catalog = context.catalog ?? [];
-  for (const id of metafieldReferenceIds(action, context.cart.lines)) {
-    if (action.referenceType === "product") {
-      const items = catalog.filter(
-        (item) => item.productId === id && (action.includeUnavailable || item.available),
-      );
+  const byProduct = action.referenceType === "product" ? getCatalogByProductId(idx) : undefined;
+  const byVariant = action.referenceType === "product" ? undefined : getCatalogByVariantId(idx);
+  for (const id of metafieldReferenceIds(action, idx.raw.cart.lines)) {
+    if (byProduct !== undefined) {
+      const productItems = byProduct.get(id);
+      if (!productItems) continue;
+      const items = action.includeUnavailable
+        ? productItems
+        : productItems.filter((item) => item.available);
       for (const item of items.toSorted(byBestseller)) yield item.variantId;
-    } else if (
-      action.includeUnavailable ||
-      catalog.find((item) => item.variantId === id)?.available !== false
-    ) {
+    } else if (action.includeUnavailable || byVariant!.get(id)?.available !== false) {
       yield id;
     }
   }
@@ -975,7 +1391,7 @@ export function executeAction(
 
     case "metafield_references": {
       const ids = new Set<string>();
-      for (const id of referencedVariants(action, idx.raw)) {
+      for (const id of referencedVariants(action, idx)) {
         if ((excludeInCart && idx.variantIds.has(id)) || alreadySeen.has(id)) continue;
         ids.add(id);
         if (ids.size === action.limit) break;
@@ -991,13 +1407,13 @@ export function executeAction(
     }
 
     case "collection_filter": {
-      const catalog = idx.raw.catalog ?? [];
-      const matching = catalog.filter((item) => {
+      const collectionItems = getCatalogByCollectionId(idx).get(action.collectionId);
+      if (!collectionItems || collectionItems.length === 0) return [];
+      const matching = collectionItems.filter((item) => {
         if (action.minPriceCents !== undefined && item.priceCents < action.minPriceCents)
           return false;
         if (action.maxPriceCents !== undefined && item.priceCents > action.maxPriceCents)
           return false;
-        if (!item.collectionIds.includes(action.collectionId)) return false;
         if (!action.includeUnavailable && !item.available) return false;
         if (excludeInCart && idx.variantIds.has(item.variantId)) return false;
         if (alreadySeen.has(item.variantId)) return false;
@@ -1202,6 +1618,7 @@ export function rulesetPlan(ruleset: Ruleset): RulesetPlan {
   if (cached) return cached;
   if (!isDeeplyFrozen(ruleset)) return buildRulesetPlan(ruleset);
   const plan = buildRulesetPlan(ruleset);
+  for (const rule of plan.rules) compileConditionTree(rule.conditions);
   rulesetPlans.set(ruleset, plan);
   return plan;
 }

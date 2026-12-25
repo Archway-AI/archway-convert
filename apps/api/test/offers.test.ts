@@ -898,3 +898,488 @@ it("keeps collection manual order when the variant was first hydrated by invento
   );
   expect(ids.filter((id) => id.startsWith("mm-"))).toEqual(["mm-z", "mm-a"]);
 });
+
+it("omits Smart Cart fields when no cart blocks exist, and projects hydrated tiers, cross-sell, add-on, and candidate metadata when configured", async () => {
+  // Without cart blocks on the default tenant, Smart Cart fields are omitted.
+  const withoutBlocks = await (
+    await post(bearer(tenantId), { rulesetId: "related", context })
+  ).json();
+  for (const field of [
+    "tiers",
+    "addOn",
+    "noteEnabled",
+    "crossSellHeading",
+    "crossSellCtaLabel",
+    "crossSellMaxItems",
+    "excludedVariantIds",
+  ]) {
+    expect(withoutBlocks).not.toHaveProperty(field);
+  }
+
+  // Provision a fresh tenant with Smart Cart progress bar, cross-sell, and conditional add-ons.
+  const scTenant = await h.provisionTenant("smart-cart", false);
+  await addRuleset(h, scTenant, "cart_rec", [
+    {
+      id: "r_col",
+      match: "all",
+      conditions: [],
+      action: { type: "collection_filter", collectionId: "col_sc", limit: 1 },
+    },
+    {
+      id: "r_static",
+      match: "all",
+      conditions: [],
+      action: { type: "static_variants", variantIds: ["sc-static-1"] },
+    },
+  ]);
+
+  await withTenantTransaction(h.db.pool, scTenant, async (client) => {
+    const blocks = [
+      {
+        key: "sc_progress",
+        surface: "cart",
+        slot: "drawer",
+        blockType: "smart_cart_progress_bar",
+        displayOrder: 0,
+        enabled: true,
+        currencyCode: "USD",
+        excludedVariantIds: ["sc-gift-1"],
+        tiers: [
+          {
+            thresholdCents: 10000,
+            rewardType: "free_gift",
+            label: "Free Tote",
+            completedLabel: "Tote unlocked!",
+            giftVariantId: "sc-gift-1",
+          },
+          {
+            thresholdCents: 5000,
+            rewardType: "free_shipping",
+            label: "Free Shipping",
+            completedLabel: "Free shipping unlocked",
+          },
+          {
+            thresholdCents: 15000,
+            rewardType: "percent_discount",
+            label: "10% Off",
+            discountPercent: 10,
+          },
+        ],
+      },
+      {
+        key: "sc_cross_other",
+        surface: "cart",
+        slot: "drawer",
+        blockType: "smart_cart_cross_sell",
+        rulesetKey: "other_ruleset",
+        displayOrder: 1,
+        enabled: true,
+        heading: "Other Heading",
+        maxItems: 2,
+        ctaLabel: "Quick add",
+      },
+      {
+        key: "sc_cross_match",
+        surface: "cart",
+        slot: "drawer",
+        blockType: "smart_cart_cross_sell",
+        rulesetKey: "cart_rec",
+        displayOrder: 2,
+        enabled: true,
+        heading: "Complete your kit",
+        maxItems: 4,
+        ctaLabel: "Add to bag",
+      },
+      {
+        key: "sc_addon_unavailable",
+        surface: "cart",
+        slot: "drawer",
+        blockType: "smart_cart_addon",
+        displayOrder: 3,
+        enabled: true,
+        requiredProductIds: ["prod-anchor"],
+        heading: "Sold Out Protection",
+        variantId: "sc-addon-soldout",
+        defaultEnabled: false,
+        customAttributes: [],
+      },
+      {
+        key: "sc_addon_vip",
+        surface: "cart",
+        slot: "drawer",
+        blockType: "smart_cart_addon",
+        displayOrder: 4,
+        enabled: true,
+        requiredProductIds: ["prod-anchor"],
+        requiredTags: ["vip"],
+        heading: "Priority Gift Wrap",
+        description: "Hand-wrapped with gift card",
+        variantId: "sc-addon-wrap",
+        ctaLabel: "Include wrap",
+        defaultEnabled: true,
+        customAttributes: [{ key: "wrap_style", value: "gold" }],
+      },
+    ];
+    for (const block of blocks) {
+      await client.query(
+        `insert into convert.blocks
+           (tenant_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          scTenant,
+          block.key,
+          block.surface,
+          block.slot,
+          block.blockType,
+          "rulesetKey" in block ? block.rulesetKey : null,
+          block.displayOrder,
+          block.enabled,
+          block,
+        ],
+      );
+    }
+  });
+
+  h.hostPort.upsertCatalogVariant(
+    stocked("sc-col-1", 5, {
+      productId: "sc-p-col",
+      title: "Bottle - Slate",
+      variantTitle: "Slate",
+      priceCents: 3200,
+      imageUrl: "https://cdn.shopify.com/s/files/1/bottle.jpg",
+      collectionIds: ["col_sc"],
+    }),
+  );
+  h.hostPort.upsertCatalogVariant(
+    stocked("sc-static-1", 5, {
+      productId: "sc-p-static",
+      title: "Lid - Black",
+      variantTitle: "Black",
+      priceCents: 1200,
+      imageUrl: "https://cdn.shopify.com/s/files/1/lid.jpg",
+    }),
+  );
+  h.hostPort.upsertCatalogVariant(
+    stocked("sc-gift-1", 10, {
+      productId: "sc-p-gift",
+      title: "Canvas Tote",
+      priceCents: 0,
+      imageUrl: "https://cdn.shopify.com/s/files/1/tote.jpg",
+    }),
+  );
+  h.hostPort.upsertCatalogVariant(
+    stocked("sc-addon-soldout", 0, {
+      productId: "sc-p-addon-0",
+      title: "Protection",
+      priceCents: 499,
+      available: false,
+    }),
+  );
+  h.hostPort.upsertCatalogVariant(
+    stocked("sc-addon-wrap", 20, {
+      productId: "sc-p-addon-1",
+      title: "Gift Wrap",
+      priceCents: 650,
+      imageUrl: "https://cdn.shopify.com/s/files/1/wrap.jpg",
+      available: true,
+    }),
+  );
+
+  const callsBefore = h.hostPort.catalogCalls.length;
+  const matchedRes = await post(bearer(scTenant), {
+    rulesetId: "cart_rec",
+    context: {
+      cart: cartOf(cartLine({ productId: "prod-anchor", variantId: "v-anchor" })),
+      customer: { tags: ["vip"] },
+    },
+  });
+  expect(matchedRes.status).toBe(200);
+  const matchedBody = await matchedRes.json();
+
+  // Only missing IDs (not sc-col-1, which collection hydration already resolved) were fetched in ONE batch.
+  const extraCalls = h.hostPort.catalogCalls.slice(callsBefore);
+  expect(extraCalls).toHaveLength(1);
+  expect(extraCalls[0]!.variantIds).toEqual([
+    "sc-static-1",
+    "sc-gift-1",
+    "sc-addon-soldout",
+    "sc-addon-wrap",
+  ]);
+
+  expect(matchedBody).toMatchObject({
+    rulesetId: "cart_rec",
+    crossSellHeading: "Complete your kit",
+    crossSellCtaLabel: "Add to bag",
+    crossSellMaxItems: 4,
+    excludedVariantIds: ["sc-gift-1"],
+    noteEnabled: true,
+    tiers: [
+      {
+        thresholdCents: 5000,
+        rewardType: "free_shipping",
+        label: "Free Shipping",
+        completedLabel: "Free shipping unlocked",
+      },
+      {
+        thresholdCents: 10000,
+        rewardType: "free_gift",
+        label: "Free Tote",
+        completedLabel: "Tote unlocked!",
+        giftVariantId: "sc-gift-1",
+        giftTitle: "Canvas Tote",
+        giftImageUrl: "https://cdn.shopify.com/s/files/1/tote.jpg",
+      },
+      {
+        thresholdCents: 15000,
+        rewardType: "percent_discount",
+        label: "10% Off",
+        discountPercent: 10,
+      },
+    ],
+    addOn: {
+      variantId: "sc-addon-wrap",
+      title: "Priority Gift Wrap",
+      description: "Hand-wrapped with gift card",
+      priceCents: 650,
+      currencyCode: "USD",
+      imageUrl: "https://cdn.shopify.com/s/files/1/wrap.jpg",
+      ctaLabel: "Include wrap",
+      defaultEnabled: true,
+      properties: { wrap_style: "gold" },
+    },
+    candidates: [
+      expect.objectContaining({
+        variantId: "sc-col-1",
+        title: "Bottle - Slate",
+        variantTitle: "Slate",
+        priceCents: 3200,
+        currencyCode: "USD",
+        imageUrl: "https://cdn.shopify.com/s/files/1/bottle.jpg",
+        available: true,
+      }),
+      expect.objectContaining({
+        variantId: "sc-static-1",
+        title: "Lid - Black",
+        variantTitle: "Black",
+        priceCents: 1200,
+        currencyCode: "USD",
+        imageUrl: "https://cdn.shopify.com/s/files/1/lid.jpg",
+        available: true,
+      }),
+    ],
+  });
+
+  // Ineligible cart (missing required product or tag) omits addOn (fail-closed).
+  const ineligibleRes = await post(bearer(scTenant), {
+    rulesetId: "cart_rec",
+    context: {
+      cart: cartOf(cartLine({ productId: "other-product", variantId: "v-other" })),
+    },
+  });
+  expect(ineligibleRes.status).toBe(200);
+  expect(await ineligibleRes.json()).not.toHaveProperty("addOn");
+});
+
+it("fails open on Smart Cart /v1/offers when the hostPort is unbound", async () => {
+  const { HostPortError } = await import("@archwayai/convert-host");
+  const unbound = await createHarness({
+    resolveStorefrontSession: storefrontSession,
+    hostPort: {
+      async writeOrderMetafield() {
+        return { status: "failed", reason: "no_token" };
+      },
+      async resolveCatalogVariants() {
+        throw new HostPortError("no_token");
+      },
+      async confirmOrderOwnership() {
+        return "unavailable";
+      },
+      async emitAnalyticsEvent() {
+        throw new HostPortError("refused");
+      },
+    },
+  });
+  try {
+    const id = await unbound.provisionTenant("unbound-sc", false);
+    await addRuleset(unbound, id, "sc_static", [
+      { id: "r1", match: "all", conditions: [], action: staticOffer("v-unbound") },
+    ]);
+    await withTenantTransaction(unbound.db.pool, id, async (client) => {
+      await client.query(
+        `insert into convert.blocks
+           (tenant_id, key, surface, slot, block_type, display_order, enabled, config_json)
+         values ($1, 'sc_addon', 'cart', 'drawer', 'smart_cart_addon', 0, true, $2)`,
+        [
+          id,
+          {
+            key: "sc_addon",
+            surface: "cart",
+            slot: "drawer",
+            blockType: "smart_cart_addon",
+            displayOrder: 0,
+            enabled: true,
+            heading: "Shipping Protection",
+            variantId: "v-prot",
+            defaultEnabled: false,
+            customAttributes: [],
+          },
+        ],
+      );
+    });
+    const res = await post(
+      bearer(id),
+      { rulesetId: "sc_static", context: { cart: cartOf(cartLine()) } },
+      unbound,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      rulesetId: "sc_static",
+      noteEnabled: true,
+      addOn: { variantId: "v-prot", title: "Shipping Protection", defaultEnabled: false },
+      candidates: [expect.objectContaining({ variantId: "v-unbound" })],
+    });
+  } finally {
+    await unbound.db.drop();
+  }
+});
+
+it("matches numeric storefront IDs and GID bridge variants on Smart Cart add-ons, gifts, candidates, and emits tiersCurrencyCode/excludedTags", async () => {
+  await addRuleset(h, tenantId, "sc_gid_mix", [
+    { id: "r1", match: "all", conditions: [], action: staticOffer("888") },
+  ]);
+  h.hostPort.upsertCatalogVariant({
+    variantId: "gid://shopify/ProductVariant/888",
+    productId: "gid://shopify/Product/88",
+    title: "Wool Socks",
+    priceCents: 1400,
+    currencyCode: "USD",
+    available: true,
+    imageUrl: "https://cdn.example.com/socks.jpg",
+  });
+  h.hostPort.upsertCatalogVariant({
+    variantId: "gid://shopify/ProductVariant/777",
+    productId: "gid://shopify/Product/77",
+    title: "Gift Wrap",
+    priceCents: 500,
+    currencyCode: "USD",
+    available: false,
+  });
+  h.hostPort.upsertCatalogVariant({
+    variantId: "gid://shopify/ProductVariant/778",
+    productId: "gid://shopify/Product/78",
+    title: "Shipping Protection",
+    priceCents: 350,
+    currencyCode: "USD",
+    available: true,
+  });
+  h.hostPort.upsertCatalogVariant({
+    variantId: "gid://shopify/ProductVariant/901",
+    productId: "gid://shopify/Product/90",
+    title: "Canvas Tote",
+    priceCents: 0,
+    currencyCode: "USD",
+    available: true,
+    imageUrl: "https://cdn.example.com/tote.jpg",
+  });
+
+  await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+    await client.query(`delete from convert.blocks where tenant_id = $1 and surface = 'cart'`, [
+      tenantId,
+    ]);
+    await client.query(
+      `insert into convert.blocks (tenant_id, key, surface, slot, block_type, display_order, enabled, config_json)
+       values
+         ($1, 'pb_gid', 'cart', 'drawer', 'smart_cart_progress_bar', 0, true, $2),
+         ($1, 'ao_oos', 'cart', 'drawer', 'smart_cart_addon', 1, true, $3),
+         ($1, 'ao_ok', 'cart', 'drawer', 'smart_cart_addon', 2, true, $4)`,
+      [
+        tenantId,
+        {
+          key: "pb_gid",
+          surface: "cart",
+          slot: "drawer",
+          blockType: "smart_cart_progress_bar",
+          displayOrder: 0,
+          enabled: true,
+          currencyCode: "USD",
+          excludedVariantIds: ["gid://shopify/ProductVariant/200"],
+          excludedTags: ["gift-card"],
+          tiers: [
+            {
+              thresholdCents: 5000,
+              rewardType: "free_gift",
+              label: "Free tote",
+              giftVariantId: "901",
+            },
+          ],
+        },
+        {
+          key: "ao_oos",
+          surface: "cart",
+          slot: "drawer",
+          blockType: "smart_cart_addon",
+          displayOrder: 1,
+          enabled: true,
+          heading: "Sold Out Wrap",
+          variantId: "777",
+          requiredVariantIds: ["gid://shopify/ProductVariant/100"],
+          defaultEnabled: false,
+          customAttributes: [],
+        },
+        {
+          key: "ao_ok",
+          surface: "cart",
+          slot: "drawer",
+          blockType: "smart_cart_addon",
+          displayOrder: 2,
+          enabled: true,
+          heading: "Shipping Protection",
+          variantId: "778",
+          requiredProductIds: ["gid://shopify/Product/10"],
+          defaultEnabled: false,
+          customAttributes: [],
+        },
+      ],
+    );
+  });
+
+  // Storefront sends numeric IDs ("100", "10") while config has GIDs and bridge returns GIDs.
+  const res = await post(bearer(tenantId), {
+    rulesetId: "sc_gid_mix",
+    context: {
+      cart: {
+        ...cartOf(
+          cartLine({ lineId: "l1", productId: "10", variantId: "100", unitPriceCents: 3000 }),
+        ),
+        subtotalCents: 3000,
+      },
+    },
+  });
+  expect(res.status).toBe(200);
+  const payload = (await res.json()) as {
+    tiersCurrencyCode?: string;
+    excludedTags?: string[];
+    tiers?: Array<Record<string, unknown>>;
+    addOn?: Record<string, unknown>;
+    candidates?: Array<Record<string, unknown>>;
+  };
+  expect(payload.tiersCurrencyCode).toBe("USD");
+  expect(payload.excludedTags).toEqual(["gift-card"]);
+  expect(payload.tiers?.[0]).toMatchObject({
+    giftVariantId: "901",
+    giftTitle: "Canvas Tote",
+    giftImageUrl: "https://cdn.example.com/tote.jpg",
+  });
+  // Sold-out add-on 777 is filtered out (matched via canonical GID); eligible add-on 778 matches numeric product "10" against GID requiredProductIds!
+  expect(payload.addOn).toMatchObject({
+    variantId: "778",
+    title: "Shipping Protection",
+    priceCents: 350,
+  });
+  expect(payload.candidates?.[0]).toMatchObject({
+    variantId: "888",
+    title: "Wool Socks",
+    priceCents: 1400,
+    imageUrl: "https://cdn.example.com/socks.jpg",
+  });
+});

@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { signShopifyWebhook, signStorefrontSessionToken } from "../src/index.ts";
 import { createSignedStorefrontSessionResolver } from "../src/storefront-auth.ts";
-import { provisionTenant } from "@archwayai/convert-db";
+import { provisionTenant, withTenantTransaction } from "@archwayai/convert-db";
 import {
   createFetchRouter,
   Secret,
   SHOPIFY_ADMIN_API_VERSION,
+  SHOPIFY_SHELL_CATALOG_PATH,
+  signShopifyShellCatalogRequest,
   startExportSurveyResponses,
   startRebuildCopurchaseMatrix,
 } from "@archwayai/convert-host";
@@ -67,8 +71,12 @@ describe("standalone runtime configuration", () => {
       shopifyEnabled: false,
       shopifyAdminSessionAuthEnabled: false,
       shopifyShellBridgeEnabled: false,
+      shopifyCatalogBridgeEnabled: false,
       hostedSurveysEnabled: false,
       quizzesEnabled: false,
+      snapshotListenEnabled: false,
+      snapshotListenDirectUrlConfigured: false,
+      snapshotProbeTtlMs: 30_000,
     });
   });
 
@@ -597,6 +605,63 @@ describe("SHOPIFY_SHELL_PROVISIONING_SECRET", () => {
   });
 });
 
+describe("CONVERT_SHOPIFY_CATALOG_BRIDGE_URL", () => {
+  const prod = {
+    ...env,
+    NODE_ENV: "production",
+    DATABASE_URL: "postgresql://db.internal/convert?sslmode=verify-full",
+    CONVERT_SUBJECT_HASH_KEY: "k".repeat(32),
+    CONVERT_PROVIDER_SECRET: "p".repeat(32),
+    CONVERT_ADMIN_TOKEN: "a".repeat(32),
+    SHOPIFY_SHELL_PROVISIONING_SECRET: "s".repeat(32),
+  };
+
+  it("accepts https and loopback http origins with explicit ports even in production and redacts URL in summary", () => {
+    for (const [raw, expected] of [
+      ["https://growthkit.archwayai.com", "https://growthkit.archwayai.com"],
+      ["https://growthkit.archwayai.com/", "https://growthkit.archwayai.com"],
+      ["http://127.0.0.1:4320", "http://127.0.0.1:4320"],
+      ["http://localhost:4320", "http://localhost:4320"],
+      ["http://[::1]:4320", "http://[::1]:4320"],
+    ] as const) {
+      const config = parseRuntimeEnv({ ...prod, CONVERT_SHOPIFY_CATALOG_BRIDGE_URL: raw });
+      expect(config.shopifyCatalogBridgeUrl).toBe(expected);
+      const summary = summarizeRuntimeConfig(config);
+      expect(summary.shopifyCatalogBridgeEnabled).toBe(true);
+      expect(JSON.stringify(summary)).not.toContain(raw);
+      expect(JSON.stringify(summary)).not.toContain("s".repeat(32));
+    }
+  });
+
+  it("requires SHOPIFY_SHELL_PROVISIONING_SECRET and rejects malformed URLs without echoing input", () => {
+    expect(() =>
+      parseRuntimeEnv({
+        ...env,
+        CONVERT_SHOPIFY_CATALOG_BRIDGE_URL: "http://127.0.0.1:4320",
+      }),
+    ).toThrow(/CONVERT_SHOPIFY_CATALOG_BRIDGE_URL requires SHOPIFY_SHELL_PROVISIONING_SECRET/);
+
+    for (const bad of [
+      "",
+      "http://growthkit-canary.example:4320",
+      "http://127.0.0.1",
+      "https://growthkit-canary.example/path",
+      "https://user:canary@growthkit.example",
+      "https://growthkit-canary.example?a=1",
+      "https://growthkit-canary.example#frag",
+    ]) {
+      const parse = () =>
+        parseRuntimeEnv({
+          ...env,
+          SHOPIFY_SHELL_PROVISIONING_SECRET: "s".repeat(32),
+          CONVERT_SHOPIFY_CATALOG_BRIDGE_URL: bad,
+        });
+      expect(parse, bad).toThrow(/^Invalid CONVERT_SHOPIFY_CATALOG_BRIDGE_URL$/);
+      expect(parse).not.toThrow(/canary/);
+    }
+  });
+});
+
 describe("standalone services on PostgreSQL 18", () => {
   let db: TestDb;
   let tenantId: string;
@@ -906,5 +971,191 @@ describe("standalone services on PostgreSQL 18", () => {
     }
     await expect(boot({}, { postPurchaseSweepIntervalMs: 999 })).rejects.toThrow();
     await expect(boot({}, { postPurchaseRetentionDays: 0 })).rejects.toThrow();
+  });
+
+  it("boots in production with CONVERT_SHOPIFY_CATALOG_BRIDGE_URL (no CONVERT_ALLOW_UNBOUND_HOST) and hydrates live catalog via S2S bridge", async () => {
+    const shellSecret = "shell-catalog-prod-secret-0123456789abcdef";
+    const sessionSecret = "storefront-session-prod-secret-0123456789ab";
+    const received: Array<{
+      url: string | undefined;
+      signature: string | string[] | undefined;
+      timestamp: string | string[] | undefined;
+      nonce: string | string[] | undefined;
+      body: string;
+    }> = [];
+
+    const bridge = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        received.push({
+          url: req.url,
+          signature: req.headers["x-archway-signature"],
+          timestamp: req.headers["x-archway-timestamp"],
+          nonce: req.headers["x-archway-nonce"],
+          body,
+        });
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            variants: [
+              {
+                variantId: "gid://shopify/ProductVariant/9001",
+                productId: "gid://shopify/Product/900",
+                title: "Travel Mug - Charcoal",
+                variantTitle: "Charcoal",
+                priceCents: 2800,
+                currencyCode: "USD",
+                available: true,
+                imageUrl: "https://cdn.shopify.com/s/files/1/mug.jpg",
+              },
+            ],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => bridge.listen(0, "127.0.0.1", () => resolve()));
+    const bridgePort = (bridge.address() as AddressInfo).port;
+
+    const { tenantId: bridgeTenant } = await provisionTenant(db.pool, {
+      tenantKey: "shop:shopify:shopify:998877",
+      host: "shopify",
+      deployment: "shopify",
+      shopId: "998877",
+    });
+    await withTenantTransaction(db.pool, bridgeTenant, async (client) => {
+      await client.query(
+        `insert into convert.host_connections
+           (tenant_id, host, deployment, shop_domain, api_version, status)
+         values ($1, 'shopify', 'shopify', 'bridge-live.myshopify.com', '2026-10', 'active')`,
+        [bridgeTenant],
+      );
+      await client.query(
+        `insert into convert.rulesets (tenant_id, key, name, definition_json, enabled)
+         values ($1, 'cart_upsell', 'Cart Upsell', $2, true)`,
+        [
+          bridgeTenant,
+          {
+            id: "cart_upsell",
+            name: "Cart Upsell",
+            version: 1,
+            enabled: true,
+            rules: [
+              {
+                id: "static_r",
+                match: "all",
+                conditions: [],
+                action: {
+                  type: "static_variants",
+                  variantIds: ["gid://shopify/ProductVariant/9001"],
+                },
+              },
+            ],
+          },
+        ],
+      );
+      await client.query(
+        `insert into convert.blocks (tenant_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
+         values ($1, 'sc_cross', 'cart', 'drawer', 'smart_cart_cross_sell', 'cart_upsell', 0, true, $2)`,
+        [
+          bridgeTenant,
+          {
+            key: "sc_cross",
+            surface: "cart",
+            slot: "drawer",
+            blockType: "smart_cart_cross_sell",
+            rulesetKey: "cart_upsell",
+            displayOrder: 0,
+            enabled: true,
+            heading: "Pairs well with your cart",
+            maxItems: 3,
+            ctaLabel: "Add",
+          },
+        ],
+      );
+    });
+
+    const { server, close } = await bootConvertApiServer({
+      NODE_ENV: "production",
+      DATABASE_URL: db.connectionString,
+      PORT: "0",
+      CONVERT_SUBJECT_HASH_KEY: "k".repeat(32),
+      CONVERT_PROVIDER_SECRET: "p".repeat(32),
+      CONVERT_ADMIN_TOKEN: "a".repeat(32),
+      CONVERT_ADMIN_TENANT_IDS: "all",
+      CONVERT_STOREFRONT_SESSION_SECRET: sessionSecret,
+      SHOPIFY_SHELL_PROVISIONING_SECRET: shellSecret,
+      CONVERT_SHOPIFY_CATALOG_BRIDGE_URL: `http://127.0.0.1:${bridgePort}`,
+    });
+    try {
+      const token = signStorefrontSessionToken(new Secret(sessionSecret), {
+        tenantId: bridgeTenant,
+      });
+      const res = await fetch(`http://127.0.0.1:${server.port}/v1/offers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          rulesetId: "cart_upsell",
+          context: {
+            cart: {
+              currencyCode: "USD",
+              subtotalCents: 3000,
+              lines: [
+                {
+                  lineId: "l1",
+                  productId: "p1",
+                  variantId: "v1",
+                  quantity: 1,
+                  unitPriceCents: 3000,
+                },
+              ],
+            },
+          },
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        rulesetId: "cart_upsell",
+        crossSellHeading: "Pairs well with your cart",
+        crossSellCtaLabel: "Add",
+        crossSellMaxItems: 3,
+        noteEnabled: true,
+        candidates: [
+          expect.objectContaining({
+            variantId: "gid://shopify/ProductVariant/9001",
+            title: "Travel Mug - Charcoal",
+            variantTitle: "Charcoal",
+            priceCents: 2800,
+            currencyCode: "USD",
+            imageUrl: "https://cdn.shopify.com/s/files/1/mug.jpg",
+            available: true,
+          }),
+        ],
+      });
+      expect(received).toHaveLength(1);
+      expect(received[0]!.url).toBe(SHOPIFY_SHELL_CATALOG_PATH);
+      expect(JSON.parse(received[0]!.body)).toEqual({
+        shopDomain: "bridge-live.myshopify.com",
+        action: "resolve_variants",
+        ids: ["gid://shopify/ProductVariant/9001"],
+      });
+      expect(received[0]!.signature).toBe(
+        signShopifyShellCatalogRequest({
+          secret: new Secret(shellSecret),
+          timestamp: String(received[0]!.timestamp),
+          nonce: String(received[0]!.nonce),
+          rawBody: received[0]!.body,
+        }),
+      );
+    } finally {
+      await close();
+      await new Promise<void>((resolve) => bridge.close(() => resolve()));
+    }
   });
 });

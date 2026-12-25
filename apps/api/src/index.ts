@@ -250,7 +250,15 @@ export {
 } from "./signature.ts";
 export {
   createTenantSnapshotCache,
+  DEFAULT_SNAPSHOT_PING_TIMEOUT_MS,
+  DEFAULT_SNAPSHOT_PROBE_TTL_MS,
+  SNAPSHOT_NOTIFY_CHANNEL,
+  SNAPSHOT_PING_CHANNEL,
+  startSnapshotInvalidationListener,
   type SnapshotDeps,
+  type SnapshotInvalidationHandle,
+  type SnapshotInvalidationOptions,
+  type SnapshotListenClient,
   type TenantSnapshotCache,
   type TenantSnapshotCacheOptions,
   type WorkspaceSnapshot,

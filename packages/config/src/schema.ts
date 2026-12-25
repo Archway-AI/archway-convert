@@ -986,12 +986,30 @@ const TargetingFields = {
 // Storewide promos can use other experiments, but only this surface records promo impressions.
 export const PROMO_IMPRESSION_SURFACE = "landing_page";
 
+const PromoImageUrl = PromoHref.refine(
+  (v) => v.startsWith("https://"),
+  "Expected a public HTTPS image URL",
+);
+export const HexColorSchema = z
+  .string()
+  .regex(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/, "Expected a 3- or 6-digit hex color");
+export const PromoStyleSchema = z.strictObject({
+  bgColor: HexColorSchema.optional(),
+  textColor: HexColorSchema.optional(),
+  accentColor: HexColorSchema.optional(),
+  accentTextColor: HexColorSchema.optional(),
+  borderRadiusPx: z.int().min(0).max(32).optional(),
+  imageUrl: PromoImageUrl.optional(),
+});
+export type PromoStyle = z.infer<typeof PromoStyleSchema>;
+
 const PromoFields = {
   key: z.string().regex(KEY_SLUG_RE),
   enabled: z.boolean().default(true),
   experimentKey: z.string().regex(KEY_SLUG_RE).optional(),
   ctaLabel: CopyField,
   ctaHref: PromoHref.optional(),
+  style: PromoStyleSchema.optional(),
 };
 const CountdownFields = {
   message: CopyField,
@@ -1021,6 +1039,7 @@ export const PromoPlacementSchema = z.discriminatedUnion("kind", [
     currencyCode: z.string().regex(ISO_CURRENCY_RE).optional(),
     locale: safeText(64).optional(),
     dismissible: z.boolean().optional(),
+    rotationSeconds: z.int().min(3).max(60).optional(),
     excludedVariantIds: z.array(safeText(256)).max(200).optional(),
     excludedTags: z.array(safeText(256)).max(200).optional(),
     countdown: z
@@ -1047,6 +1066,8 @@ export const PromoPlacementSchema = z.discriminatedUnion("kind", [
     heading: safeText(200),
     body: safeText(2000).optional(),
     badge: CopyField,
+    teaserLabel: safeText(40).optional(),
+    twoStepCapture: z.boolean().optional(),
     triggers: z.array(PromoTrigger).min(1).max(10),
     frequency: z
       .strictObject({
@@ -1259,6 +1280,629 @@ const ContentRef = z
   .max(256)
   .regex(CONTENT_REF_RE, "Expected a cms:// or mdx:// reference, or a safe slug path");
 
+// --- Unified Archway Block AST wire schemas (`@archwayai/block-ast` v1 wire contract) ---
+
+export const BRAND_KIT_SCHEMA_VERSION = "archway-brand-kit/1" as const;
+export const COMPONENT_MANIFEST_SCHEMA_VERSION = "archway-component-manifest/1" as const;
+export const PAGE_DOCUMENT_SCHEMA_VERSION = "archway-page-block/1" as const;
+export const AST_PATCH_SCHEMA_VERSION = "archway-ast-patch/1" as const;
+
+export const AST_SEMANTIC_ROLES = [
+  "hero",
+  "announcement",
+  "navigation",
+  "value_props",
+  "social_proof",
+  "product_showcase",
+  "offer_bundle",
+  "quantity_breaks",
+  "comparison",
+  "editorial",
+  "faq",
+  "lead_capture",
+  "trust_bar",
+  "cta_banner",
+  "footer",
+  "custom",
+] as const;
+
+export const NODE_LOCK_MODES = ["unlocked", "copy_only", "style_locked", "locked"] as const;
+export const SHOW_ON_MODES = ["all", "desktop", "mobile"] as const;
+export const SHOW_IF_OPS = ["eq", "neq", "gt", "gte", "lt", "lte", "exists", "not_exists"] as const;
+export const PAGE_KINDS = [
+  "landing_page",
+  "pdp_enhancement",
+  "collection_landing",
+  "home",
+  "editorial",
+] as const;
+export const THEME_ADAPTERS = ["shopify_os2", "archway_commerce_react", "campaigns_email"] as const;
+export const BRAND_TYPOGRAPHY_SCALES = ["compact", "balanced", "editorial"] as const;
+export const BRAND_SHAPE_DENSITIES = ["tight", "normal", "airy"] as const;
+export const TOKEN_OVERRIDE_KEYS = [
+  "bg",
+  "surface",
+  "fg",
+  "accent",
+  "accentFg",
+  "radiusCardPx",
+] as const;
+export const DEFAULT_COPY_EDITABLE_PROPS = [
+  "title",
+  "headline",
+  "subheadline",
+  "heading",
+  "subheading",
+  "body",
+  "text",
+  "label",
+  "ctaLabel",
+  "badge",
+  "alt",
+  "caption",
+] as const;
+
+const AST_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const AST_NODE_ID_RE = /^[a-z][a-z0-9_-]{1,63}$/;
+const AST_KEY_SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+const AST_COMPONENT_TYPE_RE = /^[a-z0-9_-]+\.[a-z0-9_-]+@[1-9]\d*$/;
+const AST_PAGE_SLUG_RE = /^\/?(?:[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)*)?$/;
+const AST_FIELD_PATH_RE = /^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$/;
+const AST_REF_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+const AST_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const AST_SAFE_FONT_STACK_RE = /^[a-zA-Z0-9,'"\s_-]{1,160}$/;
+const AST_UNSAFE_FONT_TOKEN_RE = /\b(?:url|expression|import|javascript|vbscript)\b/i;
+
+export function hasDisallowedAstControlChar(value: string, allowMultiline = false): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (allowMultiline && (code === 0x09 || code === 0x0a || code === 0x0d)) {
+      continue;
+    }
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isAstHexColor(value: unknown): value is string {
+  return typeof value === "string" && AST_HEX_COLOR_RE.test(value);
+}
+
+export function isSafeAstFontStack(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (trimmed.length < 1 || trimmed.length > 160) return false;
+  if (hasDisallowedAstControlChar(trimmed) || !AST_SAFE_FONT_STACK_RE.test(trimmed)) return false;
+  if (AST_UNSAFE_FONT_TOKEN_RE.test(trimmed)) return false;
+  let singleQuotes = 0;
+  let doubleQuotes = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "'") singleQuotes += 1;
+    if (trimmed[i] === '"') doubleQuotes += 1;
+  }
+  return singleQuotes % 2 === 0 && doubleQuotes % 2 === 0;
+}
+
+export function isSafeAstPublicHttpsUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length < 10 || value.length > 2048) return false;
+  if (hasDisallowedAstControlChar(value) || /\s/.test(value)) return false;
+  if (!URL.canParse(value)) return false;
+  const parsed = new URL(value);
+  if (parsed.protocol !== "https:") return false;
+  if (parsed.username !== "" || parsed.password !== "") return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (host.startsWith("[") || host.includes(":") || /^\d+(?:\.\d+)*$/.test(host)) return false;
+  return PUBLIC_HOSTNAME_RE.test(host) && !isNonPublicHostname(host) && !host.endsWith(".arpa");
+}
+
+export function isSafeAstRelativePath(value: unknown): value is string {
+  if (typeof value !== "string" || value.length < 1 || value.length > 2048) return false;
+  if (!value.startsWith("/") || value.startsWith("//")) return false;
+  if (hasDisallowedAstControlChar(value) || /\s/.test(value) || value.includes("\\")) return false;
+  const pathOnly = value.split(/[?#]/, 1)[0] ?? "";
+  return !pathOnly.split("/").some((segment) => segment === "..");
+}
+
+export function isSafeAstUrl(value: unknown): value is string {
+  return isSafeAstRelativePath(value) || isSafeAstPublicHttpsUrl(value);
+}
+
+function guardAstPropsObject(raw: unknown, ctx: z.RefinementCtx): unknown {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const issues = jsonShapeErrors(raw, "props");
+  for (const message of issues) {
+    ctx.addIssue({ code: "custom", message });
+  }
+  return raw;
+}
+
+const AstPropsRecordSchema = z.preprocess(
+  guardAstPropsObject,
+  z.record(z.string().min(1).max(128), z.unknown()),
+);
+
+const AstNodeIdSchema = z
+  .string()
+  .regex(AST_NODE_ID_RE, "Expected node ID matching ^[a-z][a-z0-9_-]{1,63}$");
+const AstKeySlugSchema = z
+  .string()
+  .regex(AST_KEY_SLUG_RE, "Expected lowercase slug matching ^[a-z][a-z0-9_-]{0,63}$");
+const AstComponentTypeSchema = z
+  .string()
+  .max(128)
+  .regex(AST_COMPONENT_TYPE_RE, "Expected componentType matching <namespace>.<name>@<major>");
+const AstRefIdSchema = z
+  .string()
+  .regex(AST_REF_ID_RE, "Expected safe reference identifier up to 128 characters");
+const AstPageSlugSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(AST_PAGE_SLUG_RE, "Expected valid URL slug path")
+  .refine(
+    (v) => !hasDisallowedAstControlChar(v) && !v.includes(".."),
+    "slug must not contain control characters or '..'",
+  );
+const AstSafeFontStackSchema = z
+  .string()
+  .min(1)
+  .max(160)
+  .refine(isSafeAstFontStack, "Expected a safe CSS font stack");
+const AstPublicHttpsUrlSchema = z
+  .string()
+  .min(10)
+  .max(2048)
+  .refine(isSafeAstPublicHttpsUrl, "Expected a public https:// URL without credentials");
+const AstSafeUrlSchema = z
+  .string()
+  .min(1)
+  .max(2048)
+  .refine(isSafeAstUrl, "Expected a safe relative path or public https:// URL");
+
+export const AstSemanticRoleSchema = z.enum(AST_SEMANTIC_ROLES);
+export const NodeLockModeSchema = z.enum(NODE_LOCK_MODES);
+export const ShowOnModeSchema = z.enum(SHOW_ON_MODES);
+export const ShowIfOpSchema = z.enum(SHOW_IF_OPS);
+export const PageKindSchema = z.enum(PAGE_KINDS);
+
+export const ArchwayBrandKitColorsSchema = z.strictObject({
+  bg: HexColorSchema,
+  surface: HexColorSchema,
+  fg: HexColorSchema,
+  mutedFg: HexColorSchema,
+  accent: HexColorSchema,
+  accentFg: HexColorSchema,
+  border: HexColorSchema,
+});
+
+export const ArchwayBrandKitV1Schema = z.strictObject({
+  schemaVersion: z.literal(BRAND_KIT_SCHEMA_VERSION),
+  colors: ArchwayBrandKitColorsSchema,
+  typography: z.strictObject({
+    displayFont: AstSafeFontStackSchema,
+    bodyFont: AstSafeFontStackSchema,
+    scale: z.enum(BRAND_TYPOGRAPHY_SCALES),
+  }),
+  shape: z.strictObject({
+    radiusCardPx: z.number().finite().min(0).max(32),
+    radiusButtonPx: z.number().finite().min(0).max(999),
+    density: z.enum(BRAND_SHAPE_DENSITIES),
+  }),
+  assets: z
+    .strictObject({
+      logoUrl: AstPublicHttpsUrlSchema.optional(),
+      logoDarkUrl: AstPublicHttpsUrlSchema.optional(),
+    })
+    .optional(),
+});
+
+export const NodeLockPolicySchema = z.strictObject({
+  mode: NodeLockModeSchema,
+  editableProps: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(64)
+        .refine(
+          (key) => !hasDisallowedAstControlChar(key) && !AST_FORBIDDEN_KEYS.has(key),
+          "editableProps entries must be safe non-empty strings",
+        ),
+    )
+    .max(64)
+    .optional(),
+  reason: z
+    .string()
+    .max(512)
+    .refine(
+      (value) => !hasDisallowedAstControlChar(value, true),
+      "lock.reason cannot contain disallowed control characters",
+    )
+    .optional(),
+});
+
+export const AstShowIfPredicateSchema = z
+  .strictObject({
+    field: z
+      .string()
+      .min(1)
+      .max(128)
+      .regex(AST_FIELD_PATH_RE, "showIf.field must be a dot-separated identifier path")
+      .refine(
+        (field) => !field.split(".").some((segment) => AST_FORBIDDEN_KEYS.has(segment)),
+        "showIf.field cannot reference prototype keys",
+      ),
+    op: ShowIfOpSchema,
+    value: z.union([z.string().max(512), z.number().finite(), z.boolean(), z.null()]).optional(),
+  })
+  .superRefine((pred, ctx) => {
+    const hasValue = pred.value !== undefined;
+    if (pred.op === "exists" || pred.op === "not_exists") {
+      if (hasValue) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["value"],
+          message: `showIf.value must be omitted when op is "${pred.op}"`,
+        });
+      }
+      return;
+    }
+    if (pred.op === "gt" || pred.op === "gte" || pred.op === "lt" || pred.op === "lte") {
+      if (typeof pred.value !== "number" || !Number.isFinite(pred.value)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["value"],
+          message: `showIf.value must be a finite number when op is "${pred.op}"`,
+        });
+      }
+      return;
+    }
+    if (!hasValue) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["value"],
+        message: `showIf.value is required when op is "${pred.op}"`,
+      });
+    }
+  });
+
+export const UniversalRefSchema = z.strictObject({
+  sharedId: AstRefIdSchema,
+  versionId: AstRefIdSchema,
+});
+
+export const ArchwayMdxInlineSchema = z.strictObject({
+  text: z.string().max(4000),
+  bold: z.boolean().optional(),
+  italic: z.boolean().optional(),
+  code: z.boolean().optional(),
+  href: AstSafeUrlSchema.optional(),
+});
+
+export const ArchwayMdxVBlockSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("heading"),
+    level: z.int().min(1).max(6),
+    inline: z.array(ArchwayMdxInlineSchema).max(200),
+  }),
+  z.strictObject({
+    kind: z.literal("paragraph"),
+    inline: z.array(ArchwayMdxInlineSchema).max(200),
+  }),
+  z.strictObject({
+    kind: z.literal("bulletItem"),
+    inline: z.array(ArchwayMdxInlineSchema).max(200),
+  }),
+  z.strictObject({
+    kind: z.literal("numberedItem"),
+    inline: z.array(ArchwayMdxInlineSchema).max(200),
+  }),
+  z.strictObject({
+    kind: z.literal("quote"),
+    inline: z.array(ArchwayMdxInlineSchema).max(200),
+  }),
+  z.strictObject({
+    kind: z.literal("code"),
+    language: z.string().max(64),
+    text: z.string().max(8000),
+  }),
+  z.strictObject({
+    kind: z.literal("image"),
+    src: AstSafeUrlSchema,
+    alt: z.string().max(512),
+    title: z.string().max(256).optional(),
+    href: AstSafeUrlSchema.optional(),
+  }),
+  z.strictObject({ kind: z.literal("divider") }),
+  z.strictObject({
+    kind: z.literal("callout"),
+    calloutType: z.string().max(64),
+    title: z.string().max(256),
+    inline: z.array(ArchwayMdxInlineSchema).max(200),
+  }),
+  z.strictObject({
+    kind: z.literal("pullquote"),
+    author: z.string().max(160),
+    inline: z.array(ArchwayMdxInlineSchema).max(200),
+  }),
+  z.strictObject({
+    kind: z.literal("figure"),
+    src: AstSafeUrlSchema,
+    alt: z.string().max(512),
+    caption: z.string().max(512),
+    width: z.string().max(64),
+    height: z.string().max(64),
+  }),
+  z.strictObject({
+    kind: z.literal("video"),
+    url: AstPublicHttpsUrlSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("rawMdx"),
+    text: z.string().max(8000),
+  }),
+]);
+
+export const PageStyleOverridesSchema = z.strictObject({
+  bg: HexColorSchema.optional(),
+  surface: HexColorSchema.optional(),
+  fg: HexColorSchema.optional(),
+  accent: HexColorSchema.optional(),
+  accentFg: HexColorSchema.optional(),
+  radiusCardPx: z.number().finite().min(0).max(32).optional(),
+});
+
+export const PageSectionVariantSchema = z.strictObject({
+  variantKey: AstKeySlugSchema,
+  showIf: AstShowIfPredicateSchema.optional(),
+  componentType: AstComponentTypeSchema.optional(),
+  propsPatch: AstPropsRecordSchema,
+});
+
+export const ArchwayPageBlockSchema = z.strictObject({
+  blockId: AstNodeIdSchema,
+  role: AstSemanticRoleSchema,
+  componentType: AstComponentTypeSchema,
+  variant: AstKeySlugSchema.optional(),
+  props: AstPropsRecordSchema,
+  showOn: ShowOnModeSchema.optional(),
+  showIf: AstShowIfPredicateSchema.optional(),
+  offerSlotKey: AstKeySlugSchema.optional(),
+  mdxBody: z.array(ArchwayMdxVBlockSchema).max(200).optional(),
+  universalRef: UniversalRefSchema.optional(),
+  lock: NodeLockPolicySchema.optional(),
+});
+
+export const ArchwayPageSectionSchema = z
+  .strictObject({
+    sectionId: AstNodeIdSchema,
+    role: AstSemanticRoleSchema,
+    slot: AstKeySlugSchema,
+    componentType: AstComponentTypeSchema,
+    variant: AstKeySlugSchema.optional(),
+    props: AstPropsRecordSchema,
+    styleOverrides: PageStyleOverridesSchema.optional(),
+    showOn: ShowOnModeSchema.optional(),
+    showIf: AstShowIfPredicateSchema.optional(),
+    experimentKey: AstKeySlugSchema.optional(),
+    variants: z.array(PageSectionVariantSchema).max(20).optional(),
+    universalRef: UniversalRefSchema.optional(),
+    blocks: z.array(ArchwayPageBlockSchema).max(64).optional(),
+    lock: NodeLockPolicySchema.optional(),
+  })
+  .superRefine((section, ctx) => {
+    if (!section.variants) return;
+    const seen = new Set<string>();
+    for (let i = 0; i < section.variants.length; i += 1) {
+      const variantKey = section.variants[i]!.variantKey;
+      if (seen.has(variantKey)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["variants", i, "variantKey"],
+          message: `duplicate variantKey "${variantKey}"`,
+        });
+      }
+      seen.add(variantKey);
+    }
+  });
+
+export const ArchwayPageSeoSchema = z.strictObject({
+  title: z
+    .string()
+    .min(1)
+    .max(160)
+    .refine(
+      (value) => value.trim().length > 0 && !hasDisallowedAstControlChar(value),
+      "seo.title must be a non-empty single-line string up to 160 chars",
+    ),
+  description: z
+    .string()
+    .max(320)
+    .refine(
+      (value) => !hasDisallowedAstControlChar(value, true),
+      "seo.description cannot contain disallowed control characters",
+    )
+    .optional(),
+  ogImageUrl: AstPublicHttpsUrlSchema.optional(),
+  noIndex: z.boolean().optional(),
+});
+
+export const ArchwayPageDocumentV1Schema = z
+  .strictObject({
+    schemaVersion: z.literal(PAGE_DOCUMENT_SCHEMA_VERSION),
+    pageKey: AstKeySlugSchema,
+    slug: AstPageSlugSchema,
+    pageKind: PageKindSchema,
+    seo: ArchwayPageSeoSchema,
+    themeOverride: ArchwayBrandKitColorsSchema.partial().optional(),
+    sections: z.array(ArchwayPageSectionSchema).min(1).max(64),
+  })
+  .superRefine((doc, ctx) => {
+    const seenIds = new Set<string>();
+    for (let si = 0; si < doc.sections.length; si += 1) {
+      const section = doc.sections[si]!;
+      if (seenIds.has(section.sectionId)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sections", si, "sectionId"],
+          message: `duplicate node ID "${section.sectionId}"`,
+        });
+      } else {
+        seenIds.add(section.sectionId);
+      }
+      const blocks = section.blocks ?? [];
+      for (let bi = 0; bi < blocks.length; bi += 1) {
+        const block = blocks[bi]!;
+        if (seenIds.has(block.blockId)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["sections", si, "blocks", bi, "blockId"],
+            message: `duplicate node ID "${block.blockId}"`,
+          });
+        } else {
+          seenIds.add(block.blockId);
+        }
+      }
+    }
+  });
+
+export const AstPatchOpSchema = z
+  .discriminatedUnion("op", [
+    z.strictObject({
+      op: z.literal("insert_section"),
+      afterSectionId: AstNodeIdSchema.nullable().optional(),
+      afterRole: AstSemanticRoleSchema.optional(),
+      section: ArchwayPageSectionSchema,
+    }),
+    z.strictObject({
+      op: z.literal("update_section"),
+      sectionId: AstNodeIdSchema,
+      propsPatch: AstPropsRecordSchema.optional(),
+      variant: AstKeySlugSchema.optional(),
+      styleOverrides: PageStyleOverridesSchema.nullable().optional(),
+      showIf: AstShowIfPredicateSchema.nullable().optional(),
+    }),
+    z.strictObject({
+      op: z.literal("swap_component"),
+      targetId: AstNodeIdSchema,
+      componentType: AstComponentTypeSchema,
+      variant: AstKeySlugSchema.optional(),
+      props: AstPropsRecordSchema,
+    }),
+    z.strictObject({
+      op: z.literal("move_section"),
+      sectionId: AstNodeIdSchema,
+      toIndex: z.int().nonnegative().optional(),
+      afterSectionId: AstNodeIdSchema.nullable().optional(),
+    }),
+    z.strictObject({
+      op: z.literal("delete_node"),
+      targetId: AstNodeIdSchema,
+    }),
+    z.strictObject({
+      op: z.literal("insert_block"),
+      sectionId: AstNodeIdSchema,
+      afterBlockId: AstNodeIdSchema.nullable().optional(),
+      block: ArchwayPageBlockSchema,
+    }),
+    z.strictObject({
+      op: z.literal("update_block"),
+      sectionId: AstNodeIdSchema,
+      blockId: AstNodeIdSchema,
+      propsPatch: AstPropsRecordSchema.optional(),
+      variant: AstKeySlugSchema.optional(),
+      showIf: AstShowIfPredicateSchema.nullable().optional(),
+    }),
+    z.strictObject({
+      op: z.literal("bind_universal_ref"),
+      targetId: AstNodeIdSchema,
+      sharedId: AstRefIdSchema,
+      versionId: AstRefIdSchema,
+    }),
+    z.strictObject({
+      op: z.literal("detach_universal_ref"),
+      targetId: AstNodeIdSchema,
+    }),
+    z.strictObject({
+      op: z.literal("set_experiment_variant"),
+      sectionId: AstNodeIdSchema,
+      experimentKey: AstKeySlugSchema,
+      variantKey: AstKeySlugSchema,
+      propsPatch: AstPropsRecordSchema,
+      showIf: AstShowIfPredicateSchema.optional(),
+      componentType: AstComponentTypeSchema.optional(),
+    }),
+  ])
+  .superRefine((op, ctx) => {
+    if (
+      op.op === "insert_section" &&
+      op.afterSectionId !== undefined &&
+      op.afterRole !== undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "insert_section cannot specify both afterSectionId and afterRole",
+      });
+    }
+    if (op.op === "move_section") {
+      const hasToIndex = op.toIndex !== undefined;
+      const hasAfter = op.afterSectionId !== undefined;
+      if (hasToIndex && hasAfter) {
+        ctx.addIssue({
+          code: "custom",
+          message: "move_section cannot specify both toIndex and afterSectionId",
+        });
+      } else if (!hasToIndex && !hasAfter) {
+        ctx.addIssue({
+          code: "custom",
+          message: "move_section must specify either toIndex or afterSectionId",
+        });
+      }
+    }
+  });
+
+export const AstPatchRequestSchema = z.strictObject({
+  schemaVersion: z.literal(AST_PATCH_SCHEMA_VERSION),
+  expectedRevision: z.int().nonnegative().optional(),
+  idempotencyKey: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(
+      (value) => value.trim().length > 0 && !hasDisallowedAstControlChar(value),
+      "idempotencyKey must be a non-empty single-line string up to 128 chars",
+    )
+    .optional(),
+  ops: z.array(AstPatchOpSchema).min(1).max(100),
+});
+
+export type AstSemanticRole = z.infer<typeof AstSemanticRoleSchema>;
+export type NodeLockMode = z.infer<typeof NodeLockModeSchema>;
+export type NodeLockPolicy = z.infer<typeof NodeLockPolicySchema>;
+export type ShowOnMode = z.infer<typeof ShowOnModeSchema>;
+export type ShowIfOp = z.infer<typeof ShowIfOpSchema>;
+export type AstShowIfPredicate = z.infer<typeof AstShowIfPredicateSchema>;
+export type PageKind = z.infer<typeof PageKindSchema>;
+export type ThemeAdapter = (typeof THEME_ADAPTERS)[number];
+export type BrandTypographyScale = (typeof BRAND_TYPOGRAPHY_SCALES)[number];
+export type BrandShapeDensity = (typeof BRAND_SHAPE_DENSITIES)[number];
+export type TokenOverrideKey = (typeof TOKEN_OVERRIDE_KEYS)[number];
+export type UniversalRef = z.infer<typeof UniversalRefSchema>;
+export type ArchwayBrandKitColors = z.infer<typeof ArchwayBrandKitColorsSchema>;
+export type ArchwayBrandKitV1 = z.infer<typeof ArchwayBrandKitV1Schema>;
+export type ArchwayMdxInline = z.infer<typeof ArchwayMdxInlineSchema>;
+export type ArchwayMdxVBlock = z.infer<typeof ArchwayMdxVBlockSchema>;
+export type PageStyleOverrides = z.infer<typeof PageStyleOverridesSchema>;
+export type PageSectionVariant = z.infer<typeof PageSectionVariantSchema>;
+export type ArchwayPageBlock = z.infer<typeof ArchwayPageBlockSchema>;
+export type ArchwayPageSection = z.infer<typeof ArchwayPageSectionSchema>;
+export type ArchwayPageSeo = z.infer<typeof ArchwayPageSeoSchema>;
+export type ArchwayPageDocumentV1 = z.infer<typeof ArchwayPageDocumentV1Schema>;
+export type AstPatchOp = z.infer<typeof AstPatchOpSchema>;
+export type AstPatchRequest = z.infer<typeof AstPatchRequestSchema>;
+
 export const LandingPageSchema = z
   .object({
     key: z.string().regex(KEY_SLUG_RE),
@@ -1292,6 +1936,8 @@ export const LandingPageSchema = z
       })
       .strict()
       .default({}),
+    pageAst: ArchwayPageDocumentV1Schema.optional(),
+    brandKit: ArchwayBrandKitV1Schema.optional(),
     enabled: z.boolean().default(false),
   })
   .strict()
@@ -1308,6 +1954,76 @@ export const LandingPageSchema = z
       }
       seenSlots.add(slotKey);
     }
+    if (page.pageAst !== undefined) {
+      if (page.pageAst.pageKey !== page.key) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["pageAst", "pageKey"],
+          message: `pageAst.pageKey "${page.pageAst.pageKey}" must match landing page key "${page.key}"`,
+        });
+      }
+      if (page.pageAst.slug.replace(/^\/+/, "") !== page.slug.replace(/^\/+/, "")) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["pageAst", "slug"],
+          message: `pageAst.slug "${page.pageAst.slug}" must match landing page slug "${page.slug}"`,
+        });
+      }
+      for (let si = 0; si < page.pageAst.sections.length; si += 1) {
+        const section = page.pageAst.sections[si]!;
+        const sectionSlotKey = section.props["offerSlotKey"];
+        if (
+          typeof sectionSlotKey === "string" &&
+          sectionSlotKey.length > 0 &&
+          !seenSlots.has(sectionSlotKey)
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["pageAst", "sections", si, "props", "offerSlotKey"],
+            message: `pageAst section "${section.sectionId}" references unknown offerSlotKey "${sectionSlotKey}"`,
+          });
+        }
+        const variants = section.variants ?? [];
+        for (let vi = 0; vi < variants.length; vi += 1) {
+          const variant = variants[vi]!;
+          const variantSlotKey = variant.propsPatch["offerSlotKey"];
+          if (
+            typeof variantSlotKey === "string" &&
+            variantSlotKey.length > 0 &&
+            !seenSlots.has(variantSlotKey)
+          ) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["pageAst", "sections", si, "variants", vi, "propsPatch", "offerSlotKey"],
+              message: `pageAst section "${section.sectionId}" variant "${variant.variantKey}" references unknown offerSlotKey "${variantSlotKey}"`,
+            });
+          }
+        }
+        const blocks = section.blocks ?? [];
+        for (let bi = 0; bi < blocks.length; bi += 1) {
+          const block = blocks[bi]!;
+          if (block.offerSlotKey !== undefined && !seenSlots.has(block.offerSlotKey)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["pageAst", "sections", si, "blocks", bi, "offerSlotKey"],
+              message: `pageAst block "${block.blockId}" references unknown offerSlotKey "${block.offerSlotKey}"`,
+            });
+          }
+          const blockPropSlotKey = block.props["offerSlotKey"];
+          if (
+            typeof blockPropSlotKey === "string" &&
+            blockPropSlotKey.length > 0 &&
+            !seenSlots.has(blockPropSlotKey)
+          ) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["pageAst", "sections", si, "blocks", bi, "props", "offerSlotKey"],
+              message: `pageAst block "${block.blockId}" references unknown offerSlotKey "${blockPropSlotKey}"`,
+            });
+          }
+        }
+      }
+    }
   });
 
 // Secret & PII recursive scanner — guarantees convert-profile.json is always Git/PR safe.
@@ -1322,6 +2038,8 @@ const ALLOWED_SECRET_REF_KEYS = new Set([
   "secret_slot_ref",
   "webhook_secret_slot_ref",
   "campaigns_webhook_secret_ref",
+  // archway-component-manifest/1 design-token allowlist metadata; values are still scanned.
+  "tokenOverridesAllowed",
 ]);
 
 const FORBIDDEN_KEY_PATTERN =

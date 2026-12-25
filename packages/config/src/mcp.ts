@@ -2,6 +2,12 @@ import type { Readable } from "node:stream";
 import pg from "pg";
 import { z } from "zod";
 import {
+  coerceStructuredToolArgs,
+  inspectConfigPlanPageAstTransitions,
+  PAGE_AST_LOCK_VIOLATION_MESSAGE,
+  type ExpectedStructuredKind,
+} from "./block-ast.ts";
+import {
   ConfigV1Error,
   generateConvertConfigV1JsonSchema,
   validateConvertConfigV1,
@@ -101,7 +107,7 @@ const ToolArgs = {
     confirm: z.boolean().optional(),
     expected_revision: z.string().optional(),
     plan_hash: z.string().optional(),
-    idempotency_key: z.string().optional(),
+    idempotency_key: z.string().min(1).max(128).optional(),
   }),
 } as const;
 type ToolName = keyof typeof ToolArgs;
@@ -145,7 +151,36 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
   const tx = options.switchRole === undefined ? {} : { switchRole: options.switchRole };
 
   async function callTool(name: ToolName, rawArgs: unknown): Promise<unknown> {
-    const parsed = ToolArgs[name].safeParse(rawArgs ?? {});
+    const rawRecord = rawArgs ?? {};
+    if (!isPlainObject(rawRecord)) {
+      throw new ToolRefusal("invalid_arguments", "invalid tool arguments", {
+        issues: ["$: tool arguments must be a plain object"],
+      });
+    }
+    // Authorize tenant BEFORE coercing or parsing non-tenant arguments.
+    let authorizedTenantId: string | undefined;
+    if (name !== "convert_config_validate") {
+      const tenant = TenantId.safeParse(rawRecord["tenant_id"]);
+      if (!tenant.success) {
+        throw new ToolRefusal("invalid_arguments", "invalid tool arguments", {
+          issues: ["tenant_id: Invalid UUID"],
+        });
+      }
+      authorizedTenantId = authorizeTenant(tenant.data);
+    }
+    const structuredKinds: Readonly<Record<string, ExpectedStructuredKind>> =
+      name === "convert_config_export" ? {} : { config: "object", overlay: "object" };
+    let effectiveArgs: Record<string, unknown> = rawRecord;
+    if (Object.keys(structuredKinds).length > 0) {
+      const coerced = coerceStructuredToolArgs(rawRecord, structuredKinds);
+      if (!coerced.ok) {
+        throw new ToolRefusal("invalid_arguments", "invalid tool arguments", {
+          issues: [...coerced.issues],
+        });
+      }
+      effectiveArgs = coerced.value;
+    }
+    const parsed = ToolArgs[name].safeParse(effectiveArgs);
     if (!parsed.success) {
       throw new ToolRefusal("invalid_arguments", "invalid tool arguments", {
         issues: parsed.error.issues.map((i) => `${i.path.join(".") || "$"}: ${i.message}`),
@@ -153,9 +188,7 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
     }
     switch (name) {
       case "convert_config_export": {
-        const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_export"]>;
-        const tenantId = authorizeTenant(args.tenant_id);
-        return exportConfigV1(db(), tenantId, tx);
+        return exportConfigV1(db(), authorizedTenantId!, tx);
       }
       case "convert_config_validate": {
         const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_validate"]>;
@@ -166,16 +199,25 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
       }
       case "convert_config_diff": {
         const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_diff"]>;
-        const tenantId = authorizeTenant(args.tenant_id);
-        return diffConfigV1(db(), tenantId, args.config, {
+        const plan = await diffConfigV1(db(), authorizedTenantId!, args.config, {
           overlay: args.overlay ?? null,
           prune: args.prune === true,
           ...tx,
         });
+        const astCheck = inspectConfigPlanPageAstTransitions(plan, authorizedTenantId!);
+        if (!astCheck.touchedPageAst) return plan;
+        return {
+          ...plan,
+          page_ast_validation: {
+            valid: astCheck.valid,
+            blocking: astCheck.blocking,
+            lockViolations: astCheck.lockViolations,
+            lintIssues: astCheck.lintIssues,
+          },
+        };
       }
       case "convert_config_apply": {
         const args = parsed.data as z.infer<(typeof ToolArgs)["convert_config_apply"]>;
-        const tenantId = authorizeTenant(args.tenant_id);
         const dryRun = args.dry_run ?? true;
         if (
           !dryRun &&
@@ -189,7 +231,9 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
             "a live apply needs dry_run: false, confirm: true, expected_revision, plan_hash and idempotency_key",
           );
         }
-        return applyConfigV1(db(), tenantId, args.config, {
+        // Agent MCP config applies enforce pageAst locks and preflight lint inside the transaction;
+        // human operators can still edit locked nodes via human-authenticated REST/CLI config apply.
+        return applyConfigV1(db(), authorizedTenantId!, args.config, {
           actor: options.actor,
           dryRun,
           prune: args.prune === true,
@@ -197,6 +241,22 @@ export function createConvertConfigMcpHandler(options: ConvertConfigMcpOptions):
           expectedRevision: args.expected_revision,
           planHash: args.plan_hash,
           idempotencyKey: args.idempotency_key,
+          validatePlan: (plan) => {
+            const astCheck = inspectConfigPlanPageAstTransitions(plan, authorizedTenantId!);
+            if (astCheck.lockViolations.length > 0) {
+              throw new ToolRefusal("page_ast_lock_violation", PAGE_AST_LOCK_VIOLATION_MESSAGE, {
+                violations: astCheck.lockViolations,
+                ...(astCheck.lintIssues.length > 0 ? { lintIssues: astCheck.lintIssues } : {}),
+              });
+            }
+            if (!astCheck.valid) {
+              throw new ToolRefusal(
+                "page_ast_lint_failed",
+                "pageAst failed preflight lint checks",
+                { issues: astCheck.lintIssues },
+              );
+            }
+          },
           ...tx,
         });
       }

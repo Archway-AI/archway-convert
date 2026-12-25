@@ -9,7 +9,9 @@ import {
   diffConfigV1,
   exportConfigV1,
   generateConvertConfigV1JsonSchema,
+  inspectConfigPlanPageAstTransitions,
   jsonShapeErrors,
+  PAGE_AST_LOCK_VIOLATION_MESSAGE,
   parseConvertProfile,
   parseExpectedRevisionValue,
   toConvertConfigV1,
@@ -27,6 +29,7 @@ import {
   TenantNotFoundError,
   type ApplyProfileOptions,
   type ApplyProfileResult,
+  type ConvertConfigDiffPlan,
   type ConvertProfile,
 } from "@archwayai/convert-config";
 import { withTenantTransaction } from "@archwayai/convert-db";
@@ -67,8 +70,46 @@ const ApplyBodySchema = z
 
 type AdminContext = Context<AdminEnv>;
 
+class PageAstPolicyError extends Error {
+  readonly status: 403 | 422;
+  readonly code: "page_ast_lock_violation" | "page_ast_lint_failed";
+  readonly details: Record<string, unknown>;
+  constructor(
+    status: 403 | 422,
+    code: "page_ast_lock_violation" | "page_ast_lint_failed",
+    message: string,
+    details: Record<string, unknown>,
+  ) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function assertAgentPageAstPlanAllowed(plan: ConvertConfigDiffPlan, tenantId: string): void {
+  const astCheck = inspectConfigPlanPageAstTransitions(plan, tenantId);
+  if (astCheck.lockViolations.length > 0) {
+    throw new PageAstPolicyError(403, "page_ast_lock_violation", PAGE_AST_LOCK_VIOLATION_MESSAGE, {
+      violations: astCheck.lockViolations,
+      ...(astCheck.lintIssues.length > 0 ? { lintIssues: astCheck.lintIssues } : {}),
+    });
+  }
+  if (!astCheck.valid) {
+    throw new PageAstPolicyError(
+      422,
+      "page_ast_lint_failed",
+      "pageAst failed preflight lint checks",
+      { issues: astCheck.lintIssues },
+    );
+  }
+}
+
 /** The service's typed errors become HTTP statuses; anything else is a 500 with no detail. */
 function configError(c: AdminContext, error: unknown): Response {
+  if (error instanceof PageAstPolicyError) {
+    return c.json({ error: error.code, message: error.message, ...error.details }, error.status);
+  }
   if (error instanceof ConfigV1Error) {
     return c.json(
       { error: error.code.toLowerCase(), message: error.message, ...error.details },
@@ -184,9 +225,36 @@ async function verifyAgentWholeProfileWarrant(
       binding: { expectedRevision: plan.base_revision, planHash: plan.plan_hash, prune: true },
     },
   });
-  return denied
-    ? { ok: false, response: denied }
-    : { ok: true, expectedVersion: current.version, expectedDigest: current.digest };
+  if (denied) return { ok: false, response: denied };
+  const astCheck = inspectConfigPlanPageAstTransitions(plan, tenantId);
+  if (astCheck.lockViolations.length > 0) {
+    return {
+      ok: false,
+      response: c.json(
+        {
+          error: "page_ast_lock_violation",
+          message: PAGE_AST_LOCK_VIOLATION_MESSAGE,
+          violations: astCheck.lockViolations,
+          ...(astCheck.lintIssues.length > 0 ? { lintIssues: astCheck.lintIssues } : {}),
+        },
+        403,
+      ),
+    };
+  }
+  if (!astCheck.valid) {
+    return {
+      ok: false,
+      response: c.json(
+        {
+          error: "page_ast_lint_failed",
+          message: "pageAst failed preflight lint checks",
+          issues: astCheck.lintIssues,
+        },
+        422,
+      ),
+    };
+  }
+  return { ok: true, expectedVersion: current.version, expectedDigest: current.digest };
 }
 
 async function readBody<T extends { readonly tenantId: string }>(
@@ -617,6 +685,9 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
         expectedRevision,
         planHash: value.plan_hash,
         idempotencyKey,
+        ...(c.var.admin.actorKind !== "person"
+          ? { validatePlan: (plan) => assertAgentPageAstPlanAllowed(plan, tenantId) }
+          : {}),
         beforeCommit: hook.beforeCommit,
       });
       if (!receipt.dry_run && receipt.applied && !receipt.idempotent_replay) {

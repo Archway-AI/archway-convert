@@ -41,6 +41,7 @@ import {
   publicConfigRoutes,
   type ConfigRouteOptions,
 } from "./routes/config.ts";
+import { extensionRoutes } from "./routes/extensions.ts";
 import { hostLifecycleRoutes, type HostLifecycleDeps } from "./routes/host-lifecycle.ts";
 import {
   promoLeadsRoutes,
@@ -130,7 +131,11 @@ export interface ApiDeps extends ConfigRouteOptions, HostLifecycleDeps {
    * auth, the per-tenant rate limit, the clock and the host port come from these `ApiDeps`.
    */
   readonly quizDeps?:
-    Pick<QuizRouteDeps, "resolveQuiz" | "resolveRuleset" | "onQuizCompleted"> | undefined;
+    | Pick<
+        QuizRouteDeps,
+        "resolveQuiz" | "resolveRuleset" | "resolveQuizWithRuleset" | "onQuizCompleted"
+      >
+    | undefined;
   /**
    * One key that signs and verifies CHECKOUTBLOCKS1 traffic for every tenant. Set exactly one of this and
    * `resolveProviderSecret`.
@@ -239,7 +244,7 @@ function storefrontNoStore(path: string): Record<string, string> | undefined {
   if (/^\/v1\/host\/shopify\/shell(?:\/|$)/.test(path))
     return { ...SHOPIFY_SHELL_SECURITY_HEADERS };
   if (
-    /^\/v1\/(?:config|debug|mcp|metrics|analytics|experiments)(?:\/|$)|^\/v1\/surveys\/summary(?:\/|$)/.test(
+    /^\/v1\/(?:config|debug|extensions|mcp|metrics|analytics|experiments)(?:\/|$)|^\/v1\/surveys\/summary(?:\/|$)/.test(
       path,
     )
   ) {
@@ -649,6 +654,7 @@ export function createApp(deps: ApiDeps): Hono {
     "/v1/experiments/*",
     "/v1/surveys/summary",
     "/v1/config/*",
+    "/v1/extensions/*",
     "/v1/debug/*",
     "/v1/mcp/*",
   ]) {
@@ -744,6 +750,15 @@ export function createApp(deps: ApiDeps): Hono {
     }),
   );
   app.route("/v1/config", configRoutes(deps.pool, cachedDeps));
+  app.use(
+    "/v1/extensions/*",
+    admin(),
+    bodyLimit({
+      maxSize: MAX_CONFIG_BODY_BYTES,
+      onError: (c) => c.json({ error: "payload_too_large" }, 413, storefrontNoStore(c.req.path)),
+    }),
+  );
+  app.route("/v1/extensions", extensionRoutes(deps.pool, cachedDeps));
   // Admin debug traces and the remote MCP server: authenticated, size-capped and never cached, errors included.
   for (const path of ["/v1/debug/*", "/v1/mcp/*"]) {
     app.use(

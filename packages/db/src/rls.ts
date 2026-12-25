@@ -202,6 +202,25 @@ export async function resolveActiveShopifyTenant(
   const client = await pool.connect();
   let destroyClient = false;
   try {
+    // Validate ASCII characters before lowercasing so non-ASCII case folds (e.g. Kelvin sign) never slip through.
+    if (
+      (options.switchRole ?? true) &&
+      /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.myshopify\.com$/.test(domain)
+    ) {
+      const canonical = domain.toLowerCase();
+      // Canonical *.myshopify.com domains contain only [a-z0-9-.], safe for a single Simple Query round-trip.
+      const results = (await client.query(
+        `${beginSql}; set local role ${CONVERT_SHOP_LOOKUP_ROLE}; ${timeoutSql}; ` +
+          `select convert.resolve_active_shopify_tenant('${canonical}') as tenant_id; commit`,
+      )) as unknown as
+        | pg.QueryResult<{ tenant_id: string | null }>[]
+        | pg.QueryResult<{ tenant_id: string | null }>;
+      if (!Array.isArray(results)) throw new Error("Expected a multi-statement result");
+      const lookup = results.find((res) => res.fields?.some((field) => field.name === "tenant_id"));
+      if (!lookup) throw new Error("Missing tenant_id result in single-RTT shop lookup");
+      const tenantId = lookup.rows[0]?.tenant_id;
+      return tenantId ? tenantId.toLowerCase() : null;
+    }
     if (options.switchRole ?? true) {
       await client.query(`${beginSql}; set local role ${CONVERT_SHOP_LOOKUP_ROLE}; ${timeoutSql}`);
     } else {

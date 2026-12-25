@@ -120,13 +120,20 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
 
       const busy = await tenant({ pool }, "8100");
       const idle = await tenant({ pool }, "8101");
-      await withTenantTransaction(pool, busy.tenantId, (client) =>
-        client.query(
+      await withTenantTransaction(pool, busy.tenantId, async (client) => {
+        await client.query(
           `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
            select $1, 'o' || g, '[]', 100, 'USD', now() from generate_series(1, 10000) g`,
           [busy.tenantId],
-        ),
-      );
+        );
+        await client.query(
+          `insert into convert.experiment_exposures
+             (tenant_id, experiment_key, variant_key, subject_token_hash, slot, currency_code,
+              converted_at, attributed_revenue_cents, exposed_at)
+           values ($1, 'exp_legacy', 'ctrl', 'sub_legacy', 'top', 'USD', '2026-12-10T12:00:00Z', 1999, '2026-12-10T11:00:00Z')`,
+          [busy.tenantId],
+        );
+      });
 
       expect((await migrate(pool)).applied.map((n) => n.slice(0, 4))).toEqual([
         "0008",
@@ -139,6 +146,31 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         "0015",
         "0016",
         "0017",
+        "0018",
+        "0019",
+        "0020",
+        "0021",
+      ]);
+      const rollups = await withTenantTransaction(pool, busy.tenantId, (client) =>
+        client.query<{
+          experiment_key: string;
+          variant_key: string;
+          exposures: string;
+          orders: string;
+          revenue_cents: string;
+        }>(
+          `select experiment_key, variant_key, exposures::text, orders::text, revenue_cents::text
+             from convert.experiment_exposures_rollup_daily`,
+        ),
+      );
+      expect(rollups.rows).toEqual([
+        {
+          experiment_key: "exp_legacy",
+          variant_key: "ctrl",
+          exposures: "1",
+          orders: "1",
+          revenue_cents: "1999",
+        },
       ]);
       const counters = await pool.query<{
         tenant_id: string;
@@ -157,6 +189,14 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         order_count: "0",
         next_copurchase_refresh_at_order: "100",
       });
+      const revisions = await pool.query<{ tenant_id: string; snapshot_revision: string }>(
+        "select tenant_id::text, snapshot_revision::text from convert.tenants",
+      );
+      const revByTenant = new Map(
+        revisions.rows.map((row) => [row.tenant_id, BigInt(row.snapshot_revision)]),
+      );
+      expect((revByTenant.get(busy.tenantId) ?? 0n) > 0n).toBe(true);
+      expect((revByTenant.get(idle.tenantId) ?? 0n) > 0n).toBe(true);
     } finally {
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });

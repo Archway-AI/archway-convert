@@ -43,9 +43,11 @@ export interface CatalogVariant {
   readonly variantId: string;
   readonly productId: string;
   readonly title: string;
+  readonly variantTitle?: string | undefined;
   readonly priceCents: number;
   readonly currencyCode: string;
   readonly available: boolean;
+  readonly imageUrl?: string | undefined;
   /** Stock on hand, when the host reports it. `null` means untracked. Read by `inventory_level` rules. */
   readonly inventoryQuantity?: number | null | undefined;
   readonly collectionIds?: readonly string[] | undefined;
@@ -179,9 +181,11 @@ const RESOLVE_VARIANTS = `query ConvertResolveVariants($ids: [ID!]!) {
       price
       availableForSale
       inventoryQuantity
+      image { url }
       product {
         id
         title
+        featuredImage { url }
         collections(first: 10) {
           nodes { id }
         }
@@ -190,7 +194,7 @@ const RESOLVE_VARIANTS = `query ConvertResolveVariants($ids: [ID!]!) {
   }
 }`;
 
-const VARIANT_FIELDS = "id title price availableForSale inventoryQuantity";
+const VARIANT_FIELDS = "id title price availableForSale inventoryQuantity image { url }";
 const PAGE_INFO = "pageInfo { hasNextPage endCursor }";
 
 const RESOLVE_COLLECTION_VARIANTS = `query ConvertResolveCollectionVariants($ids: [ID!]!, $productLimit: Int!) {
@@ -202,6 +206,7 @@ const RESOLVE_COLLECTION_VARIANTS = `query ConvertResolveCollectionVariants($ids
         nodes {
           id
           title
+          featuredImage { url }
           variants(first: 25) { nodes { ${VARIANT_FIELDS} } ${PAGE_INFO} }
         }
         ${PAGE_INFO}
@@ -217,6 +222,7 @@ const RESOLVE_MORE_COLLECTION_PRODUCTS = `query ConvertResolveMoreCollectionProd
         nodes {
           id
           title
+          featuredImage { url }
           variants(first: 25) { nodes { ${VARIANT_FIELDS} } ${PAGE_INFO} }
         }
         ${PAGE_INFO}
@@ -231,6 +237,7 @@ const RESOLVE_PRODUCT_VARIANTS = `query ConvertResolveProductVariants($ids: [ID!
     ... on Product {
       id
       title
+      featuredImage { url }
       variants(first: 25) { nodes { ${VARIANT_FIELDS} } ${PAGE_INFO} }
     }
   }
@@ -264,7 +271,26 @@ const CONFIRM_ORDER = `query ConvertConfirmOrder($id: ID!) { order(id: $id) { id
 const ORDER_SUMMARY = `query ConvertOrderSummary($id: ID!) { order(id: $id) { id createdAt currentSubtotalPriceSet { shopMoney { amount currencyCode } } customer { id } } }`;
 
 /** Shopify's title for the only variant of a product without options; it adds nothing to the product title. */
-const DEFAULT_VARIANT_TITLE = "Default Title";
+export const DEFAULT_VARIANT_TITLE = "Default Title";
+
+const CATALOG_IMAGE_UNSAFE_RE = /[\p{Cc}\p{Cf}\u2028\u2029\s\\]|%(?:0[0-9a-f]|1[0-9a-f]|7f)/iu;
+
+/** Accepts only strict `https://` image URLs with no credentials, whitespace, or control chars. */
+export function sanitizeCatalogImageUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2048) return undefined;
+  if (CATALOG_IMAGE_UNSAFE_RE.test(value)) return undefined;
+  if (!URL.canParse(value)) return undefined;
+  const parsed = new URL(value);
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.hostname === ""
+  ) {
+    return undefined;
+  }
+  return value;
+}
 
 /** A decimal money string to integer minor units for the shop currency, or undefined. */
 function priceToCents(value: unknown, currencyCode: string): number | undefined {
@@ -273,7 +299,7 @@ function priceToCents(value: unknown, currencyCode: string): number | undefined 
     : undefined;
 }
 
-function abortable<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+export function abortable<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (signal === undefined) {
     return work;
   }
@@ -371,10 +397,12 @@ function buildVariant(
     return undefined;
   }
   const productTitle = typeof product["title"] === "string" ? product["title"] : "";
+  const rawVariantTitle = typeof record["title"] === "string" ? record["title"].trim() : "";
   const variantTitle =
-    typeof record["title"] === "string" && record["title"] !== DEFAULT_VARIANT_TITLE
-      ? record["title"]
-      : "";
+    rawVariantTitle.length > 0 && rawVariantTitle !== DEFAULT_VARIANT_TITLE ? rawVariantTitle : "";
+  const imageUrl =
+    sanitizeCatalogImageUrl(asRecord(record["image"])?.["url"]) ??
+    sanitizeCatalogImageUrl(asRecord(product["featuredImage"])?.["url"]);
   const parsedCollections = parseCollectionIds(product);
   const collectionIds =
     extraCollectionId === undefined
@@ -384,9 +412,11 @@ function buildVariant(
     variantId: record["id"],
     productId: product["id"],
     title: [productTitle, variantTitle].filter((part) => part.length > 0).join(" - "),
+    ...(variantTitle.length > 0 ? { variantTitle } : {}),
     priceCents,
     currencyCode,
     available: record["availableForSale"] === true,
+    ...(imageUrl === undefined ? {} : { imageUrl }),
     ...parseInventoryQuantity(record["inventoryQuantity"]),
     ...parseRanking(record, product),
     ...(collectionIds === undefined ? {} : { collectionIds }),
@@ -422,10 +452,10 @@ function productVariantsConnection(product: Record<string, unknown> | undefined)
 }
 
 /** Caller-order dedup of ids, bounded; the order callers pass is the order they get results back in. */
-const boundedIds = (ids: readonly string[], max: number): string[] =>
+export const boundedIds = (ids: readonly string[], max: number): string[] =>
   [...new Set(ids)].slice(0, max);
 
-const chunked = <T>(items: readonly T[], size: number): T[][] => {
+export const chunked = <T>(items: readonly T[], size: number): T[][] => {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
   return out;
@@ -441,6 +471,8 @@ export function mergeCatalogVariants(
     if (!existing) {
       merged.set(variant.variantId, variant);
     } else {
+      const variantTitle = existing.variantTitle ?? variant.variantTitle;
+      const imageUrl = existing.imageUrl ?? variant.imageUrl;
       const manualOrder = existing.manualOrder ?? variant.manualOrder;
       const bestsellerRank = existing.bestsellerRank ?? variant.bestsellerRank;
       const collectionIds =
@@ -449,6 +481,8 @@ export function mergeCatalogVariants(
           : [...new Set([...(existing.collectionIds ?? []), ...variant.collectionIds])];
       merged.set(variant.variantId, {
         ...existing,
+        ...(variantTitle === undefined ? {} : { variantTitle }),
+        ...(imageUrl === undefined ? {} : { imageUrl }),
         ...(collectionIds === undefined ? {} : { collectionIds }),
         ...(manualOrder === undefined ? {} : { manualOrder }),
         ...(bestsellerRank === undefined ? {} : { bestsellerRank }),
@@ -459,7 +493,7 @@ export function mergeCatalogVariants(
 }
 
 /** A bounded LRU (`Map` insertion order) whose entries expire; `null` values cache a known-missing answer. */
-class TtlCache<V> {
+export class TtlCache<V> {
   readonly #entries = new Map<string, { value: V; expiresAt: number }>();
   readonly #maxEntries: number;
 
