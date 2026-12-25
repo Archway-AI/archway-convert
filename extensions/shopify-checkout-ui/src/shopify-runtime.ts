@@ -167,7 +167,8 @@ export function readSignal<T>(source: ShopifySignal<T> | undefined): T | undefin
   return source as T | undefined;
 }
 
-const DECIMAL_RE = /^(\d{1,15})(?:\.(\d{1,30}))?$/;
+const DECIMAL_RE = /^(\d{1,16})(?:\.(\d{1,30}))?$/;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 /**
  * ISO 4217 Table A.1 codes and minor-unit exponents, identical to `packages/config/src/currency.ts`,
@@ -211,10 +212,13 @@ export function toMinorUnits(amount: unknown, currencyCode: unknown): number | u
         : "";
   const match = DECIMAL_RE.exec(text);
   if (!match) return undefined;
-  const fraction = (match[2] ?? "").padEnd(digits + 1, "0");
-  const minor =
-    Number(match[1]! + fraction.slice(0, digits)) + (Number(fraction[digits]) >= 5 ? 1 : 0);
-  return Number.isSafeInteger(minor) ? minor : undefined;
+  const whole = match[1]!;
+  const frac = match[2] ?? "";
+  const extra = frac.slice(digits);
+  const kept = frac.slice(0, digits).padEnd(digits, "0");
+  let minor = BigInt(whole) * 10n ** BigInt(digits) + BigInt(kept === "" ? "0" : kept);
+  if (extra !== "" && extra.charCodeAt(0) >= 53) minor += 1n;
+  return minor <= MAX_SAFE_BIGINT ? Number(minor) : undefined;
 }
 
 function setting(settings: Record<string, unknown>, key: string): string | undefined {

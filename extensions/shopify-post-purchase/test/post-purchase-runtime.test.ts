@@ -1590,3 +1590,71 @@ describe("Shopify worker network budget", () => {
     expect(update).not.toHaveBeenCalled();
   });
 });
+
+describe("BigInt minor-unit precision across ISO-4217 currencies and safe bounds", () => {
+  it.each([
+    ["USD", "1.005", 101],
+    ["USD", "35.855", 3586],
+    ["USD", "19.99", 1999],
+    ["USD", 0.1 + 0.2, 30],
+    ["USD", "90071992547409.91", Number.MAX_SAFE_INTEGER],
+    ["JPY", "9007199254740991", Number.MAX_SAFE_INTEGER],
+    ["KRW", "50000", 50000],
+    ["VND", "250000", 250000],
+    ["BHD", "1.005", 1005],
+    ["KWD", "35.855", 35855],
+    ["OMR", "12.345", 12345],
+    ["TND", "4.500", 4500],
+    ["JOD", "9.999", 9999],
+    ["CLF", "1.2345", 12345],
+    ["UYW", "2.0005", 20005],
+    ["IDR", "15000.50", 1500050],
+    ["HUF", "1200.25", 120025],
+    ["COP", "4000.10", 400010],
+  ] as const)(
+    "maps %s %s to %i minor units without float drift",
+    (currencyCode, amount, expected) => {
+      const mapped = mapShopifyPostPurchaseInput(
+        shopifyInput({
+          totalPriceSet: undefined,
+          lineItems: [line({ totalPriceSet: { shopMoney: { amount, currencyCode } } })],
+        }),
+        { tenantId },
+      );
+      expect(mapped?.context.cart.subtotalCents).toBe(expected);
+    },
+  );
+
+  it.each([
+    ["JPY", "9007199254740992"],
+    ["USD", "90071992547409.92"],
+    ["USD", "90071992547409.915"],
+    ["USD", "-1.00"],
+  ] as const)("rejects unsafe or negative line amounts %s %s", (currencyCode, amount) => {
+    expect(
+      mapShopifyPostPurchaseInput(
+        shopifyInput({
+          totalPriceSet: undefined,
+          lineItems: [line({ totalPriceSet: { shopMoney: { amount, currencyCode } } })],
+        }),
+        { tenantId },
+      ),
+    ).toBeUndefined();
+  });
+
+  it("parses exact outstanding charges up to 16-digit JPY MAX_SAFE_INTEGER and rejects overflow/sub-minor precision", () => {
+    const charge = (currencyCode: string, amount: string) =>
+      parseOutstandingCharge({
+        totalOutstandingSet: { presentmentMoney: { amount, currencyCode } },
+      });
+    expect(charge("JPY", "9007199254740991")?.amountMinor).toBe(Number.MAX_SAFE_INTEGER);
+    expect(charge("USD", "90071992547409.91")?.amountMinor).toBe(Number.MAX_SAFE_INTEGER);
+    expect(charge("BHD", "1.005")?.amountMinor).toBe(1005);
+    expect(charge("CLF", "1.2345")?.amountMinor).toBe(12345);
+    expect(charge("IDR", "15000.50")?.amountMinor).toBe(1500050);
+    expect(charge("JPY", "9007199254740992")).toBeUndefined();
+    expect(charge("USD", "90071992547409.92")).toBeUndefined();
+    expect(charge("USD", "1.005")).toBeUndefined();
+    expect(charge("USD", "35.855")).toBeUndefined();
+  });
+});

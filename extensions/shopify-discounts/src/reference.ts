@@ -1,5 +1,6 @@
 import {
   currencyDigits,
+  parseExactDecimalMoneyResult,
   parseFunctionManifest,
   runShopifyFunction,
   runShopifyDeliveryFunction,
@@ -60,18 +61,15 @@ export function discountConfiguration(manifest: FunctionManifest) {
   return { manifest, tags: [...tags].toSorted(), collectionIds: [...collectionIds].toSorted() };
 }
 
-function minorUnits(money: Money, currency: string, digits: number) {
-  if (
-    money.currencyCode !== currency ||
-    typeof money.amount !== "string" ||
-    !/^\d+(\.\d+)?$/.test(money.amount)
-  )
+function minorUnits(money: Money, currency: string) {
+  if (money.currencyCode !== currency || typeof money.amount !== "string")
     throw new Error("Invalid money");
-  const [whole, fraction = ""] = money.amount.split(".");
-  if (/[1-9]/.test(fraction.slice(digits))) throw new Error("Fractional minor unit");
-  const amount = Number(whole + fraction.slice(0, digits).padEnd(digits, "0"));
-  if (!Number.isSafeInteger(amount)) throw new Error("Amount overflow");
-  return amount;
+  const parsed = parseExactDecimalMoneyResult(money.amount, currency);
+  if (parsed.ok) return parsed.minorUnits;
+  if (parsed.reason === "invalid_currency") throw new Error("Invalid ISO-4217 currency code");
+  if (parsed.reason === "invalid_format") throw new Error("Invalid money");
+  if (parsed.reason === "fractional_minor_unit") throw new Error("Fractional minor unit");
+  throw new Error("Amount overflow");
 }
 
 function decode(input: ShopifyCartLinesInput, mode: "lines" | "delivery") {
@@ -82,9 +80,9 @@ function decode(input: ShopifyCartLinesInput, mode: "lines" | "delivery") {
   const filters = discountConfiguration(manifest);
   const subtotal = input.cart.cost.subtotalAmount;
   const currencyCode = subtotal.currencyCode;
-  const digits = currencyDigits(currencyCode);
+  currencyDigits(currencyCode);
   // Validate cart subtotal format/currency even when combining discounts make it differ from pre-discount sum.
-  minorUnits(subtotal, currencyCode, digits);
+  minorUnits(subtotal, currencyCode);
   let computedSubtotalCents = 0;
   const lines = input.cart.lines.map(({ id: lineId, quantity, cost, merchandise }) => {
     // oxlint-disable-next-line no-underscore-dangle -- GraphQL union discriminator
@@ -100,12 +98,12 @@ function decode(input: ShopifyCartLinesInput, mode: "lines" | "delivery") {
       filters.collectionIds.some((id) => typeof collections.get(id) !== "boolean")
     )
       throw new Error("Missing product filter data");
-    const unitPrice = minorUnits(cost.amountPerQuantity, currencyCode, digits);
+    const unitPrice = minorUnits(cost.amountPerQuantity, currencyCode);
     // Delivery discounts run post-line-discount; use post-discount totalAmount when supplied so $0 GWPs never fund shipping.
     let lineQuantity = quantity;
     let unitPriceCents = unitPrice;
     if (mode === "delivery" && cost.totalAmount !== undefined) {
-      const totalCents = minorUnits(cost.totalAmount, currencyCode, digits);
+      const totalCents = minorUnits(cost.totalAmount, currencyCode);
       lineQuantity = quantity > 0 ? 1 : 0;
       unitPriceCents = quantity > 0 ? totalCents : 0;
     }

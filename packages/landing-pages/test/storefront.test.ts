@@ -1,3 +1,4 @@
+import { parseExactDecimalToMinorUnits } from "@archwayai/convert-config/currency";
 import { expect, test } from "vitest";
 import {
   createMemoryStorefrontResolver,
@@ -437,4 +438,51 @@ test.each(["ZZZ", "XAU", "XTS"])("rejects the non-currency code %s", async (curr
     { ...variant, price: { amount: "1", currencyCode }, compareAtPrice: null },
   ]);
   await expect(resolver.resolve([binding])).rejects.toThrow(/ISO 4217/);
+});
+
+test("matches canonical parseExactDecimalToMinorUnits across ISO-4217 exponents, float traps and safe bounds", async () => {
+  const cases: readonly (readonly [string, string, number])[] = [
+    ["USD", "19.99", 1999],
+    ["JPY", "9007199254740991", Number.MAX_SAFE_INTEGER],
+    ["KRW", "50000", 50000],
+    ["VND", "250000.0", 250000],
+    ["BHD", "1.005", 1005],
+    ["KWD", "35.855", 35855],
+    ["OMR", "12.345", 12345],
+    ["TND", "4.500", 4500],
+    ["JOD", "9.999", 9999],
+    ["CLF", "1.2345", 12345],
+    ["UYW", "2.0005", 20005],
+    ["IDR", "15000.50", 1500050],
+    ["HUF", "1200.25", 120025],
+    ["COP", "4000.10", 400010],
+  ];
+  for (const [currencyCode, amount, expected] of cases) {
+    expect(parseExactDecimalToMinorUnits(amount, currencyCode), `${currencyCode} ${amount}`).toBe(
+      expected,
+    );
+    const resolver = createMemoryStorefrontResolver([
+      { ...variant, price: { amount, currencyCode }, compareAtPrice: null },
+    ]);
+    expect(await resolver.resolve([binding]), `${currencyCode} ${amount}`).toMatchObject([
+      { priceCents: expected, currencyCode },
+    ]);
+  }
+  for (const [currencyCode, amount, expectedMessage] of [
+    ["USD", "1.005", "Invalid Storefront minor units"],
+    ["USD", "35.855", "Invalid Storefront minor units"],
+    ["USD", String(0.1 + 0.2), "Invalid Storefront minor units"],
+    ["JPY", "100.5", "Invalid Storefront minor units"],
+    ["USD", "90071992547409.92", "Storefront price exceeds safe integer range"],
+    ["JPY", "9007199254740992", "Storefront price exceeds safe integer range"],
+    ["ZZZ", "1.00", "Unknown ISO 4217 currency"],
+  ] as const) {
+    expect(parseExactDecimalToMinorUnits(amount, currencyCode)).toBeUndefined();
+    const resolver = createMemoryStorefrontResolver([
+      { ...variant, price: { amount, currencyCode }, compareAtPrice: null },
+    ]);
+    await expect(resolver.resolve([binding]), `${currencyCode} ${amount}`).rejects.toThrow(
+      new RangeError(expectedMessage),
+    );
+  }
 });

@@ -232,6 +232,10 @@ export {
   formatMinorUnits,
   isKnownCurrencyCode,
   parseDecimalMoneyToMinorUnits,
+  parseExactDecimalMoneyResult,
+  parseExactDecimalToMinorUnits,
+  type ExactDecimalMoneyError,
+  type ExactDecimalMoneyResult,
 } from "./currency.ts";
 export {
   canonicalCompactJson,

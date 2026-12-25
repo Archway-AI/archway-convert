@@ -5,14 +5,21 @@ import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   bumpTenantOrderCounter,
+  computeIncrementalRevenueCents,
   computeNextCopurchaseRefreshAtOrder,
   consumeOrderCreated,
   ensureWorkflowSchema,
+  PG_BIGINT_MAX,
+  PG_BIGINT_MIN,
   rebuildCopurchaseMatrix,
   refreshExperimentLift,
+  refreshExperimentLiftBatch,
   registerConvertWorkflows,
+  roundRatioHalfUp,
   runDeferredCopurchaseRefresh,
   startExportSurveyResponses,
+  startRollupExperimentLiftDaily,
+  type LiftKey,
   type OrderCreated,
   type SurveyExportRow,
 } from "../src/index.ts";
@@ -392,6 +399,318 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
       });
       expect(statements).toHaveLength(2);
       expect(statements.some((s) => /^\s*update/i.test(s))).toBe(false);
+    });
+
+    it("scales O(1) in query count (3 statements for 1 vs 10 experiment-day keys) with exact single-key parity", async () => {
+      const tBatched = (await provisionPilotTenant(db.pool, "5012")).tenantId;
+      const tSingle = (await provisionPilotTenant(db.pool, "5013")).tenantId;
+
+      const keys: LiftKey[] = [
+        { rollupDate: "2026-04-01", experimentKey: "exp_01", currencyCode: "USD" },
+        { rollupDate: "2026-04-01", experimentKey: "exp_01", currencyCode: "JPY" },
+        { rollupDate: "2026-04-01", experimentKey: "exp_02", currencyCode: "USD" },
+        { rollupDate: "2026-04-01", experimentKey: "exp_03_deleted", currencyCode: "USD" },
+        { rollupDate: "2026-04-01", experimentKey: "exp_04_multi_holdout", currencyCode: "KWD" },
+        { rollupDate: "2026-04-01", experimentKey: "exp_05_no_holdout_imp", currencyCode: "USD" },
+        { rollupDate: "2026-04-02", experimentKey: "exp_06", currencyCode: "USD" },
+        { rollupDate: "2026-04-02", experimentKey: "exp_07", currencyCode: "EUR" },
+        { rollupDate: "2026-04-02", experimentKey: "exp_08", currencyCode: "USD" },
+        { rollupDate: "2026-04-03", experimentKey: "exp_09", currencyCode: "USD" },
+      ];
+
+      async function seedLiftFixture(tenantId: string): Promise<void> {
+        await withTenantTransaction(db.pool, tenantId, async (client) => {
+          // Register non-deleted experiments (exp_03_deleted exists only in exposures, proving post-delete parity).
+          for (const expKey of [
+            "exp_01",
+            "exp_02",
+            "exp_04_multi_holdout",
+            "exp_05_no_holdout_imp",
+            "exp_06",
+            "exp_07",
+            "exp_08",
+            "exp_09",
+          ]) {
+            const variants =
+              expKey === "exp_04_multi_holdout"
+                ? [
+                    { variantKey: "ctl_a", weight: 25, isHoldout: true },
+                    { variantKey: "ctl_b", weight: 25, isHoldout: true },
+                    { variantKey: "treat", weight: 50, isHoldout: false },
+                  ]
+                : [
+                    { variantKey: "ctl", weight: 50, isHoldout: true },
+                    { variantKey: "treat", weight: 50, isHoldout: false },
+                  ];
+            await client.query(
+              `insert into convert.experiments
+                 (tenant_id, key, name, surface, slot, status, variants_json)
+               values ($1, $2, $2, 'checkout', 's1', 'running', $3::jsonb)`,
+              [tenantId, expKey, JSON.stringify(variants)],
+            );
+          }
+          // Holdout exposure for the deleted experiment + an extra exposed holdout variant on exp_04.
+          await client.query(
+            `insert into convert.experiment_exposures
+               (tenant_id, experiment_key, variant_key, subject_token_hash, slot, is_holdout)
+             values
+               ($1, 'exp_03_deleted', 'ctl_del', 'sub_del_1', 's1', true),
+               ($1, 'exp_04_multi_holdout', 'ctl_a', 'sub_mh_1', 's1', true),
+               ($1, 'exp_04_multi_holdout', 'ctl_b', 'sub_mh_2', 's1', true)`,
+            [tenantId],
+          );
+
+          for (const [idx, key] of keys.entries()) {
+            const baseRev = (idx + 1) * 1000;
+            if (key.experimentKey === "exp_04_multi_holdout") {
+              for (const [variant, imp, rev] of [
+                ["ctl_a", 40, baseRev],
+                ["ctl_b", 60, baseRev * 2],
+                ["treat", 50, baseRev * 3],
+              ] as const) {
+                await client.query(
+                  `insert into convert.events_rollup_daily
+                     (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+                      impressions, attributed_revenue_cents)
+                   values ($1, $2, 'checkout', 's1', '', $3, $4, $5, $6, $7)`,
+                  [
+                    tenantId,
+                    key.rollupDate,
+                    key.experimentKey,
+                    variant,
+                    key.currencyCode,
+                    imp,
+                    rev,
+                  ],
+                );
+              }
+            } else {
+              const holdoutVariant = key.experimentKey === "exp_03_deleted" ? "ctl_del" : "ctl";
+              const holdoutImp = key.experimentKey === "exp_05_no_holdout_imp" ? 0 : 100;
+              for (const [surface, slot, variant, imp, rev] of [
+                ["checkout", "s1", holdoutVariant, holdoutImp, baseRev],
+                ["checkout", "s1", "treat", 50, baseRev + 777],
+                ["thank_you", "s2", "treat_b", 25, baseRev + 123],
+              ] as const) {
+                await client.query(
+                  `insert into convert.events_rollup_daily
+                     (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+                      impressions, attributed_revenue_cents)
+                   values ($1, $2, $3, $4, '', $5, $6, $7, $8, $9)`,
+                  [
+                    tenantId,
+                    key.rollupDate,
+                    surface,
+                    slot,
+                    key.experimentKey,
+                    variant,
+                    key.currencyCode,
+                    imp,
+                    rev,
+                  ],
+                );
+              }
+            }
+          }
+        });
+      }
+
+      await seedLiftFixture(tBatched);
+      await seedLiftFixture(tSingle);
+
+      const countBatch = async (tenantId: string, batchKeys: readonly LiftKey[]) => {
+        const statements: string[] = [];
+        await withTenantTransaction(db.pool, tenantId, async (client) => {
+          const counting = new Proxy(client, {
+            get(target, prop, receiver) {
+              if (prop === "query") {
+                return (...args: unknown[]) => {
+                  statements.push(String(args[0]));
+                  return (target.query as (...a: unknown[]) => unknown)(...args);
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          }) as DbClient;
+          await refreshExperimentLiftBatch(counting, tenantId, batchKeys);
+        });
+        return statements.length;
+      };
+
+      // Empty batch issues 0 statements.
+      expect(await countBatch(tBatched, [])).toBe(0);
+      // 1 key -> 3 statements; 10 keys (unsorted + duplicated) -> still 3 statements (O(1) vs 3*10=30).
+      const queriesFor1 = await countBatch(tBatched, [keys[0]!]);
+      const unsortedWithDupes = [...keys.toReversed(), keys[0]!, keys[4]!];
+      const queriesFor10 = await countBatch(tBatched, unsortedWithDupes);
+      expect(queriesFor1).toBe(3);
+      expect(queriesFor10).toBe(3);
+
+      // Single-key reference loop on the second tenant.
+      await withTenantTransaction(db.pool, tSingle, async (client) => {
+        for (const key of keys) {
+          await refreshExperimentLift(client, tSingle, key);
+        }
+      });
+
+      const readAll = (tenantId: string) =>
+        withTenantTransaction(db.pool, tenantId, (client) =>
+          client.query<{
+            rollup_date: string;
+            experiment_key: string;
+            currency_code: string;
+            surface: string;
+            slot: string;
+            variant_key: string;
+            inc: string;
+          }>(
+            `select to_char(rollup_date, 'YYYY-MM-DD') as rollup_date, experiment_key, currency_code,
+                    surface, slot, variant_key, incremental_revenue_cents::text as inc
+             from convert.events_rollup_daily
+             order by rollup_date, experiment_key, currency_code, surface, slot, variant_key`,
+          ),
+        );
+
+      const batchedRows = (await readAll(tBatched)).rows;
+      const singleRows = (await readAll(tSingle)).rows;
+      expect(batchedRows.length).toBeGreaterThan(20);
+      expect(batchedRows).toEqual(singleRows);
+      // Sanity check that non-zero lift values were actually computed, including for the deleted experiment.
+      expect(
+        batchedRows.some((r) => r.experiment_key === "exp_03_deleted" && Number(r.inc) !== 0),
+      ).toBe(true);
+      expect(
+        batchedRows
+          .filter((r) => r.experiment_key === "exp_05_no_holdout_imp")
+          .every((r) => r.inc === "0"),
+      ).toBe(true);
+
+      // Daily lift workflow uses refreshExperimentLiftBatch cleanly across all 6 keys on 2026-04-01.
+      await ensureWorkflowSchema(db.pool);
+      const runner = new PostgresWorkflowRunner({ sql: db.pool });
+      registerConvertWorkflows(runner, {
+        pool: db.pool,
+        surveyExportSink: async () => ({ exportRef: "unused" }),
+      });
+      const started = await startRollupExperimentLiftDaily(runner, {
+        tenantId: tBatched,
+        rollupDate: "2026-04-01",
+      });
+      await runner.runUntilIdle("test-lift-worker");
+      const run = await runner.getRun(started.runId);
+      expect(run?.status).toBe("completed");
+      expect(run?.output).toEqual({ experimentDays: 6 });
+      expect((await readAll(tBatched)).rows).toEqual(singleRows);
+    });
+
+    it("computes exact BigInt rational lift without float drift, preserves >2^53 precision, and guards PG bigint overflow", async () => {
+      // Pure unit checks for exact rational ties-toward-+Infinity rounding and PG bigint bounds.
+      expect(roundRatioHalfUp(1n, 2n)).toBe(1n);
+      expect(roundRatioHalfUp(3n, 2n)).toBe(2n);
+      expect(roundRatioHalfUp(-1n, 2n)).toBe(0n);
+      expect(roundRatioHalfUp(-3n, 2n)).toBe(-1n);
+      expect(roundRatioHalfUp(-5n, 4n)).toBe(-1n);
+      expect(roundRatioHalfUp(-7n, 4n)).toBe(-2n);
+      expect(roundRatioHalfUp(0n, 10n)).toBe(0n);
+      expect(() => roundRatioHalfUp(1n, 0n)).toThrow(RangeError);
+
+      // Float-drift trap: 4 - 50 * (700 / 10_000) = 0.5 exactly -> 1 cent (IEEE-754 float produces 0).
+      expect(computeIncrementalRevenueCents(4n, 50n, 700n, 10_000n, false)).toBe(1n);
+      expect(computeIncrementalRevenueCents(3n, 50n, 700n, 10_000n, false)).toBe(0n);
+      expect(computeIncrementalRevenueCents(2n, 50n, 700n, 10_000n, false)).toBe(-1n);
+      expect(computeIncrementalRevenueCents(0n, 25n, 700n, 10_000n, false)).toBe(-2n);
+      // Precision beyond Number.MAX_SAFE_INTEGER (9007199254740991).
+      expect(computeIncrementalRevenueCents(9_007_199_254_740_995n, 2n, 10n, 10n, false)).toBe(
+        9_007_199_254_740_993n,
+      );
+      expect(computeIncrementalRevenueCents(PG_BIGINT_MAX, 1n, 0n, 1n, false)).toBe(PG_BIGINT_MAX);
+      expect(computeIncrementalRevenueCents(0n, 1n, PG_BIGINT_MAX, 1n, false)).toBe(
+        PG_BIGINT_MIN + 1n,
+      );
+      expect(() => computeIncrementalRevenueCents(PG_BIGINT_MAX + 1n, 1n, 0n, 1n, false)).toThrow(
+        RangeError,
+      );
+      expect(() => computeIncrementalRevenueCents(0n, 2n, PG_BIGINT_MAX, 1n, false)).toThrow(
+        RangeError,
+      );
+
+      // Live PG18 end-to-end verification of exact rational rounding, >2^53 bigint binding, and overflow guard.
+      const t = (await provisionPilotTenant(db.pool, "5014")).tenantId;
+      const date = "2026-04-10";
+      await withTenantTransaction(db.pool, t, async (client) => {
+        for (const expKey of ["exp_exact_ties", "exp_bigint_precision", "exp_bigint_overflow"]) {
+          await client.query(
+            `insert into convert.experiments
+               (tenant_id, key, name, surface, slot, status, variants_json)
+             values ($1, $2, $2, 'checkout', 's1', 'running', $3::jsonb)`,
+            [
+              t,
+              expKey,
+              JSON.stringify([
+                { variantKey: "ctl", weight: 50, isHoldout: true },
+                { variantKey: "treat", weight: 50, isHoldout: false },
+              ]),
+            ],
+          );
+        }
+
+        const rows: Array<[string, string, string, string]> = [
+          // Holdout baseline: 700 / 10_000 = 0.07 exactly.
+          ["exp_exact_ties", "ctl", "10000", "700"],
+          ["exp_exact_ties", "t_pos_half", "50", "4"], // 4 - 3.5 = +0.5 -> 1 (float gives 0!)
+          ["exp_exact_ties", "t_neg_half", "50", "3"], // 3 - 3.5 = -0.5 -> 0
+          ["exp_exact_ties", "t_neg_one_half", "50", "2"], // 2 - 3.5 = -1.5 -> -1
+          ["exp_exact_ties", "t_neg_one_75", "25", "0"], // 0 - 1.75 = -1.75 -> -2
+          // > Number.MAX_SAFE_INTEGER precision preserved through BigInt compute + $8::bigint[] binding.
+          ["exp_bigint_precision", "ctl", "10", "10"],
+          ["exp_bigint_precision", "t_big", "2", "9007199254740995"], // 9007199254740995 - 2 = 9007199254740993
+          // Exceeds signed PG bigint minimum: 0 - 2 * PG_BIGINT_MAX < PG_BIGINT_MIN.
+          ["exp_bigint_overflow", "ctl", "1", PG_BIGINT_MAX.toString()],
+          ["exp_bigint_overflow", "t_ovf", "2", "0"],
+        ];
+        for (const [expKey, variant, imp, rev] of rows) {
+          await client.query(
+            `insert into convert.events_rollup_daily
+               (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+                impressions, attributed_revenue_cents)
+             values ($1, $2, 'checkout', 's1', '', $3, $4, 'USD', $5::bigint, $6::bigint)`,
+            [t, date, expKey, variant, imp, rev],
+          );
+        }
+      });
+
+      await withTenantTransaction(db.pool, t, (client) =>
+        refreshExperimentLiftBatch(client, t, [
+          { rollupDate: date, experimentKey: "exp_exact_ties", currencyCode: "USD" },
+          { rollupDate: date, experimentKey: "exp_bigint_precision", currencyCode: "USD" },
+        ]),
+      );
+
+      const saved = await withTenantTransaction(db.pool, t, (client) =>
+        client.query<{ experiment_key: string; variant_key: string; inc: string }>(
+          `select experiment_key, variant_key, incremental_revenue_cents::text as inc
+           from convert.events_rollup_daily
+           where experiment_key in ('exp_exact_ties', 'exp_bigint_precision')
+           order by experiment_key, variant_key`,
+        ),
+      );
+      expect(saved.rows).toEqual([
+        { experiment_key: "exp_bigint_precision", variant_key: "ctl", inc: "0" },
+        { experiment_key: "exp_bigint_precision", variant_key: "t_big", inc: "9007199254740993" },
+        { experiment_key: "exp_exact_ties", variant_key: "ctl", inc: "0" },
+        { experiment_key: "exp_exact_ties", variant_key: "t_neg_half", inc: "0" },
+        { experiment_key: "exp_exact_ties", variant_key: "t_neg_one_75", inc: "-2" },
+        { experiment_key: "exp_exact_ties", variant_key: "t_neg_one_half", inc: "-1" },
+        { experiment_key: "exp_exact_ties", variant_key: "t_pos_half", inc: "1" },
+      ]);
+
+      await expect(
+        withTenantTransaction(db.pool, t, (client) =>
+          refreshExperimentLiftBatch(client, t, [
+            { rollupDate: date, experimentKey: "exp_bigint_overflow", currencyCode: "USD" },
+          ]),
+        ),
+      ).rejects.toThrow(RangeError);
     });
   });
 

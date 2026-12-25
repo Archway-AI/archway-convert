@@ -47,6 +47,52 @@ export function formatMinorUnits(amount: number, currencyCode: string): string {
 
 /** The one decimal-money grammar: webhook parsing and the shared converter must both accept exactly this. */
 export const DECIMAL_MONEY_RE = /^(\d{1,16})(?:\.(\d{1,6}))?$/;
+const EXACT_DECIMAL_MONEY_RE = /^(\d+)(?:\.(\d+))?$/;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+export type ExactDecimalMoneyError =
+  "invalid_currency" | "invalid_format" | "fractional_minor_unit" | "overflow";
+
+export type ExactDecimalMoneyResult =
+  | { readonly ok: true; readonly minorUnits: number }
+  | { readonly ok: false; readonly reason: ExactDecimalMoneyError };
+
+/**
+ * Exact decimal-string to integer minor-unit conversion using BigInt arithmetic.
+ * Matches `crates/convert-kernel/src/shopify_abi.rs::minor_units` (`^\d+(?:\.\d+)?$`):
+ * accepts trailing zeros past the currency's ISO-4217 exponent, rejects any non-zero
+ * sub-minor-unit digit, and rejects magnitudes past `Number.MAX_SAFE_INTEGER`.
+ * Returns a structured failure reason so callers can map each case to their contract error type.
+ */
+export function parseExactDecimalMoneyResult(
+  raw: string,
+  currencyCode: string,
+): ExactDecimalMoneyResult {
+  const digits = currencyDigitsOrUndefined(currencyCode);
+  if (digits === undefined) return { ok: false, reason: "invalid_currency" };
+  if (typeof raw !== "string") return { ok: false, reason: "invalid_format" };
+  const match = EXACT_DECIMAL_MONEY_RE.exec(raw);
+  if (!match) return { ok: false, reason: "invalid_format" };
+  const whole = match[1]!;
+  const frac = match[2] ?? "";
+  const extra = frac.slice(digits);
+  if (/[1-9]/.test(extra)) return { ok: false, reason: "fractional_minor_unit" };
+  const kept = frac.slice(0, digits).padEnd(digits, "0");
+  const significant = (whole.replace(/^0+/, "") + kept).replace(/^0+/, "");
+  if (significant.length > 16) return { ok: false, reason: "overflow" };
+  const minor = significant === "" ? 0n : BigInt(significant);
+  if (minor > MAX_SAFE_BIGINT) return { ok: false, reason: "overflow" };
+  return { ok: true, minorUnits: Number(minor) };
+}
+
+/** Exact decimal-string to integer minor-unit conversion without floating-point drift, or undefined. */
+export function parseExactDecimalToMinorUnits(
+  raw: string,
+  currencyCode: string,
+): number | undefined {
+  const result = parseExactDecimalMoneyResult(raw, currencyCode);
+  return result.ok ? result.minorUnits : undefined;
+}
 
 /**
  * Exact decimal-string to integer minor-unit conversion without floating-point drift.
@@ -71,6 +117,6 @@ export function parseDecimalMoneyToMinorUnits(
   const kept = frac.slice(0, digits).padEnd(digits, "0");
   let minor = BigInt(whole) * 10n ** BigInt(digits) + BigInt(kept === "" ? "0" : kept);
   if (roundHalfUp && extra !== "" && extra.charCodeAt(0) >= 53) minor += 1n;
-  if (minor > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+  if (minor > MAX_SAFE_BIGINT) return undefined;
   return Number(minor);
 }

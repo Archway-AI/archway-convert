@@ -271,6 +271,99 @@ describe("guided builders", () => {
     expect(next["promoPlacements"]).toHaveLength(2);
   });
 
+  it("parses and formats promo free-shipping thresholds without float drift across currencies", () => {
+    const withCurrency = (key: string, currencyCode: string) => ({
+      ...profile,
+      promoPlacements: [
+        ...(profile["promoPlacements"] as Record<string, unknown>[]),
+        {
+          kind: "promo_bar",
+          key,
+          enabled: true,
+          currencyCode,
+          messages: ["Free shipping"],
+        },
+      ],
+    });
+    const buildThreshold = (
+      baseProfile: Record<string, unknown>,
+      key: string,
+      freeShippingThreshold: string,
+    ) => buildPromo(baseProfile, { ...promoDefaults, key, freeShippingThreshold });
+
+    // USD (2 decimals): exact values including 0 and 19.99; rejects sub-cent float-drift traps and non-decimals.
+    for (const [input, expected] of [
+      ["0", 0],
+      ["0.00", 0],
+      ["19.99", 1999],
+      ["19.5", 1950],
+      ["19.50", 1950],
+      ["50", 5000],
+      ["90071992547409.91", Number.MAX_SAFE_INTEGER],
+    ] as const) {
+      const built = accepted(buildThreshold(profile, "usd-bar", input));
+      expect(built["promoPlacements"], input).toContainEqual(
+        expect.objectContaining({ key: "usd-bar", freeShippingThresholdCents: expected }),
+      );
+    }
+    for (const bad of ["1.005", "35.855", "-1", "1e3", "0x10", "Infinity", "90071992547409.92"]) {
+      expect(buildThreshold(profile, "usd-bar", bad), bad).toMatchObject({ ok: false });
+    }
+
+    // JPY (0 decimals): accepts whole yen and trailing .0; rejects fractional yen.
+    const jpyProfile = withCurrency("jpy-bar", "JPY");
+    for (const [input, expected] of [
+      ["0", 0],
+      ["8000", 8000],
+      ["8000.0", 8000],
+    ] as const) {
+      const built = accepted(buildThreshold(jpyProfile, "jpy-bar", input));
+      expect(built["promoPlacements"], `JPY ${input}`).toContainEqual(
+        expect.objectContaining({ key: "jpy-bar", freeShippingThresholdCents: expected }),
+      );
+    }
+    for (const bad of ["8000.5", "1.005", "-100", "1e3"]) {
+      expect(buildThreshold(jpyProfile, "jpy-bar", bad), `JPY ${bad}`).toMatchObject({
+        ok: false,
+      });
+    }
+
+    // KWD (3 decimals): accepts 1.005 and 35.855 exactly; rejects 4th non-zero decimal.
+    const kwdProfile = withCurrency("kwd-bar", "KWD");
+    for (const [input, expected] of [
+      ["0", 0],
+      ["1.005", 1005],
+      ["35.855", 35855],
+      ["19.99", 19990],
+    ] as const) {
+      const built = accepted(buildThreshold(kwdProfile, "kwd-bar", input));
+      expect(built["promoPlacements"], `KWD ${input}`).toContainEqual(
+        expect.objectContaining({ key: "kwd-bar", freeShippingThresholdCents: expected }),
+      );
+    }
+    expect(buildThreshold(kwdProfile, "kwd-bar", "1.0005")).toMatchObject({ ok: false });
+
+    // Formatting strips trailing decimal zeros and avoids float division loss at MAX_SAFE_INTEGER.
+    const formatOf = (cents: number, currencyCode?: string) =>
+      promoFormFromEntry({
+        kind: "promo_bar",
+        key: "fmt",
+        messages: ["Hi"],
+        ...(currencyCode ? { currencyCode } : {}),
+        freeShippingThresholdCents: cents,
+      }).freeShippingThreshold;
+    expect(formatOf(8000, "JPY")).toBe("8000");
+    expect(formatOf(5000, "USD")).toBe("50");
+    expect(formatOf(5000)).toBe("50");
+    expect(formatOf(1950, "USD")).toBe("19.5");
+    expect(formatOf(1999, "USD")).toBe("19.99");
+    expect(formatOf(0, "USD")).toBe("0");
+    expect(formatOf(1005, "KWD")).toBe("1.005");
+    expect(formatOf(1050, "KWD")).toBe("1.05");
+    expect(formatOf(1000, "KWD")).toBe("1");
+    expect(formatOf(Number.MAX_SAFE_INTEGER, "USD")).toBe("90071992547409.91");
+  });
+
   it("builds choice and scale surveys with incentives", () => {
     const choice = accepted(buildSurvey(profile, { ...surveyDefaults, couponCode: "THANKS10" }));
     expect(choice["surveys"]).toContainEqual({
