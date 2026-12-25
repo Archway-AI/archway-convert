@@ -332,7 +332,7 @@ interface AttributableOrder {
 const byAscii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
- * Converts the server-recorded exposures each order belongs to: matched by order id, or by cart token hash when the
+ * Converts server-recorded exposures that preceded this order. Match by order id, or by cart token hash when the
  * order carries one (holdout and express-checkout orders often omit `note_attributes`). A client claim only ever
  * removes attribution: a claim the server never recorded, or one that names another variant, is rejected.
  *
@@ -388,12 +388,16 @@ async function attributeExposuresBatch(
   const consumed = new Set<string>();
   const perOrder: OrderAttribution[] = [];
   for (const { order, cartTokenHash } of orders) {
+    const orderedAtMs = order.orderedAt.getTime();
     const firstPerExperiment = new Map<string, AttributedExposure>();
     for (const row of chronological) {
       const mine =
         row.order_id === order.orderId ||
         (cartTokenHash !== null && row.cart_token_hash === cartTokenHash);
       if (!mine || consumed.has(row.exposure_id)) continue;
+      // A late paid webhook can arrive after its own Thank You page. Compare event times per order
+      // before consuming the exposure. A tie at millisecond precision cannot establish precedence.
+      if (!(orderedAtMs > Date.parse(row.exposed_at_iso))) continue;
       if (!firstPerExperiment.has(row.experiment_key)) {
         firstPerExperiment.set(row.experiment_key, row);
       }

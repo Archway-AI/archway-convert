@@ -35,7 +35,7 @@ function order(partial: Partial<OrderCreated> & Pick<OrderCreated, "orderId">): 
     cartToken: undefined,
     subtotalCents: 5000,
     currencyCode: "USD",
-    orderedAt: NOW,
+    orderedAt: new Date(Date.now() + 1_000),
     lines: [],
     checkoutExperiments: {},
     ...partial,
@@ -414,6 +414,59 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
       expect(support.rows[0]?.bad).toBe("0");
     });
   });
+
+  it.each([
+    { shop: "1010", deliveryFirst: true, offsetMs: -5000, attributed: 0 },
+    { shop: "1011", deliveryFirst: false, offsetMs: -5000, attributed: 0 },
+    { shop: "1012", deliveryFirst: false, offsetMs: 0, attributed: 0 },
+    { shop: "1013", deliveryFirst: false, offsetMs: 1000, attributed: 1 },
+  ])(
+    "uses order time for Thank You credit (delivery first $deliveryFirst, order offset $offsetMs ms)",
+    async ({ shop, deliveryFirst, offsetMs, attributed }) => {
+      const { tenantId } = await provisionPilotTenant(db.pool, shop);
+      const orderId = "gid://shopify/Order/404";
+      const cartToken = "cart-order-time";
+      const exposureTime = new Date(Date.now() - 60_000);
+      const paid = order({
+        orderId,
+        cartToken,
+        orderedAt: new Date(exposureTime.getTime() + offsetMs),
+      });
+      const deliver = () => consumeOrderCreated(deps(), tenantId, paid);
+
+      if (deliveryFirst)
+        expect(await deliver()).toMatchObject({ status: "processed", attributed: 0 });
+      await exposeCart(db, tenantId, cartToken, "monetize_upsell", false);
+      await withTenantTransaction(db.pool, tenantId, async (client) => {
+        await client.query(
+          "update convert.experiment_exposures set order_id = $1, exposed_at = $2",
+          [orderId, exposureTime],
+        );
+      });
+      if (!deliveryFirst)
+        expect(await deliver()).toMatchObject({ status: "processed", attributed });
+      expect(await deliver()).toMatchObject({ status: "duplicate" });
+
+      await withTenantTransaction(db.pool, tenantId, async (client) => {
+        const outcomes = await client.query(
+          `select converted_at, attributed_revenue_cents::int as revenue
+             from convert.experiment_exposures where order_id = $1`,
+          [orderId],
+        );
+        expect(outcomes.rows).toEqual([
+          {
+            converted_at: attributed ? paid.orderedAt : null,
+            revenue: attributed ? paid.subtotalCents : null,
+          },
+        ]);
+        const rollup = await client.query(
+          "select sum(orders_count)::int as orders from convert.events_rollup_daily where experiment_key = $1",
+          [EXPERIMENT],
+        );
+        expect(rollup.rows).toEqual([{ orders: attributed }]);
+      });
+    },
+  );
 
   it("attributes a holdout order without note_attributes through its cart token hash", async () => {
     const tenantD = (await provisionPilotTenant(db.pool, "1004")).tenantId;

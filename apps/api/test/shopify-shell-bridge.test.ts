@@ -1431,7 +1431,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         token: "ord-token-shell-order-1",
         subtotal_price: "79.50",
         currency: "USD",
-        created_at: "2026-12-25T16:00:00Z",
+        created_at: new Date(Date.now() + 1_000).toISOString(),
         customer: {
           id: 999888,
           email: "buyer-secret@example.com",
@@ -1748,6 +1748,22 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       });
       expect(malformed.status).toBe(200);
       expect(await malformed.json()).toEqual({ status: "ignored_malformed", tenantId: tenantA });
+    });
+
+    it("never substitutes delivery time for a missing or malformed order timestamp", async () => {
+      const shop = newShop();
+      const { tenantId } = await provision(shop);
+      for (const created_at of [undefined, "invalid", "2026-12-21T11:00:00"]) {
+        const response = await shell("order-event", {
+          ...shop,
+          topic: "orders/paid",
+          body: sampleOrderJson({ created_at }),
+        });
+        expect(await response.json()).toEqual({ status: "ignored_malformed", tenantId });
+      }
+      await withTenantTransaction(h.db.pool, tenantId, async (client) => {
+        expect((await client.query("select 1 from convert.order_receipts")).rows).toEqual([]);
+      });
     });
 
     it("verifies Shopify order ownership before consumption (drops foreign orders, returns retryable 503 when lookup unavailable)", async () => {

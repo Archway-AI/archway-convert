@@ -47,7 +47,7 @@ function toOrder(delivery: Delivery): OrderCreated {
     cartToken: delivery.cartToken,
     subtotalCents: delivery.subtotalCents,
     currencyCode: "USD",
-    orderedAt: NOW,
+    orderedAt: new Date(Date.now() + 1_000),
     lines: delivery.lines.map(([product, variant]) => ({
       productId: P(product),
       variantId: V(variant),

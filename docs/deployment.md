@@ -267,6 +267,14 @@ Each process refuses a repeated request inside the window with 401 `replayed_req
 
 `POST /v1/host/shopify/shell/storefront-session` lets the Shopify App hand storefront surfaces a credential without holding the storefront signing key. Convert signs with `CONVERT_STOREFRONT_SESSION_SECRET`; set it alongside `SHOPIFY_SHELL_PROVISIONING_SECRET`, or the route returns 503 `storefront_session_not_configured`. The body takes `shopDomain`, an optional lowercase `tenantId` to cross-check, an optional `subjectToken` (plain text, at most 256 characters) and an optional `ttlSeconds` from 60 to 3600 (default 900). A shop with no active installed tenant returns 404 `unknown_tenant`, a `tenantId` that differs returns 403 `tenant_mismatch`, and a bad body returns 400. Success returns `{ "status": "minted", "token", "tenantId", "expiresAtIso" }`. The token is scoped to `storefront` and works as a bearer on `/v1/offers`, `/v1/promos` and, when enabled, `/v1/quizzes`.
 
+### Order timing and experiment lift
+
+Both hosts must send the original order creation time in `created_at` with a UTC offset or `Z`. Missing, invalid or timezone-free timestamps fail order validation. The Shopify shell returns `ignored_malformed` without writing a receipt. Never substitute a payment, webhook or retry timestamp.
+
+Attribution requires order creation strictly after the recorded exposure. A tied millisecond, an older purchase and a delayed payment on an existing order earn no credit. Receipts, co-purchase counts and erasure links still follow normal processing for valid orders. Timestamp precision and clock skew can undercount close purchases. A Thank You page needs a distinct later purchase to demonstrate conversion. The initial order total cannot measure an amendment or refund.
+
+This rule applies to new deliveries. Existing exposure records and rollups are unchanged. Before promoting a winner, reconcile historical results or start a fresh experiment key if the original order may have been counted after the fact. Promotion tests conversion counts. Check costs and refunds separately before making profit claims.
+
 ## Optional integrations
 
 - Set `CONVERT_STOREFRONT_SESSION_SECRET` to a separate random signing key of at least 16 bytes. Issue a short-lived token server-side with `signStorefrontSessionToken`. Pass it as a bearer token or `X-Archway-Storefront-Token` on storefront requests. Without this key, offers, promos and lead capture return 401.
