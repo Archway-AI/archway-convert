@@ -260,6 +260,9 @@ async function handleHostWebhook(
   if (result.status === "duplicate") {
     return { status: 200, body: { outcome: "duplicate" } };
   }
+  if (result.status === "ignored_redacted_order") {
+    return { status: 200, body: { outcome: "ignored_redacted_order" } };
+  }
   return {
     status: 200,
     body: {

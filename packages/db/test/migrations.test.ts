@@ -27,6 +27,7 @@ const EXPECTED_TABLES = [
   "post_purchase_funnel_state",
   "promo_placements",
   "quizzes",
+  "redacted_orders",
   "rulesets",
   "survey_impressions",
   "survey_questions",

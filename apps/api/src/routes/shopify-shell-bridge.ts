@@ -1089,6 +1089,13 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
       if (result.status === "duplicate") {
         return c.json({ status: "duplicate", tenantId }, 200, SHOPIFY_SHELL_SECURITY_HEADERS);
       }
+      if (result.status === "ignored_redacted_order") {
+        return c.json(
+          { status: "ignored_redacted_order", tenantId },
+          200,
+          SHOPIFY_SHELL_SECURITY_HEADERS,
+        );
+      }
       return c.json(
         {
           status: "processed",

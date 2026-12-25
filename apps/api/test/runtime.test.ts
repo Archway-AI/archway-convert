@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { signShopifyWebhook, signStorefrontSessionToken } from "../src/index.ts";
@@ -1156,6 +1156,168 @@ describe("standalone services on PostgreSQL 18", () => {
     } finally {
       await close();
       await new Promise<void>((resolve) => bridge.close(() => resolve()));
+    }
+  });
+
+  it("NEW-P1-01: binds order ownership lookup to CONVERT_SHOPIFY_CATALOG_BRIDGE_URL in catalog-only production mode", async () => {
+    const shellSecret = "shell-order-lookup-prod-secret-0123456789ab";
+    const orderLookupRequests: Array<{ shopId: string; orderId: string; signature: string }> = [];
+    const ownershipModes = new Map<string, "confirmed" | "not_found" | "unavailable">([
+      ["5501", "confirmed"],
+      ["5502", "not_found"],
+      ["5503", "unavailable"],
+    ]);
+
+    const shellStub = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        if (req.url === "/v1/host/convert/order") {
+          const timestamp = String(req.headers["x-archway-timestamp"] ?? "");
+          const nonce = String(req.headers["x-archway-nonce"] ?? "");
+          const signature = String(req.headers["x-archway-signature"] ?? "");
+          const expected = `v2=${createHmac("sha256", shellSecret)
+            .update(
+              [
+                "shopify-shell-convert-order-v1",
+                "POST",
+                "/v1/host/convert/order",
+                timestamp,
+                nonce,
+                rawBody,
+              ].join("\n"),
+            )
+            .digest("hex")}`;
+          expect(signature).toBe(expected);
+          const parsed = JSON.parse(rawBody) as { shopId: string; orderId: string };
+          orderLookupRequests.push({ ...parsed, signature });
+          const verdict = ownershipModes.get(parsed.orderId) ?? "not_found";
+          if (verdict === "unavailable") {
+            res.statusCode = 503;
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ error: "unavailable" }));
+            return;
+          }
+          res.statusCode = 200;
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ status: verdict }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => shellStub.listen(0, "127.0.0.1", () => resolve()));
+    const stubPort = (shellStub.address() as AddressInfo).port;
+
+    const { server, close } = await bootConvertApiServer({
+      NODE_ENV: "production",
+      DATABASE_URL: db.connectionString,
+      PORT: "0",
+      CONVERT_SUBJECT_HASH_KEY: "k".repeat(32),
+      CONVERT_PROVIDER_SECRET: "p".repeat(32),
+      CONVERT_ADMIN_TOKEN: "a".repeat(32),
+      CONVERT_ADMIN_TENANT_IDS: "all",
+      SHOPIFY_SHELL_PROVISIONING_SECRET: shellSecret,
+      CONVERT_SHOPIFY_CATALOG_BRIDGE_URL: `http://127.0.0.1:${stubPort}`,
+    });
+
+    const signedShellPost = async (path: string, payload: unknown) => {
+      const rawBody = JSON.stringify(payload);
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const nonce = randomBytes(16).toString("hex");
+      const sig = `v2=${createHmac("sha256", shellSecret)
+        .update(["shopify-shell-bridge-v1", "POST", path, timestamp, nonce, rawBody].join("\n"))
+        .digest("hex")}`;
+      return fetch(`http://127.0.0.1:${server.port}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-archway-timestamp": timestamp,
+          "x-archway-nonce": nonce,
+          "x-archway-signature": sig,
+        },
+        body: rawBody,
+      });
+    };
+
+    try {
+      const shopDomain = "catalog-only-orders.myshopify.com";
+      const shopId = "88776655";
+      const provRes = await signedShellPost("/v1/host/shopify/shell/provision", {
+        shopDomain,
+        shopId,
+        scopes: ["read_orders", "read_products"],
+      });
+      expect(provRes.status).toBe(200);
+      const { tenantId: shellTenantId } = (await provRes.json()) as { tenantId: string };
+
+      const orderBody = (id: number) =>
+        JSON.stringify({
+          id,
+          admin_graphql_api_id: `gid://shopify/Order/${id}`,
+          subtotal_price: "45.00",
+          currency: "USD",
+          created_at: "2026-12-25T16:00:00Z",
+          line_items: [
+            { product_id: 10, variant_id: 100, quantity: 1 },
+            { product_id: 20, variant_id: 200, quantity: 1 },
+          ],
+        });
+
+      const okRes = await signedShellPost("/v1/host/shopify/shell/order-event", {
+        shopDomain,
+        shopId,
+        topic: "orders/paid",
+        body: orderBody(5501),
+        webhookId: "wh-cat-only-5501",
+      });
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toMatchObject({
+        status: "processed",
+        tenantId: shellTenantId,
+      });
+
+      const foreignRes = await signedShellPost("/v1/host/shopify/shell/order-event", {
+        shopDomain,
+        shopId,
+        topic: "orders/paid",
+        body: orderBody(5502),
+        webhookId: "wh-cat-only-5502",
+      });
+      expect(foreignRes.status).toBe(200);
+      expect(await foreignRes.json()).toEqual({
+        status: "ignored_foreign_order",
+        tenantId: shellTenantId,
+      });
+
+      const unavailRes = await signedShellPost("/v1/host/shopify/shell/order-event", {
+        shopDomain,
+        shopId,
+        topic: "orders/paid",
+        body: orderBody(5503),
+        webhookId: "wh-cat-only-5503",
+      });
+      expect(unavailRes.status).toBe(503);
+      expect(await unavailRes.json()).toEqual({ error: "order_ownership_unavailable" });
+
+      expect(orderLookupRequests.map((r) => [r.shopId, r.orderId])).toEqual([
+        [shopId, "5501"],
+        [shopId, "5502"],
+        [shopId, "5503"],
+      ]);
+
+      const stored = await withTenantTransaction(db.pool, shellTenantId, (client) =>
+        client.query<{ order_id: string }>(
+          "select order_id from convert.order_receipts where tenant_id = $1 order by order_id",
+          [shellTenantId],
+        ),
+      );
+      expect(stored.rows.map((r) => r.order_id)).toEqual(["gid://shopify/Order/5501"]);
+    } finally {
+      await close();
+      await new Promise<void>((resolve) => shellStub.close(() => resolve()));
     }
   });
 });

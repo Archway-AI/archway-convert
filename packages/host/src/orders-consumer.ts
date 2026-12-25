@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { DECIMAL_MONEY_RE, parseDecimalMoneyToMinorUnits } from "@archwayai/convert-config";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
 import {
@@ -299,7 +300,12 @@ export type OrderConsumeResult =
       readonly attributed: number;
       readonly rejectedClaims: number;
     }
-  | { readonly status: "duplicate" };
+  | { readonly status: "duplicate" }
+  | { readonly status: "ignored_redacted_order" };
+
+function hashRedactedOrderId(orderId: string): string {
+  return createHash("sha256").update(orderId, "utf8").digest("hex");
+}
 
 interface AttributedExposure {
   readonly exposure_id: string;
@@ -515,6 +521,7 @@ interface OrderBatchState {
 
 type CommittedOrder =
   | { readonly status: "duplicate" }
+  | { readonly status: "ignored_redacted_order" }
   | {
       readonly status: "processed";
       readonly edgesUpdated: number;
@@ -665,41 +672,67 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
         pending.push({ queued, index });
       });
 
-      // The tenant co-purchase lock (the key `lockTenantCopurchase` takes) rides in the receipt insert's round-trip.
-      const lockCte = `with locked as (
+      // Acquire the tenant co-purchase lock (the same lock `convert.redact_customer_orders` takes)
+      // and check durable redaction exclusions before inserting any receipts or linking post-purchase rows.
+      const pendingHashes = pending.map(({ queued }) => hashRedactedOrderId(queued.order.orderId));
+      const redactedRes = await client.query<{ order_id_hash: string }>(
+        `with locked as (
            select pg_advisory_xact_lock(hashtextextended('convert.copurchase:' || lower($1::text), 0))
-         )`;
+         )
+         select r.order_id_hash
+           from locked
+           cross join convert.redacted_orders r
+          where r.tenant_id = $1::uuid
+            and r.order_id_hash = any($2::text[])`,
+        [tenantId, pendingHashes],
+      );
+      const redactedHashes = new Set(redactedRes.rows.map((row) => row.order_id_hash));
+      const eligiblePending: Array<{ queued: QueuedOrder; index: number }> = [];
+      for (let i = 0; i < pending.length; i++) {
+        const entry = pending[i]!;
+        if (!redactedHashes.has(pendingHashes[i]!)) {
+          eligiblePending.push(entry);
+        }
+      }
+      if (redactedHashes.size > 0) {
+        batch.forEach((queued, index) => {
+          if (redactedHashes.has(hashRedactedOrderId(queued.order.orderId))) {
+            orders[index] = { status: "ignored_redacted_order" };
+          }
+        });
+      }
+      if (eligiblePending.length === 0) {
+        return { orders, refresh: undefined };
+      }
+
       const receipts =
-        pending.length === 1
+        eligiblePending.length === 1
           ? await client.query<{ order_id: string }>(
-              `${lockCte}
-               insert into convert.order_receipts
+              `insert into convert.order_receipts
                  (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at,
                   checkout_token, order_token)
-               select $1::uuid, $2, $3::jsonb, $4, $5, $6, $7, $8 from locked
+               values ($1::uuid, $2, $3::jsonb, $4, $5, $6, $7, $8)
                on conflict (tenant_id, order_id) do nothing
                returning order_id`,
               [
                 tenantId,
-                pending[0]!.queued.order.orderId,
-                JSON.stringify(pending[0]!.queued.items),
-                pending[0]!.queued.order.subtotalCents,
-                pending[0]!.queued.order.currencyCode,
-                pending[0]!.queued.order.orderedAt,
-                pending[0]!.queued.order.checkoutToken ?? null,
-                pending[0]!.queued.order.orderToken ?? null,
+                eligiblePending[0]!.queued.order.orderId,
+                JSON.stringify(eligiblePending[0]!.queued.items),
+                eligiblePending[0]!.queued.order.subtotalCents,
+                eligiblePending[0]!.queued.order.currencyCode,
+                eligiblePending[0]!.queued.order.orderedAt,
+                eligiblePending[0]!.queued.order.checkoutToken ?? null,
+                eligiblePending[0]!.queued.order.orderToken ?? null,
               ],
             )
           : await client.query<{ order_id: string }>(
-              `${lockCte}
-               insert into convert.order_receipts
+              `insert into convert.order_receipts
                  (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at,
                   checkout_token, order_token)
                select $1::uuid, x.order_id, x.lines_json::jsonb, x.subtotal_cents, x.currency_code,
                       x.ordered_at, x.checkout_token, x.order_token
-               from locked
-               cross join unnest($2::text[], $3::text[], $4::bigint[], $5::text[], $6::timestamptz[],
-                                 $7::text[], $8::text[])
+               from unnest($2::text[], $3::text[], $4::bigint[], $5::text[], $6::timestamptz[],
+                           $7::text[], $8::text[])
                  as x(order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token,
                       order_token)
                order by x.order_id
@@ -707,22 +740,22 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
                returning order_id`,
               [
                 tenantId,
-                pending.map(({ queued }) => queued.order.orderId),
-                pending.map(({ queued }) => JSON.stringify(queued.items)),
-                pending.map(({ queued }) => queued.order.subtotalCents),
-                pending.map(({ queued }) => queued.order.currencyCode),
-                pending.map(({ queued }) => queued.order.orderedAt),
-                pending.map(({ queued }) => queued.order.checkoutToken ?? null),
-                pending.map(({ queued }) => queued.order.orderToken ?? null),
+                eligiblePending.map(({ queued }) => queued.order.orderId),
+                eligiblePending.map(({ queued }) => JSON.stringify(queued.items)),
+                eligiblePending.map(({ queued }) => queued.order.subtotalCents),
+                eligiblePending.map(({ queued }) => queued.order.currencyCode),
+                eligiblePending.map(({ queued }) => queued.order.orderedAt),
+                eligiblePending.map(({ queued }) => queued.order.checkoutToken ?? null),
+                eligiblePending.map(({ queued }) => queued.order.orderToken ?? null),
               ],
             );
       await linkPostPurchaseOrders(
         client,
         tenantId,
-        pending.map(({ queued }) => queued.order),
+        eligiblePending.map(({ queued }) => queued.order),
       );
       const insertedIds = new Set(receipts.rows.map((row) => row.order_id));
-      const fresh = pending.filter(({ queued }) => insertedIds.has(queued.order.orderId));
+      const fresh = eligiblePending.filter(({ queued }) => insertedIds.has(queued.order.orderId));
       const rebuildRequired = await copurchaseRebuildRequired(client, tenantId);
       if (fresh.length === 0) {
         if (!rebuildRequired) return { orders, refresh: undefined };
@@ -790,7 +823,7 @@ async function linkPostPurchaseOrders(
 }
 
 function consumeResult(result: CommittedOrder): OrderConsumeResult {
-  return result.status === "duplicate"
+  return result.status === "duplicate" || result.status === "ignored_redacted_order"
     ? result
     : {
         status: "processed",
@@ -818,7 +851,11 @@ async function settleOrderBatch(
   try {
     for (const [index, queued] of batch.entries()) {
       const result = committed.orders[index]!;
-      if (result.status === "duplicate" || result.attributed.length === 0) {
+      if (
+        result.status === "duplicate" ||
+        result.status === "ignored_redacted_order" ||
+        result.attributed.length === 0
+      ) {
         queued.resolve(consumeResult(result));
         continue;
       }
