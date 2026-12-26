@@ -137,6 +137,12 @@ export function SrmCallout({ names }: { names: readonly string[] }) {
 }
 
 const guardrailLabels: Record<string, string> = {
+  profit_incomplete: "Supply costs and cumulative refunds for every attributed order",
+  profit_stale: "Refresh outdated costs and refunds",
+  profit_mismatch: "Check that order totals, currencies and experiment assignments match",
+  profit_not_positive: "The variant must earn a profit and improve on control",
+  profit_uncertain: "Chance to beat control on profit is still below the threshold",
+  profit_unavailable: "Profit could not be calculated",
   srm_detected: "Traffic split does not match the set weights",
   missing_exposures: "Each version needs more visitors",
   insufficient_control_exposures: "Control needs more visitors",

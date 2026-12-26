@@ -1022,6 +1022,29 @@ describe("date windows", () => {
     }
   });
 
+  it.each([
+    [null, null, "profit_stale", "Profit unavailable", "Refresh outdated costs and refunds"],
+    [-2400, 0.2, "profit_not_positive", "-$24.00", "The variant must earn a profit"],
+    [9600, 0.93, null, "+$96.00", "93.0% chance to beat control on profit"],
+  ] as const)(
+    "shows profit of %s separately from conversion",
+    async (incrementalCents, probability, failure, amount, reason) => {
+      const treatment = {
+        ...experiment,
+        srmWarning: false,
+        guardrailsPassed: failure === null,
+        guardrailReasons: failure ? [failure] : [],
+        profit: { currencyCode: "USD", incrementalCents, probability },
+      };
+      mockReports({ ...report, experiments: [treatment] }, exportPair);
+      const html = await mounted(await Dashboard());
+      expect(html).toContain(amount);
+      expect(html).toContain(reason);
+      expect(html.includes("Promote winner variant")).toBe(failure === null);
+      expect(html).not.toContain("Promotion checks conversion only.");
+    },
+  );
+
   it("only offers promotion in the 30-day decision window", async () => {
     const ready = {
       ...experiment,
@@ -1038,6 +1061,7 @@ describe("date windows", () => {
     expect(render(await Dashboard())).not.toContain("Promote winner");
     const decision = await mounted(await Dashboard());
     expect(decision).toMatch(/>Ready to promote</);
+    expect(decision).toContain("Promotion checks conversion only.");
     expect(decision).toContain("Promote winner variant for pair");
     expect(decision).not.toContain("30-day window");
     expect(decision).toContain('href="/surveys">View surveys');

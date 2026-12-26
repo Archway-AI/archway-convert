@@ -55,6 +55,11 @@ export interface LiveOverviewResponse extends Report {
     srmWarning: boolean;
     bayesianWinProbability: number;
     guardrailsPassed: boolean;
+    profit?: {
+      currencyCode: string;
+      incrementalCents: number | null;
+      probability: number | null;
+    };
     guardrailReasons: string[];
     significant: boolean;
     statusLabel: string;
@@ -146,6 +151,15 @@ const sanitizers: { [K in keyof Reports]: (raw: unknown) => Reports[K] | null } 
         srmWarning: e.srmWarning,
         bayesianWinProbability: e.bayesianWinProbability,
         guardrailsPassed: e.guardrailsPassed,
+        ...(e.profit
+          ? {
+              profit: {
+                currencyCode: e.profit.currencyCode,
+                incrementalCents: e.profit.incrementalCents,
+                probability: e.profit.probability,
+              },
+            }
+          : {}),
         guardrailReasons: [...e.guardrailReasons],
         significant: e.significant,
         statusLabel: e.statusLabel,
@@ -323,6 +337,20 @@ const checks: { [P in keyof Reports]: (data: Reports[P]) => boolean } = {
         e.bayesianWinProbability >= 0 &&
         e.bayesianWinProbability <= 1 &&
         typeof e.guardrailsPassed === "boolean" &&
+        (e.profit === undefined ||
+          (e.profit !== null &&
+            typeof e.profit.currencyCode === "string" &&
+            /^[A-Z]{3}$/.test(e.profit.currencyCode) &&
+            (e.profit.incrementalCents === null ||
+              Number.isSafeInteger(e.profit.incrementalCents)) &&
+            (e.profit.probability === null ||
+              (numeric(e.profit.probability) &&
+                e.profit.probability >= 0 &&
+                e.profit.probability <= 1)) &&
+            (!e.guardrailsPassed ||
+              (e.profit.incrementalCents !== null &&
+                e.profit.incrementalCents > 0 &&
+                e.profit.probability !== null)))) &&
         Array.isArray(e.guardrailReasons) &&
         e.guardrailReasons.every((r) => typeof r === "string" && /^[a-z_]+$/.test(r)) &&
         typeof e.significant === "boolean" &&

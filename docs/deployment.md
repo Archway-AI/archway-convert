@@ -273,7 +273,35 @@ Both hosts must send the original order creation time in `created_at` with a UTC
 
 Attribution requires order creation strictly after the recorded exposure. A tied millisecond, an older purchase and a delayed payment on an existing order earn no credit. Receipts, co-purchase counts and erasure links still follow normal processing for valid orders. Timestamp precision and clock skew can undercount close purchases. A Thank You page needs a distinct later purchase to demonstrate conversion. The initial order total cannot measure an amendment or refund.
 
-This rule applies to new deliveries. Existing exposure records and rollups are unchanged. Before promoting a winner, reconcile historical results or start a fresh experiment key if the original order may have been counted after the fact. Promotion tests conversion counts. Check costs and refunds separately before making profit claims.
+This rule applies to new deliveries. Existing exposure records and rollups are unchanged. Before promoting a winner, reconcile historical results or start a fresh experiment key if the original order may have been counted after the fact.
+
+## Require contribution profit before promotion
+
+After migration `0025`, register each profit goal before starting the experiment. A tenant and experiment key with no policy still uses conversion checks alone. Gross revenue, conversion lift and a significant result each say nothing about profit. The Shopify bridge and Commerce order endpoint deliver receipts. Neither supplies a settled refund or cost feed.
+
+Use a trusted settlement writer outside the application role. Bind the transaction to the tenant with `SELECT set_config('app.current_tenant_id', $1, true)` and take the tenant row lock first with `SELECT tenant_id FROM convert.tenants WHERE tenant_id=$1 FOR UPDATE`. Use bound parameters for each statement. Register an ISO currency, a maximum settlement age in seconds and a minimum probability of improving on the control. Choose these for the merchant's data cadence and decision criteria. The policy survives profile removal and is erased during full shop redaction.
+
+```sql
+INSERT INTO convert.experiment_profit_policies
+  (tenant_id, experiment_key, currency_code, max_age_seconds, min_win_probability)
+VALUES ($1, $2, $3, $4, $5);
+```
+
+Reconcile each attributed receipt to one cumulative snapshot in the same currency and integer minor units. Gross merchandise revenue less merchant-funded discounts must equal the receipt subtotal. Deduplicate refund transaction IDs upstream and include all line costs, including gifts. Use zero only for a verified zero. Omit an unsettled order. To withdraw a previously supplied cost, write a newer snapshot with NULL cost of goods. Both cases block promotion. The `as_of` time is the earliest confirmed coverage time across costs and refunds. Never refresh it merely because a job ran. Apply a batch in a single tenant transaction.
+
+```sql
+INSERT INTO convert.order_profit
+  (tenant_id, order_id, currency_code, gross_cents, discount_cents, refunded_cents, cogs_cents, as_of)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (tenant_id, order_id) DO UPDATE SET
+  currency_code = excluded.currency_code, gross_cents = excluded.gross_cents,
+  discount_cents = excluded.discount_cents, refunded_cents = excluded.refunded_cents,
+  cogs_cents = excluded.cogs_cents, as_of = excluded.as_of;
+```
+
+An identical snapshot is a no-op. The writer must reconcile conflicting timestamps, future observations and decreases in cumulative refunds before retrying. Receipt erasure or expiry also removes its snapshot.
+
+Overview and the promotion plan expose `profit` for protected treatments. The server rechecks the last 30 days at promotion, even with `force`. It requires the existing conversion and traffic checks, complete fresh matching settlements, positive treatment contribution and positive projected incremental contribution at the policy threshold. A profile import cannot declare a new protected winner. Contribution is merchandise subtotal less cumulative refunds and cost of goods. It excludes overhead, fees, shipping and future refunds. The estimate uses the recorded conversion per exposure. It does not measure lifetime value. A later refund does not automatically reverse an earlier promotion. Review subsequent settlements and restore the saved running profile with the current version if needed.
 
 ## Optional integrations
 

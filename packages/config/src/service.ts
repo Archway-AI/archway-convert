@@ -867,6 +867,27 @@ export async function persistProfileInTx(
   const bindingErrors = await hostBindingErrorsInTx(client, state, canonicalDesired);
   if (bindingErrors.length > 0) throw new ConfigValidationError(bindingErrors);
   options.verify?.();
+  // A profile may restore a running test or retain an existing verdict. Only promotion can
+  // declare a new winner for a key whose profit policy lives outside the editable profile.
+  const declared = canonicalDesired.experiments.filter((experiment) => {
+    if (!experiment.winnerVariantKey) return false;
+    const current = currentProfile.experiments.find(({ key }) => key === experiment.key);
+    return (
+      current?.winnerVariantKey !== experiment.winnerVariantKey ||
+      current.status !== experiment.status ||
+      JSON.stringify(current.variants) !== JSON.stringify(experiment.variants)
+    );
+  });
+  if (declared.length) {
+    const policies = await client.query(
+      "select 1 from convert.experiment_profit_policies where tenant_id=$1 and experiment_key=any($2::text[]) limit 1",
+      [tenant.tenant_id, declared.map(({ key }) => key)],
+    );
+    if (policies.rowCount)
+      throw new ConfigValidationError([
+        "Use promote-winner to verify profit before declaring this winner.",
+      ]);
+  }
   const desiredDigest = computeProfileDigest(canonicalDesired);
   const plan = planProfileDiff(currentProfile, canonicalDesired);
 
@@ -1105,12 +1126,17 @@ export async function promoteExperimentWinner(
       if (!winnerVariant) throw new InvalidWinnerError("unknown", winnerVariantKey);
       // Control is a property of the winning variant itself, never inferred from the treatment list.
       const isControl = winnerVariant.isHoldout === true;
-      if (isControl && !force) throw new InvalidWinnerError("control", winnerVariantKey);
+      if (isControl && (!force || plan.profitRequired))
+        throw new InvalidWinnerError("control", winnerVariantKey);
       const treatment = isControl
         ? undefined
         : plan.treatments.find((t) => t.treatmentVariantKey === winnerVariantKey);
       if (!isControl && !treatment) throw new InvalidWinnerError("unknown", winnerVariantKey);
-      if (!force && treatment && (!treatment.guardrailsPassed || treatment.srmWarning)) {
+      if (
+        treatment &&
+        (!force || plan.profitRequired) &&
+        (!treatment.guardrailsPassed || treatment.srmWarning)
+      ) {
         throw new PromotionGuardrailError(treatment);
       }
       await client.query(

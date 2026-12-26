@@ -1,12 +1,15 @@
 import { isValidUuid, type DbClient } from "@archwayai/convert-db";
 import {
   computeExperimentLiftWasm,
+  computeNetMarginLiftWasm,
+  type NetMarginArm,
   type ConvertKernel,
   type ExperimentVariant,
   type LiftArm,
   type LiftInput,
 } from "@archwayai/convert-rules-engine";
 import { z } from "zod";
+import { currencyDigitsOrUndefined } from "./currency.ts";
 
 export const DEFAULT_MIN_EXPOSURES_PER_ARM = 100;
 export const DEFAULT_MIN_CONVERSIONS_PER_ARM = 10;
@@ -36,7 +39,66 @@ export const SampleSizeSchema = z
       mdeAbsolute === undefined ? { ...rest, mdeRelative: mdeRelative! } : { ...rest, mdeAbsolute },
   }));
 
+interface ProfitEvidence {
+  currencyCode: string;
+  minWinProbability: number;
+  error: string | null;
+  arms: (Omit<NetMarginArm, "currencyCode" | "weight"> & { isHoldout: boolean })[];
+}
+
+function profitChecks(kernel: ConvertKernel, evidence: ProfitEvidence, arms: LiftArm[]) {
+  const { currencyCode, minWinProbability, error } = evidence;
+  const blocked = (reason: string) =>
+    arms.slice(1).map(() => ({
+      currencyCode,
+      incrementalCents: null,
+      probability: null,
+      reason,
+    }));
+  if (error) return blocked(error);
+  if (currencyDigitsOrUndefined(currencyCode) === undefined || evidence.arms.length !== arms.length)
+    return blocked("profit_mismatch");
+  const matched: NetMarginArm[] = [];
+  for (const arm of arms) {
+    const row = evidence.arms.find((item) => item.variantKey === arm.variantKey);
+    if (!row) return blocked("profit_mismatch");
+    const { isHoldout, ...ledger } = row;
+    if (
+      isHoldout !== (arm === arms[0]) ||
+      ledger.exposures !== arm.exposures ||
+      ledger.orders !== arm.orders
+    )
+      return blocked("profit_mismatch");
+    matched.push({ ...ledger, currencyCode, weight: arm.weight });
+  }
+  try {
+    const result = computeNetMarginLiftWasm(kernel, {
+      control: matched[0]!,
+      treatments: matched.slice(1),
+      guardrails: { minWinProbability },
+    });
+    return result.treatments.map((metrics) => {
+      const incrementalCents = metrics.projectedIncrementalNetProfitCents;
+      const winProbability = metrics.probNetProfitPositive;
+      // A smaller loss is still a loss. Require both a positive contribution and a positive lift.
+      const reason =
+        incrementalCents === null || incrementalCents <= 0 || metrics.netContributionCents <= 0
+          ? "profit_not_positive"
+          : !metrics.guardrailsPassed ||
+              winProbability === null ||
+              winProbability < minWinProbability
+            ? "profit_uncertain"
+            : null;
+      return { currencyCode, incrementalCents, probability: winProbability, reason };
+    });
+  } catch {
+    // Never fall back to conversion-only promotion on unsafe totals or a failed margin calculation.
+    return blocked("profit_unavailable");
+  }
+}
+
 export interface ExperimentDefinition {
+  profit_evidence?: ProfitEvidence | null;
   variants_json: ExperimentVariant[];
   guardrails_json: NonNullable<LiftInput["guardrails"]>;
 }
@@ -63,6 +125,9 @@ export function evaluateExperiment(
     treatments,
     guardrails: effectiveGuardrails,
   });
+  const checks = e.profit_evidence
+    ? profitChecks(kernel, e.profit_evidence, [control, ...treatments])
+    : undefined;
   return result.treatments.map((metrics, index) => {
     const treatment = treatments[index]!;
     const guardrailReasons = [...metrics.guardrailReasons];
@@ -71,7 +136,10 @@ export function evaluateExperiment(
     const minimum = effectiveGuardrails.minWinProbability!;
     if (metrics.bayesianWinProbability < minimum)
       guardrailReasons.push("below_min_win_probability");
+    const profit = checks?.[index];
+    if (profit?.reason) guardrailReasons.push(profit.reason);
     const decision = {
+      ...(profit ? { profit } : {}),
       controlVariantKey: control.variantKey,
       treatmentVariantKey: treatment.variantKey,
       bayesianWinProbability: metrics.bayesianWinProbability,
@@ -94,8 +162,10 @@ export async function promotionPlan(
   const {
     rows: [e],
   } = await client.query<ExperimentDefinition & { status: string }>(
-    "select status,variants_json,guardrails_json from convert.experiments where tenant_id=$1 and key=$2",
-    [tenantId, experimentKey],
+    `select status,variants_json,guardrails_json,
+            convert.experiment_profit_evidence(tenant_id,key,$3) as profit_evidence
+       from convert.experiments where tenant_id=$1 and key=$2`,
+    [tenantId, experimentKey, days],
   );
   if (!e) return null;
   const { rows } = await client.query<{ variant_key: string; exposures: number; orders: number }>(
@@ -115,5 +185,11 @@ export async function promotionPlan(
       revenueCents: 0,
     };
   }).map(({ decision }) => decision);
-  return { experimentKey, status: e.status, days, treatments };
+  return {
+    experimentKey,
+    status: e.status,
+    days,
+    treatments,
+    ...(e.profit_evidence ? { profitRequired: true } : {}),
+  };
 }

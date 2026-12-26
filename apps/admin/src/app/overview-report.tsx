@@ -129,6 +129,16 @@ function Decision({
             ? `Waiting on ${pending} ${pending === 1 ? "check" : "checks"}`
             : "Waiting on checks"}
       </Badge>
+      <p className="muted">
+        {!e.profit
+          ? "Promotion checks conversion only."
+          : e.profit.incrementalCents === null
+            ? "Profit unavailable. Review order costs and refunds."
+            : `Estimated profit lift after refunds and costs ${formatMinorUnitsMoney(e.profit.incrementalCents, e.profit.currencyCode, true)}`}
+      </p>
+      {e.profit && e.profit.probability !== null && (
+        <p className="muted">{formatWinProbability(e.profit.probability)} on profit</p>
+      )}
       <details className="guardrails">
         <summary>View checks</summary>
         {pending ? (
@@ -338,7 +348,9 @@ export function OverviewReport({
                         </Badge>
                       )}
                       {decision && hasSample && (
-                        <div>{formatWinProbability(decision.bayesianWinProbability)}</div>
+                        <div>
+                          {formatWinProbability(decision.bayesianWinProbability)} on conversion
+                        </div>
                       )}
                       {report && decision && (
                         <Decision

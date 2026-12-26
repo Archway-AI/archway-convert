@@ -244,7 +244,8 @@ export async function loadAnalyticsOverview(client: DbClient, { tenantId, days }
        (select count(*)::int from convert.survey_responses
          where tenant_id=$1 and submitted_at>=now()-make_interval(days=>$2)) as "surveyResponses",
        coalesce((select json_agg(x order by x.key)
-         from (select key,name,surface,status,variants_json,guardrails_json
+         from (select key,name,surface,status,variants_json,guardrails_json,
+                      convert.experiment_profit_evidence(tenant_id,key,$2) as profit_evidence
                from convert.experiments where tenant_id=$1) x), '[]'::json) as experiments,
        coalesce((select json_agg(c) from counts c), '[]'::json) as counts,
        (select config_version::int from convert.tenants where tenant_id = $1) as "configVersion",
