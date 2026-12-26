@@ -3,7 +3,7 @@ import { withTenantTransaction } from "@archwayai/convert-db";
 import { computeExposureHash } from "@archwayai/convert-rules-engine";
 import { createWebhookReceiver, Secret } from "@archwayai/host-kit";
 import { createFakeWorld } from "@archwayai/host-kit/testing";
-import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
+import { createTestDb, TestPool, type TestDb } from "../../db/test/support/db.ts";
 import {
   backgroundCopurchaseRefresh,
   consumeOrderCreated,
@@ -16,6 +16,7 @@ import {
   MAX_ORDER_NOTE_ATTRIBUTES,
   parseOrderWebhook,
   rebuildCopurchaseMatrix,
+  runOrderReceiptRetentionSweep,
   recordExposure,
   type OrderCreated,
 } from "../src/index.ts";
@@ -34,7 +35,7 @@ function order(partial: Partial<OrderCreated> & Pick<OrderCreated, "orderId">): 
     cartToken: undefined,
     subtotalCents: 5000,
     currencyCode: "USD",
-    orderedAt: NOW,
+    orderedAt: new Date(Date.now() + 1_000),
     lines: [],
     checkoutExperiments: {},
     ...partial,
@@ -69,6 +70,7 @@ async function exposeCart(
   cartToken: string,
   variantKey: string,
   isHoldout: boolean,
+  surface: "checkout" | "thank_you" = "thank_you",
 ): Promise<void> {
   await withTenantTransaction(db.pool, tenantId, async (client) => {
     await recordExposure(client, tenantId, {
@@ -79,8 +81,8 @@ async function exposeCart(
       exposureHash: computeExposureHash(SUBJECT_KEY.reveal(), tenantId, EXPERIMENT, cartToken),
       cartTokenHash: hashCartToken(SUBJECT_KEY, tenantId, cartToken),
       orderId: null,
-      surface: "thank_you",
-      slot: "thank_you_after_details",
+      surface,
+      slot: surface === "checkout" ? "after_order_summary" : "thank_you_after_details",
       currencyCode: "USD",
       subtotalCents: 4000,
     });
@@ -414,6 +416,59 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
     });
   });
 
+  it.each([
+    { shop: "1010", deliveryFirst: true, offsetMs: -5000, attributed: 0 },
+    { shop: "1011", deliveryFirst: false, offsetMs: -5000, attributed: 0 },
+    { shop: "1012", deliveryFirst: false, offsetMs: 0, attributed: 0 },
+    { shop: "1013", deliveryFirst: false, offsetMs: 1000, attributed: 1 },
+  ])(
+    "uses order time for Thank You credit (delivery first $deliveryFirst, order offset $offsetMs ms)",
+    async ({ shop, deliveryFirst, offsetMs, attributed }) => {
+      const { tenantId } = await provisionPilotTenant(db.pool, shop);
+      const orderId = "gid://shopify/Order/404";
+      const cartToken = "cart-order-time";
+      const exposureTime = new Date(Date.now() - 60_000);
+      const paid = order({
+        orderId,
+        cartToken,
+        orderedAt: new Date(exposureTime.getTime() + offsetMs),
+      });
+      const deliver = () => consumeOrderCreated(deps(), tenantId, paid);
+
+      if (deliveryFirst)
+        expect(await deliver()).toMatchObject({ status: "processed", attributed: 0 });
+      await exposeCart(db, tenantId, cartToken, "monetize_upsell", false);
+      await withTenantTransaction(db.pool, tenantId, async (client) => {
+        await client.query(
+          "update convert.experiment_exposures set order_id = $1, exposed_at = $2",
+          [orderId, exposureTime],
+        );
+      });
+      if (!deliveryFirst)
+        expect(await deliver()).toMatchObject({ status: "processed", attributed });
+      expect(await deliver()).toMatchObject({ status: "duplicate" });
+
+      await withTenantTransaction(db.pool, tenantId, async (client) => {
+        const outcomes = await client.query(
+          `select converted_at, attributed_revenue_cents::int as revenue
+             from convert.experiment_exposures where order_id = $1`,
+          [orderId],
+        );
+        expect(outcomes.rows).toEqual([
+          {
+            converted_at: attributed ? paid.orderedAt : null,
+            revenue: attributed ? paid.subtotalCents : null,
+          },
+        ]);
+        const rollup = await client.query(
+          "select sum(orders_count)::int as orders from convert.events_rollup_daily where experiment_key = $1",
+          [EXPERIMENT],
+        );
+        expect(rollup.rows).toEqual([{ orders: attributed }]);
+      });
+    },
+  );
+
   it("attributes a holdout order without note_attributes through its cart token hash", async () => {
     const tenantD = (await provisionPilotTenant(db.pool, "1004")).tenantId;
     await exposeCart(db, tenantD, "cart-express-holdout", "control", true);
@@ -436,6 +491,54 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
       );
       expect(rollup.rows).toEqual([{ variant_key: "control", orders_count: "1" }]);
     });
+  });
+
+  it("matches the checkout extension's token when the paid order has a different cart token", async () => {
+    const { tenantId } = await provisionPilotTenant(db.pool, "1050");
+    const checkoutToken = "checkout-distinct";
+    await exposeCart(db, tenantId, checkoutToken, "control", true, "checkout");
+    const paid = order({ orderId: "gid://shopify/Order/501", cartToken: "cart", checkoutToken });
+    expect(await consumeOrderCreated(deps(), tenantB, paid)).toMatchObject({ attributed: 0 });
+    expect(await consumeOrderCreated(deps(), tenantId, paid)).toMatchObject({
+      status: "processed",
+      attributed: 1,
+    });
+    expect(await consumeOrderCreated(deps(), tenantId, paid)).toEqual({ status: "duplicate" });
+  });
+
+  it("credits the earliest exposure once per experiment across cart and checkout tokens in a batch", async () => {
+    const { tenantId } = await provisionPilotTenant(db.pool, "1051");
+    const checkoutToken = "checkout-first";
+    const cartToken = "cart-later";
+    await exposeCart(db, tenantId, checkoutToken, "control", true, "checkout");
+    await exposeCart(db, tenantId, cartToken, "monetize_upsell", false, "checkout");
+    await exposeCart(db, tenantId, "checkout-only", "control", true, "checkout");
+    const deliver = (id: number, fields: Partial<OrderCreated>) =>
+      consumeOrderCreated(
+        deps(),
+        tenantId,
+        order({ orderId: `gid://shopify/Order/${id}`, ...fields }),
+      );
+    const results = await Promise.all([
+      deliver(502, { orderToken: checkoutToken }),
+      deliver(503, { checkoutToken, orderedAt: new Date(0) }),
+      deliver(504, { checkoutToken, cartToken }),
+      deliver(505, { checkoutToken }),
+      deliver(506, { checkoutToken: "checkout-only" }),
+    ]);
+    expect(results.map((r) => (r.status === "processed" ? r.attributed : r.status))).toEqual([
+      0, 0, 1, 0, 1,
+    ]);
+    const credited = await withTenantTransaction(db.pool, tenantId, async (client) =>
+      client.query(
+        `select order_id, variant_key from convert.experiment_exposures
+          where converted_at is not null order by order_id`,
+      ),
+    );
+    expect(credited.rows).toEqual([
+      { order_id: "gid://shopify/Order/504", variant_key: "control" },
+      { order_id: "gid://shopify/Order/506", variant_key: "control" },
+    ]);
   });
 
   it("books a conversion on its exposure's UTC cohort date and survives the experiment's deletion", async () => {
@@ -1211,6 +1314,92 @@ describe("co-purchase rebuild after customers/redact", () => {
         )
       ).rows,
     }));
+
+  it("expires 13-month-old receipts under the worker role and rejects replays after expiry", async () => {
+    const workerPool = new TestPool({
+      connectionString: db.connectionString,
+      options: "-c role=convert_workflow_worker",
+    });
+    try {
+      const { tenantId } = await provisionPilotTenant(db.pool, "4401");
+      const { tenantId: other } = await provisionPilotTenant(db.pool, "4402");
+      const deps = {
+        pool: db.pool,
+        hostPort: createInMemoryHostPort(),
+        subjectHashKey: SUBJECT_KEY,
+      };
+      const ingest = (tenant: string, id: number) =>
+        consumeOrderCreated(
+          deps,
+          tenant,
+          order({
+            orderId: `gid://shopify/Order/${id}`,
+            checkoutToken: `old-checkout-${id}`,
+            orderToken: `old-order-${id}`,
+            lines: [{ productId: P("1"), variantId: V("1"), quantity: 1 }],
+          }),
+        );
+      for (const tenant of [tenantId, other]) {
+        await ingest(tenant, 1);
+        await ingest(tenant, 2);
+      }
+      await db.pool.query(
+        `update convert.order_receipts set received_at = now() - interval '13 months' +
+           case when tenant_id = $1 and order_id = 'gid://shopify/Order/2'
+             then interval '1 hour' else interval '-1 hour' end
+         where tenant_id in ($1, $2)`,
+        [tenantId, other],
+      );
+      await db.pool.query(
+        `insert into convert.post_purchase_changeset_ledger
+         (tenant_id, reference_id, funnel_key, step_key) values ($1, 'old-checkout-1', 'flow', 'step')`,
+        [tenantId],
+      );
+      const grants = await db.pool.query(
+        `select has_function_privilege('convert_app', f, 'execute') as app,
+                has_function_privilege('convert_workflow_worker', f, 'execute') as worker,
+                (select proowner::regrole::text from pg_proc where oid = f::regprocedure) as owner
+         from (values ('convert.purge_expired_order_receipts(integer)')) as v(f)`,
+      );
+      expect(grants.rows).toEqual([{ app: false, worker: true, owner: "convert_retention_owner" }]);
+      await expect(
+        runOrderReceiptRetentionSweep(workerPool, { batchLimit: 1001 }),
+      ).rejects.toMatchObject({ code: "22023" });
+      expect(await runOrderReceiptRetentionSweep(workerPool, { batchLimit: 1 })).toBe(3);
+      expect(await runOrderReceiptRetentionSweep(workerPool)).toBe(0);
+      expect(await ingest(tenantId, 1)).toEqual({ status: "ignored_redacted_order" });
+      expect(await ingest(other, 2)).toEqual({ status: "ignored_redacted_order" });
+      expect(
+        (
+          await db.pool.query(
+            "select tenant_id, order_id from convert.order_receipts where tenant_id in ($1, $2)",
+            [tenantId, other],
+          )
+        ).rows,
+      ).toEqual([{ tenant_id: tenantId, order_id: "gid://shopify/Order/2" }]);
+      expect(
+        (
+          await db.pool.query(
+            "select 1 from convert.post_purchase_changeset_ledger where tenant_id = $1",
+            [tenantId],
+          )
+        ).rows,
+      ).toEqual([]);
+      expect(
+        (
+          await db.pool.query(
+            "select redaction_kind from convert.gdpr_redaction_audit where tenant_id = $1",
+            [tenantId],
+          )
+        ).rows,
+      ).toEqual([{ redaction_kind: "retention" }]);
+      expect((await matrix(tenantId)).counter).toMatchObject([
+        { order_count: 1, copurchase_rebuild_required: true },
+      ]);
+    } finally {
+      await workerPool.end();
+    }
+  });
 
   it("rebuilds the matrix from the surviving receipts on the next order, with no trace of the erased one", async () => {
     const { tenantId } = await provisionPilotTenant(db.pool, "4001");

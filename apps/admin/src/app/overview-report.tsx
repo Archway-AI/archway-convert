@@ -99,7 +99,33 @@ function Decision({
   ComponentProps<typeof PromoteWinner>,
   "expectedTenantId" | "expectedVersion" | "expectedDigest" | "storeLabel"
 >) {
-  if (status === "concluded") return <div>Concluded</div>;
+  const profit = e.profit && (
+    <>
+      <p className="muted">
+        {e.profit.incrementalCents === null
+          ? "Profit unavailable. Review order costs and refunds."
+          : `Estimated profit lift after refunds and costs ${formatMinorUnitsMoney(e.profit.incrementalCents, e.profit.currencyCode, true)}`}
+      </p>
+      {e.profit.probability !== null && (
+        <p className="muted">{formatWinProbability(e.profit.probability)} on profit</p>
+      )}
+    </>
+  );
+  // Refunds can change the reported outcome after a winner has been promoted.
+  if (status === "concluded")
+    return (
+      <>
+        <div>Concluded</div>
+        {e.profit && e.profit.incrementalCents !== null && e.profit.incrementalCents < 0 && (
+          <Badge tone="warn">Profit below control</Badge>
+        )}
+        {profit}
+        {e.profit &&
+          e.guardrailReasons
+            .filter((reason) => reason.startsWith("profit_"))
+            .map((reason) => <p key={reason}>{formatGuardrail(reason)}</p>)}
+      </>
+    );
   const samples = (
     <>
       <p>Control visitors: {count.format(e.controlExposures)}</p>
@@ -129,6 +155,7 @@ function Decision({
             ? `Waiting on ${pending} ${pending === 1 ? "check" : "checks"}`
             : "Waiting on checks"}
       </Badge>
+      {profit ?? <p className="muted">Promotion checks conversion only.</p>}
       <details className="guardrails">
         <summary>View checks</summary>
         {pending ? (
@@ -338,7 +365,9 @@ export function OverviewReport({
                         </Badge>
                       )}
                       {decision && hasSample && (
-                        <div>{formatWinProbability(decision.bayesianWinProbability)}</div>
+                        <div>
+                          {formatWinProbability(decision.bayesianWinProbability)} on conversion
+                        </div>
                       )}
                       {report && decision && (
                         <Decision

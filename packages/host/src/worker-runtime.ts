@@ -277,8 +277,25 @@ export async function runSurveyAnswerRetentionSweep(
   pool: pg.Pool,
   options: { readonly batchLimit?: number; readonly signal?: AbortSignal } = {},
 ): Promise<number> {
+  return runRetentionBatches(pool, "survey", options);
+}
+
+/** Expires up to 1,000 tenant batches. Returns the receipt count, excluding dependent rows. */
+export async function runOrderReceiptRetentionSweep(
+  pool: pg.Pool,
+  options: { readonly batchLimit?: number; readonly signal?: AbortSignal } = {},
+): Promise<number> {
+  return runRetentionBatches(pool, "order", options);
+}
+
+async function runRetentionBatches(
+  pool: pg.Pool,
+  kind: "survey" | "order",
+  options: { readonly batchLimit?: number; readonly signal?: AbortSignal },
+): Promise<number> {
   let deleted = 0;
-  for (let batch = 0; batch < 10 && !options.signal?.aborted; batch++) {
+  const maxBatches = kind === "order" ? 1000 : 10;
+  for (let batch = 0; batch < maxBatches && !options.signal?.aborted; batch++) {
     const client = await pool.connect();
     let destroyClient = false;
     let count: number;
@@ -287,7 +304,9 @@ export async function runSurveyAnswerRetentionSweep(
       await client.query(`set local lock_timeout = '${RETENTION_SWEEP_LOCK_TIMEOUT}'`);
       await client.query(`set local statement_timeout = '${RETENTION_SWEEP_STATEMENT_TIMEOUT}'`);
       const res = await client.query<{ deleted: number }>(
-        "select convert.purge_expired_survey_answers($1) as deleted",
+        kind === "order"
+          ? "select convert.purge_expired_order_receipts($1) as deleted"
+          : "select convert.purge_expired_survey_answers($1) as deleted",
         [options.batchLimit ?? 1_000],
       );
       await client.query("commit");
@@ -356,6 +375,20 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
     }
   }
 
+  // Order retention is independent of the switch for post-purchase jobs.
+  async function sweepOrders(): Promise<void> {
+    while (!signal.aborted) {
+      try {
+        await runOrderReceiptRetentionSweep(deps.pool, { signal });
+      } catch {
+        console.error(
+          JSON.stringify({ service: "convert-worker", error: "order_retention_sweep_failed" }),
+        );
+      }
+      await sleep(sweepIntervalMs || 3_600_000, undefined, { signal }).catch(() => {});
+    }
+  }
+
   async function launch(): Promise<void> {
     await ensureWorkflowSchema(deps.pool);
     tasks.push(
@@ -364,6 +397,7 @@ export function createConvertWorker(deps: ConvertWorkerDeps): ConvertWorkerHandl
         return false;
       }),
     );
+    tasks.push(sweepOrders());
     if (sweepIntervalMs > 0) tasks.push(sweepRetention());
     for (let slot = 0; slot < concurrency; slot++) {
       const workerId = randomUUID();

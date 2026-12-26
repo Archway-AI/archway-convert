@@ -206,6 +206,10 @@ export {
 export {
   Secret,
   createFetchRouter,
+  commerceHost,
+  parseShopDomain,
+  SecretManagerTokenCustody,
+  HttpSecretManagerBackend,
   parseTenantKey,
   SHOPIFY_DEPLOYMENT,
   tenantKeyToString,
@@ -227,6 +231,7 @@ export {
   createFairClaimSqlClient,
   runPostPurchaseRetentionSweep,
   runSurveyAnswerRetentionSweep,
+  runOrderReceiptRetentionSweep,
   startConvertWorker,
   WorkflowKitClaimMismatchError,
   type ConvertWorkerDeps,

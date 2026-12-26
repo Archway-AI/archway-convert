@@ -323,17 +323,17 @@ interface OrderAttribution {
   readonly rejectedClaims: number;
 }
 
-/** What attribution needs of an order: its payload and the cart token hash computed with the caller's key. */
+/** Each delivery carries the subject hashes computed with its own caller's key. */
 interface AttributableOrder {
   readonly order: OrderCreated;
-  readonly cartTokenHash: string | null;
+  readonly tokenHashes: readonly string[];
 }
 
 const byAscii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
- * Converts the server-recorded exposures each order belongs to: matched by order id, or by cart token hash when the
- * order carries one (holdout and express-checkout orders often omit `note_attributes`). A client claim only ever
+ * Converts server-recorded exposures that preceded this order. Match by order id or a cart or checkout token
+ * (holdout and express-checkout orders often omit `note_attributes`). A client claim only ever
  * removes attribution: a claim the server never recorded, or one that names another variant, is rejected.
  *
  * Several orders are matched against one locked candidate set: an exposure attributed to an earlier order of the
@@ -346,16 +346,16 @@ async function attributeExposuresBatch(
   tenantId: string,
   orders: readonly AttributableOrder[],
 ): Promise<OrderAttribution[]> {
-  const cartTokenHashes = orders.flatMap(({ cartTokenHash }) => cartTokenHash ?? []);
-  // A single order matches by scalar equality, and the cart-token arm is dropped when no order carries a token,
-  // so the common one-order transaction plans as plain index lookups instead of array scans.
+  const tokenHashes = orders.flatMap((entry) => entry.tokenHashes);
+  // Pick scalar index lookups independently: one order can carry two tokens.
   const single = orders.length === 1;
   const byOrder = single ? "order_id = $2" : "order_id = any($2::text[])";
-  const byToken = single ? "cart_token_hash = $3" : "cart_token_hash = any($3::text[])";
-  const match = cartTokenHashes.length > 0 ? `(${byOrder} or ${byToken})` : byOrder;
+  const byToken =
+    tokenHashes.length === 1 ? "cart_token_hash = $3" : "cart_token_hash = any($3::text[])";
+  const match = tokenHashes.length > 0 ? `(${byOrder} or ${byToken})` : byOrder;
   const orderParam = single ? orders[0]!.order.orderId : orders.map(({ order }) => order.orderId);
   const params: unknown[] = [tenantId, orderParam];
-  if (cartTokenHashes.length > 0) params.push(single ? cartTokenHashes[0]! : cartTokenHashes);
+  if (tokenHashes.length > 0) params.push(tokenHashes.length === 1 ? tokenHashes[0] : tokenHashes);
   // Rows are locked in the exposure order render batches lock them in (step 1 of the rollup lock hierarchy, see
   // `rollupLocksCte`), never chronologically: two exposures whose hash order reverses their chronology would
   // otherwise deadlock against a render batch re-exposing both subjects.
@@ -387,13 +387,17 @@ async function attributeExposuresBatch(
 
   const consumed = new Set<string>();
   const perOrder: OrderAttribution[] = [];
-  for (const { order, cartTokenHash } of orders) {
+  for (const { order, tokenHashes: orderHashes } of orders) {
+    const orderedAtMs = order.orderedAt.getTime();
     const firstPerExperiment = new Map<string, AttributedExposure>();
     for (const row of chronological) {
       const mine =
         row.order_id === order.orderId ||
-        (cartTokenHash !== null && row.cart_token_hash === cartTokenHash);
+        (row.cart_token_hash !== null && orderHashes.includes(row.cart_token_hash));
       if (!mine || consumed.has(row.exposure_id)) continue;
+      // A late paid webhook can arrive after its own Thank You page. Compare event times per order
+      // before consuming the exposure. A tie at millisecond precision cannot establish precedence.
+      if (!(orderedAtMs > Date.parse(row.exposed_at_iso))) continue;
       if (!firstPerExperiment.has(row.experiment_key)) {
         firstPerExperiment.set(row.experiment_key, row);
       }
@@ -501,13 +505,10 @@ const ORDER_TRANSACTION_OPTIONS = { lockTimeoutMs: 5_000, statementTimeoutMs: 15
  */
 export const MAX_ORDER_BATCH_SIZE = 64;
 
-/** One queued delivery: its payload, the key-dependent hash computed for its own caller, and its caller's promise. */
-interface QueuedOrder {
+interface QueuedOrder extends AttributableOrder {
   readonly deps: OrdersConsumerDeps;
   readonly tenantId: string;
-  readonly order: OrderCreated;
   readonly items: readonly ProductVariantRef[];
-  readonly cartTokenHash: string | null;
   readonly resolve: (result: OrderConsumeResult) => void;
   readonly reject: (error: unknown) => void;
 }
@@ -576,15 +577,21 @@ export async function consumeOrderCreated(
     resolve = settle;
     reject = fail;
   });
+  // Shopify's checkout UI sends checkoutToken in the render request's cartToken field.
+  // The order webhook can name a different cart, or omit cart_token altogether.
+  const tokenHashes: string[] = [];
+  if (order.cartToken !== undefined) {
+    tokenHashes.push(hashCartToken(deps.subjectHashKey, tenantId, order.cartToken));
+  }
+  if (order.checkoutToken !== undefined && order.checkoutToken !== order.cartToken) {
+    tokenHashes.push(hashCartToken(deps.subjectHashKey, tenantId, order.checkoutToken));
+  }
   const queued: QueuedOrder = {
     deps,
     tenantId,
     order,
     items: distinctOrderItems(order.lines),
-    cartTokenHash:
-      order.cartToken === undefined
-        ? null
-        : hashCartToken(deps.subjectHashKey, tenantId, order.cartToken),
+    tokenHashes,
     resolve,
     reject,
   };

@@ -6,6 +6,7 @@ import {
   type SurveyExportPageSink,
   type SurveyExportSink,
 } from "@archwayai/convert-host";
+import { bindInstalledCommerceHost } from "./commerce.ts";
 import { parseRuntimeEnv } from "./env.ts";
 import { runService, withRuntimePool } from "./serve.ts";
 
@@ -26,15 +27,16 @@ export async function bootConvertWorker(
       ? wrapHostPortWithShadowFence(overrides.hostPort, { sinkUrl: config.shadowSinkUrl })
       : overrides.hostPort;
   const runtime = await withRuntimePool(config, async (pool) => {
+    const installed = await bindInstalledCommerceHost(pool, config);
     const handle = createConvertWorker({
       pool,
-      hostPort,
+      hostPort: hostPort ?? installed?.hostPort,
       surveyExportSink:
         overrides.surveyExportSink ??
         (async () => {
           throw new Error("Survey export sink is not configured");
         }),
-      surveyExportPageSink: overrides.surveyExportPageSink,
+      surveyExportPageSink: overrides.surveyExportPageSink ?? installed?.surveyExportPageSink,
       concurrency: config.workerConcurrency,
       maxPerTenantConcurrency:
         overrides.maxPerTenantConcurrency ?? config.workerMaxPerTenantConcurrency,

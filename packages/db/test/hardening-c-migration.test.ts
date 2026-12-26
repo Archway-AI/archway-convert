@@ -151,6 +151,9 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         "0020",
         "0021",
         "0022",
+        "0023",
+        "0024",
+        "0025",
       ]);
       const rollups = await withTenantTransaction(pool, busy.tenantId, (client) =>
         client.query<{

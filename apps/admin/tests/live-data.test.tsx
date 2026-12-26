@@ -1022,6 +1022,78 @@ describe("date windows", () => {
     }
   });
 
+  it.each([
+    [null, null, "profit_stale", "Profit unavailable", "Refresh outdated costs and refunds"],
+    [-2400, 0.2, "profit_not_positive", "-$24.00", "The variant must earn a profit"],
+    [9600, 0.93, null, "+$96.00", "93.0% chance to beat control on profit"],
+  ] as const)(
+    "shows profit of %s separately from conversion",
+    async (incrementalCents, probability, failure, amount, reason) => {
+      const treatment = {
+        ...experiment,
+        srmWarning: false,
+        guardrailsPassed: failure === null,
+        guardrailReasons: failure ? [failure] : [],
+        profit: { currencyCode: "USD", incrementalCents, probability },
+      };
+      mockReports({ ...report, experiments: [treatment] }, exportPair);
+      const html = await mounted(await Dashboard());
+      expect(html).toContain(amount);
+      expect(html).toContain(reason);
+      expect(html.includes("Promote winner variant")).toBe(failure === null);
+      expect(html).not.toContain("Promotion checks conversion only.");
+    },
+  );
+
+  it.each([
+    [
+      "30",
+      -2400,
+      0.3090246585808997,
+      "profit_not_positive",
+      "-$24.00",
+      "30.9% chance to beat control on profit",
+    ],
+    ["30", 24000, 0.93, null, "+$240.00", "93.0% chance to beat control on profit"],
+    ["7", 1200, 0.93, null, "+$12.00", "93.0% chance to beat control on profit"],
+    [
+      "30",
+      null,
+      null,
+      "profit_incomplete",
+      "Profit unavailable",
+      "Supply costs and cumulative refunds",
+    ],
+    ["30", null, null, "profit_stale", "Profit unavailable", "Refresh outdated costs and refunds"],
+  ] as const)(
+    "keeps concluded results read-only for %s days with %s cents of profit lift",
+    async (days, incrementalCents, probability, failure, amount, detail) => {
+      const concluded = {
+        ...experiment,
+        status: "concluded",
+        srmWarning: false,
+        guardrailsPassed: failure === null,
+        guardrailReasons: failure ? [failure] : [],
+        profit: { currencyCode: "USD", incrementalCents, probability },
+      };
+      mockReports({ ...report, experiments: [concluded] }, exportPair);
+      const html = await mounted(await Dashboard(query({ days })));
+      expect(html).toContain("<div>Concluded</div>");
+      expect(html).toContain(amount);
+      expect(html).toContain(detail);
+      expect(html.includes("Profit below control")).toBe(
+        incrementalCents !== null && incrementalCents < 0,
+      );
+      if (failure === "profit_not_positive")
+        expect(html).toContain("The variant must earn a profit");
+      if (incrementalCents === null)
+        expect(html).not.toMatch(/\$0\.00|chance to beat control on profit/);
+      expect(html).not.toMatch(
+        /Ready to promote|Promote winner|All checks passed|Waiting on|Switch to 30 days/,
+      );
+    },
+  );
+
   it("only offers promotion in the 30-day decision window", async () => {
     const ready = {
       ...experiment,
@@ -1038,6 +1110,7 @@ describe("date windows", () => {
     expect(render(await Dashboard())).not.toContain("Promote winner");
     const decision = await mounted(await Dashboard());
     expect(decision).toMatch(/>Ready to promote</);
+    expect(decision).toContain("Promotion checks conversion only.");
     expect(decision).toContain("Promote winner variant for pair");
     expect(decision).not.toContain("30-day window");
     expect(decision).toContain('href="/surveys">View surveys');

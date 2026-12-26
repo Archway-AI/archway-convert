@@ -37,9 +37,18 @@ fn response(result: Result<Value, String>) -> u64 {
 #[cfg(any(feature = "rules", feature = "experiments"))]
 macro_rules! endpoint {
     ($name:ident, $evaluate:path) => {
+        endpoint!($name, |input| {
+            let mut decoder = serde_json::Deserializer::from_slice(input);
+            $evaluate(&mut decoder).and_then(|value| {
+                decoder.end().map_err(|_| "invalid_json")?;
+                Ok(value)
+            })
+        });
+    };
+    ($name:ident, |$bytes:ident| $evaluate:expr) => {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(ptr: *const u8, len: usize) -> u64 {
-            let input = if len == 0 {
+            let $bytes = if len == 0 {
                 &[][..]
             } else if ptr.is_null() {
                 return response(Err("invalid_pointer".into()));
@@ -47,12 +56,7 @@ macro_rules! endpoint {
                 // SAFETY: the host keeps this initialized input live during the call.
                 unsafe { std::slice::from_raw_parts(ptr, len) }
             };
-            let mut decoder = serde_json::Deserializer::from_slice(input);
-            let result = $evaluate(&mut decoder).and_then(|value| {
-                decoder.end().map_err(|_| "invalid_json")?;
-                Ok(value)
-            });
-            response(result)
+            response($evaluate)
         }
     };
 }
@@ -83,7 +87,9 @@ macro_rules! shopify_endpoint {
 }
 
 #[cfg(feature = "rules")]
-endpoint!(eval_ruleset_json, crate::rules::evaluate_ruleset);
+endpoint!(eval_ruleset_json, |input| crate::rules::evaluate_wasm(
+    input
+));
 // The isolated Shopify Function builds call the evaluators directly and skip these JSON wrappers.
 #[cfg(all(feature = "discounts", feature = "rules"))]
 endpoint!(eval_discounts_json, crate::discounts::evaluate_discounts);

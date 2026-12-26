@@ -508,7 +508,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
     expect(await references(db.pool, tenant)).toEqual({ funnel: [], ledger: [] });
   });
 
-  it("lets convert_workflow_worker execute only the two retention purges as SECURITY DEFINER functions in schema convert", async () => {
+  it("lets convert_workflow_worker execute only the three retention purges as SECURITY DEFINER functions in schema convert", async () => {
     const res = await db.pool.query<{ proname: string }>(
       `select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
         where n.nspname = 'convert' and p.prosecdef
@@ -516,6 +516,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
         order by p.proname`,
     );
     expect(res.rows.map((r) => r.proname)).toEqual([
+      "purge_expired_order_receipts",
       "purge_expired_post_purchase_rows",
       "purge_expired_survey_answers",
     ]);
