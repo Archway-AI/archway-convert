@@ -583,17 +583,30 @@ async function reconcileTenantProfileInTx(
     `delete from convert.rulesets where tenant_id = $1 and not (key = any($2::text[]))`,
     [tenantId, rulesetKeys],
   );
-  for (const rs of profile.rulesets) {
+  if (profile.rulesets.length > 0) {
     await client.query(
       `insert into convert.rulesets (tenant_id, key, name, version, enabled, definition_json)
-       values ($1, $2, $3, $4, $5, $6::jsonb)
+       select $1, r.key, r.name, r.version, r.enabled, r.definition_json
+       from jsonb_to_recordset($2::jsonb)
+         as r(key text, name text, version integer, enabled boolean, definition_json jsonb)
        on conflict (tenant_id, key) do update set
          name = excluded.name,
          version = excluded.version,
          enabled = excluded.enabled,
          definition_json = excluded.definition_json,
          updated_at = now()`,
-      [tenantId, rs.id, rs.name, rs.version, rs.enabled, JSON.stringify(rs)],
+      [
+        tenantId,
+        JSON.stringify(
+          profile.rulesets.map((rs) => ({
+            key: rs.id,
+            name: rs.name,
+            version: rs.version,
+            enabled: rs.enabled,
+            definition_json: rs,
+          })),
+        ),
+      ],
     );
   }
 
@@ -603,11 +616,22 @@ async function reconcileTenantProfileInTx(
     `delete from convert.blocks where tenant_id = $1 and not (key = any($2::text[]))`,
     [tenantId, blockKeys],
   );
-  for (const block of profile.blocks) {
+  if (profile.blocks.length > 0) {
     await client.query(
       `insert into convert.blocks
         (tenant_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+       select $1, r.key, r.surface, r.slot, r.block_type, r.ruleset_key, r.display_order, r.enabled, r.config_json
+       from jsonb_to_recordset($2::jsonb)
+         as r(
+           key text,
+           surface text,
+           slot text,
+           block_type text,
+           ruleset_key text,
+           display_order integer,
+           enabled boolean,
+           config_json jsonb
+         )
        on conflict (tenant_id, key) do update set
          surface = excluded.surface,
          slot = excluded.slot,
@@ -619,14 +643,18 @@ async function reconcileTenantProfileInTx(
          updated_at = now()`,
       [
         tenantId,
-        block.key,
-        block.surface,
-        block.slot,
-        block.blockType,
-        block.rulesetKey ?? null,
-        block.displayOrder,
-        block.enabled,
-        JSON.stringify(block),
+        JSON.stringify(
+          profile.blocks.map((block) => ({
+            key: block.key,
+            surface: block.surface,
+            slot: block.slot,
+            block_type: block.blockType,
+            ruleset_key: block.rulesetKey ?? null,
+            display_order: block.displayOrder,
+            enabled: block.enabled,
+            config_json: block,
+          })),
+        ),
       ],
     );
   }
@@ -636,13 +664,28 @@ async function reconcileTenantProfileInTx(
     "delete from convert.promo_placements where tenant_id=$1 and not (key=any($2::text[]))",
     [tenantId, promos.map((p) => p.key)],
   );
-  for (const promo of promos) {
+  if (promos.length > 0) {
     await client.query(
-      `insert into convert.promo_placements (tenant_id,key,kind,enabled,config_json)
-      values ($1,$2,$3,$4,$5::jsonb)
-      on conflict (tenant_id,key) do update set kind=excluded.kind,enabled=excluded.enabled,
-      config_json=excluded.config_json,updated_at=now()`,
-      [tenantId, promo.key, promo.kind, promo.enabled, JSON.stringify(promo)],
+      `insert into convert.promo_placements (tenant_id, key, kind, enabled, config_json)
+       select $1, r.key, r.kind, r.enabled, r.config_json
+       from jsonb_to_recordset($2::jsonb)
+         as r(key text, kind text, enabled boolean, config_json jsonb)
+       on conflict (tenant_id, key) do update set
+         kind = excluded.kind,
+         enabled = excluded.enabled,
+         config_json = excluded.config_json,
+         updated_at = now()`,
+      [
+        tenantId,
+        JSON.stringify(
+          promos.map((promo) => ({
+            key: promo.key,
+            kind: promo.kind,
+            enabled: promo.enabled,
+            config_json: promo,
+          })),
+        ),
+      ],
     );
   }
 
@@ -652,17 +695,58 @@ async function reconcileTenantProfileInTx(
     `delete from convert.survey_questions where tenant_id = $1 and not (key = any($2::text[]))`,
     [tenantId, surveyKeys],
   );
-  for (const survey of profile.surveys) {
+  if (profile.surveys.length > 0) {
+    // Use jsonb_to_recordset so JSON string arrays convert directly into PG text[] columns (avoiding text[][] unnest).
     await client.query(
       `insert into convert.survey_questions
         (tenant_id, key, slot, prompt, options_json, randomize_options, allow_other, other_label,
          skip_returning_customers, metafield_namespace, metafield_key, enabled, follow_up_json, exclude_order_tags,
-         question_type, target_product_ids, target_countries, max_selections,incentive_json)
-       values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::text[],
-               $15, $16::text[], $17::text[], $18,$19::jsonb)
+         question_type, target_product_ids, target_countries, max_selections, incentive_json)
+       select
+         $1,
+         r.key,
+         r.slot,
+         r.prompt,
+         r.options_json,
+         r.randomize_options,
+         r.allow_other,
+         r.other_label,
+         r.skip_returning_customers,
+         r.metafield_namespace,
+         r.metafield_key,
+         r.enabled,
+         r.follow_up_json,
+         coalesce(r.exclude_order_tags, '{}'::text[]),
+         r.question_type,
+         coalesce(r.target_product_ids, '{}'::text[]),
+         coalesce(r.target_countries, '{}'::text[]),
+         r.max_selections,
+         case when jsonb_typeof(r.incentive_json) = 'null' then null else r.incentive_json end
+       from jsonb_to_recordset($2::jsonb)
+         as r(
+           key text,
+           slot text,
+           prompt text,
+           options_json jsonb,
+           randomize_options boolean,
+           allow_other boolean,
+           other_label text,
+           skip_returning_customers boolean,
+           metafield_namespace text,
+           metafield_key text,
+           enabled boolean,
+           follow_up_json jsonb,
+           exclude_order_tags text[],
+           question_type text,
+           target_product_ids text[],
+           target_countries text[],
+           max_selections integer,
+           incentive_json jsonb
+         )
        on conflict (tenant_id, key) do update set
          slot = excluded.slot,
-         prompt = excluded.prompt,incentive_json=excluded.incentive_json,
+         prompt = excluded.prompt,
+         incentive_json = excluded.incentive_json,
          question_type = excluded.question_type,
          target_product_ids = excluded.target_product_ids,
          target_countries = excluded.target_countries,
@@ -680,24 +764,28 @@ async function reconcileTenantProfileInTx(
          updated_at = now()`,
       [
         tenantId,
-        survey.key,
-        survey.slot,
-        survey.prompt,
-        JSON.stringify(survey.options),
-        survey.randomizeOptions,
-        survey.allowOther,
-        survey.otherLabel ?? null,
-        survey.skipReturningCustomers,
-        survey.metafieldNamespace,
-        survey.metafieldKey,
-        survey.enabled,
-        JSON.stringify(survey.followUpQuestions ?? []),
-        survey.excludeOrderTags ?? [],
-        survey.questionType ?? "single_choice",
-        survey.targetProductIds ?? [],
-        survey.targetCountries ?? [],
-        survey.maxSelections ?? null,
-        survey.incentive ? JSON.stringify(survey.incentive) : null,
+        JSON.stringify(
+          profile.surveys.map((survey) => ({
+            key: survey.key,
+            slot: survey.slot,
+            prompt: survey.prompt,
+            options_json: survey.options,
+            randomize_options: survey.randomizeOptions,
+            allow_other: survey.allowOther,
+            other_label: survey.otherLabel ?? null,
+            skip_returning_customers: survey.skipReturningCustomers,
+            metafield_namespace: survey.metafieldNamespace,
+            metafield_key: survey.metafieldKey,
+            enabled: survey.enabled,
+            follow_up_json: survey.followUpQuestions ?? [],
+            exclude_order_tags: survey.excludeOrderTags ?? [],
+            question_type: survey.questionType ?? "single_choice",
+            target_product_ids: survey.targetProductIds ?? [],
+            target_countries: survey.targetCountries ?? [],
+            max_selections: survey.maxSelections ?? null,
+            incentive_json: survey.incentive ?? null,
+          })),
+        ),
       ],
     );
   }
@@ -708,15 +796,33 @@ async function reconcileTenantProfileInTx(
     `delete from convert.experiments where tenant_id = $1 and not (key = any($2::text[]))`,
     [tenantId, experimentKeys],
   );
-  for (const exp of profile.experiments) {
+  if (profile.experiments.length > 0) {
     await client.query(
       `insert into convert.experiments
         (tenant_id, key, name, surface, slot, status, variants_json, winner_variant_key, guardrails_json, started_at, ended_at)
-       values (
-         $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9::jsonb,
-         case when $6 = 'running' then now() else null end,
-         case when $6 in ('concluded', 'archived') then now() else null end
-       )
+       select
+         $1,
+         r.key,
+         r.name,
+         r.surface,
+         r.slot,
+         r.status,
+         r.variants_json,
+         r.winner_variant_key,
+         r.guardrails_json,
+         case when r.status = 'running' then now() else null end,
+         case when r.status in ('concluded', 'archived') then now() else null end
+       from jsonb_to_recordset($2::jsonb)
+         as r(
+           key text,
+           name text,
+           surface text,
+           slot text,
+           status text,
+           variants_json jsonb,
+           winner_variant_key text,
+           guardrails_json jsonb
+         )
        on conflict (tenant_id, key) do update set
          name = excluded.name,
          surface = excluded.surface,
@@ -737,14 +843,18 @@ async function reconcileTenantProfileInTx(
          updated_at = now()`,
       [
         tenantId,
-        exp.key,
-        exp.name,
-        exp.surface,
-        exp.slot,
-        exp.status,
-        JSON.stringify(exp.variants),
-        exp.winnerVariantKey ?? null,
-        JSON.stringify(exp.guardrails ?? {}),
+        JSON.stringify(
+          profile.experiments.map((exp) => ({
+            key: exp.key,
+            name: exp.name,
+            surface: exp.surface,
+            slot: exp.slot,
+            status: exp.status,
+            variants_json: exp.variants,
+            winner_variant_key: exp.winnerVariantKey ?? null,
+            guardrails_json: exp.guardrails ?? {},
+          })),
+        ),
       ],
     );
   }
@@ -755,12 +865,38 @@ async function reconcileTenantProfileInTx(
     `delete from convert.landing_pages where tenant_id = $1 and not (key = any($2::text[]))`,
     [tenantId, pageKeys],
   );
-  for (const page of profile.landingPages) {
+  if (profile.landingPages.length > 0) {
     await client.query(
       `insert into convert.landing_pages
         (tenant_id, key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
          offer_bindings_json, targeting_json, enabled, bindings_json)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12::jsonb)
+       select
+         $1,
+         r.key,
+         r.slug,
+         r.title,
+         r.cms_document_ref,
+         r.mdx_blocks_ref,
+         r.ruleset_key,
+         r.experiment_key,
+         r.offer_bindings_json,
+         r.targeting_json,
+         r.enabled,
+         r.bindings_json
+       from jsonb_to_recordset($2::jsonb)
+         as r(
+           key text,
+           slug text,
+           title text,
+           cms_document_ref text,
+           mdx_blocks_ref text,
+           ruleset_key text,
+           experiment_key text,
+           offer_bindings_json jsonb,
+           targeting_json jsonb,
+           enabled boolean,
+           bindings_json jsonb
+         )
        on conflict (tenant_id, key) do update set
          slug = excluded.slug,
          title = excluded.title,
@@ -775,22 +911,26 @@ async function reconcileTenantProfileInTx(
          updated_at = now()`,
       [
         tenantId,
-        page.key,
-        page.slug,
-        page.title,
-        page.cmsDocumentRef,
-        page.mdxBlocksRef ?? null,
-        page.rulesetKey ?? null,
-        page.experimentKey ?? null,
-        JSON.stringify(page.offerBindings),
-        JSON.stringify(page.targeting),
-        page.enabled,
-        JSON.stringify({
-          attributeBinding: page.attributeBinding,
-          flowBindings: page.flowBindings,
-          ...(page.pageAst !== undefined ? { pageAst: page.pageAst } : {}),
-          ...(page.brandKit !== undefined ? { brandKit: page.brandKit } : {}),
-        }),
+        JSON.stringify(
+          profile.landingPages.map((page) => ({
+            key: page.key,
+            slug: page.slug,
+            title: page.title,
+            cms_document_ref: page.cmsDocumentRef,
+            mdx_blocks_ref: page.mdxBlocksRef ?? null,
+            ruleset_key: page.rulesetKey ?? null,
+            experiment_key: page.experimentKey ?? null,
+            offer_bindings_json: page.offerBindings,
+            targeting_json: page.targeting,
+            enabled: page.enabled,
+            bindings_json: {
+              attributeBinding: page.attributeBinding,
+              flowBindings: page.flowBindings,
+              ...(page.pageAst !== undefined ? { pageAst: page.pageAst } : {}),
+              ...(page.brandKit !== undefined ? { brandKit: page.brandKit } : {}),
+            },
+          })),
+        ),
       ],
     );
   }

@@ -1,6 +1,6 @@
 import {
-  currencyDigits,
   parseCartTransformManifest,
+  parseExactDecimalMoneyResult,
   runShopifyCartTransformFunction,
   type CartTransformResult,
 } from "@archwayai/convert-functions-bridge";
@@ -30,18 +30,14 @@ interface Input {
   cartTransform: { metafield: { jsonValue: unknown } };
 }
 function minorUnits(money: Money, code: string) {
-  if (
-    money.currencyCode !== code ||
-    typeof money.amount !== "string" ||
-    !/^\d+(\.\d+)?$/.test(money.amount)
-  )
+  if (money.currencyCode !== code || typeof money.amount !== "string")
     throw new Error("Invalid money");
-  const digits = currencyDigits(code);
-  const [whole, fraction = ""] = money.amount.split(".");
-  if (/[1-9]/.test(fraction.slice(digits))) throw new Error("Fractional minor unit");
-  const amount = Number(whole + fraction.slice(0, digits).padEnd(digits, "0"));
-  if (!Number.isSafeInteger(amount)) throw new Error("Amount overflow");
-  return amount;
+  const parsed = parseExactDecimalMoneyResult(money.amount, code);
+  if (parsed.ok) return parsed.minorUnits;
+  if (parsed.reason === "invalid_currency") throw new Error("Invalid ISO-4217 currency code");
+  if (parsed.reason === "invalid_format") throw new Error("Invalid money");
+  if (parsed.reason === "fractional_minor_unit") throw new Error("Fractional minor unit");
+  throw new Error("Amount overflow");
 }
 
 function decode({ cart, cartTransform }: Input) {

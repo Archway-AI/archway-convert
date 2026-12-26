@@ -17,7 +17,7 @@ import type pg from "pg";
 import { z } from "zod";
 import { rebuildCopurchaseMatrix } from "./copurchase.ts";
 import type { ConvertHostPort, MetafieldWriteOutcome } from "./host-port.ts";
-import { lockExperimentRollups, refreshExperimentLift } from "./lift.ts";
+import { lockExperimentRollups, refreshExperimentLiftBatch } from "./lift.ts";
 
 const SURVEY_EXPORT_PAGE_SIZE = 5_000;
 export const SURVEY_EXPORT_MAX_ROWS = 100_000;
@@ -981,13 +981,15 @@ export function registerConvertWorkflows(
             tenantId,
             keys.rows.map((key) => ({ experimentKey: key.experiment_key, rollupDate })),
           );
-          for (const key of keys.rows) {
-            await refreshExperimentLift(client, tenantId, {
+          await refreshExperimentLiftBatch(
+            client,
+            tenantId,
+            keys.rows.map((key) => ({
               rollupDate,
               experimentKey: key.experiment_key,
               currencyCode: key.currency_code,
-            });
-          }
+            })),
+          );
           return keys.rows.length;
         },
         SHORT_TX,

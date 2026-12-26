@@ -117,7 +117,16 @@ export {
   type ExposureRecord,
   type NewExposure,
 } from "./exposures.ts";
-export { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift, type LiftKey } from "./lift.ts";
+export {
+  computeIncrementalRevenueCents,
+  EXPERIMENT_ROLLUP_BLOCK_KEY,
+  PG_BIGINT_MAX,
+  PG_BIGINT_MIN,
+  refreshExperimentLift,
+  refreshExperimentLiftBatch,
+  roundRatioHalfUp,
+  type LiftKey,
+} from "./lift.ts";
 export {
   aggregateNetMarginArms,
   NetMarginAggregationError,
