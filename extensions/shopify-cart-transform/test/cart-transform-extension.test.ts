@@ -5,6 +5,7 @@ import {
   compileCartTransformManifest as compile,
   formatMinorUnits,
   hasMonetaryAmountRules,
+  parseExactDecimalToMinorUnits,
   type CartTransformRule,
 } from "@archwayai/convert-functions-bridge";
 import { runCartTransform } from "../src/reference.ts";
@@ -796,6 +797,94 @@ describe("compiled WASM matches the TypeScript on equivalent JSON and Unicode", 
         },
       ]);
       expect(wasmRun(payload), bad).toEqual(empty);
+    }
+  });
+  it("matches canonical parseExactDecimalToMinorUnits and WASM on float traps, ISO exponents and overflow", () => {
+    const update100 = compile([
+      {
+        type: "line_update",
+        variantId: "protection",
+        excludedTags: ["skip"],
+        pricing: { percentOfEligibleSubtotalBps: 10_000 },
+      },
+    ]);
+    const mk = (currencyCode: string, amount: string) =>
+      wrap(update100, [
+        {
+          id: "line-protection",
+          quantity: 1,
+          cost: {
+            amountPerQuantity: { amount: "1", currencyCode },
+            totalAmount: { amount: "1", currencyCode },
+          },
+          merchandise: {
+            __typename: "ProductVariant",
+            id: "protection",
+            product: { id: "product-protection", hasTags: skip },
+          },
+        },
+        {
+          id: "line-item",
+          quantity: 1,
+          cost: {
+            amountPerQuantity: { amount, currencyCode },
+            totalAmount: { amount, currencyCode },
+          },
+          merchandise: {
+            __typename: "ProductVariant",
+            id: "item",
+            product: { id: "product-item", hasTags: skip },
+          },
+        },
+      ]);
+    for (const [code, amount, expectedMinor] of [
+      ["USD", "19.99", 1999],
+      ["JPY", "9007199254740991", Number.MAX_SAFE_INTEGER],
+      ["KRW", "50000", 50000],
+      ["VND", "250000", 250000],
+      ["BHD", "1.005", 1005],
+      ["KWD", "35.855", 35855],
+      ["OMR", "12.345", 12345],
+      ["TND", "4.500", 4500],
+      ["JOD", "9.999", 9999],
+      ["CLF", "1.2345", 12345],
+      ["UYW", "2.0005", 20005],
+      ["IDR", "15000.50", 1500050],
+      ["HUF", "1200.25", 120025],
+      ["COP", "4000.10", 400010],
+    ] as const) {
+      expect(parseExactDecimalToMinorUnits(amount, code), `${code} ${amount}`).toBe(expectedMinor);
+      const payload = mk(code, amount);
+      const expected = {
+        operations: [
+          {
+            lineUpdate: {
+              cartLineId: "line-protection",
+              price: {
+                adjustment: {
+                  fixedPricePerUnit: { amount: formatMinorUnits(expectedMinor, code) },
+                },
+              },
+            },
+          },
+        ],
+      };
+      expect(runCartTransform(payload as never), `${code} ${amount}`).toEqual(expected);
+      expect(wasmRun(payload), `${code} ${amount}`).toEqual(expected);
+    }
+    for (const [code, bad] of [
+      ["USD", "1.005"],
+      ["USD", "35.855"],
+      ["USD", String(0.1 + 0.2)],
+      ["USD", "-1.00"],
+      ["USD", "90071992547409.92"],
+      ["JPY", "9007199254740992"],
+      ["JPY", "100.5"],
+    ] as const) {
+      expect(parseExactDecimalToMinorUnits(bad, code)).toBeUndefined();
+      const payload = mk(code, bad);
+      expect(runCartTransform(payload as never), `${code} ${bad}`).toEqual(empty);
+      expect(wasmRun(payload), `${code} ${bad}`).toEqual(empty);
     }
   });
 });

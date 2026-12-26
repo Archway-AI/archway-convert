@@ -1,4 +1,11 @@
-import { currencyDigits, formatMinorUnits } from "@archwayai/convert-config/currency";
+import {
+  currencyDigits,
+  formatMinorUnits,
+  parseExactDecimalMoneyResult,
+  parseExactDecimalToMinorUnits,
+  type ExactDecimalMoneyError,
+  type ExactDecimalMoneyResult,
+} from "@archwayai/convert-config/currency";
 import { wasm } from "./wasm.ts";
 import { WELL_FORMED, wellFormed } from "./unicode.ts";
 import {
@@ -133,7 +140,14 @@ function defaultKernel(input: KernelDiscountInput) {
 const byLineId = (a: { lineId: string }, b: { lineId: string }) =>
   a.lineId < b.lineId ? -1 : a.lineId > b.lineId ? 1 : 0;
 
-export { currencyDigits, formatMinorUnits };
+export {
+  currencyDigits,
+  formatMinorUnits,
+  parseExactDecimalMoneyResult,
+  parseExactDecimalToMinorUnits,
+  type ExactDecimalMoneyError,
+  type ExactDecimalMoneyResult,
+};
 
 function defined<T extends object>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T;

@@ -1,4 +1,9 @@
-import { currencyDigitsOrUndefined } from "@archwayai/convert-config/currency";
+import {
+  currencyDigits,
+  currencyDigitsOrUndefined,
+  formatMinorUnits,
+  parseDecimalMoneyToMinorUnits,
+} from "@archwayai/convert-config/currency";
 import { HexColorSchema, PromoStyleSchema } from "@archwayai/convert-config/schema";
 
 export type Json = { [key: string]: unknown };
@@ -173,9 +178,18 @@ function localDateTime(iso: string): string {
   );
 }
 
-/** Minor units per major unit of a placement's currency. */
-const minorUnits = (entry: Json | undefined) =>
-  10 ** (currencyDigitsOrUndefined(str(entry?.["currencyCode"], "USD")) ?? 2);
+/** The currency whose precision applies: an omitted or unknown code defaults to USD (2 decimals). */
+const promoCurrency = (entry: Json | undefined) => {
+  const code = str(entry?.["currencyCode"], "USD");
+  return currencyDigitsOrUndefined(code) === undefined ? "USD" : code;
+};
+
+/** Saved minor units as typed text without trailing decimal zeros, matching `block-builder.ts:major`. */
+function formatThreshold(cents: unknown, entry: Json): string {
+  if (typeof cents !== "number" || !Number.isSafeInteger(cents) || cents < 0) return "";
+  const exact = formatMinorUnits(cents, promoCurrency(entry));
+  return exact.includes(".") ? exact.replace(/\.?0+$/, "") : exact;
+}
 
 /** Keeps countdown copy when the mode changes, and everything else when it does not. */
 function countdownBase(existing: Json | undefined, mode: string): Json {
@@ -251,10 +265,18 @@ function promoBar(form: PromoForm, existing: Json | undefined): Json | Failure {
     if (failed(text)) return text;
     entry["completedMessage"] = text;
   } else delete entry["completedMessage"];
-  if (form.freeShippingThreshold.trim()) {
-    const cents = Math.round(Number(form.freeShippingThreshold) * minorUnits(existing));
-    if (!Number.isSafeInteger(cents) || cents < 0)
-      return fail("Enter the free shipping threshold as an amount of 0 or more.");
+  const threshold = form.freeShippingThreshold.trim();
+  if (threshold) {
+    const currencyCode = promoCurrency(existing);
+    const cents = parseDecimalMoneyToMinorUnits(threshold, currencyCode);
+    if (cents === undefined) {
+      const digits = currencyDigits(currencyCode);
+      return fail(
+        `Enter the free shipping threshold as an amount of 0 or more${
+          digits ? ` with up to ${digits} decimals` : " without decimals"
+        }.`,
+      );
+    }
     entry["freeShippingThresholdCents"] = cents;
   } else delete entry["freeShippingThresholdCents"];
   if (form.countdown === "fixed") {
@@ -413,7 +435,7 @@ export function promoFormFromEntry(entry: Json): PromoForm {
       secondMessage: str(messages[1]),
       rotationSeconds: numeric(entry["rotationSeconds"]),
       completedMessage: str(entry["completedMessage"]),
-      freeShippingThreshold: typeof cents === "number" ? String(cents / minorUnits(entry)) : "",
+      freeShippingThreshold: formatThreshold(cents, entry),
       countdown: mode === "fixed" || mode === "evergreen" ? mode : "none",
       endsAt: localDateTime(str(countdown["endsAtIso"])),
       durationHours:

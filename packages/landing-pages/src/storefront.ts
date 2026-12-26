@@ -1,4 +1,4 @@
-import { currencyDigitsOrUndefined } from "@archwayai/convert-config/currency";
+import { parseExactDecimalMoneyResult } from "@archwayai/convert-config/currency";
 import type { LineAttribute, UtmContext } from "@archwayai/convert-rules-engine";
 import { z } from "zod";
 
@@ -132,21 +132,14 @@ export interface StorefrontOfferResolver {
   ): Promise<HydratedOffer[]>;
 }
 
-/** ISO 4217 minor-unit digits. Never ICU's display digits, which are 0 for IDR, HUF, COP, AFN and ALL. */
-function currencyDigits(currency: string): number {
-  const digits = currencyDigitsOrUndefined(currency);
-  if (digits === undefined) throw new RangeError("Unknown ISO 4217 currency");
-  return digits;
-}
-
-function minorUnits(amount: string, digits: number): number {
-  const [whole = "", fraction = ""] = amount.split(".");
-  if (!/^\d+(?:\.\d+)?$/.test(amount) || /[1-9]/.test(fraction.slice(digits)))
-    throw new RangeError("Invalid Storefront minor units");
-  const value = Number(whole + fraction.slice(0, digits).padEnd(digits, "0"));
-  if (!Number.isSafeInteger(value))
+/** Exact ISO-4217 minor-unit conversion via the canonical BigInt parser (never ICU display digits). */
+function minorUnits(amount: string, currencyCode: string): number {
+  const parsed = parseExactDecimalMoneyResult(amount, currencyCode);
+  if (parsed.ok) return parsed.minorUnits;
+  if (parsed.reason === "invalid_currency") throw new RangeError("Unknown ISO 4217 currency");
+  if (parsed.reason === "overflow")
     throw new RangeError("Storefront price exceeds safe integer range");
-  return value;
+  throw new RangeError("Invalid Storefront minor units");
 }
 
 function hydrate(
@@ -169,7 +162,6 @@ function hydrate(
     const { currencyCode } = price;
     if (compareAtPrice && compareAtPrice.currencyCode !== currencyCode)
       throw new RangeError("Inconsistent Storefront currencies");
-    const digits = currencyDigits(currencyCode);
     offers.push({
       ...binding,
       title: variant.title,
@@ -177,8 +169,8 @@ function hydrate(
       product: variant.product,
       image: variant.image ?? null,
       currencyCode,
-      priceCents: minorUnits(price.amount, digits),
-      compareAtPriceCents: compareAtPrice ? minorUnits(compareAtPrice.amount, digits) : null,
+      priceCents: minorUnits(price.amount, currencyCode),
+      compareAtPriceCents: compareAtPrice ? minorUnits(compareAtPrice.amount, currencyCode) : null,
     });
   }
   return offers;

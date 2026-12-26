@@ -960,4 +960,294 @@ describe("config v1 apply on PostgreSQL 18", () => {
     ).rejects.toBeInstanceOf(ConfigV1Error);
     expect(await shopIdOf(tenant.tenantId)).toBe("555123");
   });
+
+  it("reconciles 1 vs 15 items per domain in O(1) queries with exact text[], experiment timestamp, and deferred slug-swap parity", async () => {
+    seq += 1;
+    const shopId = `55900${seq}`;
+    const tenant = await provisionTenant(db.pool, {
+      tenantKey: `shop:shopify:shopify:${shopId}`,
+      host: "shopify",
+      deployment: "shopify",
+      shopId,
+    });
+
+    const countingPool = (counter: { queries: number }) =>
+      new Proxy(db.pool, {
+        get(target, prop, receiver) {
+          if (prop === "connect") {
+            return async (...args: unknown[]) => {
+              const client = await (target.connect as (...a: unknown[]) => Promise<object>)(
+                ...args,
+              );
+              return new Proxy(client, {
+                get(cTarget, cProp, cReceiver) {
+                  if (cProp === "query") {
+                    return (...qArgs: unknown[]) => {
+                      counter.queries += 1;
+                      return (cTarget as { query: (...a: unknown[]) => unknown }).query(...qArgs);
+                    };
+                  }
+                  const value = Reflect.get(cTarget, cProp, cReceiver);
+                  return typeof value === "function" ? value.bind(cTarget) : value;
+                },
+              });
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+
+    const makeSizedProfile = (count: number, slugOffset = 0) => {
+      const base = makeSampleProfile();
+      const statuses = ["draft", "running", "paused", "concluded", "archived"] as const;
+      return {
+        ...base,
+        host: {
+          ...base.host,
+          shopId,
+          shopDomain: `scale-merchant-${shopId}.myshopify.com`,
+        },
+        rulesets: Array.from({ length: count }, (_, i) => ({
+          id: `rs_${i}`,
+          name: `Ruleset ${i}`,
+          version: 1,
+          enabled: i % 2 === 0,
+          maxResults: 2,
+          rules: [
+            {
+              id: `r_${i}`,
+              priority: i + 1,
+              match: "all" as const,
+              conditions: [{ type: "cart_subtotal" as const, minCents: 1000 + i }],
+              action: {
+                type: "static_variants" as const,
+                variantIds: [`var_${i}`],
+              },
+            },
+          ],
+        })),
+        blocks: Array.from({ length: count }, (_, i) => ({
+          key: `blk_${i}`,
+          surface: "checkout" as const,
+          slot: `slot_${i}`,
+          blockType: "callout_banner" as const,
+          displayOrder: i,
+          enabled: true,
+          title: `Banner ${i}`,
+          body: `Body ${i}`,
+          tone: "info" as const,
+        })),
+        promoPlacements: Array.from({ length: count }, (_, i) => ({
+          key: `promo_${i}`,
+          kind: "promo_bar" as const,
+          enabled: i % 2 === 0,
+          messages: [`Promo message ${i}`],
+          freeShippingThresholdCents: 1000 * (i + 1),
+        })),
+        surveys: Array.from({ length: count }, (_, i) => ({
+          key: `srv_${i}`,
+          slot: "thank_you_after_details",
+          prompt: `Survey prompt ${i}?`,
+          questionType: "multi_response" as const,
+          options: [
+            { key: "opt_a", label: "Option A" },
+            { key: "opt_b", label: "Option B" },
+          ],
+          randomizeOptions: i % 2 === 0,
+          allowOther: true,
+          ...(i % 2 === 0 ? { otherLabel: `Other ${i}` } : {}),
+          skipReturningCustomers: true,
+          metafieldNamespace: "archway_convert",
+          metafieldKey: `survey_key_${i}`,
+          enabled: true,
+          // Mix empty arrays and populated arrays (including tags with commas/quotes) to prove PG18 text[] safety.
+          excludeOrderTags: i % 2 === 0 ? [] : [`tag_${i}`, "vip,special", `quote"tag_${i}`],
+          targetProductIds: i % 3 === 0 ? [] : [`prod_${i}`, `prod_extra_${i}`],
+          targetCountries: i % 2 === 0 ? [] : ["US", "CA"],
+          ...(i % 2 === 0 ? {} : { maxSelections: 2 }),
+          ...(i % 2 === 0
+            ? {}
+            : { incentive: { couponCode: `CODE${i}`, label: "Save 10%", autoApply: true } }),
+        })),
+        experiments: Array.from({ length: count }, (_, i) => {
+          const status = statuses[i % statuses.length]!;
+          return {
+            key: `exp_${i}`,
+            name: `Experiment ${i}`,
+            surface: "landing_page" as const,
+            slot: `lp_slot_${i}`,
+            status,
+            variants: [
+              { variantKey: "control", weight: 50, isHoldout: true },
+              { variantKey: "treat", weight: 50, isHoldout: false },
+            ],
+            ...(status === "concluded" ? { winnerVariantKey: "treat" } : {}),
+          };
+        }),
+        landingPages: Array.from({ length: count }, (_, i) => ({
+          key: `lp_${i}`,
+          slug: `slug-${(i + slugOffset) % count}`,
+          title: `Landing Page ${i}`,
+          cmsDocumentRef: `cms://documents/lp-${i}`,
+          rulesetKey: `rs_${i}`,
+          offerBindings: [],
+          targeting: {},
+          enabled: true,
+        })),
+      };
+    };
+
+    const count1 = { queries: 0 };
+    const applied1 = await applyProfile(
+      countingPool(count1),
+      tenant.tenantId,
+      makeSizedProfile(1),
+      {
+        expectedVersion: 0,
+        actor,
+      },
+    );
+    expect(applied1.applied).toBe(true);
+
+    const revBefore = (
+      await db.pool.query<{ rev: string }>(
+        "select snapshot_revision::text as rev from convert.tenants where tenant_id = $1",
+        [tenant.tenantId],
+      )
+    ).rows[0]!.rev;
+
+    const count15 = { queries: 0 };
+    const profile15 = makeSizedProfile(15, 0);
+    const applied15 = await applyProfile(countingPool(count15), tenant.tenantId, profile15, {
+      expectedVersion: applied1.version,
+      actor,
+    });
+    expect(applied15.applied).toBe(true);
+
+    // Strictly O(1): 15 items across all 6 domains uses the exact same statement count as 1 item per domain!
+    expect(count15.queries).toBe(count1.queries);
+
+    // Snapshot revision trigger fired on the batched upserts.
+    const revAfter = (
+      await db.pool.query<{ rev: string }>(
+        "select snapshot_revision::text as rev from convert.tenants where tenant_id = $1",
+        [tenant.tenantId],
+      )
+    ).rows[0]!.rev;
+    expect(revAfter).not.toBe(revBefore);
+
+    // Round-trip export matches every field, including empty vs populated text[] arrays and nullable incentive_json.
+    const exported15 = await exportProfile(db.pool, tenant.tenantId);
+    expect(exported15.digest).toBe(applied15.digest);
+    expect(exported15.profile.rulesets).toHaveLength(15);
+    expect(exported15.profile.blocks).toHaveLength(15);
+    expect(exported15.profile.promoPlacements).toHaveLength(15);
+    expect(exported15.profile.surveys).toHaveLength(15);
+    expect(exported15.profile.experiments).toHaveLength(15);
+    expect(exported15.profile.landingPages).toHaveLength(15);
+
+    const surveyDbRows = await withTenantTransaction(db.pool, tenant.tenantId, (client) =>
+      client.query<{
+        key: string;
+        exclude_order_tags: string[];
+        target_product_ids: string[];
+        target_countries: string[];
+        incentive_is_null: boolean;
+      }>(
+        `select key, exclude_order_tags, target_product_ids, target_countries,
+                (incentive_json is null) as incentive_is_null
+         from convert.survey_questions
+         where key in ('srv_0', 'srv_1')
+         order by key`,
+      ),
+    );
+    expect(surveyDbRows.rows).toEqual([
+      {
+        key: "srv_0",
+        exclude_order_tags: [],
+        target_product_ids: [],
+        target_countries: [],
+        incentive_is_null: true,
+      },
+      {
+        key: "srv_1",
+        exclude_order_tags: ['quote"tag_1', "tag_1", "vip,special"],
+        target_product_ids: ["prod_1", "prod_extra_1"],
+        target_countries: ["CA", "US"],
+        incentive_is_null: false,
+      },
+    ]);
+
+    // Check experiments started_at / ended_at CASE semantics across status transitions, plus 15-way circular slug swap!
+    const expTimestampsBefore = await withTenantTransaction(db.pool, tenant.tenantId, (client) =>
+      client.query<{ key: string; started: boolean; ended: boolean }>(
+        `select key, (started_at is not null) as started, (ended_at is not null) as ended
+         from convert.experiments
+         where key in ('exp_0', 'exp_1', 'exp_2', 'exp_3', 'exp_4')
+         order by key`,
+      ),
+    );
+    expect(expTimestampsBefore.rows).toEqual([
+      { key: "exp_0", started: false, ended: false }, // draft
+      { key: "exp_1", started: true, ended: false }, // running
+      { key: "exp_2", started: false, ended: false }, // paused
+      { key: "exp_3", started: false, ended: true }, // concluded
+      { key: "exp_4", started: false, ended: true }, // archived
+    ]);
+
+    // Rotate all 15 landing page slugs (15-way circular deferred unique swap) AND reopen exp_3 -> running + start exp_0 -> running!
+    const rotated = makeSizedProfile(15, 1);
+    rotated.experiments[0] = { ...rotated.experiments[0]!, status: "running" };
+    rotated.experiments[3] = {
+      key: "exp_3",
+      name: "Experiment 3",
+      surface: "landing_page",
+      slot: "lp_slot_3",
+      status: "running",
+      variants: [
+        { variantKey: "control", weight: 50, isHoldout: true },
+        { variantKey: "treat", weight: 50, isHoldout: false },
+      ],
+    };
+    const countRotated = { queries: 0 };
+    const appliedRotated = await applyProfile(
+      countingPool(countRotated),
+      tenant.tenantId,
+      rotated,
+      {
+        expectedVersion: applied15.version,
+        actor,
+      },
+    );
+    expect(appliedRotated.applied).toBe(true);
+    expect(countRotated.queries).toBe(count1.queries);
+
+    const expTimestampsAfter = await withTenantTransaction(db.pool, tenant.tenantId, (client) =>
+      client.query<{ key: string; started: boolean; ended: boolean }>(
+        `select key, (started_at is not null) as started, (ended_at is not null) as ended
+         from convert.experiments
+         where key in ('exp_0', 'exp_3')
+         order by key`,
+      ),
+    );
+    expect(expTimestampsAfter.rows).toEqual([
+      { key: "exp_0", started: true, ended: false }, // draft -> running sets started_at
+      { key: "exp_3", started: true, ended: false }, // concluded -> running sets started_at and clears ended_at
+    ]);
+
+    const exportedRotated = await exportProfile(db.pool, tenant.tenantId);
+    expect(exportedRotated.profile.landingPages.find((p) => p.key === "lp_0")?.slug).toBe("slug-1");
+    expect(exportedRotated.profile.landingPages.find((p) => p.key === "lp_14")?.slug).toBe(
+      "slug-0",
+    );
+
+    // Re-applying the exported profile is a no-op.
+    const noOp = await applyProfile(db.pool, tenant.tenantId, exportedRotated.profile, {
+      expectedVersion: exportedRotated.version,
+      expectedDigest: exportedRotated.digest,
+      actor,
+    });
+    expect(noOp).toMatchObject({ applied: false, noOp: true, version: exportedRotated.version });
+  });
 });

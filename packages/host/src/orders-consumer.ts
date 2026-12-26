@@ -24,7 +24,7 @@ import {
 import { createConvertEvent, type ArchwayEventV1 } from "./events.ts";
 import { hashCartToken } from "./hashing.ts";
 import type { ConvertHostPort } from "./host-port.ts";
-import { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLift, rollupLocksCte } from "./lift.ts";
+import { EXPERIMENT_ROLLUP_BLOCK_KEY, refreshExperimentLiftBatch, rollupLocksCte } from "./lift.ts";
 import { normalizeOrderId, type GidNamespace } from "./order-id.ts";
 
 export interface OrderLine {
@@ -487,10 +487,8 @@ async function attributeExposuresBatch(
     ],
   );
 
-  // One fixed order over the whole batch, so concurrent refreshes of a day queue instead of deadlocking.
-  for (const key of [...experimentDays.keys()].toSorted()) {
-    await refreshExperimentLift(client, tenantId, experimentDays.get(key)!);
-  }
+  // One batched lift refresh over the whole batch, locking rows in deterministic order.
+  await refreshExperimentLiftBatch(client, tenantId, [...experimentDays.values()]);
   return perOrder;
 }
 

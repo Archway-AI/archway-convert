@@ -5,6 +5,7 @@ import {
   compileDiscountRulesToFunctionManifest as compile,
   currencyDigits,
   formatMinorUnits,
+  parseExactDecimalToMinorUnits,
   type DiscountRule,
 } from "@archwayai/convert-functions-bridge";
 import {
@@ -1067,5 +1068,71 @@ describe("compiled WASM matches the TypeScript on equivalent and malformed JSON"
       .replace(/"digest":"[0-9a-f]{64}"/, `"digest":"${digest}"`)
       .replace('"message":"Set"', `"message":"${lone}"`);
     expect(callWasm("cartLinesDiscountsGenerateRun", text)).toEqual(empty);
+  });
+  it("matches canonical parseExactDecimalToMinorUnits and WASM on float traps, ISO exponents and overflow", () => {
+    const runOne = (code: string, amount: string, thresholdCents: number) => {
+      const rule: DiscountRule = {
+        type: "free_shipping",
+        key: "ship",
+        currencyCode: code,
+        thresholdCents,
+      };
+      const config = discountConfiguration(compile([rule], "shopify_function"));
+      const input: ShopifyDeliveryOptionsInput = {
+        discount: { metafield: { jsonValue: config } },
+        cart: {
+          cost: { subtotalAmount: { amount, currencyCode: code } },
+          deliveryGroups: [{ id: "g" }],
+          lines: [
+            {
+              id: "l1",
+              quantity: 1,
+              cost: { amountPerQuantity: { amount, currencyCode: code } },
+              merchandise: {
+                __typename: "ProductVariant",
+                id: "v1",
+                product: { id: "p1", hasTags: [], inCollections: [] },
+              },
+            },
+          ],
+        },
+      };
+      return { ts: delivery(input), wasm: wasmDelivery(input) };
+    };
+    for (const [code, amount, expectedMinor] of [
+      ["USD", "19.99", 1999],
+      ["JPY", "9007199254740991", Number.MAX_SAFE_INTEGER],
+      ["KRW", "50000", 50000],
+      ["VND", "250000", 250000],
+      ["BHD", "1.005", 1005],
+      ["KWD", "35.855", 35855],
+      ["OMR", "12.345", 12345],
+      ["TND", "4.500", 4500],
+      ["JOD", "9.999", 9999],
+      ["CLF", "1.2345", 12345],
+      ["UYW", "2.0005", 20005],
+      ["IDR", "15000.50", 1500050],
+      ["HUF", "1200.25", 120025],
+      ["COP", "4000.10", 400010],
+    ] as const) {
+      expect(parseExactDecimalToMinorUnits(amount, code), `${code} ${amount}`).toBe(expectedMinor);
+      const { ts, wasm } = runOne(code, amount, expectedMinor);
+      expect(ts.operations, `${code} ${amount}`).toHaveLength(1);
+      expect(wasm, `${code} ${amount}`).toEqual(ts);
+    }
+    for (const [code, bad] of [
+      ["USD", "1.005"],
+      ["USD", "35.855"],
+      ["USD", String(0.1 + 0.2)],
+      ["USD", "-1.00"],
+      ["USD", "90071992547409.92"],
+      ["JPY", "9007199254740992"],
+      ["JPY", "100.5"],
+    ] as const) {
+      expect(parseExactDecimalToMinorUnits(bad, code)).toBeUndefined();
+      const { ts, wasm } = runOne(code, bad, 1);
+      expect(ts, `${code} ${bad}`).toEqual(empty);
+      expect(wasm, `${code} ${bad}`).toEqual(empty);
+    }
   });
 });

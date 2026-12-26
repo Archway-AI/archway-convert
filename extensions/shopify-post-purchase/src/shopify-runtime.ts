@@ -41,7 +41,8 @@ export interface ShopifyPostPurchaseClientOptions {
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.-]{1,8192}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const KEY_RE = /^[a-z0-9][a-z0-9_.-]{0,127}$/i;
-const DECIMAL_RE = /^(\d{1,15})(?:\.(\d{1,30}))?$/;
+const DECIMAL_RE = /^(\d{1,16})(?:\.(\d{1,30}))?$/;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const ORDER_ID_RE = /^(?:[1-9]\d{0,19}|gid:\/\/shopify\/Order\/[1-9]\d{0,19})$/;
 
 /** A client whose every call carries Shopify's signed post-purchase input token. */
@@ -95,10 +96,13 @@ function toMinorUnits(amount: unknown, currencyCode: string): number | undefined
         : "";
   const match = DECIMAL_RE.exec(decimal);
   if (digits === undefined || !match) return undefined;
-  const fraction = (match[2] ?? "").padEnd(digits + 1, "0");
-  const minor =
-    Number(match[1]! + fraction.slice(0, digits)) + (Number(fraction[digits]) >= 5 ? 1 : 0);
-  return Number.isSafeInteger(minor) ? minor : undefined;
+  const whole = match[1]!;
+  const frac = match[2] ?? "";
+  const extra = frac.slice(digits);
+  const kept = frac.slice(0, digits).padEnd(digits, "0");
+  let minor = BigInt(whole) * 10n ** BigInt(digits) + BigInt(kept === "" ? "0" : kept);
+  if (extra !== "" && extra.charCodeAt(0) >= 53) minor += 1n;
+  return minor <= MAX_SAFE_BIGINT ? Number(minor) : undefined;
 }
 
 /** `shopMoney` with an ISO 4217 Table A.1 currency; the amount stays unknown until `toMinorUnits` checks its type. */
@@ -316,10 +320,12 @@ function exactMinorUnits(amount: string, currencyCode: string): number | undefin
   const digits = minorDigits(currencyCode);
   const match = DECIMAL_RE.exec(amount);
   if (digits === undefined || !match) return undefined;
-  const fraction = match[2] ?? "";
-  if (/[^0]/.test(fraction.slice(digits))) return undefined;
-  const minor = Number(match[1]! + fraction.slice(0, digits).padEnd(digits, "0"));
-  return Number.isSafeInteger(minor) && minor >= 0 ? minor : undefined;
+  const whole = match[1]!;
+  const frac = match[2] ?? "";
+  if (/[^0]/.test(frac.slice(digits))) return undefined;
+  const kept = frac.slice(0, digits).padEnd(digits, "0");
+  const minor = BigInt(whole) * 10n ** BigInt(digits) + BigInt(kept === "" ? "0" : kept);
+  return minor <= MAX_SAFE_BIGINT ? Number(minor) : undefined;
 }
 
 /**
