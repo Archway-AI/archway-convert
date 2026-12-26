@@ -70,6 +70,7 @@ async function exposeCart(
   cartToken: string,
   variantKey: string,
   isHoldout: boolean,
+  surface: "checkout" | "thank_you" = "thank_you",
 ): Promise<void> {
   await withTenantTransaction(db.pool, tenantId, async (client) => {
     await recordExposure(client, tenantId, {
@@ -80,8 +81,8 @@ async function exposeCart(
       exposureHash: computeExposureHash(SUBJECT_KEY.reveal(), tenantId, EXPERIMENT, cartToken),
       cartTokenHash: hashCartToken(SUBJECT_KEY, tenantId, cartToken),
       orderId: null,
-      surface: "thank_you",
-      slot: "thank_you_after_details",
+      surface,
+      slot: surface === "checkout" ? "after_order_summary" : "thank_you_after_details",
       currencyCode: "USD",
       subtotalCents: 4000,
     });
@@ -490,6 +491,54 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
       );
       expect(rollup.rows).toEqual([{ variant_key: "control", orders_count: "1" }]);
     });
+  });
+
+  it("matches the checkout extension's token when the paid order has a different cart token", async () => {
+    const { tenantId } = await provisionPilotTenant(db.pool, "1050");
+    const checkoutToken = "checkout-distinct";
+    await exposeCart(db, tenantId, checkoutToken, "control", true, "checkout");
+    const paid = order({ orderId: "gid://shopify/Order/501", cartToken: "cart", checkoutToken });
+    expect(await consumeOrderCreated(deps(), tenantB, paid)).toMatchObject({ attributed: 0 });
+    expect(await consumeOrderCreated(deps(), tenantId, paid)).toMatchObject({
+      status: "processed",
+      attributed: 1,
+    });
+    expect(await consumeOrderCreated(deps(), tenantId, paid)).toEqual({ status: "duplicate" });
+  });
+
+  it("credits the earliest exposure once per experiment across cart and checkout tokens in a batch", async () => {
+    const { tenantId } = await provisionPilotTenant(db.pool, "1051");
+    const checkoutToken = "checkout-first";
+    const cartToken = "cart-later";
+    await exposeCart(db, tenantId, checkoutToken, "control", true, "checkout");
+    await exposeCart(db, tenantId, cartToken, "monetize_upsell", false, "checkout");
+    await exposeCart(db, tenantId, "checkout-only", "control", true, "checkout");
+    const deliver = (id: number, fields: Partial<OrderCreated>) =>
+      consumeOrderCreated(
+        deps(),
+        tenantId,
+        order({ orderId: `gid://shopify/Order/${id}`, ...fields }),
+      );
+    const results = await Promise.all([
+      deliver(502, { orderToken: checkoutToken }),
+      deliver(503, { checkoutToken, orderedAt: new Date(0) }),
+      deliver(504, { checkoutToken, cartToken }),
+      deliver(505, { checkoutToken }),
+      deliver(506, { checkoutToken: "checkout-only" }),
+    ]);
+    expect(results.map((r) => (r.status === "processed" ? r.attributed : r.status))).toEqual([
+      0, 0, 1, 0, 1,
+    ]);
+    const credited = await withTenantTransaction(db.pool, tenantId, async (client) =>
+      client.query(
+        `select order_id, variant_key from convert.experiment_exposures
+          where converted_at is not null order by order_id`,
+      ),
+    );
+    expect(credited.rows).toEqual([
+      { order_id: "gid://shopify/Order/504", variant_key: "control" },
+      { order_id: "gid://shopify/Order/506", variant_key: "control" },
+    ]);
   });
 
   it("books a conversion on its exposure's UTC cohort date and survives the experiment's deletion", async () => {
