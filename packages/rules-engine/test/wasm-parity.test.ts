@@ -62,6 +62,42 @@ function checkBucket(input: BucketAssignmentInput) {
 
 const line = { lineId: "a", productId: "book", variantId: "v", quantity: 3, unitPriceCents: 101 };
 const cart = { currencyCode: "USD", lines: [line] };
+
+it("reevaluates each cart and detects edits under the same ruleset ID and version", async () => {
+  const variants = ["first"];
+  const ruleset: Ruleset = {
+    id: "mutable",
+    version: 1,
+    name: "mutable",
+    enabled: true,
+    rules: [
+      {
+        id: "threshold",
+        match: "all",
+        conditions: [{ type: "cart_subtotal", minCents: 100 }],
+        action: { type: "static_variants", variantIds: variants },
+      },
+    ],
+    fallbackAction: { type: "static_variants", variantIds: ["fallback"] },
+  };
+  const above = { cart: { ...cart, subtotalCents: 100 } };
+  const below = { cart: { ...cart, subtotalCents: 99 } };
+  expect(checkRules(ruleset, above).candidates[0]?.variantId).toBe("first");
+  expect(checkRules(ruleset, below).usedFallback).toBe(true);
+  variants[0] = "other";
+  expect(checkRules(ruleset, above).candidates[0]?.variantId).toBe("other");
+  const isolated = await loadConvertKernelWasm(undefined, "wasm");
+  expect(evaluateRulesetWasm(isolated, ruleset, above).candidates[0]?.variantId).toBe("other");
+  expect(() => evaluateRulesetWasm(isolated, { ...ruleset, maxResults: 0 }, above)).toThrow(
+    /maxResults/,
+  );
+  expect(() =>
+    evaluateRulesetWasm(isolated, ruleset, { cart: { ...cart, subtotalCents: -1 } }),
+  ).toThrow(/subtotalCents/);
+  variants[0] = "first";
+  expect(checkRules(ruleset, above).candidates[0]?.variantId).toBe("first");
+});
+
 it("matches every pilot ruleset and experiment", () => {
   const examples = new URL("../../../examples/", import.meta.url);
   const profiles = readdirSync(examples).filter((name) =>
@@ -287,15 +323,29 @@ it("exposes a standalone ABI and returns a recoverable error for invalid JSON", 
     memory: WebAssembly.Memory;
   };
   expect(abi.kernel_version()).toBe(1n);
-  const ptr = abi.alloc(1);
-  new Uint8Array(abi.memory.buffer)[ptr] = 123;
-  const packed = abi.eval_ruleset_json(ptr, 1);
-  abi.dealloc(ptr, 1);
-  const start = Number(packed >> 32n),
-    len = Number(packed & 0xffffffffn);
-  const json = new TextDecoder().decode(new Uint8Array(abi.memory.buffer, start, len));
-  abi.dealloc(start, len);
-  expect(JSON.parse(json)).toEqual({ error: "invalid_json" });
+  function evaluate(input: string) {
+    const encoded = new TextEncoder().encode(input);
+    const ptr = abi.alloc(encoded.length);
+    new Uint8Array(abi.memory.buffer, ptr, encoded.length).set(encoded);
+    const packed = abi.eval_ruleset_json(ptr, encoded.length);
+    abi.dealloc(ptr, encoded.length);
+    const start = Number(packed >> 32n),
+      len = Number(packed & 0xffffffffn);
+    const json = new TextDecoder().decode(new Uint8Array(abi.memory.buffer, start, len));
+    abi.dealloc(start, len);
+    return JSON.parse(json) as unknown;
+  }
+  expect(evaluate("{")).toEqual({ error: "invalid_json" });
+  const ruleset = { id: 'rs,"context":', enabled: true, rules: [] };
+  const context = { cart: { ...cart, subtotalCents: 99 } };
+  const request = JSON.stringify({ ruleset, context });
+  const expected = evaluate(request);
+  expect(expected).toMatchObject({ rulesetId: ruleset.id });
+  expect(evaluate(request.slice(0, -1))).toEqual({ error: "invalid_json" });
+  expect(evaluate(request + "{}")).toEqual({ error: "invalid_json" });
+  expect(evaluate(JSON.stringify({ context, ruleset }))).toEqual(expected);
+  expect(evaluate(JSON.stringify({ ruleset, context, extra: true }))).toEqual(expected);
+  expect(evaluate(request)).toEqual(expected);
 });
 
 it("rejects unsafe monetary inputs and results without falling back", () => {

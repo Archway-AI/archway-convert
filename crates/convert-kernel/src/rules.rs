@@ -1669,17 +1669,69 @@ impl Ruleset {
 pub fn evaluate_ruleset<'de>(
     input: impl serde::Deserializer<'de, Error = serde_json::Error>,
 ) -> Result<Value, String> {
-    let Request {
-        mut ruleset,
-        context,
-    } = Request::deserialize(input).map_err(|e| {
-        if e.is_data() {
-            e.to_string()
-        } else {
-            "invalid_json".into()
-        }
-    })?;
+    let Request { ruleset, context } = Request::deserialize(input).map_err(request_error)?;
+    evaluate(&prepare(ruleset)?, context)
+}
+
+fn request_error(e: serde_json::Error) -> String {
+    if e.is_data() {
+        e.to_string()
+    } else {
+        "invalid_json".into()
+    }
+}
+
+fn prepare(mut ruleset: Ruleset) -> Result<Ruleset, String> {
     ruleset.validate()?;
+    if ruleset.enabled {
+        ruleset
+            .rules
+            .sort_by(|a, b| cmp_f64(a.priority, b.priority));
+    }
+    Ok(ruleset)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn evaluate_wasm(input: &[u8]) -> Result<Value, String> {
+    // The JS loader serializes the ruleset first. Use serde's token boundary
+    // rather than searching the JSON for a delimiter that can occur in strings.
+    const RULES: &[u8] = br#"{"ruleset":"#;
+    const CONTEXT: &[u8] = br#","context":"#;
+    const MAX_KEY_BYTES: usize = 64 * 1024; // one WASM page
+    thread_local! {
+        static PLAN: std::cell::RefCell<Option<(Vec<u8>, Ruleset)>> = const { std::cell::RefCell::new(None) };
+    }
+    PLAN.with_borrow_mut(|slot| {
+        if let Some((key, plan)) = slot.as_ref()
+            && let Some(tail) = input.strip_prefix(key.as_slice())
+            && let Some(cart) = tail.strip_suffix(b"}")
+            && let Ok(context) = serde_json::from_slice(cart)
+        {
+            return evaluate(plan, context);
+        }
+
+        // Decode the entire envelope on a miss. Other key orders, extra fields
+        // and malformed contexts continue to use the normal ABI decoder.
+        let Request { ruleset, context } = serde_json::from_slice(input).map_err(request_error)?;
+        let plan = prepare(ruleset)?;
+        let result = evaluate(&plan, context);
+        if let Some(body) = input.strip_prefix(RULES) {
+            let mut tokens =
+                serde_json::Deserializer::from_slice(body).into_iter::<serde::de::IgnoredAny>();
+            if let Some(Ok(_)) = tokens.next()
+                && body[tokens.byte_offset()..].starts_with(CONTEXT)
+            {
+                let end = RULES.len() + tokens.byte_offset() + CONTEXT.len();
+                if end <= MAX_KEY_BYTES {
+                    *slot = Some((input[..end].to_vec(), plan));
+                }
+            }
+        }
+        result
+    })
+}
+
+fn evaluate(ruleset: &Ruleset, context: Context) -> Result<Value, String> {
     for (i, line) in context.cart.lines.iter().enumerate() {
         if invalid_non_neg_int(line.inventory_quantity) {
             return Err(format!(
@@ -1718,9 +1770,6 @@ pub fn evaluate_ruleset<'de>(
         }
         let index = IndexedContext::new(&context);
         let mut copy_cache = CopyCache::new(index.total_quantity);
-        ruleset
-            .rules
-            .sort_by(|a, b| cmp_f64(a.priority, b.priority));
         let mut suppressed = false;
         for rule in &ruleset.rules {
             let suppress = matches!(rule.action.kind, Offer::NoProducts);
