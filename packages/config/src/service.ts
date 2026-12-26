@@ -121,6 +121,7 @@ export async function readCurrentStateInTx(
 ): Promise<{
   tenant: TenantRow;
   profile: ConvertProfile;
+  profitKeys: ReadonlySet<string>;
   digest: string;
 }> {
   type HostRow = {
@@ -205,6 +206,7 @@ export async function readCurrentStateInTx(
     promos: PromoRow[];
     surveys: SurveyRow[];
     experiments: ExperimentRow[];
+    profit_keys: string[];
     pages: PageRow[];
   };
 
@@ -212,6 +214,8 @@ export async function readCurrentStateInTx(
   let stateRow: AggregatedStateRow | undefined;
 
   const aggregatedColumns = `
+      array(select experiment_key from convert.experiment_profit_policies
+            where tenant_id = t.tenant_id) as profit_keys,
       (select row_to_json(hc) from (
          select host, deployment, shop_domain, api_version, scopes,
                 secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id
@@ -407,6 +411,7 @@ export async function readCurrentStateInTx(
   return {
     tenant,
     profile,
+    profitKeys: new Set(stateRow!.profit_keys),
     digest: computeProfileDigest(profile),
   };
 }
@@ -493,6 +498,31 @@ export async function hostBindingErrorsInTx(
   return errors;
 }
 
+// A profile may restore a running test or keep an existing verdict. Only promotion can
+// declare a new winner for an experiment protected by a settlement policy.
+export async function profileBindingErrorsInTx(
+  client: DbClient,
+  state: CurrentTenantState,
+  desired: ConvertProfile,
+): Promise<string[]> {
+  const errors = await hostBindingErrorsInTx(client, state, desired);
+  if (!state.profitKeys.size) return errors;
+  const current = new Map(state.profile.experiments.map((entry) => [entry.key, entry]));
+  for (const experiment of desired.experiments) {
+    if (!experiment.winnerVariantKey || !state.profitKeys.has(experiment.key)) continue;
+    const previous = current.get(experiment.key);
+    if (
+      previous?.winnerVariantKey !== experiment.winnerVariantKey ||
+      previous.status !== experiment.status ||
+      JSON.stringify(previous.variants) !== JSON.stringify(experiment.variants)
+    ) {
+      errors.push("Use promote-winner to verify profit before declaring this winner.");
+      break;
+    }
+  }
+  return errors;
+}
+
 export async function planProfile(
   pool: pg.Pool,
   tenantId: string,
@@ -503,11 +533,12 @@ export async function planProfile(
     pool,
     tenantId,
     async (client) => {
-      const { tenant, profile, digest } = await readCurrentStateInTx(client, tenantId, false);
+      const state = await readCurrentStateInTx(client, tenantId, false);
+      const { tenant, profile, digest } = state;
       const diff = planProfileDiff(profile, desiredInput);
       const parsed = parseConvertProfile(desiredInput);
       const bindingErrors = parsed.ok
-        ? await hostBindingErrorsInTx(client, { tenant, profile }, parsed.value)
+        ? await profileBindingErrorsInTx(client, state, parsed.value)
         : [];
       const plan =
         bindingErrors.length === 0
@@ -1004,30 +1035,9 @@ export async function persistProfileInTx(
   },
 ): Promise<ApplyProfileResult> {
   const { tenant, profile: currentProfile, digest: currentDigest } = state;
-  const bindingErrors = await hostBindingErrorsInTx(client, state, canonicalDesired);
+  const bindingErrors = await profileBindingErrorsInTx(client, state, canonicalDesired);
   if (bindingErrors.length > 0) throw new ConfigValidationError(bindingErrors);
   options.verify?.();
-  // A profile may restore a running test or retain an existing verdict. Only promotion can
-  // declare a new winner for a key whose profit policy lives outside the editable profile.
-  const declared = canonicalDesired.experiments.filter((experiment) => {
-    if (!experiment.winnerVariantKey) return false;
-    const current = currentProfile.experiments.find(({ key }) => key === experiment.key);
-    return (
-      current?.winnerVariantKey !== experiment.winnerVariantKey ||
-      current.status !== experiment.status ||
-      JSON.stringify(current.variants) !== JSON.stringify(experiment.variants)
-    );
-  });
-  if (declared.length) {
-    const policies = await client.query(
-      "select 1 from convert.experiment_profit_policies where tenant_id=$1 and experiment_key=any($2::text[]) limit 1",
-      [tenant.tenant_id, declared.map(({ key }) => key)],
-    );
-    if (policies.rowCount)
-      throw new ConfigValidationError([
-        "Use promote-winner to verify profit before declaring this winner.",
-      ]);
-  }
   const desiredDigest = computeProfileDigest(canonicalDesired);
   const plan = planProfileDiff(currentProfile, canonicalDesired);
 

@@ -115,21 +115,22 @@ it("rechecks complete, fresh and receipt-matched profit at promotion, even on a 
     profit: { currencyCode: "USD", incrementalCents: -2400 },
   });
   const { profile } = await exportProfile(h.db.pool, c.tenantId);
+  const declared = {
+    ...profile,
+    experiments: profile.experiments.map((e) => ({ ...e, status: "concluded", winnerVariantKey })),
+  };
+  const preview = await h.app.request("/v1/config/plan", {
+    method: "POST",
+    headers: c.headers,
+    body: JSON.stringify({ tenantId: c.tenantId, profile: declared }),
+  });
+  expect(await preview.json()).toMatchObject({
+    plan: { valid: false, validationErrors: [expect.stringContaining("verify profit")] },
+  });
   const imported = await h.app.request("/v1/config/apply", {
     method: "PUT",
     headers: c.headers,
-    body: JSON.stringify({
-      tenantId: c.tenantId,
-      expectedVersion: c.version,
-      profile: {
-        ...profile,
-        experiments: profile.experiments.map((e) => ({
-          ...e,
-          status: "concluded",
-          winnerVariantKey,
-        })),
-      },
-    }),
+    body: JSON.stringify({ tenantId: c.tenantId, expectedVersion: c.version, profile: declared }),
   });
   expect(imported.status).toBe(400);
   expect((await exportProfile(h.db.pool, c.tenantId)).version).toBe(c.version);

@@ -26,7 +26,7 @@ import {
 import {
   ConfigValidationError,
   exportProfile,
-  hostBindingErrorsInTx,
+  profileBindingErrorsInTx,
   persistProfileInTx,
   readCurrentStateInTx,
   TenantNotFoundError,
@@ -247,7 +247,7 @@ export async function diffConfigV1(
       async (client) => {
         const state = await readCurrentStateInTx(client, tenantId, false);
         const plan = diffConvertConfigV1(toConvertConfigV1(state.profile), desiredInput, options);
-        const bindingErrors = await hostBindingErrorsInTx(
+        const bindingErrors = await profileBindingErrorsInTx(
           client,
           state,
           fromConvertConfigV1(plan.effective_desired),
