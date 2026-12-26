@@ -114,7 +114,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm build
+      - name: Build the admin preview and its workspace dependencies
+        run: pnpm --filter "@archwayai/convert-admin..." build
       - name: Install locked Playwright Chromium
         working-directory: apps/admin
         run: pnpm exec playwright install --with-deps chromium --only-shell
