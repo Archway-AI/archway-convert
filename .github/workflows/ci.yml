@@ -117,7 +117,8 @@ jobs:
       - *core-pnpm
       - *core-node
       - *core-install
-      - run: pnpm --filter '@archwayai/convert-api...' --filter '@archwayai/convert-host...' build
+      # API acceptance tests import the compiled SDK via packages/sdk/dist.
+      - run: pnpm --filter '@archwayai/convert-api...' --filter '@archwayai/convert-host...' --filter '@archway/convert-sdk...' build
       - run: pnpm --filter '@archwayai/convert-api' --filter '@archwayai/convert-host' --fail-if-no-match test
 
   verify-admin-audit:
