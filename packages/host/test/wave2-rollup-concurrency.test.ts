@@ -115,16 +115,18 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
     });
 
     const experiments = ["exp_a", "exp_b", "exp_c", "exp_d"];
-    // Seed 24 subjects across 4 experiments so concurrent renders (re-exposing + order_id backfill),
-    // consumeOrderCreated (attributions), and customers/redact all collide on the exact same exposure rows and orders.
     const subjects = Array.from({ length: 24 }, (_, idx) => {
       const token = `overlap_cart_${idx}`;
       const orderId = `gid://shopify/Order/${900_000 + idx}`;
       return { idx, token, orderId };
     });
 
+    const redactedSubjects = subjects.slice(0, 16);
+    // Redaction can win every race. Keep one seeded order outside the redaction requests.
+    const orderedSubjects = subjects.slice(0, redactedSubjects.length + 1);
+
     await withTenantTransaction(db.pool, tenantId, async (client) => {
-      const initial = subjects.slice(0, 16).flatMap(({ idx, token, orderId }) =>
+      const initial = orderedSubjects.flatMap(({ idx, token, orderId }) =>
         experiments.map((experimentKey, eIdx) => ({
           experimentKey,
           experimentId: null,
@@ -176,7 +178,7 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
     }
     const orderPromises: Array<ReturnType<typeof consumeOrderCreated>> = [];
     // 2. Concurrent production order attributions colliding on the same subjects and orders.
-    for (const { idx, token, orderId } of subjects.slice(0, 16)) {
+    for (const { idx, token, orderId } of orderedSubjects) {
       const order: OrderCreated = {
         orderId,
         cartToken: token,
@@ -198,8 +200,8 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
     }
     const redactPromises: Array<Promise<{ readonly deletedRows: number }>> = [];
     // 3. Concurrent production customers/redact erasing overlapping orders from the same set.
-    for (let start = 0; start < 16; start += 4) {
-      const ordersToRedact = subjects.slice(start, start + 4).map((s) => s.orderId);
+    for (let start = 0; start < redactedSubjects.length; start += 4) {
+      const ordersToRedact = redactedSubjects.slice(start, start + 4).map((s) => s.orderId);
       const p = redactCustomer({
         kind: "customer_redact",
         tenant: key,
@@ -220,15 +222,16 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
         message: String(s.reason),
       }));
     expect(failures).toEqual([]);
-    const totalAttributed = (await Promise.all(orderPromises)).reduce(
-      (sum, r) => sum + (r.status === "processed" ? r.attributed : 0),
-      0,
-    );
+    const results = await Promise.all(orderPromises);
+    const attributed = { status: "processed", attributed: experiments.length };
+    expect(results[redactedSubjects.length]).toMatchObject(attributed);
+    for (const result of results.slice(0, redactedSubjects.length)) {
+      if (result.status !== "ignored_redacted_order") expect(result).toMatchObject(attributed);
+    }
     const totalRedacted = (await Promise.all(redactPromises)).reduce(
       (sum, r) => sum + r.deletedRows,
       0,
     );
-    expect(totalAttributed).toBeGreaterThan(0);
     expect(totalRedacted).toBeGreaterThan(0);
     await assertRollupMatchesRaw(db, tenantId);
   });
