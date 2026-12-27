@@ -44,8 +44,8 @@ describe("PG18 migration 0014 (post-purchase funnel state)", () => {
       "select qual, with_check from pg_policies where schemaname = 'convert' and tablename = 'post_purchase_funnel_state'",
     );
     expect(policy.rows).toHaveLength(1);
-    expect(policy.rows[0]?.qual).toContain("current_tenant_id()");
-    expect(policy.rows[0]?.with_check).toContain("current_tenant_id()");
+    expect(policy.rows[0]?.qual).toContain("archway_tenant_id()");
+    expect(policy.rows[0]?.with_check).toContain("archway_tenant_id()");
 
     for (const [privilege, expected] of [
       ["SELECT", true],
