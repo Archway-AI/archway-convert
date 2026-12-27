@@ -1058,6 +1058,70 @@ BEGIN
 END
 $$;
 
+CREATE FUNCTION convert.sync_tenant_workspace_id() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  v_generated pg_catalog.uuid;
+  v_tenant_changed pg_catalog.bool;
+  v_workspace_changed pg_catalog.bool;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.tenant_id IS NOT NULL AND NEW.workspace_id IS NULL THEN
+      NEW.workspace_id := NEW.tenant_id;
+    ELSIF NEW.workspace_id IS NOT NULL AND NEW.tenant_id IS NULL THEN
+      NEW.tenant_id := NEW.workspace_id;
+    ELSIF NEW.tenant_id IS NOT NULL AND NEW.workspace_id IS NOT NULL THEN
+      IF NEW.tenant_id <> NEW.workspace_id THEN
+        RAISE EXCEPTION 'tenant_id and workspace_id must match'
+          USING ERRCODE = '22023';
+      END IF;
+    ELSIF TG_TABLE_SCHEMA = 'convert' AND TG_TABLE_NAME = 'tenants' THEN
+      v_generated := pg_catalog.uuidv7();
+      NEW.tenant_id := v_generated;
+      NEW.workspace_id := v_generated;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- TG_OP = 'UPDATE'
+  v_tenant_changed := NEW.tenant_id IS DISTINCT FROM OLD.tenant_id;
+  v_workspace_changed := NEW.workspace_id IS DISTINCT FROM OLD.workspace_id;
+
+  IF v_tenant_changed AND v_workspace_changed THEN
+    IF NEW.tenant_id IS NOT NULL AND NEW.workspace_id IS NOT NULL
+       AND NEW.tenant_id <> NEW.workspace_id THEN
+      RAISE EXCEPTION 'tenant_id and workspace_id must match'
+        USING ERRCODE = '22023';
+    END IF;
+  ELSIF v_tenant_changed THEN
+    NEW.workspace_id := NEW.tenant_id;
+  ELSIF v_workspace_changed THEN
+    IF OLD.workspace_id IS NULL AND NEW.tenant_id IS NOT NULL
+       AND NEW.workspace_id IS NOT NULL AND NEW.tenant_id <> NEW.workspace_id THEN
+      RAISE EXCEPTION 'tenant_id and workspace_id must match'
+        USING ERRCODE = '22023';
+    END IF;
+    NEW.tenant_id := NEW.workspace_id;
+  ELSE
+    IF NEW.tenant_id IS NOT NULL AND NEW.workspace_id IS NULL THEN
+      NEW.workspace_id := NEW.tenant_id;
+    ELSIF NEW.workspace_id IS NOT NULL AND NEW.tenant_id IS NULL THEN
+      NEW.tenant_id := NEW.workspace_id;
+    ELSIF NEW.tenant_id IS NOT NULL AND NEW.workspace_id IS NOT NULL
+          AND NEW.tenant_id <> NEW.workspace_id THEN
+      RAISE EXCEPTION 'tenant_id and workspace_id must match'
+        USING ERRCODE = '22023';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+COMMENT ON FUNCTION convert.sync_tenant_workspace_id() IS 'Phase 1 expand-contract trigger keeping legacy tenant_id and canonical workspace_id identical on INSERT/UPDATE and rejecting disagreements with SQLSTATE 22023.';
+
 CREATE FUNCTION public.archway_tenant_id() RETURNS uuid
     LANGUAGE plpgsql STABLE PARALLEL RESTRICTED
     SET search_path TO 'pg_catalog'
@@ -1102,14 +1166,18 @@ CREATE TABLE convert.blocks (
     config_json jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    workspace_id uuid CONSTRAINT blocks_workspace_id_not_null1 NOT NULL,
     CONSTRAINT blocks_block_type_check CHECK ((block_type = ANY (ARRAY['upsell_offer'::text, 'callout_banner'::text, 'survey_card'::text, 'control_holdout'::text, 'smart_cart_progress_bar'::text, 'smart_cart_cross_sell'::text, 'smart_cart_addon'::text, 'post_purchase_funnel'::text]))),
     CONSTRAINT blocks_check CHECK ((((surface = ANY (ARRAY['checkout'::text, 'thank_you'::text, 'order_status'::text])) AND (block_type = ANY (ARRAY['upsell_offer'::text, 'callout_banner'::text, 'survey_card'::text, 'control_holdout'::text]))) OR ((surface = 'cart'::text) AND (block_type = ANY (ARRAY['smart_cart_progress_bar'::text, 'smart_cart_cross_sell'::text, 'smart_cart_addon'::text]))) OR ((surface = 'post_purchase'::text) AND (block_type = 'post_purchase_funnel'::text)))),
-    CONSTRAINT blocks_surface_check CHECK ((surface = ANY (ARRAY['checkout'::text, 'thank_you'::text, 'order_status'::text, 'cart'::text, 'post_purchase'::text])))
+    CONSTRAINT blocks_surface_check CHECK ((surface = ANY (ARRAY['checkout'::text, 'thank_you'::text, 'order_status'::text, 'cart'::text, 'post_purchase'::text]))),
+    CONSTRAINT blocks_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.blocks FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.blocks IS 'Tenant-scoped CRO UI block placements across cart, checkout, thank-you, and order-status slots.';
+
+COMMENT ON COLUMN convert.blocks.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.config_apply_receipts (
     tenant_id uuid NOT NULL,
@@ -1121,17 +1189,21 @@ CREATE TABLE convert.config_apply_receipts (
     actor text NOT NULL,
     receipt_json jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    workspace_id uuid CONSTRAINT config_apply_receipts_workspace_id_not_null1 NOT NULL,
     CONSTRAINT config_apply_receipts_after_revision_check CHECK ((after_revision ~ '^cfg_[0-9a-f]{16}$'::text)),
     CONSTRAINT config_apply_receipts_before_revision_check CHECK ((before_revision ~ '^cfg_[0-9a-f]{16}$'::text)),
     CONSTRAINT config_apply_receipts_idempotency_key_check CHECK (((length(idempotency_key) >= 1) AND (length(idempotency_key) <= 128))),
     CONSTRAINT config_apply_receipts_plan_hash_check CHECK ((plan_hash ~ '^sha256:[0-9a-f]{64}$'::text)),
     CONSTRAINT config_apply_receipts_receipt_json_check CHECK ((jsonb_typeof(receipt_json) = 'object'::text)),
-    CONSTRAINT config_apply_receipts_request_hash_check CHECK ((request_hash ~ '^[0-9a-f]{64}$'::text))
+    CONSTRAINT config_apply_receipts_request_hash_check CHECK ((request_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT config_apply_receipts_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.config_apply_receipts FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.config_apply_receipts IS 'Idempotency and audit receipts for Estate Config-as-Code v1 apply operations.';
+
+COMMENT ON COLUMN convert.config_apply_receipts.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.config_audit_log (
     audit_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1142,13 +1214,17 @@ CREATE TABLE convert.config_audit_log (
     actor text NOT NULL,
     summary_json jsonb NOT NULL,
     applied_at timestamp with time zone DEFAULT now() NOT NULL,
+    workspace_id uuid CONSTRAINT config_audit_log_workspace_id_not_null1 NOT NULL,
     CONSTRAINT config_audit_log_from_version_check CHECK ((from_version >= 0)),
-    CONSTRAINT config_audit_log_to_version_check CHECK ((to_version >= 0))
+    CONSTRAINT config_audit_log_to_version_check CHECK ((to_version >= 0)),
+    CONSTRAINT config_audit_log_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.config_audit_log FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.config_audit_log IS 'Append-only tenant configuration version audit trail protected against update and delete.';
+
+COMMENT ON COLUMN convert.config_audit_log.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.copurchase_edges (
     tenant_id uuid NOT NULL,
@@ -1160,39 +1236,51 @@ CREATE TABLE convert.copurchase_edges (
     confidence double precision DEFAULT 0 NOT NULL,
     lift double precision DEFAULT 1 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    workspace_id uuid CONSTRAINT copurchase_edges_workspace_id_not_null1 NOT NULL,
     CONSTRAINT copurchase_edges_confidence_check CHECK (((confidence >= (0)::double precision) AND (confidence <= (1)::double precision))),
     CONSTRAINT copurchase_edges_cooccurrence_count_check CHECK ((cooccurrence_count >= 0)),
     CONSTRAINT copurchase_edges_lift_check CHECK ((lift >= (0)::double precision)),
-    CONSTRAINT copurchase_edges_support_check CHECK (((support >= (0)::double precision) AND (support <= (1)::double precision)))
+    CONSTRAINT copurchase_edges_support_check CHECK (((support >= (0)::double precision) AND (support <= (1)::double precision))),
+    CONSTRAINT copurchase_edges_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.copurchase_edges FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.copurchase_edges IS 'Computed product-to-variant co-purchase graph edges with support, confidence, and lift scores.';
 
+COMMENT ON COLUMN convert.copurchase_edges.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
+
 CREATE TABLE convert.copurchase_product_counts (
     tenant_id uuid NOT NULL,
     product_id text NOT NULL,
     order_count bigint DEFAULT 0 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT copurchase_product_counts_order_count_check CHECK ((order_count >= 0))
+    workspace_id uuid CONSTRAINT copurchase_product_counts_workspace_id_not_null1 NOT NULL,
+    CONSTRAINT copurchase_product_counts_order_count_check CHECK ((order_count >= 0)),
+    CONSTRAINT copurchase_product_counts_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.copurchase_product_counts FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.copurchase_product_counts IS 'Per-product order frequency counters backing co-purchase lift calculations.';
 
+COMMENT ON COLUMN convert.copurchase_product_counts.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
+
 CREATE TABLE convert.copurchase_variant_counts (
     tenant_id uuid NOT NULL,
     variant_id text NOT NULL,
     order_count bigint DEFAULT 0 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT copurchase_variant_counts_order_count_check CHECK ((order_count >= 0))
+    workspace_id uuid CONSTRAINT copurchase_variant_counts_workspace_id_not_null1 NOT NULL,
+    CONSTRAINT copurchase_variant_counts_order_count_check CHECK ((order_count >= 0)),
+    CONSTRAINT copurchase_variant_counts_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.copurchase_variant_counts FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.copurchase_variant_counts IS 'Per-variant order frequency counters backing co-purchase lift calculations.';
+
+COMMENT ON COLUMN convert.copurchase_variant_counts.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.events_rollup_daily (
     tenant_id uuid NOT NULL,
@@ -1211,17 +1299,21 @@ CREATE TABLE convert.events_rollup_daily (
     incremental_revenue_cents bigint DEFAULT 0 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     sum_sq_revenue_cents numeric(38,0) DEFAULT 0 NOT NULL,
+    workspace_id uuid CONSTRAINT events_rollup_daily_workspace_id_not_null1 NOT NULL,
     CONSTRAINT events_rollup_daily_accepts_check CHECK ((accepts >= 0)),
     CONSTRAINT events_rollup_daily_attributed_revenue_cents_check CHECK ((attributed_revenue_cents >= 0)),
     CONSTRAINT events_rollup_daily_impressions_check CHECK ((impressions >= 0)),
     CONSTRAINT events_rollup_daily_interactions_check CHECK ((interactions >= 0)),
     CONSTRAINT events_rollup_daily_orders_count_check CHECK ((orders_count >= 0)),
-    CONSTRAINT events_rollup_daily_sum_sq_revenue_cents_check CHECK ((sum_sq_revenue_cents >= (0)::numeric))
+    CONSTRAINT events_rollup_daily_sum_sq_revenue_cents_check CHECK ((sum_sq_revenue_cents >= (0)::numeric)),
+    CONSTRAINT events_rollup_daily_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.events_rollup_daily FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.events_rollup_daily IS 'Daily aggregated surface, slot, block, and experiment conversion and revenue rollups.';
+
+COMMENT ON COLUMN convert.events_rollup_daily.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.experiment_exposures (
     exposure_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1242,13 +1334,17 @@ CREATE TABLE convert.experiment_exposures (
     surface text,
     attributed_currency_code text,
     monetary_unit_verified boolean DEFAULT true NOT NULL,
+    workspace_id uuid CONSTRAINT experiment_exposures_workspace_id_not_null1 NOT NULL,
     CONSTRAINT experiment_exposures_attributed_revenue_cents_check CHECK (((attributed_revenue_cents IS NULL) OR (attributed_revenue_cents >= 0))),
-    CONSTRAINT experiment_exposures_subtotal_cents_check CHECK (((subtotal_cents IS NULL) OR (subtotal_cents >= 0)))
+    CONSTRAINT experiment_exposures_subtotal_cents_check CHECK (((subtotal_cents IS NULL) OR (subtotal_cents >= 0))),
+    CONSTRAINT experiment_exposures_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.experiment_exposures FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.experiment_exposures IS 'Per-subject experiment variant assignments, cart tokens, and order attribution records.';
+
+COMMENT ON COLUMN convert.experiment_exposures.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.experiment_exposures_rollup_daily (
     tenant_id uuid NOT NULL,
@@ -1262,13 +1358,17 @@ CREATE TABLE convert.experiment_exposures_rollup_daily (
     orders bigint NOT NULL,
     revenue_cents numeric DEFAULT 0 NOT NULL,
     sum_sq_revenue_cents numeric DEFAULT 0 NOT NULL,
+    workspace_id uuid CONSTRAINT experiment_exposures_rollup_daily_workspace_id_not_null1 NOT NULL,
     CONSTRAINT experiment_exposures_rollup_daily_exposures_check CHECK ((exposures >= 0)),
-    CONSTRAINT experiment_exposures_rollup_daily_orders_check CHECK ((orders >= 0))
+    CONSTRAINT experiment_exposures_rollup_daily_orders_check CHECK ((orders >= 0)),
+    CONSTRAINT experiment_exposures_rollup_daily_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.experiment_exposures_rollup_daily FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.experiment_exposures_rollup_daily IS 'Trigger-maintained daily experiment exposure and attributed revenue rollups.';
+
+COMMENT ON COLUMN convert.experiment_exposures_rollup_daily.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.experiments (
     experiment_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1285,14 +1385,18 @@ CREATE TABLE convert.experiments (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     guardrails_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    workspace_id uuid CONSTRAINT experiments_workspace_id_not_null1 NOT NULL,
     CONSTRAINT experiments_guardrails_json_check CHECK ((jsonb_typeof(guardrails_json) = 'object'::text)),
     CONSTRAINT experiments_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'running'::text, 'paused'::text, 'concluded'::text, 'archived'::text]))),
-    CONSTRAINT experiments_surface_check CHECK ((surface = ANY (ARRAY['checkout'::text, 'thank_you'::text, 'order_status'::text, 'cart'::text, 'post_purchase'::text, 'landing_page'::text])))
+    CONSTRAINT experiments_surface_check CHECK ((surface = ANY (ARRAY['checkout'::text, 'thank_you'::text, 'order_status'::text, 'cart'::text, 'post_purchase'::text, 'landing_page'::text]))),
+    CONSTRAINT experiments_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.experiments FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.experiments IS 'Tenant-scoped A/B and holdout experiment definitions and variant weight splits.';
+
+COMMENT ON COLUMN convert.experiments.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.gdpr_redaction_audit (
     redaction_id uuid DEFAULT gen_random_uuid() NOT NULL,
@@ -1300,13 +1404,17 @@ CREATE TABLE convert.gdpr_redaction_audit (
     deleted_receipt_count integer NOT NULL,
     redacted_at timestamp with time zone DEFAULT now() NOT NULL,
     redaction_kind text DEFAULT 'shop'::text NOT NULL,
+    workspace_id uuid CONSTRAINT gdpr_redaction_audit_workspace_id_not_null1 NOT NULL,
     CONSTRAINT gdpr_redaction_audit_deleted_receipt_count_check CHECK ((deleted_receipt_count >= 0)),
-    CONSTRAINT gdpr_redaction_audit_redaction_kind_check CHECK ((redaction_kind = ANY (ARRAY['shop'::text, 'customer'::text])))
+    CONSTRAINT gdpr_redaction_audit_redaction_kind_check CHECK ((redaction_kind = ANY (ARRAY['shop'::text, 'customer'::text]))),
+    CONSTRAINT gdpr_redaction_audit_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.gdpr_redaction_audit FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.gdpr_redaction_audit IS 'Append-only audit log recording completed shop and per-order customer GDPR redactions.';
+
+COMMENT ON COLUMN convert.gdpr_redaction_audit.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.host_connections (
     connection_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1324,13 +1432,17 @@ CREATE TABLE convert.host_connections (
     uninstalled_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    workspace_id uuid CONSTRAINT host_connections_workspace_id_not_null1 NOT NULL,
     CONSTRAINT host_connections_host_check CHECK ((host = ANY (ARRAY['shopify'::text, 'commerce'::text]))),
-    CONSTRAINT host_connections_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'active'::text, 'disconnected'::text])))
+    CONSTRAINT host_connections_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'active'::text, 'disconnected'::text]))),
+    CONSTRAINT host_connections_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.host_connections FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.host_connections IS 'Active and disconnected Shopify and Archway Commerce host connection metadata per tenant.';
+
+COMMENT ON COLUMN convert.host_connections.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.hosted_survey_submissions (
     tenant_id uuid NOT NULL,
@@ -1341,16 +1453,20 @@ CREATE TABLE convert.hosted_survey_submissions (
     answer_json jsonb,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    workspace_id uuid CONSTRAINT hosted_survey_submissions_workspace_id_not_null1 NOT NULL,
     CONSTRAINT hosted_survey_submissions_answer_matches_status CHECK ((((status = 'claimed'::text) AND (answer_json IS NULL)) OR ((status = 'stored'::text) AND (answer_json IS NOT NULL) AND (jsonb_typeof(answer_json) = 'object'::text)))),
     CONSTRAINT hosted_survey_submissions_jti_bounded CHECK (((char_length(token_jti) >= 1) AND (char_length(token_jti) <= 128))),
     CONSTRAINT hosted_survey_submissions_order_id_bounded CHECK (((order_id IS NULL) OR ((char_length(order_id) >= 1) AND (char_length(order_id) <= 256)))),
     CONSTRAINT hosted_survey_submissions_status_check CHECK ((status = ANY (ARRAY['claimed'::text, 'stored'::text]))),
-    CONSTRAINT hosted_survey_submissions_survey_key_bounded CHECK (((char_length(survey_key) >= 1) AND (char_length(survey_key) <= 128)))
+    CONSTRAINT hosted_survey_submissions_survey_key_bounded CHECK (((char_length(survey_key) >= 1) AND (char_length(survey_key) <= 128))),
+    CONSTRAINT hosted_survey_submissions_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.hosted_survey_submissions FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.hosted_survey_submissions IS 'Deduplicated hosted post-purchase and standalone survey submission records.';
+
+COMMENT ON COLUMN convert.hosted_survey_submissions.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.installed_app_extensions (
     tenant_id uuid NOT NULL,
@@ -1363,18 +1479,22 @@ CREATE TABLE convert.installed_app_extensions (
     installed_by text NOT NULL,
     installed_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    workspace_id uuid CONSTRAINT installed_app_extensions_workspace_id_not_null1 NOT NULL,
     CONSTRAINT installed_app_extensions_app_slug_check CHECK ((app_slug ~ '^[a-z][a-z0-9_-]{1,63}$'::text)),
     CONSTRAINT installed_app_extensions_installed_by_check CHECK (((char_length(installed_by) >= 1) AND (char_length(installed_by) <= 128))),
     CONSTRAINT installed_app_extensions_manifest_sha256_check CHECK ((manifest_sha256 ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT installed_app_extensions_owned_resources_json_check CHECK ((jsonb_typeof(owned_resources_json) = 'object'::text)),
     CONSTRAINT installed_app_extensions_pinned_sha_check CHECK (((pinned_sha IS NULL) OR (pinned_sha ~ '^[0-9a-f]{40}$'::text))),
     CONSTRAINT installed_app_extensions_plan_hash_check CHECK ((plan_hash ~ '^[0-9a-f]{64}$'::text)),
-    CONSTRAINT installed_app_extensions_version_check CHECK (((char_length(version) >= 1) AND (char_length(version) <= 128)))
+    CONSTRAINT installed_app_extensions_version_check CHECK (((char_length(version) >= 1) AND (char_length(version) <= 128))),
+    CONSTRAINT installed_app_extensions_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.installed_app_extensions FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.installed_app_extensions IS 'Installed storefront, checkout, and post-purchase app extension registrations per tenant.';
+
+COMMENT ON COLUMN convert.installed_app_extensions.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.landing_pages (
     landing_page_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1392,12 +1512,16 @@ CREATE TABLE convert.landing_pages (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     bindings_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    CONSTRAINT landing_pages_bindings_json_check CHECK ((jsonb_typeof(bindings_json) = 'object'::text))
+    workspace_id uuid CONSTRAINT landing_pages_workspace_id_not_null1 NOT NULL,
+    CONSTRAINT landing_pages_bindings_json_check CHECK ((jsonb_typeof(bindings_json) = 'object'::text)),
+    CONSTRAINT landing_pages_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.landing_pages FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.landing_pages IS 'Published CRO landing page bindings connecting CMS documents, rulesets, and experiments.';
+
+COMMENT ON COLUMN convert.landing_pages.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.order_receipts (
     tenant_id uuid NOT NULL,
@@ -1409,13 +1533,17 @@ CREATE TABLE convert.order_receipts (
     received_at timestamp with time zone DEFAULT now() NOT NULL,
     checkout_token text,
     order_token text,
+    workspace_id uuid CONSTRAINT order_receipts_workspace_id_not_null1 NOT NULL,
     CONSTRAINT order_receipts_lines_json_check CHECK ((jsonb_typeof(lines_json) = 'array'::text)),
-    CONSTRAINT order_receipts_subtotal_cents_check CHECK ((subtotal_cents >= 0))
+    CONSTRAINT order_receipts_subtotal_cents_check CHECK ((subtotal_cents >= 0)),
+    CONSTRAINT order_receipts_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.order_receipts FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.order_receipts IS 'Append-only ingested order line receipts keyed by (tenant_id, order_id) for attribution and co-purchase.';
+
+COMMENT ON COLUMN convert.order_receipts.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.post_purchase_changeset_ledger (
     tenant_id uuid NOT NULL,
@@ -1424,13 +1552,17 @@ CREATE TABLE convert.post_purchase_changeset_ledger (
     step_key text NOT NULL,
     signed_at timestamp with time zone DEFAULT now() NOT NULL,
     order_id text,
+    workspace_id uuid CONSTRAINT post_purchase_changeset_ledger_workspace_id_not_null1 NOT NULL,
     CONSTRAINT post_purchase_changeset_ledger_order_id_not_blank CHECK (((order_id IS NULL) OR (btrim(order_id, ' 	
-'::text) <> ''::text)))
+'::text) <> ''::text))),
+    CONSTRAINT post_purchase_changeset_ledger_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.post_purchase_changeset_ledger FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.post_purchase_changeset_ledger IS 'Append-only ledger of accepted Shopify post-purchase upsell changeset mutations.';
+
+COMMENT ON COLUMN convert.post_purchase_changeset_ledger.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.post_purchase_funnel_state (
     tenant_id uuid NOT NULL,
@@ -1444,16 +1576,20 @@ CREATE TABLE convert.post_purchase_funnel_state (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     order_id text,
+    workspace_id uuid CONSTRAINT post_purchase_funnel_state_workspace_id_not_null1 NOT NULL,
     CONSTRAINT post_purchase_funnel_state_accepted_array CHECK ((jsonb_typeof(accepted_variant_ids) = 'array'::text)),
     CONSTRAINT post_purchase_funnel_state_history_array CHECK ((jsonb_typeof(step_history) = 'array'::text)),
     CONSTRAINT post_purchase_funnel_state_order_id_not_blank CHECK (((order_id IS NULL) OR (btrim(order_id, ' 	
 '::text) <> ''::text))),
-    CONSTRAINT post_purchase_funnel_state_signed_steps CHECK ((signed_steps >= 0))
+    CONSTRAINT post_purchase_funnel_state_signed_steps CHECK ((signed_steps >= 0)),
+    CONSTRAINT post_purchase_funnel_state_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.post_purchase_funnel_state FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.post_purchase_funnel_state IS 'Per-checkout stateful post-purchase upsell funnel step progression and offer history.';
+
+COMMENT ON COLUMN convert.post_purchase_funnel_state.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.promo_placements (
     promo_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1464,13 +1600,17 @@ CREATE TABLE convert.promo_placements (
     config_json jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    workspace_id uuid CONSTRAINT promo_placements_workspace_id_not_null1 NOT NULL,
     CONSTRAINT promo_placements_config_json_check CHECK ((jsonb_typeof(config_json) = 'object'::text)),
-    CONSTRAINT promo_placements_kind_check CHECK ((kind = ANY (ARRAY['promo_bar'::text, 'promo_overlay'::text])))
+    CONSTRAINT promo_placements_kind_check CHECK ((kind = ANY (ARRAY['promo_bar'::text, 'promo_overlay'::text]))),
+    CONSTRAINT promo_placements_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.promo_placements FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.promo_placements IS 'Storefront promotional bar, overlay, and merchandising placement configurations.';
+
+COMMENT ON COLUMN convert.promo_placements.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.quizzes (
     tenant_id uuid NOT NULL,
@@ -1479,24 +1619,32 @@ CREATE TABLE convert.quizzes (
     enabled boolean DEFAULT true NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    workspace_id uuid CONSTRAINT quizzes_workspace_id_not_null1 NOT NULL,
     CONSTRAINT quizzes_definition_object CHECK ((jsonb_typeof(definition_json) = 'object'::text)),
-    CONSTRAINT quizzes_key_bounded CHECK (((char_length(key) >= 1) AND (char_length(key) <= 128)))
+    CONSTRAINT quizzes_key_bounded CHECK (((char_length(key) >= 1) AND (char_length(key) <= 128))),
+    CONSTRAINT quizzes_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.quizzes FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.quizzes IS 'Merchant-authored interactive product recommendation quiz definitions and branching rules.';
 
+COMMENT ON COLUMN convert.quizzes.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
+
 CREATE TABLE convert.redacted_orders (
     tenant_id uuid NOT NULL,
     order_id_hash text NOT NULL,
     redacted_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT redacted_orders_order_id_hash_check CHECK ((order_id_hash ~ '^[0-9a-f]{64}$'::text))
+    workspace_id uuid CONSTRAINT redacted_orders_workspace_id_not_null1 NOT NULL,
+    CONSTRAINT redacted_orders_order_id_hash_check CHECK ((order_id_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT redacted_orders_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.redacted_orders FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.redacted_orders IS 'Order ID exclusion tombstones preventing redacted orders from re-entering attribution or rollups.';
+
+COMMENT ON COLUMN convert.redacted_orders.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.rulesets (
     ruleset_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1508,12 +1656,16 @@ CREATE TABLE convert.rulesets (
     definition_json jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT rulesets_version_check CHECK ((version >= 1))
+    workspace_id uuid CONSTRAINT rulesets_workspace_id_not_null1 NOT NULL,
+    CONSTRAINT rulesets_version_check CHECK ((version >= 1)),
+    CONSTRAINT rulesets_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.rulesets FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.rulesets IS 'Versioned merchandising and targeting ruleset definitions evaluated by the Rust kernel.';
+
+COMMENT ON COLUMN convert.rulesets.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.survey_impressions (
     impression_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1524,12 +1676,16 @@ CREATE TABLE convert.survey_impressions (
     surface text DEFAULT 'thank_you'::text NOT NULL,
     slot text DEFAULT 'thank_you_after_details'::text NOT NULL,
     impressed_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT survey_impressions_surface_check CHECK ((surface = ANY (ARRAY['thank_you'::text, 'order_status'::text])))
+    workspace_id uuid CONSTRAINT survey_impressions_workspace_id_not_null1 NOT NULL,
+    CONSTRAINT survey_impressions_surface_check CHECK ((surface = ANY (ARRAY['thank_you'::text, 'order_status'::text]))),
+    CONSTRAINT survey_impressions_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.survey_impressions FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.survey_impressions IS 'Per-order post-purchase survey impression records for response-rate analytics.';
+
+COMMENT ON COLUMN convert.survey_impressions.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.survey_questions (
     survey_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1554,14 +1710,18 @@ CREATE TABLE convert.survey_questions (
     target_countries text[] DEFAULT '{}'::text[] NOT NULL,
     max_selections integer,
     incentive_json jsonb,
+    workspace_id uuid CONSTRAINT survey_questions_workspace_id_not_null1 NOT NULL,
     CONSTRAINT survey_questions_incentive_json_check CHECK (((incentive_json IS NULL) OR (jsonb_typeof(incentive_json) = 'object'::text))),
     CONSTRAINT survey_questions_max_selections_check CHECK (((max_selections IS NULL) OR ((max_selections >= 1) AND (max_selections <= 20)))),
-    CONSTRAINT survey_questions_question_type_check CHECK ((question_type = ANY (ARRAY['single_choice'::text, 'multi_response'::text, 'nps'::text, 'open_ended'::text, 'date'::text])))
+    CONSTRAINT survey_questions_question_type_check CHECK ((question_type = ANY (ARRAY['single_choice'::text, 'multi_response'::text, 'nps'::text, 'open_ended'::text, 'date'::text]))),
+    CONSTRAINT survey_questions_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.survey_questions FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.survey_questions IS 'Tenant-scoped post-purchase and hosted survey question definitions and answer options.';
+
+COMMENT ON COLUMN convert.survey_questions.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.survey_responses (
     response_id uuid DEFAULT uuidv7() NOT NULL,
@@ -1595,6 +1755,7 @@ CREATE TABLE convert.survey_responses (
     follow_up_metafield_claimed_at timestamp with time zone,
     follow_up_metafield_attempts integer DEFAULT 0 NOT NULL,
     follow_up_metafield_written_at timestamp with time zone,
+    workspace_id uuid CONSTRAINT survey_responses_workspace_id_not_null1 NOT NULL,
     CONSTRAINT chk_survey_responses_claimed_only_when_pending CHECK (((metafield_claimed_at IS NULL) OR (metafield_status = 'pending'::text))),
     CONSTRAINT survey_responses_attributed_revenue_cents_check CHECK ((attributed_revenue_cents >= 0)),
     CONSTRAINT survey_responses_currency_code_check CHECK (((currency_code IS NULL) OR (currency_code ~ '^[A-Z]{3}$'::text))),
@@ -1604,12 +1765,15 @@ CREATE TABLE convert.survey_responses (
     CONSTRAINT survey_responses_metafield_status_check CHECK ((metafield_status = ANY (ARRAY['pending'::text, 'pending_approval'::text, 'written'::text, 'failed'::text]))),
     CONSTRAINT survey_responses_nps_score_check CHECK (((nps_score >= 0) AND (nps_score <= 10))),
     CONSTRAINT survey_responses_response_position_check CHECK ((response_position >= 0)),
-    CONSTRAINT survey_responses_submit_delta_ms_check CHECK ((submit_delta_ms >= 0))
+    CONSTRAINT survey_responses_submit_delta_ms_check CHECK ((submit_delta_ms >= 0)),
+    CONSTRAINT survey_responses_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.survey_responses FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.survey_responses IS 'Customer survey answer records and Shopify metafield sync status tracking.';
+
+COMMENT ON COLUMN convert.survey_responses.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE convert.tenant_order_counters (
     tenant_id uuid NOT NULL,
@@ -1617,16 +1781,20 @@ CREATE TABLE convert.tenant_order_counters (
     next_copurchase_refresh_at_order bigint DEFAULT 100 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     copurchase_rebuild_required boolean DEFAULT false NOT NULL,
+    workspace_id uuid CONSTRAINT tenant_order_counters_workspace_id_not_null1 NOT NULL,
     CONSTRAINT tenant_order_counters_next_copurchase_refresh_at_order_check CHECK ((next_copurchase_refresh_at_order >= 1)),
-    CONSTRAINT tenant_order_counters_order_count_check CHECK ((order_count >= 0))
+    CONSTRAINT tenant_order_counters_order_count_check CHECK ((order_count >= 0)),
+    CONSTRAINT tenant_order_counters_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.tenant_order_counters FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.tenant_order_counters IS 'O(1) per-tenant order counts and scheduled co-purchase full-refresh thresholds.';
 
+COMMENT ON COLUMN convert.tenant_order_counters.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
+
 CREATE TABLE convert.tenants (
-    tenant_id uuid DEFAULT uuidv7() NOT NULL,
+    tenant_id uuid NOT NULL,
     tenant_key text NOT NULL,
     host text NOT NULL,
     deployment text NOT NULL,
@@ -1639,14 +1807,18 @@ CREATE TABLE convert.tenants (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     snapshot_revision bigint DEFAULT 0 NOT NULL,
+    workspace_id uuid CONSTRAINT tenants_workspace_id_not_null1 NOT NULL,
     CONSTRAINT tenants_config_version_check CHECK ((config_version >= 0)),
     CONSTRAINT tenants_host_check CHECK ((host = ANY (ARRAY['shopify'::text, 'commerce'::text]))),
-    CONSTRAINT tenants_status_check CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'uninstalled'::text])))
+    CONSTRAINT tenants_status_check CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'uninstalled'::text]))),
+    CONSTRAINT tenants_workspace_id_eq_tenant_id CHECK ((workspace_id = tenant_id))
 );
 
 ALTER TABLE ONLY convert.tenants FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE convert.tenants IS 'Root tenant registry holding internal UUIDv7 tenant_id, host binding, status, and snapshot revision.';
+
+COMMENT ON COLUMN convert.tenants.workspace_id IS 'Phase 1 expand-contract bridge: canonical workspace UUID synced bidirectionally with legacy tenant_id by convert.sync_tenant_workspace_id() and enforced equal by CHECK constraint; preserves exact existing UUIDs ahead of Phase 2 cutover and Phase 3 contraction.';
 
 CREATE TABLE public.workflow_runs (
     run_id uuid NOT NULL,
@@ -1833,8 +2005,17 @@ ALTER TABLE ONLY convert.tenants
 ALTER TABLE ONLY convert.tenants
     ADD CONSTRAINT tenants_tenant_key_key UNIQUE (tenant_key);
 
+ALTER TABLE ONLY convert.tenants
+    ADD CONSTRAINT tenants_workspace_id_key UNIQUE (workspace_id);
+
+ALTER TABLE ONLY convert.experiment_exposures_rollup_daily
+    ADD CONSTRAINT uq_convert_exp_exposures_rollup_daily_workspace UNIQUE NULLS NOT DISTINCT (workspace_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency, unit_verified);
+
 ALTER TABLE ONLY convert.experiment_exposures_rollup_daily
     ADD CONSTRAINT uq_convert_experiment_exposures_rollup_daily UNIQUE NULLS NOT DISTINCT (tenant_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency, unit_verified);
+
+ALTER TABLE ONLY convert.landing_pages
+    ADD CONSTRAINT uq_convert_landing_pages_workspace_slug UNIQUE (workspace_id, slug) DEFERRABLE INITIALLY DEFERRED;
 
 ALTER TABLE ONLY public.workflow_runs
     ADD CONSTRAINT workflow_runs_pkey PRIMARY KEY (run_id);
@@ -1854,6 +2035,8 @@ CREATE INDEX idx_convert_blocks_tenant_surface_slot ON convert.blocks USING btre
 
 CREATE INDEX idx_convert_config_audit_tenant_applied ON convert.config_audit_log USING btree (tenant_id, applied_at DESC);
 
+CREATE INDEX idx_convert_config_audit_workspace_applied ON convert.config_audit_log USING btree (workspace_id, applied_at DESC);
+
 CREATE INDEX idx_convert_copurchase_lookup ON convert.copurchase_edges USING btree (tenant_id, source_product_id, confidence DESC, cooccurrence_count DESC);
 
 CREATE INDEX idx_convert_copurchase_target_variant ON convert.copurchase_edges USING btree (tenant_id, target_variant_id);
@@ -1869,6 +2052,8 @@ CREATE INDEX idx_convert_exposures_tenant_order ON convert.experiment_exposures 
 CREATE INDEX idx_convert_exposures_unconverted_cart ON convert.experiment_exposures USING btree (tenant_id, experiment_key, cart_token_hash) WHERE ((converted_at IS NULL) AND (cart_token_hash IS NOT NULL));
 
 CREATE INDEX idx_convert_exposures_unconverted_cart_only ON convert.experiment_exposures USING btree (tenant_id, cart_token_hash) WHERE ((converted_at IS NULL) AND (cart_token_hash IS NOT NULL));
+
+CREATE INDEX idx_convert_gdpr_redaction_audit_workspace ON convert.gdpr_redaction_audit USING btree (workspace_id, redacted_at DESC);
 
 CREATE INDEX idx_convert_host_connections_tenant ON convert.host_connections USING btree (tenant_id);
 
@@ -1924,8 +2109,58 @@ CREATE INDEX idx_promo_placements_enabled_tenant_kind ON convert.promo_placement
 
 CREATE INDEX idx_rulesets_enabled_tenant_key ON convert.rulesets USING btree (tenant_id, key) WHERE enabled;
 
+CREATE UNIQUE INDEX uq_convert_blocks_workspace_key ON convert.blocks USING btree (workspace_id, key);
+
+CREATE UNIQUE INDEX uq_convert_config_apply_receipts_workspace_key ON convert.config_apply_receipts USING btree (workspace_id, idempotency_key);
+
+CREATE UNIQUE INDEX uq_convert_copurchase_edges_workspace_pair ON convert.copurchase_edges USING btree (workspace_id, source_product_id, target_variant_id);
+
+CREATE UNIQUE INDEX uq_convert_copurchase_product_counts_workspace_prod ON convert.copurchase_product_counts USING btree (workspace_id, product_id);
+
+CREATE UNIQUE INDEX uq_convert_copurchase_variant_counts_workspace_var ON convert.copurchase_variant_counts USING btree (workspace_id, variant_id);
+
+CREATE UNIQUE INDEX uq_convert_events_rollup_daily_workspace_bucket ON convert.events_rollup_daily USING btree (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code);
+
+CREATE UNIQUE INDEX uq_convert_experiments_workspace_experiment_id ON convert.experiments USING btree (workspace_id, experiment_id);
+
+CREATE UNIQUE INDEX uq_convert_experiments_workspace_key ON convert.experiments USING btree (workspace_id, key);
+
+CREATE UNIQUE INDEX uq_convert_exposures_workspace_exp_subject ON convert.experiment_exposures USING btree (workspace_id, experiment_key, subject_token_hash);
+
 CREATE UNIQUE INDEX uq_convert_host_connections_shopify_active_shop ON convert.host_connections USING btree (lower(btrim(shop_domain, ' 	
 '::text))) WHERE ((host = 'shopify'::text) AND (status = 'active'::text) AND (shop_domain IS NOT NULL));
+
+CREATE UNIQUE INDEX uq_convert_host_connections_workspace_host_dep ON convert.host_connections USING btree (workspace_id, host, deployment);
+
+CREATE UNIQUE INDEX uq_convert_hosted_survey_submissions_workspace_jti ON convert.hosted_survey_submissions USING btree (workspace_id, token_jti);
+
+CREATE UNIQUE INDEX uq_convert_installed_app_extensions_workspace_slug ON convert.installed_app_extensions USING btree (workspace_id, app_slug);
+
+CREATE UNIQUE INDEX uq_convert_landing_pages_workspace_key ON convert.landing_pages USING btree (workspace_id, key);
+
+CREATE UNIQUE INDEX uq_convert_order_receipts_workspace_order ON convert.order_receipts USING btree (workspace_id, order_id);
+
+CREATE UNIQUE INDEX uq_convert_pp_funnel_workspace_ref ON convert.post_purchase_funnel_state USING btree (workspace_id, reference_id);
+
+CREATE UNIQUE INDEX uq_convert_pp_ledger_workspace_key ON convert.post_purchase_changeset_ledger USING btree (workspace_id, reference_id, funnel_key, step_key);
+
+CREATE UNIQUE INDEX uq_convert_promo_placements_workspace_key ON convert.promo_placements USING btree (workspace_id, key);
+
+CREATE UNIQUE INDEX uq_convert_quizzes_workspace_key ON convert.quizzes USING btree (workspace_id, key);
+
+CREATE UNIQUE INDEX uq_convert_redacted_orders_workspace_hash ON convert.redacted_orders USING btree (workspace_id, order_id_hash);
+
+CREATE UNIQUE INDEX uq_convert_rulesets_workspace_key ON convert.rulesets USING btree (workspace_id, key);
+
+CREATE UNIQUE INDEX uq_convert_survey_impressions_workspace_key_order ON convert.survey_impressions USING btree (workspace_id, survey_key, order_id);
+
+CREATE UNIQUE INDEX uq_convert_survey_questions_workspace_key ON convert.survey_questions USING btree (workspace_id, key);
+
+CREATE UNIQUE INDEX uq_convert_survey_questions_workspace_survey_id ON convert.survey_questions USING btree (workspace_id, survey_id);
+
+CREATE UNIQUE INDEX uq_convert_survey_responses_workspace_key_order ON convert.survey_responses USING btree (workspace_id, survey_key, order_id);
+
+CREATE UNIQUE INDEX uq_convert_tenant_order_counters_workspace ON convert.tenant_order_counters USING btree (workspace_id);
 
 CREATE INDEX idx_workflow_runs_claimable ON public.workflow_runs USING btree (status, wake_at, created_at) WHERE (status = ANY (ARRAY['queued'::text, 'sleeping'::text, 'waiting_signal'::text]));
 
@@ -1957,29 +2192,107 @@ CREATE TRIGGER sync_experiment_exposures_rollup_ins AFTER INSERT ON convert.expe
 
 CREATE TRIGGER sync_experiment_exposures_rollup_upd AFTER UPDATE ON convert.experiment_exposures REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION convert.sync_experiment_exposures_rollup_upd();
 
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.blocks FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.config_apply_receipts FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.config_audit_log FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.copurchase_edges FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.copurchase_product_counts FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.copurchase_variant_counts FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.events_rollup_daily FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.experiment_exposures FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.experiment_exposures_rollup_daily FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.experiments FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.gdpr_redaction_audit FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.host_connections FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.hosted_survey_submissions FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.installed_app_extensions FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.landing_pages FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.order_receipts FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.post_purchase_changeset_ledger FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.post_purchase_funnel_state FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.promo_placements FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.quizzes FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.redacted_orders FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.rulesets FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.survey_impressions FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.survey_questions FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.survey_responses FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.tenant_order_counters FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
+CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.tenants FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
+
 ALTER TABLE ONLY convert.blocks
     ADD CONSTRAINT blocks_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.blocks
+    ADD CONSTRAINT blocks_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.config_apply_receipts
     ADD CONSTRAINT config_apply_receipts_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.config_apply_receipts
+    ADD CONSTRAINT config_apply_receipts_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.config_audit_log
     ADD CONSTRAINT config_audit_log_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY convert.config_audit_log
+    ADD CONSTRAINT config_audit_log_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE RESTRICT;
 
 ALTER TABLE ONLY convert.copurchase_edges
     ADD CONSTRAINT copurchase_edges_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.copurchase_edges
+    ADD CONSTRAINT copurchase_edges_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.copurchase_product_counts
     ADD CONSTRAINT copurchase_product_counts_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.copurchase_product_counts
+    ADD CONSTRAINT copurchase_product_counts_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.copurchase_variant_counts
     ADD CONSTRAINT copurchase_variant_counts_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.copurchase_variant_counts
+    ADD CONSTRAINT copurchase_variant_counts_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.events_rollup_daily
     ADD CONSTRAINT events_rollup_daily_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.events_rollup_daily
+    ADD CONSTRAINT events_rollup_daily_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.experiment_exposures_rollup_daily
     ADD CONSTRAINT experiment_exposures_rollup_daily_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.experiment_exposures_rollup_daily
+    ADD CONSTRAINT experiment_exposures_rollup_daily_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.experiment_exposures
     ADD CONSTRAINT experiment_exposures_tenant_id_experiment_id_fkey FOREIGN KEY (tenant_id, experiment_id) REFERENCES convert.experiments(tenant_id, experiment_id) ON DELETE SET NULL (experiment_id);
@@ -1987,44 +2300,86 @@ ALTER TABLE ONLY convert.experiment_exposures
 ALTER TABLE ONLY convert.experiment_exposures
     ADD CONSTRAINT experiment_exposures_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.experiment_exposures
+    ADD CONSTRAINT experiment_exposures_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.experiments
     ADD CONSTRAINT experiments_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.experiments
+    ADD CONSTRAINT experiments_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.gdpr_redaction_audit
     ADD CONSTRAINT gdpr_redaction_audit_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE RESTRICT;
 
+ALTER TABLE ONLY convert.gdpr_redaction_audit
+    ADD CONSTRAINT gdpr_redaction_audit_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE RESTRICT;
+
 ALTER TABLE ONLY convert.host_connections
     ADD CONSTRAINT host_connections_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.host_connections
+    ADD CONSTRAINT host_connections_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.hosted_survey_submissions
     ADD CONSTRAINT hosted_survey_submissions_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.hosted_survey_submissions
+    ADD CONSTRAINT hosted_survey_submissions_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.installed_app_extensions
     ADD CONSTRAINT installed_app_extensions_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.installed_app_extensions
+    ADD CONSTRAINT installed_app_extensions_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.landing_pages
     ADD CONSTRAINT landing_pages_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.landing_pages
+    ADD CONSTRAINT landing_pages_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.order_receipts
     ADD CONSTRAINT order_receipts_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.order_receipts
+    ADD CONSTRAINT order_receipts_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.post_purchase_changeset_ledger
     ADD CONSTRAINT post_purchase_changeset_ledger_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.post_purchase_changeset_ledger
+    ADD CONSTRAINT post_purchase_changeset_ledger_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.post_purchase_funnel_state
     ADD CONSTRAINT post_purchase_funnel_state_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.post_purchase_funnel_state
+    ADD CONSTRAINT post_purchase_funnel_state_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.promo_placements
     ADD CONSTRAINT promo_placements_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.promo_placements
+    ADD CONSTRAINT promo_placements_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.quizzes
     ADD CONSTRAINT quizzes_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.quizzes
+    ADD CONSTRAINT quizzes_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.redacted_orders
     ADD CONSTRAINT redacted_orders_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.redacted_orders
+    ADD CONSTRAINT redacted_orders_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.rulesets
     ADD CONSTRAINT rulesets_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.rulesets
+    ADD CONSTRAINT rulesets_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.survey_impressions
     ADD CONSTRAINT survey_impressions_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
@@ -2032,8 +2387,14 @@ ALTER TABLE ONLY convert.survey_impressions
 ALTER TABLE ONLY convert.survey_impressions
     ADD CONSTRAINT survey_impressions_tenant_id_survey_id_fkey FOREIGN KEY (tenant_id, survey_id) REFERENCES convert.survey_questions(tenant_id, survey_id) ON DELETE SET NULL (survey_id);
 
+ALTER TABLE ONLY convert.survey_impressions
+    ADD CONSTRAINT survey_impressions_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.survey_questions
     ADD CONSTRAINT survey_questions_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.survey_questions
+    ADD CONSTRAINT survey_questions_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY convert.survey_responses
     ADD CONSTRAINT survey_responses_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
@@ -2041,8 +2402,14 @@ ALTER TABLE ONLY convert.survey_responses
 ALTER TABLE ONLY convert.survey_responses
     ADD CONSTRAINT survey_responses_tenant_id_survey_id_fkey FOREIGN KEY (tenant_id, survey_id) REFERENCES convert.survey_questions(tenant_id, survey_id) ON DELETE SET NULL (survey_id);
 
+ALTER TABLE ONLY convert.survey_responses
+    ADD CONSTRAINT survey_responses_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY convert.tenant_order_counters
     ADD CONSTRAINT tenant_order_counters_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.tenant_order_counters
+    ADD CONSTRAINT tenant_order_counters_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.workflow_signals
     ADD CONSTRAINT workflow_signals_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.workflow_runs(run_id) ON DELETE CASCADE;
