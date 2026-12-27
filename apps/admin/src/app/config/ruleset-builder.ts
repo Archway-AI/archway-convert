@@ -218,9 +218,9 @@ const compact = (entry: Json): Json =>
 /* Actions */
 
 export const actionTypes = [
-  ["static_variants", "Specific variants"],
-  ["collection_filter", "Collection filter"],
-  ["copurchase", "Co-purchase recommendations"],
+  ["static_variants", "These products"],
+  ["collection_filter", "From a collection"],
+  ["copurchase", "Often bought together"],
   ["no_products", "No products"],
 ] as const;
 export const collectionSorts = [
@@ -231,7 +231,7 @@ export const collectionSorts = [
 ] as const;
 export const copurchaseSources = [
   ["cart_products", "All products in the cart"],
-  ["highest_value_item", "Highest-value item in the cart"],
+  ["highest_value_item", "With the highest-priced cart item"],
 ] as const;
 
 export interface ActionForm {
@@ -271,6 +271,11 @@ export const newAction: ActionForm = {
 export const hasLockedVariants = (rawAction: Json | undefined) =>
   rawAction?.["type"] === "static_variants" && hasUnsafeValue(rawAction["variantIds"]);
 
+function percentage(value: unknown) {
+  if (typeof value !== "number") return "";
+  return String(Number((value * 100).toPrecision(15)));
+}
+
 function actionForm(rawAction: Json): ActionForm {
   return {
     type: actionTypes.find(([type]) => type === rawAction["type"])?.[0] ?? "advanced",
@@ -282,8 +287,8 @@ function actionForm(rawAction: Json): ActionForm {
     sortBy: collectionSorts.find(([sort]) => sort === rawAction["sortBy"])?.[0] ?? "bestselling",
     limit: numeric(rawAction["limit"]),
     source: rawAction["source"] === "highest_value_item" ? "highest_value_item" : "cart_products",
-    minConfidence: numeric(rawAction["minConfidence"]),
-    minSupport: numeric(rawAction["minSupport"]),
+    minConfidence: percentage(rawAction["minConfidence"]),
+    minSupport: percentage(rawAction["minSupport"]),
     rawAction,
   };
 }
@@ -293,6 +298,10 @@ const decimal = (label: string, max: number) => (value: string) => {
   return /^(?:\d+\.?\d*|\.\d+)$/.test(value.trim()) && number <= max
     ? number
     : fail(`Enter ${label} as a number from 0 to ${max}.`);
+};
+const share = (label: string) => (value: string) => {
+  const percent = decimal(label, 100)(value);
+  return typeof percent === "number" ? percent / 100 : percent;
 };
 const badgeRule: TextRule<ActionForm> = {
   field: "badge",
@@ -319,8 +328,8 @@ const actionRules: Readonly<
     badgeRule,
   ],
   copurchase: [
-    { field: "minConfidence", optional: true, read: decimal("the minimum confidence", 1) },
-    { field: "minSupport", optional: true, read: decimal("the minimum support", 1) },
+    { field: "minConfidence", optional: true, read: share("the minimum confidence") },
+    { field: "minSupport", optional: true, read: share("the minimum support") },
     limitRule,
     badgeRule,
   ],
@@ -574,11 +583,12 @@ export const newRuleset = (currency: RulesetCurrency): RulesetForm => ({
   key: NEW_KEY,
   name: NEW_NAME,
   enabled: true,
-  maxResults: "",
+  maxResults: "1",
   rules: [
     {
       ...newRule,
       rowId: "new-1",
+      stopOnMatch: true,
       priority: "1",
       currency,
       conditions: [{ ...newCondition, minAmount: amountText(NEW_MIN_CENTS, currency) }],

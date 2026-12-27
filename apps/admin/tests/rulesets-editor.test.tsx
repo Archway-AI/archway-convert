@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import "./form-controls";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup as render } from "react-dom/server";
@@ -309,8 +310,16 @@ describe("ruleset entries", () => {
       limit: 4,
     });
     expect(
-      actionAfter({ type: "copurchase" }, { source: "highest_value_item", minConfidence: "0.4" }),
-    ).toEqual({ type: "copurchase", source: "highest_value_item", minConfidence: 0.4 });
+      actionAfter(
+        { type: "copurchase" },
+        { source: "highest_value_item", minConfidence: "40", minSupport: "3" },
+      ),
+    ).toEqual({
+      type: "copurchase",
+      source: "highest_value_item",
+      minConfidence: 0.4,
+      minSupport: 0.03,
+    });
     expect(hiddenSettings(staticAction)).toEqual([
       "action copy overrides",
       "custom line attributes",
@@ -814,6 +823,10 @@ describe("ruleset drafts", () => {
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  vi.stubGlobal(
+    "confirm",
+    vi.fn(() => true),
+  );
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   sessionStorage.clear();
   for (const mock of Object.values(router)) mock.mockReset();
@@ -865,7 +878,14 @@ function enter(label: string, value: string, where?: { nth?: number; scope?: str
   });
 }
 const simulate = (label: string, value: string) => enter(label, value, { scope: SIMULATOR });
-const outcome = () => shown(`${SIMULATOR} p[aria-live="polite"]`);
+const outcome = () => {
+  const summary = container.querySelector(`${SIMULATOR} [aria-live="polite"]`)?.cloneNode(true);
+  if (!(summary instanceof HTMLElement)) return "";
+  summary.querySelectorAll("details").forEach((detail) => detail.remove());
+  return summary.textContent.trim().replace(/\s+/g, " ");
+};
+const offeredIds = () =>
+  [...container.querySelectorAll(`details code.offer-id`)].map((code) => code.textContent);
 const traces = () =>
   [...container.querySelectorAll(`${SIMULATOR} ol > li`)].map((node) =>
     [node.querySelector("h4")!.textContent, node.querySelector('[data-slot="badge"]')!.textContent]
@@ -877,6 +897,7 @@ const settle = () => act(async () => void (await new Promise((done) => setTimeou
 const page = (over: Partial<Parameters<typeof RulesetsWorkspace>[0]> = {}) => (
   <ConvertShell reportingConfigured workspaceConfigured>
     <RulesetsWorkspace
+      initialCheck
       source="live"
       version={7}
       digest={D1}
@@ -943,27 +964,35 @@ const preview = (entry: Json, currency: string | null = "USD") =>
 describe("live rule simulator", () => {
   it("follows the cart, the country and the order of the rules", async () => {
     await preview(pairings);
-    expect(outcome()).toBe("linen-towel via linen");
+    expect(container.querySelector(".draft-outcomes details")).toBeNull();
+    expect(shown(".draft-outcomes")).toMatch(
+      /An earlier rule stopped|Earlier rules already filled/,
+    );
+    expect(container.querySelectorAll(".rule-preview .edit-card:last-child details")).toHaveLength(
+      1,
+    );
+    expect(field("Shopper tags", { scope: SIMULATOR })!.closest("details")).toBeNull();
+    expect(offeredIds()).toEqual(["linen-towel"]);
     expect(traces()).toEqual([
       expect.stringMatching(/^Rule 1.* Matched$/),
       expect.stringMatching(/^Rule 2.* Not checked$/),
     ]);
     await simulate("Quantity", "1");
-    expect(outcome()).toBe("coaster-set via coasters");
+    expect(offeredIds()).toEqual(["coaster-set"]);
     expect(traces()[0]).toMatch(/Did not match$/);
     await simulate("Country", "CA");
     expect(outcome()).toBe("No rule matched this simulated cart.");
     await simulate("Country", "other");
     expect(outcome()).toBe("Check the simulated cart above.");
     await simulate("Other country", "us");
-    expect(outcome()).toBe("coaster-set via coasters");
+    expect(offeredIds()).toEqual(["coaster-set"]);
     await simulate("Quantity", "100");
     expect(shown(SIMULATOR)).toContain("Enter a whole quantity from 1 to 99.");
 
     await simulate("Quantity", "2");
     const { rules } = formOf(pairings);
     await preview(built(pairings, { rules: moveRule(rules, 1, "up") }));
-    expect(outcome()).toBe("coaster-set via coasters");
+    expect(offeredIds()).toEqual(["coaster-set"]);
   });
 
   it.each<[string, Json, [string, string][]]>([
@@ -986,13 +1015,26 @@ describe("live rule simulator", () => {
       [["Other items in the cart", "2"]],
     ],
     ["customer tag", guided[7]!, [["Shopper tags", "vip"]]],
-    ["past orders", guided[9]!, [["Prior orders", "1"]]],
+    ["past orders", guided[9]!, [["Past orders", "1"]]],
   ])("can test a %s condition", async (_name, condition, inputs) => {
     await preview(ruleset([rule("one", { conditions: [condition] })]));
     if (_name === "subtotal") await simulate("Unit price", "10");
     expect(outcome()).toBe("No rule matched this simulated cart.");
     for (const [label, value] of inputs) await simulate(label, value);
-    expect(outcome()).toBe("one via one");
+    expect(offeredIds()).toEqual(["one"]);
+  });
+
+  it("adds a cart line only for counting, up to the existing limit", async () => {
+    await preview(
+      ruleset([
+        rule("one", { conditions: [{ type: "cart_line_count", mode: "distinct_lines", min: 2 }] }),
+      ]),
+    );
+    expect(outcome()).toBe("No rule matched this simulated cart.");
+    await click("Add cart item");
+    expect(offeredIds()).toEqual(["one"]);
+    await simulate("Other items in the cart", "50");
+    expect(button("Add cart item").disabled).toBe(true);
   });
 
   it("can test a subscriber condition", async () => {
@@ -1000,8 +1042,8 @@ describe("live rule simulator", () => {
       ruleset([rule("one", { conditions: [{ type: "customer_subscriber", isSubscriber: true }] })]),
     );
     expect(outcome()).toContain("No rule matched");
-    await act(async () => field("Shopper is a subscriber", { scope: SIMULATOR })!.click());
-    expect(outcome()).toBe("one via one");
+    await act(async () => field("Shopper has a subscription", { scope: SIMULATOR })!.click());
+    expect(offeredIds()).toEqual(["one"]);
   });
 
   it.each([
@@ -1010,30 +1052,31 @@ describe("live rule simulator", () => {
   ])("explains a matched rule that needs store data: %j", async (action, source) => {
     await preview(ruleset([rule("smart", { action })]));
     expect(outcome()).toBe(
-      `Rule smart matched. It picks products from ${source}, so they are not listed here.`,
+      `Rule 1 matched. It picks products from ${source}, so they are not listed here.`,
     );
   });
 
   it("explains suppression, fallbacks and offers that are already in the cart", async () => {
     await preview(ruleset([rule("quiet", { action: { type: "no_products" } }), rule("next")]));
-    expect(outcome()).toBe("Rule quiet matched and turns off recommendations for this cart.");
+    expect(outcome()).toBe("Rule 1 matched and turns off recommendations for this cart.");
     const conditions = [{ type: "country_code", operator: "in", countries: ["CA"] }];
     await preview(
       ruleset([rule("ca", { conditions })], {
         fallbackAction: { type: "static_variants", variantIds: ["gift-card"] },
       }),
     );
-    expect(outcome()).toBe("No rule matched this simulated cart.gift-card from the fallback offer");
+    expect(outcome()).toContain("Product name unavailable from the fallback offer");
+    expect(offeredIds()).toEqual(["gift-card"]);
     const inCart = { type: "static_variants", variantIds: ["stoneware-mug"] };
     await preview(ruleset([rule("mug", { action: inCart })]));
-    expect(outcome()).toBe("Rule mug matched, but it has nothing new to offer this cart.");
+    expect(outcome()).toBe("Rule 1 matched, but it has nothing new to offer this cart.");
   });
 
   it.each<[string, Json, string]>([
     [
       "rejected",
       { type: "static_variants", variantIds: ["stoneware-mug"] },
-      "No rule matched, and the fallback offer was skipped because none of its items were eligible for this cart. Already in the cart: stoneware-mug.",
+      "No rule matched, and the fallback offer was skipped because none of its items were eligible for this cart. Already in the cart: Stoneware mug.",
     ],
     [
       "without a matching upgrade",
@@ -1056,7 +1099,7 @@ describe("live rule simulator", () => {
     const inCart = { type: "static_variants", variantIds: ["stoneware-mug"] };
     await preview(ruleset([rule("mug", { action: inCart })], { fallbackAction: inCart }));
     expect(outcome()).toBe(
-      "Rule mug matched, but it has nothing new to offer this cart.The fallback offer was skipped because none of its items were eligible for this cart. Already in the cart: stoneware-mug.",
+      "Rule 1 matched, but it has nothing new to offer this cart.The fallback offer was skipped because none of its items were eligible for this cart. Already in the cart: Stoneware mug.",
     );
   });
 
@@ -1068,7 +1111,7 @@ describe("live rule simulator", () => {
     expect(field(`Unit price (${currency})`, { scope: SIMULATOR })!.value).toBe(price);
     expect(field("Cart currency", { scope: SIMULATOR })).toBeUndefined();
     expect(shown(SIMULATOR)).toContain(`Subtotal ${subtotal}`.replace(/\s+/g, " "));
-    expect(outcome()).toBe("one via one");
+    expect(offeredIds()).toEqual(["one"]);
     await simulate("Unit price", less);
     expect(outcome()).toBe("No rule matched this simulated cart.");
   });
@@ -1082,19 +1125,19 @@ describe("live rule simulator", () => {
     expect(shown(SIMULATOR)).toContain("Subtotal 5,000 minor units");
     expect(shown(SIMULATOR)).toContain("The simulated cart has no currency");
     expect(shown(SIMULATOR)).toContain("When subtotal is at least 5,000 minor units, recommend");
-    expect(outcome()).toBe("any via any");
+    expect(offeredIds()).toEqual(["any"]);
     await simulate("Cart currency", "KWD");
     expect(field("Unit price (KWD)", { scope: SIMULATOR })!.value).toBe("2.500");
-    expect(shown(SIMULATOR)).toContain("Subtotal KWD 5.000 (5,000 minor units)");
+    expect(shown(".cart-subtotal")).toBe("Subtotal KWD 5.000");
     await simulate("Cart currency", "JPY");
-    expect(outcome()).toBe("yen via yenany via any");
+    expect(offeredIds()).toEqual(["yen", "any"]);
   });
 
   it("can switch to the currency a rule is limited to", async () => {
     await preview(ruleset([rule("yen", { conditions: [pinTo("JPY")] })]), "USD");
     expect(outcome()).toBe("No rule matched this simulated cart.");
     await simulate("Cart currency", "JPY");
-    expect(outcome()).toBe("yen via yen");
+    expect(offeredIds()).toEqual(["yen"]);
   });
 
   it.each([
@@ -1110,9 +1153,9 @@ describe("live rule simulator", () => {
   it("still tests a disabled ruleset and says shoppers will not see it", async () => {
     await preview({ ...pairings, enabled: false });
     expect(shown(SIMULATOR)).toContain(
-      "Disabled Shoppers will not receive offers from this ruleset until you enable it.",
+      "Off Shoppers will not receive offers from this rule set until you enable it.",
     );
-    expect(outcome()).toBe("linen-towel via linen");
+    expect(offeredIds()).toEqual(["linen-towel"]);
   });
 });
 
@@ -1184,7 +1227,7 @@ describe("rulesets workspace", () => {
     await mount(page({ profile: store.value, initialEditKey: "test" }));
     const label = "Minimum subtotal (minor units)";
     expect(field(label)!.value).toBe("5000");
-    expect(shown(SIMULATOR)).toContain("subtotal is at least 5,000 minor units");
+    expect(shown(".editor-extras")).toContain("subtotal is at least 5,000 minor units");
     for (const minCents of [7000, 5000]) {
       await enter(label, String(minCents));
       // Another change keeps the draft from matching the live store again.
@@ -1214,7 +1257,7 @@ describe("rulesets workspace", () => {
       const bodies = traceBodies();
       await mount(page({ profile: { ...unpriced, rulesets: [published] } as never }));
       expect(shown("#ruleset-pairings")).toContain("currency is JPY");
-      const select = field("Cart currency") as HTMLSelectElement;
+      const select = field("Currency") as HTMLSelectElement;
       expect([...select.options].map(({ value }) => value)).toEqual(
         expect.arrayContaining(["CHF", "JPY"]),
       );
@@ -1230,8 +1273,10 @@ describe("rulesets workspace", () => {
     await mount(page({ profile: unpriced }));
     expect(shown("#ruleset-pairings")).toContain("subtotal is at least 5,000 minor units");
     expect(shown("main")).toContain("Choose a cart currency to run a live check.");
+    expect(shown("main")).toContain("Waiting for a live check");
+    expect(field("Currency")!.closest("label")?.textContent).toContain("Choose a currency.");
     expect(button("Run live check").disabled).toBe(true);
-    await enter("Cart currency", "JPY");
+    await enter("Currency", "JPY");
     await click("Run live check");
     expect(bodies[0]).toMatchObject({ context: { cart: { currencyCode: "JPY" } } });
   });
@@ -1251,10 +1296,12 @@ describe("rulesets workspace", () => {
     // Every rule on the page is limited to JPY, but none of the published ones are.
     await mount(page({ profile: { ...unpriced, rulesets: [published] } as never }));
     expect(shown("#ruleset-yen")).toContain("Draft changes");
-    expect(field("Cart currency")!.value).toBe("minor");
+    expect(field("Currency")!.value).toBe("minor");
     expect(shown("main")).toContain("Choose a cart currency to run a live check.");
+    expect(shown("main")).toContain("Waiting for a live check");
+    expect(field("Currency")!.closest("label")?.textContent).toContain("Choose a currency.");
     expect(button("Run live check").disabled).toBe(true);
-    await enter("Cart currency", "JPY");
+    await enter("Currency", "JPY");
     await click("Run live check");
     expect(bodies).toMatchObject([{ context: { cart: { currencyCode: "JPY" } } }]);
   });
@@ -1299,7 +1346,7 @@ describe("rulesets workspace", () => {
   ])("suppresses every check at a unit price of %s", async (price, message) => {
     await mount(page());
     expect(button("Run live check").disabled).toBe(false);
-    await enter("Unit price (USD)", price);
+    await enter("Unit price", price);
     expect(shown("main")).toContain(message);
     expect(shown("#ruleset-pairings")).toContain("Check the simulated cart above.");
     expect(button("Run live check").disabled).toBe(true);
@@ -1319,7 +1366,7 @@ describe("rulesets workspace", () => {
       await mount(page({ profile: store, initialEditKey: "pairings" }));
       await enter("Priority", "9");
       await click("Save draft");
-      await click("Review and publish");
+      await click("Review changes");
       const values = [...container.querySelectorAll('[aria-label="Rules of pairings"] dd')];
       expect(values).toHaveLength(2);
       for (const { textContent } of values)
@@ -1344,7 +1391,7 @@ describe("rulesets workspace", () => {
     sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
     fakeApi({ version: 8, digest: D2, profile: storeWithTest("KWD", 2000) });
     await mount(page({ profile: before as unknown as typeof profile }));
-    await click("Review and publish");
+    await click("Review changes");
     const values = () =>
       [...container.querySelectorAll('dialog [aria-label="Rules of test"] dd')].map(
         (node) => /subtotal is at least (.+?), recommend/.exec(node.textContent ?? "")?.[1],
@@ -1358,29 +1405,42 @@ describe("rulesets workspace", () => {
     await act(async () => pick.click());
     expect(container.querySelector('dialog [aria-label="Currency of bar-0"]')).toBeNull();
     expect(values()).toEqual(["KWD\u00a02.000", words]);
+    const conflict = container.querySelector('dialog [aria-label="Rules of test"]')!;
+    await act(async () =>
+      [...conflict.querySelectorAll("button")]
+        .find((b) => b.textContent === "Keep my edit")!
+        .click(),
+    );
+    const amounts = [...container.querySelectorAll("dialog .plan-rows li")].find((line) =>
+      line.textContent?.includes("Minimum subtotal"),
+    );
+    expect([...amounts!.querySelectorAll("dd")].map((dd) => dd.textContent)).toEqual([
+      "KWD\u00a02.000",
+      words,
+    ]);
   });
 
   it("says how rules run together", async () => {
-    await mount(page());
+    await mount(page({ initialCheck: false }));
     expect(shown("main")).toContain(
-      "Rules run in priority order until a matching rule stops evaluation. A no-products rule can still clear earlier offers.",
+      "Rules run from top to bottom until a rule stops. A rule that shows no products can still clear earlier offers.",
     );
   });
 
   it("edits, simulates, stages and publishes", async () => {
     const applied = fakeApi(base);
     await mount(page({ initialEditKey: "pairings" }));
-    expect(shown("h2")).toBe("Edit ruleset");
+    expect(shown("h1")).toBe("Tableware pairings");
     expect(button("Save draft").disabled).toBe(true);
-    expect(outcome()).toBe("linen-towel via linen");
+    expect(offeredIds()).toEqual(["linen-towel"]);
     await enter("Minimum subtotal", "100");
-    expect(outcome()).toBe("coaster-set via coasters");
+    expect(offeredIds()).toEqual(["coaster-set"]);
     await enter("Minimum subtotal", "50.00");
     expect(button("Save draft").disabled).toBe(true);
     await enter("Minimum subtotal", "100");
     await click("Save draft");
-    await click("Review and publish");
-    await click("Apply 1 change");
+    await click("Review changes");
+    await click("Publish 1 change");
     const saved = findRuleset(applied[0]!["profile"] as Json, "pairings")!;
     const [first, ...rest] = rulesOf(pairings);
     const [subtotal, ...conditions] = first!["conditions"] as Json[];
@@ -1390,39 +1450,79 @@ describe("rulesets workspace", () => {
     });
   });
 
+  it("preserves the staged rule set after adding, editing, moving, removing and switching off", async () => {
+    await mount(page({ initialEditKey: "pairings" }));
+    await click("Add rule");
+    await enter("Minimum subtotal", "35", { nth: 2 });
+    await enter("Recommended products", ":manual:", { nth: 2 });
+    await enter("Recommended variant IDs", "extra");
+    await enter("Rule name", "Extra offer", { nth: 2 });
+    await act(async () => field("Stops after a match", { nth: 2 })!.click());
+    await click("Move up rule 3");
+    await click("Remove rule 3");
+    await act(async () => field("On")!.click());
+    await click("Save draft");
+    expect(shown('[role="alert"]')).toBe("");
+    expect(stagedDomainEdits(readStoredDraft(SCOPE), "rulesets")).toHaveLength(1);
+    expect(stagedDomainEdits(readStoredDraft(SCOPE), "rulesets")).toMatchSnapshot();
+  });
   it("moves, sorts, adds and removes rules", async () => {
     await mount(page({ initialEditKey: "pairings" }));
     await click("Move down rule 1");
-    expect(outcome()).toBe("coaster-set via coasters");
+    expect(offeredIds()).toEqual(["coaster-set"]);
     expect(button("Move up rule 1").disabled).toBe(true);
     // Typing a priority sorts the rule once the field is left.
     await enter("Priority", "9");
-    expect(outcome()).toBe("linen-towel via linen");
-    await click("+ Add rule");
+    expect(offeredIds()).toEqual(["linen-towel"]);
+    await click("Add rule");
     expect(shown(SIMULATOR)).toContain("1 rule is not finished and left out of this test.");
     expect(shown('[role="alert"]')).toContain("Rule 3: ");
     expect(button("Save draft").disabled).toBe(true);
     await click("Remove rule 3");
     await click("Remove rule 1");
-    expect(outcome()).toBe("coaster-set via coasters");
+    expect(offeredIds()).toEqual(["coaster-set"]);
     await click("Save draft");
     const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "rulesets");
     expect(rulesOf(edit!.entry).map(({ id }) => id)).toEqual(["coasters"]);
   });
 
+  it("places missing products beside the condition and keeps pair percentages separate from rule options", async () => {
+    await mount(page({ initialEditKey: "pairings" }));
+    await click("+ Add condition to rule 1");
+    await enter("Condition type", "cart_contains_product", { nth: 2 });
+    expect(field("Product IDs")?.closest("label")?.textContent).toContain(
+      "Choose at least one product.",
+    );
+    await enter("Product IDs", "bowl");
+    await enter("Action type", "copurchase");
+    const shares = field("Minimum share of orders with both")?.closest("details");
+    expect(shares?.querySelector("summary")?.textContent).toContain("For developers");
+    expect(shares?.textContent).not.toContain("Maximum products");
+    await enter("Minimum share of orders with both", "101");
+    expect(shares?.open).toBe(true);
+    expect(button("Save draft").disabled).toBe(true);
+  });
+
   it("creates a ruleset and refuses an ID in use", async () => {
     await mount(page({ initialNew: true }));
-    expect(shown("h2")).toBe("New ruleset");
+    expect(shown("h1")).toBe("New rule set");
+    await enter("Recommended products", "linen-towel");
+    expect(offeredIds()).toEqual(["linen-towel"]);
+    await enter("Recommended products", ":manual:");
     await enter("Recommended variant IDs", "teapot");
-    await enter("Ruleset ID", "pairings");
+    await enter("Rule set ID", "pairings");
+    expect(
+      container.querySelector("form .edit-card > details.technical")?.hasAttribute("open"),
+    ).toBe(true);
     expect(shown('[role="alert"]')).toContain("ID pairings already exists.");
-    await enter("Ruleset ID", "spring");
-    expect(outcome()).toBe("teapot via rule-1");
+    await enter("Rule set ID", "spring");
+    expect(offeredIds()).toEqual(["teapot"]);
     await click("Save draft");
     expect(router.replace).toHaveBeenCalledWith("/rulesets?edit=spring");
     const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "rulesets");
     expect(edit).toMatchObject({ mode: "create", key: "spring" });
     expect(newRuleset("USD").rules).toHaveLength(1);
+    expect(newRuleset("USD").rules[0]?.stopOnMatch).toBe(true);
   });
 
   it("shows saved advanced settings without letting them be edited", async () => {
@@ -1453,7 +1553,11 @@ describe("rulesets workspace", () => {
     );
     sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
     const newer = live({ maxResults: 4 });
-    const loaded = page({ ...newer, profile: newer.profile as unknown as typeof profile });
+    const loaded = page({
+      initialCheck: false,
+      ...newer,
+      profile: newer.profile as unknown as typeof profile,
+    });
     await mount(loaded);
     await click("Duplicate pairings");
     const copy = stagedDomainEdits(readStoredDraft(SCOPE), "rulesets").at(-1)!;
@@ -1465,12 +1569,14 @@ describe("rulesets workspace", () => {
     });
     expect(router.push).toHaveBeenCalledWith("/rulesets?edit=pairings-copy");
     await mount(page({ initialEditKey: "pairings-copy" }));
-    await mount(page());
+    await mount(page({ initialCheck: false }));
     expect(router.push).toHaveBeenCalledOnce();
-    expect(shown("#ruleset-pairings-copy")).toContain("Draft changes");
-    expect(shown("#ruleset-wrapping")).not.toContain("Draft changes");
+    expect(
+      container.querySelector('a[href="/rulesets?edit=pairings-copy"]')?.closest("tr")?.textContent,
+    ).toContain("Draft changes");
+    expect(container.querySelector('[aria-label="Remove draft of wrapping"]')).toBeNull();
     await click("Remove draft of pairings-copy");
-    expect(container.querySelector("#ruleset-pairings-copy")).toBeNull();
+    expect(container.querySelector('[aria-label="Edit pairings-copy"]')).toBeNull();
   });
 
   it("checks offers against the published settings, never a draft", async () => {
@@ -1501,7 +1607,7 @@ describe("rulesets workspace", () => {
   it("keeps the list usable on its own", async () => {
     await mount(<Sandbox rulesets={sample.rulesets} />);
     expect(shown()).not.toMatch(/Draft changes|Live checks test/);
-    expect(shown("#ruleset-pairings")).toContain("Technical detailsID pairingsRule linen");
+    expect(shown("#ruleset-pairings details")).toContain("ID pairings");
   });
 
   it("shows conflicting rules in plain words, and discards", async () => {
@@ -1510,14 +1616,14 @@ describe("rulesets workspace", () => {
     await mount(page({ initialEditKey: "pairings" }));
     await click("Remove rule 1");
     await click("Save draft");
-    await click("Review and publish");
+    await click("Review changes");
     const conflict = 'dialog [aria-label="Rules of pairings"]';
     const words = [...container.querySelectorAll(`${conflict} dd`)].map((node) => node.textContent);
     expect(words[0]).toMatch(/^Rule 1, .*linen.*subtotal is at least \$50\.00.*priority 8$/);
     expect(words[1]).toMatch(/^Rule 1, .*recommend coaster-set.*priority 2$/);
     expect(words.join()).not.toMatch(/[{}]/);
     expect(shown(`${conflict} details pre`)).toContain('"id": "linen"');
-    await click("Discard draft");
+    await click("Discard all");
     expect(router.push).toHaveBeenCalledWith("/rulesets");
     expect(sessionStorage).toHaveLength(0);
   });
@@ -1527,7 +1633,7 @@ describe("rulesets workspace", () => {
     await mount(page({ initialEditKey: "pairings" }));
     await enter("Name", "Mine");
     await click("Save draft");
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog h3")).toBe("Whole ruleset");
     expect(shown("dialog")).toContain("Removed from the storeYour draft valueMine");
   });
@@ -1565,7 +1671,7 @@ describe("configuration handoff for all five parts", () => {
     const all = draftOf(...ALL);
     await open(all);
     expect(shown(".staged-banner")).toContain(
-      "You have 5 draft changes from Promos, Surveys, Blocks, Landing pages and Rulesets.",
+      "You have 5 draft changes from Promos, Surveys, Blocks, Landing pages and Offer rules.",
     );
     const before = source().value;
     await click("Load draft changes");
@@ -1573,7 +1679,7 @@ describe("configuration handoff for all five parts", () => {
     expect(JSON.parse(source().value)).toEqual(
       JSON.parse(JSON.stringify(applyStagedDraft(base.profile, all))),
     );
-    await click("Discard");
+    await click("Discard all");
     expect(JSON.parse(source().value)).toEqual(JSON.parse(before));
     expect(sessionStorage).toHaveLength(0);
   });
@@ -1583,12 +1689,12 @@ describe("configuration handoff for all five parts", () => {
     await click("Load draft changes");
     await settle();
     await type(source().value.replace('"id": "pairings"', '"id": "renamed"'));
-    await click("Discard");
-    expect(shown()).toContain("Source JSON no longer has ruleset pairings.");
+    await click("Discard all");
+    expect(shown()).toContain("Source JSON no longer has rule set pairings.");
     expect(shown()).toContain("Make each ID name exactly one entry.");
-    expect(button("Apply").disabled).toBe(true);
+    expect(button("Publish").disabled).toBe(true);
     await type(source().value.replace('"id": "renamed"', '"id": "pairings"'));
-    await click("Discard");
+    await click("Discard all");
     expect(findRuleset(JSON.parse(source().value) as Json, "pairings")!["name"]).toBe(
       pairings["name"],
     );

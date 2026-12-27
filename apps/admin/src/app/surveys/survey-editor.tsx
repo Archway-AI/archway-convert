@@ -1,14 +1,24 @@
 "use client";
-import { Badge, Button } from "@archwayai/ui/ui";
-import { ArrowLeft } from "lucide-react";
-import { useState } from "react";
+import { WorkspaceLoading } from "../workspace-loading";
+import { useUnsavedEdits } from "../leave";
+import { Button, Disclosure } from "@archwayai/ui/ui";
+import { EditorExtrasTarget } from "../editor-extras";
+import { useId, useState } from "react";
 import { PageHeader } from "../../page-header";
-import { Choice, OptionRows, Text, Toggle, type SetField } from "../config/form-fields";
+import {
+  Choice,
+  OptionRows,
+  SurveyAnswerKeys,
+  Text,
+  Toggle,
+  type SetField,
+} from "../config/form-fields";
 import { str, uniqueKey, type Json } from "../config/promo-builder";
 import {
   buildSurveyEntry,
   isChoice,
   questionTypes,
+  ANSWER_LENGTH,
   surveyAdvancedSettings,
   surveyDefaults,
   surveyFormFromEntry,
@@ -85,48 +95,52 @@ function startSession(source: Source, takenKeys: readonly string[]): Session {
   };
 }
 
-function BackLink() {
-  return (
-    <WorkspaceLink className="back-link" href="/surveys">
-      <ArrowLeft size={17} aria-hidden="true" />
-      Surveys
-    </WorkspaceLink>
-  );
-}
-
-function SurveyFields({
-  form,
-  set,
-  creating,
-}: {
-  form: SurveyForm;
-  set: SetField<SurveyForm>;
-  creating: boolean;
-}) {
+function SurveyFields({ form, set }: { form: SurveyForm; set: SetField<SurveyForm> }) {
   const choice = isChoice(form.questionType);
   return (
     <>
-      <div className="row">
-        <Toggle label="Enabled" checked={form.enabled ?? true} onChange={set("enabled")} />
-        {creating && <Text label="Survey key" value={form.key} onChange={set("key")} />}
-        <Choice
-          label="Placement slot"
-          value={form.slot ?? "thank_you_after_details"}
-          options={surveySlots}
-          onChange={set("slot")}
+      <div className="between editor-card-title">
+        <h2>Survey</h2>
+        <Toggle
+          label={(form.enabled ?? true) ? "On" : "Off"}
+          checked={form.enabled ?? true}
+          onChange={set("enabled")}
         />
-        <Text label="Prompt" value={form.prompt} onChange={set("prompt")} />
+      </div>
+      <Text label="Question" value={form.prompt} onChange={set("prompt")} />
+      <div className="row">
         <Choice
-          label="Question type"
+          label="Kind"
           value={form.questionType}
           options={questionTypes}
           onChange={set("questionType")}
         />
+        <Choice
+          label="Placement"
+          value={form.slot ?? "thank_you_after_details"}
+          options={surveySlots}
+          onChange={set("slot")}
+        />
       </div>
       {choice && (
         <>
-          <OptionRows rows={form.optionRows ?? []} onChange={set("optionRows")} />
-          <div className="row">
+          {isChoice(form.questionType) && (
+            <p className="muted">
+              Commerce allows 200 characters per question and up to 20 answers of 100 characters
+              each. This editor limits answers to {ANSWER_LENGTH} characters. Commerce skips answers
+              with links or markup.
+            </p>
+          )}
+          <OptionRows rows={form.optionRows ?? []} onChange={set("optionRows")} showKeys={false} />
+          {form.questionType === "multi_response" && (
+            <Text
+              label="Most answers a shopper can choose"
+              type="number"
+              value={form.maxSelections ?? ""}
+              onChange={set("maxSelections")}
+            />
+          )}
+          <div className="survey-switches">
             <Toggle
               label={'Allow "Other"'}
               checked={form.allowOther ?? true}
@@ -134,47 +148,41 @@ function SurveyFields({
             />
             {form.allowOther !== false && (
               <Text
-                label="Other label (optional)"
+                label="Label for “Other”"
                 placeholder="Other"
                 value={form.otherLabel ?? ""}
                 onChange={set("otherLabel")}
               />
             )}
             <Toggle
-              label="Randomize options"
+              label="Mix the order of answers"
               checked={form.randomizeOptions ?? true}
               onChange={set("randomizeOptions")}
             />
-            {form.questionType === "multi_response" && (
-              <Text
-                label="Max selections (optional)"
-                type="number"
-                value={form.maxSelections ?? ""}
-                onChange={set("maxSelections")}
-              />
-            )}
           </div>
         </>
       )}
-      <div className="row">
+      <div className="survey-switches">
         <Toggle
           label="Skip returning customers"
           checked={form.skipReturningCustomers ?? true}
           onChange={set("skipReturningCustomers")}
         />
+      </div>
+      <div className="incentive-fields">
         <Text
-          label="Incentive coupon code (optional)"
+          label="Thank-you code (optional)"
           value={form.couponCode}
           onChange={set("couponCode")}
         />
-        {form.couponCode.trim() && (
+        {
           <Text
-            label="Incentive label (optional)"
+            label="Code label"
             placeholder="10% off your next order"
             value={form.incentiveLabel ?? ""}
             onChange={set("incentiveLabel")}
           />
-        )}
+        }
       </div>
     </>
   );
@@ -184,21 +192,28 @@ function EditorForm({
   editKey,
   source,
   workspace,
+  sample,
+  shopDomain,
 }: {
   editKey: string | undefined;
   source: Source;
   workspace: Workspace;
+  sample: boolean;
+  shopDomain?: string | undefined;
 }) {
   const { baseline, draft, update } = workspace;
   const takenKeys = [
     ...surveysOf(baseline.profile).map((survey) => str(survey["key"])),
     ...stagedDomainEdits(draft, "surveys").map(({ key }) => key),
   ];
+  const formId = useId();
   const [session, setSession] = useState(() => startSession(source, takenKeys));
+  const [extras, setExtras] = useState<HTMLDivElement | null>(null);
   const [target, setTarget] = useState<string | null>(null);
   const { form, initial } = session;
   const creating = editKey === undefined;
   const dirty = !sameJson(form, initial);
+  useUnsavedEdits(dirty && !target);
 
   // Follow a staged, published or refreshed survey, but never replace what someone is typing.
   if (
@@ -238,54 +253,80 @@ function EditorForm({
 
   const advanced = session.source.current ? surveyAdvancedSettings(session.source.current) : [];
   return (
-    <div className="promo-editor">
-      {target && <Navigate href={target} replace />}
-      <section className="panel" aria-label="Survey settings">
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            stage();
-          }}
+    <>
+      <PageHeader
+        editorDirty={dirty}
+        title={creating ? "New survey" : session.initial.prompt || "Edit survey"}
+        sample={sample}
+        shopDomain={shopDomain}
+        back={{ label: "Surveys", href: "/surveys" }}
+      >
+        {creating ? (
+          <WorkspaceLink href={"/surveys"} className="btn-secondary">
+            Cancel
+          </WorkspaceLink>
+        ) : (
+          <Button
+            variant="secondary"
+            disabled={!dirty}
+            onClick={() => setSession(startSession(session.source, takenKeys))}
+          >
+            Discard
+          </Button>
+        )}
+        <Button
+          type="submit"
+          form={formId}
+          variant="primary"
+          disabled={problem !== null || (!creating && !dirty)}
         >
-          <SurveyFields form={form} set={set} creating={creating} />
-          {advanced.length > 0 && (
-            <p className="muted">Unchanged advanced settings: {advanced.join(", ")}.</p>
-          )}
-          {problem && (
-            <p className="warning" role="alert">
-              {problem}
-            </p>
-          )}
-          <div className="actions">
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={problem !== null || (!creating && !dirty)}
+          Save draft
+        </Button>
+      </PageHeader>
+      <div className="promo-editor focused-form">
+        {target && <Navigate href={target} replace />}
+        <section className="survey-settings" aria-label="Survey settings">
+          <form
+            id={formId}
+            autoComplete="off"
+            onSubmit={(event) => {
+              event.preventDefault();
+              stage();
+            }}
+          >
+            <div className="panel">
+              <SurveyFields form={form} set={set} />
+            </div>
+            {problem && (
+              <p className="warning" role="alert">
+                {problem}
+              </p>
+            )}
+            <Disclosure
+              summary="For developers"
+              className="technical"
+              open={creating || undefined}
+              openOnError
             >
-              Save draft
-            </Button>
-            <Button
-              variant="secondary"
-              disabled={!dirty}
-              onClick={() => setSession(startSession(session.source, takenKeys))}
-            >
-              Reset edits
-            </Button>
-            <WorkspaceLink className="btn-secondary" href="/config?view=source">
-              Open in Source JSON
-            </WorkspaceLink>
-          </div>
-          <p className="muted" role="status">
-            {dirty
-              ? "Changes are not saved to your draft yet."
-              : creating || !stagedDomainEdit(draft, "surveys", form.key)
-                ? "Save your changes to a draft, then review and publish."
-                : "Saved to your draft. Review and publish when ready."}
-          </p>
-        </form>
-      </section>
-      <SurveyPreview entry={session.preview} />
-    </div>
+              {creating && <Text label="Survey ID" value={form.key} onChange={set("key")} />}
+              <div className="editor-extras" ref={setExtras} />
+              <SurveyAnswerKeys rows={form.optionRows ?? []} />
+              {editKey && (
+                <p>
+                  Survey ID <code>{editKey}</code>
+                </p>
+              )}
+              {advanced.length > 0 && (
+                <p className="muted">Unchanged advanced settings: {advanced.join(", ")}.</p>
+              )}
+            </Disclosure>
+          </form>
+        </section>
+        <EditorExtrasTarget.Provider value={extras}>
+          <SurveyPreview entry={session.preview} />
+        </EditorExtrasTarget.Provider>
+      </div>
+    </>
   );
 }
 
@@ -302,32 +343,37 @@ export function SurveyEditor({
   shopDomain?: string | undefined;
 }) {
   const source = sourceFor(workspace, editKey);
-  const staged =
-    editKey !== undefined && stagedDomainEdit(workspace.draft, "surveys", editKey) !== undefined;
-  // Staged edits are only known in the browser.
   const { ready } = workspace;
+  if (ready && source)
+    return (
+      <>
+        <FocusModeSync active />
+        <EditorForm
+          editKey={editKey}
+          source={source}
+          workspace={workspace}
+          sample={sample}
+          shopDomain={shopDomain}
+        />
+      </>
+    );
   return (
     <>
-      <FocusModeSync active />
-      <BackLink />
       <PageHeader
-        title={editKey === undefined ? "New survey" : "Edit survey"}
+        title={ready ? "Surveys" : editKey === undefined ? "New survey" : "Edit survey"}
         sample={sample}
         shopDomain={shopDomain}
-      >
-        {staged && <Badge tone="warn">Draft changes</Badge>}
-        {editKey !== undefined && <code>{editKey}</code>}
-      </PageHeader>
+        back={{ label: "Surveys", href: "/surveys" }}
+      />
       {!ready ? (
-        <p role="status">Loading editor...</p>
-      ) : source ? (
-        <EditorForm editKey={editKey} source={source} workspace={workspace} />
+        <WorkspaceLoading title="Surveys" />
       ) : (
         <div className="warning" role="status">
-          <span>
-            No survey uses the key <code>{editKey}</code>. It may have been removed or renamed.
-          </span>
+          <span>This survey may have been removed or renamed.</span>
           <WorkspaceLink href="/surveys">View all surveys</WorkspaceLink>
+          <Disclosure className="technical" summary="For developers">
+            Survey ID: <code>{editKey}</code>
+          </Disclosure>
         </div>
       )}
     </>

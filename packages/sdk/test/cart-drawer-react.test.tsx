@@ -73,12 +73,47 @@ it("opens a labeled dialog with composed controls, previews a code and handles c
   expect(dialog.textContent).toContain("Welcome back");
   expect(dialog.textContent).toContain("Tracked");
   expect(dialog.querySelector("textarea")?.value).toBe("Order");
-  expect(dialog.querySelector("input[type=date]")?.getAttribute("aria-invalid")).toBe("true");
-  expect(dialog.querySelector("output")?.textContent).toBe("Unlocked");
+  const date = dialog.querySelector<HTMLInputElement>("input[placeholder='DD MMM YYYY']")!;
+  expect(date.value).toBe("15 Jun 2028");
+  expect(date.getAttribute("aria-invalid")).toBe("true");
+  expect(dialog.textContent).toContain("Unlocked");
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      date,
+      "25 Dec 2028",
+    );
+    date.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(onChange).toHaveBeenCalledWith("2028-12-25");
   act(() => dialog.querySelectorAll("button")[1]!.click());
   expect(onApply).toHaveBeenCalledWith("offer");
   act(() => {
     dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
   });
+  expect(onClose).toHaveBeenCalledOnce();
+});
+it("only shows the empty drawer when the host confirms it and returns to shopping", () => {
+  const onClose = vi.fn();
+  act(() =>
+    root.render(
+      <SmartCartDrawer open onClose={onClose}>
+        {null}
+      </SmartCartDrawer>,
+    ),
+  );
+  expect(container.textContent).not.toContain("Your cart is empty");
+  act(() =>
+    root.render(
+      <SmartCartDrawer open empty onClose={onClose}>
+        {null}
+      </SmartCartDrawer>,
+    ),
+  );
+  expect(container.textContent).toContain("Your cart is empty");
+  act(() =>
+    [...container.querySelectorAll("button")]
+      .find((b) => b.textContent === "Continue shopping")!
+      .click(),
+  );
   expect(onClose).toHaveBeenCalledOnce();
 });

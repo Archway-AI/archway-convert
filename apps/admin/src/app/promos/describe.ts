@@ -16,13 +16,13 @@ function duration(seconds: number) {
   return parts.flatMap(([value, unit]) => (value ? [counted(value, unit)] : [])).join(" ");
 }
 
-/** Fixed to UTC so the server and the browser print the same day. */
-const day = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  year: "numeric",
-  timeZone: "UTC",
-});
+const day = (timeZone: string) =>
+  new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone,
+  });
 
 /** Overlays have no currency setting, so an amount without one stays in minor units. */
 const amount = (minor: number, currency?: string) =>
@@ -81,11 +81,11 @@ export function targetingSummary(promo: Placement) {
   return parts.length ? parts.join("; ") : null;
 }
 
-export function countdownSummary(timer: Countdown, now: number) {
+export function countdownSummary(timer: Countdown, now: number, timeZone = "UTC") {
   if (timer.mode === "fixed") {
     const endsAt = Date.parse(timer.endsAtIso);
     if (Number.isNaN(endsAt)) return "Fixed, invalid deadline";
-    return `Fixed, ${endsAt <= now ? "ended" : "active until"} ${day.format(endsAt)}`;
+    return `Fixed, ${endsAt <= now ? "ended" : "active until"} ${day(timeZone).format(endsAt)}`;
   }
   const { startedAtMs, durationSeconds } = timer;
   const state =

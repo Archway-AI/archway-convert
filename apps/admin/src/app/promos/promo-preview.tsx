@@ -3,7 +3,8 @@ import { PromoStyleSchema } from "@archwayai/convert-config/schema";
 import { Badge, Button } from "@archwayai/ui/ui";
 import { useId, useState, type CSSProperties } from "react";
 import { formatMinorUnitsMoney } from "../../money";
-import { Choice, Toggle } from "../config/form-fields";
+import { DevicePreview } from "../device-preview";
+import { Choice } from "../config/form-fields";
 import { isObject, list, str, type Json } from "../config/promo-builder";
 import {
   attempt,
@@ -17,15 +18,17 @@ import {
   type OverlayState,
 } from "./simulate";
 
-type View = Device | "compare";
-const views = [
-  ["desktop", "Desktop"],
-  ["mobile", "Mobile"],
-  ["compare", "Compare devices"],
-] as const;
-const deviceLabels = { desktop: "Desktop preview", mobile: "Mobile preview" } as const;
+const deviceLabels = { desktop: "Computer", mobile: "Phone" } as const;
 
 function Suppressed({ reason }: { reason: string }) {
+  if (reason.toLowerCase().includes("cooldown"))
+    return (
+      <p className="muted">
+        <span>{reason}</span>
+        <br />
+        The pop-up stays hidden until the wait is over.
+      </p>
+    );
   return (
     <p className="preview-suppressed">
       <Badge tone="warn">{reason}</Badge>
@@ -95,14 +98,6 @@ function BarPreview({
     <div className="preview-bar" style={containerStyle(style)}>
       {style.imageUrl && <img className="preview-bar-image" src={style.imageUrl} alt="" />}
       <span>{bar.message}</span>
-      {bar.progressPercent !== undefined && (
-        <progress
-          aria-label="Free shipping"
-          max={100}
-          value={bar.progressPercent}
-          style={style.accentColor ? { accentColor: style.accentColor } : undefined}
-        />
-      )}
       {timer?.visible && (
         <span className="preview-timer">
           {timer.message}
@@ -167,9 +162,21 @@ function LeadCapturePreview({
           placeholder={channel === "sms" ? "+15555550100" : "shopper@example.com"}
         />
       </label>
-      <Toggle label={str(capture["consentText"])} checked={consented} onChange={setConsented} />
+      <label className="preview-answer">
+        <input
+          type="checkbox"
+          checked={consented}
+          onChange={(e) => setConsented(e.target.checked)}
+        />
+        {str(capture["consentText"])}
+      </label>
       {isTwoStep && step === 1 ? (
-        <Button disabled={!consented} style={buttonStyle} onClick={() => setStep(2)}>
+        <Button
+          variant="primary"
+          disabled={!consented}
+          style={buttonStyle}
+          onClick={() => setStep(2)}
+        >
           Continue to SMS
         </Button>
       ) : (
@@ -179,7 +186,7 @@ function LeadCapturePreview({
               Back
             </Button>
           )}
-          <Button disabled={!consented} style={buttonStyle}>
+          <Button variant="primary" disabled={!consented} style={buttonStyle}>
             {str(capture["submitLabel"]) || "Submit"}
           </Button>
         </div>
@@ -189,11 +196,13 @@ function LeadCapturePreview({
 }
 
 function OverlayPreview({
+  onDismiss,
   entry,
   scenario,
   device,
   now,
 }: {
+  onDismiss: () => void;
   entry: Json;
   scenario: Scenario;
   device: Device;
@@ -225,13 +234,22 @@ function OverlayPreview({
         {style.imageUrl && <img className="preview-overlay-image" src={style.imageUrl} alt="" />}
         {str(entry["badge"]) && <Badge tone="accent">{str(entry["badge"])}</Badge>}
         <h3 id={title}>{str(entry["heading"])}</h3>
-        {str(entry["body"]) && <p>{str(entry["body"])}</p>}
+        {str(entry["body"]) && (
+          <p className={style.textColor || style.bgColor ? undefined : "muted"}>
+            {str(entry["body"])}
+          </p>
+        )}
         {isObject(leadCapture) && (
           <LeadCapturePreview
             capture={leadCapture}
             twoStep={entry["twoStepCapture"] === true}
             buttonStyle={pillStyle}
           />
+        )}
+        {isObject(leadCapture) && (
+          <button type="button" className="preview-decline" onClick={onDismiss}>
+            No thanks
+          </button>
         )}
         {isObject(incentive) &&
           (overlay.showIncentiveImmediately ? (
@@ -259,10 +277,24 @@ function OverlayPreview({
   );
 }
 
-function Frame({ entry, scenario, device, now }: Parameters<typeof BarPreview>[0]) {
+function Frame({
+  entry,
+  scenario,
+  device,
+  now,
+  shopDomain,
+  onDismiss,
+}: Parameters<typeof BarPreview>[0] & { shopDomain?: string | undefined; onDismiss: () => void }) {
+  const preview =
+    entry["kind"] === "promo_bar"
+      ? attempt(() => simulateBar(entry, { ...scenario, device }))
+      : null;
+  const style = readPreviewStyle(entry);
   const bar = entry["kind"] === "promo_bar";
   const Promo = bar ? BarPreview : OverlayPreview;
-  const promo = <Promo entry={entry} scenario={scenario} device={device} now={now} />;
+  const promo = (
+    <Promo onDismiss={onDismiss} entry={entry} scenario={scenario} device={device} now={now} />
+  );
   return (
     <div
       className="preview-frame"
@@ -271,22 +303,45 @@ function Frame({ entry, scenario, device, now }: Parameters<typeof BarPreview>[0
       aria-label={deviceLabels[device]}
     >
       {bar && promo}
-      <div className="preview-store">
-        <div className="preview-nav">Your storefront</div>
-        {!bar && promo}
-        <div className="preview-products" aria-hidden="true">
-          <span />
-          <span />
-          <span />
+      {(bar || scenario.overlay === "suppressed") && (
+        <div className="preview-store">
+          <div className="preview-nav between">
+            {shopDomain || "Your storefront"}
+            <span>Cart ({scenario.cart === "empty" ? 0 : 1})</span>
+          </div>
+          {scenario.cart !== "empty" && (
+            <div className="row">
+              <span className="preview-image" />
+              <span>Cart item</span>
+            </div>
+          )}
+          {preview?.progressPercent !== undefined && (
+            <progress
+              aria-label="Free shipping"
+              max={100}
+              value={preview?.progressPercent}
+              style={style.accentColor ? { accentColor: style.accentColor } : undefined}
+            />
+          )}
         </div>
-      </div>
+      )}
+      {!bar && promo}
     </div>
   );
 }
 
 /** Shopper states for one promo, evaluated by the storefront SDK and drawn without its theme. */
-export function PromoPreview({ entry, now }: { entry: Json; now: number }) {
-  const [view, setView] = useState<View>("desktop");
+export function PromoPreview({
+  emptyMessage,
+  entry,
+  now,
+  shopDomain,
+}: {
+  entry: Json;
+  now: number;
+  shopDomain?: string | undefined;
+  emptyMessage?: boolean;
+}) {
   const [scenario, setScenario] = useState<Scenario>({
     cart: "below",
     countdown: "active",
@@ -304,30 +359,62 @@ export function PromoPreview({ entry, now }: { entry: Json; now: number }) {
   const messages = list(entry["messages"]);
   const timer = bar ? attempt(() => simulateCountdown(entry, scenario.countdown, now)) : null;
   const money = (cents: number) => formatMinorUnitsMoney(cents, str(entry["currencyCode"], "USD"));
-  const devices: readonly Device[] = view === "compare" ? ["desktop", "mobile"] : [view];
   return (
-    <section className="promo-preview" aria-labelledby="preview-title">
-      <div className="between">
-        <div>
-          <h2 id="preview-title">Storefront preview</h2>
-          <p className="muted">Store theme fonts and colors may differ.</p>
-        </div>
-        <div className="row" role="group" aria-label="Preview device">
-          {views.map(([value, label]) => (
-            <Button
-              key={value}
-              variant="secondary"
-              aria-pressed={view === value}
-              onClick={() => setView(value)}
-            >
-              {label}
-            </Button>
-          ))}
-        </div>
-      </div>
-      <div className="row preview-states" role="group" aria-label="Shopper state">
-        {bar ? (
+    <DevicePreview
+      title="Preview"
+      renderDevice={(device) =>
+        emptyMessage ? (
+          <div
+            className="preview-frame"
+            data-device={device}
+            role="group"
+            aria-label={deviceLabels[device]}
+          >
+            <div className="preview-bar">Enter a message to see the preview.</div>
+            <div className="preview-store">
+              <div className="preview-nav between">
+                {shopDomain || "Your storefront"}
+                <span>Cart (1)</span>
+              </div>
+              <div className="row">
+                <span className="preview-image" />
+                Cart item
+              </div>
+            </div>
+          </div>
+        ) : (
+          <Frame
+            shopDomain={shopDomain}
+            onDismiss={() => set("overlay")("suppressed")}
+            entry={entry}
+            scenario={scenario}
+            device={device}
+            now={now}
+          />
+        )
+      }
+      notice={
+        entry["enabled"] === false
+          ? {
+              badge: "Off",
+              text: "Shoppers will not see this promo until you enable it.",
+            }
+          : undefined
+      }
+      states={
+        bar ? (
           <>
+            {isObject(entry["countdown"]) && (
+              <Choice
+                label="Countdown state"
+                value={scenario.countdown}
+                options={[
+                  ["active", "Active"],
+                  ["expired", "Expired"],
+                ]}
+                onChange={set("countdown")}
+              />
+            )}
             {typeof threshold === "number" && (
               <Choice
                 label="Cart subtotal"
@@ -338,17 +425,6 @@ export function PromoPreview({ entry, now }: { entry: Json; now: number }) {
                   ["met", `Threshold met (${money(threshold)})`],
                 ]}
                 onChange={set("cart")}
-              />
-            )}
-            {isObject(entry["countdown"]) && (
-              <Choice
-                label="Countdown state"
-                value={scenario.countdown}
-                options={[
-                  ["active", "Active"],
-                  ["expired", "Expired"],
-                ]}
-                onChange={set("countdown")}
               />
             )}
             <Choice
@@ -376,31 +452,29 @@ export function PromoPreview({ entry, now }: { entry: Json; now: number }) {
             options={[
               ["triggered", "Triggered (shown)"],
               ["waiting", "Waiting for trigger"],
-              ["suppressed", "Suppressed (cooldown / excluded path)"],
+              [
+                "suppressed",
+                isObject(entry["frequency"]) && Number(entry["frequency"]["cooldownHours"]) > 0
+                  ? "Suppressed by cooldown"
+                  : "Hidden after dismissal",
+              ],
             ]}
             onChange={set("overlay")}
           />
-        )}
-      </div>
-      {entry["enabled"] === false && (
-        <p className="preview-suppressed">
-          <Badge>Disabled</Badge>
-          <span className="muted">Shoppers will not see this promo until you enable it.</span>
-        </p>
-      )}
-      {bar && scenario.visitor === "excluded" && !isObject(entry["targeting"]) && (
-        <p className="muted">This promo has no targeting rules, so it excludes no visitors.</p>
-      )}
-      {timer?.ended && (
-        <p className="muted">
-          This countdown has already ended. Shoppers currently see the expired state.
-        </p>
-      )}
-      <div className="preview-canvas" data-view={view}>
-        {devices.map((device) => (
-          <Frame key={device} entry={entry} scenario={scenario} device={device} now={now} />
-        ))}
-      </div>
-    </section>
+        )
+      }
+      details={
+        <>
+          {bar && scenario.visitor === "excluded" && !isObject(entry["targeting"]) && (
+            <p className="muted">This promo has no targeting rules, so it excludes no visitors.</p>
+          )}
+          {timer?.ended && (
+            <p className="muted">
+              This countdown has already ended. Shoppers currently see the expired state.
+            </p>
+          )}
+        </>
+      }
+    />
   );
 }

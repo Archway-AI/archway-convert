@@ -6,10 +6,11 @@ import { parseConsoleReturnUrl } from "../../chrome";
 import { loadReport } from "../../live-data";
 import { PageHeader } from "../../page-header";
 import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
-import { ReportError } from "../../report-error";
+import { recoveryMessage, ReportError } from "../../report-error";
 import { parseWindowDays } from "../../window";
 import { DateWindow } from "../date-window";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
+import { RetryRead } from "../workspace";
 import { SurveyPanels } from "./survey-panels";
 import { SurveysWorkspace } from "./surveys-workspace";
 
@@ -19,7 +20,9 @@ const counts = [210, 135, 85, 45, 25];
 export const dynamic = "force-dynamic";
 
 type Param = string | string[] | undefined;
-type SurveysProps = { searchParams?: Promise<{ days?: Param; edit?: Param; new?: Param }> };
+type SurveysProps = {
+  searchParams?: Promise<{ days?: Param; edit?: Param; new?: Param; report?: Param }>;
+};
 const single = (value: Param) => (typeof value === "string" && value ? value : undefined);
 
 const failed = (failure: { error?: string; status?: number } = {}) => (
@@ -36,7 +39,11 @@ export default async function Surveys(): Promise<ReactNode>;
 export default async function Surveys(props: SurveysProps): Promise<ReactNode>;
 export default async function Surveys(props?: SurveysProps) {
   const query = await props?.searchParams;
-  const editor = { initialEditKey: single(query?.edit), initialNew: query?.new === "1" };
+  const editor = {
+    initialEditKey: single(query?.edit),
+    initialNew: query?.new === "1",
+    reportKey: single(query?.report),
+  };
 
   if (!hasLiveConfigSource()) {
     const baseline = await loadConfigBaseline(null);
@@ -67,8 +74,18 @@ export default async function Surveys(props?: SurveysProps) {
     loadReport("surveys/summary", authorization, requestHeaders, days),
     loadConfigBaseline(authorization, undefined, requestHeaders),
   ]);
-  if (report.source === "error") return failed(report);
-  if (baseline.source === "unavailable") return failed(baseline);
+  if (report.source === "error") {
+    if (baseline.source !== "live") return failed(report);
+    return (
+      <SurveysWorkspace
+        {...baseline}
+        {...editor}
+        reportError={recoveryMessage(report.error, report.status)}
+      />
+    );
+  }
+  if (baseline.source === "unavailable" && baseline.error !== "api_unavailable")
+    return failed(baseline);
   // Without a reporting API the surveys can still be edited, just without response numbers.
   if (report.source === "preview")
     return baseline.source === "live" ? <SurveysWorkspace {...baseline} {...editor} /> : failed();
@@ -83,11 +100,11 @@ export default async function Surveys(props?: SurveysProps) {
         <DateWindow basePath="/surveys" days={report.data.days} />
       </PageHeader>
       <p className="muted">
-        Editing is unavailable because the configuration for this store could not be loaded.
+        Editing is unavailable because the configuration for this store could not be loaded.{" "}
+        <RetryRead />
       </p>
-      {surveys.length === 0 && <p>No surveys for this workspace.</p>}
       {surveys.map((summary) => (
-        <SurveyPanels key={summary.surveyKey} summary={summary} days={report.data.days} />
+        <SurveyPanels key={summary.surveyKey} summary={summary} days={report.data.days} showTitle />
       ))}
     </>
   );

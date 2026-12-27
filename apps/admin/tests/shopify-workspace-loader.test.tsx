@@ -6,9 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
 vi.mock("next/headers", () => ({ headers: headerMock }));
+const router = vi.hoisted(() => ({ push() {}, replace() {}, refresh() {} }));
 vi.mock("next/navigation", () => ({
   usePathname: () => "/",
-  useRouter: () => ({ push() {}, replace() {}, refresh() {} }),
+  useRouter: () => router,
 }));
 // The config package loads the database migrator, which cannot start in a browser environment.
 vi.mock("../../../packages/db/dist/migrate.js", () => ({}));
@@ -155,6 +156,110 @@ describe("ShopifyWorkspaceLoader", () => {
     expect(html).toContain("Loading store workspace...");
     expect(html).toContain('role="status"');
     expect(html).not.toContain("Complete the set");
+    expect(html.match(/aui-table__skeleton/g)).toHaveLength(9);
+    expect(html).toContain("New block");
+  });
+
+  it("reads the embedded report and baseline again after a failed read", async () => {
+    const view = mounted();
+    try {
+      serve({
+        "/api/config/baseline": ok(baselineBody),
+        "/api/analytics/overview": refuse(503, "api_unavailable"),
+      });
+      view.show(<ShopifyWorkspaceLoader page="overview" days={30} />);
+      await settle();
+      const retry = [...view.container.querySelectorAll("button")].find(
+        (b) => b.textContent === "Try again",
+      )!;
+      serve({
+        "/api/config/baseline": ok(baselineBody),
+        "/api/analytics/overview": ok(overviewBody),
+      });
+      await act(async () => retry.click());
+      await settle();
+      expect(requested().map((r) => r.url)).toHaveLength(4);
+      expect(view.container.textContent).toContain("Live tea pairing test");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("reloads both embedded reads after a failed promotion on a loaded Overview", async () => {
+    const view = mounted();
+    try {
+      serve({
+        "/api/config/baseline": ok(baselineBody),
+        "/api/analytics/overview": ok({
+          ...overviewBody,
+          activeExperimentsCount: 1,
+          configVersion: 4,
+          configDigest: digest,
+          experiments: [
+            {
+              experimentKey: "checkout-pair",
+              name: "Checkout pairings",
+              surface: "checkout",
+              status: "running",
+              controlVariantKey: "control_holdout",
+              treatmentVariantKey: "treatment",
+              controlExposures: 5000,
+              controlConversions: 3200,
+              treatmentExposures: 5000,
+              treatmentConversions: 3390,
+              expectedWeights: [50, 50],
+              controlRatePct: 64,
+              treatmentRatePct: 67.8,
+              liftPp: 3.8,
+              ciLowPp: 1.9,
+              ciHighPp: 5.6,
+              pValue: 0.0001,
+              srmPValue: 1,
+              srmWarning: false,
+              bayesianWinProbability: 0.99,
+              guardrailsPassed: true,
+              guardrailReasons: [],
+              significant: true,
+              statusLabel: "Significant",
+              aovLiftCents: null,
+              aovPValue: null,
+            },
+          ],
+        }),
+        "/api/experiments/promote-winner": refuse(503, "api_unavailable"),
+      });
+      view.show(
+        <Shell reportingConfigured workspaceConfigured>
+          <ShopifyWorkspaceLoader page="overview" days={30} />
+        </Shell>,
+      );
+      await settle();
+      const click = async (label: string) => {
+        const button = [...document.querySelectorAll("button")].find(
+          (b) => b.textContent === label,
+        );
+        expect(button, label).toBeDefined();
+        await act(async () => button!.click());
+        await settle();
+      };
+      await click("Promote winner");
+      await click("Confirm promote");
+      expect(view.container.textContent).toContain("Promotion failed");
+      await click("Reload results");
+      expect(
+        requested()
+          .map((r) => r.url)
+          .filter((url) => !url.includes("promote-winner"))
+          .toSorted(),
+      ).toEqual([
+        "/api/analytics/overview?days=30",
+        "/api/analytics/overview?days=30",
+        "/api/config/baseline",
+        "/api/config/baseline",
+      ]);
+    } finally {
+      view.unmount();
+    }
   });
 
   it("hydrates Overview with the App Bridge token and the live report", async () => {
@@ -192,8 +297,9 @@ describe("ShopifyWorkspaceLoader", () => {
       "/api/config/audit": ok(auditBody),
     });
     const html = await mount(<ShopifyWorkspaceLoader page="config-activity" />);
-    expect(html).toContain("shopify:70123");
-    expect(html).toContain("Version 3 to version 4");
+    expect(html).toContain("Archway staff");
+    expect(html).not.toContain("shopify:70123");
+    expect(html).toMatch(/<td[^>]*>4<\/td>/);
     expect(html).toContain(SHOP);
   });
 
@@ -203,7 +309,7 @@ describe("ShopifyWorkspaceLoader", () => {
       "/api/config/plan": ok(plan),
     });
     const html = await mount(<ShopifyWorkspaceLoader page="config" configView="review" />);
-    expect(html).toContain("Review and publish changes to version 4");
+    expect(html).toContain("Version 4 is live");
     const calls = requested();
     expect(calls.map((call) => call.url)).toEqual([
       "/api/config/baseline",
@@ -218,7 +324,7 @@ describe("ShopifyWorkspaceLoader", () => {
     [401, "unauthorized", "Your Shopify session could not be verified"],
     [403, "forbidden", "This store is not connected to Convert"],
     [503, "shopify_admin_auth_unconfigured", "Shopify Admin sign-in is not configured"],
-    [502, "api_unavailable", "Could not reach Convert right now"],
+    [502, "api_unavailable", "The Convert service is temporarily unavailable. Try again."],
   ])("fails closed on %i without any sample data", async (status, error, message) => {
     serve({
       "/api/config/baseline": refuse(status, error),
@@ -265,7 +371,7 @@ describe("ShopifyWorkspaceLoader", () => {
     delete (window as unknown as { shopify?: unknown }).shopify;
     serve({ "/api/config/baseline": ok(baselineBody) });
     const html = await mount(<ShopifyWorkspaceLoader page="blocks" initialNew={false} />);
-    expect(html).toContain("Open Convert from Shopify Admin to load this workspace.");
+    expect(html).toContain("Reopen Convert to load the workspace or renew your Shopify session.");
     expect(fetchMock).not.toHaveBeenCalled();
     expect(html).not.toContain("Live matching cups");
   });
@@ -274,13 +380,13 @@ describe("ShopifyWorkspaceLoader", () => {
 describe("server pages on a Shopify Admin document load", () => {
   const pages: [string, () => Promise<ReactNode>][] = [
     ["Overview", () => Dashboard({ searchParams: Promise.resolve({}) })],
-    ["Rulesets", () => Rulesets({ searchParams: Promise.resolve({}) })],
+    ["Offer rules", () => Rulesets({ searchParams: Promise.resolve({}) })],
     ["Blocks", () => Blocks({ searchParams: Promise.resolve({}) })],
     ["Promos", () => Promos({ searchParams: Promise.resolve({}) })],
     ["Surveys", () => Surveys({ searchParams: Promise.resolve({}) })],
     ["Landing pages", () => Landing({ searchParams: Promise.resolve({}) })],
-    ["Configuration", () => ConfigPage({ searchParams: Promise.resolve({}) })],
-    ["Configuration", () => ConfigPage({ searchParams: Promise.resolve({ view: "activity" }) })],
+    ["Publish", () => ConfigPage({ searchParams: Promise.resolve({}) })],
+    ["Activity", () => ConfigPage({ searchParams: Promise.resolve({ view: "activity" }) })],
   ];
 
   it("renders the client loader, not a 401, when the navigation carries no Authorization", async () => {
@@ -462,25 +568,25 @@ describe("ShopifyWorkspaceLoader across navigation", () => {
     view.show(<ShopifyWorkspaceLoader page="config" configView="review" />);
     await answer("/api/config/baseline", baselineBody);
     await answer("/api/config/plan", plan);
-    expect(view.container.textContent).toContain("Review and publish changes to version 4");
+    expect(view.container.textContent).toContain("Version 4 is live");
 
     // What /config?view=activity passes: the page changes, configView stays "review".
     const toActivity = view.show(
       <ShopifyWorkspaceLoader page="config-activity" configView="review" />,
     );
     expect(toActivity).toContain("Loading store workspace");
-    expect(toActivity).not.toContain("Review and publish");
+    expect(toActivity).not.toContain("Review changes");
     await answer("/api/config/baseline", baselineBody);
     await answer("/api/config/audit", auditBody);
-    expect(view.container.textContent).toContain("shopify:70123");
+    expect(view.container.textContent).toContain("Archway staff");
 
     // Back to Review: the activity result (which has no plan) must not reach ConfigReviewView.
     const toReview = view.show(<ShopifyWorkspaceLoader page="config" configView="review" />);
     expect(toReview).toContain("Loading store workspace");
-    expect(toReview).not.toContain("shopify:70123");
+    expect(toReview).not.toContain("Archway staff");
     await answer("/api/config/baseline", baselineBody);
     await answer("/api/config/plan", plan);
-    expect(view.container.textContent).toContain("Review and publish changes to version 4");
+    expect(view.container.textContent).toContain("Version 4 is live");
 
     // Review to Source reloads too, rather than reusing a result for another selection.
     expect(view.show(<ShopifyWorkspaceLoader page="config" configView="source" />)).toContain(
@@ -503,7 +609,7 @@ describe("ShopifyWorkspaceLoader query hydration", () => {
   it("opens a blank editor for ?new=1", async () => {
     serve({ "/api/config/baseline": ok(baselineBody) });
     const html = await mount(<ShopifyWorkspaceLoader page="blocks" initialNew />);
-    expect(html).toContain("<h2>New block</h2>");
+    expect(html).toContain("New block</h1>");
     expect(html).not.toContain('value="Live matching cups"');
   });
 
@@ -653,7 +759,7 @@ describe("Source JSON parity with server rendering", () => {
     });
     const html = await mount(<ShopifyWorkspaceLoader page="config" configView="review" />);
     expect(html).toContain('role="alert"');
-    expect(html).not.toContain("Review and publish");
+    expect(html).not.toContain("Review changes");
     expect(requested().map((call) => call.url)).toEqual(["/api/config/baseline"]);
   });
 });

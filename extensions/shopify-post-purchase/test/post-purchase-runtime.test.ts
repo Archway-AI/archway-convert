@@ -635,6 +635,14 @@ describe("registerPostPurchaseExtension", () => {
     expect(stack?.type).toBe("BlockStack");
     expect(stack!.find("Heading")[0]!.text()).toBe("One more item");
     expect(stack!.text()).toContain("Special deal");
+    expect(stack!.text()).toContain("Additional charge");
+    expect(stack!.find("Layout")[0]!.props["sizes"]).toEqual(["fill", "auto"]);
+    expect(
+      stack!
+        .find("Layout")[0]!
+        .find("Text")
+        .map((node) => node.text()),
+    ).toEqual(["Additional charge", expect.stringContaining("$18.00")]);
     expect(stack!.text()).toContain("$18.00");
     const [accept, decline] = stack!.find("Button");
     expect(accept!.text()).toBe("Add to order");
@@ -824,6 +832,7 @@ describe("registerPostPurchaseExtension", () => {
     });
     const accept = root.nodes[0]!.find("Button")[0]!;
     (accept.props["onPress"] as () => void)();
+    expect(root.nodes[0]!.find("Button")[0]!.text()).toBe("Adding to order…");
     expect(root.nodes[0]!.find("Button")[0]!.props).toMatchObject({
       loading: true,
       disabled: true,

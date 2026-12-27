@@ -370,13 +370,20 @@ function renderState(
   const stack = root.createComponent("BlockStack", { spacing: "loose" });
   stack.appendChild(text(root, "Heading", {}, step.heading));
   if (step.body) stack.appendChild(text(root, "Text", {}, step.body));
-  if (charge) stack.appendChild(text(root, "Text", { emphasized: true }, charge.formatted));
+  if (state.kind === "calculating")
+    stack.appendChild(text(root, "Text", {}, "• Calculating total…"));
+  const total = root.createComponent("Layout", { sizes: ["fill", "auto"], spacing: "base" });
+  total.appendChild(text(root, "Text", {}, "Additional charge"));
+  total.appendChild(text(root, "Text", { emphasized: true }, charge?.formatted ?? "—"));
+  stack.appendChild(total);
   stack.appendChild(
     text(
       root,
       "Button",
       { onPress: actions.accept, submit: true, loading: busy, disabled: busy },
-      step.acceptLabel,
+      state.kind === "submitting" && state.action === "accept"
+        ? "Adding to order…"
+        : step.acceptLabel,
     ),
   );
   stack.appendChild(

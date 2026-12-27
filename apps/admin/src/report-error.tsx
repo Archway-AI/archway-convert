@@ -1,3 +1,5 @@
+import { Disclosure } from "@archwayai/ui/ui";
+import { AccessState } from "./app/access-state";
 import { PageTitle, WorkspaceStateSync } from "./app/workspace";
 
 /** What the merchant can do about a failed load. */
@@ -6,8 +8,10 @@ export function recoveryMessage(
   status: number | undefined,
   surface: "console" | "shopify" = "console",
 ) {
+  if (error === "invalid_audit")
+    return "Convert returned invalid activity data. No entries are shown.";
   if (error === "app_bridge_unavailable")
-    return "Open Convert from Shopify Admin to load this workspace.";
+    return "Reopen Convert to load the workspace or renew your Shopify session.";
   if (error === "shopify_admin_auth_unconfigured")
     return "Shopify Admin sign-in is not configured for this workspace.";
   // Checked before any status: this code arrives as a 401 but needs its own recovery step.
@@ -18,7 +22,7 @@ export function recoveryMessage(
   if (surface === "shopify" && (error === "forbidden" || status === 403))
     return "This store is not connected to Convert, or your account cannot view it.";
   if (error === "store_selection_required")
-    return "Select a store in Archway Console to load this workspace.";
+    return "Convert needs a connected store to open this workspace.";
   if (error === "dual_credentials_rejected")
     return "Your session sent conflicting credentials. Reload from Archway Console and try again.";
   if (error === "console_oidc_unavailable" || error === "auth_unavailable")
@@ -30,8 +34,8 @@ export function recoveryMessage(
   if (error === "forbidden" || status === 403)
     return "Your account does not have permission to view this store.";
   if (error === "api_unconfigured") return "This workspace is not connected to a live store yet.";
-  if (status === 503)
-    return "The Convert service is temporarily unavailable. Wait a moment and refresh this page.";
+  if (status === 503 || error === "api_unavailable")
+    return "The Convert service is temporarily unavailable. Try again.";
   return "Could not reach Convert right now. Check the connection and refresh this page.";
 }
 
@@ -54,25 +58,29 @@ export function ReportError({
     <>
       <WorkspaceStateSync state="unavailable" />
       <PageTitle>{title}</PageTitle>
-      <div role="alert" className="warning">
-        {recoveryMessage(error, status, surface)}
-        {error === "store_selection_required" && consoleUrl && (
-          <a href={consoleUrl} rel="noopener noreferrer">
-            Open Archway Console
-          </a>
+      <AccessState
+        status={status}
+        error={error}
+        shopify={surface === "shopify"}
+        consoleUrl={consoleUrl}
+        message={recoveryMessage(error, status, surface)}
+      />
+      {!(
+        consoleUrl &&
+        (error === "forbidden" ||
+          error === "unauthorized" ||
+          (!error && (status === 401 || status === 403)))
+      ) &&
+        (error || status !== undefined) && (
+          <Disclosure className="technical" summary="For developers">
+            {status !== undefined && <p>HTTP status: {status}</p>}
+            {error && (
+              <p>
+                Error code: <code>{error}</code>
+              </p>
+            )}
+          </Disclosure>
         )}
-      </div>
-      {(error || status !== undefined) && (
-        <details className="technical">
-          <summary>Technical details</summary>
-          {status !== undefined && <p>HTTP status: {status}</p>}
-          {error && (
-            <p>
-              Error code: <code>{error}</code>
-            </p>
-          )}
-        </details>
-      )}
     </>
   );
 }

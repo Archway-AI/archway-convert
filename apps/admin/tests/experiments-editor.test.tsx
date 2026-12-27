@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import "./form-controls";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,10 +7,12 @@ import { ExperimentSchema, parseConvertProfile } from "@archwayai/convert-config
 
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }));
 vi.mock("next/headers", () => ({ headers: vi.fn() }));
-vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => router }));
+const pathname = vi.hoisted(() => vi.fn(() => "/"));
+vi.mock("next/navigation", () => ({ usePathname: pathname, useRouter: () => router }));
 // The config package loads the database migrator, which cannot start in a browser environment.
 vi.mock("../../../packages/db/dist/migrate.js", () => ({}));
 
+import Experiments from "../src/app/experiments/page";
 import Editor from "../src/app/config/editor";
 import {
   buildExperiment,
@@ -53,7 +56,7 @@ import {
 } from "../src/app/draft-store";
 import { ExperimentPreview } from "../src/app/experiments/experiment-preview";
 import { OverviewWorkspace } from "../src/app/experiments/overview-workspace";
-import { reportRows } from "../src/app/overview-report";
+import { reportRows } from "../src/app/overview-rows";
 import { ConvertShell } from "../src/app/shell";
 import type { LiveOverviewResponse } from "../src/live-data";
 import { review } from "../src/plan";
@@ -761,6 +764,28 @@ describe("Codex R2 binding regressions", () => {
     expect(armsOf(built(threeWay, { name: "Renamed" }, owned).entry)).toEqual(armsOf(threeWay));
   });
 
+  it("shows a saved thank-you survey binding without offering to reassign it", async () => {
+    const thanks = {
+      key: "thanks",
+      name: "Survey card",
+      surface: "thank_you",
+      slot: "thank_you_after_details",
+      status: "draft",
+      variants: [
+        { variantKey: "control", weight: 50, isHoldout: true },
+        { variantKey: "treatment", weight: 50, blockKey: "source" },
+      ],
+    };
+    const fixture = parseConvertProfile({
+      ...sample,
+      experiments: [...sample.experiments, thanks],
+    });
+    if (!fixture.ok) throw new Error(fixture.errors.join(" "));
+    await mount(page({ profile: fixture.value, initialEditKey: "thanks" }));
+    expect(shown("form")).toContain("Offer block for version B");
+    expect(shown("form")).toContain("Attribution survey");
+  });
+
   it("keeps an unbinding made on Blocks when an unrelated block conflict is dropped", () => {
     const draft = rebound();
     expect(draft.blocks).toEqual({});
@@ -968,8 +993,13 @@ describe("Codex R4 binding regressions", () => {
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  vi.stubGlobal(
+    "confirm",
+    vi.fn(() => true),
+  );
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   sessionStorage.clear();
+  pathname.mockReset();
   for (const mock of Object.values(router)) mock.mockReset();
   container = document.createElement("div");
   document.body.append(container);
@@ -1112,10 +1142,63 @@ function fakeApi(current: { version: number; digest: string; profile: Json }) {
   return applied;
 }
 
-const PROMOTE = "Promote winner treatment for checkout-pair";
+const PROMOTE = "Promote winner Version B for checkout-pair";
 const BLOCKED = "Publish or discard your draft changes before promoting a winner.";
 
 describe("experiments on Overview", () => {
+  it.each(["-5", "2.5", "10000001"])("ignores invalid planned visitors %s", async (visitors) => {
+    await mount(
+      <ConvertShell reportingConfigured workspaceConfigured>
+        {await Experiments({ searchParams: Promise.resolve({ new: "1", visitors }) })}
+      </ConvertShell>,
+    );
+    expect(field("Minimum visitors per version").value).toBe("");
+  });
+
+  it("carries the planned sample into a new experiment without saving or changing win probability", async () => {
+    await mount(page());
+    await click("Plan experiment");
+    const link = [...document.querySelectorAll("a")].find(
+      (a) => a.textContent === "New experiment with this",
+    );
+    expect(link).toBeDefined();
+    const url = new URL(link!.href, "http://localhost");
+    expect(url.pathname).toBe("/experiments");
+    await mount(
+      <ConvertShell reportingConfigured workspaceConfigured>
+        {await Experiments({ searchParams: Promise.resolve(Object.fromEntries(url.searchParams)) })}
+      </ConvertShell>,
+    );
+    expect(field("Minimum visitors per version").value).toBe("17943");
+    expect(field("Chance to beat comparison").value).toBe("");
+    expect(stored()).toBeNull();
+  });
+
+  it("shows one readiness state and puts the promotion button in the title actions", async () => {
+    await mount(page(withReport()));
+    expect(shown('tbody td[data-phone="state"]')).toBe("Ready to promote");
+    expect(button(PROMOTE).closest("table")).toBeNull();
+    expect(button(PROMOTE).closest(".aui-frame__actions, .page-header")).not.toBeNull();
+  });
+
+  it("blocks the affected row after a stale promotion refusal", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(Response.json({ error: "stale" }, { status: 409 })),
+    );
+    await mount(page(withReport()));
+    await click(PROMOTE);
+    const confirm = [...document.querySelectorAll("button")].find(
+      (b) => b.textContent === "Confirm promote",
+    )!;
+    await act(async () => confirm.click());
+    expect(shown('tbody td[data-phone="state"]')).toBe("Promotion blocked");
+    expect(shown("main")).toContain("Reload results");
+    router.refresh.mockClear();
+    await click("Reload results");
+    expect(router.refresh).toHaveBeenCalled();
+  });
+
   it("pauses and resumes as a draft, and holds back promotion meanwhile", async () => {
     await mount(page(withReport()));
     button(PROMOTE);
@@ -1154,22 +1237,33 @@ describe("experiments on Overview", () => {
     button(PROMOTE);
   });
 
+  it("identifies blocked promotions even when the draft changes the name", async () => {
+    keep(stage({ ...saved, name: "Renamed" }, saved));
+    await mount(page(withReport()));
+    expect(shown('tbody td[data-phone="state"]')).toBe("Promotion blocked");
+  });
+
   it("keeps the published name on the numbers while a new one is drafted", async () => {
     keep(stage({ ...saved, name: "Renamed" }, saved));
     const srmWarning = { ...result, srmWarning: true };
     await mount(page(withReport({ experiments: [srmWarning] })));
     const scopes = [...container.querySelectorAll(".kpi-scope")].map((node) => node.textContent);
-    expect(scopes).toEqual(["Checkout pairings · treatment", "Checkout pairings · treatment"]);
-    expect(shown("tbody th")).toContain("Renamed");
-    expect(shown("tbody th")).toContain("Draft changes");
+    expect(scopes).toEqual(["Checkout pairings · Version B", "Checkout pairings · Version B"]);
+    expect(shown("tbody")).toContain("Renamed");
+    expect(shown("tbody")).toContain("Draft changes");
     expect(shown("main")).toContain("Traffic split looks uneven in Checkout pairings");
+    expect(
+      [...container.querySelectorAll("a")]
+        .find((link) => link.textContent === "View split")
+        ?.getAttribute("href"),
+    ).toBe("/experiments/checkout-pair");
   });
 
   it("keeps an unbinding made on Blocks when the experiment draft is removed", async () => {
     keep(blockEdit("pair", { heading: "Mine", experimentKey: undefined }));
     await mount(page({ initialNew: true }));
-    await enter("Experiment key", "fresh");
-    await enter("Checkout upsell block", "pair");
+    await enter("Experiment ID", "fresh");
+    await enter("Offer block for version B", "pair");
     await click("Save draft");
     expect(stored()!.blocks["pair"]!.entry).toMatchObject({ experimentKey: "fresh" });
     await mount(page());
@@ -1186,7 +1280,7 @@ describe("experiments on Overview", () => {
     await mount(page());
     await click("Remove draft of fresh");
     expect(Object.keys(stored()!.blocks)).toEqual(["my-holdout"]);
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog")).toContain("Experiment fresh is no longer available.");
     expect(shown('dialog a[href="/blocks?edit=my-holdout"]')).toBe("Edit my-holdout");
     expect(findButton("Keep my edit")).toBeUndefined();
@@ -1199,6 +1293,18 @@ describe("experiments on Overview", () => {
       expect(findButton(PROMOTE)).toBeUndefined();
       expect(shown("tbody")).toContain("Promotion checks use the 30-day window.");
     }
+  });
+
+  it("shows the published paused state once alongside its Resume action", async () => {
+    const paused = withEntry(store, "experiments", { ...saved, status: "paused" });
+    await mount(
+      page({
+        profile: asProfile(paused),
+        ...withReport({ experiments: [{ ...result, status: "paused", guardrailsPassed: false }] }),
+      }),
+    );
+    button("Resume checkout-pair");
+    expect(shown("tbody").match(/Paused/g)).toHaveLength(1);
   });
 
   it("offers Resume only with a block to run on", async () => {
@@ -1219,7 +1325,7 @@ describe("experiments on Overview", () => {
     keep(stage({ ...saved, status: "paused" }, saved));
     const done = asProfile(withEntry(store, "experiments", concluded));
     await mount(page({ ...withReport(), profile: done }));
-    expect(shown("tbody")).toContain("Concluded");
+    expect(shown("tbody")).toContain("Finished");
     expect(container.querySelector('[aria-label="Edit checkout-pair"]')).toBeNull();
     for (const name of ["Pause checkout-pair", "Resume checkout-pair", PROMOTE])
       expect(findButton(name)).toBeUndefined();
@@ -1229,9 +1335,9 @@ describe("experiments on Overview", () => {
   it("lists drafts without results on their own, and removes them with their block", async () => {
     keep(boundDraft());
     await mount(page(withReport()));
-    expect(shown("table")).not.toContain("New experiment");
-    expect(shown("main")).toContain("Draft and other experiments");
-    expect(shown("main")).toContain("New experimentRunningDraft changesCheckout, after items");
+    expect(shown("table")).toContain("New experiment");
+    expect(shown("table")).toContain("Draft changes");
+    expect(shown("main")).toContain("Checkout, after items");
     expect(shown("main")).toContain("Traffic split: 50% / 50%");
     await click("Remove draft of fresh");
     expect(stored()).toBeNull();
@@ -1246,7 +1352,7 @@ describe("experiments on Overview", () => {
     expect(stored()!.experiments["checkout-pair-copy"]!.entry).toEqual(
       duplicateExperiment({ ...saved, name: "Mine" }, []),
     );
-    expect(router.push).toHaveBeenCalledWith("/?edit=checkout-pair-copy");
+    expect(router.push).toHaveBeenCalledWith("/experiments/checkout-pair-copy");
     await mount(page({ initialEditKey: "checkout-pair-copy" }));
     await mount(page());
     expect(router.push).toHaveBeenCalledOnce();
@@ -1256,10 +1362,12 @@ describe("experiments on Overview", () => {
 
 describe("experiment editor", () => {
   it("edits the split and checks, previews, stages and publishes", async () => {
+    pathname.mockReturnValue("/experiments/checkout-pair");
     const applied = fakeApi(base);
     await mount(page({ initialEditKey: "checkout-pair" }));
-    expect(shown("h2")).toBe("Edit experiment");
+    expect(shown("h1")).toBe("Checkout pairings");
     expect(button("Save draft").disabled).toBe(true);
+    expect(button("Discard").disabled).toBe(true);
     expect([...(field("Status") as HTMLSelectElement).options].map(({ value }) => value)).toEqual([
       "draft",
       "running",
@@ -1267,21 +1375,32 @@ describe("experiment editor", () => {
       "archived",
     ]);
     expect(shown(".promo-preview")).toContain("Uses store defaults");
-    await enter("Variant traffic slider", "70");
-    expect(field("Variant traffic (%)").value).toBe("70");
-    await enter("Variant traffic (%)", "65");
-    expect(field("Variant traffic slider").value).toBe("65");
-    expect(shown(".split-legend")).toBe("Control holdout: 35%Variant: 65%");
-    expect(shown("form")).toContain("Control holdout: 35%, Variant: 65%");
-    await enter("Minimum visitors per arm", "1000");
-    await enter("Minimum chance to beat control (%)", "95.5");
-    expect(shown(".promo-preview")).toContain("At least 95.5% chance to beat control");
+    expect(shown("form")).toContain("Promotion checks");
+    expect(shown("form")).toContain("Leave blank to use the built-in checks.");
+    await enter("Version B traffic slider", "70");
+    expect(shown(".save-bar")).toContain("Changes are not saved to your draft yet.");
+    expect(shown(".save-bar")).not.toContain("1 change not published yet");
+    expect(field("Version B traffic (%)").value).toBe("70");
+    await enter("Version B traffic (%)", "65");
+    expect(field("Version B traffic slider").value).toBe("65");
+    expect(shown(".split-legend")).toBe("Comparison group: 35%Version B: 65%");
+    expect(shown(".traffic-fields")).toContain(
+      "Comparison group, no offer35%Version B, Complete the set65%",
+    );
+    expect(shown(".promo-preview")).toContain("Traffic split35 / 65");
+    expect(shown("form")).toMatch(/Comparison group, no offer35%Version B, Complete the set.*65%/);
+    await enter("Minimum visitors per version", "1000");
+    await enter("Chance to beat comparison (%)", "95.5");
+    expect(field("Chance to beat comparison (%)").value).toBe("95.5");
     await click("Save draft");
-    await click("Review and publish");
+    expect(shown(".save-bar")).toContain("1 change not published yet");
+    expect(shown(".save-bar")).not.toContain("example.myshopify.com");
+    expect(button("Review changes").closest(".save-bar")).toBeNull();
+    await click("Review changes");
     expect(shown("dialog")).toContain("minimum visitors per arm");
     expect(shown("dialog")).toContain("95.5%");
     expect(shown("dialog")).not.toMatch(/guardrails|surface/i);
-    await click("Apply 1 change");
+    await click("Publish 1 change");
     expect(findExperiment(applied[0]!["profile"] as Json, "checkout-pair")).toEqual({
       ...saved,
       variants: [
@@ -1294,17 +1413,18 @@ describe("experiment editor", () => {
 
   it("creates a running experiment and its block binding in one step", async () => {
     await mount(page({ initialNew: true }));
-    expect(shown(".promo-preview")).toContain("until you set its status to Running.");
-    await enter("Experiment key", "checkout-pair");
-    expect(shown('[role="alert"]')).toContain("Key checkout-pair already exists.");
-    await enter("Experiment key", "fresh");
+    expect(shown("form")).toContain("until you set it to Running.");
+    await enter("Experiment ID", "checkout-pair");
+    expect(shown('[role="alert"]')).toContain("This ID is already in use.");
+    expect(container.querySelector("details.technical input[aria-invalid=true]")).not.toBeNull();
+    await enter("Experiment ID", "fresh");
     await enter("Status", "running");
     expect(shown('[role="alert"]')).toContain("must bind an enabled checkout upsell block");
     expect(button("Save draft").disabled).toBe(true);
-    await enter("Checkout upsell block", "spare");
-    expect(shown(".promo-preview")).toContain("spare");
+    await enter("Offer block for version B", "spare");
+    expect(shown(".promo-preview")).toContain("BlockComplete the set");
     await click("Save draft");
-    expect(router.replace).toHaveBeenCalledWith("/?edit=fresh");
+    expect(router.replace).toHaveBeenCalledWith("/experiments/fresh");
     expect(stored()!.experiments["fresh"]!.mode).toBe("create");
     expect(stored()!.blocks["spare"]!.changedFields).toEqual({ experimentKey: "fresh" });
   });
@@ -1314,8 +1434,11 @@ describe("experiment editor", () => {
     await mount(page({ initialEditKey: "fresh" }));
     await enter("Status", "draft");
     await enter("Location", "cart");
-    expect(field("Placement slot").value).toBe("before_total");
-    expect(shown("form")).not.toContain("Checkout upsell block");
+    expect(container.querySelector('form [aria-label="Placement"]')).not.toBeNull();
+    expect(container.querySelector('form [aria-label="Placement"]')?.textContent).toContain(
+      "Before total",
+    );
+    expect(shown("form")).not.toContain("Offer block for version B");
     await click("Save draft");
     expect(stored()!.blocks).toEqual({});
     expect(armsOf(stored()!.experiments["fresh"]!.entry)[1]).not.toHaveProperty("blockKey");
@@ -1326,7 +1449,7 @@ describe("experiment editor", () => {
     const second = { ...findBlock(store, "spare")!, key: "second" };
     const from = asProfile(withEntry(store, "blocks", second));
     await mount(page({ profile: from, initialEditKey: "fresh" }));
-    await enter("Checkout upsell block", "second");
+    await enter("Offer block for version B", "second");
     await click("Save draft");
     expect(Object.keys(stored()!.blocks)).toEqual(["second"]);
     expect(stored()!.experiments["fresh"]!.autoBound).toEqual({
@@ -1346,6 +1469,12 @@ describe("experiment editor", () => {
 
   it("keeps a slot someone chose when the location changes", async () => {
     await mount(page({ initialNew: true }));
+    const placement = container.querySelector<HTMLElement>('form [aria-label="Placement"]')!;
+    await act(async () => placement.click());
+    const customPlacement = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (o) => o.textContent === "Custom placement",
+    )!;
+    await act(async () => customPlacement.click());
     await enter("Placement slot", "my_slot");
     await enter("Location", "thank_you");
     expect(field("Placement slot").value).toBe("my_slot");
@@ -1354,41 +1483,52 @@ describe("experiment editor", () => {
   it("leaves custom variants to Source JSON", async () => {
     const from = withEntry(store, "experiments", custom);
     await mount(page({ profile: asProfile(from), initialEditKey: "three-way" }));
-    expect(shown("form")).toContain(
-      "This experiment has custom variants. Edit variants and weights in Source JSON.",
-    );
-    expect(shown("form")).not.toContain("Variant traffic");
-    expect(shown(".split-legend")).toBe("control: 34%a: 33%b: 33%");
+    expect(shown("form")).toContain("Change these weights in For developers.");
+    expect(shown("form")).not.toContain("Version B traffic");
+    expect(shown(".split-legend")).toBe("Comparison group34%Version B33%Version C33%");
+  });
+
+  it("previews the landing page assigned to a custom experiment without a block", async () => {
+    const studio = findExperiment(store, "studio-edit")!;
+    const profile = withEntry(store, "experiments", {
+      ...studio,
+      variants: [
+        { variantKey: "control_holdout", weight: 50, isHoldout: true },
+        { variantKey: "treatment", weight: 25 },
+        { variantKey: "third", weight: 25 },
+      ],
+    });
+    await mount(page({ profile: asProfile(profile), initialEditKey: "studio-edit" }));
+    expect(shown(".experiment-preview")).toContain("The studio collection");
+    expect(shown(".experiment-preview")).toContain("Version B");
+    expect(shown(".experiment-preview .edit-card")).not.toContain("Store theme fonts");
   });
 
   it("shows a concluded experiment read-only, with a way to start over", async () => {
     const done = withEntry(store, "experiments", concluded);
     await mount(page({ profile: asProfile(done), initialEditKey: "checkout-pair" }));
     expect(container.querySelector("main form")).toBeNull();
-    expect(shown("main")).toContain(
-      "This experiment has concluded. Duplicate it from Overview to start a new test.",
-    );
+    expect(button("Duplicate checkout-pair").closest(".aui-frame__heading")).not.toBeNull();
+    for (const action of ["Discard", "Save draft", "Review changes"])
+      expect(button(action).disabled).toBe(true);
+    expect(shown("main")).toContain("This experiment finished. Duplicate it to make changes.");
     await click("Duplicate checkout-pair");
-    expect(router.push).toHaveBeenCalledWith("/?edit=checkout-pair-copy");
+    expect(router.push).toHaveBeenCalledWith("/experiments/checkout-pair-copy");
     expect(stored()!.experiments["checkout-pair-copy"]!.entry["status"]).toBe("draft");
   });
 
   it("points back to Overview from an experiment that does not exist", async () => {
     await mount(page({ initialEditKey: "gone" }));
-    expect(shown("main")).toContain("No experiment uses the key gone.");
-    expect(shown("main")).toContain("Back to Overview");
+    expect(shown("main")).toContain("This experiment is unavailable");
+    expect(shown("main")).toContain("Back to experiments");
   });
 
-  it("previews next to the sample size calculator", async () => {
+  it("links to the planner from preview", async () => {
     await mount(<ExperimentPreview entry={saved} profile={store} />);
-    expect(shown()).toContain("Experiment summaryRunning");
-    expect(shown()).not.toContain("Shoppers will not be assigned");
-    expect(shown()).toContain("Checkout, after items");
-    expect(shown()).toContain("Complete the set pair");
-    expect(shown()).toContain("Sample size calculator");
-    const parts = [...container.querySelectorAll<HTMLElement>(".split-bar > span")];
-    expect(parts.map((part) => part.className)).toEqual(["split-holdout", "split-treatment"]);
-    expect(parts.map((part) => part.style.flexGrow)).toEqual(["50", "50"]);
+    expect(shown()).toContain("WhereCheckout");
+    expect(shown()).toContain("Traffic split50 / 50");
+    expect(shown()).toContain("BlockComplete the set");
+    expect(shown()).toContain("Plan experiment");
   });
 });
 
@@ -1402,7 +1542,7 @@ describe("review dialog", () => {
     keep(blockEdit("pair", { enabled: false }));
     fakeApi(base);
     await mount(page());
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog")).toContain(
       "Running experiment checkout-pair needs block pair, but it is turned off.",
     );
@@ -1425,11 +1565,14 @@ describe("review dialog", () => {
     const other = built(saved, { treatmentWeight: "20", minExposuresPerArm: "5" }).entry;
     fakeApi(live(withEntry(store, "experiments", { ...other, status: "archived" })));
     await mount(page());
-    await click("Review and publish");
+    await click("Review changes");
+    expect(shown('dialog [aria-label="Status of checkout-pair"]')).toContain(
+      "Checkout pairings · Your draft: Mine",
+    );
     expect(conflictValues("Status")).toEqual(["Archived", "Paused"]);
     expect(conflictValues("Traffic split")).toEqual([
-      "control_holdout 80% (holdout, block: baseline), treatment 20% (block: pair)",
-      "control_holdout 30% (holdout, block: baseline), treatment 70% (block: pair)",
+      "Comparison group 80% (holdout, block: baseline), Version B 20% (block: pair)",
+      "Comparison group 30% (holdout, block: baseline), Version B 70% (block: pair)",
     ]);
     expect(conflictValues("Promotion checks")).toEqual([
       "Min visitors per arm: 5",
@@ -1441,11 +1584,11 @@ describe("review dialog", () => {
     keep(stage({ ...saved, name: "Mine" }, saved));
     fakeApi(live(withEntry(store, "experiments", concluded)));
     await mount(page());
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog")).toContain("Whole experiment");
     expect(shown("dialog")).toContain(CONCLUDED_MESSAGE);
     expect(findButton("Keep my edit")).toBeUndefined();
-    expect(container.querySelector('dialog a[href="/?edit=checkout-pair"]')).toBeNull();
+    expect(container.querySelector('dialog a[href="/experiments/checkout-pair"]')).toBeNull();
     await click("Drop this change");
     expect(shown("dialog")).not.toContain(CONCLUDED_MESSAGE);
   });
@@ -1454,9 +1597,9 @@ describe("review dialog", () => {
     keep(stage(built(saved, { treatmentWeight: "70" }).entry, saved));
     fakeApi(live(without(store, "blocks", "pair")));
     await mount(page());
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog")).toContain("Block pair is no longer available");
-    expect(container.querySelector('dialog a[href="/?edit=checkout-pair"]')).not.toBeNull();
+    expect(container.querySelector('dialog a[href="/experiments/checkout-pair"]')).not.toBeNull();
   });
 });
 
@@ -1492,14 +1635,14 @@ describe("configuration handoff for all six parts", () => {
     const all = draftOf(...ALL);
     await open(all);
     expect(shown(".staged-banner")).toContain("You have 6 draft changes from");
-    expect(shown(".staged-banner")).toContain("Rulesets and Overview.");
+    expect(shown(".staged-banner")).toContain("Offer rules and Experiments.");
     const before = source().value;
     await click("Load draft changes");
     await settle();
     expect(JSON.parse(source().value)).toEqual(
       JSON.parse(JSON.stringify(applyStagedDraft(store, all))),
     );
-    await click("Discard");
+    await click("Discard all");
     expect(JSON.parse(source().value)).toEqual(JSON.parse(before));
     expect(sessionStorage).toHaveLength(0);
   });
@@ -1510,13 +1653,40 @@ describe("configuration handoff for all six parts", () => {
     await settle();
     const text = source().value;
     await type(text.replace('"key": "checkout-pair"', '"key": "renamed"'));
-    await click("Discard");
+    await click("Discard all");
     expect(shown()).toContain("Source JSON no longer has experiment checkout-pair.");
-    expect(button("Apply").disabled).toBe(true);
+    expect(button("Publish").disabled).toBe(true);
     await type(text);
-    await click("Discard");
+    await click("Discard all");
     expect(findExperiment(JSON.parse(source().value) as Json, "checkout-pair")!["name"]).toBe(
       saved["name"],
     );
   });
+});
+
+it("confirms a coupled draft save without promising a one-click reversal", async () => {
+  keep(blockEdit("pair", { heading: "Mine", experimentKey: undefined }));
+  await mount(page({ initialNew: true }));
+  await enter("Experiment ID", "fresh");
+  await enter("Offer block for version B", "pair");
+  await click("Save draft");
+  expect(stored()!.blocks["pair"]!.entry).toMatchObject({ experimentKey: "fresh" });
+  const undo = [...document.querySelectorAll("button")].find((b) => b.textContent === "Undo");
+  expect(undo).toBeUndefined();
+  expect(document.body.textContent).toContain("Saved to your draft");
+});
+
+it("only shows the storage warning when an experiment stays in memory", async () => {
+  keep(blockEdit("pair", { heading: "Mine", experimentKey: undefined }));
+  await mount(page({ initialNew: true }));
+  await enter("Experiment ID", "fresh");
+  await enter("Offer block for version B", "pair");
+  vi.stubGlobal("sessionStorage", {
+    setItem() {
+      throw new Error("blocked");
+    },
+  });
+  await click("Save draft");
+  expect(document.body.textContent).toContain("This browser could not save the draft");
+  expect(document.body.textContent).not.toContain("Saved to your draft");
 });

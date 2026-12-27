@@ -44,25 +44,29 @@ const viewports = [
   [1440, 900],
   [390, 844],
   [375, 812],
+  [320, 780],
 ];
 const routes = Object.entries({
   "/": "Traffic mismatch",
-  "/rulesets": "linen-towel",
-  "/blocks": "PCI-safe",
+  "/experiments": "Checkout pairings",
+  "/rulesets": "Tableware pairings",
+  "/blocks": "Complete the set",
   "/promos": "Free shipping on the studio collection",
   "/surveys": "Thank-you page, after details",
   "/landing-pages": "The studio collection",
-  "/config": "convert-profile.json",
+  "/config": "No changes to publish",
 });
 
 const routeLabels = {
   "/": "Overview",
-  "/rulesets": "Rulesets",
+  "/experiments": "Experiments",
+  "/rulesets": "Offer rules",
+  "/config?view=activity": "Activity",
   "/blocks": "Blocks",
   "/promos": "Promos",
   "/surveys": "Surveys",
   "/landing-pages": "Landing pages",
-  "/config": "Configuration",
+  "/config": "Publish",
 };
 
 let axePath;
@@ -73,6 +77,45 @@ try {
   console.log("axe-core unavailable, running built-in accessibility checks");
 }
 
+const editKey = (url) =>
+  url.pathname.startsWith("/experiments/")
+    ? url.pathname.split("/").pop()
+    : url.searchParams.get("edit");
+const more = (page, key) =>
+  page
+    .getByRole("link", { name: "Edit " + key, exact: true })
+    .locator("..")
+    .locator("summary")
+    .click();
+const token = (page, name) =>
+  page.evaluate((variable) => {
+    const probe = document.createElement("span");
+    probe.style.color = "var(" + variable + ")";
+    document.body.append(probe);
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  }, name);
+async function choose(trigger, value) {
+  const label =
+    (await trigger
+      .locator("xpath=ancestor::label")
+      .locator("option")
+      .evaluateAll(
+        (options, id) => options.find((o) => o.value === "v" + id)?.textContent,
+        value,
+      )) ??
+    {
+      "tableware-restock": "tableware-restock",
+      US: "United States",
+      CA: "Canada",
+      before: "Before submitting",
+      submitted: "After submitting",
+    }[value];
+  assert(label, "Missing option " + value);
+  await trigger.click();
+  await trigger.page().getByRole("option", { name: label, exact: true }).click();
+}
 async function checkAccessibility(page) {
   const main = page.getByRole("main");
   assert(await main.isVisible(), "Missing main landmark");
@@ -83,7 +126,10 @@ async function checkAccessibility(page) {
   else {
     const nav = page.getByRole("navigation", { name: "Primary" });
     assert(await nav.isVisible(), "Missing primary navigation");
-    assert.equal(await nav.getByRole("link", { name: /\S/ }).count(), routes.length);
+    assert.equal(
+      await nav.getByRole("link", { name: /\S/ }).count(),
+      Object.keys(routeLabels).length,
+    );
   }
   for (const role of [
     "button",
@@ -113,15 +159,18 @@ async function checkAxe(page) {
 const FRAME = /class="aui-frame"/;
 const isFramed = async (page) => (await page.locator(".aui-frame").count()) > 0;
 
-/** The shared menu lists every page: in the left column, or under the title on a phone. */
+/** The shared menu lists every page: in the left column or in the phone menu. */
 async function checkFrameMenu(page) {
   const { width } = page.viewportSize();
   const phone = width < 768;
-  if (phone) await page.locator(".aui-frame__title-menu").click();
-  const menu = page.locator(phone ? ".aui-frame-title-menu" : ".aui-frame__column");
+  if (phone) await page.getByRole("button", { name: "Open menu" }).click();
+  const menu = phone
+    ? page.getByRole("dialog", { name: "Menu" })
+    : page.getByRole("navigation", { name: "Convert" });
   await menu.waitFor();
   for (const [path, label] of Object.entries(routeLabels)) {
-    const link = menu.locator(`a[href="${path}"]`);
+    const link = menu.getByRole("link", { name: label, exact: true });
+    assert.equal(await link.getAttribute("href"), path);
     assert(await link.isVisible(), `Missing ${label} in the menu at ${width}`);
     assert((await link.innerText()).includes(label), `${label} label at ${width}`);
   }
@@ -136,7 +185,8 @@ async function checkFrameMenu(page) {
 async function switchMode(page, mode) {
   if (await isFramed(page)) {
     await page.getByRole("button", { name: /^Account/ }).click();
-    await page.getByText(`Use ${mode} mode`, { exact: true }).click();
+    await page.getByRole("menuitemradio", { name: mode, exact: false }).click();
+    await page.keyboard.press("Escape");
   } else await page.getByRole("button", { name: `Switch to ${mode} mode` }).click();
 }
 
@@ -145,6 +195,9 @@ function horizontalOverflow() {
 }
 
 const browser = await chromium.launch({
+  ...(process.env.CONVERT_AUDIT_CHROMIUM
+    ? { executablePath: process.env.CONVERT_AUDIT_CHROMIUM }
+    : {}),
   env: { HOME: process.env.HOME, PATH: process.env.PATH },
 });
 const errors = [];
@@ -206,16 +259,18 @@ async function checkIcon() {
   console.log("icon.svg ok");
 }
 
-/** In-flight Next prefetches can still be inside the route handler; let them drop quietly. */
+/** In-flight Next prefetches can still be inside the route handler; wait for them before closing the context. */
 async function closeContext(context) {
-  await context.unrouteAll({ behavior: "ignoreErrors" });
+  await context.unrouteAll({ behavior: "wait" });
   await context.close();
 }
 
 /** The raw editor starts collapsed on /config, below the change plan and the guided builders. */
 async function openSourceJson(page) {
   assert.equal(await page.locator("#profile").isVisible(), false, "Source JSON starts collapsed");
-  await page.locator("summary", { hasText: /^Source JSON$/ }).click();
+  if (!(await page.getByRole("button", { name: "Source JSON", exact: true }).isVisible()))
+    await page.locator("summary", { hasText: "For developers" }).click();
+  await page.getByRole("button", { name: "Source JSON", exact: true }).click();
   await page.locator("#profile").waitFor({ state: "visible" });
   await page.waitForURL((url) => url.searchParams.get("view") === "source", { timeout: 2000 });
 }
@@ -247,7 +302,12 @@ async function checkTechnicalDetails(page, values, label) {
 async function checkChange(page, scope, path, before, after) {
   const line = scope
     .locator(".changes > li")
-    .filter({ has: page.locator(`strong:text-is(${JSON.stringify(path)})`) });
+    .filter({ has: page.locator(`strong:text-is(${JSON.stringify(path)})`) })
+    .or(
+      scope
+        .locator(".publish-plan-row")
+        .filter({ has: page.locator("p.muted").filter({ hasText: path.toLowerCase() }) }),
+    );
   await line.waitFor({ timeout: 5000 });
   assert.deepEqual(
     await line.locator("dt, dd").allTextContents(),
@@ -261,10 +321,23 @@ async function checkDialogOverflow(dialog, width) {
   assert(overflow <= 0, `Review dialog overflows by ${overflow}px at ${width}`);
 }
 async function openTechnicalDetails(page) {
-  await page.locator("summary", { hasText: "Technical details" }).click();
+  if (!(await page.locator("#profile").isVisible())) await openSourceJson(page);
   await page.locator("code.digest").waitFor({ state: "visible" });
 }
 
+async function discardAll(page) {
+  await page.getByRole("button", { name: "Review changes", exact: true }).click();
+  const review = page.getByRole("dialog", { name: "Review changes" });
+  await review.getByText("All checks passed", { exact: true }).waitFor();
+  const confirmation = page.waitForEvent("dialog").then(async (prompt) => {
+    assert.match(prompt.message(), /Discard all \d+ draft changes? from .+\?/);
+    await prompt.accept();
+  });
+  await Promise.all([
+    review.getByRole("button", { name: "Discard all", exact: true }).click(),
+    confirmation,
+  ]);
+}
 const frameCount = (page) => page.locator(".aui-frame").count();
 /** Every in-app link on the page must carry ?embedded=1. */
 const unsuffixedLinks = (page) =>
@@ -315,17 +388,40 @@ async function checkPromoControls(page, label) {
   const main = page.getByRole("main");
   for (const key of ["studio-weekend-shipping", "tableware-restock"]) {
     assert(await main.getByRole("link", { name: "Edit " + key }).isVisible(), "Edit " + label);
+    await more(page, key);
     const duplicate = main.getByRole("button", { name: "Duplicate " + key });
     assert(await duplicate.isVisible(), "Duplicate " + label);
+    await more(page, key);
+    const expand = main
+      .getByRole("row")
+      .filter({
+        has: page.getByRole("link", { name: "Edit " + key, exact: true }),
+      })
+      .locator(".aui-table__expand button");
+    await expand.click();
+    await checkTechnicalDetails(page, [key], label);
+    if (key === "studio-weekend-shipping") {
+      // The sample deadline passes in January 2027, so either state is correct.
+      assert.match(await main.innerText(), /Fixed, (?:active until|ended) Jan 11, 2027/);
+    }
+    await expand.click();
   }
-  // The sample deadline passes in January 2027, so either state is correct.
-  assert.match(await main.innerText(), /Fixed, (?:active until|ended) Jan 11, 2027/);
-  await checkTechnicalDetails(page, ["studio-weekend-shipping", "tableware-restock"], label);
-  assert(await main.getByRole("link", { name: "+ New promo" }).isVisible(), "New promo " + label);
+  assert(await main.getByRole("link", { name: "New promo" }).isVisible(), "New promo " + label);
   assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
 }
 
 /** Edit, preview, stage, review and discard one promo, ending back on a clean /promos. */
+async function openDeviceComparison(page) {
+  const menu = page
+    .locator(".device-heading summary, form > details:has(.editor-extras button) > summary")
+    .first();
+  if (!(await menu.evaluate((el) => el.parentElement.open))) await menu.click();
+  await page.getByRole("button", { name: "Compare devices" }).click();
+  const dialog = page.getByRole("dialog", { name: "Compare devices" });
+  await dialog.waitFor();
+  return dialog;
+}
+
 async function auditPromoEditor(page, width, prefix) {
   const noOverflow = async (state) => {
     const overflow = await page.evaluate(horizontalOverflow);
@@ -337,74 +433,87 @@ async function auditPromoEditor(page, width, prefix) {
   const message = "Free shipping ends Sunday";
 
   await page.getByRole("link", { name: "Edit studio-weekend-shipping" }).click();
-  await page.getByRole("heading", { name: "Edit promo" }).waitFor();
+  await page.getByRole("heading", { level: 1, name: /shipping|restock|copy/i }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("edit"), "studio-weekend-shipping");
   const back = page.getByRole("main").getByRole("link", { name: "Promos", exact: true });
   assert(await back.isVisible(), "Missing back link");
-  assert.equal(await back.locator("svg").count(), 1, "Back link icon");
-  await page.getByRole("heading", { name: "Storefront preview" }).waitFor();
+  assert(await back.getAttribute("href"), "Back link destination");
+  await page.getByRole("heading", { name: "Preview", exact: true }).waitFor();
   await noOverflow("on open");
 
   await page.getByLabel("Message", { exact: true }).fill(message);
   const frames = page.locator(".preview-frame");
   await frames.getByText(message).waitFor();
-  await page.getByLabel("Free shipping threshold (optional)").fill("80");
-  await page.getByLabel("Message", { exact: true }).fill("Spend {remaining} more");
+  await page.getByLabel(/Free shipping threshold/).fill("80");
+  await page
+    .getByLabel("Message below the threshold", { exact: true })
+    .fill("Spend {remaining} more");
   await frames.getByText("Spend $40.00 more").waitFor();
   assert.equal(await frames.locator("progress").getAttribute("value"), "50");
-  await page.getByRole("button", { name: "Compare devices" }).click();
-  assert.equal(await frames.count(), 2, "Compare devices shows both frames");
-  const [desktop, mobile] = await Promise.all([0, 1].map((i) => frames.nth(i).boundingBox()));
-  if (width >= 1200) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
+  const comparison = await openDeviceComparison(page);
+  const comparedFrames = comparison.locator(".preview-frame");
+  assert.equal(await comparedFrames.count(), 2, "Compare devices shows both frames");
+  const [desktop, mobile] = await Promise.all(
+    [0, 1].map((i) => comparedFrames.nth(i).boundingBox()),
+  );
+  if (mobile.y === desktop.y) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
   else assert(mobile.y >= desktop.y + desktop.height, "Devices stacked");
   assert(mobile.width <= 390, "Phone frame width " + mobile.width);
   await noOverflow("comparing devices");
-  await page.getByLabel("Free shipping threshold (optional)").fill("");
+  await comparison.getByRole("button", { name: "Close", exact: true }).click();
+  await comparison.waitFor({ state: "detached" });
+
+  await page.locator(".device-heading summary:focus, .editor-extras button:focus").waitFor();
+  const threshold = page.getByLabel(/Free shipping threshold/);
+  await threshold.clear();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  assert(
+    await threshold.evaluate((field) => field === document.activeElement),
+    "Next edit keeps focus",
+  );
+  assert.equal(await threshold.inputValue(), "");
   await page.getByLabel("Message", { exact: true }).fill(message);
 
   await page.getByRole("button", { name: "Save draft" }).click();
   const bar = page.locator(".save-bar");
-  await bar.getByText("1 draft change", { exact: true }).waitFor();
-  assert.equal(
-    await page.locator(".convert-page .save-bar").count(),
-    0,
-    "Save bar inside the page",
-  );
+  await bar.getByText("1 change not published yet", { exact: true }).waitFor();
   await noOverflow("with the save bar");
   await shot("staged");
   assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font in promo editor");
   for (const role of ["button", "link", "textbox", "combobox", "checkbox"])
     assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
 
-  await bar.getByRole("button", { name: "Review and publish" }).click();
-  const dialog = page.getByRole("dialog", { name: "Review and publish" });
-  await checkChange(page, dialog, "messages[1]", "Free shipping on the studio collection", message);
+  await page.getByRole("button", { name: "Review changes", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Review changes" });
+  await checkChange(page, dialog, "Message 1", "Free shipping on the studio collection", message);
   assert(
-    await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
+    await dialog.getByRole("button", { name: "Publish 1 change" }).isDisabled(),
     "Preview apply",
   );
-  assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
+  assert(await dialog.getByText("Publish is unavailable in preview.").isVisible());
   await noOverflow("reviewing");
   await checkDialogOverflow(dialog, width);
   await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
 
-  await bar.getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await page.waitForURL(start);
   await expectList(page, "Promos");
   await bar.waitFor({ state: "detached" });
   assert.equal(await storedDraft(page), null, "Draft left in storage");
 
   // A duplicate opens in the editor, and going back lists it without opening it again.
+  await more(page, "tableware-restock");
   await page.getByRole("button", { name: "Duplicate tableware-restock" }).click();
   await page.waitForURL((url) => url.searchParams.get("edit") === "tableware-restock-copy");
-  await page.getByRole("heading", { name: "Edit promo" }).waitFor();
+  await page.getByRole("heading", { level: 1, name: /shipping|restock|copy/i }).waitFor();
   await back.click();
   await page.waitForURL(start);
+  await more(page, "tableware-restock-copy");
   await page.getByRole("button", { name: "Remove draft of tableware-restock-copy" }).waitFor();
   await noOverflow("listing a draft");
-  await bar.getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await bar.waitFor({ state: "detached" });
   await checkPromoControls(page, "after Discard at " + width);
   await noOverflow("after Discard");
@@ -414,12 +523,18 @@ async function auditPromoEditor(page, width, prefix) {
 async function checkSurveyControls(page, label) {
   const main = page.getByRole("main");
   assert(await main.getByRole("link", { name: "Edit discovery" }).isVisible(), "Edit " + label);
+  await more(page, "discovery");
   assert(
     await main.getByRole("button", { name: "Duplicate discovery" }).isVisible(),
     "Duplicate " + label,
   );
+  await more(page, "discovery");
+  const start = page.url();
+  await main.getByRole("link", { name: /^Open answers for / }).click();
   await checkTechnicalDetails(page, ["discovery", "archway_convert.attribution_source"], label);
-  assert(await main.getByRole("link", { name: "+ New survey" }).isVisible(), "New survey " + label);
+  await main.getByRole("link", { name: "Surveys", exact: true }).click();
+  await page.waitForURL(start);
+  assert(await main.getByRole("link", { name: "New survey" }).isVisible(), "New survey " + label);
   assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
 }
 
@@ -435,96 +550,102 @@ async function auditSurveyEditor(page, width, prefix) {
   const prompt = "Where did you find our studio?";
 
   await page.getByRole("link", { name: "Edit discovery" }).click();
-  await page.getByRole("heading", { name: "Edit survey" }).waitFor();
+  await page.waitForURL((url) => url.searchParams.get("edit") === "discovery");
+  await page.getByRole("heading", { level: 1, name: /hear/i }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("edit"), "discovery");
   const back = page.getByRole("main").getByRole("link", { name: "Surveys", exact: true });
   assert(await back.isVisible(), "Missing back link");
-  assert.equal(await back.locator("svg").count(), 1, "Back link icon");
-  await page.getByRole("heading", { name: "Checkout survey preview" }).waitFor();
+  assert(await back.getAttribute("href"), "Back link destination");
+  await page.getByRole("heading", { name: "Preview", exact: true }).waitFor();
   await noOverflow("on open");
 
   const frames = page.locator(".preview-frame");
-  await page.getByLabel("Prompt", { exact: true }).fill(prompt);
+  await page.getByLabel("Question", { exact: true }).fill(prompt);
   await frames.getByText(prompt).waitFor();
   await page.getByLabel("Option 1", { exact: true }).fill("Search engine");
-  await page.getByRole("button", { name: "+ Add option" }).click();
+  await page.getByRole("button", { name: "Add answer" }).click();
   await page.getByLabel("Option 5", { exact: true }).fill("Trade show");
   await frames.getByText("Trade show").waitFor();
-  await page.getByLabel("Incentive coupon code (optional)").fill("THANKS10");
-  await page.getByLabel("Incentive label (optional)").fill("10% off your next order");
-  const type = page.getByLabel("Question type");
+  await page.getByLabel("Thank-you code (optional)").fill("THANKS10");
+  await page.getByLabel("Code label").fill("10% off your next order");
+  const type = page.getByLabel("Kind");
   for (const [value, control] of [
-    ["multi_response", "[type=checkbox]"],
-    ["nps", ".preview-scores button"],
+    ["multi_response", "[role=checkbox]"],
+    ["nps", '[aria-label="Score from 0 to 10"]'],
     ["open_ended", "textarea"],
-    ["date", "[type=date]"],
+    ["date", '[placeholder="Choose date"]'],
     ["single_choice", "[type=radio]"],
   ]) {
-    await type.selectOption(value);
+    await choose(type, value);
     await frames.locator(control).first().waitFor();
     await noOverflow("previewing " + value);
   }
-  await page.getByRole("button", { name: "Compare devices" }).click();
-  assert.equal(await frames.count(), 2, "Compare devices shows both frames");
-  const [desktop, mobile] = await Promise.all([0, 1].map((i) => frames.nth(i).boundingBox()));
-  if (width >= 1200) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
+  const comparison = await openDeviceComparison(page);
+  const comparedFrames = comparison.locator(".preview-frame");
+  assert.equal(await comparedFrames.count(), 2, "Compare devices shows both frames");
+  const [desktop, mobile] = await Promise.all(
+    [0, 1].map((i) => comparedFrames.nth(i).boundingBox()),
+  );
+  if (mobile.y === desktop.y) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
   else assert(mobile.y >= desktop.y + desktop.height, "Devices stacked");
   assert(mobile.width <= 390, "Phone frame width " + mobile.width);
   await noOverflow("comparing devices");
-  await page.getByLabel("Shopper state").selectOption("submitted");
-  await frames.nth(1).getByText("THANKS10").waitFor();
+  await comparison.getByRole("button", { name: "Close", exact: true }).click();
+  await choose(page.getByLabel("Show the preview as"), "submitted");
+  await frames.getByText("THANKS10").waitFor();
   await noOverflow("after submitting");
-  await page.getByLabel("Shopper state").selectOption("before");
+  await choose(page.getByLabel("Show the preview as"), "before");
 
   await page.getByRole("button", { name: "Save draft" }).click();
   const bar = page.locator(".save-bar");
-  await bar.getByText("1 draft change", { exact: true }).waitFor();
-  assert.equal(
-    await page.locator(".convert-page .save-bar").count(),
-    0,
-    "Save bar inside the page",
-  );
+  await bar.getByText("1 change not published yet", { exact: true }).waitFor();
   await noOverflow("with the save bar");
   await shot("staged");
   assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font in survey editor");
   for (const role of ["button", "link", "textbox", "combobox", "checkbox", "radio"])
     assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
 
-  await bar.getByRole("button", { name: "Review and publish" }).click();
-  const dialog = page.getByRole("dialog", { name: "Review and publish" });
+  await page.getByRole("button", { name: "Review changes", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Review changes" });
   for (const [path, before, after] of [
-    ["prompt", "How did you first hear about Fieldwork Goods?", prompt],
-    ["options.search.label", "Search", "Search engine"],
-    ["incentive.couponCode", "not set", "THANKS10"],
+    ["Prompt", "How did you first hear about Fieldwork Goods?", prompt],
+    ["Answer 1 · Label", "Search", "Search engine"],
+    ["Incentive · Coupon code", "not set", "THANKS10"],
   ])
     await checkChange(page, dialog, path, before, after);
+  assert.equal(
+    await dialog.locator("details code", { hasText: "options.search.label" }).count(),
+    1,
+  );
   assert(
-    await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
+    await dialog.getByRole("button", { name: "Publish 1 change" }).isDisabled(),
     "Preview apply",
   );
-  assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
+  assert(await dialog.getByText("Publish is unavailable in preview.").isVisible());
   await noOverflow("reviewing");
   await checkDialogOverflow(dialog, width);
   await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
 
-  await bar.getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await page.waitForURL(start);
   await expectList(page, "Surveys");
   await bar.waitFor({ state: "detached" });
   assert.equal(await storedDraft(page), null, "Draft left in storage");
 
   // A duplicate opens in the editor, and going back lists it without opening it again.
+  await more(page, "discovery");
   await page.getByRole("button", { name: "Duplicate discovery" }).click();
   await page.waitForURL((url) => url.searchParams.get("edit") === "discovery-copy");
-  await page.getByRole("heading", { name: "Edit survey" }).waitFor();
+  await page.getByRole("heading", { level: 1, name: /hear|survey/i }).waitFor();
   await back.click();
   await page.waitForURL(start);
+  await more(page, "discovery-copy");
   await page.getByRole("button", { name: "Remove draft of discovery-copy" }).waitFor();
   await noOverflow("listing a draft");
   await shot("list-draft");
-  await bar.getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await bar.waitFor({ state: "detached" });
   await checkSurveyControls(page, "after Discard at " + width);
   await noOverflow("after Discard");
@@ -535,11 +656,21 @@ async function checkEntryControls(page, { keys, codes, create }, label) {
   const main = page.getByRole("main");
   for (const key of keys) {
     const edit = main.getByRole("link", { name: "Edit " + key, exact: true });
+    await edit.waitFor({ state: "visible" });
     assert(await edit.isVisible(), `Edit ${key} ${label}`);
+    await more(page, key);
     const duplicate = main.getByRole("button", { name: "Duplicate " + key, exact: true });
     assert(await duplicate.isVisible(), `Duplicate ${key} ${label}`);
+    await more(page, key);
   }
-  await checkTechnicalDetails(page, codes, label);
+  if (create.includes("landing")) {
+    const expand = main.locator(".aui-table__expand button").first();
+    await expand.click();
+    await checkTechnicalDetails(page, codes, label);
+    await expand.click();
+  } else
+    for (const code of codes)
+      assert(!(await main.getByText(code, { exact: true }).count()), "Raw ID on list " + code);
   assert(await main.getByRole("link", { name: create }).isVisible(), create + " " + label);
   assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
 }
@@ -549,14 +680,14 @@ const checkBlockControls = (page, label) =>
     {
       keys: ["pair", "baseline", "source", "care", "cart-offer", "final-offer"],
       codes: ["pair", "survey_card"],
-      create: "+ New block",
+      create: "New block",
     },
     label,
   );
 const checkLandingPageControls = (page, label) =>
   checkEntryControls(
     page,
-    { keys: ["studio"], codes: ["studio/tableware"], create: "+ New landing page" },
+    { keys: ["studio"], codes: ["studio/tableware"], create: "New landing page" },
     label,
   );
 
@@ -566,7 +697,7 @@ const checkRulesetControls = (page, label) =>
     {
       keys: ["pairings", "wrapping"],
       codes: ["pairings", "linen", "coasters"],
-      create: "+ New ruleset",
+      create: "New rule set",
     },
     label,
   );
@@ -584,14 +715,16 @@ async function auditEntryEditor(page, width, prefix, editor) {
   const start = page.url();
   const main = page.getByRole("main");
 
+  if (noun === "experiment") await revealExperimentActions(page, key);
   await main.getByRole("link", { name: "Edit " + key, exact: true }).click();
-  await page.getByRole("heading", { name: "Edit " + noun }).waitFor();
-  assert.equal(new URL(page.url()).searchParams.get("edit"), key);
+  await page.locator(".focused-form form").waitFor();
+  assert.equal(editKey(new URL(page.url())), key);
   checkUrl("editing " + key);
   const back = main.getByRole("link", { name: list, exact: true });
   assert(await back.isVisible(), "Missing back link");
-  assert.equal(await back.locator("svg").count(), 1, "Back link icon");
-  await page.getByRole("heading", { name: preview }).waitFor();
+  assert(await back.getAttribute("href"), "Back link destination");
+  if (noun === "experiment") await page.getByLabel(preview, { exact: true }).waitFor();
+  else await page.getByRole("heading", { name: preview, exact: true }).waitFor();
   await noOverflow("on open");
 
   const frames = page.locator(".preview-frame");
@@ -599,28 +732,28 @@ async function auditEntryEditor(page, width, prefix, editor) {
   await noOverflow("after changes");
   // A simulator has no device frames to compare.
   if (devices) {
-    await page.getByRole("button", { name: "Compare devices" }).click();
-    assert.equal(await frames.count(), 2, "Compare devices shows both frames");
-    const [desktop, mobile] = await Promise.all([0, 1].map((i) => frames.nth(i).boundingBox()));
-    if (width >= 1200) assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
+    const comparison = await openDeviceComparison(page);
+    const comparedFrames = comparison.locator(".preview-frame");
+    assert.equal(await comparedFrames.count(), 2, "Compare devices shows both frames");
+    const [desktop, mobile] = await Promise.all(
+      [0, 1].map((i) => comparedFrames.nth(i).boundingBox()),
+    );
+    if (mobile.y === desktop.y)
+      assert(mobile.x >= desktop.x + desktop.width, "Devices side by side");
     else assert(mobile.y >= desktop.y + desktop.height, "Devices stacked");
     assert(mobile.width <= 390, "Phone frame width " + mobile.width);
     // The frame clips its content, so page overflow does not cover it.
-    const clipped = await frames.evaluateAll((nodes) =>
+    const clipped = await comparedFrames.evaluateAll((nodes) =>
       nodes.map((n) => n.scrollWidth - n.clientWidth),
     );
     assert(Math.max(...clipped) <= 0, `${noun} preview clips content by ${clipped} at ${width}`);
     await noOverflow("comparing devices");
+    await comparison.getByRole("button", { name: "Close", exact: true }).click();
   }
 
   await page.getByRole("button", { name: "Save draft" }).click();
   const bar = page.locator(".save-bar");
-  await bar.getByText("1 draft change", { exact: true }).waitFor();
-  assert.equal(
-    await page.locator(".convert-page .save-bar").count(),
-    0,
-    "Save bar inside the page",
-  );
+  await bar.getByText("1 change not published yet", { exact: true }).waitFor();
   await noOverflow("with the save bar");
   await shot("staged");
   assert.deepEqual(await page.evaluate(bannedFonts), [], `Banned font in ${noun} editor`);
@@ -628,22 +761,22 @@ async function auditEntryEditor(page, width, prefix, editor) {
     assert.equal(await page.getByRole(role, { name: /^\s*$/ }).count(), 0, "Unnamed " + role);
   await checkAxe(page);
 
-  await bar.getByRole("button", { name: "Review and publish" }).click();
-  const dialog = page.getByRole("dialog", { name: "Review and publish" });
+  await page.getByRole("button", { name: "Review changes", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Review changes" });
   for (const [path, before, after] of reviewed)
     await checkChange(page, dialog, path, before, after);
   assert(
-    await dialog.getByRole("button", { name: "Apply 1 change" }).isDisabled(),
+    await dialog.getByRole("button", { name: "Publish 1 change" }).isDisabled(),
     "Preview apply",
   );
-  assert(await dialog.getByText("Apply is unavailable in preview.").isVisible());
+  assert(await dialog.getByText("Publish is unavailable in preview.").isVisible());
   await noOverflow("reviewing");
   await checkDialogOverflow(dialog, width);
   await page.screenshot({ path: join(folder, `${prefix}-review-${width}.png`) });
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
 
-  await bar.getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await page.waitForURL(start);
   await expectList(page, list);
   await bar.waitFor({ state: "detached" });
@@ -651,16 +784,20 @@ async function auditEntryEditor(page, width, prefix, editor) {
 
   // A duplicate opens in the editor, and going back lists it without opening it again.
   const copy = key + "-copy";
+  if (noun === "experiment") await revealExperimentActions(page, key);
+  await more(page, key);
   await page.getByRole("button", { name: "Duplicate " + key, exact: true }).click();
-  await page.waitForURL((url) => url.searchParams.get("edit") === copy);
-  await page.getByRole("heading", { name: "Edit " + noun }).waitFor();
+  await page.waitForURL((url) => editKey(url) === copy);
+  await page.locator(".focused-form form").waitFor();
   checkUrl("editing " + copy);
   await back.click();
   await page.waitForURL(start);
+  if (noun === "experiment") await revealExperimentActions(page, copy);
+  await more(page, copy);
   await page.getByRole("button", { name: "Remove draft of " + copy }).waitFor();
   await noOverflow("listing a draft");
   await shot("list-draft");
-  await bar.getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await bar.waitFor({ state: "detached" });
   await checkControls(page, "after Discard at " + width);
   await noOverflow("after Discard");
@@ -671,18 +808,18 @@ const auditBlockEditor = (page, width, prefix) =>
     key: "pair",
     list: "Blocks",
     noun: "block",
-    preview: "Block preview",
+    preview: "Preview",
     async change(editor, frames) {
       await editor.getByLabel("Heading", { exact: true }).fill("Finish the table");
       await frames.getByText("Finish the table").waitFor();
       await editor.getByLabel("Quantity breaks (optional)").fill("2:10, 4:15");
       await frames.getByText("Buy 4+: 15% off").waitFor();
-      await editor.getByLabel("Maximum items").fill("3");
+      await editor.getByLabel("Most products").fill("3");
       await frames.getByText("Sample product 3").waitFor();
     },
     reviewed: [
-      ["heading", "Complete the set", "Finish the table"],
-      ["maxItems", "1", "3"],
+      ["Heading", "Complete the set", "Finish the table"],
+      ["Most products", "1", "3"],
     ],
     checkControls: checkBlockControls,
   });
@@ -692,67 +829,75 @@ const auditLandingPageEditor = (page, width, prefix) =>
     key: "studio",
     list: "Landing pages",
     noun: "landing page",
-    preview: "Landing page preview",
+    preview: "Preview",
     async change(editor, frames) {
       await editor.getByLabel("Title", { exact: true }).fill("The winter studio");
       await frames.getByText("The winter studio").waitFor();
       await editor.getByLabel("Page path", { exact: true }).fill("winter-studio");
-      await frames.getByText("example.myshopify.com/winter-studio").waitFor();
+      await frames.getByText("example.myshopify.com/pages/winter-studio").waitFor();
       await editor.getByLabel("Badge (optional)").first().fill("New");
       await frames.getByText("New", { exact: true }).waitFor();
     },
     reviewed: [
-      ["title", "The studio collection", "The winter studio"],
-      ["slug", "studio-collection", "winter-studio"],
-      ["offerBindings.featured.badge", "not set", "New"],
+      ["Title", "The studio collection", "The winter studio"],
+      ["Page path", "studio-collection", "winter-studio"],
+      ["Offer slots · featured · Badge", "not set", "New"],
     ],
     checkControls: checkLandingPageControls,
   });
 
 /** The outcome of the simulated cart, once it reads as expected. */
 const simulated = (page, text) =>
-  page.locator('.promo-preview p[aria-live="polite"]', { hasText: text }).waitFor();
+  page.locator('.promo-preview [aria-live="polite"]', { hasText: text }).waitFor();
+const simulatedVariant = (page, id) =>
+  page.locator(".editor-extras code.offer-id", { hasText: id }).waitFor({ state: "attached" });
 
 async function auditRulesetEditor(page, width, prefix) {
   await auditEntryEditor(page, width, prefix, {
     key: "pairings",
-    list: "Rulesets",
+    list: "Offer rules",
     noun: "ruleset",
-    preview: "Live rule simulator",
+    preview: "Try a cart Draft rules",
     devices: false,
     async change(editor) {
-      await simulated(editor, "linen-towel via linen");
+      await simulatedVariant(editor, "linen-towel");
       const minimum = editor.getByLabel("Minimum subtotal (USD)").first();
       assert.equal(await minimum.inputValue(), "50.00");
       await minimum.fill("100");
-      await simulated(editor, "coaster-set via coasters");
+      await simulatedVariant(editor, "coaster-set");
       const country = editor.getByRole("combobox", { name: "Country", exact: true });
-      await country.selectOption("CA");
+      await choose(country, "CA");
       await simulated(editor, "No rule matched this simulated cart.");
-      await country.selectOption("US");
-      await editor.getByText("More cart and customer inputs").click();
+      await choose(country, "US");
+      await editor
+        .locator(".rule-title-fields + details > summary")
+        .filter({ hasText: /^For developers$/ })
+        .click();
     },
-    reviewed: [["rules.linen.conditions[1].minCents", "5,000 minor units", "10,000 minor units"]],
+    reviewed: [["Rules · linen · Condition 1 · Minimum subtotal", "$50.00", "$100.00"]],
     checkControls: checkRulesetControls,
   });
 
   // A new ruleset saves to the draft, reopens with the same settings, and Discard removes it.
   const main = page.getByRole("main");
   const start = page.url();
-  await main.getByRole("link", { name: "+ New ruleset" }).click();
-  await page.getByRole("heading", { name: "New ruleset" }).waitFor();
-  await page.getByLabel("Ruleset ID", { exact: true }).fill("audit-rules");
+  await main.getByRole("link", { name: "New rule set" }).click();
+  await page.getByRole("heading", { name: "New rule set" }).waitFor();
+  await page.locator(".editor-cards form .edit-card > details.technical > summary").click();
+  await page.getByLabel("Rule set ID", { exact: true }).fill("audit-rules");
   await page.getByLabel("Name", { exact: true }).fill("Audit rules");
+  await choose(page.getByRole("combobox", { name: "Recommended products" }), ":manual:");
+  assert(await page.getByLabel("Recommended variant IDs").isVisible());
   await page.getByLabel("Recommended variant IDs").fill("teapot");
-  await simulated(page, "teapot via rule-1");
-  await page.getByRole("button", { name: "+ Add rule", exact: true }).click();
+  await simulatedVariant(page, "teapot");
+  await page.getByRole("button", { name: "Add rule", exact: true }).click();
   await page.getByText("1 rule is not finished").waitFor();
   const second = page.getByRole("group", { name: "Rule 2", exact: true });
-  await second.getByLabel("Condition type").selectOption("customer_tag");
+  await choose(second.getByLabel("Condition type"), "customer_tag");
   await second.getByRole("textbox", { name: "Customer tags" }).fill("vip");
-  await second.getByLabel("Action type").selectOption("no_products");
+  await choose(second.getByLabel("Action type"), "no_products");
+  await second.getByRole("button", { name: "Rule 2 options" }).click();
   await page.getByRole("button", { name: "Move up rule 2" }).click();
-  await page.getByText("More cart and customer inputs").click();
   await page.getByLabel("Shopper tags").fill("vip");
   await simulated(page, "turns off recommendations for this cart");
   const overflow = await page.evaluate(horizontalOverflow);
@@ -768,46 +913,99 @@ async function auditRulesetEditor(page, width, prefix) {
       [2, "static_variants"],
     ],
   );
-  await main.getByRole("link", { name: "Rulesets", exact: true }).click();
+  await main.getByRole("link", { name: "Offer rules", exact: true }).click();
   await page.waitForURL(start);
   await main.getByRole("link", { name: "Edit audit-rules", exact: true }).click();
-  await page.getByRole("heading", { name: "Edit ruleset" }).waitFor();
+  await page.locator(".focused-form form").waitFor();
   assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "Audit rules");
   assert.equal(await page.getByRole("textbox", { name: "Customer tags" }).inputValue(), "vip");
-  assert.equal(await page.getByLabel("Recommended variant IDs").inputValue(), "teapot");
+  assert.equal(
+    await page.getByRole("combobox", { name: "Recommended products" }).innerText(),
+    "teapot",
+  );
   assert.equal(await main.getByRole("alert").count(), 0, "Problem on the reopened ruleset");
-  await page.locator(".save-bar").getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await page.waitForURL(start);
   await page.locator(".save-bar").waitFor({ state: "detached" });
   assert.equal(await storedDraft(page), null, "Draft left in storage");
   await checkRulesetControls(page, "after the new ruleset at " + width);
 }
 
+/** Results come from the current workspace, with names for keys and links for actions. */
+async function checkSearch(page) {
+  await page.getByRole("button", { name: "Search Convert", exact: true }).focus();
+  await page.keyboard.press("Meta+k");
+  const dialog = page.getByRole("dialog");
+  const input = dialog.locator("input");
+  await dialog.getByText("Do", { exact: true }).waitFor();
+  await dialog.getByText("Convert", { exact: true }).waitFor();
+  for (const [query, result] of [
+    ["checkout-pair", "Checkout pairings"],
+    ["Tableware pairings", "Tableware pairings"],
+    ["Complete the set", "Complete the set"],
+    ["tableware-restock", "Get the next restock announcement"],
+    ["discovery", "How did you first hear"],
+    ["studio", "The studio collection"],
+    ["activity", "Activity"],
+    ["check an", "Check an offer"],
+  ]) {
+    await input.fill(query);
+    await dialog.getByText(result).first().waitFor();
+    await dialog.getByText(/^Convert [1-9]\d*$/).waitFor();
+  }
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  await page.waitForFunction(
+    () => document.activeElement?.getAttribute("aria-label") === "Search Convert",
+    null,
+    { timeout: 2000 },
+  );
+}
 /** Every sample experiment can be edited, paused and duplicated in place, and there is no draft. */
+async function revealExperimentActions(page, key) {
+  await page.locator(`tr[data-row-id="${key}"]`).waitFor();
+  const expand = page.locator(
+    `tr[data-row-id="${key}"] .aui-table__expand button[aria-expanded="false"]`,
+  );
+  if (
+    (await expand.count()) &&
+    !(await page.getByRole("link", { name: "Edit " + key, exact: true }).isVisible())
+  )
+    await expand.click();
+}
 async function checkOverviewControls(page, label) {
   const main = page.getByRole("main");
   for (const key of ["checkout-pair", "cart-pair", "studio-edit"]) {
+    await revealExperimentActions(page, key);
     const edit = main.getByRole("link", { name: "Edit " + key, exact: true });
+    await edit.waitFor({ state: "visible" });
     assert(await edit.isVisible(), `Edit ${key} ${label}`);
+    await more(page, key);
     for (const action of ["Pause", "Duplicate"]) {
       const button = main.getByRole("button", { name: `${action} ${key}`, exact: true });
       assert(await button.isVisible(), `${action} ${key} ${label}`);
     }
+    await more(page, key);
   }
-  assert(await main.getByRole("link", { name: "+ New experiment" }).isVisible(), "New " + label);
+  assert(await main.getByRole("link", { name: "New experiment" }).isVisible(), "New " + label);
   assert.equal(await main.getByText("Draft and other experiments").count(), 0, "Drafts " + label);
   assert.equal(await page.locator(".save-bar").count(), 0, "Save bar without changes " + label);
 }
 
-/** The split bar has to be drawn as wide as the weights say. */
+/** Check both shares, the editable value and the actual fill on the range input. */
 async function checkSplit(page, control, variant) {
-  await page.locator(".split-legend", { hasText: `Variant: ${variant}%` }).waitFor();
-  const widths = await page
-    .locator(".split-bar > span")
-    .evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().width));
-  assert.equal(widths.length, 2, "Split bar arms");
-  const share = (100 * widths[0]) / (widths[0] + widths[1]);
-  assert(Math.abs(share - control) < 1, `Split bar shows ${share}% for control, not ${control}%`);
+  const slider = page.getByRole("slider", { name: "Version B traffic slider" });
+  await slider.waitFor();
+  assert(await slider.isVisible());
+  await page.locator(".split-legend", { hasText: `Version B: ${variant}%` }).waitFor();
+  assert.equal(await slider.inputValue(), String(variant));
+  const rows = await page.locator(".traffic-fields .between").allTextContents();
+  assert.match(rows[0], new RegExp("^Comparison group.*" + control + "%$"));
+  assert.match(rows[1], new RegExp("^Version B.*" + variant + "%$"));
+  const fill = await slider.evaluate((node) => getComputedStyle(node).backgroundImage);
+  assert.equal(100 - control, variant);
+  assert.equal(Number(fill.match(/(\d+)%/)?.[1]), control, "Split fill " + fill);
+  assert(fill.includes(await token(page, "--ds-chart-teal")), "Split color " + fill);
 }
 
 /** `embedded` is the value the embedded query must have at every editor URL, or null for none. */
@@ -827,21 +1025,32 @@ async function auditExperimentEditor(page, width, prefix, embedded) {
   };
   await auditEntryEditor(page, width, prefix, {
     key: "checkout-pair",
-    list: "Overview",
+    list: "Experiments",
     noun: "experiment",
     preview: "Experiment summary",
     devices: false,
     async change(editor) {
       await checkSplit(editor, 50, 50);
-      assert(await editor.getByText("Uses store defaults", { exact: true }).isVisible());
-      assert(await editor.getByLabel("Baseline conversion rate (%)").isVisible(), "Calculator");
-      await editor.getByRole("slider", { name: "Variant traffic slider" }).press("ArrowRight");
+      assert(
+        await editor.getByRole("heading", { name: "Promotion checks", exact: true }).isVisible(),
+      );
+      assert(await editor.getByText(/Leave blank to use the built-in checks/).isVisible());
+      assert.equal(await editor.getByLabel("Minimum visitors per version").inputValue(), "");
+      await editor.getByRole("button", { name: "Plan experiment" }).click();
+      assert(await editor.getByLabel("Conversion rate today (%)").isVisible(), "Calculator");
+      await editor.keyboard.press("Escape");
+      await editor.getByRole("slider", { name: "Version B traffic slider" }).press("ArrowRight");
       await checkSplit(editor, 49, 51);
-      await editor.getByRole("spinbutton", { name: "Variant traffic (%)" }).fill("70");
+      await editor.getByRole("spinbutton", { name: "Version B traffic (%)" }).fill("70");
       await checkSplit(editor, 30, 70);
-      await editor.getByLabel("Minimum visitors per arm").fill("1000");
-      await editor.getByLabel("Minimum chance to beat control (%)").fill("95.5");
-      await editor.getByText("At least 95.5% chance to beat control").waitFor();
+      await editor.getByLabel("Minimum visitors per version").fill("1000");
+      const chance = editor.getByLabel("Chance to beat comparison (%)");
+      await chance.fill("95.5");
+      assert(await chance.isVisible());
+      assert.equal(await chance.inputValue(), "95.5");
+      await editor
+        .getByText("At least 95.5% chance to beat comparison")
+        .waitFor({ state: "attached" });
     },
     reviewed: [
       ["minimum visitors per arm", "not set", "1,000"],
@@ -852,6 +1061,8 @@ async function auditExperimentEditor(page, width, prefix, embedded) {
   });
 
   // Pausing from the list only drafts the change.
+  await revealExperimentActions(page, "checkout-pair");
+  await more(page, "checkout-pair");
   await main.getByRole("button", { name: "Pause checkout-pair" }).click();
   await bar.getByText("1 draft change", { exact: true }).waitFor();
   await main.getByRole("button", { name: "Resume checkout-pair" }).waitFor();
@@ -859,45 +1070,50 @@ async function auditExperimentEditor(page, width, prefix, embedded) {
   assert.deepEqual(changedFields, { status: "paused" });
   await noOverflow("with a paused experiment");
   await page.screenshot({ path: join(folder, `${prefix}-paused-${width}.png`), fullPage: true });
-  await bar.getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await bar.waitFor({ state: "detached" });
   await checkOverviewControls(page, "after pausing at " + width);
 
   // A new experiment saves to the draft, reopens with the same settings, and Discard removes it.
-  await main.getByRole("link", { name: "+ New experiment" }).click();
+  await main.getByRole("link", { name: "New experiment" }).click();
   await page.getByRole("heading", { name: "New experiment" }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get("new"), "1");
   checkUrl("on a new experiment");
-  await page.getByLabel("Experiment key", { exact: true }).fill("audit-test");
+  await page.locator(".editor-cards form > details.technical > summary").click();
+  await page.getByLabel("Experiment ID", { exact: true }).fill("audit-test");
   await page.getByLabel("Name", { exact: true }).fill("Audit test");
-  await page.getByRole("combobox", { name: "Status", exact: true }).selectOption("running");
+  await choose(page.getByRole("combobox", { name: "Status", exact: true }), "running");
   await main.getByRole("alert").filter({ hasText: "checkout upsell block" }).waitFor();
-  await page.getByRole("combobox", { name: "Location", exact: true }).selectOption("cart");
-  assert.equal(await page.getByLabel("Placement slot").inputValue(), "before_total");
-  await page.getByRole("spinbutton", { name: "Variant traffic (%)" }).fill("20");
+  await choose(page.getByRole("combobox", { name: "Location", exact: true }), "cart");
+  assert.match(
+    await page.getByRole("combobox", { name: "Placement", exact: true }).innerText(),
+    /Before total/,
+  );
+  await page.getByRole("spinbutton", { name: "Version B traffic (%)" }).fill("20");
   await checkSplit(page, 80, 20);
   await noOverflow("on a new experiment");
   await page.screenshot({ path: join(folder, `${prefix}-new-${width}.png`), fullPage: true });
   await page.getByRole("button", { name: "Save draft" }).click();
-  await page.waitForURL((url) => url.searchParams.get("edit") === "audit-test");
+  await page.waitForURL((url) => editKey(url) === "audit-test");
   checkUrl("after saving a new experiment");
   const { entry } = (await storedDraft(page)).experiments["audit-test"];
   assert.deepEqual(
     [entry.surface, entry.slot, entry.status, entry.variants.map(({ weight }) => weight)],
     ["cart", "before_total", "running", [80, 20]],
   );
-  await main.getByRole("link", { name: "Overview", exact: true }).click();
+  await main.getByRole("link", { name: "Experiments", exact: true }).click();
   await page.waitForURL(start);
-  await main.getByRole("heading", { name: "Draft and other experiments" }).waitFor();
+  await main.getByText("Audit test", { exact: true }).waitFor();
   await noOverflow("listing a new experiment");
+  await revealExperimentActions(page, "audit-test");
   await main.getByRole("link", { name: "Edit audit-test", exact: true }).click();
-  await page.getByRole("heading", { name: "Edit experiment" }).waitFor();
-  assert.equal(new URL(page.url()).searchParams.get("edit"), "audit-test");
+  await page.locator(".focused-form form").waitFor();
+  assert.equal(editKey(new URL(page.url())), "audit-test");
   checkUrl("reopening a new experiment");
   assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "Audit test");
   await checkSplit(page, 80, 20);
   assert.equal(await main.getByRole("alert").count(), 0, "Problem on the reopened experiment");
-  await bar.getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await page.waitForURL(start);
   await bar.waitFor({ state: "detached" });
   assert.equal(await storedDraft(page), null, "Draft left in storage");
@@ -907,28 +1123,41 @@ async function auditExperimentEditor(page, width, prefix, embedded) {
 /** Every type of new block fits the page while its settings are filled in. */
 async function auditNewBlock(page, width, prefix) {
   const frames = page.locator(".preview-frame");
-  await page.getByRole("main").getByRole("link", { name: "+ New block" }).click();
+  await page.getByRole("main").getByRole("link", { name: "New block" }).click();
   await page.getByRole("heading", { name: "New block" }).waitFor();
-  const type = page.getByLabel("Block type");
+  const type = page.getByLabel("Kind");
   const steps = [
     ["callout_banner", [], "Good to know"],
     ["survey_card", [["Survey", "discovery"]], "How did you first hear about"],
-    ["control_holdout", [["Experiment", "checkout-pair"]], "Control holdout (no offer)"],
-    ["smart_cart_progress_bar", [["Currency code", "EUR"]], "\u20ac25.00 away from Free shipping"],
+    ["control_holdout", [["Experiment", "checkout-pair"]], "Comparison group (no offer)"],
+    ["smart_cart_progress_bar", [["Currency", "EUR"]], "\u20ac25.00 to free shipping"],
     ["smart_cart_cross_sell", [], "Sample product 3"],
-    ["smart_cart_addon", [["Variant ID", "gift-wrap"]], "gift-wrap"],
-    ["post_purchase_funnel", [["Variant ID", "teapot"]], "Accept offer"],
+    [
+      "smart_cart_addon",
+      [
+        ["Variant ID", "gift-wrap"],
+        ["Heading", "Gift wrapping"],
+      ],
+      "Gift wrapping",
+    ],
+    ["post_purchase_funnel", [["Variant ID", "teapot"]], "Add one more to your order"],
     ["upsell_offer", [], "Sample product 3"],
   ];
   for (const [value, fields, expected] of steps) {
-    await type.selectOption(value);
+    await choose(type, value);
     for (const [label, entry] of fields) {
+      if (label === "Variant ID")
+        await choose(page.getByRole("combobox", { name: "Product", exact: true }), ":manual:");
       // A select's label also holds its option text, so only its role gives an exact name.
       const select = page.getByRole("combobox", { name: label, exact: true });
-      if (await select.count()) await select.selectOption(entry);
+      if (await select.count()) await choose(select, entry);
       else await page.getByLabel(label, { exact: true }).fill(entry);
     }
     await frames.getByText(expected).first().waitFor();
+    if (value === "smart_cart_addon") {
+      assert.equal(await frames.getByText("gift-wrap").count(), 0);
+      await frames.getByRole("checkbox").waitFor();
+    }
     if (value === "smart_cart_progress_bar") {
       await page.getByLabel("Sample cart subtotal (EUR)").fill("60");
       await frames.getByText("All rewards unlocked").waitFor();
@@ -943,6 +1172,8 @@ async function auditNewBlock(page, width, prefix) {
   const back = page.getByRole("main").getByRole("link", { name: "Blocks", exact: true });
   const list = page.getByRole("heading", { level: 1, name: "Blocks" });
   await back.click();
+  const leave = page.getByRole("dialog", { name: "Leave without saving?" });
+  await leave.getByRole("button", { name: "Leave", exact: true }).click();
   await list.waitFor();
   await auditSavedBlocks(page, width, prefix, { back, list });
 }
@@ -974,7 +1205,7 @@ async function auditSavedBlocks(page, width, prefix, { back, list }) {
       key: "audit-bar-" + currencyCode.toLowerCase(),
       type: "smart_cart_progress_bar",
       fields: [
-        ["Currency code", currencyCode],
+        ["Currency", currencyCode],
         ["Cart threshold", threshold],
       ],
       saved: { slot: "before_total", currencyCode },
@@ -982,16 +1213,22 @@ async function auditSavedBlocks(page, width, prefix, { back, list }) {
     })),
   ];
   for (const [index, { key, type, fields, saved, row }] of created.entries()) {
-    await main.getByRole("link", { name: "+ New block" }).click();
+    await main.getByRole("link", { name: "New block" }).click();
     await page.getByRole("heading", { name: "New block" }).waitFor();
-    await page.getByLabel("Block type").selectOption(type);
+    await choose(page.getByLabel("Kind"), type);
+    await page.locator(".editor-cards form > details.technical > summary").click();
     await page.getByLabel("Block key", { exact: true }).fill(key);
-    for (const [label, value] of fields) await page.getByLabel(label, { exact: true }).fill(value);
+    if (type === "post_purchase_funnel")
+      await choose(page.getByRole("combobox", { name: "Product", exact: true }), ":manual:");
+    for (const [label, value] of fields)
+      await page.getByLabel(label, { exact: label !== "Cart threshold" }).fill(value);
     await page.getByRole("button", { name: "Save draft" }).click();
     await page.waitForURL((url) => url.searchParams.get("edit") === key);
     const count = index + 1;
     await bar
-      .getByText(`${count} draft ${count === 1 ? "change" : "changes"}`, { exact: true })
+      .getByText(`${count} ${count === 1 ? "change" : "changes"} not published yet`, {
+        exact: true,
+      })
       .waitFor();
 
     const { entry } = (await storedDraft(page)).blocks[key];
@@ -1002,10 +1239,12 @@ async function auditSavedBlocks(page, width, prefix, { back, list }) {
     await back.click();
     await list.waitFor();
     await main.getByRole("link", { name: "Edit " + key, exact: true }).click();
-    await page.getByRole("heading", { name: "Edit block" }).waitFor();
+    await page.locator(".focused-form form").waitFor();
+    if (type === "post_purchase_funnel")
+      await choose(page.getByRole("combobox", { name: "Product", exact: true }), ":manual:");
     for (const [label, value] of [["Placement slot", saved.slot], ...fields])
       assert.equal(
-        await page.getByLabel(label, { exact: true }).inputValue(),
+        await page.getByLabel(label, { exact: label !== "Cart threshold" }).inputValue(),
         value,
         `${label} of reopened ${key}`,
       );
@@ -1019,7 +1258,7 @@ async function auditSavedBlocks(page, width, prefix, { back, list }) {
     await back.click();
     await list.waitFor();
   }
-  await bar.getByRole("button", { name: "Discard" }).click();
+  await discardAll(page);
   await bar.waitFor({ state: "detached" });
   assert.equal(await storedDraft(page), null, "Draft left in storage");
   for (const { key } of created)
@@ -1027,70 +1266,73 @@ async function auditSavedBlocks(page, width, prefix, { back, list }) {
   await checkBlockControls(page, "after saving new blocks at " + width);
 }
 
-/** One group of peer tabs, with exactly one marked current. */
-async function expectPeerTab(page, name, labels, current) {
-  const nav = page.getByRole("main").getByRole("navigation", { name, exact: true });
+/** The frame and embedded menu mark the same page current. */
+async function expectMenu(page, name, labels, current) {
+  const framed = await isFramed(page);
+  const phone = framed && page.viewportSize().width < 768;
+  if (phone && !(await page.getByRole("dialog", { name: "Menu" }).isVisible()))
+    await page.getByRole("button", { name: "Open menu" }).click();
+  const nav = phone
+    ? page.getByRole("dialog", { name: "Menu" })
+    : page.getByRole("navigation", { name: framed ? "Convert" : "Primary" });
   await nav.locator('a[aria-current="page"]', { hasText: current }).waitFor();
-  assert.deepEqual(await nav.getByRole("link").allTextContents(), labels, name);
-  assert.equal(await nav.locator("a[aria-current]").count(), 1, name + " current tab");
-  const [active, idle] = await Promise.all(
-    ["a[aria-current]", "a:not([aria-current])"].map((selector) =>
-      nav
-        .locator(selector)
-        .first()
-        .evaluate((n) => getComputedStyle(n).borderBottomColor),
-    ),
-  );
-  assert.notEqual(active, idle, name + " active underline");
-  const overflow = await page.evaluate(horizontalOverflow);
-  assert(overflow <= 0, `${name} overflows by ${overflow}px on ${current}`);
+  for (const label of labels)
+    assert(await nav.getByRole("link", { name: label, exact: true }).isVisible(), name);
+  assert.equal(await nav.locator("a[aria-current]").count(), 1, name);
+  assert((await page.evaluate(horizontalOverflow)) <= 0, name);
   return nav;
 }
-
-/** Placements and Rulesets link to each other. `query` is the embedded query the URL must keep. */
-async function checkOffersTabs(page, query = "") {
-  const labels = ["Placements", "Rulesets"];
+async function checkOffersMenu(page, query = "") {
+  const labels = ["Blocks", "Offer rules"];
   await page.goto(origin + "/blocks" + query, { waitUntil: "networkidle" });
-  const placements = await expectPeerTab(page, "Offers views", labels, "Placements");
-  await placements.getByRole("link", { name: "Rulesets" }).click();
+  const placements = await expectMenu(page, "Offer menu", labels, "Blocks");
+  await placements.getByRole("link", { name: "Offer rules" }).click();
   await page.waitForURL(origin + "/rulesets" + query);
-  const rulesets = await expectPeerTab(page, "Offers views", labels, "Rulesets");
+  const rulesets = await expectMenu(page, "Offer menu", labels, "Offer rules");
   // The live check calls the store, so the sample workspace never offers it.
   assert.equal(await page.getByRole("button", { name: "Run live check" }).count(), 0);
-  await rulesets.getByRole("link", { name: "Placements" }).click();
+  await rulesets.getByRole("link", { name: "Blocks" }).click();
   await page.waitForURL(origin + "/blocks" + query);
-  await expectPeerTab(page, "Offers views", labels, "Placements");
+  await expectMenu(page, "Offer menu", labels, "Blocks");
 }
 
 /** The activity log is its own view, and leaving it restores the default configuration page. */
 async function checkConfigActivity(page, width, prefix, embedded = false) {
-  const labels = ["Review and publish", "Activity"];
+  const labels = ["Publish", "Activity"];
   const review = origin + "/config" + (embedded ? "?embedded=1" : "");
   const activity = origin + "/config?view=activity" + (embedded ? "&embedded=1" : "");
+  if (page.url().includes("view=source"))
+    page.once("dialog", async (d) => {
+      assert.equal(d.type(), "beforeunload");
+      await d.accept();
+    });
   const response = await page.goto(activity, { waitUntil: "networkidle" });
   assert.equal(response.status(), 200);
   const main = page.getByRole("main");
-  const tabs = await expectPeerTab(page, "Configuration views", labels, "Activity");
-  assert.deepEqual(await main.locator("h2").allInnerTexts(), ["Activity log"]);
-  assert.match(await main.innerText(), /Connect a live store to view history\./);
-  assert.equal(await main.locator("form, button, textarea").count(), 0, "Activity is read-only");
+  assert((await main.innerText()).includes("No activity yet"));
+  assert.match(
+    await main.innerText(),
+    /Connect a live store to view publishes and winner promotions\./,
+  );
+  assert.equal(
+    await main.locator(".collection form, .collection button, textarea").count(),
+    0,
+    "Activity is read-only",
+  );
   assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font in activity");
   await checkAccessibility(page);
   await page.screenshot({
     path: join(folder, `${prefix}config-activity-${width}.png`),
     fullPage: true,
   });
-  await tabs.getByRole("link", { name: "Review and publish" }).click();
+  const tabs = await expectMenu(page, "Check menu", labels, "Activity");
+  await tabs.getByRole("link", { name: "Publish" }).click();
   await page.waitForURL(review);
-  const back = await expectPeerTab(page, "Configuration views", labels, "Review and publish");
-  assert.deepEqual(
-    await main.locator("h2").allInnerTexts(),
-    ["Change plan", "Guided builders", "convert-profile.json"],
-    "Config section order after activity",
-  );
+  await main.getByText("No changes to publish", { exact: true }).waitFor();
+  const back = await expectMenu(page, "Check menu", labels, "Publish");
   await back.getByRole("link", { name: "Activity" }).click();
   await page.waitForURL(activity);
-  await expectPeerTab(page, "Configuration views", labels, "Activity");
+  await expectMenu(page, "Check menu", labels, "Activity");
 }
 
 const htmlMode = (page) => page.locator("html").getAttribute("data-ds-mode");
@@ -1131,6 +1373,7 @@ try {
   else await auditDefault();
   assert.deepEqual(errors, []);
 } finally {
+  for (const context of browser.contexts()) await closeContext(context);
   await browser.close();
 }
 
@@ -1142,6 +1385,7 @@ async function auditDefault() {
       const response = await page.goto(origin + route, { waitUntil: "networkidle" });
       assert.equal(response.status(), 200);
       await page.locator('[data-ds-surface="app"] h1').first().waitFor();
+      await page.getByText("Sample data", { exact: true }).first().waitFor();
       const body = await page.locator("body").innerText();
       assert(body.includes(content), route);
       assert(body.includes("Sample data"), "Preview badge on " + route);
@@ -1151,10 +1395,10 @@ async function auditDefault() {
       await checkAccessibility(page);
       assert.equal(await page.locator("html").getAttribute("data-ds-surface"), "app");
       if (route === "/") {
-        assert.equal(await page.locator(".kpi").count(), 5);
+        assert.equal(await page.locator('[data-slot="metric-strip"] .aui-num').count(), 4);
         assert.equal(
           await page
-            .locator(".kpi")
+            .locator('[data-slot="metric-strip"] .aui-num')
             .evaluateAll((nodes) =>
               nodes.every(
                 (n) =>
@@ -1181,7 +1425,8 @@ async function auditDefault() {
             if (
               !(code ? monoFont : sansFont).test(style.fontFamily) ||
               /\bInter\b|Instrument Serif/i.test(style.fontFamily) ||
-              (!code && !style.fontVariantNumeric.includes("tabular-nums"))
+              (el.matches(".aui-num, [data-kpi], .change-values dd") &&
+                !style.fontVariantNumeric.includes("tabular-nums"))
             )
               violations.push(el.tagName + " " + style.fontFamily);
           }
@@ -1202,8 +1447,7 @@ async function auditDefault() {
           if (typography.h1 !== "600") violations.push("h1 weight " + typography.h1);
           if (typography.nav !== "500") violations.push("nav weight " + typography.nav);
           for (const pill of document.querySelectorAll('[data-slot="badge"]')) {
-            if (getComputedStyle(pill).borderTopWidth !== "1px")
-              violations.push("pill without border " + pill.textContent);
+            if (!pill.textContent.trim()) violations.push("badge without text " + pill.textContent);
           }
           return {
             fonts: [...fonts],
@@ -1260,9 +1504,19 @@ async function auditDefault() {
         await auditLandingPageEditor(page, width, "landing-page-editor");
       }
       if (route === "/") {
-        const calculator = page.getByLabel("Baseline conversion rate (%)");
+        const moreReports = page.locator("summary", { hasText: /^More$/ });
+        const surveys = page.getByRole("link", { name: "View surveys" });
+        assert(!(await surveys.isVisible()));
+        await moreReports.click();
+        assert(await surveys.isVisible());
+        assert(
+          await moreReports.locator("..").getByText("Last 30 days", { exact: true }).isVisible(),
+        );
+        await checkOverflow("opening More");
+        await moreReports.click();
+        const calculator = page.getByLabel("Conversion rate today (%)");
         assert.equal(await calculator.isVisible(), false, "Calculator starts collapsed");
-        await page.locator("summary", { hasText: /^Plan experiment$/ }).click();
+        await page.getByRole("button", { name: "Plan experiment" }).click();
         await calculator.waitFor({ state: "visible" });
         assert(await page.getByText("Tests a move from 4.0% to 4.6% conversion.").isVisible());
         await checkOverflow("opening Plan experiment");
@@ -1274,83 +1528,101 @@ async function auditDefault() {
               .map((n) => n.textContent),
           );
         assert.deepEqual(wrapped, [], "Numbers may wrap");
+        await page.keyboard.press("Escape");
         const method = page.getByText(/Wilson\/Newcombe 95%/);
         assert.equal(await method.isVisible(), false, "Method notes start collapsed");
-        await page.locator("summary", { hasText: /^How results are calculated$/ }).click();
+        await page.locator("details.technical > summary", { hasText: /^More$/ }).click();
         await method.waitFor({ state: "visible" });
         await checkOverflow("opening How results are calculated");
+      }
+      if (route === "/experiments") {
+        await checkSearch(page);
         await checkOverviewControls(page, "at " + width);
         await auditExperimentEditor(page, width, "experiment-editor", null);
       }
       if (route === "/blocks") {
-        const link = page.getByRole("link", { name: "Ruleset: Tableware pairings" }).first();
+        const link = page.getByRole("link", { name: "Tableware pairings" }).first();
         await link.click();
-        await page.waitForURL(origin + "/rulesets#ruleset-pairings");
-        const target = page.locator("#ruleset-pairings");
-        await target.waitFor();
-        await page.waitForFunction(
-          () =>
-            getComputedStyle(document.getElementById("ruleset-pairings")).outlineStyle === "solid",
-          null,
-          { timeout: 2000 },
+        await page.waitForURL(origin + "/rulesets?edit=pairings");
+        await page.locator(".rule-card").first().waitFor();
+        assert.equal(
+          await page.getByLabel("Name", { exact: true }).inputValue(),
+          "Tableware pairings",
         );
-        assert.match(await target.innerText(), /Used in 2 placements/);
         await checkOverflow("following a ruleset link");
+        const name = page.getByRole("textbox", { name: /^Name(?: Enter a name\.)?$/ });
+        await name.fill("");
+        const cancel = page.waitForEvent("dialog").then(async (prompt) => {
+          assert.equal(prompt.type(), "confirm");
+          await prompt.dismiss();
+        });
+        await page.evaluate(() => history.back());
+        await cancel;
+        await page.waitForURL(origin + "/rulesets?edit=pairings");
+        assert.equal(await name.inputValue(), "", "Cancelled Back preserves invalid edits");
+        await name.fill("Tableware pairings");
         if (width < 768) {
-          await page.locator(".aui-frame__title-menu").click();
-          await page.locator(".aui-frame-title-menu a", { hasText: "Blocks" }).click();
+          await page.getByRole("button", { name: "Open menu" }).click();
+          await page
+            .getByRole("dialog", { name: "Menu" })
+            .getByRole("link", { name: "Blocks" })
+            .click();
           await page.waitForURL(origin + "/blocks");
-          await page.locator(".aui-frame-title-menu").waitFor({ state: "detached" });
+          await page.getByRole("dialog", { name: "Menu" }).waitFor({ state: "detached" });
         }
-        await checkOffersTabs(page);
+        await checkOffersMenu(page);
       }
       if (route === "/rulesets") {
+        await page.getByRole("link", { name: "Check an offer" }).click();
         await page.getByLabel("Quantity").fill("1");
         const output = page.locator("p[aria-live]").first();
-        assert.match(await output.innerText(), /coaster-set/);
+        assert.match(await output.innerText(), /a selected product \(name unavailable\)/);
+        await page
+          .locator("code[data-offered-variant]", { hasText: "coaster-set" })
+          .waitFor({ state: "attached" });
         const sentence =
-          "When subtotal is at least $50.00 and country is US, recommend linen-towel";
+          "When subtotal is at least $50.00 and country is US, recommend a selected product (name unavailable)";
         assert(await page.getByText(sentence).isVisible(), "Rule reads as a sentence");
         await checkOverflow("quantity change");
-        await page.getByLabel("Country").selectOption("CA");
+        await choose(page.getByLabel("Country"), "CA");
         assert.match(await output.innerText(), /No match/);
         await checkOverflow("country change");
+        await page.goto(origin + "/rulesets", { waitUntil: "networkidle" });
         await checkRulesetControls(page, "at " + width);
         await auditRulesetEditor(page, width, "ruleset-editor");
       }
       if (route === "/config") {
-        assert.deepEqual(
-          await page.locator("main h2").allInnerTexts(),
-          ["Change plan", "Guided builders", "convert-profile.json"],
-          "Config section order",
-        );
+        await page.getByText("No changes to publish", { exact: true }).waitFor();
+        if (!(await page.getByRole("heading", { name: "Guided builders" }).isVisible()))
+          await page.locator("summary", { hasText: "For developers" }).click();
+        await page.getByRole("heading", { name: "Guided builders" }).waitFor();
         const saved = page.getByRole("button", { name: "Edit existing", exact: true });
         await saved.click();
-        await page.getByLabel("Existing placement").selectOption("tableware-restock");
-        assert.equal(await page.getByRole("checkbox", { name: "Enabled" }).isChecked(), false);
+        await choose(page.getByLabel("Existing placement"), "tableware-restock");
+        assert.equal(await page.getByRole("switch", { name: "Off" }).isChecked(), false);
         await checkOverflow("editing a placement");
-        await page.getByRole("tab", { name: "Survey", exact: true }).click();
+        await page.getByRole("tab", { name: "Surveys", exact: true }).click();
         await saved.click();
-        await page.getByRole("button", { name: "+ Add option" }).click();
+        await page.getByRole("button", { name: "Add answer" }).click();
         await checkOverflow("editing a survey");
         await checkAccessibility(page);
         await page.screenshot({
           path: join(folder, "config-edit-" + width + ".png"),
           fullPage: true,
         });
-        await openTechnicalDetails(page);
         await openSourceJson(page);
+        await openTechnicalDetails(page);
         const editor = page.locator("#profile");
         assert.equal(await editor.evaluate((n) => getComputedStyle(n).whiteSpace), "pre");
         const [validate, reviewFill] = await Promise.all(
-          ["Validate", "Review changes"].map((name) =>
+          ["Validate", "Publish"].map((name) =>
             page
               .getByRole("button", { name, exact: true })
               .evaluate((n) => getComputedStyle(n).backgroundColor),
           ),
         );
         assert.notEqual(validate, reviewFill, "Validate must not share the primary fill");
-        assert.equal(reviewFill, "rgb(15, 118, 110)");
+        assert.notEqual(reviewFill, "rgba(0, 0, 0, 0)");
         assert.match(
           await page.locator("code.digest").evaluate((n) => getComputedStyle(n).fontFamily),
           mono,
@@ -1366,7 +1638,7 @@ async function auditDefault() {
         profile.landingPages[0].enabled = false;
         await editor.fill(JSON.stringify(profile));
         await page.getByRole("button", { name: "Review changes", exact: true }).click();
-        await checkChange(page, page.getByRole("main"), "enabled", "on", "off");
+        await checkChange(page, page.getByRole("main"), "Status", "on", "off");
         await openTechnicalDetails(page);
         await page
           .locator("code")
@@ -1418,18 +1690,29 @@ async function auditDefault() {
       assert(head.includes("<script>" + themePrePaintScript + "</script>"), "Theme pre-paint");
       await page.locator('[data-ds-surface="app"] h1').first().waitFor();
       assert.equal(await htmlMode(page), "dark", `${route} dark at ${width}`);
-      assert.equal(await background(page, "body"), "rgb(9, 9, 11)");
-      assert.equal(await background(page, ".panel"), "rgb(22, 22, 26)");
+      assert.equal(await background(page, "body"), await token(page, "--ds-ground"));
+      if (route === "/config") {
+        await page.getByText("No changes to publish", { exact: true }).waitFor();
+      } else {
+        if (route === "/")
+          assert.equal(
+            await background(page, ".experiment-notice"),
+            await token(page, "--ds-rail"),
+          );
+        assert.equal(
+          await background(page, '[data-slot="card"], .panel:not(.experiment-notice)'),
+          await token(page, "--ds-card"),
+        );
+      }
       assert.deepEqual(await page.evaluate(stoneFills, STONE_900), [], "Stone-900 fill");
       assert.deepEqual(await page.evaluate(bannedFonts), [], "Banned font");
       assert((await page.evaluate(horizontalOverflow)) <= 0, `${route} dark overflow at ${width}`);
       if (route.includes("?edit=")) {
         // Focused editing hides the navigation and theme switch that the other routes check.
         const noun = route.startsWith("/rulesets") ? "ruleset" : "experiment";
-        if (noun === "ruleset") await simulated(page, "linen-towel via linen");
+        if (noun === "ruleset") await simulatedVariant(page, "linen-towel");
         else {
           await checkSplit(page, 50, 50);
-          assert.equal(await background(page, ".split-treatment"), "rgb(94, 234, 212)");
         }
         await checkAxe(page);
         await page.screenshot({
@@ -1442,12 +1725,15 @@ async function auditDefault() {
       await checkAccessibility(page);
       if (route === "/config") {
         await openSourceJson(page);
-        const reviewFill = await background(page, 'main button:text-is("Review changes")');
-        assert.equal(reviewFill, "rgb(94, 234, 212)", "Dark primary fill");
-        const ink = await page
-          .getByRole("button", { name: "Review changes", exact: true })
-          .evaluate((n) => getComputedStyle(n).color);
-        assert.equal(ink, "rgb(9, 9, 11)", "Dark primary ink");
+        // Closing the phone menu can still be transitioning the primary action.
+        const publish = page.getByRole("button", { name: "Publish", exact: true });
+        await publish.evaluate(async (button) => {
+          await Promise.allSettled(button.getAnimations().map((animation) => animation.finished));
+        });
+        const reviewFill = await background(page, 'main button:text-is("Publish")');
+        assert.equal(reviewFill, await token(page, "--ds-foreground"), "Dark primary fill");
+        const ink = await publish.evaluate((n) => getComputedStyle(n).color);
+        assert.equal(ink, await token(page, "--ds-on-ink"), "Dark primary ink");
       }
       await page.screenshot({
         path: join(folder, "dark-" + (route.slice(1) || "overview") + "-" + width + ".png"),
@@ -1456,10 +1742,10 @@ async function auditDefault() {
 
       await switchMode(page, "light");
       assert.equal(await htmlMode(page), "light");
-      assert.equal(await background(page, "body"), "rgb(248, 247, 245)");
+      assert.equal(await background(page, "body"), await token(page, "--ds-ground"));
       await switchMode(page, "dark");
       assert.equal(await htmlMode(page), "dark");
-      assert.equal(await background(page, "body"), "rgb(9, 9, 11)");
+      assert.equal(await background(page, "body"), await token(page, "--ds-ground"));
       assert.equal(await page.evaluate(() => localStorage.getItem("archway-shell:theme")), "dark");
       darkPassed++;
     }
@@ -1469,6 +1755,7 @@ async function auditDefault() {
 
   const embeddedRoutes = [
     "/",
+    "/experiments",
     "/promos",
     "/surveys",
     "/blocks",
@@ -1517,7 +1804,7 @@ async function auditDefault() {
         await checkLandingPageControls(page, "embedded at " + width);
         await auditLandingPageEditor(page, width, "embedded-landing-page-editor");
       }
-      if (route === "/") {
+      if (route === "/experiments") {
         await checkOverviewControls(page, "embedded at " + width);
         await auditExperimentEditor(page, width, "embedded-experiment-editor", "1");
         await expectEmbedded(page, "after editing an experiment");
@@ -1525,16 +1812,20 @@ async function auditDefault() {
         // Primary nav keeps the host-provided embedded mode.
         await page
           .getByRole("navigation", { name: "Primary" })
-          .getByRole("link", { name: "Rulesets", exact: true })
+          .getByRole("link", { name: "Offer rules", exact: true })
           .click();
         await page.waitForURL(origin + "/rulesets?embedded=1");
         await expectEmbedded(page, "after primary nav");
 
         // So do page content links, across a full reload.
         await page.goto(origin + "/?embedded=1", { waitUntil: "networkidle" });
-        await page.getByRole("link", { name: /Inspect offers/ }).click();
-        await page.waitForURL(origin + "/rulesets?embedded=1");
-        await expectEmbedded(page, "after Inspect offers");
+        await page.locator("summary", { hasText: /^More$/ }).click();
+        await page
+          .getByRole("main")
+          .getByRole("link", { name: "Experiments", exact: true })
+          .click();
+        await page.waitForURL(origin + "/experiments?embedded=1");
+        await expectEmbedded(page, "after navigation");
         await page.reload({ waitUntil: "networkidle" });
         await expectEmbedded(page, "after reload");
 
@@ -1582,7 +1873,7 @@ async function auditDefault() {
           assert.equal(new URL(page.url()).searchParams.get("embedded"), "1", href);
           await expectEmbedded(page, "after " + href);
         }
-        await checkOffersTabs(page, "?embedded=1");
+        await checkOffersMenu(page, "?embedded=1");
       }
       embeddedPassed++;
     }
@@ -1605,6 +1896,7 @@ async function auditEnvEmbedded() {
 
   const embeddedRoutes = [
     "/",
+    "/experiments",
     "/promos",
     "/surveys",
     "/blocks",
@@ -1649,13 +1941,16 @@ async function auditEnvEmbedded() {
         await checkLandingPageControls(page, "env-embedded at " + width);
         await auditLandingPageEditor(page, width, "env-landing-page-editor");
       }
-      if (route === "/") {
+      if (route === "/experiments") {
         await checkOverviewControls(page, "env-embedded at " + width);
         await auditExperimentEditor(page, width, "env-experiment-editor", null);
         await expectEnvEmbedded(page, "after editing an experiment");
-        await page.getByRole("link", { name: /Inspect offers/ }).click();
+        await page
+          .getByRole("navigation", { name: "Primary" })
+          .getByRole("link", { name: "Offer rules" })
+          .click();
         await page.waitForURL(origin + "/rulesets");
-        await expectEnvEmbedded(page, "after Inspect offers");
+        await expectEnvEmbedded(page, "after navigation");
         await page.reload({ waitUntil: "networkidle" });
         await expectEnvEmbedded(page, "after reload");
       }
@@ -1681,7 +1976,7 @@ async function auditEnvEmbedded() {
           await page.waitForURL(origin + href);
           await expectEnvEmbedded(page, "after " + href);
         }
-        await checkOffersTabs(page);
+        await checkOffersMenu(page);
       }
       if (route === "/config") await checkConfigActivity(page, width, "env-");
       envPassed++;

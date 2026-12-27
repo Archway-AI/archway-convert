@@ -1,12 +1,15 @@
 "use client";
+import { Disclosure } from "@archwayai/ui/ui";
 import {
-  isAstHexColor,
+  contrastRatio,
   parseSampledThemeBrandKit,
   validateBrandKitContrast,
 } from "@archwayai/convert-config/schema";
-import { Badge, Button } from "@archwayai/ui/ui";
-import { useState } from "react";
-import { Choice, Text, Toggle } from "../config/form-fields";
+import { Badge, Button, Card, RadioGroup } from "@archwayai/ui/ui";
+import { createPortal } from "react-dom";
+import { TriangleAlert, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Choice, Text } from "../config/form-fields";
 import {
   brandKitFormPatch,
   buildLandingPageEntry,
@@ -26,7 +29,6 @@ import {
   EntryEditor,
   entryOptions,
   experimentOptions,
-  RowList,
   rulesetOptions,
   type EntryKind,
   type FieldsProps,
@@ -69,7 +71,7 @@ const landingPageKind: EntryKind<LandingPageForm> = {
   clash: ({ slug }, others) => {
     const owner = others.find((entry) => entry["slug"] === slug.trim());
     return owner
-      ? `Landing page ${str(owner["key"])} already uses the path ${slug.trim()}. Choose another path.`
+      ? `This path is already in use. Landing page ${str(owner["key"])} uses /pages/${slug.trim()}.`
       : null;
   },
 };
@@ -120,7 +122,12 @@ function BrandKitFields({
   set,
   change,
   current,
-}: Pick<FieldsProps<LandingPageForm>, "form" | "set" | "change" | "current">) {
+  active,
+  contrastTarget,
+}: Pick<FieldsProps<LandingPageForm>, "form" | "set" | "change" | "current"> & {
+  active: boolean;
+  contrastTarget: HTMLDivElement | null;
+}) {
   const [importJson, setImportJson] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
@@ -128,156 +135,177 @@ function BrandKitFields({
   const builtKit =
     form.brandKitMode === "custom" ? tryBuildFormBrandKit(form, current?.["brandKit"]) : null;
   const contrast = builtKit?.ok ? validateBrandKitContrast(builtKit.brandKit) : null;
+  const darkText = builtKit?.ok && contrastRatio("#000000", builtKit.brandKit.colors.accent) >= 4.5;
   const failingPairs = contrast ? contrast.pairs.filter((pair) => !pair.pass) : [];
   const minRatio = contrast ? Math.min(...contrast.pairs.map((pair) => pair.ratio)) : 0;
+  const kit = current?.["brandKit"];
+  const hasCustomColors = isObject(kit) && kit["mode"] === "custom";
   const hasSavedLogoAssets = hasBrandKitLogoAssets(current);
 
   function importThemeTokens() {
     const result = parseSampledThemeBrandKit(importJson);
     if (!result.ok) {
-      setImportError(result.message);
+      setImportError(
+        result.message.startsWith("Malformed JSON")
+          ? "Paste a complete theme sample."
+          : result.message,
+      );
       setImportSuccess(null);
       return;
     }
     setImportError(null);
-    setImportSuccess("Imported live theme tokens into Custom Brand Kit.");
+    setImportSuccess("Sampled colors loaded");
     change(brandKitFormPatch(result.brandKit));
   }
 
-  const swatches = [
-    ["Background", form.brandBg],
-    ["Surface", form.brandSurface],
-    ["Text", form.brandFg],
-    ["Muted text", form.brandMutedFg],
-    ["Accent", form.brandAccent],
-    ["Accent text", form.brandAccentFg],
-    ["Border", form.brandBorder],
-  ] as const;
-
-  return (
-    <fieldset className="brand-kit-fields">
-      <legend>Theme &amp; brand styling</legend>
-      <div className="brand-kit-mode" role="radiogroup" aria-label="Theme mode">
-        <label className="brand-kit-radio">
-          <input
-            type="radio"
-            name="brand-kit-mode"
-            value="auto_theme"
-            checked={form.brandKitMode === "auto_theme"}
-            onChange={() => set("brandKitMode")("auto_theme")}
-          />
-          Match store theme CSS (Auto)
-        </label>
-        <label className="brand-kit-radio">
-          <input
-            type="radio"
-            name="brand-kit-mode"
-            value="custom"
-            checked={form.brandKitMode === "custom"}
-            onChange={() => set("brandKitMode")("custom")}
-          />
-          Custom Brand Kit
-        </label>
+  const contrastNotice = (
+    <>
+      <div className="brand-kit-contrast" role="status" aria-live="polite">
+        {contrast ? (
+          contrast.ok ? (
+            <Badge tone="ok">
+              Text is easy to read
+              <span className="sr-only"> WCAG 2.1 AA pass (min {minRatio.toFixed(2)}:1)</span>
+            </Badge>
+          ) : (
+            <>
+              <TriangleAlert aria-hidden="true" size={16} />
+              <strong role="alert">
+                {failingPairs.some(({ pair }) => pair === "accentFg/accent")
+                  ? "Button text is hard to read"
+                  : "Text is hard to read"}
+                <span className="sr-only">WCAG 2.1 AA contrast issue</span>
+              </strong>
+              <span className="muted contrast-ratio">
+                {failingPairs
+                  .map(({ pair, ratio }) => {
+                    const [fg, bg] =
+                      pair === "accentFg/accent"
+                        ? [form.brandAccentFg, form.brandAccent]
+                        : [pair === "fg/bg" ? form.brandFg : form.brandMutedFg, form.brandBg];
+                    const text =
+                      fg.toLowerCase() === "#ffffff"
+                        ? "White"
+                        : fg.toLowerCase() === "#000000"
+                          ? "Black"
+                          : fg;
+                    return `${text} on ${bg} is ${Number(ratio.toFixed(2))} to 1.`;
+                  })
+                  .join(" ")}{" "}
+                It needs 4.5 to 1.
+              </span>
+            </>
+          )
+        ) : (
+          <Badge tone="warn">Enter valid hex colors to check WCAG 2.1 AA contrast</Badge>
+        )}
       </div>
+      {contrast && !contrast.ok && (
+        <>
+          {failingPairs.some(({ pair }) => pair === "accentFg/accent") && (
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => set("brandAccentFg")(darkText ? "#000000" : "#ffffff")}
+            >
+              Use {darkText ? "dark" : "light"} button text
+            </Button>
+          )}
+        </>
+      )}
+    </>
+  );
+  const fields = (
+    <fieldset className="brand-kit-fields">
+      <legend className="sr-only">Theme</legend>
+      <RadioGroup
+        legend="Theme mode"
+        name="brand-kit-mode"
+        value={form.brandKitMode}
+        options={[
+          { value: "auto_theme", label: "Match the store theme" },
+          { value: "custom", label: "Set my own colors" },
+        ]}
+        onValueChange={(mode) => set("brandKitMode")(mode === "custom" ? "custom" : "auto_theme")}
+      />
       {form.brandKitMode === "auto_theme" ? (
         <>
           <p className="muted">
             The storefront automatically matches your store&apos;s theme colors, fonts, and button
             radius with zero manual CSS.
           </p>
-          {hasSavedLogoAssets && (
+          {hasSavedLogoAssets ? (
             <p className="warning" role="status">
               Switching to Auto removes the saved custom Brand Kit, including its logo assets.
             </p>
-          )}
+          ) : hasCustomColors ? (
+            <p className="warning" role="status">
+              Publishing removes the saved custom colors.
+            </p>
+          ) : null}
         </>
       ) : (
         <>
-          <div className="brand-kit-contrast" role="status" aria-live="polite">
-            {contrast ? (
-              contrast.ok ? (
-                <Badge tone="ok">WCAG 2.1 AA pass (min {minRatio.toFixed(2)}:1)</Badge>
-              ) : (
-                <>
-                  <Badge tone="warn">WCAG 2.1 AA contrast issue</Badge>
-                  <span className="muted">
-                    Below 4.5:1:{" "}
-                    {failingPairs
-                      .map((pair) => `${pair.pair} ${pair.ratio.toFixed(2)}:1`)
-                      .join(", ")}
-                  </span>
-                </>
-              )
-            ) : (
-              <Badge tone="warn">Enter valid hex colors to check WCAG 2.1 AA contrast</Badge>
-            )}
-            <span className="brand-kit-swatches" aria-hidden="true">
-              {swatches.map(([label, hex]) => (
-                <span
-                  key={label}
-                  className="brand-kit-swatch"
-                  title={`${label}: ${hex}`}
-                  style={isAstHexColor(hex.trim()) ? { backgroundColor: hex.trim() } : undefined}
-                />
-              ))}
-            </span>
-          </div>
+          <p className="muted">
+            Match the store theme removes custom colors and saved logo assets when published.
+          </p>
+          {active && contrastTarget ? createPortal(contrastNotice, contrastTarget) : contrastNotice}
           <div className="row">
             <Text
-              label="Background (bg)"
+              label="Background"
               placeholder="#ffffff"
               value={form.brandBg}
               onChange={set("brandBg")}
             />
             <Text
-              label="Surface (surface)"
+              label="Surface"
               placeholder="#f8fafc"
               value={form.brandSurface}
               onChange={set("brandSurface")}
             />
             <Text
-              label="Text (fg)"
+              label="Text"
               placeholder="#111827"
               value={form.brandFg}
               onChange={set("brandFg")}
             />
             <Text
-              label="Muted text (mutedFg)"
+              label="Muted text"
               placeholder="#4b5563"
               value={form.brandMutedFg}
               onChange={set("brandMutedFg")}
             />
             <Text
-              label="Accent (accent)"
+              label="Accent"
               placeholder="#1d4ed8"
               value={form.brandAccent}
               onChange={set("brandAccent")}
             />
             <Text
-              label="Accent text (accentFg)"
+              label="Accent text"
               placeholder="#ffffff"
               value={form.brandAccentFg}
               onChange={set("brandAccentFg")}
             />
-            <Text
-              label="Border (border)"
-              placeholder="#e5e7eb"
-              value={form.brandBorder}
-              onChange={set("brandBorder")}
-            />
           </div>
           <div className="row">
             <Text
-              label="Display font"
-              placeholder="Instrument Sans, system-ui, sans-serif"
-              value={form.brandDisplayFont}
+              label="Heading font"
+              placeholder="Instrument Sans"
+              value={form.brandDisplayFont.split(",")[0]!.replace(/^["']|["']$/g, "")}
               onChange={set("brandDisplayFont")}
             />
             <Text
               label="Body font"
-              placeholder="Instrument Sans, system-ui, sans-serif"
-              value={form.brandBodyFont}
+              placeholder="Instrument Sans"
+              value={form.brandBodyFont.split(",")[0]!.replace(/^["']|["']$/g, "")}
               onChange={set("brandBodyFont")}
+            />
+            <Text
+              label="Border"
+              placeholder="#e5e7eb"
+              value={form.brandBorder}
+              onChange={set("brandBorder")}
             />
             <Choice
               label="Typography scale"
@@ -288,155 +316,262 @@ function BrandKitFields({
           </div>
           <div className="row">
             <Text
-              label="Card radius (px)"
+              label="Card corners (px)"
               type="number"
               placeholder="0-32"
               value={form.brandRadiusCardPx}
               onChange={set("brandRadiusCardPx")}
             />
             <Text
-              label="Button radius (px)"
+              label="Button corners (px)"
               type="number"
               placeholder="0-999"
               value={form.brandRadiusButtonPx}
               onChange={set("brandRadiusButtonPx")}
             />
             <Choice
-              label="Spacing density"
+              label="Density"
               value={form.brandShapeDensity}
               options={SHAPE_DENSITIES}
               onChange={set("brandShapeDensity")}
             />
           </div>
-          <details className="brand-kit-import">
-            <summary>Import live theme JSON</summary>
-            <p className="muted">
-              Paste JSON sampled from <code>window.ArchwayConvertTheme.sample()</code> on your live
-              storefront to populate your Brand Kit.
-            </p>
-            <label>
-              Sampled theme JSON
-              <textarea
-                rows={4}
-                spellCheck={false}
-                placeholder='{"colors":{"bg":"#ffffff","surface":"#f8fafc","fg":"#111827","mutedFg":"#4b5563","accent":"#1d4ed8","accentFg":"#ffffff","border":"#e5e7eb"},"typography":{"displayFont":"Inter, sans-serif","bodyFont":"Inter, sans-serif"},"shape":{"radiusCardPx":12,"radiusButtonPx":8}}'
-                value={importJson}
-                onChange={(event) => {
-                  setImportJson(event.target.value);
-                  if (importError) setImportError(null);
-                  if (importSuccess) setImportSuccess(null);
-                }}
-              />
-            </label>
-            <div className="actions">
-              <Button type="button" variant="secondary" onClick={importThemeTokens}>
-                Import theme tokens
+          <Disclosure
+            className="brand-kit-import"
+            summary={
+              <span>
+                <Upload size={14} aria-hidden="true" />
+                Paste sampled theme
+              </span>
+            }
+          >
+            <Disclosure summary="For developers" openOnError>
+              <label>
+                Sampled theme JSON
+                <textarea
+                  rows={1}
+                  aria-invalid={!!importError}
+                  spellCheck={false}
+                  placeholder='{"colors":{"bg":"#ffffff","surface":"#f8fafc","fg":"#111827","mutedFg":"#4b5563","accent":"#1d4ed8","accentFg":"#ffffff","border":"#e5e7eb"},"typography":{"displayFont":"Instrument Sans, sans-serif","bodyFont":"Instrument Sans, sans-serif"},"shape":{"radiusCardPx":12,"radiusButtonPx":8}}'
+                  value={importJson}
+                  onChange={(event) => {
+                    setImportJson(event.target.value);
+                    if (importError) setImportError(null);
+                    if (importSuccess) setImportSuccess(null);
+                  }}
+                />
+              </label>
+
+              {importError && (
+                <p className="field-error" role="alert">
+                  {importError}
+                </p>
+              )}
+              {importSuccess && (
+                <Badge tone="ok" role="status">
+                  {importSuccess}
+                </Badge>
+              )}
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={!!importError || !importJson.trim()}
+                onClick={importThemeTokens}
+              >
+                Import colors
               </Button>
-            </div>
-            {importError && (
-              <p className="warning" role="alert">
-                {importError}
-              </p>
-            )}
-            {importSuccess && (
-              <p className="muted" role="status">
-                {importSuccess}
-              </p>
-            )}
-          </details>
+            </Disclosure>
+          </Disclosure>
         </>
       )}
     </fieldset>
   );
+
+  return (
+    <>
+      {!active && importError && (
+        <p className="warning" role="alert">
+          {importError}
+        </p>
+      )}
+      <div hidden={!active}>
+        <Card className="edit-card">
+          <h2 id="landing-look-and-colors" className="card-heading" tabIndex={-1}>
+            Theme
+          </h2>
+          {fields}
+        </Card>
+      </div>
+    </>
+  );
 }
 
 function LandingPageFields({
+  pathWarning,
+  contrastTarget,
   form,
   set,
   change,
-  creating,
   current,
   profile,
   domain,
-}: FieldsProps<LandingPageForm> & { domain: string }) {
+  look,
+}: FieldsProps<LandingPageForm> & {
+  domain: string;
+  look: boolean;
+  contrastTarget: HTMLDivElement | null;
+}) {
   const targeting = { form, set, current };
+  const editor = (
+    <>
+      <Card className="edit-card">
+        <div className="card-heading between">
+          <h2>Page</h2>
+          <Button
+            type="button"
+            variant="ghost"
+            role="switch"
+            aria-label="Live"
+            aria-checked={form.enabled}
+            title={form.enabled ? "Set this page to Draft" : "Set this page to Live"}
+            onClick={() => set("enabled")(!form.enabled)}
+          >
+            <Badge tone={form.enabled ? "ok" : "neutral"}>{form.enabled ? "Live" : "Draft"}</Badge>
+          </Button>
+        </div>
+
+        <Text label="Title" value={form.title} onChange={set("title")} />
+        <Text
+          prefix="/pages/"
+          label="Page path"
+          value={form.slug}
+          invalid={!!pathWarning}
+          onChange={set("slug")}
+        />
+        {pathWarning}
+        <p className="sr-only page-address">
+          {domain}/pages/{form.slug}
+        </p>
+        <div className="row">
+          <Choice
+            label="Rule set"
+            value={form.rulesetKey}
+            options={entryOptions(rulesetOptions(profile), form.rulesetKey, "None")}
+            onChange={set("rulesetKey")}
+          />
+          <Choice
+            label="Experiment"
+            value={form.experimentKey}
+            options={entryOptions(
+              experimentOptions(pageExperiments(profile)),
+              form.experimentKey,
+              "None",
+            )}
+            onChange={set("experimentKey")}
+          />
+        </div>
+      </Card>
+      <Card className="edit-card offers-card">
+        <div className="card-heading between">
+          <h2>Offers on the page</h2>
+          <Button
+            variant="secondary"
+            onClick={() => set("offerBindings")([...form.offerBindings, newBinding])}
+          >
+            Add offer
+          </Button>
+        </div>
+        {form.offerBindings.some((row) => row.variantId) && (
+          <p className="muted">Product names are unavailable.</p>
+        )}
+        <table aria-label="Offers on the page">
+          <thead>
+            <tr>
+              <th scope="col">Product</th>
+              <th scope="col">Badge</th>
+              <th scope="col">
+                <span className="sr-only">Remove</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {form.offerBindings.map((binding, index) => {
+              const changeBinding = (patch: Partial<OfferBindingRow>) =>
+                set("offerBindings")(form.offerBindings.with(index, { ...binding, ...patch }));
+              return (
+                <tr key={index}>
+                  <td>
+                    {" "}
+                    <div className="row">
+                      {" "}
+                      <Text
+                        label="Slot key"
+                        invalid={!binding.slotKey.trim()}
+                        value={binding.slotKey}
+                        onChange={(slotKey) => changeBinding({ slotKey })}
+                      />
+                      <Text
+                        label="Variant ID"
+                        invalid={!binding.variantId.trim()}
+                        value={binding.variantId}
+                        onChange={(variantId) => changeBinding({ variantId })}
+                      />
+                    </div>
+                  </td>
+                  <td>
+                    <Text
+                      label="Badge (optional)"
+                      value={binding.badge}
+                      onChange={(badge) => changeBinding({ badge })}
+                    />
+                  </td>
+                  <td>
+                    <Button
+                      variant="ghost"
+                      aria-label={`Remove offer slot ${index + 1}`}
+                      onClick={() => set("offerBindings")(form.offerBindings.toSpliced(index, 1))}
+                    >
+                      <X size={14} />
+                    </Button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </Card>
+      <Card className="edit-card">
+        <h3 className="card-heading">Who it is for</h3>
+        <p className="muted">
+          Separate values with commas. Leave a field blank to include everyone.
+        </p>
+        <div className="landing-target-fields">
+          <TargetingField label="Link sources" field="utmSources" {...targeting} />
+          <TargetingField label="Link campaigns" field="utmCampaigns" {...targeting} />
+          <Text
+            label="Countries"
+            placeholder="US, CA"
+            value={form.countries}
+            onChange={set("countries")}
+          />
+          <TargetingField label="Customer tags" field="customerTags" {...targeting} />
+        </div>
+      </Card>
+    </>
+  );
   return (
     <>
-      <div className="row">
-        <Toggle label="Live" checked={form.enabled} onChange={set("enabled")} />
-        {creating && <Text label="Page key" value={form.key} onChange={set("key")} />}
-        <Text label="Title" value={form.title} onChange={set("title")} />
-        <Text label="Page path" value={form.slug} onChange={set("slug")} />
-        <p className="muted page-address">
-          {domain}/{form.slug}
-        </p>
-        <Choice
-          label="Ruleset"
-          value={form.rulesetKey}
-          options={entryOptions(rulesetOptions(profile), form.rulesetKey, "None")}
-          onChange={set("rulesetKey")}
-        />
-        <Choice
-          label="Experiment"
-          value={form.experimentKey}
-          options={entryOptions(
-            experimentOptions(pageExperiments(profile)),
-            form.experimentKey,
-            "None",
-          )}
-          onChange={set("experimentKey")}
-        />
+      <div className="landing-page-fields" hidden={look}>
+        {editor}
       </div>
-      <RowList
-        legend="Offer slots"
-        noun="offer slot"
-        rows={form.offerBindings}
-        blank={newBinding}
-        onChange={set("offerBindings")}
-      >
-        {(binding, change) => (
-          <>
-            <Text
-              label="Slot key"
-              value={binding.slotKey}
-              onChange={(slotKey) => change({ slotKey })}
-            />
-            <Text
-              label="Variant ID"
-              value={binding.variantId}
-              onChange={(variantId) => change({ variantId })}
-            />
-            <Text
-              label="Badge (optional)"
-              value={binding.badge}
-              onChange={(badge) => change({ badge })}
-            />
-          </>
-        )}
-      </RowList>
-      <h3>Targeting</h3>
-      <p className="muted">Separate values with commas. Leave a field blank to include everyone.</p>
-      <div className="row">
-        <TargetingField label="UTM sources" field="utmSources" {...targeting} />
-        <TargetingField label="UTM campaigns" field="utmCampaigns" {...targeting} />
-        <Text
-          label="Countries"
-          placeholder="US, CA"
-          value={form.countries}
-          onChange={set("countries")}
-        />
-        <TargetingField label="Customer tags" field="customerTags" {...targeting} />
-      </div>
-      <h3>Content references</h3>
-      <div className="row">
-        <Text label="CMS document" value={form.cmsDocumentRef} onChange={set("cmsDocumentRef")} />
-        <Text
-          label="MDX blocks (optional)"
-          value={form.mdxBlocksRef}
-          onChange={set("mdxBlocksRef")}
-        />
-      </div>
-      <BrandKitFields form={form} set={set} change={change} current={current} />
+      <BrandKitFields
+        form={form}
+        set={set}
+        change={change}
+        current={current}
+        active={look}
+        contrastTarget={contrastTarget}
+      />
     </>
   );
 }
@@ -449,13 +584,56 @@ export function LandingPageEditor(props: {
   shopDomain?: string | undefined;
 }) {
   const domain = props.shopDomain ?? "example.com";
+  const [contrastTarget, setContrastTarget] = useState<HTMLDivElement | null>(null);
+  const [look, setLook] = useState(false);
+  const closeLook = useCallback(() => setLook(false), []);
+  useEffect(() => {
+    if (look) document.getElementById("landing-look-and-colors")?.focus({ preventScroll: true });
+  }, [look]);
   return (
     <EntryEditor
       {...props}
       kind={landingPageKind}
-      renderFields={(fields) => <LandingPageFields {...fields} domain={domain} />}
+      {...(look ? { subpage: { title: "Look and colors", onBack: closeLook } } : {})}
+      headerActions={
+        !look && (
+          <Button variant="secondary" onClick={() => setLook(true)}>
+            Look and colors
+          </Button>
+        )
+      }
+      renderTechnical={({ form, set, creating }) => (
+        <>
+          {creating && <Text label="Page ID" value={form.key} onChange={set("key")} />}{" "}
+          <div className="row">
+            <Text
+              label="Store content document"
+              value={form.cmsDocumentRef}
+              onChange={set("cmsDocumentRef")}
+            />
+            <Text
+              label="Custom content blocks (optional)"
+              value={form.mdxBlocksRef}
+              onChange={set("mdxBlocksRef")}
+            />
+          </div>
+        </>
+      )}
+      renderFields={(fields) => (
+        <LandingPageFields
+          {...fields}
+          domain={domain}
+          look={look}
+          contrastTarget={contrastTarget}
+        />
+      )}
       renderPreview={(entry, _form, profile) => (
-        <LandingPagePreview entry={entry} profile={profile} domain={domain} />
+        <LandingPagePreview
+          details={look ? <div ref={setContrastTarget} /> : null}
+          entry={entry}
+          profile={profile}
+          domain={domain}
+        />
       )}
     />
   );

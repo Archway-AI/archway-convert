@@ -235,7 +235,7 @@ async function read<P extends keyof Reports>(
       method: "GET",
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(5000),
+      ...(request ? { signal: request.signal } : {}),
       headers: { authorization, accept: "application/json" },
     });
     if (!response.ok) {

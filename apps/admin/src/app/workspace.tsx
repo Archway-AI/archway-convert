@@ -12,6 +12,8 @@ import {
 import Link from "next/link";
 import {
   Blocks,
+  Clock,
+  FlaskConical,
   LayoutDashboard,
   Megaphone,
   MessagesSquare,
@@ -22,8 +24,9 @@ import {
   Workflow,
   type LucideIcon,
 } from "lucide-react";
-import type { FrameIconName } from "@archwayai/ui/frame";
-import { THEME_STORAGE_KEY, withEmbeddedQuery } from "../chrome";
+import { useAppSearch, workspaceHref } from "./app-search";
+import { FrameSearchControl, type FrameIconName } from "@archwayai/ui/frame";
+import { THEME_STORAGE_KEY } from "../chrome";
 import { adminApiPath } from "./admin-fetch";
 
 export type Mode = "light" | "dark";
@@ -39,12 +42,14 @@ declare module "react" {
 
 export const routes = [
   ["/", "Overview", LayoutDashboard, "home"],
-  ["/rulesets", "Rulesets", Workflow, "flow"],
+  ["/experiments", "Experiments", FlaskConical, "trend"],
+  ["/rulesets", "Offer rules", Workflow, "flow"],
   ["/blocks", "Blocks", Blocks, "grid"],
   ["/promos", "Promos", Megaphone, "bag"],
   ["/surveys", "Surveys", MessagesSquare, "people"],
-  ["/landing-pages", "Landing pages", PanelsTopLeft, "route"],
-  ["/config", "Configuration", Settings2, "gear"],
+  ["/landing-pages", "Landing pages", PanelsTopLeft, "page"],
+  ["/config", "Publish", Settings2, "check"],
+  ["/config?view=activity", "Activity", Clock, "clock"],
 ] as const satisfies readonly (readonly [string, string, LucideIcon, FrameIconName])[];
 
 /** Whether `pathname` is `href` or a page below it. Overview (`/`) matches only itself. */
@@ -87,15 +92,49 @@ export function htmlAttributeStore(attribute: string, storageKey: string) {
   };
 }
 
-const theme = htmlAttributeStore("data-ds-mode", THEME_STORAGE_KEY);
+type Preference = Mode | "auto";
+const theme = htmlAttributeStore("data-theme-preference", THEME_STORAGE_KEY);
+
+function readPreference(): Preference {
+  let value = theme.read();
+  if (!value) {
+    try {
+      value = localStorage.getItem(THEME_STORAGE_KEY);
+    } catch {
+      value = document.documentElement.getAttribute("data-ds-mode");
+    }
+  }
+  return value === "dark" || value === "light" ? value : "auto";
+}
+
+export function useThemePreference() {
+  const saved = useSyncExternalStore(theme.subscribe, readPreference, () => null);
+  const value = saved ?? "auto";
+  const [systemDark, setSystemDark] = useState<boolean>();
+  useLayoutEffect(() => {
+    if (value !== "auto" || !window.matchMedia) return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const update = () => setSystemDark(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, [value]);
+  const mode: Mode = value === "auto" ? (systemDark ? "dark" : "light") : value;
+  useLayoutEffect(() => {
+    // Keep the pre-paint mode until hydration has read the preference and OS setting.
+    if (
+      saved === null ||
+      (saved === "auto" && systemDark === undefined && typeof window.matchMedia === "function")
+    )
+      return;
+    document.documentElement.setAttribute("data-ds-mode", mode);
+  }, [mode, saved, systemDark]);
+  return { mode, value, onChange: (choice: Preference) => theme.write(choice) };
+}
 
 export function useThemeMode(): [Mode, () => void] {
-  const mode: Mode = useSyncExternalStore(
-    theme.subscribe,
-    () => (theme.read() === "dark" ? "dark" : "light"),
-    () => "light",
-  );
-  return [mode, () => theme.write(mode === "dark" ? "light" : "dark")];
+  const { mode, onChange } = useThemePreference();
+  return [mode, () => onChange(mode === "dark" ? "light" : "dark")];
 }
 
 type HistoryMethod = History["pushState"];
@@ -164,6 +203,7 @@ export interface EmbeddedState {
   embedded: boolean;
   /** Embedding came from `?embedded=1`, so in-app links must carry it. */
   queryEmbedded: boolean;
+  opened?: string;
 }
 
 export const EmbeddedContext = createContext<EmbeddedState>({
@@ -173,19 +213,36 @@ export const EmbeddedContext = createContext<EmbeddedState>({
 
 /** `next/link` for in-app routes that keeps `?embedded=1` when the URL enabled embedding. */
 export function WorkspaceLink({ href, ...props }: ComponentProps<typeof Link> & { href: string }) {
-  const { queryEmbedded } = useContext(EmbeddedContext);
-  return <Link {...props} href={withEmbeddedQuery(href, queryEmbedded)} />;
+  const { queryEmbedded, opened } = useContext(EmbeddedContext);
+  return <Link {...props} href={workspaceHref(href, queryEmbedded, opened)} />;
+}
+
+export const WorkspaceReload = createContext<(() => void) | undefined>(undefined);
+
+export function RetryRead() {
+  return (
+    <a
+      href=""
+      onClick={(event) => {
+        // Reload even if a fragment would turn this into a same-document navigation.
+        event.preventDefault();
+        window.location.reload();
+      }}
+    >
+      Try again
+    </a>
+  );
 }
 
 export function ThemeToggle() {
-  const [mode, toggle] = useThemeMode();
+  const { mode, onChange } = useThemePreference();
   const Icon = mode === "dark" ? Sun : Moon;
   return (
     <button
       type="button"
       className="btn-secondary shell-utility-btn"
       aria-label={mode === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-      onClick={toggle}
+      onClick={() => onChange(mode === "dark" ? "light" : "dark")}
     >
       <Icon size={17} aria-hidden="true" />
     </button>
@@ -253,14 +310,27 @@ export function WorkspaceStatus({ state }: { state: WorkspaceState }) {
 }
 
 /** The compact horizontal primary nav the Tier-1 workspace shows in place of the rail. */
+export function useCurrentRoute(pathname: string) {
+  const query = useSyncExternalStore(
+    subscribeLocation,
+    () => window.location.search,
+    () => "",
+  );
+  const params = new URLSearchParams(query);
+  if (pathname === "/config" && params.get("view") === "activity") return "/config?view=activity";
+  if (pathname === "/config" && params.get("view") === "transfer") return "/config?view=transfer";
+  if (pathname === "/" && (params.get("edit") || params.get("new") === "1")) return "/experiments";
+  return pathname;
+}
 export function EmbeddedNav({ pathname }: { pathname: string }) {
+  const current = useCurrentRoute(pathname);
   return (
     <nav aria-label="Primary" className="embedded-nav">
       {routes.map(([href, label, Icon]) => (
         <WorkspaceLink
           key={href}
           href={href}
-          aria-current={isRouteActive(pathname, href) ? "page" : undefined}
+          aria-current={isRouteActive(current, href) ? "page" : undefined}
         >
           <Icon size={16} aria-hidden="true" />
           {label}
@@ -272,6 +342,7 @@ export function EmbeddedNav({ pathname }: { pathname: string }) {
 
 /** Shopify Admin shows these links in its own menu, below the app's name. */
 export function ShopifyNavMenu() {
+  const { queryEmbedded, opened } = useContext(EmbeddedContext);
   return (
     <ui-nav-menu>
       {/* Shopify does not show this one. It is where the app's name leads. */}
@@ -279,7 +350,10 @@ export function ShopifyNavMenu() {
         Archway
       </a>
       {routes.map(([href, label]) => (
-        <a key={href} href={adminApiPath(href).replace(/(.)\/$/, "$1")}>
+        <a
+          key={href}
+          href={workspaceHref(adminApiPath(href).replace(/(.)\/$/, "$1"), queryEmbedded, opened)}
+        >
           {href === "/" ? "Convert overview" : label}
         </a>
       ))}
@@ -310,6 +384,16 @@ export function AllAppsLink({ opened = openedWith }: { opened?: string }) {
 }
 
 /** The title the shared menu shows for this page, or null where the page draws its own. */
+export const DraftSlotContext = createContext<(node: HTMLDivElement | null) => void>(() => {});
+export const EditorNoticeSlotContext = createContext<
+  (slot: { dirty: boolean; noticeSlot: HTMLDivElement } | null) => void
+>(() => {});
+
+export const PromotionCountContext = createContext<((count: number) => void) | null>(null);
+export const FrameBackContext = createContext<((action: (() => void) | undefined) => void) | null>(
+  null,
+);
+export const EmbeddedStoreSlot = createContext<HTMLDivElement | null>(null);
 export const FrameTitleContext = createContext<string | null>(null);
 
 /** A page's title. The shared menu already shows the area's name, so it is not said twice. */
@@ -329,6 +413,11 @@ export function EmbeddedHeader({
   state: WorkspaceState;
   shopify?: boolean;
 }) {
+  const { search, store } = useAppSearch(
+    routes,
+    useContext(EmbeddedContext).queryEmbedded,
+    useContext(EmbeddedContext).opened,
+  );
   return (
     <>
       {shopify ? (
@@ -340,6 +429,7 @@ export function EmbeddedHeader({
         <EmbeddedNav pathname={pathname} />
       )}
       <div className="shell-utilities">
+        <FrameSearchControl appName="Convert" contextKey={store} search={search} />
         <WorkspaceStatus state={state} />
         <ThemeToggle />
       </div>
@@ -368,8 +458,9 @@ export function AppWorkspace({
   footer?: ReactNode;
   children: ReactNode;
 }) {
-  const [mode] = useThemeMode();
+  const { mode } = useThemePreference();
   const [state, reportState] = useWorkspaceState(live);
+  const [storeSlot, setStoreSlot] = useState<HTMLDivElement | null>(null);
   return (
     <WorkspaceStateContext.Provider value={reportState}>
       <div
@@ -384,16 +475,19 @@ export function AppWorkspace({
           Skip to main content
         </a>
         <header className="embedded-header">
+          <div ref={setStoreSlot} className="embedded-store" />
           <EmbeddedHeader pathname={pathname} state={state} shopify={shopify} />
         </header>
-        <main
-          id="main-content"
-          tabIndex={-1}
-          className="embedded-main convert-page"
-          data-focus-mode={focusMode ? "true" : undefined}
-        >
-          {children}
-        </main>
+        <EmbeddedStoreSlot.Provider value={storeSlot}>
+          <main
+            id="main-content"
+            tabIndex={-1}
+            className="embedded-main convert-page"
+            data-focus-mode={focusMode ? "true" : undefined}
+          >
+            {children}
+          </main>
+        </EmbeddedStoreSlot.Provider>
         {footer}
       </div>
     </WorkspaceStateContext.Provider>

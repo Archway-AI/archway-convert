@@ -4,15 +4,21 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 
 `DESIGN.md` in `archway-console` lists the agreed drawings. This app's are 2.7 Convert.
 
-## Today, 22 December 2026
+## Today, 27 December 2026
 
 - In its own window, Convert draws the shared menu, `AppFrame` from `@archwayai/ui/frame`, with its own pages in it. It does this with or without Console.
 - On a Commerce store it is not a tab in Commerce's menu yet, because `AppFrame` has no tab row.
 - Inside another host (`?embedded=1` or `CONVERT_ADMIN_EMBEDDED=1`) it draws no Archway frame, only its own links. Inside Shopify it draws no links either: Shopify Admin shows them in its menu, and "All apps" in the header goes back to the Archway app's first page. A window keeps the layout it opened with.
 - A number with nothing behind it is "-", not zero. Incremental revenue is "-" until a comparison has an order that can be counted; a test with orders in two currencies cannot be.
 - Pages follow their own width, not the window's, because the menu takes some of it. Use `@container convert-page` in `admin.css`.
-- There is no sign-in page. A first visit says that the session expired.
+- Console sign-in still follows the configured redirect. A session error offers a way back when a Console address is available.
 - The server receives and forwards the Console token.
+- Overview shows results. Experiments lists the same workspace at `/experiments` and opens an editor at `/experiments/<key>`. Existing Overview links still open the editor.
+- Search uses the current store profile and staged edits. It offers pages and actions alone until the workspace has loaded.
+- Publish and Activity share the configuration route. Convert settings opens Import and export. Guided builders and Source JSON are under For developers on Publish. Publishing requires a checked plan. Saving a draft only stages it.
+- Survey names open their answer reports. The table keeps live settings editable when only response reporting fails. The report shows order subtotals by answer when the reporting currency is known.
+- Experiment results expand in the list. Store setup opens from Blocks when the Shopify store has a published checkout, thank-you or order-status placement.
+- The frame owns the title row and phone navigation. Shared table phone slots keep status, essential values and row actions available.
 
 ## Where it is in the code
 

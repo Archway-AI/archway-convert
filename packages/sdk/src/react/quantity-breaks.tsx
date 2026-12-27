@@ -1,5 +1,6 @@
 "use client";
-import { useId, useRef, useState } from "react";
+import { inline, group } from "./store-layout.js";
+import { type ReactNode, useId, useRef, useState } from "react";
 import {
   evaluateBundleBuilder,
   evaluateQuantityBreaks,
@@ -72,36 +73,123 @@ export function useQuantityBreaks(config: QuantityBreakConfig, input: QuantityBr
   };
 }
 
+const mutedText = { color: "var(--ds-muted, color-mix(in srgb, currentColor 75%, transparent))" };
 export function QuantityBreakSelector({
   config,
   input,
   label = "Quantity",
+  singleItemLabel = "One item",
   locale = "en-US",
 }: {
   config: QuantityBreakConfig;
   input: QuantityBreakInput;
   label?: string;
+  singleItemLabel?: string;
   locale?: string;
 }) {
   const name = useId();
   const state = useQuantityBreaks(config, input);
+  const [invalid, setInvalid] = useState<string>();
   if (state.action.kind === "hidden") return null;
   const money = (amount: number) => formatMoneyCents(amount, state.currencyCode, locale);
   return (
-    <fieldset disabled={state.pending}>
-      <legend>{label}</legend>
-      {state.tiers.map((tier) => (
-        <label key={tier.minQuantity}>
-          <input
-            type="radio"
-            name={name}
-            value={tier.minQuantity}
-            checked={tier.minQuantity === state.quantity}
-            onChange={() => state.setQuantity(tier.minQuantity)}
-          />
-          {tier.minQuantity} × {money(tier.unitPriceCents)} {tier.badge}
-        </label>
-      ))}
+    <fieldset
+      disabled={state.pending}
+      aria-labelledby={name}
+      style={{
+        minWidth: 0,
+        margin: 0,
+        padding: "1rem",
+        borderRadius: "0.75rem",
+        fontSize: "0.8125rem",
+        lineHeight: "1.125rem",
+      }}
+    >
+      <strong
+        id={name}
+        style={{
+          display: "block",
+          margin: 0,
+          paddingBottom: "0.75rem",
+          borderBottom: "1px solid color-mix(in srgb,currentColor 12%,transparent)",
+          fontSize: "0.875rem",
+          lineHeight: "1.25rem",
+          fontWeight: 500,
+        }}
+      >
+        {label}
+      </strong>
+      <ul style={{ listStyle: "none", padding: 0 }}>
+        {state.tiers.map((tier) => (
+          <li key={tier.minQuantity}>
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "0.5em",
+                cursor: "pointer",
+                paddingBlock: "0.4em",
+              }}
+            >
+              <input
+                type="radio"
+                style={{ position: "absolute", clipPath: "inset(50%)", height: 1, width: 1 }}
+                onFocus={(event) =>
+                  (event.currentTarget.parentElement!.style.outline = "2px solid currentColor")
+                }
+                onBlur={(event) => (event.currentTarget.parentElement!.style.outline = "")}
+                name={name}
+                value={tier.minQuantity}
+                checked={invalid === undefined && tier.minQuantity === state.quantity}
+                onChange={() => {
+                  setInvalid(undefined);
+                  state.setQuantity(tier.minQuantity);
+                }}
+              />
+              <span style={mutedText}>
+                {tier.minQuantity === 1 ? singleItemLabel : tier.minQuantity + " or more"}{" "}
+                {tier.badge}
+              </span>
+              <span style={{ marginInlineStart: "auto" }}>
+                {tier.reward.type === "percent_off" && tier.reward.percent > 0
+                  ? tier.reward.percent + "% off"
+                  : money(tier.unitPriceCents)}
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+      <label style={{ display: "grid", gap: "0.4em", fontWeight: 500 }}>
+        Quantity
+        <input
+          type="number"
+          min={1}
+          step={1}
+          style={{
+            color: "inherit",
+            backgroundColor: "transparent",
+            fontSize: "0.875rem",
+            fontWeight: 400,
+            minHeight: "2.25rem",
+            margin: 0,
+          }}
+          value={invalid ?? state.quantity}
+          aria-invalid={invalid !== undefined}
+          onChange={({ currentTarget: field }) => {
+            const value = field.valueAsNumber;
+            if (
+              !Number.isSafeInteger(value) ||
+              value < 1 ||
+              !Number.isSafeInteger(value * input.unitPriceCents + state.addonTotalCents)
+            ) {
+              setInvalid(field.value);
+              return;
+            }
+            setInvalid(undefined);
+            state.setQuantity(value);
+          }}
+        />
+      </label>
       {state.action.kind === "direct_add" && (
         <>
           {state.sellingPlanId?.trim() && (
@@ -135,31 +223,58 @@ export function QuantityBreakSelector({
           ))}
         </>
       )}
-      <output>
-        {state.quantity} × {money(state.unitPriceCents)} · Total {money(state.totalCents)} · Save{" "}
-        {money(state.savingsCents)}
-      </output>
-      <button type="button" disabled={!state.canSubmit} onClick={state.add}>
+      {invalid !== undefined ? (
+        <p role="alert">Enter a valid whole quantity of at least one.</p>
+      ) : (
+        <output
+          style={{
+            display: "grid",
+            gridTemplateColumns: "1fr auto",
+            gap: "0.5em",
+            marginBlock: "1em",
+          }}
+        >
+          <span style={mutedText}>Savings</span>
+          <span>{money(state.savingsCents)}</span>
+          <span style={mutedText}>Total</span>
+          <span>{money(state.totalCents)}</span>
+        </output>
+      )}
+      <button
+        type="button"
+        style={{
+          width: "100%",
+          fontSize: "inherit",
+          fontWeight: 500,
+          minHeight: "2rem",
+          margin: 0,
+        }}
+        disabled={!state.canSubmit || invalid !== undefined}
+        onClick={state.add}
+      >
         {state.action.kind === "launch_configurator" ? "Configure" : "Add to cart"}
       </button>
-      {state.error && <p role="alert">Unable to complete the selection. Please try again.</p>}
+      {state.error && <p role="alert">Unable to complete the selection. Try again.</p>}
     </fieldset>
   );
 }
 
-export type BundleChoice = Omit<BundleItem, "quantity"> & { label: string };
+export type BundleChoice = Omit<BundleItem, "quantity"> & { label: string; image?: ReactNode };
 
 export function BundleBuilder({
   config,
   items,
   label = "Build a box",
+  instructions,
   locale = "en-US",
 }: {
   config: BundleBuilderConfig;
   items: readonly BundleChoice[];
+  instructions?: string;
   label?: string;
   locale?: string;
 }) {
+  const heading = useId();
   const { cart, onCartLinesAdd } = useConvertContext();
   const [counts, setCounts] = useState(new Map<string, number>());
   const choices = items.map((item, index) => {
@@ -176,39 +291,91 @@ export function BundleBuilder({
   );
   const money = (amount: number) => formatMoneyCents(amount, cart.currencyCode, locale);
   return (
-    <fieldset disabled={pending}>
-      <legend>{label}</legend>
-      {choices.map(({ key, item, quantity }) => (
-        <label key={key}>
-          {item.label}
-          <input
-            type="number"
-            min={0}
-            max={maxItemQty}
-            step={1}
-            value={quantity}
-            onChange={(event) => {
-              const value = Number(event.currentTarget.value);
-              if (Number.isSafeInteger(value) && value >= 0 && value <= maxItemQty)
-                setCounts((previous) => new Map(previous).set(key, value));
-            }}
-          />
-        </label>
-      ))}
-      <output>
-        {state.count} of {state.requiredCount} · Total {money(state.totalCents)} · Save{" "}
-        {money(state.savingsCents)}
-        {state.slots.map((slot) => (
-          <span key={slot.key}>
-            {" "}
-            {slot.key} {slot.selected} (min {slot.min}, max {slot.max})
-          </span>
-        ))}
-      </output>
-      <button type="button" disabled={!state.readyToAdd} onClick={add}>
-        Add box to cart
-      </button>
-      {error && <p role="alert">Unable to add the box. Please try again.</p>}
-    </fieldset>
+    <>
+      <h2
+        id={heading}
+        style={{
+          borderBottom: "1px solid color-mix(in srgb, currentColor 14%, transparent)",
+          paddingBottom: "0.85em",
+        }}
+      >
+        {label}
+      </h2>
+      <fieldset aria-labelledby={heading} style={group} disabled={pending}>
+        {instructions && <p>{instructions}</p>}
+        {choices.map(({ key, item, quantity }) => {
+          const slot = state.slots.find((s) => s.key === item.slotKey);
+          const fixed =
+            slot &&
+            slot.min > 0 &&
+            slot.min === slot.max &&
+            items.filter((choice) => choice.slotKey === slot.key).length === 1
+              ? slot.min
+              : undefined;
+          const set = (value: number) => setCounts((previous) => new Map(previous).set(key, value));
+          const units = fixed ?? (quantity || 1);
+          return (
+            <label style={{ ...inline, marginBlock: "1em" }} key={key}>
+              {item.image}
+              <span style={{ flex: 1 }}>
+                {item.label}
+                {units > 1 && " × " + units}
+                <br />
+                {money(item.unitPriceCents * units)}
+              </span>
+              {fixed ? (
+                <input
+                  type="checkbox"
+                  checked={quantity === fixed}
+                  onChange={(event) => set(event.currentTarget.checked ? fixed : 0)}
+                />
+              ) : (
+                <input
+                  type="number"
+                  style={{ maxWidth: "5em" }}
+                  min={0}
+                  max={maxItemQty}
+                  step={1}
+                  value={quantity}
+                  onChange={(event) => {
+                    const value = Number(event.currentTarget.value);
+                    if (Number.isSafeInteger(value) && value >= 0 && value <= maxItemQty)
+                      set(value);
+                  }}
+                />
+              )}
+            </label>
+          );
+        })}
+        <output
+          style={{
+            display: "grid",
+            gridTemplateColumns: "1fr auto",
+            gap: "0.65em",
+            marginBlock: "1em",
+          }}
+        >
+          {!state.readyToAdd && (
+            <span style={{ gridColumn: "1/-1" }}>
+              {state.count} of {state.requiredCount}
+              {state.slots.map((slot) => (
+                <span key={slot.key}>
+                  {" "}
+                  {slot.key} {slot.selected} (min {slot.min}, max {slot.max})
+                </span>
+              ))}
+            </span>
+          )}
+          Bundle discount<span>{money(-state.savingsCents || 0)}</span>
+          Total<span>{money(state.totalCents)}</span>
+        </output>
+        {error && (
+          <p role="alert">Could not add this bundle. Check your cart before trying again.</p>
+        )}
+        <button type="button" disabled={!state.readyToAdd} onClick={add}>
+          {error ? "Try again" : "Add bundle to cart"}
+        </button>
+      </fieldset>
+    </>
   );
 }

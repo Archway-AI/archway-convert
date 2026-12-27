@@ -14,24 +14,26 @@
   },
   "dependencies": {
     "@archway/convert-sdk": "workspace:^",
+    "@archwayai/console-kit": "0.1.1",
     "@archwayai/convert-config": "workspace:^",
     "@archwayai/convert-rules-engine": "workspace:^",
-    "@archwayai/console-kit": "0.1.1",
-    "@archwayai/ui": "0.14.0",
-    "@fontsource-variable/instrument-sans": "^5",
+    "@archwayai/ui": "file:archwayai-ui-0.14.0.tgz",
     "@fontsource-variable/geist-mono": "^5",
+    "@fontsource-variable/instrument-sans": "^5",
+    "jose": "5.10.0",
+    "lucide-react": "1.93.0",
     "next": "16.4.x",
     "react": "19.3.x",
-    "react-dom": "19.3.x",
-    "jose": "5.10.0",
-    "lucide-react": "1.93.0"
+    "react-dom": "19.3.x"
   },
   "devDependencies": {
+    "@tailwindcss/postcss": "4.3.3",
+    "@types/node": "24.19.2",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "playwright": "^1.57.0",
+    "tailwindcss": "4.3.3",
     "typescript": "5.9.3",
-    "vitest": "5.0.5",
-    "@types/node": "24.19.2",
-    "playwright": "^1.57.0"
+    "vitest": "5.0.5"
   }
 }

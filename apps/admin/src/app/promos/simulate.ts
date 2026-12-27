@@ -120,7 +120,7 @@ export function simulateBar(entry: Json, scenario: BarScenario) {
     ? evaluate(excluded)
     : firstMatch(eligibleContexts(entry, scenario.device), evaluate, ({ visible }) => visible);
   if (scenario.visitor === "excluded" && entry["enabled"] === false)
-    return { ...bar, suppressed: "Disabled" };
+    return { ...bar, suppressed: "Off" };
   const suppressed = bar.visible
     ? null
     : bar.reason === "currency_mismatch"

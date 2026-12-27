@@ -23,13 +23,16 @@ const post = (url: string, body: string, signal?: AbortSignal) =>
 const UNREACHABLE = "Could not reach Convert right now. Try again in a moment.";
 const errorMessages: Readonly<Record<string, string>> = {
   store_selection_required:
-    "Select a store in Archway Console before reviewing or applying changes.",
+    "Select a store in Archway Console before reviewing or publishing changes.",
   dual_credentials_rejected:
     "Your session sent conflicting credentials. Reload from Archway Console and try again.",
   forbidden: "Your account does not have permission to edit this store's configuration.",
+  "You do not have permission to modify this tenant.":
+    "Your account cannot publish changes to this store.",
   api_unavailable: UNREACHABLE,
   "Configuration API is unavailable.": UNREACHABLE,
-  tenant_mismatch: "The active store changed. Refresh to verify the store before applying changes.",
+  tenant_mismatch:
+    "The active store changed. Refresh to verify the store before publishing changes.",
 };
 /** Pins a request to the reviewed store, so the server refuses it after a store switch. */
 export const forTenant = (url: string, tenantId: string | undefined) =>
@@ -99,7 +102,7 @@ export async function publishProfile(
     if (response.status === 401 && data.error !== "dual_credentials_rejected")
       return settled({
         ok: false,
-        message: signInMessage("Sign in through Archway Console to apply changes."),
+        message: signInMessage("Sign in through Archway Console to publish changes."),
       });
     if (response.ok && (data.applied === true || data.noOp === true)) {
       const next = { version: Number(data.version), digest: String(data.digest) };
@@ -108,7 +111,7 @@ export async function publishProfile(
         tracked: next,
         message: data.applied
           ? `Changes applied. Version ${next.version} is live.`
-          : `No changes to apply. Version ${next.version} is current.`,
+          : `No changes to publish. Version ${next.version} is current.`,
       });
     }
     return settled(

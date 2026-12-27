@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup as render, renderToString } from "react-dom/server";
 
 const pathnameMock = vi.hoisted(() => vi.fn<() => string>(() => "/promos"));
-vi.mock("next/navigation", () => ({ usePathname: pathnameMock }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn() }),
+  usePathname: pathnameMock,
+}));
 
 import Shell, { AppWorkspace, ConvertShell } from "../src/app/shell";
 import {
@@ -17,9 +20,10 @@ import {
   isRouteActive,
   subscribeLocation,
 } from "../src/app/workspace";
-import { OffersTabs } from "../src/app/offers-tabs";
+
 import RouteError from "../src/app/error";
 import Loading from "../src/app/loading";
+import LoadingExperiments from "../src/app/experiments/loading";
 import { PageHeader } from "../src/page-header";
 import { ReportError } from "../src/report-error";
 
@@ -74,7 +78,7 @@ it("draws the shared menu in its own window, without Console", () => {
     expect(html).toContain(`href="${href}"`);
   // The menu says the page's name once, and the page still names its sample data.
   expect(html.match(/>Promos<\/h[12]>/g)).toHaveLength(1);
-  expect(html).toContain("Sample data");
+  expect(render(<PageHeader title="Promos" sample />)).toContain("Sample data");
   expect(html).not.toContain("Organization unavailable");
 });
 
@@ -107,7 +111,9 @@ it("offers a way back to Console from the account menu", () => {
     const link = 'a[href="https://console.archwayai.com"]';
     expect(accountMenu("https://console.archwayai.com").querySelector(link)).not.toBeNull();
     const without = accountMenu();
-    expect(without.textContent).toContain("Use dark mode");
+    expect(without.textContent).toContain("Auto");
+    expect(without.textContent).toContain("ThemeLightDarkAuto");
+    expect(without.textContent).not.toContain("Use dark mode");
     expect(without.textContent).not.toContain("Archway Console");
   } finally {
     act(() => root.unmount());
@@ -124,7 +130,7 @@ it("renders the env-embedded workspace without a sidebar and with clean links", 
   expect(html).not.toContain("<aside");
   expect(html).toContain('data-embedded="true"');
   expect(html).toContain('<main id="main-content"');
-  expect(routeCount(html)).toBe(7);
+  expect(routeCount(html)).toBe(9);
   expect(html).toContain('<a aria-current="page" href="/promos">');
   expect(html).toContain('href="/rulesets">Inspect offers</a>');
   expect(html).not.toContain("embedded=1");
@@ -146,14 +152,17 @@ it("hands its links to Shopify's menu inside Shopify, under the mount, and leads
   ).toEqual([
     ["/", "Archway"],
     ["/modules/convert", "Convert overview"],
-    ["/modules/convert/rulesets", "Rulesets"],
+    ["/modules/convert/experiments", "Experiments"],
+    ["/modules/convert/rulesets", "Offer rules"],
     ["/modules/convert/blocks", "Blocks"],
     ["/modules/convert/promos", "Promos"],
     ["/modules/convert/surveys", "Surveys"],
     ["/modules/convert/landing-pages", "Landing pages"],
-    ["/modules/convert/config", "Configuration"],
+    ["/modules/convert/config", "Publish"],
+    ["/modules/convert/config?view=activity", "Activity"],
   ]);
   expect(html).not.toContain("embedded-nav");
+  expect(html).toContain('class="aui-frame"');
   expect(html).toContain("All apps");
 });
 
@@ -171,6 +180,23 @@ it("goes back with the store and host only, never with Shopify's tokens", () => 
   act(() => root.unmount());
 });
 
+it("keeps store context on workspace links without copying credentials or stale edits", () => {
+  const html = render(
+    <EmbeddedContext.Provider
+      value={{
+        embedded: true,
+        queryEmbedded: true,
+        opened: "?shop=x.myshopify.com&host=abc&tenantId=one&edit=old&token=secret",
+      }}
+    >
+      <WorkspaceLink href="/config?view=transfer#file">Import</WorkspaceLink>
+    </EmbeddedContext.Provider>,
+  );
+  expect(html).toBe(
+    '<a href="/config?view=transfer&amp;embedded=1&amp;host=abc&amp;shop=x.myshopify.com&amp;tenantId=one#file">Import</a>',
+  );
+});
+
 it("server-renders ?embedded=1 with no sidebar and query-preserving links", () => {
   const html = render(
     <ConvertShell reportingConfigured={false} workspaceConfigured={false} initialQueryEmbedded>
@@ -186,14 +212,14 @@ it("server-renders ?embedded=1 with no sidebar and query-preserving links", () =
   expect(html).toContain('href="/surveys?embedded=1#top">Survey</a>');
 });
 
-it("keeps ?embedded=1 on the offers tabs", () => {
+it("keeps ?embedded=1 on the offer menu links", () => {
   const html = render(
     <ConvertShell reportingConfigured={false} workspaceConfigured={false} initialQueryEmbedded>
-      <OffersTabs active="blocks" />
+      <div />
     </ConvertShell>,
   );
-  expect(html).toContain('<a aria-current="page" href="/blocks?embedded=1">Placements</a>');
-  expect(html).toContain('<a href="/rulesets?embedded=1">Rulesets</a>');
+  expect(html).toContain('href="/blocks?embedded=1"');
+  expect(html).toContain('href="/rulesets?embedded=1"');
 });
 
 it("matches a route and the pages below it, and Overview only exactly", () => {
@@ -212,7 +238,7 @@ it("matches a route and the pages below it, and Overview only exactly", () => {
     const current = html.match(/<a [^>]*aria-current="page"[^>]*>/g);
     expect(current).toHaveLength(1);
     expect(current![0]).toContain('href="/rulesets"');
-    if (!envEmbedded) expect(html).toMatch(/<h1[^>]*>Rulesets<\/h1>/);
+    if (!envEmbedded) expect(html).toMatch(/<h1[^>]*>Offer rules<\/h1>/);
   }
 });
 
@@ -332,7 +358,7 @@ describe("workspace status hydration", () => {
         expect(container.querySelector("main")!.firstElementChild).toBe(serverMain);
         expect(container.querySelector("h1")!.textContent).toBe(title);
         expect(container.querySelector('[role="alert"]')!.textContent).toBe(
-          "Select a store in Archway Console to load this workspace.",
+          "Choose a store in Archway ConsoleConvert needs a connected store to open this workspace.Try again",
         );
       },
     );
@@ -349,7 +375,7 @@ describe("workspace status hydration", () => {
           "Promos",
         ]);
         expect(container.querySelector('[role="alert"]')!.textContent).toBe(
-          "Select a store in Archway Console to load this workspace.",
+          "Choose a store in Archway ConsoleConvert needs a connected store to open this workspace.Try again",
         );
       },
       false,
@@ -398,8 +424,19 @@ describe("workspace status", () => {
 });
 
 describe("recovery states", () => {
+  it("offers only the configured store picker for a missing store", () => {
+    const html = render(
+      <ReportError
+        title="Experiments"
+        error="store_selection_required"
+        consoleUrl="https://console.example.org"
+      />,
+    );
+    expect(html).toContain("Open Archway Console");
+    expect(html).not.toContain("Try again");
+  });
   it.each([
-    ["store_selection_required", 403, "Select a store in Archway Console to load this workspace."],
+    ["store_selection_required", 403, "Convert needs a connected store to open this workspace."],
     [
       "dual_credentials_rejected",
       401,
@@ -427,15 +464,16 @@ describe("recovery states", () => {
       503,
       "Archway Console sign-in is temporarily unavailable. Wait a moment and refresh this page.",
     ],
-    [
-      "api_unavailable",
-      502,
-      "Could not reach Convert right now. Check the connection and refresh this page.",
-    ],
+    ["api_unavailable", 502, "The Convert service is temporarily unavailable. Try again."],
   ])("explains %s", (error, status, message) => {
     const html = render(<ReportError title="Blocks" error={error} status={status} />);
-    expect(html).toContain(`<div role="alert" class="warning">${message}</div>`);
-    expect(html).toContain("<summary>Technical details</summary>");
+    const result = document.createElement("div");
+    result.innerHTML = html;
+    expect(result.querySelector('[role="alert"]')?.textContent).toContain(message);
+    if (error === "api_unavailable" || status === 403) {
+      expect(result.querySelector('[role="alert"] button')?.textContent).toBe("Try again");
+    }
+    expect(html).toContain("<summary><span>For developers</span>");
     expect(html).toContain("HTTP status: " + status);
     expect(html).toContain(`<code>${error}</code>`);
     expect(html).not.toMatch(/<details[^>]* open/);
@@ -445,7 +483,7 @@ describe("recovery states", () => {
     expect(render(<ReportError title="x" status={401} />)).toContain("Your session expired");
     expect(render(<ReportError title="x" status={403} />)).toContain("does not have permission");
     expect(render(<ReportError title="x" status={503} />)).toContain(
-      "The Convert service is temporarily unavailable. Wait a moment and refresh this page.",
+      "The Convert service is temporarily unavailable. Try again.",
     );
     expect(render(<ReportError title="x" />)).not.toContain("<details");
     const consoleUrl = "https://console.example.org";
@@ -456,6 +494,41 @@ describe("recovery states", () => {
     expect(render(<ReportError title="x" status={502} consoleUrl={consoleUrl} />)).not.toContain(
       link,
     );
+  });
+
+  it.each([
+    "/",
+    "/experiments",
+    "/experiments/example",
+    "/blocks",
+    "/promos",
+    "/rulesets",
+    "/surveys",
+    "/landing-pages",
+    "/config",
+    "/config?view=source",
+    "/config?view=transfer",
+    "/config?view=activity",
+  ])("offers retry alongside the pending read for %s", (path) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.useFakeTimers();
+    pathnameMock.mockReturnValueOnce(path.split("?")[0]!);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() =>
+        root.render(path.startsWith("/experiments") ? <LoadingExperiments /> : <Loading />),
+      );
+      expect(container.textContent).not.toContain("Try again");
+      act(() => {
+        vi.advanceTimersByTime(6000);
+      });
+      expect(container.textContent).toContain("Try again");
+      expect(container.querySelector('[aria-busy="true"]')).toBeTruthy();
+    } finally {
+      act(() => root.unmount());
+      vi.useRealTimers();
+    }
   });
 
   it("offers a retry from the route error boundary and announces loading", () => {
@@ -469,7 +542,7 @@ describe("recovery states", () => {
     const click = () => act(() => container.querySelector("button")!.click());
     act(() => root.render(<RouteError error={error} reset={reset} />));
     expect(container.querySelector("button")!.textContent).toBe("Try again");
-    expect(container.querySelector("details")!.textContent).toBe("Technical details123");
+    expect(container.querySelector("details")!.textContent).toBe("For developers123");
     click();
     expect(reset).toHaveBeenCalledOnce();
     act(() => root.render(<RouteError error={error} reset={reset} retry={retry} />));

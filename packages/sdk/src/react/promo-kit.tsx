@@ -1,5 +1,6 @@
 "use client";
 
+import { inline, dismiss, group, outline } from "./store-layout.js";
 import { useCountdown } from "./use-countdown.js";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
@@ -39,12 +40,10 @@ function SmartBar({ config, input, onDismiss }: BarProps) {
   if (dismissed || !bar.visible) return null;
   return (
     <div>
-      <div role="status">
-        {bar.message}
-        {bar.progressPercent !== undefined && (
-          <progress aria-label="Free shipping" max={100} value={bar.progressPercent} />
-        )}
-      </div>
+      <div role="status">{bar.message}</div>
+      {bar.progressPercent !== undefined && (
+        <progress aria-label="Free shipping" max={100} value={bar.progressPercent} />
+      )}
       {bar.ctaHref && (
         <a href={bar.ctaHref} rel={externalLinkRel(bar.ctaHref)}>
           {bar.ctaLabel ?? bar.ctaHref}
@@ -90,9 +89,10 @@ function Coupon({ incentive }: { incentive: NonNullable<PromoOverlayConfig["ince
   const [message, setMessage] = useState("");
   return (
     <div>
-      {incentive.label} <code>{incentive.couponCode}</code>
+      {incentive.label && <p>{incentive.label}</p>} <code>{incentive.couponCode}</code>
       <button
         type="button"
+        style={outline}
         onClick={async () => {
           try {
             await navigator.clipboard.writeText(incentive.couponCode);
@@ -135,15 +135,22 @@ type OverlayProps = {
   config: PromoOverlayConfig;
   input: PromoOverlayInput;
   open: boolean;
+  onOpen?: () => void;
   onDismiss: () => void;
   bridge?: Bridge | undefined;
 };
 
 /** The caller owns trigger timing and visitor state. Recheck eligibility before displaying. */
 export function PromoOverlay(props: OverlayProps) {
-  if (!props.open) return null;
+  if (!props.open && (!props.onOpen || !props.config.teaserLabel)) return null;
   const { eligible } = evaluatePromoOverlay(props.config, props.input);
   if (!eligible) return null;
+  if (!props.open)
+    return (
+      <button type="button" onClick={props.onOpen}>
+        {props.config.teaserLabel}
+      </button>
+    );
   return (
     <OfferDialog
       key={JSON.stringify([
@@ -208,12 +215,14 @@ function OfferDialog(props: OverlayProps) {
         if (event.target === event.currentTarget) onDismiss();
       }}
     >
-      <div>
-        <button type="button" aria-label="Dismiss offer" onClick={onDismiss}>
-          ×
-        </button>
+      <div style={{ padding: "1rem", display: "grid", gap: "1rem" }}>
+        <div style={{ ...inline, justifyContent: "space-between" }}>
+          <h2 id={title}>{config.heading}</h2>
+          <button style={dismiss} type="button" aria-label="Dismiss offer" onClick={onDismiss}>
+            × Dismiss
+          </button>
+        </div>
         {config.badge && <span>{config.badge}</span>}
-        <h2 id={title}>{config.heading}</h2>
         {config.body && <p>{config.body}</p>}
         {config.ctaHref && (
           <a href={config.ctaHref} rel={externalLinkRel(config.ctaHref)}>
@@ -251,7 +260,7 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
     return (
       <div>
         <p ref={statusRef} tabIndex={-1} role="status">
-          Thank you!
+          Thank you
         </p>
         {submission.result.incentive && <Coupon incentive={submission.result.incentive} />}
       </div>
@@ -290,24 +299,26 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
         setSubmission(result.ok ? { phase: "success", result } : { phase: "failed" });
       }}
     >
-      <fieldset disabled={pending}>
-        <legend>Contact details</legend>
-        {lead.channels.length > 1 &&
-          lead.channels.map((option) => (
-            <label key={option}>
-              <input
-                type="radio"
-                name={channelName}
-                checked={channel === option}
-                onChange={() => {
-                  setChannel(option);
-                  setConsent(false);
-                  setSubmission({ phase: "idle" });
-                }}
-              />
-              {option === "email" ? "Email" : "SMS"}
-            </label>
-          ))}
+      <fieldset disabled={pending} style={group} aria-label="Contact details">
+        <strong>Contact details</strong>
+        <div style={inline}>
+          {lead.channels.length > 1 &&
+            lead.channels.map((option) => (
+              <label style={inline} key={option}>
+                <input
+                  type="radio"
+                  name={channelName}
+                  checked={channel === option}
+                  onChange={() => {
+                    setChannel(option);
+                    setConsent(false);
+                    setSubmission({ phase: "idle" });
+                  }}
+                />
+                {option === "email" ? "Email" : "SMS"}
+              </label>
+            ))}
+        </div>
         <label>
           {email ? "Email address" : "Phone number"}
           <input

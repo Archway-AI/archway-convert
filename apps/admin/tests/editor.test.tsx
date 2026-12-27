@@ -58,15 +58,15 @@ it("tracks a no-op apply without inventing a new version", async () => {
   expect(await submitApply(text, { version: 7, digest })).toEqual({
     ok: true,
     tracked: { version: 7, digest },
-    message: "No changes to apply. Version 7 is current.",
+    message: "No changes to publish. Version 7 is current.",
   });
 });
 
 it("explains how to sign in, conflicts and outages", async () => {
-  respond({ error: "Sign in to apply changes." }, 401);
+  respond({ error: "Sign in to publish changes." }, 401);
   expect(await submitApply(text, { version: 7, digest })).toEqual({
     ok: false,
-    message: "Sign in through Archway Console to apply changes.",
+    message: "Sign in through Archway Console to publish changes.",
   });
   const conflict = "Configuration changed since this draft was loaded. Refresh and review again.";
   respond({ error: conflict }, 409);
@@ -111,15 +111,13 @@ it("renders the sample baseline as a disabled preview", () => {
   );
   expect(markup).toContain("<textarea");
   expect(markup).toContain("convert-profile.json");
-  expect(markup).toContain(
-    "Try changes on the sample store settings. Publishing stays off in preview.",
-  );
+  expect(markup).toContain("Sample data");
   expect(markup).toContain("Sign in through Archway Console");
   expect(markup).toContain("<p>Connect a live store to publish changes.</p>");
   expect(markup).toContain(review(sample).desiredDigest);
-  expect(markup).toMatch(/<button[^>]+disabled[^>]*>Apply<\/button>/);
+  expect(markup).toMatch(/<button[^>]+disabled[^>]*>Publish<\/button>/);
   expect(markup).toMatch(/data-variant="secondary"[^>]*>Validate</);
-  expect(markup).toMatch(/data-variant="primary"[^>]*>Review changes</);
+  expect(markup).toMatch(/data-variant="secondary"[^>]*>Review changes</);
   expect(markup).toMatch(/<code class="digest">[a-f0-9]{64}<\/code>/);
 });
 
@@ -129,9 +127,7 @@ it("renders the live baseline version", () => {
       baseline={{ source: "live", version: 7, digest, profile: sample, applyEnabled: true }}
     />,
   );
-  expect(markup).toContain(
-    "Review and publish changes to version 7 of your store settings. Never add passwords, API keys, or customer data.",
-  );
+  expect(markup).toContain("Never add passwords, API keys, or customer data.");
   // Nothing has changed yet, so there is nothing to count.
   expect(markup).toContain("Your store settings are up to date.");
   expect(markup).not.toMatch(/\d+ (added|updated|removed)/);
@@ -147,17 +143,20 @@ it("never asks a connected read-only store to connect", () => {
 
 const live = { source: "live", version: 7, digest, profile: sample, applyEnabled: true } as const;
 
-it("orders the page as change plan, guided builders, then collapsed source JSON", () => {
+it("shows validity next to the file controls", () => {
+  const html = renderToStaticMarkup(<ConfigView baseline={live} initialView="transfer" />);
+  expect(html).toMatch(/These settings are valid<.*?>Validate<.*?>Review changes</s);
+  expect(html).not.toContain("Your store settings are up to date.");
+});
+it("offers Source JSON beside the guided builders", () => {
   const markup = renderToStaticMarkup(<ConfigView baseline={live} />);
   const order = [">Change plan<", ">Guided builders<", 'id="profile"'].map((s) =>
     markup.indexOf(s),
   );
   expect(order.every((at) => at > 0)).toBe(true);
   expect(order).toEqual(order.toSorted((a, b) => a - b));
-  expect(markup).toMatch(
-    /<details class="technical"><summary>Technical details<\/summary><h3>Proposed SHA-256/,
-  );
-  expect(markup).toMatch(/<details><summary class="btn-secondary">Source JSON</);
+  expect(markup).toMatch(/Source JSON<\/button>.*?Proposed SHA-256 <code class="digest">/s);
+  expect(markup).not.toContain("<span>Source JSON</span>");
 });
 
 const renderPage = async (view?: string) =>
@@ -169,7 +168,7 @@ it("opens source JSON for ?view=source only", async () => {
   vi.stubEnv("CONVERT_API_URL", undefined);
   vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
   vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
-  expect(await renderPage("source")).toMatch(/<details open=""><summary[^>]*>Hide Source JSON</);
+  expect(await renderPage("source")).toMatch(/Hide Source JSON<\/button>/);
   for (const view of [undefined, "other"])
     expect(await renderPage(view)).not.toContain("<details open");
 });
@@ -209,16 +208,19 @@ it("renders readable before and after values", () => {
   );
   for (const line of [
     "<h3>Promo placement</h3>",
-    changed("enabled", "off", "on"),
-    changed("freeShippingThresholdCents", "$50.00", "$75.00"),
-    changed("messages[1]", "One", "Uno"),
-    "<h3>Survey</h3>",
-    changed("options.social.label", "Social media", "Social & Creators"),
+    changed("Status", "off", "on"),
+    changed("Free shipping threshold", "$50.00", "$75.00"),
+    changed("Message 1", "One", "Uno"),
+    `<h3>${survey!.prompt}</h3>`,
+    "Updated Survey",
+    changed("Answer 2 · Label", "Social media", "Social & Creators"),
     "<h3>Landing page</h3>",
-    "Removed <code>studio</code>",
+    "Removed Landing page",
   ])
     expect(markup).toContain(line);
   expect(markup).not.toContain("messages[2]");
+  expect(markup).toContain("<code>studio</code>");
+  expect(markup).toContain("<code>options.social.label</code>");
 });
 
 const change = (field: string, before: unknown, after: unknown) =>
@@ -270,7 +272,7 @@ it("never shows an overlay cart value in a currency the store did not set", () =
   const { changes } = review(desired, withMinimum(5000));
   const markup = renderToStaticMarkup(<PlanChanges changes={changes} draft={desired} />);
   expect(markup).toContain(
-    changed("triggers[1].minCents", "5,000 minor units", "7,500 minor units"),
+    changed("Trigger 1 · Minimum subtotal", "5,000 minor units", "7,500 minor units"),
   );
   expect(markup).not.toContain("$");
 });
@@ -304,7 +306,7 @@ it("keeps sentences that contain the word to apart", () => {
   const markup = renderToStaticMarkup(
     <PlanChanges changes={[change("body", "Add $10 to unlock", "Go to checkout to save")]} />,
   );
-  expect(markup).toContain(changed("body", "Add $10 to unlock", "Go to checkout to save"));
+  expect(markup).toContain(changed("Body", "Add $10 to unlock", "Go to checkout to save"));
 });
 
 it("asks for sign-in when a plan is unauthorized", async () => {
@@ -330,7 +332,7 @@ it("translates error codes into next steps for plan and apply", async () => {
     [
       403,
       "store_selection_required",
-      "Select a store in Archway Console before reviewing or applying changes.",
+      "Select a store in Archway Console before reviewing or publishing changes.",
     ],
     [
       401,
@@ -342,7 +344,7 @@ it("translates error codes into next steps for plan and apply", async () => {
     [
       403,
       "tenant_mismatch",
-      "The active store changed. Refresh to verify the store before applying changes.",
+      "The active store changed. Refresh to verify the store before publishing changes.",
     ],
   ] as const)
     for (const submit of [plan, apply]) {
@@ -366,6 +368,10 @@ async function mountEditor() {
         : Response.json({ applied: true, noOp: false, version: 8, digest: next });
     }),
   );
+  vi.stubGlobal(
+    "confirm",
+    vi.fn(() => true),
+  );
   const container = document.createElement("div");
   const root = createRoot(container);
   const show = (tenantId: string | undefined) =>
@@ -378,7 +384,11 @@ async function mountEditor() {
       ),
     );
   const button = (name: string) =>
-    [...container.querySelectorAll("button")].find((b) => b.textContent === name)!;
+    [...container.querySelectorAll("button")].find(
+      (b) =>
+        b.textContent === name ||
+        (name === "Publish" && /^Publish \d+ changes?$/.test(b.textContent ?? "")),
+    )!;
   const source = () => container.querySelector<HTMLTextAreaElement>("#profile")!;
   return {
     urls,
@@ -407,8 +417,8 @@ it.each([
   await editor.show(tenantId);
   await editor.type(changedText);
   await editor.click("Review changes");
-  await vi.waitFor(() => expect(editor.button("Apply").disabled).toBe(false));
-  await editor.click("Apply");
+  await vi.waitFor(() => expect(editor.button("Publish").disabled).toBe(false));
+  await editor.click("Publish");
   expect(new Set(editor.urls)).toEqual(
     new Set(["/api/config/plan" + query, "/api/config/apply" + query]),
   );
@@ -420,14 +430,14 @@ it("drops local edits and the reviewed plan when the store changes", async () =>
   await editor.show(STORE_A);
   await editor.type(changedText);
   await editor.click("Review changes");
-  await vi.waitFor(() => expect(editor.button("Apply").disabled).toBe(false));
+  await vi.waitFor(() => expect(editor.button("Publish").disabled).toBe(false));
   // The same store keeps its edits when the page renders again.
   await editor.show(STORE_A);
   expect(editor.source().value).toBe(changedText);
 
   await editor.show(STORE_B);
   expect(editor.source().value).toBe(text);
-  expect(editor.button("Apply").disabled).toBe(true);
+  expect(editor.button("Publish").disabled).toBe(true);
   await editor.unmount();
 });
 
@@ -453,7 +463,7 @@ describe("auth recovery copy inside and outside Shopify Admin", () => {
   };
   const consoleCopy = {
     submitPlan: "Sign in through Archway Console to review changes.",
-    publishProfile: "Sign in through Archway Console to apply changes.",
+    publishProfile: "Sign in through Archway Console to publish changes.",
     fetchBaseline: "Sign in through Archway Console to load the latest version.",
   };
   afterEach(() => {
@@ -484,4 +494,23 @@ describe("auth recovery copy inside and outside Shopify Admin", () => {
       expect(await calls[name]()).toEqual({ ok: false, message: CONSOLE_DUAL });
     });
   }
+});
+
+it("names a shipping threshold in a compact review and keeps both amounts", () => {
+  const draft = {
+    promoPlacements: [
+      { key: "bar", kind: "promo_bar", currencyCode: "USD", freeShippingThresholdCents: 12000 },
+    ],
+  };
+  const html = renderToStaticMarkup(
+    <PlanChanges
+      compact="single"
+      changes={[change("freeShippingThresholdCents", 10000, 12000)]}
+      draft={draft}
+    />,
+  );
+  expect(html).toContain("Free shipping over $120");
+  expect(html).toContain("Promo, free shipping threshold");
+  expect(html).toContain("$100.00");
+  expect(html).toContain("$120.00");
 });

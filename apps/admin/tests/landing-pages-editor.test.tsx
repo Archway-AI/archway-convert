@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import "./form-controls";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup as render } from "react-dom/server";
@@ -453,6 +454,10 @@ describe("landing page drafts", () => {
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  vi.stubGlobal(
+    "confirm",
+    vi.fn(() => true),
+  );
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   sessionStorage.clear();
   for (const mock of Object.values(router)) mock.mockReset();
@@ -476,7 +481,10 @@ const shown = (selector?: string) =>
   );
 function button(name: string) {
   const match = [...container.querySelectorAll("button")].find(
-    (b) => b.textContent === name || b.getAttribute("aria-label") === name,
+    (b) =>
+      b.textContent === name ||
+      (name === "Publish" && /^Publish \d+ changes?$/.test(b.textContent ?? "")) ||
+      b.getAttribute("aria-label") === name,
   );
   if (!match) throw new Error("No button " + name);
   return match;
@@ -501,21 +509,21 @@ const settle = () => act(async () => void (await new Promise((done) => setTimeou
 it("previews the page with its address, targeting and offer slots", async () => {
   await mount(<LandingPagePreview entry={saved} profile={base.profile} domain="shop.example" />);
   const frame = ".preview-frame";
-  expect(shown()).toContain("Landing page preview");
+  expect(shown()).toContain("Preview");
   for (const text of [
-    "shop.example/studio-collection",
+    "shop.example/pages/studio-collection",
     "The studio collection",
     "UTM sources: newsletter",
     "Countries: US, CA",
     "Customer tags: vip",
     "Split test: Studio collection",
-    "Ruleset: Tableware pairings",
-    "NewVariant #42featured",
+    "Rule set: Tableware pairings",
+    "Product names are unavailable.Product 1NewAdd to bagProduct 2",
   ])
     expect(shown(frame)).toContain(text);
   expect(button("Add to bag").disabled).toBe(true);
   await click("Compare devices");
-  expect(container.querySelectorAll(frame)).toHaveLength(2);
+  expect(container.querySelectorAll(`dialog.device-comparison ${frame}`)).toHaveLength(2);
   await mount(
     <LandingPagePreview
       entry={{ ...saved, enabled: false, offerBindings: [] }}
@@ -627,17 +635,30 @@ function fakeApi(live: { version: number; digest: string; profile: Json }) {
 }
 
 describe("landing pages workspace", () => {
+  it("shows the page status and lets the merchant change it in the draft", async () => {
+    await mount(page({ initialEditKey: "studio" }));
+    const status = button("Live");
+    expect(status.textContent).toBe("Live");
+    expect(status.getAttribute("aria-checked")).toBe("true");
+    await act(async () => status.click());
+    expect(status.textContent).toBe("Draft");
+    expect(status.getAttribute("aria-checked")).toBe("false");
+    expect(shown()).toContain("Shoppers cannot visit this page until you set it to Live.");
+    await act(async () => status.click());
+    expect(status.textContent).toBe("Live");
+  });
+
   it("edits, previews, stages and publishes without touching advanced settings", async () => {
     const applied = fakeApi(base);
     await mount(page({ initialEditKey: "studio" }));
-    expect(shown("h2")).toBe("Edit landing page");
+    expect(shown("h1")).toBe("The studio collection");
     expect(shown()).toContain("selling plan for slot featured");
     expect(button("Save draft").disabled).toBe(true);
     await enter("Title", "Winter studio");
     expect(shown(".preview-frame")).toContain("Winter studio");
     await click("Save draft");
-    await click("Review and publish");
-    await click("Apply 1 change");
+    await click("Review changes");
+    await click("Publish 1 change");
     expect(findLandingPage(applied[0]!["profile"] as Json, "studio")).toEqual({
       ...saved,
       title: "Winter studio",
@@ -648,22 +669,24 @@ describe("landing pages workspace", () => {
     await mount(page({ initialEditKey: "studio" }));
     await enter("Page path", "gifts");
     expect(shown('[role="alert"]')).toBe(
-      "Landing page gifts already uses the path gifts. Choose another path.",
+      "This path is already in use. Landing page gifts uses /pages/gifts.",
     );
     expect(button("Save draft").disabled).toBe(true);
     await enter("Page path", "winter");
     await click("Save draft");
     await mount(page({ initialNew: true }));
-    expect(shown("h2")).toBe("New landing page");
+    expect(shown("h1")).toBe("New landing page");
     // The page still shows while its first slot has no variant.
     expect(shown(".preview-frame")).toContain("New collection");
     await enter("Variant ID", "mug");
     await enter("Page path", "winter");
-    expect(shown('[role="alert"]')).toContain("Landing page studio already uses the path winter.");
+    expect(shown('[role="alert"]')).toContain(
+      "This path is already in use. Landing page studio uses /pages/winter.",
+    );
     await enter("Page path", "spring");
-    await enter("Page key", "gifts");
+    await enter("Page ID", "gifts");
     expect(shown('[role="alert"]')).toContain("Key gifts already exists.");
-    await enter("Page key", "spring");
+    await enter("Page ID", "spring");
     await click("Save draft");
     expect(router.replace).toHaveBeenCalledWith("/landing-pages?edit=spring");
   });
@@ -675,7 +698,7 @@ describe("landing pages workspace", () => {
     fakeApi(withFlash);
     sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
     await mount(page({ initialEditKey: key }));
-    await click("Review and publish");
+    await click("Review changes");
     const conflict = `dialog [aria-label="Page path of ${key}"]`;
     expect(shown(conflict)).toContain(
       "Live store valueUsed by landing page flash (promo)Your draft valuepromo",
@@ -688,8 +711,10 @@ describe("landing pages workspace", () => {
     link.addEventListener("click", (event) => event.preventDefault());
     await act(async () => link.click());
     expect(container.querySelector("dialog")).toBeNull();
-    expect(shown('[role="alert"]')).toContain("Landing page flash already uses the path promo.");
-    await click("Review and publish");
+    expect(shown('[role="alert"]')).toContain(
+      "This path is already in use. Landing page flash uses /pages/promo.",
+    );
+    await click("Review changes");
     await click("Drop this change");
     expect(shown(".save-bar")).toContain("Nothing left to publish.");
   });
@@ -701,12 +726,12 @@ describe("landing pages workspace", () => {
     await click("Save draft");
     await mount(page({ initialNew: true }));
     await enter("Variant ID", "mug");
-    await enter("Page key", "second");
+    await enter("Page ID", "second");
     await enter("Page path", "studio-collection");
     await click("Save draft");
     await mount(page());
     await click("Remove draft of studio");
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown('dialog [role="status"]')).toBe(
       "Two landing pages use the same page path. Edit the path or drop the conflicting change before publishing.",
     );
@@ -714,7 +739,7 @@ describe("landing pages workspace", () => {
     expect(shown(conflict)).toContain("Used by landing page studio (studio-collection)");
     expect(container.querySelector(`${conflict} a`)!.textContent).toBe("Edit second");
     expect(shown("dialog")).not.toContain("Keep my edit");
-    expect(shown("dialog")).not.toContain("Apply");
+    expect(shown("dialog")).not.toContain("Publish");
     await click("Drop this change");
     expect(shown(".save-bar")).toContain("Nothing left to publish.");
     expect(fetch).not.toHaveBeenCalled();
@@ -742,11 +767,11 @@ describe("landing pages workspace", () => {
     });
     if (!commas.ok) throw new Error(commas.errors.join("\n"));
     await mount(page({ profile: commas.value, initialEditKey: "studio" }));
-    expect(field("UTM campaigns")).toBeUndefined();
+    expect(field("Link campaigns")).toBeUndefined();
     expect(shown()).toContain(
-      'UTM campaigns: "winter,2026". Saved values contain commas. Edit this list in Source JSON to avoid splitting them.',
+      'Link campaigns: "winter,2026". Saved values contain commas. Edit this list in Source JSON to avoid splitting them.',
     );
-    await enter("UTM sources", "newsletter, social");
+    await enter("Link sources", "newsletter, social");
     await click("Save draft");
     const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "landingPages");
     expect(edit!.entry["targeting"]).toEqual({
@@ -787,14 +812,14 @@ describe("landing pages workspace", () => {
     await click("Remove offer slot 1");
     await enter("Countries", "FR");
     await click("Save draft");
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown('dialog [aria-label="Offer slots of studio"]')).toContain(
       "Live store valuefeatured: bowl (Sale)Your draft valueaccessories: coaster-set",
     );
     expect(shown('dialog [aria-label="Targeting of studio"]')).toContain(
       "Live store valueCountries GBYour draft valueUTM sources newsletter; Countries FR; Customer tags vip",
     );
-    await click("Discard draft");
+    await click("Discard all");
     expect(router.push).toHaveBeenCalledWith("/landing-pages");
     expect(sessionStorage).toHaveLength(0);
   });
@@ -805,21 +830,51 @@ describe("landing pages workspace", () => {
     await mount(page({ initialEditKey: "studio" }));
     await enter("Title", "Mine");
     await click("Save draft");
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog h3")).toBe("Whole landing page");
     expect(shown("dialog")).toContain("Removed from the storeYour draft valueMine");
   });
 
+  it("reveals both missing identifiers when adding an offer", async () => {
+    await mount(page({ initialEditKey: "studio" }));
+    const details = field("Slot key")!.closest("table")!;
+    await click("Add offer");
+    const invalid = details.querySelectorAll('input[aria-invalid="true"]');
+    expect([...invalid].map((input) => input.closest("label")?.textContent)).toEqual([
+      "Slot key",
+      "Variant ID",
+    ]);
+  });
+
+  it("groups landing page technical fields in one disclosure", async () => {
+    await mount(page({ initialEditKey: "studio" }));
+    expect(
+      [...container.querySelectorAll("summary")].filter(
+        (el) => el.textContent === "For developers" && !el.closest("[hidden]"),
+      ),
+    ).toHaveLength(1);
+    const details = field("Slot key")!.closest("table")!;
+    expect(
+      [...details.querySelectorAll<HTMLInputElement>("td:first-child input")]
+        .slice(0, 4)
+        .map((node) => node.value),
+    ).toEqual(["featured", "gid://shopify/ProductVariant/42", "accessories", "coaster-set"]);
+    expect(
+      field("Store content document")!.closest("details")?.querySelector("summary")?.textContent,
+    ).toBe("For developers");
+    expect(shown(".preview-frame")).not.toMatch(/gid:\/\/|Slot key|Variant ID/);
+  });
   it("edits Brand Kit theme mode, displays live WCAG contrast badge, previews CSS vars, and imports sampled theme JSON", async () => {
     await mount(page({ initialEditKey: "studio" }));
     // Defaults to auto-match store theme CSS with 1-line helper
-    expect(shown(".brand-kit-fields")).toContain("Match store theme CSS (Auto)");
+    await click("Look and colors");
+    expect(shown(".brand-kit-fields")).toContain("Match the store theme");
     expect(shown(".brand-kit-fields")).toContain(
       "automatically matches your store's theme colors, fonts, and button radius",
     );
     expect(container.querySelector(".preview-page")?.getAttribute("data-brand-kit")).toBe("auto");
 
-    // Switch to Custom Brand Kit
+    // Switch to Set my own colors
     const customRadio = container.querySelector<HTMLInputElement>(
       'input[type="radio"][value="custom"]',
     )!;
@@ -832,14 +887,27 @@ describe("landing pages workspace", () => {
     expect(previewEl.style.getPropertyValue("--aw-accent")).toBe("#1d4ed8");
 
     // Lower contrast triggers live WCAG 2.1 AA warning badge AND blocks saving with an inline error
-    await enter("Accent (accent)", "#fde68a");
+    await enter("Accent", "#fde68a");
     expect(shown(".brand-kit-contrast")).toContain("WCAG 2.1 AA contrast issue");
-    expect(shown(".brand-kit-contrast")).toContain("accentFg/accent");
+    expect(shown(".preview-stack .brand-kit-contrast")).toContain("Button text is hard to read");
+    expect(shown(".preview-stack .brand-kit-contrast")).toContain(
+      "White on #fde68a is 1.25 to 1. It needs 4.5 to 1.",
+    );
     expect(shown('[role="alert"]')).toContain("WCAG 2.1 AA contrast");
-    expect(shown('[role="alert"]')).toContain("accentFg/accent");
+    expect(shown('[role="alert"]')).toContain("Button text is hard to read");
     expect(button("Save draft").disabled).toBe(true);
 
+    await click("Use dark button text");
+    expect(shown(".brand-kit-contrast")).toContain("WCAG 2.1 AA pass");
+    expect(button("Save draft").disabled).toBe(false);
+    await enter("Accent", "#111111");
+    await click("Use light button text");
+    expect(shown(".brand-kit-contrast")).toContain("WCAG 2.1 AA pass");
+    expect(button("Save draft").disabled).toBe(false);
     // Import live theme JSON rejects malformed JSON without breaking the form
+    expect(container.querySelector(".brand-kit-import summary")?.textContent).toContain(
+      "Paste sampled theme",
+    );
     const importArea = container.querySelector<HTMLTextAreaElement>(".brand-kit-import textarea")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
@@ -848,8 +916,10 @@ describe("landing pages workspace", () => {
       );
       importArea.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await click("Import theme tokens");
+    await click("Import colors");
     expect(shown(".brand-kit-import")).toContain("Unsafe sampled theme JSON");
+    expect(importArea.getAttribute("aria-invalid")).toBe("true");
+    expect(importArea.closest("details")?.querySelector("button")?.disabled).toBe(true);
 
     // Import valid sampled theme JSON populates all tokens, updates contrast badge and preview
     const sampled = JSON.stringify({
@@ -878,8 +948,9 @@ describe("landing pages workspace", () => {
       );
       importArea.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await click("Import theme tokens");
+    await click("Import colors");
     expect(shown(".brand-kit-contrast")).toContain("WCAG 2.1 AA pass");
+    expect(shown(".brand-kit-import")).toContain("Sampled colors loaded");
     expect(previewEl.style.getPropertyValue("--aw-bg")).toBe("#fafaf9");
     expect(previewEl.style.getPropertyValue("--aw-accent")).toBe("#0f766e");
     expect(previewEl.style.getPropertyValue("--aw-radius-card")).toBe("14px");
@@ -895,6 +966,18 @@ describe("landing pages workspace", () => {
       colors: { bg: "#fafaf9", accent: "#0f766e" },
       shape: { radiusCardPx: 14, radiusButtonPx: 20 },
     });
+  });
+
+  it("warns about saved colors before switching to the store theme without a logo", async () => {
+    const withColors = parseConvertProfile({
+      ...profile,
+      landingPages: [{ ...full, brandKit: { ...DEFAULT_BRAND_KIT, mode: "custom" } }],
+    });
+    if (!withColors.ok) throw new Error(withColors.errors.join("\n"));
+    await mount(page({ profile: withColors.value, initialEditKey: "studio" }));
+    const auto = container.querySelector<HTMLInputElement>('input[value="auto_theme"]')!;
+    await act(async () => auto.click());
+    expect(shown(".brand-kit-fields")).toContain("Publishing removes the saved custom colors.");
   });
 
   it("warns before saving when switching from a custom Brand Kit with logo assets to Auto", async () => {
@@ -969,8 +1052,8 @@ describe("configuration handoff for all four parts", () => {
     expect(JSON.parse(source().value)).toEqual(
       JSON.parse(JSON.stringify(applyStagedDraft(base.profile, all))),
     );
-    expect(button("Apply").disabled).toBe(false);
-    await click("Discard");
+    expect(button("Publish").disabled).toBe(false);
+    await click("Discard all");
     expect(source().value).toBe(before);
     expect(sessionStorage).toHaveLength(0);
   });

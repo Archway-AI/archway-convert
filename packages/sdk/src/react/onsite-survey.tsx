@@ -1,5 +1,6 @@
 "use client";
 
+import { inline, outline } from "./store-layout.js";
 import { useId, useState } from "react";
 import {
   submitOnsiteSurvey,
@@ -31,10 +32,11 @@ function Choices({
   onChange: (keys: string[]) => void;
 }) {
   return (
-    <div role={multi ? "group" : "radiogroup"}>
+    <div role={multi ? "group" : "radiogroup"} style={{ display: "grid", gap: "0.85em" }}>
       {options.map((o) => (
-        <label key={o.key}>
+        <label style={inline} key={o.key}>
           <input
+            style={{ width: "1.2em", height: "1.2em", margin: 0 }}
             type={multi ? "checkbox" : "radio"}
             name={name}
             value={o.key}
@@ -86,7 +88,17 @@ export function OnsiteMicroSurvey({ config, onSubmit, onDismiss }: Props) {
   const fText = !!followUp && (followUp.allowFreeText ?? fOptions.length === 0);
   const asking = !done && !followUp;
   return (
-    <div role="dialog" aria-modal="true" aria-labelledby={id}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={id}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          close();
+        }
+      }}
+    >
       <p id={id}>{followUp && !done ? followUp.prompt : config.prompt}</p>
       {asking && (config.questionType === "single_choice" || multi) && (
         <Choices
@@ -129,10 +141,13 @@ export function OnsiteMicroSurvey({ config, onSubmit, onDismiss }: Props) {
             />
           )}
           {fText && (
-            <textarea
-              aria-labelledby={id}
-              onChange={(e) => patchFollowUp({ text: e.target.value })}
-            />
+            <label>
+              Your answer
+              <textarea
+                aria-labelledby={id}
+                onChange={(e) => patchFollowUp({ text: e.target.value })}
+              />
+            </label>
           )}
         </>
       )}
@@ -147,15 +162,22 @@ export function OnsiteMicroSurvey({ config, onSubmit, onDismiss }: Props) {
           )}
         </p>
       )}
-      {error && <p role="alert">Please check your answer and try again.</p>}
-      {!done && (
-        <button type="button" onClick={submit}>
-          Submit
+      {error && <p role="alert">Check your answer and try again.</p>}
+      <div style={inline}>
+        {!done && (
+          <button type="button" onClick={submit}>
+            Submit
+          </button>
+        )}
+        <button
+          style={{ ...outline, width: done ? "100%" : "auto" }}
+          type="button"
+          aria-label="Close survey"
+          onClick={close}
+        >
+          Close survey
         </button>
-      )}
-      <button type="button" aria-label="Close survey" onClick={close}>
-        ×
-      </button>
+      </div>
     </div>
   );
 }

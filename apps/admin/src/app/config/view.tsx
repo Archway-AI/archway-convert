@@ -1,7 +1,8 @@
 import { serializeCanonicalProfile } from "@archwayai/convert-config";
 import { review, type ConfigBaseline } from "../../plan";
-import { PageTitle, WorkspaceStateSync } from "../workspace";
-import { ConfigActivityView, ConfigReviewView, ConfigTabs } from "./config-views";
+import { recoveryMessage } from "../../report-error";
+import { PageTitle, RetryRead, WorkspaceStateSync } from "../workspace";
+import { ConfigActivityView, ConfigReviewView } from "./config-views";
 import type { EditorView } from "./editor";
 
 export { ConfigActivityView };
@@ -17,10 +18,13 @@ export function ConfigView({
     return (
       <>
         <WorkspaceStateSync state="unavailable" />
-        <PageTitle>Configuration</PageTitle>
-        <ConfigTabs active="review" />
+        <PageTitle>{initialView === "transfer" ? "Import and export" : "Publish"}</PageTitle>
+
         <p className="warning" role="status">
-          {baseline.notice}
+          {baseline.notice}{" "}
+          {baseline.error !== "store_selection_required" &&
+            recoveryMessage(baseline.error, baseline.status)}{" "}
+          <RetryRead />
         </p>
       </>
     );

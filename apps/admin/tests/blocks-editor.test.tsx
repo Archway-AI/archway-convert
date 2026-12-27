@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import "./form-controls";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup as render } from "react-dom/server";
@@ -340,7 +341,7 @@ describe("block entries", () => {
 
   it("explains what is wrong in plain words", () => {
     expect(refused("upsell_offer", { blockType: "callout_banner" })).toContain(
-      "Block pair is saved as Upsell offer.",
+      "Block pair is saved as Product offer.",
     );
     expect(refused("upsell_offer", { surface: "cart" })).toContain(
       "cannot appear in this location",
@@ -899,6 +900,10 @@ describe("block drafts", () => {
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  vi.stubGlobal(
+    "confirm",
+    vi.fn(() => true),
+  );
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   sessionStorage.clear();
   for (const mock of Object.values(router)) mock.mockReset();
@@ -922,7 +927,10 @@ const shown = (selector?: string) =>
   );
 function button(name: string) {
   const match = [...container.querySelectorAll("button")].find(
-    (b) => b.textContent === name || b.getAttribute("aria-label") === name,
+    (b) =>
+      b.textContent === name ||
+      (name === "Publish" && /^Publish \d+ changes?$/.test(b.textContent ?? "")) ||
+      b.getAttribute("aria-label") === name,
   );
   if (!match) throw new Error("No button " + name);
   return match;
@@ -948,9 +956,20 @@ const preview = (entry: Json, from: Json = base.profile) =>
   mount(<BlockPreview entry={entry} profile={from} />);
 
 describe("block preview", () => {
+  it("uses a single known profile currency for the sample order only", async () => {
+    const { currencyCode: _currency, ...entry } = saved("upsell_offer");
+    await preview(entry, { blocks: [{ currencyCode: "USD" }] });
+    expect(shown()).toContain("Sample cart subtotal (USD)");
+    await enter("Sample cart subtotal", "92.00");
+    expect(shown(frame)).toContain("$92.00");
+    await preview(entry, { blocks: [{ currencyCode: "USD" }, { currencyCode: "JPY" }] });
+    await enter("Sample cart subtotal", "92.00");
+    expect(shown(frame)).toContain("9,200 minor units");
+  });
+
   it("draws every block type", async () => {
     await preview(saved("upsell_offer"));
-    expect(shown()).toContain("Block preview");
+    expect(shown()).toContain("Preview");
     expect(shown(frame)).toContain("Complete the set");
     expect(shown(frame)).toContain("Variant #42");
     expect(shown(frame)).toContain("Buy 2+: 10% off");
@@ -958,7 +977,7 @@ describe("block preview", () => {
 
     await preview({ ...saved("smart_cart_cross_sell"), rulesetKey: "pairings" });
     expect(container.querySelectorAll(".preview-offer-card")).toHaveLength(6);
-    expect(shown(frame)).toContain("Products chosen by Tableware pairings.");
+    expect(shown(frame)).not.toContain("Products chosen by Tableware pairings.");
     expect(shown(frame)).toContain("¥250 off each");
     expect(shown(frame)).toContain("Subscribe for repeat delivery");
 
@@ -970,16 +989,17 @@ describe("block preview", () => {
     expect(shown(frame)).toContain("No survey uses the key gone.");
     await preview(saved("control_holdout"));
     expect(shown(frame)).toContain("Quiet group");
-    expect(shown(frame)).toContain("Checkout pairings see no offer.");
+    expect(shown(frame)).toContain("This group sees no offer.");
     await preview(saved("smart_cart_addon"));
-    expect(container.querySelector<HTMLInputElement>(`${frame} [type=checkbox]`)!.checked).toBe(
-      true,
-    );
+    const addon = container.querySelector<HTMLButtonElement>(`${frame} [role=checkbox]`)!;
+    expect(addon.getAttribute("aria-checked")).toBe("true");
+    await act(async () => addon.click());
+    expect(addon.getAttribute("aria-checked")).toBe("false");
     expect(shown(frame)).toContain("Shoppers can upgrade this to a subscription.");
 
     await preview(saved("post_purchase_funnel"));
-    expect(shown(frame)).toContain("15% offTimer: 1:30");
-    expect(button("Accept offer").disabled).toBe(true);
+    expect(shown(frame)).toContain("15% offOffer time left · 1:30");
+    expect(field("Offer step")).toBeDefined();
     await enter("Offer step", "cups");
     expect(shown(frame)).toContain("Cups to match");
     expect(shown(frame)).toContain("Product chosen by Tableware pairings");
@@ -991,7 +1011,7 @@ describe("block preview", () => {
   it("moves the progress bar with the subtotal, in the block's own currency", async () => {
     await preview(saved("smart_cart_progress_bar"));
     expect(field("Sample cart subtotal (EUR)")!.value).toBe("25");
-    expect(shown(frame)).toContain("€25.00 away from Free shipping");
+    expect(shown(frame)).toContain("€25.00 to free shipping");
     expect(container.querySelector("progress")!.getAttribute("value")).toBe("2500");
     await enter("Sample cart subtotal", "80");
     expect(shown(frame)).toContain("Mug added");
@@ -999,21 +1019,21 @@ describe("block preview", () => {
     await enter("Sample cart subtotal", "500");
     expect(shown(frame)).toContain("All rewards unlocked");
     await enter("Sample cart subtotal", "");
-    expect(shown(frame)).toContain("€50.00 away from Free shipping");
+    expect(shown(frame)).toContain("Enter a sample subtotal");
     expect(shown()).not.toContain("$");
   });
 
   it("reads the sample subtotal exactly and survives half-typed amounts", async () => {
     await preview(barIn("EUR", 7036874417766402));
     await enter("Sample cart subtotal", "70368744177664.01");
-    expect(shown(frame)).toContain("€0.01 away from Free shipping");
+    expect(shown(frame)).toContain("€0.01 to free shipping");
     expect(shown(frame)).not.toContain("All rewards unlocked");
     await enter("Sample cart subtotal", "70368744177664.02");
     expect(shown(frame)).toContain("All rewards unlocked");
     await preview(barIn("EUR", 5000));
     for (const typed of ["-5", "1e", "99999999999999999999"]) {
       await enter("Sample cart subtotal", typed);
-      expect(shown(frame)).toContain("€50.00 away from Free shipping");
+      expect(shown(frame)).toContain("Enter a sample subtotal");
     }
   });
 
@@ -1029,8 +1049,18 @@ describe("block preview", () => {
     expect(shown()).toContain("Shoppers will not see this block until you enable it.");
     await click("Compare devices");
     expect(
-      [...container.querySelectorAll<HTMLElement>(frame)].map((node) => node.dataset["device"]),
+      [...container.querySelectorAll<HTMLElement>(`dialog.device-comparison ${frame}`)].map(
+        (node) => node.dataset["device"],
+      ),
     ).toEqual(["desktop", "mobile"]);
+    const phone = container.querySelector<HTMLButtonElement>(
+      "dialog.device-comparison .device-comparison-grid > div:first-child button:last-child",
+    )!;
+    expect(phone.textContent).toBe("Phone");
+    await act(async () => phone.click());
+    expect(
+      container.querySelectorAll('dialog.device-comparison [data-device="mobile"]'),
+    ).toHaveLength(2);
   });
 });
 
@@ -1072,6 +1102,43 @@ function fakeApi(live: { version: number; digest: string; profile: Json }) {
 }
 
 describe("blocks workspace", () => {
+  it("distinguishes shipping bars in the same place", async () => {
+    const bars = ["summer", "winter"].map((key) => ({ ...euro, key }));
+    await mount(page({ profile: { ...profile, blocks: bars } as typeof profile }));
+    for (const bar of bars)
+      expect(shown("tbody")).toMatch(new RegExp("Free shipping bar · [^·]+ · " + bar.key));
+  });
+
+  it("names a shipping bar and distinguishes single and multiple post-purchase offers", async () => {
+    await mount(page());
+    expect(shown()).toContain("Progress bar");
+    expect(shown()).not.toContain("Free shipping bar");
+    expect(shown()).toContain("Offers after payment");
+    await mount(page({ profile: sample }));
+    expect(shown()).toContain("Offer after payment");
+  });
+
+  it("selects a saved gift variant for a tier", async () => {
+    await mount(page({ initialEditKey: String(full.smart_cart_progress_bar["key"]) }));
+    expect(field("Gift product")).toBeInstanceOf(HTMLSelectElement);
+    await enter("Gift product", "teapot");
+    expect(field("Gift product")?.value).toBe("teapot");
+  });
+  it("keeps the previous survey name visible when the selection is cleared", async () => {
+    await mount(page({ initialEditKey: "source" }));
+    await enter("Survey", "");
+    expect((field("Survey") as HTMLSelectElement).selectedOptions[0]?.textContent).toContain(
+      "How did you first hear",
+    );
+    expect(button("Save draft").disabled).toBe(true);
+  });
+  it("shows a missing survey at the selector and prevents staging it", async () => {
+    await mount(page({ profile: { ...profile, surveys: [] }, initialEditKey: "source" }));
+    await enter("Display order", "2");
+    expect(shown()).toContain("Choose an available survey.");
+    expect(field("Survey")!.value).toBe("discovery");
+    expect(button("Save draft").disabled).toBe(true);
+  });
   it("edits, previews, stages and publishes without touching advanced settings", async () => {
     // A running experiment would keep its block at checkout.
     const paused = {
@@ -1080,27 +1147,28 @@ describe("blocks workspace", () => {
     };
     const applied = fakeApi({ ...base, profile: paused as Json });
     await mount(page({ profile: paused, initialEditKey: "pair" }));
-    expect(shown("h2")).toBe("Edit block");
-    expect(container.querySelector('.back-link[href="/blocks"] svg')).not.toBeNull();
+    expect(shown("h1")).toBe("Complete the set");
+    expect(container.querySelector('main a[href="/blocks"]')).not.toBeNull();
     expect(shown()).toContain("Unchanged advanced settings: bundles, custom line attributes");
     expect(button("Save draft").disabled).toBe(true);
-    expect(button("Reset edits").disabled).toBe(true);
+    expect(button("Discard").disabled).toBe(true);
     await enter("Heading", "Finish the table");
     expect(shown(frame)).toContain("Finish the table");
-    await enter("Currency code", "");
+    await enter("Currency", "");
     expect(shown('[role="alert"]')).toContain("Keep a 3-letter currency code.");
     expect(button("Save draft").disabled).toBe(true);
-    await click("Reset edits");
+    await click("Discard");
     await enter("Location", "thank_you");
+    expect(field("Placement slot")!.closest("details")?.open).toBe(false);
     expect(field("Placement slot")!.value).toBe("thank_you_after_details");
     await click("Save draft");
-    expect(shown(".save-bar")).toContain("1 draft change");
-    await click("Review and publish");
+    expect(shown(".save-bar")).toContain("1 change not published yet");
+    await click("Review changes");
     expect(
       [...container.querySelectorAll("dialog .changes strong")].map((node) => node.textContent),
-    ).toEqual(expect.arrayContaining(["location", "slot"]));
+    ).toEqual(expect.arrayContaining(["location", "Placement slot"]));
     expect(shown("dialog")).not.toContain("surface");
-    await click("Apply 1 change");
+    await click("Publish 1 change");
     expect(findBlock(applied[0]!["profile"] as Json, "pair")).toEqual({
       ...saved("upsell_offer"),
       surface: "thank_you",
@@ -1115,13 +1183,13 @@ describe("blocks workspace", () => {
     await mount(page({ initialEditKey: "progress" }));
     await enter("Cart threshold", "60");
     await click("Save draft");
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog h3")).toBe("Progress bar tiers");
     expect(shown("dialog")).toContain("Free shipping at ¥5,000 (Free shipping)");
     expect(shown("dialog")).toContain("Free shipping at ¥6,000 (Free shipping)");
     expect(shown("dialog")).not.toContain("$");
     await click("Keep my edit");
-    expect(button("Apply 1 change").disabled).toBe(false);
+    expect(button("Publish 1 change").disabled).toBe(false);
   });
 
   it("shows both currencies and amounts side by side when both sides changed both", async () => {
@@ -1131,10 +1199,10 @@ describe("blocks workspace", () => {
       moved({ ...bar, currencyCode: "JPY", tiers: [{ ...first, thresholdCents: 7000 }, ...rest] }),
     );
     await mount(page({ initialEditKey: "progress" }));
-    await enter("Currency code", "USD");
+    await enter("Currency", "USD");
     await enter("Cart threshold", "60");
     await click("Save draft");
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog h3")).toBe("Whole block");
     expect(shown('dialog [aria-label="Currency difference"]')).toContain("JPYYour draft valueUSD");
     expect(shown('dialog [aria-label="Progress bar tiers difference"]')).toMatch(
@@ -1151,10 +1219,10 @@ describe("blocks workspace", () => {
     await mount(page({ initialEditKey: "care" }));
     await enter("Title", "Mine");
     await click("Save draft");
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog h3")).toBe("Whole block");
-    expect(shown('dialog [aria-label="Block type difference"]')).toContain(
-      "Control holdoutYour draft valueCallout banner",
+    expect(shown('dialog [aria-label="Kind difference"]')).toContain(
+      "Comparison groupYour draft valueCallout banner",
     );
     expect(shown('dialog [aria-label="Location difference"]')).toContain(
       "CheckoutYour draft valueOrder status page",
@@ -1165,17 +1233,22 @@ describe("blocks workspace", () => {
 
   it("starts each new type in its own location and refuses a taken key", async () => {
     await mount(page({ initialNew: true }));
-    expect(shown("h2")).toBe("New block");
+    expect(shown("h1")).toBe("New block");
+    expect(
+      [...container.querySelectorAll('a[href="/blocks"]')].some(
+        (link) => link.textContent === "Cancel",
+      ),
+    ).toBe(true);
     await enter("Placement slot", "custom");
-    await enter("Block type", "smart_cart_progress_bar");
+    await enter("Kind", "smart_cart_progress_bar");
     expect(field("Location")!.value).toBe("cart");
     expect(field("Placement slot")!.value).toBe("before_total");
     // No currency is guessed, and the old type's preview does not linger.
     expect(shown('[role="alert"]')).toContain("Enter a 3-letter currency code");
     expect(shown(frame)).toContain("Fix the highlighted settings");
-    await enter("Currency code", "gbp");
-    expect(shown(frame)).toContain("£25.00 away from Free shipping");
-    await click("+ Add tier");
+    await enter("Currency", "gbp");
+    expect(shown(frame)).toContain("£25.00 to free shipping");
+    await click("Add tier");
     expect(container.querySelectorAll('[role="group"][aria-label^="Tier"]')).toHaveLength(2);
     await click("Remove tier 2");
     await enter("Block key", "pair");
@@ -1197,10 +1270,15 @@ describe("blocks workspace", () => {
     expect(edit).toMatchObject({ mode: "create", entry: { enabled: false } });
     expect(edit!.entry).not.toHaveProperty("experimentKey");
     await mount(page({ initialEditKey: "pair-copy" }));
-    expect(shown("h2")).toBe("Edit block");
+    expect(shown("h1")).toBe("Complete the set · Checkout, after items · pair-copy");
     await mount(page());
     expect(router.push).toHaveBeenCalledOnce();
-    expect(shown("main")).toContain("DisabledDraft changes");
+    expect(shown("main")).toContain("Draft changesCheckout, after items");
+    expect(
+      [...container.querySelectorAll('tbody td[data-phone="primary"] a')]
+        .slice(0, 2)
+        .map((a) => a.textContent),
+    ).toEqual(["Complete the set", "Complete the set copy"]);
     await click("Remove draft of pair-copy");
     expect(container.querySelector(".save-bar")).toBeNull();
     expect(container.querySelector('[aria-label="Edit pair-copy"]')).toBeNull();
@@ -1248,8 +1326,8 @@ describe("blocks workspace", () => {
 
   it("explains an unknown key and links back", async () => {
     await mount(page({ initialEditKey: "nope" }));
-    expect(shown("main")).toContain("No block uses the key nope.");
-    expect(container.querySelector('.warning a[href="/blocks"]')).not.toBeNull();
+    expect(shown("main")).toContain("This block is unavailable");
+    expect(container.querySelector('[data-slot="empty-state"] a[href="/blocks"]')).not.toBeNull();
   });
 
   it("edits one_click_order_amend on Thank-You upsells and strips mode off Checkout", async () => {
@@ -1273,18 +1351,20 @@ describe("blocks workspace", () => {
     expect(movedToCheckout).not.toHaveProperty("mode");
 
     await mount(page({ initialNew: true }));
-    expect(field("Accept mode")).toBeUndefined();
+    expect(field("When a shopper accepts")).toBeUndefined();
     await enter("Location", "thank_you");
-    expect(field("Accept mode")).toBeDefined();
-    await enter("Accept mode", "one_click_order_amend");
-    expect(shown(frame)).toContain("One-click order amend");
+    expect(field("When a shopper accepts")).toBeDefined();
+    await enter("When a shopper accepts", "one_click_order_amend");
+    expect(shown("form")).toContain("Accepting adds the product to the order they just placed.");
     await enter("Location", "checkout");
-    expect(field("Accept mode")).toBeUndefined();
-    expect(shown(frame)).not.toContain("One-click order amend");
+    expect(field("When a shopper accepts")).toBeUndefined();
+    expect(shown("form")).not.toContain(
+      "Accepting adds the product to the order they just placed.",
+    );
     await enter("Location", "thank_you");
-    expect(field("Accept mode")!.value).toBe("new_checkout");
-    await enter("Accept mode", "one_click_order_amend");
-    expect(shown(frame)).toContain("One-click order amend");
+    expect(field("When a shopper accepts")!.value).toBe("new_checkout");
+    await enter("When a shopper accepts", "one_click_order_amend");
+    expect(shown("form")).toContain("Accepting adds the product to the order they just placed.");
     await enter("Block key", "ty-one-click-ui");
     await click("Save draft");
     expect(stagedDomainEdits(readStoredDraft(SCOPE), "blocks")[0]).toMatchObject({
@@ -1348,18 +1428,69 @@ describe("configuration handoff for blocks", () => {
       );
       source().dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await click("Discard");
+    await click("Discard all");
     expect(shown('[role="alert"]')).toContain(
       "Source JSON changed amounts or currency on block progress after loading draft changes.",
     );
     expect(shown('[role="alert"]')).not.toContain("another key");
     await click("Review changes");
     await settle();
-    expect(button("Apply").disabled).toBe(true);
+    expect(button("Publish").disabled).toBe(true);
     await click("Restore Source JSON to before load");
     await settle();
     expect(source().value).toBe(original);
     expect(container.querySelector(".staged-banner")).toBeNull();
+  });
+
+  it("keeps the staged plan separate from invalid source and can restore without discarding", async () => {
+    fakeApi(base);
+    const care = saved("callout_banner");
+    sessionStorage.setItem(
+      draftStorageKey(SCOPE),
+      JSON.stringify(draftOf([{ ...care, title: "Edited title" }, care])),
+    );
+    await mount(
+      <ConvertShell reportingConfigured workspaceConfigured>
+        <Editor
+          initialProfile={JSON.stringify(profile)}
+          baselinePlan={review(profile, profile)}
+          currentVersion={7}
+          currentDigest={D1}
+          applyEnabled
+          workspace={{ ...base, source: "live", applyEnabled: true, tenantId: STORE }}
+          initialView="source"
+        />
+      </ConvertShell>,
+    );
+    expect(shown(".staged-banner")).toContain("You have 1 draft change from Blocks.");
+    const before = source().value;
+    await click("Load draft changes");
+    await settle();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        source(),
+        "{",
+      );
+      source().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("Validate");
+    await settle();
+    expect(shown(".publish-plan-row")).toContain("Edited title");
+    expect(source().closest("details")?.open).toBe(true);
+    expect(shown(".source-correction").match(/Source settings/g)).toHaveLength(1);
+    expect(shown(".source-correction")).toContain("Enter valid JSON.");
+    expect(source().closest("details")?.querySelector("summary")?.textContent).toBe(
+      "For developers",
+    );
+    expect(button("Publish 1 change").disabled).toBe(true);
+    expect(button("Load draft changes").disabled).toBe(true);
+    vi.mocked(window.confirm).mockReturnValueOnce(false);
+    await click("Restore before load");
+    expect(source().value).toBe("{");
+    await click("Restore before load");
+    await settle();
+    expect(source().value).toBe(before);
+    expect(shown(".staged-banner")).toContain("1 draft change");
   });
 
   it("keeps Apply off when a loaded block was renamed before Discard", async () => {
@@ -1393,12 +1524,12 @@ describe("configuration handoff for blocks", () => {
       );
       source().dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await click("Discard");
+    await click("Discard all");
     expect(shown('[role="alert"]')).toContain("Source JSON no longer has block care.");
     await click("Review changes");
     await settle();
-    expect(shown()).toContain("Apply is off until the discarded block changes are removed.");
-    expect(button("Apply").disabled).toBe(true);
+    expect(shown()).toContain("Publish is off until the discarded block changes are removed.");
+    expect(button("Publish").disabled).toBe(true);
     await click("Restore Source JSON to before load");
     await settle();
     expect(source().value).toBe(before);
@@ -1411,6 +1542,14 @@ describe("Shopify setup", () => {
   const withBlocks = (...blocks: Json[]) =>
     page({ profile: { ...profile, blocks: blocks.map((block) => BlockSchema.parse(block)) } });
 
+  async function openSetup() {
+    await click("Show blocks in your store");
+    const details = document.querySelector<HTMLDetailsElement>("#shopify-setup");
+    expect(details?.open).toBe(false);
+    await act(async () => details?.querySelector("summary")?.click());
+    expect(details?.open).toBe(true);
+  }
+
   it("shows the workspace ID and each saved slot the checkout extension draws", async () => {
     await mount(
       withBlocks(
@@ -1420,27 +1559,39 @@ describe("Shopify setup", () => {
         block("smart_cart_progress_bar", "progress"),
       ),
     );
-    const values = [...container.querySelectorAll("#shopify-setup code")].map((n) => n.textContent);
-    expect(values).toEqual([STORE, defaultSlotForType("callout_banner")]);
+    await openSetup();
+    const values = [...document.querySelectorAll<HTMLInputElement>("#shopify-setup input")].map(
+      (n) => n.value,
+    );
+    expect(values).toEqual([STORE]);
+    expect(document.querySelector("#shopify-setup details")).toBeNull();
+    expect(document.querySelector('[aria-label^="Copy Order status"]')).toBeTruthy();
   });
 
   it("copies the exact ID, and says so when the browser refuses", async () => {
     const writeText = vi.fn<(value: string) => Promise<void>>().mockResolvedValueOnce();
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
-    await mount(withBlocks(block("callout_banner", "care")));
-    await click("Copy Archway workspace ID");
+    await mount(withBlocks(block("upsell_offer", "pair")));
+    await openSetup();
+    const panel = document.querySelector("#shopify-setup");
+    const copy = panel?.querySelector<HTMLButtonElement>(
+      '[aria-label="Copy Archway workspace ID"]',
+    );
+    await act(async () => copy?.click());
     expect(writeText).toHaveBeenCalledWith(STORE);
-    expect(shown("#shopify-setup")).toContain("Copied");
+    expect(panel?.textContent).toContain("Copied");
+    expect(panel?.textContent).toContain("Checkout placement ID");
+    expect(panel?.querySelectorAll("button")).toHaveLength(1);
     writeText.mockRejectedValueOnce(new Error("denied"));
-    await click("Copy Archway workspace ID");
-    expect(shown("#shopify-setup")).toContain("Couldn't copy. Select the text and copy it.");
+    await act(async () => copy?.click());
+    expect(panel?.textContent).toContain("Clipboard unavailable. Select the value and copy it.");
   });
 
   it("stays hidden for sample data and for stores with only cart blocks", async () => {
     await mount(withBlocks(block("smart_cart_progress_bar", "progress")));
-    expect(container.querySelector("#shopify-setup")).toBeNull();
+    expect(shown()).not.toContain("Show blocks in your store");
     await mount(page({ source: "sample", tenantId: undefined }));
-    expect(container.querySelector("#shopify-setup")).toBeNull();
+    expect(shown()).not.toContain("Show blocks in your store");
   });
 });
 
@@ -1457,4 +1608,17 @@ it("never offers an editable sample when a configured store cannot be loaded", a
     expect(html).toContain('role="alert"');
     expect(html).not.toMatch(/Sample data|Complete the set|New block|<form/);
   }
+});
+
+it("selects configured variants and keeps manual IDs reachable", async () => {
+  await mount(page({ initialNew: true }));
+  const select = field("Featured products") as HTMLSelectElement;
+  expect(select?.tagName).toBe("SELECT");
+  const id = [...select.options].find((o) => o.value === "linen-towel")!.value;
+  await enter("Featured products", id);
+  expect(shown(".preview-frame")).toContain(id);
+  await enter("Featured products", ":manual:");
+  expect(field("Variant IDs")!.value).toBe(id);
+  await enter("Variant IDs", "one,two,three,four");
+  expect(button("Save draft").disabled).toBe(true);
 });

@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import "./form-controls";
 import { act, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -11,6 +12,7 @@ import Editor from "../src/app/config/editor";
 import {
   buildExperiment,
   buildOffer,
+  bundleVariants,
   buildPromo,
   buildSurvey,
   experimentDefaults,
@@ -39,6 +41,10 @@ const profileText = JSON.stringify(sample, null, 2);
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  vi.stubGlobal(
+    "confirm",
+    vi.fn(() => true),
+  );
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
   document.body.append(container);
@@ -73,10 +79,18 @@ function enter(label: string, value: string) {
   });
 }
 const button = (name: string) => {
-  const match = [...container.querySelectorAll("button")].find((b) => b.textContent === name);
+  const match = [...container.querySelectorAll("button")].find(
+    (b) =>
+      b.textContent === name ||
+      (name === "Publish" && /^Publish \d+ changes?$/.test(b.textContent ?? "")),
+  );
   if (!match) throw new Error("No button " + name);
   return match;
 };
+
+function selectTab(name: string) {
+  act(() => button(name).dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
+}
 
 function accepted(built: Built) {
   if (!built.ok) throw new Error(built.message);
@@ -86,6 +100,12 @@ function accepted(built: Built) {
 }
 
 const outputs = () => [...container.querySelectorAll("p[aria-live]")].map((p) => p.textContent);
+const offeredVariants = (index: number) =>
+  [
+    ...container
+      .querySelectorAll(".check-layout .columns > section")
+      [index]!.querySelectorAll("[data-offered-variant]"),
+  ].map((node) => node.textContent);
 
 describe("sample size calculator", () => {
   // Generated with crates/convert-kernel compute_sample_size at the same inputs.
@@ -148,21 +168,23 @@ describe("sample size calculator", () => {
     expect(shown()).toContain("17,943");
     expect(shown()).toContain("35,886");
     expect(shown()).toContain("18 days");
-    enter("Baseline conversion rate", "10");
-    enter("Smallest relative lift to detect (%)", "20");
+    enter("Conversion rate today", "10");
+    enter("Smallest lift you want to find (%)", "20");
     expect(shown()).toContain("Tests a move from 10.0% to 12.0% conversion.");
-    enter("Daily visitors", "1000");
+    enter("Visitors a day", "2.5");
+    expect(shown()).toContain("Enter a whole number of visitors.");
+    enter("Visitors a day", "1000");
     expect(shown()).toContain("3,841");
     expect(shown()).toContain("7,682");
     expect(shown()).toContain("8 days");
-    enter("Statistical power", "0.9");
-    enter("Significance level", "0.01");
+    enter("Chance to detect a real lift", "0.9");
+    enter("Confidence", "0.01");
     expect(shown()).not.toContain("3,841");
-    enter("Baseline conversion rate", "");
+    enter("Conversion rate today", "");
     expect(shown()).toContain("Enter a number in every field.");
     expect(shown()).not.toContain("Tests a move");
-    enter("Baseline conversion rate", "95");
-    expect(shown()).toContain("below a 100% conversion rate");
+    enter("Conversion rate today", "95");
+    expect(shown()).toContain("The test conversion rate must stay below 100%.");
     expect(shown()).not.toMatch(/NaN|Infinity/);
   });
 
@@ -184,6 +206,7 @@ describe("sample size calculator", () => {
     expect(computeSampleSize({ ...valid, mdeRelative: 0 })).toEqual({
       ok: false,
       message: "Enter a relative lift above 0%.",
+      field: "lift",
     });
     expect(computeSampleSize({ ...valid, alpha: 0.9 })).toEqual({
       ok: false,
@@ -207,6 +230,15 @@ const savedBundle = (built: Record<string, unknown>) =>
   ];
 
 describe("guided builders", () => {
+  it("offers only known variant IDs and leaves product IDs out of bundle lines", () => {
+    expect(
+      bundleVariants({
+        rulesets: [{ rules: [{ action: { variantIds: ["mug", "bowl", "mug"] } }] }],
+        blocks: [{ steps: [{ variantId: "dish", productId: "set" }] }],
+        other: { variantId: "private" },
+      }),
+    ).toEqual(["mug", "bowl", "dish"]);
+  });
   const profile = readDraft(profileText)!;
 
   it("builds promo bars with countdowns and consent-gated overlays", () => {
@@ -225,7 +257,7 @@ describe("guided builders", () => {
         messages: ["Free shipping on orders over $50", "Ends soon"],
         completedMessage: "You unlocked free shipping",
         freeShippingThresholdCents: 5000,
-        countdown: { mode: "fixed", endsAtIso: new Date("2027-02-01T09:30").toISOString() },
+        countdown: { mode: "fixed", endsAtIso: new Date("2027-02-01T09:30Z").toISOString() },
       }),
     );
     accepted(buildPromo(profile, { ...promoDefaults, countdown: "evergreen", durationHours: "2" }));
@@ -385,6 +417,15 @@ describe("guided builders", () => {
 
   it("attaches quantity breaks and bundles to an existing offer block", () => {
     const breaks = accepted(buildOffer(profile, { ...offerDefaults, blockKey: "pair" }));
+    expect(
+      accepted(
+        buildOffer(profile, {
+          ...offerDefaults,
+          blockKey: "pair",
+          tiers: "2 items: 10% off, 4 items: 15% off",
+        }),
+      ),
+    ).toEqual(breaks);
     expect(breaks["blocks"]).toContainEqual(
       expect.objectContaining({
         key: "pair",
@@ -575,9 +616,9 @@ describe("guided builders", () => {
     const update = vi.fn<(text: string) => void>();
     mount(<GuidedBuilders profileText={profileText} locked={false} onUpdateProfile={update} />);
     act(() => button("Add placement").click());
-    act(() => button("Experiment").click());
+    selectTab("Experiments");
     enter("Variant weight", "25");
-    expect(shown()).toContain("Control holdout weight 75%");
+    expect(shown()).toContain("Comparison group weight 75%");
     act(() => button("Add experiment").click());
     expect(update).toHaveBeenCalledTimes(2);
     const added = JSON.parse(update.mock.calls[1]![0]);
@@ -618,7 +659,7 @@ describe("guided builders", () => {
       />,
     );
     expect(markup.match(/<textarea/g)).toHaveLength(1);
-    expect(markup.match(/data-variant="primary"/g)).toHaveLength(2);
+    expect(markup.match(/data-variant="primary"/g)).toHaveLength(1);
     expect(markup.match(/>Validate</g)).toHaveLength(1);
     expect(markup).toContain(`<code class="digest">${digest}</code>`);
     expect(markup).toContain("Guided builders");
@@ -647,25 +688,20 @@ describe("guided builders", () => {
           applyEnabled
         />,
       );
-      expect(button("Apply").disabled).toBe(true);
+      expect(button("Publish").disabled).toBe(true);
       act(() => button("Add placement").click());
       await act(() => vi.advanceTimersByTimeAsync(10));
-      expect(shown()).toContain("Review changes before applying.");
-      expect(shown()).toContain("Added new-promo");
-      expect(button("Apply").disabled).toBe(false);
+      expect(shown()).toContain("Review changes before publishing.");
+      expect(shown()).toContain("Added Promo placement");
+      expect(container.querySelector(".entry details code")?.textContent).toBe("new-promo");
+      expect(button("Publish").disabled).toBe(false);
 
-      const source = container.querySelector("#profile")!.closest("details")!;
-      const toggle = (open: boolean) =>
-        act(() => {
-          source.open = open;
-          source.dispatchEvent(new Event("toggle"));
-        });
-      toggle(true);
+      act(() => button("Source JSON").click());
       expect(window.location.search).toBe("?view=source");
-      expect(source.querySelector("summary")?.textContent).toBe("Hide Source JSON");
-      toggle(false);
+      expect(container.querySelector("#source-editor")!.hasAttribute("hidden")).toBe(false);
+      act(() => button("Hide Source JSON").click());
       expect(window.location.search).toBe("");
-      expect(source.querySelector("summary")?.textContent).toBe("Source JSON");
+      expect(container.querySelector("#source-editor")!.hasAttribute("hidden")).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -696,7 +732,11 @@ const panel = () => {
       return match.querySelector<HTMLInputElement>("input, select")!;
     },
     press: (name: string) => {
-      const match = [...visible.querySelectorAll("button")].find((b) => b.textContent === name);
+      const match = [...visible.querySelectorAll("button")].find(
+        (b) =>
+          b.textContent === name ||
+          (name === "Publish" && /^Publish \d+ changes?$/.test(b.textContent ?? "")),
+      );
       if (!match) throw new Error("No button " + name);
       act(() => match.click());
     },
@@ -995,7 +1035,10 @@ describe("editing existing entries", () => {
         ...surveyFormFromEntry(survey),
         questionType: "nps",
       }),
-    ).toMatchObject({ ok: false, message: expect.stringContaining("depends on option social") });
+    ).toMatchObject({
+      ok: false,
+      message: expect.stringContaining("depends on the answer “Social media”"),
+    });
   });
 
   it("keeps guardrails and custom arms, and reweights standard experiments in place", () => {
@@ -1027,13 +1070,28 @@ describe("editing existing entries", () => {
     });
   });
 
+  it("asks before switching tabs and retains unsaved builder input", () => {
+    const update = vi.fn<(text: string) => void>();
+    mount(<Harness initial={profileText} onText={update} />);
+    type(panel().field("Placement key"), "unfinished");
+    vi.mocked(window.confirm).mockReturnValueOnce(false);
+    selectTab("Surveys");
+    expect(window.confirm).toHaveBeenCalledTimes(1);
+    expect(panel().field("Placement key").value).toBe("unfinished");
+    selectTab("Surveys");
+    expect(button("Surveys").getAttribute("aria-selected")).toBe("true");
+    selectTab("Promos");
+    expect(panel().field("Placement key").value).toBe("unfinished");
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it("loads the selected entry in Edit existing and saves only the shown change", () => {
     const update = vi.fn<(text: string) => void>();
     mount(<Harness initial={profileText} onText={update} />);
     panel().press("Edit existing");
     expect(panel().field("Message").value).toBe("Free shipping on the studio collection");
     type(panel().field("Existing placement"), "tableware-restock");
-    expect(panel().field("Enabled").checked).toBe(false);
+    expect(panel().field("Off").checked).toBe(false);
     expect(panel().field("Scroll depth (%)").value).toBe("60");
     type(panel().field("Heading"), "Back soon");
     panel().press("Update placement");
@@ -1042,11 +1100,11 @@ describe("editing existing entries", () => {
       find(JSON.parse(update.mock.lastCall![0]), "promoPlacements", "tableware-restock"),
     ).toEqual({ ...saved, heading: "Back soon" });
 
-    act(() => button("Survey").click());
+    selectTab("Surveys");
     panel().press("Edit existing");
     expect(container.querySelector(".option-rows")?.textContent).toContain("social");
     type(panel().field("Option 2"), "Social & Creators");
-    panel().press("+ Add option");
+    panel().press("Add answer");
     type(panel().field("Option 5"), "Podcast");
     panel().press("Update survey");
     expect(find(JSON.parse(update.mock.lastCall![0]), "surveys", "discovery")["options"]).toEqual([
@@ -1061,7 +1119,7 @@ describe("editing existing entries", () => {
   it("keeps the saved block of a cart experiment edited in the UI", () => {
     const update = vi.fn<(text: string) => void>();
     mount(<Harness initial={profileText} onText={update} />);
-    act(() => button("Experiment").click());
+    selectTab("Experiments");
     panel().press("Edit existing");
     type(panel().field("Existing experiment"), "cart-pair");
     type(panel().field("Name"), "Cart test");
@@ -1127,7 +1185,7 @@ describe("cart sandbox catalog", () => {
     );
   });
 
-  it("shortens Shopify variant ids for reading and keeps the full id for matching", () => {
+  it("labels variants in the cart and keeps the full id for matching", () => {
     const id = "gid://shopify/ProductVariant/9100000000023";
     const offered = "gid://shopify/ProductVariant/9100000000024";
     const rule = giftRule.rules[0]!;
@@ -1151,14 +1209,13 @@ describe("cart sandbox catalog", () => {
     );
     const item = control<HTMLSelectElement>("Cart item");
     expect(item.value).toBe(id);
-    expect(item.selectedOptions[0]!.textContent).toBe("Variant #9100000000023");
+    expect(item.selectedOptions[0]!.textContent).toBe("Product variant 1");
     expect(shown()).toContain(
-      "When cart includes variant #9100000000023, recommend Variant #9100000000024, linen-towel",
+      "When cart includes the selected variant, recommend 2 selected products (names unavailable)",
     );
     expect(shown()).toContain("recommend co-purchase recommendations");
-    expect(shown()).not.toContain("gid://");
-    expect(outputs()[0]).toContain("Variant #9100000000024");
-    expect(container.querySelector(`p[aria-live] code[title="${offered}"]`)).not.toBeNull();
+    expect(outputs()[0]).toContain("a selected product (name unavailable)");
+    expect(offeredVariants(0)).toContain(offered);
   });
 
   it("shortens whole Shopify ids only", () => {
@@ -1170,8 +1227,8 @@ describe("cart sandbox catalog", () => {
       `(cart includes variants #123, ${odd} or #123)`,
     );
     expect(collectCatalogItems([{ variantIds: [odd, id] }]).map(({ label }) => label)).toEqual([
-      "Variant " + odd,
-      "Variant #123",
+      "Product variant 1",
+      "Product variant 2",
     ]);
   });
 
@@ -1182,7 +1239,7 @@ describe("cart sandbox catalog", () => {
     expect(control<HTMLSelectElement>("Cart item").value).toBe("stoneware-mug");
     expect(control<HTMLInputElement>("Quantity").value).toBe("2");
     enter("Quantity", "1");
-    expect(outputs()[0]).toMatch(/coaster-set/);
+    expect(offeredVariants(0)).toContain("coaster-set");
     enter("Country", "CA");
     expect(outputs()[0]).toMatch(/No match/);
   });
@@ -1190,7 +1247,7 @@ describe("cart sandbox catalog", () => {
   it("starts from a workspace variant outside preview", () => {
     mount(<Sandbox rulesets={sample.rulesets} catalogItems={catalog} isPreview={false} />);
     expect(control<HTMLSelectElement>("Cart item").value).toBe(catalog[0]!.variantId);
-    expect(shown()).toContain("Simulated cart");
+    expect(shown()).toContain("Cart to check");
     expect(shown()).toContain("Prices here are for testing only.");
     enter("Country", "CA");
     expect(outputs()[0]).toBe(
@@ -1207,23 +1264,23 @@ describe("cart sandbox catalog", () => {
     mount(<Sandbox rulesets={[...sample.rulesets, giftRule]} catalogItems={catalog} />);
     expect(outputs()[2]).toMatch(/No match/);
     enter("Cart item", "teapot");
-    expect(outputs()[2]).toMatch(/tea-towel/);
+    expect(offeredVariants(2)).toContain("tea-towel");
     enter("Unit price", "10");
     expect(shown()).toContain("Subtotal $20.00");
     expect(outputs()[0]).toMatch(/No match/);
     enter("Unit price", "30");
-    expect(outputs()[0]).toMatch(/linen-towel/);
+    expect(offeredVariants(0)).toContain("linen-towel");
     enter("Cart item", "custom");
     expect(shown()).toContain("Enter a variant ID without spaces.");
     enter("Custom variant ID", "teapot");
-    expect(outputs()[2]).toMatch(/tea-towel/);
+    expect(offeredVariants(2)).toContain("tea-towel");
 
     // Clearing the editable unit price then switching back to the fixed-price mug restores validity.
     enter("Unit price", "");
     expect(shown()).toContain("Enter a unit price");
     enter("Cart item", "stoneware-mug");
     expect(shown()).toContain("Subtotal $50.00");
-    expect(outputs()[0]).toMatch(/linen-towel/);
+    expect(offeredVariants(0)).toContain("linen-towel");
   });
 
   it("supports simulating a distinct product ID alongside a variant ID", () => {
@@ -1248,6 +1305,6 @@ describe("cart sandbox catalog", () => {
     enter("Cart item", "teapot");
     expect(outputs()[0]).toMatch(/No match/);
     enter("Product ID", "tea-service");
-    expect(outputs()[0]).toMatch(/tea-strainer/);
+    expect(offeredVariants(0)).toContain("tea-strainer");
   });
 });

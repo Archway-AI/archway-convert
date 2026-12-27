@@ -70,6 +70,7 @@ export interface RuntimeElement {
   textContent: string | null;
   value?: unknown;
   values?: unknown;
+  hidden?: boolean;
   setAttribute(name: string, value: string): void;
   appendChild(child: RuntimeElement): unknown;
   removeChild(child: never): unknown;
@@ -639,8 +640,20 @@ function surveyForm(
       const other = block.allowOther
         ? textField(doc, { label: otherLabel, name: block.blockKey + "-other" }, draft.otherText)
         : undefined;
+      const nodes = [list];
+      if (multiple && block.maxSelections !== undefined) {
+        nodes.unshift(el(doc, "s-text", {}, `Choose up to ${block.maxSelections}.`));
+      }
+      if (other) {
+        const syncOther = () => {
+          other.hidden = !selected(list).includes(OTHER_KEY);
+        };
+        syncOther();
+        list.addEventListener("change", syncOther);
+        nodes.push(other);
+      }
       return {
-        nodes: other ? [list, other] : [list],
+        nodes,
         sync: () => {
           draft.values = selected(list);
           if (other) draft.otherText = rawText(other);
@@ -706,13 +719,19 @@ export function renderBlocksToPolarisRoot(
   const view = controller.view;
   const surveys = new Set(
     view.kind === "blocks"
-      ? view.blocks.filter((block) => block.type === "survey_card").map((block) => block.blockKey)
+      ? view.blocks
+          .filter(
+            (block) => block.type === "survey_card" || (block.type === "pending" && block.survey),
+          )
+          .map((block) => block.blockKey)
       : [],
   );
   for (const key of drafts.keys()) if (!surveys.has(key)) drafts.delete(key);
   if (view.kind === "empty") return;
   const stack = el(doc, "s-stack", { direction: "block", gap: "base" });
-  for (const [index, block] of view.blocks.entries()) {
+  for (const [index, currentBlock] of view.blocks.entries()) {
+    const adding = currentBlock.type === "pending" ? currentBlock.adding : undefined;
+    const block = adding?.block ?? currentBlock;
     if (index > 0) append(stack, el(doc, "s-divider"));
     switch (block.type) {
       case "callout_banner":
@@ -733,24 +752,32 @@ export function renderBlocksToPolarisRoot(
         append(offers, el(doc, "s-heading", {}, block.heading));
         for (const offer of block.offers) {
           const row = el(doc, "s-stack", { direction: "inline", gap: "base" });
-          if (offer.title) append(row, el(doc, "s-text", {}, offer.title));
+          const details = el(doc, "s-stack", { direction: "block", gap: "small-100" });
+          if (offer.title) append(details, el(doc, "s-text", {}, offer.title));
           const price =
             offer.priceCents !== undefined && offer.currencyCode
               ? formatPrice(offer.priceCents, offer.currencyCode)
               : "";
-          if (price) append(row, el(doc, "s-text", {}, price));
-          if (offer.badge) append(row, el(doc, "s-text", { type: "strong" }, offer.badge));
-          append(
-            row,
-            button(block.ctaLabel, () =>
-              act(() => controller.accept(block.blockKey, offer.variantId)),
-            ),
-          );
+          if (price) append(details, el(doc, "s-text", {}, price));
+          if (offer.badge) append(details, el(doc, "s-text", { type: "strong" }, offer.badge));
+          const accept = adding
+            ? el(
+                doc,
+                "s-button",
+                { variant: "primary", disabled: "" },
+                adding.variantId === offer.variantId ? "Adding…" : block.ctaLabel,
+              )
+            : button(block.ctaLabel, () =>
+                act(() => controller.accept(block.blockKey, offer.variantId)),
+              );
+          append(row, details, accept);
           append(offers, row);
         }
         append(
           offers,
-          button("No thanks", () => act(() => controller.close(block.blockKey)), "secondary"),
+          adding
+            ? el(doc, "s-button", { variant: "secondary", disabled: "" }, "No thanks")
+            : button("No thanks", () => act(() => controller.close(block.blockKey)), "secondary"),
         );
         append(stack, offers);
         break;
@@ -778,7 +805,8 @@ export function renderBlocksToPolarisRoot(
               rerender();
               return;
             }
-            drafts.delete(blockKey);
+            form.sync();
+            delete current.error;
             act(() => controller.submit(blockKey, result.answer));
           }),
         );
@@ -793,7 +821,10 @@ export function renderBlocksToPolarisRoot(
           ? choiceList(doc, block.blockKey, followUp.prompt, followUp.options, false)
           : undefined;
         const field = followUp.allowFreeText
-          ? el(doc, "s-text-field", { label: followUp.prompt, name: block.blockKey + "-text" })
+          ? el(doc, "s-text-field", {
+              label: list ? "Tell us more (optional)" : "Your answer",
+              name: block.blockKey + "-text",
+            })
           : undefined;
         if (list) append(card, list);
         if (field) append(card, field);
@@ -828,7 +859,21 @@ export function renderBlocksToPolarisRoot(
         );
         break;
       case "pending":
-        append(stack, el(doc, "s-text", { color: "subdued" }, "…"));
+        {
+          const draft = drafts.get(block.blockKey);
+          if (block.survey && draft) {
+            const form = surveyForm(doc, block.survey, draft);
+            for (const node of form.nodes) node.setAttribute("disabled", "");
+            append(
+              stack,
+              el(doc, "s-heading", {}, block.survey.prompt),
+              ...form.nodes,
+              el(doc, "s-button", { disabled: "" }, "Submitting…"),
+            );
+          } else {
+            append(stack, el(doc, "s-text", { color: "subdued" }, "…"));
+          }
+        }
         break;
     }
   }

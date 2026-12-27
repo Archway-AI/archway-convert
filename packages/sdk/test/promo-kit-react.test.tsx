@@ -171,7 +171,7 @@ it("never reveals a gated overlay's configured coupon when the bridge issues non
   act(() => consent().click());
   await act(async () => submit().click());
   expect(captured).toHaveBeenCalledOnce();
-  expect(container.querySelector('[role="status"]')?.textContent).toBe("Thank you!");
+  expect(container.querySelector('[role="status"]')?.textContent).toBe("Thank you");
   expect(container.querySelector("code")).toBeNull();
   expect(container.textContent).not.toContain("CONFIG");
 });
@@ -256,4 +256,36 @@ it("keeps ticking countdown quiet for screen readers, omits empty TrustBadgeStri
   await act(async () => submit().click());
   expect(container.querySelector('[role="status"] [role="status"]')).toBeNull();
   expect(document.activeElement).toBe(container.querySelector('p[role="status"]'));
+});
+it("offers a teaser only to eligible visitors and lets the host reopen the offer", () => {
+  const onOpen = vi.fn();
+  const config = { ...overlay.config, teaserLabel: "Get 10% off", frequency: { cooldownHours: 4 } };
+  const render = (pathname: string, dismissed = false) =>
+    act(() =>
+      root.render(
+        <PromoOverlay
+          {...overlay}
+          open={false}
+          config={config}
+          onOpen={onOpen}
+          input={{
+            nowMs: 5000,
+            context: { pathname },
+            state: {
+              impressions: {},
+              lastDismissedAtMs: dismissed ? { signup: 4500 } : {},
+              convertedKeys: [],
+            },
+          }}
+        />,
+      ),
+    );
+  render("/");
+  expect(container.textContent).toBe("Get 10% off");
+  container.querySelector("button")!.click();
+  expect(onOpen).toHaveBeenCalledOnce();
+  render("/checkout");
+  expect(container.childElementCount).toBe(0);
+  render("/", true);
+  expect(container.childElementCount).toBe(0);
 });
