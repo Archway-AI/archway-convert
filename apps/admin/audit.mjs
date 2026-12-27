@@ -201,10 +201,9 @@ const browser = await chromium.launch({
   env: { HOME: process.env.HOME, PATH: process.env.PATH },
 });
 const errors = [];
-let passed = 0;
 
 /** A preview-only browser context: errors are recorded, other origins and redirects are refused. */
-async function openContext(width, height, options = {}) {
+async function openContext(width, height, log, options) {
   const context = await browser.newContext({
     viewport: { width, height },
     serviceWorkers: "block",
@@ -213,7 +212,7 @@ async function openContext(width, height, options = {}) {
   const page = await context.newPage();
   const record = (message) => {
     const detail = width + " " + new URL(page.url()).pathname + " " + message;
-    console.error(detail);
+    log(detail);
     errors.push(detail);
   };
   page.on("pageerror", (error) => record(error.message));
@@ -263,6 +262,48 @@ async function checkIcon() {
 async function closeContext(context) {
   await context.unrouteAll({ behavior: "wait" });
   await context.close();
+}
+
+// Wait for the preview header and its fonts, independent of background prefetches.
+async function visit(page, url) {
+  const response = url ? await page.goto(url) : await page.reload();
+  if (response.status() === 200) {
+    await page.getByText("Sample data", { exact: true }).first().waitFor();
+    await page.evaluate(() => document.fonts.ready);
+  }
+  return response;
+}
+
+async function runRoutes({ mode, sizes, paths }, check) {
+  const jobs = sizes.flatMap(([width, height]) => paths.map((route) => ({ width, height, route })));
+  const options = mode === "dark" ? { colorScheme: "dark" } : {};
+  let failure;
+
+  async function worker() {
+    while (jobs.length && !failure) {
+      const { width, height, route } = jobs.shift();
+      const label = [mode, width, route].join(" ");
+      const lines = ["Checking " + label];
+      const log = (...parts) => lines.push(parts.join(" "));
+      try {
+        const { context, page } = await openContext(width, height, log, options);
+        try {
+          await check(page, width, route, log);
+        } finally {
+          await closeContext(context);
+        }
+      } catch (cause) {
+        log("Failed", label, cause);
+        failure ??= new Error("Audit failed at " + label, { cause });
+      } finally {
+        console.log(lines.join("\n"));
+      }
+    }
+  }
+
+  // Drain in-flight checks before closing the browser, even on failure.
+  await Promise.all(Array.from({ length: 3 }, worker));
+  if (failure) throw failure;
 }
 
 /** The raw editor starts collapsed on /config, below the change plan and the guided builders. */
@@ -1284,7 +1325,7 @@ async function expectMenu(page, name, labels, current) {
 }
 async function checkOffersMenu(page, query = "") {
   const labels = ["Blocks", "Offer rules"];
-  await page.goto(origin + "/blocks" + query, { waitUntil: "networkidle" });
+  await visit(page, origin + "/blocks" + query);
   const placements = await expectMenu(page, "Offer menu", labels, "Blocks");
   await placements.getByRole("link", { name: "Offer rules" }).click();
   await page.waitForURL(origin + "/rulesets" + query);
@@ -1306,7 +1347,7 @@ async function checkConfigActivity(page, width, prefix, embedded = false) {
       assert.equal(d.type(), "beforeunload");
       await d.accept();
     });
-  const response = await page.goto(activity, { waitUntil: "networkidle" });
+  const response = await visit(page, activity);
   assert.equal(response.status(), 200);
   const main = page.getByRole("main");
   assert((await main.innerText()).includes("No activity yet"));
@@ -1378,11 +1419,12 @@ try {
 }
 
 async function auditDefault() {
-  for (const [width, height] of viewports) {
-    const { context, page } = await openContext(width, height);
-    for (const [route, content] of routes) {
-      console.log("Checking", width, route);
-      const response = await page.goto(origin + route, { waitUntil: "networkidle" });
+  let passed = 0;
+  await runRoutes(
+    { mode: "light", sizes: viewports, paths: routes.map(([route]) => route) },
+    async (page, width, route, log) => {
+      const content = routes.find(([path]) => path === route)[1];
+      const response = await visit(page, origin + route);
       assert.equal(response.status(), 200);
       await page.locator('[data-ds-surface="app"] h1').first().waitFor();
       await page.getByText("Sample data", { exact: true }).first().waitFor();
@@ -1463,7 +1505,7 @@ async function auditDefault() {
         [sans.source, mono.source],
       );
       report.overflow = await page.evaluate(horizontalOverflow);
-      console.log(width, route, JSON.stringify(report));
+      log(width, route, JSON.stringify(report));
       if (
         report.violations.length ||
         report.overflow > 0 ||
@@ -1587,7 +1629,7 @@ async function auditDefault() {
         await choose(page.getByLabel("Country"), "CA");
         assert.match(await output.innerText(), /No match/);
         await checkOverflow("country change");
-        await page.goto(origin + "/rulesets", { waitUntil: "networkidle" });
+        await visit(page, origin + "/rulesets");
         await checkRulesetControls(page, "at " + width);
         await auditRulesetEditor(page, width, "ruleset-editor");
       }
@@ -1650,9 +1692,8 @@ async function auditDefault() {
         await checkConfigActivity(page, width, "");
       }
       passed++;
-    }
-    await closeContext(context);
-  }
+    },
+  );
   const expected = viewports.length * routes.length;
   assert.equal(passed, expected);
   console.log(`${passed}/${expected} light route checks passed`);
@@ -1678,11 +1719,10 @@ async function auditDefault() {
     "/config",
   ];
   let darkPassed = 0;
-  for (const [width, height] of viewports.slice(0, 2)) {
-    const { context, page } = await openContext(width, height, { colorScheme: "dark" });
-    for (const route of darkRoutes) {
-      console.log("Checking dark", width, route);
-      const response = await page.goto(origin + route, { waitUntil: "networkidle" });
+  await runRoutes(
+    { mode: "dark", sizes: viewports.slice(0, 2), paths: darkRoutes },
+    async (page, width, route) => {
+      const response = await visit(page, origin + route);
       assert.equal(response.status(), 200);
       // The CSP-hashable pre-paint script must run from <head>, before the body paints.
       const served = await response.text();
@@ -1720,7 +1760,7 @@ async function auditDefault() {
           fullPage: true,
         });
         darkPassed++;
-        continue;
+        return;
       }
       await checkAccessibility(page);
       if (route === "/config") {
@@ -1748,9 +1788,8 @@ async function auditDefault() {
       assert.equal(await background(page, "body"), await token(page, "--ds-ground"));
       assert.equal(await page.evaluate(() => localStorage.getItem("archway-shell:theme")), "dark");
       darkPassed++;
-    }
-    await closeContext(context);
-  }
+    },
+  );
   console.log(`${darkPassed}/${2 * darkRoutes.length} dark route checks passed`);
 
   const embeddedRoutes = [
@@ -1765,13 +1804,10 @@ async function auditDefault() {
   ];
 
   let embeddedPassed = 0;
-  for (const [width, height] of viewports) {
-    const { context, page } = await openContext(width, height);
-    for (const route of embeddedRoutes) {
-      console.log("Checking embedded", width, route);
-      const response = await page.goto(origin + route + "?embedded=1", {
-        waitUntil: "networkidle",
-      });
+  await runRoutes(
+    { mode: "embedded", sizes: viewports, paths: embeddedRoutes },
+    async (page, width, route, log) => {
+      const response = await visit(page, origin + route + "?embedded=1");
       assert.equal(response.status(), 200);
       assert(!FRAME.test(await response.text()), `SSR shared menu on ${route} at ${width}`);
       await expectEmbedded(page, route);
@@ -1818,7 +1854,7 @@ async function auditDefault() {
         await expectEmbedded(page, "after primary nav");
 
         // So do page content links, across a full reload.
-        await page.goto(origin + "/?embedded=1", { waitUntil: "networkidle" });
+        await visit(page, origin + "/?embedded=1");
         await page.locator("summary", { hasText: /^More$/ }).click();
         await page
           .getByRole("main")
@@ -1826,11 +1862,11 @@ async function auditDefault() {
           .click();
         await page.waitForURL(origin + "/experiments?embedded=1");
         await expectEmbedded(page, "after navigation");
-        await page.reload({ waitUntil: "networkidle" });
+        await visit(page);
         await expectEmbedded(page, "after reload");
 
         // The layout a window opened with stays when the address changes.
-        await page.goto(origin + "/?embedded=1", { waitUntil: "networkidle" });
+        await visit(page, origin + "/?embedded=1");
         await expectEmbedded(page, "before pushState");
         await page.evaluate(() => history.pushState({}, "", "/"));
         await expectEmbedded(page, "after pushState");
@@ -1847,7 +1883,7 @@ async function auditDefault() {
           await expectEmbedded(page, "after pushState to " + url);
           assert.equal(await editor.inputValue(), draft, "Draft lost at " + url);
         }
-        console.log("config draft preserved across address changes at", width);
+        log("config draft preserved across address changes at", width);
         await checkConfigActivity(page, width, "embedded-", true);
       }
       if (route === "/blocks") {
@@ -1867,7 +1903,7 @@ async function auditDefault() {
           "Blocks content links " + JSON.stringify(hrefs),
         );
         for (const href of hrefs) {
-          await page.goto(origin + "/blocks?embedded=1", { waitUntil: "networkidle" });
+          await visit(page, origin + "/blocks?embedded=1");
           await page.locator(`main a[href="${href}"]`).first().click();
           await page.waitForURL(origin + href);
           assert.equal(new URL(page.url()).searchParams.get("embedded"), "1", href);
@@ -1876,9 +1912,8 @@ async function auditDefault() {
         await checkOffersMenu(page, "?embedded=1");
       }
       embeddedPassed++;
-    }
-    await closeContext(context);
-  }
+    },
+  );
   const embeddedExpected = viewports.length * embeddedRoutes.length;
   assert.equal(embeddedPassed, embeddedExpected);
   console.log(`${embeddedPassed}/${embeddedExpected} embedded route checks passed`);
@@ -1906,11 +1941,10 @@ async function auditEnvEmbedded() {
   ];
 
   let envPassed = 0;
-  for (const [width, height] of viewports) {
-    const { context, page } = await openContext(width, height);
-    for (const route of embeddedRoutes) {
-      console.log("Checking env-embedded", width, route);
-      const response = await page.goto(origin + route, { waitUntil: "networkidle" });
+  await runRoutes(
+    { mode: "env-embedded", sizes: viewports, paths: embeddedRoutes },
+    async (page, width, route) => {
+      const response = await visit(page, origin + route);
       assert.equal(response.status(), 200);
       assert(!FRAME.test(await response.text()), `SSR shared menu on ${route} at ${width}`);
       await expectEnvEmbedded(page, route);
@@ -1951,7 +1985,7 @@ async function auditEnvEmbedded() {
           .click();
         await page.waitForURL(origin + "/rulesets");
         await expectEnvEmbedded(page, "after navigation");
-        await page.reload({ waitUntil: "networkidle" });
+        await visit(page);
         await expectEnvEmbedded(page, "after reload");
       }
       if (route === "/blocks") {
@@ -1971,7 +2005,7 @@ async function auditEnvEmbedded() {
           "Blocks content links " + JSON.stringify(hrefs),
         );
         for (const href of hrefs) {
-          await page.goto(origin + "/blocks", { waitUntil: "networkidle" });
+          await visit(page, origin + "/blocks");
           await page.locator(`main a[href="${href}"]`).first().click();
           await page.waitForURL(origin + href);
           await expectEnvEmbedded(page, "after " + href);
@@ -1980,9 +2014,8 @@ async function auditEnvEmbedded() {
       }
       if (route === "/config") await checkConfigActivity(page, width, "env-");
       envPassed++;
-    }
-    await closeContext(context);
-  }
+    },
+  );
   const expected = viewports.length * embeddedRoutes.length;
   assert.equal(envPassed, expected);
   console.log(`${envPassed}/${expected} env-embedded route checks passed`);
