@@ -269,13 +269,13 @@ function BrandKitFields({
           <div className="row">
             <Text
               label="Display font"
-              placeholder="Inter, system-ui, sans-serif"
+              placeholder="Instrument Sans, system-ui, sans-serif"
               value={form.brandDisplayFont}
               onChange={set("brandDisplayFont")}
             />
             <Text
               label="Body font"
-              placeholder="Inter, system-ui, sans-serif"
+              placeholder="Instrument Sans, system-ui, sans-serif"
               value={form.brandBodyFont}
               onChange={set("brandBodyFont")}
             />
