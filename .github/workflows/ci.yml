@@ -66,7 +66,7 @@ jobs:
     name: Verify core, benchmarks, and load test (Node 24 + PG 18)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
+    services: &core-services
       postgres:
         # postgres:18 multi-arch OCI index digest (Docker Hub, 2026-12-20).
         image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
@@ -79,19 +79,25 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env:
+    env: &core-env
       TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - &core-checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - &core-pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      - &core-node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .node-version
           cache: pnpm
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm verify
+      - &core-install
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm verify:static
+      # The API and host suites run on a separate database in verify-api.
+      - run: pnpm -r --filter '!@archwayai/convert-api' --filter '!@archwayai/convert-host' test
       - run: node scripts/check-shopify-app.mjs
       - run: node crates/convert-kernel/benchmark.mjs --wasm-only --gate
       - name: HTTP load, response contract and per-route p99 gate
@@ -99,6 +105,21 @@ jobs:
           # Hosted x86 runners start cold; the local default stays 100ms. Contracts and per-route gates still apply.
           LOAD_TEST_P99_BUDGET_MS: 500
         run: node scripts/load-test.mjs --concurrency 10
+
+  verify-api:
+    name: Verify API and host tests (Node 24 + PG 18)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services: *core-services
+    env: *core-env
+    steps:
+      - *core-checkout
+      - *core-pnpm
+      - *core-node
+      - *core-install
+      # API acceptance tests import the compiled SDK via packages/sdk/dist.
+      - run: pnpm --filter '@archwayai/convert-api...' --filter '@archwayai/convert-host...' --filter '@archway/convert-sdk...' build
+      - run: pnpm --filter '@archwayai/convert-api' --filter '@archwayai/convert-host' --fail-if-no-match test
 
   verify-admin-audit:
     name: Verify built admin preview (Playwright)
@@ -163,13 +184,14 @@ jobs:
 
   verify:
     name: Verify (Node 24 + PG 18)
-    needs: [verify-core, verify-admin-audit]
+    needs: [verify-core, verify-api, verify-admin-audit]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require core verification and admin preview audit to pass
+      - name: Require core, API and admin preview checks to pass
         env:
           CORE_RESULT: ${{ needs.verify-core.result }}
+          API_RESULT: ${{ needs.verify-api.result }}
           ADMIN_RESULT: ${{ needs.verify-admin-audit.result }}
-        run: test "$CORE_RESULT" = success && test "$ADMIN_RESULT" = success
+        run: test "$CORE_RESULT" = success && test "$API_RESULT" = success && test "$ADMIN_RESULT" = success
