@@ -52,8 +52,8 @@ describe("PG18 migration 0017 (hosted survey submissions and quizzes)", () => {
       );
       expect(policy.rows).toHaveLength(1);
       expect(policy.rows[0]?.policyname).toBe("tenant_isolation");
-      expect(policy.rows[0]?.qual).toContain("current_tenant_id()");
-      expect(policy.rows[0]?.with_check).toContain("current_tenant_id()");
+      expect(policy.rows[0]?.qual).toContain("archway_tenant_id()");
+      expect(policy.rows[0]?.with_check).toContain("archway_tenant_id()");
       for (const [privilege, expected] of [
         ["SELECT", true],
         ["INSERT", true],
