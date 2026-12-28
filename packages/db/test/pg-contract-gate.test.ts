@@ -160,6 +160,13 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
       expect((await client.query("select public.archway_tenant_id()::text as scope")).rows).toEqual(
         [{ scope: tenantA }],
       );
+      expect(
+        (
+          await client.query<{ workspace_id: string }>(
+            "select workspace_id::text from convert.tenants",
+          )
+        ).rows,
+      ).toEqual([{ workspace_id: tenantA }]);
     } finally {
       await client.query("rollback");
       client.release();

@@ -118,25 +118,35 @@ describe("PG18 readTenantRevision", () => {
     const locker = new pg.Client({ connectionString: db.connectionString });
     await locker.connect();
     try {
+      const before = await single.query<{ pid: number; role: string }>(
+        "select pg_backend_pid() as pid, current_user as role",
+      );
       await locker.query("begin; lock table convert.tenants in access exclusive mode");
       await expect(readTenantRevision(single, tenantA, { statementTimeoutMs: 50 })).rejects.toThrow(
         /statement timeout/,
       );
-      await locker.query("rollback");
-      // The same physical connection serves the next tenant with no leaked role, tenant, or transaction.
-      expect((await readTenantRevision(single, tenantB))?.status).toBe("paused");
       const state = await single.query<{
+        pid: number;
         role: string;
         tenant: string | null;
         legacy: string | null;
         tx: string;
       }>(
-        `select current_user as role, nullif(current_setting('app.workspace_id', true), '') as tenant,
+        `select pg_backend_pid() as pid, current_user as role,
+                nullif(current_setting('app.workspace_id', true), '') as tenant,
                 nullif(current_setting('app.current_tenant_id', true), '') as legacy,
                 current_setting('statement_timeout') as tx`,
       );
-      expect(state.rows[0]).toMatchObject({ tenant: null, legacy: null, tx: "0" });
-      expect(state.rows[0]?.role).not.toBe("convert_app");
+      expect(state.rows[0]).toEqual({
+        pid: before.rows[0]!.pid,
+        role: before.rows[0]!.role,
+        tenant: null,
+        legacy: null,
+        tx: "0",
+      });
+      expect(state.rows[0]!.role).not.toBe("convert_app");
+      await locker.query("rollback");
+      expect((await readTenantRevision(single, tenantB))?.status).toBe("paused");
     } finally {
       await locker.end();
       await single.end();
