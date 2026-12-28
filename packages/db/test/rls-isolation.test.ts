@@ -203,11 +203,15 @@ describe("PG18 FORCE ROW LEVEL SECURITY tenant isolation", () => {
     await db.drop();
   });
 
-  it("fails closed when app.current_tenant_id is unset under convert_app", async () => {
+  it("fails closed when both scope settings are unset under convert_app", async () => {
     const client = await db.pool.connect();
     try {
       await client.query("begin");
       await client.query(`set local role ${CONVERT_APP_ROLE}`);
+      const scope = await client.query(`select
+        nullif(current_setting('app.workspace_id', true), '') as workspace,
+        nullif(current_setting('app.current_tenant_id', true), '') as legacy`);
+      expect(scope.rows).toEqual([{ workspace: null, legacy: null }]);
       for (const table of TENANT_TABLES) {
         const res = await client.query<{ count: string }>(
           `select count(*)::text as count from convert.${table}`,

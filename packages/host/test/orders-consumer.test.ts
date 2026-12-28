@@ -68,7 +68,7 @@ function observeOrderWriter(
         query: (async (...args: unknown[]) => {
           if (typeof args[0] !== "string") return run(...args);
           const sql = options.legacy
-            ? args[0].replace(/, set_config\('app\.workspace_id', '[^']+', true\)/, "")
+            ? args[0].replace("set_config('app.workspace_id'", "set_config('app.current_tenant_id'")
             : args[0];
           args[0] = sql;
           try {

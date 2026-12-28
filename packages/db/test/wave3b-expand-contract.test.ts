@@ -72,15 +72,25 @@ async function assertConvertPolicyScope(pool: pg.Pool, scope: "tenant_id" | "wor
   ).toEqual(CONVERT_TABLES.map((tbl) => ({ tbl, qual: expr, chk: expr })));
 }
 
-async function assertClientStage(pool: pg.Pool, tenantId: string, expanded: boolean) {
+async function assertClientStage(
+  pool: pg.Pool,
+  tenantId: string,
+  expanded: boolean,
+  compatibleReader: boolean,
+) {
   const legacySql = "select tenant_id::text as id from convert.tenants";
   const workspaceSql = "select workspace_id::text as id from convert.tenants";
   const expected = [{ id: tenantId }];
   expect(
     (await withLegacyTenantTransaction(pool, tenantId, (tx) => tx.query(legacySql))).rows,
   ).toEqual(expected);
+  const dual = await withLegacyTenantTransaction(pool, tenantId, async (tx) => {
+    await tx.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
+    return tx.query(legacySql);
+  });
+  expect(dual.rows).toEqual(expected);
   expect((await withTenantTransaction(pool, tenantId, (tx) => tx.query(legacySql))).rows).toEqual(
-    expected,
+    compatibleReader ? expected : [],
   );
   const workspace = withTenantTransaction(pool, tenantId, (tx) => tx.query(workspaceSql));
   if (expanded) {
@@ -839,11 +849,12 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
         ).rows;
       const preExpansionRollups = await readExposureRollups();
       expect(preExpansionRollups).toHaveLength(2);
-      const verifyBothClients = async (expanded: boolean) => {
-        await assertClientStage(pool, seededA, expanded);
-        await assertClientStage(pool, seededB, expanded);
+      const verifyBothClients = async (expanded: boolean, compatibleReader = true) => {
+        await assertClientStage(pool, seededA, expanded, compatibleReader);
+        await assertClientStage(pool, seededB, expanded, compatibleReader);
       };
-      await verifyBothClients(false);
+      // The 0022 reader knows only the legacy GUC; V5 requires the 0023 reader.
+      await verifyBothClients(false, false);
       const upgradeFiles = [HELPER_MIGRATION, EXPAND_MIGRATION];
       if (route === "staged") {
         copy(HELPER_MIGRATION);

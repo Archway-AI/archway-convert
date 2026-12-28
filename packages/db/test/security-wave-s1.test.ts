@@ -132,7 +132,7 @@ describe("security wave S1 (migration 0013)", () => {
         );
         expect(resolved.rows[0]!.t).toBe(victim);
 
-        await client.query("select set_config('app.current_tenant_id', $1, true)", [uninstalled]);
+        await client.query("select set_config('app.workspace_id', $1, true)", [uninstalled]);
         const current = await client.query<{ t: string }>(
           "select convert.current_tenant_id() as t",
         );

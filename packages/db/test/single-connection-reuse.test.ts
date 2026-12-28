@@ -49,11 +49,13 @@ describe("PG18 single physical connection reuse across tenants", () => {
       const res = await client.query<{
         pid: number;
         tenant: string;
+        legacy: string | null;
         role: string;
         rows: string[];
       }>(
         `select pg_backend_pid() as pid,
-                current_setting('app.current_tenant_id', true) as tenant,
+                current_setting('app.workspace_id', true) as tenant,
+                nullif(current_setting('app.current_tenant_id', true), '') as legacy,
                 current_user as role,
                 (select coalesce(array_agg(workspace_id::text), '{}') from convert.tenant_order_counters) as rows`,
       );
@@ -61,16 +63,22 @@ describe("PG18 single physical connection reuse across tenants", () => {
     });
     expect(seen.pid).toBe(pid);
     expect(seen.tenant).toBe(tenantB);
+    expect(seen.legacy).toBeNull();
     expect(seen.role).toBe("convert_app");
     expect(seen.rows).toEqual([tenantB]);
 
     // Outside any transaction nothing of either tenant survives on the connection.
     const client = await single.connect();
     try {
-      const idle = await client.query<{ tenant: string | null; role: string }>(
-        "select nullif(current_setting('app.current_tenant_id', true), '') as tenant, current_user as role",
+      const idle = await client.query<{
+        tenant: string | null;
+        legacy: string | null;
+        role: string;
+      }>(
+        "select nullif(current_setting('app.workspace_id', true), '') as tenant, nullif(current_setting('app.current_tenant_id', true), '') as legacy, current_user as role",
       );
       expect(idle.rows[0]!.tenant).toBeNull();
+      expect(idle.rows[0]!.legacy).toBeNull();
       expect(idle.rows[0]!.role).not.toBe("convert_app");
     } finally {
       client.release();

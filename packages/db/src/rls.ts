@@ -84,12 +84,8 @@ export async function withTenantTransaction<T>(
   const statementTimeoutMs = positiveIntegerMs("statementTimeoutMs", options.statementTimeoutMs);
   const lockTimeoutMs = positiveIntegerMs("lockTimeoutMs", options.lockTimeoutMs);
   // Only a canonical UUID (hex and hyphens) and validated integers are ever interpolated into the preamble.
-  // Dual-write both legacy `app.current_tenant_id` and canonical `app.workspace_id` identically
-  // with `is_local = true` for zero-downtime rolling upgrades.
-  const settings = [
-    `set_config('app.current_tenant_id', '${normalizedTenantId}', true)`,
-    `set_config('app.workspace_id', '${normalizedTenantId}', true)`,
-  ];
+  // Scope is transaction-local for safe connection reuse.
+  const settings = [`set_config('app.workspace_id', '${normalizedTenantId}', true)`];
   if (statementTimeoutMs !== undefined) {
     settings.push(`set_config('statement_timeout', '${statementTimeoutMs}', true)`);
   }
@@ -161,11 +157,7 @@ export async function readTenantRevision(
     );
   }
   // Only a canonical UUID (hex and hyphens) and a validated integer are ever interpolated, exactly as in the preamble.
-  // Dual-write both legacy `app.current_tenant_id` and canonical `app.workspace_id` identically.
-  const settings = [
-    `set_config('app.current_tenant_id', '${normalizedTenantId}', true)`,
-    `set_config('app.workspace_id', '${normalizedTenantId}', true)`,
-  ];
+  const settings = [`set_config('app.workspace_id', '${normalizedTenantId}', true)`];
   if (statementTimeoutMs !== undefined) {
     settings.push(`set_config('statement_timeout', '${statementTimeoutMs}', true)`);
   }

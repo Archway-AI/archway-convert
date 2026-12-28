@@ -20,9 +20,9 @@ During the rolling-upgrade transition from legacy `app.current_tenant_id` to can
 | Malformed non-empty     | Missing / empty / valid   | Raises `22P02` (`invalid_text_representation`)                                           |
 | Missing / empty / valid | Malformed non-empty       | Raises `22P02` (`invalid_text_representation`)                                           |
 
-### Runtime Dual-Write Scoping
+### Runtime canonical scoping
 
-`packages/db/src/rls.ts` (`withTenantTransaction` and `readTenantRevision`) sets both `app.current_tenant_id` and `app.workspace_id` identically in the same single-round-trip Simple Query preamble (`is_local = true`) inside explicit transactions, keeping transaction-pooling safety intact across PgBouncer and Neon.
+`packages/db/src/rls.ts` (`withTenantTransaction` and `readTenantRevision`) sets only `app.workspace_id` in the same single-round-trip Simple Query preamble (`is_local = true`) inside explicit transactions, keeping transaction-pooling safety intact across PgBouncer and Neon. The reader remains dual-capable in V5 so older writers and rollback targets continue to work. Retiring the legacy reader is a separate V6 release gate: first inventory and retire legacy writers, readers, pools, and rollback targets across every deployment; verify the canonical-only stage before removing the fallback.
 
 ## Least-Privilege Role Model
 

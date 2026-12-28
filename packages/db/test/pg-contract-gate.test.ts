@@ -120,18 +120,18 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     ]);
   });
 
-  it("enforces two-tenant isolation via dual-write, canonical app.workspace_id, and legacy app.current_tenant_id", async () => {
+  it("enforces two-tenant isolation via the canonical writer and compatible canonical and legacy readers", async () => {
     const dualA = await withTenantTransaction(db.pool, tenantA, async (client) => {
       const gucs = await client.query<{
         role: string;
         ws: string;
-        legacy: string;
+        legacy: string | null;
         resolved: string;
         compat: string;
       }>(
         `select current_user as role,
                 current_setting('app.workspace_id', true) as ws,
-                current_setting('app.current_tenant_id', true) as legacy,
+                nullif(current_setting('app.current_tenant_id', true), '') as legacy,
                 public.archway_tenant_id()::text as resolved,
                 convert.current_tenant_id()::text as compat`,
       );
@@ -143,11 +143,27 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     expect(dualA.gucs).toEqual({
       role: CONVERT_APP_ROLE,
       ws: tenantA,
-      legacy: tenantA,
+      legacy: null,
       resolved: tenantA,
       compat: tenantA,
     });
     expect(dualA.tenants).toEqual([{ workspace_id: tenantA }]);
+
+    const client = await db.pool.connect();
+    try {
+      await client.query("begin");
+      await client.query(`set local role ${CONVERT_APP_ROLE}`);
+      await client.query(
+        "select set_config('app.workspace_id', $1, true), set_config('app.current_tenant_id', $1, true)",
+        [tenantA],
+      );
+      expect((await client.query("select public.archway_tenant_id()::text as scope")).rows).toEqual(
+        [{ scope: tenantA }],
+      );
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
 
     for (const [guc, tenantId] of [
       ["app.workspace_id", tenantA],
@@ -246,16 +262,20 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     );
     expect(idle.rows[0]).toEqual({ pid: pidA, ws: null, legacy: null, resolved: null });
 
-    // Savepoint rollback restores prior consistent dual-GUC scope cleanly.
+    // Savepoint rollback restores the canonical scope after a deliberately injected conflict.
     const afterSp = await withTenantTransaction(single, tenantB, async (client) => {
       const pid = (await client.query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0]!
         .pid;
       await client.query("savepoint sp_conflict");
-      await client.query("select set_config('app.workspace_id', $1, true)", [tenantA]);
+      await client.query(
+        "select set_config('app.workspace_id', $1, true), set_config('app.current_tenant_id', $2, true)",
+        [tenantA, tenantB],
+      );
       await expect(client.query("select 1 from convert.tenants")).rejects.toMatchObject({
         code: "22023",
       });
       await client.query("rollback to savepoint sp_conflict");
+      await client.query("release savepoint sp_conflict");
       const rows = await client.query<{ workspace_id: string }>(
         "select workspace_id::text from convert.tenants",
       );
