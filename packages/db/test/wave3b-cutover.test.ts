@@ -94,7 +94,6 @@ const RACE_TARGETS: RaceTarget[] = [
   },
   {
     table: "survey_impressions",
-    lockClass: 25003,
     columns: "survey_key, order_id",
     values: "'rollout', $2",
     businessKey: ", survey_key, order_id",
@@ -193,12 +192,23 @@ async function race(
             and h.transactionid is not distinct from w.transactionid
           where w.pid = $1 and not w.granted
             and (case when $3::boolean then w.locktype = 'transactionid'
+                      when $6::text = 'survey_impressions' then w.locktype = 'advisory' and w.objsubid = 1
+                        and ((w.classid::bigint << 32) | w.objid::bigint) = hashtextextended(
+                          'convert.survey_impressions:' || jsonb_build_array($5::uuid, 'rollout'::text, $7::text)::text, 0)
                       when $4::int is null then w.locktype = 'advisory' and w.objsubid = 1
                         and ((w.classid::bigint << 32) | w.objid::bigint)
                           = hashtextextended('convert.copurchase:' || $5::uuid::text, 0)
                       else w.locktype = 'advisory' and w.objsubid = 2
                         and w.classid = $4::int::oid and w.objid = hashtext($5::uuid::text)::oid end)`,
-          [pids[other], pids[first.i], control, target.lockClass ?? null, workspace],
+          [
+            pids[other],
+            pids[first.i],
+            control,
+            target.lockClass ?? null,
+            workspace,
+            target.table,
+            key,
+          ],
         );
         expect(waiting.rows).toHaveLength(1);
       },
@@ -260,6 +270,27 @@ async function changeNames(pool: pg.Pool): Promise<Map<string, string>> {
   return new Map(result.rows.map((row) => [row.name, row.checksum]));
 }
 
+async function cutoverCatalog(pool: pg.Pool) {
+  const { rows } = await pool.query(`
+    select jsonb_build_object(
+      'schema', (select to_jsonb(n) from pg_namespace n where nspname = 'convert'),
+      'relations', (select jsonb_agg(to_jsonb(c) order by c.oid) from pg_class c
+                    where relnamespace = 'convert'::regnamespace),
+      'functions', (select jsonb_agg(jsonb_build_array(to_jsonb(p), pg_get_functiondef(p.oid)) order by p.oid)
+                    from pg_proc p where pronamespace = 'convert'::regnamespace),
+      'indexes', (select jsonb_agg(jsonb_build_array(to_jsonb(i), pg_get_indexdef(i.indexrelid)) order by i.indexrelid)
+                  from pg_index i join pg_class c on c.oid = i.indrelid
+                  where c.relnamespace = 'convert'::regnamespace),
+      'constraints', (select jsonb_agg(to_jsonb(c) order by c.oid) from pg_constraint c
+                      where connamespace = 'convert'::regnamespace),
+      'policies', (select jsonb_agg(to_jsonb(p) order by p.oid) from pg_policy p
+                   join pg_class c on c.oid = p.polrelid where c.relnamespace = 'convert'::regnamespace),
+      'triggers', (select jsonb_agg(to_jsonb(t) order by t.oid) from pg_trigger t
+                   join pg_class c on c.oid = t.tgrelid where c.relnamespace = 'convert'::regnamespace)
+    ) as catalog`);
+  return rows[0]!.catalog as unknown;
+}
+
 function readRoot(client: pg.PoolClient, workspace: string, writer: Writer) {
   const id = writer === "legacy" ? "tenant_id" : "workspace_id";
   return client.query<{ id: string }>(
@@ -292,13 +323,15 @@ describe("PG18 Wave 3B cutover", () => {
           if (target.table !== "tenants") await seedRoot(db.pool, workspace);
           await race(db.pool, target, writers, workspace, `first:${workspace}`, { rollbackWinner });
         }
-        if (writers[0] !== writers[1]) {
-          const workspace = randomUUID();
-          if (target.table !== "tenants") await seedRoot(db.pool, workspace);
-          await race(db.pool, target, writers, workspace, `lead:${workspace}`, {
-            firstWriterLeads: true,
-          });
-        }
+        if (writers[0] !== writers[1])
+          for (const rollbackWinner of [false, true]) {
+            const workspace = randomUUID();
+            if (target.table !== "tenants") await seedRoot(db.pool, workspace);
+            await race(db.pool, target, writers, workspace, `lead:${workspace}`, {
+              firstWriterLeads: true,
+              rollbackWinner,
+            });
+          }
       }
     },
   );
@@ -318,6 +351,115 @@ describe("PG18 Wave 3B cutover", () => {
       });
     });
   });
+
+  it("keeps disjoint impression claims writable with the 20 ms checkout lock timeout", async () => {
+    const workspace = randomUUID();
+    await seedRoot(db.pool, workspace);
+    const insert = (client: pg.PoolClient, writer: Writer, survey: string, order: string) => {
+      const column = writer === "legacy" ? "tenant_id" : "workspace_id";
+      return client.query(
+        `insert into convert.survey_impressions (${column}, survey_key, order_id)
+         values ($1, $2, $3) on conflict (${column}, survey_key, order_id) do nothing`,
+        [workspace, survey, order],
+      );
+    };
+    await scoped(db.pool, workspace, "legacy", async (held, heldPid) => {
+      expect((await insert(held, "legacy", "survey", "order-A")).rowCount).toBe(1);
+      // These two tuples would serialize to the same key with a plain delimiter join.
+      expect((await insert(held, "legacy", "a\u001fb", "c")).rowCount).toBe(1);
+      await scoped(db.pool, workspace, "workspace", async (other, otherPid) => {
+        expect(otherPid).not.toBe(heldPid);
+        await other.query("set local lock_timeout = '20ms'");
+        expect((await insert(other, "workspace", "survey", "order-B")).rowCount).toBe(1);
+        expect((await insert(other, "workspace", "a", "b\u001fc")).rowCount).toBe(1);
+      });
+    });
+    expect(
+      (
+        await db.pool.query("select 1 from convert.survey_impressions where workspace_id = $1", [
+          workspace,
+        ])
+      ).rowCount,
+    ).toBe(4);
+  });
+
+  it("persists all 25,600 disjoint impressions with the checkout savepoint and 20 ms lock budget", async () => {
+    const workspace = randomUUID();
+    await seedRoot(db.pool, workspace);
+    await db.pool.query(
+      `insert into convert.survey_questions (workspace_id, key, prompt, options_json)
+       values ($1, 'checkout-budget', 'Question', '[]')`,
+      [workspace],
+    );
+    const errors: unknown[] = [];
+    const writerCount = 4;
+    const rounds = 50;
+    const batchSize = 128;
+    const orderKey = (writer: number, round: number, order: number) =>
+      `checkout-${writer}-${round}-${order.toString().padStart(3, "0")}`;
+    const clients = await Promise.all(Array.from({ length: writerCount }, () => db.pool.connect()));
+    const pids = new Set<number>();
+    let start!: () => void;
+    const ready = new Promise<void>((resolve) => (start = resolve));
+    const results = await Promise.all(
+      clients.map(async (client, i) => {
+        const writer: Writer = i % 2 === 0 ? "legacy" : "workspace";
+        const column = writer === "legacy" ? "tenant_id" : "workspace_id";
+        let inserted = 0;
+        try {
+          for (let round = 0; round < rounds; round++) {
+            const pid = await beginScope(client, workspace, writer);
+            if (round === 0) {
+              pids.add(pid);
+              if (pids.size === writerCount) start();
+              await ready;
+            }
+            await client.query("savepoint impressions; set local lock_timeout = '20ms'");
+            const orders = Array.from({ length: batchSize }, (_, order) =>
+              orderKey(i, round, order),
+            );
+            let count = 0;
+            try {
+              const result = await client.query(
+                `insert into convert.survey_impressions (${column}, survey_id, survey_key, order_id, surface, slot)
+                 select q.${column}, q.survey_id, q.key, x.order_id, 'thank_you', 'thank_you_after_details'
+                 from unnest($2::text[]) with ordinality as x(order_id, ord)
+                 join convert.survey_questions q
+                   on q.${column} = $1 and q.key = 'checkout-budget' and q.enabled
+                 order by x.ord
+                 on conflict (${column}, survey_key, order_id) do nothing`,
+                [workspace, orders],
+              );
+              count = result.rowCount!;
+            } catch (error) {
+              errors.push(error);
+              await client.query("rollback to savepoint impressions");
+            }
+            expect((await client.query("commit")).command).toBe("COMMIT");
+            inserted += count;
+          }
+          return inserted;
+        } finally {
+          start();
+          await client.query("rollback");
+          client.release();
+        }
+      }),
+    );
+    expect(pids.size).toBe(writerCount);
+    expect(errors).toEqual([]);
+    expect(results).toEqual(Array(writerCount).fill(rounds * batchSize));
+    const expectedOrders = clients.flatMap((_, writer) =>
+      Array.from({ length: rounds }, (_, round) =>
+        Array.from({ length: batchSize }, (_, order) => orderKey(writer, round, order)),
+      ).flat(),
+    );
+    const { rows } = await db.pool.query<{ order_id: string }>(
+      "select order_id from convert.survey_impressions where workspace_id = $1 and survey_key = 'checkout-budget'",
+      [workspace],
+    );
+    expect(rows.map((row) => row.order_id).sort()).toEqual(expectedOrders.sort());
+  }, 60_000);
 
   it("rolls back a partially processed exposure batch and releases its guard", async () => {
     const workspace = randomUUID();
@@ -639,6 +781,70 @@ describe("PG18 Wave 3B cutover", () => {
       });
     } finally {
       legacy.clean();
+    }
+  });
+
+  it.each([
+    ["missing definer", "invalid function convert.redact_tenant_order_receipts(uuid)"],
+    ["missing receipt index", "invalid index convert.uq_convert_order_receipts_workspace_order"],
+    ["nonunique receipt index", "invalid index convert.uq_convert_order_receipts_workspace_order"],
+    ["disabled sync trigger", "invalid sync trigger on convert.order_receipts"],
+  ])("rejects a valid 0024 ledger with a %s and retries after repair", async (fault, message) => {
+    const expand = historicalMigrations(24);
+    try {
+      await withEmptyDatabase(inject("pgAdminUrl"), async (pool) => {
+        expect((await migrate(pool, expand.directory)).applied).toEqual(
+          MIGRATION_FILES.slice(0, 24),
+        );
+        const ledger = await changeNames(pool);
+        const routine = "convert.redact_tenant_order_receipts(uuid)";
+        const receiptIndex = "convert.uq_convert_order_receipts_workspace_order";
+        const sync = "trigger sync_tenant_workspace_id";
+        let repair: () => Promise<unknown>;
+        if (fault === "missing definer") {
+          const { rows } = await pool.query<{ definition: string }>(
+            "select pg_get_functiondef($1::regprocedure) as definition",
+            [routine],
+          );
+          await pool.query(`drop function ${routine}`);
+          repair = () =>
+            pool.query(`${rows[0]!.definition};
+            revoke all on function ${routine} from public;
+            grant execute on function ${routine} to convert_app`);
+        } else if (fault === "disabled sync trigger") {
+          await pool.query(`alter table convert.order_receipts disable ${sync}`);
+          repair = () => pool.query(`alter table convert.order_receipts enable ${sync}`);
+        } else {
+          const { rows } = await pool.query<{ definition: string }>(
+            "select pg_get_indexdef($1::regclass) as definition",
+            [receiptIndex],
+          );
+          const definition = rows[0]!.definition;
+          await pool.query(`drop index ${receiptIndex}`);
+          if (fault === "nonunique receipt index") {
+            await pool.query(definition.replace("CREATE UNIQUE INDEX", "CREATE INDEX"));
+          }
+          repair = () => pool.query(`drop index if exists ${receiptIndex}; ${definition}`);
+        }
+
+        const before = await cutoverCatalog(pool);
+        await expect(migrate(pool)).rejects.toMatchObject({
+          code: "P0001",
+          message: `0025 preflight: ${message}`,
+        });
+        expect(await cutoverCatalog(pool)).toEqual(before);
+        expect(await changeNames(pool)).toEqual(ledger);
+
+        await repair();
+        expect((await migrate(pool)).applied).toEqual([CUTOVER]);
+        const repaired = await changeNames(pool);
+        expect([...repaired.keys()]).toEqual(MIGRATION_FILES);
+        repaired.delete(CUTOVER);
+        expect(repaired).toEqual(ledger);
+        expect((await migrate(pool)).applied).toEqual([]);
+      });
+    } finally {
+      expand.clean();
     }
   });
 

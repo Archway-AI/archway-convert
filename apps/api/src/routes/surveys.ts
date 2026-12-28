@@ -90,21 +90,10 @@ export async function recordImpressionsBatch(
     readonly surface: "thank_you" | "order_status";
   }>,
 ): Promise<void> {
-  if (items.length === 0) return;
-  await client.query(
-    `insert into convert.survey_impressions (workspace_id, survey_id, survey_key, order_id, surface, slot)
-     select q.workspace_id, q.survey_id, q.key, $2, x.surface, x.slot
-     from unnest($3::text[], $4::text[], $5::text[]) as x(survey_key, surface, slot)
-     join convert.survey_questions q
-       on q.workspace_id = $1 and q.key = x.survey_key and q.enabled
-     on conflict (workspace_id, survey_key, order_id) do nothing`,
-    [
-      tenantId,
-      orderId,
-      items.map((item) => item.surveyKey),
-      items.map((item) => item.surface),
-      items.map((item) => item.slot),
-    ],
+  await recordImpressionsMultiOrderBatch(
+    client,
+    tenantId,
+    items.map((item) => ({ ...item, orderId })),
   );
 }
 
@@ -118,8 +107,8 @@ export interface OrderImpressionItem {
 }
 
 /**
- * `recordImpressionsBatch` across many orders in one statement. Items are merged per (survey, order) and inserted in
- * that ASCII order, so concurrent batches lock impression keys in one order.
+ * Items are merged per (survey, order) and inserted in that ASCII order,
+ * so concurrent batches lock impression keys in the same order as legacy writers.
  */
 export async function recordImpressionsMultiOrderBatch(
   client: DbClient,

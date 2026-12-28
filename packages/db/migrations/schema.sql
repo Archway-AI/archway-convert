@@ -23,8 +23,14 @@ CREATE FUNCTION convert.guard_workspace_insert() RETURNS trigger
     AS $$
 BEGIN
   IF NEW.workspace_id = public.archway_tenant_id() THEN
-    PERFORM pg_catalog.pg_advisory_xact_lock(
-      TG_ARGV[0]::pg_catalog.int4, pg_catalog.hashtext(NEW.workspace_id::pg_catalog.text));
+    IF TG_ARGV[0] = 'survey_impressions' THEN
+      PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+        'convert.survey_impressions:' ||
+        pg_catalog.jsonb_build_array(NEW.workspace_id, NEW.survey_key, NEW.order_id)::pg_catalog.text, 0));
+    ELSE
+      PERFORM pg_catalog.pg_advisory_xact_lock(
+        TG_ARGV[0]::pg_catalog.int4, pg_catalog.hashtext(NEW.workspace_id::pg_catalog.text));
+    END IF;
   END IF;
   RETURN NEW;
 END
@@ -2305,7 +2311,7 @@ CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.experiment_exp
 
 CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.hosted_survey_submissions FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('25005');
 
-CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.survey_impressions FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('25003');
+CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.survey_impressions FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('survey_impressions');
 
 CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.survey_responses FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('25004');
 

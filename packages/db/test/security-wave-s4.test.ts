@@ -189,7 +189,10 @@ describe("security wave S4 (migration 0015)", () => {
       for (const [fn, searchPath] of Object.entries(NEW_FUNCTIONS)) {
         const res = await db.pool.query<{ proconfig: string[]; secdef: boolean; pub: boolean }>(
           `select proconfig, prosecdef as secdef,
-                  exists (select 1 from aclexplode(proacl) a where a.grantee = 0) as pub
+                  exists (
+                    select 1 from aclexplode(coalesce(proacl, acldefault('f', proowner))) a
+                     where a.grantee = 0 and a.privilege_type = 'EXECUTE'
+                  ) as pub
              from pg_proc where oid = $1::regprocedure`,
           [fn],
         );

@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { withTenantTransaction } from "@archwayai/convert-db";
 import { computeExposureHash } from "@archwayai/convert-rules-engine";
-import { createWebhookReceiver, Secret } from "@archwayai/host-kit";
+import { createWebhookReceiver, parseTenantKey, Secret } from "@archwayai/host-kit";
 import { createFakeWorld } from "@archwayai/host-kit/testing";
+import type { QueryResult } from "pg";
 import { createTestDb, type TestDb } from "../../db/test/support/db.ts";
 import {
   backgroundCopurchaseRefresh,
@@ -29,36 +31,125 @@ const V = (n: string): string => `gid://shopify/ProductVariant/${n}`;
 const NOW = new Date();
 const TODAY = NOW.toISOString().slice(0, 10);
 
-// Replay the Dec 25 physical SQL and scope at the connection boundary so both
-// generations exercise real order batching, attribution, and rebuild logic.
-function orderWriterPool(
+// CI exercises the legacy scope preamble and tenant-column SQL through this adapter.
+const legacyWriter = {
+  consume: consumeOrderCreated,
+  redact: createConvertCustomerRedactHandler,
+  translateSql: true,
+};
+
+interface ReceiptStatement {
+  shape: "scalar" | "batch";
+  arbiter: string | undefined;
+  submitted: string[];
+  inserted: string[];
+}
+
+interface OrderTransaction {
+  pid: number;
+  receipt?: ReceiptStatement;
+  outcome?: string;
+  errors: string[];
+}
+
+function observeOrderWriter(
   pool: TestDb["pool"],
-  legacy: boolean,
-  onReceipt?: (batch: boolean) => void,
-): TestDb["pool"] {
-  return Object.assign(Object.create(pool) as TestDb["pool"], {
+  options: {
+    legacy?: boolean;
+    afterBegin?: (transaction: OrderTransaction) => Promise<void>;
+    beforeCommit?: (transaction: OrderTransaction) => Promise<void>;
+    afterCommit?: (transaction: OrderTransaction) => Promise<void>;
+    failBatch?: boolean;
+  } = {},
+) {
+  const transactions: OrderTransaction[] = [];
+  const writerPool = Object.assign(Object.create(pool) as TestDb["pool"], {
     async connect() {
       const client = await pool.connect();
       const query = client.query.bind(client);
+      const run = query as (...args: unknown[]) => Promise<QueryResult<{ order_id: string }>>;
+      const pid = (await query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0]!.pid;
+      const transaction: OrderTransaction = { pid, errors: [] };
+      transactions.push(transaction);
       return Object.assign(Object.create(client) as typeof client, {
         query: (async (...args: unknown[]) => {
-          if (typeof args[0] === "string") {
-            const sql = legacy
+          if (typeof args[0] !== "string") return run(...args);
+          const sql =
+            options.legacy && legacyWriter.translateSql
               ? args[0]
                   .replace(/, set_config\('app\.workspace_id', '[^']+', true\)/, "")
                   .replace(/\bworkspace_id\b/g, "tenant_id")
               : args[0];
-            args[0] = sql;
-            if (sql.includes("insert into convert.order_receipts")) {
-              onReceipt?.(sql.includes("from unnest"));
+          args[0] = sql;
+          try {
+            if (sql === "commit") {
+              await options.beforeCommit?.(transaction);
+              if (options.failBatch && transaction.receipt?.shape === "batch") {
+                // Fail after PostgreSQL accepted the receipt insert, so SQL success alone cannot pass.
+                await query("select 1 / 0");
+              }
             }
+            const result = await run(...args);
+            if (sql.startsWith("begin")) await options.afterBegin?.(transaction);
+            if (sql.includes("insert into convert.order_receipts")) {
+              const batch = sql.includes("from unnest");
+              const submitted = (args[1] as [unknown, string | string[]])[1];
+              transaction.receipt = {
+                shape: batch ? "batch" : "scalar",
+                arbiter: /on conflict \((\w+), order_id\)/.exec(sql)?.[1],
+                submitted: Array.isArray(submitted) ? [...submitted] : [submitted],
+                inserted: result.rows.map(({ order_id }) => order_id),
+              };
+            }
+            if (sql === "commit" || sql === "rollback") transaction.outcome = result.command;
+            if (sql === "commit") await options.afterCommit?.(transaction);
+            return result;
+          } catch (error) {
+            transaction.errors.push((error as { code?: string }).code ?? String(error));
+            throw error;
           }
-          return (query as (...values: unknown[]) => Promise<unknown>)(...args);
         }) as typeof client.query,
         release: client.release.bind(client),
       });
     },
   });
+  return { pool: writerPool, transactions };
+}
+
+function expectCommittedReceipts(
+  transactions: OrderTransaction[],
+  shapes: Array<ReceiptStatement["shape"] | undefined>,
+): void {
+  expect(transactions.map(({ errors }) => errors)).toEqual(shapes.map(() => []));
+  expect(transactions.map(({ outcome }) => outcome)).toEqual(shapes.map(() => "COMMIT"));
+  expect(transactions.map(({ receipt }) => receipt?.shape)).toEqual(shapes);
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function orderTransactionGate() {
+  const entered = deferred<number>();
+  const released = deferred<void>();
+  return {
+    async pause({ pid }: OrderTransaction) {
+      entered.resolve(pid);
+      await released.promise;
+    },
+    wait: (finished: Promise<unknown>) =>
+      Promise.race([
+        entered.promise,
+        finished.then(() => {
+          throw new Error("Order transaction completed before reaching the gate");
+        }),
+      ]),
+    release: released.resolve,
+  };
 }
 
 function order(partial: Partial<OrderCreated> & Pick<OrderCreated, "orderId">): OrderCreated {
@@ -101,6 +192,7 @@ async function exposeCart(
   cartToken: string,
   variantKey: string,
   isHoldout: boolean,
+  currencyCode = "USD",
 ): Promise<void> {
   await withTenantTransaction(db.pool, tenantId, async (client) => {
     await recordExposure(client, tenantId, {
@@ -113,7 +205,7 @@ async function exposeCart(
       orderId: null,
       surface: "thank_you",
       slot: "thank_you_after_details",
-      currencyCode: "USD",
+      currencyCode,
       subtotalCents: 4000,
     });
   });
@@ -411,11 +503,21 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
   it("applies concurrent legacy and workspace scalar and batch deliveries exactly once", async () => {
     const tenantC = (await provisionPilotTenant(db.pool, "1003")).tenantId;
     const products = ["K", "L", "M", "N"];
-    const shapes = [new Set<boolean>(), new Set<boolean>()];
-    const writers = shapes.map((seen, i) => ({
-      ...deps(),
-      pool: orderWriterPool(db.pool, i === 0, (batch) => seen.add(batch)),
-    }));
+    const bothOpen = deferred<void>();
+    const overlappingPids: number[] = [];
+    const writers = [true, false].map((legacy) => {
+      let first = true;
+      return observeOrderWriter(db.pool, {
+        legacy,
+        async afterBegin({ pid }) {
+          if (!first) return;
+          first = false;
+          overlappingPids.push(pid);
+          if (overlappingPids.length === 2) bothOpen.resolve();
+          await bothOpen.promise;
+        },
+      });
+    });
     const deliveries = Array.from({ length: 12 }, (_, i) =>
       order({
         orderId: `gid://shopify/Order/c${i}`,
@@ -429,11 +531,37 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
     );
     await exposeCart(db, tenantC, "mixed-delivery", "control", true);
     const results = await Promise.all(
-      writers.flatMap((writer) =>
-        deliveries.map((delivery) => consumeOrderCreated(writer, tenantC, delivery)),
+      writers.flatMap(({ pool }, i) =>
+        deliveries.map((delivery) =>
+          (i === 0 ? legacyWriter.consume : consumeOrderCreated)(
+            { ...deps(), pool },
+            tenantC,
+            delivery,
+          ),
+        ),
       ),
     );
-    expect(shapes).toEqual([new Set([false, true]), new Set([false, true])]);
+    expect(new Set(overlappingPids).size).toBe(2);
+    expect(new Set(overlappingPids)).toEqual(
+      new Set(writers.map(({ transactions }) => transactions[0]!.pid)),
+    );
+    for (const [{ transactions }, arbiter] of [
+      [writers[0]!, "tenant_id"],
+      [writers[1]!, "workspace_id"],
+    ] as const) {
+      expectCommittedReceipts(transactions, ["scalar", "batch"]);
+      expect(transactions.map(({ receipt }) => receipt?.arbiter)).toEqual([arbiter, arbiter]);
+      expect(transactions.map(({ receipt }) => receipt!.submitted)).toEqual([
+        [deliveries[0]!.orderId],
+        deliveries.slice(1).map(({ orderId }) => orderId),
+      ]);
+    }
+    const allOrderIds = deliveries.map(({ orderId }) => orderId).toSorted();
+    expect(
+      writers
+        .flatMap(({ transactions }) => transactions.flatMap(({ receipt }) => receipt!.inserted))
+        .toSorted(),
+    ).toEqual(allOrderIds);
     expect(results.filter((r) => r.status === "processed")).toHaveLength(12);
     expect(results.filter((r) => r.status === "duplicate")).toHaveLength(12);
     expect(results.filter((r) => r.status === "processed" && r.attributed === 1)).toHaveLength(1);
@@ -446,21 +574,55 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
         [EXPERIMENT],
       );
       expect(persisted.rows).toEqual([{ receipts: 12, orders: 12, attributions: 1 }]);
+      const receipts = await client.query<{ order_id: string }>(
+        "select order_id from convert.order_receipts order by order_id",
+      );
+      expect(receipts.rows.map(({ order_id }) => order_id)).toEqual(allOrderIds);
       const counts = await client.query<{ product_id: string; order_count: number }>(
         "select product_id, order_count::int as order_count from convert.copurchase_product_counts order by product_id",
       );
-      expect(counts.rows.map((r) => r.order_count)).toEqual([9, 9, 9, 9]);
-      const total = await client.query<{ total: string }>(
-        "select sum(cooccurrence_count)::text as total from convert.copurchase_edges",
+      expect(counts.rows).toEqual(products.map((p) => ({ product_id: P(p), order_count: 9 })));
+      const pairs = await client.query(
+        `select source_product_id, target_product_id, cooccurrence_count::int
+           from convert.copurchase_edges order by source_product_id, target_product_id`,
       );
-      // Each order of three distinct products adds 3 x 2 ordered pairs.
-      expect(total.rows[0]?.total).toBe(String(12 * 6));
+      expect(pairs.rows).toEqual(
+        products.flatMap((source) =>
+          products
+            .filter((target) => target !== source)
+            .map((target) => ({
+              source_product_id: P(source),
+              target_product_id: P(target),
+              cooccurrence_count: 6,
+            })),
+        ),
+      );
       const support = await client.query<{ bad: string }>(
         `select count(*)::text as bad from convert.copurchase_edges
          where abs(support - cooccurrence_count / 12.0) > 1e-9`,
       );
       expect(support.rows[0]?.bad).toBe("0");
     });
+  });
+
+  it("rejects the commit assertion even when a failed batch is recovered by scalar retries", async () => {
+    const tenantId = (await provisionPilotTenant(db.pool, "1099")).tenantId;
+    const { pool, transactions } = observeOrderWriter(db.pool, { failBatch: true });
+    const deliveries = ["first", "second", "third"].map((orderId) => order({ orderId }));
+    const results = await Promise.all(
+      deliveries.map((delivery) => consumeOrderCreated({ ...deps(), pool }, tenantId, delivery)),
+    );
+    expect(results.map(({ status }) => status)).toEqual(["processed", "processed", "processed"]);
+    expect(
+      transactions.map(({ receipt, outcome, errors }) => [receipt?.shape, outcome, errors]),
+    ).toEqual([
+      ["scalar", "COMMIT", []],
+      ["batch", "ROLLBACK", ["22012"]],
+      ["scalar", "COMMIT", []],
+      ["scalar", "COMMIT", []],
+    ]);
+    expect(transactions[1]?.receipt?.inserted).toEqual(["second", "third"]);
+    expect(() => expectCommittedReceipts(transactions, ["scalar", "batch"])).toThrow();
   });
 
   it("attributes a holdout order without note_attributes through its cart token hash", async () => {
@@ -1458,186 +1620,368 @@ describe("co-purchase rebuild after customers/redact", () => {
     }
   });
 
-  it("W1B-P1-01: enforces exclusion visibility across both concurrent PostgreSQL 18 transaction orderings", async () => {
-    const { tenantId } = await provisionPilotTenant(db.pool, "4099");
-    const redact = createConvertCustomerRedactHandler({
-      pool: db.pool,
-      resolveTenantId: async () => tenantId,
-    });
-    const waitForAdvisoryWaiter = async (holderPid: number): Promise<void> => {
-      await vi.waitFor(
-        async () => {
-          const res = await db.pool.query(
-            `select 1
-               from pg_locks waiting
-               join pg_locks holder
-                 on holder.locktype = 'advisory'
-                and holder.database = waiting.database
-                and holder.classid = waiting.classid
-                and holder.objid = waiting.objid
-                and holder.objsubid = waiting.objsubid
-                and holder.granted
-                and holder.pid = $1
-              where waiting.locktype = 'advisory'
-                and not waiting.granted`,
-            [holderPid],
-          );
-          expect(res.rowCount).toBeGreaterThanOrEqual(1);
-        },
-        { timeout: 3_000, interval: 10 },
-      );
-    };
+  it.each([
+    { phase: "redaction", writer: "workspace", redactionFirst: true, legacy: false, shop: "4099" },
+    { phase: "redaction", writer: "legacy", redactionFirst: true, legacy: true, shop: "4100" },
+    { phase: "ingestion", writer: "workspace", redactionFirst: false, legacy: false, shop: "4101" },
+    { phase: "ingestion", writer: "legacy", redactionFirst: false, legacy: true, shop: "4102" },
+  ])(
+    "commits a $writer receipt batch when $phase takes the redaction lock first",
+    async ({ redactionFirst, legacy, shop }) => {
+      const { tenantId } = await provisionPilotTenant(db.pool, shop);
+      const gid = (id: string) => "gid://shopify/Order/" + id;
+      const erasedId = "990011";
+      const excludedId = "990019";
+      const starter = order({ orderId: gid("990010") });
+      const delivery = (id: string, product: string, currencyCode: string, subtotalCents: number) =>
+        order({
+          orderId: gid(id),
+          currencyCode,
+          subtotalCents,
+          cartToken: "cart-" + id,
+          checkoutToken: "checkout-" + id,
+          orderToken: "order-" + id,
+          lines: ["X", product].map((p) => ({ productId: P(p), variantId: V(p), quantity: 1 })),
+        });
+      const erased = delivery(erasedId, "R", "USD", 3100);
+      const eligible = [delivery("990012", "A", "CAD", 4200), delivery("990013", "B", "GBP", 5300)];
+      const candidates = [erased, ...eligible];
+      const batch = [...candidates, order({ orderId: gid(excludedId) })];
+      const tenant = parseTenantKey({
+        kind: "shop",
+        host: "shopify",
+        deployment: "shopify",
+        shopId: shop,
+      });
+      if (!tenant.ok) throw new Error("Invalid test shop: " + shop);
+      const redactRequest = (id: string) =>
+        ({
+          kind: "customer_redact",
+          tenant: tenant.value,
+          webhookId: "redact-" + id,
+          receivedAt: NOW,
+          customerId: "9001",
+          ordersToRedact: [id],
+        }) satisfies Parameters<ReturnType<typeof createConvertCustomerRedactHandler>>[0];
 
-    // Ordering 1: Connection A runs redact_customer_orders (acquiring the advisory lock and
-    // inserting the exclusion) and pauses BEFORE COMMIT while Connection B enters commitOrderBatch
-    // and blocks on the advisory lock. Once A commits, B MUST take a fresh READ COMMITTED snapshot
-    // after lock acquisition, observe the exclusion, return ignored_redacted_order, and write 0 receipts.
-    const connA = await db.pool.connect();
-    try {
-      await connA.query("begin");
-      await connA.query("set local role convert_app");
-      await connA.query("select set_config('app.current_tenant_id', $1, true)", [tenantId]);
-      const pidA = (await connA.query<{ pid: number }>("select pg_backend_pid() as pid")).rows[0]!
-        .pid;
-      await connA.query("select convert.redact_customer_orders($1::uuid, $2::text[])", [
-        tenantId,
-        ["990011", "gid://shopify/Order/990011"],
+      const seedLinks = (orders: OrderCreated[]) =>
+        withTenantTransaction(db.pool, tenantId, async (client) => {
+          for (const entry of orders) {
+            await client.query(
+              "insert into convert.post_purchase_changeset_ledger" +
+                " (workspace_id, reference_id, funnel_key, step_key) values ($1, $2, 'f', 's')",
+              [tenantId, entry.checkoutToken],
+            );
+            await client.query(
+              "insert into convert.post_purchase_funnel_state" +
+                " (workspace_id, reference_id, funnel_key, current_step_key, step_started_at)" +
+                " values ($1, $2, 'f', 's', now())",
+              [tenantId, entry.orderToken],
+            );
+          }
+        });
+      const expectLinks = (entries: [OrderCreated, string | null][]) =>
+        withTenantTransaction(db.pool, tenantId, async (client) => {
+          const ledger = await client.query(
+            "select reference_id, order_id from convert.post_purchase_changeset_ledger order by 1",
+          );
+          const funnel = await client.query(
+            "select reference_id, order_id from convert.post_purchase_funnel_state order by 1",
+          );
+          const expected = (token: "checkoutToken" | "orderToken") =>
+            entries
+              .map(([entry, orderId]) => ({ reference_id: entry[token]!, order_id: orderId }))
+              .toSorted((a, b) => a.reference_id.localeCompare(b.reference_id));
+          expect(ledger.rows).toEqual(expected("checkoutToken"));
+          expect(funnel.rows).toEqual(expected("orderToken"));
+        });
+      const linked: [OrderCreated, string | null][] = eligible.map((entry) => [
+        entry,
+        entry.orderId,
+      ]);
+      const expectMatrix = async (includesErased: boolean) => {
+        const rows = await matrix(tenantId);
+        const products = includesErased ? ["A", "B", "R"] : ["A", "B"];
+        expect(rows.counter).toEqual([
+          {
+            order_count: products.length + 1,
+            next_copurchase_refresh_at_order: products.length + 2,
+            copurchase_rebuild_required: false,
+          },
+        ]);
+        const counts = [...products.map((id) => [id, 1] as const), ["X", products.length] as const];
+        expect(rows.products).toEqual(
+          counts.map(([id, count]) => ({ product_id: P(id), order_count: count })),
+        );
+        expect(rows.variants).toEqual(
+          counts.map(([id, count]) => ({ variant_id: V(id), order_count: count })),
+        );
+        const edge = (source: string, target: string, confidence: number) => ({
+          source_product_id: P(source),
+          target_product_id: P(target),
+          target_variant_id: V(target),
+          cooccurrence_count: 1,
+          support: 1 / (products.length + 1),
+          confidence,
+          lift: (products.length + 1) / products.length,
+        });
+        expect(rows.edges).toEqual([
+          ...products.map((id) => edge(id, "X", 1)),
+          ...products.map((id) => edge("X", id, 1 / products.length)),
+        ]);
+        return rows;
+      };
+
+      await createConvertCustomerRedactHandler({
+        pool: db.pool,
+        resolveTenantId: async () => tenantId,
+      })(redactRequest(excludedId));
+      await seedLinks(candidates);
+      for (const entry of candidates) {
+        await exposeCart(db, tenantId, entry.cartToken!, "control", true, entry.currencyCode);
+      }
+
+      const starterGate = orderTransactionGate();
+      const batchGate = orderTransactionGate();
+      const redactGate = orderTransactionGate();
+      const writer = observeOrderWriter(db.pool, {
+        legacy,
+        async afterCommit(transaction) {
+          if (transaction.receipt?.submitted[0] === starter.orderId)
+            await starterGate.pause(transaction);
+        },
+        async beforeCommit(transaction) {
+          if (!redactionFirst && transaction.receipt?.shape === "batch")
+            await batchGate.pause(transaction);
+        },
+      });
+      const redactor = observeOrderWriter(db.pool, {
+        legacy: !legacy,
+        beforeCommit: redactGate.pause,
+      });
+      const erase = (legacy ? createConvertCustomerRedactHandler : legacyWriter.redact)({
+        pool: redactor.pool,
+        resolveTenantId: async () => tenantId,
+      });
+      const hostPort = createInMemoryHostPort();
+      const ingest = (entry: OrderCreated) =>
+        (legacy ? legacyWriter.consume : consumeOrderCreated)(
+          { pool: writer.pool, hostPort, subjectHashKey: SUBJECT_KEY },
+          tenantId,
+          entry,
+        );
+      const waitForAdvisoryWaiter = (holder: number, waiter: () => number | undefined) =>
+        vi.waitFor(
+          async () => {
+            const pid = waiter();
+            expect(pid).toBeDefined();
+            expect(pid).not.toBe(holder);
+            const waiting = await db.pool.query(
+              "select 1 from pg_locks where pid = $1 and locktype = 'advisory' and not granted" +
+                " and $2 = any(pg_blocking_pids(pid))",
+              [pid, holder],
+            );
+            expect(waiting.rowCount).toBe(1);
+          },
+          { timeout: 3_000, interval: 10 },
+        );
+
+      const started = ingest(starter);
+      let deliveries: Promise<Awaited<ReturnType<typeof ingest>>[]> | undefined;
+      let redaction: ReturnType<typeof erase> | undefined;
+      const processed = { status: "processed", edgesUpdated: 2, attributed: 1, rejectedClaims: 0 };
+      const ignored = { status: "ignored_redacted_order" };
+      try {
+        // Queue the actual batch behind a committed scalar before either contender can start it.
+        await starterGate.wait(started);
+        if (redactionFirst) {
+          redaction = erase(redactRequest(erasedId));
+          const redactorPid = await redactGate.wait(redaction);
+          deliveries = Promise.all(batch.map(ingest));
+          starterGate.release();
+          await waitForAdvisoryWaiter(redactorPid, () => writer.transactions[1]?.pid);
+        } else {
+          deliveries = Promise.all(batch.map(ingest));
+          starterGate.release();
+          const writerPid = await batchGate.wait(deliveries);
+          redaction = erase(redactRequest(erasedId));
+          await waitForAdvisoryWaiter(writerPid, () => redactor.transactions[0]?.pid);
+          batchGate.release();
+          await redactGate.wait(redaction);
+          await expectMatrix(true);
+          await expectLinks([[erased, erased.orderId], ...linked]);
+        }
+        redactGate.release();
+        expect(await redaction).toEqual({ deletedRows: redactionFirst ? 0 : 4 });
+        expect(await started).toEqual({
+          status: "processed",
+          edgesUpdated: 0,
+          attributed: 0,
+          rejectedClaims: 0,
+        });
+        expect(await deliveries).toEqual([
+          redactionFirst ? ignored : processed,
+          processed,
+          processed,
+          ignored,
+        ]);
+      } finally {
+        starterGate.release();
+        batchGate.release();
+        redactGate.release();
+        await Promise.allSettled([started, deliveries, redaction]);
+      }
+      expectCommittedReceipts(writer.transactions, ["scalar", "batch"]);
+      expectCommittedReceipts(redactor.transactions, [undefined]);
+      const inserted = (redactionFirst ? eligible : candidates).map(({ orderId }) => orderId);
+      expect(writer.transactions[1]?.receipt).toEqual({
+        shape: "batch",
+        arbiter: legacy ? "tenant_id" : "workspace_id",
+        submitted: inserted,
+        inserted,
+      });
+      await expectLinks(redactionFirst ? [[erased, null], ...linked] : linked);
+
+      if (redactionFirst) {
+        await expectMatrix(false);
+      } else {
+        expect(await matrix(tenantId)).toEqual({
+          counter: [
+            {
+              order_count: 3,
+              next_copurchase_refresh_at_order: 4,
+              copurchase_rebuild_required: true,
+            },
+          ],
+          products: [],
+          variants: [],
+          edges: [],
+        });
+      }
+
+      const expectEvents = async () => {
+        const attributed = redactionFirst ? eligible : candidates;
+        expect(
+          hostPort.events
+            .filter(({ eventName }) => eventName === "checkout_experiment_attributed")
+            .map(({ properties }) => properties),
+        ).toEqual(
+          attributed.map((entry) => ({
+            experimentKey: EXPERIMENT,
+            variantKey: "control",
+            holdout: true,
+            orderId: entry.orderId,
+            attributedRevenueCents: entry.subtotalCents,
+            currencyCode: entry.currencyCode,
+          })),
+        );
+        await withTenantTransaction(db.pool, tenantId, async (client) => {
+          const events = await client.query(
+            "select currency_code, impressions::int, orders_count::int, attributed_revenue_cents::int" +
+              " from convert.events_rollup_daily where experiment_key = $1 order by 1",
+            [EXPERIMENT],
+          );
+          expect(events.rows).toEqual(
+            [...eligible, erased].map((entry) => ({
+              currency_code: entry.currencyCode,
+              impressions: 1,
+              orders_count: Number(attributed.includes(entry)),
+              attributed_revenue_cents: attributed.includes(entry) ? entry.subtotalCents : 0,
+            })),
+          );
+        });
+      };
+      await expectEvents();
+
+      // Late post-purchase rows must link on a duplicate delivery of an eligible order.
+      const late = candidates.map((entry) => ({
+        ...entry,
+        checkoutToken: "late-" + entry.checkoutToken!,
+        orderToken: "late-" + entry.orderToken!,
+      }));
+      await seedLinks(late);
+      const replay = observeOrderWriter(db.pool, { legacy: !legacy });
+      const replayOrders = [
+        { ...late[0]!, orderId: erasedId },
+        ...late,
+        order({ orderId: excludedId }),
+      ];
+      expect(
+        await Promise.all(
+          replayOrders.map((entry) =>
+            (legacy ? consumeOrderCreated : legacyWriter.consume)(
+              { pool: replay.pool, hostPort, subjectHashKey: SUBJECT_KEY },
+              tenantId,
+              entry,
+            ),
+          ),
+        ),
+      ).toEqual([ignored, ignored, { status: "duplicate" }, { status: "duplicate" }, ignored]);
+      expectCommittedReceipts(replay.transactions, [undefined, "batch"]);
+      expect(replay.transactions[1]?.receipt).toEqual({
+        shape: "batch",
+        arbiter: legacy ? "workspace_id" : "tenant_id",
+        submitted: eligible.map(({ orderId }) => orderId),
+        inserted: [],
+      });
+      await expectLinks([
+        ...(redactionFirst ? [[erased, null] as [OrderCreated, null]] : []),
+        ...linked,
+        [late[0]!, null],
+        [late[1]!, eligible[0]!.orderId],
+        [late[2]!, eligible[1]!.orderId],
       ]);
 
-      const ingestB = consumeOrderCreated(
-        { pool: db.pool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY },
-        tenantId,
-        order({
-          orderId: "gid://shopify/Order/990011",
-          lines: [
-            { productId: P("R1"), variantId: V("r1"), quantity: 1 },
-            { productId: P("R2"), variantId: V("r2"), quantity: 1 },
-          ],
-        }),
+      const rebuilt = await expectMatrix(false);
+      await withTenantTransaction(db.pool, tenantId, (client) =>
+        rebuildCopurchaseMatrix(client, tenantId),
       );
-
-      await waitForAdvisoryWaiter(pidA);
-      await connA.query("commit");
-
-      expect(await ingestB).toEqual({ status: "ignored_redacted_order" });
-    } catch (err) {
-      await connA.query("rollback").catch(() => {});
-      throw err;
-    } finally {
-      connA.release();
-    }
-
-    const afterOrdering1 = await withTenantTransaction(db.pool, tenantId, async (client) => {
-      const receipts = await client.query(
-        "select order_id from convert.order_receipts where tenant_id = $1 and order_id = $2",
-        [tenantId, "gid://shopify/Order/990011"],
-      );
-      const exclusions = await client.query(
-        "select 1 from convert.redacted_orders where tenant_id = $1",
-        [tenantId],
-      );
-      return { receipts: receipts.rowCount, exclusions: exclusions.rowCount };
-    });
-    expect(afterOrdering1.receipts).toBe(0);
-    expect(afterOrdering1.exclusions).toBeGreaterThanOrEqual(2);
-
-    // Ordering 2: Connection B acquires the advisory lock FIRST and inserts an uncommitted receipt,
-    // pausing BEFORE COMMIT while Connection A calls redact_customer_orders and blocks on the lock.
-    // Once B commits, A acquires the lock, inserts the exclusion, erases the just-committed receipt,
-    // and any subsequent replay returns ignored_redacted_order with 0 surviving receipts.
-    let pidB = 0;
-    let signalReceiptInserted!: () => void;
-    const receiptInserted = new Promise<void>((resolve) => {
-      signalReceiptInserted = resolve;
-    });
-    let releaseIngestCommit!: () => void;
-    const ingestCommitGate = new Promise<void>((resolve) => {
-      releaseIngestCommit = resolve;
-    });
-    let pausedOnce = false;
-    const pausedPool = Object.assign(
-      Object.create(Object.getPrototypeOf(db.pool) as object),
-      db.pool,
-      {
-        async connect() {
-          const client = await db.pool.connect();
-          const origQuery = client.query.bind(client);
-          const wrappedClient = Object.assign(
-            Object.create(Object.getPrototypeOf(client) as object),
-            client,
-            {
-              query: (async (...args: unknown[]) => {
-                const sql = typeof args[0] === "string" ? args[0] : "";
-                const result = await (origQuery as (...a: unknown[]) => Promise<unknown>)(...args);
-                if (!pausedOnce && sql.includes("insert into convert.order_receipts")) {
-                  pausedOnce = true;
-                  pidB = (
-                    (await origQuery("select pg_backend_pid() as pid")) as {
-                      rows: Array<{ pid: number }>;
-                    }
-                  ).rows[0]!.pid;
-                  signalReceiptInserted();
-                  await ingestCommitGate;
-                }
-                return result;
-              }) as typeof client.query,
-              release: client.release.bind(client),
-            },
-          );
-          return wrappedClient;
-        },
-      },
-    ) as typeof db.pool;
-
-    const ingestFirst = consumeOrderCreated(
-      {
-        pool: orderWriterPool(pausedPool, true),
-        hostPort: createInMemoryHostPort(),
-        subjectHashKey: SUBJECT_KEY,
-      },
-      tenantId,
-      order({
-        orderId: "gid://shopify/Order/990022",
-        lines: [
-          { productId: P("R3"), variantId: V("r3"), quantity: 1 },
-          { productId: P("R4"), variantId: V("r4"), quantity: 1 },
-        ],
-      }),
-    );
-
-    await receiptInserted;
-    const redactSecond = redact({
-      kind: "customer_redact",
-      tenant: { kind: "shop", host: "shopify", deployment: "shopify", shopId: "4099" },
-      webhookId: "w-concurrency-order2",
-      receivedAt: new Date(),
-      customerId: "9002",
-      ordersToRedact: ["990022"],
-    } as unknown as Parameters<typeof redact>[0]);
-
-    await waitForAdvisoryWaiter(pidB);
-    releaseIngestCommit();
-
-    const [firstResult] = await Promise.all([ingestFirst, redactSecond]);
-    expect(firstResult).toMatchObject({ status: "processed" });
-
-    const afterOrdering2 = await withTenantTransaction(db.pool, tenantId, (client) =>
-      client.query(
-        "select order_id from convert.order_receipts where tenant_id = $1 and order_id = $2",
-        [tenantId, "gid://shopify/Order/990022"],
-      ),
-    );
-    expect(afterOrdering2.rowCount).toBe(0);
-
-    // A subsequent replay of order 990022 is rejected cleanly by the persisted exclusion.
-    const replay = await consumeOrderCreated(
-      { pool: db.pool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY },
-      tenantId,
-      order({
-        orderId: "gid://shopify/Order/990022",
-        lines: [{ productId: P("R3"), variantId: V("r3"), quantity: 1 }],
-      }),
-    );
-    expect(replay).toEqual({ status: "ignored_redacted_order" });
-  });
+      expect(await matrix(tenantId)).toEqual(rebuilt);
+      await expectEvents();
+      await withTenantTransaction(db.pool, tenantId, async (client) => {
+        const receipts = await client.query(
+          "select order_id, subtotal_cents::int, currency_code, checkout_token, order_token" +
+            " from convert.order_receipts order by 1",
+        );
+        expect(receipts.rows).toEqual(
+          [starter, ...eligible].map((entry) => ({
+            order_id: entry.orderId,
+            subtotal_cents: entry.subtotalCents,
+            currency_code: entry.currencyCode,
+            checkout_token: entry.checkoutToken ?? null,
+            order_token: entry.orderToken ?? null,
+          })),
+        );
+        const exclusions = await client.query<{ order_id_hash: string }>(
+          "select order_id_hash from convert.redacted_orders order by 1",
+        );
+        const excludedIds = [erasedId, gid(erasedId), excludedId, gid(excludedId)];
+        expect(exclusions.rows.map(({ order_id_hash }) => order_id_hash)).toEqual(
+          excludedIds.map((id) => createHash("sha256").update(id).digest("hex")).toSorted(),
+        );
+        const exposures = await client.query(
+          "select order_id, (converted_at is not null) as converted, attributed_revenue_cents::int," +
+            " attributed_currency_code from convert.experiment_exposures order by order_id nulls last",
+        );
+        expect(exposures.rows).toEqual([
+          ...eligible.map((entry) => ({
+            order_id: entry.orderId,
+            converted: true,
+            attributed_revenue_cents: entry.subtotalCents,
+            attributed_currency_code: entry.currencyCode,
+          })),
+          ...(redactionFirst
+            ? [
+                {
+                  order_id: null,
+                  converted: false,
+                  attributed_revenue_cents: null,
+                  attributed_currency_code: null,
+                },
+              ]
+            : []),
+        ]);
+      });
+    },
+  );
 });

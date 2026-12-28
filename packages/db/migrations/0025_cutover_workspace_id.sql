@@ -5,6 +5,410 @@ SET LOCAL search_path = pg_catalog, pg_temp;
 
 LOCK TABLE ONLY convert.tenants IN ACCESS EXCLUSIVE MODE;
 
+-- The ledger proves which files ran. Verify that the live 0024 objects still
+-- support both clients before changing any of them.
+DO $preflight$
+DECLARE
+  expected record;
+  service record;
+  routine pg_proc%ROWTYPE;
+  routine_owner pg_roles%ROWTYPE;
+  migration_owner oid := (SELECT relowner FROM pg_class WHERE oid = 'convert.tenants'::regclass);
+  caller oid;
+  relation oid;
+  constraint_name text;
+  constraint_definition text;
+  scope_helper oid := to_regprocedure('public.archway_tenant_id()');
+  tenant_helper oid := to_regprocedure('convert.current_tenant_id()');
+  sync_helper oid := to_regprocedure('convert.sync_tenant_workspace_id()');
+  lock_helper oid := to_regprocedure('convert.lock_post_purchase_references(uuid,text[])');
+  tenant_policy CONSTANT text := '(tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))';
+  definer_path CONSTANT text := 'search_path=pg_catalog, convert, pg_temp';
+  invoker_path CONSTANT text := 'search_path=pg_catalog, pg_temp';
+BEGIN
+  IF NOT has_schema_privilege(current_user, 'convert', 'USAGE')
+     OR NOT has_schema_privilege(current_user, 'convert', 'CREATE') THEN
+    RAISE EXCEPTION '0025 preflight: migration role lacks USAGE or CREATE on schema convert'
+      USING ERRCODE = '42501';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+      FROM pg_namespace n
+      CROSS JOIN LATERAL aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
+     WHERE n.nspname = 'convert' AND a.grantee = 0 AND a.privilege_type = 'CREATE'
+  ) THEN
+    RAISE EXCEPTION '0025 preflight: PUBLIC can create in schema convert';
+  END IF;
+
+  FOR service IN SELECT unnest(ARRAY['convert_app', 'convert_shop_lookup', 'convert_workflow_worker']) AS name
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_roles r
+       WHERE r.rolname = service.name AND NOT r.rolsuper AND NOT r.rolbypassrls
+         AND has_schema_privilege(r.oid, 'convert', 'USAGE')
+         AND NOT has_schema_privilege(r.oid, 'convert', 'CREATE')
+         AND has_schema_privilege(r.oid, 'public', 'USAGE')
+    ) THEN
+      RAISE EXCEPTION '0025 preflight: invalid role or schema privileges for %', service.name;
+    END IF;
+  END LOOP;
+
+  FOR expected IN SELECT * FROM (VALUES
+    (scope_helper, 'public.archway_tenant_id()', 'plpgsql', 'uuid', '', 's', 'r', 'search_path=pg_catalog'),
+    (tenant_helper, 'convert.current_tenant_id()', 'sql', 'uuid', '', 's', 'r', invoker_path),
+    (sync_helper, 'convert.sync_tenant_workspace_id()', 'plpgsql', 'trigger', '', 'v', 'u', 'search_path=pg_catalog'),
+    (lock_helper, 'convert.lock_post_purchase_references(uuid,text[])', 'sql', 'void',
+      'p_tenant_id uuid, p_reference_ids text[]', 'v', 'u', definer_path)
+  ) AS helpers(id, signature, language, result_type, arguments, volatility, parallel, path)
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+       WHERE p.oid = expected.id AND p.proowner = migration_owner
+         AND p.prokind = 'f' AND NOT p.prosecdef AND NOT p.proisstrict AND NOT p.proleakproof
+         AND l.lanname = expected.language
+         AND pg_get_function_result(p.oid) = expected.result_type
+         AND pg_get_function_arguments(p.oid) = expected.arguments
+         AND p.provolatile::text = expected.volatility AND p.proparallel::text = expected.parallel
+         AND p.proconfig = ARRAY[expected.path]
+    ) THEN
+      RAISE EXCEPTION '0025 preflight: invalid helper %', expected.signature;
+    END IF;
+  END LOOP;
+
+  IF EXISTS (
+       SELECT 1 FROM pg_roles r
+        WHERE r.rolname IN ('convert_app', 'convert_shop_lookup', 'convert_workflow_worker')
+          AND NOT has_function_privilege(r.oid, scope_helper, 'EXECUTE')
+     )
+     OR NOT has_function_privilege('convert_app', tenant_helper, 'EXECUTE')
+     OR NOT has_function_privilege('convert_app', sync_helper, 'EXECUTE')
+     OR NOT has_function_privilege(current_user, scope_helper, 'EXECUTE')
+     OR NOT has_schema_privilege(current_user, 'public', 'USAGE')
+     OR EXISTS (
+       SELECT 1 FROM pg_proc p
+       CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+       WHERE p.oid = lock_helper AND a.grantee <> p.proowner AND a.privilege_type = 'EXECUTE'
+     ) THEN
+    RAISE EXCEPTION '0025 preflight: invalid scope, sync, or post-purchase lock helper privileges';
+  END IF;
+
+  FOR expected IN SELECT * FROM (VALUES
+    ('convert.resolve_active_shopify_tenant(text)', 'p_shop_domain text', 'uuid',
+      'convert_shop_lookup', 'convert_shop_lookup_owner', true),
+    ('convert.is_shopify_shop_claimed_by_other_tenant(uuid,text)', 'p_tenant_id uuid, p_shop_domain text', 'boolean',
+      'convert_app', 'convert_shop_lookup_owner', true),
+    ('convert.redact_tenant_order_receipts(uuid)', 'p_tenant_id uuid', 'integer',
+      'convert_app', NULL, false),
+    ('convert.link_post_purchase_orders(uuid,text[],text[])',
+      'p_tenant_id uuid, p_reference_ids text[], p_order_ids text[]', 'integer',
+      'convert_app', NULL, false),
+    ('convert.purge_expired_post_purchase_rows(timestamptz,integer)',
+      'p_cutoff timestamp with time zone, p_batch_limit integer DEFAULT 1000',
+      'TABLE(deleted_funnel_rows integer, deleted_ledger_rows integer, skipped boolean, has_more boolean)',
+      'convert_workflow_worker', 'convert_retention_owner', true),
+    ('convert.purge_expired_survey_answers(integer)', 'p_batch_limit integer DEFAULT 1000', 'integer',
+      'convert_workflow_worker', 'convert_retention_owner', true),
+    ('convert.redact_tenant_shop_data(uuid)', 'p_tenant_id uuid', 'integer',
+      'convert_app', NULL, false),
+    ('convert.redact_customer_orders(uuid,text[])', 'p_tenant_id uuid, p_order_ids text[]', 'integer',
+      'convert_app', NULL, false),
+    ('convert.mark_snapshot_changed()', '', 'trigger', NULL, NULL, false),
+    ('convert.notify_snapshot_changed()', '', 'trigger', NULL, NULL, false),
+    ('convert.sync_experiment_exposures_rollup_ins()', '', 'trigger', NULL, NULL, false),
+    ('convert.sync_experiment_exposures_rollup_upd()', '', 'trigger', NULL, NULL, false),
+    ('convert.sync_experiment_exposures_rollup_del()', '', 'trigger', NULL, NULL, false)
+  ) AS routines(signature, arguments, result_type, executor, delegated_owner, bypass_policy)
+  LOOP
+    SELECT p.* INTO routine FROM pg_proc p WHERE p.oid = to_regprocedure(expected.signature);
+    IF NOT FOUND OR routine.prokind <> 'f'
+       OR routine.prolang <> (SELECT oid FROM pg_language WHERE lanname = 'plpgsql')
+       OR pg_get_function_arguments(routine.oid) <> expected.arguments
+       OR pg_get_function_result(routine.oid) <> expected.result_type
+       OR routine.prosecdef <> (expected.executor IS NOT NULL)
+       OR routine.provolatile <> (CASE WHEN expected.delegated_owner = 'convert_shop_lookup_owner'
+                                      THEN 's'::"char" ELSE 'v'::"char" END)
+       OR routine.proparallel <> 'u' OR routine.proisstrict OR routine.proleakproof
+       OR routine.proconfig IS DISTINCT FROM
+          (CASE WHEN expected.bypass_policy THEN ARRAY[definer_path, 'row_security=off']
+               WHEN routine.prosecdef THEN ARRAY[definer_path]
+               ELSE ARRAY[invoker_path] END) THEN
+      RAISE EXCEPTION '0025 preflight: invalid function %', expected.signature;
+    END IF;
+
+    SELECT r.* INTO STRICT routine_owner FROM pg_roles r WHERE r.oid = routine.proowner;
+    IF NOT (
+      routine_owner.oid = migration_owner
+      OR (routine_owner.rolname IS NOT DISTINCT FROM expected.delegated_owner
+          AND NOT routine_owner.rolsuper
+          AND (routine_owner.rolname <> 'convert_retention_owner' OR NOT routine_owner.rolcanlogin))
+    ) OR (routine.prosecdef AND NOT (routine_owner.rolsuper OR routine_owner.rolbypassrls))
+       OR NOT has_schema_privilege(routine_owner.oid, 'convert', 'USAGE') THEN
+      RAISE EXCEPTION '0025 preflight: invalid owner % for %', routine_owner.rolname, expected.signature;
+    END IF;
+
+    IF NOT pg_has_role(current_user, routine_owner.oid, 'USAGE')
+       AND (expected.delegated_owner IS NULL
+            OR NOT pg_has_role(session_user, routine_owner.oid, 'SET')
+            OR NOT pg_has_role(session_user, current_user, 'SET')
+            OR (NOT has_schema_privilege(routine_owner.oid, 'convert', 'CREATE')
+                AND NOT has_schema_privilege(current_user, 'convert', 'CREATE WITH GRANT OPTION'))) THEN
+      RAISE EXCEPTION '0025 preflight: migration role cannot replace % owned by %',
+        expected.signature, routine_owner.rolname USING ERRCODE = '42501';
+    END IF;
+
+    -- Triggers retain their 0024 default PUBLIC execution. Each definer has
+    -- exactly one service grantee. Check effective privileges for inherited ACLs.
+    caller := coalesce(to_regrole(expected.executor)::oid, 0);
+    IF NOT EXISTS (
+      SELECT 1 FROM aclexplode(coalesce(routine.proacl, acldefault('f', routine.proowner))) a
+       WHERE a.grantee = caller AND a.privilege_type = 'EXECUTE'
+    ) OR EXISTS (
+      SELECT 1 FROM aclexplode(coalesce(routine.proacl, acldefault('f', routine.proowner))) a
+       WHERE a.grantee <> routine.proowner AND (a.grantee <> caller OR a.is_grantable)
+    ) OR EXISTS (
+      SELECT 1 FROM pg_roles r
+       WHERE r.rolname IN ('convert_app', 'convert_shop_lookup', 'convert_workflow_worker')
+         AND has_function_privilege(r.oid, routine.oid, 'EXECUTE') <> (caller IN (0, r.oid))
+    ) THEN
+      RAISE EXCEPTION '0025 preflight: invalid EXECUTE grants for %', expected.signature;
+    END IF;
+
+    IF expected.executor = 'convert_app'
+       AND (NOT has_function_privilege(routine_owner.oid, tenant_helper, 'EXECUTE')
+            OR NOT has_function_privilege(routine_owner.oid, scope_helper, 'EXECUTE')
+            OR NOT has_schema_privilege(routine_owner.oid, 'public', 'USAGE')) THEN
+      RAISE EXCEPTION '0025 preflight: owner % cannot read scope for %', routine_owner.rolname, expected.signature;
+    END IF;
+    IF routine.proname IN ('link_post_purchase_orders', 'redact_customer_orders')
+       AND NOT has_function_privilege(routine_owner.oid, lock_helper, 'EXECUTE') THEN
+      RAISE EXCEPTION '0025 preflight: owner % cannot lock post-purchase references for %',
+        routine_owner.rolname, expected.signature;
+    END IF;
+
+    FOR relation IN
+      SELECT to_regclass(t.relation) FROM (VALUES
+        ('convert_shop_lookup_owner', 'convert.tenants'),
+        ('convert_shop_lookup_owner', 'convert.host_connections'),
+        ('purge_expired_post_purchase_rows', 'convert.post_purchase_funnel_state'),
+        ('purge_expired_post_purchase_rows', 'convert.post_purchase_changeset_ledger'),
+        ('purge_expired_survey_answers', 'convert.survey_responses'),
+        ('purge_expired_survey_answers', 'convert.survey_impressions'),
+        ('purge_expired_survey_answers', 'convert.hosted_survey_submissions')
+      ) AS t(consumer, relation)
+      WHERE t.consumer IN (expected.delegated_owner, routine.proname::text)
+    LOOP
+      IF relation IS NULL OR NOT has_table_privilege(routine_owner.oid, relation, 'SELECT')
+         OR (expected.delegated_owner = 'convert_retention_owner'
+             AND NOT has_table_privilege(routine_owner.oid, relation, 'DELETE')) THEN
+        RAISE EXCEPTION '0025 preflight: invalid table privileges for % on %', expected.signature, relation::regclass;
+      END IF;
+    END LOOP;
+  END LOOP;
+
+  FOR expected IN SELECT * FROM (VALUES
+    ('blocks', 'blocks_tenant_isolation'),
+    ('config_apply_receipts', 'tenant_isolation'),
+    ('config_audit_log', 'config_audit_log_tenant_isolation'),
+    ('copurchase_edges', 'copurchase_edges_tenant_isolation'),
+    ('copurchase_product_counts', 'copurchase_product_counts_tenant_isolation'),
+    ('copurchase_variant_counts', 'copurchase_variant_counts_tenant_isolation'),
+    ('events_rollup_daily', 'events_rollup_daily_tenant_isolation'),
+    ('experiment_exposures', 'experiment_exposures_tenant_isolation'),
+    ('experiment_exposures_rollup_daily', 'tenant_isolation'),
+    ('experiments', 'experiments_tenant_isolation'),
+    ('gdpr_redaction_audit', 'tenant_isolation'),
+    ('host_connections', 'host_connections_tenant_isolation'),
+    ('hosted_survey_submissions', 'tenant_isolation'),
+    ('installed_app_extensions', 'tenant_isolation'),
+    ('landing_pages', 'landing_pages_tenant_isolation'),
+    ('order_receipts', 'order_receipts_tenant_isolation'),
+    ('post_purchase_changeset_ledger', 'tenant_isolation'),
+    ('post_purchase_funnel_state', 'tenant_isolation'),
+    ('promo_placements', 'promo_placements_tenant_isolation'),
+    ('quizzes', 'tenant_isolation'),
+    ('redacted_orders', 'tenant_isolation'),
+    ('rulesets', 'rulesets_tenant_isolation'),
+    ('survey_impressions', 'survey_impressions_tenant_isolation'),
+    ('survey_questions', 'survey_questions_tenant_isolation'),
+    ('survey_responses', 'survey_responses_tenant_isolation'),
+    ('tenant_order_counters', 'tenant_isolation'),
+    ('tenants', 'tenants_tenant_isolation')
+  ) AS tables(table_name, policy_name) ORDER BY table_name
+  LOOP
+    relation := to_regclass(format('convert.%I', expected.table_name));
+    IF relation IS NULL THEN
+      RAISE EXCEPTION '0025 preflight: missing table convert.%', expected.table_name;
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_class c
+       WHERE c.oid = relation AND c.relkind = 'r' AND pg_has_role(current_user, c.relowner, 'USAGE')
+    ) THEN
+      RAISE EXCEPTION '0025 preflight: invalid relation or migration ownership on convert.%', expected.table_name;
+    END IF;
+    IF expected.table_name <> 'tenants' THEN
+      EXECUTE format('LOCK TABLE ONLY convert.%I IN ACCESS EXCLUSIVE MODE', expected.table_name);
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_class c WHERE c.oid = relation AND c.relrowsecurity AND c.relforcerowsecurity
+    ) OR (SELECT count(*) FROM pg_policy p WHERE p.polrelid = relation) <> 1
+       OR NOT EXISTS (
+         SELECT 1 FROM pg_policy p
+          WHERE p.polrelid = relation AND p.polname = expected.policy_name
+            AND p.polpermissive AND p.polcmd = '*' AND p.polroles = ARRAY[0::oid]
+            AND pg_get_expr(p.polqual, relation) = tenant_policy
+            AND pg_get_expr(p.polwithcheck, relation) = tenant_policy
+       ) THEN
+      RAISE EXCEPTION '0025 preflight: invalid RLS policy or flags on convert.%', expected.table_name;
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_trigger t WHERE t.tgrelid = relation AND t.tgname = 'sync_tenant_workspace_id'
+        AND t.tgenabled = 'O' AND NOT t.tgisinternal AND t.tgfoid = sync_helper
+        AND pg_get_triggerdef(t.oid) = format(
+          'CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.%I FOR EACH ROW '
+          'EXECUTE FUNCTION convert.sync_tenant_workspace_id()', expected.table_name
+        )
+    ) THEN
+      RAISE EXCEPTION '0025 preflight: invalid sync trigger on convert.%', expected.table_name;
+    END IF;
+
+    IF (SELECT count(*) FROM pg_attribute a
+        WHERE a.attrelid = relation AND a.attname IN ('tenant_id', 'workspace_id')
+          AND NOT a.attisdropped AND a.atttypid = 'uuid'::regtype AND a.attnotnull
+          AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = '') <> 2 THEN
+      RAISE EXCEPTION '0025 preflight: invalid UUID columns on convert.%', expected.table_name;
+    END IF;
+
+    FOR constraint_name, constraint_definition IN
+      SELECT expected.table_name || '_' || c.suffix, c.definition FROM (VALUES
+        ('tenant_id_not_null', 'NOT NULL tenant_id'),
+        ('workspace_id_not_null1', 'NOT NULL workspace_id'),
+        ('workspace_id_eq_tenant_id', 'CHECK ((workspace_id = tenant_id))')
+      ) AS c(suffix, definition)
+      UNION ALL
+      SELECT expected.table_name || '_' || scope_column || '_fkey',
+        format('FOREIGN KEY (%I) REFERENCES convert.tenants(%I) ON DELETE %s',
+          scope_column, scope_column,
+          CASE WHEN expected.table_name IN ('config_audit_log', 'gdpr_redaction_audit')
+               THEN 'RESTRICT' ELSE 'CASCADE' END)
+       FROM unnest(ARRAY['tenant_id', 'workspace_id']) AS scope_column
+      WHERE expected.table_name <> 'tenants'
+      UNION ALL
+      SELECT expected.table_name || '_tenant_id_' || resource_id || '_fkey',
+        format('FOREIGN KEY (tenant_id, %I) REFERENCES convert.%I(tenant_id, %I) ON DELETE SET NULL (%I)',
+          resource_id, parent_table, resource_id, resource_id)
+      FROM (VALUES
+        ('experiment_exposures', 'experiments', 'experiment_id'),
+        ('survey_impressions', 'survey_questions', 'survey_id'),
+        ('survey_responses', 'survey_questions', 'survey_id')
+      ) AS composite(child_table, parent_table, resource_id)
+      WHERE child_table = expected.table_name
+    LOOP
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint c
+         WHERE c.conrelid = relation AND c.conname = constraint_name AND c.convalidated AND c.conenforced
+           AND pg_get_constraintdef(c.oid) = constraint_definition
+      ) THEN
+        RAISE EXCEPTION '0025 preflight: invalid constraint convert.%.%', expected.table_name, constraint_name;
+      END IF;
+    END LOOP;
+  END LOOP;
+
+  -- Include the legacy primary keys and unique constraints, the global shop
+  -- claim, and every workspace key/lookup introduced by 0024.
+  FOR expected IN
+    WITH pairs(table_name, legacy_index, workspace_index, suffix, legacy_kind, workspace_kind) AS (VALUES
+      ('blocks', 'blocks_tenant_id_key_key', 'uq_convert_blocks_workspace_key', ', key', 'u', 'unique'),
+      ('config_apply_receipts', 'config_apply_receipts_pkey', 'uq_convert_config_apply_receipts_workspace_key', ', idempotency_key', 'p', 'unique'),
+      ('copurchase_edges', 'copurchase_edges_pkey', 'uq_convert_copurchase_edges_workspace_pair', ', source_product_id, target_variant_id', 'p', 'unique'),
+      ('copurchase_product_counts', 'copurchase_product_counts_pkey', 'uq_convert_copurchase_product_counts_workspace_prod', ', product_id', 'p', 'unique'),
+      ('copurchase_variant_counts', 'copurchase_variant_counts_pkey', 'uq_convert_copurchase_variant_counts_workspace_var', ', variant_id', 'p', 'unique'),
+      ('events_rollup_daily', 'events_rollup_daily_pkey', 'uq_convert_events_rollup_daily_workspace_bucket',
+        ', rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code', 'p', 'unique'),
+      ('experiment_exposures', 'experiment_exposures_tenant_id_experiment_key_subject_token_key',
+        'uq_convert_exposures_workspace_exp_subject', ', experiment_key, subject_token_hash', 'u', 'unique'),
+      ('experiment_exposures_rollup_daily', 'uq_convert_experiment_exposures_rollup_daily',
+        'uq_convert_exp_exposures_rollup_daily_workspace',
+        ', rollup_date, experiment_key, variant_key, currency_code, conversion_currency, unit_verified', 'nulls-not-distinct', 'nulls-not-distinct'),
+      ('experiments', 'experiments_tenant_id_key_key', 'uq_convert_experiments_workspace_key', ', key', 'u', 'unique'),
+      ('experiments', 'experiments_tenant_id_experiment_id_key', 'uq_convert_experiments_workspace_experiment_id', ', experiment_id', 'u', 'unique'),
+      ('host_connections', 'host_connections_tenant_id_host_deployment_key', 'uq_convert_host_connections_workspace_host_dep', ', host, deployment', 'u', 'unique'),
+      ('hosted_survey_submissions', 'hosted_survey_submissions_pkey', 'uq_convert_hosted_survey_submissions_workspace_jti', ', token_jti', 'p', 'unique'),
+      ('installed_app_extensions', 'installed_app_extensions_pkey', 'uq_convert_installed_app_extensions_workspace_slug', ', app_slug', 'p', 'unique'),
+      ('landing_pages', 'landing_pages_tenant_id_key_key', 'uq_convert_landing_pages_workspace_key', ', key', 'u', 'unique'),
+      ('landing_pages', 'landing_pages_tenant_id_slug_key', 'uq_convert_landing_pages_workspace_slug', ', slug', 'deferred', 'deferred'),
+      ('order_receipts', 'order_receipts_pkey', 'uq_convert_order_receipts_workspace_order', ', order_id', 'p', 'unique'),
+      ('post_purchase_changeset_ledger', 'post_purchase_changeset_ledger_pkey', 'uq_convert_pp_ledger_workspace_key',
+        ', reference_id, funnel_key, step_key', 'p', 'unique'),
+      ('post_purchase_funnel_state', 'post_purchase_funnel_state_pkey', 'uq_convert_pp_funnel_workspace_ref', ', reference_id', 'p', 'unique'),
+      ('promo_placements', 'promo_placements_tenant_id_key_key', 'uq_convert_promo_placements_workspace_key', ', key', 'u', 'unique'),
+      ('quizzes', 'quizzes_pkey', 'uq_convert_quizzes_workspace_key', ', key', 'p', 'unique'),
+      ('redacted_orders', 'redacted_orders_pkey', 'uq_convert_redacted_orders_workspace_hash', ', order_id_hash', 'p', 'unique'),
+      ('rulesets', 'rulesets_tenant_id_key_key', 'uq_convert_rulesets_workspace_key', ', key', 'u', 'unique'),
+      ('survey_impressions', 'survey_impressions_tenant_id_survey_key_order_id_key',
+        'uq_convert_survey_impressions_workspace_key_order', ', survey_key, order_id', 'u', 'unique'),
+      ('survey_questions', 'survey_questions_tenant_id_key_key', 'uq_convert_survey_questions_workspace_key', ', key', 'u', 'unique'),
+      ('survey_questions', 'survey_questions_tenant_id_survey_id_key', 'uq_convert_survey_questions_workspace_survey_id', ', survey_id', 'u', 'unique'),
+      ('survey_responses', 'survey_responses_tenant_id_survey_key_order_id_key',
+        'uq_convert_survey_responses_workspace_key_order', ', survey_key, order_id', 'u', 'unique'),
+      ('tenant_order_counters', 'tenant_order_counters_pkey', 'uq_convert_tenant_order_counters_workspace', '', 'p', 'unique'),
+      ('tenants', 'tenants_pkey', 'tenants_workspace_id_key', '', 'p', 'u')
+    )
+    SELECT table_name, legacy_index AS index_name, 'tenant_id' || suffix AS keys, legacy_kind AS kind, '' AS predicate FROM pairs
+    UNION ALL
+    SELECT table_name, workspace_index, 'workspace_id' || suffix, workspace_kind, '' FROM pairs
+    UNION ALL
+    SELECT * FROM (VALUES
+      ('blocks', 'blocks_pkey', 'block_id', 'p', ''),
+      ('config_audit_log', 'config_audit_log_pkey', 'audit_id', 'p', ''),
+      ('config_audit_log', 'idx_convert_config_audit_workspace_applied', 'workspace_id, applied_at DESC', 'lookup', ''),
+      ('experiment_exposures', 'experiment_exposures_pkey', 'exposure_id', 'p', ''),
+      ('experiments', 'experiments_pkey', 'experiment_id', 'p', ''),
+      ('gdpr_redaction_audit', 'gdpr_redaction_audit_pkey', 'redaction_id', 'p', ''),
+      ('gdpr_redaction_audit', 'idx_convert_gdpr_redaction_audit_workspace', 'workspace_id, redacted_at DESC', 'lookup', ''),
+      ('host_connections', 'host_connections_pkey', 'connection_id', 'p', ''),
+      ('host_connections', 'uq_convert_host_connections_shopify_active_shop',
+        E'lower(btrim(shop_domain, '' \t\n\r\f\x0B''::text))', 'unique',
+        ' WHERE ((host = ''shopify''::text) AND (status = ''active''::text) AND (shop_domain IS NOT NULL))'),
+      ('landing_pages', 'landing_pages_pkey', 'landing_page_id', 'p', ''),
+      ('promo_placements', 'promo_placements_pkey', 'promo_id', 'p', ''),
+      ('rulesets', 'rulesets_pkey', 'ruleset_id', 'p', ''),
+      ('survey_impressions', 'survey_impressions_pkey', 'impression_id', 'p', ''),
+      ('survey_questions', 'survey_questions_pkey', 'survey_id', 'p', ''),
+      ('survey_responses', 'survey_responses_pkey', 'response_id', 'p', ''),
+      ('tenants', 'tenants_tenant_key_key', 'tenant_key', 'u', '')
+    ) AS other_keys(table_name, index_name, keys, kind, predicate)
+    ORDER BY table_name, index_name
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+        LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid AND c.conrelid = i.indrelid AND c.contype IN ('p', 'u')
+       WHERE ic.relnamespace = 'convert'::regnamespace AND ic.relname = expected.index_name
+         AND i.indrelid = to_regclass(format('convert.%I', expected.table_name))
+         AND i.indisvalid AND i.indisready AND i.indislive
+         AND i.indisunique = (expected.kind <> 'lookup')
+         AND i.indisprimary = (expected.kind = 'p')
+         AND i.indimmediate = (expected.kind <> 'deferred')
+         AND i.indnullsnotdistinct = (expected.kind = 'nulls-not-distinct')
+         AND pg_get_indexdef(i.indexrelid) = format('CREATE %sINDEX %I ON convert.%I USING btree (%s)%s%s',
+           CASE WHEN expected.kind <> 'lookup' THEN 'UNIQUE ' ELSE '' END, expected.index_name, expected.table_name, expected.keys,
+           CASE WHEN expected.kind = 'nulls-not-distinct' THEN ' NULLS NOT DISTINCT' ELSE '' END, expected.predicate)
+         AND CASE
+           WHEN expected.kind IN ('unique', 'lookup') THEN c.oid IS NULL
+           ELSE c.conname = expected.index_name AND c.convalidated AND c.conenforced
+             AND c.contype = CASE WHEN expected.kind = 'p' THEN 'p'::"char" ELSE 'u'::"char" END
+             AND c.condeferrable = (expected.kind = 'deferred')
+             AND c.condeferred = (expected.kind = 'deferred')
+         END
+    ) THEN
+      RAISE EXCEPTION '0025 preflight: invalid index convert.%', expected.index_name;
+    END IF;
+  END LOOP;
+END
+$preflight$;
+
 -- The earlier migrations can delegate lookup and retention ownership or keep
 -- it on a managed BYPASSRLS migrator. Preserve the actual owner and ACL.
 DO $replace$
@@ -1220,15 +1624,22 @@ ALTER TABLE convert.survey_responses
   ON DELETE SET NULL (survey_id) NOT VALID;
 ALTER TABLE convert.survey_responses VALIDATE CONSTRAINT survey_responses_workspace_id_survey_id_fkey;
 
--- Sync fills workspace_id before this trigger runs. The two-integer keys
--- serialize first inserts before either legacy or workspace ON CONFLICT
--- arbitration, in a namespace separate from the existing bigint locks.
+-- Sync fills workspace_id before this trigger runs. Serialize first inserts
+-- before either legacy or workspace ON CONFLICT arbitration. Impressions use
+-- a namespaced bigint key per claim so unrelated checkout orders can overlap.
+-- The other guarded tables use separate two-integer lock classes.
 CREATE FUNCTION convert.guard_workspace_insert() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 BEGIN
   IF NEW.workspace_id = public.archway_tenant_id() THEN
-    PERFORM pg_catalog.pg_advisory_xact_lock(
-      TG_ARGV[0]::pg_catalog.int4, pg_catalog.hashtext(NEW.workspace_id::pg_catalog.text));
+    IF TG_ARGV[0] = 'survey_impressions' THEN
+      PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+        'convert.survey_impressions:' ||
+        pg_catalog.jsonb_build_array(NEW.workspace_id, NEW.survey_key, NEW.order_id)::pg_catalog.text, 0));
+    ELSE
+      PERFORM pg_catalog.pg_advisory_xact_lock(
+        TG_ARGV[0]::pg_catalog.int4, pg_catalog.hashtext(NEW.workspace_id::pg_catalog.text));
+    END IF;
   END IF;
   RETURN NEW;
 END
@@ -1247,7 +1658,7 @@ CREATE TRIGGER zz_guard_workspace_insert
 
 CREATE TRIGGER zz_guard_workspace_insert
   BEFORE INSERT ON convert.survey_impressions
-  FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('25003');
+  FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('survey_impressions');
 
 CREATE TRIGGER zz_guard_workspace_insert
   BEFORE INSERT ON convert.survey_responses

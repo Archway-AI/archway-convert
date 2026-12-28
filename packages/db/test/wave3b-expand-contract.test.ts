@@ -48,10 +48,10 @@ const HELPER_MIGRATION = "0023_rls_tenant_helper_and_comments.sql";
 const EXPAND_MIGRATION = "0024_expand_workspace_id.sql";
 const CUTOVER_MIGRATION = "0025_cutover_workspace_id.sql";
 const UPGRADE_ROUTES = ["staged", "one invocation"] as const;
-const GUARD_LOCK_CLASSES = new Map([
+const GUARD_LOCK_ARGUMENTS = new Map([
   ["experiment_exposures", "25002"],
   ["hosted_survey_submissions", "25005"],
-  ["survey_impressions", "25003"],
+  ["survey_impressions", "survey_impressions"],
   ["survey_responses", "25004"],
   ["tenants", "25001"],
 ]);
@@ -359,11 +359,11 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
     const guardTriggers = catalog.filter(
       (row) => row.kind === "trigger" && row.name === "zz_guard_workspace_insert",
     );
-    expect(guardTriggers.map((row) => row.table_name)).toEqual([...GUARD_LOCK_CLASSES.keys()]);
+    expect(guardTriggers.map((row) => row.table_name)).toEqual([...GUARD_LOCK_ARGUMENTS.keys()]);
     expect(catalog.filter((row) => row.kind === "trigger")).toHaveLength(42);
     for (const row of guardTriggers) {
       expect(row.definition).toBe(
-        `CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.${row.table_name} FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('${GUARD_LOCK_CLASSES.get(row.table_name)}')`,
+        `CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.${row.table_name} FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('${GUARD_LOCK_ARGUMENTS.get(row.table_name)}')`,
       );
       expect(row.flags).toEqual([true]);
     }
@@ -713,6 +713,164 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
         "insert into convert.rulesets (key, name, definition_json) values ('missing_both', 'Missing', '{}'::jsonb)",
       ),
     ).rejects.toMatchObject({ code: "23502" });
+  });
+
+  it.each([
+    ["tenant_id", withLegacyTenantTransaction],
+    ["workspace_id", withTenantTransaction],
+  ] as const)(
+    "enforces granted and revoked DML under scoped convert_app using %s",
+    async (column, transaction) => {
+      const key = `scoped_dml_${column}`;
+      const orderHash = createHash("sha256").update(key).digest("hex");
+      const upsert = `insert into convert.rulesets (${column}, key, name, definition_json)
+                    values ($1, $2, 'Scoped rule', '{}')
+                    on conflict (${column}, key) do nothing
+                    returning tenant_id::text, workspace_id::text`;
+      await db.pool.query(
+        `insert into convert.redacted_orders (workspace_id, order_id_hash) values ($1, $3), ($2, $3)`,
+        [tenantA, tenantB, orderHash],
+      );
+
+      for (const tenantId of [tenantA, tenantB]) {
+        await transaction(db.pool, tenantId, async (client) => {
+          const role = await client.query(
+            "select rolname, rolsuper, rolbypassrls from pg_roles where rolname = current_user",
+          );
+          expect(role.rows).toEqual([
+            { rolname: CONVERT_APP_ROLE, rolsuper: false, rolbypassrls: false },
+          ]);
+          expect((await client.query(upsert, [tenantId, key])).rows).toEqual([
+            { tenant_id: tenantId, workspace_id: tenantId },
+          ]);
+          expect((await client.query(upsert, [tenantId, key])).rows).toEqual([]);
+        });
+      }
+
+      const conflictingTenant = randomUUID();
+      for (const [tenantId, otherId] of [
+        [tenantA, tenantB],
+        [tenantB, tenantA],
+      ] as const) {
+        await transaction(db.pool, tenantId, async (client) => {
+          const rules = await client.query(
+            `select ${column}::text as id from convert.rulesets where key = $1`,
+            [key],
+          );
+          expect(rules.rows).toEqual([{ id: tenantId }]);
+          const exclusion = await client.query(
+            `select ${column}::text as id from convert.redacted_orders where order_id_hash = $1`,
+            [orderHash],
+          );
+          expect(exclusion.rows).toEqual([{ id: tenantId }]);
+          expect(
+            (
+              await client.query(
+                `update convert.rulesets set name = 'Updated rule' where ${column} = $1 and key = $2 returning name`,
+                [tenantId, key],
+              )
+            ).rows,
+          ).toEqual([{ name: "Updated rule" }]);
+          expect(
+            (
+              await client.query(
+                `update convert.rulesets set name = 'Invisible' where ${column} = $1 and key = $2`,
+                [otherId, key],
+              )
+            ).rowCount,
+          ).toBe(0);
+          expect(
+            (
+              await client.query(`delete from convert.rulesets where ${column} = $1 and key = $2`, [
+                otherId,
+                key,
+              ])
+            ).rowCount,
+          ).toBe(0);
+        });
+
+        await expect(
+          transaction(db.pool, tenantId, (client) => client.query(upsert, [otherId, key])),
+        ).rejects.toMatchObject({ code: "42501" });
+        await expect(
+          transaction(db.pool, tenantId, (client) =>
+            client.query(
+              `update convert.rulesets set ${column} = $1 where ${column} = $2 and key = $3`,
+              [otherId, tenantId, key],
+            ),
+          ),
+        ).rejects.toMatchObject({ code: "42501" });
+        await expect(
+          transaction(db.pool, tenantId, (client) =>
+            client.query(
+              `update convert.rulesets set tenant_id = $1, workspace_id = $2 where ${column} = $3 and key = $4`,
+              [otherId, conflictingTenant, tenantId, key],
+            ),
+          ),
+        ).rejects.toMatchObject({ code: "22023" });
+
+        for (const statement of [
+          `insert into convert.redacted_orders (${column}, order_id_hash) values ($1, $2)`,
+          `update convert.redacted_orders set redacted_at = now() where ${column} = $1 and order_id_hash = $2`,
+          `delete from convert.redacted_orders where ${column} = $1 and order_id_hash = $2`,
+        ]) {
+          await expect(
+            transaction(db.pool, tenantId, (client) =>
+              client.query(statement, [tenantId, orderHash]),
+            ),
+          ).rejects.toMatchObject({
+            code: "42501",
+            message: "permission denied for table redacted_orders",
+          });
+        }
+      }
+
+      for (const tenantId of [tenantA, tenantB]) {
+        const deleted = await transaction(db.pool, tenantId, (client) =>
+          client.query(
+            `delete from convert.rulesets where ${column} = $1 and key = $2 returning name`,
+            [tenantId, key],
+          ),
+        );
+        expect(deleted.rows).toEqual([{ name: "Updated rule" }]);
+      }
+    },
+  );
+
+  it("purges the expired hosted submission when two workspaces share its JTI", async () => {
+    const jti = "shared-retention-jti";
+    await db.pool.query(
+      `insert into convert.hosted_survey_submissions
+         (workspace_id, token_jti, survey_key, order_id, status, created_at)
+       values ($1, $3, 'retention', 'expired-order', 'claimed', now() - interval '14 months'),
+              ($2, $3, 'retention', 'recent-order', 'claimed', now() - interval '1 day')`,
+      [tenantA, tenantB, jti],
+    );
+
+    const worker = await db.pool.connect();
+    try {
+      await worker.query("begin; set local role convert_workflow_worker");
+      const first = await worker.query("select convert.purge_expired_survey_answers(1) as deleted");
+      expect(first.rows).toEqual([{ deleted: 1 }]);
+      const next = await worker.query("select convert.purge_expired_survey_answers(1) as deleted");
+      expect(next.rows).toEqual([{ deleted: 0 }]);
+      await worker.query("commit");
+    } catch (error) {
+      await worker.query("rollback");
+      throw error;
+    } finally {
+      worker.release();
+    }
+
+    const read = (tenantId: string) =>
+      withTenantTransaction(db.pool, tenantId, (client) =>
+        client.query(
+          "select order_id from convert.hosted_survey_submissions where workspace_id = $1 and token_jti = $2",
+          [tenantId, jti],
+        ),
+      );
+    expect((await read(tenantA)).rows).toEqual([]);
+    expect((await read(tenantB)).rows).toEqual([{ order_id: "recent-order" }]);
   });
 
   it("generates one UUIDv7 only for an unscoped owner root insert", async () => {
@@ -1080,6 +1238,13 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
           table,
         ).toEqual([]);
       }
+      const survivingReceipts = await pool.query(
+        "select workspace_id::text, order_id from convert.order_receipts where workspace_id = $1",
+        [seededA.tenantId],
+      );
+      expect(survivingReceipts.rows).toEqual([
+        { workspace_id: seededA.tenantId, order_id: "ord-pre-1" },
+      ]);
     } finally {
       rmSync(migrationDir, { recursive: true, force: true });
       await pool.end();
