@@ -196,6 +196,8 @@ async function race(
                       when $6::text = 'survey_impressions' then w.locktype = 'advisory' and w.objsubid = 1
                         and ((w.classid::bigint << 32) | w.objid::bigint) = hashtextextended(
                           'convert.survey_impressions:' || jsonb_build_array($5::uuid, 'rollout'::text, $7::text)::text, 0)
+                      when $6::text = 'experiment_exposures' then w.locktype = 'advisory' and w.objsubid = 2
+                        and w.classid = $4::int::oid and w.objid = hashtext($5::uuid::text || ':rollout')::oid
                       when $4::int is null then w.locktype = 'advisory' and w.objsubid = 1
                         and ((w.classid::bigint << 32) | w.objid::bigint)
                           = hashtextextended('convert.copurchase:' || $5::uuid::text, 0)

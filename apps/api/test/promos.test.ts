@@ -442,7 +442,7 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
     );
     await withTenantTransaction(h.db.pool, tenantA, async (client) => {
       const rows = await client.query(
-        "select experiment_key, variant_key, is_holdout from convert.experiment_exposures order by experiment_key collate \"C\"",
+        'select experiment_key, variant_key, is_holdout from convert.experiment_exposures order by experiment_key collate "C"',
       );
       expect(rows.rows).toEqual([
         { experiment_key: EXP_KEY, variant_key: "overlay_v1", is_holdout: false },

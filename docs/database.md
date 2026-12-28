@@ -42,7 +42,13 @@ The 27 Convert tables carry the same UUID in `tenant_id` and `workspace_id`. Thi
 
 During coexistence, `sync_tenant_workspace_id` fills the omitted UUID before RLS checks. The root alone generates a UUIDv7 when both fields are omitted. On update, a one-sided change synchronizes both fields. Two changed unequal UUIDs fail with `22023`. A scoped move to another workspace fails the RLS write check.
 
-On `tenants`, `experiment_exposures`, `survey_impressions`, `survey_responses` and `hosted_survey_submissions`, `zz_guard_workspace_insert` runs after synchronization and protects simultaneous first inserts before conflict arbitration. The survey impression guard first tries `FOR KEY SHARE NOWAIT` on the existing key and returns early if it locks the row. An absent or busy key takes a transaction advisory lock by workspace, survey key and order ID. Both checkout generations acquire those keys in survey-then-order order, and checkout retains its 20 ms lock timeout. The other four guards take a transaction advisory lock by table and workspace. Allow only scoped writers during coexistence. The separate co-purchase transaction lock still protects receipt ingestion against concurrent redaction and replay.
+On `tenants`, `experiment_exposures`, `survey_impressions`, `survey_responses` and `hosted_survey_submissions`, `zz_guard_workspace_insert` runs after synchronization and protects simultaneous first inserts before conflict arbitration.
+
+The exposure guard takes one transaction advisory lock per workspace and experiment. Legacy and workspace writers use the same synchronized UUID and visit experiments in `COLLATE "C"` order. This protects concurrent first inserts of the same subject while unrelated experiments can proceed independently. Different subjects in one experiment still wait for each other. A bulk insert spanning 30 experiments and 10,500 rows needs 30 exposure guards. The application's separate large-batch and rollup locks still apply.
+
+The survey impression guard first tries `FOR KEY SHARE NOWAIT` on the existing key and returns early if it locks the row. An absent or busy key takes a transaction advisory lock by workspace, survey key and order ID. Both checkout generations acquire those keys in survey-then-order order, and checkout retains its 20 ms lock timeout.
+
+The other three guards take a transaction advisory lock by table and workspace. Allow only scoped writers during coexistence. The separate co-purchase transaction lock still protects receipt ingestion against concurrent redaction and replay.
 
 ### Controlled migration window
 
