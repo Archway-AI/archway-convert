@@ -393,7 +393,7 @@ describe("mounted surfaces, OIDC hardening, dual-credential rejection, and HTTP 
       revision: string;
       config: Record<string, unknown>;
     };
-    // Uppercase UUID store_id and workspace_id in bindings/token canonicalized to lowercase!
+    // Uppercase store_id in the token and tenantId in the binding are canonicalized to lowercase.
     expect(exported.tenantId).toBe(tenantId.toLowerCase());
 
     const diffRes = await app.request(`${surfaces.configBasePath}/diff`, {

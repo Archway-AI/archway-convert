@@ -1733,6 +1733,12 @@ BEGIN
       PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
         'convert.survey_impressions:' ||
         pg_catalog.jsonb_build_array(NEW.workspace_id, NEW.survey_key, NEW.order_id)::pg_catalog.text, 0));
+    ELSIF TG_ARGV[0] = '25002' THEN
+      -- Both exposure writers visit experiments in "C" order. One guard per experiment
+      -- lets unrelated promos proceed and keeps bulk lock usage independent of subject count.
+      PERFORM pg_catalog.pg_advisory_xact_lock(
+        TG_ARGV[0]::pg_catalog.int4,
+        pg_catalog.hashtext(NEW.workspace_id::pg_catalog.text || ':' || NEW.experiment_key));
     ELSE
       PERFORM pg_catalog.pg_advisory_xact_lock(
         TG_ARGV[0]::pg_catalog.int4, pg_catalog.hashtext(NEW.workspace_id::pg_catalog.text));

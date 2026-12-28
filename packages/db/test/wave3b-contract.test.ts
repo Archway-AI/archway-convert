@@ -271,7 +271,7 @@ it("installs all 27 migrations on an empty database and reruns with an empty pla
       .map(({ name, checksum }) => `${name} ${checksum}\n`)
       .join("");
     expect(createHash("sha256").update(history).digest("hex")).toBe(
-      "882918610b7734017e262460d0dc4a2cbfb514fe52edc104a9cd10af661e2995",
+      "f0dc05f382f45a0beb18eec4719563d1f3b2b6e2a53d8e72daed07f8a8f0b93f",
     );
     expect((await migrate(fresh.pool)).applied).toEqual(prefix.files);
     expect(await ledger(fresh.pool)).toEqual(receipts(prefix.files));
@@ -722,34 +722,48 @@ describe("PG18 Wave 3B contraction", () => {
   });
 
   it("can use workspace indexes for order lookups and covering exposure reads", async () => {
-    await db.pool.query("vacuum analyze convert.experiment_exposures");
     await withTenantTransaction(db.pool, a, async (c) => {
-      // Prove index eligibility on this two-workspace fixture. The separate
-      // production-shaped EXPLAIN suite also checks the default planner.
-      await c.query("set local enable_seqscan = off; set local enable_bitmapscan = off");
-      const order = await c.query<{ "QUERY PLAN": string }>(
-        `
-        explain (analyze, buffers, costs off)
-        select exposure_id from convert.experiment_exposures where workspace_id = $1 and order_id = $2
-      `,
+      const linked = await c.query(
+        "update convert.experiment_exposures set order_id = $2 where workspace_id = $1",
         [a, "ord-pre-1"],
       );
-      expect(order.rows.map((r) => r["QUERY PLAN"]).join("\n")).toContain(
-        "Index Scan using idx_convert_exposures_workspace_order",
-      );
-      const cover = await c.query<{ "QUERY PLAN": string }>(
-        `
-        explain (analyze, buffers, costs off)
-        select variant_key, converted_at, experiment_key from convert.experiment_exposures
-         where workspace_id = $1 and experiment_id = (select experiment_id from convert.experiments)
-         order by exposed_at desc
-      `,
-        [a],
-      );
-      expect(cover.rows.map((r) => r["QUERY PLAN"]).join("\n")).toContain(
-        "Index Only Scan using idx_experiment_exposures_workspace_exp_cover",
-      );
+      expect(linked.rowCount).toBe(1);
     });
+    await db.pool.query("vacuum analyze convert.experiment_exposures");
+    // An older snapshot on the test cluster can temporarily keep indexes built over
+    // pre-cutover HOT chains ineligible. Each attempt uses a fresh scoped transaction.
+    await vi.waitFor(
+      () =>
+        withTenantTransaction(db.pool, a, async (c) => {
+          // Prove index eligibility on this two-workspace fixture. The separate
+          // production-shaped EXPLAIN suite also checks the default planner.
+          await c.query("set local enable_seqscan = off; set local enable_bitmapscan = off");
+          const order = await c.query<{ "QUERY PLAN": string }>(
+            `
+            explain (analyze, buffers, costs off)
+            select exposure_id from convert.experiment_exposures
+             where workspace_id = $1 and order_id = $2
+          `,
+            [a, "ord-pre-1"],
+          );
+          expect(order.rows.map((r) => r["QUERY PLAN"]).join("\n")).toContain(
+            "Index Scan using idx_convert_exposures_workspace_order",
+          );
+          const cover = await c.query<{ "QUERY PLAN": string }>(
+            `
+            explain (analyze, buffers, costs off)
+            select variant_key, converted_at, experiment_key from convert.experiment_exposures
+             where workspace_id = $1 and experiment_id = (select experiment_id from convert.experiments)
+             order by exposed_at desc
+          `,
+            [a],
+          );
+          expect(cover.rows.map((r) => r["QUERY PLAN"]).join("\n")).toContain(
+            "Index Only Scan using idx_experiment_exposures_workspace_exp_cover",
+          );
+        }),
+      { timeout: 15_000, interval: 100 },
+    );
   });
 
   it("preserves deferred slugs, scoped references and both audit delete restrictions", async () => {

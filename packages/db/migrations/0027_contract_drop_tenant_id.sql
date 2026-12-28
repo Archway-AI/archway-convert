@@ -223,7 +223,7 @@ BEGIN
       ('convert.sync_experiment_exposures_rollup_ins()', 'f5c8e160e9170d6cf3b039447a7be646d1ef6e838430740a84264a4333538192'),
       ('convert.sync_experiment_exposures_rollup_upd()', 'c7a50d1764ee8b48249d6e1b79bc88c8eb6f477a1a829e7edb912cba543eacbb'),
       ('convert.sync_experiment_exposures_rollup_del()', 'fdbd984fa02acb79af0b0195656fa44a6fb8172be13003e913312d0fbe4c3687'),
-      ('convert.guard_workspace_insert()', 'ff925b334624b6adf7487231d1a09353bc0fb7f71bdec48a7017f49fb6753f7e')
+      ('convert.guard_workspace_insert()', '577f6769138233cfaa49014c610929d8c61e0242222b1666727fe8baf394180e')
     ) AS functions(signature, definition_sha256)
   LOOP
     IF encode(sha256(convert_to(pg_get_functiondef(to_regprocedure(required_function.signature)), 'UTF8')), 'hex')

@@ -210,6 +210,8 @@ async function race(
                       when $6::text = 'survey_impressions' then w.locktype = 'advisory' and w.objsubid = 1
                         and ((w.classid::bigint << 32) | w.objid::bigint) = hashtextextended(
                           'convert.survey_impressions:' || jsonb_build_array($5::uuid, 'rollout'::text, $7::text)::text, 0)
+                      when $6::text = 'experiment_exposures' then w.locktype = 'advisory' and w.objsubid = 2
+                        and w.classid = $4::int::oid and w.objid = hashtext($5::uuid::text || ':rollout')::oid
                       when $4::int is null then w.locktype = 'advisory' and w.objsubid = 1
                         and ((w.classid::bigint << 32) | w.objid::bigint)
                           = hashtextextended('convert.copurchase:' || $5::uuid::text, 0)
@@ -1012,6 +1014,27 @@ describe("PG18 Wave 3B cutover", () => {
       });
     } finally {
       await reused.end();
+    }
+  });
+
+  it("installs the same redaction function on a fresh database and an upgrade from 0025", async () => {
+    const definition = async (pool: pg.Pool) => {
+      const { rows } = await pool.query<{ definition: string }>(
+        "select pg_get_functiondef('convert.redact_customer_orders(uuid,text[])'::regprocedure) as definition",
+      );
+      return rows[0]!.definition;
+    };
+    const previous = historicalMigrations(25);
+    try {
+      await withEmptyDatabase(inject("pgAdminUrl"), async (pool) => {
+        const before = await migrate(pool, previous.directory);
+        expect(before.applied.at(-1)).toBe(REDACTION_LOCK);
+        expect((await migrate(pool, cutover.directory)).applied).toEqual([CUTOVER]);
+        expect(await definition(pool)).toEqual(await definition(db.pool));
+        expect((await migrate(pool, cutover.directory)).applied).toEqual([]);
+      });
+    } finally {
+      previous.clean();
     }
   });
 

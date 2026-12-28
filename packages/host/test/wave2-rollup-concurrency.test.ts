@@ -294,7 +294,7 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
     await assertRollupMatchesRaw(db, tenantId);
   });
 
-  it.each([64, 70])("matches legacy and workspace rollups at %i experiment-days", async (days) => {
+  it.each([64, 65, 70])("matches mixed writer rollups at %i experiment-days", async (days) => {
     const { tenantId } = await seedTenant("gt64");
     const hostPort = createInMemoryHostPort();
     const orderDeps = { pool: db.pool, hostPort, subjectHashKey: SUBJECT_KEY };
@@ -355,7 +355,7 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
       recordLegacyBatch(db.pool, tenantId, overlapping, readyRepeat),
       withTenantTransaction(db.pool, tenantId, async (client) => {
         await readyRepeat();
-        return recordExposuresBatchDetailed(client, tenantId, overlapping);
+        return recordExposuresBatchDetailed(client, tenantId, overlapping.toReversed());
       }),
     ]);
     const mixedSettled = await Promise.allSettled([
