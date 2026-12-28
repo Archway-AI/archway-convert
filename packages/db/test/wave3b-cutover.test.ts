@@ -8,6 +8,7 @@ import { migrate, MigrationChecksumError } from "../src/migrate.ts";
 import { readTenantRevision } from "../src/rls.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 import { migrationPrefix } from "./support/migration-prefix.ts";
+import { CONVERT_TABLES, seedPopulatedWorkspaces } from "./support/wave3b-data.ts";
 
 const HELPER = "0023_rls_tenant_helper_and_comments.sql";
 const EXPAND = "0024_expand_workspace_id.sql";
@@ -17,6 +18,18 @@ const MIGRATIONS = new URL("../migrations/", import.meta.url);
 const MIGRATION_FILES = readdirSync(MIGRATIONS)
   .filter((name) => /^\d{4}_.+\.sql$/.test(name) && name <= CUTOVER)
   .sort();
+const GUARD_LOCK_ARGUMENTS = new Map([
+  ["experiment_exposures", "25002"],
+  ["hosted_survey_submissions", "25005"],
+  ["survey_impressions", "survey_impressions"],
+  ["survey_responses", "25004"],
+  ["tenants", "25001"],
+]);
+const COMPOSITE_REFERENCES = [
+  ["experiment_exposures", "experiments", "experiment_id"],
+  ["survey_impressions", "survey_questions", "survey_id"],
+  ["survey_responses", "survey_questions", "survey_id"],
+] as const;
 
 type Writer = "legacy" | "workspace";
 type Scope = Writer | "workspace-only";
@@ -291,6 +304,62 @@ async function cutoverCatalog(pool: pg.Pool) {
                    join pg_class c on c.oid = t.tgrelid where c.relnamespace = 'convert'::regnamespace)
     ) as catalog`);
   return rows[0]!.catalog as unknown;
+}
+
+async function workflowCatalog(pool: pg.Pool) {
+  return (
+    await pool.query(`
+      select c.relname, c.relkind, c.relowner, c.relacl, c.relrowsecurity, c.relforcerowsecurity,
+             obj_description(c.oid, 'pg_class') as comment,
+             (select jsonb_agg(jsonb_build_array(a.attname, a.atttypid, a.attnotnull, a.attacl,
+                                               pg_get_expr(d.adbin, d.adrelid)) order by a.attnum)
+                from pg_attribute a left join pg_attrdef d
+                     on (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
+               where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped) as columns,
+             (select jsonb_agg(to_jsonb(p) order by p.polname)
+                from pg_policy p where p.polrelid = c.oid) as policies,
+             (select array_agg(pg_get_constraintdef(x.oid) order by x.conname)
+                from pg_constraint x where x.conrelid = c.oid) as constraints,
+             (select array_agg(pg_get_triggerdef(t.oid) order by t.tgname)
+                from pg_trigger t where t.tgrelid = c.oid) as triggers,
+             case when c.relkind = 'i' then pg_get_indexdef(c.oid) end as index,
+             (select to_jsonb(s) from pg_sequence s where s.seqrelid = c.oid) as sequence
+        from pg_class c join pg_namespace n on n.oid = c.relnamespace
+       where n.nspname = 'public'
+         and (c.relname like 'workflow_%' or c.relname like 'idx_workflow_%')
+       order by c.relname
+    `)
+  ).rows;
+}
+
+async function convertKeyCatalog(pool: pg.Pool) {
+  return (
+    await pool.query<{
+      kind: string;
+      name: string;
+      table_name: string;
+      definition: string;
+      flags: boolean[];
+    }>(`
+      with tables as (
+        select oid, relname::text as table_name from pg_class
+         where relnamespace = 'convert'::regnamespace and relkind = 'r'
+      )
+      select 'trigger' as kind, tgname::text as name, table_name, pg_get_triggerdef(t.oid) as definition,
+             array[t.tgenabled = 'O'] as flags
+        from tables join pg_trigger t on t.tgrelid = tables.oid where not t.tgisinternal
+      union all
+      select 'constraint', conname::text, table_name, pg_get_constraintdef(c.oid),
+             array[c.convalidated, c.condeferrable, c.condeferred, c.conenforced]
+        from tables join pg_constraint c on c.conrelid = tables.oid
+      union all
+      select 'index', c.relname::text, table_name, pg_get_indexdef(i.indexrelid),
+             array[i.indisvalid, i.indisready, i.indimmediate, i.indnullsnotdistinct, i.indislive]
+        from tables join pg_index i on i.indrelid = tables.oid
+        join pg_class c on c.oid = i.indexrelid
+      order by kind, table_name, name
+    `)
+  ).rows;
 }
 
 function readRoot(client: pg.PoolClient, workspace: string, writer: Writer) {
@@ -995,6 +1064,130 @@ describe("PG18 Wave 3B cutover", () => {
       });
     } finally {
       legacy.clean();
+    }
+  });
+
+  it("preserves both workspaces and the existing catalog through the staged 0025 to 0026 cutover", async () => {
+    const base = historicalMigrations(23);
+    const preCutover = historicalMigrations(25);
+    try {
+      await withEmptyDatabase(inject("pgAdminUrl"), async (pool) => {
+        expect((await migrate(pool, base.directory)).applied).toEqual(MIGRATION_FILES.slice(0, 23));
+        const workspaces = await seedPopulatedWorkspaces(pool);
+        expect((await migrate(pool, preCutover.directory)).applied).toEqual([
+          EXPAND,
+          REDACTION_LOCK,
+        ]);
+        const ledgerBefore = await changeNames(pool);
+        expect([...ledgerBefore.keys()]).toEqual(MIGRATION_FILES.slice(0, 25));
+
+        const verifyClientAccess = async (policyColumn: "tenant_id" | "workspace_id") => {
+          const expectedPredicate = `(${policyColumn} = ( SELECT archway_tenant_id() AS archway_tenant_id))`;
+          const { rows: policies } = await pool.query<{
+            table_name: string;
+            using_expr: string;
+            check_expr: string;
+          }>(`
+            select r.relname as table_name, pg_get_expr(p.polqual, r.oid) as using_expr,
+                   pg_get_expr(p.polwithcheck, r.oid) as check_expr
+              from pg_policy p join pg_class r on r.oid = p.polrelid
+             where r.relnamespace = 'convert'::regnamespace
+             order by r.relname
+          `);
+          expect(
+            policies.map(({ table_name, using_expr, check_expr }) => ({
+              table_name,
+              using_expr: using_expr.replace("public.archway_tenant_id", "archway_tenant_id"),
+              check_expr: check_expr.replace("public.archway_tenant_id", "archway_tenant_id"),
+            })),
+          ).toEqual(
+            CONVERT_TABLES.map((table_name) => ({
+              table_name,
+              using_expr: expectedPredicate,
+              check_expr: expectedPredicate,
+            })),
+          );
+          for (const workspace of workspaces) {
+            for (const [scope, column] of [
+              ["legacy", "tenant_id"],
+              ["workspace", "workspace_id"],
+            ] as const) {
+              await scoped(pool, workspace, scope, async (client) => {
+                for (const table of CONVERT_TABLES) {
+                  const { rows } = await client.query(
+                    `select ${column}::text as id from convert.${table}`,
+                  );
+                  expect(rows, `${scope} ${table}`).toEqual([{ id: workspace }]);
+                }
+              });
+            }
+          }
+        };
+        const readRows = async () =>
+          Promise.all(
+            CONVERT_TABLES.map(
+              async (table) =>
+                (
+                  await pool.query(
+                    `select to_jsonb(t) as data from convert.${table} t order by data`,
+                  )
+                ).rows,
+            ),
+          );
+
+        await verifyClientAccess("tenant_id");
+        const dataBefore = await readRows();
+        for (const rows of dataBefore) expect(rows).toHaveLength(2);
+        const workflowBefore = await workflowCatalog(pool);
+        const keysBefore = await convertKeyCatalog(pool);
+        expect(workflowBefore).not.toHaveLength(0);
+        expect(keysBefore.filter((row) => row.kind === "trigger")).toHaveLength(37);
+
+        expect((await migrate(pool, cutover.directory)).applied).toEqual([CUTOVER]);
+        const updatedLedger = await changeNames(pool);
+        expect([...updatedLedger.keys()]).toEqual(MIGRATION_FILES);
+        expect(new Map([...updatedLedger].slice(0, 25))).toEqual(ledgerBefore);
+        expect((await migrate(pool, cutover.directory)).applied).toEqual([]);
+        await verifyClientAccess("workspace_id");
+        expect(await readRows()).toEqual(dataBefore);
+        expect(await workflowCatalog(pool)).toEqual(workflowBefore);
+
+        const catalog = await convertKeyCatalog(pool);
+        const key = ({ kind, table_name, name }: (typeof catalog)[number]) =>
+          `${kind}:${table_name}:${name}`;
+        const originalKeys = new Set(keysBefore.map(key));
+        expect(catalog.filter((row) => originalKeys.has(key(row)))).toEqual(keysBefore);
+        expect(
+          catalog.filter((row) => row.kind === "index" && (!row.flags[0] || !row.flags[1])),
+        ).toEqual([]);
+
+        const guards = catalog.filter(
+          (row) => row.kind === "trigger" && row.name === "zz_guard_workspace_insert",
+        );
+        expect(catalog.filter((row) => row.kind === "trigger")).toHaveLength(42);
+        expect(guards.map((row) => row.table_name)).toEqual([...GUARD_LOCK_ARGUMENTS.keys()]);
+        for (const row of guards) {
+          expect(row.definition).toBe(
+            `CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.${row.table_name} FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('${GUARD_LOCK_ARGUMENTS.get(row.table_name)}')`,
+          );
+          expect(row.flags).toEqual([true]);
+        }
+        for (const [table, parent, column] of COMPOSITE_REFERENCES) {
+          for (const scope of ["tenant_id", "workspace_id"]) {
+            const name = `${table}_${scope}_${column}_fkey`;
+            expect(catalog.find((row) => row.kind === "constraint" && row.name === name)).toEqual({
+              kind: "constraint",
+              name,
+              table_name: table,
+              definition: `FOREIGN KEY (${scope}, ${column}) REFERENCES convert.${parent}(${scope}, ${column}) ON DELETE SET NULL (${column})`,
+              flags: [true, false, false, true],
+            });
+          }
+        }
+      });
+    } finally {
+      base.clean();
+      preCutover.clean();
     }
   });
 

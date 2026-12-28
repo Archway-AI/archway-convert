@@ -173,6 +173,7 @@ describe("PG18 migration 0007 (currency fidelity and survey follow-up delivery)"
     url.pathname = `/${name}`;
     const pool = new TestPool({ connectionString: url.toString(), max: 2 });
     const legacyDir = mkdtempSync(join(tmpdir(), "convert-mig-0006-"));
+    const cutover = migrationPrefix(26);
     try {
       const source = new URL("../migrations/", import.meta.url);
       for (const file of readdirSync(source).filter((f) => f < "0007")) {
@@ -210,8 +211,11 @@ describe("PG18 migration 0007 (currency fidelity and survey follow-up delivery)"
         );
       });
 
-      const second = await migrate(pool);
-      expect(second.applied.some((file) => file.startsWith("0007"))).toBe(true);
+      expect((await migrate(pool, cutover.directory)).applied).toEqual(cutover.files.slice(6));
+      await pool.query(
+        "create unique index concurrently tenants_workspace_id_pkey_idx on convert.tenants (workspace_id)",
+      );
+      expect((await migrate(pool)).applied).toEqual(["0027_contract_drop_tenant_id.sql"]);
 
       await withTenantTransaction(pool, tenantId, async (client) => {
         const exposure = await client.query(
@@ -232,6 +236,7 @@ describe("PG18 migration 0007 (currency fidelity and survey follow-up delivery)"
       });
     } finally {
       rmSync(legacyDir, { recursive: true, force: true });
+      cutover.clean();
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });
       // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.

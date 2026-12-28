@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type pg from "pg";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { migrate } from "../src/migrate.ts";
 import { resolveActiveShopifyTenant, withTenantTransaction } from "../src/rls.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
@@ -169,97 +169,249 @@ async function contractWithTiming(db: TestDb) {
   expect(ms).toBeLessThan(5_000);
 }
 
-describe("PG18 Wave 3B contraction", () => {
+async function preparePopulatedCutover(db: TestDb) {
+  const base = migrationPrefix(23);
+  const cutover = migrationPrefix(26);
+  try {
+    expect((await migrate(db.pool, base.directory)).applied).toEqual(base.files);
+    const workspaces = await seedPopulatedWorkspaces(db.pool);
+    expect((await migrate(db.pool, cutover.directory)).applied).toEqual(cutover.files.slice(23));
+    expect(await ledger(db.pool)).toEqual(receipts(cutover.files));
+    return workspaces;
+  } finally {
+    base.clean();
+    cutover.clean();
+  }
+}
+
+async function prebuildRootIndex(pool: pg.Pool) {
+  await pool.query(
+    `create unique index concurrently ${ROOT_INDEX} on convert.tenants (workspace_id)`,
+  );
+}
+
+async function databaseState(db: TestDb) {
+  return {
+    schema: dumpNormalizedSchema(db.connectionString),
+    ledger: await ledger(db.pool),
+    rows: await rowsByTable(db.pool),
+  };
+}
+
+async function guardContractionDdl(pool: pg.Pool) {
+  await pool.query(`
+    create function public.reject_contraction_ddl() returns event_trigger
+    language plpgsql as $$
+    begin
+      -- The runner initializes its ledger before 0027 acquires this lock.
+      if exists (
+        select 1 from pg_locks
+         where pid = pg_backend_pid() and relation = 'convert.tenants'::regclass
+           and mode = 'AccessExclusiveLock' and granted
+      ) then
+        raise exception '0027 attempted DDL before rejecting drift: %', tg_tag;
+      end if;
+    end;
+    $$;
+    create event trigger reject_contraction_ddl on ddl_command_start
+      execute function public.reject_contraction_ddl();
+  `);
+}
+
+async function expectPreflightRejection(db: TestDb, reason: RegExp) {
+  await guardContractionDdl(db.pool);
+  const state = await databaseState(db);
+  await expect(migrate(db.pool)).rejects.toThrow(reason);
+  expect(await databaseState(db)).toEqual(state);
+}
+
+async function withHeldReadLock(
+  db: TestDb,
+  table: "convert.survey_responses" | "public.blocks_archive",
+  check: () => Promise<void>,
+) {
+  const pool = new TestPool({ connectionString: db.connectionString, max: 1 });
+  const blocker = await pool.connect();
+  try {
+    await blocker.query(`begin; lock table only ${table} in access share mode`);
+    await check();
+  } finally {
+    try {
+      await blocker.query("rollback");
+    } finally {
+      blocker.release();
+      await pool.end();
+    }
+  }
+}
+
+async function rootTupleReads(pool: pg.Pool): Promise<number> {
+  await pool.query("select pg_stat_force_next_flush()");
+  const { rows } = await pool.query<{ reads: number }>(`
+    select (
+      (select seq_tup_read from pg_stat_user_tables where relid = 'convert.tenants'::regclass)
+      + (select coalesce(sum(idx_tup_read), 0) from pg_stat_user_indexes
+         where relid = 'convert.tenants'::regclass)
+    )::int as reads
+  `);
+  return rows[0]!.reads;
+}
+
+it("installs all 27 migrations on an empty database and reruns with an empty plan", async () => {
+  const fresh = await createTestDb(2, "empty");
+  const prefix = migrationPrefix(27);
+  try {
+    const version = await fresh.pool.query<{ version: number }>(
+      "select current_setting('server_version_num')::int as version",
+    );
+    expect(Math.trunc(version.rows[0]!.version / 10_000)).toBe(18);
+    expect(prefix.files).toHaveLength(27);
+    // Pin the filename and SHA-256 of every historical migration at base-1a.
+    const history = receipts(prefix.files.slice(0, 26))
+      .map(({ name, checksum }) => `${name} ${checksum}\n`)
+      .join("");
+    expect(createHash("sha256").update(history).digest("hex")).toBe(
+      "882918610b7734017e262460d0dc4a2cbfb514fe52edc104a9cd10af661e2995",
+    );
+    expect((await migrate(fresh.pool)).applied).toEqual(prefix.files);
+    expect(await ledger(fresh.pool)).toEqual(receipts(prefix.files));
+    expect((await migrate(fresh.pool)).applied).toEqual([]);
+    expect(dumpNormalizedSchema(fresh.connectionString)).toBe(SCHEMA);
+  } finally {
+    prefix.clean();
+    await fresh.drop();
+  }
+});
+
+describe("PG18 Wave 3B contraction admission and rollback", () => {
   let db: TestDb;
   let a: string;
-  let b: string;
 
-  beforeAll(async () => {
-    db = await createTestDb(6, "empty");
-    const base = migrationPrefix(23);
-    const cutover = migrationPrefix(26);
-    try {
-      expect((await migrate(db.pool, base.directory)).applied).toEqual(base.files);
-      [a, b] = await seedPopulatedWorkspaces(db.pool);
-      expect((await migrate(db.pool, cutover.directory)).applied).toEqual(cutover.files.slice(23));
-      expect(await ledger(db.pool)).toEqual(receipts(cutover.files));
-    } finally {
-      base.clean();
-      cutover.clean();
-    }
+  beforeEach(async () => {
+    db = await createTestDb(1, "empty");
+    [a] = await preparePopulatedCutover(db);
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await db?.drop();
   });
 
-  it("installs all 27 migrations on an empty database and reruns with an empty plan", async () => {
-    const fresh = await createTestDb(2, "empty");
-    const prefix = migrationPrefix(27);
-    try {
-      const version = await fresh.pool.query<{ version: number }>(
-        "select current_setting('server_version_num')::int as version",
-      );
-      expect(Math.trunc(version.rows[0]!.version / 10_000)).toBe(18);
-      expect(prefix.files).toHaveLength(27);
-      // Pin the filename and SHA-256 of every historical migration at base-1a.
-      const history = receipts(prefix.files.slice(0, 26))
-        .map(({ name, checksum }) => `${name} ${checksum}\n`)
-        .join("");
-      expect(createHash("sha256").update(history).digest("hex")).toBe(
-        "882918610b7734017e262460d0dc4a2cbfb514fe52edc104a9cd10af661e2995",
-      );
-      expect((await migrate(fresh.pool)).applied).toEqual(prefix.files);
-      expect(await ledger(fresh.pool)).toEqual(receipts(prefix.files));
-      expect((await migrate(fresh.pool)).applied).toEqual([]);
-      expect(dumpNormalizedSchema(fresh.connectionString)).toBe(SCHEMA);
-    } finally {
-      prefix.clean();
-      await fresh.drop();
-    }
+  it("refuses a held lock without changing the catalog, rows or ledger", async () => {
+    await prebuildRootIndex(db.pool);
+    const state = await databaseState(db);
+    await withHeldReadLock(db, "convert.survey_responses", async () => {
+      await expect(migrate(db.pool)).rejects.toMatchObject({ code: "55P03" });
+    });
+    expect(await databaseState(db)).toEqual(state);
   });
 
-  it("refuses a held lock, catalog drift and a late failure before contracting both populated workspaces", async () => {
-    const initialSchema = dumpNormalizedSchema(db.connectionString);
-    const initialLedger = await ledger(db.pool);
-    const initialRows = await rowsByTable(db.pool);
-    const expectedRows = await rowsByTable(db.pool, true);
-    for (const [table, rows] of initialRows) expect(rows, table).toHaveLength(2);
-    const retained = await retainedObjects(db.pool);
-    const assertRollback = async () => {
-      expect(await ledger(db.pool)).toEqual(initialLedger);
-      expect(dumpNormalizedSchema(db.connectionString)).toBe(initialSchema);
-      expect(await rowsByTable(db.pool)).toEqual(initialRows);
-    };
-
-    const blocker = await db.pool.connect();
-    try {
-      await blocker.query("begin; lock table convert.survey_responses in access share mode");
-      await expect(migrate(db.pool)).rejects.toMatchObject({ code: "55P03" });
-    } finally {
-      await blocker.query("rollback");
-      blocker.release();
-    }
-    await assertRollback();
-
+  it("refuses an unexpected cross-schema legacy FK", async () => {
+    await prebuildRootIndex(db.pool);
     await db.pool.query(
       "create table public.legacy_client (id uuid references convert.tenants(tenant_id))",
     );
-    try {
-      await expect(migrate(db.pool)).rejects.toThrow(/unexpected legacy FK/);
-    } finally {
-      await db.pool.query("drop table public.legacy_client");
-    }
-    await assertRollback();
+    await expectPreflightRejection(db, /unexpected legacy FK/);
+  });
 
+  it("refuses a root index prebuilt on the wrong column", async () => {
     await db.pool.query(`create unique index ${ROOT_INDEX} on convert.tenants (tenant_key)`);
-    try {
-      await expect(migrate(db.pool)).rejects.toThrow(/invalid primary key candidate/);
-    } finally {
-      await db.pool.query(`drop index convert.${ROOT_INDEX}`);
-    }
-    await assertRollback();
+    await expectPreflightRejection(db, /invalid primary key candidate/);
+  });
 
+  it("refuses a populated upgrade without the concurrent root index prebuild", async () => {
+    await guardContractionDdl(db.pool);
+    const state = await databaseState(db);
+    expect(state.rows.find(([table]) => table === "convert.tenants")?.[1]).toHaveLength(2);
+    const reads = await rootTupleReads(db.pool);
+    await expect(migrate(db.pool)).rejects.toThrow(
+      /CREATE UNIQUE INDEX CONCURRENTLY tenants_workspace_id_pkey_idx ON convert.tenants \(workspace_id\)/,
+    );
+    expect((await rootTupleReads(db.pool)) - reads).toBeLessThanOrEqual(1);
+    expect(await databaseState(db)).toEqual(state);
+  });
+
+  it("refuses an audit row hidden behind a NOT VALID workspace NOT NULL constraint", async () => {
+    await prebuildRootIndex(db.pool);
+    await db.pool.query(`
+      alter table convert.config_audit_log alter column workspace_id drop not null;
+      alter table convert.config_audit_log disable trigger sync_tenant_workspace_id;
+    `);
+    await db.pool.query(
+      "update convert.config_audit_log set workspace_id = null where tenant_id = $1",
+      [a],
+    );
+    await db.pool.query(`
+      alter table convert.config_audit_log enable trigger sync_tenant_workspace_id;
+      alter table convert.config_audit_log add constraint audit_workspace_required
+        not null workspace_id not valid;
+    `);
+    const trap = await db.pool.query(`
+      select a.attnotnull, c.conenforced, c.convalidated
+        from pg_attribute a join pg_constraint c
+          on c.conrelid = a.attrelid and c.conkey = array[a.attnum]
+       where a.attrelid = 'convert.config_audit_log'::regclass and a.attname = 'workspace_id'
+         and c.contype = 'n';
+    `);
+    expect(trap.rows).toEqual([{ attnotnull: true, conenforced: true, convalidated: false }]);
+    const auditRows = () =>
+      db.pool.query("select * from convert.config_audit_log where tenant_id = $1", [a]);
+    const original = (await auditRows()).rows;
+    expect(original).toEqual([expect.objectContaining({ tenant_id: a, workspace_id: null })]);
+    await expectPreflightRejection(
+      db,
+      /invalid workspace column or RLS on convert.config_audit_log/,
+    );
+    expect((await auditRows()).rows).toEqual(original);
+  });
+
+  it("refuses cross-schema inheritance without locking or changing the archive", async () => {
+    await prebuildRootIndex(db.pool);
+    await db.pool.query(`
+      create table public.blocks_archive () inherits (convert.blocks);
+      insert into public.blocks_archive select * from only convert.blocks;
+      create index blocks_archive_tenant_id_idx on public.blocks_archive (tenant_id);
+    `);
+    const archiveRows = () =>
+      db.pool.query("select * from public.blocks_archive order by tenant_id");
+    const original = (await archiveRows()).rows;
+    expect(original).toHaveLength(2);
+    await withHeldReadLock(db, "public.blocks_archive", async () => {
+      await expectPreflightRejection(db, /unexpected Convert inheritance link/);
+    });
+    expect((await archiveRows()).rows).toEqual(original);
+    const index = await db.pool.query(
+      "select pg_get_indexdef('public.blocks_archive_tenant_id_idx'::regclass) as definition",
+    );
+    expect(index.rows).toEqual([
+      {
+        definition:
+          "CREATE INDEX blocks_archive_tenant_id_idx ON public.blocks_archive USING btree (tenant_id)",
+      },
+    ]);
+  });
+
+  it("refuses an unrelated unique index reusing a legacy index name", async () => {
+    await prebuildRootIndex(db.pool);
+    await db.pool.query(`
+      drop index convert.idx_blocks_enabled_tenant_surface_slot;
+      create unique index idx_blocks_enabled_tenant_surface_slot
+        on convert.blocks (workspace_id, surface, slot, display_order);
+    `);
+    await expectPreflightRejection(
+      db,
+      /invalid legacy index convert.idx_blocks_enabled_tenant_surface_slot/,
+    );
+  });
+
+  it("refuses a disabled required snapshot trigger", async () => {
+    await prebuildRootIndex(db.pool);
+    await db.pool.query("alter table convert.blocks disable trigger mark_snapshot_changed");
+    await expectPreflightRejection(db, /invalid trigger mark_snapshot_changed on convert.blocks/);
+  });
+
+  it("rolls back all DDL and ledger changes after an injected late failure", async () => {
+    await prebuildRootIndex(db.pool);
+    const state = await databaseState(db);
     const broken = migrationPrefix(27);
     try {
       appendFileSync(
@@ -272,19 +424,35 @@ describe("PG18 Wave 3B contraction", () => {
     } finally {
       broken.clean();
     }
-    await assertRollback();
+    expect(await databaseState(db)).toEqual(state);
+  });
+});
 
-    // Exercise the operator-prebuilt root index on upgrade and creation on fresh install.
-    await db.pool.query(
-      `create unique index concurrently ${ROOT_INDEX} on convert.tenants (workspace_id)`,
-    );
+describe("PG18 Wave 3B contraction", () => {
+  let db: TestDb;
+  let a: string;
+  let b: string;
+
+  beforeAll(async () => {
+    db = await createTestDb(6, "empty");
+    [a, b] = await preparePopulatedCutover(db);
+    const initialLedger = await ledger(db.pool);
+    const initialRows = await rowsByTable(db.pool);
+    for (const [table, rows] of initialRows) expect(rows, table).toHaveLength(2);
+    const expectedRows = await rowsByTable(db.pool, true);
+    const retained = await retainedObjects(db.pool);
+
+    await prebuildRootIndex(db.pool);
     await contractWithTiming(db);
-    expect((await ledger(db.pool)).slice(0, -1)).toEqual(initialLedger);
-    expect((await ledger(db.pool)).slice(-1)).toEqual(receipts([CONTRACT]));
+    expect(await ledger(db.pool)).toEqual([...initialLedger, ...receipts([CONTRACT])]);
     expect((await migrate(db.pool)).applied).toEqual([]);
     expect(await rowsByTable(db.pool)).toEqual(expectedRows);
     expect(await retainedObjects(db.pool)).toEqual(retained);
     expect(dumpNormalizedSchema(db.connectionString)).toBe(SCHEMA);
+  });
+
+  afterAll(async () => {
+    await db?.drop();
   });
 
   it("keeps the identity, key, FK and retention manifests", async () => {

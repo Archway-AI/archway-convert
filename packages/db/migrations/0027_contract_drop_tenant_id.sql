@@ -1,35 +1,37 @@
 -- Wave 3B phase 3. Apply only after the 0026 compatibility window and legacy clients are retired.
 SET LOCAL lock_timeout = '5s';
 SET LOCAL search_path = pg_catalog, pg_temp;
+-- The root emptiness check must see every workspace or fail.
+SET LOCAL row_security = off;
 
 LOCK TABLE
-  convert.tenants,
-  convert.experiment_exposures,
-  convert.blocks,
-  convert.config_apply_receipts,
-  convert.config_audit_log,
-  convert.copurchase_edges,
-  convert.copurchase_product_counts,
-  convert.copurchase_variant_counts,
-  convert.events_rollup_daily,
-  convert.experiment_exposures_rollup_daily,
-  convert.experiments,
-  convert.gdpr_redaction_audit,
-  convert.host_connections,
-  convert.hosted_survey_submissions,
-  convert.installed_app_extensions,
-  convert.landing_pages,
-  convert.order_receipts,
-  convert.post_purchase_changeset_ledger,
-  convert.post_purchase_funnel_state,
-  convert.promo_placements,
-  convert.quizzes,
-  convert.redacted_orders,
-  convert.rulesets,
-  convert.survey_impressions,
-  convert.survey_questions,
-  convert.survey_responses,
-  convert.tenant_order_counters
+  ONLY convert.tenants,
+  ONLY convert.experiment_exposures,
+  ONLY convert.blocks,
+  ONLY convert.config_apply_receipts,
+  ONLY convert.config_audit_log,
+  ONLY convert.copurchase_edges,
+  ONLY convert.copurchase_product_counts,
+  ONLY convert.copurchase_variant_counts,
+  ONLY convert.events_rollup_daily,
+  ONLY convert.experiment_exposures_rollup_daily,
+  ONLY convert.experiments,
+  ONLY convert.gdpr_redaction_audit,
+  ONLY convert.host_connections,
+  ONLY convert.hosted_survey_submissions,
+  ONLY convert.installed_app_extensions,
+  ONLY convert.landing_pages,
+  ONLY convert.order_receipts,
+  ONLY convert.post_purchase_changeset_ledger,
+  ONLY convert.post_purchase_funnel_state,
+  ONLY convert.promo_placements,
+  ONLY convert.quizzes,
+  ONLY convert.redacted_orders,
+  ONLY convert.rulesets,
+  ONLY convert.survey_impressions,
+  ONLY convert.survey_questions,
+  ONLY convert.survey_responses,
+  ONLY convert.tenant_order_counters
 IN ACCESS EXCLUSIVE MODE NOWAIT;
 
 DO $preflight$
@@ -40,13 +42,25 @@ DECLARE
   fk_oid oid;
   legacy_fks oid[] := ARRAY[]::oid[];
   inbound pg_constraint%ROWTYPE;
+  inheritance_link pg_inherits%ROWTYPE;
   idx record;
+  required_trigger record;
   scope_predicate constant text :=
     '(workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))';
 BEGIN
   IF (SELECT count(*) FROM pg_class
        WHERE relnamespace = 'convert'::regnamespace AND relkind IN ('r', 'p')) <> 27 THEN
     RAISE EXCEPTION '0027 preflight: unexpected Convert table manifest';
+  END IF;
+
+  SELECT i.* INTO inheritance_link
+    FROM pg_catalog.pg_inherits i
+    JOIN pg_class r ON r.oid IN (i.inhparent, i.inhrelid)
+   WHERE r.relnamespace = 'convert'::regnamespace AND r.relkind IN ('r', 'p')
+   LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION '0027 preflight: unexpected Convert inheritance link: % inherits from %',
+      inheritance_link.inhrelid::regclass, inheritance_link.inhparent::regclass;
   END IF;
 
   FOR target IN
@@ -88,6 +102,11 @@ BEGIN
          AND a.attname = 'workspace_id' AND NOT a.attisdropped
          AND a.atttypid = 'uuid'::regtype AND a.attnotnull
          AND (target.table_name = 'tenants' OR NOT a.atthasdef)
+         AND EXISTS (
+           SELECT 1 FROM pg_constraint c
+            WHERE c.conrelid = a.attrelid AND c.conkey = ARRAY[a.attnum]
+              AND c.contype = 'n' AND c.convalidated AND c.conenforced
+         )
     ) THEN
       RAISE EXCEPTION '0027 preflight: invalid workspace column or RLS on %', relation;
     END IF;
@@ -107,9 +126,21 @@ BEGIN
       SELECT 1 FROM pg_constraint c
        WHERE c.conrelid = relation AND c.conname = target.table_name || '_workspace_id_eq_tenant_id'
          AND c.contype = 'c' AND c.convalidated AND c.conenforced
-         AND pg_get_expr(c.conbin, c.conrelid) = '(workspace_id = tenant_id)'
+         AND pg_get_constraintdef(c.oid) = 'CHECK ((workspace_id = tenant_id))'
     ) THEN
       RAISE EXCEPTION '0027 preflight: invalid identity equality check on %', relation;
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_trigger t
+       WHERE t.tgrelid = relation AND t.tgname = 'sync_tenant_workspace_id'
+         AND NOT t.tgisinternal AND t.tgenabled = 'O'
+         AND t.tgfoid = to_regprocedure('convert.sync_tenant_workspace_id()')
+         AND pg_get_triggerdef(t.oid) = format(
+           'CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id()',
+           relation)
+    ) THEN
+      RAISE EXCEPTION '0027 preflight: missing or invalid trigger sync_tenant_workspace_id on %', relation;
     END IF;
 
     IF target.delete_action IS NOT NULL THEN
@@ -134,6 +165,49 @@ BEGIN
           legacy_fks := array_append(legacy_fks, fk_oid);
         END IF;
       END LOOP;
+    END IF;
+  END LOOP;
+
+  FOR required_trigger IN
+    SELECT table_name, 'mark_snapshot_changed' AS trigger_name, 'AFTER INSERT OR DELETE OR UPDATE' AS events,
+           'FOR EACH ROW' AS trigger_scope, 'mark_snapshot_changed' AS function_name, '' AS arguments
+      FROM (VALUES ('blocks'), ('experiments'), ('promo_placements'), ('quizzes'), ('rulesets'), ('survey_questions'))
+           AS snapshot_tables(table_name)
+    UNION ALL
+    SELECT * FROM (VALUES
+      ('tenants', 'notify_snapshot_changed',
+        'AFTER DELETE OR UPDATE OF status, config_version, snapshot_revision',
+        'FOR EACH ROW', 'notify_snapshot_changed', ''),
+      ('experiment_exposures', 'sync_experiment_exposures_rollup_ins', 'AFTER INSERT',
+        'REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT', 'sync_experiment_exposures_rollup_ins', ''),
+      ('experiment_exposures', 'sync_experiment_exposures_rollup_upd', 'AFTER UPDATE',
+        'REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT', 'sync_experiment_exposures_rollup_upd', ''),
+      ('experiment_exposures', 'sync_experiment_exposures_rollup_del', 'AFTER DELETE',
+        'REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT', 'sync_experiment_exposures_rollup_del', '')
+    ) AS business_triggers
+    UNION ALL
+    SELECT table_name, 'zz_guard_workspace_insert', 'BEFORE INSERT',
+           'FOR EACH ROW', 'guard_workspace_insert', quote_literal(argument)
+      FROM (VALUES
+        ('tenants', '25001'),
+        ('experiment_exposures', '25002'),
+        ('survey_impressions', 'survey_impressions'),
+        ('survey_responses', '25004'),
+        ('hosted_survey_submissions', '25005')
+      ) AS insert_guards(table_name, argument)
+  LOOP
+    relation := format('convert.%I', required_trigger.table_name)::regclass;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_trigger t
+       WHERE t.tgrelid = relation AND t.tgname = required_trigger.trigger_name
+         AND NOT t.tgisinternal AND t.tgenabled = 'O'
+         AND t.tgfoid = to_regprocedure(format('convert.%I()', required_trigger.function_name))
+         AND pg_get_triggerdef(t.oid) = format(
+           'CREATE TRIGGER %I %s ON %s %s EXECUTE FUNCTION convert.%I(%s)',
+           required_trigger.trigger_name, required_trigger.events, relation, required_trigger.trigger_scope,
+           required_trigger.function_name, required_trigger.arguments)
+    ) THEN
+      RAISE EXCEPTION '0027 preflight: missing or invalid trigger % on %', required_trigger.trigger_name, relation;
     END IF;
   END LOOP;
 
@@ -176,8 +250,7 @@ BEGIN
     RAISE EXCEPTION '0027 preflight: unexpected legacy FK % on %', inbound.conname, inbound.conrelid::regclass;
   END IF;
 
-  -- Inspect the exact key order, btree definition, constraint ownership and
-  -- existing NOT NULL flags before attaching the workspace primary indexes.
+  -- Check both primary key generations before swapping them.
   FOR idx IN
     SELECT * FROM (VALUES
       ('config_apply_receipts', 'uq_convert_config_apply_receipts_workspace_key', 'workspace_id, idempotency_key'),
@@ -196,13 +269,25 @@ BEGIN
       ('tenants', 'tenants_workspace_id_pkey_idx', 'workspace_id')
     ) AS candidates(table_name, index_name, keys)
   LOOP
+    relation := format('convert.%I', idx.table_name)::regclass;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint c JOIN pg_index i ON i.indexrelid = c.conindid
+       WHERE c.conrelid = relation AND c.conname = idx.table_name || '_pkey'
+         AND c.contype = 'p' AND c.convalidated AND c.conenforced
+         AND i.indrelid = relation AND i.indisprimary AND i.indisvalid
+         AND pg_get_constraintdef(c.oid) = format(
+           'PRIMARY KEY (%s)', replace(idx.keys, 'workspace_id', 'tenant_id'))
+    ) THEN
+      RAISE EXCEPTION '0027 preflight: invalid legacy primary key on %', relation;
+    END IF;
+
     IF idx.table_name = 'tenants' AND to_regclass('convert.tenants_workspace_id_pkey_idx') IS NULL THEN
       CONTINUE;
     END IF;
     IF NOT EXISTS (
       SELECT 1 FROM pg_index i
        WHERE i.indexrelid = to_regclass(format('convert.%I', idx.index_name))
-         AND i.indrelid = format('convert.%I', idx.table_name)::regclass
+         AND i.indrelid = relation
          AND i.indisvalid AND i.indisready AND i.indislive AND i.indisunique
          AND i.indimmediate AND NOT i.indisprimary
          AND pg_get_indexdef(i.indexrelid) = format(
@@ -210,7 +295,12 @@ BEGIN
          AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid)
          AND NOT EXISTS (
            SELECT 1 FROM pg_attribute a
-            WHERE a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) AND NOT a.attnotnull
+            WHERE a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+              AND (NOT a.attnotnull OR NOT EXISTS (
+                SELECT 1 FROM pg_constraint c
+                 WHERE c.conrelid = a.attrelid AND c.conkey = ARRAY[a.attnum]
+                   AND c.contype = 'n' AND c.convalidated AND c.conenforced
+              ))
          )
     ) THEN
       RAISE EXCEPTION '0027 preflight: invalid primary key candidate convert.%', idx.index_name;
@@ -219,6 +309,28 @@ BEGIN
 
   FOR idx IN
     SELECT * FROM (VALUES
+      ('blocks', 'blocks_tenant_id_key_key', 'UNIQUE (tenant_id, key)', true, false),
+      ('experiment_exposures', 'experiment_exposures_tenant_id_experiment_key_subject_token_key',
+        'UNIQUE (tenant_id, experiment_key, subject_token_hash)', true, false),
+      ('experiment_exposures_rollup_daily', 'uq_convert_experiment_exposures_rollup_daily',
+        'UNIQUE NULLS NOT DISTINCT (tenant_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency, unit_verified)', true, true),
+      ('experiments', 'experiments_tenant_id_experiment_id_key',
+        'UNIQUE (tenant_id, experiment_id)', true, false),
+      ('experiments', 'experiments_tenant_id_key_key', 'UNIQUE (tenant_id, key)', true, false),
+      ('host_connections', 'host_connections_tenant_id_host_deployment_key',
+        'UNIQUE (tenant_id, host, deployment)', true, false),
+      ('landing_pages', 'landing_pages_tenant_id_key_key', 'UNIQUE (tenant_id, key)', true, false),
+      ('landing_pages', 'landing_pages_tenant_id_slug_key',
+        'UNIQUE (tenant_id, slug) DEFERRABLE INITIALLY DEFERRED', false, false),
+      ('promo_placements', 'promo_placements_tenant_id_key_key', 'UNIQUE (tenant_id, key)', true, false),
+      ('rulesets', 'rulesets_tenant_id_key_key', 'UNIQUE (tenant_id, key)', true, false),
+      ('survey_impressions', 'survey_impressions_tenant_id_survey_key_order_id_key',
+        'UNIQUE (tenant_id, survey_key, order_id)', true, false),
+      ('survey_questions', 'survey_questions_tenant_id_key_key', 'UNIQUE (tenant_id, key)', true, false),
+      ('survey_questions', 'survey_questions_tenant_id_survey_id_key',
+        'UNIQUE (tenant_id, survey_id)', true, false),
+      ('survey_responses', 'survey_responses_tenant_id_survey_key_order_id_key',
+        'UNIQUE (tenant_id, survey_key, order_id)', true, false),
       ('tenants', 'tenants_workspace_id_key', 'UNIQUE (workspace_id)', true, false),
       ('tenants', 'tenants_tenant_key_key', 'UNIQUE (tenant_key)', true, false),
       ('landing_pages', 'uq_convert_landing_pages_workspace_slug',
@@ -226,19 +338,20 @@ BEGIN
       ('experiment_exposures_rollup_daily', 'uq_convert_exp_exposures_rollup_daily_workspace',
         'UNIQUE NULLS NOT DISTINCT (workspace_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency, unit_verified)',
         true, true)
-    ) AS retained(table_name, constraint_name, definition, is_immediate, nulls_not_distinct)
+    ) AS unique_keys(table_name, constraint_name, definition, is_immediate, nulls_not_distinct)
   LOOP
     IF NOT EXISTS (
       SELECT 1 FROM pg_constraint c JOIN pg_index i ON i.indexrelid = c.conindid
        WHERE c.conrelid = format('convert.%I', idx.table_name)::regclass
          AND c.conname = idx.constraint_name AND c.contype = 'u'
-         AND c.conindid = format('convert.%I', idx.constraint_name)::regclass
+         AND c.conindid = to_regclass(format('convert.%I', idx.constraint_name))
+         AND i.indrelid = c.conrelid
          AND c.convalidated AND c.conenforced
          AND pg_get_constraintdef(c.oid) = idx.definition
          AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive
          AND i.indimmediate = idx.is_immediate AND i.indnullsnotdistinct = idx.nulls_not_distinct
     ) THEN
-      RAISE EXCEPTION '0027 preflight: invalid retained unique constraint % on convert.%', idx.constraint_name, idx.table_name;
+      RAISE EXCEPTION '0027 preflight: invalid unique constraint % on convert.%', idx.constraint_name, idx.table_name;
     END IF;
   END LOOP;
 
@@ -345,9 +458,93 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- An offline rehearsal can build this on an empty or small table. Prebuild
-  -- the same standalone index concurrently before admitting a large live table.
+  FOR idx IN
+    SELECT * FROM (VALUES
+      ('blocks', 'idx_blocks_enabled_tenant_surface_slot',
+        '(tenant_id, surface, slot, display_order, key) WHERE enabled'),
+      ('blocks', 'idx_convert_blocks_tenant_surface_slot',
+        '(tenant_id, surface, slot, display_order)'),
+      ('config_audit_log', 'idx_convert_config_audit_tenant_applied',
+        '(tenant_id, applied_at DESC)'),
+      ('copurchase_edges', 'idx_convert_copurchase_lookup',
+        '(tenant_id, source_product_id, confidence DESC, cooccurrence_count DESC)'),
+      ('copurchase_edges', 'idx_convert_copurchase_target_variant',
+        '(tenant_id, target_variant_id)'),
+      ('experiments', 'idx_convert_experiments_tenant_status',
+        '(tenant_id, status)'),
+      ('experiment_exposures', 'idx_convert_exposures_holdout_variants',
+        '(tenant_id, experiment_key, variant_key) WHERE is_holdout'),
+      ('experiment_exposures', 'idx_convert_exposures_tenant_exposed',
+        '(tenant_id, exposed_at DESC)'),
+      ('experiment_exposures', 'idx_convert_exposures_tenant_order',
+        '(tenant_id, order_id) WHERE (order_id IS NOT NULL)'),
+      ('experiment_exposures', 'idx_convert_exposures_unconverted_cart',
+        '(tenant_id, experiment_key, cart_token_hash) WHERE ((converted_at IS NULL) AND (cart_token_hash IS NOT NULL))'),
+      ('experiment_exposures', 'idx_convert_exposures_unconverted_cart_only',
+        '(tenant_id, cart_token_hash) WHERE ((converted_at IS NULL) AND (cart_token_hash IS NOT NULL))'),
+      ('host_connections', 'idx_convert_host_connections_tenant',
+        '(tenant_id)'),
+      ('hosted_survey_submissions', 'idx_convert_hosted_survey_submissions_tenant_order',
+        '(tenant_id, order_id) WHERE (order_id IS NOT NULL)'),
+      ('landing_pages', 'idx_convert_landing_pages_tenant_enabled',
+        '(tenant_id, enabled)'),
+      ('order_receipts', 'idx_convert_order_receipts_tenant_checkout_token',
+        '(tenant_id, checkout_token) WHERE (checkout_token IS NOT NULL)'),
+      ('order_receipts', 'idx_convert_order_receipts_tenant_order_token',
+        '(tenant_id, order_token) WHERE (order_token IS NOT NULL)'),
+      ('post_purchase_funnel_state', 'idx_convert_pp_funnel_tenant_order',
+        '(tenant_id, order_id) WHERE (order_id IS NOT NULL)'),
+      ('post_purchase_funnel_state', 'idx_convert_pp_funnel_tenant_updated',
+        '(tenant_id, updated_at)'),
+      ('post_purchase_changeset_ledger', 'idx_convert_pp_ledger_tenant_order',
+        '(tenant_id, order_id) WHERE (order_id IS NOT NULL)'),
+      ('post_purchase_changeset_ledger', 'idx_convert_pp_ledger_tenant_reference',
+        '(tenant_id, reference_id)'),
+      ('post_purchase_changeset_ledger', 'idx_convert_pp_ledger_tenant_signed',
+        '(tenant_id, signed_at)'),
+      ('promo_placements', 'idx_convert_promo_placements_tenant_kind',
+        '(tenant_id, kind, enabled)'),
+      ('rulesets', 'idx_convert_rulesets_tenant_enabled',
+        '(tenant_id, enabled)'),
+      ('survey_impressions', 'idx_convert_survey_impressions_tenant_impressed',
+        '(tenant_id, impressed_at DESC)'),
+      ('survey_impressions', 'idx_convert_survey_impressions_tenant_order',
+        '(tenant_id, order_id)'),
+      ('survey_responses', 'idx_convert_survey_responses_backfill',
+        '(tenant_id, metafield_status, metafield_attempts, submitted_at) WHERE (metafield_status = ANY (ARRAY[''failed''::text, ''pending''::text]))'),
+      ('survey_responses', 'idx_convert_survey_responses_follow_up_backfill',
+        '(tenant_id, follow_up_metafield_status, follow_up_metafield_attempts, follow_up_submitted_at) WHERE ((follow_up_submitted_at IS NOT NULL) AND (follow_up_metafield_status = ANY (ARRAY[''failed''::text, ''pending''::text])))'),
+      ('survey_responses', 'idx_convert_survey_responses_tenant_order',
+        '(tenant_id, order_id)'),
+      ('survey_responses', 'idx_convert_survey_responses_tenant_submitted',
+        '(tenant_id, submitted_at DESC)'),
+      ('experiment_exposures', 'idx_experiment_exposures_tenant_exp_cover',
+        '(tenant_id, experiment_id, exposed_at DESC) INCLUDE (variant_key, converted_at, attributed_revenue_cents, currency_code, experiment_key, attributed_currency_code, monetary_unit_verified)'),
+      ('experiments', 'idx_experiments_live_tenant_surface_slot',
+        '(tenant_id, surface, slot, key) WHERE (status = ANY (ARRAY[''running''::text, ''concluded''::text]))'),
+      ('promo_placements', 'idx_promo_placements_enabled_tenant_kind',
+        '(tenant_id, kind, key) WHERE enabled'),
+      ('rulesets', 'idx_rulesets_enabled_tenant_key',
+        '(tenant_id, key) WHERE enabled')
+    ) AS legacy_indexes(table_name, index_name, definition)
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_index i
+       WHERE i.indexrelid = to_regclass(format('convert.%I', idx.index_name))
+         AND i.indrelid = format('convert.%I', idx.table_name)::regclass
+         AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indisunique
+         AND pg_get_indexdef(i.indexrelid) = format(
+           'CREATE INDEX %I ON convert.%I USING btree %s', idx.index_name, idx.table_name, idx.definition)
+         AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid)
+    ) THEN
+      RAISE EXCEPTION '0027 preflight: missing or invalid legacy index convert.%', idx.index_name;
+    END IF;
+  END LOOP;
+
   IF to_regclass('convert.tenants_workspace_id_pkey_idx') IS NULL THEN
+    IF EXISTS (SELECT 1 FROM convert.tenants) THEN
+      RAISE EXCEPTION '0027 preflight: populated convert.tenants requires a prebuilt primary key index. Run CREATE UNIQUE INDEX CONCURRENTLY tenants_workspace_id_pkey_idx ON convert.tenants (workspace_id) before applying 0027';
+    END IF;
     CREATE UNIQUE INDEX tenants_workspace_id_pkey_idx ON convert.tenants (workspace_id);
   END IF;
 END
