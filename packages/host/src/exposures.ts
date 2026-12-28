@@ -45,11 +45,13 @@ function canonicalExposures(exposures: readonly ExposureRecord[]): ExposureRecor
 
 /**
  * Records exposures for one or more (experiment, subject) pairs and increments their daily rollup impressions
- * in a single PostgreSQL CTE round-trip. Duplicate pairs are merged and every lock is taken in the rollup lock
- * hierarchy (`rollupLocksCte`): exposure rows in "C" order, then the experiment-day advisory locks, then the rollup
- * rows, so concurrent batches and order attribution neither fail nor deadlock. A repeat exposure of the same subject
+ * in a single PostgreSQL CTE round-trip. Migration 0024 adds a second unique index on workspace_id that the
+ * tenant_id conflict target cannot arbitrate. Serialize first inserts on the same keys before taking exposure
+ * row locks, then follow the existing rollup lock hierarchy (`rollupLocksCte`). A repeat exposure of the same subject
  * only backfills a missing `order_id` on an unconverted exposure, never overwrites an established one, and never
  * counts a second impression.
+ * Pass overlapping work as one batch per transaction so all keys are acquired in one order and the
+ * transaction never needs to upgrade a shared tenant lock to exclusive.
  * Returns the (experiment, subject) pairs newly exposed by this call.
  */
 export async function recordExposuresBatchDetailed(
@@ -61,8 +63,23 @@ export async function recordExposuresBatchDetailed(
     return [];
   }
   const exposures = canonicalExposures(input);
+  // As with rollup locks, large batches take one exclusive tenant lock to bound shared lock memory.
+  const lockPerExposure = exposures.length <= 64;
   const res = await client.query<{ experiment_key: string; subject_token_hash: string }>(
-    `with upserted as (
+    `with exposure_locks as materialized (
+       select case when shared_lock then pg_advisory_xact_lock_shared(lock_id)
+                   else pg_advisory_xact_lock(lock_id) end
+       from (
+         select 0 as lock_level, $14::boolean as shared_lock,
+                hashtextextended('convert.exposure_tenant:' || $1::uuid::text, 0) as lock_id
+         union all
+         select 1, false, hashtextextended(
+                  'convert.exposure:' || $1::uuid::text || ':' || k.experiment_key || ':' || k.subject_token_hash, 0)
+         from unnest($3::text[], $6::text[]) as k(experiment_key, subject_token_hash)
+         where $14::boolean
+         order by lock_level, lock_id
+       ) ordered_keys
+     ), upserted as (
        insert into convert.experiment_exposures
          (tenant_id, experiment_id, experiment_key, variant_key, is_holdout, subject_token_hash,
           cart_token_hash, order_id, slot, currency_code, subtotal_cents, surface)
@@ -73,6 +90,7 @@ export async function recordExposuresBatchDetailed(
          $7::text[], $8::text[], $9::text[], $10::text[], $11::bigint[], $12::text[]
        ) as x(experiment_id, experiment_key, variant_key, is_holdout, subject_token_hash,
               cart_token_hash, order_id, slot, currency_code, subtotal_cents, surface)
+       cross join (select count(*) from exposure_locks) _exposure_locked
        order by x.experiment_key collate "C", x.subject_token_hash collate "C"
        on conflict (tenant_id, experiment_key, subject_token_hash)
        do update set order_id = excluded.order_id
@@ -113,6 +131,7 @@ export async function recordExposuresBatchDetailed(
       exposures.map((e) => e.subtotalCents),
       exposures.map((e) => e.surface),
       EXPERIMENT_ROLLUP_BLOCK_KEY,
+      lockPerExposure,
     ],
   );
   return res.rows.map((row) => ({
