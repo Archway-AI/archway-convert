@@ -112,7 +112,9 @@ describe("PostgreSQL 18 migrations & RLS enforcement", () => {
     const rows = await db.pool.query<{ name: string; checksum: string | null }>(
       "select name, checksum from public.convert_schema_migrations order by name",
     );
-    expect(rows.rows.length).toBe(readdirSync(dir).filter((f) => f.endsWith(".sql")).length);
+    expect(rows.rows.length).toBe(
+      readdirSync(dir).filter((f) => f.endsWith(".sql") && f !== "schema.sql").length,
+    );
     for (const row of rows.rows) {
       expect(row.checksum).toBe(
         createHash("sha256")
@@ -138,7 +140,7 @@ describe("PostgreSQL 18 migrations & RLS enforcement", () => {
 
     // An applied migration whose file was deleted fails the run instead of silently diverging.
     const last = readdirSync(dir)
-      .filter((f) => f.endsWith(".sql"))
+      .filter((f) => f.endsWith(".sql") && f !== "schema.sql")
       .toSorted()
       .at(-1)!;
     const pruned = mkdtempSync(join(tmpdir(), "convert-migrations-"));
