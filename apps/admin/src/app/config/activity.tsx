@@ -8,7 +8,7 @@ import { Card, DataTable, SidePanel, Button, EmptyState, Facts } from "@archwaya
 import { useWorkspaceDraft } from "../draft-store";
 import type { LoadedConfigBaseline } from "./config-views";
 import type { ConfigAuditEntry, ConfigAuditResult, ConfigAuditSummary } from "../../plan";
-import { recoveryMessage } from "../../report-error";
+import { recoveryMessageWithRetry } from "../../report-error";
 import { str } from "./promo-builder";
 
 function activityClock(timeZone = "UTC") {
@@ -163,7 +163,7 @@ export function ConfigActivity({
               <strong>Activity did not load.</strong>{" "}
               {audit.error === "unsafe_audit_output"
                 ? "Convert hid the activity log because an entry may contain private data."
-                : recoveryMessage(audit.error, audit.status)}
+                : recoveryMessageWithRetry(audit.error, audit.status)}
             </span>
           </span>
           <Button variant="secondary" onClick={() => window.location.reload()}>
@@ -207,7 +207,7 @@ export function ConfigActivity({
                   id: "actor",
                   width: "20%",
                   label: "By",
-                  phone: "secondary",
+                  phone: "extra",
                   cell: (row) =>
                     row.summary.kind === "redacted" ? "-" : <TableName name="Archway staff" />,
                 },

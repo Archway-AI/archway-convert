@@ -16,7 +16,8 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - Overview shows results. Experiments lists the same workspace at `/experiments` and opens an editor at `/experiments/<key>`. Existing Overview links still open the editor.
 - Search uses the current store profile and staged edits. It offers pages and actions alone until the workspace has loaded.
 - Publish and Activity share the configuration route. Convert settings opens Import and export. Guided builders and Source JSON are under For developers on Publish. Publishing requires a checked plan. Saving a draft only stages it.
-- Survey names open their answer reports. The table keeps live settings editable when only response reporting fails. The report shows order subtotals by answer when the reporting currency is known.
+- Survey names open their answer reports. The table keeps live settings editable when only response reporting fails and offers one Try again link. The report shows order subtotals by answer when the reporting currency is known.
+- Compare devices keeps the sample subtotal editable for rule-selected products. Clearing it keeps the currency and leaves both previews waiting for an amount.
 - Experiment results expand in the list. Store setup opens from Blocks when the Shopify store has a published checkout, thank-you or order-status placement.
 - The frame owns the title row and phone navigation. Shared table phone slots keep status, essential values and row actions available.
 

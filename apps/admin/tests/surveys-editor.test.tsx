@@ -762,6 +762,7 @@ describe("surveys workspace", () => {
     await mount(page({ initialNew: true, summaries: undefined }));
     await enter("Option 1", "a".repeat(101));
     expect(shown(".answer-edit-row")).toContain("80 characters");
+    expect(shown(".preview-stack")).toContain("Showing the last valid choices.");
     await enter("Option 1", "https://example.org");
     expect(container.querySelector(".device-heading")?.textContent).toContain("Compare devices");
     expect(shown(".answer-edit-row")).toContain("Commerce skips");

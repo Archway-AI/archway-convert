@@ -21,7 +21,7 @@ import type {
   TraceSkip,
 } from "../../offer-trace";
 
-import { blockRulesetKeys, blockTitle, type Block } from "../blocks/describe";
+import { blockPlace, blockRulesetKeys, blockTitle, type Block } from "../blocks/describe";
 import { forTenant } from "../config/model";
 import { ruleCurrency, type RulesetCurrency } from "../config/ruleset-currency";
 import { describeCondition } from "./describe";
@@ -282,12 +282,14 @@ function blockNotes({ reasons, assignment }: TraceBlock): string[] {
 function TraceResult({
   detailsSlot,
   trace,
+  placements,
   ruleset,
   configDigest,
   currency,
 }: {
   detailsSlot: HTMLDivElement | null;
   trace: OfferTrace;
+  placements: readonly Block[];
   ruleset: Ruleset | undefined;
   currency: RulesetCurrency;
   configDigest: string | undefined;
@@ -301,6 +303,7 @@ function TraceResult({
   const sameConfig = comparable && trace.configDigest === configDigest;
   const savedRules = new Map(sameConfig ? ruleset?.rules.map((rule) => [rule.id, rule]) : []);
   const positions = new Map(rules.map(({ ruleId }, index) => [ruleId, index + 1]));
+  const placement = placements.find((item) => item.key === block?.blockKey);
   const notes = block ? blockNotes(block) : [];
   const matched = rules.filter((rule) => rule.status === "matched");
   const holdout =
@@ -383,6 +386,23 @@ function TraceResult({
         )}
       </div>
       <Card className="edit-card">
+        {sameConfig && ruleset && (
+          <div className="card-heading between">
+            <div>
+              <h3>{ruleset.name}</h3>
+              <p className="muted">
+                {block
+                  ? placement && block.found
+                    ? `${blockPlace(placement)} · ${blockTitle(placement, placements)}`
+                    : "Placement unavailable"
+                  : "Rule set only"}
+              </p>
+            </div>
+            <Badge tone={ruleset.enabled ? "ok" : "neutral"}>
+              {ruleset.enabled ? "Active" : "Off"}
+            </Badge>
+          </div>
+        )}
         <h3 className="card-heading">Rule by rule</h3>
         {comparable && !sameConfig && (
           <p className="muted">
@@ -402,8 +422,6 @@ function TraceResult({
             />
           ))}
         </RuleTable>
-      </Card>
-      <Card className="edit-card">
         <h3 className="card-heading">Offers from this rule set</h3>
         {offers.length === 0 && <p>This rule set returned no offer for this cart.</p>}
         {offers.length > 0 && (
@@ -601,17 +619,7 @@ export function OfferTracer({
   return (
     <section className="live-check">
       {cartSlot ? createPortal(inputs, cartSlot) : inputs}{" "}
-      {shopperSlot
-        ? createPortal(
-            <>
-              {shopperField}
-              <p className="muted check-note">
-                Reads your live rules. Records no visit and changes nothing.
-              </p>
-            </>,
-            shopperSlot,
-          )
-        : shopperField}
+      {shopperSlot ? createPortal(shopperField, shopperSlot) : shopperField}
       {!cart && (
         <p className="panel publish-notice row">
           <TriangleAlert size={16} aria-hidden="true" />
@@ -677,6 +685,7 @@ export function OfferTracer({
           <TraceResult
             detailsSlot={detailsSlot}
             trace={current.trace}
+            placements={placements}
             ruleset={rulesets.find(({ id }) => id === current.trace.rulesetId)}
             configDigest={configDigest}
             currency={currency}

@@ -250,12 +250,28 @@ export function ThemeToggle() {
 }
 
 /** What a page can report once it has loaded. */
-export type LoadedWorkspaceState = "live" | "sample" | "unavailable";
+const phoneQuery = "(max-width: 560px)";
+function subscribePhone(notify: () => void) {
+  const media = window.matchMedia?.(phoneQuery);
+  media?.addEventListener("change", notify);
+  return () => media?.removeEventListener("change", notify);
+}
+
+export function usePhoneLayout() {
+  return useSyncExternalStore(
+    subscribePhone,
+    () => window.matchMedia?.(phoneQuery).matches ?? false,
+    () => false,
+  );
+}
+
+export type LoadedWorkspaceState = "preview" | "live" | "sample" | "unavailable";
 /** `pending`: configured, but the page has not reported yet, so nothing is claimed about it. */
 export type WorkspaceState = LoadedWorkspaceState | "pending";
 
 const workspaceStateLabels: Record<WorkspaceState, string> = {
   pending: "Store workspace",
+  preview: "Preview",
   live: "Live workspace",
   sample: "Sample workspace",
   unavailable: "Workspace unavailable",

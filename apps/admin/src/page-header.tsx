@@ -21,6 +21,7 @@ import { PageTitle, WorkspaceLink, WorkspaceStateSync } from "./app/workspace";
 export function PageHeader({
   title,
   sample,
+  preview = false,
   sampleInActions = false,
   draftInNotice = false,
   shopDomain,
@@ -32,6 +33,7 @@ export function PageHeader({
   title: string;
   editorDirty?: boolean | undefined;
   sample: boolean;
+  preview?: boolean;
   sampleInActions?: boolean;
   draftInNotice?: boolean;
   shopDomain?: string | undefined;
@@ -69,7 +71,7 @@ export function PageHeader({
   if (frame !== null)
     return (
       <>
-        <WorkspaceStateSync state={sample ? "sample" : "live"} />
+        <WorkspaceStateSync state={preview ? "preview" : sample ? "sample" : "live"} />
         <PageActions
           title={title}
           back={back ?? null}
@@ -98,7 +100,7 @@ export function PageHeader({
         )
       )}
       <div className="between page-header">
-        <WorkspaceStateSync state={sample ? "sample" : "live"} />
+        <WorkspaceStateSync state={preview ? "preview" : sample ? "sample" : "live"} />
         <PageTitle>{title}</PageTitle>
         <div className="row">
           {sample && <Badge>Sample data</Badge>}

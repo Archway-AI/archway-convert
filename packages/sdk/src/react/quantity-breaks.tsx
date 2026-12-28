@@ -127,7 +127,7 @@ export function QuantityBreakSelector({
                 alignItems: "center",
                 gap: "0.5em",
                 cursor: "pointer",
-                paddingBlock: "0.4em",
+                padding: "0.4em 0.75em",
               }}
             >
               <input
@@ -231,6 +231,7 @@ export function QuantityBreakSelector({
             gridTemplateColumns: "1fr auto",
             gap: "0.5em",
             marginBlock: "1em",
+            paddingInline: "0.75em",
           }}
         >
           <span style={muted}>Savings</span>
@@ -315,7 +316,7 @@ export function BundleBuilder({
           const set = (value: number) => setCounts((previous) => new Map(previous).set(key, value));
           const units = fixed ?? (quantity || 1);
           return (
-            <label style={{ ...inline, marginBlock: "0.6em" }} key={key}>
+            <label style={{ ...inline, marginBlock: "0.2em" }} key={key}>
               {item.image}
               <span style={{ flex: 1 }}>
                 {item.label}

@@ -320,7 +320,7 @@ function EditorForm({
             </Disclosure>
           </form>
         </section>
-        <SurveyPreview entry={session.preview} editing />
+        <SurveyPreview entry={session.preview} editing stale={!built.ok} />
       </div>
     </>
   );

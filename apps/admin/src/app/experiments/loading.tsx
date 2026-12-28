@@ -18,10 +18,10 @@ export default function LoadingExperiments() {
         <FilterChips
           label="Experiment status"
           options={[
-            { value: "all", label: "All" },
-            { value: "running", label: "Running" },
-            { value: "draft", label: "Draft" },
-            { value: "concluded", label: "Finished" },
+            { value: "all", label: "All –" },
+            { value: "running", label: "Running –" },
+            { value: "draft", label: "Draft –" },
+            { value: "concluded", label: "Finished –" },
           ]}
           inert
           value="all"

@@ -195,7 +195,7 @@ export function RulesetsWorkspace({
               width: "8%",
               label: "Rules",
               align: "right",
-              phone: "value",
+              phone: "extra",
               cell: (row) => row.rules.length,
             },
             {

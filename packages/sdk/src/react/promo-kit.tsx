@@ -69,7 +69,7 @@ export function TrustBadgeStrip({ items }: { items: readonly TrustBadge[] }) {
   const badges = resolveTrustBadges(items);
   if (badges.length === 0) return null;
   return (
-    <ul role="list">
+    <ul role="list" style={{ fontSize: 13, lineHeight: "18px" }}>
       {badges.map(({ id, label, sublabel, iconKey, iconUrl, ariaLabel }) => (
         <li key={id} aria-label={ariaLabel}>
           {iconUrl ? (
@@ -88,9 +88,9 @@ export function TrustBadgeStrip({ items }: { items: readonly TrustBadge[] }) {
 function Coupon({ incentive }: { incentive: NonNullable<PromoOverlayConfig["incentive"]> }) {
   const [message, setMessage] = useState("");
   return (
-    <div style={{ fontSize: 13 }}>
+    <div style={{ display: "grid", gap: 8, fontSize: 13 }}>
       {incentive.label && <p style={muted}>{incentive.label}</p>}{" "}
-      <div style={inline}>
+      <div style={{ display: "grid", justifyItems: "start", gap: 8 }}>
         <code style={{ fontSize: 13 }}>{incentive.couponCode}</code>
         <button
           type="button"
@@ -263,7 +263,7 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
   }, [submission.phase]);
   if (submission.phase === "success")
     return (
-      <div>
+      <div style={{ display: "grid", gap: 12 }}>
         <p style={{ ...muted, fontSize: 13 }} ref={statusRef} tabIndex={-1} role="status">
           Thank you
         </p>

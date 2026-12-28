@@ -392,7 +392,7 @@ export function OverviewReport({
                   check.treatmentExposures > 0 &&
                   "The comparison result is missing. "}
                 {check.srmWarning
-                  ? `The assignment check counted ${count.format(check.controlExposures)} and ${count.format(check.treatmentExposures)} visitors. Expected split is ${check.expectedWeights.join(" / ")}.`
+                  ? `Recorded exposures were ${count.format(check.controlExposures)} and ${count.format(check.treatmentExposures)}. Expected split is ${check.expectedWeights.join(" / ")}.`
                   : checksPassed(check) && row.status !== "concluded"
                     ? `p ${formatP(variant.result.pValue)} · Promotion checks passed.`
                     : reasons.length || bothShort
@@ -515,11 +515,12 @@ export function OverviewReport({
         title={list ? "Experiments" : "Overview"}
         draftInNotice={reviewInNotice}
         sample={sample && !preview}
+        preview={preview}
         shopDomain={shopDomain}
       >
         {!firstDay && (
           <>
-            <div className={list && !showTools ? "experiment-tools" : "row"}>
+            <div className={list ? "experiment-tools" : "row"}>
               {report && (list || planning || report.days !== 30) && (
                 <DateWindow basePath={list ? "/experiments" : "/"} days={report.days} />
               )}
@@ -639,7 +640,7 @@ export function OverviewReport({
         <div className="collection">
           {list && splitWarning}
           {list ? (
-            <div className={showTools ? undefined : "experiment-filters"}>
+            <div>
               <ListControls
                 label="Search experiments"
                 placeholder="Search experiments"
@@ -878,7 +879,16 @@ export function OverviewReport({
                       ) : (
                         variants.map((v) =>
                           v.hasSample ? (
-                            <div key={v.treatmentKey}>{interval(v.result)}</div>
+                            <div
+                              key={v.treatmentKey}
+                              className={
+                                v.decision?.significant && v.result.low > 0
+                                  ? undefined
+                                  : "uncertain-interval"
+                              }
+                            >
+                              {interval(v.result)}
+                            </div>
                           ) : (
                             <span className="pending-range" key={v.treatmentKey}>
                               {v.decision &&

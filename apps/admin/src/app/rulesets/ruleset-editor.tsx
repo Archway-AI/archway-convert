@@ -212,9 +212,12 @@ function ConditionSettings({
         <Text
           label={valueLabels[type]}
           error={
-            type === "cart_contains_product" && !row.values.split(",").some((id) => id.trim())
-              ? "Choose at least one product."
-              : undefined
+            (type !== "cart_contains_variant" && type !== "cart_contains_product") ||
+            row.values.split(",").some((id) => id.trim())
+              ? undefined
+              : type === "cart_contains_product"
+                ? "Choose at least one product."
+                : "Choose at least one variant."
           }
           placeholder={
             type === "cart_contains_product" ? "Choose products" : "Separate with commas"

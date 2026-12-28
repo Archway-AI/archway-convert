@@ -353,15 +353,36 @@ function text(root: RemoteRoot, type: string, props: Record<string, unknown>, va
   return node;
 }
 
+function offerLabel(input: unknown, variantId: string): string {
+  const id = gid("ProductVariant", variantId);
+  const purchase = isRecord(input) ? input["initialPurchase"] : undefined;
+  const items = isRecord(purchase) ? purchase["lineItems"] : undefined;
+  if (id && Array.isArray(items)) {
+    for (const item of items) {
+      const product = isRecord(item) ? item["product"] : undefined;
+      if (!isRecord(product)) continue;
+      const variant = product["variant"];
+      if (!isRecord(variant) || gid("ProductVariant", variant["id"]) !== id) continue;
+      const title = product["title"];
+      const option = variant["title"];
+      if (typeof title !== "string" || !title.trim()) continue;
+      return typeof option === "string" && option.trim() && option !== "Default Title"
+        ? `${title.trim()} · ${option.trim()}`
+        : title.trim();
+    }
+  }
+  return `Variant ID ${variantId.replace(/^gid:\/\/shopify\/ProductVariant\//, "")}`;
+}
+
 /**
- * Replaces the Remote UI tree with the controller's current state. The only price shown is Shopify's calculated
- * outstanding charge; until it is known nothing is priced and accepting stays disabled.
+ * The catalog amount identifies the offer. Only Shopify's calculated outstanding charge enables acceptance.
  */
 function renderState(
   root: RemoteRoot,
   state: PostPurchaseState<OutstandingCharge>,
   charge: OutstandingCharge | undefined,
   actions: { accept(): void; decline(): void },
+  input: unknown,
 ): void {
   while (root.children.length > 0) root.removeChild(root.children[0] as never);
   if (state.kind === "done") return;
@@ -370,6 +391,13 @@ function renderState(
   const stack = root.createComponent("BlockStack", { spacing: "loose" });
   stack.appendChild(text(root, "Heading", {}, step.heading));
   if (step.body) stack.appendChild(text(root, "Text", {}, step.body));
+  const { variantId, unitPriceCents, currencyCode } = step.offer;
+  const price = formatPrice(unitPriceCents, currencyCode);
+  stack.appendChild(text(root, "Text", {}, offerLabel(input, variantId)));
+  if (price) {
+    const catalog = price.includes(currencyCode) ? price : `${price} ${currencyCode}`;
+    stack.appendChild(text(root, "Text", {}, `Catalog price ${catalog}`));
+  }
   if (state.kind === "calculating")
     stack.appendChild(text(root, "Text", {}, "• Calculating total…"));
   const total = root.createComponent("Layout", { sizes: ["fill", "auto"], spacing: "base" });
@@ -479,7 +507,7 @@ export function createPostPurchaseHandlers(
       const state = controller.state;
       if (state.kind === "ready") shown = { step: state.step, charge: state.calculatedPurchase };
       const charge = state.kind !== "done" && shown?.step === state.step ? shown.charge : undefined;
-      renderState(root, state, charge, actions);
+      renderState(root, state, charge, actions, api.inputData);
     };
     const settle = (work: Promise<void>) => {
       draw();

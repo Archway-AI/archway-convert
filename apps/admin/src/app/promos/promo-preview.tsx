@@ -101,7 +101,7 @@ function BarPreview({
     <div className="preview-bar" style={containerStyle(style)}>
       {style.imageUrl && <img className="preview-bar-image" src={style.imageUrl} alt="" />}
       <span>{bar.message}</span>
-      {timer?.visible && (
+      {timer?.visible && (!timer.expired || timer.message) && (
         <span className="preview-timer">
           {timer.message}
           {!timer.expired && ` ${timer.formatted}`}
@@ -333,14 +333,17 @@ function Frame({
               </span>
             </div>
           )}
-          {preview?.progressPercent !== undefined && (
-            <progress
-              aria-label="Free shipping"
-              max={100}
-              value={preview?.progressPercent}
-              style={style.accentColor ? { accentColor: style.accentColor } : undefined}
-            />
-          )}
+          {preview &&
+            !preview.suppressed &&
+            !preview.unlocked &&
+            preview.progressPercent !== undefined && (
+              <progress
+                aria-label="Free shipping"
+                max={100}
+                value={preview.progressPercent}
+                style={style.accentColor ? { color: style.accentColor } : undefined}
+              />
+            )}
         </div>
       )}
       {!bar && promo}
@@ -350,6 +353,7 @@ function Frame({
 
 /** Shopper states for one promo, evaluated by the storefront SDK and drawn without its theme. */
 export function PromoPreview({
+  stale,
   emptyMessage,
   entry,
   now,
@@ -358,6 +362,7 @@ export function PromoPreview({
   entry: Json;
   now: number;
   shopDomain?: string | undefined;
+  stale?: boolean;
   emptyMessage?: boolean;
 }) {
   const [scenario, setScenario] = useState<Scenario>({
@@ -419,10 +424,11 @@ export function PromoPreview({
             }
           : undefined
       }
-      statesTitle={bar ? undefined : ""}
-      states={
+      beforeCanvas={
         bar ? (
-          <>
+          <div className="preview-scenarios">
+            <h3 className="card-heading">Show the preview as</h3>
+
             {isObject(entry["countdown"]) && (
               <Choice
                 label="Countdown state"
@@ -449,6 +455,14 @@ export function PromoPreview({
                 onChange={set("cart")}
               />
             )}
+            {messages.length > 1 && (
+              <Choice
+                label="Message shown"
+                value={String(scenario.messageIndex % messages.length)}
+                options={messages.map((_, i) => [String(i), `Message ${i + 1}`] as const)}
+                onChange={(value) => set("messageIndex")(Number(value))}
+              />
+            )}
             <Choice
               label="Visitor"
               value={scenario.visitor}
@@ -458,16 +472,17 @@ export function PromoPreview({
               ]}
               onChange={set("visitor")}
             />
-            {messages.length > 1 && (
-              <Choice
-                label="Message shown"
-                value={String(scenario.messageIndex % messages.length)}
-                options={messages.map((_, i) => [String(i), `Message ${i + 1}`] as const)}
-                onChange={(value) => set("messageIndex")(Number(value))}
-              />
+            {stale && (
+              <p className="muted" role="status">
+                Invalid changes keep the last valid preview.
+              </p>
             )}
-          </>
-        ) : (
+          </div>
+        ) : null
+      }
+      statesTitle=""
+      states={
+        !bar && (
           <Choice
             label="Visitor"
             displayLabel="Show the preview as"
@@ -488,12 +503,13 @@ export function PromoPreview({
       }
       details={
         <>
+          {!bar && stale && <p className="muted">Invalid changes keep the last valid preview.</p>}
           {bar && scenario.visitor === "excluded" && !isObject(entry["targeting"]) && (
             <p className="muted">This promo has no targeting rules, so it excludes no visitors.</p>
           )}
           {timer?.ended && (
             <p className="muted">
-              This countdown has already ended. Shoppers currently see the expired state.
+              This countdown has already ended. The announcement can still appear without the timer.
             </p>
           )}
         </>

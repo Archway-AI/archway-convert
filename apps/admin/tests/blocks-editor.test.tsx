@@ -984,6 +984,28 @@ describe("block preview", () => {
     }
   });
 
+  it("keeps the currency and an empty subtotal in both device previews until re-entry", async () => {
+    const { variantIds: _variants, ...entry } = saved("upsell_offer");
+    await preview({ ...entry, currencyCode: "USD" }, sample as unknown as Json);
+    await enter("Sample cart subtotal", "");
+    await click("Compare devices");
+    const label = "Sample cart subtotal (USD)";
+    expect(shown("dialog")).toContain(label);
+    expect(field(label)!.closest("dialog")).not.toBeNull();
+    expect(field(label)!.value).toBe("");
+    expect(field(label)!.parentElement!.textContent).toContain("$");
+    const cards = container.querySelectorAll("dialog .preview-frame");
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(card.textContent).toContain("Enter a sample cart subtotal to see the products");
+      expect(card.textContent).not.toMatch(/Total|coaster-set|linen-towel/);
+    }
+    await enter(label, "92");
+    for (const card of cards) expect(card.textContent).toContain("linen-towel");
+    await enter(label, "");
+    for (const card of cards) expect(card.textContent).toContain("Enter a sample cart subtotal");
+  });
+
   it("previews the rule-selected offer as the sample subtotal changes", async () => {
     const { variantIds: _variants, ...entry } = saved("upsell_offer");
     await preview(entry, sample as unknown as Json);

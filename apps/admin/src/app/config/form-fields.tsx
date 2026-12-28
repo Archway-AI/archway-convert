@@ -269,17 +269,16 @@ export function PromoFields({
           value={form.secondMessage}
           onChange={set("secondMessage")}
         />
-        {(form.countdown !== "none" ||
-          form.secondMessage.trim().length > 0 ||
-          form.rotationSeconds.trim().length > 0) && (
-          <Text
-            label="Rotation (seconds)"
-            type="number"
-            placeholder="3-60"
-            value={form.rotationSeconds}
-            onChange={set("rotationSeconds")}
-          />
-        )}
+        {form.countdown === "none" &&
+          (form.secondMessage.trim().length > 0 || form.rotationSeconds.trim().length > 0) && (
+            <Text
+              label="Rotation (seconds)"
+              type="number"
+              placeholder="3-60"
+              value={form.rotationSeconds}
+              onChange={set("rotationSeconds")}
+            />
+          )}
         <Text
           label={threshold ? "Message when unlocked" : "Completed message (optional)"}
           value={form.completedMessage}
@@ -510,6 +509,13 @@ export function CountdownFields({ form, set }: { form: PromoForm; set: SetField<
             onChange={(v) => set("endsAt")(v.replace(" ", "T"))}
           />
         </div>
+        <Text
+          label="Rotation (seconds)"
+          type="number"
+          placeholder="3-60"
+          value={form.rotationSeconds}
+          onChange={set("rotationSeconds")}
+        />
         {form.endsAt && (
           <div className="preview-bar">
             {form.message} · {end}
@@ -544,7 +550,8 @@ export function CountdownFields({ form, set }: { form: PromoForm; set: SetField<
         {form.countdown === "evergreen" && (
           <div className="preview-bar">
             {form.message}
-            {valid && ` · ${form.durationHours} h`}
+            {valid &&
+              ` · ${Math.floor(seconds / 3600)}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")} remaining`}
           </div>
         )}
       </fieldset>

@@ -331,7 +331,7 @@ function ConcludedPanel({
       </PageHeader>
       <section className="collection" aria-label="Concluded experiment">
         {target && <Navigate href={target} />}
-        <div className="panel publish-notice row">
+        <div className="panel publish-notice row finished-experiment">
           <TriangleAlert size={16} aria-hidden="true" /> This experiment finished. Duplicate it to
           make changes.
           <WorkspaceLink className="btn-secondary" href="/experiments">

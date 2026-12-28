@@ -10,6 +10,7 @@
     "dev": "next dev --webpack",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:browser": "node --test --test-concurrency=1 tests/*-browser.mjs",
     "audit:ui": "node audit.mjs"
   },
   "dependencies": {

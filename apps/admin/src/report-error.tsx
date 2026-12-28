@@ -39,6 +39,10 @@ export function recoveryMessage(
   return "Could not reach Convert right now. Check the connection and refresh this page.";
 }
 
+export function recoveryMessageWithRetry(...args: Parameters<typeof recoveryMessage>) {
+  return recoveryMessage(...args).replace(/ Try again\.$/, "");
+}
+
 export function ReportError({
   title,
   error,
@@ -63,7 +67,7 @@ export function ReportError({
         error={error}
         shopify={surface === "shopify"}
         consoleUrl={consoleUrl}
-        message={recoveryMessage(error, status, surface).replace(/ Try again\.$/, "")}
+        message={recoveryMessageWithRetry(error, status, surface)}
       />
       {!(
         consoleUrl &&

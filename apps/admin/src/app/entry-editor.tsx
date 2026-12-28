@@ -5,6 +5,7 @@ import { Button, Disclosure, EmptyState, useToast } from "@archwayai/ui/ui";
 import { TriangleAlert } from "lucide-react";
 import { recordName } from "./app-search";
 import { EditorExtrasTarget } from "./editor-extras";
+import { usePhoneLayout } from "./workspace";
 import { useState, useId, type ReactNode } from "react";
 import { PageHeader } from "../page-header";
 import type { SetField } from "./config/form-fields";
@@ -148,6 +149,7 @@ function EditorForm<F extends { readonly key: string }>({
   const { domain, noun, idLabel = "key", release = (current) => current } = kind;
   const { baseline, draft, update } = workspace;
   const toast = useToast();
+  const phone = usePhoneLayout();
   const [extras, setExtras] = useState<HTMLDivElement | null>(null);
   const profile = applyStagedDraft(baseline.profile, draft);
   const buildIn =
@@ -275,6 +277,17 @@ function EditorForm<F extends { readonly key: string }>({
       )}
     </Disclosure>
   );
+  const saveInForm = phone && domain === "landingPages" && !subpage;
+  const saveDraft = (
+    <Button
+      type="submit"
+      form={formId}
+      variant="primary"
+      disabled={problem !== null || (!creating && !dirty)}
+    >
+      Save draft
+    </Button>
+  );
   return (
     <>
       <PageHeader
@@ -311,14 +324,7 @@ function EditorForm<F extends { readonly key: string }>({
             Discard
           </Button>
         )}
-        <Button
-          type="submit"
-          form={formId}
-          variant="primary"
-          disabled={problem !== null || (!creating && !dirty)}
-        >
-          Save draft
-        </Button>
+        {!saveInForm && saveDraft}
       </PageHeader>
       <div className="promo-editor focused-form">
         {target && <Navigate href={target} replace />}
@@ -342,6 +348,7 @@ function EditorForm<F extends { readonly key: string }>({
               pathWarning,
               problem,
             })}
+            {saveInForm && saveDraft}
             {problem &&
               !(
                 subpage &&

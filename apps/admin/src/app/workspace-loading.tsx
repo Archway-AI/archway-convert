@@ -24,7 +24,7 @@ export function SlowRead() {
     return () => clearTimeout(timer);
   }, []);
   return slow ? (
-    <p role="status">
+    <p className="slow-read row" role="status">
       Still loading. <RetryRead />
     </p>
   ) : null;

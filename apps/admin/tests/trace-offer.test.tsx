@@ -647,6 +647,7 @@ describe("live check on Rulesets", () => {
     expect(rows[0]?.querySelector("th")?.textContent).toContain("Did not match");
     expect(badges()).toEqual([
       ["Offer would show", "ok"],
+      ["Active", "ok"],
       ["Did not match", "neutral"],
       ["Matched", "ok"],
       ["Matched", "ok"],
@@ -705,6 +706,7 @@ describe("live check on Rulesets", () => {
     answer({ trace: { rules: [{ ...first!, conditions: skippedTraces }] } });
     await press();
     expect(badges().slice(1, -1)).toEqual([
+      ["Active", "ok"],
       ["Passed", "ok"], // any group
       ["Passed", "ok"],
       ["Not checked", "neutral"],

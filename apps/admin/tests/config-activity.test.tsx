@@ -248,7 +248,7 @@ describe("/config?view=activity", () => {
   });
 
   it.each([
-    [500, undefined, "The Convert service is temporarily unavailable. Try again."],
+    [500, undefined, "The Convert service is temporarily unavailable."],
     [401, undefined, "Sign in through Archway Console"],
     [403, "store_selection_required", "Convert needs a connected store"],
     [422, undefined, "an entry may contain private data"],
@@ -257,6 +257,7 @@ describe("/config?view=activity", () => {
     const html = await page("activity");
     expect(html).toContain('role="alert"');
     expect(text(html)).toContain(copy);
+    if (status === 500) expect(text(html).match(/Try again/g)).toHaveLength(1);
     expect(html).not.toMatch(/leaky|Sample data|No published changes/);
   });
 

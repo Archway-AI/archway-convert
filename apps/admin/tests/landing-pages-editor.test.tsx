@@ -518,7 +518,7 @@ it("previews the page with its address, targeting and offer slots", async () => 
     "Customer tags: vip",
     "Split test: Studio collection",
     "Rule set: Tableware pairings",
-    "Product names are unavailable.Product 1NewAdd to bagProduct 2",
+    "Product names are unavailable.Variant 42NewAdd to bagVariant coaster-set",
   ])
     expect(shown(frame)).toContain(text);
   expect(button("Add to bag").disabled).toBe(true);

@@ -96,20 +96,20 @@ export function LandingPagePreview({
           {page.offerBindings.length ? (
             <div className={details ? "preview-offers theme-products" : "preview-offers"}>
               <p className="sr-only">Product names are unavailable.</p>
-              {(details ? page.offerBindings.slice(0, 1) : page.offerBindings).map(
-                (binding, index) => (
-                  <div className="preview-offer-card" key={binding.slotKey}>
-                    <span className="preview-image" aria-hidden="true" />
-                    <div>
-                      <strong>Product {index + 1}</strong>
-                      {binding.badge && <p className="muted">{binding.badge}</p>}
-                    </div>
-                    <Button variant="secondary" disabled>
-                      Add to bag
-                    </Button>
+              {(details ? page.offerBindings.slice(0, 1) : page.offerBindings).map((binding) => (
+                <div className="preview-offer-card" key={binding.slotKey}>
+                  <span className="preview-image" aria-hidden="true" />
+                  <div>
+                    <strong>
+                      Variant {binding.variantId.replace(/^gid:\/\/shopify\/ProductVariant\//, "")}
+                    </strong>
+                    {binding.badge && <p className="muted">{binding.badge}</p>}
                   </div>
-                ),
-              )}
+                  <Button variant="secondary" disabled>
+                    Add to bag
+                  </Button>
+                </div>
+              ))}
             </div>
           ) : (
             <p className="muted">No offer slots yet.</p>

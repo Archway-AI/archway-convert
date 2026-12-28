@@ -41,7 +41,7 @@ export function AccessState({
     );
   const Icon = signIn || denied ? LockKeyhole : choose ? Store : TriangleAlert;
   return (
-    <div role="alert" className={choose || denied ? "access-gate" : undefined}>
+    <div role="alert" className={choose || denied ? "access-gate" : "load-error"}>
       <EmptyState
         icon={<Icon aria-hidden="true" />}
         title={

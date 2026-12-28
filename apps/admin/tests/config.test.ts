@@ -231,7 +231,7 @@ describe("expectedOrigin and crossOrigin", () => {
     vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
     vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
     const preview = "http://127.0.0.1:3197";
-    const browser = () =>
+    const browser = (profile: unknown = sample) =>
       new Request(`${preview}/api/config/plan`, {
         method: "POST",
         headers: {
@@ -239,13 +239,17 @@ describe("expectedOrigin and crossOrigin", () => {
           origin: preview,
           "sec-fetch-site": "same-origin",
         },
-        body: JSON.stringify(sample),
+        body: JSON.stringify(profile),
       });
     vi.stubEnv("CONVERT_ADMIN_ORIGIN", undefined);
     const refused = await plan(browser());
     expect(refused.status).toBe(403);
     expect(await refused.json()).toEqual({ error: "Cross-origin request rejected." });
     vi.stubEnv("CONVERT_ADMIN_ORIGIN", preview);
+    const missing = await plan(browser({ profile: { promos: [] } }));
+    expect(await missing.json()).toEqual({
+      error: "The settings file is missing its format version.",
+    });
     const accepted = await plan(browser());
     expect(accepted.status).toBe(200);
     expect(await accepted.json()).toMatchObject({ valid: true, hasChanges: false });

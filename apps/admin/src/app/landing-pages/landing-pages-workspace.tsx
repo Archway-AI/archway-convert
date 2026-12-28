@@ -160,7 +160,7 @@ export function LandingPagesWorkspace({
                   id: "offers",
                   width: "8%",
                   label: "Offers",
-                  phone: "value",
+                  phone: "extra",
                   align: "right",
                   cell: (row) => row.page.offerBindings.length,
                 },

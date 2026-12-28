@@ -174,7 +174,13 @@ export function GuidedQuiz({
             {state.history.length} of {total}
           </span>
           <progress
-            style={{ display: "block", width: "100%", height: "0.5em" }}
+            style={{
+              display: "block",
+              width: "100%",
+              height: 12,
+              borderRadius: 6,
+              overflow: "hidden",
+            }}
             aria-label="Quiz progress"
             max={100}
             value={Math.floor((100 * state.history.length) / total)}
@@ -301,21 +307,47 @@ function Results({
           <span aria-hidden="true">• </span>
           {findingLabel}
         </span>
-        <svg
+        <div
           aria-hidden="true"
-          viewBox="0 0 440 118"
-          width="100%"
-          fill="currentColor"
-          opacity="0.09"
+          style={{
+            border: "1px solid color-mix(in srgb, currentColor 16%, transparent)",
+            borderRadius: 8,
+          }}
         >
-          {[0, 66].map((y) => (
-            <g key={y} transform={`translate(0 ${y})`}>
-              <rect width="52" height="52" rx="7" />
-              <rect x="66" y="8" width={y ? 350 : 190} height="13" rx="4" />
-              <rect x="66" y="32" width={y ? 225 : 120} height="10" rx="4" />
-            </g>
+          {[0, 1].map((row) => (
+            <div
+              key={row}
+              style={{
+                display: "flex",
+                gap: 12,
+                alignItems: "center",
+                padding: 12,
+                borderTop: row
+                  ? "1px solid color-mix(in srgb, currentColor 16%, transparent)"
+                  : undefined,
+              }}
+            >
+              <span
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 6,
+                  background: "currentColor",
+                  opacity: 0.09,
+                }}
+              />
+              <span
+                style={{
+                  width: row ? "54%" : "40%",
+                  height: 12,
+                  borderRadius: 4,
+                  background: "currentColor",
+                  opacity: 0.09,
+                }}
+              />
+            </div>
           ))}
-        </svg>
+        </div>
       </div>
     );
   const { recommendations, incentive } = fetched.results;

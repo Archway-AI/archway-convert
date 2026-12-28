@@ -7,7 +7,7 @@ import { useUnsavedEdits } from "../leave";
 import { Button, Disclosure } from "@archwayai/ui/ui";
 import { TriangleAlert } from "lucide-react";
 import { EditorExtrasTarget } from "../editor-extras";
-import { useId, useState, type ReactNode } from "react";
+import { useCallback, useId, useState, type ReactNode } from "react";
 import { entryOptions, experimentOptions } from "../entry-editor";
 import { splitList } from "../config/promo-builder";
 import { PageHeader } from "../../page-header";
@@ -119,6 +119,7 @@ function EditorForm({
   const [session, setSession] = useState(() => startSession(source, takenKeys, timeZone));
   const [extras, setExtras] = useState<HTMLDivElement | null>(null);
   const [showList, setShowList] = useState(false);
+  const openList = useCallback(() => setShowList(true), []);
   const [target, setTarget] = useState<string | null>(null);
   const { form, initial } = session;
   const creating = editKey === undefined;
@@ -215,6 +216,7 @@ function EditorForm({
     <>
       <FocusModeSync active={!showList} />
       <PageHeader
+        {...(list && dirty && !showList ? { onBack: openList } : {})}
         editorDirty={showList ? undefined : dirty}
         title={showList ? "Promos" : promoTitle}
         sample={sample}
@@ -257,9 +259,9 @@ function EditorForm({
           </>
         )}
       </PageHeader>
-      {list && (
+      {list && showList && (
         <nav className="promo-tabs" aria-label="Promo views">
-          <Button aria-pressed={showList} onClick={() => setShowList(true)}>
+          <Button aria-pressed={showList} onClick={openList}>
             Promos
           </Button>
           <Button aria-pressed={!showList} onClick={() => setShowList(false)}>
@@ -335,11 +337,6 @@ function EditorForm({
                 <Card className="edit-card">
                   <h2 className="card-heading">Countdown</h2>
                   <CountdownFields form={form} set={set} />
-                  {problem?.includes("duration") && (
-                    <p role="alert" className="field-error">
-                      Invalid changes keep the last valid preview.
-                    </p>
-                  )}
                 </Card>
               )}
               {form.kind === "promo_overlay" && (
@@ -455,7 +452,7 @@ function EditorForm({
                 problem !== "Enter a message." &&
                 !(form.kind === "promo_bar" && problem.includes("duration")) && (
                   <p className="warning" role="alert">
-                    {problem} Invalid changes keep the last valid preview.
+                    {problem}
                   </p>
                 )}
 
@@ -491,6 +488,7 @@ function EditorForm({
           </section>
           <EditorExtrasTarget.Provider value={extras}>
             <PromoPreview
+              stale={!!problem}
               emptyMessage={creating && form.kind === "promo_bar" && !form.message.trim()}
               shopDomain={shopDomain}
               entry={session.preview}

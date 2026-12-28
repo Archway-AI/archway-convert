@@ -1431,6 +1431,11 @@ describe("rulesets workspace", () => {
     ]);
   });
 
+  it("labels the rule count on narrow screens", async () => {
+    await mount(page({ initialCheck: false }));
+    expect(shown('tr[data-row-id="pairings"]')).toContain("Rules2");
+  });
+
   it("says how rules run together", async () => {
     await mount(page({ initialCheck: false }));
     expect(shown("main")).toContain(
@@ -1500,6 +1505,10 @@ describe("rulesets workspace", () => {
   it("places missing products beside the condition and keeps pair percentages separate from rule options", async () => {
     await mount(page({ initialEditKey: "pairings" }));
     await click("+ Add condition to rule 1");
+    await enter("Condition type", "cart_contains_variant", { nth: 2 });
+    expect(field("Variant IDs")?.closest("label")?.textContent).toContain(
+      "Choose at least one variant.",
+    );
     await enter("Condition type", "cart_contains_product", { nth: 2 });
     expect(field("Product IDs")?.closest("label")?.textContent).toContain(
       "Choose at least one product.",

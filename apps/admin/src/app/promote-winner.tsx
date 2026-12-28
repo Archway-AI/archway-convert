@@ -126,7 +126,7 @@ export function PromoteWinner({
           </Button>
         </DialogTrigger>
         <DialogContent>
-          <DialogTitle>
+          <DialogTitle className="promotion-title">
             Promote {versionName(winnerVariantKey).replace(/^Version /, "version ")} of{" "}
             {experimentName || experimentKey}?
           </DialogTitle>

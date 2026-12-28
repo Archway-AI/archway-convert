@@ -3,6 +3,8 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { computeProfileDigest } from "@archwayai/convert-config";
+import { sample } from "../src/sample.ts";
 import next from "next";
 import { chromium } from "playwright";
 
@@ -42,6 +44,16 @@ const original = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const url = new URL(input.url ?? input);
   if (url.origin !== process.env.CONVERT_API_URL) return original(input, init);
+  if (new Headers(init?.headers).get("authorization")?.endsWith("report-down")) {
+    if (url.pathname === "/v1/surveys/summary") return new Response(null, { status: 503 });
+    if (url.pathname === "/v1/config/export")
+      return Response.json({
+        tenantId,
+        version: 5,
+        profile: sample,
+        digest: computeProfileDigest(sample),
+      });
+  }
   if (url.pathname === "/v1/surveys/summary") return Response.json(report);
   if (url.pathname === "/v1/config/export")
     return new Headers(init?.headers).get("authorization")?.endsWith("refused")
@@ -55,6 +67,23 @@ const server = createServer(app.getRequestHandler()).listen(0, "127.0.0.1");
 await once(server, "listening");
 const browser = await chromium.launch();
 try {
+  await test("editable surveys offer one retry when reports are unavailable", async () => {
+    const page = await browser.newPage({
+      extraHTTPHeaders: { authorization: "Bearer fixture-report-down" },
+    });
+    try {
+      await page.goto("http://127.0.0.1:" + server.address().port + "/surveys");
+      const notice = page.getByRole("alert").filter({ hasText: "Survey reports could not load" });
+      const text = await notice.innerText({ timeout: 5000 });
+      assert.match(text, /The Convert service is temporarily unavailable\./);
+      assert.equal(await notice.getByRole("link", { name: "Try again" }).count(), 1);
+      assert.equal(text.match(/Try again/g)?.length, 1);
+      assert.ok(await page.locator('a[href*="edit="]').count());
+    } finally {
+      await page.close();
+    }
+  });
+
   for (const state of ["refused", "invalid"])
     await test("read-only survey with " + state + " settings", async () => {
       const page = await browser.newPage({

@@ -321,7 +321,6 @@ export function BlockPreview({
   );
   const compareSubtotal =
     order &&
-    !currencyCode &&
     block.rulesetKey &&
     (block.blockType === "smart_cart_cross_sell" ||
       (block.blockType === "upsell_offer" && !block.variantIds?.length));
@@ -342,7 +341,7 @@ export function BlockPreview({
             }
           : undefined
       }
-      statesTitle={bar ? "At the threshold" : order ? "" : undefined}
+      statesTitle={order ? "" : undefined}
       states={
         order &&
         ["upsell_offer", "smart_cart_progress_bar", "smart_cart_cross_sell"].includes(
@@ -357,6 +356,7 @@ export function BlockPreview({
             )}
             {bar && bar.tiers[0] && (
               <div className="threshold-preview">
+                <h3>Separate example at {money(bar.tiers[0].thresholdCents, bar.currencyCode)}</h3>
                 <progress value={1} max={1} aria-label="At the threshold" />
                 <p>{bar.tiers[0].completedLabel || bar.tiers[0].label + " unlocked"}</p>
               </div>

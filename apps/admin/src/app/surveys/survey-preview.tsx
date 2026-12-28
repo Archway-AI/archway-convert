@@ -118,7 +118,15 @@ export function SurveyCard({ survey, state }: { survey: ProfileSurvey; state: Sh
 }
 
 /** One survey as shoppers meet it after checkout, drawn without the store's theme. */
-export function SurveyPreview({ entry, editing = false }: { entry: Json; editing?: boolean }) {
+export function SurveyPreview({
+  entry,
+  editing = false,
+  stale = false,
+}: {
+  entry: Json;
+  editing?: boolean;
+  stale?: boolean;
+}) {
   const [state, setState] = useState<ShopperState>("before");
   const survey = readSurvey(entry);
   const { blockers, skippedLabels } = survey
@@ -141,6 +149,11 @@ export function SurveyPreview({ entry, editing = false }: { entry: Json; editing
       }
       details={
         <>
+          {stale && (
+            <p className="muted" role="status">
+              Showing the last valid choices.
+            </p>
+          )}
           {!editing && skippedLabels.length > 0 && (
             <span className="warning" role="status">
               Archway Commerce will skip {skippedLabels.join(", ")}. Option keys can have up to 64

@@ -6,7 +6,7 @@ import { parseConsoleReturnUrl } from "../../chrome";
 import { loadReport } from "../../live-data";
 import { PageHeader } from "../../page-header";
 import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
-import { recoveryMessage, ReportError } from "../../report-error";
+import { recoveryMessageWithRetry, ReportError } from "../../report-error";
 import { parseWindowDays } from "../../window";
 import { DateWindow } from "../date-window";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
@@ -80,7 +80,7 @@ export default async function Surveys(props?: SurveysProps) {
       <SurveysWorkspace
         {...baseline}
         {...editor}
-        reportError={recoveryMessage(report.error, report.status)}
+        reportError={recoveryMessageWithRetry(report.error, report.status)}
       />
     );
   }

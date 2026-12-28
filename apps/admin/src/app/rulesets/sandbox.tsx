@@ -2,6 +2,7 @@
 
 import { ChevronDown } from "lucide-react";
 import { Disclosure } from "@archwayai/ui/ui";
+import { usePhoneLayout } from "../workspace";
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { Choice } from "../config/form-fields";
 import { Badge, Input } from "@archwayai/ui/ui";
@@ -181,6 +182,8 @@ export default function Sandbox({
     ({ variantId }) => variantId !== mugItem.variantId && variantId !== CUSTOM,
   );
   const [detailsSlot, setDetailsSlot] = useState<HTMLDivElement | null>(null);
+  const phone = usePhoneLayout();
+  const [phoneAction, setPhoneAction] = useState<HTMLDivElement | null>(null);
   const [shopperSlot, setShopperSlot] = useState<HTMLDivElement | null>(null);
   const [cartSlot, setCartSlot] = useState<HTMLDivElement | null>(null);
   const [input, setInput] = useState("2");
@@ -272,6 +275,7 @@ export default function Sandbox({
               onChange={(event) => setInput(event.target.value)}
             />
           </label>
+          {phone && <div className="run-check" ref={setPhoneAction} />}
           {money.selector || (
             <label>
               Currency
@@ -293,13 +297,18 @@ export default function Sandbox({
         </div>
         <div ref={setShopperSlot} />
         <p>{valid ? `Subtotal ${money.show(cart.subtotalCents)}` : cart}</p>
+        {!isPreview && liveRulesets.length > 0 && (
+          <p className="muted check-note">
+            Reads your live rules. Records no visit and changes nothing.
+          </p>
+        )}
       </section>
       {!isPreview && liveRulesets.length > 0 && hasDrafts && (
         <p className="muted">Live checks test the published store settings.</p>
       )}
       {!isPreview && liveRulesets.length > 0 && (
         <OfferTracer
-          actionSlot={actionSlot}
+          actionSlot={phone ? phoneAction : actionSlot}
           cartSlot={cartSlot}
           detailsSlot={detailsSlot}
           shopperSlot={shopperSlot}

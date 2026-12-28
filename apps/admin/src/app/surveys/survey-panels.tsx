@@ -91,7 +91,7 @@ export function SurveyPanels({
       ? summary.responseRatePct.toFixed(1) + "%"
       : null;
   return (
-    <section className="collection" aria-label={settings.prompt}>
+    <section className="collection survey-report" aria-label={settings.prompt}>
       {showTitle && <h2>{settings.prompt}</h2>}
       {staged && (
         <p>
@@ -114,6 +114,13 @@ export function SurveyPanels({
         <MetricStrip
           label={`Recommendation groups in the last ${days} days`}
           items={[
+            {
+              label: "Recommendation score",
+              value:
+                summary.nps.score === null
+                  ? null
+                  : (summary.nps.score > 0 ? "+" : "") + summary.nps.score,
+            },
             { label: "Promoters", value: summary.nps.promoters.toLocaleString("en-US") },
             { label: "Passives", value: summary.nps.passives.toLocaleString("en-US") },
             { label: "Detractors", value: summary.nps.detractors.toLocaleString("en-US") },
@@ -142,12 +149,6 @@ export function SurveyPanels({
             <Card>
               <CardHeader className="answer-heading">
                 <CardTitle>Answers</CardTitle>
-                <span>
-                  Recommendation score{" "}
-                  {summary.nps.score === null
-                    ? "-"
-                    : (summary.nps.score > 0 ? "+" : "") + summary.nps.score}
-                </span>
               </CardHeader>
               <DataTable
                 label="Recommendation score"

@@ -879,7 +879,10 @@ export function StagedReview({
         </Dialog>
         <Dialog open={confirmingDiscard} onOpenChange={setConfirmingDiscard}>
           <DialogContent>
-            <DialogTitle>Discard all {countChanges(count)}?</DialogTitle>
+            <DialogTitle>
+              Discard {count === 1 ? "" : "all "}
+              {countChanges(count)}?
+            </DialogTitle>
             <DialogDescription>
               This removes the staged changes from {draftSource(draft).pages}.{" "}
               {sample

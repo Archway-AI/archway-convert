@@ -476,14 +476,51 @@ describe("shopper preview", () => {
     expect(shown(frame)).toContain("Spend €80.00 more");
     await enter("Cart subtotal", "met");
     expect(shown(frame)).toContain("Shipping is on us");
-    expect(container.querySelector("progress")!.value).toBe(100);
+    expect(container.querySelector("progress")).toBeNull();
     await enter("Countdown state", "expired");
     expect(shown(frame)).toContain("This offer has ended");
+    expect(shown(frame)).toContain("Shipping is on us");
     expect(shown(frame)).not.toMatch(/\d\d:\d\d:\d\d:\d\d/);
+    await enter("Countdown state", "active");
     await enter("Cart subtotal", "below");
     await enter("Message shown", "2");
     expect(shown(frame)).toContain("Three");
   });
+
+  it.each([
+    ["default", {}, false],
+    ["hide", { onExpire: "hide" }, false],
+    ["message", { onExpire: "show_expired_message", expiredMessage: "Sale ended" }, true],
+    ["missing message", { onExpire: "show_expired_message" }, false],
+  ] as const)(
+    "keeps the announcement when the timer expires (%s)",
+    async (_, expiry, showsMessage) => {
+      const entry = {
+        ...bar,
+        ctaHref: "/collections/sale",
+        ctaLabel: "Shop the sale",
+        rotationSeconds: 10,
+        countdown: {
+          mode: "fixed",
+          endsAtIso: "2026-12-19T00:00:00Z",
+          message: "Ends soon",
+          ...expiry,
+        },
+      };
+      await mount(<PromoPreview entry={entry} now={NOW} />);
+      expect(shown(frame)).toContain("Ends soon");
+      expect(shown()).toContain("This countdown has already ended.");
+      await enter("Countdown state", "expired");
+      expect(shown(frame)).toContain("Spend €40.00 more for free shipping");
+      expect(shown(frame)).toContain("Shop the sale");
+      expect(shown(frame)).toContain("Rotates every 10s");
+      expect(container.querySelector("progress")?.value).toBe(50);
+      expect(shown(frame)).not.toMatch(/Ends soon|\d\d:\d\d:\d\d:\d\d/);
+      expect(container.querySelector(".preview-timer")?.textContent).toBe(
+        showsMessage ? "Sale ended" : undefined,
+      );
+    },
+  );
 
   it("explains why an excluded visitor or a disabled promo shows nothing", async () => {
     await mount(<PromoPreview entry={bar} now={NOW} />);
@@ -1006,7 +1043,7 @@ describe("promos workspace", () => {
     await enter("Duration (hours)", "200");
     expect(shown(".countdown-columns")).not.toContain("Enter a duration.");
     expect(shown("form")).toContain("168 hours");
-    expect(shown("form")).toContain("last valid preview");
+    expect(shown(".preview-stack")).toContain("last valid preview");
     expect(button("Save draft").disabled).toBe(true);
   });
 

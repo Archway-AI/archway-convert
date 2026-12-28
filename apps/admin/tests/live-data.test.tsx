@@ -1571,7 +1571,7 @@ it("shows the assignment check inline for uneven traffic", async () => {
   mockReports(report, exportPair);
   const html = await mounted(await Dashboard(), true);
   expect(plainText(html)).toContain(
-    "The assignment check counted 100 and 200 visitors. Expected split is 50 / 50.",
+    "Recorded exposures were 100 and 200. Expected split is 50 / 50.",
   );
   expect(plainText(html)).toContain("Check traffic split");
   expect(html).not.toContain("View checks");

@@ -1065,7 +1065,7 @@ describe("renderBlocksToPolarisRoot", () => {
     expect(root.all("s-heading")[0]!.textContent).toBe("Add a bag?");
     // Markup in data stays text.
     expect(root.all("s-text").some((t) => t.textContent === "Bag <b>")).toBe(true);
-    expect(root.text()).toMatch(/1,500/);
+    expect(root.text()).toMatch(/Catalog price.*1,500/);
     expect(root.text()).toContain("New");
   });
 
@@ -1084,6 +1084,7 @@ describe("renderBlocksToPolarisRoot", () => {
     expect(root.button("Adding…").attributes.has("disabled")).toBe(true);
     expect(root.button("No thanks").attributes.has("disabled")).toBe(true);
     expect(root.text()).toContain("Bag <b>");
+    expect(root.text()).toContain("Catalog price");
     await flush();
     await flush();
     expect(api.applyCartLinesChange).toHaveBeenCalledWith({

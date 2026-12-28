@@ -489,12 +489,6 @@ function LandingPageFields({
       <Card className="edit-card offers-card">
         <div className="card-heading between">
           <h2>Offers on the page</h2>
-          <Button
-            variant="secondary"
-            onClick={() => set("offerBindings")([...form.offerBindings, newBinding])}
-          >
-            Add offer
-          </Button>
         </div>
         {form.offerBindings.some((row) => row.variantId) && (
           <p className="muted">Product names are unavailable.</p>
@@ -554,6 +548,12 @@ function LandingPageFields({
             })}
           </tbody>
         </table>
+        <Button
+          variant="secondary"
+          onClick={() => set("offerBindings")([...form.offerBindings, newBinding])}
+        >
+          Add offer
+        </Button>
       </Card>
       <Card className="edit-card">
         <h3 className="card-heading">Who it is for</h3>

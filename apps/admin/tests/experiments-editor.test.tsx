@@ -1630,7 +1630,7 @@ describe("review dialog", () => {
   });
 });
 
-const open = async (draft: WorkspaceDraft) => {
+const open = async (draft: WorkspaceDraft, view: "source" | "review" = "source") => {
   fakeApi(base);
   keep(draft);
   await mount(
@@ -1642,7 +1642,8 @@ const open = async (draft: WorkspaceDraft) => {
         currentDigest={D1}
         applyEnabled
         workspace={{ ...base, source: "live", applyEnabled: true, tenantId: STORE }}
-        initialView="source"
+        initialView={view}
+        pageReview={view === "review"}
       />
     </ConvertShell>,
   );
@@ -1658,6 +1659,16 @@ const type = (value: string) =>
   });
 
 describe("configuration handoff for all six parts", () => {
+  it("names one change and warns about the open settings file before discard", async () => {
+    await open(draftOf("blocks"), "review");
+    await click("Discard all");
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("Discard 1 change?");
+    expect(dialog?.textContent).toContain("Version 7 stays live.");
+    expect(dialog?.textContent).toContain("An open settings file can still contain these edits.");
+    expect(stored()).not.toBeNull();
+  });
+
   it("loads and discards every part together", async () => {
     const all = draftOf(...ALL);
     await open(all);
