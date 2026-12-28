@@ -24,6 +24,21 @@ CREATE FUNCTION convert.guard_workspace_insert() RETURNS trigger
 BEGIN
   IF NEW.workspace_id = public.archway_tenant_id() THEN
     IF TG_ARGV[0] = 'survey_impressions' THEN
+      BEGIN
+        PERFORM 1
+          FROM convert.survey_impressions
+         WHERE workspace_id = NEW.workspace_id
+           AND survey_key = NEW.survey_key
+           AND order_id = NEW.order_id
+         FOR KEY SHARE NOWAIT;
+        IF FOUND THEN
+          RETURN NEW;
+        END IF;
+      EXCEPTION
+        WHEN lock_not_available THEN
+          -- A concurrent delete or key update holds the row lock. Serialize the claim below.
+          NULL;
+      END;
       PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
         'convert.survey_impressions:' ||
         pg_catalog.jsonb_build_array(NEW.workspace_id, NEW.survey_key, NEW.order_id)::pg_catalog.text, 0));

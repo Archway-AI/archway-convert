@@ -18,6 +18,7 @@ DECLARE
   relation oid;
   constraint_name text;
   constraint_definition text;
+  incompatible_index regclass;
   scope_helper oid := to_regprocedure('public.archway_tenant_id()');
   tenant_helper oid := to_regprocedure('convert.current_tenant_id()');
   sync_helper oid := to_regprocedure('convert.sync_tenant_workspace_id()');
@@ -316,6 +317,44 @@ BEGIN
     END LOOP;
   END LOOP;
 
+  IF NOT has_table_privilege('convert_app', 'convert.redacted_orders', 'SELECT') THEN
+    RAISE EXCEPTION '0025 preflight: convert_app lacks SELECT on convert.redacted_orders';
+  END IF;
+
+  -- tgtype encodes row/statement timing and the firing events.
+  FOR expected IN
+    SELECT table_name, 'mark_snapshot_changed' AS trigger_name, 29 AS trigger_type,
+      NULL::name AS old_table, NULL::name AS new_table, ARRAY[]::name[] AS update_columns
+    FROM unnest(ARRAY['blocks', 'experiments', 'promo_placements', 'quizzes', 'rulesets', 'survey_questions']) AS table_name
+    UNION ALL
+    SELECT * FROM (VALUES
+      ('tenants', 'notify_snapshot_changed', 25, NULL::name, NULL::name,
+        ARRAY['status', 'config_version', 'snapshot_revision']::name[]),
+      ('experiment_exposures', 'sync_experiment_exposures_rollup_ins', 4, NULL, 'new_rows', ARRAY[]::name[]),
+      ('experiment_exposures', 'sync_experiment_exposures_rollup_upd', 16, 'old_rows', 'new_rows', ARRAY[]::name[]),
+      ('experiment_exposures', 'sync_experiment_exposures_rollup_del', 8, 'old_rows', NULL, ARRAY[]::name[])
+    ) AS triggers(table_name, trigger_name, trigger_type, old_table, new_table, update_columns)
+  LOOP
+    relation := to_regclass(format('convert.%I', expected.table_name));
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_trigger t
+       WHERE t.tgrelid = relation AND t.tgname = expected.trigger_name
+         AND t.tgenabled = 'O' AND NOT t.tgisinternal
+         AND t.tgtype = expected.trigger_type
+         AND t.tgfoid = to_regprocedure(format('convert.%I()', expected.trigger_name))
+         AND t.tgoldtable IS NOT DISTINCT FROM expected.old_table
+         AND t.tgnewtable IS NOT DISTINCT FROM expected.new_table
+         AND t.tgconstraint = 0 AND t.tgnargs = 0 AND t.tgqual IS NULL
+         AND ARRAY(
+           SELECT a.attname FROM unnest(t.tgattr) WITH ORDINALITY AS col(attnum, position)
+             JOIN pg_attribute a ON a.attrelid = t.tgrelid AND a.attnum = col.attnum
+            ORDER BY col.position
+         ) = expected.update_columns
+    ) THEN
+      RAISE EXCEPTION '0025 preflight: invalid AFTER trigger % on convert.%', expected.trigger_name, expected.table_name;
+    END IF;
+  END LOOP;
+
   -- Include the legacy primary keys and unique constraints, the global shop
   -- claim, and every workspace key/lookup introduced by 0024.
   FOR expected IN
@@ -404,6 +443,29 @@ BEGIN
          END
     ) THEN
       RAISE EXCEPTION '0025 preflight: invalid index convert.%', expected.index_name;
+    END IF;
+
+    -- Column-list inference considers every matching unique key. Key order and
+    -- INCLUDE columns do not distinguish an extra index from the expected key.
+    -- The post-purchase ledger also uses targetless ON CONFLICT DO NOTHING.
+    IF expected.kind NOT IN ('lookup', 'deferred') THEN
+      SELECT i.indexrelid::regclass INTO incompatible_index
+        FROM pg_index key
+        JOIN pg_index i ON i.indrelid = key.indrelid AND i.indexrelid <> key.indexrelid
+        LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid AND c.conrelid = i.indrelid AND c.contype IN ('p', 'u', 'x')
+       WHERE key.indexrelid = to_regclass(format('convert.%I', expected.index_name))
+         AND ((expected.table_name = 'post_purchase_changeset_ledger' AND (i.indisunique OR i.indisexclusion))
+              OR (i.indisunique
+                  AND i.indkey[0:i.indnkeyatts - 1] @> key.indkey[0:key.indnkeyatts - 1]
+                  AND i.indkey[0:i.indnkeyatts - 1] <@ key.indkey[0:key.indnkeyatts - 1]
+                  AND pg_get_expr(i.indexprs, i.indrelid) IS NOT DISTINCT FROM pg_get_expr(key.indexprs, key.indrelid)))
+         AND (NOT i.indimmediate OR NOT i.indisvalid OR NOT i.indisready OR NOT i.indislive
+              OR c.condeferrable OR c.condeferred)
+       ORDER BY i.indexrelid
+       LIMIT 1;
+      IF FOUND THEN
+        RAISE EXCEPTION '0025 preflight: incompatible unique arbiter % on convert.%', incompatible_index, expected.table_name;
+      END IF;
     END IF;
   END LOOP;
 END
@@ -1633,6 +1695,21 @@ LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 BEGIN
   IF NEW.workspace_id = public.archway_tenant_id() THEN
     IF TG_ARGV[0] = 'survey_impressions' THEN
+      BEGIN
+        PERFORM 1
+          FROM convert.survey_impressions
+         WHERE workspace_id = NEW.workspace_id
+           AND survey_key = NEW.survey_key
+           AND order_id = NEW.order_id
+         FOR KEY SHARE NOWAIT;
+        IF FOUND THEN
+          RETURN NEW;
+        END IF;
+      EXCEPTION
+        WHEN lock_not_available THEN
+          -- A concurrent delete or key update holds the row lock. Serialize the claim below.
+          NULL;
+      END;
       PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
         'convert.survey_impressions:' ||
         pg_catalog.jsonb_build_array(NEW.workspace_id, NEW.survey_key, NEW.order_id)::pg_catalog.text, 0));

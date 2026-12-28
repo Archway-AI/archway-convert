@@ -299,6 +299,36 @@ function readRoot(client: pg.PoolClient, workspace: string, writer: Writer) {
   );
 }
 
+interface ImpressionCard {
+  surveyKey: string;
+  orderId: string;
+}
+
+async function flushImpressions(
+  client: pg.PoolClient,
+  writer: Writer,
+  workspace: string,
+  cards: readonly ImpressionCard[],
+) {
+  const column = writer === "legacy" ? "tenant_id" : "workspace_id";
+  await client.query("savepoint impressions; set local lock_timeout = '20ms'");
+  try {
+    const result = await client.query<{ order_id: string }>(
+      `insert into convert.survey_impressions (${column}, survey_id, survey_key, order_id, surface, slot)
+       select q.${column}, q.survey_id, q.key, x.order_id, 'thank_you', 'thank_you_after_details'
+       from unnest($2::text[], $3::text[]) with ordinality as x(survey_key, order_id, ord)
+       join convert.survey_questions q on q.${column} = $1 and q.key = x.survey_key and q.enabled
+       order by x.ord
+       on conflict (${column}, survey_key, order_id) do nothing returning order_id`,
+      [workspace, cards.map((card) => card.surveyKey), cards.map((card) => card.orderId)],
+    );
+    return { orders: result.rows.map((row) => row.order_id), rollbacks: 0 };
+  } catch (error) {
+    await client.query("rollback to savepoint impressions");
+    return { orders: [], rollbacks: 1, error };
+  }
+}
+
 describe("PG18 Wave 3B cutover", () => {
   let db: TestDb;
   beforeAll(async () => {
@@ -383,6 +413,121 @@ describe("PG18 Wave 3B cutover", () => {
     ).toBe(4);
   });
 
+  it.each([
+    ["legacy", "legacy"],
+    ["legacy", "workspace"],
+    ["workspace", "legacy"],
+    ["workspace", "workspace"],
+  ] as const)(
+    "persists B while a %s replay of A is held and a %s checkout flushes A and B",
+    async (leader, follower) => {
+      const workspace = randomUUID();
+      const a = { surveyKey: "checkout-replay", orderId: "order-A" };
+      const b = { ...a, orderId: "order-B" };
+      await seedRoot(db.pool, workspace);
+      await db.pool.query(
+        "insert into convert.survey_questions (workspace_id, key, prompt, options_json) values ($1, $2, 'Question', '[]')",
+        [workspace, a.surveyKey],
+      );
+      expect(
+        await scoped(db.pool, workspace, leader, (client) =>
+          flushImpressions(client, leader, workspace, [a]),
+        ),
+      ).toEqual({ orders: [a.orderId], rollbacks: 0 });
+
+      await scoped(db.pool, workspace, leader, async (held, heldPid) => {
+        expect(await flushImpressions(held, leader, workspace, [a])).toEqual({
+          orders: [],
+          rollbacks: 0,
+        });
+        await scoped(db.pool, workspace, follower, async (checkout, checkoutPid) => {
+          expect(checkoutPid).not.toBe(heldPid);
+          expect(await flushImpressions(checkout, follower, workspace, [a, b])).toEqual({
+            orders: [b.orderId],
+            rollbacks: 0,
+          });
+        });
+        expect(
+          (
+            await db.pool.query("select 1 from pg_locks where pid = $1 and locktype = 'advisory'", [
+              heldPid,
+            ])
+          ).rows,
+        ).toEqual([]);
+      });
+      const { rows } = await db.pool.query(
+        "select survey_key, order_id from convert.survey_impressions where workspace_id = $1 order by order_id",
+        [workspace],
+      );
+      expect(rows).toEqual(
+        [a, b].map(({ surveyKey, orderId }) => ({ survey_key: surveyKey, order_id: orderId })),
+      );
+    },
+  );
+
+  it.each(["delete", "replay"] as const)(
+    "serializes impression deletion and insertion with %s first",
+    async (first) => {
+      const workspace = randomUUID();
+      const target = RACE_TARGETS.find((row) => row.table === "survey_impressions")!;
+      await seedRoot(db.pool, workspace);
+      await scoped(db.pool, workspace, "legacy", async (client) => {
+        expect(await insertRaceTarget(client, target, "legacy", workspace, "order-A")).toBe(1);
+      });
+      const [deleter, replayer] = await Promise.all([db.pool.connect(), db.pool.connect()]);
+      try {
+        const [deletePid, replayPid] = await Promise.all([
+          beginScope(deleter, workspace, "legacy"),
+          beginScope(replayer, workspace, "workspace"),
+        ]);
+        const remove = async () =>
+          (
+            await deleter.query(
+              "delete from convert.survey_impressions where tenant_id = $1 and order_id = 'order-A'",
+              [workspace],
+            )
+          ).rowCount;
+        const replay = () => insertRaceTarget(replayer, target, "workspace", workspace, "order-A");
+        const deleteFirst = first === "delete";
+        const [leader, follower] = deleteFirst ? [deleter, replayer] : [replayer, deleter];
+        expect(await (deleteFirst ? remove() : replay())).toBe(deleteFirst ? 1 : 0);
+        const pending = deleteFirst ? replay() : remove();
+        void pending.catch(() => {});
+        await vi.waitFor(async () => {
+          const { rows } = await db.pool.query("select pg_blocking_pids($1) as blockers", [
+            deleteFirst ? replayPid : deletePid,
+          ]);
+          expect(rows).toEqual([{ blockers: [deleteFirst ? deletePid : replayPid] }]);
+        });
+        if (deleteFirst) {
+          expect(
+            (
+              await db.pool.query(
+                "select 1 from pg_locks where pid = $1 and locktype = 'advisory' and granted",
+                [replayPid],
+              )
+            ).rows,
+          ).toHaveLength(1);
+        }
+        await leader.query("commit");
+        expect(await pending).toBe(1);
+        await follower.query("commit");
+      } finally {
+        await Promise.all(
+          [deleter, replayer].map(async (client) => {
+            await client.query("rollback");
+            client.release();
+          }),
+        );
+      }
+      const { rows } = await db.pool.query(
+        "select order_id from convert.survey_impressions where workspace_id = $1",
+        [workspace],
+      );
+      expect(rows).toEqual(first === "delete" ? [{ order_id: "order-A" }] : []);
+    },
+  );
+
   it("persists all 25,600 disjoint impressions with the checkout savepoint and 20 ms lock budget", async () => {
     const workspace = randomUUID();
     await seedRoot(db.pool, workspace);
@@ -460,6 +605,64 @@ describe("PG18 Wave 3B cutover", () => {
     );
     expect(rows.map((row) => row.order_id).sort()).toEqual(expectedOrders.sort());
   }, 60_000);
+
+  it("holds one first-claim lock per card with four full multi-card checkout batches", async () => {
+    const workspace = randomUUID();
+    const surveys = ["card-a", "card-b", "card-c"];
+    const rendersPerBatch = 128;
+    const writers = ["legacy", "workspace", "legacy", "workspace"] as const;
+    await seedRoot(db.pool, workspace);
+    await db.pool.query(
+      `insert into convert.survey_questions (workspace_id, key, prompt, options_json)
+       select $1, key, 'Question', '[]' from unnest($2::text[]) as s(key)`,
+      [workspace, surveys],
+    );
+    const clients = await Promise.all(writers.map(() => db.pool.connect()));
+    try {
+      const pids = await Promise.all(
+        clients.map((client, i) => beginScope(client, workspace, writers[i]!)),
+      );
+      expect(new Set(pids).size).toBe(writers.length);
+      const counts = await Promise.all(
+        clients.map(async (client, i) => {
+          const cards = surveys.flatMap((surveyKey) =>
+            Array.from({ length: rendersPerBatch }, (_, order) => ({
+              surveyKey,
+              orderId: `order-${i}-${order}`,
+            })),
+          );
+          const result = await flushImpressions(client, writers[i]!, workspace, cards);
+          expect(result.error).toBeUndefined();
+          expect(result.rollbacks).toBe(0);
+          expect(result.orders).toHaveLength(cards.length);
+          return cards.length;
+        }),
+      );
+      const { rows } = await db.pool.query<{ pid: number; locks: number }>(
+        `select pid, count(*)::int as locks from pg_locks
+         where pid = any($1::int[]) and locktype = 'advisory' and granted group by pid`,
+        [pids],
+      );
+      const locks = new Map(rows.map((row) => [row.pid, row.locks]));
+      expect(pids.map((pid) => locks.get(pid))).toEqual(counts);
+      for (const client of clients) expect((await client.query("commit")).command).toBe("COMMIT");
+    } finally {
+      await Promise.all(
+        clients.map(async (client) => {
+          await client.query("rollback");
+          client.release();
+        }),
+      );
+    }
+    const { rows } = await db.pool.query(
+      `select survey_key, count(*)::int as impressions from convert.survey_impressions
+       where workspace_id = $1 group by survey_key order by survey_key`,
+      [workspace],
+    );
+    expect(rows).toEqual(
+      surveys.map((survey_key) => ({ survey_key, impressions: writers.length * rendersPerBatch })),
+    );
+  });
 
   it("rolls back a partially processed exposure batch and releases its guard", async () => {
     const workspace = randomUUID();
@@ -789,6 +992,15 @@ describe("PG18 Wave 3B cutover", () => {
     ["missing receipt index", "invalid index convert.uq_convert_order_receipts_workspace_order"],
     ["nonunique receipt index", "invalid index convert.uq_convert_order_receipts_workspace_order"],
     ["disabled sync trigger", "invalid sync trigger on convert.order_receipts"],
+    [
+      "disabled rollup trigger",
+      "invalid AFTER trigger sync_experiment_exposures_rollup_ins on convert.experiment_exposures",
+    ],
+    [
+      "deferred receipt arbiter",
+      "incompatible unique arbiter convert.cutover_deferred_receipt on convert.order_receipts",
+    ],
+    ["revoked exclusion SELECT", "convert_app lacks SELECT on convert.redacted_orders"],
   ])("rejects a valid 0024 ledger with a %s and retries after repair", async (fault, message) => {
     const expand = historicalMigrations(24);
     try {
@@ -814,6 +1026,24 @@ describe("PG18 Wave 3B cutover", () => {
         } else if (fault === "disabled sync trigger") {
           await pool.query(`alter table convert.order_receipts disable ${sync}`);
           repair = () => pool.query(`alter table convert.order_receipts enable ${sync}`);
+        } else if (fault === "disabled rollup trigger") {
+          await pool.query(
+            "alter table convert.experiment_exposures disable trigger sync_experiment_exposures_rollup_ins",
+          );
+          repair = () =>
+            pool.query(
+              "alter table convert.experiment_exposures enable trigger sync_experiment_exposures_rollup_ins",
+            );
+        } else if (fault === "deferred receipt arbiter") {
+          await pool.query(`alter table convert.order_receipts add constraint cutover_deferred_receipt
+                            unique (workspace_id, order_id) deferrable initially deferred`);
+          repair = () =>
+            pool.query(
+              "alter table convert.order_receipts drop constraint cutover_deferred_receipt",
+            );
+        } else if (fault === "revoked exclusion SELECT") {
+          await pool.query("revoke select on convert.redacted_orders from convert_app");
+          repair = () => pool.query("grant select on convert.redacted_orders to convert_app");
         } else {
           const { rows } = await pool.query<{ definition: string }>(
             "select pg_get_indexdef($1::regclass) as definition",
