@@ -803,9 +803,12 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
         );
       }
 
-      // Upgrade through real migrate() -> must apply ONLY 0024_expand_workspace_id.sql!
+      // Apply the workspace expansion and subsequent migrations in order.
       const upgradeRun = await migrate(pool);
-      expect(upgradeRun.applied).toEqual(["0024_expand_workspace_id.sql"]);
+      expect(upgradeRun.applied).toEqual([
+        "0024_expand_workspace_id.sql",
+        "0025_redaction_exposure_lock_order.sql",
+      ]);
       expect((await migrate(pool)).applied).toEqual([]);
 
       // Verify ALL 27 convert.* tables have 100% exact-UUID backfill for BOTH tenants (zero re-bucketing!).

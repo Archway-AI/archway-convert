@@ -359,8 +359,17 @@ BEGIN
    WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
-  DELETE FROM convert.experiment_exposures
-   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+  -- Match the exposure lock order used by renders and attribution to avoid deadlocks.
+  WITH locked AS MATERIALIZED (
+    SELECT exposure_id
+      FROM convert.experiment_exposures
+     WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids)
+     ORDER BY experiment_key COLLATE "C", subject_token_hash COLLATE "C"
+     FOR UPDATE
+  )
+  DELETE FROM convert.experiment_exposures AS e
+   USING locked
+   WHERE e.tenant_id = p_tenant_id AND e.exposure_id = locked.exposure_id;
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
 
