@@ -28,7 +28,7 @@ async function recordLegacyBatch(
     await client.query("select set_config('app.current_tenant_id', $1, true)", [tenantId]);
     await ready();
     const query = client.query.bind(client);
-    // The Dec 25 writer uses tenant_id keys and predates the exposure advisory locks.
+    // Exercise an unguarded writer with the legacy GUC and current workspace keys.
     const legacy = Object.assign(Object.create(client) as typeof client, {
       query: ((sql: string, params: unknown[]) =>
         query(
@@ -40,8 +40,7 @@ async function recordLegacyBatch(
             .replace(
               /^ +cross join \(select count\(\*\) from exposure_locks\) _exposure_locked\n/m,
               "",
-            )
-            .replace(/\bworkspace_id\b/g, "tenant_id"),
+            ),
           params.slice(0, 13),
         )) as typeof client.query,
     });
@@ -98,7 +97,7 @@ async function assertRollupMatchesRaw(db: TestDb, tenantId: string): Promise<voi
          coalesce(sum(attributed_revenue_cents::numeric * attributed_revenue_cents)
            filter (where converted_at is not null), 0)::numeric::text as sum_sq_revenue_cents
        from convert.experiment_exposures
-       where tenant_id = $1
+       where workspace_id = $1
        group by 1, 2, 3, 4, 5, 6
        order by 1, 2, 3, 4 nulls first, 5 nulls first, 6`,
       [tenantId],
@@ -116,7 +115,7 @@ async function assertRollupMatchesRaw(db: TestDb, tenantId: string): Promise<voi
          revenue_cents::text,
          sum_sq_revenue_cents::text
        from convert.experiment_exposures_rollup_daily
-       where tenant_id = $1 and exposures > 0
+       where workspace_id = $1 and exposures > 0
        order by 1, 2, 3, 4 nulls first, 5 nulls first, 6`,
       [tenantId],
     );
@@ -206,7 +205,7 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
       await client.query(
         `update convert.experiment_exposures
             set exposed_at = exposed_at - make_interval(days => (abs(hashtext(subject_token_hash)) % 4))
-          where tenant_id = $1`,
+          where workspace_id = $1`,
         [tenantId],
       );
     });
@@ -402,7 +401,7 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
     await withTenantTransaction(db.pool, tenantId, (client) =>
       client.query(
         `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, slot, currency_code, exposed_at)
+           (workspace_id, experiment_key, variant_key, subject_token_hash, slot, currency_code, exposed_at)
          select $1,
                 'exp_p_' || e,
                 'ctrl',
@@ -416,7 +415,7 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
       ),
     );
     const retained = await withTenantTransaction(db.pool, tenantId, async (client) => {
-      await client.query("select 1 from convert.tenants where tenant_id = $1 for update", [
+      await client.query("select 1 from convert.tenants where workspace_id = $1 for update", [
         tenantId,
       ]);
       return purgeShop(client, tenantId);

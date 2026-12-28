@@ -712,7 +712,7 @@ describe("POST /v1/webhooks/commerce & /v1/webhooks/shopify (HTTP + PG18 FORCE R
       const table = target === "tenant" ? "tenants" : "host_connections";
       const setStatus = (status: string) =>
         withTenantTransaction(h.db.pool, tenantShopify, (client) =>
-          client.query(`update convert.${table} set status = $1 where tenant_id = $2`, [
+          client.query(`update convert.${table} set status = $1 where workspace_id = $2`, [
             status,
             tenantShopify,
           ]),

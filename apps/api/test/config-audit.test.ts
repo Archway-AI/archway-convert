@@ -66,7 +66,7 @@ describe("GET /v1/config/audit", () => {
     withTenantTransaction(h.db.pool, tenant, (client) =>
       client.query(
         `insert into convert.config_audit_log
-           (tenant_id, from_version, to_version, profile_digest, actor, summary_json, applied_at)
+           (workspace_id, from_version, to_version, profile_digest, actor, summary_json, applied_at)
          values ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
         [tenant, version - 1, version, digest, actor, JSON.stringify(summary), at],
       ),

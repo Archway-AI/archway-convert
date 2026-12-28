@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, inject, it, vi } from "vitest";
 import { migrate, MigrationChecksumError } from "../src/migrate.ts";
 import { readTenantRevision } from "../src/rls.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
+import { migrationPrefix } from "./support/migration-prefix.ts";
 
 const HELPER = "0023_rls_tenant_helper_and_comments.sql";
 const EXPAND = "0024_expand_workspace_id.sql";
@@ -14,7 +15,7 @@ const REDACTION_LOCK = "0025_redaction_exposure_lock_order.sql";
 const CUTOVER = "0026_cutover_workspace_id.sql";
 const MIGRATIONS = new URL("../migrations/", import.meta.url);
 const MIGRATION_FILES = readdirSync(MIGRATIONS)
-  .filter((name) => /^\d{4}_.+\.sql$/.test(name))
+  .filter((name) => /^\d{4}_.+\.sql$/.test(name) && name <= CUTOVER)
   .sort();
 
 type Writer = "legacy" | "workspace";
@@ -332,10 +333,14 @@ async function flushImpressions(
 
 describe("PG18 Wave 3B cutover", () => {
   let db: TestDb;
+  let cutover: ReturnType<typeof migrationPrefix>;
   beforeAll(async () => {
-    db = await createTestDb(8);
+    cutover = migrationPrefix(26);
+    db = await createTestDb(8, "empty");
+    await migrate(db.pool, cutover.directory);
   });
   afterAll(async () => {
+    cutover?.clean();
     await db?.drop();
   });
 
@@ -958,11 +963,16 @@ describe("PG18 Wave 3B cutover", () => {
             expect(await insertRaceTarget(client, target, "legacy", workspace, "order-22")).toBe(1);
           });
         }
-        expect((await migrate(pool)).applied).toEqual([HELPER, EXPAND, REDACTION_LOCK, CUTOVER]);
+        expect((await migrate(pool, cutover.directory)).applied).toEqual([
+          HELPER,
+          EXPAND,
+          REDACTION_LOCK,
+          CUTOVER,
+        ]);
         const upgraded = await changeNames(pool);
         expect([...upgraded.keys()]).toEqual(MIGRATION_FILES);
         expect(new Map([...upgraded].slice(0, 22))).toEqual(previous);
-        expect((await migrate(pool)).applied).toEqual([]);
+        expect((await migrate(pool, cutover.directory)).applied).toEqual([]);
         for (const workspace of workspaces) {
           await scoped(pool, workspace, "workspace", async (client) => {
             const persisted = await client.query(
@@ -974,9 +984,9 @@ describe("PG18 Wave 3B cutover", () => {
           });
         }
         await withEmptyDatabase(adminUrl, async (fresh) => {
-          expect((await migrate(fresh)).applied).toEqual(MIGRATION_FILES);
+          expect((await migrate(fresh, cutover.directory)).applied).toEqual(MIGRATION_FILES);
           expect(await changeNames(fresh)).toEqual(upgraded);
-          expect((await migrate(fresh)).applied).toEqual([]);
+          expect((await migrate(fresh, cutover.directory)).applied).toEqual([]);
           const version = await fresh.query(
             "select current_setting('server_version_num')::int / 10000 as major, uuid_extract_version(uuidv7()) as uuid_version",
           );
@@ -1067,7 +1077,7 @@ describe("PG18 Wave 3B cutover", () => {
         }
 
         const before = await cutoverCatalog(pool);
-        await expect(migrate(pool)).rejects.toMatchObject({
+        await expect(migrate(pool, cutover.directory)).rejects.toMatchObject({
           code: "P0001",
           message: `0026 preflight: ${message}`,
         });
@@ -1075,12 +1085,12 @@ describe("PG18 Wave 3B cutover", () => {
         expect(await changeNames(pool)).toEqual(ledger);
 
         await repair();
-        expect((await migrate(pool)).applied).toEqual([CUTOVER]);
+        expect((await migrate(pool, cutover.directory)).applied).toEqual([CUTOVER]);
         const repaired = await changeNames(pool);
         expect([...repaired.keys()]).toEqual(MIGRATION_FILES);
         repaired.delete(CUTOVER);
         expect(repaired).toEqual(ledger);
-        expect((await migrate(pool)).applied).toEqual([]);
+        expect((await migrate(pool, cutover.directory)).applied).toEqual([]);
       });
     } finally {
       preCutover.clean();
@@ -1162,7 +1172,7 @@ describe("PG18 Wave 3B cutover", () => {
           const previous = await changeNames(pool);
           await blocker.query("begin; lock table convert.blocks in access share mode");
           try {
-            await expect(migrate(pool)).rejects.toMatchObject({ code: "55P03" });
+            await expect(migrate(pool, cutover.directory)).rejects.toMatchObject({ code: "55P03" });
           } finally {
             await blocker.query("rollback");
           }
@@ -1178,14 +1188,14 @@ describe("PG18 Wave 3B cutover", () => {
           });
 
           // The connected old backend stays idle outside a transaction while the current runner resumes.
-          expect((await migrate(pool)).applied).toEqual([CUTOVER]);
+          expect((await migrate(pool, cutover.directory)).applied).toEqual([CUTOVER]);
           await expect(migrate(pool, legacy.directory)).rejects.toMatchObject({
             name: MigrationChecksumError.name,
             migration: HELPER,
           });
           // Rollback startup disables migrations. Both prepared legacy reads and current reads now succeed.
           await phaseRead(true);
-          expect((await migrate(pool)).applied).toEqual([]);
+          expect((await migrate(pool, cutover.directory)).applied).toEqual([]);
         } finally {
           await Promise.all(
             [old, blocker].map(async (client) => {
@@ -1209,7 +1219,11 @@ describe("PG18 Wave 3B cutover", () => {
             "legacy",
             "isolation level repeatable read read only",
           );
-          expect((await migrate(pool)).applied).toEqual([EXPAND, REDACTION_LOCK, CUTOVER]);
+          expect((await migrate(pool, cutover.directory)).applied).toEqual([
+            EXPAND,
+            REDACTION_LOCK,
+            CUTOVER,
+          ]);
           expect((await readRoot(old, workspace, "legacy")).rows).toEqual([]);
           await old.query("commit");
           expect(await beginScope(old, workspace, "legacy")).toBe(pid);

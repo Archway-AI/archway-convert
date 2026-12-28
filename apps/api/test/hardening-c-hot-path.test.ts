@@ -46,12 +46,12 @@ describe("hot-path DB round trips", () => {
     tenantId = await h.provisionTenant("hot", false);
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.experiments(tenant_id,key,name,surface,slot,status,variants_json)
+        `insert into convert.experiments(workspace_id,key,name,surface,slot,status,variants_json)
          values ($1,'cart','Cart','cart','top','running','[{"variantKey":"b","weight":50,"isHoldout":false},{"variantKey":"a","weight":50,"isHoldout":true}]')`,
         [tenantId],
       );
       await client.query(
-        `insert into convert.experiment_exposures(tenant_id,experiment_key,variant_key,subject_token_hash,slot,currency_code)
+        `insert into convert.experiment_exposures(workspace_id,experiment_key,variant_key,subject_token_hash,slot,currency_code)
          select $1,'cart',case when n<=50 then 'a' else 'b' end,n::text,'top','USD' from generate_series(1,100) n`,
         [tenantId],
       );
@@ -113,7 +113,9 @@ describe("checkout-block events skip the tenant status read while the tenant is 
 
   it("reads the tenant once for repeated events, and never caches an inactive tenant", async () => {
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
-      client.query("update convert.tenants set status = 'paused' where tenant_id = $1", [tenantId]),
+      client.query("update convert.tenants set status = 'paused' where workspace_id = $1", [
+        tenantId,
+      ]),
     );
     const paused = await recordQueries(h, async () => {
       expect((await event()).status).toBe(403);
@@ -123,7 +125,9 @@ describe("checkout-block events skip the tenant status read while the tenant is 
     expect(statusReads(paused)).toBe(2);
 
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
-      client.query("update convert.tenants set status = 'active' where tenant_id = $1", [tenantId]),
+      client.query("update convert.tenants set status = 'active' where workspace_id = $1", [
+        tenantId,
+      ]),
     );
     const active = await recordQueries(h, async () => {
       for (let i = 0; i < 5; i++) expect((await event()).status).toBe(200);
@@ -153,7 +157,7 @@ describe("checkout-block event activity cache honors tenant invalidation", () =>
     });
   const setStatus = (status: string) =>
     withTenantTransaction(h.db.pool, tenantId, (client) =>
-      client.query("update convert.tenants set status = $2 where tenant_id = $1", [
+      client.query("update convert.tenants set status = $2 where workspace_id = $1", [
         tenantId,
         status,
       ]),

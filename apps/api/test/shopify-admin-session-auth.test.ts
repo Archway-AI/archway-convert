@@ -219,9 +219,9 @@ const live = () => Date.now();
 async function connect(h: Harness, tenantId: string, shop: string, status = "active") {
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     await client.query(
-      `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+      `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
        values ($1, 'shopify', 'shopify', $2, '2026-10', $3)
-       on conflict (tenant_id, host, deployment)
+       on conflict (workspace_id, host, deployment)
        do update set shop_domain = excluded.shop_domain, status = excluded.status`,
       [tenantId, shop, status],
     );

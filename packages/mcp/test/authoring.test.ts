@@ -49,7 +49,7 @@ function audit() {
     async (c) =>
       (
         await c.query(
-          "select actor from convert.config_audit_log where tenant_id=$1 order by to_version",
+          "select actor from convert.config_audit_log where workspace_id=$1 order by to_version",
           [tenantId],
         )
       ).rows,
@@ -311,7 +311,7 @@ it("requires a current revision, evaluates 30-day guardrails and SRM, then promo
     await withTenantTransaction(db.pool, tenantId, async (c) => {
       await c.query(
         `insert into convert.experiment_exposures
-        (tenant_id,experiment_key,variant_key,is_holdout,subject_token_hash,slot,converted_at,exposed_at)
+        (workspace_id,experiment_key,variant_key,is_holdout,subject_token_hash,slot,converted_at,exposed_at)
         select $1,$2,$3,$3='control',$4||i,'primary',case when i<=$5 then now() end,now()-make_interval(days=>$6)
         from generate_series(1,$7::int) i`,
         [tenantId, experimentKey, variant, batch, conversions, days, count],

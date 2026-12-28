@@ -429,7 +429,7 @@ it("returns only grouped option counts and percentages under PG18 FORCE RLS", as
   for (const id of [tenantId, other]) {
     await withTenantTransaction(db.pool, id, async (c) => {
       await c.query(
-        "insert into convert.survey_responses(tenant_id,survey_key,order_id,selected_option_key,other_text) select $1,'source',i::text,opt,'private@example.test' from unnest($2::text[]) with ordinality as t(opt,i)",
+        "insert into convert.survey_responses(workspace_id,survey_key,order_id,selected_option_key,other_text) select $1,'source',i::text,opt,'private@example.test' from unnest($2::text[]) with ordinality as t(opt,i)",
         [id, id === other ? ["foreign"] : ["a", "a", "a", "b"]],
       );
     });
@@ -453,19 +453,20 @@ it("returns only grouped option counts and percentages under PG18 FORCE RLS", as
     db.pool,
     tenantId,
     async (c) =>
-      (await c.query<{ tenant_id: string }>("select tenant_id from convert.survey_responses")).rows,
+      (await c.query<{ workspace_id: string }>("select workspace_id from convert.survey_responses"))
+        .rows,
   );
   expect(visible).toHaveLength(4);
-  expect(visible.every((row) => row.tenant_id === tenantId)).toBe(true);
+  expect(visible.every((row) => row.workspace_id === tenantId)).toBe(true);
 });
 it("rounds percentages to one decimal and fails closed on corrupt historical rows", async () => {
   await withTenantTransaction(db.pool, tenantId, async (c) => {
     await c.query(
-      "insert into convert.survey_responses(tenant_id,survey_key,order_id,selected_option_key) select $1,$2,'o'||i,opt from unnest($3::text[]) with ordinality as t(opt,i)",
+      "insert into convert.survey_responses(workspace_id,survey_key,order_id,selected_option_key) select $1,$2,'o'||i,opt from unnest($3::text[]) with ordinality as t(opt,i)",
       [tenantId, "split", ["a", "b", "c"]],
     );
     await c.query(
-      "insert into convert.survey_responses(tenant_id,survey_key,order_id,selected_option_key) values ($1,'corrupt','o1','Not A Key')",
+      "insert into convert.survey_responses(workspace_id,survey_key,order_id,selected_option_key) values ($1,'corrupt','o1','Not A Key')",
       [tenantId],
     );
   });

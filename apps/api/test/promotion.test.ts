@@ -59,7 +59,7 @@ it("blocks promotion when guardrails are omitted (safe defaults apply) and enfor
   const initial = await applyProfile(h.db.pool, tenantId, profile, { actor: "setup", force: true });
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     await client.query(
-      `insert into convert.experiment_exposures(tenant_id,experiment_key,variant_key,subject_token_hash,slot,converted_at)
+      `insert into convert.experiment_exposures(workspace_id,experiment_key,variant_key,subject_token_hash,slot,converted_at)
        values ($1,'exp_ty_monetize','control','c1','thank_you_after_details',now()),
               ($1,'exp_ty_monetize','upsell_v1','t1','thank_you_after_details',null)`,
       [tenantId],
@@ -93,7 +93,7 @@ it.each([true, false])(
     );
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.experiment_exposures(tenant_id,experiment_key,variant_key,subject_token_hash,slot,converted_at)
+        `insert into convert.experiment_exposures(workspace_id,experiment_key,variant_key,subject_token_hash,slot,converted_at)
  select $1,'exp_ty_monetize',case when n=1 then 'control' else 'upsell_v1' end,$2||n,'thank_you_after_details',case when n>1 then now() end from generate_series(1,5) n`,
         [tenantId, String(force)],
       );
@@ -121,7 +121,7 @@ it.each([true, false])(
     });
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       const { rows } = await client.query(
-        "select actor,profile_digest,summary_json from convert.config_audit_log where tenant_id=$1 and to_version=$2",
+        "select actor,profile_digest,summary_json from convert.config_audit_log where workspace_id=$1 and to_version=$2",
         [tenantId, current.version],
       );
       expect(rows).toMatchObject([

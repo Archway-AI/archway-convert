@@ -45,7 +45,7 @@ describe("security wave S1 (migration 0013)", () => {
   const connect = (tenantId: string, shopDomain: string, deployment = "shopify") =>
     withTenantTransaction(db.pool, tenantId, (client) =>
       client.query(
-        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+        `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
          values ($1, 'shopify', $2, $3, '2026-10', 'active')`,
         [tenantId, deployment, shopDomain],
       ),
@@ -110,7 +110,7 @@ describe("security wave S1 (migration 0013)", () => {
       await connect(victim, domain);
       const uninstalled = await tenant();
       await withTenantTransaction(db.pool, uninstalled, (client) =>
-        client.query("update convert.tenants set status = 'uninstalled' where tenant_id = $1", [
+        client.query("update convert.tenants set status = 'uninstalled' where workspace_id = $1", [
           uninstalled,
         ]),
       );
@@ -144,7 +144,7 @@ describe("security wave S1 (migration 0013)", () => {
         expect(redacted.rows[0]!.n).toBe(0);
         // The snapshot trigger fires on any block write.
         await client.query(
-          `insert into convert.rulesets (tenant_id, key, name, version, enabled, definition_json)
+          `insert into convert.rulesets (workspace_id, key, name, version, enabled, definition_json)
            values ($1, 'rs_s1', 'S1', 1, true, '{}')`,
           [uninstalled],
         );
@@ -157,7 +157,7 @@ describe("security wave S1 (migration 0013)", () => {
       const victim = await tenant();
       await expect(
         withTenantTransaction(db.pool, victim, (client) =>
-          client.query("delete from convert.tenants where tenant_id = $1", [victim]),
+          client.query("delete from convert.tenants where workspace_id = $1", [victim]),
         ),
       ).rejects.toMatchObject({ code: "42501" });
       const privileges = await db.pool.query<{ del: boolean }>(
@@ -168,20 +168,20 @@ describe("security wave S1 (migration 0013)", () => {
 
     it("restricts tenant deletion while config or GDPR audit rows exist", async () => {
       for (const insert of [
-        `insert into convert.config_audit_log (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
+        `insert into convert.config_audit_log (workspace_id, from_version, to_version, profile_digest, actor, summary_json)
          values ($1, 0, 1, 'sha256:x', 'seed', '{}')`,
-        `insert into convert.gdpr_redaction_audit (tenant_id, deleted_receipt_count) values ($1, 0)`,
+        `insert into convert.gdpr_redaction_audit (workspace_id, deleted_receipt_count) values ($1, 0)`,
       ]) {
         const victim = await tenant();
         await db.pool.query(insert, [victim]);
         await expect(
-          db.pool.query("delete from convert.tenants where tenant_id = $1", [victim]),
+          db.pool.query("delete from convert.tenants where workspace_id = $1", [victim]),
           // ON DELETE RESTRICT reports restrict_violation (23001); NO ACTION would report 23503.
         ).rejects.toMatchObject({ code: "23001" });
       }
       // Without audit rows the owner can still remove a tenant.
       const bare = await tenant();
-      await db.pool.query("delete from convert.tenants where tenant_id = $1", [bare]);
+      await db.pool.query("delete from convert.tenants where workspace_id = $1", [bare]);
     });
   });
 });

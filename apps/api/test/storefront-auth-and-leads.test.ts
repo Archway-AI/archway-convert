@@ -760,7 +760,7 @@ describe("storefront session auth + POST /v1/promos/leads on PG18 FORCE RLS", ()
     await applyPromos(pausedTenant, [
       overlay("overlay_welcome", { leadCapture: leadCapture(SLOT_OK) }),
     ]);
-    await h.db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
+    await h.db.pool.query("update convert.tenants set status = 'paused' where workspace_id = $1", [
       pausedTenant,
     ]);
   });

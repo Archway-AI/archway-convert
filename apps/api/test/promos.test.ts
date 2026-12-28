@@ -181,7 +181,7 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
       body: JSON.stringify({ tenantId: pausedTenant, profile: profileB, expectedVersion: 0 }),
     });
     expect(applyPaused.status).toBe(200);
-    await h.db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
+    await h.db.pool.query("update convert.tenants set status = 'paused' where workspace_id = $1", [
       pausedTenant,
     ]);
   });
@@ -355,7 +355,7 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
     });
     try {
       const { impression } = await withTenantTransaction(h.db.pool, tenantA, async (writer) => {
-        await writer.query("select 1 from convert.tenants where tenant_id=$1 for update", [
+        await writer.query("select 1 from convert.tenants where workspace_id=$1 for update", [
           tenantA,
         ]);
         const waiting = h.app.request("/v1/promos/impression", {
@@ -384,7 +384,7 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
         );
         expect(premature.rows).toEqual([]);
         const placement = await writer.query(
-          "select 1 from convert.promo_placements where tenant_id=$1 and key='overlay_welcome' for update nowait",
+          "select 1 from convert.promo_placements where workspace_id=$1 and key='overlay_welcome' for update nowait",
           [tenantA],
         );
         expect(placement.rowCount).toBe(1);
@@ -512,7 +512,7 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
     // Defense in depth: tampered SQL row containing PII is dropped before reaching storefront.
     await withTenantTransaction(h.db.pool, tenantB, async (client) => {
       await client.query(
-        `insert into convert.promo_placements (tenant_id, key, kind, enabled, config_json)
+        `insert into convert.promo_placements (workspace_id, key, kind, enabled, config_json)
          values ($1, 'bar_tampered', 'promo_bar', true, $2::jsonb)`,
         [
           tenantB,

@@ -103,16 +103,16 @@ describe("signed post-purchase API", () => {
     other = await h.provisionTenant("unconfigured", false);
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+        `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
          values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
         [tenantId, SHOP],
       );
       await client.query(
-        `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
+        `insert into convert.rulesets (workspace_id,key,name,definition_json) values ($1,$2,$3,$4)`,
         [tenantId, ruleset.id, ruleset.name, ruleset],
       );
       await client.query(
-        `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json)
+        `insert into convert.blocks (workspace_id,key,surface,slot,block_type,config_json)
         values ($1,$2,$3,$4,$5,$6)`,
         [tenantId, funnel.key, funnel.surface, funnel.slot, funnel.blockType, funnel],
       );
@@ -273,16 +273,16 @@ describe("post-purchase changeset claim hardening", () => {
     tenantId = await h.provisionTenant("post-purchase-claims", false);
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+        `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
          values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
         [tenantId, SHOP],
       );
       await client.query(
-        `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
+        `insert into convert.rulesets (workspace_id,key,name,definition_json) values ($1,$2,$3,$4)`,
         [tenantId, ruleset.id, ruleset.name, ruleset],
       );
       await client.query(
-        `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json)
+        `insert into convert.blocks (workspace_id,key,surface,slot,block_type,config_json)
         values ($1,$2,$3,$4,$5,$6)`,
         [tenantId, funnel.key, funnel.surface, funnel.slot, funnel.blockType, funnel],
       );
@@ -306,7 +306,7 @@ describe("post-purchase changeset claim hardening", () => {
     Number(
       (
         await h.db.pool.query(
-          "select count(*)::int as n from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = $2",
+          "select count(*)::int as n from convert.post_purchase_changeset_ledger where workspace_id = $1 and reference_id = $2",
           [tenantId, reference],
         )
       ).rows[0].n,
@@ -338,7 +338,7 @@ describe("post-purchase changeset claim hardening", () => {
     const reference = randomUUID();
     const offer = await offerFor(reference);
     await h.db.pool.query(
-      "update convert.tenants set status = 'uninstalled' where tenant_id = $1",
+      "update convert.tenants set status = 'uninstalled' where workspace_id = $1",
       [tenantId],
     );
     try {
@@ -352,9 +352,10 @@ describe("post-purchase changeset claim hardening", () => {
       expect(result.status).toBe(403);
       expect(await ledgerRows(reference)).toBe(0);
     } finally {
-      await h.db.pool.query("update convert.tenants set status = 'active' where tenant_id = $1", [
-        tenantId,
-      ]);
+      await h.db.pool.query(
+        "update convert.tenants set status = 'active' where workspace_id = $1",
+        [tenantId],
+      );
     }
   });
 });
@@ -399,17 +400,17 @@ describe("post-purchase funnel state (H-5)", () => {
     tenantId = await h.provisionTenant("funnel-state", false);
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+        `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
          values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
         [tenantId, SHOP],
       );
       await client.query(
-        `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
+        `insert into convert.rulesets (workspace_id,key,name,definition_json) values ($1,$2,$3,$4)`,
         [tenantId, ruleset.id, ruleset.name, ruleset],
       );
       for (const block of [funnel, branching])
         await client.query(
-          `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json,display_order)
+          `insert into convert.blocks (workspace_id,key,surface,slot,block_type,config_json,display_order)
            values ($1,$2,$3,$4,$5,$6,$7)`,
           [
             tenantId,
@@ -456,7 +457,7 @@ describe("post-purchase funnel state (H-5)", () => {
       await h.db.pool.query(
         `select funnel_key, current_step_key, step_history, accepted_variant_ids, signed_steps,
                 floor(extract(epoch from step_started_at) * 1000)::bigint as started_ms
-         from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2`,
+         from convert.post_purchase_funnel_state where workspace_id = $1 and reference_id = $2`,
         [tenantId, ref],
       )
     ).rows[0] as Record<string, unknown> | undefined;
@@ -576,9 +577,9 @@ describe("post-purchase funnel state (H-5)", () => {
       (
         await h.db.pool.query(
           `select (select array_agg(order_id order by step_key) from convert.post_purchase_changeset_ledger
-                    where tenant_id = $1 and reference_id = $2) as ledger,
+                    where workspace_id = $1 and reference_id = $2) as ledger,
                   (select array_agg(order_id) from convert.post_purchase_funnel_state
-                    where tenant_id = $1 and reference_id = $2) as funnel`,
+                    where workspace_id = $1 and reference_id = $2) as funnel`,
           [tenantId, ref],
         )
       ).rows[0] as { ledger: (string | null)[] | null; funnel: (string | null)[] | null };
@@ -640,7 +641,7 @@ describe("post-purchase funnel state (H-5)", () => {
     const first = await step(ref);
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
       client.query(
-        `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+        `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key)
          values ($1, $2, 'legacy', 'a'), ($1, $2, 'legacy', 'b')`,
         [tenantId, ref],
       ),
@@ -655,7 +656,7 @@ describe("post-purchase funnel state (H-5)", () => {
     Number(
       (
         await h.db.pool.query(
-          "select count(*)::int as n from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = $2",
+          "select count(*)::int as n from convert.post_purchase_changeset_ledger where workspace_id = $1 and reference_id = $2",
           [tenantId, ref],
         )
       ).rows[0].n,
@@ -719,7 +720,7 @@ describe("post-purchase funnel state (H-5)", () => {
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       for (const key of legacy)
         await client.query(
-          `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+          `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key)
            values ($1, $2, 'legacy', $3)`,
           [tenantId, ref, key],
         );
@@ -745,7 +746,7 @@ describe("post-purchase funnel state (H-5)", () => {
     const clearState = () =>
       withTenantTransaction(h.db.pool, tenantId, (client) =>
         client.query(
-          "delete from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2",
+          "delete from convert.post_purchase_funnel_state where workspace_id = $1 and reference_id = $2",
           [tenantId, ref],
         ),
       );
@@ -768,7 +769,7 @@ describe("post-purchase funnel state (H-5)", () => {
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       for (let i = 0; i < POST_PURCHASE_MAX_DEPTH - 1; i++)
         await client.query(
-          `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+          `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key)
            values ($1, $2, 'legacy', $3)`,
           [tenantId, ref, `l${i}`],
         );
@@ -811,14 +812,14 @@ describe("post-purchase funnel state (H-5)", () => {
       expect(JSON.parse(await readSigned(result))).toEqual({ error: "invalid_shopify_token" });
     }
     await h.db.pool.query(
-      "update convert.host_connections set status = 'disconnected' where tenant_id = $1",
+      "update convert.host_connections set status = 'disconnected' where workspace_id = $1",
       [tenantId],
     );
     try {
       expect((await sign(ref, offer)).status).toBe(401);
     } finally {
       await h.db.pool.query(
-        "update convert.host_connections set status = 'active' where tenant_id = $1",
+        "update convert.host_connections set status = 'active' where workspace_id = $1",
         [tenantId],
       );
     }
@@ -843,38 +844,40 @@ describe("post-purchase funnel state (H-5)", () => {
     /** shop/redact's own sequence (`purgeShop`, packages/host) from its second lock on. */
     async function redactRest(client: pg.PoolClient) {
       await client.query(`select pg_advisory_xact_lock(${TENANT_LOCK})`, [tenantId]);
-      await client.query("update convert.tenants set status = 'uninstalled' where tenant_id = $1", [
-        tenantId,
-      ]);
-      const ledger = await client.query(
-        "delete from convert.post_purchase_changeset_ledger where tenant_id = $1",
+      await client.query(
+        "update convert.tenants set status = 'uninstalled' where workspace_id = $1",
         [tenantId],
       );
-      await client.query("delete from convert.post_purchase_funnel_state where tenant_id = $1", [
+      const ledger = await client.query(
+        "delete from convert.post_purchase_changeset_ledger where workspace_id = $1",
+        [tenantId],
+      );
+      await client.query("delete from convert.post_purchase_funnel_state where workspace_id = $1", [
         tenantId,
       ]);
       return ledger.rowCount ?? 0;
     }
     const lockTenantRow = (client: pg.PoolClient) =>
-      client.query("select status from convert.tenants where tenant_id = $1 for update", [
+      client.query("select status from convert.tenants where workspace_id = $1 for update", [
         tenantId,
       ]);
     async function rows(ref: string): Promise<number> {
       const res = await h.db.pool.query<{ n: number }>(
-        `select (select count(*) from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2)::int
-              + (select count(*) from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = $2)::int as n`,
+        `select (select count(*) from convert.post_purchase_funnel_state where workspace_id = $1 and reference_id = $2)::int
+              + (select count(*) from convert.post_purchase_changeset_ledger where workspace_id = $1 and reference_id = $2)::int as n`,
         [tenantId, ref],
       );
       return res.rows[0]!.n;
     }
     afterEach(async () => {
-      await h.db.pool.query("update convert.tenants set status = 'active' where tenant_id = $1", [
-        tenantId,
-      ]);
+      await h.db.pool.query(
+        "update convert.tenants set status = 'active' where workspace_id = $1",
+        [tenantId],
+      );
     });
 
     it.each(["paused", "uninstalled"])("never starts a funnel for a %s tenant", async (status) => {
-      await h.db.pool.query("update convert.tenants set status = $2 where tenant_id = $1", [
+      await h.db.pool.query("update convert.tenants set status = $2 where workspace_id = $1", [
         tenantId,
         status,
       ]);
@@ -971,16 +974,16 @@ describe("post-purchase rows link to their order through orders/create, for cust
     const tenantId = await h.provisionTenant(name, false);
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+        `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
          values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
         [tenantId, shop],
       );
       await client.query(
-        `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
+        `insert into convert.rulesets (workspace_id,key,name,definition_json) values ($1,$2,$3,$4)`,
         [tenantId, ruleset.id, ruleset.name, ruleset],
       );
       await client.query(
-        `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json)
+        `insert into convert.blocks (workspace_id,key,surface,slot,block_type,config_json)
          values ($1,$2,$3,$4,$5,$6)`,
         [tenantId, funnel.key, funnel.surface, funnel.slot, funnel.blockType, funnel],
       );
@@ -1052,9 +1055,9 @@ describe("post-purchase rows link to their order through orders/create, for cust
     (
       await h.db.pool.query(
         `select (select array_agg(order_id) from convert.post_purchase_changeset_ledger
-                  where tenant_id = $1 and reference_id = $2) as ledger,
+                  where workspace_id = $1 and reference_id = $2) as ledger,
                 (select array_agg(order_id) from convert.post_purchase_funnel_state
-                  where tenant_id = $1 and reference_id = $2) as funnel`,
+                  where workspace_id = $1 and reference_id = $2) as funnel`,
         [tenantId, reference],
       )
     ).rows[0] as { ledger: (string | null)[] | null; funnel: (string | null)[] | null };
@@ -1116,7 +1119,7 @@ describe("post-purchase rows link to their order through orders/create, for cust
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
       client.query(
         `insert into convert.post_purchase_funnel_state
-           (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+           (workspace_id, reference_id, funnel_key, current_step_key, step_started_at)
          values ($1, $2, 'recommend', 'first', now())`,
         [tenantId, REFERENCE],
       ),

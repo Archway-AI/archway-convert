@@ -29,7 +29,7 @@ async function seedEdges(h: Harness, tenantId: string): Promise<void> {
     // prod_a: 210 edges, all more confident than prod_b's single edge.
     await client.query(
       `insert into convert.copurchase_edges
-         (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
+         (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
        select $1, $2, 'gid://shopify/Product/' || (1000 + g), 'gid://shopify/ProductVariant/' || (1000 + g),
               50, 0.9, 0.9 - g / 1000.0, 1
        from generate_series(1, 210) g`,
@@ -37,7 +37,7 @@ async function seedEdges(h: Harness, tenantId: string): Promise<void> {
     );
     await client.query(
       `insert into convert.copurchase_edges
-         (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
+         (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
        values ($1, $2, $3, $4, 3, 0.9, 0.1, 1)`,
       [tenantId, P(2), P(4), V(4)],
     );
@@ -85,7 +85,7 @@ describe("PG18 per-source bounded co-purchase edges", () => {
 
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
       client.query(
-        "insert into convert.tenant_order_counters (tenant_id, order_count) values ($1, 12)",
+        "insert into convert.tenant_order_counters (workspace_id, order_count) values ($1, 12)",
         [tenantId],
       ),
     );
@@ -93,13 +93,14 @@ describe("PG18 per-source bounded co-purchase edges", () => {
     expect((await read())[0]?.support).toBeCloseTo(0.25, 10);
     // More orders arrive; support stays exact with the same stored edge row.
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
-      client.query("update convert.tenant_order_counters set order_count = 30 where tenant_id=$1", [
-        tenantId,
-      ]),
+      client.query(
+        "update convert.tenant_order_counters set order_count = 30 where workspace_id=$1",
+        [tenantId],
+      ),
     );
     expect((await read())[0]?.support).toBeCloseTo(0.1, 10);
     const stored = await h.db.pool.query<{ support: number }>(
-      "select support from convert.copurchase_edges where tenant_id=$1 and source_product_id=$2",
+      "select support from convert.copurchase_edges where workspace_id=$1 and source_product_id=$2",
       [tenantId, P(2)],
     );
     expect(stored.rows[0]?.support).toBeCloseTo(0.9, 10);
@@ -119,11 +120,11 @@ describe("PG18 per-source bounded co-purchase edges", () => {
     };
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        "insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)",
+        "insert into convert.rulesets (workspace_id,key,name,definition_json) values ($1,$2,$3,$4)",
         [tenantId, "items", "Items", copurchaseRuleset],
       );
       await client.query(
-        `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json)
+        `insert into convert.blocks (workspace_id,key,surface,slot,block_type,config_json)
          values ($1,$2,$3,$4,$5,$6)`,
         [tenantId, funnel.key, funnel.surface, funnel.slot, funnel.blockType, funnel],
       );
@@ -146,7 +147,7 @@ describe("PG18 per-source bounded co-purchase edges", () => {
 
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
       client.query(
-        "insert into convert.tenant_order_counters (tenant_id, order_count) values ($1, 12)",
+        "insert into convert.tenant_order_counters (workspace_id, order_count) values ($1, 12)",
         [tenantId],
       ),
     );
@@ -164,13 +165,13 @@ describe("PG18 per-source bounded co-purchase edges", () => {
       for (const source of [P(3), P(1), P(2)]) {
         await client.query(
           `insert into convert.copurchase_edges
-             (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
+             (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
            values ($1, $2, $3, $4, 5, 0.5, 0.5, 1)`,
           [tenantId, source, P(4), V(4)],
         );
       }
       await client.query(
-        "insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)",
+        "insert into convert.rulesets (workspace_id,key,name,definition_json) values ($1,$2,$3,$4)",
         [tenantId, "items", "Items", copurchaseRuleset],
       );
       const funnel = {
@@ -183,7 +184,7 @@ describe("PG18 per-source bounded co-purchase edges", () => {
         steps: [{ stepKey: "first", heading: "More", rulesetKey: "items", timerSeconds: 60 }],
       };
       await client.query(
-        `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json)
+        `insert into convert.blocks (workspace_id,key,surface,slot,block_type,config_json)
          values ($1,$2,$3,$4,$5,$6)`,
         [tenantId, funnel.key, funnel.surface, funnel.slot, funnel.blockType, funnel],
       );

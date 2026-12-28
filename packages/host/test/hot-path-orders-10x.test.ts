@@ -181,7 +181,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     await withTenantTransaction(db.pool, tenantId, async (client) => {
       await client.query(
         `insert into convert.order_receipts
-           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+           (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
          select $1, 'gid://shopify/Order/seed-' || n,
                 jsonb_build_array(
                   jsonb_build_object('productId', $2 || 'S' || (n % 4), 'variantId', $3 || 's' || (n % 4)),
@@ -194,7 +194,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
       await rebuildCopurchaseMatrix(client, tenantId);
       // A tenant that last crossed a threshold at order 100 waits for order 200: the burst crosses it once.
       await client.query(
-        "update convert.tenant_order_counters set next_copurchase_refresh_at_order = 200 where tenant_id = $1",
+        "update convert.tenant_order_counters set next_copurchase_refresh_at_order = 200 where workspace_id = $1",
         [tenantId],
       );
       for (const [token, variant, holdout] of [
@@ -224,7 +224,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     (
       await db.pool.query<{ order_count: string; next: string }>(
         `select order_count::text, next_copurchase_refresh_at_order::text as next
-         from convert.tenant_order_counters where tenant_id = $1`,
+         from convert.tenant_order_counters where workspace_id = $1`,
         [tenantId],
       )
     ).rows[0];
@@ -233,7 +233,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     Number(
       (
         await db.pool.query<{ n: string }>(
-          "select count(*)::text as n from convert.order_receipts where tenant_id = $1",
+          "select count(*)::text as n from convert.order_receipts where workspace_id = $1",
           [tenantId],
         )
       ).rows[0]?.n,
@@ -243,7 +243,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     (
       await db.pool.query<EdgeRow>(
         `select source_product_id, target_product_id, target_variant_id, cooccurrence_count
-         from convert.copurchase_edges where tenant_id = $1
+         from convert.copurchase_edges where workspace_id = $1
          order by source_product_id, target_variant_id`,
         [tenantId],
       )
@@ -254,7 +254,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
       await db.pool.query<MetricRow>(
         `select source_product_id, target_product_id, target_variant_id, cooccurrence_count,
                 support, confidence, lift
-         from convert.copurchase_edges where tenant_id = $1
+         from convert.copurchase_edges where workspace_id = $1
          order by source_product_id, target_variant_id`,
         [tenantId],
       )
@@ -264,14 +264,14 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     products: (
       await db.pool.query<{ product_id: string; order_count: string }>(
         `select product_id, order_count::text from convert.copurchase_product_counts
-         where tenant_id = $1 order by product_id`,
+         where workspace_id = $1 order by product_id`,
         [tenantId],
       )
     ).rows,
     variants: (
       await db.pool.query<{ variant_id: string; order_count: string }>(
         `select variant_id, order_count::text from convert.copurchase_variant_counts
-         where tenant_id = $1 order by variant_id`,
+         where workspace_id = $1 order by variant_id`,
         [tenantId],
       )
     ).rows,
@@ -291,7 +291,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
         `select variant_key, surface, slot, impressions::text, orders_count::text,
                 attributed_revenue_cents::text, incremental_revenue_cents::text
          from convert.events_rollup_daily
-         where tenant_id = $1 and experiment_key = $2 and rollup_date = $3
+         where workspace_id = $1 and experiment_key = $2 and rollup_date = $3
          order by variant_key`,
         [tenantId, EXPERIMENT, TODAY],
       )
@@ -522,12 +522,12 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     await withTenantTransaction(db.pool, tenantId, async (client) => {
       await client.query(
         `insert into convert.order_receipts
-           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+           (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
          select $1, 'gid://shopify/Order/r-' || n, '[]'::jsonb, 1000, 'USD', now()
          from generate_series($2::int, $3::int) n`,
         [tenantId, from, to],
       );
-      await client.query("delete from convert.tenant_order_counters where tenant_id = $1", [
+      await client.query("delete from convert.tenant_order_counters where workspace_id = $1", [
         tenantId,
       ]);
     });
@@ -710,7 +710,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     await withTenantTransaction(db.pool, sequential, async (client) => {
       await client.query(
         `insert into convert.order_receipts
-           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+           (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
          values ($1, 'gid://shopify/Order/r-101', '[]'::jsonb, 1000, 'USD', now())`,
         [sequential],
       );
@@ -843,7 +843,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     const usd = (
       await db.pool.query<{ variant_key: string; impressions: string; orders_count: string }>(
         `select variant_key, impressions::text, orders_count::text from convert.events_rollup_daily
-         where tenant_id = $1 and experiment_key = $2 and currency_code = 'USD'
+         where workspace_id = $1 and experiment_key = $2 and currency_code = 'USD'
          order by variant_key`,
         [tenantId, EXPERIMENT],
       )
@@ -896,7 +896,7 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     const converted = (
       await db.pool.query<{ subject_token_hash: string }>(
         `select subject_token_hash from convert.experiment_exposures
-         where tenant_id = $1 and converted_at is not null`,
+         where workspace_id = $1 and converted_at is not null`,
         [tenantId],
       )
     ).rows;

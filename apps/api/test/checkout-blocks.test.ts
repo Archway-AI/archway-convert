@@ -110,7 +110,7 @@ async function insertBlock(
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     await client.query(
       `insert into convert.blocks
-         (tenant_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
+         (workspace_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
        values ($1, $2, $3, $4, $5, $6, 1, true, $7::jsonb)`,
       [
         tenantId,
@@ -149,7 +149,7 @@ describe("POST /v1/checkout-blocks/render (signed CHECKOUTBLOCKS1, PG18 FORCE RL
       ] as const) {
         await client.query(
           `insert into convert.copurchase_edges
-             (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
+             (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
            values ($1, $2, $3, $4, 5, 0.1, $5, 1.2)`,
           [tenantA, P(1), P(variant), V(variant), confidence],
         );
@@ -692,7 +692,7 @@ describe("render deadline", () => {
       await blocker.query("begin");
       await blocker.query(
         `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, slot)
+           (workspace_id, experiment_key, variant_key, subject_token_hash, slot)
          values ($1, $2, 'monetize_upsell', $3, $4)`,
         [
           tenantId,
@@ -839,7 +839,7 @@ describe("offer selection and experiment lifecycle", () => {
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       for (const [key, rules] of Object.entries(rulesets)) {
         await client.query(
-          "insert into convert.rulesets(tenant_id,key,name,definition_json,enabled) values ($1,$2,$2,$3,true)",
+          "insert into convert.rulesets(workspace_id,key,name,definition_json,enabled) values ($1,$2,$2,$3,true)",
           [tenantId, key, { id: key, name: key, version: 1, enabled: true, rules }],
         );
       }
@@ -1007,7 +1007,7 @@ describe("offer selection and experiment lifecycle", () => {
   });
 
   it("returns no blocks for a tenant that is not active", async () => {
-    await h.db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
+    await h.db.pool.query("update convert.tenants set status = 'paused' where workspace_id = $1", [
       tenantId,
     ]);
     const res = await readRender(

@@ -23,7 +23,7 @@ describe("PG18 single physical connection reuse across tenants", () => {
       assign(tenantId);
       await withTenantTransaction(db.pool, tenantId, (client) =>
         client.query(
-          "insert into convert.tenant_order_counters (tenant_id, order_count) values ($1, 5)",
+          "insert into convert.tenant_order_counters (workspace_id, order_count) values ($1, 5)",
           [tenantId],
         ),
       );
@@ -55,7 +55,7 @@ describe("PG18 single physical connection reuse across tenants", () => {
         `select pg_backend_pid() as pid,
                 current_setting('app.current_tenant_id', true) as tenant,
                 current_user as role,
-                (select coalesce(array_agg(tenant_id::text), '{}') from convert.tenant_order_counters) as rows`,
+                (select coalesce(array_agg(workspace_id::text), '{}') from convert.tenant_order_counters) as rows`,
       );
       return res.rows[0]!;
     });

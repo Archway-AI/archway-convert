@@ -347,13 +347,13 @@ export async function prepareTreatment({
         await withTenantTransaction(pool, tenantId, async (client) => {
           const exposure = await client.query(
             `select order_id, converted_at from convert.experiment_exposures
-             where tenant_id=$1 and experiment_key=$2`,
+             where workspace_id=$1 and experiment_key=$2`,
             [tenantId, experiment.key],
           );
           assert.deepEqual(exposure.rows, [{ order_id: null, converted_at: null }]);
           const rollup = await client.query(
             `select impressions::int, orders_count::int, attributed_revenue_cents::int as cents
-             from convert.events_rollup_daily where tenant_id=$1 and experiment_key=$2`,
+             from convert.events_rollup_daily where workspace_id=$1 and experiment_key=$2`,
             [tenantId, experiment.key],
           );
           assert.deepEqual(rollup.rows, [{ impressions: 1, orders_count: 0, cents: 0 }]);
@@ -378,7 +378,7 @@ export async function prepareTreatment({
       });
       await withTenantTransaction(pool, tenantId, async (client) => {
         const receipts = await client.query(
-          "select order_id, lines_json, subtotal_cents::text as cents, currency_code from convert.order_receipts where tenant_id=$1 and order_id=$2",
+          "select order_id, lines_json, subtotal_cents::text as cents, currency_code from convert.order_receipts where workspace_id=$1 and order_id=$2",
           [tenantId, orderId],
         );
         assert.deepEqual(receipts.rows, [
@@ -395,7 +395,7 @@ export async function prepareTreatment({
         const rows = await client.query(
           `select variant_key, is_holdout, order_id, attributed_revenue_cents::text as cents,
            converted_at is not null as converted from convert.experiment_exposures
-           where tenant_id = $1 and experiment_key = $2`,
+           where workspace_id = $1 and experiment_key = $2`,
           [tenantId, experiment.key],
         );
         assert.deepEqual(rows.rows, [
@@ -410,7 +410,7 @@ export async function prepareTreatment({
         const totals = await client.query(
           `select impressions::int, orders_count::int, attributed_revenue_cents::text as cents
            from convert.events_rollup_daily
-           where tenant_id = $1 and experiment_key = $2`,
+           where workspace_id = $1 and experiment_key = $2`,
           [tenantId, experiment.key],
         );
         assert.deepEqual(totals.rows, [

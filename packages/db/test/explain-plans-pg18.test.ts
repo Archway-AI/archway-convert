@@ -131,11 +131,6 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
           ),
         )
       ).rows as [{ cart: string }];
-      const column = scope === "workspace" ? "workspace_id" : "tenant_id";
-      const scopedKey =
-        scope === "workspace"
-          ? /workspace_id.*(?:order_id|cart_token_hash)/
-          : /(?:workspace_id|tenant_id).*(?:order_id|cart_token_hash)/;
       for (const batch of [false, true]) {
         const byOrder = batch ? "order_id = any($2::text[])" : "order_id = $2";
         const byCart = batch ? "cart_token_hash = any($3::text[])" : "cart_token_hash = $3";
@@ -143,17 +138,15 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
           db,
           tenantId,
           `select exposure_id from convert.experiment_exposures
-          where ${column} = $1 and converted_at is null and (${byOrder} or ${byCart})
+          where workspace_id = $1 and converted_at is null and (${byOrder} or ${byCart})
           order by experiment_key collate "C", subject_token_hash collate "C" for update`,
           batch ? [tenantId, ["order-3", "order-6"], [cart]] : [tenantId, "order-3", cart],
           scope,
         );
-        expectIndexed(plan, "experiment_exposures", scopedKey);
-        if (scope === "workspace") {
-          const indexNames = plan.map((node) => node["Index Name"]);
-          expect(indexNames).toContain("idx_convert_exposures_workspace_order");
-          expect(indexNames).toContain("idx_convert_exposures_workspace_unconverted_cart_only");
-        }
+        expectIndexed(plan, "experiment_exposures", /workspace_id.*(?:order_id|cart_token_hash)/);
+        const indexNames = plan.map((node) => node["Index Name"]);
+        expect(indexNames).toContain("idx_convert_exposures_workspace_order");
+        expect(indexNames).toContain("idx_convert_exposures_workspace_unconverted_cart_only");
       }
     },
   );
@@ -237,8 +230,8 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
       [tenantId],
     );
     expectIndexed(plan, "tenants", /workspace_id/);
-    expect(plan.find((node) => node["Relation Name"] === "tenants")?.["Index Name"]).toBe(
-      "tenants_workspace_id_key",
+    expect(["tenants_pkey", "tenants_workspace_id_key"]).toContain(
+      plan.find((node) => node["Relation Name"] === "tenants")?.["Index Name"],
     );
   });
 });

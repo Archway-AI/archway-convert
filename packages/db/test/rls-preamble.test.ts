@@ -50,7 +50,7 @@ describe("PG18 tenant transaction preamble", () => {
     ).tenantId;
     await withTenantTransaction(db.pool, tenantA, (client) =>
       client.query(
-        "insert into convert.tenant_order_counters (tenant_id, order_count) values ($1, 1)",
+        "insert into convert.tenant_order_counters (workspace_id, order_count) values ($1, 1)",
         [tenantA],
       ),
     );
@@ -75,7 +75,7 @@ describe("PG18 tenant transaction preamble", () => {
           `select current_user as role, current_setting('app.current_tenant_id') as tenant,
                   current_setting('statement_timeout') as st, current_setting('lock_timeout') as lt`,
         );
-        const own = await client.query("select tenant_id from convert.tenants");
+        const own = await client.query("select workspace_id from convert.tenants");
         return { settings: settings.rows[0], tenants: own.rows };
       },
       { statementTimeoutMs: 4_000, lockTimeoutMs: 1_500 },
@@ -86,12 +86,12 @@ describe("PG18 tenant transaction preamble", () => {
       /^begin; set local role convert_app; select set_config\('app\.current_tenant_id'/,
     );
     expect(seen.settings).toEqual({ role: "convert_app", tenant: tenantA, st: "4s", lt: "1500ms" });
-    expect(seen.tenants).toEqual([{ tenant_id: tenantA }]);
+    expect(seen.tenants).toEqual([{ workspace_id: tenantA }]);
 
     const other = await withTenantTransaction(db.pool, tenantB, (client) =>
-      client.query("select tenant_id from convert.tenants"),
+      client.query("select workspace_id from convert.tenants"),
     );
-    expect(other.rows).toEqual([{ tenant_id: tenantB }]);
+    expect(other.rows).toEqual([{ workspace_id: tenantB }]);
   });
 
   it("keeps read-only and isolation level in the single setup query", async () => {

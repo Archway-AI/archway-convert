@@ -11,57 +11,14 @@ import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate } from "../src/migrate.ts";
 import { CONVERT_APP_ROLE, provisionTenant, withTenantTransaction } from "../src/rls.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
-import { seedLegacyTenant, withLegacyTenantTransaction } from "./support/legacy-tenant.ts";
-
-const ALL_CONVERT_TABLES = [
-  "blocks",
-  "config_apply_receipts",
-  "config_audit_log",
-  "copurchase_edges",
-  "copurchase_product_counts",
-  "copurchase_variant_counts",
-  "events_rollup_daily",
-  "experiment_exposures",
-  "experiment_exposures_rollup_daily",
-  "experiments",
-  "gdpr_redaction_audit",
-  "host_connections",
-  "hosted_survey_submissions",
-  "installed_app_extensions",
-  "landing_pages",
-  "order_receipts",
-  "post_purchase_changeset_ledger",
-  "post_purchase_funnel_state",
-  "promo_placements",
-  "quizzes",
-  "redacted_orders",
-  "rulesets",
-  "survey_impressions",
-  "survey_questions",
-  "survey_responses",
-  "tenant_order_counters",
-  "tenants",
-] as const;
+import { migrationPrefix } from "./support/migration-prefix.ts";
+import { seedPopulatedWorkspaces, CONVERT_TABLES } from "./support/wave3b-data.ts";
+import { withLegacyTenantTransaction } from "./support/legacy-tenant.ts";
 
 const RESTRICT_FK_TABLES = new Set(["config_audit_log", "gdpr_redaction_audit"]);
 const HELPER_MIGRATION = "0023_rls_tenant_helper_and_comments.sql";
 const EXPAND_MIGRATION = "0024_expand_workspace_id.sql";
-const REDACTION_LOCK_MIGRATION = "0025_redaction_exposure_lock_order.sql";
-const CUTOVER_MIGRATION = "0026_cutover_workspace_id.sql";
 const UPGRADE_ROUTES = ["staged", "one invocation"] as const;
-const GUARD_LOCK_ARGUMENTS = new Map([
-  ["experiment_exposures", "25002"],
-  ["hosted_survey_submissions", "25005"],
-  ["survey_impressions", "survey_impressions"],
-  ["survey_responses", "25004"],
-  ["tenants", "25001"],
-]);
-const COMPOSITE_REFERENCES = [
-  ["experiment_exposures", "experiments", "experiment_id"],
-  ["survey_impressions", "survey_questions", "survey_id"],
-  ["survey_responses", "survey_questions", "survey_id"],
-] as const;
-
 const PARALLEL_WORKSPACE_INDEXES = [
   "tenants_workspace_id_key",
   "uq_convert_blocks_workspace_key",
@@ -112,63 +69,7 @@ async function assertConvertPolicyScope(pool: pg.Pool, scope: "tenant_id" | "wor
       qual: qual.replace("public.archway_tenant_id", "archway_tenant_id"),
       chk: chk.replace("public.archway_tenant_id", "archway_tenant_id"),
     })),
-  ).toEqual(ALL_CONVERT_TABLES.map((tbl) => ({ tbl, qual: expr, chk: expr })));
-}
-
-async function workflowCatalog(pool: pg.Pool) {
-  return (
-    await pool.query(`
-      select c.relname, c.relkind, c.relowner, c.relacl, c.relrowsecurity, c.relforcerowsecurity,
-             obj_description(c.oid, 'pg_class') as comment,
-             (select jsonb_agg(jsonb_build_array(a.attname, a.atttypid, a.attnotnull, a.attacl,
-                                               pg_get_expr(d.adbin, d.adrelid)) order by a.attnum)
-                from pg_attribute a left join pg_attrdef d
-                     on (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
-               where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped) as columns,
-             (select jsonb_agg(to_jsonb(p) order by p.polname)
-                from pg_policy p where p.polrelid = c.oid) as policies,
-             (select array_agg(pg_get_constraintdef(x.oid) order by x.conname)
-                from pg_constraint x where x.conrelid = c.oid) as constraints,
-             (select array_agg(pg_get_triggerdef(t.oid) order by t.tgname)
-                from pg_trigger t where t.tgrelid = c.oid) as triggers,
-             case when c.relkind = 'i' then pg_get_indexdef(c.oid) end as index,
-             (select to_jsonb(s) from pg_sequence s where s.seqrelid = c.oid) as sequence
-        from pg_class c join pg_namespace n on n.oid = c.relnamespace
-       where n.nspname = 'public'
-         and (c.relname like 'workflow_%' or c.relname like 'idx_workflow_%')
-       order by c.relname
-    `)
-  ).rows;
-}
-
-async function convertCatalog(pool: pg.Pool) {
-  return (
-    await pool.query<{
-      kind: string;
-      name: string;
-      table_name: string;
-      definition: string;
-      flags: boolean[];
-    }>(`
-      with tables as (
-        select oid, relname::text as table_name from pg_class
-         where relnamespace = 'convert'::regnamespace and relkind = 'r'
-      )
-      select 'trigger' as kind, tgname::text as name, table_name, pg_get_triggerdef(t.oid) as definition,
-             array[t.tgenabled = 'O'] as flags
-        from tables join pg_trigger t on t.tgrelid = tables.oid where not t.tgisinternal
-      union all
-      select 'constraint', conname::text, table_name, pg_get_constraintdef(c.oid),
-             array[c.convalidated, c.condeferrable, c.condeferred]
-        from tables join pg_constraint c on c.conrelid = tables.oid
-      union all
-      select 'index', c.relname::text, table_name, pg_get_indexdef(i.indexrelid),
-             array[i.indisvalid, i.indisready, i.indimmediate, i.indnullsnotdistinct]
-        from tables join pg_index i on i.indrelid = tables.oid
-        join pg_class c on c.oid = i.indexrelid
-      order by kind, table_name, name
-    `)
-  ).rows;
+  ).toEqual(CONVERT_TABLES.map((tbl) => ({ tbl, qual: expr, chk: expr })));
 }
 
 async function assertClientStage(pool: pg.Pool, tenantId: string, expanded: boolean) {
@@ -195,7 +96,13 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
   let tenantB: string;
 
   beforeAll(async () => {
-    db = await createTestDb();
+    db = await createTestDb(4, "empty");
+    const expanded = migrationPrefix(24);
+    try {
+      await migrate(db.pool, expanded.directory);
+    } finally {
+      expanded.clean();
+    }
     tenantA = (
       await provisionTenant(db.pool, {
         tenantKey: "shop:shopify:shopify:wave3b-a",
@@ -260,8 +167,8 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
     `);
     const workspaceCols = cols.rows.filter((r) => r.col === "workspace_id");
     const tenantCols = cols.rows.filter((r) => r.col === "tenant_id");
-    expect(workspaceCols.map((r) => r.tbl)).toEqual([...ALL_CONVERT_TABLES]);
-    expect(tenantCols.map((r) => r.tbl)).toEqual([...ALL_CONVERT_TABLES]);
+    expect(workspaceCols.map((r) => r.tbl)).toEqual([...CONVERT_TABLES]);
+    expect(tenantCols.map((r) => r.tbl)).toEqual([...CONVERT_TABLES]);
     for (const row of tenantCols) {
       expect(row, row.tbl).toMatchObject({ type: "uuid", notnull: true });
     }
@@ -282,7 +189,7 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
          and t.tgname = 'sync_tenant_workspace_id'
        order by c.relname
     `);
-    expect(triggers.rows.map((r) => r.tbl)).toEqual([...ALL_CONVERT_TABLES]);
+    expect(triggers.rows.map((r) => r.tbl)).toEqual([...CONVERT_TABLES]);
     for (const trg of triggers.rows) {
       expect(trg.def, trg.tbl).toContain("BEFORE INSERT OR UPDATE");
       expect(trg.def, trg.tbl).toContain("convert.sync_tenant_workspace_id()");
@@ -304,7 +211,7 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
          and con.conname like '%_workspace_id_eq_tenant_id'
        order by c.relname
     `);
-    expect(checks.rows.map((r) => r.tbl)).toEqual([...ALL_CONVERT_TABLES]);
+    expect(checks.rows.map((r) => r.tbl)).toEqual([...CONVERT_TABLES]);
     for (const chk of checks.rows) {
       expect(chk.validated, chk.tbl).toBe(true);
       expect(chk.conname, chk.tbl).toBe(`${chk.tbl}_workspace_id_eq_tenant_id`);
@@ -327,7 +234,7 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
          and con.conname like '%_workspace_id_fkey'
        order by c.relname
     `);
-    const expectedChildren = ALL_CONVERT_TABLES.filter((t) => t !== "tenants");
+    const expectedChildren = CONVERT_TABLES.filter((t) => t !== "tenants");
     expect(fks.rows.map((r) => r.tbl)).toEqual(expectedChildren);
     for (const fk of fks.rows) {
       expect(fk.validated, fk.tbl).toBe(true);
@@ -352,34 +259,7 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
     expect(idx.rows.map((r) => r.indexname)).toEqual([...PARALLEL_WORKSPACE_INDEXES].toSorted());
     expect(idx.rows.every((r) => r.valid && r.ready)).toBe(true);
 
-    await assertConvertPolicyScope(db.pool, "workspace_id");
-    const catalog = await convertCatalog(db.pool);
-    expect(
-      catalog.filter((row) => row.kind === "index" && (!row.flags[0] || !row.flags[1])),
-    ).toEqual([]);
-    const guardTriggers = catalog.filter(
-      (row) => row.kind === "trigger" && row.name === "zz_guard_workspace_insert",
-    );
-    expect(guardTriggers.map((row) => row.table_name)).toEqual([...GUARD_LOCK_ARGUMENTS.keys()]);
-    expect(catalog.filter((row) => row.kind === "trigger")).toHaveLength(42);
-    for (const row of guardTriggers) {
-      expect(row.definition).toBe(
-        `CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.${row.table_name} FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('${GUARD_LOCK_ARGUMENTS.get(row.table_name)}')`,
-      );
-      expect(row.flags).toEqual([true]);
-    }
-    for (const [table, parent, key] of COMPOSITE_REFERENCES) {
-      for (const scope of ["tenant_id", "workspace_id"]) {
-        const name = `${table}_${scope}_${key}_fkey`;
-        expect(catalog.find((row) => row.kind === "constraint" && row.name === name)).toEqual({
-          kind: "constraint",
-          name,
-          table_name: table,
-          definition: `FOREIGN KEY (${scope}, ${key}) REFERENCES convert.${parent}(${scope}, ${key}) ON DELETE SET NULL (${key})`,
-          flags: [true, false, false],
-        });
-      }
-    }
+    await assertConvertPolicyScope(db.pool, "tenant_id");
 
     // 8. public.workflow_* remains untouched (text workspace_id on workflow_runs, no sync trigger).
     const wf = await db.pool.query<{
@@ -948,182 +828,7 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
       );
       expect(preCols.rowCount).toBe(0);
 
-      // Seed two populated pre-0024 tenants across all 27 convert.* tables + public.workflow_*.
-      const seededA = await seedLegacyTenant(pool, {
-        tenantKey: "shop:shopify:shopify:pre0024-a",
-        host: "shopify",
-        deployment: "shopify",
-        shopId: "pre0024-a",
-        displayName: "Pre-0024 Alpha",
-      });
-      const seededB = await seedLegacyTenant(pool, {
-        tenantKey: "shop:shopify:shopify:pre0024-b",
-        host: "shopify",
-        deployment: "shopify",
-        shopId: "pre0024-b",
-        displayName: "Pre-0024 Beta",
-      });
-
-      const orderHashA = createHash("sha256").update("redacted-order-a").digest("hex");
-      const planHash = `sha256:${"a".repeat(64)}`;
-      const reqHash = "b".repeat(64);
-      const manifestHash = "c".repeat(64);
-
-      for (const [label, tid] of [
-        ["a", seededA.tenantId],
-        ["b", seededB.tenantId],
-      ] as const) {
-        await withLegacyTenantTransaction(pool, tid, async (client) => {
-          await client.query(
-            `insert into convert.host_connections
-               (tenant_id, host, deployment, shop_domain, api_version, status)
-             values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
-            [tid, `pre0024-${label}.myshopify.com`],
-          );
-          await client.query(
-            `insert into convert.rulesets (tenant_id, key, name, definition_json)
-             values ($1, 'rs1', 'RS 1', '{}'::jsonb)`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.blocks (tenant_id, key, surface, slot, block_type, config_json)
-             values ($1, 'blk1', 'thank_you', 'thank_you_after_details', 'upsell_offer', '{}'::jsonb)`,
-            [tid],
-          );
-          const exp = await client.query<{ experiment_id: string }>(
-            `insert into convert.experiments (tenant_id, key, name, surface, slot, status, variants_json)
-             values ($1, 'exp1', 'Exp 1', 'thank_you', 'thank_you_after_details', 'running', '[]'::jsonb)
-             returning experiment_id`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.experiment_exposures
-               (tenant_id, experiment_id, experiment_key, variant_key, subject_token_hash, slot, currency_code, converted_at, attributed_revenue_cents)
-             values ($1, $2, 'exp1', 'v1', $3, 'thank_you_after_details', 'USD', now(), 2500)`,
-            [tid, exp.rows[0]!.experiment_id, `subj-${label}`],
-          );
-          await client.query(
-            `insert into convert.events_rollup_daily
-               (tenant_id, rollup_date, surface, slot, currency_code, impressions)
-             values ($1, current_date, 'thank_you', 'thank_you_after_details', 'USD', 10)`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.landing_pages (tenant_id, key, slug, title, cms_document_ref)
-             values ($1, 'lp1', $2, 'LP 1', 'cms://lp1')`,
-            [tid, `lp-${label}`],
-          );
-          const sq = await client.query<{ survey_id: string }>(
-            `insert into convert.survey_questions (tenant_id, key, prompt, options_json)
-             values ($1, 'sq1', 'How?', '[]'::jsonb) returning survey_id`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.survey_impressions (tenant_id, survey_id, survey_key, order_id)
-             values ($1, $2, 'sq1', 'ord-1')`,
-            [tid, sq.rows[0]!.survey_id],
-          );
-          await client.query(
-            `insert into convert.survey_responses (tenant_id, survey_id, survey_key, order_id, selected_option_key)
-             values ($1, $2, 'sq1', 'ord-1', 'opt1')`,
-            [tid, sq.rows[0]!.survey_id],
-          );
-          await client.query(
-            `insert into convert.hosted_survey_submissions (tenant_id, token_jti, survey_key, status)
-             values ($1, 'jti-1', 'sq1', 'claimed')`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.copurchase_edges (tenant_id, source_product_id, target_product_id, target_variant_id)
-             values ($1, 'p1', 'p2', 'v2')`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
-             values ($1, 'p1', 1)`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
-             values ($1, 'v2', 1)`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.order_receipts
-               (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
-             values ($1, 'ord-pre-1', '[]'::jsonb, 2500, 'USD', now())`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.tenant_order_counters (tenant_id, order_count)
-             values ($1, 1)`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.config_audit_log
-               (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
-             values ($1, 0, 1, 'sha256:pre', 'seed', '{}'::jsonb)`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.config_apply_receipts
-               (tenant_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
-             values ($1, 'idem-1', $2, $3, 'cfg_0000000000000000', 'cfg_0000000000000001', 'seed', '{}'::jsonb)`,
-            [tid, reqHash, planHash],
-          );
-          await client.query(
-            `insert into convert.post_purchase_funnel_state
-               (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
-             values ($1, 'ref-1', 'f1', 's1', now())`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.post_purchase_changeset_ledger
-               (tenant_id, reference_id, funnel_key, step_key)
-             values ($1, 'ref-1', 'f1', 's1')`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.promo_placements (tenant_id, key, kind, config_json)
-             values ($1, 'promo1', 'promo_bar', '{}'::jsonb)`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.quizzes (tenant_id, key, definition_json)
-             values ($1, 'quiz1', '{}'::jsonb)`,
-            [tid],
-          );
-          await client.query(
-            `insert into convert.installed_app_extensions
-               (tenant_id, app_slug, version, manifest_sha256, plan_hash, installed_by)
-             values ($1, 'ext_one', '1.0.0', $2, $3, 'seed')`,
-            [tid, manifestHash, reqHash],
-          );
-        });
-        // Seed owner-only tables and all three workflow tables before expansion.
-        await pool.query(
-          "insert into convert.gdpr_redaction_audit (tenant_id, deleted_receipt_count) values ($1, 0)",
-          [tid],
-        );
-        await pool.query(
-          "insert into convert.redacted_orders (tenant_id, order_id_hash) values ($1, $2)",
-          [tid, orderHashA],
-        );
-        const runId = randomUUID();
-        await pool.query(
-          `insert into public.workflow_runs (run_id, workspace_id, workflow_name, idempotency_key, status)
-           values ($1, $2, 'pre0024_wf', $3, 'queued')`,
-          [runId, tid, `wf-${label}`],
-        );
-        await pool.query(
-          "insert into public.workflow_steps (run_id, step_id, status) values ($1, 'step-1', 'completed')",
-          [runId],
-        );
-        await pool.query(
-          "insert into public.workflow_signals (run_id, signal_name) values ($1, 'go')",
-          [runId],
-        );
-      }
+      const [seededA, seededB] = await seedPopulatedWorkspaces(pool);
 
       const readExposureRollups = async () =>
         (
@@ -1135,69 +840,36 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
       const preExpansionRollups = await readExposureRollups();
       expect(preExpansionRollups).toHaveLength(2);
       const verifyBothClients = async (expanded: boolean) => {
-        await assertClientStage(pool, seededA.tenantId, expanded);
-        await assertClientStage(pool, seededB.tenantId, expanded);
+        await assertClientStage(pool, seededA, expanded);
+        await assertClientStage(pool, seededB, expanded);
       };
       await verifyBothClients(false);
-      const upgradeFiles = [
-        HELPER_MIGRATION,
-        EXPAND_MIGRATION,
-        REDACTION_LOCK_MIGRATION,
-        CUTOVER_MIGRATION,
-      ];
+      const upgradeFiles = [HELPER_MIGRATION, EXPAND_MIGRATION];
       if (route === "staged") {
         copy(HELPER_MIGRATION);
         expect((await migrate(pool, migrationDir)).applied).toEqual([HELPER_MIGRATION]);
         await assertLedger([...initialFiles, HELPER_MIGRATION]);
         await assertConvertPolicyScope(pool, "tenant_id");
         await verifyBothClients(false);
-
         copy(EXPAND_MIGRATION);
         expect((await migrate(pool, migrationDir)).applied).toEqual([EXPAND_MIGRATION]);
-        await assertLedger([...initialFiles, HELPER_MIGRATION, EXPAND_MIGRATION]);
-        await assertConvertPolicyScope(pool, "tenant_id");
-        await verifyBothClients(true);
-        expect(await readExposureRollups()).toEqual(preExpansionRollups);
-        copy(REDACTION_LOCK_MIGRATION);
-        expect((await migrate(pool, migrationDir)).applied).toEqual([REDACTION_LOCK_MIGRATION]);
-        await assertLedger([
-          ...initialFiles,
-          HELPER_MIGRATION,
-          EXPAND_MIGRATION,
-          REDACTION_LOCK_MIGRATION,
-        ]);
-        await assertConvertPolicyScope(pool, "tenant_id");
-        await verifyBothClients(true);
-        const workflowAtPreCutover = await workflowCatalog(pool);
-        const convertAtPreCutover = await convertCatalog(pool);
-        expect(workflowAtPreCutover).not.toHaveLength(0);
-        expect(convertAtPreCutover.filter((row) => row.kind === "trigger")).toHaveLength(37);
-
-        expect((await migrate(pool)).applied).toEqual([CUTOVER_MIGRATION]);
-        expect(await workflowCatalog(pool)).toEqual(workflowAtPreCutover);
-        const cutoverCatalog = await convertCatalog(pool);
-        const key = ({ kind, table_name, name }: (typeof cutoverCatalog)[number]) =>
-          `${kind}:${table_name}:${name}`;
-        const originalKeys = new Set(convertAtPreCutover.map(key));
-        expect(cutoverCatalog.filter((item) => originalKeys.has(key(item)))).toEqual(
-          convertAtPreCutover,
-        );
       } else {
-        expect((await migrate(pool)).applied).toEqual(upgradeFiles);
+        upgradeFiles.forEach(copy);
+        expect((await migrate(pool, migrationDir)).applied).toEqual(upgradeFiles);
       }
       await assertLedger([...initialFiles, ...upgradeFiles]);
-      expect((await migrate(pool)).applied).toEqual([]);
-      await assertConvertPolicyScope(pool, "workspace_id");
+      expect((await migrate(pool, migrationDir)).applied).toEqual([]);
+      await assertConvertPolicyScope(pool, "tenant_id");
       await verifyBothClients(true);
       expect(await readExposureRollups()).toEqual(preExpansionRollups);
 
       // Verify ALL 27 convert.* tables have 100% exact-UUID backfill for BOTH tenants (zero re-bucketing!).
-      for (const table of ALL_CONVERT_TABLES) {
+      for (const table of CONVERT_TABLES) {
         const res = await pool.query<{ tenant_id: string; workspace_id: string }>(
           `select tenant_id::text, workspace_id::text from convert.${table} order by tenant_id`,
         );
         expect(res.rows, `${table} must preserve both seeded tenants`).toHaveLength(2);
-        const expectedPair = [seededA.tenantId, seededB.tenantId].toSorted();
+        const expectedPair = [seededA, seededB].toSorted();
         expect(
           res.rows.map((r) => r.tenant_id),
           `${table} tenant_id`,
@@ -1209,17 +881,17 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
       }
 
       // Verify FORCE RLS isolation under convert_app survives upgrade on every convert.* table.
-      await withTenantTransaction(pool, seededA.tenantId, async (client) => {
-        for (const table of ALL_CONVERT_TABLES) {
+      await withTenantTransaction(pool, seededA, async (client) => {
+        for (const table of CONVERT_TABLES) {
           const rows = await client.query<{ workspace_id: string }>(
             `select workspace_id::text from convert.${table}`,
           );
-          expect(rows.rows, `${table} under tenantA`).toEqual([{ workspace_id: seededA.tenantId }]);
+          expect(rows.rows, `${table} under tenantA`).toEqual([{ workspace_id: seededA }]);
         }
         const wf = await client.query<{ workspace_id: string }>(
           "select workspace_id from public.workflow_runs",
         );
-        expect(wf.rows).toEqual([{ workspace_id: seededA.tenantId }]);
+        expect(wf.rows).toEqual([{ workspace_id: seededA }]);
         expect((await client.query("select step_id from public.workflow_steps")).rows).toEqual([
           { step_id: "step-1" },
         ]);
@@ -1228,7 +900,7 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
         ).toEqual([{ signal_name: "go" }]);
       });
 
-      for (const [audit, other, { tenantId }] of [
+      for (const [audit, other, tenantId] of [
         ["config_audit_log", "gdpr_redaction_audit", seededB],
         ["gdpr_redaction_audit", "config_audit_log", seededA],
       ] as const) {
@@ -1240,27 +912,20 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
           constraint: expect.stringMatching(new RegExp(`^${audit}_(tenant|workspace)_id_fkey$`)),
         });
       }
-      await pool.query("delete from convert.config_audit_log where workspace_id = $1", [
-        seededB.tenantId,
-      ]);
-      await pool.query("delete from convert.tenants where workspace_id = $1", [seededB.tenantId]);
-      for (const table of ALL_CONVERT_TABLES) {
+      await pool.query("delete from convert.config_audit_log where workspace_id = $1", [seededB]);
+      await pool.query("delete from convert.tenants where workspace_id = $1", [seededB]);
+      for (const table of CONVERT_TABLES) {
         expect(
-          (
-            await pool.query(`select 1 from convert.${table} where workspace_id = $1`, [
-              seededB.tenantId,
-            ])
-          ).rows,
+          (await pool.query(`select 1 from convert.${table} where workspace_id = $1`, [seededB]))
+            .rows,
           table,
         ).toEqual([]);
       }
       const survivingReceipts = await pool.query(
         "select workspace_id::text, order_id from convert.order_receipts where workspace_id = $1",
-        [seededA.tenantId],
+        [seededA],
       );
-      expect(survivingReceipts.rows).toEqual([
-        { workspace_id: seededA.tenantId, order_id: "ord-pre-1" },
-      ]);
+      expect(survivingReceipts.rows).toEqual([{ workspace_id: seededA, order_id: "ord-pre-1" }]);
     } finally {
       rmSync(migrationDir, { recursive: true, force: true });
       await pool.end();

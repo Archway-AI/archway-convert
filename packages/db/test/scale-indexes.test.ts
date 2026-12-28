@@ -34,11 +34,11 @@ describe("PG18 scale indexes", () => {
     expect(indexes.rows.map(({ indexname }) => indexname)).toEqual(
       expect.arrayContaining([
         "tenants_pkey",
-        "idx_experiment_exposures_tenant_exp_cover",
-        "idx_blocks_enabled_tenant_surface_slot",
-        "idx_promo_placements_enabled_tenant_kind",
-        "idx_rulesets_enabled_tenant_key",
-        "idx_experiments_live_tenant_surface_slot",
+        "idx_experiment_exposures_workspace_exp_cover",
+        "idx_blocks_enabled_workspace_surface_slot",
+        "uq_convert_promo_placements_workspace_key",
+        "uq_convert_rulesets_workspace_key",
+        "uq_convert_experiments_workspace_key",
       ]),
     );
 
@@ -59,17 +59,19 @@ describe("PG18 scale indexes", () => {
       withTenantTransaction(db.pool, tenantId, async (client) => {
         await client.query(sql, [tenantId]);
         const result = await client.query<{ snapshot_revision: string; config_version: number }>(
-          "select snapshot_revision, config_version from convert.tenants where tenant_id = $1",
+          "select snapshot_revision, config_version from convert.tenants where workspace_id = $1",
           [tenantId],
         );
         expect(result.rows[0]?.config_version).toBe(0);
         return result.rows[0]!.snapshot_revision;
       });
     const inserted =
-      await revision(`insert into convert.rulesets (tenant_id,key,name,definition_json)
+      await revision(`insert into convert.rulesets (workspace_id,key,name,definition_json)
       values ($1,'rule','Rule','{}')`);
-    const updated = await revision("update convert.rulesets set enabled=false where tenant_id=$1");
-    const removed = await revision("delete from convert.rulesets where tenant_id=$1");
+    const updated = await revision(
+      "update convert.rulesets set enabled=false where workspace_id=$1",
+    );
+    const removed = await revision("delete from convert.rulesets where workspace_id=$1");
     expect(new Set(["0", inserted, updated, removed]).size).toBe(4);
   });
 

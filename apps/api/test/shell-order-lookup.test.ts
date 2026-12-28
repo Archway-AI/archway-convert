@@ -56,14 +56,14 @@ beforeAll(async () => {
   tenantId = await h.provisionTenant("9902", true);
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     await client.query(
-      `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+      `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
        values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')
-       on conflict (tenant_id, host, deployment)
+       on conflict (workspace_id, host, deployment)
        do update set shop_domain = excluded.shop_domain, status = excluded.status`,
       [tenantId, SHOP],
     );
     const { rows } = await client.query<{ shop_id: string }>(
-      "select shop_id from convert.tenants where tenant_id = $1",
+      "select shop_id from convert.tenants where workspace_id = $1",
       [tenantId],
     );
     shopId = rows[0]!.shop_id;
@@ -137,7 +137,7 @@ it("stores a shopper's thank-you answer once the app confirms the order", async 
   reply = () => Response.json({ status: "confirmed" });
   expect((await submitAnswer(ORDER)).status).toBe(200);
   const { rows } = await h.db.pool.query(
-    "select selected_option_key from convert.survey_responses where tenant_id = $1 and order_id = $2",
+    "select selected_option_key from convert.survey_responses where workspace_id = $1 and order_id = $2",
     [tenantId, ORDER],
   );
   expect(rows).toEqual([{ selected_option_key: "instagram" }]);

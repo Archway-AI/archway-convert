@@ -254,7 +254,7 @@ async function redactionAudit(
 async function seedConfigReceipt(db: TestDb, tenantId: string): Promise<void> {
   await db.pool.query(
     `insert into convert.config_apply_receipts
-       (tenant_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
+       (workspace_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
      values ($1, 'apply-1', repeat('a', 64), 'sha256:' || repeat('b', 64), 'cfg_0000000000000000',
              'cfg_0000000000000001', 'operator@example.com', '{"shopDomain":"shop.example"}')`,
     [tenantId],
@@ -270,8 +270,8 @@ async function tenantRecord(db: TestDb, tenantId: string) {
     receipts: number;
   }>(
     `select display_name, shop_id, config_digest, tenant_key,
-            (select count(*)::int from convert.config_apply_receipts r where r.tenant_id = t.tenant_id) as receipts
-       from convert.tenants t where tenant_id = $1`,
+            (select count(*)::int from convert.config_apply_receipts r where r.workspace_id = t.workspace_id) as receipts
+       from convert.tenants t where workspace_id = $1`,
     [tenantId],
   );
   return res.rows[0];
@@ -280,11 +280,11 @@ async function tenantRecord(db: TestDb, tenantId: string) {
 async function tenantState(db: TestDb, tenantId: string) {
   return withTenantTransaction(db.pool, tenantId, async (client) => {
     const tenant = await client.query<{ status: string }>(
-      "select status from convert.tenants where tenant_id = $1",
+      "select status from convert.tenants where workspace_id = $1",
       [tenantId],
     );
     const connection = await client.query<{ status: string; uninstalled_at: Date | null }>(
-      "select status, uninstalled_at from convert.host_connections where tenant_id = $1",
+      "select status, uninstalled_at from convert.host_connections where workspace_id = $1",
       [tenantId],
     );
     return { status: tenant.rows[0]?.status, connections: connection.rows };
@@ -346,12 +346,12 @@ function gate(): { readonly opened: Promise<void>; readonly open: () => void } {
 async function seedPurchases(db: TestDb, tenantId: string, count: number): Promise<void> {
   await db.pool.query(
     `insert into convert.post_purchase_funnel_state
-       (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+       (workspace_id, reference_id, funnel_key, current_step_key, step_started_at)
      select $1, 'ref-' || n, 'recommend', 'upsell', now() from generate_series(1, $2::int) n`,
     [tenantId, count],
   );
   await db.pool.query(
-    `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+    `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key)
      select $1, 'ref-' || n, 'recommend', 'upsell' from generate_series(1, $2::int) n`,
     [tenantId, count],
   );
@@ -509,7 +509,7 @@ describe("Convert host-kit webhook bridge", () => {
         await withTenantTransaction(db.pool, tenantId, (client) =>
           client.query(
             `insert into convert.post_purchase_funnel_state
-               (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+               (workspace_id, reference_id, funnel_key, current_step_key, step_started_at)
              values ($1, 'ref-redact', 'recommend', 'upsell', now())`,
             [tenantId],
           ),
@@ -556,7 +556,7 @@ describe("Convert host-kit webhook bridge", () => {
       for (const tenantId of [a.tenantId, b.tenantId]) {
         await seedConfigReceipt(db, tenantId);
         await db.pool.query(
-          "update convert.tenants set display_name = 'Merchant Name' where tenant_id = $1",
+          "update convert.tenants set display_name = 'Merchant Name' where workspace_id = $1",
           [tenantId],
         );
       }
@@ -667,22 +667,22 @@ describe("Convert host-kit webhook bridge", () => {
     async function seedOrderRows(tenantId: string, orderKey: string): Promise<void> {
       await withTenantTransaction(db.pool, tenantId, async (client) => {
         await client.query(
-          `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key)
+          `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key)
            values ($1, 'srv', $2, 'opt')`,
           [tenantId, orderKey],
         );
         await client.query(
-          "insert into convert.survey_impressions (tenant_id, survey_key, order_id) values ($1, 'srv', $2)",
+          "insert into convert.survey_impressions (workspace_id, survey_key, order_id) values ($1, 'srv', $2)",
           [tenantId, orderKey],
         );
         await client.query(
           `insert into convert.experiment_exposures
-             (tenant_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
+             (workspace_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
            values ($1, 'exp', 'a', $2, 'slot', $2)`,
           [tenantId, orderKey],
         );
         await client.query(
-          `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+          `insert into convert.order_receipts (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
            values ($1, $2, '[]', 100, 'USD', now())`,
           [tenantId, orderKey],
         );
@@ -877,13 +877,13 @@ describe("Convert host-kit webhook bridge", () => {
         ] as const) {
           await client.query(
             `insert into convert.post_purchase_funnel_state
-               (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id)
+               (workspace_id, reference_id, funnel_key, current_step_key, step_started_at, order_id)
              values ($1, $2, 'recommend', 'first', now(), $3)`,
             [tenantId, ref, order],
           );
           await client.query(
             `insert into convert.post_purchase_changeset_ledger
-               (tenant_id, reference_id, funnel_key, step_key, order_id)
+               (workspace_id, reference_id, funnel_key, step_key, order_id)
              values ($1, $2, 'recommend', 'first', $3)`,
             [tenantId, ref, order],
           );
@@ -952,7 +952,7 @@ describe("Convert host-kit webhook bridge", () => {
           summary_json: unknown;
         }>(
           `select audit_id, from_version, to_version, applied_at, actor, profile_digest, summary_json
-             from convert.config_audit_log where tenant_id = $1 order by applied_at, audit_id`,
+             from convert.config_audit_log where workspace_id = $1 order by applied_at, audit_id`,
           [tenantId],
         )
       ).rows;
@@ -1107,17 +1107,17 @@ describe("Convert host-kit webhook bridge", () => {
       for (const order of ["gid://shopify/Order/5501", "gid://shopify/Order/5502"]) {
         await withTenantTransaction(db.pool, tenantId, async (client) => {
           await client.query(
-            `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key, other_text)
+            `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key, other_text)
              values ($1, 'srv', $2, 'other', 'my neighbour told me')`,
             [tenantId, order],
           );
           await client.query(
-            "insert into convert.survey_impressions (tenant_id, survey_key, order_id) values ($1, 'srv', $2)",
+            "insert into convert.survey_impressions (workspace_id, survey_key, order_id) values ($1, 'srv', $2)",
             [tenantId, order],
           );
           await client.query(
             `insert into convert.experiment_exposures
-               (tenant_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
+               (workspace_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
              values ($1, 'exp', 'a', $2, 'slot', $2)`,
             [tenantId, order],
           );
@@ -1263,12 +1263,12 @@ describe("Convert host-kit webhook bridge", () => {
       for (const reference of ["held", "idle"]) {
         await client.query(
           `insert into convert.post_purchase_funnel_state
-             (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+             (workspace_id, reference_id, funnel_key, current_step_key, step_started_at)
            values ($1, $2, 'recommend', 'upsell', now())`,
           [tenantId, reference],
         );
         await client.query(
-          `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+          `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key)
            values ($1, $2, 'recommend', 'upsell')`,
           [tenantId, reference],
         );
@@ -1358,7 +1358,7 @@ describe("Convert host-kit webhook bridge", () => {
     const apiTenant = async (client: pg.PoolClient, tenantId: string) =>
       (
         await client.query<{ status: string }>(
-          "select status from convert.tenants where tenant_id = $1 for share",
+          "select status from convert.tenants where workspace_id = $1 for share",
           [tenantId],
         )
       ).rows[0]?.status;
@@ -1384,12 +1384,12 @@ describe("Convert host-kit webhook bridge", () => {
           await apiPurchase(client, tenantId, "late");
           await client.query(
             `insert into convert.post_purchase_funnel_state
-               (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+               (workspace_id, reference_id, funnel_key, current_step_key, step_started_at)
              values ($1, 'late', 'recommend', 'upsell', now())`,
             [tenantId],
           );
           await client.query(
-            `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+            `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key)
              values ($1, 'late', 'recommend', 'upsell')`,
             [tenantId],
           );
@@ -1414,7 +1414,7 @@ describe("Convert host-kit webhook bridge", () => {
       await seedPurchases(db, tenantId, 2);
       await db.pool.query(
         `insert into convert.order_receipts
-           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token)
+           (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token)
          values ($1, 'gid://shopify/Order/7001', '[]', 100, 'USD', now(), 'ref-1')`,
         [tenantId],
       );
@@ -1565,11 +1565,11 @@ describe("Convert OAuth handler", () => {
 
       await withTenantTransaction(db.pool, tenantId, async (client) => {
         await client.query(
-          "update convert.tenants set status = 'uninstalled' where tenant_id = $1",
+          "update convert.tenants set status = 'uninstalled' where workspace_id = $1",
           [tenantId],
         );
         await client.query(
-          "update convert.host_connections set status = 'disconnected', uninstalled_at = now() where tenant_id = $1",
+          "update convert.host_connections set status = 'disconnected', uninstalled_at = now() where workspace_id = $1",
           [tenantId],
         );
       });

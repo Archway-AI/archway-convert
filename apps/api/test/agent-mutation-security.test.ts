@@ -126,7 +126,7 @@ async function seedExposures(
   await withTenantTransaction(h.db.pool, tenantId, (client) =>
     client.query(
       `insert into convert.experiment_exposures
-         (tenant_id, experiment_key, variant_key, is_holdout, subject_token_hash, slot, converted_at, exposed_at)
+         (workspace_id, experiment_key, variant_key, is_holdout, subject_token_hash, slot, converted_at, exposed_at)
        select $1, 'exp_ty_monetize', $2, $2 = 'control', $2 || 'seed' || i, 'thank_you_after_details',
               case when i <= $3 then now() end, now()
        from generate_series(1, $4::int) i`,
@@ -732,7 +732,7 @@ describe("M-3 / M-4: MCP output framing and scanning", () => {
         client.query(
           `update convert.rulesets
              set name = $2, definition_json = jsonb_set(definition_json, '{name}', to_jsonb($2::text))
-           where tenant_id = $1`,
+           where workspace_id = $1`,
           [tenantA, value],
         ),
       );

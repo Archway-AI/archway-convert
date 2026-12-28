@@ -37,7 +37,7 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
     await withTenantTransaction(db.pool, id, (client) =>
       client.query(
         `insert into convert.survey_questions
-       (tenant_id, key, prompt, options_json, metafield_namespace, metafield_key)
+       (workspace_id, key, prompt, options_json, metafield_namespace, metafield_key)
        values ($1, 'survey', 'Source?', '[]', 'example', 'source'),
               ($1, 'second', 'Other?', '[]', 'example', 'other')`,
         [id],
@@ -64,8 +64,8 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
     await withTenantTransaction(db.pool, tenant, (client) =>
       client.query(
         `insert into convert.survey_responses
-       (tenant_id, survey_id, survey_key, order_id, selected_option_key, other_text, metafield_status, submitted_at)
-       values ($1, (select survey_id from convert.survey_questions where tenant_id = $1 and key = $2),
+       (workspace_id, survey_id, survey_key, order_id, selected_option_key, other_text, metafield_status, submitted_at)
+       values ($1, (select survey_id from convert.survey_questions where workspace_id = $1 and key = $2),
                $2, $3, $4, 'private answer', $5, $6)`,
         [tenant, survey, orderId, answer, status, at],
       ),
@@ -289,13 +289,13 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
   it("skips paused tenants and bounds poison-pill retries via maxAttempts", async () => {
     await seed("101", "failed", { answer: "123-45-6789" });
     await seed("102", "failed");
-    await db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
+    await db.pool.query("update convert.tenants set status = 'paused' where workspace_id = $1", [
       tenantId,
     ]);
     expect(await run({ runKey: "paused" })).toMatchObject({ scanned: 0, claimed: 0, written: 0 });
     expect(write).not.toHaveBeenCalled();
 
-    await db.pool.query("update convert.tenants set status = 'active' where tenant_id = $1", [
+    await db.pool.query("update convert.tenants set status = 'active' where workspace_id = $1", [
       tenantId,
     ]);
     // Poison pill fails on attempt 1 with limit=1, then recoverable row 102 runs ahead on next run!
@@ -342,10 +342,10 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
       await withTenantTransaction(db.pool, tenantId, (client) =>
         client.query(
           `insert into convert.survey_responses
-             (tenant_id, survey_id, survey_key, order_id, selected_option_key, metafield_status, submitted_at,
+             (workspace_id, survey_id, survey_key, order_id, selected_option_key, metafield_status, submitted_at,
               follow_up_option_key, follow_up_text, follow_up_submitted_at,
               follow_up_metafield_status, follow_up_metafield_claimed_at)
-           values ($1, (select survey_id from convert.survey_questions where tenant_id = $1 and key = 'survey'),
+           values ($1, (select survey_id from convert.survey_questions where workspace_id = $1 and key = 'survey'),
                    'survey', $2, $3, 'written', $4, $5, $6, $4, $7, $8)`,
           [tenantId, orderId, answer, submittedAt, option, text, status, claimedAt],
         ),
@@ -370,7 +370,7 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
     beforeEach(async () => {
       await withTenantTransaction(db.pool, tenantId, (client) =>
         client.query(
-          "update convert.survey_questions set follow_up_json = $2::jsonb where tenant_id = $1 and key = 'survey'",
+          "update convert.survey_questions set follow_up_json = $2::jsonb where workspace_id = $1 and key = 'survey'",
           [tenantId, JSON.stringify(followUps)],
         ),
       );
@@ -455,12 +455,12 @@ describe("survey order metafield backfill (workflow-kit PG18)", () => {
       await seedFollowUp("201", "failed", { option: "one" });
       await withTenantTransaction(db.pool, tenantId, async (client) => {
         await client.query(
-          "delete from convert.survey_questions where tenant_id = $1 and key = 'survey'",
+          "delete from convert.survey_questions where workspace_id = $1 and key = 'survey'",
           [tenantId],
         );
         await client.query(
           `insert into convert.survey_questions
-             (tenant_id, key, prompt, options_json, metafield_namespace, metafield_key, follow_up_json)
+             (workspace_id, key, prompt, options_json, metafield_namespace, metafield_key, follow_up_json)
            values ($1, 'survey', 'Source?', '[]', 'example', 'source', $2::jsonb)`,
           [tenantId, JSON.stringify([{ ...followUps[0], metafieldKey: "replacement" }])],
         );

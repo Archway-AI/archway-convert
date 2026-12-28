@@ -102,7 +102,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     withTenantTransaction(h.db.pool, scope, async (client) => {
       const res = await client.query<SubmissionRow>(
         `select status, survey_key, order_id, answer_json from convert.hosted_survey_submissions
-          where tenant_id = $1 and token_jti = $2`,
+          where workspace_id = $1 and token_jti = $2`,
         [owner, jti],
       );
       return res.rows[0];
@@ -156,7 +156,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     });
     await withTenantTransaction(h.db.pool, tenantA, (client) =>
       client.query(
-        "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, $2, $3)",
+        "insert into convert.quizzes (workspace_id, key, definition_json) values ($1, $2, $3)",
         [tenantA, QUIZ_KEY, JSON.stringify(quiz)],
       ),
     );
@@ -258,9 +258,9 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
         await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
         const first = await legacy.query(
           `insert into convert.hosted_survey_submissions
-             (tenant_id, token_jti, survey_key, order_id, status, answer_json)
+             (workspace_id, token_jti, survey_key, order_id, status, answer_json)
            values ($1, $2, $3, $4, $5, $6)
-           on conflict (tenant_id, token_jti) do nothing`,
+           on conflict (workspace_id, token_jti) do nothing`,
           [tenantA, jti, SURVEY, orderA, status, status === "stored" ? answerA : null],
         );
         expect(first.rowCount).toBe(1);
@@ -297,7 +297,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
           const stored = await legacy.query(
             `update convert.hosted_survey_submissions
              set status = 'stored', answer_json = $3, updated_at = now()
-             where tenant_id = $1 and token_jti = $2 and status = 'claimed'`,
+             where workspace_id = $1 and token_jti = $2 and status = 'claimed'`,
             [tenantA, jti, answerA],
           );
           expect(stored.rowCount).toBe(1);
@@ -358,18 +358,18 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     expect(await rowAs(tenantB, tenantA, jti)).toBeUndefined();
     await withTenantTransaction(h.db.pool, tenantB, async (client) => {
       const all = await client.query(
-        "select 1 from convert.hosted_survey_submissions where tenant_id <> $1",
+        "select 1 from convert.hosted_survey_submissions where workspace_id <> $1",
         [tenantB],
       );
       expect(all.rowCount).toBe(0);
       const updated = await client.query(
         `update convert.hosted_survey_submissions set answer_json = '{"x":1}'
-          where tenant_id = $1 and token_jti = $2`,
+          where workspace_id = $1 and token_jti = $2`,
         [tenantA, jti],
       );
       expect(updated.rowCount).toBe(0);
       const deleted = await client.query(
-        "delete from convert.hosted_survey_submissions where tenant_id = $1",
+        "delete from convert.hosted_survey_submissions where workspace_id = $1",
         [tenantA],
       );
       expect(deleted.rowCount).toBe(0);
@@ -377,7 +377,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     await expect(
       withTenantTransaction(h.db.pool, tenantB, (client) =>
         client.query(
-          `insert into convert.hosted_survey_submissions (tenant_id, token_jti, survey_key, status)
+          `insert into convert.hosted_survey_submissions (workspace_id, token_jti, survey_key, status)
            values ($1, $2, $3, 'claimed')`,
           [tenantA, "forged-" + jti, SURVEY],
         ),
@@ -392,7 +392,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
 
   it("refuses the hosted survey of a paused tenant and an unknown tenant id", async () => {
     const paused = await h.provisionTenant("97103", true);
-    await h.db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
+    await h.db.pool.query("update convert.tenants set status = 'paused' where workspace_id = $1", [
       paused,
     ]);
     expect((await submit(token(paused))).status).toBe(404);
@@ -433,7 +433,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     const lateRuleset = "rs_quiz_late";
     await withTenantTransaction(h.db.pool, tenantC, (client) =>
       client.query(
-        "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, $2, $3)",
+        "insert into convert.quizzes (workspace_id, key, definition_json) values ($1, $2, $3)",
         [tenantC, lateKey, JSON.stringify({ ...quiz, key: lateKey, rulesetKey: lateRuleset })],
       ),
     );
@@ -473,7 +473,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     const extraKey = "extra-quiz-trigger";
     await withTenantTransaction(h.db.pool, tenantC, (client) =>
       client.query(
-        "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, $2, $3)",
+        "insert into convert.quizzes (workspace_id, key, definition_json) values ($1, $2, $3)",
         [tenantC, extraKey, JSON.stringify({ ...quiz, key: extraKey, rulesetKey: lateRuleset })],
       ),
     );
@@ -481,10 +481,10 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     expect(inserted.status).toBe(200);
 
     await withTenantTransaction(h.db.pool, tenantC, (client) =>
-      client.query("update convert.quizzes set enabled = false where tenant_id = $1 and key = $2", [
-        tenantC,
-        lateKey,
-      ]),
+      client.query(
+        "update convert.quizzes set enabled = false where workspace_id = $1 and key = $2",
+        [tenantC, lateKey],
+      ),
     );
     const disabled = await app.request(`/v1/quizzes/${lateKey}/evaluate`, {
       method: "POST",
@@ -495,7 +495,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     expect(await disabled.json()).toEqual({ error: "quiz_not_found" });
 
     await withTenantTransaction(h.db.pool, tenantC, (client) =>
-      client.query("delete from convert.quizzes where tenant_id = $1 and key = $2", [
+      client.query("delete from convert.quizzes where workspace_id = $1 and key = $2", [
         tenantC,
         extraKey,
       ]),
@@ -507,7 +507,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     const secretKey = "secret-quiz";
     await withTenantTransaction(h.db.pool, tenantC, (client) =>
       client.query(
-        "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, $2, $3)",
+        "insert into convert.quizzes (workspace_id, key, definition_json) values ($1, $2, $3)",
         [
           tenantC,
           secretKey,

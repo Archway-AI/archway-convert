@@ -70,11 +70,12 @@ async function seedReference(
   tenantId: string,
   referenceId: string,
   ages: { funnel: string | null; ledger: string | null; orderId?: string | null },
+  identity: "workspace_id" | "tenant_id" = "workspace_id",
 ): Promise<void> {
   if (ages.funnel !== null) {
     await db.query(
       `insert into convert.post_purchase_funnel_state
-         (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id, created_at, updated_at)
+         (${identity}, reference_id, funnel_key, current_step_key, step_started_at, order_id, created_at, updated_at)
        values ($1, $2, 'funnel', 'step_1', now() - $3::interval, $4, now() - $3::interval, now() - $3::interval)`,
       [tenantId, referenceId, ages.funnel, ages.orderId ?? null],
     );
@@ -82,7 +83,7 @@ async function seedReference(
   if (ages.ledger !== null) {
     await db.query(
       `insert into convert.post_purchase_changeset_ledger
-         (tenant_id, reference_id, funnel_key, step_key, order_id, signed_at)
+         (${identity}, reference_id, funnel_key, step_key, order_id, signed_at)
        values ($1, $2, 'funnel', 'step_1', $4, now() - $3::interval)`,
       [tenantId, referenceId, ages.ledger, ages.orderId ?? null],
     );
@@ -98,7 +99,7 @@ async function seedStep(
   age: string,
 ): Promise<void> {
   await db.query(
-    `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key, signed_at)
+    `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key, signed_at)
      values ($1, $2, 'funnel', $3, now() - $4::interval)`,
     [tenantId, referenceId, stepKey, age],
   );
@@ -108,7 +109,7 @@ async function seedStep(
 async function ledgerSteps(db: Queryable, tenantId: string): Promise<string[]> {
   const res = await db.query<{ step: string }>(
     `select reference_id || ':' || step_key as step from convert.post_purchase_changeset_ledger
-      where tenant_id = $1 order by reference_id, step_key`,
+      where workspace_id = $1 order by reference_id, step_key`,
     [tenantId],
   );
   return res.rows.map((r) => r.step);
@@ -148,12 +149,16 @@ async function holdTransaction(
   };
 }
 
-async function references(db: Queryable, tenantId: string) {
+async function references(
+  db: Queryable,
+  tenantId: string,
+  identity: "workspace_id" | "tenant_id" = "workspace_id",
+) {
   const res = await db.query<{ funnel: string[] | null; ledger: string[] | null }>(
     `select (select array_agg(reference_id order by reference_id)
-               from convert.post_purchase_funnel_state where tenant_id = $1) as funnel,
+               from convert.post_purchase_funnel_state where ${identity} = $1) as funnel,
             (select array_agg(reference_id order by reference_id)
-               from convert.post_purchase_changeset_ledger where tenant_id = $1) as ledger`,
+               from convert.post_purchase_changeset_ledger where ${identity} = $1) as ledger`,
     [tenantId],
   );
   return { funnel: res.rows[0]!.funnel ?? [], ledger: res.rows[0]!.ledger ?? [] };
@@ -219,12 +224,18 @@ describe("post-purchase retention purge (migration 0016)", () => {
     }
   });
 
-  it("adds the four sweep indexes", async () => {
+  it("keeps global and workspace sweep indexes", async () => {
+    const indexes = [
+      "idx_convert_pp_funnel_updated",
+      "idx_convert_pp_funnel_workspace_updated",
+      "idx_convert_pp_ledger_signed",
+      "idx_convert_pp_ledger_workspace_signed",
+    ];
     const res = await db.pool.query<{ indexname: string }>(
       `select indexname from pg_indexes where schemaname = 'convert' and indexname = any($1) order by indexname`,
-      [NEW_INDEXES],
+      [indexes],
     );
-    expect(res.rows.map((r) => r.indexname)).toEqual(NEW_INDEXES);
+    expect(res.rows.map((r) => r.indexname)).toEqual(indexes);
   });
 
   it("is SECURITY DEFINER with pg_temp last and row_security off, owned by a NOLOGIN BYPASSRLS owner that can only read and delete", async () => {
@@ -665,7 +676,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
       await seedPair(tenant);
       await db.pool.query(
         `insert into convert.order_receipts
-           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token)
+           (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token)
          values ($1, '7001', '[]', 100, 'USD', now(), 'busy')`,
         [tenant],
       );
@@ -696,16 +707,16 @@ describe("post-purchase retention purge (migration 0016)", () => {
           [tenant, "busy"],
         );
         await client.query(
-          `select 1 from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = 'busy' for update`,
+          `select 1 from convert.post_purchase_funnel_state where workspace_id = $1 and reference_id = 'busy' for update`,
           [tenant],
         );
         await client.query(
           `update convert.post_purchase_funnel_state set current_step_key = 'step_2', updated_at = now()
-            where tenant_id = $1 and reference_id = 'busy'`,
+            where workspace_id = $1 and reference_id = 'busy'`,
           [tenant],
         );
         await client.query(
-          `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+          `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key)
            values ($1, 'busy', 'funnel', 'step_2')`,
           [tenant],
         );
@@ -734,7 +745,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
       for (const ref of ["b1", "b2"])
         await seedReference(db.pool, other, ref, { funnel: "40 days", ledger: "40 days" });
       const session = await holdTenant(redacting, async (client) => {
-        await client.query("select 1 from convert.tenants where tenant_id = $1 for update", [
+        await client.query("select 1 from convert.tenants where workspace_id = $1 for update", [
           redacting,
         ]);
         await client.query(
@@ -826,7 +837,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
       const tenant = await newTenant(db.pool);
       await db.pool.query(
         `insert into convert.order_receipts
-           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token, order_token)
+           (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token, order_token)
          values ($1, '7001', '[]', 100, 'USD', now(), 'tok-1', 'otok-1'),
                 ($1, '7002', '[]', 100, 'USD', now(), 'tok-2', null)`,
         [tenant],
@@ -946,7 +957,7 @@ describe("post-purchase retention purge (migration 0016)", () => {
     const touch = (tenant: string, ref: string) => async () => {
       await db.pool.query(
         `update convert.post_purchase_funnel_state set updated_at = now()
-          where tenant_id = $1 and reference_id = $2`,
+          where workspace_id = $1 and reference_id = $2`,
         [tenant, ref],
       );
     };
@@ -988,11 +999,11 @@ describe("post-purchase retention purge (migration 0016)", () => {
       await seedReference(db.pool, tenant, "c", { funnel: "32 days", ledger: "32 days" });
       const erase = async () => {
         await db.pool.query(
-          "delete from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = 'b'",
+          "delete from convert.post_purchase_changeset_ledger where workspace_id = $1 and reference_id = 'b'",
           [tenant],
         );
         await db.pool.query(
-          "delete from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = 'b'",
+          "delete from convert.post_purchase_funnel_state where workspace_id = $1 and reference_id = 'b'",
           [tenant],
         );
       };
@@ -1159,15 +1170,30 @@ describe("migration 0016 role contract", () => {
   /** The purge answers convert_workflow_worker through FORCE RLS and removes an expired reference. */
   async function exercisePurge(asAdmin: pg.Pool): Promise<void> {
     const tenant = await newTenant(asAdmin, seedLegacyTenant);
-    await seedReference(asAdmin, tenant, "expired", { funnel: "31 days", ledger: "31 days" });
-    await seedReference(asAdmin, tenant, "recent", { funnel: "2 hours", ledger: "2 hours" });
+    await seedReference(
+      asAdmin,
+      tenant,
+      "expired",
+      { funnel: "31 days", ledger: "31 days" },
+      "tenant_id",
+    );
+    await seedReference(
+      asAdmin,
+      tenant,
+      "recent",
+      { funnel: "2 hours", ledger: "2 hours" },
+      "tenant_id",
+    );
     expect(await purgeAs(asAdmin, "convert_workflow_worker")).toEqual({
       deleted_funnel_rows: 1,
       deleted_ledger_rows: 1,
       skipped: false,
       has_more: false,
     });
-    expect(await references(asAdmin, tenant)).toEqual({ funnel: ["recent"], ledger: ["recent"] });
+    expect(await references(asAdmin, tenant, "tenant_id")).toEqual({
+      funnel: ["recent"],
+      ledger: ["recent"],
+    });
   }
 
   async function recorded0016(asAdmin: pg.Pool) {
@@ -1200,13 +1226,25 @@ describe("migration 0016 role contract", () => {
       "select name, checksum from public.convert_schema_migrations order by name",
     );
     const tenant = await newTenant(pool, seedLegacyTenant);
-    await seedReference(pool, tenant, "pre-0015", { funnel: "90 days", ledger: "90 days" });
-    await seedReference(pool, tenant, "post-0015", {
-      funnel: "31 days",
-      ledger: "31 days",
-      orderId: "2002",
-    });
-    await seedReference(pool, tenant, "live", { funnel: "1 hour", ledger: "1 hour" });
+    await seedReference(
+      pool,
+      tenant,
+      "pre-0015",
+      { funnel: "90 days", ledger: "90 days" },
+      "tenant_id",
+    );
+    await seedReference(
+      pool,
+      tenant,
+      "post-0015",
+      {
+        funnel: "31 days",
+        ledger: "31 days",
+        orderId: "2002",
+      },
+      "tenant_id",
+    );
+    await seedReference(pool, tenant, "live", { funnel: "1 hour", ledger: "1 hour" }, "tenant_id");
 
     expect((await migrate(pool, through0016())).applied).toEqual([
       "0016_post_purchase_retention.sql",
@@ -1224,7 +1262,10 @@ describe("migration 0016 role contract", () => {
       skipped: false,
       has_more: false,
     });
-    expect(await references(pool, tenant)).toEqual({ funnel: ["live"], ledger: ["live"] });
+    expect(await references(pool, tenant, "tenant_id")).toEqual({
+      funnel: ["live"],
+      ledger: ["live"],
+    });
   });
 
   it("as a NOSUPERUSER BYPASSRLS managed role keeps the purge, and it answers through FORCE RLS", async () => {

@@ -42,7 +42,7 @@ Inject settings at runtime through your secret manager. Both processes validate 
 ```sql
 -- Drift check (must return 0 rows):
 WITH raw AS (
-  SELECT tenant_id,
+  SELECT workspace_id,
          (exposed_at AT TIME ZONE 'UTC')::date AS rollup_date,
          experiment_key, variant_key, currency_code,
          CASE WHEN converted_at IS NOT NULL THEN coalesce(attributed_currency_code, currency_code) END AS conversion_currency,
@@ -54,11 +54,11 @@ WITH raw AS (
   FROM convert.experiment_exposures
   GROUP BY 1, 2, 3, 4, 5, 6, 7
 )
-SELECT coalesce(r.tenant_id, d.tenant_id) AS tenant_id, coalesce(r.experiment_key, d.experiment_key) AS experiment_key,
+SELECT coalesce(r.workspace_id, d.workspace_id) AS workspace_id, coalesce(r.experiment_key, d.experiment_key) AS experiment_key,
        r.exposures AS raw_exposures, d.exposures AS rollup_exposures
 FROM raw r
 FULL OUTER JOIN (SELECT * FROM convert.experiment_exposures_rollup_daily WHERE exposures > 0) d
-  ON r.tenant_id = d.tenant_id AND r.rollup_date = d.rollup_date AND r.experiment_key = d.experiment_key
+  ON r.workspace_id = d.workspace_id AND r.rollup_date = d.rollup_date AND r.experiment_key = d.experiment_key
  AND r.variant_key = d.variant_key AND r.currency_code IS NOT DISTINCT FROM d.currency_code
  AND r.conversion_currency IS NOT DISTINCT FROM d.conversion_currency AND r.unit_verified = d.unit_verified
 WHERE r.exposures IS DISTINCT FROM d.exposures OR r.orders IS DISTINCT FROM d.orders
@@ -71,10 +71,10 @@ SET LOCAL row_security = off;
 LOCK TABLE convert.experiment_exposures IN SHARE ROW EXCLUSIVE MODE;
 DELETE FROM convert.experiment_exposures_rollup_daily;
 INSERT INTO convert.experiment_exposures_rollup_daily (
-  tenant_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency,
+  workspace_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency,
   unit_verified, exposures, orders, revenue_cents, sum_sq_revenue_cents
 )
-SELECT e.tenant_id, (e.exposed_at AT TIME ZONE 'UTC')::date, e.experiment_key, e.variant_key, e.currency_code,
+SELECT e.workspace_id, (e.exposed_at AT TIME ZONE 'UTC')::date, e.experiment_key, e.variant_key, e.currency_code,
        CASE WHEN e.converted_at IS NOT NULL THEN coalesce(e.attributed_currency_code, e.currency_code) END,
        CASE WHEN e.converted_at IS NOT NULL THEN e.monetary_unit_verified ELSE true END,
        count(*)::bigint, count(e.converted_at)::bigint,

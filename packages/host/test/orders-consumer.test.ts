@@ -31,13 +31,6 @@ const V = (n: string): string => `gid://shopify/ProductVariant/${n}`;
 const NOW = new Date();
 const TODAY = NOW.toISOString().slice(0, 10);
 
-// CI exercises the legacy scope preamble and tenant-column SQL through this adapter.
-const legacyWriter = {
-  consume: consumeOrderCreated,
-  redact: createConvertCustomerRedactHandler,
-  translateSql: true,
-};
-
 interface ReceiptStatement {
   shape: "scalar" | "batch";
   arbiter: string | undefined;
@@ -74,12 +67,9 @@ function observeOrderWriter(
       return Object.assign(Object.create(client) as typeof client, {
         query: (async (...args: unknown[]) => {
           if (typeof args[0] !== "string") return run(...args);
-          const sql =
-            options.legacy && legacyWriter.translateSql
-              ? args[0]
-                  .replace(/, set_config\('app\.workspace_id', '[^']+', true\)/, "")
-                  .replace(/\bworkspace_id\b/g, "tenant_id")
-              : args[0];
+          const sql = options.legacy
+            ? args[0].replace(/, set_config\('app\.workspace_id', '[^']+', true\)/, "")
+            : args[0];
           args[0] = sql;
           try {
             if (sql === "commit") {
@@ -500,7 +490,7 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
     expect(JSON.stringify(hostPort.events)).not.toContain("cart-treated-1");
   });
 
-  it("applies concurrent legacy and workspace scalar and batch deliveries exactly once", async () => {
+  it("applies concurrent scalar and batch deliveries with legacy and dual scopes exactly once", async () => {
     const tenantC = (await provisionPilotTenant(db.pool, "1003")).tenantId;
     const products = ["K", "L", "M", "N"];
     const bothOpen = deferred<void>();
@@ -531,26 +521,20 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
     );
     await exposeCart(db, tenantC, "mixed-delivery", "control", true);
     const results = await Promise.all(
-      writers.flatMap(({ pool }, i) =>
-        deliveries.map((delivery) =>
-          (i === 0 ? legacyWriter.consume : consumeOrderCreated)(
-            { ...deps(), pool },
-            tenantC,
-            delivery,
-          ),
-        ),
+      writers.flatMap(({ pool }) =>
+        deliveries.map((delivery) => consumeOrderCreated({ ...deps(), pool }, tenantC, delivery)),
       ),
     );
     expect(new Set(overlappingPids).size).toBe(2);
     expect(new Set(overlappingPids)).toEqual(
       new Set(writers.map(({ transactions }) => transactions[0]!.pid)),
     );
-    for (const [{ transactions }, arbiter] of [
-      [writers[0]!, "tenant_id"],
-      [writers[1]!, "workspace_id"],
-    ] as const) {
+    for (const { transactions } of writers) {
       expectCommittedReceipts(transactions, ["scalar", "batch"]);
-      expect(transactions.map(({ receipt }) => receipt?.arbiter)).toEqual([arbiter, arbiter]);
+      expect(transactions.map(({ receipt }) => receipt?.arbiter)).toEqual([
+        "workspace_id",
+        "workspace_id",
+      ]);
       expect(transactions.map(({ receipt }) => receipt!.submitted)).toEqual([
         [deliveries[0]!.orderId],
         deliveries.slice(1).map(({ orderId }) => orderId),
@@ -1621,10 +1605,28 @@ describe("co-purchase rebuild after customers/redact", () => {
   });
 
   it.each([
-    { phase: "redaction", writer: "workspace", redactionFirst: true, legacy: false, shop: "4099" },
-    { phase: "redaction", writer: "legacy", redactionFirst: true, legacy: true, shop: "4100" },
-    { phase: "ingestion", writer: "workspace", redactionFirst: false, legacy: false, shop: "4101" },
-    { phase: "ingestion", writer: "legacy", redactionFirst: false, legacy: true, shop: "4102" },
+    { phase: "redaction", writer: "dual scope", redactionFirst: true, legacy: false, shop: "4099" },
+    {
+      phase: "redaction",
+      writer: "legacy scope",
+      redactionFirst: true,
+      legacy: true,
+      shop: "4100",
+    },
+    {
+      phase: "ingestion",
+      writer: "dual scope",
+      redactionFirst: false,
+      legacy: false,
+      shop: "4101",
+    },
+    {
+      phase: "ingestion",
+      writer: "legacy scope",
+      redactionFirst: false,
+      legacy: true,
+      shop: "4102",
+    },
   ])(
     "commits a $writer receipt batch when $phase takes the redaction lock first",
     async ({ redactionFirst, legacy, shop }) => {
@@ -1759,13 +1761,13 @@ describe("co-purchase rebuild after customers/redact", () => {
         legacy: !legacy,
         beforeCommit: redactGate.pause,
       });
-      const erase = (legacy ? createConvertCustomerRedactHandler : legacyWriter.redact)({
+      const erase = createConvertCustomerRedactHandler({
         pool: redactor.pool,
         resolveTenantId: async () => tenantId,
       });
       const hostPort = createInMemoryHostPort();
       const ingest = (entry: OrderCreated) =>
-        (legacy ? legacyWriter.consume : consumeOrderCreated)(
+        consumeOrderCreated(
           { pool: writer.pool, hostPort, subjectHashKey: SUBJECT_KEY },
           tenantId,
           entry,
@@ -1836,7 +1838,7 @@ describe("co-purchase rebuild after customers/redact", () => {
       const inserted = (redactionFirst ? eligible : candidates).map(({ orderId }) => orderId);
       expect(writer.transactions[1]?.receipt).toEqual({
         shape: "batch",
-        arbiter: legacy ? "tenant_id" : "workspace_id",
+        arbiter: "workspace_id",
         submitted: inserted,
         inserted,
       });
@@ -1909,7 +1911,7 @@ describe("co-purchase rebuild after customers/redact", () => {
       expect(
         await Promise.all(
           replayOrders.map((entry) =>
-            (legacy ? consumeOrderCreated : legacyWriter.consume)(
+            consumeOrderCreated(
               { pool: replay.pool, hostPort, subjectHashKey: SUBJECT_KEY },
               tenantId,
               entry,
@@ -1920,7 +1922,7 @@ describe("co-purchase rebuild after customers/redact", () => {
       expectCommittedReceipts(replay.transactions, [undefined, "batch"]);
       expect(replay.transactions[1]?.receipt).toEqual({
         shape: "batch",
-        arbiter: legacy ? "workspace_id" : "tenant_id",
+        arbiter: "workspace_id",
         submitted: eligible.map(({ orderId }) => orderId),
         inserted: [],
       });

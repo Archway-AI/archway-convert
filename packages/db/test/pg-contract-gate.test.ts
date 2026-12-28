@@ -1,11 +1,10 @@
 // Live PostgreSQL 18 catalog, dual-GUC RLS, single-backend pooling, and schema.sql drift gate.
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CONVERT_APP_ROLE, provisionTenant, withTenantTransaction } from "../src/rls.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
+import { dumpNormalizedSchema } from "./support/schema-dump.ts";
 
 const COMMITTED_SCHEMA_SQL = readFileSync(
   new URL("../migrations/schema.sql", import.meta.url),
@@ -49,113 +48,6 @@ function expectedPolicy(tbl: string, polname: string, qual: string, roles = ["pu
 
 function normalizePolicyExpression(expr: string) {
   return expr.replace(/\bpublic\./g, "").replace(/\s+/g, " ");
-}
-
-function normalizePg18SchemaDump(raw: string): string {
-  return (
-    raw
-      .replace(/\r\n/g, "\n")
-      .split("\n")
-      .filter((line) => {
-        if (line.startsWith("--")) return false;
-        if (/^\\(?:un)?restrict\b/.test(line)) return false;
-        if (
-          /^SET\s+(?:transaction_timeout|idle_in_transaction_session_timeout|default_table_access_method)\s*=/.test(
-            line,
-          )
-        ) {
-          return false;
-        }
-        if (line.includes("pg_attver")) return false;
-        return true;
-      })
-      .join("\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim() + "\n"
-  );
-}
-
-function findLocalPg18Dump(): string | null {
-  const candidates: string[] = [];
-  if (process.env["PG_BIN"]) candidates.push(join(process.env["PG_BIN"], "pg_dump"));
-  candidates.push(
-    "/opt/homebrew/opt/postgresql@18/bin/pg_dump",
-    "/usr/local/opt/postgresql@18/bin/pg_dump",
-    "/usr/lib/postgresql/18/bin/pg_dump",
-    "pg_dump",
-  );
-  for (const candidate of candidates) {
-    if (candidate.includes("/") && !existsSync(candidate)) continue;
-    try {
-      const version = execFileSync(candidate, ["--version"], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      const match = version.match(/\(PostgreSQL\)\s+(\d+)/);
-      if (match && Number(match[1]) >= 18) return candidate;
-    } catch {
-      // Continue searching candidates.
-    }
-  }
-  return null;
-}
-
-function findDockerPg18Image(): string {
-  if (process.env["TEST_POSTGRES_IMAGE"]) return process.env["TEST_POSTGRES_IMAGE"];
-  try {
-    const out = execFileSync("docker", ["images", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const lines = out
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const tagged18 = lines.find((l) => /^postgres:18\b/.test(l));
-    if (tagged18) return tagged18.split(" ")[0]!;
-    const digestPostgres = lines.find((l) => /^postgres:<none>\s/.test(l));
-    if (digestPostgres) return digestPostgres.split(" ")[1]!;
-  } catch {
-    // Fall back to canonical tag.
-  }
-  return "postgres:18";
-}
-
-function dumpNormalizedSchema(connectionString: string): string {
-  const parsed = new URL(connectionString);
-  const password = decodeURIComponent(parsed.password);
-  parsed.password = "";
-  const extraArgs = [
-    "--schema-only",
-    "--no-owner",
-    "--no-privileges",
-    "--exclude-table=public.convert_schema_migrations",
-  ];
-  const localPgDump = findLocalPg18Dump();
-  if (localPgDump) {
-    const raw = execFileSync(localPgDump, [...extraArgs, "--dbname", parsed.toString()], {
-      encoding: "utf8",
-      maxBuffer: 32 << 20,
-      env: { ...process.env, ...(password ? { PGPASSWORD: password } : {}) },
-    });
-    return normalizePg18SchemaDump(raw);
-  }
-  if (
-    process.platform === "darwin" &&
-    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
-  ) {
-    parsed.hostname = "host.docker.internal";
-  }
-  const image = findDockerPg18Image();
-  const dockerArgs = ["run", "--rm", "--network", "host"];
-  if (password) dockerArgs.push("-e", "PGPASSWORD");
-  dockerArgs.push(image, "pg_dump", ...extraArgs, "--dbname", parsed.toString());
-  const raw = execFileSync("docker", dockerArgs, {
-    encoding: "utf8",
-    maxBuffer: 32 << 20,
-    env: { ...process.env, ...(password ? { PGPASSWORD: password } : {}) },
-  });
-  return normalizePg18SchemaDump(raw);
 }
 
 describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", () => {
@@ -243,8 +135,8 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
                 public.archway_tenant_id()::text as resolved,
                 convert.current_tenant_id()::text as compat`,
       );
-      const tenants = await client.query<{ tenant_id: string }>(
-        "select tenant_id::text from convert.tenants",
+      const tenants = await client.query<{ workspace_id: string }>(
+        "select workspace_id::text from convert.tenants",
       );
       return { gucs: gucs.rows[0], tenants: tenants.rows };
     });
@@ -255,7 +147,7 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
       resolved: tenantA,
       compat: tenantA,
     });
-    expect(dualA.tenants).toEqual([{ tenant_id: tenantA }]);
+    expect(dualA.tenants).toEqual([{ workspace_id: tenantA }]);
 
     for (const [guc, tenantId] of [
       ["app.workspace_id", tenantA],
@@ -266,10 +158,10 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
         await client.query("begin");
         await client.query(`set local role ${CONVERT_APP_ROLE}`);
         await client.query("select set_config($1, $2, true)", [guc, tenantId]);
-        const res = await client.query<{ tenant_id: string }>(
-          "select tenant_id::text from convert.tenants",
+        const res = await client.query<{ workspace_id: string }>(
+          "select workspace_id::text from convert.tenants",
         );
-        expect(res.rows, guc).toEqual([{ tenant_id: tenantId }]);
+        expect(res.rows, guc).toEqual([{ workspace_id: tenantId }]);
       } finally {
         await client.query("rollback");
         client.release();
@@ -289,7 +181,7 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
       ).toBe(0);
       await expect(
         client.query(
-          "insert into convert.rulesets (tenant_id, key, name, definition_json) values ($1, 'k', 'n', '{}')",
+          "insert into convert.rulesets (workspace_id, key, name, definition_json) values ($1, 'k', 'n', '{}')",
           [tenantA],
         ),
       ).rejects.toMatchObject({ code: "42501" });
@@ -334,7 +226,7 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
   it("keeps single-backend pool reuse leak-free across commit, rollback, and savepoint rollback", async () => {
     const pidA = await withTenantTransaction(single, tenantA, async (client) => {
       const res = await client.query<{ pid: number; rows: string[] }>(
-        "select pg_backend_pid() as pid, array_agg(tenant_id::text) as rows from convert.tenants",
+        "select pg_backend_pid() as pid, array_agg(workspace_id::text) as rows from convert.tenants",
       );
       expect(res.rows[0]!.rows).toEqual([tenantA]);
       return res.rows[0]!.pid;
@@ -364,10 +256,10 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
         code: "22023",
       });
       await client.query("rollback to savepoint sp_conflict");
-      const rows = await client.query<{ tenant_id: string }>(
-        "select tenant_id::text from convert.tenants",
+      const rows = await client.query<{ workspace_id: string }>(
+        "select workspace_id::text from convert.tenants",
       );
-      return { pid, tenants: rows.rows.map((r) => r.tenant_id) };
+      return { pid, tenants: rows.rows.map((r) => r.workspace_id) };
     });
     expect(afterSp).toEqual({ pid: pidA, tenants: [tenantB] });
   });
