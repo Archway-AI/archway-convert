@@ -9,7 +9,7 @@ for (const name of readdirSync(dir)) {
   const map = new URL(name + ".map", dir);
   const output = minifySync(name, readFileSync(file, "utf8"), {
     module: true,
-    compress: false,
+    compress: true,
     sourcemap: true,
     inputMap: JSON.parse(readFileSync(map, "utf8")),
   });
