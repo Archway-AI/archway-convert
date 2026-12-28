@@ -46,7 +46,8 @@ const ALL_CONVERT_TABLES = [
 const RESTRICT_FK_TABLES = new Set(["config_audit_log", "gdpr_redaction_audit"]);
 const HELPER_MIGRATION = "0023_rls_tenant_helper_and_comments.sql";
 const EXPAND_MIGRATION = "0024_expand_workspace_id.sql";
-const CUTOVER_MIGRATION = "0025_cutover_workspace_id.sql";
+const REDACTION_LOCK_MIGRATION = "0025_redaction_exposure_lock_order.sql";
+const CUTOVER_MIGRATION = "0026_cutover_workspace_id.sql";
 const UPGRADE_ROUTES = ["staged", "one invocation"] as const;
 const GUARD_LOCK_ARGUMENTS = new Map([
   ["experiment_exposures", "25002"],
@@ -1138,7 +1139,12 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
         await assertClientStage(pool, seededB.tenantId, expanded);
       };
       await verifyBothClients(false);
-      const upgradeFiles = [HELPER_MIGRATION, EXPAND_MIGRATION, CUTOVER_MIGRATION];
+      const upgradeFiles = [
+        HELPER_MIGRATION,
+        EXPAND_MIGRATION,
+        REDACTION_LOCK_MIGRATION,
+        CUTOVER_MIGRATION,
+      ];
       if (route === "staged") {
         copy(HELPER_MIGRATION);
         expect((await migrate(pool, migrationDir)).applied).toEqual([HELPER_MIGRATION]);
@@ -1152,19 +1158,29 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
         await assertConvertPolicyScope(pool, "tenant_id");
         await verifyBothClients(true);
         expect(await readExposureRollups()).toEqual(preExpansionRollups);
-        const workflowAtExpand = await workflowCatalog(pool);
-        const convertAtExpand = await convertCatalog(pool);
-        expect(workflowAtExpand).not.toHaveLength(0);
-        expect(convertAtExpand.filter((row) => row.kind === "trigger")).toHaveLength(37);
+        copy(REDACTION_LOCK_MIGRATION);
+        expect((await migrate(pool, migrationDir)).applied).toEqual([REDACTION_LOCK_MIGRATION]);
+        await assertLedger([
+          ...initialFiles,
+          HELPER_MIGRATION,
+          EXPAND_MIGRATION,
+          REDACTION_LOCK_MIGRATION,
+        ]);
+        await assertConvertPolicyScope(pool, "tenant_id");
+        await verifyBothClients(true);
+        const workflowAtPreCutover = await workflowCatalog(pool);
+        const convertAtPreCutover = await convertCatalog(pool);
+        expect(workflowAtPreCutover).not.toHaveLength(0);
+        expect(convertAtPreCutover.filter((row) => row.kind === "trigger")).toHaveLength(37);
 
         expect((await migrate(pool)).applied).toEqual([CUTOVER_MIGRATION]);
-        expect(await workflowCatalog(pool)).toEqual(workflowAtExpand);
+        expect(await workflowCatalog(pool)).toEqual(workflowAtPreCutover);
         const cutoverCatalog = await convertCatalog(pool);
         const key = ({ kind, table_name, name }: (typeof cutoverCatalog)[number]) =>
           `${kind}:${table_name}:${name}`;
-        const originalKeys = new Set(convertAtExpand.map(key));
+        const originalKeys = new Set(convertAtPreCutover.map(key));
         expect(cutoverCatalog.filter((item) => originalKeys.has(key(item)))).toEqual(
-          convertAtExpand,
+          convertAtPreCutover,
         );
       } else {
         expect((await migrate(pool)).applied).toEqual(upgradeFiles);

@@ -747,6 +747,40 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     subtotalCents: 4000,
   });
 
+  it("records simultaneous first renders once and keeps the order with both unique indexes", async () => {
+    const { tenantId } = await provisionPilotTenant(db.pool, "7108");
+    const orders = Array.from({ length: 8 }, (_, i) => `gid://shopify/Order/${8000 + i}`);
+    for (const order of orders) {
+      const exposure = exposureFor(tenantId, TREATMENT, order);
+      // Release both transactions at the write, after connection checkout and tenant setup.
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let waiting = 0;
+      const render = (orderId: string | null) =>
+        withTenantTransaction(db.pool, tenantId, async (client) => {
+          if (++waiting === 2) release();
+          await ready;
+          return recordExposure(client, tenantId, { ...exposure, orderId });
+        });
+      const results = await Promise.all([render(null), render(order)]);
+      expect(results.toSorted()).toEqual([false, true]);
+    }
+    await withTenantTransaction(db.pool, tenantId, async (client) => {
+      const rows = await client.query<{ order_id: string }>(
+        "select order_id from convert.experiment_exposures where workspace_id=$1 order by order_id",
+        [tenantId],
+      );
+      expect(rows.rows.map((row) => row.order_id)).toEqual(orders);
+      const rollup = await client.query<{ impressions: number }>(
+        "select sum(impressions)::int as impressions from convert.events_rollup_daily where workspace_id=$1",
+        [tenantId],
+      );
+      expect(rollup.rows[0]?.impressions).toBe(orders.length);
+    });
+  });
+
   /** A render transaction that records `first`, signals, waits, then records `second`: two lock steps, one gap. */
   function staggeredRender(
     tenantId: string,

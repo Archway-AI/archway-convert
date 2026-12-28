@@ -28,10 +28,22 @@ async function recordLegacyBatch(
     await client.query("select set_config('app.current_tenant_id', $1, true)", [tenantId]);
     await ready();
     const query = client.query.bind(client);
-    // The Dec 25 exposure CTE differs in its physical column and two conflict targets.
+    // The Dec 25 writer uses tenant_id keys and predates the exposure advisory locks.
     const legacy = Object.assign(Object.create(client) as typeof client, {
       query: ((sql: string, params: unknown[]) =>
-        query(sql.replace(/\bworkspace_id\b/g, "tenant_id"), params)) as typeof client.query,
+        query(
+          sql
+            .replace(
+              /^with exposure_locks as materialized \([\s\S]*?\), upserted as \(/,
+              "with upserted as (",
+            )
+            .replace(
+              /^ +cross join \(select count\(\*\) from exposure_locks\) _exposure_locked\n/m,
+              "",
+            )
+            .replace(/\bworkspace_id\b/g, "tenant_id"),
+          params.slice(0, 13),
+        )) as typeof client.query,
     });
     const inserted = await recordExposuresBatchDetailed(legacy, tenantId, exposures);
     await client.query("commit");

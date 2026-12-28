@@ -1051,7 +1051,7 @@ describe("migration 0015 role contract (L-3)", () => {
     asAdmin: pg.Pool,
     before: Awaited<ReturnType<typeof cutoverRoutines>>,
   ) {
-    expect((await migrate(migrator)).applied).toEqual(["0025_cutover_workspace_id.sql"]);
+    expect((await migrate(migrator)).applied).toEqual(["0026_cutover_workspace_id.sql"]);
     const after = await cutoverRoutines(asAdmin);
     expect(after.map(({ metadata }) => metadata)).toEqual(before.map(({ metadata }) => metadata));
     for (const [i, { name, body }] of after.entries()) {
@@ -1061,7 +1061,7 @@ describe("migration 0015 role contract (L-3)", () => {
   }
 
   async function exerciseCutover(migrator: pg.Pool, asAdmin = migrator) {
-    await migrate(migrator, migrationsBefore("0025"));
+    await migrate(migrator, migrationsBefore("0026"));
     await replaceRoutines(migrator, asAdmin, await cutoverRoutines(asAdmin));
   }
 
@@ -1091,7 +1091,7 @@ describe("migration 0015 role contract (L-3)", () => {
       `grant convert_shop_lookup_owner, convert_retention_owner to ${user.name}
          with inherit false, set true`,
     );
-    await migrate(asRole, migrationsBefore("0025"));
+    await migrate(asRole, migrationsBefore("0026"));
     expect(await owners(asAdmin)).toEqual(["convert_shop_lookup_owner"]);
     const ownerGrants = () =>
       asAdmin.query(`
@@ -1115,7 +1115,7 @@ describe("migration 0015 role contract (L-3)", () => {
     expect(
       (
         await asAdmin.query(
-          "select name from public.convert_schema_migrations where name like '0025%'",
+          "select name from public.convert_schema_migrations where name like '0026%'",
         )
       ).rows,
     ).toEqual([]);

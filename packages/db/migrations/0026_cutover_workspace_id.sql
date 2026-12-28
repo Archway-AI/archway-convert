@@ -5,7 +5,7 @@ SET LOCAL search_path = pg_catalog, pg_temp;
 
 LOCK TABLE ONLY convert.tenants IN ACCESS EXCLUSIVE MODE;
 
--- The ledger proves which files ran. Verify that the live 0024 objects still
+-- The ledger proves which files ran. Verify that the live pre-cutover objects still
 -- support both clients before changing any of them.
 DO $preflight$
 DECLARE
@@ -29,7 +29,7 @@ DECLARE
 BEGIN
   IF NOT has_schema_privilege(current_user, 'convert', 'USAGE')
      OR NOT has_schema_privilege(current_user, 'convert', 'CREATE') THEN
-    RAISE EXCEPTION '0025 preflight: migration role lacks USAGE or CREATE on schema convert'
+    RAISE EXCEPTION '0026 preflight: migration role lacks USAGE or CREATE on schema convert'
       USING ERRCODE = '42501';
   END IF;
 
@@ -39,7 +39,7 @@ BEGIN
       CROSS JOIN LATERAL aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
      WHERE n.nspname = 'convert' AND a.grantee = 0 AND a.privilege_type = 'CREATE'
   ) THEN
-    RAISE EXCEPTION '0025 preflight: PUBLIC can create in schema convert';
+    RAISE EXCEPTION '0026 preflight: PUBLIC can create in schema convert';
   END IF;
 
   FOR service IN SELECT unnest(ARRAY['convert_app', 'convert_shop_lookup', 'convert_workflow_worker']) AS name
@@ -51,7 +51,7 @@ BEGIN
          AND NOT has_schema_privilege(r.oid, 'convert', 'CREATE')
          AND has_schema_privilege(r.oid, 'public', 'USAGE')
     ) THEN
-      RAISE EXCEPTION '0025 preflight: invalid role or schema privileges for %', service.name;
+      RAISE EXCEPTION '0026 preflight: invalid role or schema privileges for %', service.name;
     END IF;
   END LOOP;
 
@@ -73,7 +73,7 @@ BEGIN
          AND p.provolatile::text = expected.volatility AND p.proparallel::text = expected.parallel
          AND p.proconfig = ARRAY[expected.path]
     ) THEN
-      RAISE EXCEPTION '0025 preflight: invalid helper %', expected.signature;
+      RAISE EXCEPTION '0026 preflight: invalid helper %', expected.signature;
     END IF;
   END LOOP;
 
@@ -91,7 +91,7 @@ BEGIN
        CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
        WHERE p.oid = lock_helper AND a.grantee <> p.proowner AND a.privilege_type = 'EXECUTE'
      ) THEN
-    RAISE EXCEPTION '0025 preflight: invalid scope, sync, or post-purchase lock helper privileges';
+    RAISE EXCEPTION '0026 preflight: invalid scope, sync, or post-purchase lock helper privileges';
   END IF;
 
   FOR expected IN SELECT * FROM (VALUES
@@ -134,7 +134,7 @@ BEGIN
           (CASE WHEN expected.bypass_policy THEN ARRAY[definer_path, 'row_security=off']
                WHEN routine.prosecdef THEN ARRAY[definer_path]
                ELSE ARRAY[invoker_path] END) THEN
-      RAISE EXCEPTION '0025 preflight: invalid function %', expected.signature;
+      RAISE EXCEPTION '0026 preflight: invalid function %', expected.signature;
     END IF;
 
     SELECT r.* INTO STRICT routine_owner FROM pg_roles r WHERE r.oid = routine.proowner;
@@ -145,7 +145,7 @@ BEGIN
           AND (routine_owner.rolname <> 'convert_retention_owner' OR NOT routine_owner.rolcanlogin))
     ) OR (routine.prosecdef AND NOT (routine_owner.rolsuper OR routine_owner.rolbypassrls))
        OR NOT has_schema_privilege(routine_owner.oid, 'convert', 'USAGE') THEN
-      RAISE EXCEPTION '0025 preflight: invalid owner % for %', routine_owner.rolname, expected.signature;
+      RAISE EXCEPTION '0026 preflight: invalid owner % for %', routine_owner.rolname, expected.signature;
     END IF;
 
     IF NOT pg_has_role(current_user, routine_owner.oid, 'USAGE')
@@ -154,7 +154,7 @@ BEGIN
             OR NOT pg_has_role(session_user, current_user, 'SET')
             OR (NOT has_schema_privilege(routine_owner.oid, 'convert', 'CREATE')
                 AND NOT has_schema_privilege(current_user, 'convert', 'CREATE WITH GRANT OPTION'))) THEN
-      RAISE EXCEPTION '0025 preflight: migration role cannot replace % owned by %',
+      RAISE EXCEPTION '0026 preflight: migration role cannot replace % owned by %',
         expected.signature, routine_owner.rolname USING ERRCODE = '42501';
     END IF;
 
@@ -172,18 +172,18 @@ BEGIN
        WHERE r.rolname IN ('convert_app', 'convert_shop_lookup', 'convert_workflow_worker')
          AND has_function_privilege(r.oid, routine.oid, 'EXECUTE') <> (caller IN (0, r.oid))
     ) THEN
-      RAISE EXCEPTION '0025 preflight: invalid EXECUTE grants for %', expected.signature;
+      RAISE EXCEPTION '0026 preflight: invalid EXECUTE grants for %', expected.signature;
     END IF;
 
     IF expected.executor = 'convert_app'
        AND (NOT has_function_privilege(routine_owner.oid, tenant_helper, 'EXECUTE')
             OR NOT has_function_privilege(routine_owner.oid, scope_helper, 'EXECUTE')
             OR NOT has_schema_privilege(routine_owner.oid, 'public', 'USAGE')) THEN
-      RAISE EXCEPTION '0025 preflight: owner % cannot read scope for %', routine_owner.rolname, expected.signature;
+      RAISE EXCEPTION '0026 preflight: owner % cannot read scope for %', routine_owner.rolname, expected.signature;
     END IF;
     IF routine.proname IN ('link_post_purchase_orders', 'redact_customer_orders')
        AND NOT has_function_privilege(routine_owner.oid, lock_helper, 'EXECUTE') THEN
-      RAISE EXCEPTION '0025 preflight: owner % cannot lock post-purchase references for %',
+      RAISE EXCEPTION '0026 preflight: owner % cannot lock post-purchase references for %',
         routine_owner.rolname, expected.signature;
     END IF;
 
@@ -202,7 +202,7 @@ BEGIN
       IF relation IS NULL OR NOT has_table_privilege(routine_owner.oid, relation, 'SELECT')
          OR (expected.delegated_owner = 'convert_retention_owner'
              AND NOT has_table_privilege(routine_owner.oid, relation, 'DELETE')) THEN
-        RAISE EXCEPTION '0025 preflight: invalid table privileges for % on %', expected.signature, relation::regclass;
+        RAISE EXCEPTION '0026 preflight: invalid table privileges for % on %', expected.signature, relation::regclass;
       END IF;
     END LOOP;
   END LOOP;
@@ -239,13 +239,13 @@ BEGIN
   LOOP
     relation := to_regclass(format('convert.%I', expected.table_name));
     IF relation IS NULL THEN
-      RAISE EXCEPTION '0025 preflight: missing table convert.%', expected.table_name;
+      RAISE EXCEPTION '0026 preflight: missing table convert.%', expected.table_name;
     END IF;
     IF NOT EXISTS (
       SELECT 1 FROM pg_class c
        WHERE c.oid = relation AND c.relkind = 'r' AND pg_has_role(current_user, c.relowner, 'USAGE')
     ) THEN
-      RAISE EXCEPTION '0025 preflight: invalid relation or migration ownership on convert.%', expected.table_name;
+      RAISE EXCEPTION '0026 preflight: invalid relation or migration ownership on convert.%', expected.table_name;
     END IF;
     IF expected.table_name <> 'tenants' THEN
       EXECUTE format('LOCK TABLE ONLY convert.%I IN ACCESS EXCLUSIVE MODE', expected.table_name);
@@ -261,7 +261,7 @@ BEGIN
             AND pg_get_expr(p.polqual, relation) = tenant_policy
             AND pg_get_expr(p.polwithcheck, relation) = tenant_policy
        ) THEN
-      RAISE EXCEPTION '0025 preflight: invalid RLS policy or flags on convert.%', expected.table_name;
+      RAISE EXCEPTION '0026 preflight: invalid RLS policy or flags on convert.%', expected.table_name;
     END IF;
 
     IF NOT EXISTS (
@@ -272,14 +272,14 @@ BEGIN
           'EXECUTE FUNCTION convert.sync_tenant_workspace_id()', expected.table_name
         )
     ) THEN
-      RAISE EXCEPTION '0025 preflight: invalid sync trigger on convert.%', expected.table_name;
+      RAISE EXCEPTION '0026 preflight: invalid sync trigger on convert.%', expected.table_name;
     END IF;
 
     IF (SELECT count(*) FROM pg_attribute a
         WHERE a.attrelid = relation AND a.attname IN ('tenant_id', 'workspace_id')
           AND NOT a.attisdropped AND a.atttypid = 'uuid'::regtype AND a.attnotnull
           AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = '') <> 2 THEN
-      RAISE EXCEPTION '0025 preflight: invalid UUID columns on convert.%', expected.table_name;
+      RAISE EXCEPTION '0026 preflight: invalid UUID columns on convert.%', expected.table_name;
     END IF;
 
     FOR constraint_name, constraint_definition IN
@@ -312,13 +312,13 @@ BEGIN
          WHERE c.conrelid = relation AND c.conname = constraint_name AND c.convalidated AND c.conenforced
            AND pg_get_constraintdef(c.oid) = constraint_definition
       ) THEN
-        RAISE EXCEPTION '0025 preflight: invalid constraint convert.%.%', expected.table_name, constraint_name;
+        RAISE EXCEPTION '0026 preflight: invalid constraint convert.%.%', expected.table_name, constraint_name;
       END IF;
     END LOOP;
   END LOOP;
 
   IF NOT has_table_privilege('convert_app', 'convert.redacted_orders', 'SELECT') THEN
-    RAISE EXCEPTION '0025 preflight: convert_app lacks SELECT on convert.redacted_orders';
+    RAISE EXCEPTION '0026 preflight: convert_app lacks SELECT on convert.redacted_orders';
   END IF;
 
   -- The invoker guard probes the impression key with FOR KEY SHARE.
@@ -326,10 +326,10 @@ BEGIN
     SELECT 1 FROM unnest(ARRAY['workspace_id', 'survey_key', 'order_id']) AS key_column
      WHERE NOT pg_catalog.has_column_privilege('convert_app', 'convert.survey_impressions'::regclass, key_column, 'SELECT')
   ) THEN
-    RAISE EXCEPTION '0025 preflight: convert_app lacks SELECT on convert.survey_impressions';
+    RAISE EXCEPTION '0026 preflight: convert_app lacks SELECT on convert.survey_impressions';
   END IF;
   IF NOT pg_catalog.has_any_column_privilege('convert_app', 'convert.survey_impressions'::regclass, 'UPDATE') THEN
-    RAISE EXCEPTION '0025 preflight: convert_app lacks UPDATE on convert.survey_impressions';
+    RAISE EXCEPTION '0026 preflight: convert_app lacks UPDATE on convert.survey_impressions';
   END IF;
 
   -- tgtype encodes row/statement timing and the firing events.
@@ -362,7 +362,7 @@ BEGIN
             ORDER BY col.position
          ) = expected.update_columns
     ) THEN
-      RAISE EXCEPTION '0025 preflight: invalid AFTER trigger % on convert.%', expected.trigger_name, expected.table_name;
+      RAISE EXCEPTION '0026 preflight: invalid AFTER trigger % on convert.%', expected.trigger_name, expected.table_name;
     END IF;
   END LOOP;
 
@@ -453,7 +453,7 @@ BEGIN
              AND c.condeferred = (expected.kind = 'deferred')
          END
     ) THEN
-      RAISE EXCEPTION '0025 preflight: invalid index convert.%', expected.index_name;
+      RAISE EXCEPTION '0026 preflight: invalid index convert.%', expected.index_name;
     END IF;
 
     -- Column-list inference considers every matching unique key. Key order and
@@ -475,7 +475,7 @@ BEGIN
        ORDER BY i.indexrelid
        LIMIT 1;
       IF FOUND THEN
-        RAISE EXCEPTION '0025 preflight: incompatible unique arbiter % on convert.%', incompatible_index, expected.table_name;
+        RAISE EXCEPTION '0026 preflight: incompatible unique arbiter % on convert.%', incompatible_index, expected.table_name;
       END IF;
     END IF;
   END LOOP;
@@ -734,7 +734,7 @@ $definition$)
     grant_create := switch_role AND NOT pg_catalog.has_schema_privilege(owner_role, 'convert', 'CREATE');
     IF switch_role THEN
       IF NOT pg_catalog.pg_has_role(session_user, owner_role, 'SET') THEN
-        RAISE EXCEPTION '0025: migration role cannot replace % owned by %', routine.signature, owner_role
+        RAISE EXCEPTION '0026: migration role cannot replace % owned by %', routine.signature, owner_role
           USING ERRCODE = '42501';
       END IF;
       IF grant_create THEN
@@ -941,8 +941,17 @@ BEGIN
    WHERE workspace_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
-  DELETE FROM convert.experiment_exposures
-   WHERE workspace_id = p_tenant_id AND order_id = ANY (v_order_ids);
+  -- Match the exposure lock order used by renders and attribution to avoid deadlocks.
+  WITH locked AS MATERIALIZED (
+    SELECT exposure_id
+      FROM convert.experiment_exposures
+     WHERE workspace_id = p_tenant_id AND order_id = ANY (v_order_ids)
+     ORDER BY experiment_key COLLATE "C", subject_token_hash COLLATE "C"
+     FOR UPDATE
+  )
+  DELETE FROM convert.experiment_exposures AS e
+   USING locked
+   WHERE e.workspace_id = p_tenant_id AND e.exposure_id = locked.exposure_id;
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
 

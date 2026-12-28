@@ -10,7 +10,8 @@ import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 
 const HELPER = "0023_rls_tenant_helper_and_comments.sql";
 const EXPAND = "0024_expand_workspace_id.sql";
-const CUTOVER = "0025_cutover_workspace_id.sql";
+const REDACTION_LOCK = "0025_redaction_exposure_lock_order.sql";
+const CUTOVER = "0026_cutover_workspace_id.sql";
 const MIGRATIONS = new URL("../migrations/", import.meta.url);
 const MIGRATION_FILES = readdirSync(MIGRATIONS)
   .filter((name) => /^\d{4}_.+\.sql$/.test(name))
@@ -957,7 +958,7 @@ describe("PG18 Wave 3B cutover", () => {
             expect(await insertRaceTarget(client, target, "legacy", workspace, "order-22")).toBe(1);
           });
         }
-        expect((await migrate(pool)).applied).toEqual([HELPER, EXPAND, CUTOVER]);
+        expect((await migrate(pool)).applied).toEqual([HELPER, EXPAND, REDACTION_LOCK, CUTOVER]);
         const upgraded = await changeNames(pool);
         expect([...upgraded.keys()]).toEqual(MIGRATION_FILES);
         expect(new Map([...upgraded].slice(0, 22))).toEqual(previous);
@@ -1003,12 +1004,12 @@ describe("PG18 Wave 3B cutover", () => {
     ["revoked exclusion SELECT", "convert_app lacks SELECT on convert.redacted_orders"],
     ["revoked impression SELECT", "convert_app lacks SELECT on convert.survey_impressions"],
     ["revoked impression UPDATE", "convert_app lacks UPDATE on convert.survey_impressions"],
-  ])("rejects a valid 0024 ledger with a %s and retries after repair", async (fault, message) => {
-    const expand = historicalMigrations(24);
+  ])("rejects a valid 0025 ledger with a %s and retries after repair", async (fault, message) => {
+    const preCutover = historicalMigrations(25);
     try {
       await withEmptyDatabase(inject("pgAdminUrl"), async (pool) => {
-        expect((await migrate(pool, expand.directory)).applied).toEqual(
-          MIGRATION_FILES.slice(0, 24),
+        expect((await migrate(pool, preCutover.directory)).applied).toEqual(
+          MIGRATION_FILES.slice(0, 25),
         );
         const ledger = await changeNames(pool);
         const routine = "convert.redact_tenant_order_receipts(uuid)";
@@ -1068,7 +1069,7 @@ describe("PG18 Wave 3B cutover", () => {
         const before = await cutoverCatalog(pool);
         await expect(migrate(pool)).rejects.toMatchObject({
           code: "P0001",
-          message: `0025 preflight: ${message}`,
+          message: `0026 preflight: ${message}`,
         });
         expect(await cutoverCatalog(pool)).toEqual(before);
         expect(await changeNames(pool)).toEqual(ledger);
@@ -1082,7 +1083,7 @@ describe("PG18 Wave 3B cutover", () => {
         expect((await migrate(pool)).applied).toEqual([]);
       });
     } finally {
-      expand.clean();
+      preCutover.clean();
     }
   });
 
@@ -1091,6 +1092,7 @@ describe("PG18 Wave 3B cutover", () => {
     const legacy = historicalMigrations(22);
     const helper = historicalMigrations(23);
     const expand = historicalMigrations(24);
+    const preCutover = historicalMigrations(25);
     try {
       await withEmptyDatabase(adminUrl, async (pool) => {
         await migrate(pool, legacy.directory);
@@ -1156,6 +1158,7 @@ describe("PG18 Wave 3B cutover", () => {
           await race(pool, control, ["legacy", "legacy"], workspace, "unprotected-0024", {
             control: true,
           });
+          expect((await migrate(pool, preCutover.directory)).applied).toEqual([REDACTION_LOCK]);
           const previous = await changeNames(pool);
           await blocker.query("begin; lock table convert.blocks in access share mode");
           try {
@@ -1206,7 +1209,7 @@ describe("PG18 Wave 3B cutover", () => {
             "legacy",
             "isolation level repeatable read read only",
           );
-          expect((await migrate(pool)).applied).toEqual([EXPAND, CUTOVER]);
+          expect((await migrate(pool)).applied).toEqual([EXPAND, REDACTION_LOCK, CUTOVER]);
           expect((await readRoot(old, workspace, "legacy")).rows).toEqual([]);
           await old.query("commit");
           expect(await beginScope(old, workspace, "legacy")).toBe(pid);
@@ -1221,6 +1224,7 @@ describe("PG18 Wave 3B cutover", () => {
       legacy.clean();
       helper.clean();
       expand.clean();
+      preCutover.clean();
     }
   }, 30_000);
 });
