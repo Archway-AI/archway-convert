@@ -602,7 +602,7 @@ export function configRoutes(pool: pg.Pool, options?: ConfigRouteOptions): Hono<
           await client.query<AuditRow>(
             `select audit_id, from_version, to_version, profile_digest, actor, summary_json, applied_at
                from convert.config_audit_log
-              where tenant_id = $1
+              where workspace_id = $1
               order by applied_at desc, audit_id desc
               limit $2`,
             [tenantId, Number(rawLimit)],

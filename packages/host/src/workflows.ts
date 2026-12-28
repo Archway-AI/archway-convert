@@ -249,7 +249,7 @@ async function isActiveTenant(
   lock: boolean,
 ): Promise<boolean> {
   const active = await client.query(
-    `select 1 from convert.tenants where tenant_id = $1 and status = 'active'${lock ? " for share" : ""}`,
+    `select 1 from convert.tenants where workspace_id = $1 and status = 'active'${lock ? " for share" : ""}`,
     [tenantId],
   );
   return (active.rowCount ?? 0) > 0;
@@ -313,9 +313,9 @@ async function writeSurveyMetafield(
 
 const ELIGIBLE_SURVEY_RESPONSES = `
   from convert.survey_responses r
-  join convert.tenants t on t.tenant_id = r.tenant_id and t.status = 'active'
-  join convert.survey_questions q on q.tenant_id = r.tenant_id and q.survey_id = r.survey_id
-  where r.tenant_id = $1
+  join convert.tenants t on t.workspace_id = r.workspace_id and t.status = 'active'
+  join convert.survey_questions q on q.workspace_id = r.workspace_id and q.survey_id = r.survey_id
+  where r.workspace_id = $1
     and r.metafield_attempts < $6
     and (r.metafield_status = 'failed' or (
       r.metafield_status = 'pending'
@@ -330,8 +330,8 @@ const ELIGIBLE_SURVEY_RESPONSES = `
 /** The first follow-up entry whose parent option the response selected, when it names a distinct metafield. */
 const ELIGIBLE_FOLLOW_UP_RESPONSES = `
   from convert.survey_responses r
-  join convert.tenants t on t.tenant_id = r.tenant_id and t.status = 'active'
-  join convert.survey_questions q on q.tenant_id = r.tenant_id and q.survey_id = r.survey_id
+  join convert.tenants t on t.workspace_id = r.workspace_id and t.status = 'active'
+  join convert.survey_questions q on q.workspace_id = r.workspace_id and q.survey_id = r.survey_id
   cross join lateral (
     select f.entry ->> 'metafieldKey' as follow_up_key
     from jsonb_array_elements(q.follow_up_json) with ordinality as f(entry, position)
@@ -341,7 +341,7 @@ const ELIGIBLE_FOLLOW_UP_RESPONSES = `
     order by f.position
     limit 1
   ) fu
-  where r.tenant_id = $1
+  where r.workspace_id = $1
     and r.follow_up_submitted_at is not null
     and r.follow_up_metafield_attempts < $6
     and (r.follow_up_metafield_status = 'failed' or (
@@ -400,14 +400,14 @@ async function writeFollowUpMetafield(
 const PRIMARY_OUTCOME_SQL = `update convert.survey_responses
   set metafield_status = $4, approval_request_id = $5, metafield_claimed_at = null,
       metafield_written_at = case when $4 = 'written' then now() else metafield_written_at end
-  where tenant_id = $1 and response_id = $2
+  where workspace_id = $1 and response_id = $2
     and metafield_status = 'pending' and metafield_claimed_at = $3`;
 const FOLLOW_UP_OUTCOME_SQL = `update convert.survey_responses
   set follow_up_metafield_status = $4, follow_up_approval_request_id = $5,
       follow_up_metafield_claimed_at = null,
       follow_up_metafield_written_at =
         case when $4 = 'written' then now() else follow_up_metafield_written_at end
-  where tenant_id = $1 and response_id = $2
+  where workspace_id = $1 and response_id = $2
     and follow_up_metafield_status = 'pending' and follow_up_metafield_claimed_at = $3`;
 
 async function recordBackfillOutcomeWithRetry(
@@ -513,7 +513,7 @@ async function backfillSurveyMetafields(
          set metafield_status = 'pending',
              metafield_claimed_at = now(),
              metafield_attempts = r.metafield_attempts + 1
-         from candidate c where r.tenant_id = $1 and r.response_id = c.response_id
+         from candidate c where r.workspace_id = $1 and r.response_id = c.response_id
          returning r.order_id, r.selected_option_key, c.metafield_namespace, c.metafield_key,
                    r.metafield_claimed_at::text as claimed_at`,
           [...filters, id],
@@ -554,7 +554,7 @@ async function backfillSurveyMetafields(
          set follow_up_metafield_status = 'pending',
              follow_up_metafield_claimed_at = now(),
              follow_up_metafield_attempts = r.follow_up_metafield_attempts + 1
-         from candidate c where r.tenant_id = $1 and r.response_id = c.response_id
+         from candidate c where r.workspace_id = $1 and r.response_id = c.response_id
          returning r.order_id, c.metafield_namespace, c.follow_up_key,
                    coalesce(r.follow_up_option_key, r.follow_up_text) as value,
                    r.follow_up_metafield_claimed_at::text as claimed_at`,
@@ -603,7 +603,7 @@ interface ExportCursor {
 const SURVEY_EXPORT_PAGE_SQL = `select order_id, selected_option_key, other_text, selected_option_keys, nps_score,
         date_answer::text as date_answer, submitted_at, submitted_at::text as cursor_at
    from convert.survey_responses
-  where tenant_id = $1 and survey_key = $2
+  where workspace_id = $1 and survey_key = $2
     and ($3::timestamptz is null or (submitted_at, order_id) > ($3::timestamptz, $4::text))
   order by submitted_at asc, order_id asc
   limit $5`;
@@ -694,14 +694,14 @@ async function exportAllAtOnce(
 }
 
 const SURVEY_EXPORT_IDS_SQL = `select response_id from convert.survey_responses
-  where tenant_id = $1 and survey_key = $2
+  where workspace_id = $1 and survey_key = $2
   order by submitted_at asc, order_id asc, response_id asc
   limit $3`;
 
 const SURVEY_EXPORT_ROWS_SQL = `select order_id, selected_option_key, other_text, selected_option_keys, nps_score,
         date_answer::text as date_answer, submitted_at, submitted_at::text as cursor_at
    from convert.survey_responses
-  where tenant_id = $1 and survey_key = $2 and response_id = any($3::uuid[])
+  where workspace_id = $1 and survey_key = $2 and response_id = any($3::uuid[])
   order by submitted_at asc, order_id asc, response_id asc`;
 
 /**
@@ -776,33 +776,33 @@ async function exportByPage(
  */
 const EXPIRED_PURCHASES_SQL = `select e.reference_id
    from (select x.reference_id from convert.post_purchase_funnel_state x
-          where x.tenant_id = $1 and x.updated_at < $2::timestamptz
+          where x.workspace_id = $1 and x.updated_at < $2::timestamptz
          union
          select x.reference_id from convert.post_purchase_changeset_ledger x
-          where x.tenant_id = $1 and x.signed_at < $2::timestamptz) e
+          where x.workspace_id = $1 and x.signed_at < $2::timestamptz) e
   cross join lateral (
     select min(x.updated_at) as oldest,
            coalesce(bool_or(x.updated_at >= $2::timestamptz), false) as recent
       from convert.post_purchase_funnel_state x
-     where x.tenant_id = $1 and x.reference_id = e.reference_id) f
+     where x.workspace_id = $1 and x.reference_id = e.reference_id) f
   cross join lateral (
     select min(x.signed_at) as oldest,
            coalesce(bool_or(x.signed_at >= $2::timestamptz), false) as recent
       from convert.post_purchase_changeset_ledger x
-     where x.tenant_id = $1 and x.reference_id = e.reference_id) l
+     where x.workspace_id = $1 and x.reference_id = e.reference_id) l
   where not f.recent and not l.recent
   order by least(f.oldest, l.oldest), e.reference_id`;
 
 /** Rows of one purchase, read under its lock; `recent` is any row at or after the cutoff. $1 tenant, $2 reference. */
 const PURCHASE_UNDER_LOCK_SQL = `select
     (select count(*)::int from convert.post_purchase_funnel_state
-      where tenant_id = $1 and reference_id = $2) as funnel_rows,
+      where workspace_id = $1 and reference_id = $2) as funnel_rows,
     (select count(*)::int from convert.post_purchase_changeset_ledger
-      where tenant_id = $1 and reference_id = $2) as ledger_rows,
+      where workspace_id = $1 and reference_id = $2) as ledger_rows,
     exists (select 1 from convert.post_purchase_funnel_state
-             where tenant_id = $1 and reference_id = $2 and updated_at >= $3::timestamptz)
+             where workspace_id = $1 and reference_id = $2 and updated_at >= $3::timestamptz)
     or exists (select 1 from convert.post_purchase_changeset_ledger
-                where tenant_id = $1 and reference_id = $2 and signed_at >= $3::timestamptz) as recent`;
+                where workspace_id = $1 and reference_id = $2 and signed_at >= $3::timestamptz) as recent`;
 
 /** The per-purchase lock `lockPurchase` (apps/api) and `convert.lock_post_purchase_references` (0015) take. */
 const TRY_LOCK_PURCHASE_SQL =
@@ -844,7 +844,7 @@ async function purgeExpiredPostPurchaseState(
     pool,
     tenantId,
     async (client) => {
-      const tenant = await client.query("select 1 from convert.tenants where tenant_id = $1", [
+      const tenant = await client.query("select 1 from convert.tenants where workspace_id = $1", [
         tenantId,
       ]);
       if ((tenant.rowCount ?? 0) === 0) {
@@ -916,12 +916,12 @@ async function purgeExpiredPostPurchaseState(
       if (!dryRun && selected.length > 0) {
         const ledger = await client.query(
           `delete from convert.post_purchase_changeset_ledger
-            where tenant_id = $1 and reference_id = any($2::text[])`,
+            where workspace_id = $1 and reference_id = any($2::text[])`,
           [tenantId, selected],
         );
         const funnel = await client.query(
           `delete from convert.post_purchase_funnel_state
-            where tenant_id = $1 and reference_id = any($2::text[])`,
+            where workspace_id = $1 and reference_id = any($2::text[])`,
           [tenantId, selected],
         );
         funnelRows = funnel.rowCount ?? 0;
@@ -971,7 +971,7 @@ export function registerConvertWorkflows(
           if (!(await isActiveTenant(client, tenantId, true))) return 0;
           const keys = await client.query<{ experiment_key: string; currency_code: string }>(
             `select distinct experiment_key, currency_code from convert.events_rollup_daily
-             where tenant_id = $1 and rollup_date = $2 and experiment_key <> '' and block_key = ''
+             where workspace_id = $1 and rollup_date = $2 and experiment_key <> '' and block_key = ''
              order by experiment_key, currency_code`,
             [tenantId, rollupDate],
           );

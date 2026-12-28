@@ -3,7 +3,7 @@
 // mixed-version ON CONFLICT parity, single authoritative RLS preservation (zero OR policies),
 // exact-UUID pre-0024 upgrade backfill, and untouched public.workflow_* text workspace_id.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { copyFileSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate } from "../src/migrate.ts";
 import { CONVERT_APP_ROLE, provisionTenant, withTenantTransaction } from "../src/rls.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
+import { seedLegacyTenant, withLegacyTenantTransaction } from "./support/legacy-tenant.ts";
 
 const ALL_CONVERT_TABLES = [
   "blocks",
@@ -43,6 +44,22 @@ const ALL_CONVERT_TABLES = [
 ] as const;
 
 const RESTRICT_FK_TABLES = new Set(["config_audit_log", "gdpr_redaction_audit"]);
+const HELPER_MIGRATION = "0023_rls_tenant_helper_and_comments.sql";
+const EXPAND_MIGRATION = "0024_expand_workspace_id.sql";
+const CUTOVER_MIGRATION = "0025_cutover_workspace_id.sql";
+const UPGRADE_ROUTES = ["staged", "one invocation"] as const;
+const GUARD_LOCK_CLASSES = new Map([
+  ["experiment_exposures", "25002"],
+  ["hosted_survey_submissions", "25005"],
+  ["survey_impressions", "25003"],
+  ["survey_responses", "25004"],
+  ["tenants", "25001"],
+]);
+const COMPOSITE_REFERENCES = [
+  ["experiment_exposures", "experiments", "experiment_id"],
+  ["survey_impressions", "survey_questions", "survey_id"],
+  ["survey_responses", "survey_questions", "survey_id"],
+] as const;
 
 const PARALLEL_WORKSPACE_INDEXES = [
   "tenants_workspace_id_key",
@@ -76,6 +93,100 @@ const PARALLEL_WORKSPACE_INDEXES = [
   "uq_convert_survey_responses_workspace_key_order",
   "uq_convert_tenant_order_counters_workspace",
 ] as const;
+
+async function assertConvertPolicyScope(pool: pg.Pool, scope: "tenant_id" | "workspace_id") {
+  const policies = await pool.query<{ tbl: string; qual: string; chk: string }>(`
+    select c.relname as tbl, pg_get_expr(p.polqual, p.polrelid) as qual,
+           pg_get_expr(p.polwithcheck, p.polrelid) as chk
+      from pg_policy p
+      join pg_class c on c.oid = p.polrelid
+      join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = 'convert'
+     order by c.relname
+  `);
+  const expr = `(${scope} = ( SELECT archway_tenant_id() AS archway_tenant_id))`;
+  expect(
+    policies.rows.map(({ tbl, qual, chk }) => ({
+      tbl,
+      qual: qual.replace("public.archway_tenant_id", "archway_tenant_id"),
+      chk: chk.replace("public.archway_tenant_id", "archway_tenant_id"),
+    })),
+  ).toEqual(ALL_CONVERT_TABLES.map((tbl) => ({ tbl, qual: expr, chk: expr })));
+}
+
+async function workflowCatalog(pool: pg.Pool) {
+  return (
+    await pool.query(`
+      select c.relname, c.relkind, c.relowner, c.relacl, c.relrowsecurity, c.relforcerowsecurity,
+             obj_description(c.oid, 'pg_class') as comment,
+             (select jsonb_agg(jsonb_build_array(a.attname, a.atttypid, a.attnotnull, a.attacl,
+                                               pg_get_expr(d.adbin, d.adrelid)) order by a.attnum)
+                from pg_attribute a left join pg_attrdef d
+                     on (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
+               where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped) as columns,
+             (select jsonb_agg(to_jsonb(p) order by p.polname)
+                from pg_policy p where p.polrelid = c.oid) as policies,
+             (select array_agg(pg_get_constraintdef(x.oid) order by x.conname)
+                from pg_constraint x where x.conrelid = c.oid) as constraints,
+             (select array_agg(pg_get_triggerdef(t.oid) order by t.tgname)
+                from pg_trigger t where t.tgrelid = c.oid) as triggers,
+             case when c.relkind = 'i' then pg_get_indexdef(c.oid) end as index,
+             (select to_jsonb(s) from pg_sequence s where s.seqrelid = c.oid) as sequence
+        from pg_class c join pg_namespace n on n.oid = c.relnamespace
+       where n.nspname = 'public'
+         and (c.relname like 'workflow_%' or c.relname like 'idx_workflow_%')
+       order by c.relname
+    `)
+  ).rows;
+}
+
+async function convertCatalog(pool: pg.Pool) {
+  return (
+    await pool.query<{
+      kind: string;
+      name: string;
+      table_name: string;
+      definition: string;
+      flags: boolean[];
+    }>(`
+      with tables as (
+        select oid, relname::text as table_name from pg_class
+         where relnamespace = 'convert'::regnamespace and relkind = 'r'
+      )
+      select 'trigger' as kind, tgname::text as name, table_name, pg_get_triggerdef(t.oid) as definition,
+             array[t.tgenabled = 'O'] as flags
+        from tables join pg_trigger t on t.tgrelid = tables.oid where not t.tgisinternal
+      union all
+      select 'constraint', conname::text, table_name, pg_get_constraintdef(c.oid),
+             array[c.convalidated, c.condeferrable, c.condeferred]
+        from tables join pg_constraint c on c.conrelid = tables.oid
+      union all
+      select 'index', c.relname::text, table_name, pg_get_indexdef(i.indexrelid),
+             array[i.indisvalid, i.indisready, i.indimmediate, i.indnullsnotdistinct]
+        from tables join pg_index i on i.indrelid = tables.oid
+        join pg_class c on c.oid = i.indexrelid
+      order by kind, table_name, name
+    `)
+  ).rows;
+}
+
+async function assertClientStage(pool: pg.Pool, tenantId: string, expanded: boolean) {
+  const legacySql = "select tenant_id::text as id from convert.tenants";
+  const workspaceSql = "select workspace_id::text as id from convert.tenants";
+  const expected = [{ id: tenantId }];
+  expect(
+    (await withLegacyTenantTransaction(pool, tenantId, (tx) => tx.query(legacySql))).rows,
+  ).toEqual(expected);
+  expect((await withTenantTransaction(pool, tenantId, (tx) => tx.query(legacySql))).rows).toEqual(
+    expected,
+  );
+  const workspace = withTenantTransaction(pool, tenantId, (tx) => tx.query(workspaceSql));
+  if (expanded) {
+    expect((await workspace).rows).toEqual(expected);
+  } else {
+    await expect(workspace).rejects.toMatchObject({ code: "42703" });
+  }
+}
 
 describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", () => {
   let db: TestDb;
@@ -150,6 +261,9 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
     const tenantCols = cols.rows.filter((r) => r.col === "tenant_id");
     expect(workspaceCols.map((r) => r.tbl)).toEqual([...ALL_CONVERT_TABLES]);
     expect(tenantCols.map((r) => r.tbl)).toEqual([...ALL_CONVERT_TABLES]);
+    for (const row of tenantCols) {
+      expect(row, row.tbl).toMatchObject({ type: "uuid", notnull: true });
+    }
     for (const row of workspaceCols) {
       expect(row.type, row.tbl).toBe("uuid");
       expect(row.notnull, row.tbl).toBe(true);
@@ -192,6 +306,7 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
     expect(checks.rows.map((r) => r.tbl)).toEqual([...ALL_CONVERT_TABLES]);
     for (const chk of checks.rows) {
       expect(chk.validated, chk.tbl).toBe(true);
+      expect(chk.conname, chk.tbl).toBe(`${chk.tbl}_workspace_id_eq_tenant_id`);
       expect(chk.def, chk.tbl).toBe("CHECK ((workspace_id = tenant_id))");
     }
 
@@ -221,9 +336,9 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
     }
 
     // 6. All 30 parallel Phase-2-ready workspace_id indexes exist and are valid.
-    const idx = await db.pool.query<{ indexname: string; valid: boolean }>(
+    const idx = await db.pool.query<{ indexname: string; valid: boolean; ready: boolean }>(
       `
-      select ci.relname as indexname, i.indisvalid as valid
+      select ci.relname as indexname, i.indisvalid as valid, i.indisready as ready
         from pg_index i
         join pg_class ci on ci.oid = i.indexrelid
         join pg_namespace n on n.oid = ci.relnamespace
@@ -234,37 +349,34 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
       [[...PARALLEL_WORKSPACE_INDEXES]],
     );
     expect(idx.rows.map((r) => r.indexname)).toEqual([...PARALLEL_WORKSPACE_INDEXES].toSorted());
-    expect(idx.rows.every((r) => r.valid)).toBe(true);
+    expect(idx.rows.every((r) => r.valid && r.ready)).toBe(true);
 
-    // 7. Single authoritative RLS predicate preserved (ZERO permissive OR policies) on all 30 tables.
-    const policies = await db.pool.query<{
-      tbl: string;
-      polname: string;
-      qual: string | null;
-      chk: string | null;
-    }>(`
-      select n.nspname || '.' || c.relname as tbl,
-             p.polname,
-             pg_get_expr(p.polqual, p.polrelid) as qual,
-             pg_get_expr(p.polwithcheck, p.polrelid) as chk
-        from pg_policy p
-        join pg_class c on c.oid = p.polrelid
-        join pg_namespace n on n.oid = c.relnamespace
-       where n.nspname in ('convert', 'public')
-         and p.polname <> 'workflow_worker_queue'
-       order by 1, 2
-    `);
-    expect(policies.rows).toHaveLength(30);
-    for (const pol of policies.rows) {
-      expect(pol.qual, pol.tbl).not.toMatch(/\bOR\b/i);
-      expect(pol.chk, pol.tbl).not.toMatch(/\bOR\b/i);
-      if (pol.tbl.startsWith("convert.")) {
-        expect(pol.qual, pol.tbl).toMatch(
-          /^\(tenant_id = \( SELECT (?:public\.)?archway_tenant_id\(\) AS archway_tenant_id\)\)$/,
-        );
-        expect(pol.chk, pol.tbl).toMatch(
-          /^\(tenant_id = \( SELECT (?:public\.)?archway_tenant_id\(\) AS archway_tenant_id\)\)$/,
-        );
+    await assertConvertPolicyScope(db.pool, "workspace_id");
+    const catalog = await convertCatalog(db.pool);
+    expect(
+      catalog.filter((row) => row.kind === "index" && (!row.flags[0] || !row.flags[1])),
+    ).toEqual([]);
+    const guardTriggers = catalog.filter(
+      (row) => row.kind === "trigger" && row.name === "zz_guard_workspace_insert",
+    );
+    expect(guardTriggers.map((row) => row.table_name)).toEqual([...GUARD_LOCK_CLASSES.keys()]);
+    expect(catalog.filter((row) => row.kind === "trigger")).toHaveLength(42);
+    for (const row of guardTriggers) {
+      expect(row.definition).toBe(
+        `CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.${row.table_name} FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('${GUARD_LOCK_CLASSES.get(row.table_name)}')`,
+      );
+      expect(row.flags).toEqual([true]);
+    }
+    for (const [table, parent, key] of COMPOSITE_REFERENCES) {
+      for (const scope of ["tenant_id", "workspace_id"]) {
+        const name = `${table}_${scope}_${key}_fkey`;
+        expect(catalog.find((row) => row.kind === "constraint" && row.name === name)).toEqual({
+          kind: "constraint",
+          name,
+          table_name: table,
+          definition: `FOREIGN KEY (${scope}, ${key}) REFERENCES convert.${parent}(${scope}, ${key}) ON DELETE SET NULL (${key})`,
+          flags: [true, false, false],
+        });
       }
     }
 
@@ -603,7 +715,33 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
     ).rejects.toMatchObject({ code: "23502" });
   });
 
-  it("upgrades a pre-0024 populated database through 0024 with 100% exact-UUID backfill, preserved FORCE RLS, and FK cascade/restrict behavior", async () => {
+  it("generates one UUIDv7 only for an unscoped owner root insert", async () => {
+    const generated = await db.pool.query<{
+      tenant_id: string;
+      workspace_id: string;
+      version: number;
+    }>(
+      `insert into convert.tenants (tenant_key, host, deployment)
+       values ('generated-root', 'shopify', 'shopify')
+       returning tenant_id::text, workspace_id::text, uuid_extract_version(workspace_id) as version`,
+    );
+    expect(generated.rows).toEqual([
+      {
+        tenant_id: generated.rows[0]!.workspace_id,
+        workspace_id: expect.any(String),
+        version: 7,
+      },
+    ]);
+    await expect(
+      withTenantTransaction(db.pool, tenantA, (client) =>
+        client.query(
+          "insert into convert.tenants (tenant_key, host, deployment) values ('missing-scope-id', 'shopify', 'shopify')",
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "42501" });
+  });
+
+  it.each(UPGRADE_ROUTES)("preserves both workspaces across a 0022 upgrade (%s)", async (route) => {
     const adminUrl = inject("pgAdminUrl");
     const dbName = `t_w3b_${randomBytes(5).toString("hex")}`;
     const admin = new pg.Client({ connectionString: adminUrl });
@@ -615,17 +753,34 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
     const url = new URL(adminUrl);
     url.pathname = `/${dbName}`;
     const pool = new TestPool({ connectionString: url.toString(), max: 2 });
-    const pre0024Dir = mkdtempSync(join(tmpdir(), "convert-pre-0024-"));
+    const migrationDir = mkdtempSync(join(tmpdir(), "convert-w3b-upgrade-"));
 
     try {
       const source = new URL("../migrations/", import.meta.url);
-      for (const file of readdirSync(source)) {
-        if (file.endsWith(".sql") && file !== "schema.sql" && file < "0024") {
-          copyFileSync(new URL(file, source), join(pre0024Dir, file));
-        }
+      const initialFiles = readdirSync(source)
+        .filter((file) => file.endsWith(".sql") && file < "0023")
+        .toSorted();
+      const copy = (file: string) => copyFileSync(new URL(file, source), join(migrationDir, file));
+      const assertLedger = async (files: readonly string[]) => {
+        const ledger = await pool.query(
+          "select name, checksum from public.convert_schema_migrations order by name",
+        );
+        expect(ledger.rows).toEqual(
+          files.map((name) => ({
+            name,
+            checksum: createHash("sha256")
+              .update(readFileSync(new URL(name, source)))
+              .digest("hex"),
+          })),
+        );
+      };
+      for (const file of initialFiles) {
+        copy(file);
       }
-      const preRun = await migrate(pool, pre0024Dir);
-      expect(preRun.applied.at(-1)).toBe("0023_rls_tenant_helper_and_comments.sql");
+      const preRun = await migrate(pool, migrationDir);
+      expect(preRun.applied).toEqual(initialFiles);
+      expect(preRun.applied.at(-1)).toMatch(/^0022_/);
+      await assertLedger(initialFiles);
 
       // Confirm workspace_id does not yet exist on convert.* prior to 0024.
       const preCols = await pool.query(
@@ -635,14 +790,14 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
       expect(preCols.rowCount).toBe(0);
 
       // Seed two populated pre-0024 tenants across all 27 convert.* tables + public.workflow_*.
-      const seededA = await provisionTenant(pool, {
+      const seededA = await seedLegacyTenant(pool, {
         tenantKey: "shop:shopify:shopify:pre0024-a",
         host: "shopify",
         deployment: "shopify",
         shopId: "pre0024-a",
         displayName: "Pre-0024 Alpha",
       });
-      const seededB = await provisionTenant(pool, {
+      const seededB = await seedLegacyTenant(pool, {
         tenantKey: "shop:shopify:shopify:pre0024-b",
         host: "shopify",
         deployment: "shopify",
@@ -659,7 +814,7 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
         ["a", seededA.tenantId],
         ["b", seededB.tenantId],
       ] as const) {
-        await withTenantTransaction(pool, tid, async (client) => {
+        await withLegacyTenantTransaction(pool, tid, async (client) => {
           await client.query(
             `insert into convert.host_connections
                (tenant_id, host, deployment, shop_domain, api_version, status)
@@ -786,7 +941,7 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
             [tid, manifestHash, reqHash],
           );
         });
-        // Seed owner-only tables + workflow table pre-0024.
+        // Seed owner-only tables and all three workflow tables before expansion.
         await pool.query(
           "insert into convert.gdpr_redaction_audit (tenant_id, deleted_receipt_count) values ($1, 0)",
           [tid],
@@ -801,12 +956,66 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
            values ($1, $2, 'pre0024_wf', $3, 'queued')`,
           [runId, tid, `wf-${label}`],
         );
+        await pool.query(
+          "insert into public.workflow_steps (run_id, step_id, status) values ($1, 'step-1', 'completed')",
+          [runId],
+        );
+        await pool.query(
+          "insert into public.workflow_signals (run_id, signal_name) values ($1, 'go')",
+          [runId],
+        );
       }
 
-      // Upgrade through real migrate() -> must apply ONLY 0024_expand_workspace_id.sql!
-      const upgradeRun = await migrate(pool);
-      expect(upgradeRun.applied).toEqual(["0024_expand_workspace_id.sql"]);
+      const readExposureRollups = async () =>
+        (
+          await pool.query(`
+          select to_jsonb(r) - 'workspace_id' as rollup
+            from convert.experiment_exposures_rollup_daily r order by tenant_id
+        `)
+        ).rows;
+      const preExpansionRollups = await readExposureRollups();
+      expect(preExpansionRollups).toHaveLength(2);
+      const verifyBothClients = async (expanded: boolean) => {
+        await assertClientStage(pool, seededA.tenantId, expanded);
+        await assertClientStage(pool, seededB.tenantId, expanded);
+      };
+      await verifyBothClients(false);
+      const upgradeFiles = [HELPER_MIGRATION, EXPAND_MIGRATION, CUTOVER_MIGRATION];
+      if (route === "staged") {
+        copy(HELPER_MIGRATION);
+        expect((await migrate(pool, migrationDir)).applied).toEqual([HELPER_MIGRATION]);
+        await assertLedger([...initialFiles, HELPER_MIGRATION]);
+        await assertConvertPolicyScope(pool, "tenant_id");
+        await verifyBothClients(false);
+
+        copy(EXPAND_MIGRATION);
+        expect((await migrate(pool, migrationDir)).applied).toEqual([EXPAND_MIGRATION]);
+        await assertLedger([...initialFiles, HELPER_MIGRATION, EXPAND_MIGRATION]);
+        await assertConvertPolicyScope(pool, "tenant_id");
+        await verifyBothClients(true);
+        expect(await readExposureRollups()).toEqual(preExpansionRollups);
+        const workflowAtExpand = await workflowCatalog(pool);
+        const convertAtExpand = await convertCatalog(pool);
+        expect(workflowAtExpand).not.toHaveLength(0);
+        expect(convertAtExpand.filter((row) => row.kind === "trigger")).toHaveLength(37);
+
+        expect((await migrate(pool)).applied).toEqual([CUTOVER_MIGRATION]);
+        expect(await workflowCatalog(pool)).toEqual(workflowAtExpand);
+        const cutoverCatalog = await convertCatalog(pool);
+        const key = ({ kind, table_name, name }: (typeof cutoverCatalog)[number]) =>
+          `${kind}:${table_name}:${name}`;
+        const originalKeys = new Set(convertAtExpand.map(key));
+        expect(cutoverCatalog.filter((item) => originalKeys.has(key(item)))).toEqual(
+          convertAtExpand,
+        );
+      } else {
+        expect((await migrate(pool)).applied).toEqual(upgradeFiles);
+      }
+      await assertLedger([...initialFiles, ...upgradeFiles]);
       expect((await migrate(pool)).applied).toEqual([]);
+      await assertConvertPolicyScope(pool, "workspace_id");
+      await verifyBothClients(true);
+      expect(await readExposureRollups()).toEqual(preExpansionRollups);
 
       // Verify ALL 27 convert.* tables have 100% exact-UUID backfill for BOTH tenants (zero re-bucketing!).
       for (const table of ALL_CONVERT_TABLES) {
@@ -837,26 +1046,42 @@ describe("PG18 Wave 3B Phase 1 Expand-Contract (tenant_id <-> workspace_id)", ()
           "select workspace_id from public.workflow_runs",
         );
         expect(wf.rows).toEqual([{ workspace_id: seededA.tenantId }]);
+        expect((await client.query("select step_id from public.workflow_steps")).rows).toEqual([
+          { step_id: "step-1" },
+        ]);
+        expect(
+          (await client.query("select signal_name from public.workflow_signals")).rows,
+        ).toEqual([{ signal_name: "go" }]);
       });
 
-      // Verify ON DELETE RESTRICT (23001) holds with audit rows, and ON DELETE CASCADE works cleanly once audit rows are cleared.
-      await expect(
-        pool.query("delete from convert.tenants where workspace_id = $1", [seededB.tenantId]),
-      ).rejects.toMatchObject({ code: "23001" });
-
+      for (const [audit, other, { tenantId }] of [
+        ["config_audit_log", "gdpr_redaction_audit", seededB],
+        ["gdpr_redaction_audit", "config_audit_log", seededA],
+      ] as const) {
+        await pool.query(`delete from convert.${other} where workspace_id = $1`, [tenantId]);
+        await expect(
+          pool.query("delete from convert.tenants where workspace_id = $1", [tenantId]),
+        ).rejects.toMatchObject({
+          code: "23001",
+          constraint: expect.stringMatching(new RegExp(`^${audit}_(tenant|workspace)_id_fkey$`)),
+        });
+      }
       await pool.query("delete from convert.config_audit_log where workspace_id = $1", [
         seededB.tenantId,
       ]);
-      await pool.query("delete from convert.gdpr_redaction_audit where workspace_id = $1", [
-        seededB.tenantId,
-      ]);
       await pool.query("delete from convert.tenants where workspace_id = $1", [seededB.tenantId]);
-      const remaining = await pool.query<{ tenant_id: string }>(
-        "select tenant_id::text from convert.order_receipts",
-      );
-      expect(remaining.rows).toEqual([{ tenant_id: seededA.tenantId }]);
+      for (const table of ALL_CONVERT_TABLES) {
+        expect(
+          (
+            await pool.query(`select 1 from convert.${table} where workspace_id = $1`, [
+              seededB.tenantId,
+            ])
+          ).rows,
+          table,
+        ).toEqual([]);
+      }
     } finally {
-      rmSync(pre0024Dir, { recursive: true, force: true });
+      rmSync(migrationDir, { recursive: true, force: true });
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });
       cleanup.on("error", () => {});

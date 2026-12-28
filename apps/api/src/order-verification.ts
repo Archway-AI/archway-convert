@@ -84,7 +84,7 @@ export async function verifySessionOrder(
     (client) =>
       client.query<{ subtotal_cents: string; currency_code: string }>(
         `select subtotal_cents, currency_code from convert.order_receipts
-         where tenant_id = $1 and order_id = $2`,
+         where workspace_id = $1 and order_id = $2`,
         [tenantId, orderId],
       ),
     { readOnly: true, statementTimeoutMs: 1000 },

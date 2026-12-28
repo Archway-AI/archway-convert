@@ -17,9 +17,9 @@ export async function claimHostedSurveySubmission(
   meta: HostedSurveyClaimMeta,
 ): Promise<boolean> {
   const res = await client.query(
-    `insert into convert.hosted_survey_submissions (tenant_id, token_jti, survey_key, order_id, status)
+    `insert into convert.hosted_survey_submissions (workspace_id, token_jti, survey_key, order_id, status)
      values ($1, $2, $3, $4, 'claimed')
-     on conflict (tenant_id, token_jti) do nothing`,
+     on conflict (workspace_id, token_jti) do nothing`,
     [tenantId, jti, meta.surveyKey, meta.orderId ?? null],
   );
   return res.rowCount === 1;
@@ -35,7 +35,7 @@ export async function storeHostedSurveyAnswer(
   const res = await client.query(
     `update convert.hosted_survey_submissions
         set status = 'stored', answer_json = $3::jsonb, updated_at = now()
-      where tenant_id = $1 and token_jti = $2 and status = 'claimed'`,
+      where workspace_id = $1 and token_jti = $2 and status = 'claimed'`,
     [tenantId, jti, JSON.stringify(answer)],
   );
   if (res.rowCount !== 1) throw new Error("Hosted survey submission is not claimed");
@@ -49,7 +49,7 @@ export async function releaseHostedSurveySubmission(
 ): Promise<boolean> {
   const res = await client.query(
     `delete from convert.hosted_survey_submissions
-      where tenant_id = $1 and token_jti = $2 and status = 'claimed'`,
+      where workspace_id = $1 and token_jti = $2 and status = 'claimed'`,
     [tenantId, jti],
   );
   return res.rowCount === 1;
@@ -72,9 +72,9 @@ export async function commitHostedSurveySubmission(
   input: HostedSurveySubmissionInput,
 ): Promise<"stored" | "duplicate"> {
   const res = await client.query(
-    `insert into convert.hosted_survey_submissions (tenant_id, token_jti, survey_key, order_id, status, answer_json)
+    `insert into convert.hosted_survey_submissions (workspace_id, token_jti, survey_key, order_id, status, answer_json)
      values ($1, $2, $3, $4, 'stored', $5::jsonb)
-     on conflict (tenant_id, token_jti) do nothing`,
+     on conflict (workspace_id, token_jti) do nothing`,
     [
       input.tenantId,
       input.jti,

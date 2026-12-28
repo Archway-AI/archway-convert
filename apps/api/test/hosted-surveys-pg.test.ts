@@ -81,17 +81,18 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
   let app: Hono;
   let twoStepApp: Hono;
 
-  const token = (tenantId: string, orderId: string = randomUUID()) =>
+  const token = (tenantId: string, orderId: string = randomUUID(), jti?: string) =>
     mintHostedSurveyToken(SIGNING_KEY, {
       tenantId,
       surveyKey: SURVEY,
       channel: "hosted_link",
       orderId,
       exp: Math.floor(Date.now() / 1000) + 600,
+      ...(jti === undefined ? {} : { jti }),
     });
   const jtiOf = (t: string) =>
     (JSON.parse(Buffer.from(t.split(".")[0]!, "base64url").toString()) as { jti: string }).jti;
-  const submit = (t: string, selectedOptionKey = "instagram", via: Hono = app) =>
+  const submit = async (t: string, selectedOptionKey = "instagram", via: Hono = app) =>
     via.request(`/v1/surveys/hosted/${SURVEY}/submit`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -230,6 +231,97 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
     expect((await rowAs(tenantA, tenantA, jtiOf(t)))?.status).toBe("stored");
     expect((await submit(t, "instagram", twoStepApp)).status).toBe(409);
   });
+
+  it.each(["claimed", "stored"] as const)(
+    "rejects the current first submit behind a legacy %s row and accepts another tenant's JTI",
+    async (status) => {
+      const jti = randomUUID();
+      const orderA = randomUUID();
+      const orderB = randomUUID();
+      const tokenA = token(tenantA, orderA, jti);
+      const tokenB = token(tenantB, orderB, jti);
+      const answerA = { channel: "hosted_link", selectedOptionKeys: ["facebook"] };
+      const emitted: string[] = [];
+      const current = appWith({
+        hostedSurveyDeps: {
+          ...deps,
+          onZpdEmit(event) {
+            emitted.push(event.tenantId);
+          },
+        },
+      });
+      const legacy = await h.db.pool.connect();
+      let duplicate: Promise<Response> | undefined;
+      let independent: Promise<Response> | undefined;
+      try {
+        await legacy.query("begin; set local role convert_app");
+        await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
+        const first = await legacy.query(
+          `insert into convert.hosted_survey_submissions
+             (tenant_id, token_jti, survey_key, order_id, status, answer_json)
+           values ($1, $2, $3, $4, $5, $6)
+           on conflict (tenant_id, token_jti) do nothing`,
+          [tenantA, jti, SURVEY, orderA, status, status === "stored" ? answerA : null],
+        );
+        expect(first.rowCount).toBe(1);
+        duplicate = submit(tokenA, "instagram", current);
+        await expect
+          .poll(
+            async () => {
+              const wait = await legacy.query(
+                `select pid from pg_locks
+               where locktype = 'advisory' and objsubid = 2 and not granted
+                 and pg_backend_pid() = any(pg_blocking_pids(pid))`,
+              );
+              return wait.rowCount;
+            },
+            { timeout: 2000 },
+          )
+          .toBe(1);
+
+        let otherStatus: number | undefined;
+        independent = submit(tokenB, "tiktok", current).then((response) => {
+          otherStatus = response.status;
+          return response;
+        });
+        await expect.poll(() => otherStatus, { timeout: 2000 }).toBe(200);
+        expect(await (await independent).json()).toMatchObject({ accepted: true });
+        await legacy.query("commit");
+
+        const replay = await duplicate;
+        expect(replay.status).toBe(409);
+        expect(await replay.json()).toEqual({ error: "already_submitted" });
+        if (status === "claimed") {
+          await legacy.query("begin; set local role convert_app");
+          await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
+          const stored = await legacy.query(
+            `update convert.hosted_survey_submissions
+             set status = 'stored', answer_json = $3, updated_at = now()
+             where tenant_id = $1 and token_jti = $2 and status = 'claimed'`,
+            [tenantA, jti, answerA],
+          );
+          expect(stored.rowCount).toBe(1);
+          await legacy.query("commit");
+        }
+        expect(await rowAs(tenantA, tenantA, jti)).toEqual({
+          status: "stored",
+          survey_key: SURVEY,
+          order_id: orderA,
+          answer_json: answerA,
+        });
+        expect(await rowAs(tenantB, tenantB, jti)).toMatchObject({
+          status: "stored",
+          order_id: orderB,
+          answer_json: { selectedOptionKeys: ["tiktok"] },
+        });
+        expect(await rowAs(tenantB, tenantA, jti)).toBeUndefined();
+        expect(emitted).toEqual([tenantB]);
+      } finally {
+        await legacy.query("rollback").finally(() => legacy.release());
+        await Promise.allSettled([duplicate, independent]);
+      }
+    },
+  );
 
   it("never releases a stored answer, and only stores onto a claimed row", async () => {
     const t = token(tenantA);

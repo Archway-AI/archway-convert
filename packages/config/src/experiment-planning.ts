@@ -94,13 +94,13 @@ export async function promotionPlan(
   const {
     rows: [e],
   } = await client.query<ExperimentDefinition & { status: string }>(
-    "select status,variants_json,guardrails_json from convert.experiments where tenant_id=$1 and key=$2",
+    "select status,variants_json,guardrails_json from convert.experiments where workspace_id=$1 and key=$2",
     [tenantId, experimentKey],
   );
   if (!e) return null;
   const { rows } = await client.query<{ variant_key: string; exposures: number; orders: number }>(
     `select variant_key,count(*)::int as exposures,count(converted_at)::int as orders
-     from convert.experiment_exposures where tenant_id=$1 and experiment_key=$2
+     from convert.experiment_exposures where workspace_id=$1 and experiment_key=$2
      and exposed_at>=now()-make_interval(days=>$3) group by variant_key`,
     [tenantId, experimentKey, days],
   );

@@ -17,6 +17,19 @@ CREATE FUNCTION convert.current_tenant_id() RETURNS uuid
   SELECT public.archway_tenant_id()
 $$;
 
+CREATE FUNCTION convert.guard_workspace_insert() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog'
+    AS $$
+BEGIN
+  IF NEW.workspace_id = public.archway_tenant_id() THEN
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+      TG_ARGV[0]::pg_catalog.int4, pg_catalog.hashtext(NEW.workspace_id::pg_catalog.text));
+  END IF;
+  RETURN NEW;
+END
+$$;
+
 CREATE FUNCTION convert.is_shopify_shop_claimed_by_other_tenant(p_tenant_id uuid, p_shop_domain text) RETURNS boolean
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'convert', 'pg_temp'
@@ -36,7 +49,7 @@ BEGIN
     SELECT 1
       FROM convert.host_connections hc
       JOIN convert.tenants t
-        ON t.tenant_id = hc.tenant_id
+        ON t.workspace_id = hc.workspace_id
        AND t.host = hc.host
        AND t.deployment = hc.deployment
      WHERE hc.host = 'shopify'
@@ -45,7 +58,7 @@ BEGIN
        AND pg_catalog.lower(pg_catalog.btrim(hc.shop_domain, E' \t\n\r\f\x0B')) = v_domain
        AND t.host = 'shopify'
        AND t.status = 'active'
-       AND t.tenant_id <> p_tenant_id
+       AND t.workspace_id <> p_tenant_id
   );
 END
 $$;
@@ -70,7 +83,7 @@ BEGIN
     RETURN 0;
   END IF;
   -- Level 1, then level 2, then level 3 of the lock order above.
-  PERFORM 1 FROM convert.tenants WHERE tenant_id = p_tenant_id FOR KEY SHARE;
+  PERFORM 1 FROM convert.tenants WHERE workspace_id = p_tenant_id FOR KEY SHARE;
   PERFORM pg_catalog.pg_advisory_xact_lock_shared(
     pg_catalog.hashtextextended('convert.post_purchase_tenant:' || p_tenant_id::pg_catalog.text, 0));
   PERFORM convert.lock_post_purchase_references(p_tenant_id, p_reference_ids);
@@ -81,7 +94,7 @@ BEGIN
             FROM unnest(p_reference_ids, p_order_ids) WITH ORDINALITY AS u(reference_id, order_id, n)
            WHERE pg_catalog.btrim(u.reference_id, E' \t\n\r\f\x0B') <> '' AND pg_catalog.btrim(u.order_id, E' \t\n\r\f\x0B') <> ''
            ORDER BY u.reference_id, u.n) k
-   WHERE l.tenant_id = p_tenant_id AND l.reference_id = k.reference_id
+   WHERE l.workspace_id = p_tenant_id AND l.reference_id = k.reference_id
      AND (l.order_id IS NULL OR pg_catalog.btrim(l.order_id, E' \t\n\r\f\x0B') = '');
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
@@ -91,7 +104,7 @@ BEGIN
             FROM unnest(p_reference_ids, p_order_ids) WITH ORDINALITY AS u(reference_id, order_id, n)
            WHERE pg_catalog.btrim(u.reference_id, E' \t\n\r\f\x0B') <> '' AND pg_catalog.btrim(u.order_id, E' \t\n\r\f\x0B') <> ''
            ORDER BY u.reference_id, u.n) k
-   WHERE f.tenant_id = p_tenant_id AND f.reference_id = k.reference_id
+   WHERE f.workspace_id = p_tenant_id AND f.reference_id = k.reference_id
      AND (f.order_id IS NULL OR pg_catalog.btrim(f.order_id, E' \t\n\r\f\x0B') = '');
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
@@ -118,11 +131,11 @@ DECLARE
 BEGIN
   IF TG_OP <> 'DELETE' THEN
     UPDATE convert.tenants SET snapshot_revision = revision
-      WHERE tenant_id = NEW.tenant_id AND snapshot_revision <> revision;
+      WHERE workspace_id = NEW.workspace_id AND snapshot_revision <> revision;
   END IF;
-  IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND OLD.tenant_id <> NEW.tenant_id) THEN
+  IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND OLD.workspace_id <> NEW.workspace_id) THEN
     UPDATE convert.tenants SET snapshot_revision = revision
-      WHERE tenant_id = OLD.tenant_id AND snapshot_revision <> revision;
+      WHERE workspace_id = OLD.workspace_id AND snapshot_revision <> revision;
   END IF;
   RETURN NULL;
 END
@@ -134,9 +147,9 @@ CREATE FUNCTION convert.notify_snapshot_changed() RETURNS trigger
     AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
-    PERFORM pg_catalog.pg_notify('convert_snapshot_changed', OLD.tenant_id::pg_catalog.text);
+    PERFORM pg_catalog.pg_notify('convert_snapshot_changed', OLD.workspace_id::pg_catalog.text);
   ELSE
-    PERFORM pg_catalog.pg_notify('convert_snapshot_changed', NEW.tenant_id::pg_catalog.text);
+    PERFORM pg_catalog.pg_notify('convert_snapshot_changed', NEW.workspace_id::pg_catalog.text);
   END IF;
   RETURN NULL;
 END
@@ -176,61 +189,61 @@ BEGIN
   END IF;
 
   FOR c IN
-    SELECT e.tenant_id, e.reference_id
-      FROM (SELECT x.tenant_id, x.reference_id FROM convert.post_purchase_funnel_state x
+    SELECT e.workspace_id, e.reference_id
+      FROM (SELECT x.workspace_id, x.reference_id FROM convert.post_purchase_funnel_state x
              WHERE x.updated_at < p_cutoff
             UNION
-            SELECT x.tenant_id, x.reference_id FROM convert.post_purchase_changeset_ledger x
+            SELECT x.workspace_id, x.reference_id FROM convert.post_purchase_changeset_ledger x
              WHERE x.signed_at < p_cutoff) e
      CROSS JOIN LATERAL (
        SELECT pg_catalog.min(x.updated_at) AS oldest,
               coalesce(pg_catalog.bool_or(x.updated_at >= p_cutoff), false) AS recent
          FROM convert.post_purchase_funnel_state x
-        WHERE x.tenant_id = e.tenant_id AND x.reference_id = e.reference_id) f
+        WHERE x.workspace_id = e.workspace_id AND x.reference_id = e.reference_id) f
      CROSS JOIN LATERAL (
        SELECT pg_catalog.min(x.signed_at) AS oldest,
               coalesce(pg_catalog.bool_or(x.signed_at >= p_cutoff), false) AS recent
          FROM convert.post_purchase_changeset_ledger x
-        WHERE x.tenant_id = e.tenant_id AND x.reference_id = e.reference_id) l
+        WHERE x.workspace_id = e.workspace_id AND x.reference_id = e.reference_id) l
      WHERE NOT f.recent AND NOT l.recent
-     ORDER BY LEAST(f.oldest, l.oldest), e.tenant_id, e.reference_id
+     ORDER BY LEAST(f.oldest, l.oldest), e.workspace_id, e.reference_id
   LOOP
-    IF c.tenant_id = ANY (v_busy_tenants) THEN
+    IF c.workspace_id = ANY (v_busy_tenants) THEN
       v_skipped_busy := true;
       CONTINUE;
     END IF;
-    IF c.tenant_id <> ALL (v_locked_tenants) THEN
+    IF c.workspace_id <> ALL (v_locked_tenants) THEN
       IF NOT pg_catalog.pg_try_advisory_xact_lock_shared(
-               pg_catalog.hashtextextended('convert.post_purchase_tenant:' || c.tenant_id::pg_catalog.text, 0)) THEN
-        v_busy_tenants := v_busy_tenants || c.tenant_id;
+               pg_catalog.hashtextextended('convert.post_purchase_tenant:' || c.workspace_id::pg_catalog.text, 0)) THEN
+        v_busy_tenants := v_busy_tenants || c.workspace_id;
         v_skipped_busy := true;
         CONTINUE;
       END IF;
-      v_locked_tenants := v_locked_tenants || c.tenant_id;
+      v_locked_tenants := v_locked_tenants || c.workspace_id;
     END IF;
     IF NOT pg_catalog.pg_try_advisory_xact_lock(
-             pg_catalog.hashtextextended(c.tenant_id::pg_catalog.text || ':' || c.reference_id, 0)) THEN
+             pg_catalog.hashtextextended(c.workspace_id::pg_catalog.text || ':' || c.reference_id, 0)) THEN
       v_skipped_busy := true;
       CONTINUE;
     END IF;
     -- A fresh snapshot, taken under the lock: a step committed after the scan keeps the purchase.
     CONTINUE WHEN EXISTS (SELECT 1 FROM convert.post_purchase_funnel_state x
-                           WHERE x.tenant_id = c.tenant_id AND x.reference_id = c.reference_id
+                           WHERE x.workspace_id = c.workspace_id AND x.reference_id = c.reference_id
                              AND x.updated_at >= p_cutoff)
                OR EXISTS (SELECT 1 FROM convert.post_purchase_changeset_ledger x
-                           WHERE x.tenant_id = c.tenant_id AND x.reference_id = c.reference_id
+                           WHERE x.workspace_id = c.workspace_id AND x.reference_id = c.reference_id
                              AND x.signed_at >= p_cutoff);
     SELECT pg_catalog.count(*)::pg_catalog.int4 INTO v_funnel FROM convert.post_purchase_funnel_state x
-     WHERE x.tenant_id = c.tenant_id AND x.reference_id = c.reference_id;
+     WHERE x.workspace_id = c.workspace_id AND x.reference_id = c.reference_id;
     SELECT pg_catalog.count(*)::pg_catalog.int4 INTO v_ledger FROM convert.post_purchase_changeset_ledger x
-     WHERE x.tenant_id = c.tenant_id AND x.reference_id = c.reference_id;
+     WHERE x.workspace_id = c.workspace_id AND x.reference_id = c.reference_id;
     CONTINUE WHEN v_funnel + v_ledger = 0;
     IF pg_catalog.cardinality(v_references) > 0
        AND (v_funnel_rows + v_funnel > p_batch_limit OR v_ledger_rows + v_ledger > p_batch_limit) THEN
       v_has_more := true;
       EXIT;
     END IF;
-    v_tenants := v_tenants || c.tenant_id;
+    v_tenants := v_tenants || c.workspace_id;
     v_references := v_references || c.reference_id;
     v_funnel_rows := v_funnel_rows + v_funnel;
     v_ledger_rows := v_ledger_rows + v_ledger;
@@ -239,13 +252,13 @@ BEGIN
   IF pg_catalog.cardinality(v_references) > 0 THEN
     DELETE FROM convert.post_purchase_changeset_ledger l
      USING ROWS FROM (pg_catalog.unnest(v_tenants), pg_catalog.unnest(v_references))
-           AS d(tenant_id, reference_id)
-     WHERE l.tenant_id = d.tenant_id AND l.reference_id = d.reference_id;
+           AS d(workspace_id, reference_id)
+     WHERE l.workspace_id = d.workspace_id AND l.reference_id = d.reference_id;
     GET DIAGNOSTICS v_deleted_ledger = ROW_COUNT;
     DELETE FROM convert.post_purchase_funnel_state f
      USING ROWS FROM (pg_catalog.unnest(v_tenants), pg_catalog.unnest(v_references))
-           AS d(tenant_id, reference_id)
-     WHERE f.tenant_id = d.tenant_id AND f.reference_id = d.reference_id;
+           AS d(workspace_id, reference_id)
+     WHERE f.workspace_id = d.workspace_id AND f.reference_id = d.reference_id;
     GET DIAGNOSTICS v_deleted_funnel = ROW_COUNT;
   END IF;
 
@@ -279,8 +292,8 @@ BEGIN
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
 
-  DELETE FROM convert.hosted_survey_submissions WHERE (tenant_id, token_jti) IN (
-    SELECT tenant_id, token_jti FROM convert.hosted_survey_submissions WHERE created_at < v_cutoff
+  DELETE FROM convert.hosted_survey_submissions WHERE (workspace_id, token_jti) IN (
+    SELECT workspace_id, token_jti FROM convert.hosted_survey_submissions WHERE created_at < v_cutoff
      ORDER BY created_at LIMIT p_batch_limit);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   RETURN v_total + v_count;
@@ -304,7 +317,7 @@ BEGIN
     RAISE EXCEPTION 'redact_customer_orders: tenant does not match the current tenant scope'
       USING ERRCODE = '42501';
   END IF;
-  PERFORM 1 FROM convert.tenants WHERE tenant_id = p_tenant_id FOR KEY SHARE;
+  PERFORM 1 FROM convert.tenants WHERE workspace_id = p_tenant_id FOR KEY SHARE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'redact_customer_orders: unknown tenant'
       USING ERRCODE = '42501';
@@ -330,7 +343,7 @@ BEGIN
     pg_catalog.hashtextextended('convert.copurchase:' || p_tenant_id::pg_catalog.text, 0));
 
   -- Record opaque SHA-256 exclusion digests for both raw and canonical Shopify GID forms before erasing rows.
-  INSERT INTO convert.redacted_orders (tenant_id, order_id_hash)
+  INSERT INTO convert.redacted_orders (workspace_id, order_id_hash)
   SELECT p_tenant_id,
          pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(k.key, 'UTF8')), 'hex')
     FROM (
@@ -345,22 +358,22 @@ BEGIN
         FROM pg_catalog.unnest(v_order_ids) AS o(id)
        WHERE o.id ~ '^gid://shopify/Order/[1-9][0-9]{0,19}$'
     ) k
-  ON CONFLICT (tenant_id, order_id_hash) DO NOTHING;
+  ON CONFLICT (workspace_id, order_id_hash) DO NOTHING;
 
   DELETE FROM convert.survey_responses
-   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+   WHERE workspace_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
   DELETE FROM convert.survey_impressions
-   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+   WHERE workspace_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
   DELETE FROM convert.hosted_survey_submissions
-   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+   WHERE workspace_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
   DELETE FROM convert.experiment_exposures
-   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+   WHERE workspace_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
 
@@ -370,7 +383,7 @@ BEGIN
       INTO v_tokens
       FROM convert.order_receipts r
      CROSS JOIN LATERAL (VALUES (r.checkout_token), (r.order_token)) AS t(token)
-     WHERE r.tenant_id = p_tenant_id AND r.order_id = ANY (v_order_ids) AND t.token IS NOT NULL;
+     WHERE r.workspace_id = p_tenant_id AND r.order_id = ANY (v_order_ids) AND t.token IS NOT NULL;
     SELECT pg_catalog.array_agg(DISTINCT m.id)
       INTO v_references
       FROM (
@@ -379,10 +392,10 @@ BEGIN
         SELECT t.id FROM pg_catalog.unnest(coalesce(v_tokens, '{}')) AS t(id)
         UNION ALL
         SELECT l.reference_id FROM convert.post_purchase_changeset_ledger l
-         WHERE l.tenant_id = p_tenant_id AND l.order_id = ANY (v_order_ids)
+         WHERE l.workspace_id = p_tenant_id AND l.order_id = ANY (v_order_ids)
         UNION ALL
         SELECT f.reference_id FROM convert.post_purchase_funnel_state f
-         WHERE f.tenant_id = p_tenant_id AND f.order_id = ANY (v_order_ids)
+         WHERE f.workspace_id = p_tenant_id AND f.order_id = ANY (v_order_ids)
       ) m(id);
     EXIT WHEN v_references <@ v_locked;
     PERFORM convert.lock_post_purchase_references(p_tenant_id, v_references);
@@ -390,36 +403,36 @@ BEGIN
   END LOOP;
 
   DELETE FROM convert.order_receipts
-   WHERE tenant_id = p_tenant_id AND order_id = ANY (v_order_ids);
+   WHERE workspace_id = p_tenant_id AND order_id = ANY (v_order_ids);
   GET DIAGNOSTICS v_receipts = ROW_COUNT;
   v_total := v_total + v_receipts;
 
   -- Ledger rows first, then funnel rows, the order every post-purchase writer and the retention purge use.
   DELETE FROM convert.post_purchase_changeset_ledger
-   WHERE tenant_id = p_tenant_id AND reference_id = ANY (v_references);
+   WHERE workspace_id = p_tenant_id AND reference_id = ANY (v_references);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
   DELETE FROM convert.post_purchase_funnel_state
-   WHERE tenant_id = p_tenant_id AND reference_id = ANY (v_references);
+   WHERE workspace_id = p_tenant_id AND reference_id = ANY (v_references);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
 
   IF v_receipts > 0 THEN
     INSERT INTO convert.tenant_order_counters AS c
-      (tenant_id, order_count, next_copurchase_refresh_at_order, copurchase_rebuild_required)
+      (workspace_id, order_count, next_copurchase_refresh_at_order, copurchase_rebuild_required)
     SELECT p_tenant_id, n, n + 1, true
-      FROM (SELECT pg_catalog.count(*) AS n FROM convert.order_receipts WHERE tenant_id = p_tenant_id) remaining
-    ON CONFLICT (tenant_id) DO UPDATE
+      FROM (SELECT pg_catalog.count(*) AS n FROM convert.order_receipts WHERE workspace_id = p_tenant_id) remaining
+    ON CONFLICT (workspace_id) DO UPDATE
        SET order_count = excluded.order_count,
            next_copurchase_refresh_at_order = excluded.next_copurchase_refresh_at_order,
            copurchase_rebuild_required = true,
            updated_at = pg_catalog.now();
-    DELETE FROM convert.copurchase_edges WHERE tenant_id = p_tenant_id;
-    DELETE FROM convert.copurchase_product_counts WHERE tenant_id = p_tenant_id;
-    DELETE FROM convert.copurchase_variant_counts WHERE tenant_id = p_tenant_id;
+    DELETE FROM convert.copurchase_edges WHERE workspace_id = p_tenant_id;
+    DELETE FROM convert.copurchase_product_counts WHERE workspace_id = p_tenant_id;
+    DELETE FROM convert.copurchase_variant_counts WHERE workspace_id = p_tenant_id;
   END IF;
 
-  INSERT INTO convert.gdpr_redaction_audit (tenant_id, deleted_receipt_count, redaction_kind)
+  INSERT INTO convert.gdpr_redaction_audit (workspace_id, deleted_receipt_count, redaction_kind)
   VALUES (p_tenant_id, v_receipts, 'customer');
   RETURN v_total;
 END
@@ -436,14 +449,14 @@ BEGIN
     RAISE EXCEPTION 'redact_tenant_order_receipts: tenant does not match the current tenant scope'
       USING ERRCODE = '42501';
   END IF;
-  PERFORM 1 FROM convert.tenants WHERE tenant_id = p_tenant_id AND status = 'uninstalled';
+  PERFORM 1 FROM convert.tenants WHERE workspace_id = p_tenant_id AND status = 'uninstalled';
   IF NOT FOUND THEN
     RAISE EXCEPTION 'redact_tenant_order_receipts: tenant is not uninstalled'
       USING ERRCODE = '42501';
   END IF;
-  DELETE FROM convert.order_receipts WHERE tenant_id = p_tenant_id;
+  DELETE FROM convert.order_receipts WHERE workspace_id = p_tenant_id;
   GET DIAGNOSTICS deleted_count = ROW_COUNT;
-  INSERT INTO convert.gdpr_redaction_audit (tenant_id, deleted_receipt_count)
+  INSERT INTO convert.gdpr_redaction_audit (workspace_id, deleted_receipt_count)
   VALUES (p_tenant_id, deleted_count);
   RETURN deleted_count;
 END
@@ -461,15 +474,15 @@ BEGIN
     RAISE EXCEPTION 'redact_tenant_shop_data: tenant does not match the current tenant scope'
       USING ERRCODE = '42501';
   END IF;
-  PERFORM 1 FROM convert.tenants WHERE tenant_id = p_tenant_id AND status = 'uninstalled';
+  PERFORM 1 FROM convert.tenants WHERE workspace_id = p_tenant_id AND status = 'uninstalled';
   IF NOT FOUND THEN
     RAISE EXCEPTION 'redact_tenant_shop_data: tenant is not uninstalled'
       USING ERRCODE = '42501';
   END IF;
-  DELETE FROM convert.config_apply_receipts WHERE tenant_id = p_tenant_id;
+  DELETE FROM convert.config_apply_receipts WHERE workspace_id = p_tenant_id;
   GET DIAGNOSTICS v_count = ROW_COUNT;
   v_total := v_total + v_count;
-  DELETE FROM convert.redacted_orders WHERE tenant_id = p_tenant_id;
+  DELETE FROM convert.redacted_orders WHERE workspace_id = p_tenant_id;
   IF pg_catalog.to_regclass('public.workflow_runs') IS NOT NULL THEN
     DELETE FROM public.workflow_runs WHERE workspace_id = p_tenant_id::pg_catalog.text;
     GET DIAGNOSTICS v_count = ROW_COUNT;
@@ -477,7 +490,7 @@ BEGIN
   END IF;
   UPDATE convert.config_audit_log
      SET actor = 'redacted', profile_digest = 'redacted', summary_json = '{"redacted": true}'::pg_catalog.jsonb
-   WHERE tenant_id = p_tenant_id
+   WHERE workspace_id = p_tenant_id
      AND (actor IS DISTINCT FROM 'redacted'
           OR profile_digest IS DISTINCT FROM 'redacted'
           OR summary_json IS DISTINCT FROM '{"redacted": true}'::pg_catalog.jsonb);
@@ -500,10 +513,10 @@ BEGIN
     RETURN NULL;
   END IF;
   WITH matched AS (
-    SELECT t.tenant_id
+    SELECT t.workspace_id
       FROM convert.host_connections hc
       JOIN convert.tenants t
-        ON t.tenant_id = hc.tenant_id
+        ON t.workspace_id = hc.workspace_id
        AND t.host = hc.host
        AND t.deployment = hc.deployment
      WHERE hc.host = 'shopify'
@@ -514,7 +527,7 @@ BEGIN
        AND t.status = 'active'
      LIMIT 2
   )
-  SELECT CASE WHEN count(*) = 1 THEN (pg_catalog.array_agg(tenant_id))[1] ELSE NULL END
+  SELECT CASE WHEN count(*) = 1 THEN (pg_catalog.array_agg(workspace_id))[1] ELSE NULL END
     INTO v_tenant_id
     FROM matched;
   RETURN v_tenant_id;
@@ -535,7 +548,7 @@ BEGIN
   SELECT pg_catalog.count(*) INTO v_key_count
   FROM (
     SELECT DISTINCT
-      e.tenant_id,
+      e.workspace_id,
       e.experiment_key,
       pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS cohort_date
     FROM old_rows e
@@ -546,42 +559,42 @@ BEGIN
     -- instead of thousands of per-day advisory locks that could exhaust PostgreSQL's shared lock table (53200).
     PERFORM pg_catalog.pg_advisory_xact_lock(
       pg_catalog.hashtextextended(
-        'convert.rollup_tenant:' || pg_catalog.lower(t.tenant_id::pg_catalog.text),
+        'convert.rollup_tenant:' || pg_catalog.lower(t.workspace_id::pg_catalog.text),
         0::pg_catalog.int8
       )
     )
-    FROM (SELECT DISTINCT e.tenant_id FROM old_rows e ORDER BY e.tenant_id) t;
+    FROM (SELECT DISTINCT e.workspace_id FROM old_rows e ORDER BY e.workspace_id) t;
   ELSE
     PERFORM pg_catalog.pg_advisory_xact_lock_shared(
       pg_catalog.hashtextextended(
-        'convert.rollup_tenant:' || pg_catalog.lower(t.tenant_id::pg_catalog.text),
+        'convert.rollup_tenant:' || pg_catalog.lower(t.workspace_id::pg_catalog.text),
         0::pg_catalog.int8
       )
     )
-    FROM (SELECT DISTINCT e.tenant_id FROM old_rows e ORDER BY e.tenant_id) t;
+    FROM (SELECT DISTINCT e.workspace_id FROM old_rows e ORDER BY e.workspace_id) t;
 
     PERFORM pg_catalog.pg_advisory_xact_lock(
       pg_catalog.hashtextextended(
-        'convert.rollup:' || pg_catalog.lower(d.tenant_id::pg_catalog.text) || ':' || d.experiment_key || ':' || d.cohort_day,
+        'convert.rollup:' || pg_catalog.lower(d.workspace_id::pg_catalog.text) || ':' || d.experiment_key || ':' || d.cohort_day,
         0::pg_catalog.int8
       )
     )
     FROM (
-      SELECT k.tenant_id, k.experiment_key, k.cohort_day
+      SELECT k.workspace_id, k.experiment_key, k.cohort_day
       FROM (
         SELECT DISTINCT
-          e.tenant_id,
+          e.workspace_id,
           e.experiment_key,
           pg_catalog.to_char(pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date, 'YYYY-MM-DD') AS cohort_day
         FROM old_rows e
       ) k
-      ORDER BY k.tenant_id, k.experiment_key COLLATE "C", k.cohort_day
+      ORDER BY k.workspace_id, k.experiment_key COLLATE "C", k.cohort_day
     ) d;
   END IF;
 
   WITH deltas AS (
     SELECT
-      e.tenant_id,
+      e.workspace_id,
       pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS rollup_date,
       e.experiment_key,
       e.variant_key,
@@ -605,7 +618,7 @@ BEGIN
     GROUP BY 1, 2, 3, 4, 5, 6, 7
   ), locked AS (
     SELECT
-      r.tenant_id,
+      r.workspace_id,
       r.rollup_date,
       r.experiment_key,
       r.variant_key,
@@ -618,7 +631,7 @@ BEGIN
       d.d_squares
     FROM convert.experiment_exposures_rollup_daily r
     JOIN deltas d
-      ON r.tenant_id = d.tenant_id
+      ON r.workspace_id = d.workspace_id
      AND r.rollup_date = d.rollup_date
      AND r.experiment_key = d.experiment_key
      AND r.variant_key = d.variant_key
@@ -626,7 +639,7 @@ BEGIN
      AND r.conversion_currency IS NOT DISTINCT FROM d.conversion_currency
      AND r.unit_verified = d.unit_verified
     ORDER BY
-      r.tenant_id,
+      r.workspace_id,
       r.rollup_date,
       r.experiment_key COLLATE "C",
       r.variant_key COLLATE "C",
@@ -641,7 +654,7 @@ BEGIN
          revenue_cents = r.revenue_cents - l.d_revenue,
          sum_sq_revenue_cents = r.sum_sq_revenue_cents - l.d_squares
     FROM locked l
-   WHERE r.tenant_id = l.tenant_id
+   WHERE r.workspace_id = l.workspace_id
      AND r.rollup_date = l.rollup_date
      AND r.experiment_key = l.experiment_key
      AND r.variant_key = l.variant_key
@@ -667,7 +680,7 @@ BEGIN
   SELECT pg_catalog.count(*) INTO v_key_count
   FROM (
     SELECT DISTINCT
-      e.tenant_id,
+      e.workspace_id,
       e.experiment_key,
       pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS cohort_date
     FROM new_rows e
@@ -676,45 +689,45 @@ BEGIN
   IF v_key_count > 64 THEN
     PERFORM pg_catalog.pg_advisory_xact_lock(
       pg_catalog.hashtextextended(
-        'convert.rollup_tenant:' || pg_catalog.lower(t.tenant_id::pg_catalog.text),
+        'convert.rollup_tenant:' || pg_catalog.lower(t.workspace_id::pg_catalog.text),
         0::pg_catalog.int8
       )
     )
-    FROM (SELECT DISTINCT e.tenant_id FROM new_rows e ORDER BY e.tenant_id) t;
+    FROM (SELECT DISTINCT e.workspace_id FROM new_rows e ORDER BY e.workspace_id) t;
   ELSE
     PERFORM pg_catalog.pg_advisory_xact_lock_shared(
       pg_catalog.hashtextextended(
-        'convert.rollup_tenant:' || pg_catalog.lower(t.tenant_id::pg_catalog.text),
+        'convert.rollup_tenant:' || pg_catalog.lower(t.workspace_id::pg_catalog.text),
         0::pg_catalog.int8
       )
     )
-    FROM (SELECT DISTINCT e.tenant_id FROM new_rows e ORDER BY e.tenant_id) t;
+    FROM (SELECT DISTINCT e.workspace_id FROM new_rows e ORDER BY e.workspace_id) t;
 
     PERFORM pg_catalog.pg_advisory_xact_lock(
       pg_catalog.hashtextextended(
-        'convert.rollup:' || pg_catalog.lower(d.tenant_id::pg_catalog.text) || ':' || d.experiment_key || ':' || d.cohort_day,
+        'convert.rollup:' || pg_catalog.lower(d.workspace_id::pg_catalog.text) || ':' || d.experiment_key || ':' || d.cohort_day,
         0::pg_catalog.int8
       )
     )
     FROM (
-      SELECT k.tenant_id, k.experiment_key, k.cohort_day
+      SELECT k.workspace_id, k.experiment_key, k.cohort_day
       FROM (
         SELECT DISTINCT
-          e.tenant_id,
+          e.workspace_id,
           e.experiment_key,
           pg_catalog.to_char(pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date, 'YYYY-MM-DD') AS cohort_day
         FROM new_rows e
       ) k
-      ORDER BY k.tenant_id, k.experiment_key COLLATE "C", k.cohort_day
+      ORDER BY k.workspace_id, k.experiment_key COLLATE "C", k.cohort_day
     ) d;
   END IF;
 
   INSERT INTO convert.experiment_exposures_rollup_daily (
-    tenant_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency,
+    workspace_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency,
     unit_verified, exposures, orders, revenue_cents, sum_sq_revenue_cents
   )
   SELECT
-    s.tenant_id,
+    s.workspace_id,
     s.rollup_date,
     s.experiment_key,
     s.variant_key,
@@ -727,7 +740,7 @@ BEGIN
     s.sum_sq_revenue_cents
   FROM (
     SELECT
-      e.tenant_id,
+      e.workspace_id,
       pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS rollup_date,
       e.experiment_key,
       e.variant_key,
@@ -751,14 +764,14 @@ BEGIN
     GROUP BY 1, 2, 3, 4, 5, 6, 7
   ) s
   ORDER BY
-    s.tenant_id,
+    s.workspace_id,
     s.rollup_date,
     s.experiment_key COLLATE "C",
     s.variant_key COLLATE "C",
     s.currency_code COLLATE "C" NULLS FIRST,
     s.conversion_currency COLLATE "C" NULLS FIRST,
     s.unit_verified
-  ON CONFLICT ON CONSTRAINT uq_convert_experiment_exposures_rollup_daily
+  ON CONFLICT ON CONSTRAINT uq_convert_exp_exposures_rollup_daily_workspace
   DO UPDATE SET
     exposures = convert.experiment_exposures_rollup_daily.exposures + EXCLUDED.exposures,
     orders = convert.experiment_exposures_rollup_daily.orders + EXCLUDED.orders,
@@ -785,7 +798,7 @@ BEGIN
     SELECT 1
     FROM (
       SELECT
-        e.tenant_id,
+        e.workspace_id,
         pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS rollup_date,
         e.experiment_key,
         e.variant_key,
@@ -803,7 +816,7 @@ BEGIN
       FROM old_rows e
       UNION ALL
       SELECT
-        e.tenant_id,
+        e.workspace_id,
         pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS rollup_date,
         e.experiment_key,
         e.variant_key,
@@ -821,7 +834,7 @@ BEGIN
       FROM new_rows e
     ) s
     GROUP BY
-      s.tenant_id,
+      s.workspace_id,
       s.rollup_date,
       s.experiment_key,
       s.variant_key,
@@ -840,70 +853,70 @@ BEGIN
 
   SELECT pg_catalog.count(*) INTO v_key_count
   FROM (
-    SELECT e.tenant_id, e.experiment_key, pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS cohort_date
+    SELECT e.workspace_id, e.experiment_key, pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS cohort_date
     FROM old_rows e
     UNION
-    SELECT e.tenant_id, e.experiment_key, pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS cohort_date
+    SELECT e.workspace_id, e.experiment_key, pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS cohort_date
     FROM new_rows e
   ) d;
 
   IF v_key_count > 64 THEN
     PERFORM pg_catalog.pg_advisory_xact_lock(
       pg_catalog.hashtextextended(
-        'convert.rollup_tenant:' || pg_catalog.lower(t.tenant_id::pg_catalog.text),
+        'convert.rollup_tenant:' || pg_catalog.lower(t.workspace_id::pg_catalog.text),
         0::pg_catalog.int8
       )
     )
     FROM (
-      SELECT k.tenant_id
-      FROM (SELECT e.tenant_id FROM old_rows e UNION SELECT e.tenant_id FROM new_rows e) k
-      ORDER BY k.tenant_id
+      SELECT k.workspace_id
+      FROM (SELECT e.workspace_id FROM old_rows e UNION SELECT e.workspace_id FROM new_rows e) k
+      ORDER BY k.workspace_id
     ) t;
   ELSE
     PERFORM pg_catalog.pg_advisory_xact_lock_shared(
       pg_catalog.hashtextextended(
-        'convert.rollup_tenant:' || pg_catalog.lower(t.tenant_id::pg_catalog.text),
+        'convert.rollup_tenant:' || pg_catalog.lower(t.workspace_id::pg_catalog.text),
         0::pg_catalog.int8
       )
     )
     FROM (
-      SELECT k.tenant_id
-      FROM (SELECT e.tenant_id FROM old_rows e UNION SELECT e.tenant_id FROM new_rows e) k
-      ORDER BY k.tenant_id
+      SELECT k.workspace_id
+      FROM (SELECT e.workspace_id FROM old_rows e UNION SELECT e.workspace_id FROM new_rows e) k
+      ORDER BY k.workspace_id
     ) t;
 
     PERFORM pg_catalog.pg_advisory_xact_lock(
       pg_catalog.hashtextextended(
-        'convert.rollup:' || pg_catalog.lower(d.tenant_id::pg_catalog.text) || ':' || d.experiment_key || ':' || d.cohort_day,
+        'convert.rollup:' || pg_catalog.lower(d.workspace_id::pg_catalog.text) || ':' || d.experiment_key || ':' || d.cohort_day,
         0::pg_catalog.int8
       )
     )
     FROM (
-      SELECT k.tenant_id, k.experiment_key, k.cohort_day
+      SELECT k.workspace_id, k.experiment_key, k.cohort_day
       FROM (
         SELECT
-          e.tenant_id,
+          e.workspace_id,
           e.experiment_key,
           pg_catalog.to_char(pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date, 'YYYY-MM-DD') AS cohort_day
         FROM old_rows e
         UNION
         SELECT
-          e.tenant_id,
+          e.workspace_id,
           e.experiment_key,
           pg_catalog.to_char(pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date, 'YYYY-MM-DD') AS cohort_day
         FROM new_rows e
       ) k
-      ORDER BY k.tenant_id, k.experiment_key COLLATE "C", k.cohort_day
+      ORDER BY k.workspace_id, k.experiment_key COLLATE "C", k.cohort_day
     ) d;
   END IF;
 
   -- Seed any new destination buckets missing from the rollup table so the sorted FOR UPDATE below locks all buckets uniformly.
   INSERT INTO convert.experiment_exposures_rollup_daily (
-    tenant_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency,
+    workspace_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency,
     unit_verified, exposures, orders, revenue_cents, sum_sq_revenue_cents
   )
   SELECT
-    s.tenant_id,
+    s.workspace_id,
     s.rollup_date,
     s.experiment_key,
     s.variant_key,
@@ -916,7 +929,7 @@ BEGIN
     0::pg_catalog.numeric
   FROM (
     SELECT DISTINCT
-      e.tenant_id,
+      e.workspace_id,
       pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS rollup_date,
       e.experiment_key,
       e.variant_key,
@@ -928,7 +941,7 @@ BEGIN
     WHERE NOT EXISTS (
       SELECT 1
         FROM convert.experiment_exposures_rollup_daily r
-       WHERE r.tenant_id = e.tenant_id
+       WHERE r.workspace_id = e.workspace_id
          AND r.rollup_date = pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date
          AND r.experiment_key = e.experiment_key
          AND r.variant_key = e.variant_key
@@ -943,25 +956,25 @@ BEGIN
     )
   ) s
   ORDER BY
-    s.tenant_id,
+    s.workspace_id,
     s.rollup_date,
     s.experiment_key COLLATE "C",
     s.variant_key COLLATE "C",
     s.currency_code COLLATE "C" NULLS FIRST,
     s.conversion_currency COLLATE "C" NULLS FIRST,
     s.unit_verified
-  ON CONFLICT ON CONSTRAINT uq_convert_experiment_exposures_rollup_daily DO NOTHING;
+  ON CONFLICT ON CONSTRAINT uq_convert_exp_exposures_rollup_daily_workspace DO NOTHING;
 
   WITH deltas AS (
     SELECT
-      tenant_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency, unit_verified,
+      workspace_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency, unit_verified,
       pg_catalog.sum(d_exposures)::pg_catalog.int8 AS d_exposures,
       pg_catalog.sum(d_orders)::pg_catalog.int8 AS d_orders,
       pg_catalog.sum(d_revenue)::pg_catalog.numeric AS d_revenue,
       pg_catalog.sum(d_squares)::pg_catalog.numeric AS d_squares
     FROM (
       SELECT
-        e.tenant_id,
+        e.workspace_id,
         pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS rollup_date,
         e.experiment_key,
         e.variant_key,
@@ -979,7 +992,7 @@ BEGIN
       FROM old_rows e
       UNION ALL
       SELECT
-        e.tenant_id,
+        e.workspace_id,
         pg_catalog.timezone('UTC', e.exposed_at)::pg_catalog.date AS rollup_date,
         e.experiment_key,
         e.variant_key,
@@ -997,7 +1010,7 @@ BEGIN
       FROM new_rows e
     ) s
     GROUP BY
-      s.tenant_id,
+      s.workspace_id,
       s.rollup_date,
       s.experiment_key,
       s.variant_key,
@@ -1010,7 +1023,7 @@ BEGIN
         OR pg_catalog.sum(d_squares) <> 0
   ), locked AS (
     SELECT
-      r.tenant_id,
+      r.workspace_id,
       r.rollup_date,
       r.experiment_key,
       r.variant_key,
@@ -1023,7 +1036,7 @@ BEGIN
       d.d_squares
     FROM convert.experiment_exposures_rollup_daily r
     JOIN deltas d
-      ON r.tenant_id = d.tenant_id
+      ON r.workspace_id = d.workspace_id
      AND r.rollup_date = d.rollup_date
      AND r.experiment_key = d.experiment_key
      AND r.variant_key = d.variant_key
@@ -1031,7 +1044,7 @@ BEGIN
      AND r.conversion_currency IS NOT DISTINCT FROM d.conversion_currency
      AND r.unit_verified = d.unit_verified
     ORDER BY
-      r.tenant_id,
+      r.workspace_id,
       r.rollup_date,
       r.experiment_key COLLATE "C",
       r.variant_key COLLATE "C",
@@ -1046,7 +1059,7 @@ BEGIN
          revenue_cents = r.revenue_cents + l.d_revenue,
          sum_sq_revenue_cents = r.sum_sq_revenue_cents + l.d_squares
     FROM locked l
-   WHERE r.tenant_id = l.tenant_id
+   WHERE r.workspace_id = l.workspace_id
      AND r.rollup_date = l.rollup_date
      AND r.experiment_key = l.experiment_key
      AND r.variant_key = l.variant_key
@@ -2031,6 +2044,8 @@ ALTER TABLE ONLY public.workflow_steps
 
 CREATE INDEX idx_blocks_enabled_tenant_surface_slot ON convert.blocks USING btree (tenant_id, surface, slot, display_order, key) WHERE enabled;
 
+CREATE INDEX idx_blocks_enabled_workspace_surface_slot ON convert.blocks USING btree (workspace_id, surface, slot, display_order, key) WHERE enabled;
+
 CREATE INDEX idx_convert_blocks_tenant_surface_slot ON convert.blocks USING btree (tenant_id, surface, slot, display_order);
 
 CREATE INDEX idx_convert_config_audit_tenant_applied ON convert.config_audit_log USING btree (tenant_id, applied_at DESC);
@@ -2040,6 +2055,10 @@ CREATE INDEX idx_convert_config_audit_workspace_applied ON convert.config_audit_
 CREATE INDEX idx_convert_copurchase_lookup ON convert.copurchase_edges USING btree (tenant_id, source_product_id, confidence DESC, cooccurrence_count DESC);
 
 CREATE INDEX idx_convert_copurchase_target_variant ON convert.copurchase_edges USING btree (tenant_id, target_variant_id);
+
+CREATE INDEX idx_convert_copurchase_workspace_lookup ON convert.copurchase_edges USING btree (workspace_id, source_product_id, confidence DESC, cooccurrence_count DESC);
+
+CREATE INDEX idx_convert_copurchase_workspace_target_variant ON convert.copurchase_edges USING btree (workspace_id, target_variant_id);
 
 CREATE INDEX idx_convert_experiments_tenant_status ON convert.experiments USING btree (tenant_id, status);
 
@@ -2053,6 +2072,14 @@ CREATE INDEX idx_convert_exposures_unconverted_cart ON convert.experiment_exposu
 
 CREATE INDEX idx_convert_exposures_unconverted_cart_only ON convert.experiment_exposures USING btree (tenant_id, cart_token_hash) WHERE ((converted_at IS NULL) AND (cart_token_hash IS NOT NULL));
 
+CREATE INDEX idx_convert_exposures_workspace_exposed ON convert.experiment_exposures USING btree (workspace_id, exposed_at DESC);
+
+CREATE INDEX idx_convert_exposures_workspace_holdout_variants ON convert.experiment_exposures USING btree (workspace_id, experiment_key, variant_key) WHERE is_holdout;
+
+CREATE INDEX idx_convert_exposures_workspace_order ON convert.experiment_exposures USING btree (workspace_id, order_id) WHERE (order_id IS NOT NULL);
+
+CREATE INDEX idx_convert_exposures_workspace_unconverted_cart_only ON convert.experiment_exposures USING btree (workspace_id, cart_token_hash) WHERE ((converted_at IS NULL) AND (cart_token_hash IS NOT NULL));
+
 CREATE INDEX idx_convert_gdpr_redaction_audit_workspace ON convert.gdpr_redaction_audit USING btree (workspace_id, redacted_at DESC);
 
 CREATE INDEX idx_convert_host_connections_tenant ON convert.host_connections USING btree (tenant_id);
@@ -2061,17 +2088,27 @@ CREATE INDEX idx_convert_hosted_survey_submissions_created ON convert.hosted_sur
 
 CREATE INDEX idx_convert_hosted_survey_submissions_tenant_order ON convert.hosted_survey_submissions USING btree (tenant_id, order_id) WHERE (order_id IS NOT NULL);
 
+CREATE INDEX idx_convert_hosted_survey_submissions_workspace_order ON convert.hosted_survey_submissions USING btree (workspace_id, order_id) WHERE (order_id IS NOT NULL);
+
 CREATE INDEX idx_convert_landing_pages_tenant_enabled ON convert.landing_pages USING btree (tenant_id, enabled);
 
 CREATE INDEX idx_convert_order_receipts_tenant_checkout_token ON convert.order_receipts USING btree (tenant_id, checkout_token) WHERE (checkout_token IS NOT NULL);
 
 CREATE INDEX idx_convert_order_receipts_tenant_order_token ON convert.order_receipts USING btree (tenant_id, order_token) WHERE (order_token IS NOT NULL);
 
+CREATE INDEX idx_convert_order_receipts_workspace_checkout_token ON convert.order_receipts USING btree (workspace_id, checkout_token) WHERE (checkout_token IS NOT NULL);
+
+CREATE INDEX idx_convert_order_receipts_workspace_order_token ON convert.order_receipts USING btree (workspace_id, order_token) WHERE (order_token IS NOT NULL);
+
 CREATE INDEX idx_convert_pp_funnel_tenant_order ON convert.post_purchase_funnel_state USING btree (tenant_id, order_id) WHERE (order_id IS NOT NULL);
 
 CREATE INDEX idx_convert_pp_funnel_tenant_updated ON convert.post_purchase_funnel_state USING btree (tenant_id, updated_at);
 
 CREATE INDEX idx_convert_pp_funnel_updated ON convert.post_purchase_funnel_state USING btree (updated_at);
+
+CREATE INDEX idx_convert_pp_funnel_workspace_order ON convert.post_purchase_funnel_state USING btree (workspace_id, order_id) WHERE (order_id IS NOT NULL);
+
+CREATE INDEX idx_convert_pp_funnel_workspace_updated ON convert.post_purchase_funnel_state USING btree (workspace_id, updated_at);
 
 CREATE INDEX idx_convert_pp_ledger_signed ON convert.post_purchase_changeset_ledger USING btree (signed_at);
 
@@ -2080,6 +2117,10 @@ CREATE INDEX idx_convert_pp_ledger_tenant_order ON convert.post_purchase_changes
 CREATE INDEX idx_convert_pp_ledger_tenant_reference ON convert.post_purchase_changeset_ledger USING btree (tenant_id, reference_id);
 
 CREATE INDEX idx_convert_pp_ledger_tenant_signed ON convert.post_purchase_changeset_ledger USING btree (tenant_id, signed_at);
+
+CREATE INDEX idx_convert_pp_ledger_workspace_order ON convert.post_purchase_changeset_ledger USING btree (workspace_id, order_id) WHERE (order_id IS NOT NULL);
+
+CREATE INDEX idx_convert_pp_ledger_workspace_signed ON convert.post_purchase_changeset_ledger USING btree (workspace_id, signed_at);
 
 CREATE INDEX idx_convert_promo_placements_tenant_kind ON convert.promo_placements USING btree (tenant_id, kind, enabled);
 
@@ -2091,6 +2132,10 @@ CREATE INDEX idx_convert_survey_impressions_tenant_impressed ON convert.survey_i
 
 CREATE INDEX idx_convert_survey_impressions_tenant_order ON convert.survey_impressions USING btree (tenant_id, order_id);
 
+CREATE INDEX idx_convert_survey_impressions_workspace_impressed ON convert.survey_impressions USING btree (workspace_id, impressed_at DESC);
+
+CREATE INDEX idx_convert_survey_impressions_workspace_order ON convert.survey_impressions USING btree (workspace_id, order_id);
+
 CREATE INDEX idx_convert_survey_responses_backfill ON convert.survey_responses USING btree (tenant_id, metafield_status, metafield_attempts, submitted_at) WHERE (metafield_status = ANY (ARRAY['failed'::text, 'pending'::text]));
 
 CREATE INDEX idx_convert_survey_responses_follow_up_backfill ON convert.survey_responses USING btree (tenant_id, follow_up_metafield_status, follow_up_metafield_attempts, follow_up_submitted_at) WHERE ((follow_up_submitted_at IS NOT NULL) AND (follow_up_metafield_status = ANY (ARRAY['failed'::text, 'pending'::text])));
@@ -2101,7 +2146,17 @@ CREATE INDEX idx_convert_survey_responses_tenant_order ON convert.survey_respons
 
 CREATE INDEX idx_convert_survey_responses_tenant_submitted ON convert.survey_responses USING btree (tenant_id, submitted_at DESC);
 
+CREATE INDEX idx_convert_survey_responses_workspace_backfill ON convert.survey_responses USING btree (workspace_id, metafield_status, metafield_attempts, submitted_at) WHERE (metafield_status = ANY (ARRAY['failed'::text, 'pending'::text]));
+
+CREATE INDEX idx_convert_survey_responses_workspace_follow_up_backfill ON convert.survey_responses USING btree (workspace_id, follow_up_metafield_status, follow_up_metafield_attempts, follow_up_submitted_at) WHERE ((follow_up_submitted_at IS NOT NULL) AND (follow_up_metafield_status = ANY (ARRAY['failed'::text, 'pending'::text])));
+
+CREATE INDEX idx_convert_survey_responses_workspace_order ON convert.survey_responses USING btree (workspace_id, order_id);
+
+CREATE INDEX idx_convert_survey_responses_workspace_submitted ON convert.survey_responses USING btree (workspace_id, submitted_at DESC);
+
 CREATE INDEX idx_experiment_exposures_tenant_exp_cover ON convert.experiment_exposures USING btree (tenant_id, experiment_id, exposed_at DESC) INCLUDE (variant_key, converted_at, attributed_revenue_cents, currency_code, experiment_key, attributed_currency_code, monetary_unit_verified);
+
+CREATE INDEX idx_experiment_exposures_workspace_exp_cover ON convert.experiment_exposures USING btree (workspace_id, experiment_id, exposed_at DESC) INCLUDE (variant_key, converted_at, attributed_revenue_cents, currency_code, experiment_key, attributed_currency_code, monetary_unit_verified);
 
 CREATE INDEX idx_experiments_live_tenant_surface_slot ON convert.experiments USING btree (tenant_id, surface, slot, key) WHERE (status = ANY (ARRAY['running'::text, 'concluded'::text]));
 
@@ -2246,6 +2301,16 @@ CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.tenan
 
 CREATE TRIGGER sync_tenant_workspace_id BEFORE INSERT OR UPDATE ON convert.tenants FOR EACH ROW EXECUTE FUNCTION convert.sync_tenant_workspace_id();
 
+CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.experiment_exposures FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('25002');
+
+CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.hosted_survey_submissions FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('25005');
+
+CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.survey_impressions FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('25003');
+
+CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.survey_responses FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('25004');
+
+CREATE TRIGGER zz_guard_workspace_insert BEFORE INSERT ON convert.tenants FOR EACH ROW EXECUTE FUNCTION convert.guard_workspace_insert('25001');
+
 ALTER TABLE ONLY convert.blocks
     ADD CONSTRAINT blocks_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
@@ -2299,6 +2364,9 @@ ALTER TABLE ONLY convert.experiment_exposures
 
 ALTER TABLE ONLY convert.experiment_exposures
     ADD CONSTRAINT experiment_exposures_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY convert.experiment_exposures
+    ADD CONSTRAINT experiment_exposures_workspace_id_experiment_id_fkey FOREIGN KEY (workspace_id, experiment_id) REFERENCES convert.experiments(workspace_id, experiment_id) ON DELETE SET NULL (experiment_id);
 
 ALTER TABLE ONLY convert.experiment_exposures
     ADD CONSTRAINT experiment_exposures_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
@@ -2390,6 +2458,9 @@ ALTER TABLE ONLY convert.survey_impressions
 ALTER TABLE ONLY convert.survey_impressions
     ADD CONSTRAINT survey_impressions_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.survey_impressions
+    ADD CONSTRAINT survey_impressions_workspace_id_survey_id_fkey FOREIGN KEY (workspace_id, survey_id) REFERENCES convert.survey_questions(workspace_id, survey_id) ON DELETE SET NULL (survey_id);
+
 ALTER TABLE ONLY convert.survey_questions
     ADD CONSTRAINT survey_questions_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
@@ -2405,6 +2476,9 @@ ALTER TABLE ONLY convert.survey_responses
 ALTER TABLE ONLY convert.survey_responses
     ADD CONSTRAINT survey_responses_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY convert.survey_responses
+    ADD CONSTRAINT survey_responses_workspace_id_survey_id_fkey FOREIGN KEY (workspace_id, survey_id) REFERENCES convert.survey_questions(workspace_id, survey_id) ON DELETE SET NULL (survey_id);
+
 ALTER TABLE ONLY convert.tenant_order_counters
     ADD CONSTRAINT tenant_order_counters_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES convert.tenants(tenant_id) ON DELETE CASCADE;
 
@@ -2419,45 +2493,45 @@ ALTER TABLE ONLY public.workflow_steps
 
 ALTER TABLE convert.blocks ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY blocks_tenant_isolation ON convert.blocks USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY blocks_tenant_isolation ON convert.blocks USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.config_apply_receipts ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE convert.config_audit_log ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY config_audit_log_tenant_isolation ON convert.config_audit_log USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY config_audit_log_tenant_isolation ON convert.config_audit_log USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.copurchase_edges ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY copurchase_edges_tenant_isolation ON convert.copurchase_edges USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY copurchase_edges_tenant_isolation ON convert.copurchase_edges USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.copurchase_product_counts ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY copurchase_product_counts_tenant_isolation ON convert.copurchase_product_counts USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY copurchase_product_counts_tenant_isolation ON convert.copurchase_product_counts USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.copurchase_variant_counts ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY copurchase_variant_counts_tenant_isolation ON convert.copurchase_variant_counts USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY copurchase_variant_counts_tenant_isolation ON convert.copurchase_variant_counts USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.events_rollup_daily ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY events_rollup_daily_tenant_isolation ON convert.events_rollup_daily USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY events_rollup_daily_tenant_isolation ON convert.events_rollup_daily USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.experiment_exposures ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE convert.experiment_exposures_rollup_daily ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY experiment_exposures_tenant_isolation ON convert.experiment_exposures USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY experiment_exposures_tenant_isolation ON convert.experiment_exposures USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.experiments ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY experiments_tenant_isolation ON convert.experiments USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY experiments_tenant_isolation ON convert.experiments USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.gdpr_redaction_audit ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE convert.host_connections ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY host_connections_tenant_isolation ON convert.host_connections USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY host_connections_tenant_isolation ON convert.host_connections USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.hosted_survey_submissions ENABLE ROW LEVEL SECURITY;
 
@@ -2465,11 +2539,11 @@ ALTER TABLE convert.installed_app_extensions ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE convert.landing_pages ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY landing_pages_tenant_isolation ON convert.landing_pages USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY landing_pages_tenant_isolation ON convert.landing_pages USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.order_receipts ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY order_receipts_tenant_isolation ON convert.order_receipts USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY order_receipts_tenant_isolation ON convert.order_receipts USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.post_purchase_changeset_ledger ENABLE ROW LEVEL SECURITY;
 
@@ -2477,7 +2551,7 @@ ALTER TABLE convert.post_purchase_funnel_state ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE convert.promo_placements ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY promo_placements_tenant_isolation ON convert.promo_placements USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY promo_placements_tenant_isolation ON convert.promo_placements USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.quizzes ENABLE ROW LEVEL SECURITY;
 
@@ -2485,45 +2559,45 @@ ALTER TABLE convert.redacted_orders ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE convert.rulesets ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY rulesets_tenant_isolation ON convert.rulesets USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY rulesets_tenant_isolation ON convert.rulesets USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.survey_impressions ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY survey_impressions_tenant_isolation ON convert.survey_impressions USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY survey_impressions_tenant_isolation ON convert.survey_impressions USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.survey_questions ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY survey_questions_tenant_isolation ON convert.survey_questions USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY survey_questions_tenant_isolation ON convert.survey_questions USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.survey_responses ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY survey_responses_tenant_isolation ON convert.survey_responses USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY survey_responses_tenant_isolation ON convert.survey_responses USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.config_apply_receipts USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.config_apply_receipts USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.experiment_exposures_rollup_daily USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.experiment_exposures_rollup_daily USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.gdpr_redaction_audit USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.gdpr_redaction_audit USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.hosted_survey_submissions USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.hosted_survey_submissions USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.installed_app_extensions USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.installed_app_extensions USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.post_purchase_changeset_ledger USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.post_purchase_changeset_ledger USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.post_purchase_funnel_state USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.post_purchase_funnel_state USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.quizzes USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.quizzes USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.redacted_orders USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.redacted_orders USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
-CREATE POLICY tenant_isolation ON convert.tenant_order_counters USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenant_isolation ON convert.tenant_order_counters USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE convert.tenant_order_counters ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE convert.tenants ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY tenants_tenant_isolation ON convert.tenants USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+CREATE POLICY tenants_tenant_isolation ON convert.tenants USING ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 CREATE POLICY tenant_isolation ON public.workflow_runs USING ((workspace_id = (( SELECT public.archway_tenant_id() AS archway_tenant_id))::text)) WITH CHECK ((workspace_id = (( SELECT public.archway_tenant_id() AS archway_tenant_id))::text));
 

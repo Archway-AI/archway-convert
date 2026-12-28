@@ -362,6 +362,87 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
     ).toHaveLength(1);
   });
 
+  it("settles a current submission behind a legacy first claim and writes one metafield", async () => {
+    const orderId = "gid://shopify/Order/7202";
+    const body = { tenantId: tenantA, orderId, selectedOptionKey: "tiktok" };
+    const legacy = await h.db.pool.connect();
+    let duplicate: Promise<Response> | undefined;
+    try {
+      await legacy.query("begin; set local role convert_app");
+      await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
+      const claim = await legacy.query(
+        `insert into convert.survey_responses
+           (tenant_id, survey_id, survey_key, order_id, selected_option_key,
+            metafield_status, metafield_claimed_at)
+         select tenant_id, survey_id, key, $3, 'facebook', 'pending', now()
+         from convert.survey_questions where tenant_id = $1 and key = $2 and enabled
+         on conflict (tenant_id, survey_key, order_id) do nothing`,
+        [tenantA, SURVEY, orderId],
+      );
+      expect(claim.rowCount).toBe(1);
+      duplicate = submit(body);
+      await expect
+        .poll(
+          async () => {
+            const wait = await legacy.query(
+              `select pid from pg_locks
+             where locktype = 'advisory' and objsubid = 2 and not granted
+               and pg_backend_pid() = any(pg_blocking_pids(pid))`,
+            );
+            return wait.rowCount;
+          },
+          { timeout: 2000 },
+        )
+        .toBe(1);
+      await legacy.query("commit");
+
+      const pending = await duplicate;
+      expect(pending.status).toBe(200);
+      expect(await pending.json()).toEqual({
+        status: "recorded",
+        alreadySubmitted: true,
+        metafield: "pending",
+      });
+      const writes = () => h.hostPort.metafieldWrites.filter((w) => w.orderId === orderId);
+      expect(writes()).toHaveLength(0);
+
+      // The old pod performs its host call after the claim commits and then records the outcome.
+      const outcome = await h.hostPort.writeOrderMetafield({
+        tenantId: tenantA,
+        orderId,
+        namespace: "archway_convert",
+        key: "attribution_source",
+        value: "facebook",
+        type: "single_line_text_field",
+      });
+      expect(outcome.status).toBe("written");
+      await legacy.query("begin; set local role convert_app");
+      await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
+      const persisted = await legacy.query(
+        `update convert.survey_responses
+         set metafield_status = $4, metafield_claimed_at = null, metafield_written_at = now()
+         where tenant_id = $1 and survey_key = $2 and order_id = $3 and metafield_status = 'pending'
+         returning selected_option_key`,
+        [tenantA, SURVEY, orderId, outcome.status],
+      );
+      expect(persisted.rows).toEqual([{ selected_option_key: "facebook" }]);
+      await legacy.query("commit");
+
+      const settled = await submit(body);
+      expect(settled.status).toBe(200);
+      expect(await settled.json()).toEqual({
+        status: "recorded",
+        alreadySubmitted: true,
+        metafield: "written",
+      });
+      expect(writes()).toEqual([expect.objectContaining({ tenantId: tenantA, value: "facebook" })]);
+      expect(h.hostPort.events.filter((e) => e.properties["orderId"] === orderId)).toHaveLength(0);
+    } finally {
+      await legacy.query("rollback").finally(() => legacy.release());
+      await duplicate?.catch(() => undefined);
+    }
+  });
+
   it("retries a failed write even after its question was disabled, and only a failed one", async () => {
     h.hostPort.failMetafieldWrites("http_error");
     await submit({ tenantId: tenantA, orderId: "7301", selectedOptionKey: "google_search" });

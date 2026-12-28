@@ -145,7 +145,7 @@ async function holdoutVariantKeysBatch(
        cross join lateral (
          select e.variant_key
          from convert.experiment_exposures e
-         where e.tenant_id = $1 and e.experiment_key = t.experiment_key and e.is_holdout
+         where e.workspace_id = $1 and e.experiment_key = t.experiment_key and e.is_holdout
          order by e.variant_key asc
          limit 1
        ) as first_v
@@ -155,7 +155,7 @@ async function holdoutVariantKeysBatch(
        cross join lateral (
          select e.variant_key
          from convert.experiment_exposures e
-         where e.tenant_id = $1 and e.experiment_key = he.experiment_key and e.is_holdout
+         where e.workspace_id = $1 and e.experiment_key = he.experiment_key and e.is_holdout
            and e.variant_key > he.variant_key
          order by e.variant_key asc
          limit 1
@@ -164,7 +164,7 @@ async function holdoutVariantKeysBatch(
      select x.key as experiment_key, v->>'variantKey' as variant_key
      from convert.experiments x
      cross join lateral jsonb_array_elements(x.variants_json) v
-     where x.tenant_id = $1 and x.key = any($2::text[])
+     where x.workspace_id = $1 and x.key = any($2::text[])
        and coalesce((v->>'isHoldout')::boolean, false)
      union
      select experiment_key, variant_key from holdout_exposed`,
@@ -237,7 +237,7 @@ export async function refreshExperimentLiftBatch(
        on d.rollup_date = k.rollup_date
       and d.experiment_key = k.experiment_key
       and d.currency_code = k.currency_code
-     where d.tenant_id = $1
+     where d.workspace_id = $1
        and d.block_key = $5
      order by d.rollup_date,
               d.experiment_key collate "C",
@@ -312,7 +312,7 @@ export async function refreshExperimentLiftBatch(
         set incremental_revenue_cents = u.incremental_revenue_cents, updated_at = now()
        from unnest($2::date[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bigint[])
          as u(rollup_date, surface, slot, experiment_key, variant_key, currency_code, incremental_revenue_cents)
-      where d.tenant_id = $1
+      where d.workspace_id = $1
         and d.rollup_date = u.rollup_date
         and d.surface = u.surface
         and d.slot = u.slot

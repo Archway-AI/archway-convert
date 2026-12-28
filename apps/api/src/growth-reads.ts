@@ -51,7 +51,7 @@ export async function getSurveysSummary(client: DbClient, { tenantId, days }: Wi
        select survey_key,selected_option_key,selected_option_keys,submit_delta_ms,
               follow_up_submitted_at,nps_score,attributed_revenue_cents,currency_code
        from convert.survey_responses
-       where tenant_id=$1 and submitted_at>=now()-make_interval(days=>$2)
+       where workspace_id=$1 and submitted_at>=now()-make_interval(days=>$2)
      ), totals as (
        select survey_key,count(*)::int as responses,count(follow_up_submitted_at)::int as clarifications,
               percentile_cont(0.5) within group (order by submit_delta_ms) as median,
@@ -89,20 +89,20 @@ export async function getSurveysSummary(client: DbClient, { tenantId, days }: Wi
             (select hc.shop_domain
                from convert.tenants t
                join convert.host_connections hc
-                 on hc.tenant_id = t.tenant_id
+                 on hc.workspace_id = t.workspace_id
                 and hc.host = t.host
                 and hc.deployment = t.deployment
-              where t.tenant_id = $1
+              where t.workspace_id = $1
               limit 1) as "shopDomain"
      from (values (1)) anchor(n)
-     left join convert.survey_questions q on q.tenant_id=$1
+     left join convert.survey_questions q on q.workspace_id=$1
      left join totals t on t.survey_key=q.key
      left join (
        select survey_key,json_agg(options order by key) as answers from options group by survey_key
      ) a on a.survey_key=q.key
      left join (
        select survey_key,count(*)::int as impressions from convert.survey_impressions
-       where tenant_id=$1 and impressed_at>=now()-make_interval(days=>$2) group by survey_key
+       where workspace_id=$1 and impressed_at>=now()-make_interval(days=>$2) group by survey_key
      ) i on i.survey_key=q.key order by q.key`,
     [tenantId, days],
   );
@@ -204,7 +204,7 @@ export async function loadAnalyticsOverview(client: DbClient, { tenantId, days }
               r.exposures, r.orders, r.revenue_cents as revenue, r.sum_sq_revenue_cents as squares
        from convert.experiment_exposures_rollup_daily r
        cross join bounds b
-       where r.tenant_id = $1 and r.rollup_date > b.cutoff_date and r.exposures > 0
+       where r.workspace_id = $1 and r.rollup_date > b.cutoff_date and r.exposures > 0
        union all
        select e.experiment_key, e.variant_key, e.currency_code,
               case when e.converted_at is not null
@@ -216,7 +216,7 @@ export async function loadAnalyticsOverview(client: DbClient, { tenantId, days }
                 filter (where e.converted_at is not null), 0)::numeric as squares
        from convert.experiment_exposures e
        cross join bounds b
-       where e.tenant_id = $1 and e.exposed_at >= b.cutoff and e.exposed_at < b.next_day_utc
+       where e.workspace_id = $1 and e.exposed_at >= b.cutoff and e.exposed_at < b.next_day_utc
        group by e.experiment_key, e.variant_key, e.currency_code, 4, 5
      ), arms as materialized (
        select experiment_key, variant_key, currency_code, conversion_currency, unit_verified,
@@ -240,22 +240,22 @@ export async function loadAnalyticsOverview(client: DbClient, { tenantId, days }
      )
      select
        (select count(*)::int from convert.survey_impressions
-         where tenant_id=$1 and impressed_at>=now()-make_interval(days=>$2)) as "surveyImpressions",
+         where workspace_id=$1 and impressed_at>=now()-make_interval(days=>$2)) as "surveyImpressions",
        (select count(*)::int from convert.survey_responses
-         where tenant_id=$1 and submitted_at>=now()-make_interval(days=>$2)) as "surveyResponses",
+         where workspace_id=$1 and submitted_at>=now()-make_interval(days=>$2)) as "surveyResponses",
        coalesce((select json_agg(x order by x.key)
          from (select key,name,surface,status,variants_json,guardrails_json
-               from convert.experiments where tenant_id=$1) x), '[]'::json) as experiments,
+               from convert.experiments where workspace_id=$1) x), '[]'::json) as experiments,
        coalesce((select json_agg(c) from counts c), '[]'::json) as counts,
-       (select config_version::int from convert.tenants where tenant_id = $1) as "configVersion",
-       (select config_digest from convert.tenants where tenant_id = $1) as "configDigest",
+       (select config_version::int from convert.tenants where workspace_id = $1) as "configVersion",
+       (select config_digest from convert.tenants where workspace_id = $1) as "configDigest",
        (select hc.shop_domain
           from convert.tenants t
           join convert.host_connections hc
-            on hc.tenant_id = t.tenant_id
+            on hc.workspace_id = t.workspace_id
            and hc.host = t.host
            and hc.deployment = t.deployment
-         where t.tenant_id = $1
+         where t.workspace_id = $1
          limit 1) as "shopDomain"`,
     [tenantId, days],
   );
@@ -415,7 +415,7 @@ export async function getCopurchaseOpportunities(
             target_variant_id as "targetVariantId", cooccurrence_count::int as "cooccurrenceCount",
             support::float8 as support, confidence::float8 as confidence, lift::float8 as lift
        from convert.copurchase_edges
-      where tenant_id = $1
+      where workspace_id = $1
         and ($2::text is null or source_product_id = $2)
         and confidence >= $3 and support >= $4
       order by lift desc, confidence desc, cooccurrence_count desc, source_product_id asc,

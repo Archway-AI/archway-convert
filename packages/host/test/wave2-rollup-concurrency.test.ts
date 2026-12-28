@@ -9,11 +9,52 @@ import {
   hashCartToken,
   purgeShop,
   recordExposuresBatchDetailed,
+  type ExposureRecord,
   type OrderCreated,
 } from "../src/index.ts";
 import { createInMemoryHostPort } from "../src/testing.ts";
 
 const SUBJECT_KEY = new Secret("subject-hash-key-for-wave2-concurrency-0123456789");
+
+async function recordLegacyBatch(
+  pool: TestDb["pool"],
+  tenantId: string,
+  exposures: readonly ExposureRecord[],
+  ready: () => Promise<void>,
+) {
+  const client = await pool.connect();
+  try {
+    await client.query("begin; set local role convert_app");
+    await client.query("select set_config('app.current_tenant_id', $1, true)", [tenantId]);
+    await ready();
+    const query = client.query.bind(client);
+    // The Dec 25 exposure CTE differs in its physical column and two conflict targets.
+    const legacy = Object.assign(Object.create(client) as typeof client, {
+      query: ((sql: string, params: unknown[]) =>
+        query(sql.replace(/\bworkspace_id\b/g, "tenant_id"), params)) as typeof client.query,
+    });
+    const inserted = await recordExposuresBatchDetailed(legacy, tenantId, exposures);
+    await client.query("commit");
+    return inserted;
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+function twoWritersReady(): () => Promise<void> {
+  let releaseStart!: () => void;
+  const start = new Promise<void>((resolve) => {
+    releaseStart = resolve;
+  });
+  let arrived = 0;
+  return async () => {
+    if (++arrived === 2) releaseStart();
+    await start;
+  };
+}
 
 interface RollupRow {
   rollup_date: string;
@@ -67,6 +108,12 @@ async function assertRollupMatchesRaw(db: TestDb, tenantId: string): Promise<voi
        order by 1, 2, 3, 4 nulls first, 5 nulls first, 6`,
       [tenantId],
     );
+    const residual = await client.query(
+      `select 1 from convert.experiment_exposures_rollup_daily
+         where exposures < 0 or (exposures = 0 and
+           (orders <> 0 or revenue_cents <> 0 or sum_sq_revenue_cents <> 0))`,
+    );
+    expect(residual.rows).toEqual([]);
     return { raw: rawRes.rows, rollup: rollupRes.rows };
   });
   expect(rollup).toEqual(raw);
@@ -236,14 +283,13 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
     await assertRollupMatchesRaw(db, tenantId);
   });
 
-  it("escalates both rollupLocksCte and 0020 triggers symmetrically above 64 experiment-days with zero 40P01 lock-upgrade deadlocks", async () => {
+  it.each([64, 70])("matches legacy and workspace rollups at %i experiment-days", async (days) => {
     const { tenantId } = await seedTenant("gt64");
     const hostPort = createInMemoryHostPort();
     const orderDeps = { pool: db.pool, hostPort, subjectHashKey: SUBJECT_KEY };
 
-    // Seed two orders whose exposures each touch 70 distinct (experiment_key, cohort_day) keys (> 64 threshold).
-    const make70Exposures = (prefix: string, token: string) =>
-      Array.from({ length: 70 }, (_, idx) => {
+    const makeExposures = (prefix: string, token: string) =>
+      Array.from({ length: days }, (_, idx) => {
         const experimentKey = `exp_gt64_${String(idx).padStart(2, "0")}`;
         return {
           experimentKey,
@@ -265,18 +311,18 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
         };
       });
 
-    // Insert 70-key batches concurrently via production recordExposuresBatchDetailed (exercises CTE + INS trigger > 64).
+    // Both scopes enter their first insert on the same experiment-days together.
+    const readyFirst = twoWritersReady();
     const insSettled = await Promise.allSettled([
-      withTenantTransaction(db.pool, tenantId, (client) =>
-        recordExposuresBatchDetailed(client, tenantId, make70Exposures("a", "cart_gt64_a")),
-      ),
-      withTenantTransaction(db.pool, tenantId, (client) =>
-        recordExposuresBatchDetailed(client, tenantId, make70Exposures("b", "cart_gt64_b")),
-      ),
+      recordLegacyBatch(db.pool, tenantId, makeExposures("a", "cart_gt64_a"), readyFirst),
+      withTenantTransaction(db.pool, tenantId, async (client) => {
+        await readyFirst();
+        return recordExposuresBatchDetailed(client, tenantId, makeExposures("b", "cart_gt64_b"));
+      }),
     ]);
     expect(insSettled.filter((s) => s.status === "rejected")).toEqual([]);
 
-    // Run two concurrent >64-key attributions alongside a concurrent >64-key render batch (exercises CTE + UPD + INS > 64).
+    // Two renderers race on the same new subjects while two orders attribute other subjects.
     const orderFor = (id: string, token: string): OrderCreated => ({
       orderId: id,
       cartToken: token,
@@ -292,6 +338,15 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
       ],
       checkoutExperiments: {},
     });
+    const readyRepeat = twoWritersReady();
+    const overlapping = makeExposures("c", "cart_gt64_c");
+    const renderResults = Promise.all([
+      recordLegacyBatch(db.pool, tenantId, overlapping, readyRepeat),
+      withTenantTransaction(db.pool, tenantId, async (client) => {
+        await readyRepeat();
+        return recordExposuresBatchDetailed(client, tenantId, overlapping);
+      }),
+    ]);
     const mixedSettled = await Promise.allSettled([
       consumeOrderCreated(
         orderDeps,
@@ -303,21 +358,30 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
         tenantId,
         orderFor("gid://shopify/Order/990002", "cart_gt64_b"),
       ),
-      withTenantTransaction(db.pool, tenantId, (client) =>
-        recordExposuresBatchDetailed(client, tenantId, make70Exposures("c", "cart_gt64_c")),
-      ),
+      renderResults,
     ]);
     expect(mixedSettled.filter((s) => s.status === "rejected")).toEqual([]);
+    expect((await renderResults).map((inserted) => inserted.length).sort((a, b) => a - b)).toEqual([
+      0,
+      days,
+    ]);
     const counts = await withTenantTransaction(db.pool, tenantId, async (client) => {
-      const res = await client.query<{ total: number; converted: number }>(
-        `select count(*)::int as total, count(converted_at)::int as converted
+      const res = await client.query(
+        `select count(*)::int as total, count(converted_at)::int as converted,
+                (select sum(impressions)::int from convert.events_rollup_daily) as impressions,
+                (select sum(orders_count)::int from convert.events_rollup_daily) as orders
          from convert.experiment_exposures
-         where tenant_id = $1`,
+         where workspace_id = $1`,
         [tenantId],
       );
       return res.rows[0];
     });
-    expect(counts).toEqual({ total: 210, converted: 140 });
+    expect(counts).toEqual({
+      total: 3 * days,
+      converted: 2 * days,
+      impressions: 3 * days,
+      orders: 2 * days,
+    });
     await assertRollupMatchesRaw(db, tenantId);
   });
 

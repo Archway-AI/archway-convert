@@ -57,7 +57,7 @@ function publicQuestion(question: FollowUp | undefined) {
 
 async function isActive(client: DbClient, tenantId: string) {
   const tenant = await client.query<{ status: string }>(
-    "select status from convert.tenants where tenant_id = $1",
+    "select status from convert.tenants where workspace_id = $1",
     [tenantId],
   );
   return tenant.rows[0]?.status === "active";
@@ -66,12 +66,12 @@ async function isActive(client: DbClient, tenantId: string) {
 export async function recordImpression(client: DbClient, req: z.output<typeof ImpressionSchema>) {
   const result = await client.query<{ recorded: boolean }>(
     `with question as (
-      select tenant_id, survey_id, key from convert.survey_questions
-      where tenant_id = $1 and key = $2 and enabled
+      select workspace_id, survey_id, key from convert.survey_questions
+      where workspace_id = $1 and key = $2 and enabled
     ), inserted as (
-      insert into convert.survey_impressions (tenant_id,survey_id,survey_key,order_id,surface,slot)
-      select tenant_id,survey_id,key,$3,$4,$5 from question
-      on conflict (tenant_id,survey_key,order_id) do nothing returning 1
+      insert into convert.survey_impressions (workspace_id,survey_id,survey_key,order_id,surface,slot)
+      select workspace_id,survey_id,key,$3,$4,$5 from question
+      on conflict (workspace_id,survey_key,order_id) do nothing returning 1
     )
     select exists(select 1 from inserted) as recorded from question`,
     [req.tenantId, req.surveyKey, req.orderId, req.surface, req.slot],
@@ -92,12 +92,12 @@ export async function recordImpressionsBatch(
 ): Promise<void> {
   if (items.length === 0) return;
   await client.query(
-    `insert into convert.survey_impressions (tenant_id, survey_id, survey_key, order_id, surface, slot)
-     select q.tenant_id, q.survey_id, q.key, $2, x.surface, x.slot
+    `insert into convert.survey_impressions (workspace_id, survey_id, survey_key, order_id, surface, slot)
+     select q.workspace_id, q.survey_id, q.key, $2, x.surface, x.slot
      from unnest($3::text[], $4::text[], $5::text[]) as x(survey_key, surface, slot)
      join convert.survey_questions q
-       on q.tenant_id = $1 and q.key = x.survey_key and q.enabled
-     on conflict (tenant_id, survey_key, order_id) do nothing`,
+       on q.workspace_id = $1 and q.key = x.survey_key and q.enabled
+     on conflict (workspace_id, survey_key, order_id) do nothing`,
     [
       tenantId,
       orderId,
@@ -136,14 +136,14 @@ export async function recordImpressionsMultiOrderBatch(
     (a, b) => ascii(a.surveyKey, b.surveyKey) || ascii(a.orderId, b.orderId),
   );
   await client.query(
-    `insert into convert.survey_impressions (tenant_id, survey_id, survey_key, order_id, surface, slot)
-     select q.tenant_id, q.survey_id, q.key, x.order_id, x.surface, x.slot
+    `insert into convert.survey_impressions (workspace_id, survey_id, survey_key, order_id, surface, slot)
+     select q.workspace_id, q.survey_id, q.key, x.order_id, x.surface, x.slot
      from unnest($2::text[], $3::text[], $4::text[], $5::text[]) with ordinality
        as x(survey_key, order_id, surface, slot, ord)
      join convert.survey_questions q
-       on q.tenant_id = $1 and q.key = x.survey_key and q.enabled
+       on q.workspace_id = $1 and q.key = x.survey_key and q.enabled
      order by x.ord
-     on conflict (tenant_id, survey_key, order_id) do nothing`,
+     on conflict (workspace_id, survey_key, order_id) do nothing`,
     [
       tenantId,
       rows.map((item) => item.surveyKey),
@@ -236,8 +236,8 @@ async function lockStoredResponse(
             (r.survey_id is not null and q.survey_id is not null and r.survey_id = q.survey_id) as same_survey,
             q.incentive_json, q.follow_up_json, q.metafield_namespace, q.metafield_key
      from convert.survey_responses r
-     left join convert.survey_questions q on q.tenant_id = r.tenant_id and q.key = r.survey_key
-     where r.tenant_id = $1 and r.survey_key = $2 and r.order_id = $3
+     left join convert.survey_questions q on q.workspace_id = r.workspace_id and q.key = r.survey_key
+     where r.workspace_id = $1 and r.survey_key = $2 and r.order_id = $3
      for update of r`,
     [req.tenantId, req.surveyKey, req.orderId],
   );
@@ -276,7 +276,7 @@ async function resubmission(
   }
   const retry = await client.query<{ claimed_at: string }>(
     `update convert.survey_responses set metafield_status = 'pending', metafield_claimed_at = now()
-     where tenant_id = $1 and survey_key = $2 and order_id = $3
+     where workspace_id = $1 and survey_key = $2 and order_id = $3
      returning metafield_claimed_at::text as claimed_at`,
     [req.tenantId, req.surveyKey, req.orderId],
   );
@@ -354,7 +354,7 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
 
     const surveyRes = await client.query<SurveyQuestion>(
       `select survey_id::text, incentive_json, question_type, max_selections, follow_up_json, options_json, allow_other, metafield_namespace, metafield_key
-       from convert.survey_questions where tenant_id = $1 and key = $2 and enabled`,
+       from convert.survey_questions where workspace_id = $1 and key = $2 and enabled`,
       [req.tenantId, req.surveyKey],
     );
     const survey = surveyRes.rows[0];
@@ -367,11 +367,11 @@ async function claimSubmission(deps: SurveyDeps, req: SurveySubmitRequest): Prom
     const otherText = sanitizeOtherText(req.freeText ?? req.otherText);
     const inserted = await client.query<{ claimed_at: string }>(
       `insert into convert.survey_responses
-         (tenant_id, survey_id, survey_key, order_id, selected_option_key, other_text, metafield_status, metafield_claimed_at,
+         (workspace_id, survey_id, survey_key, order_id, selected_option_key, other_text, metafield_status, metafield_claimed_at,
           selected_option_keys, nps_score, date_answer, response_position, submit_delta_ms,
           attributed_revenue_cents, currency_code, utm_source, utm_campaign, coupon_code)
        values ($1, $2, $3, $4, $5, $6, 'pending', now(), $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-       on conflict (tenant_id, survey_key, order_id) do nothing
+       on conflict (workspace_id, survey_key, order_id) do nothing
        returning metafield_claimed_at::text as claimed_at`,
       [
         req.tenantId,
@@ -433,7 +433,7 @@ async function recordOutcome(
          metafield_claimed_at = null,
          approval_request_id = $5,
          metafield_written_at = case when $4 = 'written' then now() else metafield_written_at end
-       where tenant_id = $1 and survey_key = $2 and order_id = $3 and metafield_status = 'pending'
+       where workspace_id = $1 and survey_key = $2 and order_id = $3 and metafield_status = 'pending'
          and metafield_claimed_at is not distinct from $6::timestamptz`,
       [
         req.tenantId,
@@ -549,7 +549,7 @@ async function claimClarification(
           const retry = await client.query<{ claimed_at: string }>(
             `update convert.survey_responses
              set follow_up_metafield_status = 'pending', follow_up_metafield_claimed_at = now()
-             where tenant_id = $1 and survey_key = $2 and order_id = $3
+             where workspace_id = $1 and survey_key = $2 and order_id = $3
              returning follow_up_metafield_claimed_at::text as claimed_at`,
             [req.tenantId, req.surveyKey, req.orderId],
           );
@@ -588,7 +588,7 @@ async function claimClarification(
       `update convert.survey_responses set follow_up_option_key=$4,follow_up_text=$5,
        follow_up_submitted_at=now(), follow_up_metafield_status=$6,
        follow_up_metafield_claimed_at = case when $6 = 'pending' then now() end
-       where tenant_id=$1 and survey_key=$2 and order_id=$3
+       where workspace_id=$1 and survey_key=$2 and order_id=$3
        returning follow_up_metafield_claimed_at::text as claimed_at`,
       [
         req.tenantId,
@@ -665,7 +665,7 @@ async function handleSurveyClarify(
                follow_up_metafield_claimed_at = null,
                follow_up_metafield_written_at =
                  case when $4 = 'written' then now() else follow_up_metafield_written_at end
-             where tenant_id = $1 and survey_key = $2 and order_id = $3
+             where workspace_id = $1 and survey_key = $2 and order_id = $3
                and follow_up_metafield_status = 'pending'
                and follow_up_metafield_claimed_at is not distinct from $6::timestamptz`,
             [tenantId, surveyKey, orderId, outcome.status, approvalRequestId, claim.claimedAt],

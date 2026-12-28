@@ -741,16 +741,17 @@ export function createConvertMcpServer({
           pool,
           tenantId,
           async (client) => {
-            const found = await client.query("select 1 from convert.tenants where tenant_id = $1", [
-              tenantId,
-            ]);
+            const found = await client.query(
+              "select 1 from convert.tenants where workspace_id = $1",
+              [tenantId],
+            );
             if (!found.rowCount) throw new TenantNotFoundError(tenantId);
             const {
               rows: [totals],
             } = await client.query<{ total: number }>(
               `select count(*)::int as total
                  from convert.survey_responses
-                where tenant_id = $1 and survey_key = $2`,
+                where workspace_id = $1 and survey_key = $2`,
               [tenantId, surveyKey],
             );
             const { rows } = await client.query<{ optionKey: string; count: string }>(
@@ -760,7 +761,7 @@ export function createConvertMcpServer({
                    case when cardinality(selected_option_keys) > 0 then selected_option_keys
                         else array[selected_option_key] end
                  ) as selected(option_key)
-                where tenant_id = $1 and survey_key = $2
+                where workspace_id = $1 and survey_key = $2
                 group by option_key
                 order by option_key`,
               [tenantId, surveyKey],

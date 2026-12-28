@@ -7,6 +7,7 @@ import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
+import { seedLegacyTenant } from "./support/legacy-tenant.ts";
 
 const MIGRATIONS = fileURLToPath(new URL("../migrations/", import.meta.url));
 const PURGE = "convert.purge_expired_post_purchase_rows(timestamptz,integer)";
@@ -51,8 +52,11 @@ const RELEASED_CHECKSUMS: Record<string, string> = {
 
 type Queryable = Pick<pg.Pool, "query">;
 
-async function newTenant(pool: pg.Pool): Promise<string> {
-  const { tenantId } = await provisionTenant(pool, {
+async function newTenant(
+  pool: pg.Pool,
+  seed: typeof seedLegacyTenant = provisionTenant,
+): Promise<string> {
+  const { tenantId } = await seed(pool, {
     tenantKey: `shop:shopify:shopify:${randomUUID()}`,
     host: "shopify",
     deployment: "shopify",
@@ -1154,7 +1158,7 @@ describe("migration 0016 role contract", () => {
 
   /** The purge answers convert_workflow_worker through FORCE RLS and removes an expired reference. */
   async function exercisePurge(asAdmin: pg.Pool): Promise<void> {
-    const tenant = await newTenant(asAdmin);
+    const tenant = await newTenant(asAdmin, seedLegacyTenant);
     await seedReference(asAdmin, tenant, "expired", { funnel: "31 days", ledger: "31 days" });
     await seedReference(asAdmin, tenant, "recent", { funnel: "2 hours", ledger: "2 hours" });
     expect(await purgeAs(asAdmin, "convert_workflow_worker")).toEqual({
@@ -1195,7 +1199,7 @@ describe("migration 0016 role contract", () => {
     const before = await pool.query<{ name: string; checksum: string }>(
       "select name, checksum from public.convert_schema_migrations order by name",
     );
-    const tenant = await newTenant(pool);
+    const tenant = await newTenant(pool, seedLegacyTenant);
     await seedReference(pool, tenant, "pre-0015", { funnel: "90 days", ledger: "90 days" });
     await seedReference(pool, tenant, "post-0015", {
       funnel: "31 days",

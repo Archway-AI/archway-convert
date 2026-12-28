@@ -223,11 +223,11 @@ async function bootLocal() {
         ],
       };
       await client.query(
-        `insert into convert.rulesets(tenant_id,key,name,definition_json,enabled) values ($1,'related','Related',$2,true)`,
+        `insert into convert.rulesets(workspace_id,key,name,definition_json,enabled) values ($1,'related','Related',$2,true)`,
         [tenant.tenantId, definition],
       );
       await client.query(
-        `insert into convert.copurchase_edges(tenant_id,source_product_id,target_product_id,target_variant_id,cooccurrence_count,support,confidence) values ($1,'p','q','live',10,0.2,0.5)`,
+        `insert into convert.copurchase_edges(workspace_id,source_product_id,target_product_id,target_variant_id,cooccurrence_count,support,confidence) values ($1,'p','q','live',10,0.2,0.5)`,
         [tenant.tenantId],
       );
     });

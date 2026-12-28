@@ -7,6 +7,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
+import { seedLegacyTenant, withLegacyTenantTransaction } from "./support/legacy-tenant.ts";
 
 const WORKFLOW_TABLES = ["workflow_runs", "workflow_steps", "workflow_signals"] as const;
 const NEW_FUNCTIONS = {
@@ -896,6 +897,20 @@ describe("migration 0015 role contract (L-3)", () => {
     "convert.resolve_active_shopify_tenant(text)",
     "convert.is_shopify_shop_claimed_by_other_tenant(uuid,text)",
   ];
+  const CUTOVER_ROUTINES = [
+    ...LOOKUPS,
+    "convert.redact_tenant_order_receipts(uuid)",
+    "convert.link_post_purchase_orders(uuid,text[],text[])",
+    "convert.purge_expired_post_purchase_rows(timestamptz,integer)",
+    "convert.purge_expired_survey_answers(integer)",
+    "convert.redact_tenant_shop_data(uuid)",
+    "convert.redact_customer_orders(uuid,text[])",
+    "convert.mark_snapshot_changed()",
+    "convert.notify_snapshot_changed()",
+    "convert.sync_experiment_exposures_rollup_ins()",
+    "convert.sync_experiment_exposures_rollup_upd()",
+    "convert.sync_experiment_exposures_rollup_del()",
+  ];
   let admin: pg.Client;
   const cleanups: (() => Promise<void>)[] = [];
 
@@ -964,19 +979,22 @@ describe("migration 0015 role contract (L-3)", () => {
   }
 
   /** Both lookups answer through FORCE RLS as their callers: convert_shop_lookup and convert_app. */
-  async function exerciseLookups(asAdmin: pg.Pool): Promise<void> {
+  async function exerciseLookups(
+    asAdmin: pg.Pool,
+    seed: typeof seedLegacyTenant = provisionTenant,
+  ): Promise<void> {
     const domain = `shop-${randomUUID().slice(0, 8)}.myshopify.com`;
-    const { tenantId: owner } = await provisionTenant(asAdmin, {
+    const { tenantId: owner } = await seed(asAdmin, {
       tenantKey: `shop:shopify:shopify:${randomUUID()}`,
       host: "shopify",
       deployment: "shopify",
     });
-    const { tenantId: other } = await provisionTenant(asAdmin, {
+    const { tenantId: other } = await seed(asAdmin, {
       tenantKey: `shop:shopify:shopify:${randomUUID()}`,
       host: "shopify",
       deployment: "shopify",
     });
-    await withTenantTransaction(asAdmin, owner, (client) =>
+    await withLegacyTenantTransaction(asAdmin, owner, (client) =>
       client.query(
         `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
          values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
@@ -995,7 +1013,7 @@ describe("migration 0015 role contract (L-3)", () => {
       await client.query("rollback").catch(() => {});
       client.release();
     }
-    const claimed = await withTenantTransaction(
+    const claimed = await withLegacyTenantTransaction(
       asAdmin,
       other,
       async (tx) =>
@@ -1009,6 +1027,41 @@ describe("migration 0015 role contract (L-3)", () => {
     expect(claimed).toBe(true);
   }
 
+  async function cutoverRoutines(pool: pg.Pool) {
+    const res = await pool.query<{ name: string; metadata: object; body: string }>(
+      `select p.proname as name, p.prosrc as body,
+              jsonb_build_object(
+                'proc', to_jsonb(p) - 'prosrc',
+                'app', has_function_privilege('convert_app', p.oid, 'EXECUTE'),
+                'lookup', has_function_privilege('convert_shop_lookup', p.oid, 'EXECUTE'),
+                'worker', has_function_privilege('convert_workflow_worker', p.oid, 'EXECUTE')
+              ) as metadata
+         from pg_proc p where p.oid = any($1::regprocedure[]) order by p.proname`,
+      [CUTOVER_ROUTINES],
+    );
+    expect(res.rows).toHaveLength(13);
+    return res.rows;
+  }
+
+  async function replaceRoutines(
+    migrator: pg.Pool,
+    asAdmin: pg.Pool,
+    before: Awaited<ReturnType<typeof cutoverRoutines>>,
+  ) {
+    expect((await migrate(migrator)).applied).toEqual(["0025_cutover_workspace_id.sql"]);
+    const after = await cutoverRoutines(asAdmin);
+    expect(after.map(({ metadata }) => metadata)).toEqual(before.map(({ metadata }) => metadata));
+    for (const [i, { name, body }] of after.entries()) {
+      expect(body, name).not.toBe(before[i]!.body);
+      expect(body, name).toContain("workspace_id");
+    }
+  }
+
+  async function exerciseCutover(migrator: pg.Pool, asAdmin = migrator) {
+    await migrate(migrator, migrationsBefore("0025"));
+    await replaceRoutines(migrator, asAdmin, await cutoverRoutines(asAdmin));
+  }
+
   it("as SUPERUSER hands both lookups to convert_shop_lookup_owner, and they answer", async () => {
     const database = `s4_super_${randomBytes(5).toString("hex")}`;
     await admin.query(`create database ${database}`);
@@ -1017,15 +1070,56 @@ describe("migration 0015 role contract (L-3)", () => {
       await pool.end();
       await admin.query(`drop database if exists ${database} with (force)`);
     });
-    await migrate(pool);
+    await exerciseCutover(pool);
     expect(await owners(pool)).toEqual(["convert_shop_lookup_owner"]);
     await exerciseLookups(pool);
   });
 
   it("as a NOSUPERUSER BYPASSRLS managed role keeps both lookups, and they answer through FORCE RLS", async () => {
     const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
-    expect((await migrate(asRole)).applied).toContain("0015_security_wave_s4.sql");
+    await exerciseCutover(asRole, asAdmin);
     expect(await owners(asAdmin)).toEqual([user.name]);
+    await exerciseLookups(asAdmin);
+  });
+
+  it("rolls back the cutover without SET on a delegated owner, then replaces in place with SET only", async () => {
+    const { user, asRole, asAdmin } = await roleWithDatabase("bypassrls");
+    await admin.query(
+      `grant convert_shop_lookup_owner, convert_retention_owner to ${user.name}
+         with inherit false, set true`,
+    );
+    await migrate(asRole, migrationsBefore("0025"));
+    expect(await owners(asAdmin)).toEqual(["convert_shop_lookup_owner"]);
+    const ownerGrants = () =>
+      asAdmin.query(`
+        select rolname, has_schema_privilege(rolname, 'convert', 'CREATE') as can_create
+          from pg_roles where rolname in ('convert_shop_lookup_owner', 'convert_retention_owner')
+         order by rolname
+      `);
+    const grants = (await ownerGrants()).rows;
+    expect(grants).toEqual([
+      { rolname: "convert_retention_owner", can_create: false },
+      { rolname: "convert_shop_lookup_owner", can_create: false },
+    ]);
+    const before = await cutoverRoutines(asAdmin);
+    await admin.query(`grant convert_retention_owner to ${user.name} with set false`);
+    await expect(migrate(asRole)).rejects.toMatchObject({
+      code: "42501",
+      message: expect.stringContaining("convert_retention_owner"),
+    });
+    expect(await cutoverRoutines(asAdmin)).toEqual(before);
+    expect((await ownerGrants()).rows).toEqual(grants);
+    expect(
+      (
+        await asAdmin.query(
+          "select name from public.convert_schema_migrations where name like '0025%'",
+        )
+      ).rows,
+    ).toEqual([]);
+
+    await admin.query(`grant convert_retention_owner to ${user.name} with set true`);
+    await replaceRoutines(asRole, asAdmin, before);
+    expect((await ownerGrants()).rows).toEqual(grants);
     await exerciseLookups(asAdmin);
   });
 
@@ -1058,7 +1152,7 @@ describe("migration 0015 role contract (L-3)", () => {
       "0015_security_wave_s4.sql",
     ]);
     expect(await owners(asAdmin)).toEqual(["convert_shop_lookup_owner"]);
-    await exerciseLookups(asAdmin);
+    await exerciseLookups(asAdmin, seedLegacyTenant);
   });
 
   it("refuses with 42501 a role with neither BYPASSRLS nor convert_shop_lookup_owner, then upgrades as its member", async () => {
@@ -1088,6 +1182,6 @@ describe("migration 0015 role contract (L-3)", () => {
       "select has_schema_privilege('convert_shop_lookup_owner', 'convert', 'CREATE') as create",
     );
     expect(schema.rows).toEqual([{ create: false }]);
-    await exerciseLookups(asAdmin);
+    await exerciseLookups(asAdmin, seedLegacyTenant);
   });
 });

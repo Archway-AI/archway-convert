@@ -189,9 +189,9 @@ async function handleHostWebhook(
         `select t.host, t.deployment, t.tenant_key as "tenantKey", hc.status is not null as connection_allows
          from convert.tenants t
          left join convert.host_connections hc
-           on hc.tenant_id = t.tenant_id and hc.host = t.host and hc.deployment = t.deployment
+           on hc.workspace_id = t.workspace_id and hc.host = t.host and hc.deployment = t.deployment
            and hc.status = 'active'
-         where t.tenant_id = $1 and t.status = 'active'`,
+         where t.workspace_id = $1 and t.status = 'active'`,
         [tenantId],
       );
       return res.rows[0] ?? null;

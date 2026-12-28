@@ -785,7 +785,7 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
             }>(
               `select request_hash, before_revision, plan_hash, receipt_json
                from convert.config_apply_receipts
-               where tenant_id = $1 and idempotency_key = $2`,
+               where workspace_id = $1 and idempotency_key = $2`,
               [tenantId, idempotencyKey],
             ),
           ANALYTICS_TX,
@@ -1066,7 +1066,7 @@ function createToolRunner(pool: pg.Pool, deps: McpRouteDeps, admin: AdminPrincip
               }>(
                 `select request_hash, before_revision, plan_hash, receipt_json
                  from convert.config_apply_receipts
-                 where tenant_id = $1 and idempotency_key = $2`,
+                 where workspace_id = $1 and idempotency_key = $2`,
                 [tenantId, idempotencyKey],
               ),
             ANALYTICS_TX,

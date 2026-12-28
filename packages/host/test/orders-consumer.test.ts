@@ -29,6 +29,38 @@ const V = (n: string): string => `gid://shopify/ProductVariant/${n}`;
 const NOW = new Date();
 const TODAY = NOW.toISOString().slice(0, 10);
 
+// Replay the Dec 25 physical SQL and scope at the connection boundary so both
+// generations exercise real order batching, attribution, and rebuild logic.
+function orderWriterPool(
+  pool: TestDb["pool"],
+  legacy: boolean,
+  onReceipt?: (batch: boolean) => void,
+): TestDb["pool"] {
+  return Object.assign(Object.create(pool) as TestDb["pool"], {
+    async connect() {
+      const client = await pool.connect();
+      const query = client.query.bind(client);
+      return Object.assign(Object.create(client) as typeof client, {
+        query: (async (...args: unknown[]) => {
+          if (typeof args[0] === "string") {
+            const sql = legacy
+              ? args[0]
+                  .replace(/, set_config\('app\.workspace_id', '[^']+', true\)/, "")
+                  .replace(/\bworkspace_id\b/g, "tenant_id")
+              : args[0];
+            args[0] = sql;
+            if (sql.includes("insert into convert.order_receipts")) {
+              onReceipt?.(sql.includes("from unnest"));
+            }
+          }
+          return (query as (...values: unknown[]) => Promise<unknown>)(...args);
+        }) as typeof client.query,
+        release: client.release.bind(client),
+      });
+    },
+  });
+}
+
 function order(partial: Partial<OrderCreated> & Pick<OrderCreated, "orderId">): OrderCreated {
   return {
     cartToken: undefined,
@@ -376,27 +408,44 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
     expect(JSON.stringify(hostPort.events)).not.toContain("cart-treated-1");
   });
 
-  it("applies concurrent deliveries for one tenant without deadlocks or lost counts", async () => {
+  it("applies concurrent legacy and workspace scalar and batch deliveries exactly once", async () => {
     const tenantC = (await provisionPilotTenant(db.pool, "1003")).tenantId;
     const products = ["K", "L", "M", "N"];
+    const shapes = [new Set<boolean>(), new Set<boolean>()];
+    const writers = shapes.map((seen, i) => ({
+      ...deps(),
+      pool: orderWriterPool(db.pool, i === 0, (batch) => seen.add(batch)),
+    }));
+    const deliveries = Array.from({ length: 12 }, (_, i) =>
+      order({
+        orderId: `gid://shopify/Order/c${i}`,
+        cartToken: i === 0 ? "mixed-delivery" : undefined,
+        lines: [products[i % 4]!, products[(i + 1) % 4]!, products[(i + 2) % 4]!].map((p) => ({
+          productId: P(p),
+          variantId: V(p.toLowerCase()),
+          quantity: 1,
+        })),
+      }),
+    );
+    await exposeCart(db, tenantC, "mixed-delivery", "control", true);
     const results = await Promise.all(
-      Array.from({ length: 12 }, (_, i) =>
-        consumeOrderCreated(
-          deps(),
-          tenantC,
-          order({
-            orderId: `gid://shopify/Order/c${i}`,
-            lines: [products[i % 4]!, products[(i + 1) % 4]!, products[(i + 2) % 4]!].map((p) => ({
-              productId: P(p),
-              variantId: V(p.toLowerCase()),
-              quantity: 1,
-            })),
-          }),
-        ),
+      writers.flatMap((writer) =>
+        deliveries.map((delivery) => consumeOrderCreated(writer, tenantC, delivery)),
       ),
     );
-    expect(results.every((r) => r.status === "processed")).toBe(true);
+    expect(shapes).toEqual([new Set([false, true]), new Set([false, true])]);
+    expect(results.filter((r) => r.status === "processed")).toHaveLength(12);
+    expect(results.filter((r) => r.status === "duplicate")).toHaveLength(12);
+    expect(results.filter((r) => r.status === "processed" && r.attributed === 1)).toHaveLength(1);
     await withTenantTransaction(db.pool, tenantC, async (client) => {
+      const persisted = await client.query(
+        `select (select count(*)::int from convert.order_receipts) as receipts,
+                (select order_count::int from convert.tenant_order_counters) as orders,
+                (select sum(orders_count)::int from convert.events_rollup_daily
+                  where experiment_key = $1) as attributions`,
+        [EXPERIMENT],
+      );
+      expect(persisted.rows).toEqual([{ receipts: 12, orders: 12, attributions: 1 }]);
       const counts = await client.query<{ product_id: string; order_count: number }>(
         "select product_id, order_count::int as order_count from convert.copurchase_product_counts order by product_id",
       );
@@ -1541,7 +1590,11 @@ describe("co-purchase rebuild after customers/redact", () => {
     ) as typeof db.pool;
 
     const ingestFirst = consumeOrderCreated(
-      { pool: pausedPool, hostPort: createInMemoryHostPort(), subjectHashKey: SUBJECT_KEY },
+      {
+        pool: orderWriterPool(pausedPool, true),
+        hostPort: createInMemoryHostPort(),
+        subjectHashKey: SUBJECT_KEY,
+      },
       tenantId,
       order({
         orderId: "gid://shopify/Order/990022",

@@ -288,7 +288,7 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
       async (client) => {
         // Match applyProfile's lock order before touching placements or experiments.
         const tenant = await client.query(
-          "select 1 from convert.tenants where tenant_id=$1 and status='active' for share",
+          "select 1 from convert.tenants where workspace_id=$1 and status='active' for share",
           [tenantId],
         );
         if (!tenant.rowCount) return null;
@@ -304,8 +304,8 @@ export function promosRoutes(options: ApiDeps & SnapshotDeps) {
           `select to_jsonb(p) as promo, e.key, e.status, e.variants_json, e.winner_variant_key,
                 e.experiment_id, e.surface, e.slot
          from convert.promo_placements p
-         join convert.experiments e on e.tenant_id=p.tenant_id and e.key=p.config_json->>'experimentKey'
-         where p.tenant_id=$1 and p.key=$2 and p.enabled
+         join convert.experiments e on e.workspace_id=p.workspace_id and e.key=p.config_json->>'experimentKey'
+         where p.workspace_id=$1 and p.key=$2 and p.enabled
            and e.key=$3 and e.status='running' and e.surface=$4
          for share of p,e`,
           [tenantId, key, experimentId, PROMO_IMPRESSION_SURFACE],

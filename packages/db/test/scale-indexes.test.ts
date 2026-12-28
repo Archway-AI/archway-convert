@@ -82,12 +82,12 @@ describe("PG18 scale indexes", () => {
     await withTenantTransaction(db.pool, tenantId, async (client) => {
       await client.query(
         `with experiment as (
-           insert into convert.experiments (tenant_id,key,name,surface,slot,status,variants_json)
+           insert into convert.experiments (workspace_id,key,name,surface,slot,status,variants_json)
            select $1, 'cart-'||i,'Cart','cart','top','running','[]' from generate_series(1,10) i
            returning experiment_id,key
          )
          insert into convert.experiment_exposures
-          (tenant_id,experiment_id,experiment_key,variant_key,subject_token_hash,slot,exposed_at)
+          (workspace_id,experiment_id,experiment_key,variant_key,subject_token_hash,slot,exposed_at)
          select $1, experiment_id, key, 'a', md5(n::text), 'top', now() - (n%150)*interval '1 day'
          from experiment cross join generate_series(1,1000) n`,
         [tenantId],
@@ -102,14 +102,14 @@ describe("PG18 scale indexes", () => {
          select experiment_key, variant_key, currency_code, count(*), count(converted_at),
                 sum(attributed_revenue_cents) filter (where converted_at is not null)
          from convert.experiment_exposures
-         where tenant_id = $1
-           and experiment_id = (select experiment_id from convert.experiments where tenant_id=$1 and key='cart-1')
+         where workspace_id = $1
+           and experiment_id = (select experiment_id from convert.experiments where workspace_id=$1 and key='cart-1')
            and exposed_at >= now() - make_interval(days => $2)
          group by experiment_key, variant_key, currency_code`,
         [tenantId, 30],
       );
       expect(plan.rows.map((row) => row["QUERY PLAN"]).join("\n")).toContain(
-        "Index Only Scan using idx_experiment_exposures_tenant_exp_cover",
+        "Index Only Scan using idx_experiment_exposures_workspace_exp_cover",
       );
     });
   });

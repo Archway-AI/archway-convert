@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { provisionTenant, withTenantTransaction } from "../src/rls.ts";
 import { createTestDb, type TestDb } from "./support/db.ts";
+import { withLegacyTenantTransaction } from "./support/legacy-tenant.ts";
 
 interface PlanNode {
   "Node Type": string;
   "Relation Name"?: string;
   "Index Name"?: string;
+  "Index Cond"?: string;
   Plans?: PlanNode[];
 }
 
@@ -14,8 +16,15 @@ function nodes(node: PlanNode): PlanNode[] {
 }
 
 /** Plans one statement under default planner settings, as the FORCE RLS convert_app role, with real execution. */
-async function explain(db: TestDb, tenantId: string, sql: string, params: unknown[]) {
-  return withTenantTransaction(db.pool, tenantId, async (client) => {
+async function explain(
+  db: TestDb,
+  tenantId: string,
+  sql: string,
+  params: unknown[],
+  scope: "workspace" | "legacy" = "workspace",
+) {
+  const transact = scope === "legacy" ? withLegacyTenantTransaction : withTenantTransaction;
+  return transact(db.pool, tenantId, async (client) => {
     const settings = await client.query<{ name: string; setting: string }>(
       "select name, setting from pg_settings where name in ('enable_seqscan','enable_indexscan','enable_bitmapscan')",
     );
@@ -28,16 +37,19 @@ async function explain(db: TestDb, tenantId: string, sql: string, params: unknow
   });
 }
 
-function expectIndexed(plan: PlanNode[], relation: string) {
+function expectIndexed(plan: PlanNode[], relation: string, key: RegExp) {
   const touched = plan.filter((node) => node["Relation Name"] === relation);
   expect(touched.length, `${relation} must appear in the plan`).toBeGreaterThan(0);
   for (const node of touched) {
-    expect(node["Node Type"], `${relation}: ${JSON.stringify(node)}`).not.toBe("Seq Scan");
+    if (node["Node Type"] === "Bitmap Heap Scan") {
+      const indexes = nodes(node).filter((child) => child["Node Type"] === "Bitmap Index Scan");
+      expect(indexes.length, JSON.stringify(node)).toBeGreaterThan(0);
+      for (const index of indexes) expect(index["Index Cond"], JSON.stringify(index)).toMatch(key);
+    } else {
+      expect(node["Node Type"], JSON.stringify(node)).toMatch(/^Index (Only )?Scan$/);
+      expect(node["Index Cond"], JSON.stringify(node)).toMatch(key);
+    }
   }
-  expect(
-    plan.some((node) => /Index (Only )?Scan|Bitmap Index Scan/.test(node["Node Type"])),
-    `${relation} must use an index`,
-  ).toBe(true);
 }
 
 describe("PG18 production-shaped query plans (default planner settings, FORCE RLS)", () => {
@@ -64,8 +76,8 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
       await withTenantTransaction(db.pool, id, async (client) => {
         await client.query(
           `insert into convert.experiment_exposures
-             (tenant_id, experiment_key, variant_key, subject_token_hash, cart_token_hash, slot, exposed_at)
-           select $1::uuid, 'exp-' || (n % 3), 'a', md5($1::text || n), md5('cart' || $1::text || n), 'top',
+             (workspace_id, experiment_key, variant_key, subject_token_hash, cart_token_hash, order_id, slot, exposed_at)
+           select $1::uuid, 'exp-' || (n % 3), 'a', md5($1::text || n), md5('cart' || $1::text || n), case when n % 3 = 0 then 'order-' || n end, 'top',
                   now() - (n % 40) * interval '1 hour'
            from generate_series(1, 700) n`,
           [id],
@@ -73,7 +85,7 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
         // Holdout exposures of a few variants over many rows: what the lift lookup skips through.
         await client.query(
           `insert into convert.experiment_exposures
-             (tenant_id, experiment_key, variant_key, subject_token_hash, cart_token_hash, slot,
+             (workspace_id, experiment_key, variant_key, subject_token_hash, cart_token_hash, slot,
               is_holdout, exposed_at)
            select $1::uuid, 'exp-' || (n % 3), 'ctl-' || (n % 4), md5('holdout' || $1::text || n),
                   md5('hcart' || $1::text || n), 'top', true, now() - (n % 40) * interval '1 hour'
@@ -82,13 +94,13 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
         );
         await client.query(
           `insert into convert.copurchase_edges
-             (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, confidence)
+             (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, confidence)
            select $1::uuid, 'src-' || (n % 70), 'tgt-' || n, 'var-' || n, n % 90, (n % 100) / 100.0
            from generate_series(1, 700) n`,
           [id],
         );
         await client.query(
-          `insert into convert.events_rollup_daily (tenant_id, rollup_date, surface, slot, variant_key, impressions)
+          `insert into convert.events_rollup_daily (workspace_id, rollup_date, surface, slot, variant_key, impressions)
            select $1::uuid, current_date - (n % 400), 'cart', 'slot-' || (n / 400), 'v' || (n % 3), n
            from generate_series(1, 700) n`,
           [id],
@@ -109,24 +121,42 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
     await db.drop();
   });
 
-  it("looks up unconverted exposures by cart token through an index", async () => {
-    const [{ cart }] = (
-      await withTenantTransaction(db.pool, tenantId, (client) =>
-        client.query<{ cart: string }>(
-          "select cart_token_hash as cart from convert.experiment_exposures limit 1",
-        ),
-      )
-    ).rows as [{ cart: string }];
-    const plan = await explain(
-      db,
-      tenantId,
-      `select exposure_id from convert.experiment_exposures
-        where tenant_id = $1 and converted_at is null
-          and (order_id = $2 or ($3::text is not null and cart_token_hash = $3))`,
-      [tenantId, "order-1", cart],
-    );
-    expectIndexed(plan, "experiment_exposures");
-  });
+  it.each(["workspace", "legacy"] as const)(
+    "%s attribution indexes scalar and batch order/cart arms",
+    async (scope) => {
+      const [{ cart }] = (
+        await withTenantTransaction(db.pool, tenantId, (client) =>
+          client.query<{ cart: string }>(
+            "select cart_token_hash as cart from convert.experiment_exposures limit 1",
+          ),
+        )
+      ).rows as [{ cart: string }];
+      const column = scope === "workspace" ? "workspace_id" : "tenant_id";
+      const scopedKey =
+        scope === "workspace"
+          ? /workspace_id.*(?:order_id|cart_token_hash)/
+          : /(?:workspace_id|tenant_id).*(?:order_id|cart_token_hash)/;
+      for (const batch of [false, true]) {
+        const byOrder = batch ? "order_id = any($2::text[])" : "order_id = $2";
+        const byCart = batch ? "cart_token_hash = any($3::text[])" : "cart_token_hash = $3";
+        const plan = await explain(
+          db,
+          tenantId,
+          `select exposure_id from convert.experiment_exposures
+          where ${column} = $1 and converted_at is null and (${byOrder} or ${byCart})
+          order by experiment_key collate "C", subject_token_hash collate "C" for update`,
+          batch ? [tenantId, ["order-3", "order-6"], [cart]] : [tenantId, "order-3", cart],
+          scope,
+        );
+        expectIndexed(plan, "experiment_exposures", scopedKey);
+        if (scope === "workspace") {
+          const indexNames = plan.map((node) => node["Index Name"]);
+          expect(indexNames).toContain("idx_convert_exposures_workspace_order");
+          expect(indexNames).toContain("idx_convert_exposures_workspace_unconverted_cart_only");
+        }
+      }
+    },
+  );
 
   it("walks the distinct holdout variants of an experiment batch through the partial holdout index", async () => {
     // The refreshExperimentLiftBatch holdout lookup: one loose index scan per distinct (experiment_key, holdout variant),
@@ -140,7 +170,7 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
          cross join lateral (
            select e.variant_key
            from convert.experiment_exposures e
-           where e.tenant_id = $1 and e.experiment_key = t.experiment_key and e.is_holdout
+           where e.workspace_id = $1 and e.experiment_key = t.experiment_key and e.is_holdout
            order by e.variant_key asc
            limit 1
          ) as first_v
@@ -150,7 +180,7 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
          cross join lateral (
            select e.variant_key
            from convert.experiment_exposures e
-           where e.tenant_id = $1 and e.experiment_key = he.experiment_key and e.is_holdout
+           where e.workspace_id = $1 and e.experiment_key = he.experiment_key and e.is_holdout
              and e.variant_key > he.variant_key
            order by e.variant_key asc
            limit 1
@@ -159,18 +189,18 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
        select x.key as experiment_key, v->>'variantKey' as variant_key
        from convert.experiments x
        cross join lateral jsonb_array_elements(x.variants_json) v
-       where x.tenant_id = $1 and x.key = any($2::text[])
+       where x.workspace_id = $1 and x.key = any($2::text[])
          and coalesce((v->>'isHoldout')::boolean, false)
        union
        select experiment_key, variant_key from holdout_exposed`,
       [tenantId, ["exp-0", "exp-1", "exp-2"]],
     );
-    expectIndexed(plan, "experiment_exposures");
+    expectIndexed(plan, "experiment_exposures", /workspace_id.*experiment_key/);
     const exposureScans = plan.filter((node) => node["Relation Name"] === "experiment_exposures");
     expect(exposureScans.length, "both loose index scans must appear").toBeGreaterThanOrEqual(2);
     for (const node of exposureScans) {
       expect(node["Index Name"], JSON.stringify(node)).toBe(
-        "idx_convert_exposures_holdout_variants",
+        "idx_convert_exposures_workspace_holdout_variants",
       );
     }
   });
@@ -180,11 +210,11 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
       db,
       tenantId,
       `select target_variant_id from convert.copurchase_edges
-        where tenant_id = $1 and source_product_id = $2
+        where workspace_id = $1 and source_product_id = $2
         order by confidence desc, cooccurrence_count desc limit 12`,
       [tenantId, "src-7"],
     );
-    expectIndexed(plan, "copurchase_edges");
+    expectIndexed(plan, "copurchase_edges", /workspace_id.*source_product_id/);
   });
 
   it("reads a 30-day rollup window through an index", async () => {
@@ -192,23 +222,23 @@ describe("PG18 production-shaped query plans (default planner settings, FORCE RL
       db,
       tenantId,
       `select surface, slot, sum(impressions) from convert.events_rollup_daily
-        where tenant_id = $1 and rollup_date >= current_date - 30
+        where workspace_id = $1 and rollup_date >= current_date - 30
         group by surface, slot`,
       [tenantId],
     );
-    expectIndexed(plan, "events_rollup_daily");
+    expectIndexed(plan, "events_rollup_daily", /workspace_id.*rollup_date/);
   });
 
-  it("reads the snapshot revision by primary key", async () => {
+  it("reads the snapshot revision by workspace key", async () => {
     const plan = await explain(
       db,
       tenantId,
-      "select snapshot_revision from convert.tenants where tenant_id = $1",
+      "select snapshot_revision from convert.tenants where workspace_id = $1",
       [tenantId],
     );
-    expectIndexed(plan, "tenants");
+    expectIndexed(plan, "tenants", /workspace_id/);
     expect(plan.find((node) => node["Relation Name"] === "tenants")?.["Index Name"]).toBe(
-      "tenants_pkey",
+      "tenants_workspace_id_key",
     );
   });
 });
