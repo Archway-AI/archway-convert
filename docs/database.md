@@ -1,38 +1,34 @@
 # Archway Convert Database Architecture (PostgreSQL 18)
 
-Archway Convert runs on **PostgreSQL 18+** (using native `uuidv7()`) with checksum-verified forward-only SQL migrations in `packages/db/migrations/` (`0001`..`0027`), least-privilege database roles, and `ENABLE + FORCE ROW LEVEL SECURITY` on all 30 application tables (`27` in schema `convert` + `3` workflow tables in schema `public`).
+Archway Convert runs on **PostgreSQL 18+** (using native `uuidv7()`) with checksum-verified forward-only SQL migrations in `packages/db/migrations/` (`0001`..`0028`), least-privilege database roles, and `ENABLE + FORCE ROW LEVEL SECURITY` on all 30 application tables (`27` in schema `convert` + `3` workflow tables in schema `public`).
 
 ## Tenant Scope Helper (`public.archway_tenant_id()`)
 
-Migration `0023_rls_tenant_helper_and_comments.sql` defines `public.archway_tenant_id() RETURNS uuid` (`LANGUAGE plpgsql STABLE SECURITY INVOKER PARALLEL RESTRICTED SET search_path = pg_catalog`), updates `convert.current_tenant_id()` to delegate to it (retaining `SET search_path = pg_catalog, pg_temp`), and rewrites all 30 tenant-isolation RLS policies in-place to `(SELECT public.archway_tenant_id())` so PostgreSQL 18 evaluates the tenant scope as an `InitPlan` with zero duplicate permissive policies.
+Migration `0028_retire_legacy_guc_reader.sql` completes Step 6. `public.archway_tenant_id()` reads only `app.workspace_id`, and `convert.current_tenant_id()` delegates to it. The legacy `app.current_tenant_id` setting is retired and ignored, including when it contains a different UUID or a malformed value.
 
-### Strict Dual-GUC Truth Table
+| `app.workspace_id`        | Result                                                                                       |
+| ------------------------- | -------------------------------------------------------------------------------------------- |
+| Missing or empty          | Returns `NULL`. Scoped reads, updates, and deletes see zero rows. Inserts fail with `42501`. |
+| Valid UUID                | Returns that UUID and scopes access to its workspace.                                        |
+| Malformed non-empty value | Raises `22P02`.                                                                              |
 
-During the rolling-upgrade transition from legacy `app.current_tenant_id` to canonical `app.workspace_id`, `public.archway_tenant_id()` enforces a fail-closed, conflict-rejecting truth table (no silent `COALESCE` preference):
+Both helpers are `LANGUAGE sql STABLE SECURITY INVOKER PARALLEL RESTRICTED` with `search_path = pg_catalog, pg_temp`. The 30 tenant policies call `(SELECT public.archway_tenant_id())`, which PostgreSQL can evaluate as an InitPlan. The workflow worker and shop lookup retain their role-specific access.
 
-| `app.workspace_id`      | `app.current_tenant_id`   | Result                                                                                   |
-| ----------------------- | ------------------------- | ---------------------------------------------------------------------------------------- |
-| Missing / empty         | Missing / empty           | `NULL` (no rows visible to scoped reads, updates or deletes. Inserts fail with `42501`.) |
-| Valid UUID `A`          | Missing / empty           | Returns `A`                                                                              |
-| Missing / empty         | Valid UUID `A`            | Returns `A` (rolling-upgrade compatibility)                                              |
-| Valid UUID `A`          | Valid UUID `A`            | Returns `A`                                                                              |
-| Valid UUID `A`          | Valid UUID `B` (`A <> B`) | Raises `22023` (`conflicting tenant scope GUCs`)                                         |
-| Malformed non-empty     | Missing / empty / valid   | Raises `22P02` (`invalid_text_representation`)                                           |
-| Missing / empty / valid | Malformed non-empty       | Raises `22P02` (`invalid_text_representation`)                                           |
+### Runtime scoping and rollback
 
-### Runtime canonical scoping
+`withTenantTransaction` and `readTenantRevision` in `packages/db/src/rls.ts` set `app.workspace_id` inside explicit transactions. The standard role-switch path sends the transaction-local setting in a single-round-trip preamble.
 
-`packages/db/src/rls.ts` (`withTenantTransaction` and `readTenantRevision`) sets only `app.workspace_id` in the same single-round-trip Simple Query preamble (`is_local = true`) inside explicit transactions, keeping transaction-pooling safety intact across PgBouncer and Neon. The reader remains dual-capable in V5 so older writers and rollback targets continue to work. Retiring the legacy reader is a separate V6 release gate: first inventory and retire legacy writers, readers, pools, and rollback targets across every deployment; verify the canonical-only stage before removing the fallback.
+Apply Step 6 only after all Step 5 writers are deployed, their rollback window has closed, and scheduled jobs, external clients, and recovery paths have verified canonical scope. Before reverting any writer, deploy and verify a forward migration that restores the dual reader on every affected database.
 
 ## Least-Privilege Role Model
 
 - **`convert_app`** (`NOLOGIN NOSUPERUSER NOBYPASSRLS`): ordinary tenant-scoped runtime role bound by `FORCE ROW LEVEL SECURITY` on all 30 tables; `TEMP` privilege is revoked from `PUBLIC` and `convert_app`.
 - **`convert_workflow_worker`** (`NOLOGIN NOSUPERUSER NOBYPASSRLS`): queue poller role explicitly granted cross-workspace queue access on `public.workflow_runs`, `public.workflow_steps`, and `public.workflow_signals` via the dedicated `workflow_worker_queue` policy.
-- **`convert_shop_lookup`** (`NOLOGIN NOSUPERUSER NOBYPASSRLS`): narrow pre-authentication role permitted solely to invoke `convert.resolve_active_shopify_tenant(text)`.
+- **`convert_shop_lookup`** (`NOLOGIN NOSUPERUSER NOBYPASSRLS`): pre-authentication role with access to the public scope helper. It can look up tenant data only through `convert.resolve_active_shopify_tenant(text)`.
 
 ## Identity Preservation & Three-Phase Expand-Contract (`tenant_id` -> `workspace_id`)
 
-Migrations `0001..0026` are frozen. The runner checks each recorded checksum, rejects missing files and commits each migration file in its own transaction.
+Migrations `0001..0027` are frozen. The runner checks each recorded checksum, rejects missing files and commits each migration file in its own transaction.
 
 The migration sequence preserves receipt deduplication, notified workspace IDs and the exact `tenantId` bytes used by `convert-kernel` for experiment assignment and exposure hashing. By the end of the sequence, all 27 Convert tables use `workspace_id` for that UUID. The public workflow tables keep their existing text workspace identity and queue policies.
 
@@ -77,12 +73,11 @@ Use the `0027` image only for fresh installs or a separately approved contractio
 
 - **Canonical schema snapshot**: `packages/db/migrations/schema.sql` is a deterministic PostgreSQL 18 `pg_dump --schema-only --no-owner --no-privileges --exclude-table=public.convert_schema_migrations` output stripped of volatile PG18 headers (`--` comments, `\restrict`/`\unrestrict`, session timeout `SET` lines, `pg_attver`). `packages/db/src/migrate.ts` ignores `schema.sql`.
 - **Live PG18 contract gate**: `packages/db/test/pg-contract-gate.test.ts` verifies under `convert_app` (`NOSUPERUSER NOBYPASSRLS`) on live PostgreSQL 18:
-  - Two-tenant isolation via dual-write, canonical-only (`app.workspace_id`), and legacy-only (`app.current_tenant_id`) scopes.
-  - Fail-closed behavior when both GUCs are unset (`0` rows / `42501`).
-  - Conflict rejection (`22023`) when `app.workspace_id <> app.current_tenant_id`.
-  - Malformed UUID rejection (`22P02`) on either GUC without short-circuiting.
-  - Single-backend physical connection reuse (`max: 1`) across commits, rollbacks, and `ROLLBACK TO SAVEPOINT`.
-  - Complete `COMMENT ON TABLE` coverage across all 30 Convert tables, preserved `workflow_worker_queue` policies, and zero drift against `packages/db/migrations/schema.sql`.
+  - Read isolation across 27 UUID tables and 3 workflow tables, plus scoped writes on a representative table. The gate also verifies worker queue and shop lookup access.
+  - Empty canonical scope denies private access. Conflicting or malformed legacy values have no effect. A malformed canonical UUID raises `22P02`.
+  - A single backend is reused across commit, rollback, savepoint rollback and release, and statement timeout.
+  - Fresh install and populated `0027` upgrade, checksum preservation, failure recovery, and an empty rerun.
+  - Exact helper grants, FORCE RLS policies, zero legacy references in routines, policies, and views, and zero drift against `packages/db/migrations/schema.sql`.
 - **Live PG18 Wave 3B expand-contract parity gate**: `packages/db/test/wave3b-expand-contract.test.ts` verifies under `convert_app` (`NOSUPERUSER NOBYPASSRLS`) on live PostgreSQL 18:
   - All 27 `convert.*` tables carry `workspace_id uuid NOT NULL`, validated `CHECK (workspace_id = tenant_id)`, `sync_tenant_workspace_id` trigger, column comments, matching FKs (`24` `CASCADE` + `2` `RESTRICT`), parallel Phase-2 indexes, and single authoritative non-`OR` RLS policies, while all 3 `public.workflow_*` tables remain untouched.
   - Mixed-version writer/reader parity: old writers (`tenant_id` only), new writers (`workspace_id` only), dual writers, bidirectional `ON CONFLICT` deduplication on `convert.order_receipts`, conflicting write rejection (`22023`), and cross-tenant update rejection (`42501`).

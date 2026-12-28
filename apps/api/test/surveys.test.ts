@@ -362,15 +362,15 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
     ).toHaveLength(1);
   });
 
-  it("settles a current submission behind a legacy first claim and writes one metafield", async () => {
+  it("settles a concurrent submission behind the first claim and writes one metafield", async () => {
     const orderId = "gid://shopify/Order/7202";
     const body = { tenantId: tenantA, orderId, selectedOptionKey: "tiktok" };
-    const legacy = await h.db.pool.connect();
+    const claimant = await h.db.pool.connect();
     let duplicate: Promise<Response> | undefined;
     try {
-      await legacy.query("begin; set local role convert_app");
-      await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
-      const claim = await legacy.query(
+      await claimant.query("begin; set local role convert_app");
+      await claimant.query("select set_config('app.workspace_id', $1, true)", [tenantA]);
+      const claim = await claimant.query(
         `insert into convert.survey_responses
            (workspace_id, survey_id, survey_key, order_id, selected_option_key,
             metafield_status, metafield_claimed_at)
@@ -384,7 +384,7 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
       await expect
         .poll(
           async () => {
-            const wait = await legacy.query(
+            const wait = await claimant.query(
               `select pid from pg_locks
              where locktype = 'advisory' and objsubid = 2 and not granted
                and pg_backend_pid() = any(pg_blocking_pids(pid))`,
@@ -394,7 +394,7 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
           { timeout: 2000 },
         )
         .toBe(1);
-      await legacy.query("commit");
+      await claimant.query("commit");
 
       const pending = await duplicate;
       expect(pending.status).toBe(200);
@@ -406,7 +406,7 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
       const writes = () => h.hostPort.metafieldWrites.filter((w) => w.orderId === orderId);
       expect(writes()).toHaveLength(0);
 
-      // The old pod performs its host call after the claim commits and then records the outcome.
+      // The claimant records the outcome after committing the claim and calling the host.
       const outcome = await h.hostPort.writeOrderMetafield({
         tenantId: tenantA,
         orderId,
@@ -416,9 +416,9 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
         type: "single_line_text_field",
       });
       expect(outcome.status).toBe("written");
-      await legacy.query("begin; set local role convert_app");
-      await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
-      const persisted = await legacy.query(
+      await claimant.query("begin; set local role convert_app");
+      await claimant.query("select set_config('app.workspace_id', $1, true)", [tenantA]);
+      const persisted = await claimant.query(
         `update convert.survey_responses
          set metafield_status = $4, metafield_claimed_at = null, metafield_written_at = now()
          where workspace_id = $1 and survey_key = $2 and order_id = $3 and metafield_status = 'pending'
@@ -426,7 +426,7 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
         [tenantA, SURVEY, orderId, outcome.status],
       );
       expect(persisted.rows).toEqual([{ selected_option_key: "facebook" }]);
-      await legacy.query("commit");
+      await claimant.query("commit");
 
       const settled = await submit(body);
       expect(settled.status).toBe(200);
@@ -438,7 +438,7 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
       expect(writes()).toEqual([expect.objectContaining({ tenantId: tenantA, value: "facebook" })]);
       expect(h.hostPort.events.filter((e) => e.properties["orderId"] === orderId)).toHaveLength(0);
     } finally {
-      await legacy.query("rollback").finally(() => legacy.release());
+      await claimant.query("rollback").finally(() => claimant.release());
       await duplicate?.catch(() => undefined);
     }
   });

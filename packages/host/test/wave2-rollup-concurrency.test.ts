@@ -16,7 +16,7 @@ import { createInMemoryHostPort } from "../src/testing.ts";
 
 const SUBJECT_KEY = new Secret("subject-hash-key-for-wave2-concurrency-0123456789");
 
-async function recordLegacyBatch(
+async function recordUnguardedBatch(
   pool: TestDb["pool"],
   tenantId: string,
   exposures: readonly ExposureRecord[],
@@ -25,11 +25,11 @@ async function recordLegacyBatch(
   const client = await pool.connect();
   try {
     await client.query("begin; set local role convert_app");
-    await client.query("select set_config('app.current_tenant_id', $1, true)", [tenantId]);
+    await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
     await ready();
     const query = client.query.bind(client);
-    // Exercise an unguarded writer with the legacy GUC and current workspace keys.
-    const legacy = Object.assign(Object.create(client) as typeof client, {
+    // Exercise a writer that leaves exposure ordering to the database.
+    const unguarded = Object.assign(Object.create(client) as typeof client, {
       query: ((sql: string, params: unknown[]) =>
         query(
           sql
@@ -44,7 +44,7 @@ async function recordLegacyBatch(
           params.slice(0, 13),
         )) as typeof client.query,
     });
-    const inserted = await recordExposuresBatchDetailed(legacy, tenantId, exposures);
+    const inserted = await recordExposuresBatchDetailed(unguarded, tenantId, exposures);
     await client.query("commit");
     return inserted;
   } catch (error) {
@@ -325,7 +325,7 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
     // Both scopes enter their first insert on the same experiment-days together.
     const readyFirst = twoWritersReady();
     const insSettled = await Promise.allSettled([
-      recordLegacyBatch(db.pool, tenantId, makeExposures("a", "cart_gt64_a"), readyFirst),
+      recordUnguardedBatch(db.pool, tenantId, makeExposures("a", "cart_gt64_a"), readyFirst),
       withTenantTransaction(db.pool, tenantId, async (client) => {
         await readyFirst();
         return recordExposuresBatchDetailed(client, tenantId, makeExposures("b", "cart_gt64_b"));
@@ -352,7 +352,7 @@ describe("Wave 2 production concurrency: render, attribution, customers/redact, 
     const readyRepeat = twoWritersReady();
     const overlapping = makeExposures("c", "cart_gt64_c");
     const renderResults = Promise.all([
-      recordLegacyBatch(db.pool, tenantId, overlapping, readyRepeat),
+      recordUnguardedBatch(db.pool, tenantId, overlapping, readyRepeat),
       withTenantTransaction(db.pool, tenantId, async (client) => {
         await readyRepeat();
         return recordExposuresBatchDetailed(client, tenantId, overlapping.toReversed());

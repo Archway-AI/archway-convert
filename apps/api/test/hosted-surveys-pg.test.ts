@@ -233,7 +233,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
   });
 
   it.each(["claimed", "stored"] as const)(
-    "rejects the current first submit behind a legacy %s row and accepts another tenant's JTI",
+    "rejects a concurrent submit behind a %s row and accepts another tenant's JTI",
     async (status) => {
       const jti = randomUUID();
       const orderA = randomUUID();
@@ -250,13 +250,13 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
           },
         },
       });
-      const legacy = await h.db.pool.connect();
+      const claimant = await h.db.pool.connect();
       let duplicate: Promise<Response> | undefined;
       let independent: Promise<Response> | undefined;
       try {
-        await legacy.query("begin; set local role convert_app");
-        await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
-        const first = await legacy.query(
+        await claimant.query("begin; set local role convert_app");
+        await claimant.query("select set_config('app.workspace_id', $1, true)", [tenantA]);
+        const first = await claimant.query(
           `insert into convert.hosted_survey_submissions
              (workspace_id, token_jti, survey_key, order_id, status, answer_json)
            values ($1, $2, $3, $4, $5, $6)
@@ -268,7 +268,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
         await expect
           .poll(
             async () => {
-              const wait = await legacy.query(
+              const wait = await claimant.query(
                 `select pid from pg_locks
                where locktype = 'advisory' and objsubid = 2 and not granted
                  and pg_backend_pid() = any(pg_blocking_pids(pid))`,
@@ -286,22 +286,22 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
         });
         await expect.poll(() => otherStatus, { timeout: 2000 }).toBe(200);
         expect(await (await independent).json()).toMatchObject({ accepted: true });
-        await legacy.query("commit");
+        await claimant.query("commit");
 
         const replay = await duplicate;
         expect(replay.status).toBe(409);
         expect(await replay.json()).toEqual({ error: "already_submitted" });
         if (status === "claimed") {
-          await legacy.query("begin; set local role convert_app");
-          await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
-          const stored = await legacy.query(
+          await claimant.query("begin; set local role convert_app");
+          await claimant.query("select set_config('app.workspace_id', $1, true)", [tenantA]);
+          const stored = await claimant.query(
             `update convert.hosted_survey_submissions
              set status = 'stored', answer_json = $3, updated_at = now()
              where workspace_id = $1 and token_jti = $2 and status = 'claimed'`,
             [tenantA, jti, answerA],
           );
           expect(stored.rowCount).toBe(1);
-          await legacy.query("commit");
+          await claimant.query("commit");
         }
         expect(await rowAs(tenantA, tenantA, jti)).toEqual({
           status: "stored",
@@ -317,7 +317,7 @@ describe("hosted surveys and quizzes on PostgreSQL 18 under convert_app RLS", ()
         expect(await rowAs(tenantB, tenantA, jti)).toBeUndefined();
         expect(emitted).toEqual([tenantB]);
       } finally {
-        await legacy.query("rollback").finally(() => legacy.release());
+        await claimant.query("rollback").finally(() => claimant.release());
         await Promise.allSettled([duplicate, independent]);
       }
     },
