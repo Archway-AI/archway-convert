@@ -42,9 +42,12 @@ DECLARE
   fk_oid oid;
   legacy_fks oid[] := ARRAY[]::oid[];
   inbound pg_constraint%ROWTYPE;
+  retained_constraint record;
   inheritance_link pg_inherits%ROWTYPE;
   idx record;
+  replica_identity_index regclass;
   required_trigger record;
+  required_function record;
   scope_predicate constant text :=
     '(workspace_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))';
 BEGIN
@@ -211,6 +214,24 @@ BEGIN
     END IF;
   END LOOP;
 
+  -- SHA-256 of the full, unmodified PG18 pg_get_functiondef with this search_path
+  -- after applying 0001 through 0026. CREATE OR REPLACE can preserve the trigger's function OID.
+  FOR required_function IN
+    SELECT * FROM (VALUES
+      ('convert.mark_snapshot_changed()', '31aff0b1f673b106713df6c869239fdededa5214da043281f8e1a10c83b1328b'),
+      ('convert.notify_snapshot_changed()', '473077bd42607b95609ed27d71ef1ae83d8fe79b9936bee546b27392ea5a3b98'),
+      ('convert.sync_experiment_exposures_rollup_ins()', 'f5c8e160e9170d6cf3b039447a7be646d1ef6e838430740a84264a4333538192'),
+      ('convert.sync_experiment_exposures_rollup_upd()', 'c7a50d1764ee8b48249d6e1b79bc88c8eb6f477a1a829e7edb912cba543eacbb'),
+      ('convert.sync_experiment_exposures_rollup_del()', 'fdbd984fa02acb79af0b0195656fa44a6fb8172be13003e913312d0fbe4c3687'),
+      ('convert.guard_workspace_insert()', 'ff925b334624b6adf7487231d1a09353bc0fb7f71bdec48a7017f49fb6753f7e')
+    ) AS functions(signature, definition_sha256)
+  LOOP
+    IF encode(sha256(convert_to(pg_get_functiondef(to_regprocedure(required_function.signature)), 'UTF8')), 'hex')
+         IS DISTINCT FROM required_function.definition_sha256 THEN
+      RAISE EXCEPTION '0027 preflight: invalid trigger function %', required_function.signature;
+    END IF;
+  END LOOP;
+
   FOR fk IN
     SELECT * FROM (VALUES
       ('experiment_exposures', 'experiments', 'experiment_id', 'experiments_tenant_id_experiment_id_key',
@@ -249,6 +270,58 @@ BEGIN
   IF FOUND THEN
     RAISE EXCEPTION '0027 preflight: unexpected legacy FK % on %', inbound.conname, inbound.conrelid::regclass;
   END IF;
+
+  FOR retained_constraint IN
+    SELECT c.oid, c.conname, c.conrelid, c.confrelid, c.confdeltype, c.confupdtype,
+           CASE c.contype WHEN 'f' THEN 4 ELSE 1 END AS trigger_count
+      FROM pg_constraint c
+      LEFT JOIN pg_class parent ON parent.oid = c.confrelid
+     WHERE (c.contype = 'f' AND c.oid <> ALL(legacy_fks)
+            AND 'convert'::regnamespace IN (c.connamespace, parent.relnamespace))
+        OR (c.contype = 'u' AND c.condeferrable AND c.connamespace = 'convert'::regnamespace
+            AND (c.conrelid, c.conname) <> ('convert.landing_pages'::regclass, 'landing_pages_tenant_id_slug_key'))
+  LOOP
+    -- The PG18 tgtype masks below identify row-level AFTER INSERT (5), DELETE (9),
+    -- UPDATE (17), and INSERT OR UPDATE (21) triggers.
+    IF NOT EXISTS (
+      SELECT 1
+        FROM pg_trigger t
+        JOIN pg_proc p ON p.oid = t.tgfoid
+       WHERE t.tgisinternal AND t.tgconstraint = retained_constraint.oid
+      HAVING count(*) = retained_constraint.trigger_count
+         AND count(DISTINCT (t.tgtype, p.proname)) FILTER (
+           WHERE t.tgenabled IN ('O', 'A') AND p.pronamespace = 'pg_catalog'::regnamespace
+             AND CASE
+               WHEN retained_constraint.trigger_count = 1 THEN
+                 t.tgtype = 21 AND t.tgrelid = retained_constraint.conrelid
+                 AND p.proname = 'unique_key_recheck'
+               WHEN t.tgtype = 5 THEN
+                 t.tgrelid = retained_constraint.conrelid AND p.proname = 'RI_FKey_check_ins'
+               WHEN t.tgtype = 17 AND p.proname = 'RI_FKey_check_upd' THEN
+                 t.tgrelid = retained_constraint.conrelid
+               WHEN t.tgtype = 9 THEN
+                 t.tgrelid = retained_constraint.confrelid AND p.proname = CASE retained_constraint.confdeltype
+                   WHEN 'a' THEN 'RI_FKey_noaction_del'
+                   WHEN 'r' THEN 'RI_FKey_restrict_del'
+                   WHEN 'c' THEN 'RI_FKey_cascade_del'
+                   WHEN 'n' THEN 'RI_FKey_setnull_del'
+                   WHEN 'd' THEN 'RI_FKey_setdefault_del'
+                 END
+               WHEN t.tgtype = 17 THEN
+                 t.tgrelid = retained_constraint.confrelid AND p.proname = CASE retained_constraint.confupdtype
+                   WHEN 'a' THEN 'RI_FKey_noaction_upd'
+                   WHEN 'r' THEN 'RI_FKey_restrict_upd'
+                   WHEN 'c' THEN 'RI_FKey_cascade_upd'
+                   WHEN 'n' THEN 'RI_FKey_setnull_upd'
+                   WHEN 'd' THEN 'RI_FKey_setdefault_upd'
+                 END
+             END
+         ) = retained_constraint.trigger_count
+    ) THEN
+      RAISE EXCEPTION '0027 preflight: invalid internal triggers for constraint % on %',
+        retained_constraint.conname, retained_constraint.conrelid::regclass;
+    END IF;
+  END LOOP;
 
   -- Check both primary key generations before swapping them.
   FOR idx IN
@@ -541,11 +614,27 @@ BEGIN
     END IF;
   END LOOP;
 
+  -- All legacy primary and unique indexes being removed contain tenant_id.
+  SELECT i.indexrelid::regclass INTO replica_identity_index
+    FROM pg_index i
+    JOIN pg_class r ON r.oid = i.indrelid
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+   WHERE i.indisreplident AND r.relnamespace = 'convert'::regnamespace
+     AND a.attname = 'tenant_id' AND NOT a.attisdropped
+   LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION '0027 preflight: replica identity uses legacy index %', replica_identity_index;
+  END IF;
+
   IF to_regclass('convert.tenants_workspace_id_pkey_idx') IS NULL THEN
-    IF EXISTS (SELECT 1 FROM convert.tenants) THEN
-      RAISE EXCEPTION '0027 preflight: populated convert.tenants requires a prebuilt primary key index. Run CREATE UNIQUE INDEX CONCURRENTLY tenants_workspace_id_pkey_idx ON convert.tenants (workspace_id) before applying 0027';
+    IF (CASE WHEN pg_relation_size('convert.tenants'::regclass, 'main') = 0
+          THEN NOT EXISTS (SELECT 1 FROM convert.tenants)
+          ELSE false
+        END) THEN
+      CREATE UNIQUE INDEX tenants_workspace_id_pkey_idx ON convert.tenants (workspace_id);
+    ELSE
+      RAISE EXCEPTION '0027 preflight: convert.tenants requires a prebuilt primary key index unless its main fork is zero bytes and it has no rows. Run CREATE UNIQUE INDEX CONCURRENTLY tenants_workspace_id_pkey_idx ON convert.tenants (workspace_id) before applying 0027';
     END IF;
-    CREATE UNIQUE INDEX tenants_workspace_id_pkey_idx ON convert.tenants (workspace_id);
   END IF;
 END
 $preflight$;

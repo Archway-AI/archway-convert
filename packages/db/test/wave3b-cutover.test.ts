@@ -1184,6 +1184,53 @@ describe("PG18 Wave 3B cutover", () => {
             });
           }
         }
+
+        const [firstWorkspace, secondWorkspace] = workspaces;
+        await scoped(pool, firstWorkspace, "workspace", async (client) => {
+          const runs = await client.query("select workspace_id from public.workflow_runs");
+          expect(runs.rows).toEqual([{ workspace_id: firstWorkspace }]);
+          const steps = await client.query("select step_id from public.workflow_steps");
+          expect(steps.rows).toEqual([{ step_id: "step-1" }]);
+          const signals = await client.query("select signal_name from public.workflow_signals");
+          expect(signals.rows).toEqual([{ signal_name: "go" }]);
+        });
+
+        for (const [audit, otherAudit, workspace] of [
+          ["config_audit_log", "gdpr_redaction_audit", secondWorkspace],
+          ["gdpr_redaction_audit", "config_audit_log", firstWorkspace],
+        ] as const) {
+          await pool.query(`delete from convert.${otherAudit} where workspace_id = $1`, [
+            workspace,
+          ]);
+          await expect(
+            pool.query("delete from convert.tenants where workspace_id = $1", [workspace]),
+          ).rejects.toMatchObject({
+            code: "23001",
+            constraint: expect.stringMatching(new RegExp(`^${audit}_(tenant|workspace)_id_fkey$`)),
+          });
+        }
+        await pool.query("delete from convert.config_audit_log where workspace_id = $1", [
+          secondWorkspace,
+        ]);
+        const deletedWorkspace = await pool.query(
+          "delete from convert.tenants where workspace_id = $1",
+          [secondWorkspace],
+        );
+        expect(deletedWorkspace.rowCount).toBe(1);
+        for (const table of CONVERT_TABLES) {
+          const { rows } = await pool.query(
+            `select 1 from convert.${table} where workspace_id = $1`,
+            [secondWorkspace],
+          );
+          expect(rows, table).toEqual([]);
+        }
+        const survivingReceipts = await pool.query(
+          "select workspace_id::text, order_id from convert.order_receipts where workspace_id = $1",
+          [firstWorkspace],
+        );
+        expect(survivingReceipts.rows).toEqual([
+          { workspace_id: firstWorkspace, order_id: "ord-pre-1" },
+        ]);
       });
     } finally {
       base.clean();

@@ -277,9 +277,54 @@ it("installs all 27 migrations on an empty database and reruns with an empty pla
     expect(await ledger(fresh.pool)).toEqual(receipts(prefix.files));
     expect((await migrate(fresh.pool)).applied).toEqual([]);
     expect(dumpNormalizedSchema(fresh.connectionString)).toBe(SCHEMA);
+
+    const internalTriggers = await fresh.pool.query<{ type: string; states: string[] }>(`
+      select c.contype as type, array_agg(t.tgenabled::text) as states
+        from pg_constraint c
+        left join pg_trigger t on t.tgconstraint = c.oid and t.tgisinternal
+       where c.connamespace = 'convert'::regnamespace
+         and (c.contype = 'f' or (c.contype = 'u' and c.condeferrable))
+       group by c.oid
+    `);
+    const fks = internalTriggers.rows.filter(({ type }) => type === "f");
+    expect(fks).toHaveLength(29);
+    for (const fk of fks) expect(fk.states).toEqual(["O", "O", "O", "O"]);
+    expect(internalTriggers.rows.filter(({ type }) => type === "u")).toEqual([
+      { type: "u", states: ["O"] },
+    ]);
   } finally {
     prefix.clean();
     await fresh.drop();
+  }
+});
+
+it("refuses an empty root with an allocated main fork without the concurrent prebuild", async () => {
+  const db = await createTestDb(1, "empty");
+  const cutover = migrationPrefix(26);
+  try {
+    expect((await migrate(db.pool, cutover.directory)).applied).toEqual(cutover.files);
+    await db.pool.query("alter table convert.tenants set (autovacuum_enabled = false)");
+    const inserted = await db.pool.query(`
+      insert into convert.tenants (workspace_id, tenant_key, host, deployment)
+      select uuidv7(), 'deleted-root-' || i, 'shopify', 'shopify'
+        from generate_series(1, 128) as i
+    `);
+    expect(inserted.rowCount).toBe(128);
+    const deleted = await db.pool.query("delete from convert.tenants");
+    expect(deleted.rowCount).toBe(128);
+    const { rows } = await db.pool.query(`
+      select exists (select 1 from convert.tenants) as has_rows,
+             pg_relation_size('convert.tenants'::regclass, 'main') > 0 as has_pages,
+             to_regclass('convert.tenants_workspace_id_pkey_idx') as prebuild
+    `);
+    expect(rows).toEqual([{ has_rows: false, has_pages: true, prebuild: null }]);
+    await expectPreflightRejection(
+      db,
+      /CREATE UNIQUE INDEX CONCURRENTLY tenants_workspace_id_pkey_idx ON convert.tenants \(workspace_id\)/,
+    );
+  } finally {
+    cutover.clean();
+    await db.drop();
   }
 });
 
@@ -364,6 +409,33 @@ describe("PG18 Wave 3B contraction admission and rollback", () => {
     expect((await auditRows()).rows).toEqual(original);
   });
 
+  it("refuses a disabled workspace FK delete trigger while the legacy FK still protects the audit row", async () => {
+    await prebuildRootIndex(db.pool);
+    await db.pool.query("delete from convert.gdpr_redaction_audit where workspace_id = $1", [a]);
+    const readDeleteTrigger = () =>
+      db.pool.query<{ disable_ddl: string; enabled: string }>(`
+        select format('alter table convert.tenants disable trigger %I', t.tgname) as disable_ddl,
+               t.tgenabled as enabled
+          from pg_trigger t join pg_constraint c on c.oid = t.tgconstraint
+         where c.conrelid = 'convert.config_audit_log'::regclass
+           and c.conname = 'config_audit_log_workspace_id_fkey'
+           and t.tgrelid = 'convert.tenants'::regclass
+           and t.tgisinternal and (t.tgtype & 8) <> 0
+      `);
+    const trigger = (await readDeleteTrigger()).rows;
+    expect(trigger).toEqual([{ disable_ddl: expect.any(String), enabled: "O" }]);
+    await db.pool.query(trigger[0]!.disable_ddl);
+    await expect(
+      db.pool.query("delete from convert.tenants where workspace_id = $1", [a]),
+    ).rejects.toMatchObject({ code: "23001", constraint: "config_audit_log_tenant_id_fkey" });
+
+    await expectPreflightRejection(
+      db,
+      /invalid internal triggers for constraint.*config_audit_log_workspace_id_fkey/,
+    );
+    expect((await readDeleteTrigger()).rows).toEqual([{ ...trigger[0], enabled: "D" }]);
+  });
+
   it("refuses cross-schema inheritance without locking or changing the archive", async () => {
     await prebuildRootIndex(db.pool);
     await db.pool.query(`
@@ -407,6 +479,39 @@ describe("PG18 Wave 3B contraction admission and rollback", () => {
     await prebuildRootIndex(db.pool);
     await db.pool.query("alter table convert.blocks disable trigger mark_snapshot_changed");
     await expectPreflightRejection(db, /invalid trigger mark_snapshot_changed on convert.blocks/);
+  });
+
+  it("refuses the historical snapshot notification function body", async () => {
+    await prebuildRootIndex(db.pool);
+    const historical = readFileSync(
+      new URL("0020_wave2_listen_and_exposure_rollups.sql", MIGRATIONS),
+      "utf8",
+    ).match(/^CREATE OR REPLACE FUNCTION convert\.notify_snapshot_changed\(\)[\s\S]*?^\$\$;$/m);
+    expect(historical?.[0]).toContain("NEW.tenant_id");
+    await db.pool.query(historical![0]!);
+    await expectPreflightRejection(
+      db,
+      /invalid trigger function convert\.notify_snapshot_changed\(\)/,
+    );
+  });
+
+  it("refuses to replace an explicitly selected legacy replica identity index", async () => {
+    await prebuildRootIndex(db.pool);
+    await db.pool.query(
+      "alter table convert.order_receipts replica identity using index order_receipts_pkey",
+    );
+    const readIdentity = () =>
+      db.pool.query(`
+        select i.indexrelid as oid, i.indexrelid::regclass::text as index, r.relreplident as mode
+          from pg_index i join pg_class r on r.oid = i.indrelid
+         where i.indrelid = 'convert.order_receipts'::regclass and i.indisreplident
+      `);
+    const identity = (await readIdentity()).rows;
+    expect(identity).toEqual([
+      { oid: expect.any(Number), index: "convert.order_receipts_pkey", mode: "i" },
+    ]);
+    await expectPreflightRejection(db, /replica identity.*convert\.order_receipts_pkey/);
+    expect((await readIdentity()).rows).toEqual(identity);
   });
 
   it("rolls back all DDL and ledger changes after an injected late failure", async () => {
