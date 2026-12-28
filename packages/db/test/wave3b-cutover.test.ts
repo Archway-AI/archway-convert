@@ -1001,6 +1001,8 @@ describe("PG18 Wave 3B cutover", () => {
       "incompatible unique arbiter convert.cutover_deferred_receipt on convert.order_receipts",
     ],
     ["revoked exclusion SELECT", "convert_app lacks SELECT on convert.redacted_orders"],
+    ["revoked impression SELECT", "convert_app lacks SELECT on convert.survey_impressions"],
+    ["revoked impression UPDATE", "convert_app lacks UPDATE on convert.survey_impressions"],
   ])("rejects a valid 0024 ledger with a %s and retries after repair", async (fault, message) => {
     const expand = historicalMigrations(24);
     try {
@@ -1044,6 +1046,12 @@ describe("PG18 Wave 3B cutover", () => {
         } else if (fault === "revoked exclusion SELECT") {
           await pool.query("revoke select on convert.redacted_orders from convert_app");
           repair = () => pool.query("grant select on convert.redacted_orders to convert_app");
+        } else if (fault === "revoked impression SELECT") {
+          await pool.query("revoke select on convert.survey_impressions from convert_app");
+          repair = () => pool.query("grant select on convert.survey_impressions to convert_app");
+        } else if (fault === "revoked impression UPDATE") {
+          await pool.query("revoke update on convert.survey_impressions from convert_app");
+          repair = () => pool.query("grant update on convert.survey_impressions to convert_app");
         } else {
           const { rows } = await pool.query<{ definition: string }>(
             "select pg_get_indexdef($1::regclass) as definition",

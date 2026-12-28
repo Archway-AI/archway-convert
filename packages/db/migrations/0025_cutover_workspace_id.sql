@@ -321,6 +321,17 @@ BEGIN
     RAISE EXCEPTION '0025 preflight: convert_app lacks SELECT on convert.redacted_orders';
   END IF;
 
+  -- The invoker guard probes the impression key with FOR KEY SHARE.
+  IF EXISTS (
+    SELECT 1 FROM unnest(ARRAY['workspace_id', 'survey_key', 'order_id']) AS key_column
+     WHERE NOT pg_catalog.has_column_privilege('convert_app', 'convert.survey_impressions'::regclass, key_column, 'SELECT')
+  ) THEN
+    RAISE EXCEPTION '0025 preflight: convert_app lacks SELECT on convert.survey_impressions';
+  END IF;
+  IF NOT pg_catalog.has_any_column_privilege('convert_app', 'convert.survey_impressions'::regclass, 'UPDATE') THEN
+    RAISE EXCEPTION '0025 preflight: convert_app lacks UPDATE on convert.survey_impressions';
+  END IF;
+
   -- tgtype encodes row/statement timing and the firing events.
   FOR expected IN
     SELECT table_name, 'mark_snapshot_changed' AS trigger_name, 29 AS trigger_type,
