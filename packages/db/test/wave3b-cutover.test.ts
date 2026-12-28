@@ -941,6 +941,27 @@ describe("PG18 Wave 3B cutover", () => {
     }
   });
 
+  it("installs the same redaction function on a fresh database and an upgrade from 0025", async () => {
+    const definition = async (pool: pg.Pool) => {
+      const { rows } = await pool.query<{ definition: string }>(
+        "select pg_get_functiondef('convert.redact_customer_orders(uuid,text[])'::regprocedure) as definition",
+      );
+      return rows[0]!.definition;
+    };
+    const previous = historicalMigrations(25);
+    try {
+      await withEmptyDatabase(inject("pgAdminUrl"), async (pool) => {
+        const before = await migrate(pool, previous.directory);
+        expect(before.applied.at(-1)).toBe(REDACTION_LOCK);
+        expect((await migrate(pool)).applied).toEqual([CUTOVER]);
+        expect(await definition(pool)).toEqual(await definition(db.pool));
+        expect((await migrate(pool)).applied).toEqual([]);
+      });
+    } finally {
+      previous.clean();
+    }
+  });
+
   it("upgrades a populated 0022 ledger in one run and treats fresh installs and reruns identically", async () => {
     const adminUrl = inject("pgAdminUrl");
     const legacy = historicalMigrations(22);

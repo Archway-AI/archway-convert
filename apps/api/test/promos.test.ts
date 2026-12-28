@@ -424,7 +424,16 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
     expect((await post(auth, { ...claim, variantKey: "control" })).status).toBe(409);
     expect((await post(auth, { ...claim, experimentId: "other" })).status).toBe(409);
     expect((await post(auth, { ...claim, key: "bar_disabled" })).status).toBe(409);
-    const responses = await Promise.all([post(), post()]);
+    // A legacy render holds another experiment open for the entire request pair.
+    const responses = await withTenantTransaction(h.db.pool, tenantA, async (writer) => {
+      await writer.query(
+        `insert into convert.experiment_exposures
+           (tenant_id, experiment_key, variant_key, subject_token_hash, slot, currency_code)
+         values ($1, 'other_experiment', 'control', 'other_subject', 'top', 'USD')`,
+        [tenantA],
+      );
+      return Promise.all([post(), post()]);
+    });
     expect(responses.map((r) => r.status)).toEqual([200, 200]);
     for (const response of responses)
       expect(response.headers.get("cache-control")).toBe("private, no-store");
@@ -433,9 +442,12 @@ describe("POST /v1/promos (storefront Promo Kit delivery & projection on PG18 FO
     );
     await withTenantTransaction(h.db.pool, tenantA, async (client) => {
       const rows = await client.query(
-        "select variant_key, is_holdout from convert.experiment_exposures",
+        "select experiment_key, variant_key, is_holdout from convert.experiment_exposures order by experiment_key collate \"C\"",
       );
-      expect(rows.rows).toEqual([{ variant_key: "overlay_v1", is_holdout: false }]);
+      expect(rows.rows).toEqual([
+        { experiment_key: EXP_KEY, variant_key: "overlay_v1", is_holdout: false },
+        { experiment_key: "other_experiment", variant_key: "control", is_holdout: false },
+      ]);
     });
     carts.clear();
   });
