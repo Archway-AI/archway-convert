@@ -3132,6 +3132,9 @@ table[aria-label="Offers on the page"] th {
 :is(.editor-cards, .preview-scenarios) .money-input input {
   padding-inline-start: 32px;
 }
+:is(.editor-cards, .preview-scenarios) .money-input[data-wide="true"] input {
+  padding-inline-start: calc(10px + 3em);
+}
 .promo-editor textarea.excluded-paths {
   resize: none;
   min-height: 36px;

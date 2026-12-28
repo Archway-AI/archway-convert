@@ -1279,6 +1279,8 @@ async function auditSavedBlocks(page, width, prefix, { back, list }) {
     ...[
       ["JPY", "5000", 5000],
       ["KWD", "12.345", 12345],
+      ["CHF", "12.34", 1234],
+      ["USD", "12.34", 1234],
     ].map(([currencyCode, threshold, thresholdCents]) => ({
       key: "audit-bar-" + currencyCode.toLowerCase(),
       type: "smart_cart_progress_bar",
@@ -1326,6 +1328,15 @@ async function auditSavedBlocks(page, width, prefix, { back, list }) {
         value,
         `${label} of reopened ${key}`,
       );
+    if (saved.currencyCode) {
+      const gap = await page.getByLabel("Cart threshold").evaluate((input) => {
+        const symbol = input.previousElementSibling.getBoundingClientRect();
+        const start =
+          input.getBoundingClientRect().left + parseFloat(getComputedStyle(input).paddingLeft);
+        return start - symbol.right;
+      });
+      assert(gap > 0, `${saved.currencyCode} overlaps the threshold at ${width}`);
+    }
     assert.equal(await main.getByRole("alert").count(), 0, "Problem on reopened " + key);
     const overflow = await page.evaluate(horizontalOverflow);
     assert(overflow <= 0, `Saved ${key} overflows by ${overflow}px at ${width}`);

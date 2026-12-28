@@ -13,9 +13,11 @@ const views = [
 const deviceLabels = { desktop: "Computer", mobile: "Phone" } as const;
 
 function DeviceComparison({
+  children,
   renderFrame,
   onClose,
 }: {
+  children?: ReactNode;
   renderFrame: (device: Device) => ReactNode;
   onClose: () => void;
 }) {
@@ -47,6 +49,7 @@ function DeviceComparison({
           Close
         </Button>
       </div>
+      {children}
       <div className="device-comparison-grid">
         {views.map(({ value, label }) => (
           <div key={value}>
@@ -79,6 +82,7 @@ export function DevicePreview({
   footnote = "Store theme fonts and colors may differ.",
   menuControls,
   statesTitle = "Show the preview as",
+  comparisonControls,
   compareInHeader = false,
   states,
   notice,
@@ -93,6 +97,7 @@ export function DevicePreview({
   footnote?: ReactNode;
   menuControls?: ReactNode;
   statesTitle?: string | undefined;
+  comparisonControls?: ReactNode;
   compareInHeader?: boolean;
   states?: ReactNode;
   notice?: { readonly badge: string; readonly text: string } | undefined;
@@ -197,7 +202,9 @@ export function DevicePreview({
               if (!compareButton.current)
                 requestAnimationFrame(() => menu.current?.querySelector("summary")?.focus());
             }}
-          />
+          >
+            {comparisonControls}
+          </DeviceComparison>
         )}
         {footnote && <p className="muted">{footnote}</p>}
       </Card>

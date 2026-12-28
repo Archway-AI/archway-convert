@@ -492,9 +492,6 @@ export function OverviewReport({
   );
   const method = (
     <p className="muted">
-      {list &&
-        report &&
-        "Lift compares versions. The 95% range shows how much the estimate could vary. "}
       Conversion lift uses percentage points, Wilson/Newcombe 95% confidence intervals and a pooled
       z-test. Average order value uses a Welch t-test when revenue variance is recorded. Survey
       response rate requires impressions.
@@ -943,6 +940,11 @@ export function OverviewReport({
           )}
           {list && (
             <>
+              {report && (
+                <p className="muted">
+                  Lift compares versions. The 95% range shows how much the estimate could vary.
+                </p>
+              )}
               <Button
                 variant="ghost"
                 className="experiment-more"

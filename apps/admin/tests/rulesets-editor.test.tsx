@@ -1271,6 +1271,7 @@ describe("rulesets workspace", () => {
       expect([...select.options].map(({ value }) => value)).toEqual(
         expect.arrayContaining(["CHF", "JPY"]),
       );
+      expect(shown("main")).toContain("Subtotal CHF 50.00");
       expect(select.value).toBe("CHF");
       expect(select.selectedOptions[0]!.textContent).toBe("CHF");
       await click("Run live check");

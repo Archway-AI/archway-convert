@@ -967,6 +967,23 @@ describe("block preview", () => {
     expect(shown(frame)).toContain("9,200 minor units");
   });
 
+  it.each([false, true])("prompts for a missing subtotal with comparison %s", async (compare) => {
+    const { variantIds: _variants, currencyCode: _currency, ...entry } = saved("upsell_offer");
+    await preview(entry, sample as unknown as Json);
+    if (compare) await click("Compare devices");
+    const scope = compare ? "dialog" : ".preview-scenarios";
+    expect(shown(scope)).toContain("Sample cart subtotal");
+    const cards = container.querySelectorAll(compare ? "dialog .preview-frame" : frame);
+    expect(cards).toHaveLength(compare ? 2 : 1);
+    for (const card of cards)
+      expect(card.textContent).toContain("Enter a sample cart subtotal to see the products");
+    await enter("Sample cart subtotal", "9200");
+    for (const card of cards) {
+      expect(card.textContent).toContain("linen-towel");
+      expect(card.textContent).not.toContain("Enter a sample cart subtotal");
+    }
+  });
+
   it("previews the rule-selected offer as the sample subtotal changes", async () => {
     const { variantIds: _variants, ...entry } = saved("upsell_offer");
     await preview(entry, sample as unknown as Json);

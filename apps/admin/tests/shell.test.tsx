@@ -460,13 +460,14 @@ describe("recovery states", () => {
       503,
       "Archway Console sign-in is temporarily unavailable. Wait a moment and refresh this page.",
     ],
-    ["api_unavailable", 502, "The Convert service is temporarily unavailable. Try again."],
+    ["api_unavailable", 502, "The Convert service is temporarily unavailable."],
   ])("explains %s", (error, status, message) => {
     const html = render(<ReportError title="Blocks" error={error} status={status} />);
     const result = document.createElement("div");
     result.innerHTML = html;
     expect(result.querySelector('[role="alert"]')?.textContent).toContain(message);
     if (error === "api_unavailable" || status === 403) {
+      expect(result.textContent?.match(/Try again/g)).toHaveLength(1);
       expect(result.querySelector('[role="alert"] button')?.textContent).toBe("Try again");
     }
     expect(html).toContain("<summary><span>For developers</span>");
@@ -480,9 +481,10 @@ describe("recovery states", () => {
       "Sign in through Archway Console",
     );
     expect(render(<ReportError title="x" status={403} />)).toContain("does not have permission");
-    expect(render(<ReportError title="x" status={503} />)).toContain(
-      "The Convert service is temporarily unavailable. Try again.",
-    );
+    const unavailable = render(<ReportError title="x" status={503} />);
+    expect(unavailable).toContain("The Convert service is temporarily unavailable.");
+    expect(unavailable).toMatch(/<button[^>]*>Try again<\/button>/);
+    expect(unavailable.match(/Try again/g)).toHaveLength(1);
     expect(render(<ReportError title="x" />)).not.toContain("<details");
     const consoleUrl = "https://console.example.org";
     const link = `href="${consoleUrl}"`;

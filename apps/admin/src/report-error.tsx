@@ -63,7 +63,7 @@ export function ReportError({
         error={error}
         shopify={surface === "shopify"}
         consoleUrl={consoleUrl}
-        message={recoveryMessage(error, status, surface)}
+        message={recoveryMessage(error, status, surface).replace(/ Try again\.$/, "")}
       />
       {!(
         consoleUrl &&

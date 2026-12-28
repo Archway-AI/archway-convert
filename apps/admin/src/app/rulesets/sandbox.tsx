@@ -292,9 +292,7 @@ export default function Sandbox({
           />
         </div>
         <div ref={setShopperSlot} />
-        {(!valid || isPreview) && (
-          <p>{valid ? `Subtotal ${money.show(cart.subtotalCents)}` : cart}</p>
-        )}
+        <p>{valid ? `Subtotal ${money.show(cart.subtotalCents)}` : cart}</p>
       </section>
       {!isPreview && liveRulesets.length > 0 && hasDrafts && (
         <p className="muted">Live checks test the published store settings.</p>

@@ -1244,6 +1244,17 @@ const serveOverview = (config: () => Response, body: unknown = report) =>
   );
 const unavailable = () => new Response(null, { status: 503 });
 
+it.each(Object.entries({ Dashboard, Experiments, Rulesets, Surveys }))(
+  "offers one Try again button when %s cannot load",
+  async (_name, Page) => {
+    fetchMock.mockImplementation(async () => unavailable());
+    const html = render(await Page({}));
+    expect(html).toContain("The Convert service is temporarily unavailable.");
+    expect(html).toMatch(/<button[^>]*>Try again<\/button>/);
+    expect(plainText(html).match(/Try again/g)).toHaveLength(1);
+  },
+);
+
 describe("overview page sources", () => {
   const rest = otherTests;
   const liveProfile = pairProfile;
@@ -1587,6 +1598,16 @@ it("shows only disabled row controls in the standalone preview", async () => {
   expect(html).toMatch(/<button[^>]*disabled[^>]*>Open<\/button>/);
   expect(html).toMatch(/<button[^>]*disabled[^>]*>•••<\/button>/);
   expect(html).toMatch(/<button[^>]*disabled[^>]*>Duplicate<\/button>/);
+});
+
+it("explains lift below the experiment list with the calculation closed", async () => {
+  pathnameMock.mockReturnValue("/experiments");
+  serveOverview(() => Response.json(pairExport));
+  const html = await mounted(await Experiments({}));
+  const visible = plainText(html.replace(/<details[^>]*>[\s\S]*?<\/details>/g, ""));
+  expect(visible).toContain("Lift compares versions.");
+  expect(visible).not.toContain("Wilson/Newcombe");
+  expect(html).toContain("Wilson/Newcombe");
 });
 
 it("explains both order shortfalls using only the matching published checks", async () => {

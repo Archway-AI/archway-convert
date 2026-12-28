@@ -37,6 +37,15 @@ export function Text({
   error?: string | undefined;
   currency?: string | undefined;
 }) {
+  const symbol = currency
+    ? new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency,
+        currencyDisplay: "narrowSymbol",
+      })
+        .formatToParts(0)
+        .find((part) => part.type === "currency")?.value
+    : undefined;
   const input = (
     <Input
       disabled={disabled}
@@ -59,18 +68,8 @@ export function Text({
           {input}
         </span>
       ) : currency ? (
-        <span className="money-input">
-          <span aria-hidden="true">
-            {
-              new Intl.NumberFormat("en-US", {
-                style: "currency",
-                currency,
-                currencyDisplay: "narrowSymbol",
-              })
-                .formatToParts(0)
-                .find((part) => part.type === "currency")?.value
-            }
-          </span>
+        <span className="money-input" data-wide={symbol && symbol.length >= 3}>
+          <span aria-hidden="true">{symbol}</span>
           {input}
         </span>
       ) : (

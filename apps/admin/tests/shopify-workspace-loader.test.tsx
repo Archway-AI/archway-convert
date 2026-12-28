@@ -324,7 +324,7 @@ describe("ShopifyWorkspaceLoader", () => {
     [401, "unauthorized", "Your Shopify session could not be verified"],
     [403, "forbidden", "This store is not connected to Convert"],
     [503, "shopify_admin_auth_unconfigured", "Shopify Admin sign-in is not configured"],
-    [502, "api_unavailable", "The Convert service is temporarily unavailable. Try again."],
+    [502, "api_unavailable", "The Convert service is temporarily unavailable."],
   ])("fails closed on %i without any sample data", async (status, error, message) => {
     serve({
       "/api/config/baseline": refuse(status, error),
@@ -332,6 +332,10 @@ describe("ShopifyWorkspaceLoader", () => {
     });
     const html = await mount(<ShopifyWorkspaceLoader page="overview" initialNew={false} />);
     expect(html).toContain(message);
+    if (error === "api_unavailable") {
+      expect(html).toMatch(/<button[^>]*>Try again<\/button>/);
+      expect(html.match(/Try again/g)).toHaveLength(1);
+    }
     expect(html).toContain('role="alert"');
     for (const sampleText of ["Checkout pairings", "Complete the set", "Traffic mismatch"])
       expect(html).not.toContain(sampleText);

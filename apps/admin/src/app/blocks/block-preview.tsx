@@ -91,6 +91,9 @@ function ProductOffers({
             : "Choose a ruleset to decide which products appear."}
         </p>
       )}
+      {ruleSet && !products.length && subtotal === undefined && (
+        <p className="muted">Enter a sample cart subtotal to see the products</p>
+      )}
       {match && !products.length && <p className="muted">No products for this sample cart.</p>}
       <div className="preview-offers">
         {products.map(({ id, name }) => (
@@ -308,8 +311,24 @@ export function BlockPreview({
     ? parseDecimalMoneyToMinorUnits(shownSubtotal.trim(), precisionOf(currencyCode))
     : undefined;
 
+  const subtotalField = (
+    <Text
+      label={currencyCode ? `Sample cart subtotal (${currencyCode})` : "Sample cart subtotal"}
+      currency={currencyCode || undefined}
+      value={shownSubtotal}
+      onChange={setSubtotal}
+    />
+  );
+  const compareSubtotal =
+    order &&
+    !currencyCode &&
+    block.rulesetKey &&
+    (block.blockType === "smart_cart_cross_sell" ||
+      (block.blockType === "upsell_offer" && !block.variantIds?.length));
+
   return (
     <DevicePreview
+      comparisonControls={compareSubtotal ? subtotalField : null}
       title={
         title === "Preview" && block?.blockType === "control_holdout"
           ? `${blockSurfaceLabel(block.surface)}, ${formatSlot(block.slot)}`
@@ -330,14 +349,7 @@ export function BlockPreview({
           block.blockType,
         ) ? (
           <>
-            <Text
-              label={
-                currencyCode ? `Sample cart subtotal (${currencyCode})` : "Sample cart subtotal"
-              }
-              currency={currencyCode || undefined}
-              value={shownSubtotal}
-              onChange={setSubtotal}
-            />
+            {subtotalField}
             {block.rulesetKey && (
               <p className="muted">
                 Products are chosen by {rulesetName(profile, block.rulesetKey)}.
