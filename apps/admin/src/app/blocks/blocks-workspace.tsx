@@ -89,7 +89,10 @@ export function BlocksWorkspace({
     if (edit?.mode === "create" && source && byKey.get(source)?.block.blockType === block.blockType)
       copies.set(block.key, source);
   }
-  const ordered = blocks.slice();
+  const placement = (surface: string) => (surface === "checkout" ? 0 : surface === "cart" ? 1 : 2);
+  const ordered = blocks.toSorted(
+    (a, b) => placement(a.block.surface) - placement(b.block.surface),
+  );
   for (const [key, source] of copies) {
     const copy = byKey.get(key)!;
     ordered.splice(ordered.indexOf(copy), 1);

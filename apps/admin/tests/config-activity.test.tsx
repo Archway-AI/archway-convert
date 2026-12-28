@@ -249,7 +249,7 @@ describe("/config?view=activity", () => {
 
   it.each([
     [500, undefined, "The Convert service is temporarily unavailable. Try again."],
-    [401, undefined, "Your session expired."],
+    [401, undefined, "Sign in through Archway Console"],
     [403, "store_selection_required", "Convert needs a connected store"],
     [422, undefined, "an entry may contain private data"],
   ])("explains an upstream %i without falling back to the sample", async (status, error, copy) => {

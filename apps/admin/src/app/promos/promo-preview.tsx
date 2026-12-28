@@ -23,11 +23,14 @@ const deviceLabels = { desktop: "Computer", mobile: "Phone" } as const;
 function Suppressed({ reason }: { reason: string }) {
   if (reason.toLowerCase().includes("cooldown"))
     return (
-      <p className="muted">
-        <span>{reason}</span>
-        <br />
-        The pop-up stays hidden until the wait is over.
-      </p>
+      <div className="preview-store">
+        <Badge tone="warn">{reason}</Badge>
+        <div className="row">
+          <span className="preview-image" aria-hidden="true" />
+          Cart item
+        </div>
+        <p className="muted">The pop-up stays hidden until the wait is over.</p>
+      </div>
     );
   return (
     <p className="preview-suppressed">
@@ -303,7 +306,7 @@ function Frame({
       aria-label={deviceLabels[device]}
     >
       {bar && promo}
-      {(bar || scenario.overlay === "suppressed") && (
+      {bar && (
         <div className="preview-store">
           <div className="preview-nav between">
             {shopDomain || "Your storefront"}
@@ -312,7 +315,22 @@ function Frame({
           {scenario.cart !== "empty" && (
             <div className="row">
               <span className="preview-image" />
-              <span>Cart item</span>
+              <span>
+                Cart item
+                {typeof entry["freeShippingThresholdCents"] === "number" && (
+                  <>
+                    <br />
+                    {formatMinorUnitsMoney(
+                      cartCents(
+                        entry["freeShippingThresholdCents"],
+                        scenario.cart,
+                        str(entry["currencyCode"], "USD"),
+                      ),
+                      str(entry["currencyCode"], "USD"),
+                    )}
+                  </>
+                )}
+              </span>
             </div>
           )}
           {preview?.progressPercent !== undefined && (
@@ -401,6 +419,7 @@ export function PromoPreview({
             }
           : undefined
       }
+      statesTitle={bar ? undefined : ""}
       states={
         bar ? (
           <>
@@ -421,7 +440,10 @@ export function PromoPreview({
                 value={scenario.cart}
                 options={[
                   ["empty", `Empty cart (${money(0)})`],
-                  ["below", `Below threshold (${money(cartCents(threshold, "below"))})`],
+                  [
+                    "below",
+                    `Below the threshold, ${money(cartCents(threshold, "below", str(entry["currencyCode"], "USD")))}`,
+                  ],
                   ["met", `Threshold met (${money(threshold)})`],
                 ]}
                 onChange={set("cart")}
@@ -431,7 +453,7 @@ export function PromoPreview({
               label="Visitor"
               value={scenario.visitor}
               options={[
-                ["eligible", "Eligible visitor"],
+                ["eligible", "Sees the promo"],
                 ["excluded", "Excluded visitor / path"],
               ]}
               onChange={set("visitor")}
@@ -448,9 +470,10 @@ export function PromoPreview({
         ) : (
           <Choice
             label="Visitor"
+            displayLabel="Show the preview as"
             value={scenario.overlay}
             options={[
-              ["triggered", "Triggered (shown)"],
+              ["triggered", "Triggered, shown"],
               ["waiting", "Waiting for trigger"],
               [
                 "suppressed",

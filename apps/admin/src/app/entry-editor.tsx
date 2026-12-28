@@ -72,9 +72,9 @@ export interface EntryKind<F extends { readonly key: string }> {
 }
 
 export interface FieldsProps<F> {
+  readonly base?: Json | null;
   readonly problem?: string | null;
   readonly pathWarning?: ReactNode;
-  readonly technical?: ReactNode;
   readonly keyError?: string | undefined;
   readonly form: F;
   readonly set: SetField<F>;
@@ -314,7 +314,7 @@ function EditorForm<F extends { readonly key: string }>({
         <Button
           type="submit"
           form={formId}
-          variant={!creating && !dirty ? "secondary" : "primary"}
+          variant="primary"
           disabled={problem !== null || (!creating && !dirty)}
         >
           Save draft
@@ -332,6 +332,7 @@ function EditorForm<F extends { readonly key: string }>({
             }}
           >
             {renderFields({
+              base: session.source.base,
               form,
               set,
               change,
@@ -340,7 +341,6 @@ function EditorForm<F extends { readonly key: string }>({
               profile,
               pathWarning,
               problem,
-              technical,
             })}
             {problem &&
               !(
@@ -350,27 +350,26 @@ function EditorForm<F extends { readonly key: string }>({
               ) &&
               !(
                 domain === "blocks" &&
-                (problem === "Choose an available survey." || problem === "Enter a heading.")
+                (problem === "Choose an available survey." ||
+                  problem === "Enter a variant ID." ||
+                  problem === "Enter a heading.")
               ) &&
               !(
                 domain === "experiments" &&
-                problem === "Enter the variant weight as a whole number from 1 to 99."
+                (problem === "Enter a name." ||
+                  problem === "Enter the variant weight as a whole number from 1 to 99.")
               ) &&
               !keyError &&
               !pathWarning &&
               !(
                 domain === "rulesets" &&
-                (problem === "Enter a name." ||
-                  problem.includes("Enter each subtotal as ") ||
-                  /^Rule \d+: (?:Enter a collection ID\.|Condition \d+: Enter at least one product ID\.)$/.test(
-                    problem,
-                  ))
+                (problem === "Enter a name." || /^Rule \d+: /.test(problem))
               ) && (
                 <p className="warning" role="alert">
                   {problem}
                 </p>
               )}
-            {domain !== "rulesets" && technical}
+            {technical}
           </form>
         </section>
         <EditorExtrasTarget.Provider value={domain === "rulesets" ? extras : undefined}>

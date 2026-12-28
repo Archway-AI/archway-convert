@@ -613,6 +613,15 @@ describe("ShopifyWorkspaceLoader query hydration", () => {
     expect(html).not.toContain('value="Live matching cups"');
   });
 
+  it("prefills the planned visitor count in the embedded editor", async () => {
+    serve({ "/api/config/baseline": ok(baselineBody) });
+    const html = await mount(
+      <ShopifyWorkspaceLoader page="overview" initialNew plannedVisitors="49777" days={30} />,
+    );
+    expect(html).toContain('value="49777"');
+    expect(requested().map((call) => call.url)).toEqual(["/api/config/baseline"]);
+  });
+
   it("skips the report while editing on Overview", async () => {
     serve({
       "/api/config/baseline": ok(baselineBody),

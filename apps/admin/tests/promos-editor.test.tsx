@@ -454,6 +454,17 @@ const previewDevices = () =>
 describe("shopper preview", () => {
   const frame = "[data-device=desktop].preview-frame";
 
+  it("uses the same sample order for the threshold choice and the shipping message", async () => {
+    await mount(
+      <PromoPreview
+        entry={{ ...bar, currencyCode: "USD", freeShippingThresholdCents: 12000 }}
+        now={NOW}
+      />,
+    );
+    expect(shown()).toContain("Below the threshold, $92.00");
+    expect(shown(frame)).toContain("Spend $28.00 more");
+  });
+
   it("interpolates the remaining amount, progress and completed message", async () => {
     await mount(<PromoPreview entry={bar} now={NOW} />);
     expect(shown()).toContain("Show the preview as");
@@ -784,13 +795,14 @@ describe("promos workspace", () => {
     expect(shown(".preview-frame")).toContain("Only €40.00 to go");
     await click("Save draft");
     expect(shown(".save-bar")).toContain("1 change not published yet");
-    expect(shown(".save-bar")).toContain("example.myshopify.com");
+    expect(shown(".save-bar")).not.toContain("example.myshopify.com");
     expect(container.querySelector(".convert-page .save-bar")).not.toBeNull();
 
     await click("Review changes");
     expect(reviewedChanges()).toEqual([
       ["Message 1", "Spend {remaining} more for free shipping", "Only {remaining} to go"],
     ]);
+    expect(shown("dialog")).toContain("example.myshopify.com");
     expect(shown("dialog")).toContain("Version 7");
     await click("Publish 1 change");
     expect(api.applied).toHaveLength(1);
@@ -1477,4 +1489,14 @@ it("names the store zone once and matches the list day in the editor", async () 
   expect(
     container.querySelector<HTMLInputElement>('input[placeholder="YYYY-MM-DD HH:mm"]')?.value,
   ).toBe("21 Dec 2026, 19:02");
+});
+
+it("keeps unsaved text while switching between promo views", async () => {
+  await mount(page({ initialEditKey: "winter-bar" }));
+  await enter("Message", "Half typed");
+  await click("Promos");
+  expect(container.textContent).toContain("Unsaved edits are still open in");
+  await click("Back to promo");
+  expect(messageInput()?.value).toBe("Half typed");
+  expect(button("Save draft").disabled).toBe(false);
 });

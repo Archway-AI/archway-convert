@@ -320,6 +320,6 @@ describe("<GuidedQuiz>", () => {
       answers: { "skin-type": ["dry"], flaking: ["no"], goals: ["glow"] },
       skipLead: true,
     });
-    expect(container.textContent).toContain("No matching products right now.");
+    expect(container.textContent).toContain("No matching products right now");
   });
 });

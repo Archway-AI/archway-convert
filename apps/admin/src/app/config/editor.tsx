@@ -396,14 +396,16 @@ export default function Editor({
           ) : (
             <h3>{sourceOpen ? "Source settings" : "Guided builders"}</h3>
           )}
-          <Button
-            variant="ghost"
-            aria-expanded={sourceOpen}
-            aria-controls="source-editor"
-            onClick={() => showSource(!sourceOpen)}
-          >
-            {sourceOpen ? "Hide Source JSON" : "Source JSON"}
-          </Button>
+          {!retained && (
+            <Button
+              variant="ghost"
+              aria-expanded={sourceOpen}
+              aria-controls="source-editor"
+              onClick={() => showSource(!sourceOpen)}
+            >
+              {sourceOpen ? "Hide Source JSON" : "Source JSON"}
+            </Button>
+          )}
         </div>
       )}
       {!transfer && (
@@ -554,7 +556,7 @@ export default function Editor({
               <div>
                 <h2>Download settings</h2>
                 <p className="muted">
-                  Offer rules, blocks, experiments, promos, surveys and landing pages.
+                  Offer rules, blocks, experiments, promos, surveys and landing pages
                 </p>
               </div>
               <Button variant="secondary" onClick={downloadSettings}>
@@ -564,7 +566,7 @@ export default function Editor({
             <div className="between">
               <div>
                 <h2>Upload settings</h2>
-                <p className="muted">Nothing changes until you review and publish.</p>
+                <p className="muted">Nothing changes until you review and publish</p>
               </div>
               <Button
                 type="button"
@@ -639,7 +641,15 @@ export default function Editor({
           </div>
         </section>
       )}
-      <section className={transfer ? "panel settings-file" : "panel source-plan"}>
+      <section
+        className={
+          transfer
+            ? "panel settings-file"
+            : retained
+              ? "panel source-plan retained-plan"
+              : "panel source-plan"
+        }
+      >
         <div className="between">
           <h2>
             {changeCount ? countChanges(changeCount) : transfer ? "Settings file" : "Change plan"}

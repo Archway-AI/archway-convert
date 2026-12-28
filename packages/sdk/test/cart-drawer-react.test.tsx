@@ -76,7 +76,7 @@ it("opens a labeled dialog with composed controls, previews a code and handles c
   const date = dialog.querySelector<HTMLInputElement>("input[placeholder='DD MMM YYYY']")!;
   expect(date.value).toBe("15 Jun 2028");
   expect(date.getAttribute("aria-invalid")).toBe("true");
-  expect(dialog.textContent).toContain("Unlocked");
+  expect(dialog.textContent).not.toContain("Unlocked");
   act(() => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
       date,

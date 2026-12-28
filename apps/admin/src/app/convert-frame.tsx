@@ -16,6 +16,9 @@ import {
   WorkspaceLink,
   EmbeddedContext,
   useCurrentRoute,
+  HadLiveSession,
+  WorkspaceStateContext,
+  type LoadedWorkspaceState,
   FrameTitleContext,
   FrameBackContext,
   PromotionCountContext,
@@ -79,6 +82,10 @@ export function ConvertFrame({
   const [count, setCount] = useState(0);
   const [back, setBack] = useState<(() => void) | undefined>();
   const registerBack = useCallback((action: (() => void) | undefined) => setBack(() => action), []);
+  const [hadSession, setHadSession] = useState(false);
+  const trackSession = useCallback((state: LoadedWorkspaceState | null) => {
+    if (state === "live") setHadSession(true);
+  }, []);
   const consoleFrame = useConsoleFrame(consoleSignIn);
   const theme = useThemePreference();
   const route = useCurrentRoute(pathname);
@@ -171,9 +178,13 @@ export function ConvertFrame({
         <FrameTitleContext.Provider value={title}>
           <div className="convert-page" data-focus-mode={focusMode ? "true" : undefined}>
             <FrameBackContext.Provider value={registerBack}>
-              <PromotionCountContext.Provider value={setCount}>
-                {children}
-              </PromotionCountContext.Provider>
+              <WorkspaceStateContext.Provider value={trackSession}>
+                <HadLiveSession.Provider value={hadSession}>
+                  <PromotionCountContext.Provider value={setCount}>
+                    {children}
+                  </PromotionCountContext.Provider>
+                </HadLiveSession.Provider>
+              </WorkspaceStateContext.Provider>
             </FrameBackContext.Provider>
           </div>
         </FrameTitleContext.Provider>

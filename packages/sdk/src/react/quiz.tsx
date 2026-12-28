@@ -1,6 +1,6 @@
 "use client";
 
-import { inline, outline, group, dismiss } from "./store-layout.js";
+import { inline, outline, group, dismiss, buttonText, muted } from "./store-layout.js";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import type { CartLineInput } from "../core/cart.js";
 import {
@@ -127,7 +127,7 @@ export function GuidedQuiz({
               Back
             </button>
           )}
-          <button style={{ width: "auto" }} type="submit">
+          <button style={{ ...buttonText, width: "auto" }} type="submit">
             Next
           </button>
         </div>
@@ -165,7 +165,9 @@ export function GuidedQuiz({
 
   return (
     <section role="form" aria-labelledby={titleId}>
-      <h2 id={titleId}>{hasProducts ? "Your recommendations" : (quiz.title ?? "Product quiz")}</h2>
+      <h2 style={{ fontSize: 14 }} id={titleId}>
+        {hasProducts ? "Your recommendations" : (quiz.title ?? "Product quiz")}
+      </h2>
       {step && (
         <>
           <span>
@@ -225,7 +227,7 @@ function LeadGate({
       <h3>See your results</h3>
       {gate.channels.includes("email") && (
         <label>
-          Email address
+          <span style={{ fontSize: 13 }}>Email address</span>
           <input
             type="email"
             name="email"
@@ -260,11 +262,11 @@ function LeadGate({
         <button style={outline} type="button" onClick={onBack}>
           Back
         </button>
-        <button style={{ width: "auto" }} type="submit">
+        <button style={{ ...buttonText, width: "auto" }} type="submit">
           See my results
         </button>
         {gate.allowSkip && (
-          <button style={dismiss} type="button" onClick={onSkip}>
+          <button style={{ ...dismiss, ...muted }} type="button" onClick={onSkip}>
             Skip
           </button>
         )}
@@ -287,7 +289,11 @@ function Results({
   onAdd: (results: QuizResults) => void;
 }) {
   if (fetched.status === "error")
-    return <p role="alert">We could not load your results. Try again.</p>;
+    return (
+      <p role="alert" style={{ fontSize: 13 }}>
+        We could not load your results. Try again.
+      </p>
+    );
   if (fetched.status !== "ready")
     return (
       <div role="status" style={{ display: "grid", gap: "1em" }}>
@@ -313,12 +319,12 @@ function Results({
       </div>
     );
   const { recommendations, incentive } = fetched.results;
-  if (recommendations.length === 0) return <p>No matching products right now.</p>;
+  if (recommendations.length === 0) return <p>No matching products right now</p>;
   return (
     <div>
       <ul style={{ listStyle: "none", padding: 0 }} aria-label="Recommended routine">
         {recommendations.map((item) => (
-          <li style={inline} key={item.variantId}>
+          <li style={{ ...inline, fontWeight: 500 }} key={item.variantId}>
             {label(item.variantId)}
             {item.badge && <small> {item.badge}</small>}
           </li>
@@ -330,7 +336,11 @@ function Results({
         </p>
       )}
       <div style={inline}>
-        <button style={{ width: "auto" }} type="button" onClick={() => onAdd(fetched.results)}>
+        <button
+          style={{ ...buttonText, width: "auto" }}
+          type="button"
+          onClick={() => onAdd(fetched.results)}
+        >
           Add to cart
         </button>
         {startOver}

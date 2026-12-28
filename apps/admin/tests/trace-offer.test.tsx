@@ -655,7 +655,7 @@ describe("live check on Rulesets", () => {
     const text = region().textContent!;
     expect(text).toContain("Subtotal at least $50.00");
     expect(text).toContain("Country is US");
-    expect(text).toContain("Product name unavailableFrom rule 2");
+    expect(text).toContain("From rule 2Product name unavailable");
     expect(text).not.toMatch(DASHES_OR_ARROWS);
     const details = container.querySelector("details.cart-simulation")!;
     expect(details.hasAttribute("open")).toBe(false);

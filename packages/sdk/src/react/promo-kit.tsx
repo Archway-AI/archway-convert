@@ -1,6 +1,6 @@
 "use client";
 
-import { inline, dismiss, group, outline } from "./store-layout.js";
+import { inline, dismiss, group, outline, buttonText, muted } from "./store-layout.js";
 import { useCountdown } from "./use-countdown.js";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
@@ -41,7 +41,7 @@ function SmartBar({ config, input, onDismiss }: BarProps) {
   return (
     <div>
       <div role="status">{bar.message}</div>
-      {bar.progressPercent !== undefined && (
+      {!bar.unlocked && bar.progressPercent !== undefined && (
         <progress aria-label="Free shipping" max={100} value={bar.progressPercent} />
       )}
       {bar.ctaHref && (
@@ -88,23 +88,26 @@ export function TrustBadgeStrip({ items }: { items: readonly TrustBadge[] }) {
 function Coupon({ incentive }: { incentive: NonNullable<PromoOverlayConfig["incentive"]> }) {
   const [message, setMessage] = useState("");
   return (
-    <div>
-      {incentive.label && <p>{incentive.label}</p>} <code>{incentive.couponCode}</code>
-      <button
-        type="button"
-        style={outline}
-        onClick={async () => {
-          try {
-            await navigator.clipboard.writeText(incentive.couponCode);
-            setMessage("Copied");
-          } catch {
-            setMessage("Select and copy the code manually.");
-          }
-        }}
-      >
-        Copy code
-      </button>
-      <span role="status">{message}</span>
+    <div style={{ fontSize: 13 }}>
+      {incentive.label && <p style={muted}>{incentive.label}</p>}{" "}
+      <div style={inline}>
+        <code style={{ fontSize: 13 }}>{incentive.couponCode}</code>
+        <button
+          type="button"
+          style={outline}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(incentive.couponCode);
+              setMessage("Copied");
+            } catch {
+              setMessage("Select and copy the code manually.");
+            }
+          }}
+        >
+          Copy code
+        </button>
+        <span role="status">{message}</span>
+      </div>
     </div>
   );
 }
@@ -147,7 +150,7 @@ export function PromoOverlay(props: OverlayProps) {
   if (!eligible) return null;
   if (!props.open)
     return (
-      <button type="button" onClick={props.onOpen}>
+      <button style={buttonText} type="button" onClick={props.onOpen}>
         {props.config.teaserLabel}
       </button>
     );
@@ -217,7 +220,9 @@ function OfferDialog(props: OverlayProps) {
     >
       <div style={{ padding: "1rem", display: "grid", gap: "1rem" }}>
         <div style={{ ...inline, justifyContent: "space-between" }}>
-          <h2 id={title}>{config.heading}</h2>
+          <h2 style={{ fontSize: 14, fontWeight: 500 }} id={title}>
+            {config.heading}
+          </h2>
           <button style={dismiss} type="button" aria-label="Dismiss offer" onClick={onDismiss}>
             × Dismiss
           </button>
@@ -259,7 +264,7 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
   if (submission.phase === "success")
     return (
       <div>
-        <p ref={statusRef} tabIndex={-1} role="status">
+        <p style={{ ...muted, fontSize: 13 }} ref={statusRef} tabIndex={-1} role="status">
           Thank you
         </p>
         {submission.result.incentive && <Coupon incentive={submission.result.incentive} />}
@@ -300,11 +305,11 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
       }}
     >
       <fieldset disabled={pending} style={group} aria-label="Contact details">
-        <strong>Contact details</strong>
+        <strong style={{ fontWeight: 500 }}>Contact details</strong>
         <div style={inline}>
           {lead.channels.length > 1 &&
             lead.channels.map((option) => (
-              <label style={inline} key={option}>
+              <label style={{ ...inline, fontSize: 14 }} key={option}>
                 <input
                   type="radio"
                   name={channelName}
@@ -323,13 +328,14 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
           {email ? "Email address" : "Phone number"}
           <input
             key={channel}
+            style={{ fontSize: 14 }}
             required
             name="contact"
             type={email ? "email" : "tel"}
             autoComplete={email ? "email" : "tel"}
           />
         </label>
-        <label>
+        <label style={{ fontSize: 14 }}>
           <input
             type="checkbox"
             required
@@ -339,16 +345,22 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
           {lead.consentText}
         </label>
         {lead.privacyPolicyHref && (
-          <a href={lead.privacyPolicyHref} rel={externalLinkRel(lead.privacyPolicyHref)}>
+          <a
+            style={{ fontSize: 13 }}
+            href={lead.privacyPolicyHref}
+            rel={externalLinkRel(lead.privacyPolicyHref)}
+          >
             Privacy policy
           </a>
         )}
-        <button disabled={!consent || pending} type="submit">
+        <button style={buttonText} disabled={!consent || pending} type="submit">
           {pending ? "Submitting…" : (lead.submitLabel ?? "Submit")}
         </button>
       </fieldset>
       {submission.phase === "failed" && (
-        <p role="alert">Could not submit. Check your details and try again.</p>
+        <p role="alert" style={{ fontSize: 13 }}>
+          Could not submit. Check your details and try again.
+        </p>
       )}
     </form>
   );

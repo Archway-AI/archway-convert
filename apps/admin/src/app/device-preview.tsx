@@ -79,7 +79,7 @@ export function DevicePreview({
   footnote = "Store theme fonts and colors may differ.",
   menuControls,
   statesTitle = "Show the preview as",
-  experiment = false,
+  compareInHeader = false,
   states,
   notice,
   nav,
@@ -93,7 +93,7 @@ export function DevicePreview({
   footnote?: ReactNode;
   menuControls?: ReactNode;
   statesTitle?: string | undefined;
-  experiment?: boolean;
+  compareInHeader?: boolean;
   states?: ReactNode;
   notice?: { readonly badge: string; readonly text: string } | undefined;
   nav?: ReactNode;
@@ -121,7 +121,16 @@ export function DevicePreview({
         )}
       </div>
     );
-  const actions = extras ? (
+  const actions = compareInHeader ? (
+    <Button
+      ref={compareButton}
+      type="button"
+      variant="secondary"
+      onClick={() => setComparing(true)}
+    >
+      Compare devices
+    </Button>
+  ) : extras ? (
     createPortal(
       <div className="row">
         {menuControls}
@@ -139,8 +148,8 @@ export function DevicePreview({
   ) : (
     <Disclosure
       ref={menu}
-      summary={experiment ? "More" : <span aria-label="More devices">•••</span>}
-      className={experiment ? "technical" : "rule-menu"}
+      summary={<span aria-label="More devices">•••</span>}
+      className="rule-menu"
     >
       <div>
         {menuControls}
@@ -155,7 +164,6 @@ export function DevicePreview({
           Compare devices
         </Button>
       </div>
-      {experiment && <p className="muted">{footnote}</p>}
     </Disclosure>
   );
   return (
@@ -170,7 +178,7 @@ export function DevicePreview({
             options={views}
             onValueChange={setView}
           />
-          {!experiment && actions}
+          {actions}
         </div>
         {notice && (
           <p className="preview-suppressed">
@@ -191,9 +199,8 @@ export function DevicePreview({
             }}
           />
         )}
-        {!experiment && <p className="muted">{footnote}</p>}
+        {footnote && <p className="muted">{footnote}</p>}
       </Card>
-      {experiment && actions}
       {states && (
         <Card className="edit-card preview-scenarios">
           {statesTitle && <h3 className="card-heading">{statesTitle}</h3>}

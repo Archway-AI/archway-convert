@@ -10,6 +10,8 @@ import { resolveRulesetCurrency } from "../config/ruleset-currency";
 import { Choice, Text } from "../config/form-fields";
 import { objects, str, type Json } from "../config/promo-builder";
 import { DevicePreview } from "../device-preview";
+import { readRuleset } from "../rulesets/describe";
+import { previewCart } from "../rulesets/preview";
 import { findSurvey } from "../draft-store";
 import { readSurvey } from "../surveys/describe";
 import { SurveyCard } from "../surveys/survey-preview";
@@ -47,21 +49,37 @@ function QuantityBreaks({ block }: { block: OfferBlock }) {
 }
 
 function ProductOffers({
+  subtotal,
   block,
   profile,
 }: {
+  subtotal: number | undefined;
   block: BlockOf<"upsell_offer" | "smart_cart_cross_sell">;
   profile: Json;
 }) {
   const [subscribe, setSubscribe] = useState(false);
-  const variants = block.blockType === "upsell_offer" ? (block.variantIds ?? []) : [];
+  const ruleSet = readRuleset(
+    objects(profile["rulesets"]).find((row) => row["id"] === block.rulesetKey),
+  );
+  const featured = block.blockType === "upsell_offer" ? block.variantIds : undefined;
+  const match =
+    ruleSet && subtotal !== undefined
+      ? previewCart(
+          ruleSet,
+          1,
+          "US",
+          undefined,
+          subtotal,
+          block.currencyCode ?? resolveRulesetCurrency(profile),
+        )
+      : null;
+  const variants = featured?.length
+    ? featured
+    : (match?.candidates.map((item) => item.variantId) ?? []);
   const source = block.rulesetKey && rulesetName(profile, block.rulesetKey);
-  const products = variants.length
-    ? variants.slice(0, block.maxItems).map((id) => ({ id, name: formatVariantId(id) }))
-    : Array.from({ length: block.maxItems }, (_, index) => ({
-        id: String(index),
-        name: `Sample product ${index + 1}`,
-      }));
+  const products = variants
+    .slice(0, block.maxItems)
+    .map((id) => ({ id, name: formatVariantId(id) }));
   return (
     <div className="preview-block">
       <h3>{block.heading}</h3>
@@ -73,6 +91,7 @@ function ProductOffers({
             : "Choose a ruleset to decide which products appear."}
         </p>
       )}
+      {match && !products.length && <p className="muted">No products for this sample cart.</p>}
       <div className="preview-offers">
         {products.map(({ id, name }) => (
           <div className="preview-offer-card" key={id}>
@@ -231,7 +250,7 @@ function BlockCard({
     case "post_purchase_funnel":
       return <FunnelStep step={block.steps[stepIndex]!} profile={profile} />;
     default:
-      return <ProductOffers block={block} profile={profile} />;
+      return <ProductOffers subtotal={subtotal} block={block} profile={profile} />;
   }
 }
 
@@ -277,15 +296,25 @@ export function BlockPreview({
     ? Math.floor(Math.min(...bar.tiers.map((tier) => tier.thresholdCents)) / 2)
     : undefined;
   const shownSubtotal =
-    typedSubtotal ?? (halfway === undefined ? "" : major(halfway, currencyCode));
+    typedSubtotal ??
+    (halfway === undefined
+      ? currencyCode
+        ? currencyCode === "USD"
+          ? "92.00"
+          : "92"
+        : ""
+      : major(halfway, currencyCode));
   const subtotal = shownSubtotal.trim()
     ? parseDecimalMoneyToMinorUnits(shownSubtotal.trim(), precisionOf(currencyCode))
     : undefined;
 
   return (
     <DevicePreview
-      title={title}
-      experiment={title !== "Preview"}
+      title={
+        title === "Preview" && block?.blockType === "control_holdout"
+          ? `${blockSurfaceLabel(block.surface)}, ${formatSlot(block.slot)}`
+          : title
+      }
       notice={
         block?.enabled === false
           ? {

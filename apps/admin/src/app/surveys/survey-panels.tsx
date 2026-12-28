@@ -188,6 +188,7 @@ export function SurveyPanels({
                     },
                     {
                       id: "share",
+                      width: "36%",
                       label: "Share",
                       phone: "secondary",
                       cell: ({ label, sharePct }) => (
@@ -218,7 +219,8 @@ export function SurveyPanels({
                           },
                         ]
                       : []),
-                    ...(channels.some(({ clarificationsCount }) => clarificationsCount != null)
+                    ...(answeredType !== "multi_response" &&
+                    channels.some(({ clarificationsCount }) => clarificationsCount != null)
                       ? [
                           {
                             id: "followups",
@@ -250,6 +252,15 @@ export function SurveyPanels({
         </>
       )}
       <Disclosure className="technical" summary="For developers">
+        {answeredType === "multi_response" &&
+          channels.map(
+            (channel) =>
+              channel.clarificationsCount != null && (
+                <p key={channel.key}>
+                  {channel.label} · Follow-up answers {channel.clarificationsCount}
+                </p>
+              ),
+          )}
         <p>
           Key: <code>{survey?.key ?? summary?.surveyKey}</code>
         </p>

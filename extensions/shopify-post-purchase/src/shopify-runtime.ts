@@ -374,7 +374,7 @@ function renderState(
     stack.appendChild(text(root, "Text", {}, "• Calculating total…"));
   const total = root.createComponent("Layout", { sizes: ["fill", "auto"], spacing: "base" });
   total.appendChild(text(root, "Text", {}, "Additional charge"));
-  total.appendChild(text(root, "Text", { emphasized: true }, charge?.formatted ?? "—"));
+  total.appendChild(text(root, "Text", { emphasized: true }, charge?.formatted ?? "–"));
   stack.appendChild(total);
   stack.appendChild(
     text(

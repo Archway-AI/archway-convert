@@ -442,11 +442,7 @@ describe("recovery states", () => {
       401,
       "Your session sent conflicting credentials. Reload from Archway Console and try again.",
     ],
-    [
-      "unauthorized",
-      401,
-      "Your session expired. Sign in through Archway Console and refresh this page.",
-    ],
+    ["unauthorized", 401, "Sign in through Archway Console and refresh this page."],
     ["forbidden", 403, "Your account does not have permission to view this store."],
     ["api_unconfigured", 503, "This workspace is not connected to a live store yet."],
     [
@@ -480,7 +476,9 @@ describe("recovery states", () => {
   });
 
   it("maps a bare status, omits empty details and links to the Console only for store selection", () => {
-    expect(render(<ReportError title="x" status={401} />)).toContain("Your session expired");
+    expect(render(<ReportError title="x" status={401} />)).toContain(
+      "Sign in through Archway Console",
+    );
     expect(render(<ReportError title="x" status={403} />)).toContain("does not have permission");
     expect(render(<ReportError title="x" status={503} />)).toContain(
       "The Convert service is temporarily unavailable. Try again.",
@@ -694,4 +692,28 @@ describe("htmlAttributeStore", () => {
     const handler = add.mock.calls[0]![1];
     expect(remove.mock.calls[0]![1]).toBe(handler);
   });
+});
+
+it("distinguishes first sign-in from a session lost after loading a live page", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const show = (child: ReactNode) =>
+    act(async () =>
+      root.render(
+        <Shell reportingConfigured workspaceConfigured>
+          {child}
+        </Shell>,
+      ),
+    );
+  const signIn = <ReportError title="Overview" status={401} consoleUrl="https://console.example" />;
+  try {
+    await show(signIn);
+    expect(container.textContent).toContain("Continue with Archway");
+    expect(container.textContent).not.toContain("Your session expired");
+    await show(<PageHeader title="Overview" sample={false} />);
+    await show(signIn);
+    expect(container.textContent).toContain("Your session expired. Sign in to continue.");
+  } finally {
+    act(() => root.unmount());
+  }
 });

@@ -2,7 +2,7 @@
 import { ReorderHandle } from "../reorder-handle";
 import type { Condition } from "@archwayai/convert-rules-engine/types";
 import { useState } from "react";
-import { X } from "lucide-react";
+import { TriangleAlert, X } from "lucide-react";
 import { Card, Button, Disclosure } from "@archwayai/ui/ui";
 import { shortenIds } from "../../ids";
 import { Choice, Text, Toggle } from "../config/form-fields";
@@ -24,6 +24,7 @@ import {
   moveRule,
   newCondition,
   newRuleset,
+  ruleProblems,
   rulesetAdvancedSettings,
   rulesetFormFromEntry,
   sortRules,
@@ -485,10 +486,6 @@ function RuleCard({
 }) {
   const [expanded, setOptionsOpen] = useState(false);
   const optionsOpen = expanded || invalidOptions;
-  const invalidShare = [row.action.minSupport, row.action.minConfidence].some(
-    (value) =>
-      value.trim() !== "" && (!/^(?:\d+\.?\d*|\.\d+)$/.test(value.trim()) || Number(value) > 100),
-  );
   return (
     <Card role="group" aria-label={`Rule ${position}`} className="edit-card rule-card">
       <div className="card-heading rule-heading">
@@ -530,12 +527,7 @@ function RuleCard({
       />
 
       {row.action.type === "copurchase" && (
-        <Disclosure
-          className="technical share-options"
-          summary="For developers"
-          open={invalidShare || undefined}
-          openOnError
-        >
+        <Disclosure className="technical share-options" summary="For developers" open openOnError>
           <Text
             label="Minimum share of orders with both products (%)"
             type="number"
@@ -642,13 +634,14 @@ function RuleCard({
 
 function RulesetFields({
   profile,
-  problem,
-  technical,
+  current,
+  base,
   form,
   set,
   currency,
 }: FieldsProps<RulesetForm> & { currency: RulesetCurrency }) {
   const { rules } = form;
+  const problems = ruleProblems(rules, current, base ?? null);
   const setRules = set("rules");
   return (
     <>
@@ -667,18 +660,14 @@ function RulesetFields({
             onChange={set("maxResults")}
           />
         </div>
-        {technical}
       </Card>
       <section className="rule-list" aria-label="Rules">
         {rules.map((row, index) => (
           <RuleCard
             profile={profile}
-            invalidOptions={
-              !!problem?.startsWith("Rule " + (index + 1) + ":") &&
-              /priority|rule ID|maximum products|badge|percent off|discount|share of orders/i.test(
-                problem,
-              )
-            }
+            invalidOptions={/priority|rule ID|maximum products|badge|percent off|discount|share of orders/i.test(
+              problems[index]?.join(" ") ?? "",
+            )}
             key={row.rowId}
             row={row}
             position={index + 1}
@@ -704,6 +693,11 @@ function RulesetFields({
         >
           Add rule
         </Button>
+        {problems.flat().map((message) => (
+          <p key={message} role="alert" className="warning">
+            <TriangleAlert size={15} aria-hidden="true" /> {message}
+          </p>
+        ))}
       </section>
     </>
   );

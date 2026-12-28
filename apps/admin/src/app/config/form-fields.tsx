@@ -86,6 +86,7 @@ export function Text({
 }
 
 export function PlacementSlot({
+  cart = false,
   allowCustom = false,
   slots,
   value,
@@ -93,6 +94,7 @@ export function PlacementSlot({
 }: {
   value: string;
   slots: readonly string[];
+  cart?: boolean;
   allowCustom?: boolean;
   onChange: (slot: string) => void;
 }) {
@@ -101,11 +103,13 @@ export function PlacementSlot({
     (slot) =>
       [
         slot,
-        slot === "thank_you_after_details"
-          ? "After order details"
-          : slot === POST_PURCHASE_SLOT
-            ? "After payment"
-            : formatSlot(slot),
+        cart && slot === "before_total"
+          ? "Smart Cart drawer"
+          : slot === "thank_you_after_details"
+            ? "After order details"
+            : slot === POST_PURCHASE_SLOT
+              ? "After payment"
+              : formatSlot(slot),
       ] as const,
   );
   const extra = ":custom:";
@@ -126,6 +130,7 @@ export function PlacementSlot({
 }
 
 export function Choice<T extends string>({
+  displayLabel,
   disabled = false,
   error,
   label,
@@ -134,6 +139,7 @@ export function Choice<T extends string>({
   onChange,
 }: {
   label: string;
+  displayLabel?: string;
   value: T;
   disabled?: boolean;
   error?: string | undefined;
@@ -142,7 +148,7 @@ export function Choice<T extends string>({
 }) {
   return (
     <label data-empty={!value || value === "none" || undefined}>
-      <span>{label}</span>
+      <span>{displayLabel ?? label}</span>
       <SelectField
         disabled={disabled}
         aria-label={label}
@@ -515,6 +521,7 @@ export function CountdownFields({ form, set }: { form: PromoForm; set: SetField<
         <legend>Visitor window</legend>
         <Choice
           label="Visitor countdown"
+          displayLabel="Countdown"
           value={form.countdown === "evergreen" ? "evergreen" : "none"}
           options={[
             ["none", "None"],

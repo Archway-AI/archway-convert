@@ -2,13 +2,13 @@ import { createHash } from "node:crypto";
 
 const styles = `
 :root {color-scheme:light dark; font:14px/1.5 system-ui,sans-serif}
-body {margin:0}
+body {margin:0; color:light-dark(#1c1917,#fafaf9)}
 h1 {margin:0; padding:16px 28px; font-size:18px; border-bottom:1px solid color-mix(in srgb,CanvasText 12%,transparent)}
 main {max-width:32rem; margin:clamp(64px,12vh,144px) auto; padding:0 20px; text-align:center}
 svg {padding:12px; border-radius:8px; background:color-mix(in srgb,CanvasText 5%,transparent)}
-h2 {margin:14px 0 4px; font-size:16px}
+h2 {margin:14px 0 4px; font-size:15px; font-weight:600}
 p {margin:0; color:color-mix(in srgb,CanvasText 75%,Canvas)}
-a {display:inline-block; margin-top:18px; border:1px solid color-mix(in srgb,CanvasText 20%,transparent); border-radius:6px; color:inherit; text-decoration:none; padding:8px 14px; font-weight:500}
+a {display:inline-block; margin-top:18px; border:1px solid color-mix(in srgb,CanvasText 20%,transparent); border-radius:6px; color:inherit; text-decoration:none; padding:6px 12px; font:500 13px/18px system-ui,sans-serif}
 a:hover {text-decoration:underline}`;
 const styleHash = createHash("sha256").update(styles).digest("base64");
 

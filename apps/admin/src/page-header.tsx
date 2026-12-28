@@ -22,6 +22,7 @@ export function PageHeader({
   title,
   sample,
   sampleInActions = false,
+  draftInNotice = false,
   shopDomain,
   children,
   back,
@@ -32,6 +33,7 @@ export function PageHeader({
   editorDirty?: boolean | undefined;
   sample: boolean;
   sampleInActions?: boolean;
+  draftInNotice?: boolean;
   shopDomain?: string | undefined;
   children?: ReactNode;
   onBack?: (() => void) | undefined;
@@ -67,14 +69,15 @@ export function PageHeader({
   if (frame !== null)
     return (
       <>
+        <WorkspaceStateSync state={sample ? "sample" : "live"} />
         <PageActions
           title={title}
           back={back ?? null}
           titleBadge={sample && !sampleInActions ? <Badge>Sample data</Badge> : null}
         >
-          {sample && sampleInActions && <Badge>Sample data</Badge>}
+          {sample && sampleInActions && <Badge className="font-normal">Sample data</Badge>}
           {children}
-          {draftActions}
+          {!draftInNotice && draftActions}
         </PageActions>
         {editorNotice}
       </>

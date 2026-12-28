@@ -343,6 +343,16 @@ const actionChoices = {
   no_products: [],
 } as const;
 
+// Locked IDs cannot be edited as text and stay as saved.
+function editableActionRules(
+  type: Exclude<ActionForm["type"], "advanced">,
+  before: Json | undefined,
+) {
+  return actionRules[type].filter(
+    ({ field }) => field !== "variantIds" || !hasLockedVariants(before),
+  );
+}
+
 function buildAction(form: ActionForm): Json | Failure {
   const { type, rawAction } = form;
   if (type === "advanced") return rawAction ?? fail("Choose what this rule recommends.");
@@ -351,11 +361,7 @@ function buildAction(form: ActionForm): Json | Failure {
   const action: Json = { ...before, type };
   for (const field of actionChoices[type])
     if (form[field] !== (shown ?? newAction)[field]) action[field] = form[field];
-  // Text cannot carry these IDs, so they stay as saved whatever the form says.
-  const rules = actionRules[type].filter(
-    ({ field }) => field !== "variantIds" || !hasLockedVariants(before),
-  );
-  return applyText(action, rules, form, shown) ?? action;
+  return applyText(action, editableActionRules(type, before), form, shown) ?? action;
 }
 
 const hiddenActionSettings = [
@@ -521,7 +527,45 @@ function buildRule(row: RuleRow, id: string, before: Json | undefined): Json | F
   return failed(action) ? action : { ...rule, conditions, action };
 }
 
-/** Every row as a rule, or why it cannot be saved. A rule ID is only ever used once. */
+/** Saving stops at the first error. Show independent repairs together on each invalid row. */
+export function ruleProblems(
+  rows: readonly RuleRow[],
+  existing: Json | undefined,
+  base: Json | null,
+) {
+  const saved = objects(existing?.["rules"]);
+  return buildRules(rows, existing, base).map((rule, index) => {
+    const row = rows[index];
+    if (!failed(rule) || !row) return [];
+    const messages = new Set([rule.message]);
+    function checkFields<F extends object>(
+      fields: readonly TextRule<F>[],
+      form: F,
+      initial: F | undefined,
+    ) {
+      for (const field of fields) {
+        const error = applyText({}, [field], form, initial);
+        if (error) messages.add(error.message);
+      }
+    }
+    const before = saved.find((entry) => row.savedId && entry["id"] === row.savedId);
+    checkFields(ruleRules, row, before && ruleRow(before, row.currency));
+    row.conditions.forEach((condition, position) => {
+      const result = buildCondition(condition, row.currency);
+      if (failed(result)) messages.add(`Condition ${position + 1}: ${result.message}`);
+    });
+    const { action } = row;
+    if (action.type === "advanced") {
+      const result = buildAction(action);
+      if (failed(result)) messages.add(result.message);
+    } else {
+      const raw = action.rawAction?.["type"] === action.type ? action.rawAction : undefined;
+      checkFields(editableActionRules(action.type, raw), action, raw && actionForm(raw));
+    }
+    return Array.from(messages, (message) => `Rule ${index + 1}: ${message}`);
+  });
+}
+
 function buildRules(
   rows: readonly RuleRow[],
   existing: Json | undefined,

@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import "./form-controls";
+import { stagedChanges } from "../src/app/draft-bar";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup as render } from "react-dom/server";
@@ -753,6 +754,15 @@ const draftOf = (...domains: DraftDomain[]) =>
 const ALL: DraftDomain[] = ["promos", "surveys", "blocks", "landingPages", "rulesets"];
 
 describe("ruleset drafts", () => {
+  it("keeps the publish plan order while a newer version needs review", () => {
+    const draft = draftOf("promos", "rulesets", "blocks");
+    expect(stagedChanges(draft).map((change) => change.domain)).toEqual([
+      "blocks",
+      "promoPlacements",
+      "rulesets",
+    ]);
+  });
+
   it("stages by ID and applies only what changed", () => {
     const draft = draftOf("rulesets");
     expect(createEdit(...edits.rulesets, "id")).toEqual(draft.rulesets["pairings"]);
@@ -1423,7 +1433,7 @@ describe("rulesets workspace", () => {
   it("says how rules run together", async () => {
     await mount(page({ initialCheck: false }));
     expect(shown("main")).toContain(
-      "Rules run from top to bottom until a rule stops. A rule that shows no products can still clear earlier offers.",
+      "Rules run from top to bottom until a rule stops. A rule that shows no products can clear earlier offers.",
     );
   });
 
@@ -1496,10 +1506,28 @@ describe("rulesets workspace", () => {
     await enter("Product IDs", "bowl");
     await enter("Action type", "copurchase");
     const shares = field("Minimum share of orders with both")?.closest("details");
-    expect(shares?.querySelector("summary")?.textContent).toContain("For developers");
+    expect(shares?.open).toBe(true);
     expect(shares?.textContent).not.toContain("Maximum products");
     await enter("Minimum share of orders with both", "101");
     expect(shares?.open).toBe(true);
+    expect(button("Save draft").disabled).toBe(true);
+  });
+
+  it("explains each missing offer even while the rule set name is empty", async () => {
+    await mount(page({ initialNew: true }));
+    await enter("Name", "");
+    await click("Add rule");
+    expect(button("Save draft").disabled).toBe(true);
+    expect(shown(".rule-list")).toContain("Rule 1: Enter at least one variant ID.");
+    expect(shown(".rule-list")).toContain("Rule 2: Enter at least one variant ID.");
+    expect(shown(".rule-list")).toContain(
+      "Rule 2: Condition 1: Enter a minimum, a maximum or both.",
+    );
+    await enter("Recommended products", "linen-towel");
+    expect(shown(".rule-list")).not.toContain("Rule 1:");
+    expect(shown(".rule-list")).toContain(
+      "Rule 2: Condition 1: Enter a minimum, a maximum or both.",
+    );
     expect(button("Save draft").disabled).toBe(true);
   });
 
@@ -1511,9 +1539,7 @@ describe("rulesets workspace", () => {
     await enter("Recommended products", ":manual:");
     await enter("Recommended variant IDs", "teapot");
     await enter("Rule set ID", "pairings");
-    expect(
-      container.querySelector("form .edit-card > details.technical")?.hasAttribute("open"),
-    ).toBe(true);
+    expect(container.querySelector("form > details.technical")?.hasAttribute("open")).toBe(true);
     expect(shown('[role="alert"]')).toContain("ID pairings already exists.");
     await enter("Rule set ID", "spring");
     expect(offeredIds()).toEqual(["teapot"]);

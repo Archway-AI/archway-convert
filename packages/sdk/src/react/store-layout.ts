@@ -7,7 +7,10 @@ export const inline: CSSProperties = {
   flexWrap: "wrap",
   gap: "0.65em",
 };
+export const buttonText: CSSProperties = { fontSize: 13, fontWeight: 500, lineHeight: "18px" };
+export const muted: CSSProperties = { color: "var(--ds-muted, light-dark(#57534e, #d6d3d1))" };
 export const outline: CSSProperties = {
+  ...buttonText,
   background: "transparent",
   color: "inherit",
   width: "auto",

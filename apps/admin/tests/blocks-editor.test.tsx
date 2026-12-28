@@ -967,6 +967,17 @@ describe("block preview", () => {
     expect(shown(frame)).toContain("9,200 minor units");
   });
 
+  it("previews the rule-selected offer as the sample subtotal changes", async () => {
+    const { variantIds: _variants, ...entry } = saved("upsell_offer");
+    await preview(entry, sample as unknown as Json);
+    await enter("Sample cart subtotal", "92");
+    expect(shown(frame)).toContain("linen-towel");
+    expect(shown(frame)).not.toContain("Sample product");
+    await enter("Sample cart subtotal", "30");
+    expect(shown(frame)).toContain("coaster-set");
+    expect(shown(frame)).not.toContain("linen-towel");
+  });
+
   it("draws every block type", async () => {
     await preview(saved("upsell_offer"));
     expect(shown()).toContain("Preview");
@@ -976,7 +987,8 @@ describe("block preview", () => {
     expect(container.querySelectorAll(".preview-offer-card")).toHaveLength(2);
 
     await preview({ ...saved("smart_cart_cross_sell"), rulesetKey: "pairings" });
-    expect(container.querySelectorAll(".preview-offer-card")).toHaveLength(6);
+    expect(shown(frame)).toContain("No products for this sample cart.");
+    expect(container.querySelectorAll(".preview-offer-card")).toHaveLength(0);
     expect(shown(frame)).not.toContain("Products chosen by Tableware pairings.");
     expect(shown(frame)).toContain("¥250 off each");
     expect(shown(frame)).toContain("Subscribe for repeat delivery");

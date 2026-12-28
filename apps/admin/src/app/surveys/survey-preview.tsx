@@ -118,7 +118,7 @@ export function SurveyCard({ survey, state }: { survey: ProfileSurvey; state: Sh
 }
 
 /** One survey as shoppers meet it after checkout, drawn without the store's theme. */
-export function SurveyPreview({ entry }: { entry: Json }) {
+export function SurveyPreview({ entry, editing = false }: { entry: Json; editing?: boolean }) {
   const [state, setState] = useState<ShopperState>("before");
   const survey = readSurvey(entry);
   const { blockers, skippedLabels } = survey
@@ -128,7 +128,8 @@ export function SurveyPreview({ entry }: { entry: Json }) {
   return (
     <DevicePreview
       title="Preview"
-      footnote="The preview sends no response."
+      compareInHeader
+      footnote="Store theme fonts and colors may differ. The preview sends no response."
       nav={page && <div className="sr-only">{page}</div>}
       notice={
         survey?.enabled === false
@@ -140,7 +141,7 @@ export function SurveyPreview({ entry }: { entry: Json }) {
       }
       details={
         <>
-          {skippedLabels.length > 0 && (
+          {!editing && skippedLabels.length > 0 && (
             <span className="warning" role="status">
               Archway Commerce will skip {skippedLabels.join(", ")}. Option keys can have up to 64
               characters. Labels must be 100 characters or fewer with no links or markup.

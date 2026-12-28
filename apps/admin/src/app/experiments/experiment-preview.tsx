@@ -71,7 +71,7 @@ export function ExperimentPreview({
         />
       )}
       {page && (
-        <DevicePreview title="Version B" experiment>
+        <DevicePreview title="Version B" footnote={null}>
           <div className="preview-block">
             <h3>{page.title}</h3>
             <div className="preview-offer-card">
@@ -81,6 +81,7 @@ export function ExperimentPreview({
           </div>
         </DevicePreview>
       )}
+      {page && <p className="muted">Store theme fonts and colors may differ.</p>}
       <Card aria-label="Experiment summary">
         {invalid && (
           <CardHeader>

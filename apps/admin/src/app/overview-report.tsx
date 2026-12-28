@@ -32,7 +32,13 @@ import { PageHeader } from "../page-header";
 import { DateWindow } from "./date-window";
 import { PromoteWinner } from "./promote-winner";
 import { SampleSizeCalculator } from "./sample-size-calculator";
-import { PromotionCountContext, WorkspaceReload, WorkspaceLink } from "./workspace";
+import {
+  DraftSlotContext,
+  FrameTitleContext,
+  PromotionCountContext,
+  WorkspaceReload,
+  WorkspaceLink,
+} from "./workspace";
 
 import type { LiveExperiment, OverviewRow } from "./overview-rows";
 
@@ -199,6 +205,8 @@ export function OverviewReport({
   const aov = checkout?.aovLiftCents;
   const revenue = report?.incrementalRevenueCents ?? null;
   const list = usePathname() === "/experiments";
+  const draftSlot = useContext(DraftSlotContext);
+  const reviewInNotice = !!useContext(FrameTitleContext) && list && !!blockedDrafts?.length;
   const [refreshCount, setRefreshCount] = useState(0);
   const [promotionNotice, setPromotionNotice] = useState<{
     message: string;
@@ -370,8 +378,19 @@ export function OverviewReport({
           return (
             <div key={variant.treatmentKey}>
               <ExperimentVersions variant={variant} />
+              {checksPassed(check) && (
+                <Disclosure summary="View checks">
+                  <p>
+                    Expected split {check.expectedWeights.join(" / ")} ·{" "}
+                    {formatWinProbability(check.bayesianWinProbability)}
+                  </p>
+                </Disclosure>
+              )}
               <p className="muted">
                 {checksPassed(check) && <span className="sr-only">{variant.result.status}. </span>}
+                {!check.controlExposures &&
+                  check.treatmentExposures > 0 &&
+                  "The comparison result is missing. "}
                 {check.srmWarning
                   ? `The assignment check counted ${count.format(check.controlExposures)} and ${count.format(check.treatmentExposures)} visitors. Expected split is ${check.expectedWeights.join(" / ")}.`
                   : checksPassed(check) && row.status !== "concluded"
@@ -473,6 +492,9 @@ export function OverviewReport({
   );
   const method = (
     <p className="muted">
+      {list &&
+        report &&
+        "Lift compares versions. The 95% range shows how much the estimate could vary. "}
       Conversion lift uses percentage points, Wilson/Newcombe 95% confidence intervals and a pooled
       z-test. Average order value uses a Welch t-test when revenue variance is recorded. Survey
       response rate requires impressions.
@@ -494,6 +516,7 @@ export function OverviewReport({
     <>
       <PageHeader
         title={list ? "Experiments" : "Overview"}
+        draftInNotice={reviewInNotice}
         sample={sample && !preview}
         shopDomain={shopDomain}
       >
@@ -510,7 +533,7 @@ export function OverviewReport({
                   </div>
                 </Disclosure>
               )}
-              {preview && <Badge>Preview</Badge>}
+              {preview && <Badge className="font-normal">Preview</Badge>}
               {!planning && planAction}
             </div>
             {configUnavailable && <Button disabled>Promote winner</Button>}
@@ -583,9 +606,13 @@ export function OverviewReport({
             <TriangleAlert size={16} aria-hidden="true" />
             Publish or remove the {blockedDrafts[0].name} draft before promoting.
           </span>
-          <WorkspaceLink className="btn-secondary" href="/config">
-            Review changes
-          </WorkspaceLink>
+          {reviewInNotice ? (
+            <div className="draft-slot" ref={draftSlot} />
+          ) : (
+            <WorkspaceLink className="btn-secondary" href="/config">
+              Review changes
+            </WorkspaceLink>
+          )}
         </div>
       )}
       {!sample && !report && (
@@ -657,6 +684,7 @@ export function OverviewReport({
             </div>
           ) : (
             <MetricStrip
+              className="overview-metrics"
               label={`Experiment performance in ${currency}`}
               items={[
                 {
@@ -855,7 +883,13 @@ export function OverviewReport({
                           v.hasSample ? (
                             <div key={v.treatmentKey}>{interval(v.result)}</div>
                           ) : (
-                            <span key={v.treatmentKey}>Waiting for visitors</span>
+                            <span className="pending-range" key={v.treatmentKey}>
+                              {v.decision &&
+                              !v.decision.controlExposures &&
+                              v.decision.treatmentExposures > 0
+                                ? "Comparison unavailable"
+                                : "Waiting for visitors"}
+                            </span>
                           ),
                         )
                       ),
@@ -949,11 +983,6 @@ export function OverviewReport({
               >
                 {method}
               </Disclosure>
-              {!!report && (
-                <p className="muted">
-                  Lift compares versions. The 95% range shows how much the estimate could vary.
-                </p>
-              )}
             </>
           )}
         </div>

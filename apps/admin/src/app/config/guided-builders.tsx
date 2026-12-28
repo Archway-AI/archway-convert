@@ -326,7 +326,11 @@ function Submit({
 }) {
   return (
     <>
-      {built && !built.ok && <p className="warning">{built.message}</p>}
+      {built && !built.ok && (
+        <p className="field-error" role="alert">
+          {built.message}
+        </p>
+      )}
       <div className="actions" style={{ marginTop: 20 }}>
         <Button
           variant="secondary"

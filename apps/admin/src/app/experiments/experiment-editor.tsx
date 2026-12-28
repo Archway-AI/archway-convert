@@ -209,7 +209,12 @@ function ExperimentFields(props: Fields) {
     <>
       <Card className="edit-card">
         <h2 className="card-heading">Experiment</h2>
-        <Text label="Name" value={form.name} onChange={set("name")} />
+        <Text
+          label="Name"
+          value={form.name}
+          onChange={set("name")}
+          error={props.problem === "Enter a name." ? props.problem : undefined}
+        />
 
         <div className="experiment-placement">
           <Choice
@@ -329,6 +334,9 @@ function ConcludedPanel({
         <div className="panel publish-notice row">
           <TriangleAlert size={16} aria-hidden="true" /> This experiment finished. Duplicate it to
           make changes.
+          <WorkspaceLink className="btn-secondary" href="/experiments">
+            Back to Experiments
+          </WorkspaceLink>
         </div>
         <div className="promo-editor focused-form editor-cards">
           <fieldset disabled className="locked-editor-fields">

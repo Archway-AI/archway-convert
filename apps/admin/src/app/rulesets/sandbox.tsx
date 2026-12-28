@@ -292,7 +292,7 @@ export default function Sandbox({
           />
         </div>
         <div ref={setShopperSlot} />
-        {(!valid || isPreview || money.currency) && (
+        {(!valid || isPreview) && (
           <p>{valid ? `Subtotal ${money.show(cart.subtotalCents)}` : cart}</p>
         )}
       </section>

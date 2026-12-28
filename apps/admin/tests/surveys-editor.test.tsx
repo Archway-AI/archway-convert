@@ -654,7 +654,7 @@ function fakeApi(live: { version: number; digest: string; profile: Json }) {
   return applied;
 }
 
-const toggleOther = () => act(async () => (field('Allow "Other"') as HTMLInputElement).click());
+const toggleOther = () => act(async () => (field("Allow “Other”") as HTMLInputElement).click());
 
 /** The change plan in the open review, one [field, before, after] per setting. */
 const reviewedChanges = () =>
@@ -763,6 +763,7 @@ describe("surveys workspace", () => {
     await enter("Option 1", "a".repeat(101));
     expect(shown(".answer-edit-row")).toContain("80 characters");
     await enter("Option 1", "https://example.org");
+    expect(container.querySelector(".device-heading")?.textContent).toContain("Compare devices");
     expect(shown(".answer-edit-row")).toContain("Commerce skips");
     expect(shown(".answer-edit-row .warning")).toContain("Commerce skips");
     await enter("Option 1", "Friends");

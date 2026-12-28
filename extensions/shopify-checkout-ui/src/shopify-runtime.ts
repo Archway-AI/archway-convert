@@ -753,12 +753,14 @@ export function renderBlocksToPolarisRoot(
         for (const offer of block.offers) {
           const row = el(doc, "s-stack", { direction: "inline", gap: "base" });
           const details = el(doc, "s-stack", { direction: "block", gap: "small-100" });
-          if (offer.title) append(details, el(doc, "s-text", {}, offer.title));
+          const product = el(doc, "s-stack", { direction: "inline", gap: "small-100" });
+          if (offer.title) append(product, el(doc, "s-text", {}, offer.title));
           const price =
             offer.priceCents !== undefined && offer.currencyCode
               ? formatPrice(offer.priceCents, offer.currencyCode)
               : "";
-          if (price) append(details, el(doc, "s-text", {}, price));
+          if (price) append(product, el(doc, "s-text", {}, price));
+          if (offer.title || price) append(details, product);
           if (offer.badge) append(details, el(doc, "s-text", { type: "strong" }, offer.badge));
           const accept = adding
             ? el(

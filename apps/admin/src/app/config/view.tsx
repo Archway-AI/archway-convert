@@ -23,7 +23,7 @@ export function ConfigView({
         <p className="warning" role="status">
           {baseline.notice}{" "}
           {baseline.error !== "store_selection_required" &&
-            recoveryMessage(baseline.error, baseline.status)}{" "}
+            recoveryMessage(baseline.error, baseline.status).replace(/ Try again\.$/, "")}{" "}
           <RetryRead />
         </p>
       </>

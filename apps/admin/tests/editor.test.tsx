@@ -514,3 +514,19 @@ it("names a shipping threshold in a compact review and keeps both amounts", () =
   expect(html).toContain("$100.00");
   expect(html).toContain("$120.00");
 });
+
+it("offers Try again once when Publish cannot load", () => {
+  const html = renderToStaticMarkup(
+    <ConfigView
+      baseline={{
+        source: "unavailable",
+        status: 503,
+        error: "api_unavailable",
+        applyEnabled: false,
+        notice: "The live profile is unavailable for this session.",
+      }}
+    />,
+  );
+  expect(html.match(/Try again/g)).toHaveLength(1);
+  expect(html).toContain(">Try again</a>");
+});

@@ -144,9 +144,6 @@ export function PromosWorkspace({
 
   const list = (
     <>
-      {promos.some((p) => p.kind === "promo_bar" && p.countdown?.mode === "fixed") && (
-        <p className="muted">End dates in {timeZone}</p>
-      )}
       <RecordList
         label="Promos"
         choices={[
@@ -208,7 +205,7 @@ export function PromosWorkspace({
             width: "16%",
             label: "Who sees it",
             phone: "extra",
-            cell: (promo) => targetingSummary(promo) ?? "Everyone",
+            cell: (promo) => targetingSummary(promo, true) ?? "Everyone",
           },
           {
             id: "ends",
@@ -262,6 +259,9 @@ export function PromosWorkspace({
           );
         }}
       />
+      {promos.some((p) => p.kind === "promo_bar" && p.countdown?.mode === "fixed") && (
+        <p className="muted">End dates in {timeZone}</p>
+      )}
     </>
   );
 

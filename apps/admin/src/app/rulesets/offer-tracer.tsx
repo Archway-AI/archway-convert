@@ -413,6 +413,11 @@ function TraceResult({
               const ruleName = savedRules.get(sourceRuleId)?.name;
               return (
                 <li key={variantId} className="offer-product-row">
+                  <p className="muted">
+                    {position
+                      ? `From rule ${position}${ruleName ? `: ${ruleName}` : ""}`
+                      : "From the fallback offer"}
+                  </p>
                   {product?.imageUrl && (
                     // The store's catalog controls this URL. The browser sends no referrer.
                     // eslint-disable-next-line @next/next/no-img-element
@@ -434,11 +439,6 @@ function TraceResult({
                         {formatMinorUnitsMoney(product.priceCents, product.currencyCode)}
                       </p>
                     )}
-                    <p className="muted">
-                      {position
-                        ? `From rule ${position}${ruleName ? `: ${ruleName}` : ""}`
-                        : "From the fallback offer"}
-                    </p>
                   </div>
                 </li>
               );

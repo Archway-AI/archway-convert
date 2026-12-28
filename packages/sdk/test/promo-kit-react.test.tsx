@@ -27,7 +27,7 @@ afterEach(() => {
 const context = { pathname: "/offers" };
 it("announces the remaining spend and dismisses only the current announcement", () => {
   const onDismiss = vi.fn();
-  const show = (key: string) =>
+  const show = (key: string, subtotalCents = 0) =>
     act(() =>
       root.render(
         <AnnouncementBar
@@ -40,7 +40,24 @@ it("announces the remaining spend and dismisses only the current announcement", 
             ctaLabel: "Shop",
             ctaHref: "/shop",
           }}
-          input={{ context, cart: { currencyCode: "USD", subtotalCents: 0, lines: [] } }}
+          input={{
+            context,
+            cart: {
+              currencyCode: "USD",
+              subtotalCents,
+              lines: subtotalCents
+                ? [
+                    {
+                      lineId: "1",
+                      productId: "p",
+                      variantId: "v",
+                      quantity: 1,
+                      unitPriceCents: subtotalCents,
+                    },
+                  ]
+                : [],
+            },
+          }}
           onDismiss={onDismiss}
         />,
       ),
@@ -52,7 +69,8 @@ it("announces the remaining spend and dismisses only the current announcement", 
   act(() => container.querySelector("button")!.click());
   expect(onDismiss).toHaveBeenCalledWith("shipping");
   expect(container.textContent).toBe("");
-  show("new");
+  show("new", 1000);
+  expect(container.querySelector("progress")).toBeNull();
   expect(container.textContent).toContain("Shop");
 });
 

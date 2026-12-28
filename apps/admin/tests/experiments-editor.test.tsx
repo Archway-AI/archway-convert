@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import "./form-controls";
+import { OverviewReport } from "../src/app/overview-report";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1146,6 +1147,32 @@ const PROMOTE = "Promote winner Version B for checkout-pair";
 const BLOCKED = "Publish or discard your draft changes before promoting a winner.";
 
 describe("experiments on Overview", () => {
+  it("blocks a sample above the experiment limit", async () => {
+    await mount(page());
+    await click("Plan experiment");
+    const lift = document.querySelector<HTMLInputElement>('input[id$="lift"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(lift, "0.1");
+      lift.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("10,000,000 visitors per version");
+    const action = [...document.querySelectorAll("button")].find(
+      (b) => b.textContent === "New experiment with this",
+    );
+    expect(action?.disabled).toBe(true);
+    expect(document.querySelector('a[href*="visitors="]')).toBeNull();
+  });
+
+  it.each(["preview", "configUnavailable"] as const)("omits the handoff in %s", async (mode) => {
+    await mount(
+      <ConvertShell reportingConfigured workspaceConfigured>
+        <OverviewReport shopDomain={undefined} rows={[]} activeCount={0} {...{ [mode]: true }} />
+      </ConvertShell>,
+    );
+    await click("Plan experiment");
+    expect(document.body.textContent).toContain("Sample size calculator");
+    expect(document.body.textContent).not.toContain("New experiment with this");
+  });
   it.each(["-5", "2.5", "10000001"])("ignores invalid planned visitors %s", async (visitors) => {
     await mount(
       <ConvertShell reportingConfigured workspaceConfigured>
@@ -1689,4 +1716,32 @@ it("only shows the storage warning when an experiment stays in memory", async ()
   await click("Save draft");
   expect(document.body.textContent).toContain("This browser could not save the draft");
   expect(document.body.textContent).not.toContain("Saved to your draft");
+});
+
+it("keeps expanded results together and explains a missing comparison", async () => {
+  pathname.mockReturnValue("/experiments");
+  await mount(
+    page(
+      withReport({
+        experiments: [
+          result,
+          {
+            ...result,
+            experimentKey: "gift",
+            name: "Gift",
+            controlExposures: 0,
+            controlConversions: 0,
+            guardrailsPassed: false,
+            srmWarning: true,
+          },
+        ],
+      }),
+    ),
+  );
+  const openers = container.querySelectorAll<HTMLButtonElement>(".aui-table__expand button");
+  for (const opener of openers) await act(async () => opener.click());
+  expect(container.querySelectorAll(".experiment-versions")).toHaveLength(2);
+  expect(shown("tbody")).toContain("View checks");
+  expect(shown("tbody")).toContain("Comparison unavailable");
+  expect(shown("tbody")).toContain("The comparison result is missing.");
 });

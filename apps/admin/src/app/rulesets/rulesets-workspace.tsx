@@ -134,7 +134,7 @@ export function RulesetsWorkspace({
         </PageHeader>
         <RecordList
           label="Offer rules"
-          searchNoun={(status) => (status === "off" ? "rules in the Off tab" : "offer rules")}
+          searchNoun={(status) => (status === "off" ? "off rules" : "offer rules")}
           searchHint={(status) =>
             status === "off"
               ? "Check the spelling, or switch to On."
@@ -250,9 +250,9 @@ export function RulesetsWorkspace({
           }}
         />
         {rulesets.length > 0 && (
-          <p className="muted">
-            Rules run from top to bottom until a rule stops. A rule that shows no products can still
-            clear earlier offers.
+          <p className="muted rules-note">
+            Rules run from top to bottom until a rule stops. A rule that shows no products can clear
+            earlier offers.
           </p>
         )}
       </>

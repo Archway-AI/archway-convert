@@ -261,6 +261,7 @@ const workspaceStateLabels: Record<WorkspaceState, string> = {
   unavailable: "Workspace unavailable",
 };
 
+export const HadLiveSession = createContext(false);
 export const WorkspaceStateContext = createContext<(state: LoadedWorkspaceState | null) => void>(
   () => {},
 );

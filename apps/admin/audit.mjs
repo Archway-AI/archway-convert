@@ -370,6 +370,12 @@ async function discardAll(page) {
   await page.getByRole("button", { name: "Review changes", exact: true }).click();
   const review = page.getByRole("dialog", { name: "Review changes" });
   await review.getByText("All checks passed", { exact: true }).waitFor();
+  const publish = review.getByRole("button", { name: /^Publish \d+ changes?$/ });
+  assert.equal(
+    await publish.evaluate((button) => !!button.closest(".aui-frame__heading")),
+    false,
+    "The header must not demote the primary action inside review",
+  );
   const confirmation = page.waitForEvent("dialog").then(async (prompt) => {
     assert.match(prompt.message(), /Discard all \d+ draft changes? from .+\?/);
     await prompt.accept();
@@ -453,11 +459,14 @@ async function checkPromoControls(page, label) {
 
 /** Edit, preview, stage, review and discard one promo, ending back on a clean /promos. */
 async function openDeviceComparison(page) {
-  const menu = page
-    .locator(".device-heading summary, form > details:has(.editor-extras button) > summary")
-    .first();
-  if (!(await menu.evaluate((el) => el.parentElement.open))) await menu.click();
-  await page.getByRole("button", { name: "Compare devices" }).click();
+  const compare = page.getByRole("button", { name: "Compare devices" });
+  if (!(await compare.isVisible())) {
+    const menu = page
+      .locator(".device-heading summary, form > details:has(.editor-extras button) > summary")
+      .first();
+    if (!(await menu.evaluate((el) => el.parentElement.open))) await menu.click();
+  }
+  await compare.click();
   const dialog = page.getByRole("dialog", { name: "Compare devices" });
   await dialog.waitFor();
   return dialog;
@@ -856,7 +865,9 @@ const auditBlockEditor = (page, width, prefix) =>
       await editor.getByLabel("Quantity breaks (optional)").fill("2:10, 4:15");
       await frames.getByText("Buy 4+: 15% off").waitFor();
       await editor.getByLabel("Most products").fill("3");
-      await frames.getByText("Sample product 3").waitFor();
+      await editor.getByLabel(/Sample cart subtotal/).fill("9200");
+      await frames.getByText("linen-towel").waitFor();
+      assert.equal(await frames.locator(".preview-offer-card").count(), 1);
     },
     reviewed: [
       ["Heading", "Complete the set", "Finish the table"],
@@ -911,7 +922,7 @@ async function auditRulesetEditor(page, width, prefix) {
       await simulated(editor, "No rule matched this simulated cart.");
       await choose(country, "US");
       await editor
-        .locator(".rule-title-fields + details > summary")
+        .locator(".editor-cards form > details.technical > summary")
         .filter({ hasText: /^For developers$/ })
         .click();
     },
@@ -924,7 +935,7 @@ async function auditRulesetEditor(page, width, prefix) {
   const start = page.url();
   await main.getByRole("link", { name: "New rule set" }).click();
   await page.getByRole("heading", { name: "New rule set" }).waitFor();
-  await page.locator(".editor-cards form .edit-card > details.technical > summary").click();
+  await page.locator(".editor-cards form > details.technical > summary").click();
   await page.getByLabel("Rule set ID", { exact: true }).fill("audit-rules");
   await page.getByLabel("Name", { exact: true }).fill("Audit rules");
   await choose(page.getByRole("combobox", { name: "Recommended products" }), ":manual:");
@@ -1071,6 +1082,17 @@ async function auditExperimentEditor(page, width, prefix, embedded) {
     preview: "Experiment summary",
     devices: false,
     async change(editor) {
+      if (width >= 768 && (await page.locator(".aui-frame").count())) {
+        const parent = page.locator(".aui-frame__back");
+        assert.equal(await parent.innerText(), "Experiments");
+        assert.deepEqual(
+          await parent.evaluate((link) => {
+            const style = getComputedStyle(link);
+            return [style.fontSize, style.fontWeight];
+          }),
+          ["18px", "400"],
+        );
+      }
       await checkSplit(editor, 50, 50);
       assert(
         await editor.getByRole("heading", { name: "Promotion checks", exact: true }).isVisible(),
@@ -1172,7 +1194,14 @@ async function auditNewBlock(page, width, prefix) {
     ["survey_card", [["Survey", "discovery"]], "How did you first hear about"],
     ["control_holdout", [["Experiment", "checkout-pair"]], "Comparison group (no offer)"],
     ["smart_cart_progress_bar", [["Currency", "EUR"]], "\u20ac25.00 to free shipping"],
-    ["smart_cart_cross_sell", [], "Sample product 3"],
+    [
+      "smart_cart_cross_sell",
+      [
+        ["Heading", "Finish the table"],
+        ["Rule set", "pairings"],
+      ],
+      "linen-towel",
+    ],
     [
       "smart_cart_addon",
       [
@@ -1182,7 +1211,14 @@ async function auditNewBlock(page, width, prefix) {
       "Gift wrapping",
     ],
     ["post_purchase_funnel", [["Variant ID", "teapot"]], "Add one more to your order"],
-    ["upsell_offer", [], "Sample product 3"],
+    [
+      "upsell_offer",
+      [
+        ["Heading", "Finish the table"],
+        ["Rule set", "pairings"],
+      ],
+      "linen-towel",
+    ],
   ];
   for (const [value, fields, expected] of steps) {
     await choose(type, value);
@@ -1194,6 +1230,7 @@ async function auditNewBlock(page, width, prefix) {
       if (await select.count()) await choose(select, entry);
       else await page.getByLabel(label, { exact: true }).fill(entry);
     }
+    if (expected === "linen-towel") await page.getByLabel(/Sample cart subtotal/).fill("9200");
     await frames.getByText(expected).first().waitFor();
     if (value === "smart_cart_addon") {
       assert.equal(await frames.getByText("gift-wrap").count(), 0);

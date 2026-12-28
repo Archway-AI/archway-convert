@@ -1,3 +1,4 @@
+import { countryName } from "../countries";
 import type { ConvertProfile } from "@archwayai/convert-config";
 import { formatMinorUnits, formatMinorUnitsMoney } from "../../money";
 
@@ -59,7 +60,7 @@ function listed(values: readonly string[]) {
 }
 
 /** Who sees the promo, or null when it has no targeting rules. */
-export function targetingSummary(promo: Placement) {
+export function targetingSummary(promo: Placement, plain = false) {
   const { targeting } = promo;
   if (!targeting) return null;
   const paths =
@@ -78,6 +79,16 @@ export function targetingSummary(promo: Placement) {
       ["UTM", utm],
     ] as const
   ).flatMap(([label, values]) => (values?.length ? [`${label}: ${listed(values)}`] : []));
+  if (plain) {
+    const audience = [
+      targeting.countries?.map(countryName).join(", "),
+      paths?.length ? "On " + listed(paths) : null,
+      targeting.suppressOnPaths?.length ? "Except on " + listed(targeting.suppressOnPaths) : null,
+      targeting.devices?.length ? "On " + listed(targeting.devices) : null,
+      utm.length ? "Links with " + listed(utm) : null,
+    ].filter(Boolean);
+    return audience.join(" · ") || null;
+  }
   return parts.length ? parts.join("; ") : null;
 }
 

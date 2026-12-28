@@ -1,6 +1,6 @@
 "use client";
 
-import { inline, outline, dismiss, group } from "./store-layout.js";
+import { inline, outline, dismiss, group, muted } from "./store-layout.js";
 import { AnnouncementBar } from "./promo-kit.js";
 import { useCountdown } from "./use-countdown.js";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -89,7 +89,7 @@ export function CartNoteInput({
 }: TextControl & { maxLength?: number }) {
   return (
     <label>
-      {label}
+      <span style={{ fontSize: 13 }}>{label}</span>
       <textarea
         value={value}
         maxLength={maxLength}
@@ -121,16 +121,16 @@ export function DiscountCodeInput({
       }}
     >
       <label>
-        {label}
+        <span style={{ fontSize: 13 }}>{label}</span>
         <input
-          aria-describedby={code ? id : undefined}
+          aria-describedby={code && !unlocked ? id : undefined}
           value={value}
           onChange={(event) => onChange(event.currentTarget.value)}
         />
       </label>
-      {code && (
+      {code && !unlocked && (
         <output style={{ gridColumn: "1/-1", gridRow: 2 }} id={id}>
-          {unlocked ? "Unlocked" : "Not in unlocked codes"}
+          Not in unlocked codes
         </output>
       )}
       {onApply && (
@@ -182,7 +182,7 @@ export function GiftOptionsPanel({
   return (
     <fieldset style={group} aria-label="Gift options">
       <label>
-        Gift message
+        <span style={{ fontSize: 13 }}>Gift message</span>
         <input
           value={message}
           maxLength={messageState.maxLength}
@@ -200,7 +200,7 @@ export function GiftOptionsPanel({
           : messageState.error && "Use plain text without angle brackets."}
       </span>
       <label>
-        Delivery date
+        <span style={{ fontSize: 13 }}>Delivery date</span>
         <input
           type="text"
           placeholder="DD MMM YYYY"
@@ -304,7 +304,7 @@ export function SmartCartDrawer({
             />
           </svg>
           <h3>Your cart is empty</h3>
-          <p>Items you add will appear here.</p>
+          <p style={muted}>Items you add will appear here.</p>
           <button type="button" style={outline} onClick={onClose}>
             Continue shopping
           </button>

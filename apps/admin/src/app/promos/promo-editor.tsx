@@ -257,12 +257,12 @@ function EditorForm({
           </>
         )}
       </PageHeader>
-      {showList && (
+      {list && (
         <nav className="promo-tabs" aria-label="Promo views">
-          <Button aria-pressed={true} onClick={() => setShowList(true)}>
+          <Button aria-pressed={showList} onClick={() => setShowList(true)}>
             Promos
           </Button>
-          <Button aria-pressed={false} onClick={() => setShowList(false)}>
+          <Button aria-pressed={!showList} onClick={() => setShowList(false)}>
             {promoTitle}
           </Button>
         </nav>
@@ -458,11 +458,7 @@ function EditorForm({
                     {problem} Invalid changes keep the last valid preview.
                   </p>
                 )}
-              {list && dirty && (
-                <Button type="button" variant="secondary" onClick={() => setShowList(true)}>
-                  View promos
-                </Button>
-              )}
+
               <Disclosure
                 summary="For developers"
                 className="technical"

@@ -1,6 +1,6 @@
 "use client";
 
-import { inline, outline } from "./store-layout.js";
+import { inline, outline, buttonText, muted } from "./store-layout.js";
 import { useId, useState } from "react";
 import {
   submitOnsiteSurvey,
@@ -99,7 +99,9 @@ export function OnsiteMicroSurvey({ config, onSubmit, onDismiss }: Props) {
         }
       }}
     >
-      <p id={id}>{followUp && !done ? followUp.prompt : config.prompt}</p>
+      <p id={id} style={{ fontSize: 14 }}>
+        {followUp && !done ? followUp.prompt : config.prompt}
+      </p>
       {asking && (config.questionType === "single_choice" || multi) && (
         <Choices
           name={id}
@@ -142,7 +144,7 @@ export function OnsiteMicroSurvey({ config, onSubmit, onDismiss }: Props) {
           )}
           {fText && (
             <label>
-              Your answer
+              <span style={{ fontSize: 13 }}>Your answer</span>
               <textarea
                 aria-labelledby={id}
                 onChange={(e) => patchFollowUp({ text: e.target.value })}
@@ -152,20 +154,28 @@ export function OnsiteMicroSurvey({ config, onSubmit, onDismiss }: Props) {
         </>
       )}
       {done && (
-        <p role="status">
+        <p role="status" style={{ ...muted, fontSize: 13 }}>
           {incentive ? (
             <>
               {incentive.label} <code>{incentive.couponCode}</code>
             </>
           ) : (
-            "Thank you for your feedback."
+            "Thank you for your feedback"
           )}
         </p>
       )}
-      {error && <p role="alert">Check your answer and try again.</p>}
+      {error && (
+        <p role="alert" style={{ fontSize: 13 }}>
+          Check your answer and try again.
+        </p>
+      )}
       <div style={inline}>
         {!done && (
-          <button type="button" onClick={submit}>
+          <button
+            style={{ ...buttonText, width: followUp ? "100%" : "auto" }}
+            type="button"
+            onClick={submit}
+          >
             Submit
           </button>
         )}

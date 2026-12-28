@@ -30,7 +30,7 @@ export function recoveryMessage(
   if (error === "console_oidc_unconfigured")
     return "Archway Console sign-in is not configured for this workspace.";
   if (error === "unauthorized" || status === 401)
-    return "Your session expired. Sign in through Archway Console and refresh this page.";
+    return "Sign in through Archway Console and refresh this page.";
   if (error === "forbidden" || status === 403)
     return "Your account does not have permission to view this store.";
   if (error === "api_unconfigured") return "This workspace is not connected to a live store yet.";

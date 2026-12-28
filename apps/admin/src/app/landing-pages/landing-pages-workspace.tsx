@@ -1,4 +1,5 @@
 "use client";
+import { countryName } from "../countries";
 import { FileText } from "lucide-react";
 import { TableName } from "../table-name";
 import type { ConvertProfile } from "@archwayai/convert-config";
@@ -122,7 +123,7 @@ export function LandingPagesWorkspace({
                   id: "path",
                   label: "Path",
                   phone: "secondary",
-                  cell: (row) => "/pages/" + row.page.slug,
+                  cell: (row) => <span className="landing-path">/pages/{row.page.slug}</span>,
                 },
                 {
                   id: "target",
@@ -131,13 +132,15 @@ export function LandingPagesWorkspace({
                   phone: "extra",
                   cell: ({ page }) => {
                     const targeting = [
-                      ["Source", page.targeting.utmSources],
-                      ["Campaign", page.targeting.utmCampaigns],
-                      ["Countries", page.targeting.countries],
+                      ["Link from", page.targeting.utmSources],
+                      ["Campaign link", page.targeting.utmCampaigns],
+                      ["", page.targeting.countries?.map(countryName)],
                       ["Customer tags", page.targeting.customerTags],
                     ] as const;
                     const labels = targeting.flatMap(([label, values]) =>
-                      values?.length ? [label + ": " + values.join(", ")] : [],
+                      values?.length
+                        ? [label ? label + " “" + values.join("”, “") + "”" : values.join(", ")]
+                        : [],
                     );
                     return labels.length ? (
                       <span>

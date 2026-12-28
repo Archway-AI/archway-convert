@@ -69,7 +69,7 @@ import { EmbeddedContext, isRouteActive, WorkspaceLink } from "./workspace";
 export const countChanges = (count: number) => `${count} ${count === 1 ? "change" : "changes"}`;
 
 export function stagedChanges(draft: WorkspaceDraft) {
-  return stagedDomains(draft).flatMap((domain) =>
+  const changes = stagedDomains(draft).flatMap((domain) =>
     stagedDomainEdits(draft, domain).map((edit): ProfileChange => ({
       domain: domainNames[domain].list,
       key: edit.key,
@@ -81,6 +81,12 @@ export function stagedChanges(draft: WorkspaceDraft) {
       })),
     })),
   );
+  // Match the domain and key order of planProfileDiff before a fresh plan is available.
+  return changes.toSorted((a, b) => {
+    const left = a.domain === b.domain ? a.key : a.domain;
+    const right = a.domain === b.domain ? b.key : b.domain;
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
 }
 
 type ReviewedPlan = {
@@ -689,7 +695,7 @@ export function StagedReview({
           : "Some of your changes conflict with the store. Choose which value to keep for each one.";
     const changed = `This store changed while you were editing. It is now at version ${fresh.version}.`;
     return conflicts.length
-      ? `${changed} Choose which value to keep for each setting changed in both places.`
+      ? `${changed} Choose which value to keep.`
       : `${changed} Your edits do not conflict with the latest changes.`;
   };
   // What the store would hold with the choices made so far, so a kept draft amount reads in the
@@ -750,14 +756,14 @@ export function StagedReview({
         <div className="publish-notice panel between">
           <div className="row" role={phase.step === "error" ? "alert" : "status"}>
             <TriangleAlert size={16} aria-hidden="true" />
-            <span>
-              {drift && drift.fresh.version !== draft.baseVersion && (
-                <strong>The store changed while you were editing. </strong>
+            <span className={drift?.conflicts.length ? "conflict-notice" : undefined}>
+              {!!drift?.conflicts.length && drift.fresh.version !== draft.baseVersion && (
+                <strong>The store changed while you were editing</strong>
               )}
               {drift
                 ? drift.conflicts.length
                   ? drift.fresh.version !== draft.baseVersion
-                    ? `The store is now at version ${drift.fresh.version}. Choose which value to keep for each setting changed in both places.`
+                    ? `The store is now at version ${drift.fresh.version}. Choose which value to keep.`
                     : driftMessage()
                   : `Version ${drift.fresh.version} is live. Your changes can be reapplied.`
                 : phase.step === "error"
@@ -828,7 +834,9 @@ export function StagedReview({
             <span className="muted">
               {drift || phase.step === "planning"
                 ? `Draft started at version ${draft.baseVersion}`
-                : `Version ${draft.baseVersion} is ${sample ? "in preview" : "live"}`}
+                : sample
+                  ? `Sample version ${draft.baseVersion}`
+                  : `Version ${draft.baseVersion} is live`}
             </span>
           </div>
           <PlanChanges
@@ -905,17 +913,19 @@ export function StagedReview({
       }}
     >
       <div className="between">
-        <h2 id={title}>Review changes</h2>
+        <div>
+          <h2 id={title}>Review changes</h2>
+          <p className="muted">
+            {workspace.shopDomain ?? "Sample workspace"}
+            <Sep />
+            Version {workspace.version}
+          </p>
+        </div>
         <Button variant="ghost" disabled={applying} onClick={onClose}>
           <X size={14} aria-hidden="true" />
           Close
         </Button>
       </div>
-      <p className="muted">
-        {workspace.shopDomain ?? "Sample workspace"}
-        <Sep />
-        Version {workspace.version}
-      </p>
       <div role="status">
         {phase.step === "planning" && <p>Checking your changes...</p>}
 
@@ -954,7 +964,7 @@ export function StagedReview({
           </Card>
           {applying && (
             <p role="status">
-              <Badge tone="idle">Publishing changes...</Badge>
+              <Badge tone="idle">Publishing changes…</Badge>
             </p>
           )}
           {phase.step === "ready" && reviewed.plan.hasChanges && (
@@ -1016,12 +1026,14 @@ export function StagedReview({
 }
 
 function SaveBar({
+  slot,
   workspace,
   draft,
   notice,
   onNotice,
   editor,
 }: {
+  slot: HTMLDivElement | null;
   editor?: { dirty: boolean; noticeSlot: HTMLDivElement | null } | undefined;
   workspace: DraftWorkspace;
   draft: WorkspaceDraft | null;
@@ -1057,7 +1069,7 @@ function SaveBar({
 
   const review = (
     <Button
-      variant={draft && editor && !editor.dirty ? "primary" : "secondary"}
+      variant="secondary"
       disabled={!draft}
       onClick={() => {
         onNotice(null);
@@ -1080,9 +1092,6 @@ function SaveBar({
             {count} {count === 1 ? "change" : "changes"} not published yet
           </Badge>
         )}
-        {draft && workspace.shopDomain && !isRouteActive(pathname, "/experiments") && (
-          <span className="muted">{workspace.shopDomain}</span>
-        )}
         {editor.dirty && !draft && !isRouteActive(pathname, "/experiments") && (
           <Badge tone="warn">1 change not published yet</Badge>
         )}
@@ -1100,42 +1109,43 @@ function SaveBar({
       {storageWarning}
     </>
   );
+  const controls = editor ? (
+    <>
+      {review}
+      {editor.noticeSlot &&
+        (draft || editor.dirty || notice) &&
+        createPortal(editorNotice, editor.noticeSlot)}
+    </>
+  ) : (
+    <section className="save-bar row" aria-label="Draft changes">
+      <div role="status">
+        {draft ? (
+          <>
+            <strong>
+              {count} draft {count === 1 ? "change" : "changes"}
+            </strong>
+            {workspace.shopDomain && <span className="muted">{workspace.shopDomain}</span>}
+            {storageWarning}
+            {status && <span className="muted">{status}</span>}
+          </>
+        ) : (
+          notice
+        )}
+      </div>
+      <div className="actions">
+        {draft ? (
+          review
+        ) : (
+          <Button variant="secondary" onClick={() => onNotice(null)}>
+            Dismiss
+          </Button>
+        )}
+      </div>
+    </section>
+  );
   return (
     <>
-      {editor ? (
-        <>
-          {review}
-          {editor.noticeSlot &&
-            (draft || editor.dirty || notice) &&
-            createPortal(editorNotice, editor.noticeSlot)}
-        </>
-      ) : (
-        <section className="save-bar row" aria-label="Draft changes">
-          <div role="status">
-            {draft ? (
-              <>
-                <strong>
-                  {count} draft {count === 1 ? "change" : "changes"}
-                </strong>
-                {workspace.shopDomain && <span className="muted">{workspace.shopDomain}</span>}
-                {storageWarning}
-                {status && <span className="muted">{status}</span>}
-              </>
-            ) : (
-              notice
-            )}
-          </div>
-          <div className="actions">
-            {draft ? (
-              review
-            ) : (
-              <Button variant="secondary" onClick={() => onNotice(null)}>
-                Dismiss
-              </Button>
-            )}
-          </div>
-        </section>
-      )}
+      {slot ? createPortal(controls, slot) : controls}
       {open && draft && (
         <StagedReview
           workspace={workspace}
@@ -1167,8 +1177,9 @@ export function DraftBar({
   const { scope } = workspace;
   const message = notice?.scope === scope ? notice.message : null;
   if (!editor && !draft && !message) return null;
-  const bar = (
+  return (
     <SaveBar
+      slot={slot ?? null}
       key={scope}
       workspace={workspace}
       draft={draft}
@@ -1177,5 +1188,4 @@ export function DraftBar({
       onNotice={(next) => setNotice(next === null ? null : { scope, message: next })}
     />
   );
-  return slot ? createPortal(bar, slot) : bar;
 }

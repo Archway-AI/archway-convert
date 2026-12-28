@@ -246,6 +246,21 @@ function BrandKitFields({
         </>
       ) : (
         <>
+          <div className="theme-swatches" aria-hidden="true">
+            {[
+              form.brandBg,
+              form.brandSurface,
+              form.brandFg,
+              form.brandMutedFg,
+              form.brandAccent,
+              form.brandAccentFg,
+            ].map((color, index) => (
+              <span
+                key={index}
+                style={{ backgroundColor: /^#[0-9a-f]{6}$/i.test(color) ? color : undefined }}
+              />
+            ))}
+          </div>
           <p className="muted">
             Match the store theme removes custom colors and saved logo assets when published.
           </p>
@@ -449,8 +464,8 @@ function LandingPageFields({
           onChange={set("slug")}
         />
         {pathWarning}
-        <p className="sr-only page-address">
-          {domain}/pages/{form.slug}
+        <p className="muted page-address">
+          {domain ? `https://${domain}/pages/${form.slug}` : "Not known"}
         </p>
         <div className="row">
           <Choice
@@ -583,7 +598,7 @@ export function LandingPageEditor(props: {
   sample: boolean;
   shopDomain?: string | undefined;
 }) {
-  const domain = props.shopDomain ?? "example.com";
+  const domain = props.shopDomain ?? "";
   const [contrastTarget, setContrastTarget] = useState<HTMLDivElement | null>(null);
   const [look, setLook] = useState(false);
   const closeLook = useCallback(() => setLook(false), []);

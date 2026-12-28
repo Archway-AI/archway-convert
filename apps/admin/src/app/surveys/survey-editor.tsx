@@ -2,7 +2,6 @@
 import { WorkspaceLoading } from "../workspace-loading";
 import { useUnsavedEdits } from "../leave";
 import { Button, Disclosure } from "@archwayai/ui/ui";
-import { EditorExtrasTarget } from "../editor-extras";
 import { useId, useState } from "react";
 import { PageHeader } from "../../page-header";
 import {
@@ -142,7 +141,7 @@ function SurveyFields({ form, set }: { form: SurveyForm; set: SetField<SurveyFor
           )}
           <div className="survey-switches">
             <Toggle
-              label={'Allow "Other"'}
+              label={"Allow “Other”"}
               checked={form.allowOther ?? true}
               onChange={set("allowOther")}
             />
@@ -208,7 +207,6 @@ function EditorForm({
   ];
   const formId = useId();
   const [session, setSession] = useState(() => startSession(source, takenKeys));
-  const [extras, setExtras] = useState<HTMLDivElement | null>(null);
   const [target, setTarget] = useState<string | null>(null);
   const { form, initial } = session;
   const creating = editKey === undefined;
@@ -309,7 +307,7 @@ function EditorForm({
               openOnError
             >
               {creating && <Text label="Survey ID" value={form.key} onChange={set("key")} />}
-              <div className="editor-extras" ref={setExtras} />
+
               <SurveyAnswerKeys rows={form.optionRows ?? []} />
               {editKey && (
                 <p>
@@ -322,9 +320,7 @@ function EditorForm({
             </Disclosure>
           </form>
         </section>
-        <EditorExtrasTarget.Provider value={extras}>
-          <SurveyPreview entry={session.preview} />
-        </EditorExtrasTarget.Provider>
+        <SurveyPreview entry={session.preview} editing />
       </div>
     </>
   );

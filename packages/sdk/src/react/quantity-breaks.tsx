@@ -1,5 +1,5 @@
 "use client";
-import { inline, group } from "./store-layout.js";
+import { inline, group, buttonText, muted } from "./store-layout.js";
 import { type ReactNode, useId, useRef, useState } from "react";
 import {
   evaluateBundleBuilder,
@@ -73,7 +73,6 @@ export function useQuantityBreaks(config: QuantityBreakConfig, input: QuantityBr
   };
 }
 
-const mutedText = { color: "var(--ds-muted, color-mix(in srgb, currentColor 75%, transparent))" };
 export function QuantityBreakSelector({
   config,
   input,
@@ -146,7 +145,7 @@ export function QuantityBreakSelector({
                   state.setQuantity(tier.minQuantity);
                 }}
               />
-              <span style={mutedText}>
+              <span style={muted}>
                 {tier.minQuantity === 1 ? singleItemLabel : tier.minQuantity + " or more"}{" "}
                 {tier.badge}
               </span>
@@ -234,9 +233,9 @@ export function QuantityBreakSelector({
             marginBlock: "1em",
           }}
         >
-          <span style={mutedText}>Savings</span>
+          <span style={muted}>Savings</span>
           <span>{money(state.savingsCents)}</span>
-          <span style={mutedText}>Total</span>
+          <span style={muted}>Total</span>
           <span>{money(state.totalCents)}</span>
         </output>
       )}
@@ -295,6 +294,7 @@ export function BundleBuilder({
       <h2
         id={heading}
         style={{
+          fontSize: 14,
           borderBottom: "1px solid color-mix(in srgb, currentColor 14%, transparent)",
           paddingBottom: "0.85em",
         }}
@@ -302,7 +302,7 @@ export function BundleBuilder({
         {label}
       </h2>
       <fieldset aria-labelledby={heading} style={group} disabled={pending}>
-        {instructions && <p>{instructions}</p>}
+        {instructions && <p style={{ ...muted, fontSize: 13 }}>{instructions}</p>}
         {choices.map(({ key, item, quantity }) => {
           const slot = state.slots.find((s) => s.key === item.slotKey);
           const fixed =
@@ -315,7 +315,7 @@ export function BundleBuilder({
           const set = (value: number) => setCounts((previous) => new Map(previous).set(key, value));
           const units = fixed ?? (quantity || 1);
           return (
-            <label style={{ ...inline, marginBlock: "1em" }} key={key}>
+            <label style={{ ...inline, marginBlock: "0.6em" }} key={key}>
               {item.image}
               <span style={{ flex: 1 }}>
                 {item.label}
@@ -351,8 +351,10 @@ export function BundleBuilder({
           style={{
             display: "grid",
             gridTemplateColumns: "1fr auto",
-            gap: "0.65em",
-            marginBlock: "1em",
+            gap: "0.5em",
+            fontSize: 13,
+            paddingInlineStart: "1em",
+            marginBlock: "0.6em",
           }}
         >
           {!state.readyToAdd && (
@@ -370,9 +372,11 @@ export function BundleBuilder({
           Total<span>{money(state.totalCents)}</span>
         </output>
         {error && (
-          <p role="alert">Could not add this bundle. Check your cart before trying again.</p>
+          <p style={{ fontSize: 13 }} role="alert">
+            Could not add this bundle. Check your cart before trying again.
+          </p>
         )}
-        <button type="button" disabled={!state.readyToAdd} onClick={add}>
+        <button style={buttonText} type="button" disabled={!state.readyToAdd} onClick={add}>
           {error ? "Try again" : "Add bundle to cart"}
         </button>
       </fieldset>

@@ -110,7 +110,10 @@ function PlacementFields({ form, set, change, creating, profile }: Fields) {
           value={surface}
           options={surfacesForType(blockType).map(
             ([value, label]) =>
-              [value, value === "post_purchase" ? "After payment" : label] as const,
+              [
+                value,
+                value === "post_purchase" ? "After payment" : value === "cart" ? "Cart" : label,
+              ] as const,
           )}
           onChange={(next) =>
             change({
@@ -126,6 +129,7 @@ function PlacementFields({ form, set, change, creating, profile }: Fields) {
           }
         />
         <PlacementSlot
+          cart={surface === "cart"}
           slots={[
             defaultSlotForType(blockType, surface),
             ...blocksOf(profile)
@@ -339,7 +343,7 @@ function TypeFields(props: Fields) {
       );
     case "survey_card":
       return (
-        <div className="block-stack">
+        <div className="block-stack block-survey">
           <Choice
             label="Survey"
             error={missingSurvey(form, profile) ? "Choose an available survey." : undefined}
@@ -365,12 +369,18 @@ function TypeFields(props: Fields) {
     case "control_holdout":
       return (
         <div className="block-stack">
+          <RuleSetField {...props} />
           <ExperimentField {...props} />
           <Text label="Label (optional)" value={form.label} onChange={set("label")} />
         </div>
       );
     case "smart_cart_progress_bar":
-      return <TierFields {...props} />;
+      return (
+        <>
+          <RuleSetField {...props} />
+          <TierFields {...props} />
+        </>
+      );
     case "post_purchase_funnel":
       return <StepFields {...props} />;
     case "smart_cart_addon":
@@ -484,6 +494,12 @@ export function BlockEditor(props: {
         <Card className="edit-card">
           <PlacementFields {...fields} />
           <TypeFields {...fields} />
+          {fields.form.blockType === "smart_cart_addon" &&
+            fields.problem === "Enter a variant ID." && (
+              <p role="alert" className="field-error">
+                {fields.problem}
+              </p>
+            )}
         </Card>
       )}
       renderTechnical={(fields) => (
@@ -502,7 +518,9 @@ export function BlockEditor(props: {
           )}
           <Text label="Placement slot" value={fields.form.slot} onChange={fields.set("slot")} />
           {fields.form.blockType !== "upsell_offer" &&
-            fields.form.blockType !== "smart_cart_cross_sell" && <RuleSetField {...fields} />}
+            fields.form.blockType !== "smart_cart_cross_sell" &&
+            fields.form.blockType !== "control_holdout" &&
+            fields.form.blockType !== "smart_cart_progress_bar" && <RuleSetField {...fields} />}
         </>
       )}
       renderPreview={(entry, form, profile) => (
@@ -520,7 +538,9 @@ export function BlockEditor(props: {
           {missingSurvey(form, profile) &&
           entry["surveyKey"] &&
           surveysOf(profile).some((survey) => survey["key"] === entry["surveyKey"]) ? (
-            <p className="muted">The preview shows the last available survey.</p>
+            <p className="muted survey-preview-hint">
+              The preview shows the last available survey.
+            </p>
           ) : null}
         </div>
       )}
