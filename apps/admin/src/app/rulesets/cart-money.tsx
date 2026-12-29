@@ -1,6 +1,6 @@
 "use client";
 import { useState, type ReactNode } from "react";
-import { formatAmount, formatMinorUnits } from "../../money";
+import { formatAmount } from "../../money";
 import { Choice } from "../config/form-fields";
 import {
   amountHint,
@@ -52,6 +52,7 @@ export function useCartMoney(
   store: RulesetCurrency,
   pins: readonly (RulesetCurrency | undefined)[],
   startingPins = pins,
+  live = false,
 ) {
   const [choice, setChoice] = useState<string | null>(null);
   const [first = null] = startingPins;
@@ -66,10 +67,11 @@ export function useCartMoney(
   const [typed, setTyped] = useState({ text: amountText(mugPriceCents, currency), currency });
   const selector: ReactNode = open && (
     <Choice<string>
-      label="Cart currency"
+      label={live ? "Currency" : "Cart currency"}
+      error={live && currency === null ? "Choose a currency." : undefined}
       value={currency ?? MINOR_UNITS}
       options={[
-        ...(store === null ? [[MINOR_UNITS, "Minor units"] as const] : []),
+        ...(store === null ? [[MINOR_UNITS, live ? "—" : "Minor units"] as const] : []),
         ...codes.map((code) => [code, code] as const),
       ]}
       onChange={setChoice}
@@ -81,9 +83,6 @@ export function useCartMoney(
     price: rebaseAmount(typed.text, typed.currency, currency),
     priceLabel: `Unit price (${currency ?? "minor units"})`,
     setPrice: (text: string) => setTyped({ text, currency }),
-    /** An amount as shoppers see it, with its minor units while the currency is a choice. */
-    show: (minor: number) =>
-      formatAmount(minor, currency) +
-      (open && currency !== null ? ` (${formatMinorUnits(minor)})` : ""),
+    show: (minor: number) => formatAmount(minor, currency),
   };
 }

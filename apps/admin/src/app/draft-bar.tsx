@@ -1,29 +1,49 @@
 "use client";
-import type { ProfileDiffPlan } from "@archwayai/convert-config";
+import {
+  Badge,
+  RadioGroup,
+  Card,
+  Disclosure,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  DialogFooter,
+} from "@archwayai/ui/ui";
+import { confirmDiscard, domainNames, draftSource } from "./draft-summary";
+import { mayLeave } from "./leave";
+import { createPortal } from "react-dom";
+import type { ProfileChange, ProfileDiffPlan } from "@archwayai/convert-config";
 import { RuleActionSchema, RuleSchema } from "@archwayai/convert-config/schema";
 import type { Rule, RuleAction } from "@archwayai/convert-rules-engine/types";
 import { Button } from "@archwayai/ui/ui";
 import { usePathname, useRouter } from "next/navigation";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { withEmbeddedQuery } from "../chrome";
+import { PageHeader } from "../page-header";
+import { TriangleAlert, X } from "lucide-react";
 import { Sep } from "../sep";
 import { formatSlot } from "../slots";
 import { blockSurfaceLabel, blockTypeLabel, rewardTypeLabel } from "./config/block-builder";
 import { percentText } from "./config/experiment-builder";
 import { fetchBaseline, publishProfile, submitPlan } from "./config/model";
+import { fieldLabels, partLabels } from "./config/change-labels";
+import { recordName, workspaceHref } from "./app-search";
 import { display, entryCurrency, PlanChanges } from "./config/plan-changes";
 import { isObject, objects, str, type Json } from "./config/promo-builder";
 import { resolveRulesetCurrency, ruleCurrency } from "./config/ruleset-currency";
-import { questionTypeLabel } from "./config/survey-builder";
+import { answerName, questionTypeLabel } from "./config/survey-builder";
 import { blockEditHref, blockTitle, readBlock } from "./blocks/describe";
 import {
   allStagedEdits,
   applyStagedDraft,
   conflictId,
   findBlock,
+  findDomainEntry,
   findPromo,
   reconcileDraftWithBaseline,
   sameJson,
+  stagedDomains,
+  stagedDomainEdits,
   useDraftStore,
   WHOLE_ENTRY,
   withoutPublished,
@@ -34,127 +54,58 @@ import {
   type FieldConflict,
   type WorkspaceDraft,
 } from "./draft-store";
-import { experimentEditHref, locationLabel, statusLabel } from "./experiments/describe";
+import {
+  versionName,
+  experimentEditHref,
+  locationLabel,
+  statusLabel,
+} from "./experiments/describe";
 import { landingPageEditHref } from "./landing-pages/describe";
 import { editHref as promoEditHref } from "./promos/navigate";
 import { describeAction, describeRule, rulesetEditHref } from "./rulesets/describe";
 import { editHref as surveyEditHref } from "./surveys/describe";
-import { EmbeddedContext, WorkspaceLink } from "./workspace";
+import { EmbeddedContext, isRouteActive, WorkspaceLink } from "./workspace";
 
 export const countChanges = (count: number) => `${count} ${count === 1 ? "change" : "changes"}`;
 
+export function stagedChanges(draft: WorkspaceDraft) {
+  const changes = stagedDomains(draft).flatMap((domain) =>
+    stagedDomainEdits(draft, domain).map((edit): ProfileChange => ({
+      domain: domainNames[domain].list,
+      key: edit.key,
+      action: edit.mode === "create" ? "add" : "update",
+      fieldChanges: [...Object.keys(edit.changedFields), ...edit.removedFields].map((field) => ({
+        field,
+        before: edit.baseEntry?.[field],
+        after: edit.entry[field],
+      })),
+    })),
+  );
+  // Match the domain and key order of planProfileDiff before a fresh plan is available.
+  return changes.toSorted((a, b) => {
+    const left = a.domain === b.domain ? a.key : a.domain;
+    const right = a.domain === b.domain ? b.key : b.domain;
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+}
+
+type ReviewedPlan = {
+  readonly plan: ProfileDiffPlan;
+  readonly candidate: Json;
+  readonly baseline: Json;
+};
+
 type Phase =
   | { readonly step: "planning" }
-  | {
-      readonly step: "ready" | "applying";
-      readonly plan: ProfileDiffPlan;
-      readonly candidate: Json;
-    }
+  | (ReviewedPlan & { readonly step: "ready" | "applying" })
   | {
       readonly step: "drift";
       readonly fresh: Baseline;
       readonly conflicts: readonly FieldConflict[];
       readonly choices: Readonly<Record<string, ConflictChoice>>;
     }
-  | { readonly step: "error"; readonly message: string };
+  | { readonly step: "error"; readonly message: string; readonly reviewed?: ReviewedPlan };
 
-const fieldLabels: Readonly<Record<string, string>> = {
-  enabled: "Enabled",
-  messages: "Messages",
-  rotationSeconds: "Rotation interval",
-  completedMessage: "Completed message",
-  freeShippingThresholdCents: "Free shipping threshold",
-  countdown: "Countdown",
-  heading: "Heading",
-  teaserLabel: "Teaser pill",
-  twoStepCapture: "Two-step capture",
-  style: "Appearance",
-  triggers: "Triggers",
-  leadCapture: "Lead capture",
-  prompt: "Prompt",
-  questionType: "Question type",
-  slot: "Placement slot",
-  options: "Options",
-  allowOther: "Other option",
-  otherLabel: "Other label",
-  randomizeOptions: "Randomize options",
-  skipReturningCustomers: "Skip returning customers",
-  maxSelections: "Max selections",
-  incentive: "Incentive",
-  followUpQuestions: "Follow-up questions",
-  targetCountries: "Target countries",
-  targetProductIds: "Target products",
-  excludeOrderTags: "Excluded order tags",
-  metafieldNamespace: "Metafield namespace",
-  metafieldKey: "Metafield key",
-  kind: "Promo type",
-  currencyCode: "Currency",
-  targeting: "Targeting",
-  frequency: "Frequency",
-  body: "Body",
-  ctaLabel: "Button label",
-  ctaHref: "Button link",
-  blockType: "Block type",
-  surface: "Location",
-  displayOrder: "Display order",
-  rulesetKey: "Ruleset",
-  variantIds: "Featured variants",
-  maxItems: "Maximum items",
-  experimentKey: "Experiment",
-  tone: "Tone",
-  title: "Title",
-  surveyKey: "Survey",
-  label: "Label",
-  tiers: "Progress bar tiers",
-  showSubscriptionToggle: "Subscription toggle",
-  description: "Description",
-  variantId: "Variant",
-  defaultEnabled: "Enabled by default",
-  allowSubscriptionUpgrade: "Subscription upgrade",
-  steps: "Funnel steps",
-  quantityBreakTiers: "Quantity breaks",
-  cartTransformBundles: "Bundles",
-  slug: "Page path",
-  cmsDocumentRef: "CMS document",
-  mdxBlocksRef: "MDX blocks",
-  offerBindings: "Offer slots",
-  brandKit: "Theme & brand styling",
-  excludedVariantIds: "Excluded variants",
-  excludedTags: "Excluded tags",
-  requiredProductIds: "Required products",
-  requiredVariantIds: "Required variants",
-  requiredTags: "Required tags",
-  autoRemoveOrphan: "Auto-remove orphan",
-  customAttributes: "Custom line attributes",
-  sellingPlanGroupKey: "Selling plan group",
-  sellingPlanId: "Selling plan",
-  attributeBinding: "Line attribute rules",
-  flowBindings: "Configurator links",
-  name: "Name",
-  maxResults: "Maximum recommendations",
-  rules: "Rules",
-  fallbackAction: "Fallback offer",
-  version: "Ruleset version",
-  status: "Status",
-  variants: "Traffic split",
-  guardrails: "Promotion checks",
-  winnerVariantKey: "Winning version",
-};
-/** Settings that only appear inside a tier, step, offer slot or targeting rule. */
-const partLabels: Readonly<Record<string, string>> = {
-  ...fieldLabels,
-  completedLabel: "Completed label",
-  giftVariantId: "Gift variant",
-  discountPercent: "Percent off",
-  discountCents: "Amount off",
-  timerSeconds: "Timer in seconds",
-  acceptNextStepKey: "Next step after accepting",
-  declineNextStepKey: "Next step after declining",
-  utmSources: "UTM sources",
-  utmCampaigns: "UTM campaigns",
-  countries: "Countries",
-  customerTags: "Customer tags",
-};
 const wholeLabels = {
   promos: "Whole promo",
   surveys: "Whole survey",
@@ -172,17 +123,17 @@ const editHrefs = {
   experiments: experimentEditHref,
 } as const satisfies Record<DraftDomain, (key: string) => string>;
 
-/** Each option with its key, which stays the same when the label changes. */
+/** Stable keys stay in the full values disclosure. */
 const optionList = (value: unknown) =>
   objects(value)
-    .map((option) => `${str(option["label"])} (${str(option["key"])})`)
+    .map((option) => str(option["label"]))
     .join(", ");
 
-const followUpList = (value: unknown) =>
+const followUpList = (value: unknown, entry?: Json) =>
   objects(value)
     .map((followUp) =>
       [
-        `${str(followUp["prompt"])} (after ${str(followUp["parentOptionKey"])})`,
+        `${str(followUp["prompt"])} (after ${answerName(entry, followUp["parentOptionKey"])})`,
         ...(Array.isArray(followUp["options"])
           ? [`options: ${optionList(followUp["options"]) || "none"}`]
           : []),
@@ -269,7 +220,7 @@ const armList = (value: unknown) =>
         ...(isHoldout === true ? ["holdout"] : []),
         ...(blockKey === undefined ? [] : [`block: ${str(blockKey)}`]),
       ];
-      return `${str(variantKey)} ${String(weight)}%${notes.length ? ` (${notes.join(", ")})` : ""}`;
+      return `${versionName(str(variantKey))} ${String(weight)}%${notes.length ? ` (${notes.join(", ")})` : ""}`;
     })
     .join(", ");
 
@@ -288,7 +239,13 @@ const checkList = (checks: Json) =>
     })
     .join(", ");
 
-function fieldValue(domain: DraftDomain, field: string, value: unknown, currency?: string) {
+function fieldValue(
+  domain: DraftDomain,
+  field: string,
+  value: unknown,
+  currency?: string,
+  entry?: Json,
+) {
   if (domain === "blocks") {
     if (typeof value === "string") {
       if (field === "blockType") return blockTypeLabel(value);
@@ -323,7 +280,7 @@ function fieldValue(domain: DraftDomain, field: string, value: unknown, currency
   if (domain === "surveys") {
     if (Array.isArray(value) && value.length) {
       if (field === "options") return optionList(value);
-      if (field === "followUpQuestions") return followUpList(value);
+      if (field === "followUpQuestions") return followUpList(value, entry);
     }
     if (field === "questionType" && value !== undefined) return questionTypeLabel(str(value));
     if (field === "slot" && typeof value === "string") return formatSlot(value);
@@ -377,13 +334,12 @@ function ConflictValues({ live, draft }: { live: string; draft: string }) {
 
 function FullValues({ live, draft }: { live: string; draft: string }) {
   return (
-    <details className="technical">
-      <summary>View full live and draft values</summary>
+    <Disclosure className="technical" summary="View full live and draft values">
       <h4>Live store value</h4>
       <pre>{live}</pre>
       <h4>Your draft value</h4>
       <pre>{draft}</pre>
-    </details>
+    </Disclosure>
   );
 }
 
@@ -417,12 +373,14 @@ function EntryDifferences({
                 field,
                 liveValue[field],
                 shared ? liveCurrency : entryCurrency(liveValue),
+                liveValue,
               )}
               draft={fieldValue(
                 domain,
                 field,
                 draftValue[field],
                 shared ? mineCurrency : entryCurrency(draftValue),
+                draftValue,
               )}
             />
           </div>
@@ -442,16 +400,22 @@ function EntryDifferences({
 }
 
 function Conflict({
+  mine,
+  profile,
   conflict,
   liveCurrency,
   mineCurrency,
   onChoose,
   onEdit,
+  selection,
 }: {
+  mine: Json | undefined;
   conflict: FieldConflict;
   liveCurrency: string | undefined;
   mineCurrency: string | undefined;
   onChoose: (choice: ConflictChoice) => void;
+  selection?: { choice: ConflictChoice | undefined };
+  profile: Json;
   /** Leaves the review to edit the entry instead. */
   onEdit: () => void;
 }) {
@@ -459,12 +423,41 @@ function Conflict({
   // There is nothing left to edit once a winner was promoted.
   const editable = !(domain === "experiments" && isObject(liveValue) && isConcluded(liveValue));
   const whole = field === WHOLE_ENTRY;
+  const entry = findDomainEntry(profile, domain, key);
+  const name = entry && recordName(entry);
+  const mineName = mine && recordName(mine);
   const label = whole ? wholeLabels[domain] : (fieldLabels[field] ?? field);
+  const group = useId();
+  if (selection && !whole && collidingKey === undefined && blocked === undefined) {
+    return (
+      <div className="publish-choice">
+        <RadioGroup
+          legend={`${(entry && recordName(entry, profile)) || name || mineName || key}, ${label.toLowerCase()}`}
+          name={group}
+          value={selection.choice ?? ""}
+          options={[
+            {
+              value: "draft",
+              label: `Keep my draft value, ${fieldValue(domain, field, draftValue, mineCurrency, mine)}`,
+            },
+            {
+              value: "live",
+              label: `Keep the live value, ${fieldValue(domain, field, liveValue, liveCurrency, entry)}`,
+            },
+          ]}
+          onValueChange={(choice) => {
+            if (choice === "draft" || choice === "live") onChoose(choice);
+          }}
+        />
+      </div>
+    );
+  }
   return (
     <div className="entry" role="group" aria-label={`${label} of ${key}`}>
       <h3>{label}</h3>
       <p>
-        <code>{key}</code>
+        {name || <code>{key}</code>}
+        {mineName && mineName !== name && <> · Your draft: {mineName}</>}
       </p>
       {whole ? (
         <EntryDifferences
@@ -476,13 +469,16 @@ function Conflict({
         <ConflictValues
           live={
             collidingKey === undefined
-              ? fieldValue(domain, field, liveValue, liveCurrency)
+              ? fieldValue(domain, field, liveValue, liveCurrency, entry)
               : `Used by landing page ${collidingKey} (${str(draftValue)})`
           }
-          draft={fieldValue(domain, field, draftValue, mineCurrency)}
+          draft={fieldValue(domain, field, draftValue, mineCurrency, mine)}
         />
       )}
-      {domain === "rulesets" && (field === "rules" || field === "fallbackAction") && (
+      {((domain === "rulesets" && (field === "rules" || field === "fallbackAction")) ||
+        (domain === "surveys" &&
+          !whole &&
+          (field === "options" || field === "followUpQuestions"))) && (
         <FullValues
           live={JSON.stringify(liveValue, null, 2) ?? "not set"}
           draft={JSON.stringify(draftValue, null, 2) ?? "not set"}
@@ -490,10 +486,18 @@ function Conflict({
       )}
       {collidingKey === undefined && blocked === undefined ? (
         <div className="actions">
-          <Button variant="secondary" onClick={() => onChoose("draft")}>
+          <Button
+            variant="secondary"
+            aria-pressed={selection && selection.choice === "draft"}
+            onClick={() => onChoose("draft")}
+          >
             Keep my edit
           </Button>
-          <Button variant="secondary" onClick={() => onChoose("live")}>
+          <Button
+            variant="secondary"
+            aria-pressed={selection && selection.choice === "live"}
+            onClick={() => onChoose("live")}
+          >
             Keep live value
           </Button>
         </div>
@@ -519,7 +523,11 @@ function Conflict({
                 Edit {key}
               </WorkspaceLink>
             )}
-            <Button variant="secondary" onClick={() => onChoose("live")}>
+            <Button
+              variant="secondary"
+              aria-pressed={selection && selection.choice === "live"}
+              onClick={() => onChoose("live")}
+            >
               Drop this change
             </Button>
           </div>
@@ -534,23 +542,29 @@ const isConcluded = (entry: Json) => entry["status"] === "concluded";
 const OUTAGE = "Unable to reach Convert. Your edits are still saved in this tab.";
 
 /** Plans, applies and rebases the staged draft. Mounted only while the review is open. */
-function ReviewDialog({
+export function StagedReview({
   workspace,
   draft,
   onClose,
   onDiscard,
   onPublished,
+  surface = "dialog",
 }: {
   workspace: DraftWorkspace;
   draft: WorkspaceDraft;
   onClose: () => void;
   onDiscard: () => void;
-  onPublished: (message: string) => void;
+  onPublished: (message: string, baseline: Baseline) => void;
+  surface?: "page" | "dialog";
 }) {
   const { advance } = useDraftStore();
+  const inline = surface === "page";
+  const [confirmingPublish, setConfirmingPublish] = useState(false);
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const title = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const request = useRef<AbortController | null>(null);
+  const publishing = useRef(false);
   const [phase, setPhase] = useState<Phase>({ step: "planning" });
   const { scope, tenantId, applyEnabled } = workspace;
   const sample = !scope.startsWith("live:");
@@ -578,7 +592,7 @@ function ReviewDialog({
     const candidate = applyStagedDraft(baseline.profile, from);
     const result = await submitPlan(JSON.stringify(candidate), signal, tenantId);
     return result.ok
-      ? ({ step: "ready", plan: result.plan, candidate } as const)
+      ? ({ step: "ready", plan: result.plan, candidate, baseline: baseline.profile } as const)
       : ({ step: "error", message: result.message } as const);
   };
 
@@ -635,7 +649,7 @@ function ReviewDialog({
     }
     if (!allStagedEdits(result.draft).length) {
       advance(scope, fresh, () => null);
-      onPublished(`Nothing left to publish. Version ${fresh.version} is current.`);
+      onPublished(`Nothing left to publish. Version ${fresh.version} is current.`, fresh);
       return;
     }
     advance(scope, fresh, () => result.draft);
@@ -643,7 +657,8 @@ function ReviewDialog({
   }
 
   async function apply(ready: Extract<Phase, { step: "ready" | "applying" }>) {
-    if (!applyEnabled || !ready.plan.hasChanges) return;
+    if (!applyEnabled || !ready.plan.hasChanges || publishing.current) return;
+    publishing.current = true;
     setPhase({ ...ready, step: "applying" });
     const tracked = { version: draft.baseVersion, digest: draft.baseDigest };
     const { candidate } = ready;
@@ -652,13 +667,19 @@ function ReviewDialog({
       tracked,
       tenantId,
     );
+    publishing.current = false;
     if (outcome.ok) {
       advance(scope, { ...outcome.tracked, profile: candidate }, (current) =>
         withoutPublished(current, candidate),
       );
-      onPublished(outcome.message);
+      onPublished(
+        outcome.message.startsWith("Changes applied.")
+          ? `Version ${outcome.tracked.version} is live. ${countChanges(ready.plan.changes.length)} ${ready.plan.changes.length === 1 ? "was" : "were"} published.`
+          : outcome.message,
+        { ...outcome.tracked, profile: candidate },
+      );
     } else if (conflict) void run((signal) => recover(draft, signal));
-    else setPhase({ step: "error", message: outcome.message });
+    else setPhase({ step: "error", message: outcome.message, reviewed: ready });
   }
 
   const count = allStagedEdits(draft).length;
@@ -672,9 +693,9 @@ function ReviewDialog({
         : conflicts.every(({ blocked }) => blocked !== undefined)
           ? "Some of your changes no longer fit together. Edit them or drop them before publishing."
           : "Some of your changes conflict with the store. Choose which value to keep for each one.";
-    const changed = `This store changed while you were editing (now at version ${fresh.version}).`;
+    const changed = `This store changed while you were editing. It is now at version ${fresh.version}.`;
     return conflicts.length
-      ? `${changed} Choose which value to keep for each setting changed in both places.`
+      ? `${changed} Choose which value to keep.`
       : `${changed} Your edits do not conflict with the latest changes.`;
   };
   // What the store would hold with the choices made so far, so a kept draft amount reads in the
@@ -686,12 +707,204 @@ function ReviewDialog({
           reconcileDraftWithBaseline(draft, phase.fresh, phase.choices).draft,
         )
       : {};
-  const reviewed = phase.step === "ready" || applying ? phase : null;
-  const discard = (
-    <Button variant="secondary" disabled={applying} onClick={onDiscard}>
-      Discard draft
+  const reviewed =
+    phase.step === "ready" || applying
+      ? phase
+      : phase.step === "error"
+        ? phase.reviewed
+        : undefined;
+  const publish = (
+    <Button
+      variant="primary"
+      disabled={phase.step !== "ready" || !applyEnabled || !phase.plan.hasChanges}
+      onClick={() => {
+        if (phase.step === "ready") {
+          if (inline) setConfirmingPublish(true);
+          else void apply(phase);
+        }
+      }}
+    >
+      {applying ? "Publishing…" : "Publish " + countChanges(reviewed?.plan.changes.length ?? count)}
     </Button>
   );
+  const discard = (
+    <Button
+      variant="secondary"
+      disabled={applying}
+      onClick={() => {
+        if (inline) setConfirmingDiscard(true);
+        else onDiscard();
+      }}
+    >
+      Discard all
+    </Button>
+  );
+  if (inline) {
+    const drift = phase.step === "drift" ? phase : null;
+    const changes = reviewed?.plan.changes ?? stagedChanges(draft);
+    return (
+      <>
+        <PageHeader
+          title="Publish"
+          sampleInActions
+          sample={sample}
+          shopDomain={workspace.shopDomain}
+        >
+          {discard}
+          {publish}
+        </PageHeader>
+        <div className="publish-notice panel between">
+          <div className="row" role={phase.step === "error" ? "alert" : "status"}>
+            <TriangleAlert size={16} aria-hidden="true" />
+            <span className={drift?.conflicts.length ? "conflict-notice" : undefined}>
+              {!!drift?.conflicts.length && drift.fresh.version !== draft.baseVersion && (
+                <strong>The store changed while you were editing</strong>
+              )}
+              {drift
+                ? drift.conflicts.length
+                  ? drift.fresh.version !== draft.baseVersion
+                    ? `The store is now at version ${drift.fresh.version}. Choose which value to keep.`
+                    : driftMessage()
+                  : `Version ${drift.fresh.version} is live. Your changes can be reapplied.`
+                : phase.step === "error"
+                  ? phase.message
+                  : applying
+                    ? "Publishing changes…"
+                    : !applyEnabled
+                      ? sample
+                        ? "Connect a live store to publish changes."
+                        : "Publish is disabled in this environment."
+                      : "These changes reach shoppers when you publish."}
+            </span>
+          </div>
+          {drift && (
+            <Button
+              variant="secondary"
+              disabled={drift.conflicts.some((conflict) => !drift.choices[conflictId(conflict)])}
+              onClick={() => reapply(drift.fresh, drift.choices)}
+            >
+              {drift.conflicts.length ? "Review choices" : "Reapply my edits"}
+            </Button>
+          )}
+          {phase.step === "error" && (
+            <Button
+              variant="secondary"
+              onClick={() => void run((signal) => recover(draft, signal))}
+            >
+              Try again
+            </Button>
+          )}
+        </div>
+        {!!drift?.conflicts.length && (
+          <Card className="publish-plan">
+            <h2 className="publish-plan-heading">
+              {countChanges(drift.conflicts.length)} to settle
+            </h2>
+            {drift.conflicts.map((conflict) => (
+              <Conflict
+                key={conflictId(conflict)}
+                profile={drift.fresh.profile}
+                mine={draft[conflict.domain][conflict.key]?.entry}
+                conflict={conflict}
+                liveCurrency={conflictCurrency(conflict, drift.fresh.profile, sample)}
+                mineCurrency={conflictCurrency(conflict, settled, sample)}
+                selection={{ choice: drift.choices[conflictId(conflict)] }}
+                onChoose={(choice) => {
+                  const choices = { ...drift.choices, [conflictId(conflict)]: choice };
+                  const result = reconcileDraftWithBaseline(draft, drift.fresh, choices);
+                  const remaining = result.status === "conflict" ? result.conflicts : [];
+                  const selected = new Set(drift.conflicts.map(conflictId));
+                  setPhase({
+                    ...drift,
+                    choices,
+                    conflicts: [
+                      ...drift.conflicts,
+                      ...remaining.filter((item) => !selected.has(conflictId(item))),
+                    ],
+                  });
+                }}
+                onEdit={() => advance(scope, drift.fresh)}
+              />
+            ))}
+          </Card>
+        )}
+        <Card className="publish-plan">
+          <div className="between publish-plan-heading">
+            <h2>{countChanges(changes.length)}</h2>
+            <span className="muted">
+              {drift || phase.step === "planning"
+                ? `Draft started at version ${draft.baseVersion}`
+                : sample
+                  ? `Sample version ${draft.baseVersion}`
+                  : `Version ${draft.baseVersion} is live`}
+            </span>
+          </div>
+          <PlanChanges
+            changes={changes}
+            baseline={reviewed?.baseline ?? workspace.profile}
+            draft={reviewed?.candidate ?? applyStagedDraft(workspace.profile, draft)}
+            sample={sample}
+            compact
+          />
+        </Card>
+        {phase.step === "planning" && <p role="status">Checking your changes…</p>}
+        {reviewed && (
+          <p role="status">
+            {reviewed.plan.hasChanges ? (
+              <Badge tone="ok">All checks passed</Badge>
+            ) : (
+              "Your draft already matches this version."
+            )}
+          </p>
+        )}
+        <Dialog open={confirmingPublish} onOpenChange={setConfirmingPublish}>
+          <DialogContent>
+            <DialogTitle>Publish {countChanges(changes.length)}?</DialogTitle>
+            <DialogDescription>These changes reach shoppers right away.</DialogDescription>
+            <DialogFooter>
+              <Button variant="secondary" onClick={() => setConfirmingPublish(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setConfirmingPublish(false);
+                  if (phase.step === "ready") void apply(phase);
+                }}
+              >
+                Confirm publish
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+        <Dialog open={confirmingDiscard} onOpenChange={setConfirmingDiscard}>
+          <DialogContent>
+            <DialogTitle>
+              Discard {count === 1 ? "" : "all "}
+              {countChanges(count)}?
+            </DialogTitle>
+            <DialogDescription>
+              This removes the staged changes from {draftSource(draft).pages}.{" "}
+              {sample
+                ? "The sample settings stay in place."
+                : `Version ${workspace.version} stays live.`}{" "}
+              <span className="muted file-warning">
+                An open settings file can still contain these edits.
+              </span>
+            </DialogDescription>
+            <DialogFooter>
+              <Button variant="secondary" onClick={() => setConfirmingDiscard(false)}>
+                Cancel
+              </Button>
+              <Button variant="danger" onClick={onDiscard}>
+                Discard all
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </>
+    );
+  }
   return (
     <dialog
       ref={dialog}
@@ -703,19 +916,22 @@ function ReviewDialog({
       }}
     >
       <div className="between">
-        <h2 id={title}>Review and publish</h2>
-        <Button variant="secondary" disabled={applying} onClick={onClose}>
+        <div>
+          <h2 id={title}>Review changes</h2>
+          <p className="muted">
+            {workspace.shopDomain ?? "Sample workspace"}
+            <Sep />
+            Version {workspace.version}
+          </p>
+        </div>
+        <Button variant="ghost" disabled={applying} onClick={onClose}>
+          <X size={14} aria-hidden="true" />
           Close
         </Button>
       </div>
-      <p className="muted">
-        {workspace.shopDomain ?? "Sample workspace"}
-        <Sep />
-        Version {workspace.version}
-      </p>
       <div role="status">
         {phase.step === "planning" && <p>Checking your changes...</p>}
-        {applying && <p>Applying changes...</p>}
+
         {phase.step === "ready" && !phase.plan.hasChanges && (
           <p>Your draft already matches the store.</p>
         )}
@@ -728,25 +944,56 @@ function ReviewDialog({
       )}
       {reviewed && (
         <>
-          <PlanChanges changes={reviewed.plan.changes} draft={reviewed.candidate} />
+          {phase.step !== "error" && (
+            <p className="panel publish-notice row">
+              <TriangleAlert size={16} aria-hidden="true" />
+              These changes reach shoppers when you publish.
+            </p>
+          )}
+          <Card className="publish-plan">
+            <div className="between publish-plan-heading">
+              <h3>{countChanges(reviewed.plan.changes.length)}</h3>
+              <span className="muted">
+                Version {draft.baseVersion} is {sample ? "in preview" : "live"}
+              </span>
+            </div>
+            <PlanChanges
+              compact="single"
+              changes={reviewed.plan.changes}
+              baseline={reviewed.baseline}
+              sample={sample}
+              draft={reviewed.candidate}
+            />
+          </Card>
+          {applying && (
+            <p role="status">
+              <Badge tone="idle">Publishing changes…</Badge>
+            </p>
+          )}
+          {phase.step === "ready" && reviewed.plan.hasChanges && (
+            <p>
+              <Badge tone="ok">All checks passed</Badge>
+            </p>
+          )}
           {!applyEnabled && (
             <p className="muted">
               {scope === "sample"
-                ? "Apply is unavailable in preview. Connect a live store to publish changes."
-                : "Apply is disabled in this environment."}
+                ? "Publish is unavailable in preview. Connect a live store to publish changes."
+                : "Publish is disabled in this environment."}
             </p>
           )}
-          <details className="technical">
-            <summary>Technical details</summary>
+          <Disclosure className="technical" summary="For developers">
             <h3>Proposed SHA-256</h3>
             <code className="digest">{reviewed.plan.desiredDigest}</code>
-          </details>
+          </Disclosure>
         </>
       )}
       {phase.step === "drift" &&
         phase.conflicts.map((conflict) => (
           <Conflict
             key={conflictId(conflict)}
+            profile={phase.fresh.profile}
+            mine={draft[conflict.domain][conflict.key]?.entry}
             conflict={conflict}
             liveCurrency={conflictCurrency(conflict, phase.fresh.profile, sample)}
             mineCurrency={conflictCurrency(conflict, settled, sample)}
@@ -760,59 +1007,120 @@ function ReviewDialog({
             }}
           />
         ))}
-      <div className="actions">
-        {reviewed && (
-          <Button
-            variant="primary"
-            disabled={applying || !applyEnabled || !reviewed.plan.hasChanges}
-            onClick={() => void apply(reviewed)}
-          >
-            Apply {countChanges(count)}
-          </Button>
-        )}
+      <DialogFooter className="review-actions">
+        {discard}
+        <Button variant="secondary" disabled={applying} onClick={onClose}>
+          Cancel
+        </Button>
+        {reviewed && publish}
         {phase.step === "drift" && !phase.conflicts.length && (
           <Button variant="primary" onClick={() => reapply(phase.fresh, phase.choices)}>
             Reapply my edits
           </Button>
         )}
         {phase.step === "error" && (
-          <Button variant="primary" onClick={() => void run((signal) => recover(draft, signal))}>
+          <Button variant="secondary" onClick={() => void run((signal) => recover(draft, signal))}>
             Try again
           </Button>
         )}
-        {discard}
-      </div>
+      </DialogFooter>
     </dialog>
   );
 }
 
 function SaveBar({
+  slot,
   workspace,
   draft,
   notice,
   onNotice,
+  editor,
 }: {
+  slot: HTMLDivElement | null;
+  editor?: { dirty: boolean; noticeSlot: HTMLDivElement | null } | undefined;
   workspace: DraftWorkspace;
   draft: WorkspaceDraft | null;
   notice: string | null;
   onNotice: (message: string | null) => void;
 }) {
-  const { update } = useDraftStore();
-  const { queryEmbedded } = useContext(EmbeddedContext);
+  const { update, memoryOnly } = useDraftStore();
+  const storageWarning = memoryOnly && draft && (
+    <span role="alert" className="panel publish-notice row">
+      <TriangleAlert size={16} aria-hidden="true" />
+      This browser could not save the draft. Keep this tab open to retain it.
+    </span>
+  );
+  const { queryEmbedded, opened } = useContext(EmbeddedContext);
   const router = useRouter();
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
   const count = allStagedEdits(draft).length;
 
   function discard() {
+    if (!draft || !mayLeave() || !confirmDiscard(draft)) return;
     setOpen(false);
     update(workspace.scope, () => null);
     // An open editor may be showing an entry that only existed in the draft.
-    router.push(withEmbeddedQuery(pathname, queryEmbedded));
+    router.push(
+      workspaceHref(
+        pathname.startsWith("/experiments/") ? "/experiments" : pathname,
+        queryEmbedded,
+        opened,
+      ),
+    );
   }
 
-  return (
-    <section className="save-bar" aria-label="Draft changes">
+  const review = (
+    <Button
+      variant="secondary"
+      disabled={!draft}
+      onClick={() => {
+        onNotice(null);
+        setOpen(true);
+      }}
+    >
+      Review changes
+    </Button>
+  );
+  const status =
+    draft && workspace.version > draft.baseVersion
+      ? `The store is now at version ${workspace.version}. Review checks your edits against it.`
+      : null;
+  const editorNotice = editor && (
+    <>
+      {" "}
+      <div className="save-bar panel editor-draft-notice" role="status">
+        {draft && (
+          <Badge tone="warn">
+            {count} {count === 1 ? "change" : "changes"} not published yet
+          </Badge>
+        )}
+        {editor.dirty && !draft && !isRouteActive(pathname, "/experiments") && (
+          <Badge tone="warn">1 change not published yet</Badge>
+        )}
+        {editor.dirty && isRouteActive(pathname, "/experiments") && (
+          <span>Changes are not saved to your draft yet.</span>
+        )}
+        {status && <span>{status}</span>}
+        {notice && <span>{notice}</span>}
+        {notice && (
+          <Button variant="secondary" onClick={() => onNotice(null)}>
+            Dismiss
+          </Button>
+        )}
+      </div>
+      {storageWarning}
+    </>
+  );
+  const controls = editor ? (
+    <>
+      {review}
+      {editor.noticeSlot &&
+        (draft || editor.dirty || notice) &&
+        createPortal(editorNotice, editor.noticeSlot)}
+    </>
+  ) : (
+    <section className="save-bar row" aria-label="Draft changes">
       <div role="status">
         {draft ? (
           <>
@@ -820,12 +1128,8 @@ function SaveBar({
               {count} draft {count === 1 ? "change" : "changes"}
             </strong>
             {workspace.shopDomain && <span className="muted">{workspace.shopDomain}</span>}
-            {workspace.version > draft.baseVersion && (
-              <span className="muted">
-                The store is now at version {workspace.version}. Review checks your edits against
-                it.
-              </span>
-            )}
+            {storageWarning}
+            {status && <span className="muted">{status}</span>}
           </>
         ) : (
           notice
@@ -833,28 +1137,20 @@ function SaveBar({
       </div>
       <div className="actions">
         {draft ? (
-          <>
-            <Button variant="secondary" onClick={discard}>
-              Discard
-            </Button>
-            <Button
-              variant="primary"
-              onClick={() => {
-                onNotice(null);
-                setOpen(true);
-              }}
-            >
-              Review and publish
-            </Button>
-          </>
+          review
         ) : (
           <Button variant="secondary" onClick={() => onNotice(null)}>
             Dismiss
           </Button>
         )}
       </div>
+    </section>
+  );
+  return (
+    <>
+      {slot ? createPortal(controls, slot) : controls}
       {open && draft && (
-        <ReviewDialog
+        <StagedReview
           workspace={workspace}
           draft={draft}
           onClose={() => setOpen(false)}
@@ -866,24 +1162,32 @@ function SaveBar({
           }}
         />
       )}
-    </section>
+    </>
   );
 }
 
 /** The contextual save bar. Renders nothing until the page's own workspace has staged changes. */
-export function DraftBar() {
+export function DraftBar({
+  slot,
+  editor,
+}: {
+  slot?: HTMLDivElement | null;
+  editor?: { dirty: boolean; noticeSlot: HTMLDivElement | null } | undefined;
+}) {
   const { workspace, draft } = useDraftStore();
   const [notice, setNotice] = useState<{ scope: string; message: string } | null>(null);
   if (!workspace?.saveBar) return null;
   const { scope } = workspace;
   const message = notice?.scope === scope ? notice.message : null;
-  if (!draft && !message) return null;
+  if (!editor && !draft && !message) return null;
   return (
     <SaveBar
+      slot={slot ?? null}
       key={scope}
       workspace={workspace}
       draft={draft}
       notice={message}
+      editor={editor}
       onNotice={(next) => setNotice(next === null ? null : { scope, message: next })}
     />
   );

@@ -29,11 +29,12 @@ export interface MountOptions {
   canUpdateCartLine?: () => boolean;
 }
 type SurveyCard = Extract<CheckoutBlock, { type: "survey_card" }>;
+type PendingOffer = { block: Extract<CheckoutBlock, { type: "upsell_offer" }>; variantId: string };
 export type BlockView =
   | Exclude<CheckoutBlock, { type: "control_holdout" }>
   | { type: "clarification"; blockKey: string; surveyKey: string; followUp: FollowUp }
   | { type: "incentive"; blockKey: string; surveyKey: string; incentive: SurveyIncentive }
-  | { type: "pending"; blockKey: string };
+  | { type: "pending"; blockKey: string; adding?: PendingOffer; survey?: SurveyCard };
 export type CheckoutView = { kind: "empty" } | { kind: "blocks"; blocks: readonly BlockView[] };
 
 const UNSAFE_TEXT_RE = /[<>\p{Cc}\p{Cf}\u2028\u2029]/u;
@@ -347,8 +348,18 @@ export async function mountCheckoutBlocks(surface: Surface, options: MountOption
   }
 
   // Replace the actionable state before awaiting I/O to prevent repeat clicks.
-  async function run(blockKey: string, action: () => Promise<BlockView | void>) {
-    const pending = { type: "pending", blockKey } as const;
+  async function run(
+    blockKey: string,
+    action: () => Promise<BlockView | void>,
+    adding?: PendingOffer,
+  ) {
+    const current = blocks.get(blockKey);
+    const pending = {
+      type: "pending",
+      blockKey,
+      ...(adding ? { adding } : {}),
+      ...(current?.type === "survey_card" ? { survey: current } : {}),
+    } as const;
     blocks.set(blockKey, pending);
     try {
       const next = await action();
@@ -372,37 +383,46 @@ export async function mountCheckoutBlocks(surface: Surface, options: MountOption
       if (block?.type !== "upsell_offer" || !applyCartLinesChange) return;
       const offer = block.offers.find((item) => item.variantId === variantId);
       if (!offer) return;
-      await run(blockKey, async () => {
-        const from = offer.upgradeFromVariantId;
-        // Resolve against the live cart: line IDs and attributes may have changed since mount.
-        const lines = readCartLines?.() ?? request.cartLines;
-        const original = from ? lines.find((line) => line.variantId === from) : undefined;
-        if (from && !original) return;
-        // Updating a cart line replaces its attributes. Keep unrelated customizations.
-        const merged = new Map(
-          original?.attributes?.map((attribute) => [attribute.key, attribute]),
-        );
-        for (const attribute of offer.customAttributes) merged.set(attribute.key, attribute);
-        const attributes = [...merged.values()];
-        const result = await applyCartLinesChange(
-          original
-            ? { type: "updateCartLine", id: original.lineId, merchandiseId: variantId, attributes }
-            : { type: "addCartLine", merchandiseId: variantId, quantity: 1, attributes },
-        );
-        if (result.type === "success") {
-          void beacon(() =>
-            client.trackEvent({
-              tenantId,
-              cartToken,
-              slot,
-              surface,
-              blockKey,
-              event: "accept",
-              variantId,
-            }),
+      await run(
+        blockKey,
+        async () => {
+          const from = offer.upgradeFromVariantId;
+          // Resolve against the live cart: line IDs and attributes may have changed since mount.
+          const lines = readCartLines?.() ?? request.cartLines;
+          const original = from ? lines.find((line) => line.variantId === from) : undefined;
+          if (from && !original) return;
+          // Updating a cart line replaces its attributes. Keep unrelated customizations.
+          const merged = new Map(
+            original?.attributes?.map((attribute) => [attribute.key, attribute]),
           );
-        }
-      });
+          for (const attribute of offer.customAttributes) merged.set(attribute.key, attribute);
+          const attributes = [...merged.values()];
+          const result = await applyCartLinesChange(
+            original
+              ? {
+                  type: "updateCartLine",
+                  id: original.lineId,
+                  merchandiseId: variantId,
+                  attributes,
+                }
+              : { type: "addCartLine", merchandiseId: variantId, quantity: 1, attributes },
+          );
+          if (result.type === "success") {
+            void beacon(() =>
+              client.trackEvent({
+                tenantId,
+                cartToken,
+                slot,
+                surface,
+                blockKey,
+                event: "accept",
+                variantId,
+              }),
+            );
+          }
+        },
+        { block, variantId },
+      );
     },
     async submit(blockKey: string, answer: SurveyAnswer) {
       const block = blocks.get(blockKey);

@@ -75,7 +75,24 @@ const operand = (operator: string, value?: string, list?: readonly string[]) =>
     : `${operators[operator] ?? operator} ${values(value, list)}`;
 
 /** `currency` is what the amounts are in. Null shows them in minor units instead of guessing. */
-export function describeCondition(condition: Condition, currency: string | null = "USD"): string {
+export function describeCondition(
+  condition: Condition,
+  currency: string | null = "USD",
+  showIds = true,
+): string {
+  const selected = (noun: string, ids: readonly string[], operator: SetOperator) => {
+    if (showIds) return contains(cartIncludes, operator, noun, ids);
+    const verb = operator === "none" ? "cart does not include" : "cart includes";
+    if (ids.length === 1) return verb + " the selected " + noun;
+    return (
+      verb +
+      (operator === "all" ? " all " : " any of the ") +
+      ids.length +
+      " selected " +
+      noun +
+      "s"
+    );
+  };
   const money = (cents: number) => formatAmount(cents, currency);
   switch (condition.type) {
     case "date_window":
@@ -116,11 +133,11 @@ export function describeCondition(condition: Condition, currency: string | null 
     case "currency_code":
       return `currency is ${condition.operator === "not_in" ? "not " : ""}${condition.currencies.join(" or ")}`;
     case "cart_contains_product":
-      return contains(cartIncludes, condition.operator, "product", condition.productIds);
+      return selected("product", condition.productIds, condition.operator);
     case "cart_contains_variant":
-      return contains(cartIncludes, condition.operator, "variant", condition.variantIds);
+      return selected("variant", condition.variantIds, condition.operator);
     case "cart_contains_collection":
-      return contains(cartIncludes, condition.operator, "collection", condition.collectionIds);
+      return selected("collection", condition.collectionIds, condition.operator);
     case "cart_contains_tag":
       return contains(cartHas, condition.operator, "tag", condition.tags);
     case "cart_contains_sku":
@@ -135,7 +152,9 @@ export function describeCondition(condition: Condition, currency: string | null 
       return `${(condition.scope ?? "any_line").replaceAll("_", " ")} with metafield ${condition.namespace}.${condition.key} ${operand(condition.operator, condition.value, condition.values)}`;
     case "inventory_level": {
       const target = condition.variantIds?.length
-        ? condition.variantIds.join(", ")
+        ? showIds
+          ? condition.variantIds.join(", ")
+          : "the selected variants"
         : "cart variants";
       const scope = condition.scope === "all_matching" ? "all" : "any";
       return `${range("inventory", condition.min, condition.max)} for ${scope} of ${target}`;
@@ -144,7 +163,7 @@ export function describeCondition(condition: Condition, currency: string | null 
       return `line attribute ${condition.key} ${operand(condition.operator, condition.value, condition.values)}`;
     case "group": {
       const inner = condition.conditions
-        .map((child) => describeCondition(child, currency))
+        .map((child) => describeCondition(child, currency, showIds))
         // A "not" group matches only when none of its conditions do.
         .join(condition.match === "all" ? " and " : " or ");
       return condition.match === "not" ? `not (${inner})` : `(${inner})`;
@@ -262,4 +281,15 @@ export function describeRule(rule: Rule, currency: string | null = "USD"): strin
     `priority ${rule.priority ?? 0}`,
     ...(rule.stopOnMatch ? ["stops after a match"] : []),
   ].join(", ");
+}
+
+export function offerSummary(set: Ruleset) {
+  const actions = set.rules.map((rule) => rule.action);
+  if (actions.every((action) => action.type === "no_products")) return "Shows no offer";
+  const count =
+    set.maxResults ??
+    (actions.length === 1 && actions[0]?.type === "static_variants"
+      ? actions[0].variantIds.length
+      : undefined);
+  return count ? `Suggests ${count} product${count === 1 ? "" : "s"}` : "Suggests products";
 }

@@ -244,6 +244,7 @@ describe("OnsiteMicroSurvey", () => {
     click(container.querySelector('input[value="price"]'));
     click(button("Submit"));
     expect(container.textContent).toContain("Which price?");
+    expect(container.textContent).toContain("Close survey");
     expect(container.textContent).not.toContain("THANKS10");
 
     click(container.querySelector('input[value="high"]'));
@@ -251,8 +252,23 @@ describe("OnsiteMicroSurvey", () => {
     expect(container.textContent).toContain("10% off");
     expect(container.querySelector("code")?.textContent).toBe("THANKS10");
     expect(onSubmit).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("Close survey");
   });
 
+  it("dismisses a follow-up without submitting a second answer", () => {
+    const onDismiss = vi.fn(),
+      onSubmit = vi.fn();
+    act(() =>
+      root.render(<OnsiteMicroSurvey config={base} onSubmit={onSubmit} onDismiss={onDismiss} />),
+    );
+    click(container.querySelector('input[value="price"]'));
+    click(button("Submit"));
+    expect(container.textContent).toContain("Which price?");
+    click(button("Close survey"));
+    expect(onDismiss).toHaveBeenCalledWith(base.key);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+  });
   it("renders every question type", () => {
     render({ questionType: "multi_response" });
     expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(3);

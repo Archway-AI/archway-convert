@@ -1,5 +1,7 @@
 "use client";
-import { Button } from "@archwayai/ui/ui";
+import { Disclosure } from "@archwayai/ui/ui";
+import { TriangleAlert } from "lucide-react";
+import { EmptyState } from "@archwayai/ui/ui";
 import { PageTitle, WorkspaceStateSync } from "./workspace";
 
 export default function RouteError({
@@ -18,20 +20,20 @@ export default function RouteError({
     <>
       <WorkspaceStateSync state="unavailable" />
       <PageTitle>Something went wrong</PageTitle>
-      <div role="alert" className="warning">
-        This page could not be displayed. Try again, or refresh the page if the problem continues.
-      </div>
-      <div className="actions">
-        <Button variant="primary" onClick={() => retry()}>
-          Try again
-        </Button>
+      <div role="alert">
+        <EmptyState
+          icon={<TriangleAlert aria-hidden="true" />}
+          title="Could not load this page"
+          description="This page could not be displayed. Try again, or refresh the page if the problem continues."
+          primaryLabel="Try again"
+          onPrimary={() => retry()}
+        />
       </div>
       {/* Never error.message: client exceptions can carry sensitive values. */}
       {digest !== null ? (
-        <details className="technical">
-          <summary>Technical details</summary>
+        <Disclosure className="technical" summary="For developers">
           <code>{digest}</code>
-        </details>
+        </Disclosure>
       ) : null}
     </>
   );

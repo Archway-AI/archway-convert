@@ -1,8 +1,9 @@
 "use client";
 
+import { inline, outline, dismiss, group, muted } from "./store-layout.js";
 import { AnnouncementBar } from "./promo-kit.js";
 import { useCountdown } from "./use-countdown.js";
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   evaluateCountdownTimer,
   previewDiscountCode,
@@ -88,7 +89,7 @@ export function CartNoteInput({
 }: TextControl & { maxLength?: number }) {
   return (
     <label>
-      {label}
+      <span style={{ fontSize: 13 }}>{label}</span>
       <textarea
         value={value}
         maxLength={maxLength}
@@ -111,23 +112,49 @@ export function DiscountCodeInput({
   const { code, unlocked } = previewDiscountCode(value, unlockedCodes);
   const id = useId();
   return (
-    <div>
+    <div
+      style={{
+        display: "grid",
+        gridTemplateColumns: "minmax(0,1fr) auto",
+        gap: "0.5em",
+        alignItems: "end",
+      }}
+    >
       <label>
-        {label}
+        <span style={{ fontSize: 13 }}>{label}</span>
         <input
-          aria-describedby={id}
+          aria-describedby={code && !unlocked ? id : undefined}
           value={value}
           onChange={(event) => onChange(event.currentTarget.value)}
         />
       </label>
-      <output id={id}>{code && (unlocked ? "Unlocked" : "Not in unlocked codes")}</output>
+      {code && !unlocked && (
+        <output style={{ gridColumn: "1/-1", gridRow: 2 }} id={id}>
+          Not in unlocked codes
+        </output>
+      )}
       {onApply && (
-        <button type="button" disabled={!code} onClick={() => onApply(code)}>
+        <button style={outline} type="button" disabled={!code} onClick={() => onApply(code)}>
           Apply
         </button>
       )}
     </div>
   );
+}
+
+const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+
+function deliveryLabel(value: string) {
+  const [year, month, day] = value.split("-");
+  const name = months[Number(month) - 1];
+  return name && day ? `${Number(day)} ${name} ${year}` : value;
+}
+
+function deliveryIso(value: string) {
+  const parts = /^(\d{1,2})\s+([a-z]{3})\s+(\d{4})$/i.exec(value.trim());
+  if (!parts) return value.trim();
+  const month = months.findIndex((name) => name.toLowerCase() === parts[2]!.toLowerCase()) + 1;
+  return `${parts[3]}-${String(month).padStart(2, "0")}-${parts[1]!.padStart(2, "0")}`;
 }
 
 export function GiftOptionsPanel({
@@ -146,15 +173,16 @@ export function GiftOptionsPanel({
   onDeliveryDateChange: (value: string) => void;
 }) {
   const messageState = validateGiftMessage(message, messageConfig);
-  const dateState = validateDeliveryDate(deliveryDate, deliveryConfig);
+  const [typed, setTyped] = useState<string | null>(null);
+  const date = typed === null ? deliveryDate : deliveryIso(typed);
+  const dateState = validateDeliveryDate(date, deliveryConfig);
   const messageId = useId();
   const dateId = useId();
-  const invalidDate = !!deliveryDate && !dateState.valid;
+  const invalidDate = !!date && !dateState.valid;
   return (
-    <fieldset>
-      <legend>Gift options</legend>
+    <fieldset style={group} aria-label="Gift options">
       <label>
-        Gift message
+        <span style={{ fontSize: 13 }}>Gift message</span>
         <input
           value={message}
           maxLength={messageState.maxLength}
@@ -172,12 +200,25 @@ export function GiftOptionsPanel({
           : messageState.error && "Use plain text without angle brackets."}
       </span>
       <label>
-        Delivery date
+        <span style={{ fontSize: 13 }}>Delivery date</span>
         <input
-          type="date"
-          value={deliveryDate}
-          min={dateState.minDate}
-          onChange={(event) => onDeliveryDateChange(event.currentTarget.value)}
+          type="text"
+          placeholder="DD MMM YYYY"
+          value={typed ?? deliveryLabel(deliveryDate)}
+          ref={(field) => {
+            field?.setCustomValidity(invalidDate ? "Choose an available delivery date." : "");
+          }}
+          onChange={(event) => {
+            const raw = event.currentTarget.value;
+            setTyped(raw);
+            const iso = deliveryIso(raw);
+            onDeliveryDateChange(
+              validateDeliveryDate(iso, deliveryConfig).error === "invalid_date" ? "" : iso,
+            );
+          }}
+          onBlur={() => {
+            if (!date || dateState.error !== "invalid_date") setTyped(null);
+          }}
           aria-invalid={invalidDate}
           aria-describedby={dateId}
         />
@@ -196,6 +237,7 @@ export function SmartCartDrawer({
   children,
   label = "Cart",
   closeLabel = "Close cart",
+  empty = false,
   className,
 }: {
   open: boolean;
@@ -203,6 +245,8 @@ export function SmartCartDrawer({
   children: ReactNode;
   label?: string;
   closeLabel?: string;
+  /** Only set after the host has confirmed an empty cart. */
+  empty?: boolean;
   className?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -224,10 +268,50 @@ export function SmartCartDrawer({
         onClose();
       }}
     >
-      <button type="button" onClick={onClose}>
-        {closeLabel}
-      </button>
-      {children}
+      <div style={{ ...inline, justifyContent: "space-between" }}>
+        <h2>{label}</h2>
+        <button style={dismiss} type="button" onClick={onClose}>
+          <span aria-hidden="true">× </span>
+          {closeLabel}
+        </button>
+      </div>
+      {empty ? (
+        <div
+          style={{
+            textAlign: "center",
+            paddingBlock: "4.5em",
+            display: "grid",
+            justifyItems: "center",
+            gap: "0.8em",
+          }}
+        >
+          <svg
+            aria-hidden="true"
+            width="40"
+            height="40"
+            viewBox="0 0 40 40"
+            style={{
+              margin: "auto",
+              borderRadius: 8,
+              background: "color-mix(in srgb,currentColor 5%,transparent)",
+            }}
+          >
+            <path
+              d="M14 17h12l-1 9H15z M17 17a3 3 0 0 1 6 0"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+            />
+          </svg>
+          <h3>Your cart is empty</h3>
+          <p style={muted}>Items you add will appear here.</p>
+          <button type="button" style={outline} onClick={onClose}>
+            Continue shopping
+          </button>
+        </div>
+      ) : (
+        children
+      )}
     </dialog>
   );
 }

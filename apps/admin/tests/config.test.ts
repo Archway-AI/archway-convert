@@ -231,7 +231,7 @@ describe("expectedOrigin and crossOrigin", () => {
     vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
     vi.stubEnv("CONVERT_CONFIG_APPLY_URL", undefined);
     const preview = "http://127.0.0.1:3197";
-    const browser = () =>
+    const browser = (profile: unknown = sample) =>
       new Request(`${preview}/api/config/plan`, {
         method: "POST",
         headers: {
@@ -239,13 +239,17 @@ describe("expectedOrigin and crossOrigin", () => {
           origin: preview,
           "sec-fetch-site": "same-origin",
         },
-        body: JSON.stringify(sample),
+        body: JSON.stringify(profile),
       });
     vi.stubEnv("CONVERT_ADMIN_ORIGIN", undefined);
     const refused = await plan(browser());
     expect(refused.status).toBe(403);
     expect(await refused.json()).toEqual({ error: "Cross-origin request rejected." });
     vi.stubEnv("CONVERT_ADMIN_ORIGIN", preview);
+    const missing = await plan(browser({ profile: { promos: [] } }));
+    expect(await missing.json()).toEqual({
+      error: "The settings file is missing its format version.",
+    });
     const accepted = await plan(browser());
     expect(accepted.status).toBe(200);
     expect(await accepted.json()).toMatchObject({ valid: true, hasChanges: false });
@@ -660,18 +664,19 @@ describe("loadConfigBaseline", () => {
     });
     configure();
     expect(await loadConfigBaseline(null)).toMatchObject({
-      source: "sample",
+      source: "unavailable",
+      status: 401,
       applyEnabled: false,
-      notice: "Sign in through Archway Console to load the live profile.",
     });
-    expect(await loadConfigBaseline("Bearer a b")).toMatchObject({ source: "sample" });
+    expect(await loadConfigBaseline("Bearer a b")).toMatchObject({ source: "unavailable" });
     expect(send).not.toHaveBeenCalled();
   });
 
   it("loads the live version, digest and profile with the caller's token", async () => {
     configure();
     const send = upstream(Response.json(live));
-    const baseline = await loadConfigBaseline(auth);
+    const inbound = new Request("https://admin.example.com/api/config/baseline");
+    const baseline = await loadConfigBaseline(auth, inbound);
     expect(baseline).toMatchObject({ source: "live", version: 7, digest, applyEnabled: true });
     expect("profile" in baseline && baseline.profile).toEqual(sample);
     const [url, init] = send.mock.calls[0]!;
@@ -681,7 +686,7 @@ describe("loadConfigBaseline", () => {
       redirect: "error",
       headers: { authorization: auth },
     });
-    expect(init?.signal).toBeInstanceOf(AbortSignal);
+    expect(init?.signal).toBe(inbound.signal);
   });
 
   it("prefers an explicit export URL", async () => {
@@ -694,7 +699,7 @@ describe("loadConfigBaseline", () => {
     );
   });
 
-  it("falls back to a disabled preview when the export fails", async () => {
+  it("withholds the profile when the export fails", async () => {
     configure();
     upstream(
       new TypeError("fetch failed"),
@@ -707,9 +712,9 @@ describe("loadConfigBaseline", () => {
     );
     for (let i = 0; i < 7; i++)
       expect(await loadConfigBaseline(auth)).toMatchObject({
-        source: "sample",
+        source: "unavailable",
+        status: i === 1 ? 401 : 502,
         applyEnabled: false,
-        notice: "The live profile is unavailable. Showing the sample profile.",
       });
   });
 });
@@ -724,4 +729,10 @@ it("plans against the live baseline when the gateway token is present", async ()
   const response = await plan(request(sample));
   expect(await response.json()).toMatchObject({ valid: true, hasChanges: true });
   expect(send.mock.calls[0]![1]).toMatchObject({ headers: { authorization: auth } });
+});
+
+it("does not show sample settings for a partially configured live source", async () => {
+  configure();
+  vi.stubEnv("CONVERT_TENANT_ID", undefined);
+  expect(await loadConfigBaseline(auth)).toMatchObject({ source: "unavailable", status: 502 });
 });

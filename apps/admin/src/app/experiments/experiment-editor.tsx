@@ -1,7 +1,9 @@
 "use client";
-import { Button } from "@archwayai/ui/ui";
+import { PageHeader } from "../../page-header";
+import { Card, Button } from "@archwayai/ui/ui";
+import { TriangleAlert } from "lucide-react";
 import { useState } from "react";
-import { blockTitle, readBlock } from "../blocks/describe";
+import { profileBlockTitle, readBlock, shortTitle } from "../blocks/describe";
 import {
   blockChoices,
   buildExperimentEntry,
@@ -16,9 +18,10 @@ import {
   surfaces,
   type ExperimentForm,
 } from "../config/experiment-builder";
-import { Choice, Text } from "../config/form-fields";
+import { PlacementSlot, Choice, Text } from "../config/form-fields";
 import { str, uniqueKey, type Json } from "../config/promo-builder";
 import {
+  blocksOf,
   applyStagedDraft,
   createEdit,
   experimentsOf,
@@ -30,7 +33,7 @@ import {
 import { EntryEditor, type EntryKind, type FieldsProps, type Workspace } from "../entry-editor";
 import { Navigate } from "../promos/navigate";
 import { WorkspaceLink } from "../workspace";
-import { experimentEditHref } from "./describe";
+import { experimentEditHref, readExperiment, trafficLabel } from "./describe";
 import { ExperimentPreview } from "./experiment-preview";
 
 /** Drafts a copy and returns where to edit it. Takes a staged entry exactly as it was drafted. */
@@ -50,12 +53,12 @@ const settled = (profile: Json, form: ExperimentForm, existing: Json | undefined
   blockKey: blockChoices(profile, form, existing).selected,
 });
 
-const experimentKind: EntryKind<ExperimentForm> = {
+const experimentKind = (plannedVisitors = ""): EntryKind<ExperimentForm> => ({
   domain: "experiments",
   noun: "experiment",
-  listLabel: "Overview",
-  listHref: "/",
-  backLabel: "Back to Overview",
+  listLabel: "Experiments",
+  listHref: "/experiments",
+  backLabel: "Back to experiments",
   editHref: experimentEditHref,
   entriesOf: experimentsOf,
   build: (existing, form, base, profile) =>
@@ -72,144 +75,252 @@ const experimentKind: EntryKind<ExperimentForm> = {
       experimentDefaults.key,
       entries.map((entry) => str(entry["key"])),
     ),
-    minExposuresPerArm: "",
+    minExposuresPerArm: plannedVisitors,
     minConversionsPerArm: "",
     minWinProbabilityPct: "",
   }),
-};
+});
 
 type Fields = FieldsProps<ExperimentForm>;
 
-function TrafficFields({ form, set, current }: Fields) {
-  if (current && !standardArms(current))
+function TrafficFields({ form, set, current, profile }: Fields) {
+  const [last, setLast] = useState(50);
+  if (current && !standardArms(current)) {
+    const variants = readExperiment(current)?.variants ?? [];
     return (
-      <p className="muted">
-        This experiment has custom variants. Edit variants and weights in Source JSON.
-      </p>
+      <div className="traffic-fields">
+        <div className="split-legend">
+          {variants.map((v) => (
+            <div className="between" key={v.variantKey}>
+              <span>{trafficLabel(variants, v.variantKey)}</span>
+              <span>{v.weight}%</span>
+            </div>
+          ))}
+        </div>
+        <p className="muted">Change these weights in For developers.</p>
+        <WorkspaceLink className="btn-secondary" href="/config?view=source">
+          For developers
+        </WorkspaceLink>
+      </div>
     );
+  }
   const weight = Number(form.treatmentWeight);
   const valid = Number.isInteger(weight) && weight >= 1 && weight <= 99;
+  if (valid && last !== weight) setLast(weight);
+  const selected = blockChoices(profile, form, current).selected;
+
   const setWeight = set("treatmentWeight");
+  const holdoutKey = str(standardArms(current)?.holdout["blockKey"]);
+  const noOffer =
+    !holdoutKey || readBlock(findBlock(profile, holdoutKey))?.blockType === "control_holdout";
+  const treatmentKey = str(standardArms(current)?.treatment["blockKey"]);
+  const treatment = readBlock(
+    findBlock(profile, form.surface === "checkout" ? (selected ?? "") : treatmentKey),
+  );
   return (
-    <div className="row">
+    <div className="traffic-fields">
       <Text
-        label="Variant traffic (%)"
+        label="Version B traffic (%)"
         type="number"
+        error={!valid ? "Enter a whole number from 1 to 99." : undefined}
         value={form.treatmentWeight}
         onChange={setWeight}
       />
+      {valid && <p className="muted">Enter a whole number from 1 to 99.</p>}
+      <div className="between muted">
+        <span>Comparison group{noOffer ? ", no offer" : ""}</span>
+        <span>{100 - last}%</span>
+      </div>
       <input
+        style={{
+          background: `linear-gradient(to right, var(--ds-chart-teal) ${100 - last}%,var(--ds-subtle) 0)`,
+        }}
         type="range"
-        aria-label="Variant traffic slider"
+        aria-label="Version B traffic slider"
         min={1}
         max={99}
-        value={valid ? weight : 50}
+        value={last}
         onChange={(event) => setWeight(event.target.value)}
       />
-      {valid && (
-        <p className="muted">
-          Control holdout: {100 - weight}%, Variant: {weight}%
-        </p>
-      )}
+      <div className="between muted">
+        <span>Version B{treatment ? ", " + shortTitle(treatment) : ""}</span>
+        <span>{last}%</span>
+      </div>
     </div>
   );
 }
 
 function BlockField({ form, set, current, profile }: Fields) {
-  if (form.surface !== "checkout" || (current && !standardArms(current))) return null;
+  if (current && !standardArms(current)) return null;
+  if (form.surface !== "checkout" && form.status === "concluded") {
+    const key = str(standardArms(current)?.treatment["blockKey"]);
+    const block = key && readBlock(findBlock(profile, key));
+    return block ? (
+      <Choice
+        label="Offer block for version B"
+        disabled
+        value={key}
+        options={[[key, shortTitle(block)]]}
+        onChange={set("blockKey")}
+      />
+    ) : null;
+  }
   const { keys, selected } = blockChoices(profile, form, current);
   const label = (key: string) => {
     const block = readBlock(findBlock(profile, key));
-    return block ? `${blockTitle(block)} (${key})` : `${key} (not found)`;
+    if (!block) return `${key} (not found)`;
+    const name = shortTitle(block);
+    const ambiguous = keys.some((other) => {
+      const peer = other !== key && readBlock(findBlock(profile, other));
+      return peer && shortTitle(peer) === name;
+    });
+    return ambiguous ? profileBlockTitle(block, profile) : name;
   };
-  return (
-    <div className="row">
+  if (form.surface !== "checkout")
+    return selected ? (
       <Choice
-        label="Checkout upsell block"
+        label="Offer block for version B"
+        value={selected}
+        disabled
+        options={[[selected, label(selected)]]}
+        onChange={set("blockKey")}
+      />
+    ) : null;
+  return (
+    <>
+      <Choice
+        label="Offer block for version B"
         value={selected}
         options={[["", "None"], ...keys.map((key) => [key, label(key)] as const)]}
         onChange={set("blockKey")}
       />
       <p className="muted">
         {keys.length
-          ? "Binding a block assigns this experiment to that block when you save."
+          ? "Saving assigns this experiment to the block."
           : "No enabled upsell block uses this slot yet. Add one on Blocks before you run this test."}
       </p>
-    </div>
+    </>
   );
 }
 
 function ExperimentFields(props: Fields) {
-  const { form, set, change, creating } = props;
+  const { form, set, change } = props;
   return (
     <>
-      <div className="row">
-        <Text label="Name" value={form.name} onChange={set("name")} />
-        {creating && <Text label="Experiment key" value={form.key} onChange={set("key")} />}
+      <Card className="edit-card">
+        <h2 className="card-heading">Experiment</h2>
+        <Text
+          label="Name"
+          value={form.name}
+          onChange={set("name")}
+          error={props.problem === "Enter a name." ? props.problem : undefined}
+        />
+
+        <div className="experiment-placement">
+          <Choice
+            label="Location"
+            value={form.surface}
+            options={surfaces}
+            onChange={(surface) =>
+              change({
+                surface,
+                ...(form.slot === defaultExperimentSlot(form.surface)
+                  ? { slot: defaultExperimentSlot(surface) }
+                  : {}),
+              })
+            }
+          />
+          <PlacementSlot
+            allowCustom
+            slots={[
+              defaultExperimentSlot(form.surface),
+              ...[...blocksOf(props.profile), ...experimentsOf(props.profile)]
+                .filter((e) => e["surface"] === form.surface)
+                .map((e) => str(e["slot"]))
+                .filter(Boolean),
+            ]}
+            value={form.slot}
+            onChange={set("slot")}
+          />
+        </div>
         <Choice
           label="Status"
           value={form.status}
-          options={editableStatuses}
+          options={form.status === "concluded" ? [["concluded", "Finished"]] : editableStatuses}
           onChange={set("status")}
         />
-        <Choice
-          label="Location"
-          value={form.surface}
-          options={surfaces}
-          onChange={(surface) =>
-            change({
-              surface,
-              // A slot someone chose stays. The usual one follows the location.
-              ...(form.slot === defaultExperimentSlot(form.surface)
-                ? { slot: defaultExperimentSlot(surface) }
-                : {}),
-            })
-          }
-        />
-        <Text label="Placement slot" value={form.slot} onChange={set("slot")} />
-      </div>
-      <TrafficFields {...props} />
-      <BlockField {...props} />
-      <fieldset className="option-rows">
-        <legend>Promotion checks (optional)</legend>
-        <p className="muted">
-          What a variant has to reach before it can be promoted. Leave blank to use store defaults.
-        </p>
-        <div className="row">
+        {form.status !== "running" && form.status !== "concluded" && (
+          <p className="assignment-hint">Shoppers are not assigned until you set it to Running.</p>
+        )}
+      </Card>
+      <Card className="edit-card">
+        <h2 className="card-heading">Who sees what</h2>
+        <TrafficFields {...props} />
+        <BlockField {...props} />
+      </Card>
+      <Card className="edit-card">
+        <header className="card-heading checks-heading">
+          <h2>Promotion checks</h2>
+          <p className="muted">
+            What a version has to reach before you can promote it. Leave blank to use the built-in
+            checks.
+          </p>
+        </header>
+        <div className="promotion-checks">
           <Text
-            label="Minimum visitors per arm"
+            label="Minimum visitors per version"
             type="number"
             value={form.minExposuresPerArm ?? ""}
             onChange={set("minExposuresPerArm")}
           />
           <Text
-            label="Minimum orders per arm"
+            label="Minimum orders per version"
             type="number"
             value={form.minConversionsPerArm ?? ""}
             onChange={set("minConversionsPerArm")}
           />
           <Text
-            label="Minimum chance to beat control (%)"
+            label="Chance to beat comparison (%)"
             type="number"
             value={form.minWinProbabilityPct ?? ""}
             onChange={set("minWinProbabilityPct")}
           />
         </div>
-      </fieldset>
+      </Card>
     </>
   );
 }
 
-function ConcludedPanel({ entry, workspace }: { entry: Json; workspace: Workspace }) {
+function ConcludedPanel({
+  entry,
+  workspace,
+  sample,
+  shopDomain,
+}: {
+  entry: Json;
+  workspace: Workspace;
+  sample: boolean;
+  shopDomain?: string | undefined;
+}) {
   const [target, setTarget] = useState<string | null>(null);
   const key = str(entry["key"]);
   const staged = stagedDomainEdit(workspace.draft, "experiments", key);
+  const profile = workspace.baseline.profile;
   return (
-    <section className="panel" aria-label="Concluded experiment">
-      {target && <Navigate href={target} />}
-      <h2>{str(entry["name"])}</h2>
-      <p>This experiment has concluded. Duplicate it from Overview to start a new test.</p>
-      <div className="actions">
+    <>
+      <PageHeader
+        title={str(entry["name"]) || key}
+        back={{ label: "Experiments", href: "/experiments" }}
+        sample={sample}
+        shopDomain={shopDomain}
+      >
+        <Button variant="secondary" disabled>
+          Discard
+        </Button>
+        <Button disabled>Save draft</Button>
+        <Button variant="secondary" disabled>
+          Review changes
+        </Button>
         <Button
           variant="primary"
           aria-label={`Duplicate ${key}`}
@@ -217,16 +328,37 @@ function ConcludedPanel({ entry, workspace }: { entry: Json; workspace: Workspac
         >
           Duplicate
         </Button>
-        <WorkspaceLink className="btn-secondary" href="/">
-          Back to Overview
-        </WorkspaceLink>
-      </div>
-    </section>
+      </PageHeader>
+      <section className="collection" aria-label="Concluded experiment">
+        {target && <Navigate href={target} />}
+        <div className="panel publish-notice row finished-experiment">
+          <TriangleAlert size={16} aria-hidden="true" /> This experiment finished. Duplicate it to
+          make changes.
+          <WorkspaceLink className="btn-secondary" href="/experiments">
+            Back to Experiments
+          </WorkspaceLink>
+        </div>
+        <div className="promo-editor focused-form editor-cards">
+          <fieldset disabled className="locked-editor-fields">
+            <ExperimentFields
+              form={experimentFormFromEntry(entry)}
+              set={() => () => {}}
+              change={() => {}}
+              creating={false}
+              current={entry}
+              profile={profile}
+            />
+          </fieldset>
+          <ExperimentPreview entry={entry} profile={profile} />
+        </div>
+      </section>
+    </>
   );
 }
 
 /** The focused editor for one experiment. A missing `editKey` starts a new one. */
 export function ExperimentEditor(props: {
+  plannedVisitors?: string | undefined;
   editKey: string | undefined;
   workspace: Workspace;
   sample: boolean;
@@ -235,14 +367,31 @@ export function ExperimentEditor(props: {
   return (
     <EntryEditor
       {...props}
-      kind={experimentKind}
+      kind={experimentKind(props.plannedVisitors)}
+
       renderFields={(fields) => <ExperimentFields {...fields} />}
-      renderPreview={(entry, _form, profile) => (
-        <ExperimentPreview entry={entry} profile={profile} />
+      renderTechnical={({ form, set, creating, keyError }) => (
+        <>
+          {creating && (
+            <Text label="Experiment ID" error={keyError} value={form.key} onChange={set("key")} />
+          )}
+        </>
+      )}
+      renderPreview={(entry, form, profile) => (
+        <ExperimentPreview
+          invalid={!/^[1-9]\d?$/.test(form.treatmentWeight)}
+          entry={entry}
+          profile={profile}
+        />
       )}
       renderLocked={(entry) =>
         entry["status"] === "concluded" && (
-          <ConcludedPanel entry={entry} workspace={props.workspace} />
+          <ConcludedPanel
+            entry={entry}
+            workspace={props.workspace}
+            sample={props.sample}
+            shopDomain={props.shopDomain}
+          />
         )
       }
     />

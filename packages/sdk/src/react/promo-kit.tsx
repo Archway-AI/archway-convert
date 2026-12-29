@@ -1,5 +1,6 @@
 "use client";
 
+import { inline, dismiss, group, outline, buttonText, muted } from "./store-layout.js";
 import { useCountdown } from "./use-countdown.js";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
@@ -39,12 +40,10 @@ function SmartBar({ config, input, onDismiss }: BarProps) {
   if (dismissed || !bar.visible) return null;
   return (
     <div>
-      <div role="status">
-        {bar.message}
-        {bar.progressPercent !== undefined && (
-          <progress aria-label="Free shipping" max={100} value={bar.progressPercent} />
-        )}
-      </div>
+      <div role="status">{bar.message}</div>
+      {!bar.unlocked && bar.progressPercent !== undefined && (
+        <progress aria-label="Free shipping" max={100} value={bar.progressPercent} />
+      )}
       {bar.ctaHref && (
         <a href={bar.ctaHref} rel={externalLinkRel(bar.ctaHref)}>
           {bar.ctaLabel ?? bar.ctaHref}
@@ -70,7 +69,7 @@ export function TrustBadgeStrip({ items }: { items: readonly TrustBadge[] }) {
   const badges = resolveTrustBadges(items);
   if (badges.length === 0) return null;
   return (
-    <ul role="list">
+    <ul role="list" style={{ fontSize: 13, lineHeight: "18px" }}>
       {badges.map(({ id, label, sublabel, iconKey, iconUrl, ariaLabel }) => (
         <li key={id} aria-label={ariaLabel}>
           {iconUrl ? (
@@ -89,22 +88,26 @@ export function TrustBadgeStrip({ items }: { items: readonly TrustBadge[] }) {
 function Coupon({ incentive }: { incentive: NonNullable<PromoOverlayConfig["incentive"]> }) {
   const [message, setMessage] = useState("");
   return (
-    <div>
-      {incentive.label} <code>{incentive.couponCode}</code>
-      <button
-        type="button"
-        onClick={async () => {
-          try {
-            await navigator.clipboard.writeText(incentive.couponCode);
-            setMessage("Copied");
-          } catch {
-            setMessage("Select and copy the code manually.");
-          }
-        }}
-      >
-        Copy code
-      </button>
-      <span role="status">{message}</span>
+    <div style={{ display: "grid", gap: 8, fontSize: 13 }}>
+      {incentive.label && <p style={muted}>{incentive.label}</p>}{" "}
+      <div style={{ display: "grid", justifyItems: "start", gap: 8 }}>
+        <code style={{ fontSize: 13 }}>{incentive.couponCode}</code>
+        <button
+          type="button"
+          style={outline}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(incentive.couponCode);
+              setMessage("Copied");
+            } catch {
+              setMessage("Select and copy the code manually.");
+            }
+          }}
+        >
+          Copy code
+        </button>
+        <span role="status">{message}</span>
+      </div>
     </div>
   );
 }
@@ -135,15 +138,22 @@ type OverlayProps = {
   config: PromoOverlayConfig;
   input: PromoOverlayInput;
   open: boolean;
+  onOpen?: () => void;
   onDismiss: () => void;
   bridge?: Bridge | undefined;
 };
 
 /** The caller owns trigger timing and visitor state. Recheck eligibility before displaying. */
 export function PromoOverlay(props: OverlayProps) {
-  if (!props.open) return null;
+  if (!props.open && (!props.onOpen || !props.config.teaserLabel)) return null;
   const { eligible } = evaluatePromoOverlay(props.config, props.input);
   if (!eligible) return null;
+  if (!props.open)
+    return (
+      <button style={buttonText} type="button" onClick={props.onOpen}>
+        {props.config.teaserLabel}
+      </button>
+    );
   return (
     <OfferDialog
       key={JSON.stringify([
@@ -208,12 +218,16 @@ function OfferDialog(props: OverlayProps) {
         if (event.target === event.currentTarget) onDismiss();
       }}
     >
-      <div>
-        <button type="button" aria-label="Dismiss offer" onClick={onDismiss}>
-          ×
-        </button>
+      <div style={{ padding: "1rem", display: "grid", gap: "1rem" }}>
+        <div style={{ ...inline, justifyContent: "space-between" }}>
+          <h2 style={{ fontSize: 14, fontWeight: 500 }} id={title}>
+            {config.heading}
+          </h2>
+          <button style={dismiss} type="button" aria-label="Dismiss offer" onClick={onDismiss}>
+            × Dismiss
+          </button>
+        </div>
         {config.badge && <span>{config.badge}</span>}
-        <h2 id={title}>{config.heading}</h2>
         {config.body && <p>{config.body}</p>}
         {config.ctaHref && (
           <a href={config.ctaHref} rel={externalLinkRel(config.ctaHref)}>
@@ -249,9 +263,9 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
   }, [submission.phase]);
   if (submission.phase === "success")
     return (
-      <div>
-        <p ref={statusRef} tabIndex={-1} role="status">
-          Thank you!
+      <div style={{ display: "grid", gap: 12 }}>
+        <p style={{ ...muted, fontSize: 13 }} ref={statusRef} tabIndex={-1} role="status">
+          Thank you
         </p>
         {submission.result.incentive && <Coupon incentive={submission.result.incentive} />}
       </div>
@@ -290,35 +304,38 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
         setSubmission(result.ok ? { phase: "success", result } : { phase: "failed" });
       }}
     >
-      <fieldset disabled={pending}>
-        <legend>Contact details</legend>
-        {lead.channels.length > 1 &&
-          lead.channels.map((option) => (
-            <label key={option}>
-              <input
-                type="radio"
-                name={channelName}
-                checked={channel === option}
-                onChange={() => {
-                  setChannel(option);
-                  setConsent(false);
-                  setSubmission({ phase: "idle" });
-                }}
-              />
-              {option === "email" ? "Email" : "SMS"}
-            </label>
-          ))}
+      <fieldset disabled={pending} style={group} aria-label="Contact details">
+        <strong style={{ fontWeight: 500 }}>Contact details</strong>
+        <div style={inline}>
+          {lead.channels.length > 1 &&
+            lead.channels.map((option) => (
+              <label style={{ ...inline, fontSize: 14 }} key={option}>
+                <input
+                  type="radio"
+                  name={channelName}
+                  checked={channel === option}
+                  onChange={() => {
+                    setChannel(option);
+                    setConsent(false);
+                    setSubmission({ phase: "idle" });
+                  }}
+                />
+                {option === "email" ? "Email" : "SMS"}
+              </label>
+            ))}
+        </div>
         <label>
           {email ? "Email address" : "Phone number"}
           <input
             key={channel}
+            style={{ fontSize: 14 }}
             required
             name="contact"
             type={email ? "email" : "tel"}
             autoComplete={email ? "email" : "tel"}
           />
         </label>
-        <label>
+        <label style={{ fontSize: 14 }}>
           <input
             type="checkbox"
             required
@@ -328,16 +345,22 @@ function CaptureForm({ config, input, bridge, lead }: OverlayProps & { lead: Lea
           {lead.consentText}
         </label>
         {lead.privacyPolicyHref && (
-          <a href={lead.privacyPolicyHref} rel={externalLinkRel(lead.privacyPolicyHref)}>
+          <a
+            style={{ fontSize: 13 }}
+            href={lead.privacyPolicyHref}
+            rel={externalLinkRel(lead.privacyPolicyHref)}
+          >
             Privacy policy
           </a>
         )}
-        <button disabled={!consent || pending} type="submit">
+        <button style={buttonText} disabled={!consent || pending} type="submit">
           {pending ? "Submitting…" : (lead.submitLabel ?? "Submit")}
         </button>
       </fieldset>
       {submission.phase === "failed" && (
-        <p role="alert">Could not submit. Check your details and try again.</p>
+        <p role="alert" style={{ fontSize: 13 }}>
+          Could not submit. Check your details and try again.
+        </p>
       )}
     </form>
   );

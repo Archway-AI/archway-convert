@@ -1065,7 +1065,7 @@ describe("renderBlocksToPolarisRoot", () => {
     expect(root.all("s-heading")[0]!.textContent).toBe("Add a bag?");
     // Markup in data stays text.
     expect(root.all("s-text").some((t) => t.textContent === "Bag <b>")).toBe(true);
-    expect(root.text()).toMatch(/1,500/);
+    expect(root.text()).toMatch(/Catalog price.*1,500/);
     expect(root.text()).toContain("New");
   });
 
@@ -1081,7 +1081,10 @@ describe("renderBlocksToPolarisRoot", () => {
   it("accepts an offer through applyCartLinesChange and re-renders", async () => {
     const { root, api, requests } = await mounted([upsell]);
     root.button("Add").click();
-    expect(root.text()).toBe("…");
+    expect(root.button("Adding…").attributes.has("disabled")).toBe(true);
+    expect(root.button("No thanks").attributes.has("disabled")).toBe(true);
+    expect(root.text()).toContain("Bag <b>");
+    expect(root.text()).toContain("Catalog price");
     await flush();
     await flush();
     expect(api.applyCartLinesChange).toHaveBeenCalledWith({
@@ -1365,7 +1368,11 @@ describe("checkout UI hardening", () => {
       "other",
     ]);
     expect(list.all("s-choice")[2]!.textContent).toBe("Other");
+    const writeIn: RuntimeElement = root.all("s-text-field")[0]!;
+    expect(writeIn.hidden).toBe(true);
     list.values = ["friend", "other"];
+    for (const change of list.listeners.get("change") ?? []) change({});
+    expect(writeIn.hidden).toBe(false);
     root.button("Submit").click();
     expect(submits(requests)).toHaveLength(0);
     expect(errorText(root)).toEqual(["Enter your answer for Other."]);
@@ -1448,7 +1455,8 @@ describe("checkout UI hardening", () => {
     doc.body.all("s-text-field")[0]!.value = "draft one";
     doc.body.all("s-text-field")[1]!.value = "2026-";
     renderBlocksToPolarisRoot(doc, doc.body, controller, drafts);
-    expect(doc.body.all("s-text-field").map((f) => f.value)).toEqual(["draft one", "2026-"]);
+    expect(doc.body.all("s-text-field")[0]!.value).toBe("draft one");
+    expect(doc.body.all("s-text-field")[1]!.value).toBe("2026-");
     blocks.splice(1, 1);
     renderBlocksToPolarisRoot(doc, doc.body, controller, drafts);
     expect([...drafts.keys()]).toEqual(["question"]);
@@ -1461,6 +1469,7 @@ describe("checkout UI hardening", () => {
     const { root, requests } = await mounted([
       survey({ questionType: "multi_response", maxSelections: 1 }),
     ]);
+    expect(root.all("s-text").some((n) => n.textContent === "Choose up to 1.")).toBe(true);
     root.all("s-choice-list")[0]!.values = ["friend", "social"];
     root.button("Submit").click();
     expect(submits(requests)).toHaveLength(0);
@@ -1468,7 +1477,8 @@ describe("checkout UI hardening", () => {
     expect(root.all("s-choice-list")[0]!.values).toEqual(["friend", "social"]);
     root.all("s-choice-list")[0]!.values = ["friend"];
     root.button("Submit").click();
-    await flush();
+    expect(root.button("Submitting…").attributes.has("disabled")).toBe(true);
+    expect(root.all("s-choice-list")[0]!.values).toEqual(["friend"]);
     await flush();
     expect(submits(requests)[0]?.body).toMatchObject({ selectedOptionKeys: ["friend"] });
   });

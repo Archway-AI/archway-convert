@@ -29,10 +29,10 @@ export function OfferReviewBadge({
   return (
     <div data-convert-review-badge="" {...props}>
       <span role="img" aria-label={view.ariaLabel}>
-        {view.starsText}
+        ●
       </span>{" "}
       <span aria-hidden="true">
-        {view.ratingLabel} ({view.countLabel})
+        {view.ratingLabel} out of 5 · {view.countLabel}
       </span>
       {showSnippet && view.snippet ? <q>{view.snippet}</q> : null}
     </div>

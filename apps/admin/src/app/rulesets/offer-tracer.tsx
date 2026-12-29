@@ -1,9 +1,16 @@
 "use client";
+import { createPortal } from "react-dom";
+import { WorkspaceLink } from "../workspace";
+import { formatMinorUnitsMoney } from "../../money";
+import { TriangleAlert } from "lucide-react";
+import { Card, Disclosure } from "@archwayai/ui/ui";
+import { Choice } from "../config/form-fields";
+import { Input } from "@archwayai/ui/ui";
 
 import { useEffect, useRef, useState } from "react";
 import { Badge, Button } from "@archwayai/ui/ui";
 import type { Condition, Rule, Ruleset } from "@archwayai/convert-rules-engine/types";
-import { formatVariantId, shortenIds } from "../../ids";
+import { shortenIds } from "../../ids";
 import { adminFetch } from "../admin-fetch";
 import type {
   OfferTrace,
@@ -13,8 +20,8 @@ import type {
   TraceRule,
   TraceSkip,
 } from "../../offer-trace";
-import { formatSlot } from "../../slots";
-import { blockRulesetKeys, blockTitle, type Block } from "../blocks/describe";
+
+import { blockPlace, blockRulesetKeys, blockTitle, type Block } from "../blocks/describe";
 import { forTenant } from "../config/model";
 import { ruleCurrency, type RulesetCurrency } from "../config/ruleset-currency";
 import { describeCondition } from "./describe";
@@ -27,13 +34,13 @@ const errorMessages: Readonly<Record<string, string>> = {
   unauthorized: "Your session expired. Sign in through Archway Console and refresh this page.",
   forbidden: "Your account does not have permission to check this store.",
   invalid_request: "Convert could not check this cart. Review the cart details and try again.",
-  ruleset_not_found: "This ruleset is not live. Enable and publish it, then run the check again.",
+  ruleset_not_found: "This rule set is not live. Enable and publish it, then run the check again.",
   tenant_inactive: "This store is inactive, so live offers are paused.",
   unsafe_trace_output: "Convert hid this result because it may contain private data.",
   rate_limited: "You ran too many checks. Wait a minute and try again.",
   api_unconfigured: "This workspace is not connected to a live store yet.",
 };
-const UNREACHABLE = "Could not reach Convert right now. Try again in a moment.";
+const UNREACHABLE = "Live offer check did not finish.";
 
 const blockReasons: Readonly<Record<string, string>> = {
   block_disabled: "Block is disabled",
@@ -112,7 +119,9 @@ function ConditionList({
         const text = group
           ? groupLabels[group.match]
           : sentence(
-              condition ? describeCondition(condition, currency) : trace.type.replaceAll("_", " "),
+              condition
+                ? describeCondition(condition, currency, false)
+                : trace.type.replaceAll("_", " "),
             );
         const unchecked = skipped || trace.shortCircuited === true;
         const verdict = trace.passed ? "Passed" : "Did not pass";
@@ -145,19 +154,29 @@ function Skipped({ skipped }: { skipped: readonly TraceSkip[] }) {
   return [...groups].map(([reason, skips]) => {
     const ids = skips.flatMap(({ variantId }) => variantId ?? []);
     const what =
-      ids.length > 3
-        ? `${ids.length} products`
-        : ids.length
-          ? ids.map(formatVariantId).join(", ")
-          : "this rule's offer";
+      ids.length > 1 ? `${ids.length} products` : ids.length ? "a product" : "this rule's offer";
     return (
-      <p key={reason} className="muted" title={ids.length <= 3 ? ids.join(", ") : undefined}>
+      <p key={reason} className="muted">
         Skipped {what}: {label(skipReasons, reason)}
       </p>
     );
   });
 }
 
+export function RuleTable({ children }: { children: React.ReactNode }) {
+  return (
+    <table className="check-results">
+      <thead>
+        <tr>
+          <th>Rule</th>
+          <th>Condition</th>
+          <th>Result</th>
+        </tr>
+      </thead>
+      <tbody>{children}</tbody>
+    </table>
+  );
+}
 function RuleResult({
   rule,
   position,
@@ -172,27 +191,79 @@ function RuleResult({
 }) {
   const [tone, text] = statusBadges[rule.status];
   const checked = rule.status === "matched" || rule.status === "not_matched";
+  if (
+    checked &&
+    rule.match === "all" &&
+    rule.conditions.length &&
+    !rule.conditions.some((condition) => condition.conditions)
+  ) {
+    const currency = saved ? ruleCurrency(saved, storeCurrency) : storeCurrency;
+    const mixed = rule.conditions.some(
+      (condition) => condition.shortCircuited || condition.passed !== (rule.status === "matched"),
+    );
+    return rule.conditions.map((trace, index) => {
+      const condition = sameKind(
+        saved?.conditions.length === rule.conditions.length ? saved.conditions[index] : undefined,
+        trace,
+      );
+      const description = sentence(
+        condition ? describeCondition(condition, currency, false) : trace.type.replaceAll("_", " "),
+      );
+      const last = index === rule.conditions.length - 1;
+      return (
+        <tr key={index}>
+          <th scope="row">
+            {index === 0 && (
+              <>
+                {position}. {saved?.name || "Rule"}
+                {mixed && <p className="muted">{text}</p>}
+              </>
+            )}
+          </th>
+          <td>
+            <span title={description}>
+              {shortenIds(description.replace(/^Subtotal is /, "Subtotal "))}
+            </span>
+            {last && rule.hidesOffers && (
+              <p className="muted">This rule turns off offers for this cart.</p>
+            )}
+            {last && <Skipped skipped={rule.skipped} />}
+          </td>
+          <td>
+            <Badge tone={trace.passed && !trace.shortCircuited ? "ok" : "neutral"}>
+              {trace.shortCircuited ? "Not checked" : trace.passed ? "Matched" : "Did not match"}
+            </Badge>
+          </td>
+        </tr>
+      );
+    });
+  }
   return (
-    <li className="entry">
-      <div className="between">
-        <h4>Rule {position}</h4>
+    <tr>
+      <th scope="row">
+        Rule {position}
+        {saved?.name && " · " + saved.name}
+      </th>
+      <td>
+        {statusNotes[rule.status] && <p className="muted">{statusNotes[rule.status]}</p>}
+        {checked && rule.conditions.length === 0 && (
+          <p className="muted">This rule has no conditions, so it always matches.</p>
+        )}
+        {rule.conditions.length > 1 && <p className="muted">{groupLabels[rule.match]}.</p>}
+        {rule.conditions.length > 0 && (
+          <ConditionList
+            traces={rule.conditions}
+            conditions={saved?.conditions ?? []}
+            currency={saved ? ruleCurrency(saved, storeCurrency) : storeCurrency}
+          />
+        )}
+        {rule.hidesOffers && <p className="muted">This rule turns off offers for this cart.</p>}
+        <Skipped skipped={rule.skipped} />
+      </td>
+      <td>
         <Badge tone={tone}>{text}</Badge>
-      </div>
-      {statusNotes[rule.status] && <p className="muted">{statusNotes[rule.status]}</p>}
-      {checked && rule.conditions.length === 0 && (
-        <p className="muted">This rule has no conditions, so it always matches.</p>
-      )}
-      {rule.conditions.length > 1 && <p className="muted">{groupLabels[rule.match]}.</p>}
-      {rule.conditions.length > 0 && (
-        <ConditionList
-          traces={rule.conditions}
-          conditions={saved?.conditions ?? []}
-          currency={saved ? ruleCurrency(saved, storeCurrency) : storeCurrency}
-        />
-      )}
-      {rule.hidesOffers && <p className="muted">This rule turns off offers for this cart.</p>}
-      <Skipped skipped={rule.skipped} />
-    </li>
+      </td>
+    </tr>
   );
 }
 
@@ -209,12 +280,16 @@ function blockNotes({ reasons, assignment }: TraceBlock): string[] {
 }
 
 function TraceResult({
+  detailsSlot,
   trace,
+  placements,
   ruleset,
   configDigest,
   currency,
 }: {
+  detailsSlot: HTMLDivElement | null;
   trace: OfferTrace;
+  placements: readonly Block[];
   ruleset: Ruleset | undefined;
   currency: RulesetCurrency;
   configDigest: string | undefined;
@@ -228,105 +303,178 @@ function TraceResult({
   const sameConfig = comparable && trace.configDigest === configDigest;
   const savedRules = new Map(sameConfig ? ruleset?.rules.map((rule) => [rule.id, rule]) : []);
   const positions = new Map(rules.map(({ ruleId }, index) => [ruleId, index + 1]));
+  const placement = placements.find((item) => item.key === block?.blockKey);
   const notes = block ? blockNotes(block) : [];
+  const matched = rules.filter((rule) => rule.status === "matched");
+  const holdout =
+    block &&
+    !block.wouldShow &&
+    block.assignment?.assigned &&
+    block.assignment.isHoldout &&
+    block.reasons.length === 1 &&
+    block.reasons[0] === "experiment_variant_hides_block" &&
+    matched.length === 1
+      ? matched[0]
+      : undefined;
   const variantIds = new Set(
     [...offers, ...bindingDrops, ...rules.flatMap((rule) => rule.skipped)].flatMap(
       ({ variantId }) => variantId ?? [],
     ),
   );
-  return (
+  const details = (
     <>
-      <p className="row">
-        <Badge tone={shows ? "ok" : "warn"}>
-          {shows ? "Offer would show" : "No offer would show"}
-        </Badge>
+      <p>
+        Catalog source: <code>{trace.catalogSource}</code>
+      </p>
+      <p>Catalog items loaded: {trace.catalogSize}</p>
+      <p>
+        Bought-together data: <code>{trace.edgeSource}</code>
+      </p>
+      <p>
+        Rule set: <code>{trace.rulesetId}</code>
       </p>
       {block && (
-        <>
-          <h3>Placement block</h3>
-          <p>{block.wouldShow ? "Block would show" : "Block is hidden"}</p>
-          {notes.length > 0 && (
-            <ul className="changes">
-              {notes.map((note) => (
-                <li key={note}>{note}</li>
-              ))}
-            </ul>
-          )}
-        </>
+        <p>
+          Block: <code>{block.blockKey}</code>
+        </p>
       )}
-      <h3>Offers from this ruleset</h3>
-      {offers.length === 0 && <p>This ruleset returned no offer for this cart.</p>}
-      {offers.length > 0 && (
-        <ul className="changes">
-          {offers.map(({ variantId, sourceRuleId }) => {
-            const position = positions.get(sourceRuleId);
-            return (
-              <li key={variantId}>
-                <code title={variantId}>{formatVariantId(variantId)}</code>{" "}
-                {position ? (
-                  <>
-                    from rule {position} (<code>{sourceRuleId}</code>)
-                  </>
-                ) : (
-                  "from the fallback offer"
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      {bindingDrops.map(({ variantId, reason }) => (
-        <p key={variantId} title={variantId}>
-          Skipped {formatVariantId(variantId)}: {label(dropReasons, reason)}
+      {rules.map(({ ruleId }, index) => (
+        <p key={ruleId}>
+          Rule {index + 1}: <code>{ruleId}</code>
         </p>
       ))}
-      {fallbackSkipped && <Skipped skipped={fallbackSkipped} />}
-      <h3>Rule by rule</h3>
-      {comparable && !sameConfig && (
-        <p className="muted">
-          Your store rules changed since this page loaded. Refresh to see the updated rule settings.
+      {[...variantIds].map((variantId) => (
+        <p key={variantId}>
+          Variant: <code>{variantId}</code>
         </p>
-      )}
-      {rules.length === 0 && <p className="muted">This ruleset has no rules.</p>}
-      <ol className="trace-conditions">
-        {rules.map((rule, index) => (
-          <RuleResult
-            key={rule.ruleId}
-            rule={rule}
-            position={index + 1}
-            saved={savedRules.get(rule.ruleId)}
-            storeCurrency={currency}
-          />
-        ))}
-      </ol>
-      <details className="technical">
-        <summary>Technical details</summary>
-        <p>
-          Catalog source: <code>{trace.catalogSource}</code>
-        </p>
-        <p>Catalog items loaded: {trace.catalogSize}</p>
-        <p>
-          Bought-together data: <code>{trace.edgeSource}</code>
-        </p>
-        <p>
-          Ruleset: <code>{trace.rulesetId}</code>
-        </p>
-        {block && (
-          <p>
-            Block: <code>{block.blockKey}</code>
+      ))}
+    </>
+  );
+  return (
+    <>
+      <div className="panel publish-notice between">
+        <div className="row">
+          {shows ? (
+            <Badge tone="ok">Offer would show</Badge>
+          ) : (
+            <>
+              <TriangleAlert size={16} aria-hidden="true" />
+              <Badge tone="warn">No offer would show</Badge>
+            </>
+          )}
+          {holdout ? (
+            <span>
+              Rule {positions.get(holdout.ruleId)} matched, but the block is off for this test
+              group.
+            </span>
+          ) : (
+            block && (
+              <span>
+                {block.wouldShow ? "Block would show" : "Block is hidden"}
+                {notes.length > 0 && ". " + notes.join(". ")}
+              </span>
+            )
+          )}
+        </div>
+        {block && sameConfig && (
+          <WorkspaceLink
+            className="btn-secondary"
+            href={"/blocks?edit=" + encodeURIComponent(block.blockKey)}
+          >
+            Open block
+          </WorkspaceLink>
+        )}
+      </div>
+      <Card className="edit-card">
+        {sameConfig && ruleset && (
+          <div className="card-heading between">
+            <div>
+              <h3>{ruleset.name}</h3>
+              <p className="muted">
+                {block
+                  ? placement && block.found
+                    ? `${blockPlace(placement)} · ${blockTitle(placement, placements)}`
+                    : "Placement unavailable"
+                  : "Rule set only"}
+              </p>
+            </div>
+            <Badge tone={ruleset.enabled ? "ok" : "neutral"}>
+              {ruleset.enabled ? "Active" : "Off"}
+            </Badge>
+          </div>
+        )}
+        <h3 className="card-heading">Rule by rule</h3>
+        {comparable && !sameConfig && (
+          <p className="muted">
+            Your store rules changed since this page loaded. Refresh to see the updated rule
+            settings.
           </p>
         )}
-        {rules.map(({ ruleId }, index) => (
-          <p key={ruleId}>
-            Rule {index + 1}: <code>{ruleId}</code>
-          </p>
+        {rules.length === 0 && <p className="muted">This rule set has no rules.</p>}
+        <RuleTable>
+          {rules.map((rule, index) => (
+            <RuleResult
+              key={rule.ruleId}
+              rule={rule}
+              position={index + 1}
+              saved={savedRules.get(rule.ruleId)}
+              storeCurrency={currency}
+            />
+          ))}
+        </RuleTable>
+        <h3 className="card-heading">Offers from this rule set</h3>
+        {offers.length === 0 && <p>This rule set returned no offer for this cart.</p>}
+        {offers.length > 0 && (
+          <ul className="changes">
+            {offers.map(({ variantId, sourceRuleId, product }) => {
+              const position = positions.get(sourceRuleId);
+              const ruleName = savedRules.get(sourceRuleId)?.name;
+              return (
+                <li key={variantId} className="offer-product-row">
+                  <p className="muted">
+                    {position
+                      ? `From rule ${position}${ruleName ? `: ${ruleName}` : ""}`
+                      : "From the fallback offer"}
+                  </p>
+                  {product?.imageUrl && (
+                    // The store's catalog controls this URL. The browser sends no referrer.
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={product.imageUrl}
+                      alt=""
+                      width="48"
+                      height="48"
+                      referrerPolicy="no-referrer"
+                    />
+                  )}
+                  <div>
+                    <strong>{product?.title || "Product name unavailable"}</strong>
+                    {product && (
+                      <p>
+                        {product.variantTitle &&
+                          product.variantTitle !== "Default Title" &&
+                          `${product.variantTitle} · `}
+                        {formatMinorUnitsMoney(product.priceCents, product.currencyCode)}
+                      </p>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {bindingDrops.map(({ variantId, reason }) => (
+          <p key={variantId}>Skipped a product: {label(dropReasons, reason)}</p>
         ))}
-        {[...variantIds].map((variantId) => (
-          <p key={variantId}>
-            Variant: <code>{variantId}</code>
-          </p>
-        ))}
-      </details>
+        {fallbackSkipped && <Skipped skipped={fallbackSkipped} />}
+      </Card>
+      {detailsSlot ? (
+        createPortal(details, detailsSlot)
+      ) : (
+        <Disclosure className="technical" summary="For developers">
+          {details}
+        </Disclosure>
+      )}
     </>
   );
 }
@@ -362,17 +510,14 @@ async function runCheck(
 
 /** Two blocks can share a heading, so those also say where they appear. */
 function blockOptions(blocks: readonly Block[]) {
-  const titles = blocks.map(blockTitle);
-  return blocks.map((block, index) => ({
-    key: block.key,
-    label:
-      titles.filter((title) => title === titles[index]).length > 1
-        ? `${titles[index]} (${formatSlot(block.slot)})`
-        : titles[index]!,
-  }));
+  return blocks.map((block) => ({ key: block.key, label: blockTitle(block, blocks) }));
 }
 
 export function OfferTracer({
+  detailsSlot = null,
+  actionSlot,
+  cartSlot,
+  shopperSlot,
   rulesets,
   blocks,
   cart,
@@ -380,6 +525,10 @@ export function OfferTracer({
   configDigest,
   currency,
 }: {
+  detailsSlot?: HTMLDivElement | null;
+  actionSlot?: HTMLDivElement | null | undefined;
+  cartSlot?: HTMLDivElement | null;
+  shopperSlot?: HTMLDivElement | null;
   rulesets: readonly Ruleset[];
   blocks: readonly Block[];
   /** The simulated cart, or null while its fields are not valid. */
@@ -404,6 +553,7 @@ export function OfferTracer({
     },
     [tenantId],
   );
+  const selectedRules = rulesets.find(({ id }) => id === rulesetId)?.rules;
   const placements = blocks.filter((block) => blockRulesetKeys(block).includes(rulesetId));
   const blockKey = placements.some(({ key }) => key === chosenBlock) ? chosenBlock : "";
   const subjectToken = shopper.trim();
@@ -427,59 +577,115 @@ export function OfferTracer({
     // Aborted means a newer check, or another store, owns the result area.
     if (!signal.aborted) setCheck({ key: checkKey, ...outcome });
   }
+  const inputs = (
+    <div className="row">
+      <Choice
+        label="Rule set"
+        value={rulesetId}
+        options={rulesets.map(({ id, name }) => [id, name])}
+        onChange={setRulesetId}
+      />
+      <Choice
+        label="Offer block (optional)"
+        value={blockKey}
+        options={[
+          ["", "None"],
+          ...blockOptions(placements).map(({ key, label: name }) => [key, name] as const),
+        ]}
+        onChange={setChosenBlock}
+      />
+    </div>
+  );
+  const shopperField = (
+    <label>
+      Test shopper (optional)
+      <Input
+        spellCheck={false}
+        autoComplete="off"
+        maxLength={128}
+        placeholder="Leave blank unless checking a split test"
+        value={shopper}
+        onChange={(event) => setShopper(event.target.value)}
+      />
+    </label>
+  );
+  const runAction = (
+    <div className="actions">
+      <Button variant="primary" disabled={!cart || pending} onClick={run}>
+        Run live check
+      </Button>
+    </div>
+  );
   return (
-    <section className="panel">
-      <h2>Check why an offer showed or did not show</h2>
-      <p className="muted">
-        Runs a read-only check against your live store rules and catalog. Does not record test
-        visits or change your store.
-      </p>
-      <div className="row">
-        <label>
-          Ruleset
-          <select value={rulesetId} onChange={(event) => setRulesetId(event.target.value)}>
-            {rulesets.map(({ id, name }) => (
-              <option key={id} value={id}>
-                {name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Placement block (optional)
-          <select value={blockKey} onChange={(event) => setChosenBlock(event.target.value)}>
-            <option value="">None</option>
-            {blockOptions(placements).map(({ key, label: title }) => (
-              <option key={key} value={key}>
-                {title}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Test shopper ID (optional)
-          <input
-            spellCheck={false}
-            autoComplete="off"
-            maxLength={128}
-            placeholder="Leave blank unless checking a split test"
-            value={shopper}
-            onChange={(event) => setShopper(event.target.value)}
-          />
-        </label>
-      </div>
-      {!cart && <p className="muted">Fix the simulated cart above to run a check.</p>}
-      <div className="actions">
-        <Button variant="primary" disabled={!cart || pending} onClick={run}>
-          Run live check
-        </Button>
-      </div>
+    <section className="live-check">
+      {cartSlot ? createPortal(inputs, cartSlot) : inputs}{" "}
+      {shopperSlot ? createPortal(shopperField, shopperSlot) : shopperField}
+      {!cart && (
+        <p className="panel publish-notice row">
+          <TriangleAlert size={16} aria-hidden="true" />
+          {currency === null
+            ? "Choose a cart currency to run a live check."
+            : "Fix the simulated cart above to run a check."}
+        </p>
+      )}
+      {actionSlot ? createPortal(runAction, actionSlot) : runAction}{" "}
       <div role="region" aria-live="polite" aria-label="Live check result">
         {pending && <p>Checking your live store…</p>}
-        {current?.status === "failed" && <p className="warning">{current.message}</p>}
+        {current?.status === "failed" && (
+          <div className="panel publish-notice between">
+            <p className="row">
+              <TriangleAlert size={16} aria-hidden="true" />
+              {current.message}
+            </p>
+            {current.message === UNREACHABLE && (
+              <Button variant="secondary" onClick={run}>
+                Try again
+              </Button>
+            )}
+          </div>
+        )}
+        {(!cart || (current?.status === "failed" && current.message === UNREACHABLE)) &&
+          selectedRules && (
+            <>
+              <Card className="edit-card">
+                <h3 className="card-heading">Rule by rule</h3>
+                <RuleTable>
+                  {selectedRules.map((rule, index) =>
+                    (rule.conditions.length ? rule.conditions : [null]).map((condition, i) => (
+                      <tr key={rule.id + ":" + i}>
+                        <th scope="row">
+                          {i === 0 && (
+                            <>
+                              {index + 1}. {rule.name || "Rule"}
+                            </>
+                          )}
+                        </th>
+                        <td>
+                          {condition
+                            ? sentence(
+                                describeCondition(condition, ruleCurrency(rule, currency), false),
+                              )
+                            : "—"}
+                        </td>
+                        <td>—</td>
+                      </tr>
+                    )),
+                  )}
+                </RuleTable>
+              </Card>
+              <Card className="edit-card">
+                <h3 className="card-heading">Offers from this rule set</h3>
+                <p className="muted neutral-result">
+                  {cart ? "No result yet" : "Waiting for a live check"}
+                </p>
+              </Card>
+            </>
+          )}
         {current?.status === "done" && (
           <TraceResult
+            detailsSlot={detailsSlot}
             trace={current.trace}
+            placements={placements}
             ruleset={rulesets.find(({ id }) => id === current.trace.rulesetId)}
             configDigest={configDigest}
             currency={currency}

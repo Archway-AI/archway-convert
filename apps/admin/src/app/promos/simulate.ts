@@ -83,8 +83,14 @@ const firstMatch = <T>(
   return results.find(accepts) ?? results[0]!;
 };
 
-export const cartCents = (thresholdCents: number, state: CartState) =>
-  state === "empty" ? 0 : state === "met" ? thresholdCents : Math.floor(thresholdCents / 2);
+export const cartCents = (thresholdCents: number, state: CartState, currency: string) =>
+  state === "empty"
+    ? 0
+    : state === "met"
+      ? thresholdCents
+      : currency === "USD" && thresholdCents > 9200
+        ? 9200
+        : Math.floor(thresholdCents / 2);
 
 export interface BarScenario {
   readonly device: Device;
@@ -95,8 +101,9 @@ export interface BarScenario {
 
 export function simulateBar(entry: Json, scenario: BarScenario) {
   const threshold = entry["freeShippingThresholdCents"];
-  const cents = typeof threshold === "number" ? cartCents(threshold, scenario.cart) : 0;
   const currencyCode = str(entry["currencyCode"], "USD");
+  const cents =
+    typeof threshold === "number" ? cartCents(threshold, scenario.cart, currencyCode) : 0;
   const config = { ...storefrontConfig(entry), enabled: true } as unknown as SmartBarConfig;
   const cart = {
     currencyCode,
@@ -120,7 +127,7 @@ export function simulateBar(entry: Json, scenario: BarScenario) {
     ? evaluate(excluded)
     : firstMatch(eligibleContexts(entry, scenario.device), evaluate, ({ visible }) => visible);
   if (scenario.visitor === "excluded" && entry["enabled"] === false)
-    return { ...bar, suppressed: "Disabled" };
+    return { ...bar, suppressed: "Off" };
   const suppressed = bar.visible
     ? null
     : bar.reason === "currency_mismatch"

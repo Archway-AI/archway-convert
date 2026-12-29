@@ -1,24 +1,51 @@
-import { Badge } from "@archwayai/ui/ui";
+"use client";
+
+import { Badge, Disclosure } from "@archwayai/ui/ui";
+import { useRef } from "react";
 import { WINDOW_PRESETS } from "../window";
 import { WorkspaceLink } from "./workspace";
 
-/** Links that reload a live report for another date range. Preview data never changes with it. */
 export function DateWindow({ basePath, days }: { basePath: string; days: number }) {
+  const details = useRef<HTMLDetailsElement>(null);
+  const close = () => {
+    if (details.current) details.current.open = false;
+  };
   return (
-    <>
-      <div className="date-window" role="group" aria-label="Date range">
+    <Disclosure
+      className="date-window-select"
+      aria-label="Date range"
+      ref={details}
+      summary={
+        WINDOW_PRESETS.some((preset) => preset === days) ? (
+          `Last ${days} days`
+        ) : (
+          <Badge>Last {days} days</Badge>
+        )
+      }
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !details.current?.open) return;
+        event.stopPropagation();
+        close();
+        details.current.querySelector("summary")?.focus();
+      }}
+    >
+      <div className="date-window">
         {WINDOW_PRESETS.map((preset) => (
           <WorkspaceLink
             key={preset}
-            href={preset === 30 ? basePath : `${basePath}?days=${preset}`}
+            href={
+              preset === 30
+                ? basePath
+                : `${basePath}${basePath.includes("?") ? "&" : "?"}days=${preset}`
+            }
             aria-label={`Last ${preset} days`}
             aria-current={preset === days ? "true" : undefined}
+            onClick={close}
           >
-            {preset}d
+            Last {preset} days
           </WorkspaceLink>
         ))}
       </div>
-      {!WINDOW_PRESETS.some((preset) => preset === days) && <Badge>Last {days} days</Badge>}
-    </>
+    </Disclosure>
   );
 }

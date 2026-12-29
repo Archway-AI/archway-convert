@@ -38,6 +38,18 @@ export async function POST(request: Request) {
   const path = issue?.match(
     /^(?:host|schemaVersion|blocks|rulesets|surveys|promoPlacements|experiments|landingPages)(?:\.\d+)?\b/,
   )?.[0];
+  if (path === "schemaVersion") {
+    const profile = body.value;
+    const missing = profile && typeof profile === "object" && !("schemaVersion" in profile);
+    return json(
+      {
+        error: missing
+          ? "The settings file is missing its format version."
+          : "This settings file uses an unsupported format version.",
+      },
+      422,
+    );
+  }
   return json(
     {
       error: path

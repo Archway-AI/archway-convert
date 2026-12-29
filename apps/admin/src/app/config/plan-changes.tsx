@@ -1,11 +1,17 @@
+import { Disclosure } from "@archwayai/ui/ui";
+import { versionName } from "../experiments/describe";
+import { profileBlockTitle, readBlock } from "../blocks/describe";
 import type { ConfigDomain, ProfileChange } from "@archwayai/convert-config";
+import { promoCurrency, shippingTitle } from "./promo-builder";
+import { partLabels } from "./change-labels";
+import { ruleCurrency, resolveRulesetCurrency } from "./ruleset-currency";
 import { percentText } from "./experiment-builder";
 import { formatMinorUnits, formatMinorUnitsMoney } from "../../money";
 
 const headings: Record<ConfigDomain, string> = {
   promoPlacements: "Promo placement",
   blocks: "Placement block",
-  rulesets: "Ruleset",
+  rulesets: "Rule set",
   surveys: "Survey",
   experiments: "Experiment",
   landingPages: "Landing page",
@@ -42,7 +48,8 @@ export function display(field: string, value: unknown, currency?: string): strin
   if (field === "minWinProbability" && typeof value === "number") return `${percentText(value)}%`;
   if (field.endsWith("PerArm") && typeof value === "number") return value.toLocaleString("en-US");
   if (typeof value === "number") return String(withMoney(field, value, currency));
-  if (typeof value === "string") return value || "blank";
+  if (typeof value === "string")
+    return field === "variantKey" ? versionName(value) : value || "blank";
   if (Array.isArray(value)) {
     if (!value.length) return "none";
     if (value.every((item) => typeof item !== "object")) return value.join(", ");
@@ -71,9 +78,17 @@ function describe(
   currencies: readonly [string | undefined, string | undefined],
 ): Line[] {
   if (JSON.stringify(before) === JSON.stringify(after)) return [];
+  // Only the rule itself can narrow the store currency for the conditions within it.
+  const amounts = (item: unknown, currency: string | undefined) =>
+    path === "rules" && isObject(item)
+      ? (ruleCurrency(item, currency ?? null) ?? undefined)
+      : currency;
   const nested = (keys: Iterable<string>, a: Json, b: Json) =>
     [...new Set(keys)].flatMap((key) =>
-      describe(`${path}.${key}`, key, a[key], b[key], currencies),
+      describe(`${path}.${key}`, key, a[key], b[key], [
+        amounts(a[key], currencies[0]),
+        amounts(b[key], currencies[1]),
+      ]),
     );
   if ((isObject(before) || isObject(after)) && [before, after].every((v) => !v || isObject(v))) {
     const [a, b] = [(before ?? {}) as Json, (after ?? {}) as Json];
@@ -126,11 +141,22 @@ function draftEntry(draft: unknown, { domain, key }: ProfileChange): Json {
   return isObject(entry) ? entry : {};
 }
 
-export function changeLines(change: ProfileChange, draft?: unknown): readonly Line[] {
+export function changeLines(
+  change: ProfileChange,
+  draft?: unknown,
+  baseline?: unknown,
+  sample = false,
+): readonly Line[] {
   const entry = draftEntry(draft, change);
   const replaced = (change.fieldChanges ?? []).map((item) => [item.field, item.before]);
-  const before = entryCurrency({ ...entry, ...Object.fromEntries(replaced) });
-  const after = entryCurrency(entry);
+  const rules = change.domain === "rulesets";
+  const before = rules
+    ? (resolveRulesetCurrency(isObject(baseline) ? baseline : undefined, undefined, sample) ??
+      undefined)
+    : entryCurrency({ ...entry, ...Object.fromEntries(replaced) });
+  const after = rules
+    ? (resolveRulesetCurrency(isObject(draft) ? draft : undefined, undefined, sample) ?? undefined)
+    : entryCurrency(entry);
   return (change.fieldChanges ?? []).flatMap((item) =>
     describe(item.field, item.field, item.before, item.after, [before, after]),
   );
@@ -143,26 +169,134 @@ const pathLabels: Readonly<Record<string, string>> = {
   "guardrails.minWinProbability": "minimum chance to beat control",
 };
 
+const indexedLabels: Readonly<Record<string, string>> = {
+  conditions: "Condition",
+  messages: "Message",
+  triggers: "Trigger",
+  steps: "Step",
+  tiers: "Tier",
+};
+
+function changeLabel(path: string) {
+  if (Object.hasOwn(pathLabels, path)) return pathLabels[path];
+  return path
+    .split(".")
+    .map((piece) => {
+      const [, field, index] = /^([^[]+)\[(\d+)\]$/.exec(piece) ?? [];
+      if (field)
+        return (Object.hasOwn(indexedLabels, field) ? indexedLabels[field] : field) + " " + index;
+      return Object.hasOwn(partLabels, piece)
+        ? partLabels[piece]
+        : piece.replace(/([a-z])([A-Z])/g, "$1 $2");
+    })
+    .join(" · ");
+}
+
 export function PlanChanges({
   changes,
   draft,
+  baseline,
+  sample,
+  compact = false,
 }: {
+  compact?: boolean | "single";
+  baseline?: unknown;
+  sample?: boolean;
   changes: readonly ProfileChange[];
   draft?: unknown;
 }) {
   return changes.map((change) => {
-    const lines = changeLines(change, draft);
+    const lines = changeLines(change, draft, baseline, sample);
+    const profile = change.action === "remove" ? baseline : draft;
+    const entry = draftEntry(profile, change);
+    const block = change.domain === "blocks" && readBlock(entry);
+    const title =
+      compact &&
+      entry["kind"] === "promo_bar" &&
+      typeof entry["freeShippingThresholdCents"] === "number"
+        ? shippingTitle(entry["freeShippingThresholdCents"], promoCurrency(entry))
+        : block && isObject(profile)
+          ? profileBlockTitle(block, profile)
+          : [entry["name"], entry["heading"], entry["title"], entry["prompt"]].find(
+              (value) => typeof value === "string" && value,
+            );
+    const answers = change.fieldChanges?.find((item) => item.field === "options");
+    const answerRows = (value: unknown) => (Array.isArray(value) ? value.filter(isObject) : []);
+    const current = answerRows(answers?.after);
+    const options = [...current, ...answerRows(answers?.before)];
+    const labelFor = (path: string) => {
+      const [, key, field] = /^options\.([^.]+)\.(.+)$/.exec(path) ?? [];
+      const index = options.findIndex((row) => row["key"] === key);
+      if (!field || index < 0) return changeLabel(path);
+      const removed = index >= current.length;
+      return (
+        (removed ? "Previous answer " : "Answer ") +
+        (index + 1 - (removed ? current.length : 0)) +
+        " · " +
+        changeLabel(field)
+      );
+    };
+    const technical = lines.filter((line) => labelFor(line.path) !== changeLabel(line.path));
+    const details = (!title || technical.length > 0) && (
+      <Disclosure summary="Change details" className="technical">
+        <code>{change.key}</code>
+        {technical.map((line) => (
+          <p key={line.path}>
+            <code>{line.path}</code>
+          </p>
+        ))}
+      </Disclosure>
+    );
+    if (
+      compact &&
+      lines.length &&
+      (compact !== "single" ||
+        (lines.length === 1 &&
+          change.action === "update" &&
+          (change.domain === "blocks" ||
+            (change.domain === "promoPlacements" &&
+              lines[0]?.path === "freeShippingThresholdCents") ||
+            (change.domain === "rulesets" && lines[0]?.path === "enabled"))))
+    ) {
+      return lines.map((line, index) => (
+        <div className="publish-plan-row" key={`${change.domain}:${change.key}:${line.path}`}>
+          <div>
+            <h3>{typeof title === "string" ? title : headings[change.domain]}</h3>
+            <p className="muted">
+              {change.domain === "blocks"
+                ? "Block"
+                : change.domain === "promoPlacements"
+                  ? "Promo"
+                  : headings[change.domain]}
+              , {labelFor(line.path)?.toLowerCase()}
+            </p>
+            {index === 0 && details}
+          </div>
+          <dl className="change-values">
+            <div>
+              <dt>Before</dt>
+              <dd>{line.before}</dd>
+            </div>
+            <div>
+              <dt>After</dt>
+              <dd>{line.after}</dd>
+            </div>
+          </dl>
+        </div>
+      ));
+    }
     return (
       <div className="entry" key={change.domain + ":" + change.key}>
-        <h3>{headings[change.domain]}</h3>
+        <h3>{typeof title === "string" ? title : headings[change.domain]}</h3>
         <p>
-          {actions[change.action]} <code>{change.key}</code>
+          {actions[change.action]} {headings[change.domain]}
         </p>
+        {details}
         {lines.length > 0 ? (
-          <ul className="changes">
+          <ul className="changes plan-rows">
             {lines.map((line) => (
               <li key={line.path}>
-                <strong>{pathLabels[line.path] ?? line.path}</strong>
+                <strong>{labelFor(line.path)}</strong>
                 <dl className="change-values">
                   <div>
                     <dt>Before</dt>
@@ -177,7 +311,7 @@ export function PlanChanges({
             ))}
           </ul>
         ) : (
-          change.changedFields && <p>{change.changedFields.join(", ")}</p>
+          change.changedFields && <p>{change.changedFields.map(changeLabel).join(", ")}</p>
         )}
       </div>
     );

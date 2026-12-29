@@ -1,14 +1,17 @@
 "use client";
 import { parseDecimalMoneyToMinorUnits } from "@archwayai/convert-config/currency";
-import { Badge, Button } from "@archwayai/ui/ui";
+import { Badge, Button, Checkbox } from "@archwayai/ui/ui";
 import { useId, useState, type ReactNode } from "react";
 import { formatVariantId } from "../../ids";
 import { formatMinorUnits, formatMinorUnitsMoney } from "../../money";
 import { formatSlot } from "../../slots";
 import { blockSurfaceLabel, blockTones, major, precisionOf } from "../config/block-builder";
+import { resolveRulesetCurrency } from "../config/ruleset-currency";
 import { Choice, Text } from "../config/form-fields";
 import { objects, str, type Json } from "../config/promo-builder";
 import { DevicePreview } from "../device-preview";
+import { readRuleset } from "../rulesets/describe";
+import { previewCart } from "../rulesets/preview";
 import { findSurvey } from "../draft-store";
 import { readSurvey } from "../surveys/describe";
 import { SurveyCard } from "../surveys/survey-preview";
@@ -46,39 +49,52 @@ function QuantityBreaks({ block }: { block: OfferBlock }) {
 }
 
 function ProductOffers({
+  subtotal,
   block,
   profile,
 }: {
+  subtotal: number | undefined;
   block: BlockOf<"upsell_offer" | "smart_cart_cross_sell">;
   profile: Json;
 }) {
   const [subscribe, setSubscribe] = useState(false);
-  const variants = block.blockType === "upsell_offer" ? (block.variantIds ?? []) : [];
+  const ruleSet = readRuleset(
+    objects(profile["rulesets"]).find((row) => row["id"] === block.rulesetKey),
+  );
+  const featured = block.blockType === "upsell_offer" ? block.variantIds : undefined;
+  const match =
+    ruleSet && subtotal !== undefined
+      ? previewCart(
+          ruleSet,
+          1,
+          "US",
+          undefined,
+          subtotal,
+          block.currencyCode ?? resolveRulesetCurrency(profile),
+        )
+      : null;
+  const variants = featured?.length
+    ? featured
+    : (match?.candidates.map((item) => item.variantId) ?? []);
   const source = block.rulesetKey && rulesetName(profile, block.rulesetKey);
-  const products = variants.length
-    ? variants.slice(0, block.maxItems).map((id) => ({ id, name: formatVariantId(id) }))
-    : Array.from({ length: block.maxItems }, (_, index) => ({
-        id: String(index),
-        name: `Sample product ${index + 1}`,
-      }));
+  const products = variants
+    .slice(0, block.maxItems)
+    .map((id) => ({ id, name: formatVariantId(id) }));
   return (
     <div className="preview-block">
       <h3>{block.heading}</h3>
-      {block.blockType === "upsell_offer" && block.mode === "one_click_order_amend" && (
-        <p className="row">
-          <Badge tone="accent">One-click order amend</Badge>
-        </p>
-      )}
       <QuantityBreaks block={block} />
-      {!variants.length && (
+      {!variants.length && !source && (
         <p className="muted">
-          {source
-            ? `Products chosen by ${source}.`
-            : block.blockType === "upsell_offer"
-              ? "Choose a ruleset or featured variants to decide which products appear."
-              : "Choose a ruleset to decide which products appear."}
+          {block.blockType === "upsell_offer"
+            ? "Choose a ruleset or featured variants to decide which products appear."
+            : "Choose a ruleset to decide which products appear."}
         </p>
       )}
+      {ruleSet && !products.length && subtotal === undefined && (
+        <p className="muted">Enter a sample cart subtotal to see the products</p>
+      )}
+      {match && !products.length && <p className="muted">No products for this sample cart.</p>}
       <div className="preview-offers">
         {products.map(({ id, name }) => (
           <div className="preview-offer-card" key={id}>
@@ -90,10 +106,9 @@ function ProductOffers({
       </div>
       {block.blockType === "smart_cart_cross_sell" && block.showSubscriptionToggle && (
         <label className="preview-answer">
-          <input
-            type="checkbox"
+          <Checkbox
             checked={subscribe}
-            onChange={(event) => setSubscribe(event.target.checked)}
+            onCheckedChange={(checked) => setSubscribe(checked === true)}
           />
           Subscribe for repeat delivery
         </label>
@@ -110,22 +125,18 @@ function AddOn({ block }: { block: BlockOf<"smart_cart_addon"> }) {
   return (
     <div className="preview-block">
       <label className="preview-answer">
-        <input
-          type="checkbox"
+        <Checkbox
           checked={chosen.on}
-          onChange={(event) => setChosen({ ...chosen, on: event.target.checked })}
+          onCheckedChange={(checked) => setChosen({ ...chosen, on: checked === true })}
         />
         <strong>{block.heading}</strong>
       </label>
       {block.description && <p>{block.description}</p>}
-      <p className="muted" title={block.variantId}>
-        {formatVariantId(block.variantId)}
-      </p>
+
       <QuantityBreaks block={block} />
       {block.allowSubscriptionUpgrade && (
         <p className="muted">Shoppers can upgrade this to a subscription.</p>
       )}
-      {block.ctaLabel && <Button disabled>{block.ctaLabel}</Button>}
     </div>
   );
 }
@@ -148,18 +159,10 @@ function ProgressBar({
       {unlocked && <h3>{unlocked.completedLabel ?? unlocked.label}</h3>}
       <p id={id}>
         {next
-          ? `${money(next.thresholdCents - subtotal, block.currencyCode)} away from ${next.label}`
+          ? `${money(next.thresholdCents - subtotal, block.currencyCode)} ${next.rewardType === "free_shipping" ? "to free shipping" : "away from " + next.label}`
           : "All rewards unlocked"}
       </p>
       <progress aria-labelledby={id} max={goal} value={Math.min(subtotal, goal)} />
-      <ul>
-        {tiers.map((tier) => (
-          <li key={tier.thresholdCents} className="between">
-            <span>{tier.label}</span>
-            <span className="muted">{money(tier.thresholdCents, block.currencyCode)}</span>
-          </li>
-        ))}
-      </ul>
     </div>
   );
 }
@@ -178,21 +181,15 @@ function FunnelStep({
     <div className="preview-block">
       <h3>{step.heading}</h3>
       {step.subheading && <p>{step.subheading}</p>}
-      <p className="row">
-        {step.discountPercent ? <Badge tone="accent">{step.discountPercent}% off</Badge> : null}
-        {step.timerSeconds ? <Badge>Timer: {timer(step.timerSeconds)}</Badge> : null}
-      </p>
+      {step.discountPercent ? <Badge tone="accent">{step.discountPercent}% off</Badge> : null}
+      {step.timerSeconds ? (
+        <p className="muted">Offer time left · {timer(step.timerSeconds)}</p>
+      ) : null}
       <p className="muted" title={step.variantId}>
         {step.variantId
           ? formatVariantId(step.variantId)
           : step.rulesetKey && `Product chosen by ${rulesetName(profile, step.rulesetKey)}`}
       </p>
-      <div className="row">
-        <Button disabled>Accept offer</Button>
-        <Button variant="secondary" disabled>
-          Decline
-        </Button>
-      </div>
     </div>
   );
 }
@@ -205,16 +202,18 @@ function BlockCard({
 }: {
   block: Block;
   profile: Json;
-  subtotal: number;
+  subtotal: number | undefined;
   stepIndex: number;
 }): ReactNode {
   switch (block.blockType) {
     case "callout_banner":
       return (
         <div className="preview-block" data-tone={block.tone}>
-          <Badge tone={toneBadges[block.tone]}>
-            {blockTones.find(([tone]) => tone === block.tone)?.[1]}
-          </Badge>
+          {block.tone !== "info" && (
+            <Badge tone={toneBadges[block.tone]}>
+              {blockTones.find(([tone]) => tone === block.tone)?.[1]}
+            </Badge>
+          )}
           <h3>{block.title}</h3>
           <p>{block.body}</p>
         </div>
@@ -235,27 +234,41 @@ function BlockCard({
       );
       return (
         <div className="preview-block">
-          <h3>{block.label ?? "Control holdout (no offer)"}</h3>
+          <h3 className="sr-only">{block.label ?? "Comparison group (no offer)"}</h3>
           <p className="muted">
-            Shoppers in this group of {str(experiment?.["name"]) || block.experimentKey} see no
-            offer.
+            This group sees no offer.{" "}
+            <span className="sr-only">{str(experiment?.["name"]) || block.experimentKey}</span>
           </p>
         </div>
       );
     }
     case "smart_cart_progress_bar":
-      return <ProgressBar block={block} subtotal={subtotal} />;
+      return subtotal === undefined ? (
+        <p>Enter a sample subtotal to see progress.</p>
+      ) : (
+        <ProgressBar block={block} subtotal={subtotal} />
+      );
     case "smart_cart_addon":
       return <AddOn block={block} />;
     case "post_purchase_funnel":
       return <FunnelStep step={block.steps[stepIndex]!} profile={profile} />;
     default:
-      return <ProductOffers block={block} profile={profile} />;
+      return <ProductOffers subtotal={subtotal} block={block} profile={profile} />;
   }
 }
 
 /** One block as shoppers meet it. `profile` supplies the surveys, rulesets and experiments it names. */
-export function BlockPreview({ entry, profile }: { entry: Json; profile: Json }) {
+export function BlockPreview({
+  entry,
+  profile,
+  title = "Preview",
+  missingHeading = false,
+}: {
+  entry: Json;
+  profile: Json;
+  title?: string;
+  missingHeading?: boolean;
+}) {
   const block = readBlock(entry);
   const [chosenStep, setChosenStep] = useState("");
   const [typedSubtotal, setSubtotal] = useState<string | null>(null);
@@ -266,58 +279,145 @@ export function BlockPreview({ entry, profile }: { entry: Json; profile: Json })
     steps.findIndex(({ stepKey }) => stepKey === chosenStep),
   );
   const bar = block?.blockType === "smart_cart_progress_bar" ? block : null;
-  const currencyCode = bar?.currencyCode ?? "";
+  // Only the simulated order can fall back to a single profile currency.
+  const currencyCode =
+    bar?.currencyCode || str(entry["currencyCode"]) || resolveRulesetCurrency(profile) || "";
+  const order =
+    title === "Preview" &&
+    block &&
+    [
+      "upsell_offer",
+      "smart_cart_cross_sell",
+      "smart_cart_addon",
+      "smart_cart_progress_bar",
+      "control_holdout",
+      "callout_banner",
+      "post_purchase_funnel",
+    ].includes(block.blockType);
   // Starts halfway to the first reward, so the bar shows some progress.
   const halfway = bar
     ? Math.floor(Math.min(...bar.tiers.map((tier) => tier.thresholdCents)) / 2)
-    : 0;
-  const shownSubtotal = typedSubtotal ?? major(halfway, currencyCode);
-  // An amount that is still being typed counts as an empty cart.
-  const subtotal =
-    parseDecimalMoneyToMinorUnits(shownSubtotal.trim(), precisionOf(currencyCode)) ?? 0;
+    : undefined;
+  const shownSubtotal =
+    typedSubtotal ??
+    (halfway === undefined
+      ? currencyCode
+        ? currencyCode === "USD"
+          ? "92.00"
+          : "92"
+        : ""
+      : major(halfway, currencyCode));
+  const subtotal = shownSubtotal.trim()
+    ? parseDecimalMoneyToMinorUnits(shownSubtotal.trim(), precisionOf(currencyCode))
+    : undefined;
+
+  const subtotalField = (
+    <Text
+      label={currencyCode ? `Sample cart subtotal (${currencyCode})` : "Sample cart subtotal"}
+      currency={currencyCode || undefined}
+      value={shownSubtotal}
+      onChange={setSubtotal}
+    />
+  );
+  const compareSubtotal =
+    order &&
+    block.rulesetKey &&
+    (block.blockType === "smart_cart_cross_sell" ||
+      (block.blockType === "upsell_offer" && !block.variantIds?.length));
 
   return (
     <DevicePreview
-      title="Block preview"
+      comparisonControls={compareSubtotal ? subtotalField : null}
+      title={
+        title === "Preview" && block?.blockType === "control_holdout"
+          ? `${blockSurfaceLabel(block.surface)}, ${formatSlot(block.slot)}`
+          : title
+      }
       notice={
         block?.enabled === false
           ? {
-              badge: "Disabled",
+              badge: "Off",
               text: "Shoppers will not see this block until you enable it.",
             }
           : undefined
       }
+      statesTitle={order ? "" : undefined}
       states={
-        bar ? (
-          <Text
-            label={`Sample cart subtotal (${bar.currencyCode})`}
-            type="number"
-            value={shownSubtotal}
-            onChange={setSubtotal}
-          />
-        ) : steps.length > 1 ? (
+        order &&
+        ["upsell_offer", "smart_cart_progress_bar", "smart_cart_cross_sell"].includes(
+          block.blockType,
+        ) ? (
+          <>
+            {subtotalField}
+            {block.rulesetKey && (
+              <p className="muted">
+                Products are chosen by {rulesetName(profile, block.rulesetKey)}.
+              </p>
+            )}
+            {bar && bar.tiers[0] && (
+              <div className="threshold-preview">
+                <h3>Separate example at {money(bar.tiers[0].thresholdCents, bar.currencyCode)}</h3>
+                <progress value={1} max={1} aria-label="At the threshold" />
+                <p>{bar.tiers[0].completedLabel || bar.tiers[0].label + " unlocked"}</p>
+              </div>
+            )}
+          </>
+        ) : undefined
+      }
+      beforeCanvas={
+        steps.length > 0 ? (
           <Choice
             label="Offer step"
             value={steps[stepIndex]!.stepKey}
-            options={steps.map((step, index) => [
-              step.stepKey,
-              `Step ${index + 1}: ${step.heading}`,
-            ])}
+            options={steps.map((step, index) => [step.stepKey, `Step ${index + 1}`])}
             onChange={setChosenStep}
           />
         ) : undefined
       }
       nav={
-        block && (
-          <div className="preview-nav">
-            {blockSurfaceLabel(block.surface)}
-            <div className="muted">{formatSlot(block.slot)}</div>
+        title !== "Preview" ? undefined : order ? (
+          <div className="preview-nav order-summary">
+            Your order
+            {subtotal !== undefined && (
+              <div className="row">
+                <span className="preview-image" />
+                <span>
+                  Cart item
+                  <br />
+                  {money(subtotal, currencyCode)}
+                </span>
+              </div>
+            )}
           </div>
+        ) : (
+          block &&
+          block.blockType !== "survey_card" && (
+            <div className="preview-nav">
+              {blockSurfaceLabel(block.surface)}
+              <div className="muted">{formatSlot(block.slot)}</div>
+            </div>
+          )
         )
       }
     >
       {block && (
-        <BlockCard block={block} profile={profile} subtotal={subtotal} stepIndex={stepIndex} />
+        <>
+          {" "}
+          {missingHeading ? (
+            <p className="preview-suppressed muted">Enter an offer heading to see the preview.</p>
+          ) : (
+            <BlockCard block={block} profile={profile} subtotal={subtotal} stepIndex={stepIndex} />
+          )}
+          {!missingHeading &&
+            order &&
+            subtotal !== undefined &&
+            block.blockType === "upsell_offer" && (
+              <div className="between preview-total">
+                <span>Total</span>
+                <span>{subtotal !== undefined ? money(subtotal, currencyCode) : "-"}</span>
+              </div>
+            )}
+        </>
       )}
     </DevicePreview>
   );

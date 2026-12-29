@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import "./form-controls";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -117,6 +118,8 @@ const refused = (change: Partial<SurveyForm>) => {
   const result = buildSurveyEntry(saved, { ...form, ...change });
   return result.ok ? "accepted" : result.message;
 };
+const questions = (prompt: string) => [{ parentOptionKey: "social", prompt, allowFreeText: true }];
+
 const draftOf = (...edits: [DraftDomain, Json, Json | null][]) =>
   edits.reduce<WorkspaceDraft | null>(
     (draft, [domain, entry, from]) => stageDomainEdit(draft, domain, base, createEdit(entry, from)),
@@ -164,16 +167,16 @@ describe("survey entries", () => {
   it("refuses to remove an answer that a follow-up depends on", () => {
     const without = rows.filter((row) => row.key !== "social");
     expect(refused({ optionRows: without, maxSelections: "" })).toContain(
-      "depends on option social",
+      "depends on the answer “Social media”",
     );
-    expect(refused({ questionType: "nps" })).toContain("depends on option social");
+    expect(refused({ questionType: "nps" })).toContain("depends on the answer “Social media”");
     const onOther = {
       ...saved,
       followUpQuestions: [{ parentOptionKey: "other", prompt: "Where?", allowFreeText: true }],
     };
     expect(buildSurveyEntry(onOther, { ...form, allowOther: false })).toMatchObject({
       ok: false,
-      message: expect.stringContaining("depends on option other"),
+      message: expect.stringContaining("depends on the answer “Somewhere else”"),
     });
     const { followUpQuestions: _followUps, ...free } = saved;
     expect(built({ optionRows: without, allowOther: false }, free)).toMatchObject({
@@ -448,6 +451,10 @@ describe("drafts across promos and surveys", () => {
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  vi.stubGlobal(
+    "confirm",
+    vi.fn(() => true),
+  );
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   sessionStorage.clear();
   for (const mock of Object.values(router)) mock.mockReset();
@@ -470,7 +477,10 @@ const shown = (selector?: string) =>
   );
 function button(name: string) {
   const match = [...container.querySelectorAll("button")].find(
-    (b) => b.textContent === name || b.getAttribute("aria-label") === name,
+    (b) =>
+      b.textContent === name ||
+      (name === "Publish" && /^Publish \d+ changes?$/.test(b.textContent ?? "")) ||
+      b.getAttribute("aria-label") === name,
   );
   if (!match) throw new Error("No button " + name);
   return match;
@@ -500,47 +510,49 @@ describe("survey preview", () => {
   const count = (selector: string) => container.querySelectorAll(`${frame} ${selector}`).length;
   it("draws every question type", async () => {
     await mount(<SurveyPreview entry={saved} />);
-    expect(shown()).toContain("Checkout survey preview");
+    expect(shown()).toContain("Show the preview as");
+    expect(container.querySelector("[data-slot=card]:has(.device-heading)")?.textContent).toContain(
+      "Show the preview as",
+    );
     expect(shown(frame)).toContain("Order status page");
-    expect(shown(frame)).toContain("Choose up to 2.");
+    expect(shown(frame)).toContain("Choose up to two answers.");
     expect(shown(frame)).toContain("Somewhere else");
-    expect(count("[type=checkbox]")).toBe(4);
+    expect(count("[role=checkbox]")).toBe(4);
     expect(button("Submit response").disabled).toBe(true);
 
     await mount(<SurveyPreview entry={{ ...typed("single_choice"), allowOther: false }} />);
-    expect(count("[type=radio]")).toBe(3);
+    expect(count("[data-slot=radio-group] [type=radio]")).toBe(3);
     expect(shown(frame)).not.toContain("Somewhere else");
     await mount(<SurveyPreview entry={typed("nps")} />);
-    expect(count(".preview-scores button")).toBe(11);
-    expect(shown(frame)).toContain("0: not at all likely");
-    await click("10");
-    expect(button("10").getAttribute("aria-pressed")).toBe("true");
+    expect((field("Score from 0 to 10") as HTMLSelectElement).options).toHaveLength(11);
+    await enter("Score from 0 to 10", "10");
+    expect(field("Score from 0 to 10")!.value).toBe("10");
     await mount(<SurveyPreview entry={typed("open_ended")} />);
     expect(count("textarea")).toBe(1);
     await mount(<SurveyPreview entry={typed("date")} />);
-    expect(count("[type=date]")).toBe(1);
+    expect(count('[placeholder="Choose date"]')).toBe(1);
   });
 
   it("lists the write-in choice once, under the label Commerce would use", async () => {
     const { otherLabel: _label, ...unlabeled } = saved;
     const options = [rows[0], rows[1], other];
     await mount(<SurveyPreview entry={{ ...unlabeled, options, maxSelections: 20 }} />);
-    expect(count("[type=checkbox]")).toBe(3);
+    expect(count("[role=checkbox]")).toBe(3);
     expect(shown(frame)).toContain("Something else");
-    expect(shown(frame)).toContain("Choose up to 3.");
+    expect(shown(frame)).toContain("Choose up to three answers.");
     expect(shown()).not.toContain("will not show this survey");
 
     await mount(<SurveyPreview entry={{ ...saved, options }} />);
-    expect(count("[type=checkbox]")).toBe(3);
+    expect(count("[role=checkbox]")).toBe(3);
     expect(shown(frame)).toContain("Somewhere else");
     expect(shown(frame)).not.toContain("Something else");
 
     const two = { ...typed("single_choice"), options: [rows[0], other] };
     await mount(<SurveyPreview entry={two} />);
-    expect(count("[type=radio]")).toBe(2);
+    expect(count("[data-slot=radio-group] [type=radio]")).toBe(2);
     expect(shown()).toContain("Archway Commerce will not show this survey.");
     await mount(<SurveyPreview entry={{ ...two, allowOther: false }} />);
-    expect(count("[type=radio]")).toBe(2);
+    expect(count("[data-slot=radio-group] [type=radio]")).toBe(2);
     expect(shown()).not.toContain("will not show this survey");
   });
 
@@ -551,9 +563,10 @@ describe("survey preview", () => {
     await mount(<SurveyPreview entry={{ ...free, options: [rows[0], long], maxSelections: 3 }} />);
     expect(shown()).toContain("Archway Commerce will not show this survey.");
     expect(shown()).toContain("Archway Commerce will skip Podcast.");
+    expect(container.querySelector(".warning")?.textContent).toContain("Podcast");
     expect(shown(frame)).not.toContain("Podcast");
-    expect(count("[type=checkbox]")).toBe(2);
-    expect(shown(frame)).toContain("Choose up to 2.");
+    expect(count("[role=checkbox]")).toBe(2);
+    expect(shown(frame)).toContain("Choose up to two answers.");
 
     await mount(
       <SurveyPreview entry={{ ...free, options: [rows[0], rows[1], link], maxSelections: 4 }} />,
@@ -561,7 +574,7 @@ describe("survey preview", () => {
     expect(shown()).not.toContain("will not show this survey");
     expect(shown()).toContain("Archway Commerce will skip https://example.com.");
     expect(shown(frame)).not.toContain("https://example.com");
-    expect(shown(frame)).toContain("Choose up to 3.");
+    expect(shown(frame)).toContain("Choose up to three answers.");
 
     await mount(<SurveyPreview entry={{ ...free, otherLabel: "www.example.com" }} />);
     expect(shown(frame)).not.toContain("www.example.com");
@@ -585,16 +598,19 @@ describe("survey preview", () => {
     expect(shown(frame)).not.toContain("THANKS10");
     await click("Compare devices");
     expect(
-      [...container.querySelectorAll<HTMLElement>(frame)].map((node) => node.dataset["device"]),
+      [...container.querySelectorAll<HTMLElement>(`dialog.device-comparison ${frame}`)].map(
+        (node) => node.dataset["device"],
+      ),
     ).toEqual(["desktop", "mobile"]);
-    await enter("Shopper state", "submitted");
+    await click("Close");
+    await enter("Show the preview as", "submitted");
     for (const node of container.querySelectorAll(frame)) {
-      expect(node.textContent).toContain("Thanks for sharing!");
-      expect(node.textContent).toContain("10% offTHANKS10");
+      expect(node.textContent).toContain("Thank you");
+      expect(node.textContent).toContain("10% offSample code · THANKS10");
     }
     const { incentive: _incentive, ...noCoupon } = saved;
     await mount(<SurveyPreview entry={noCoupon} />);
-    expect(shown(frame)).toContain("Thanks for sharing!");
+    expect(shown(frame)).toContain("Thank you");
     expect(shown(frame)).not.toContain("THANKS10");
   });
 });
@@ -638,7 +654,7 @@ function fakeApi(live: { version: number; digest: string; profile: Json }) {
   return applied;
 }
 
-const toggleOther = () => act(async () => (field('Allow "Other"') as HTMLInputElement).click());
+const toggleOther = () => act(async () => (field("Allow “Other”") as HTMLInputElement).click());
 
 /** The change plan in the open review, one [field, before, after] per setting. */
 const reviewedChanges = () =>
@@ -654,25 +670,25 @@ describe("surveys workspace", () => {
   it("edits, previews, stages and publishes without touching advanced settings", async () => {
     const applied = fakeApi(base);
     await mount(page(editing));
-    expect(shown("h2")).toBe("Edit survey");
+    expect(shown("h1")).toBe("How did you hear about us?");
     expect(container.querySelector(".convert-page")!.hasAttribute("data-focus-mode")).toBe(true);
-    expect(container.querySelector('.back-link[href="/surveys"] svg')).not.toBeNull();
+    expect(container.querySelector('main a[href="/surveys"]')).not.toBeNull();
     expect(shown()).toContain("Unchanged advanced settings: follow-up questions, target countries");
-    await enter("Prompt", "Where did you find us?");
+    await enter("Question", "Where did you find us?");
     expect(shown(".preview-frame")).toContain("Where did you find us?");
     await click("Remove option Social media");
-    expect(shown('[role="alert"]')).toContain("depends on option social");
+    expect(shown('[role="alert"]')).toContain("depends on the answer “Social media”");
     expect(button("Save draft").disabled).toBe(true);
-    await click("Reset edits");
-    await enter("Prompt", "Where did you find us?");
+    await click("Discard");
+    await enter("Question", "Where did you find us?");
     await click("Save draft");
-    expect(shown(".save-bar")).toContain("1 draft change");
-    expect(container.querySelector(".convert-page .save-bar")).toBeNull();
-    await click("Review and publish");
+    expect(shown(".save-bar")).toContain("1 change not published yet");
+    expect(container.querySelector(".convert-page .save-bar")).not.toBeNull();
+    await click("Review changes");
     expect(reviewedChanges()).toEqual([
-      ["prompt", "How did you hear about us?", "Where did you find us?"],
+      ["Prompt", "How did you hear about us?", "Where did you find us?"],
     ]);
-    await click("Apply 1 change");
+    await click("Publish 1 change");
     expect(applied[0]).toMatchObject({ expectedVersion: 7, expectedDigest: D1 });
     expect(findSurvey(applied[0]!["profile"] as Json, "post-delivery")).toEqual({
       ...saved,
@@ -685,18 +701,32 @@ describe("surveys workspace", () => {
     fakeApi(moved({ options: rows.slice(0, 2), slot: "thank_you_after_details" }));
     await mount(page(editing));
     await enter("Option 3", "A friend");
-    await enter("Placement slot", "thank_you_after_details");
+    await enter("Placement", "thank_you_after_details");
     await click("Save draft");
-    await click("Review and publish");
-    expect(shown("dialog")).toMatch(/Live store value ?Search \(search\), Social media \(social\)/);
-    expect(shown("dialog")).toMatch(
-      /Your draft value ?Search \(search\), Social media \(social\), A friend \(friend\)/,
+    await click("Review changes");
+    expect(shown("dialog")).toContain(
+      "Live store valueSearch, Social mediaYour draft valueSearch, Social media, A friend",
     );
+    const details = container.querySelectorAll("dialog details pre");
+    expect(JSON.parse(details[0]!.textContent!)).toEqual(rows.slice(0, 2));
+    expect(JSON.parse(details[1]!.textContent!)).toEqual([
+      ...rows.slice(0, 2),
+      { key: "friend", label: "A friend" },
+    ]);
     expect(shown("dialog h3")).toBe("Options");
     await click("Keep my edit");
-    expect(button("Apply 1 change").disabled).toBe(false);
+    expect(button("Publish 1 change").disabled).toBe(false);
   });
 
+  it("names the answer on each side of a follow-up field conflict", async () => {
+    const draft = draftOf(["surveys", { ...saved, followUpQuestions: questions("Mine?") }, saved]);
+    sessionStorage.setItem(draftStorageKey(SCOPE), JSON.stringify(draft));
+    fakeApi(moved({ followUpQuestions: questions("Live?") }));
+    await mount(page());
+    await click("Review changes");
+    expect(shown("dialog")).toContain("Live? (after Social media)");
+    expect(shown("dialog")).toContain("Mine? (after Social media)");
+  });
   it("shows every difference when the whole survey conflicts", async () => {
     const followUpQuestions = [
       { parentOptionKey: "social", prompt: "Which app?", allowFreeText: true },
@@ -706,16 +736,16 @@ describe("surveys workspace", () => {
     await mount(page(editing));
     await click("Remove option Friend or family");
     await click("Save draft");
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog h3")).toBe("Whole survey");
     const group = (name: string) => shown(`dialog [aria-label="${name} difference"]`);
-    const kept = "Search (search), Social media (social)";
+    const kept = "Search, Social media";
     expect(group("Options")).toBe(
-      `OptionsLive store value${kept}, Friend or family (friend)Your draft value${kept}`,
+      `OptionsLive store value${kept}, Friend or familyYour draft value${kept}`,
     );
-    const social = "Which app? (after social), free text on";
+    const social = "Which app? (after Social media), free text on";
     expect(group("Follow-up questions")).toBe(
-      `Follow-up questionsLive store value${social}; Who told you? (after friend), free text onYour draft value${social}`,
+      `Follow-up questionsLive store value${social}; Who told you? (after Friend or family), free text onYour draft value${social}`,
     );
     expect(container.querySelectorAll('dialog [aria-label$=" difference"]')).toHaveLength(2);
     const [live, mine] = [...container.querySelectorAll("dialog details.technical pre")].map(
@@ -725,7 +755,20 @@ describe("surveys workspace", () => {
     expect(mine).toEqual({ ...saved, options: rows.slice(0, 2) });
     expect(shown("dialog summary")).toBe("View full live and draft values");
     await click("Keep my edit");
-    expect(button("Apply 1 change").disabled).toBe(false);
+    expect(button("Publish 1 change").disabled).toBe(false);
+  });
+
+  it("flags a skipped Commerce answer beside the field until corrected", async () => {
+    await mount(page({ initialNew: true, summaries: undefined }));
+    await enter("Option 1", "a".repeat(101));
+    expect(shown(".answer-edit-row")).toContain("80 characters");
+    expect(shown(".preview-stack")).toContain("Showing the last valid choices.");
+    await enter("Option 1", "https://example.org");
+    expect(container.querySelector(".device-heading")?.textContent).toContain("Compare devices");
+    expect(shown(".answer-edit-row")).toContain("Commerce skips");
+    expect(shown(".answer-edit-row .warning")).toContain("Commerce skips");
+    await enter("Option 1", "Friends");
+    expect(shown(".answer-edit-row")).not.toContain("Commerce skips");
   });
 
   it("refuses an option named Other while Allow Other is on", async () => {
@@ -742,15 +785,21 @@ describe("surveys workspace", () => {
 
   it("creates a survey and refuses a key that is taken", async () => {
     await mount(page({ initialNew: true, summaries: undefined }));
-    expect(shown("h2")).toBe("New survey");
-    expect(field("Max selections")).toBeUndefined();
-    await enter("Question type", "multi_response");
-    expect(field("Max selections")).toBeDefined();
-    await enter("Question type", "open_ended");
+    expect(shown("h1")).toBe("New survey");
+    expect(
+      [...container.querySelectorAll('a[href="/surveys"]')].some(
+        (link) => link.textContent === "Cancel",
+      ),
+    ).toBe(true);
+    expect(field("Survey ID")?.closest("details")?.open).toBe(true);
+    expect(field("Most answers a shopper can choose")).toBeUndefined();
+    await enter("Kind", "multi_response");
+    expect(field("Most answers a shopper can choose")).toBeDefined();
+    await enter("Kind", "open_ended");
     expect(container.querySelector(".option-rows")).toBeNull();
-    await enter("Survey key", "post-delivery");
+    await enter("Survey ID", "post-delivery");
     expect(shown()).toContain("Key post-delivery already exists. Choose another key.");
-    await enter("Survey key", "feedback");
+    await enter("Survey ID", "feedback");
     await click("Save draft");
     expect(router.replace).toHaveBeenCalledWith("/surveys?edit=feedback");
     const [edit] = stagedDomainEdits(readStoredDraft(SCOPE), "surveys");
@@ -767,6 +816,14 @@ describe("surveys workspace", () => {
     await click("Duplicate post-delivery");
     const copy = stagedDomainEdits(readStoredDraft(SCOPE), "surveys").at(-1)!;
     expect(copy.entry).toEqual({ ...mine, key: "post-delivery-copy", enabled: false });
+  });
+
+  it("offers a retry in a survey report when only analytics fail", async () => {
+    await mount(
+      page({ reportKey: "post-delivery", summaries: undefined, reportError: "Unavailable" }),
+    );
+    expect(shown('[role="alert"]')).toContain("Try again");
+    expect(shown("main")).not.toMatch(/No answers yet|No responses yet/);
   });
 
   it("lists drafts beside live results and keeps results without a survey", async () => {
@@ -795,8 +852,9 @@ describe("surveys workspace", () => {
     };
     const retired = { ...summary, surveyKey: "retired", prompt: "Retired question?" };
     const list = { summaries: [summary, retired], days: 14 };
-    await mount(page(list));
+    await mount(page({ ...list, reportKey: "post-delivery" }));
     expect(shown("main")).toContain("$12.50");
+    await mount(page(list));
     expect(shown("main")).toContain("Last 14 days");
     expect(shown("main")).toContain("Retired question?");
     expect(container.querySelector('[aria-label="Edit retired"]')).toBeNull();
@@ -806,10 +864,11 @@ describe("surveys workspace", () => {
       mode: "create",
       entry: { enabled: false },
     });
-    expect(shown("main")).toContain("No responses yet");
     expect(shown("main")).toContain("Draft changes");
+    await mount(page({ ...list, reportKey: "post-delivery-copy" }));
+    expect(shown("main")).toContain("No responses yet");
     await mount(page({ initialEditKey: "post-delivery-copy" }));
-    expect(shown("h2")).toBe("Edit survey");
+    expect(shown("h1")).toBe("How did you hear about us?");
     await mount(page(list));
     // Going back must list the draft, not open it again.
     expect(router.push).toHaveBeenCalledOnce();
@@ -820,7 +879,7 @@ describe("surveys workspace", () => {
 
   it("explains an unknown key and links back", async () => {
     await mount(page({ initialEditKey: "nope" }));
-    expect(shown("main")).toContain("No survey uses the key nope.");
+    expect(shown("main")).toContain("This survey may have been removed or renamed.");
     expect(container.querySelector('.warning a[href="/surveys"]')).not.toBeNull();
   });
 });
@@ -879,8 +938,8 @@ describe("configuration handoff for surveys", () => {
     const loaded = JSON.parse(source().value) as Json;
     expect(findSurvey(loaded, "post-delivery")!["prompt"]).toBe("Edited?");
     expect(findPromo(loaded, "post-delivery")!["messages"]).toEqual(["Edited"]);
-    expect(button("Apply").disabled).toBe(false);
-    await click("Discard");
+    expect(button("Publish").disabled).toBe(false);
+    await click("Discard all");
     expect(source().value).toBe(before);
     expect(sessionStorage).toHaveLength(0);
   });
@@ -899,13 +958,13 @@ describe("configuration handoff for surveys", () => {
     await settle();
     const loaded = source().value;
     await type(broken);
-    await click("Discard");
+    await click("Discard all");
     expect(shown('[role="alert"]')).toContain("make promoPlacements and surveys lists");
     await type(loaded);
     await click("Review changes");
     await settle();
-    expect(button("Apply").disabled).toBe(true);
-    await click("Discard");
+    expect(button("Publish").disabled).toBe(true);
+    await click("Discard all");
     await settle();
     expect(JSON.parse(source().value)).toEqual(JSON.parse(JSON.stringify(profile)));
     expect(container.querySelector(".staged-banner")).toBeNull();
@@ -930,18 +989,18 @@ describe("configuration handoff for surveys", () => {
     await rename();
     await click("Review changes");
     await settle();
-    expect(button("Apply").disabled).toBe(false);
-    await click("Discard");
+    expect(button("Publish").disabled).toBe(false);
+    await click("Discard all");
     expect(findSurvey(JSON.parse(source().value) as Json, "renamed-survey")).toBeDefined();
     expect(shown('[role="alert"]')).toContain(`Source JSON no longer has survey ${key}.`);
-    expect(button("Apply").disabled).toBe(true);
+    expect(button("Publish").disabled).toBe(true);
     await click("Review changes");
     await settle();
-    expect(shown()).toContain("Apply is off until the discarded survey changes are removed.");
-    expect(button("Apply").disabled).toBe(true);
+    expect(shown()).toContain("Publish is off until the discarded survey changes are removed.");
+    expect(button("Publish").disabled).toBe(true);
 
     await type(loaded + "\n");
-    await click("Discard");
+    await click("Discard all");
     await settle();
     expect(JSON.parse(source().value)).toEqual(JSON.parse(before));
     expect(container.querySelector(".staged-banner")).toBeNull();
@@ -953,7 +1012,7 @@ describe("configuration handoff for surveys", () => {
     await click("Load draft changes");
     await settle();
     await type(source().value.replace("post-delivery-copy", "renamed-survey"));
-    await click("Discard");
+    await click("Discard all");
     await click("Restore Source JSON to before load");
     await settle();
     expect(source().value).toBe(before);
