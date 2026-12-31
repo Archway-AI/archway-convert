@@ -1,3 +1,5 @@
+SET LOCAL lock_timeout = '5s';
+
 CREATE OR REPLACE FUNCTION public.archway_tenant_id()
 RETURNS pg_catalog.uuid
 LANGUAGE sql
