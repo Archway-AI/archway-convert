@@ -1,4 +1,6 @@
 "use client";
+import { EditorExtras } from "../editor-extras";
+import { Button } from "@archwayai/ui/ui";
 import {
   traceRuleset,
   type ActionTrace,
@@ -11,7 +13,7 @@ import type {
   RuleAction,
   Ruleset,
 } from "@archwayai/convert-rules-engine/types";
-import { Badge } from "@archwayai/ui/ui";
+import { Card, Badge } from "@archwayai/ui/ui";
 import { useState } from "react";
 import { Choice, Text, Toggle } from "../config/form-fields";
 import { splitList, type Json } from "../config/promo-builder";
@@ -136,21 +138,20 @@ const storeData: Partial<Record<RuleAction["type"], string>> = {
   metafield_references: "product metafields in your live catalog",
 };
 
-function Offers({ trace }: { trace: RulesetTraceResult }) {
-  return [...Map.groupBy(trace.candidates, ({ sourceRuleId }) => sourceRuleId)].map(
-    ([ruleId, offers]) => (
-      <span key={ruleId} className="simulator-offer">
-        <VariantIds ids={offers.map(({ variantId }) => variantId)} />{" "}
-        {trace.usedFallback ? (
-          "from the fallback offer"
-        ) : (
-          <>
-            via <code>{ruleId}</code>
-          </>
-        )}
-      </span>
-    ),
-  );
+function Offers({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceResult }) {
+  return trace.candidates.map(({ variantId, sourceRuleId }) => (
+    <span key={variantId} className="simulator-offer">
+      <strong>
+        {variantId === mugItem.variantId ? mugItem.label : "Product name unavailable"}
+      </strong>{" "}
+      {trace.usedFallback ? "from the fallback offer" : `from ${ruleName(ruleset, sourceRuleId)}`}
+    </span>
+  ));
+}
+
+function ruleName(ruleset: Ruleset, id: string) {
+  const index = ruleset.rules.findIndex((rule) => rule.id === id);
+  return ruleset.rules[index]?.name || (index < 0 ? "a rule" : `Rule ${index + 1}`);
 }
 
 /** What came of a fallback offer that added nothing, after `lead` says why it was tried. */
@@ -189,7 +190,7 @@ function Outcome({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceResu
   if (trace.suppressedByRuleId !== undefined)
     return (
       <>
-        Rule <code>{trace.suppressedByRuleId}</code> matched and turns off recommendations for this
+        {ruleName(ruleset, trace.suppressedByRuleId)} matched and turns off recommendations for this
         cart.
       </>
     );
@@ -200,7 +201,7 @@ function Outcome({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceResu
     <>
       {fromStore.map(({ id, action }) => (
         <span key={id} className="simulator-offer">
-          Rule <code>{id}</code> matched. It picks products from {storeData[action.type]}, so they
+          {ruleName(ruleset, id)} matched. It picks products from {storeData[action.type]}, so they
           are not listed here.
         </span>
       ))}
@@ -217,15 +218,15 @@ function Outcome({ ruleset, trace }: { ruleset: Ruleset; trace: RulesetTraceResu
         !fromStore.length &&
         (!trace.candidates.length || trace.usedFallback) && (
           <span className="simulator-offer">
-            Rule <code>{matched[0]!.id}</code> matched, but it has nothing new to offer this cart.
+            {ruleName(ruleset, matched[0]!.id)} matched, but it has nothing new to offer this cart.
           </span>
         )}
       {fromStore.length > 0 && trace.usedFallback ? (
         <span className="simulator-offer">
-          If they find nothing, shoppers see: <Offers trace={trace} />
+          If they find nothing, shoppers see: <Offers ruleset={ruleset} trace={trace} />
         </span>
       ) : (
-        <Offers trace={trace} />
+        <Offers ruleset={ruleset} trace={trace} />
       )}
       {matched.length > 0 && unused && (
         <span className="simulator-offer">
@@ -249,27 +250,44 @@ function RuleTraces({
   currency: RulesetCurrency;
 }) {
   const rules = new Map<string, Rule>(ruleset.rules.map((rule) => [rule.id, rule]));
-  if (!trace.rules.length) return <p className="muted">This ruleset has no rules yet.</p>;
+
   return (
-    <ol className="trace-conditions">
-      {trace.rules.map(({ ruleId, status }, index) => {
-        const rule = rules.get(ruleId)!;
-        const [tone, text] = statusBadges[status];
-        return (
-          <li key={ruleId} className="entry">
-            <div className="between">
-              <h4>
-                Rule {index + 1}
-                {rule.name && `: ${rule.name}`}
-              </h4>
-              <Badge tone={tone}>{text}</Badge>
-            </div>
-            <RuleSentence rule={rule} currency={currency} />
-            {statusNotes[status] && <p className="muted">{statusNotes[status]}</p>}
-          </li>
-        );
-      })}
-    </ol>
+    <>
+      {!trace.rules.length && <p className="muted">This rule set has no rules yet.</p>}
+      <ol className="trace-conditions draft-outcomes">
+        {trace.rules.map(({ ruleId, status }, index) => {
+          const rule = rules.get(ruleId)!;
+          const [tone, text] = statusBadges[status];
+          return (
+            <li key={ruleId} className="entry">
+              <div className="between">
+                <h4>
+                  Rule {index + 1}
+                  {rule.name && `, ${rule.name}`}
+                </h4>
+                <Badge tone={tone}>
+                  {status === "matched" && rule.stopOnMatch ? "Matched, stops" : text}
+                </Badge>
+              </div>
+              {statusNotes[status] && <p className="muted">{statusNotes[status]}</p>}
+            </li>
+          );
+        })}
+      </ol>
+      <EditorExtras>
+        {trace.candidates.map(({ variantId }) => (
+          <p key={variantId}>
+            Variant: <code className="offer-id">{variantId}</code>
+          </p>
+        ))}
+        {trace.rules.map(({ ruleId }, index) => (
+          <div key={ruleId}>
+            <strong>Rule {index + 1}</strong> <code>{ruleId}</code>
+            <RuleSentence rule={rules.get(ruleId)!} currency={currency} />
+          </div>
+        ))}
+      </EditorExtras>
+    </>
   );
 }
 
@@ -294,6 +312,7 @@ export function RulesetPreview({
     (value: CartForm[K]) =>
       setForm((current) => ({ ...current, [name]: value }));
 
+  const otherItems = inRange(form.otherItems, 0, 50);
   const items = collectCatalogItems([
     profile["rulesets"],
     profile["blocks"],
@@ -312,9 +331,11 @@ export function RulesetPreview({
     ...new Set(ruleset?.rules.flatMap((rule) => untestedInputs(rule.conditions, currency))),
   ];
   return (
-    <div className="promo-preview">
-      <section className="panel" aria-labelledby="simulator-title">
-        <h2 id="simulator-title">Live rule simulator</h2>
+    <div className="promo-preview rule-preview">
+      <Card className="edit-card" aria-labelledby="simulator-title">
+        <h2 className="card-heading" id="simulator-title">
+          Try a cart <Badge tone="warn">Draft rules</Badge>
+        </h2>
         <p className="muted">
           Tests this draft as you edit. Prices and tags here are for testing only.
         </p>
@@ -335,6 +356,25 @@ export function RulesetPreview({
           {selector}
           <Text label={priceLabel} type="number" value={price} onChange={setPrice} />
           <Text label="Quantity" type="number" value={form.quantity} onChange={set("quantity")} />
+        </div>
+
+        <div className="row">
+          <Button
+            variant="secondary"
+            disabled={otherItems === undefined || otherItems >= 50}
+            onClick={() => {
+              if (otherItems !== undefined && otherItems < 50)
+                set("otherItems")(String(otherItems + 1));
+            }}
+          >
+            Add cart item
+          </Button>
+          <small className="muted">
+            {otherItems === undefined ? "Not known" : otherItems} extra items. Count only, no change
+            to subtotal.
+          </small>
+        </div>
+        <div className="row">
           <Choice
             label="Country"
             value={form.country}
@@ -350,8 +390,7 @@ export function RulesetPreview({
             />
           )}
         </div>
-        <details>
-          <summary>More cart and customer inputs</summary>
+        <EditorExtras>
           <div className="row">
             <Text
               label="Cart tags"
@@ -377,30 +416,38 @@ export function RulesetPreview({
               value={form.otherItems}
               onChange={set("otherItems")}
             />
-            <Text
-              label="Shopper tags"
-              placeholder="Separate with commas"
-              value={form.customerTags}
-              onChange={set("customerTags")}
-            />
-            <Text
-              label="Prior orders"
-              type="number"
-              value={form.orderCount}
-              onChange={set("orderCount")}
-            />
-            <Toggle
-              label="Shopper is a subscriber"
-              checked={form.isSubscriber}
-              onChange={set("isSubscriber")}
-            />
           </div>
-        </details>
-        <p>{typeof cart === "string" ? cart : `Subtotal ${show(cart.cart.subtotalCents)}`}</p>
+        </EditorExtras>
+        <div className="row">
+          <Text
+            label="Shopper tags"
+            placeholder="None"
+            value={form.customerTags}
+            onChange={set("customerTags")}
+          />
+          <Toggle
+            label="Shopper has a subscription"
+            checked={form.isSubscriber}
+            onChange={set("isSubscriber")}
+          />{" "}
+          <Text
+            label="Past orders"
+            type="number"
+            value={form.orderCount}
+            onChange={set("orderCount")}
+          />
+        </div>
+        {typeof cart === "string" ? (
+          <p>{cart}</p>
+        ) : (
+          <div className="between cart-subtotal">
+            Subtotal <span>{show(cart.cart.subtotalCents)}</span>
+          </div>
+        )}
         {ruleset?.enabled === false && (
           <p className="preview-suppressed">
-            <Badge>Disabled</Badge> Shoppers will not receive offers from this ruleset until you
-            enable it.
+            <Badge>Off</Badge> Shoppers will not receive offers from this rule set until you enable
+            it.
           </p>
         )}
         {unfinishedRules > 0 && (
@@ -409,19 +456,28 @@ export function RulesetPreview({
             left out of this test.
           </p>
         )}
-        <h3>Result</h3>
-        <p aria-live="polite">
-          {trace && ruleset ? (
+      </Card>
+      <Card className="edit-card">
+        <div className="between card-heading">
+          <h2>Result</h2>
+          {ruleset?.enabled && !!trace?.candidates.length && (
+            <Badge tone="ok">Offer would show</Badge>
+          )}
+        </div>
+        <div aria-live="polite">
+          {unfinishedRules && !ruleset?.rules.length ? (
+            <p className="muted neutral-result">Complete the rule to see a result</p>
+          ) : trace && ruleset ? (
             <Outcome ruleset={ruleset} trace={trace} />
           ) : ruleset ? (
             "Check the simulated cart above."
           ) : (
-            "Finish the ruleset settings to test them."
+            "Finish the rule set settings to test them."
           )}
-        </p>
-        {trace && ruleset && (
+        </div>
+        {trace && ruleset && (ruleset.rules.length > 0 || trace.candidates.length > 0) && (
           <>
-            <h3>Rule by rule</h3>
+            <h3 className="sr-only">Rule by rule</h3>
             {missing.length > 0 && (
               <p className="muted">
                 The simulated cart has no {missing.join(", ")}, so conditions about them see none.
@@ -430,7 +486,7 @@ export function RulesetPreview({
             <RuleTraces ruleset={ruleset} trace={trace} currency={storeCurrency} />
           </>
         )}
-      </section>
+      </Card>
     </div>
   );
 }

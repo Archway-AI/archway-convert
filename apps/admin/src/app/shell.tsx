@@ -1,10 +1,21 @@
 "use client";
-import { useMemo, useState, type ReactNode } from "react";
+import { useSyncExternalStore, useMemo, useState, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
 import { ConvertFrame } from "./convert-frame";
 import { DraftBar } from "./draft-bar";
+import { LeaveDialog } from "./leave-dialog";
 import { DraftProvider } from "./draft-store";
-import { AppWorkspace, EmbeddedContext, FocusModeContext, isRouteActive } from "./workspace";
+import {
+  AppWorkspace,
+  ShopifyNavMenu,
+  AllAppsLink,
+  DraftSlotContext,
+  EditorNoticeSlotContext,
+  EmbeddedContext,
+  FocusModeContext,
+  isRouteActive,
+  subscribeLocation,
+} from "./workspace";
 
 export { AppWorkspace };
 
@@ -39,41 +50,57 @@ export function ConvertShell({
 }: ShellProps) {
   const pathname = usePathname();
   // Decided once for the window. A later change would remount the page and drop unsaved edits.
+  const [queryEmbedded] = useState(initialQueryEmbedded);
   const [embedded] = useState(envEmbedded || initialQueryEmbedded);
   const [inShopify] = useState(shopify);
   const [focusMode, setFocusMode] = useState(false);
-  const context = useMemo(
-    () => ({ embedded, queryEmbedded: embedded && !envEmbedded }),
-    [embedded, envEmbedded],
+  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
+  const [editor, setEditor] = useState<{ dirty: boolean; noticeSlot: HTMLDivElement } | null>(null);
+  const opened = useSyncExternalStore(
+    subscribeLocation,
+    () => window.location.search,
+    () => "",
   );
-  const isReportingRoute = ["/", "/surveys"].some((href) => isRouteActive(pathname, href));
+  const context = useMemo(
+    () => ({ embedded, queryEmbedded, opened }),
+    [embedded, queryEmbedded, opened],
+  );
+  const isReportingRoute = ["/", "/experiments", "/surveys"].some((href) =>
+    isRouteActive(pathname, href),
+  );
 
   return (
     <EmbeddedContext.Provider value={context}>
       <FocusModeContext.Provider value={setFocusMode}>
         <DraftProvider>
-          {embedded ? (
-            <AppWorkspace
-              pathname={pathname}
-              live={isReportingRoute ? reportingConfigured : workspaceConfigured}
-              focusMode={focusMode}
-              shopify={inShopify}
-              footer={<DraftBar />}
-            >
-              {children}
-            </AppWorkspace>
-          ) : (
-            <ConvertFrame
-              pathname={pathname}
-              consoleSignIn={consoleSignIn}
-              browserSignIn={browserSignIn}
-              consoleUrl={consoleUrl}
-              focusMode={focusMode}
-              footer={<DraftBar />}
-            >
-              {children}
-            </ConvertFrame>
-          )}
+          <DraftSlotContext.Provider value={setSlot}>
+            <EditorNoticeSlotContext.Provider value={setEditor}>
+              {inShopify && <ShopifyNavMenu />}
+              {embedded && !inShopify ? (
+                <AppWorkspace
+                  pathname={pathname}
+                  live={isReportingRoute ? reportingConfigured : workspaceConfigured}
+                  focusMode={focusMode}
+                  footer={<DraftBar slot={slot} editor={editor ?? undefined} />}
+                >
+                  {children}
+                </AppWorkspace>
+              ) : (
+                <ConvertFrame
+                  pathname={pathname}
+                  consoleSignIn={consoleSignIn}
+                  browserSignIn={browserSignIn}
+                  consoleUrl={consoleUrl}
+                  focusMode={focusMode}
+                >
+                  {inShopify && <AllAppsLink />}
+                  {children}
+                </ConvertFrame>
+              )}
+              {(!embedded || inShopify) && <DraftBar slot={slot} editor={editor ?? undefined} />}
+              <LeaveDialog />
+            </EditorNoticeSlotContext.Provider>
+          </DraftSlotContext.Provider>
         </DraftProvider>
       </FocusModeContext.Provider>
     </EmbeddedContext.Provider>

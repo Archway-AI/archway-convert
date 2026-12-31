@@ -189,17 +189,20 @@ export async function loadConfigBaseline(
   if (!granted && request && gatewayTenantMismatch(request))
     return unavailable(403, "tenant_mismatch");
   const api = configExportApi(principalTenant(granted, request), isShopifyPrincipal(granted));
-  if (!api) return granted ? unavailable(503, "api_unconfigured") : preview();
+  if (!api) {
+    if (granted) return unavailable(503, "api_unconfigured");
+    return hasLiveConfigSource() ? unavailable(502, "api_unavailable") : preview();
+  }
   const token = granted
     ? granted.authorization
     : authorization && gatewayAuthorization(new Headers({ authorization }));
-  if (!token) return preview("Sign in through Archway Console to load the live profile.");
+  if (!token) return unavailable(401, "unauthorized");
   try {
     const response = await fetch(withTenantQuery(api.export, api.tenantId), {
       method: "GET",
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(5000),
+      ...(request ? { signal: request.signal } : {}),
       headers: { authorization: token, accept: "application/json" },
     });
     if (!response.ok) {
@@ -209,7 +212,9 @@ export async function loadConfigBaseline(
       } else {
         void response.body?.cancel().catch(() => {});
       }
-      throw new Error();
+      if (!granted && response.status === 403) return unavailable(403, "forbidden");
+      if (!granted && response.status === 401) return unavailable(401, "unauthorized");
+      return unavailable(502, "api_unavailable");
     }
     const parsedBody = await readJsonBodyWithLimit(response);
     if (!parsedBody.ok || !parsedBody.value || typeof parsedBody.value !== "object") {
@@ -237,10 +242,9 @@ export async function loadConfigBaseline(
       };
     }
   } catch {
-    // Fall through to the read-only preview.
+    return unavailable(502, "api_unavailable");
   }
-  if (granted) return unavailable(502, "api_unavailable");
-  return preview("The live profile is unavailable. Showing the sample profile.");
+  return unavailable(502, "api_unavailable");
 }
 
 export type WorkspaceProfileResult =
@@ -309,7 +313,11 @@ export interface ConfigAuditEntry {
 
 export type ConfigAuditResult =
   | { readonly source: "preview" }
-  | { readonly source: "live"; readonly entries: readonly ConfigAuditEntry[] }
+  | {
+      readonly source: "live";
+      readonly entries: readonly ConfigAuditEntry[];
+      readonly timeZone?: string | undefined;
+    }
   | { readonly source: "error"; readonly status: number; readonly error: string };
 
 /** The read endpoint for GET /v1/config/audit, next to whichever export endpoint is configured. */
@@ -381,6 +389,16 @@ function readAuditEntry(raw: unknown): ConfigAuditEntry | null {
     : null;
 }
 
+function validTimeZone(timeZone: unknown): timeZone is string {
+  if (typeof timeZone !== "string") return false;
+  try {
+    Intl.DateTimeFormat("en", { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * GET /v1/config/audit for the verified store, as an HTTP status and body. Pass `request` from a
  * route handler to apply the cross-origin and `?tenantId=` narrowing checks. Fields the page does
@@ -412,7 +430,7 @@ export async function readConfigAudit(
       method: "GET",
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(5000),
+      ...(request ? { signal: request.signal } : {}),
       headers: { authorization: token, accept: "application/json" },
     });
     if (!response.ok) {
@@ -427,9 +445,10 @@ export async function readConfigAudit(
       if (response.status === 401) return failure(401, "unauthorized");
       return response.status === 422 ? failure(422, "unsafe_audit_output") : outage;
     }
+    const invalid = failure(502, "invalid_audit");
     const parsed = await readJsonBodyWithLimit(response);
-    if (!parsed.ok || !parsed.value || typeof parsed.value !== "object") return outage;
-    const { tenantId: answered, entries } = parsed.value as Record<string, unknown>;
+    if (!parsed.ok || !parsed.value || typeof parsed.value !== "object") return invalid;
+    const { tenantId: answered, entries, timeZone } = parsed.value as Record<string, unknown>;
     const tenantId = answeredTenant(api.tenantId, answered);
     if (
       tenantId === undefined ||
@@ -437,9 +456,18 @@ export async function readConfigAudit(
       !Array.isArray(entries) ||
       entries.length > Number(limit)
     )
-      return outage;
+      return invalid;
     const clean = entries.map(readAuditEntry);
-    return clean.includes(null) ? outage : { status: 200, body: { tenantId, entries: clean } };
+    return clean.includes(null)
+      ? invalid
+      : {
+          status: 200,
+          body: {
+            tenantId,
+            entries: clean,
+            ...(validTimeZone(timeZone) ? { timeZone } : {}),
+          },
+        };
   } catch {
     return outage;
   }
@@ -460,6 +488,10 @@ export async function loadConfigAudit(
   if (!hasLiveConfigSource()) return { source: "preview" };
   const { status, body } = await readConfigAudit(authorization, String(limit));
   return status === 200
-    ? { source: "live", entries: (body as { entries: ConfigAuditEntry[] }).entries }
+    ? {
+        source: "live",
+        entries: (body as { entries: ConfigAuditEntry[] }).entries,
+        timeZone: (body as { timeZone?: string }).timeZone,
+      }
     : { source: "error", status, error: (body as { error: string }).error };
 }

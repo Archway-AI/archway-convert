@@ -11,7 +11,7 @@ import { RulesetsWorkspace } from "./rulesets-workspace";
 export const dynamic = "force-dynamic";
 
 type Param = string | string[] | undefined;
-type RulesetsProps = { searchParams?: Promise<{ edit?: Param; new?: Param }> };
+type RulesetsProps = { searchParams?: Promise<{ check?: Param; edit?: Param; new?: Param }> };
 const single = (value: Param) => (typeof value === "string" && value ? value : undefined);
 
 // Next rejects a page whose props argument may be undefined, so "no props" is a separate overload.
@@ -36,7 +36,7 @@ export default async function Rulesets(props?: RulesetsProps) {
     if (auth.kind === "denied")
       return (
         <ReportError
-          title="Rulesets"
+          title="Offer rules"
           error={auth.error}
           status={auth.status}
           consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
@@ -49,7 +49,7 @@ export default async function Rulesets(props?: RulesetsProps) {
   if (baseline.source === "unavailable" || (live && baseline.source !== "live"))
     return (
       <ReportError
-        title="Rulesets"
+        title="Offer rules"
         error={baseline.source === "unavailable" ? baseline.error : undefined}
         status={baseline.source === "unavailable" ? baseline.status : undefined}
         consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
@@ -57,6 +57,7 @@ export default async function Rulesets(props?: RulesetsProps) {
     );
   return (
     <RulesetsWorkspace
+      initialCheck={query?.check === "1"}
       source={baseline.source}
       version={baseline.version}
       digest={baseline.digest}

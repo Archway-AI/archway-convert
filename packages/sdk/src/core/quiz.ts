@@ -170,11 +170,15 @@ function remaining(quiz: QuizDefinition, key: string, seen = new Set<string>()):
   return 1 + Math.max(0, ...edges.map((e) => remaining(quiz, e, nextSeen)));
 }
 
+export function quizQuestionCount(quiz: QuizDefinition, state: QuizState) {
+  return state.history.length - 1 + remaining(quiz, state.history.at(-1) ?? "");
+}
+
 export function quizProgressPercent(quiz: QuizDefinition, state: QuizState): number {
   if (state.phase !== "question") return 100;
   const done = state.history.length - 1;
-  const left = remaining(quiz, state.history.at(-1) ?? "");
-  return done + left === 0 ? 0 : Math.floor((100 * done) / (done + left));
+  const total = quizQuestionCount(quiz, state);
+  return total === 0 ? 0 : Math.floor((100 * done) / total);
 }
 
 const EMAIL_RE = /^[^\s@<>]{1,64}@[^\s@<>]{1,185}\.[A-Za-z]{2,63}$/;

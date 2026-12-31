@@ -1,18 +1,19 @@
 "use client";
-import { Button } from "@archwayai/ui/ui";
+import { TriangleAlert, Upload } from "lucide-react";
+import { PageHeader } from "../../page-header";
+import { Badge, Disclosure, Button, Card, EmptyState } from "@archwayai/ui/ui";
 import type { ProfileDiffPlan } from "@archwayai/convert-config";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import {
   allStagedEdits,
   applyStagedDraft,
   malformedLists,
   reconcileDraftWithBaseline,
   revertStagedDraft,
-  stagedDomains,
   useWorkspaceDraft,
   withoutPublished,
-  type DraftDomain,
   type LoadedBaseline,
+  useDraftStore,
   type UnresolvedEdit,
   type WorkspaceDraft,
 } from "../draft-store";
@@ -21,8 +22,10 @@ import { isLocked, submitApply, submitPlan, type EditorState } from "./model";
 import { PlanChanges } from "./plan-changes";
 import type { Json } from "./promo-builder";
 import { Sep } from "../../sep";
+import { WorkspaceLink } from "../workspace";
+import { countChanges, stagedChanges, StagedReview } from "../draft-bar";
 
-export type EditorView = "review" | "source";
+export type EditorView = "review" | "source" | "transfer";
 
 /** Without a loaded workspace there is no scope, so no draft can be read. */
 const UNKNOWN_WORKSPACE: LoadedBaseline = {
@@ -43,29 +46,8 @@ interface LoadedDraft {
 
 type Handoff = "offered" | "loaded" | "stuck" | "invalid" | "malformed" | "conflict";
 
-/** How the banner names the page, list and entries of each part of a draft. */
-const domainNames = {
-  promos: { page: "Promos", list: "promoPlacements", entry: "promo" },
-  surveys: { page: "Surveys", list: "surveys", entry: "survey" },
-  blocks: { page: "Blocks", list: "blocks", entry: "block" },
-  landingPages: { page: "Landing pages", list: "landingPages", entry: "landing page" },
-  rulesets: { page: "Rulesets", list: "rulesets", entry: "ruleset" },
-  experiments: { page: "Overview", list: "experiments", entry: "experiment" },
-} as const satisfies Record<DraftDomain, unknown>;
-
-/** "A", "A and B" or "A, B and C". */
-const joinList = (items: readonly string[]) =>
-  items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : (items[0] ?? "");
-
-function draftSource(draft: WorkspaceDraft | null) {
-  const names = stagedDomains(draft).map((domain) => domainNames[domain]);
-  return {
-    kind: names.length === 1 ? `${names[0]!.entry} ` : "",
-    pages: joinList(names.map(({ page }) => page)),
-    lists: names.map(({ list }) => list),
-  };
-}
-
+import { domainNames, joinList, draftSource, confirmDiscard } from "../draft-summary";
+import { useUnsavedEdits } from "../leave";
 const describeUnresolved = ({ domain, key, matches, reason }: UnresolvedEdit) =>
   reason === "currency_dependency"
     ? `Source JSON changed amounts or currency on ${domainNames[domain].entry} ${key} after loading draft changes.`
@@ -95,15 +77,15 @@ function handoffWarning(
           ...unresolved.map(describeUnresolved),
           ...(keys ? [`The discarded changes may still be there under another ${id}.`] : []),
           ...(currency ? ["Discarding now would put those amounts in the wrong currency."] : []),
-          "Apply stays off until this is settled.",
+          "Publish stays off until this is settled.",
           ...(keys ? [`Make each ${id} name exactly one entry.`] : []),
           ...(currency
             ? ["Set the currency back to what it was before load and check the amounts."]
             : []),
-          "Then select Discard again. You can also restore Source JSON to before load, which drops every edit made here since.",
+          "Then select Discard all again. You can also restore Source JSON to before load, which drops every edit made here since.",
         ].join(" ");
       }
-      return `The discarded ${kind}changes are still in Source JSON because it could not be read. Apply stays off until they are removed. Fix the syntax and make ${joinList(lists)} ${lists.length > 1 ? "lists" : "a list"}, then select Discard again.`;
+      return `The discarded ${kind}changes are still in Source JSON because it could not be read. Publish stays off until they are removed. Fix the syntax and make ${joinList(lists)} ${lists.length > 1 ? "lists" : "a list"}, then select Discard all again.`;
     default:
       return null;
   }
@@ -118,6 +100,7 @@ export default function Editor({
   tenantId,
   workspace,
   initialView = "review",
+  pageReview = false,
 }: {
   initialProfile: string;
   baselinePlan: ProfileDiffPlan;
@@ -129,7 +112,16 @@ export default function Editor({
   /** The loaded workspace, which decides whose staged changes this page may offer. */
   workspace?: LoadedBaseline;
   initialView?: EditorView;
+  pageReview?: boolean;
 }) {
+  const transfer = initialView === "transfer";
+  const [saved, setSaved] = useState(initialProfile);
+  const [rejectedPlan, setRejectedPlan] = useState<ProfileDiffPlan | null>(null);
+  const [fileName, setFileName] = useState("");
+  const [fileError, setFileError] = useState("");
+  const fileInput = useRef<HTMLInputElement>(null);
+  const fileRead = useRef(0);
+  const publishing = useRef(false);
   const [text, setText] = useState(initialProfile);
   const [sourceOpen, setSourceOpen] = useState(initialView === "source");
   const [tracked, setTracked] = useState({ version: currentVersion, digest: currentDigest });
@@ -139,12 +131,14 @@ export default function Editor({
     reviewed: true,
   });
   const drafts = useWorkspaceDraft(workspace ?? UNKNOWN_WORKSPACE, false);
+  const activeWorkspace = useDraftStore().workspace;
   const [handoff, setHandoff] = useState<Handoff>("offered");
   const [malformed, setMalformed] = useState<readonly string[]>([]);
   /** The loaded edits that the last Discard could not find in Source JSON. */
   const [unresolved, setUnresolved] = useState<readonly UnresolvedEdit[]>([]);
   const [loadedDraft, setLoadedDraft] = useState<LoadedDraft | null>(null);
   // After a stuck Discard only the loaded copy still says what has to come out.
+  useUnsavedEdits(text !== saved && !(loadedDraft?.after === text && loadedDraft.before === saved));
   const source = draftSource(drafts.draft ?? loadedDraft?.draft ?? null);
   const warning = handoffWarning(handoff, source, malformed, unresolved);
   const staged = allStagedEdits(drafts.draft).length;
@@ -172,7 +166,7 @@ export default function Editor({
           if (!signal.aborted)
             setState({
               status: "error",
-              message: "Validation unavailable. Select Validate to retry.",
+              message: "Validation unavailable. Select Validate to try again.",
             });
         }
       },
@@ -186,12 +180,36 @@ export default function Editor({
 
   const plan = state.status === "valid" && state.reviewed ? state.plan : null;
   const locked = isLocked(state);
+  const displayedPlan = plan ?? rejectedPlan;
+  const retained =
+    sourceOpen &&
+    !transfer &&
+    state.status === "error" &&
+    !displayedPlan &&
+    drafts.draft &&
+    loadedDraft &&
+    handoff === "loaded"
+      ? loadedDraft
+      : null;
+  const retainedChanges = retained && stagedChanges(retained.draft);
+  const changeCount = displayedPlan?.changes.length ?? retainedChanges?.length ?? 0;
+  const publishBlocked = !applyEnabled || !plan?.hasChanges || locked || handoff === "stuck";
   async function apply() {
-    if (!applyEnabled || !plan?.hasChanges || handoff === "stuck") return;
+    if (publishBlocked || !plan || publishing.current) return;
+    if (
+      !window.confirm(
+        `Publish ${countChanges(changeCount)}? These changes reach shoppers right away.`,
+      )
+    )
+      return;
+    publishing.current = true;
+    setRejectedPlan(plan);
     setState({ status: "applying" });
     const outcome = await submitApply(text, tracked, tenantId);
     if (outcome.ok) {
       const profile = readDraft(text);
+      setSaved(text);
+      setRejectedPlan(null);
       setTracked(outcome.tracked);
       // The loaded changes are live now, so there is nothing left here to undo.
       setLoadedDraft(null);
@@ -202,9 +220,41 @@ export default function Editor({
         );
     }
     setState({ status: outcome.ok ? "applied" : "error", message: outcome.message });
+    publishing.current = false;
+  }
+
+  function downloadSettings() {
+    const url = URL.createObjectURL(new Blob([saved], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "convert-profile.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+
+  async function chooseFile(file: File | undefined) {
+    if (!file) return;
+    const revision = ++fileRead.current;
+    setFileError("");
+    if (file.size > 1_048_576) {
+      setFileError("Choose a settings file of 1 MiB or smaller.");
+      return;
+    }
+    try {
+      const contents = await file.text();
+      if (revision !== fileRead.current) return;
+      setFileName(file.name);
+      setSourceOpen(true);
+      edit(contents, "live");
+    } catch {
+      if (revision === fileRead.current)
+        setFileError("Could not read the settings file. Choose it again.");
+    }
   }
 
   function edit(next: string, mode: "live" | "plan") {
+    ++fileRead.current;
+    setRejectedPlan(null);
     setText(next);
     setState({ status: "checking", mode });
   }
@@ -241,6 +291,7 @@ export default function Editor({
   }
 
   function discardStaged() {
+    if (drafts.draft && !confirmDiscard(drafts.draft)) return;
     drafts.update(() => null);
     if (!loadedDraft) return setHandoff("offered");
     const { before, beforeProfile, after, draft } = loadedDraft;
@@ -254,6 +305,7 @@ export default function Editor({
 
   function showSource(open: boolean) {
     setSourceOpen(open);
+    if (transfer) return;
     const url = new URL(window.location.href);
     if ((url.searchParams.get("view") === "source") === open) return;
     if (open) url.searchParams.set("view", "source");
@@ -261,15 +313,309 @@ export default function Editor({
     window.history.replaceState(null, "", url);
   }
 
+  const sourceFields = (
+    <>
+      {!retained && (
+        <label htmlFor="profile">
+          Source settings <span className="muted">convert-profile.json</span>
+        </label>
+      )}
+      <p className="muted">Never add passwords, API keys, or customer data.</p>
+      <textarea
+        autoComplete="off"
+        id="profile"
+        aria-invalid={state.status === "error"}
+        aria-describedby={state.status === "error" ? "source-error" : undefined}
+        rows={retained ? 4 : sourceOpen ? 8 : 19}
+        spellCheck={false}
+        wrap="off"
+        readOnly={locked}
+        value={text}
+        onChange={(event) => edit(event.target.value, "live")}
+      />
+      {state.status === "error" && (
+        <p id="source-error" className="field-error">
+          {state.message}
+        </p>
+      )}
+      {!transfer && (
+        <div className="actions">
+          {retained && (
+            <>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      "Restore the source from before load? This removes all edits made here since loading. Your draft stays saved.",
+                    )
+                  )
+                    finishDiscard(retained.before);
+                }}
+              >
+                Restore before load
+              </Button>
+              <Button variant="secondary" disabled>
+                Load draft changes
+              </Button>
+            </>
+          )}
+          <Button
+            variant="secondary"
+            disabled={locked}
+            onClick={() => setState({ status: "checking", mode: "validate" })}
+          >
+            Validate
+          </Button>
+          {!retained && (
+            <Button
+              variant="secondary"
+              disabled={locked}
+              onClick={() => setState({ status: "checking", mode: "plan" })}
+            >
+              Review changes
+            </Button>
+          )}
+        </div>
+      )}
+    </>
+  );
+  const sourceTools = (
+    <Disclosure
+      className={
+        retained ? "source-correction" : transfer ? "file-source" : "source-tools publish-tools"
+      }
+      summary="For developers"
+      open={sourceOpen || undefined}
+      openOnError
+    >
+      {!transfer && (
+        <div className="between">
+          {retained ? (
+            <label htmlFor="profile">Source settings</label>
+          ) : (
+            <h3>{sourceOpen ? "Source settings" : "Guided builders"}</h3>
+          )}
+          {!retained && (
+            <Button
+              variant="ghost"
+              aria-expanded={sourceOpen}
+              aria-controls="source-editor"
+              onClick={() => showSource(!sourceOpen)}
+            >
+              {sourceOpen ? "Hide Source JSON" : "Source JSON"}
+            </Button>
+          )}
+        </div>
+      )}
+      {!transfer && (
+        <div hidden={sourceOpen} className="guided-tools">
+          <GuidedBuilders
+            profileText={text}
+            locked={locked}
+            onUpdateProfile={(next) => edit(next, "plan")}
+          />
+        </div>
+      )}
+      <div id="source-editor" hidden={!transfer && !sourceOpen}>
+        {sourceFields}
+      </div>
+      {plan && (
+        <p className="technical">
+          Proposed SHA-256 <code className="digest">{plan.desiredDigest}</code>
+        </p>
+      )}
+    </Disclosure>
+  );
+  if (
+    pageReview &&
+    !sourceOpen &&
+    state.status === "valid" &&
+    text === saved &&
+    activeWorkspace &&
+    drafts.ready &&
+    drafts.draft &&
+    staged > 0
+  ) {
+    return (
+      <>
+        <StagedReview
+          surface="page"
+          workspace={activeWorkspace}
+          draft={drafts.draft}
+          onDiscard={() => drafts.update(() => null)}
+          onClose={() => {}}
+          onPublished={(message, baseline) => {
+            const next = JSON.stringify(baseline.profile, null, 2);
+            setSaved(next);
+            setText(next);
+            setTracked(baseline);
+            setState({ status: "applied", message });
+          }}
+        />
+        <Fragment key="source-tools">{sourceTools}</Fragment>
+      </>
+    );
+  }
+
+  if (
+    pageReview &&
+    drafts.ready &&
+    !staged &&
+    !sourceOpen &&
+    text === saved &&
+    (state.status === "applied" || state.status === "valid")
+  ) {
+    return (
+      <>
+        <PageHeader
+          title="Publish"
+          sample={workspace?.source === "sample"}
+          shopDomain={workspace?.shopDomain}
+        />
+        {state.status === "applied" && (
+          <div className="panel publish-notice between" role="status">
+            <span className="row">
+              <TriangleAlert size={16} aria-hidden="true" />
+              {state.message}
+            </span>
+            <WorkspaceLink className="btn-secondary" href="/config?view=activity">
+              Activity
+            </WorkspaceLink>
+          </div>
+        )}
+        <EmptyState
+          className="convert-list-empty"
+          title="No changes to publish"
+          description="Edits saved to your draft will appear here."
+        >
+          {state.status === "valid" && (
+            <p className="muted">
+              Version {tracked.version} is {workspace?.source === "sample" ? "in preview" : "live"}
+            </p>
+          )}
+        </EmptyState>
+        <Fragment key="source-tools">{sourceTools}</Fragment>
+      </>
+    );
+  }
+
+  const validFile = transfer && state.status === "valid" && !fileError;
+  const reviewActions = (
+    <div className="actions">
+      {validFile && <Badge tone="ok">These settings are valid</Badge>}
+      {/* The other Review changes button is in Source JSON, so a closed section still needs a way to review. */}
+      {transfer && (
+        <Button
+          variant="secondary"
+          disabled={locked}
+          onClick={() => setState({ status: "checking", mode: "validate" })}
+        >
+          Validate
+        </Button>
+      )}
+      {(transfer ||
+        (!sourceOpen && !plan && (state.status === "valid" || state.status === "error"))) && (
+        <Button
+          variant={transfer ? "primary" : "secondary"}
+          disabled={locked}
+          onClick={() => setState({ status: "checking", mode: "plan" })}
+        >
+          Review changes
+        </Button>
+      )}
+    </div>
+  );
+
   return (
     <>
-      {(staged > 0 || handoff === "stuck") && (
+      <PageHeader
+        title={transfer ? "Import and export" : "Publish"}
+        sample={workspace?.source === "sample"}
+        shopDomain={workspace?.shopDomain}
+      >
+        {(staged > 0 || handoff === "stuck") && (
+          <Button variant="secondary" disabled={locked} onClick={discardStaged}>
+            Discard all
+          </Button>
+        )}
+        {(!transfer || changeCount > 0) && (
+          <Button
+            variant={transfer ? "secondary" : "primary"}
+            disabled={publishBlocked}
+            onClick={apply}
+          >
+            {changeCount ? `Publish ${countChanges(changeCount)}` : "Publish"}
+          </Button>
+        )}
+      </PageHeader>
+      {transfer ? (
+        <>
+          <Card className="panel settings-file">
+            <div className="between">
+              <div>
+                <h2>Download settings</h2>
+                <p className="muted">
+                  Offer rules, blocks, experiments, promos, surveys and landing pages
+                </p>
+              </div>
+              <Button variant="secondary" onClick={downloadSettings}>
+                Download file
+              </Button>
+            </div>
+            <div className="between">
+              <div>
+                <h2>Upload settings</h2>
+                <p className="muted">Nothing changes until you review and publish</p>
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={locked}
+                onClick={() => fileInput.current?.click()}
+              >
+                <Upload size={14} aria-hidden="true" /> Choose file
+              </Button>
+              <input
+                hidden
+                ref={fileInput}
+                type="file"
+                aria-label="Choose settings file"
+                accept=".json,application/json"
+                disabled={locked}
+                onChange={(event) => {
+                  void chooseFile(event.currentTarget.files?.[0]);
+                  event.currentTarget.value = "";
+                }}
+              />
+            </div>
+            {fileName && <p>Settings file: {fileName}</p>}
+            {fileError && (
+              <p className="warning" role="alert">
+                {fileError}
+              </p>
+            )}
+          </Card>
+        </>
+      ) : retained ? (
+        <p className="panel publish-notice row" role="alert">
+          <TriangleAlert size={16} aria-hidden="true" />
+          The settings source needs a correction. Your drafts are still staged.
+        </p>
+      ) : state.status === "error" && rejectedPlan ? (
+        <p className="warning" role="alert">
+          {state.message}
+        </p>
+      ) : (
+        <p className="panel publish-notice">These changes reach shoppers when you publish.</p>
+      )}
+      {!retained && (staged > 0 || handoff === "stuck") && (
         <section className="panel staged-banner" aria-label="Draft changes">
           <p role="status">
             {handoff === "stuck"
               ? "Draft changes discarded, but not yet removed from Source JSON."
               : handoff === "loaded"
-                ? "Draft changes loaded. Review the change plan before applying."
+                ? "Draft changes loaded. Review the change plan before publishing."
                 : `You have ${staged} draft ${staged === 1 ? "change" : "changes"} from ${source.pages}.`}
           </p>
           {warning && (
@@ -283,9 +629,6 @@ export default function Editor({
                 Load draft changes
               </Button>
             )}
-            <Button variant="secondary" disabled={locked} onClick={discardStaged}>
-              Discard
-            </Button>
             {handoff === "stuck" && loadedDraft && (
               <Button
                 variant="secondary"
@@ -298,35 +641,79 @@ export default function Editor({
           </div>
         </section>
       )}
-      <section className="panel">
+      <section
+        className={
+          transfer
+            ? "panel settings-file"
+            : retained
+              ? "panel source-plan retained-plan"
+              : "panel source-plan"
+        }
+      >
         <div className="between">
-          <h2>Change plan</h2>
-          <span className="muted">Version {tracked.version}</span>
+          <h2>
+            {changeCount ? countChanges(changeCount) : transfer ? "Settings file" : "Change plan"}
+          </h2>
+          {transfer ? (
+            reviewActions
+          ) : (
+            <span className="muted">
+              Version {tracked.version} is {workspace?.source === "sample" ? "in preview" : "live"}
+            </span>
+          )}
         </div>
         <p role="status">
           {state.status === "checking" && "Checking profile…"}
           {state.status === "valid" &&
+            (!transfer || plan?.hasChanges) &&
             (state.reviewed
               ? plan?.hasChanges
                 ? handoff === "stuck"
-                  ? `Apply is off until the discarded ${source.kind}changes are removed. Select Discard to finish.`
-                  : "Review changes before applying."
+                  ? `Publish is off until the discarded ${source.kind}changes are removed. Select Discard all to finish.`
+                  : "Review changes before publishing."
                 : "Your store settings are up to date."
               : "These settings are valid. Select Review changes to see what will change.")}
-          {(state.status === "error" || state.status === "applied") && state.message}
-          {state.status === "applying" && "Applying changes…"}
+          {state.status === "applied" && state.message}
+          {state.status === "applying" && "Publishing changes…"}
         </p>
-        {plan?.hasChanges && (
+        {state.status === "error" && !retained && (transfer || !rejectedPlan) && (
+          <p className="warning" role="alert">
+            {state.message}
+          </p>
+        )}
+        {retained && retainedChanges && (
+          <PlanChanges
+            compact
+            changes={retainedChanges}
+            baseline={retained.beforeProfile}
+            draft={readDraft(retained.after)}
+            sample={workspace?.source === "sample"}
+          />
+        )}
+        {displayedPlan?.hasChanges && (
           <>
             <p>
-              {plan.summary.added} added
+              {displayedPlan.summary.added} added
               <Sep />
-              {plan.summary.updated} updated
+              {displayedPlan.summary.updated} updated
               <Sep />
-              {plan.summary.removed} removed
+              {displayedPlan.summary.removed} removed
             </p>
-            <PlanChanges changes={plan.changes} draft={readDraft(text)} />
+            <PlanChanges
+              changes={displayedPlan.changes}
+              baseline={workspace?.profile}
+              sample={workspace?.source === "sample"}
+              draft={readDraft(text)}
+            />
           </>
+        )}
+        {plan?.hasChanges && (
+          <p>
+            <Badge tone="ok">All checks passed</Badge>
+          </p>
+        )}
+        {state.status === "applied" && (
+          <WorkspaceLink href="/config?view=activity">Activity</WorkspaceLink>
         )}
         {!applyEnabled && (
           <p>
@@ -335,72 +722,21 @@ export default function Editor({
               : "Connect a live store to publish changes."}
           </p>
         )}
-        <div className="actions">
-          <Button
-            variant="primary"
-            disabled={!applyEnabled || !plan?.hasChanges || locked || handoff === "stuck"}
-            onClick={apply}
-          >
-            Apply
-          </Button>
-          {/* The other Review changes button is in Source JSON, so a closed section still needs a way to review. */}
-          {!sourceOpen && !plan && (state.status === "valid" || state.status === "error") && (
-            <Button
-              variant="secondary"
-              onClick={() => setState({ status: "checking", mode: "plan" })}
-            >
-              Review changes
-            </Button>
-          )}
-        </div>
-        {plan && (
-          <details className="technical">
-            <summary>Technical details</summary>
-            <h3>Proposed SHA-256</h3>
-            <code className="digest">{plan.desiredDigest}</code>
-          </details>
-        )}
+        {!transfer && reviewActions}
+        {transfer && sourceTools}
       </section>
-      <GuidedBuilders
-        profileText={text}
-        locked={locked}
-        onUpdateProfile={(next) => edit(next, "plan")}
-      />
-      <section className="panel">
-        <h2>
-          <label htmlFor="profile">convert-profile.json</label>
-        </h2>
-        <details open={sourceOpen} onToggle={(event) => showSource(event.currentTarget.open)}>
-          <summary className="btn-secondary">
-            {sourceOpen ? "Hide Source JSON" : "Source JSON"}
-          </summary>
-          <textarea
-            id="profile"
-            rows={19}
-            spellCheck={false}
-            wrap="off"
-            readOnly={locked}
-            value={text}
-            onChange={(event) => edit(event.target.value, "live")}
-          />
-          <div className="actions">
-            <Button
-              variant="secondary"
-              disabled={locked}
-              onClick={() => setState({ status: "checking", mode: "validate" })}
-            >
-              Validate
-            </Button>
-            <Button
-              variant="primary"
-              disabled={locked}
-              onClick={() => setState({ status: "checking", mode: "plan" })}
-            >
-              Review changes
-            </Button>
-          </div>
-        </details>
-      </section>
+      {retained && warning && (
+        <p className="warning" role="alert">
+          {warning}
+        </p>
+      )}
+      {retained && <Badge tone="idle">Draft plan kept</Badge>}
+      {!transfer && <Fragment key="source-tools">{sourceTools}</Fragment>}
+      {transfer && (
+        <p className="muted settings-file">
+          Keep passwords, keys and customer data out of the settings file.
+        </p>
+      )}
     </>
   );
 }

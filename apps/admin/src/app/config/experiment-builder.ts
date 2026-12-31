@@ -191,7 +191,7 @@ export function blockChoices(
 
 /* Promotion checks */
 
-const MAX_COUNT = 10_000_000;
+export const MAX_COUNT = 10_000_000;
 const PERCENT_RE = /^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/;
 
 /** "95.5" -> 0.955. Dividing whole hundredths of a percent gives the exact decimal. */

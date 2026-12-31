@@ -1,6 +1,8 @@
+import { formatSlot } from "../../slots";
+import { blockSurfaceLabel } from "../config/block-builder";
 import type { ConvertProfile } from "@archwayai/convert-config";
 import { BlockSchema } from "@archwayai/convert-config/schema";
-import type { Json } from "../config/promo-builder";
+import { objects, type Json } from "../config/promo-builder";
 
 type LandingPage = ConvertProfile["landingPages"][number];
 export type Block = ConvertProfile["blocks"][number];
@@ -17,18 +19,44 @@ export function readBlock(...candidates: readonly (Json | undefined)[]): Block |
 }
 
 /** The name a merchant would recognize: shopper-facing copy first, then the kind of block. */
-export function blockTitle(block: Block): string {
+export function blockPlace(block: Block) {
+  const surface = blockSurfaceLabel(block.surface),
+    slot = formatSlot(block.slot);
+  return slot.startsWith(surface)
+    ? slot
+    : surface + ", " + slot.charAt(0).toLowerCase() + slot.slice(1);
+}
+export function blockTitle(block: Block, blocks?: readonly Block[]) {
+  const title = shortTitle(block);
+  const peers = blocks?.filter((b) => b.key !== block.key && shortTitle(b) === title);
+  if (peers && !peers.length) return title;
+  const place = blockPlace(block);
+  return [
+    title,
+    place,
+    ...(!peers || peers.some((b) => blockPlace(b) === place) ? [block.key] : []),
+  ].join(" · ");
+}
+export function profileBlockTitle(block: Block, profile: Json) {
+  return blockTitle(
+    block,
+    objects(profile["blocks"]).flatMap((entry) => readBlock(entry) ?? []),
+  );
+}
+export function shortTitle(block: Block): string {
   switch (block.blockType) {
     case "callout_banner":
       return block.title;
     case "post_purchase_funnel":
       return block.steps[0]?.heading ?? "Post-purchase offer";
     case "smart_cart_progress_bar":
-      return "Progress bar";
+      return block.tiers.length && block.tiers.every((tier) => tier.rewardType === "free_shipping")
+        ? "Free shipping bar"
+        : "Progress bar";
     case "survey_card":
       return "Attribution survey";
     case "control_holdout":
-      return block.label ?? "Control holdout (no offer)";
+      return block.label ?? "Comparison group (no offer)";
     default:
       return block.heading;
   }
@@ -58,7 +86,7 @@ export function placementsByRuleset(
     usage.set(id, [...(usage.get(id) ?? []), placement]);
   for (const block of blocks)
     for (const id of blockRulesetKeys(block))
-      add(id, { key: block.key, label: blockTitle(block), href: "/blocks" });
+      add(id, { key: block.key, label: blockTitle(block, blocks), href: "/blocks" });
   for (const page of landingPages)
     if (page.rulesetKey !== undefined)
       add(page.rulesetKey, {

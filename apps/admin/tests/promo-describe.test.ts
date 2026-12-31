@@ -45,3 +45,22 @@ it("reports a malformed fixed deadline instead of throwing", () => {
     "Fixed, invalid deadline",
   );
 });
+
+import { buildPromoEntry, promoFormFromEntry } from "../src/app/config/promo-builder";
+
+it("uses the store day and preserves exact deadlines across clock changes", () => {
+  const timeZone = "America/Chicago";
+  const countdown = { mode: "fixed", endsAtIso: "2027-01-11T00:00:32Z" } as const;
+  const entry = { key: "winter", kind: "promo_bar", messages: ["Sale"], countdown };
+  expect(countdownSummary(countdown, 0, timeZone)).toContain("Jan 10, 2027");
+  const form = promoFormFromEntry(entry, timeZone);
+  expect(form.endsAt).toBe("2027-01-10T18:00");
+  const change = (endsAt: string) => buildPromoEntry(entry, { ...form, endsAt });
+  expect(change(form.endsAt)).toMatchObject({ ok: true, entry: { countdown } });
+  expect(change("2027-07-10T18:00")).toMatchObject({
+    ok: true,
+    entry: { countdown: { endsAtIso: "2027-07-10T23:00:00.000Z" } },
+  });
+  expect(change("2027-03-14T02:30").ok).toBe(false);
+  expect(change("2027-11-07T01:30").ok).toBe(false);
+});

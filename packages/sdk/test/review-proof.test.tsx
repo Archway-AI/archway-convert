@@ -79,8 +79,8 @@ describe("<OfferReviewBadge>", () => {
     expect(html).toContain('aria-label="4.9 out of 5 stars from 128 verified reviews"');
     expect(html).toContain('role="img"');
     expect(html).toContain('class="badge"');
-    expect(html).toContain("4.9 (128 reviews)");
-    expect(html).toContain(">\u2605\u2605\u2605\u2605\u2605</span>");
+    expect(html).toContain("4.9 out of 5 · 128 reviews");
+    expect(html).toContain(">●</span>");
     expect(html).toContain("<q>Best gift ever</q>");
     expect(html).not.toContain("<b>");
   });

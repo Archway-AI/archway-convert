@@ -255,7 +255,8 @@ export interface ControllerDependencies<Preview> {
 
 export type PostPurchaseState<Preview> =
   | { kind: "done" }
-  | { kind: "calculating" | "submitting"; step: StoredStep }
+  | { kind: "calculating"; step: StoredStep }
+  | { kind: "submitting"; step: StoredStep; action: "accept" | "decline" }
   | { kind: "ready"; step: StoredStep; calculatedPurchase: Preview };
 
 export function createPostPurchaseController<Preview>(deps: ControllerDependencies<Preview>) {
@@ -304,7 +305,7 @@ export function createPostPurchaseController<Preview>(deps: ControllerDependenci
     if (state.kind !== "ready") return;
     if (!current()) return finish();
     const { step } = state;
-    state = { kind: "submitting", step };
+    state = { kind: "submitting", step, action };
     try {
       const order = purchase(inputData);
       if (action === "accept") {

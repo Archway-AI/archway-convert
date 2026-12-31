@@ -218,9 +218,9 @@ const compact = (entry: Json): Json =>
 /* Actions */
 
 export const actionTypes = [
-  ["static_variants", "Specific variants"],
-  ["collection_filter", "Collection filter"],
-  ["copurchase", "Co-purchase recommendations"],
+  ["static_variants", "These products"],
+  ["collection_filter", "From a collection"],
+  ["copurchase", "Often bought together"],
   ["no_products", "No products"],
 ] as const;
 export const collectionSorts = [
@@ -231,7 +231,7 @@ export const collectionSorts = [
 ] as const;
 export const copurchaseSources = [
   ["cart_products", "All products in the cart"],
-  ["highest_value_item", "Highest-value item in the cart"],
+  ["highest_value_item", "With the highest-priced cart item"],
 ] as const;
 
 export interface ActionForm {
@@ -271,6 +271,11 @@ export const newAction: ActionForm = {
 export const hasLockedVariants = (rawAction: Json | undefined) =>
   rawAction?.["type"] === "static_variants" && hasUnsafeValue(rawAction["variantIds"]);
 
+function percentage(value: unknown) {
+  if (typeof value !== "number") return "";
+  return String(Number((value * 100).toPrecision(15)));
+}
+
 function actionForm(rawAction: Json): ActionForm {
   return {
     type: actionTypes.find(([type]) => type === rawAction["type"])?.[0] ?? "advanced",
@@ -282,8 +287,8 @@ function actionForm(rawAction: Json): ActionForm {
     sortBy: collectionSorts.find(([sort]) => sort === rawAction["sortBy"])?.[0] ?? "bestselling",
     limit: numeric(rawAction["limit"]),
     source: rawAction["source"] === "highest_value_item" ? "highest_value_item" : "cart_products",
-    minConfidence: numeric(rawAction["minConfidence"]),
-    minSupport: numeric(rawAction["minSupport"]),
+    minConfidence: percentage(rawAction["minConfidence"]),
+    minSupport: percentage(rawAction["minSupport"]),
     rawAction,
   };
 }
@@ -293,6 +298,10 @@ const decimal = (label: string, max: number) => (value: string) => {
   return /^(?:\d+\.?\d*|\.\d+)$/.test(value.trim()) && number <= max
     ? number
     : fail(`Enter ${label} as a number from 0 to ${max}.`);
+};
+const share = (label: string) => (value: string) => {
+  const percent = decimal(label, 100)(value);
+  return typeof percent === "number" ? percent / 100 : percent;
 };
 const badgeRule: TextRule<ActionForm> = {
   field: "badge",
@@ -319,8 +328,8 @@ const actionRules: Readonly<
     badgeRule,
   ],
   copurchase: [
-    { field: "minConfidence", optional: true, read: decimal("the minimum confidence", 1) },
-    { field: "minSupport", optional: true, read: decimal("the minimum support", 1) },
+    { field: "minConfidence", optional: true, read: share("the minimum confidence") },
+    { field: "minSupport", optional: true, read: share("the minimum support") },
     limitRule,
     badgeRule,
   ],
@@ -334,6 +343,16 @@ const actionChoices = {
   no_products: [],
 } as const;
 
+// Locked IDs cannot be edited as text and stay as saved.
+function editableActionRules(
+  type: Exclude<ActionForm["type"], "advanced">,
+  before: Json | undefined,
+) {
+  return actionRules[type].filter(
+    ({ field }) => field !== "variantIds" || !hasLockedVariants(before),
+  );
+}
+
 function buildAction(form: ActionForm): Json | Failure {
   const { type, rawAction } = form;
   if (type === "advanced") return rawAction ?? fail("Choose what this rule recommends.");
@@ -342,11 +361,7 @@ function buildAction(form: ActionForm): Json | Failure {
   const action: Json = { ...before, type };
   for (const field of actionChoices[type])
     if (form[field] !== (shown ?? newAction)[field]) action[field] = form[field];
-  // Text cannot carry these IDs, so they stay as saved whatever the form says.
-  const rules = actionRules[type].filter(
-    ({ field }) => field !== "variantIds" || !hasLockedVariants(before),
-  );
-  return applyText(action, rules, form, shown) ?? action;
+  return applyText(action, editableActionRules(type, before), form, shown) ?? action;
 }
 
 const hiddenActionSettings = [
@@ -512,7 +527,45 @@ function buildRule(row: RuleRow, id: string, before: Json | undefined): Json | F
   return failed(action) ? action : { ...rule, conditions, action };
 }
 
-/** Every row as a rule, or why it cannot be saved. A rule ID is only ever used once. */
+/** Saving stops at the first error. Show independent repairs together on each invalid row. */
+export function ruleProblems(
+  rows: readonly RuleRow[],
+  existing: Json | undefined,
+  base: Json | null,
+) {
+  const saved = objects(existing?.["rules"]);
+  return buildRules(rows, existing, base).map((rule, index) => {
+    const row = rows[index];
+    if (!failed(rule) || !row) return [];
+    const messages = new Set([rule.message]);
+    function checkFields<F extends object>(
+      fields: readonly TextRule<F>[],
+      form: F,
+      initial: F | undefined,
+    ) {
+      for (const field of fields) {
+        const error = applyText({}, [field], form, initial);
+        if (error) messages.add(error.message);
+      }
+    }
+    const before = saved.find((entry) => row.savedId && entry["id"] === row.savedId);
+    checkFields(ruleRules, row, before && ruleRow(before, row.currency));
+    row.conditions.forEach((condition, position) => {
+      const result = buildCondition(condition, row.currency);
+      if (failed(result)) messages.add(`Condition ${position + 1}: ${result.message}`);
+    });
+    const { action } = row;
+    if (action.type === "advanced") {
+      const result = buildAction(action);
+      if (failed(result)) messages.add(result.message);
+    } else {
+      const raw = action.rawAction?.["type"] === action.type ? action.rawAction : undefined;
+      checkFields(editableActionRules(action.type, raw), action, raw && actionForm(raw));
+    }
+    return Array.from(messages, (message) => `Rule ${index + 1}: ${message}`);
+  });
+}
+
 function buildRules(
   rows: readonly RuleRow[],
   existing: Json | undefined,
@@ -574,11 +627,12 @@ export const newRuleset = (currency: RulesetCurrency): RulesetForm => ({
   key: NEW_KEY,
   name: NEW_NAME,
   enabled: true,
-  maxResults: "",
+  maxResults: "1",
   rules: [
     {
       ...newRule,
       rowId: "new-1",
+      stopOnMatch: true,
       priority: "1",
       currency,
       conditions: [{ ...newCondition, minAmount: amountText(NEW_MIN_CENTS, currency) }],

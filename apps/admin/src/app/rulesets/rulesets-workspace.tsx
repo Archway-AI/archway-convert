@@ -1,7 +1,9 @@
 "use client";
+import { Workflow } from "lucide-react";
+import { TableName } from "../table-name";
 import type { ConvertProfile } from "@archwayai/convert-config";
 import { Badge } from "@archwayai/ui/ui";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { PageHeader } from "../../page-header";
 import { placementsByRuleset, readBlock } from "../blocks/describe";
 import { str, type Json } from "../config/promo-builder";
@@ -22,10 +24,11 @@ import {
 } from "../draft-store";
 import { EntryActions } from "../entry-editor";
 import { readLandingPage } from "../landing-pages/describe";
-import { OffersTabs } from "../offers-tabs";
+import { RecordList } from "../record-list";
+import { subscribeLocation } from "../workspace";
 import { Navigate } from "../promos/navigate";
 import { WorkspaceLink } from "../workspace";
-import { readRuleset, rulesetEditHref } from "./describe";
+import { offerSummary, readRuleset, rulesetEditHref } from "./describe";
 import { collectCatalogItems } from "./preview";
 import { RulesetEditor } from "./ruleset-editor";
 import Sandbox from "./sandbox";
@@ -38,6 +41,7 @@ export interface RulesetsWorkspaceProps {
   readonly applyEnabled: boolean;
   readonly tenantId?: string | undefined;
   readonly initialEditKey?: string | undefined;
+  readonly initialCheck?: boolean;
   readonly initialNew: boolean;
 }
 
@@ -45,14 +49,24 @@ export function RulesetsWorkspace({
   profile,
   initialEditKey,
   initialNew,
+  initialCheck = false,
   ...loaded
 }: RulesetsWorkspaceProps) {
   const { shopDomain } = profile.host;
   const live = loaded.source === "live";
   const workspace = useWorkspaceDraft({ ...loaded, profile, shopDomain }, true);
   const { baseline, draft, update } = workspace;
+  const [actionSlot, setActionSlot] = useState<HTMLDivElement | null>(null);
   const [target, setTarget] = useState<string | null>(null);
 
+  const checkQuery = useSyncExternalStore(
+    subscribeLocation,
+    () =>
+      new URLSearchParams(window.location.search).get("check") === "1" ||
+      window.location.hash.startsWith("#ruleset-"),
+    () => false,
+  );
+  const checking = initialCheck || checkQuery;
   const editing = initialEditKey !== undefined || initialNew;
   // This component outlives the editor, so a followed target would reopen it from the list.
   if (editing && target !== null) setTarget(null);
@@ -101,21 +115,160 @@ export function RulesetsWorkspace({
     setTarget(rulesetEditHref(str(copy["id"])));
   };
 
+  const usage = placementsByRuleset(blocks, landingPages);
+  if (!checking)
+    return (
+      <>
+        {target && <Navigate href={target} />}
+        <PageHeader title="Offer rules" sample={!live} shopDomain={shopDomain}>
+          {rulesets.length > 0 && (
+            <>
+              <WorkspaceLink className="btn-secondary" href="/rulesets?check=1">
+                Check an offer
+              </WorkspaceLink>
+              <WorkspaceLink className="btn-primary" href="/rulesets?new=1">
+                New rule set
+              </WorkspaceLink>
+            </>
+          )}
+        </PageHeader>
+        <RecordList
+          label="Offer rules"
+          searchNoun={(status) => (status === "off" ? "off rules" : "offer rules")}
+          searchHint={(status) =>
+            status === "off"
+              ? "Check the spelling, or switch to On."
+              : "Check the spelling, or look in another tab."
+          }
+          search={(row) => row.name}
+          filter={{
+            label: "Used by",
+            choices: [
+              ["used", "Used in a placement"],
+              ["unused", "Not used"],
+            ],
+            matches: (row, value) => Object.hasOwn(usage, row.id) === (value === "used"),
+          }}
+          empty={{
+            icon: <Workflow />,
+            title: "No offer rules yet",
+            description: "Create a rule set to choose which products shoppers see.",
+            actions: (
+              <>
+                <WorkspaceLink className="btn-primary" href="/rulesets?new=1">
+                  New rule set
+                </WorkspaceLink>
+                <WorkspaceLink className="btn-secondary" href="/rulesets?check=1">
+                  Check an offer
+                </WorkspaceLink>
+              </>
+            ),
+          }}
+          rows={rulesets}
+          choices={[
+            ["on", "On"],
+            ["off", "Off"],
+          ]}
+          category={(row) => (row.enabled ? "on" : "off")}
+          rowId={(row) => row.id}
+          rowLabel={(row) => row.name}
+          columns={[
+            {
+              id: "name",
+              width: "28%",
+              label: "Rule set",
+              phone: "primary",
+              cell: (row) => (
+                <WorkspaceLink href={rulesetEditHref(row.id)}>
+                  <TableName name={row.name} linked />
+                </WorkspaceLink>
+              ),
+              detail: (row) =>
+                stagedDomainEdit(draft, "rulesets", row.id) ? (
+                  <Badge tone="warn">Draft changes</Badge>
+                ) : (
+                  offerSummary(row)
+                ),
+            },
+            {
+              id: "rules",
+              width: "8%",
+              label: "Rules",
+              align: "right",
+              phone: "extra",
+              cell: (row) => row.rules.length,
+            },
+            {
+              id: "usage",
+              width: "26%",
+              label: "Used by",
+              phone: "secondary",
+              cell: (row) =>
+                Object.hasOwn(usage, row.id) ? (
+                  <>
+                    {usage[row.id]?.map(({ href, label, key }, index) => (
+                      <WorkspaceLink key={href + key} href={href}>
+                        {index ? ", " : ""}
+                        {label}
+                      </WorkspaceLink>
+                    ))}
+                  </>
+                ) : (
+                  "Not used"
+                ),
+            },
+            {
+              id: "changed",
+              width: "11%",
+              label: "Changed",
+              cell: () => <span aria-label="Change date unavailable">-</span>,
+            },
+            {
+              id: "status",
+              label: "Status",
+              phone: "state",
+              cell: (row) => (
+                <Badge tone={row.enabled ? "ok" : "idle"}>{row.enabled ? "On" : "Off"}</Badge>
+              ),
+            },
+          ]}
+          rowActions={({ id }) => {
+            const edit = stagedDomainEdit(draft, "rulesets", id);
+            const entry = edit?.entry ?? entries.find((item) => item["id"] === id)!;
+            return (
+              <EntryActions
+                entryKey={id}
+                href={rulesetEditHref(id)}
+                ready={workspace.ready}
+                staged={edit !== undefined}
+                onDuplicate={() => duplicate(entry)}
+                onRemoveDraft={() =>
+                  update((current) => unstageDomainEdit(current, "rulesets", id))
+                }
+              />
+            );
+          }}
+        />
+        {rulesets.length > 0 && (
+          <p className="muted rules-note">
+            Rules run from top to bottom until a rule stops. A rule that shows no products can clear
+            earlier offers.
+          </p>
+        )}
+      </>
+    );
   return (
     <>
-      {target && <Navigate href={target} />}
-      <PageHeader title="Rulesets" sample={!live} shopDomain={shopDomain}>
-        {live && <Badge>Version {baseline.version}</Badge>}
-        <WorkspaceLink className="btn-primary" href="/rulesets?new=1">
-          + New ruleset
-        </WorkspaceLink>
+      <PageHeader
+        title="Check an offer"
+        back={{ href: "/rulesets", label: "Offer rules" }}
+        sample={!live}
+        shopDomain={shopDomain}
+      >
+        <div ref={setActionSlot} />
       </PageHeader>
-      <OffersTabs active="rulesets" />
-      <p className="muted">
-        Rules run in priority order until a matching rule stops evaluation. A no-products rule can
-        still clear earlier offers.
-      </p>
       <Sandbox
+        actionSlot={actionSlot}
         key={live ? loaded.tenantId : "preview"}
         rulesets={rulesets}
         usedBy={placementsByRuleset(blocks, landingPages)}
@@ -133,20 +286,6 @@ export function RulesetsWorkspace({
         liveBlocks={published.blocks}
         hasDrafts={allStagedEdits(draft).length > 0}
         stagedIds={new Set(stagedDomainEdits(draft, "rulesets").map(({ key }) => key))}
-        renderActions={({ id }) => {
-          const edit = stagedDomainEdit(draft, "rulesets", id);
-          const entry = edit?.entry ?? entries.find((item) => item["id"] === id)!;
-          return (
-            <EntryActions
-              entryKey={id}
-              href={rulesetEditHref(id)}
-              ready={workspace.ready}
-              staged={edit !== undefined}
-              onDuplicate={() => duplicate(entry)}
-              onRemoveDraft={() => update((current) => unstageDomainEdit(current, "rulesets", id))}
-            />
-          );
-        }}
       />
     </>
   );
