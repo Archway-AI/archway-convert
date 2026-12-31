@@ -1,4 +1,5 @@
 "use client";
+import { ToastProvider } from "@archwayai/ui/ui";
 import {
   BlockSchema,
   ExperimentSchema,
@@ -1268,8 +1269,9 @@ function writeStoredDraft(scope: string, draft: WorkspaceDraft | null) {
   try {
     if (draft) sessionStorage.setItem(draftStorageKey(scope), JSON.stringify(draft));
     else sessionStorage.removeItem(draftStorageKey(scope));
+    return true;
   } catch {
-    // The provider keeps the draft in memory for as long as this tab stays open.
+    return false;
   }
 }
 
@@ -1287,6 +1289,7 @@ export interface DraftWorkspace extends Baseline {
 }
 
 interface DraftState {
+  readonly memoryOnly?: boolean;
   readonly workspace: DraftWorkspace | null;
   readonly draft: WorkspaceDraft | null;
 }
@@ -1294,7 +1297,11 @@ interface DraftState {
 export interface DraftStore extends DraftState {
   register(workspace: DraftWorkspace): () => void;
   /** Changes the draft of `scope`. Ignored when that workspace is no longer the active one. */
-  update(scope: string, change: (draft: WorkspaceDraft | null) => WorkspaceDraft | null): void;
+  update(
+    scope: string,
+    change: (draft: WorkspaceDraft | null) => WorkspaceDraft | null,
+    onStored?: () => void,
+  ): void;
   /** Records a newer baseline, and optionally the draft that now sits on top of it. */
   advance(
     scope: string,
@@ -1316,7 +1323,7 @@ export function DraftProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState(EMPTY);
   // The synchronous copy, so two updates in one event build on each other.
   const latest = useRef(EMPTY);
-  const memory = useRef(new Map<string, WorkspaceDraft | null>());
+  const memory = useRef(new Map<string, Pick<DraftState, "draft" | "memoryOnly">>());
 
   const set = useCallback((next: DraftState) => {
     latest.current = next;
@@ -1326,7 +1333,7 @@ export function DraftProvider({ children }: { children: ReactNode }) {
     (workspace: DraftWorkspace) => {
       const { scope } = workspace;
       const saved = memory.current;
-      set({ workspace, draft: saved.has(scope) ? saved.get(scope)! : readStoredDraft(scope) });
+      set({ workspace, ...(saved.get(scope) ?? { draft: readStoredDraft(scope) }) });
       return () => {
         if (latest.current.workspace?.scope === scope) set(EMPTY);
       };
@@ -1338,19 +1345,22 @@ export function DraftProvider({ children }: { children: ReactNode }) {
       const { workspace, draft } = latest.current;
       if (workspace?.scope !== scope) return;
       const next = change ? change(draft) : draft;
+      let memoryOnly = latest.current.memoryOnly ?? false;
       if (next !== draft) {
-        memory.current.set(scope, next);
-        writeStoredDraft(scope, next);
+        memoryOnly = !writeStoredDraft(scope, next) && !!next;
+        memory.current.set(scope, { draft: next, memoryOnly });
       }
       const { version, digest, profile } = baseline;
-      set({ workspace: { ...workspace, version, digest, profile }, draft: next });
+      set({ workspace: { ...workspace, version, digest, profile }, draft: next, memoryOnly });
     },
     [set],
   );
   const update = useCallback<DraftStore["update"]>(
-    (scope, change) => {
+    (scope, change, onStored) => {
       const { workspace } = latest.current;
-      if (workspace) advance(scope, workspace, change);
+      if (workspace?.scope !== scope) return;
+      advance(scope, workspace, change);
+      if (!latest.current.memoryOnly) onStored?.();
     },
     [advance],
   );
@@ -1359,7 +1369,11 @@ export function DraftProvider({ children }: { children: ReactNode }) {
     () => ({ ...state, register, update, advance }),
     [state, register, update, advance],
   );
-  return <DraftContext.Provider value={store}>{children}</DraftContext.Provider>;
+  return (
+    <DraftContext.Provider value={store}>
+      <ToastProvider>{children}</ToastProvider>
+    </DraftContext.Provider>
+  );
 }
 
 /** The profile a page loaded, as the server passes it to client components. */
@@ -1400,8 +1414,8 @@ export function useWorkspaceDraft(loaded: LoadedBaseline, saveBar: boolean) {
     draft: active ? store.draft : null,
     /** The registered baseline, which is newer than the page's own right after publishing. */
     baseline: (active ?? loaded) as Baseline,
-    update: (change: Parameters<DraftStore["update"]>[1]) => {
-      if (scope) store.update(scope, change);
+    update: (change: Parameters<DraftStore["update"]>[1], onStored?: () => void) => {
+      if (scope) store.update(scope, change, onStored);
     },
     advance: (baseline: Baseline, change?: Parameters<DraftStore["update"]>[1]) => {
       if (scope) store.advance(scope, baseline, change);

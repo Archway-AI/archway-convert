@@ -26,5 +26,9 @@ export async function GET(request: Request): Promise<Response> {
     accessToken: auth.principal.authorization.slice("Bearer ".length),
     allowLoopbackHttp: settings.config.allowLoopbackHttp === true,
   });
-  return answer({ frame, consoleUrl: frame ? consoleUrl : null });
+  const response = answer({ frame, consoleUrl: frame ? consoleUrl : null });
+  const storeId = auth.principal.storeId;
+  if (frame?.stores.some((store) => store.id === storeId))
+    response.headers.set("X-Convert-Store-Id", storeId);
+  return response;
 }

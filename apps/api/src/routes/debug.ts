@@ -7,12 +7,15 @@ import {
   type ProfileBlock,
 } from "@archwayai/convert-config";
 import { withTenantTransaction, type DbClient } from "@archwayai/convert-db";
-import type { ConvertHostPort, Secret } from "@archwayai/convert-host";
+import {
+  sanitizeCatalogImageUrl,
+  type ConvertHostPort,
+  type Secret,
+} from "@archwayai/convert-host";
 import {
   assignExperimentBucket,
   traceRuleset,
   type BucketAssignment,
-  type CatalogCandidate,
   type CopurchaseEdge,
   type Ruleset,
 } from "@archwayai/convert-rules-engine";
@@ -24,7 +27,12 @@ import { activeWorkspace, liveEdges } from "../cache.ts";
 import { EvaluationContextSchema, KeySchema, TenantIdSchema, zodIssues } from "../contract.ts";
 import { parseJsonBody } from "../json.ts";
 import { bindingDropReason, resolveOfferBinding } from "../offer-binding.ts";
-import { catalogNeeds, hydrateCatalog, withHostInventory } from "../offer-catalog.ts";
+import {
+  canonicalShopifyId,
+  catalogNeeds,
+  hydrateCatalogDetailed,
+  withHostInventory,
+} from "../offer-catalog.ts";
 import { experimentKeyOf, visibility } from "./checkout-blocks.ts";
 import { projectPromoPlacement, PromosRequestSchema, type PromoExperimentRow } from "./promos.ts";
 
@@ -285,9 +293,15 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
     };
 
   const { ruleset } = loaded;
-  const catalog: readonly CatalogCandidate[] =
-    suppliedCatalog ??
-    (await hydrateCatalog(deps.hostPort, tenantId, catalogNeeds(ruleset, context.cart.lines)));
+  const hydrated =
+    suppliedCatalog === undefined
+      ? await hydrateCatalogDetailed(
+          deps.hostPort,
+          tenantId,
+          catalogNeeds(ruleset, context.cart.lines),
+        )
+      : undefined;
+  const catalog = suppliedCatalog ?? hydrated?.catalog ?? [];
   const lines =
     suppliedCatalog === undefined
       ? withHostInventory(context.cart.lines, catalog)
@@ -311,6 +325,23 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
     };
   }
 
+  // Static picks need no inventory to evaluate. Resolve their display data only
+  // after evaluation so a catalog miss cannot change the trace or its priorities.
+  const missing = trace.candidates.filter(
+    ({ variantId, actionType }) =>
+      actionType === "static_variants" &&
+      !hydrated?.variantsById.has(canonicalShopifyId("ProductVariant", variantId)),
+  );
+  const details =
+    hydrated && missing.length
+      ? await hydrateCatalogDetailed(deps.hostPort, tenantId, {
+          inventoryVariantIds: [],
+          referencedVariantIds: [],
+          collectionIds: [],
+          productIds: [],
+          actionNeeds: missing.map(({ variantId }) => ({ kind: "variant", id: variantId })),
+        })
+      : undefined;
   const offers: Record<string, unknown>[] = [];
   const bindingDrops: Record<string, unknown>[] = [];
   for (const candidate of trace.candidates) {
@@ -323,12 +354,30 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
       });
       continue;
     }
+    const id = canonicalShopifyId("ProductVariant", candidate.variantId);
+    const variant = hydrated?.variantsById.get(id) ?? details?.variantsById.get(id);
+    const imageUrl = sanitizeCatalogImageUrl(variant?.imageUrl);
+    const product =
+      variant &&
+      variant.title &&
+      /^[A-Z]{3}$/.test(variant.currencyCode) &&
+      Number.isSafeInteger(variant.priceCents) &&
+      variant.priceCents >= 0
+        ? {
+            title: variant.title.slice(0, 512),
+            ...(variant.variantTitle ? { variantTitle: variant.variantTitle.slice(0, 512) } : {}),
+            priceCents: variant.priceCents,
+            currencyCode: variant.currencyCode,
+            ...(imageUrl ? { imageUrl } : {}),
+          }
+        : undefined;
     // Bound values can be copied from cart lines, so only their keys are reported.
     offers.push({
       variantId: candidate.variantId,
       sourceRuleId: candidate.sourceRuleId,
       actionType: candidate.actionType,
       score: candidate.score,
+      ...(product ? { product } : {}),
       customAttributeKeys: resolved.customAttributes.map((attr) => attr.key),
       ...(resolved.configuratorFlowKey
         ? { configuratorFlowKey: resolved.configuratorFlowKey }

@@ -48,6 +48,7 @@ export const surveySlots = [
 
 const DEFAULT_SLOT = surveySlots[0][0];
 
+export const ANSWER_LENGTH = 80;
 export type OptionRow = { readonly key?: string; readonly label: string };
 
 /** Settings marked optional keep their saved value when a form leaves them out. */
@@ -135,7 +136,7 @@ function surveyOptions(form: SurveyForm, existing: Json | undefined): Json[] | F
     );
   const options: Json[] = [];
   for (const row of rows) {
-    const label = plain(row.label, "each option", 80);
+    const label = plain(row.label, "each option", ANSWER_LENGTH);
     if (failed(label)) return label;
     options.push({ key: row.key || slug(label), label });
   }
@@ -145,8 +146,17 @@ function surveyOptions(form: SurveyForm, existing: Json | undefined): Json[] | F
   return options;
 }
 
+export function answerName(entry: Json | undefined, key: unknown) {
+  if (key === OTHER_OPTION_KEY && entry && allowsOther(entry))
+    return str(entry["otherLabel"]) || "Other";
+  return (
+    str(objects(entry?.["options"]).find((option) => option["key"] === key)?.["label"]) ||
+    "Unavailable answer"
+  );
+}
+
 /** A follow-up whose parent answer is no longer offered. Dropping it silently would lose data. */
-function orphanedFollowUp(entry: Json): Failure | null {
+function orphanedFollowUp(entry: Json, existing: Json | undefined): Failure | null {
   const parents = new Set(objects(entry["options"]).map((option) => option["key"]));
   if (allowsOther(entry)) parents.add(OTHER_OPTION_KEY);
   const orphan = objects(entry["followUpQuestions"]).find(
@@ -154,7 +164,7 @@ function orphanedFollowUp(entry: Json): Failure | null {
   );
   return orphan
     ? fail(
-        `A follow-up question depends on option ${str(orphan["parentOptionKey"])}. Keep that option or remove the follow-up in Source JSON first.`,
+        `A follow-up question depends on the answer “${answerName(existing, orphan["parentOptionKey"])}”. Keep that option or remove the follow-up in Source JSON first.`,
       )
     : null;
 }
@@ -219,7 +229,7 @@ function patchSurvey(existing: Json | undefined, form: SurveyForm): BuiltEntry {
     delete entry["maxSelections"];
   const selectionLimit = limitSelections(entry, form.maxSelections);
   if (selectionLimit) return selectionLimit;
-  const orphan = orphanedFollowUp(entry);
+  const orphan = orphanedFollowUp(entry, existing);
   if (orphan) return orphan;
   if (form.couponCode.trim()) {
     const couponCode = plain(form.couponCode, "the coupon code", 64);

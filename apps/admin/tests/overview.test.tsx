@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ciBar, compare, formatP, Metric, SrmCallout } from "../src/overview";
+import { compare, ExperimentInterval, formatP, Metric, SrmCallout } from "../src/overview";
 
 it("offers the given recovery action when missing and preserves a measured zero", () => {
   const missing = renderToStaticMarkup(
@@ -71,13 +71,24 @@ it("keeps confidence bars inside the plot", () => {
     [-200, -100, 300],
     [1, 2, 3],
   ] as const) {
-    const bar = ciBar(low, lift, high);
-    expect(bar.left).toBeGreaterThanOrEqual(0);
-    expect(bar.left + bar.width).toBeLessThanOrEqual(100);
-    expect(bar.marker).toBeGreaterThanOrEqual(0);
-    expect(bar.marker).toBeLessThanOrEqual(100);
+    const html = renderToStaticMarkup(
+      <ExperimentInterval low={low} lift={lift} high={high} extent={8} />,
+    );
+    const positions = Array.from(html.matchAll(/(?:left|width):([\d.]+)%/g), (match) =>
+      Number(match[1]),
+    );
+    expect(positions).toHaveLength(3);
+    const [left, width, marker] = positions;
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(left! + width!).toBeLessThanOrEqual(100);
+    expect(marker).toBeGreaterThanOrEqual(0);
+    expect(marker).toBeLessThanOrEqual(100);
   }
-  expect(ciBar(-1, 0, 1)).toEqual({ left: 43, width: 14, marker: 50 });
+  const centered = renderToStaticMarkup(
+    <ExperimentInterval low={-1} lift={0} high={1} extent={8} />,
+  );
+  expect(centered).toContain("Low -1.0 pts, middle 0.0 pts, high +1.0 pts. Zero at center.");
+  expect(centered).toContain('style="left:50%"');
 });
 
 it("names every experiment with SRM and stays silent otherwise", () => {

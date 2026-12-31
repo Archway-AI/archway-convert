@@ -16,8 +16,10 @@ vi.mock("next/navigation", () => ({
 import { computeProfileDigest } from "@archwayai/convert-config";
 import { resetConsoleOidcKeyCache } from "../src/auth";
 import Layout from "../src/app/layout";
+import Experiments from "../src/app/experiments/page";
 import Dashboard from "../src/app/page";
 import { OverviewReport } from "../src/app/overview-report";
+import { reportRows } from "../src/app/overview-rows";
 import Blocks from "../src/app/blocks/page";
 import Rulesets from "../src/app/rulesets/page";
 import Landing from "../src/app/landing-pages/page";
@@ -110,7 +112,7 @@ const authed = (extra?: Record<string, string>) => ({
 const request = (query = "", headers: Record<string, string> | null = authed()) =>
   new Request("https://admin.example.org/api" + query, headers ? { headers } : undefined);
 /** The page once the browser has loaded its workspace, including any draft kept in the tab. */
-async function mounted(node: ReactNode): Promise<string> {
+async function mounted(node: ReactNode, expandRows = false): Promise<string> {
   const browser = await builtinEnvironments["happy-dom"].setup(globalThis, {});
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   try {
@@ -128,6 +130,12 @@ async function mounted(node: ReactNode): Promise<string> {
         </Shell>,
       ),
     );
+    if (expandRows) {
+      for (const button of container.querySelectorAll<HTMLButtonElement>(
+        ".aui-table__expand button",
+      ))
+        await act(async () => button.click());
+    }
     const html = container.innerHTML;
     act(() => root.unmount());
     return html;
@@ -190,6 +198,16 @@ it("renders observed lift, currency, rates and traffic warnings", async () => {
     expect(html).toContain(value);
   expect(html).not.toMatch(/Sample data|Studio collection|gateway-user/);
 });
+it("keeps the reporting window, surveys and experiments together under More", async () => {
+  fetchMock.mockResolvedValue(Response.json(report));
+  const html = render(await Dashboard());
+  const more = html.split("<summary><span>More</span>")[1];
+  expect(more).toBeDefined();
+  expect(more).toContain("Last 30 days");
+  expect(more).toContain("Survey response rate");
+  expect(more).toContain('href="/surveys">View surveys');
+  expect(more).toContain('href="/experiments">Experiments');
+});
 it("distinguishes zero lift from unavailable AOV or missing survey denominator", async () => {
   fetchMock.mockResolvedValue(
     Response.json({
@@ -201,7 +219,8 @@ it("distinguishes zero lift from unavailable AOV or missing survey denominator",
   );
   const html = render(await Dashboard());
   expect(html).toContain("0.0 pts");
-  expect(html.match(/data-kpi="">-</g)).toHaveLength(2);
+  expect(html.match(/>Unavailable</g)).toHaveLength(1);
+  expect(plainText(html)).toContain("Survey response rate Not known");
 });
 it("renders live survey totals, shares, window days, and per-option clarification counts", async () => {
   fetchMock.mockResolvedValue(Response.json(surveys));
@@ -209,23 +228,33 @@ it("renders live survey totals, shares, window days, and per-option clarificatio
   for (const value of [
     "Where did you find us?",
     "Last 30 days",
-    "Impressions</dt><dd>40",
-    "Responses</dt><dd>9",
+    "Shown",
+    "Answers",
     "22.5%",
-    "Follow-up answers</dt><dd>4",
+    "Follow-up answers",
     "Radio",
     "33.3%",
-    "2 follow-ups",
     '<meter aria-label="Radio"',
   ])
     expect(html).toContain(value);
-  expect(html).toContain("<p>Top</p>");
+  expect(plainText(html)).toMatch(
+    /Shown40Answers9Response rate22\.5%Order subtotal-UnavailableFollow-up answers4/,
+  );
+  expect(plainText(html)).toContain("Follow-up answers2");
+  expect(plainText(html)).toContain("Placement: Top");
   expect(html).not.toMatch(/Sample data|Metafield target/);
   const quiet = structuredClone(surveys.surveys[0]!);
   quiet.options[0]!.clarificationsCount = 0;
-  expect(render(<SurveyPanels summary={quiet} />)).not.toMatch(/0 follow-ups/);
+  expect(plainText(render(<SurveyPanels summary={quiet} />))).toContain(
+    "Radio33.3%3Follow-up answers0",
+  );
+  const noFollowups = plainText(
+    render(<SurveyPanels summary={{ ...quiet, impressions: 2418, clarificationsCount: 0 }} />),
+  );
+  expect(noFollowups).toContain("Radio33.3%3Follow-up answers0");
+  expect(noFollowups).toContain("2,418");
   quiet.options[0]!.clarificationsCount = 1;
-  expect(render(<SurveyPanels summary={quiet} />)).toMatch(/1 follow-up</);
+  expect(plainText(render(<SurveyPanels summary={quiet} />))).toContain("Follow-up answers1");
   expect(render(<SurveyPanels summary={surveys.surveys[0]!} days={14} />)).toContain(
     "Last 14 days",
   );
@@ -262,10 +291,11 @@ it.each([
   "forwards only gateway bearer auth and approved parameters while stripping extra fields",
   async (get, path, payload) => {
     fetchMock.mockResolvedValue(Response.json({ ...payload, extraUntrusted: "strip-me" }));
-    const response = await get(request("?days=7&url=https://wrong.invalid"));
+    const caller = request("?days=7&url=https://wrong.invalid");
+    const response = await get(caller);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(payload);
-    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(caller.signal);
     expect(fetchMock).toHaveBeenCalledWith(
       base + "/v1/" + path + "?tenantId=" + tenantId + "&days=7",
       expect.objectContaining({
@@ -319,13 +349,15 @@ it("maps upstream errors to safe fixed codes and rejects malformed or mismatched
   }
 });
 it("shows the selected treatment action only when ready and summarizes NPS", async () => {
-  const promote = "Promote winner variant for pair";
+  const promote = "Promote version variant for pair";
   const ready = { srmWarning: false, guardrailsPassed: true, guardrailReasons: [] };
   serveOverview(exportPair, {
     ...report,
     experiments: [{ ...experiment, ...ready }],
   });
-  expect(await mounted(await Dashboard())).toContain(promote);
+  const uncertain = await mounted(await Dashboard());
+  expect(uncertain).toContain(promote);
+  expect(uncertain).not.toContain("Promote winner");
   serveOverview(exportPair);
   expect(await mounted(await Dashboard())).not.toContain(promote);
   fetchMock.mockResolvedValueOnce(
@@ -335,15 +367,17 @@ it("shows the selected treatment action only when ready and summarizes NPS", asy
         {
           ...surveys.surveys[0],
           questionType: "nps",
+          responses: 9000,
           options: [],
-          nps: { score: 33, promoters: 5, passives: 2, detractors: 2 },
+          nps: { score: 33, promoters: 5000, passives: 2000, detractors: 2000 },
         },
       ],
     }),
   );
-  const html = render(await Surveys());
-  for (const text of ["Net Promoter Score +33", "Promoters", "Passives", "Detractors"])
-    expect(html).toContain(text);
+  const html = plainText(render(await Surveys(query({ report: "first" }))));
+  expect(html).toMatch(/Promoters\s*5,000\s*Passives\s*2,000\s*Detractors\s*2,000/);
+  for (const value of ["Recommendation score", "+33", "9 or 10", "7 or 8", "0 to 6"])
+    expect(html).toContain(value);
 });
 
 it("pins the tenant and disallows browser overrides, oversized and cross-origin promotions", async () => {
@@ -433,25 +467,24 @@ it("shows a dash for incremental revenue that could not be counted, and a measur
           rows={[]}
           activeCount={0}
         />,
-      ),
-    ).match(/Incremental revenue(.*?)Survey response rate/s)![1]!;
-  expect(card(null)).toBe("-Nothing to compare yet");
-  expect(card(0)).toBe("€0.00");
-  expect(card(34567)).toBe("€345.67");
+      ).split("</dl>")[0]!,
+    ).split("Incremental revenue")[1]!;
+  expect(card(null)).toBe("-UnavailableNothing to compare yet");
+  expect(card(0)).toBe("€0.00Estimate, 30 days");
+  expect(card(34567)).toBe("€345.67Estimate, 30 days");
 });
 
 it("scopes the checkout KPIs to their experiment", async () => {
   fetchMock.mockResolvedValueOnce(Response.json(report));
   const html = render(await Dashboard());
-  const scope =
-    '</strong><span class="kpi-scope">Checkout test<span class="sep"> · </span>variant</span>';
-  expect(html).toContain("+2.5 pts" + scope);
-  expect(html).toContain("+€3.25" + scope);
+  const scope = "Checkout test · variant";
+  expect(plainText(html)).toContain("+2.5 pts" + scope);
+  expect(plainText(html)).toContain("+€3.25" + scope);
   expect(html.match(/kpi-scope/g)).toHaveLength(2);
 
   fetchMock.mockResolvedValueOnce(Response.json({ ...report, experiments: [] }));
   const idle = render(await Dashboard());
-  expect(idle.match(/-<\/strong><span class="kpi-scope">No checkout test</g)).toHaveLength(2);
+  expect(idle.match(/No checkout test/g)).toHaveLength(2);
 });
 
 it("names the variant behind the checkout KPIs when one test has several", async () => {
@@ -461,10 +494,9 @@ it("names the variant behind the checkout KPIs when one test has several", async
   ];
   fetchMock.mockResolvedValueOnce(Response.json({ ...report, experiments }));
   const html = render(await Dashboard());
-  const scope =
-    '</strong><span class="kpi-scope">Checkout test<span class="sep"> · </span>express-pay</span>';
-  expect(html).toContain("+4.4 pts" + scope);
-  expect(html).toContain("+€2.50" + scope);
+  const scope = "Checkout test · express-pay";
+  expect(plainText(html)).toContain("+4.4 pts" + scope);
+  expect(plainText(html)).toContain("+€2.50" + scope);
   expect(html).not.toContain('<span class="sep"> · </span>short-form');
 });
 
@@ -485,11 +517,13 @@ it("shows placeholders instead of statistics before both variants have traffic",
   };
   fetchMock.mockResolvedValueOnce(Response.json({ ...report, experiments: [empty] }));
   const html = render(await Dashboard());
-  expect(html).toMatch(/data-tone="neutral"[^>]*>Awaiting traffic</);
-  const row = html.slice(html.indexOf("<tbody>"), html.indexOf("</tbody>"));
-  expect(row.match(/<span class="rate">-</g)).toHaveLength(2);
-  for (const label of ["Lift", "95% range", "p-value"])
-    expect(row).toContain(`<td data-label="${label}">-</td>`);
+  expect(html).toMatch(/data-tone="idle"[^>]*>Awaiting traffic</);
+  const row = html.slice(html.indexOf("<tbody"), html.indexOf("</tbody>"));
+  expect(plainText(row)).toMatch(/Control .*?-.*Variant .*?-/);
+  expect(plainText(row)).toContain("p-value -");
+  const cells = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => plainText(m[1]!).trim());
+  expect(cells[3]).toBe("-");
+  expect(cells[4]).toBe("Waiting for visitors");
   expect(row).not.toMatch(/0\.0%|1\.000|chance to beat|Insufficient data|class="plot"/);
 
   // One arm without traffic is still a traffic split problem worth showing.
@@ -501,7 +535,7 @@ it("shows placeholders instead of statistics before both variants have traffic",
   expect(oneSided).toMatch(/data-tone="warn"[^>]*>Traffic mismatch</);
 });
 
-it("folds guardrail reasons and exposure counts behind one badge", async () => {
+it("shows guardrail reasons and exposure counts together", async () => {
   const guardrailReasons = ["srm_detected", "below_min_win_probability", "future_reason"];
   fetchMock.mockResolvedValueOnce(
     Response.json({
@@ -511,7 +545,7 @@ it("folds guardrail reasons and exposure counts behind one badge", async () => {
   );
   const html = render(await Dashboard());
   expect(html).toContain("Waiting on 3 checks");
-  expect(html).toMatch(/<details class="guardrails"><summary>View checks<\/summary>/);
+  expect(html).not.toContain("View checks");
   for (const text of [
     "Traffic split does not match the set weights",
     "Chance to beat control is still below the threshold",
@@ -566,9 +600,9 @@ it("describes what shoppers see for thresholds, targeting and lead capture", asy
   fetchMock.mockResolvedValueOnce(
     Response.json({ tenantId, version: 3, digest: computeProfileDigest(profile), profile }),
   );
-  const html = render(await Promos({}));
-  expect(html).toContain("<h2>Free shipping in Japan</h2>");
-  expect(html).toContain("<h2>Join the list</h2>");
+  const html = await mounted(await Promos({}), true);
+  expect(html).toContain("Free shipping in Japan");
+  expect(html).toContain("Join the list");
   const text = html.replace(/<[^>]+>/g, "");
   for (const value of [
     "+2 more messages",
@@ -599,20 +633,13 @@ it("starts a new entry from an empty block location or landing page list", async
   const live = { tenantId, version: 3, digest: computeProfileDigest(profile), profile };
   fetchMock.mockImplementation(async () => Response.json(live));
   const blocks = render(await Blocks());
-  for (const surface of [
-    "Checkout",
-    "Thank-you page",
-    "Order status page",
-    "Smart Cart",
-    "Post-purchase",
-  ])
-    expect(blocks).toContain(`No blocks on ${surface} yet.`);
-  expect(blocks.match(/href="\/blocks\?new=1">Add a block<\/a>/g)).toHaveLength(5);
+  expect(blocks).toContain("No blocks yet");
+  expect(blocks.match(/href="\/blocks\?new=1">New block<\/a>/g)).toHaveLength(1);
   const landing = render(await Landing());
   expect(landing).toContain("No landing pages yet");
-  expect(landing).toContain('href="/landing-pages?new=1">Create a landing page</a>');
+  expect(landing).toContain('href="/landing-pages?new=1">New landing page</a>');
   expect(landing).not.toContain("<button");
-  expect(render(await Rulesets())).toContain("Not used in any placement");
+  expect(render(await Rulesets())).toContain("Not used");
 });
 
 it("counts a ruleset used only by a landing page as used", async () => {
@@ -630,9 +657,7 @@ it("counts a ruleset used only by a landing page as used", async () => {
     Response.json({ tenantId, version: 3, digest: computeProfileDigest(profile), profile }),
   );
   const html = render(await Rulesets());
-  expect(html).toContain(
-    '<a href="/landing-pages">Used in 1 landing page</a>: The studio collection',
-  );
+  expect(html).toContain('<a href="/landing-pages">The studio collection');
   expect(html).not.toContain("Not used in any placement");
   expect(html).not.toContain('<a href="/blocks">Used in');
 });
@@ -773,30 +798,31 @@ it("renders live tenant blocks, rulesets, and landing pages from GET /v1/config/
   const blocksHtml = render(await Blocks());
   expect(blocksHtml).toContain("Live Thank-You Upsell");
   expect(blocksHtml).toContain("1 tier");
-  expect(blocksHtml).toContain("Version 4");
+  expect(blocksHtml).toContain("New block");
   expect(blocksHtml).toContain("Store: </span>live-merchant.myshopify.com");
-  expect(blocksHtml).toContain('href="/rulesets#ruleset-rs_live_upsell"');
+  expect(blocksHtml).toContain('href="/rulesets?edit=rs_live_upsell"');
   expect(blocksHtml).not.toMatch(/Sample data|Stoneware mug|after_items/);
 
-  const rulesetsHtml = render(await Rulesets());
+  const rulesetsHtml = render(await Rulesets({ searchParams: Promise.resolve({ check: "1" }) }));
   expect(rulesetsHtml).toContain("Live Upsell Rule");
   expect(rulesetsHtml).toContain("live-variant-99");
-  expect(rulesetsHtml).toContain("Version 4");
+  expect(rulesetsHtml).toContain("Check an offer");
   expect(rulesetsHtml).toContain("Store: </span>live-merchant.myshopify.com");
   expect(rulesetsHtml).toContain('id="ruleset-rs_live_upsell"');
   expect(rulesetsHtml).toContain("Used in 1 placement</a>: Live Thank-You Upsell");
-  expect(rulesetsHtml).toContain("Variant live-variant-99</option>");
+  expect(rulesetsHtml).toContain("Product variant 1");
   expect(rulesetsHtml).not.toMatch(/Sample data|Tableware pairings|linen-towel/);
 
   const landingHtml = render(await Landing());
   expect(landingHtml).toContain("Live Holiday Landing");
-  expect(landingHtml).toContain("live-merchant.myshopify.com/live-campaign");
-  expect(landingHtml).toContain("Version 4");
+  expect(landingHtml).toContain("/live-campaign");
+  expect(landingHtml).toContain("live-merchant.myshopify.com");
+  expect(landingHtml).not.toContain("Version 4");
   expect(landingHtml).not.toMatch(/Sample data|studio\/tableware|The studio collection/);
 
   const promosHtml = render(await Promos({}));
-  expect(promosHtml).toContain("Version 4");
-  expect(promosHtml).toContain("No promos configured");
+  expect(promosHtml).not.toContain("Version 4");
+  expect(promosHtml).toContain("No promos yet");
   expect(promosHtml).not.toMatch(/Sample data|studio-weekend-shipping/);
 
   // Read-only live export loads live profile with applyEnabled=false when CONVERT_CONFIG_APPLY_URL is unset.
@@ -858,9 +884,9 @@ it("claims nothing in the top bar before a configured page loads and keeps varia
     }),
   );
   const overviewHtml = render(await Dashboard());
-  expect(overviewHtml).toContain('class="variant-cell"');
-  expect(overviewHtml).toContain('<code class="variant-key">adventure_copy</code>');
-  expect(overviewHtml).toContain('<code class="variant-key">library_copy</code>');
+  expect(overviewHtml).toContain("Results");
+  expect(overviewHtml).toContain("<code>adventure_copy</code>");
+  expect(overviewHtml).toContain("<code>library_copy</code>");
 });
 
 it("keeps sample fallback when no live API or config export URL is configured", async () => {
@@ -906,18 +932,16 @@ it("keeps placement, countdown and experiment states separate on a live export",
   fetchMock.mockResolvedValueOnce(
     Response.json({ tenantId, version: 8, digest: computeProfileDigest(profile), profile }),
   );
-  const html = render(await Promos({}));
-  expect(html).toContain("Version 8");
+  const html = await mounted(await Promos({}), true);
+  expect(html).not.toContain("Version 8");
   expect(html).not.toMatch(/Sample data|slot:synthetic|Send collection updates|gateway-user/);
   const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
-  expect(text).toContain("Overlay Enabled Lead capture");
-  expect(text).toContain("Triggers · Exit intent Experiment · studio-edit · paused");
-  expect(text).toContain("Lead capture · Email Triggers");
+  expect(text).toContain("Collection reminder Pop-up Lead capture");
+  expect(text).toContain("Triggers · Exit intent Experiment · Studio collection · paused");
+  expect(text).toContain("Lead capture · Email");
   expect(text.match(/Experiment · /g)).toHaveLength(1);
   for (const state of ["scheduled", "active", "ended", "start time not set"]) {
-    expect(text).toContain(
-      `Shipping offer Promo bar Enabled Countdown · Evergreen, 1 second, ${state} `,
-    );
+    expect(text).toContain(`Evergreen, 1 second, ${state}`);
   }
 });
 
@@ -952,7 +976,7 @@ it("shows each cart value trigger bound in minor units, including zero", async (
   fetchMock.mockResolvedValueOnce(
     Response.json({ tenantId, version: 9, digest: computeProfileDigest(profile), profile }),
   );
-  const html = render(await Promos({}));
+  const html = await mounted(await Promos({}), true);
   expect(html).toContain(
     "Cart value at least 0 minor units, Cart value at most 0 minor units, Cart value at least 1 minor unit and at most 750 minor units",
   );
@@ -1035,26 +1059,39 @@ describe("date windows", () => {
       exportPair,
     );
     // Drafts are only known in the browser, so the server never offers a promotion.
-    expect(render(await Dashboard())).not.toContain("Promote winner");
+    expect(render(await Dashboard())).not.toMatch(/Promote (winner|version)/);
     const decision = await mounted(await Dashboard());
     expect(decision).toMatch(/>Ready to promote</);
-    expect(decision).toContain("Promote winner variant for pair");
+    expect(decision).toContain("Promote version variant for pair");
+    pathnameMock.mockReturnValue("/experiments");
+    const list = await mounted(await Dashboard(), true);
+    expect(list).toContain("95% range");
+    expect(list).toContain("Significant");
+    expect(list).toContain("Promote version variant for pair");
+    const week = await mounted(await Dashboard(query({ days: "7" })), true);
+    expect(week).toContain('<a class="btn-secondary" href="/experiments">Switch to 30 days</a>');
+    expect(week).not.toContain('aria-label="Results by version"');
+    expect(week).toContain("200 visitors");
+    expect(week).not.toMatch(/Ready to promote|Promote (winner|version)|All checks passed/);
+    pathnameMock.mockReturnValue("/");
     expect(decision).not.toContain("30-day window");
     expect(decision).toContain('href="/surveys">View surveys');
 
     for (const days of ["7", "45", "90"]) {
       const html = await mounted(await Dashboard(query({ days })));
-      expect(html).not.toMatch(/Ready to promote|Promote winner|All checks passed|Waiting on/);
+      expect(html).not.toMatch(
+        /Ready to promote|Promote (winner|version)|All checks passed|Waiting on/,
+      );
       expect(html).toContain("Promotion checks use the 30-day window.");
       expect(html).toContain('<a href="/">Switch to 30 days</a>');
-      expect(html).toContain("<summary>View visitor counts</summary>");
+      expect(html).toContain("<summary><span>View visitor counts</span>");
       expect(html).toContain("Variant visitors: 200");
       expect(html).toContain(`href="/surveys?days=${days}">View surveys`);
     }
 
     mockReports({ ...report, experiments: [{ ...ready, status: "concluded" }] }, exportPair);
     const concluded = render(await Dashboard(query({ days: "7" })));
-    expect(concluded).toContain("<div>Concluded</div>");
+    expect(concluded).toContain(">Finished</span>");
     expect(concluded).not.toContain("30-day window");
   });
 });
@@ -1075,11 +1112,24 @@ describe("survey revenue", () => {
       ),
     );
 
+  it("reports the date question only on the survey that asked it", () => {
+    const date = panel({
+      questionType: "date",
+      prompt: "Delivery day?",
+      options: [],
+      responses: 3,
+    });
+    expect(date).toContain("Date question");
+    expect(date).toContain("Delivery day?");
+    expect(date).toContain("Date question · Delivery day?Shown40Answers3");
+    expect(panel({})).not.toContain("Date question");
+  });
+
   it("tells zero revenue, unavailable revenue and unknown currencies apart", () => {
     expect(panel({ currencyCode: "USD" })).toContain("$0.00");
     expect(panel({ currencyCode: "JPY" }, 1250)).toContain("¥1,250");
     const unavailable = panel({ currencyCode: "USD" }, null);
-    expect(unavailable).toContain("Revenue unavailable");
+    expect(unavailable).toContain("Order subtotal");
     expect(unavailable).not.toContain("$");
     for (const change of [{ currencyCode: null }, {}]) {
       const mixed = panel(change, 1250);
@@ -1094,7 +1144,7 @@ describe("survey revenue", () => {
 
   it("discloses that multiple-choice revenue overlaps", () => {
     const note =
-      "Each selected answer gets credit for the full order subtotal. Totals overlap across answers, so do not add them together.";
+      "Each answer gets the whole order subtotal. Totals overlap across answers, so do not add them together.";
     expect(panel({ questionType: "multi_response", currencyCode: "USD" })).toContain(note);
     expect(panel({ currencyCode: "USD" })).not.toContain(note);
     const survey = { ...sample.surveys[0]!, questionType: "multi_response" as const };
@@ -1138,12 +1188,18 @@ describe("surveys page sources", () => {
   it("combines the editable configuration with live responses", async () => {
     serve(() => Response.json(exported));
     const html = render(await Surveys());
-    for (const text of ["Saved question?", "Radio", "Version 5", 'aria-label="Date range"'])
+    for (const text of [
+      "Saved question?",
+      'href="/surveys?report=first"',
+      "Order subtotal",
+      'aria-label="Date range"',
+    ])
       expect(html).toContain(text);
     expect(html).toContain('href="/surveys?edit=first"');
     expect(html).toContain('href="/surveys?new=1"');
     // The report's own copy of the prompt is not listed as a second survey.
     expect(html).not.toMatch(/Where did you find us\?|Sample data/);
+    expect(render(await Surveys(query({ report: "first" })))).toContain("Radio");
   });
 
   it("stays read-only when only the report is available", async () => {
@@ -1151,6 +1207,7 @@ describe("surveys page sources", () => {
     const html = render(await Surveys());
     expect(html).toContain("Where did you find us?");
     expect(html).toContain("Editing is unavailable");
+    expect(html).toContain('<a href="">Try again</a>');
     expect(html).not.toMatch(/<button|\?edit=|\?new=|Sample data|Fieldwork Goods/);
   });
 
@@ -1187,6 +1244,17 @@ const serveOverview = (config: () => Response, body: unknown = report) =>
   );
 const unavailable = () => new Response(null, { status: 503 });
 
+it.each(Object.entries({ Dashboard, Experiments, Rulesets, Surveys }))(
+  "offers one Try again button when %s cannot load",
+  async (_name, Page) => {
+    fetchMock.mockImplementation(async () => unavailable());
+    const html = render(await Page({}));
+    expect(html).toContain("The Convert service is temporarily unavailable.");
+    expect(html).toMatch(/<button[^>]*>Try again<\/button>/);
+    expect(plainText(html).match(/Try again/g)).toHaveLength(1);
+  },
+);
+
 describe("overview page sources", () => {
   const rest = otherTests;
   const liveProfile = pairProfile;
@@ -1201,13 +1269,13 @@ describe("overview page sources", () => {
   it("combines the editable configuration with live results", async () => {
     serveOverview(() => Response.json(exported), { ...report, experiments: [passing] });
     const html = await mounted(await Dashboard());
-    for (const text of ["Saved test", "Version 5", 'aria-label="Date range"', "10.0%"])
+    for (const text of ["Saved test", "Experiments", 'aria-label="Date range"', "10.0%"])
       expect(html).toContain(text);
-    expect(html).toContain('href="/?edit=pair"');
-    expect(html).toContain('href="/?new=1"');
-    expect(html).toContain('aria-label="Promote winner variant for pair"');
+    expect(html).toContain('href="/experiments/pair"');
+    expect(html).toContain('href="/experiments"');
+    expect(html).toContain('aria-label="Promote version variant for pair"');
     // Experiments without results are listed on their own.
-    expect(html).toContain("Draft and other experiments");
+    expect(html).toContain("Traffic split:");
     expect(html).toContain('aria-label="Pause cart-pair"');
     expect(html).not.toMatch(/Sample data|\$12,480/);
   });
@@ -1217,7 +1285,7 @@ describe("overview page sources", () => {
     const html = render(await Dashboard(query({ days: "7" })));
     expect(html).toContain("Promotion checks use the 30-day window.");
     expect(html).toContain('aria-label="Edit pair"');
-    expect(html).not.toContain("Promote winner");
+    expect(html).not.toMatch(/Promote (winner|version)/);
   });
 
   it("treats an experiment as concluded once either source says so", async () => {
@@ -1232,9 +1300,9 @@ describe("overview page sources", () => {
       { ...report, experiments: [passing] },
     );
     const html = await mounted(await Dashboard());
-    expect(html).toContain("<div>Concluded</div>");
+    expect(html).toContain(">Finished</span>");
     expect(html).toContain('aria-label="Duplicate pair"');
-    expect(html).not.toMatch(/aria-label="(Edit|Pause|Resume) pair"|Promote winner/);
+    expect(html).not.toMatch(/aria-label="(Edit|Pause|Resume) pair"|Promote (winner|version)/);
   });
 
   it("offers only Duplicate when just the report says an experiment has concluded", async () => {
@@ -1243,9 +1311,9 @@ describe("overview page sources", () => {
       experiments: [{ ...passing, status: "concluded" }],
     });
     const html = await mounted(await Dashboard());
-    expect(html).toContain("<div>Concluded</div>");
+    expect(html).toContain(">Finished</span>");
     expect(html).toContain('aria-label="Duplicate pair"');
-    expect(html).not.toMatch(/aria-label="(Edit|Pause|Resume) pair"|Promote winner/);
+    expect(html).not.toMatch(/aria-label="(Edit|Pause|Resume) pair"|Promote (winner|version)/);
     expect(html).toContain('aria-label="Pause cart-pair"');
   });
 
@@ -1257,11 +1325,16 @@ describe("overview page sources", () => {
       serveOverview(config, { ...report, experiments: [passing] });
       const html = await mounted(await Dashboard());
       expect(html).toContain("Checkout test");
-      expect(html).toContain("Ready to promote");
+      expect(html).toContain("Checks passed");
+      expect(html).not.toContain("Ready to promote");
       expect(html).toContain(UNVERIFIED);
-      expect(html).not.toContain("Promote winner");
-      expect(html).toContain("Editing is unavailable");
-      expect(html.match(/data-kpi=""/g)).toHaveLength(5);
+      expect(html).toMatch(/<button[^>]*disabled[^>]*>Promote winner/);
+      expect(html).toContain("Editing and promotion are unavailable");
+      expect(html).toMatch(
+        /role="alert"><span[^>]*>.*?Store settings did not load[^<]+<\/span><button[^>]*>Try again<\/button>/,
+      );
+      expect(html.match(/<dt[^>]*>/g)).toHaveLength(4);
+      expect(plainText(html)).toContain("Survey response rate 22.5%");
       expect(html).not.toMatch(/\?edit=|\?new=|Sample data|Duplicate/);
     }
   });
@@ -1271,17 +1344,17 @@ describe("overview page sources", () => {
     vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", "https://export.example.org/v1/config/export");
     serveOverview(() => Response.json(exported));
     const html = render(await Dashboard());
-    expect(html).toContain('href="/?edit=pair"');
+    expect(html).toContain('href="/experiments/pair"');
     expect(html).toContain("reporting is not connected");
-    expect(html).toMatch(/data-kpi="">3</);
-    expect(html).not.toMatch(/Date range|Sample data|\$|64\.0%|Promote winner/);
+    expect(html).toMatch(/aui-num[^>]*>3</);
+    expect(html).not.toMatch(/Date range|Sample data|\$|64\.0%|Promote (winner|version)/);
     serveOverview(unavailable);
     expect(render(await Dashboard())).toContain('role="alert"');
   });
 
   it("opens the editor from the configuration alone and fails closed without it", async () => {
     serveOverview(() => Response.json(exported));
-    expect(render(await Dashboard(query({ edit: "pair" })))).toContain("Edit experiment");
+    expect(render(await Dashboard(query({ edit: "pair" })))).toContain("Saved test");
     expect(render(await Dashboard(query({ new: "1" })))).toContain("New experiment");
     expect(fetchMock.mock.calls.every(([url]) => String(url).includes("/config/export"))).toBe(
       true,
@@ -1342,7 +1415,7 @@ describe("multi-store Console OIDC", () => {
     for (const [name, Page] of Object.entries(pages)) {
       const html = render(await Page());
       expect(html, name).toContain('role="alert"');
-      expect(html, name).toContain("Select a store in Archway Console to load this workspace.");
+      expect(html, name).toContain("Convert needs a connected store to open this workspace.");
       expect(html, name).not.toMatch(/reporting API|Sample data/);
     }
   }
@@ -1410,6 +1483,7 @@ describe("multi-store Console OIDC", () => {
       upstream.mockImplementation(() => Response.json(frame));
       const response = await ask();
       expect(await response.json()).toEqual({ frame, consoleUrl: ISSUER });
+      expect(response.headers.get("X-Convert-Store-Id")).toBe(STORE_A);
       expect(response.headers.get("cache-control")).toContain("no-store");
       expect(upstream.mock.calls).toEqual([[`${ISSUER}/api/apps/v1/frame`]]);
       const [, init] = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/frame"))!;
@@ -1490,4 +1564,87 @@ describe("multi-store Console OIDC", () => {
       expect(render(await Layout({ children: null }))).toContain("Sample workspace");
     },
   );
+});
+
+it("shows the assignment check inline for uneven traffic", async () => {
+  pathnameMock.mockReturnValue("/experiments");
+  mockReports(report, exportPair);
+  const html = await mounted(await Dashboard(), true);
+  expect(plainText(html)).toContain(
+    "Recorded exposures were 100 and 200. Expected split is 50 / 50.",
+  );
+  expect(plainText(html)).toContain("Check traffic split");
+  expect(html).not.toContain("View checks");
+});
+
+it("keeps the standalone Shopify sample preview read-only", async () => {
+  pathnameMock.mockReturnValue("/experiments");
+  vi.stubEnv("CONVERT_API_URL", undefined);
+  const html = render(await Experiments({ searchParams: Promise.resolve({ preview: "1" }) }));
+  expect(plainText(html)).toContain("Open Convert in Shopify Admin to manage the live store.");
+  expect(html).toMatch(/<button[^>]*disabled[^>]*>New experiment/);
+  expect(html).not.toContain('href="/experiments?new=1"');
+});
+
+it("shows only disabled row controls in the standalone preview", async () => {
+  pathnameMock.mockReturnValue("/experiments");
+  const rows = reportRows({
+    ...report,
+    experiments: [experiment, { ...experiment, experimentKey: "finished", status: "concluded" }],
+  });
+  const html = await mounted(
+    <OverviewReport preview sample shopDomain={undefined} rows={rows} activeCount={1} />,
+  );
+  expect(html).toMatch(/<button[^>]*disabled[^>]*>Open<\/button>/);
+  expect(html).toMatch(/<button[^>]*disabled[^>]*>•••<\/button>/);
+  expect(html).toMatch(/<button[^>]*disabled[^>]*>Duplicate<\/button>/);
+});
+
+it("explains lift below the experiment list with the calculation closed", async () => {
+  pathnameMock.mockReturnValue("/experiments");
+  serveOverview(() => Response.json(pairExport));
+  const html = await mounted(await Experiments({}));
+  const visible = plainText(html.replace(/<details[^>]*>[\s\S]*?<\/details>/g, ""));
+  expect(visible).toContain("Lift compares versions.");
+  expect(visible).not.toContain("Wilson/Newcombe");
+  expect(html).toContain("Wilson/Newcombe");
+});
+
+it("explains both order shortfalls using only the matching published checks", async () => {
+  pathnameMock.mockReturnValue("/experiments");
+  const profile = {
+    ...pairProfile,
+    experiments: pairProfile.experiments.map((e) => ({
+      ...e,
+      guardrails: { minConversionsPerArm: 63 },
+    })),
+  };
+  const digest = computeProfileDigest(profile);
+  for (const current of [true, false]) {
+    serveOverview(() => Response.json({ ...pairExport, profile, digest }), {
+      ...report,
+      configVersion: 5,
+      configDigest: current ? digest : "c".repeat(64),
+      experiments: [
+        {
+          ...experiment,
+          srmWarning: false,
+          guardrailReasons: [
+            "insufficient_control_conversions",
+            "insufficient_treatment_conversions",
+            "below_min_win_probability",
+          ],
+        },
+      ],
+    });
+    const text = plainText(await mounted(await Experiments({}), true));
+    if (current) {
+      expect(text).toContain("Each version needs 63 orders before it can be promoted.");
+      expect(text).not.toContain("Control needs more orders");
+    } else {
+      expect(text).toContain("Control needs more orders");
+      expect(text).not.toContain("63 orders");
+    }
+    expect(text).toContain("Chance to beat control is still below the threshold");
+  }
 });

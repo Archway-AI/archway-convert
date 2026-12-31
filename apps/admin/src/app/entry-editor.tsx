@@ -1,7 +1,12 @@
 "use client";
-import { Badge, Button } from "@archwayai/ui/ui";
-import { ArrowLeft } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { WorkspaceLoading } from "./workspace-loading";
+import { useUnsavedEdits } from "./leave";
+import { Button, Disclosure, EmptyState, useToast } from "@archwayai/ui/ui";
+import { TriangleAlert } from "lucide-react";
+import { recordName } from "./app-search";
+import { EditorExtrasTarget } from "./editor-extras";
+import { usePhoneLayout } from "./workspace";
+import { useState, useId, type ReactNode } from "react";
 import { PageHeader } from "../page-header";
 import type { SetField } from "./config/form-fields";
 import type { BlockPatch } from "./config/experiment-builder";
@@ -68,6 +73,10 @@ export interface EntryKind<F extends { readonly key: string }> {
 }
 
 export interface FieldsProps<F> {
+  readonly base?: Json | null;
+  readonly problem?: string | null;
+  readonly pathWarning?: ReactNode;
+  readonly keyError?: string | undefined;
   readonly form: F;
   readonly set: SetField<F>;
   readonly change: (values: Partial<F>) => void;
@@ -84,9 +93,12 @@ interface EntryEditorProps<F extends { readonly key: string }> {
   readonly workspace: Workspace;
   readonly sample: boolean;
   readonly shopDomain?: string | undefined;
+  readonly headerActions?: ReactNode;
+  readonly subpage?: { title: string; onBack: () => void };
+  readonly renderTechnical?: (props: FieldsProps<F>) => ReactNode;
   readonly renderFields: (props: FieldsProps<F>) => ReactNode;
   readonly renderPreview: (entry: Json, form: F, profile: Json) => ReactNode;
-  /** Replaces the form of an entry that can no longer be edited. */
+  /** Replaces the header and form of an entry that can no longer be edited. */
   readonly renderLocked?: (entry: Json) => ReactNode;
 }
 
@@ -126,11 +138,19 @@ function EditorForm<F extends { readonly key: string }>({
   editKey,
   source,
   workspace,
+  headerActions,
+  subpage,
   renderFields,
+  renderTechnical,
   renderPreview,
-}: Omit<EntryEditorProps<F>, "sample" | "shopDomain" | "renderLocked"> & { source: Source }) {
+  sample,
+  shopDomain,
+}: Omit<EntryEditorProps<F>, "renderLocked"> & { source: Source }) {
   const { domain, noun, idLabel = "key", release = (current) => current } = kind;
   const { baseline, draft, update } = workspace;
+  const toast = useToast();
+  const phone = usePhoneLayout();
+  const [extras, setExtras] = useState<HTMLDivElement | null>(null);
   const profile = applyStagedDraft(baseline.profile, draft);
   const buildIn =
     (build: EntryKind<F>["build"]) => (existing: Json | undefined, form: F, base: Json | null) => {
@@ -166,6 +186,7 @@ function EditorForm<F extends { readonly key: string }>({
   const { form, initial } = session;
   const creating = editKey === undefined;
   const dirty = !sameJson(form, initial);
+  useUnsavedEdits(dirty && !target);
 
   // Follow a staged, published or refreshed entry, but never replace what someone is typing.
   if (
@@ -179,12 +200,20 @@ function EditorForm<F extends { readonly key: string }>({
 
   const built = build(session.source.current, form, session.source.base);
   const others = kind.entriesOf(profile).filter((entry) => entryIdOf(domain, entry) !== form.key);
-  const problem =
-    creating && !target && takenKeys.includes(form.key)
-      ? `${capitalize(idLabel)} ${form.key} already exists. Choose another ${idLabel}.`
-      : built.ok
-        ? (kind.clash?.(form, others) ?? null)
-        : built.message;
+  const keyTaken = creating && !target && takenKeys.includes(form.key);
+  const clash = built.ok && !keyTaken ? kind.clash?.(form, others) : null;
+  const problem = keyTaken
+    ? `${capitalize(idLabel)} ${form.key} already exists. Choose another ${idLabel}.`
+    : built.ok
+      ? (clash ?? null)
+      : built.message;
+  const keyError = domain === "experiments" && keyTaken ? "This ID is already in use." : undefined;
+  const pathWarning =
+    domain === "landingPages" && !subpage && clash ? (
+      <p className="field-error" role="alert">
+        {clash}
+      </p>
+    ) : null;
 
   const change = (values: Partial<F>) =>
     setSession((current) => {
@@ -204,71 +233,157 @@ function EditorForm<F extends { readonly key: string }>({
     const { blockPatch } = built;
     const existing = session.source.current;
     // One update, so an experiment is never staged without the block it needs.
-    update((current) => {
-      const next = stageDomainEdit(
-        release(current, existing, form, profile),
-        domain,
-        { version, digest, profile: baseline.profile },
-        edit,
-      );
-      return blockPatch ? stageBlockBinding(next, baseline, blockPatch.key, form.key) : next;
-    });
+    update(
+      (current) => {
+        const next = stageDomainEdit(
+          release(current, existing, form, profile),
+          domain,
+          { version, digest, profile: baseline.profile },
+          edit,
+        );
+        return blockPatch ? stageBlockBinding(next, baseline, blockPatch.key, form.key) : next;
+      },
+      () => toast({ tone: "ink", title: "Saved to your draft" }),
+    );
     if (creating) setTarget(kind.editHref(form.key));
     else setSession(start({ ...session.source, current: built.entry }));
   }
 
   const { current } = session.source;
   // A setting that this edit removes is not unchanged.
+  const formId = useId();
   const advanced = current ? kind.advanced(built.ok ? built.entry : current) : [];
+  const technical = !subpage && (
+    <Disclosure
+      className="technical"
+      summary="For developers"
+      open={
+        keyTaken ||
+        (creating && /^Use (?:a|an) (?:key|ID|page ID|experiment key) /i.test(problem ?? "")) ||
+        (domain === "blocks" && !!problem?.includes("slot")) ||
+        undefined
+      }
+      openOnError
+    >
+      {domain === "rulesets" && <div ref={setExtras} className="editor-extras" />}
+      {renderTechnical?.({ form, set, change, creating, current, profile, keyError })}
+      {advanced.length > 0 && (
+        <p className="muted">Unchanged advanced settings: {advanced.join(", ")}.</p>
+      )}
+      {editKey && (
+        <p>
+          {capitalize(idLabel)} <code>{editKey}</code>
+        </p>
+      )}
+    </Disclosure>
+  );
+  const saveInForm = phone && domain === "landingPages" && !subpage;
+  const saveDraft = (
+    <Button
+      type="submit"
+      form={formId}
+      variant="primary"
+      disabled={problem !== null || (!creating && !dirty)}
+    >
+      Save draft
+    </Button>
+  );
   return (
-    <div className="promo-editor">
-      {target && <Navigate href={target} replace />}
-      <section className="panel" aria-label={`${capitalize(noun)} settings`}>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            stage();
-          }}
-        >
-          {renderFields({ form, set, change, creating, current, profile })}
-          {advanced.length > 0 && (
-            <p className="muted">Unchanged advanced settings: {advanced.join(", ")}.</p>
-          )}
-          {problem && (
-            <p className="warning" role="alert">
-              {problem}
-            </p>
-          )}
-          <div className="actions">
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={problem !== null || (!creating && !dirty)}
-            >
-              Save draft
-            </Button>
-            <Button
-              variant="secondary"
-              disabled={!dirty}
-              onClick={() => setSession(start(session.source))}
-            >
-              Reset edits
-            </Button>
-            <WorkspaceLink className="btn-secondary" href="/config?view=source">
-              Open in Source JSON
-            </WorkspaceLink>
-          </div>
-          <p className="muted" role="status">
-            {dirty
-              ? "Changes are not saved to your draft yet."
-              : creating || !stagedDomainEdit(draft, domain, form.key)
-                ? "Save your changes to a draft, then review and publish."
-                : "Saved to your draft. Review and publish when ready."}
-          </p>
-        </form>
-      </section>
-      {renderPreview(session.preview, form, profile)}
-    </div>
+    <>
+      <PageHeader
+        onBack={subpage?.onBack}
+        editorDirty={dirty}
+        title={
+          subpage?.title ??
+          (creating ? "New " + noun : (current && recordName(current, profile)) || "Edit " + noun)
+        }
+        sample={sample}
+        shopDomain={shopDomain}
+        back={{
+          label:
+            subpage && current ? recordName(current, profile) || kind.listLabel : kind.listLabel,
+          href: kind.listHref,
+        }}
+      >
+        {headerActions}
+        {domain === "rulesets" && (
+          <WorkspaceLink href="/rulesets?check=1" className="btn-secondary">
+            Check an offer
+          </WorkspaceLink>
+        )}
+        {creating ? (
+          <WorkspaceLink href={kind.listHref} className="btn-secondary">
+            Cancel
+          </WorkspaceLink>
+        ) : (
+          <Button
+            variant="secondary"
+            disabled={!dirty}
+            onClick={() => setSession(start(session.source))}
+          >
+            Discard
+          </Button>
+        )}
+        {!saveInForm && saveDraft}
+      </PageHeader>
+      <div className="promo-editor focused-form">
+        {target && <Navigate href={target} replace />}
+        <section className="editor-cards" aria-label={`${capitalize(noun)} settings`}>
+          <form
+            autoComplete="off"
+            id={formId}
+            onSubmit={(event) => {
+              event.preventDefault();
+              stage();
+            }}
+          >
+            {renderFields({
+              base: session.source.base,
+              form,
+              set,
+              change,
+              creating,
+              current,
+              profile,
+              pathWarning,
+              problem,
+            })}
+            {saveInForm && saveDraft}
+            {problem &&
+              !(
+                subpage &&
+                domain === "landingPages" &&
+                problem.startsWith("Custom Brand Kit colors must meet")
+              ) &&
+              !(
+                domain === "blocks" &&
+                (problem === "Choose an available survey." ||
+                  problem === "Enter a variant ID." ||
+                  problem === "Enter a heading.")
+              ) &&
+              !(
+                domain === "experiments" &&
+                (problem === "Enter a name." ||
+                  problem === "Enter the variant weight as a whole number from 1 to 99.")
+              ) &&
+              !keyError &&
+              !pathWarning &&
+              !(
+                domain === "rulesets" &&
+                (problem === "Enter a name." || /^Rule \d+: /.test(problem))
+              ) && (
+                <p className="warning" role="alert">
+                  {problem}
+                </p>
+              )}
+            {technical}
+          </form>
+        </section>
+        <EditorExtrasTarget.Provider value={domain === "rulesets" ? extras : undefined}>
+          {renderPreview(session.preview, form, profile)}
+        </EditorExtrasTarget.Provider>
+      </div>
+    </>
   );
 }
 
@@ -281,8 +396,6 @@ export function EntryEditor<F extends { readonly key: string }>({
 }: EntryEditorProps<F>) {
   const { kind, editKey, workspace } = props;
   const source = sourceFor(workspace, kind.domain, editKey);
-  const staged =
-    editKey !== undefined && stagedDomainEdit(workspace.draft, kind.domain, editKey) !== undefined;
   // Staged edits are only known in the browser.
   const { ready } = workspace;
   // What is published decides first, because a stale draft can still look editable.
@@ -293,35 +406,47 @@ export function EntryEditor<F extends { readonly key: string }>({
       .find(Boolean);
   return (
     <>
-      <FocusModeSync active />
-      <WorkspaceLink className="back-link" href={kind.listHref}>
-        <ArrowLeft size={17} aria-hidden="true" />
-        {kind.listLabel}
-      </WorkspaceLink>
-      <PageHeader
-        title={`${editKey === undefined ? "New" : "Edit"} ${kind.noun}`}
-        sample={sample}
-        shopDomain={shopDomain}
-      >
-        {staged && <Badge tone="warn">Draft changes</Badge>}
-        {editKey !== undefined && <code>{editKey}</code>}
-      </PageHeader>
+      <FocusModeSync active={Boolean(ready && !locked && source)} />
+      {(!ready || !source) && (
+        <PageHeader
+          title={
+            editKey === undefined
+              ? "New " + kind.noun
+              : ready && !source
+                ? capitalize(kind.noun) + " unavailable"
+                : (source?.current && recordName(source.current)) || kind.listLabel
+          }
+          back={{ label: kind.listLabel, href: kind.listHref }}
+          sample={sample}
+          shopDomain={shopDomain}
+        />
+      )}
       {!ready ? (
-        <p role="status">Loading editor...</p>
+        <WorkspaceLoading title="Convert" />
       ) : locked ? (
         locked
       ) : source ? (
-        <EditorForm {...props} source={source} />
+        <EditorForm {...props} sample={sample} shopDomain={shopDomain} source={source} />
       ) : (
-        <div className="warning" role="status">
-          <span>
-            No {kind.noun} uses the {kind.idLabel ?? "key"} <code>{editKey}</code>. It may have been
-            removed or renamed.
-          </span>
-          <WorkspaceLink href={kind.listHref}>
-            {kind.backLabel ?? `View all ${kind.listLabel.toLowerCase()}`}
-          </WorkspaceLink>
-        </div>
+        <>
+          <EmptyState
+            icon={<TriangleAlert />}
+            title={`This ${kind.noun} is unavailable`}
+            description={
+              kind.listHref === "/experiments"
+                ? "Open Experiments to choose another test."
+                : "It may have been removed or renamed."
+            }
+            className="convert-list-empty"
+          >
+            <WorkspaceLink className="btn-secondary" href={kind.listHref}>
+              {kind.backLabel ?? `View all ${kind.listLabel.toLowerCase()}`}
+            </WorkspaceLink>
+          </EmptyState>
+          <Disclosure className="technical" summary="For developers">
+            {capitalize(kind.idLabel ?? "key")} <code>{editKey}</code>
+          </Disclosure>
+        </>
       )}
     </>
   );
@@ -335,6 +460,7 @@ export function EntryActions({
   staged,
   onDuplicate,
   onRemoveDraft,
+  iconMenu = false,
   children,
 }: {
   entryKey: string;
@@ -344,33 +470,72 @@ export function EntryActions({
   staged: boolean;
   onDuplicate: () => void;
   onRemoveDraft: () => void;
-  /** More actions, shown after Edit. */
+  iconMenu?: boolean;
   children?: ReactNode;
 }) {
   return (
     <div className="actions promo-actions">
       {href !== undefined && (
-        <WorkspaceLink className="btn-secondary" href={href} aria-label={`Edit ${entryKey}`}>
-          Edit
+        <WorkspaceLink
+          className="btn-secondary open-entry"
+          href={href}
+          aria-label={`Edit ${entryKey}`}
+        >
+          Open
         </WorkspaceLink>
       )}
-      {children}
-      <Button
-        variant="secondary"
-        aria-label={`Duplicate ${entryKey}`}
-        disabled={!ready}
-        onClick={onDuplicate}
-      >
-        Duplicate
-      </Button>
-      {staged && (
+      {href === undefined && (
         <Button
           variant="secondary"
-          aria-label={`Remove draft of ${entryKey}`}
-          onClick={onRemoveDraft}
+          aria-label={`Duplicate ${entryKey}`}
+          disabled={!ready}
+          onClick={onDuplicate}
         >
-          Remove draft
+          Duplicate
         </Button>
+      )}
+      {(href !== undefined || staged || children) && (
+        <Disclosure
+          className="record-actions-menu"
+          summary={iconMenu ? <span aria-label="More">•••</span> : "More"}
+          onBlur={(event) => {
+            if (
+              event.relatedTarget instanceof Element &&
+              event.relatedTarget.closest("[role=dialog]")
+            )
+              return;
+            if (!event.currentTarget.contains(event.relatedTarget))
+              event.currentTarget.open = false;
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || !event.currentTarget.open) return;
+            event.currentTarget.open = false;
+            event.currentTarget.querySelector("summary")?.focus();
+          }}
+        >
+          <div className="actions">
+            {children}
+            {href !== undefined && (
+              <Button
+                variant="secondary"
+                aria-label={`Duplicate ${entryKey}`}
+                disabled={!ready}
+                onClick={onDuplicate}
+              >
+                Duplicate
+              </Button>
+            )}
+            {staged && (
+              <Button
+                variant="secondary"
+                aria-label={`Remove draft of ${entryKey}`}
+                onClick={onRemoveDraft}
+              >
+                Remove draft
+              </Button>
+            )}
+          </div>
+        </Disclosure>
       )}
     </div>
   );
@@ -408,6 +573,7 @@ export function RowList<T>({
   legend,
   note,
   noun,
+  rowTitle,
   rows,
   blank,
   max,
@@ -418,6 +584,7 @@ export function RowList<T>({
   note?: string;
   /** Lowercase, such as "tier". */
   noun: string;
+  rowTitle?: (row: T) => string;
   rows: readonly T[];
   blank: T;
   max?: number;
@@ -426,32 +593,48 @@ export function RowList<T>({
 }) {
   const title = capitalize(noun);
   return (
-    <fieldset className="option-rows">
-      <legend>{legend}</legend>
-      {note && <p className="muted">{note}</p>}
+    <fieldset
+      className={
+        noun === "tier"
+          ? "option-rows tier-grid"
+          : noun === "step"
+            ? "option-rows step-list"
+            : "option-rows"
+      }
+    >
+      <legend className={noun === "step" || noun === "tier" ? "sr-only" : undefined}>
+        {legend}
+      </legend>
       {rows.map((row, index) => (
         // Rows are controlled and have no permanent id until they are saved.
-        <div className="row" key={index} role="group" aria-label={`${title} ${index + 1}`}>
-          <strong>
-            {title} {index + 1}
-          </strong>
+        <div
+          className={noun === "tier" || noun === "step" ? "stacked-entry" : "row"}
+          key={index}
+          role="group"
+          aria-label={`${title} ${index + 1}`}
+        >
+          {noun === "tier" && <span className="muted">Tier {index + 1}</span>}
+          <strong>{rowTitle?.(row) || `${title} ${index + 1}`}</strong>
           {children(row, (values) => onChange(rows.with(index, { ...row, ...values })))}
           <Button
             variant="secondary"
             aria-label={`Remove ${noun} ${index + 1}`}
             onClick={() => onChange(rows.toSpliced(index, 1))}
           >
-            Remove
+            {noun === "tier" || noun === "step" ? `Remove ${noun}` : "Remove"}
           </Button>
         </div>
       ))}
-      <Button
-        variant="secondary"
-        disabled={max !== undefined && rows.length >= max}
-        onClick={() => onChange([...rows, blank])}
-      >
-        + Add {noun}
-      </Button>
+      <div className="row add-entry">
+        <Button
+          variant="secondary"
+          disabled={max !== undefined && rows.length >= max}
+          onClick={() => onChange([...rows, blank])}
+        >
+          Add {noun}
+        </Button>
+        {note && <span className="muted">{note}</span>}
+      </div>
     </fieldset>
   );
 }

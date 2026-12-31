@@ -1,7 +1,19 @@
 "use client";
 
-import { Button } from "@archwayai/ui/ui";
-import { useId, useState } from "react";
+import {
+  Button,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@archwayai/ui/ui";
+import { maySwitchTabs, useUnsavedEdits } from "../leave";
+import { profileBlockTitle, readBlock } from "../blocks/describe";
+import { ChevronDown } from "lucide-react";
+import { useState } from "react";
 import { breakTiers, isSimpleBundle, OFFER_BLOCK_TYPES } from "./block-builder";
 import {
   blockChoices,
@@ -12,7 +24,17 @@ import {
   standardArms,
   surfaces,
 } from "./experiment-builder";
-import { Choice, OptionRows, placementKinds, PromoFields, Text, Toggle } from "./form-fields";
+import {
+  Choice,
+  OptionRows,
+  placementKinds,
+  PromoFields,
+  CountdownFields,
+  PromoExtras,
+  PromoTriggerFields,
+  Text,
+  Toggle,
+} from "./form-fields";
 import {
   buildPromo,
   entries,
@@ -92,7 +114,7 @@ export const offerDefaults: OfferForm = {
   title: "",
   components: "",
   discountPercent: "10",
-  tiers: "2:10, 4:15",
+  tiers: "2 items: 10% off, 4 items: 15% off",
 };
 
 export function offerBlockKeys(profile: Json | null): string[] {
@@ -122,7 +144,12 @@ export function buildOffer(profile: Json, form: OfferForm): Built {
   if (!isObject(block)) return fail("Choose an upsell, cross-sell or add-on block.");
   let next: Json;
   if (form.mode === "breaks") {
-    const tiers = breakTiers(form.tiers);
+    const tiers = breakTiers(
+      form.tiers
+        .split(",")
+        .map((value) => value.trim().replace(/^(\d+) items?:\s*(\d+)% off$/i, "$1:$2"))
+        .join(","),
+    );
     if (failed(tiers)) return tiers;
     next = { ...block, quantityBreakTiers: tiers };
   } else {
@@ -160,11 +187,19 @@ export function buildOffer(profile: Json, form: OfferForm): Built {
 
 function useForm<T extends object>(initial: T) {
   const [form, setForm] = useState(initial);
+  const [baseline, setBaseline] = useState(initial);
+  const dirty = JSON.stringify(form) !== JSON.stringify(baseline);
+  useUnsavedEdits(dirty);
+  const reset = (next: T) => {
+    setBaseline(next);
+    setForm(next);
+  };
+  const canReplace = () => !dirty || window.confirm("Discard unsaved builder edits?");
   const set =
     <K extends keyof T>(key: K) =>
     (value: T[K]) =>
       setForm((current) => ({ ...current, [key]: value }));
-  return [form, set, setForm] as const;
+  return [form, set, reset, canReplace] as const;
 }
 
 type Mode = "create" | "edit";
@@ -176,7 +211,7 @@ function useEntryForm<T extends { readonly key: string }>(
   defaults: T,
   fromEntry: (entry: Json) => T,
 ) {
-  const [form, set, setForm] = useForm(defaults);
+  const [form, set, setForm, canReplace] = useForm(defaults);
   const [mode, setMode] = useState<Mode>("create");
   const [loaded, setLoaded] = useState("");
   const keys = profile
@@ -207,10 +242,12 @@ function useEntryForm<T extends { readonly key: string }>(
     mode,
     keys,
     entry: mode === "edit" ? entry : undefined,
-    edit: (key: string) => edit(key, profile),
+    edit: (key: string) => {
+      if (canReplace()) edit(key, profile);
+    },
     saved: (next: Json) => edit(form.key, next),
     chooseMode: (next: Mode) => {
-      if (next === mode) return;
+      if (next === mode || !canReplace()) return;
       if (next === "edit") return edit(keys[0] ?? "", profile);
       setMode("create");
       setLoaded("");
@@ -289,7 +326,11 @@ function Submit({
 }) {
   return (
     <>
-      {built && !built.ok && <p className="warning">{built.message}</p>}
+      {built && !built.ok && (
+        <p className="field-error" role="alert">
+          {built.message}
+        </p>
+      )}
       <div className="actions" style={{ marginTop: 20 }}>
         <Button
           variant="secondary"
@@ -336,9 +377,18 @@ function PromoBuilder({ profile, disabled, onCommit }: BuilderProps) {
             <Text label="Placement key" value={form.key} onChange={set("key")} />
           </>
         )}
-        <Toggle label="Enabled" checked={form.enabled ?? true} onChange={set("enabled")} />
+        <Toggle
+          label={(form.enabled ?? true) ? "On" : "Off"}
+          checked={form.enabled ?? true}
+          onChange={set("enabled")}
+        />
       </div>
-      <PromoFields form={form} set={set} cartTrigger={hasCartTrigger} />
+      <PromoFields form={form} set={set} />
+      {form.kind === "promo_bar" && <CountdownFields form={form} set={set} />}
+      <PromoExtras form={form} set={set} />
+      {form.kind === "promo_overlay" && (
+        <PromoTriggerFields form={form} set={set} cartTrigger={hasCartTrigger} />
+      )}
       <Submit
         built={built}
         disabled={disabled}
@@ -368,7 +418,7 @@ function SurveyBuilder({ profile, disabled, onCommit }: BuilderProps) {
         onSelect={editor.edit}
       />
       <div className="row">
-        {mode === "create" && <Text label="Survey key" value={form.key} onChange={set("key")} />}
+        {mode === "create" && <Text label="Survey ID" value={form.key} onChange={set("key")} />}
         <Text label="Prompt" value={form.prompt} onChange={set("prompt")} />
         <Choice
           label="Question type"
@@ -384,7 +434,11 @@ function SurveyBuilder({ profile, disabled, onCommit }: BuilderProps) {
           value={form.couponCode}
           onChange={set("couponCode")}
         />
-        <Toggle label="Enabled" checked={form.enabled ?? true} onChange={set("enabled")} />
+        <Toggle
+          label={(form.enabled ?? true) ? "On" : "Off"}
+          checked={form.enabled ?? true}
+          onChange={set("enabled")}
+        />
       </div>
       {choice && form.optionRows && (
         <OptionRows rows={form.optionRows} onChange={set("optionRows")} />
@@ -402,58 +456,145 @@ function SurveyBuilder({ profile, disabled, onCommit }: BuilderProps) {
   );
 }
 
-function OfferBuilder({ profile, disabled, onCommit }: BuilderProps) {
-  const [form, set] = useForm(offerDefaults);
+function blockName(profile: Json | null, key: string) {
+  const block = profile && readBlock(findEntry(profile, "blocks", key));
+  return profile && block ? profileBlockTitle(block, profile) : key;
+}
+/** Only variant references from this profile can become bundle lines. A product ID is not a variant. */
+export function bundleVariants(profile: Json | null) {
+  const ids = new Set<string>();
+  function visit(value: unknown, field = "") {
+    if (Array.isArray(value)) value.forEach((item) => visit(item, field));
+    else if (isObject(value)) for (const [name, child] of Object.entries(value)) visit(child, name);
+    else if (
+      typeof value === "string" &&
+      ["variantId", "variantIds", "parentVariantId", "featuredVariantIds"].includes(field) &&
+      value.trim() &&
+      !value.includes(",")
+    )
+      ids.add(value);
+  }
+  for (const section of ["rulesets", "blocks", "landingPages"]) visit(profile?.[section]);
+  return [...ids];
+}
+
+function variantLabel(id: string) {
+  if (!/^[a-z]+(?:-[a-z]+)+$/.test(id)) return id;
+  return id.charAt(0).toUpperCase() + id.slice(1).replaceAll("-", " ");
+}
+function BundleProducts({
+  form,
+  variants,
+  changeParent,
+  changeLines,
+  changeTitle,
+}: {
+  form: OfferForm;
+  variants: string[];
+  changeTitle: (value: string) => void;
+  changeParent: (value: string) => void;
+  changeLines: (value: string) => void;
+}) {
+  const ids = splitList(form.components);
+  const choices = [...new Set([...variants, ...ids, form.parentVariantId].filter(Boolean))];
+  return (
+    <>
+      <Choice
+        label="Bundle product"
+        value={form.parentVariantId}
+        options={[
+          ["", "Choose a variant"],
+          ...choices.map((id) => [id, variantLabel(id)] as const),
+        ]}
+        onChange={changeParent}
+      />
+      <Text label="Bundle title" value={form.title} onChange={changeTitle} />
+      <div className="bundle-products">
+        <span>Bundle products</span>
+        <Popover>
+          <PopoverTrigger className="between product-select" aria-label="Bundle products">
+            {ids.length
+              ? new Intl.ListFormat("en").format(ids.map(variantLabel))
+              : "Choose variants"}
+            <ChevronDown size={15} />
+          </PopoverTrigger>
+          <PopoverContent className="product-options" align="start">
+            {choices.map((id) => (
+              <label key={id}>
+                <input
+                  type="checkbox"
+                  checked={ids.includes(id)}
+                  onChange={(event) =>
+                    changeLines(
+                      (event.target.checked
+                        ? [...ids, id]
+                        : ids.filter((value) => value !== id)
+                      ).join(", "),
+                    )
+                  }
+                />
+                {variantLabel(id)}
+              </label>
+            ))}
+            {!choices.length && <p>No variant IDs in these settings.</p>}
+
+            <Text label="Bundle variant ID" value={form.parentVariantId} onChange={changeParent} />
+            <Text
+              label="Component variant IDs (comma separated)"
+              value={form.components}
+              onChange={changeLines}
+            />
+          </PopoverContent>
+        </Popover>
+      </div>
+    </>
+  );
+}
+function OfferBuilder({
+  profile,
+  disabled,
+  onCommit,
+  mode,
+}: BuilderProps & { mode: OfferForm["mode"] }) {
+  const [form, set, reset] = useForm({ ...offerDefaults, mode });
   const keys = offerBlockKeys(profile);
   const blockKey = keys.includes(form.blockKey) ? form.blockKey : (keys[0] ?? "");
   const built = profile && buildOffer(profile, { ...form, blockKey });
   return (
-    <>
+    <fieldset className="guided-offer">
+      <legend>{mode === "breaks" ? "Quantity breaks" : "Bundle"}</legend>
       <div className="row">
         {keys.length ? (
           <Choice
             label="Offer block"
             value={blockKey}
-            options={keys.map((key) => [key, key] as const)}
+            options={keys.map((key) => [key, blockName(profile, key)] as const)}
             onChange={set("blockKey")}
           />
         ) : (
           <p className="muted">Add an upsell, cross-sell or add-on block to attach offers.</p>
         )}
-        <Choice
-          label="Offer type"
-          value={form.mode}
-          options={[
-            ["breaks", "Quantity breaks"],
-            ["bundle", "Bundle"],
-          ]}
-          onChange={set("mode")}
-        />
       </div>
       {form.mode === "breaks" ? (
         <div className="row">
           <Text
-            label="Tiers (minimum:percent off)"
-            placeholder="2:10, 4:15"
+            label="Tiers"
+            placeholder="2 items: 10% off, 4 items: 15% off"
             value={form.tiers}
             onChange={set("tiers")}
           />
         </div>
       ) : (
         <div className="row">
-          <Text
-            label="Parent variant ID"
-            value={form.parentVariantId}
-            onChange={set("parentVariantId")}
-          />
-          <Text label="Bundle title" value={form.title} onChange={set("title")} />
-          <Text
-            label="Component variant IDs (comma separated)"
-            value={form.components}
-            onChange={set("components")}
+          <BundleProducts
+            form={form}
+            variants={bundleVariants(profile)}
+            changeParent={set("parentVariantId")}
+            changeLines={set("components")}
+            changeTitle={set("title")}
           />
           <Text
-            label="Bundle discount % (optional)"
+            label="Bundle discount (%)"
             type="number"
             value={form.discountPercent}
             onChange={set("discountPercent")}
@@ -464,9 +605,21 @@ function OfferBuilder({ profile, disabled, onCommit }: BuilderProps) {
         built={built}
         disabled={disabled}
         label={form.mode === "breaks" ? "Set quantity breaks" : "Save bundle"}
-        onCommit={(next) => onCommit(next, `Offer on block ${blockKey} saved`)}
+        onCommit={(next) => {
+          reset(form);
+          onCommit(next, `Offer on block ${blockKey} saved`);
+        }}
       />
-    </>
+    </fieldset>
+  );
+}
+
+function OfferBuilders(props: BuilderProps) {
+  return (
+    <div className="guided-offers">
+      <OfferBuilder {...props} mode="breaks" />
+      <OfferBuilder {...props} mode="bundle" />
+    </div>
   );
 }
 
@@ -507,7 +660,10 @@ function ExperimentBuilder({ profile, disabled, onCommit }: BuilderProps) {
           <Choice
             label="Target checkout block"
             value={effectiveBlockKey}
-            options={[["", "None (draft only)"], ...blockKeys.map((k) => [k, k] as const)]}
+            options={[
+              ["", "None (draft only)"],
+              ...blockKeys.map((k) => [k, blockName(profile, k)] as const),
+            ]}
             onChange={set("blockKey")}
           />
         )}
@@ -531,7 +687,7 @@ function ExperimentBuilder({ profile, disabled, onCommit }: BuilderProps) {
       <p className="muted">
         {customArms
           ? "This experiment has custom variants. Edit variants and weights in Source JSON."
-          : `Control holdout weight ${holdout === null ? "not set" : `${holdout}%`}. Weights add up to 100%.`}
+          : `Comparison group weight ${holdout === null ? "not set" : `${holdout}%`}. Weights add up to 100%.`}
       </p>
       <Submit
         built={built}
@@ -547,10 +703,10 @@ function ExperimentBuilder({ profile, disabled, onCommit }: BuilderProps) {
 }
 
 const builders = [
-  ["promo", "Promo placement", PromoBuilder],
-  ["survey", "Survey", SurveyBuilder],
-  ["offer", "Bundle or quantity break", OfferBuilder],
-  ["experiment", "Experiment", ExperimentBuilder],
+  ["promo", "Promos", PromoBuilder],
+  ["survey", "Surveys", SurveyBuilder],
+  ["offer", "Quantity breaks and bundles", OfferBuilders],
+  ["experiment", "Experiments", ExperimentBuilder],
 ] as const;
 
 export function GuidedBuilders({
@@ -562,48 +718,41 @@ export function GuidedBuilders({
   locked: boolean;
   onUpdateProfile: (text: string) => void;
 }) {
-  const id = useId();
   const [active, setActive] = useState<(typeof builders)[number][0]>("promo");
   const [notice, setNotice] = useState("");
   const profile = readDraft(profileText);
   const commit = (next: Json, summary: string) => {
     onUpdateProfile(JSON.stringify(next, null, 2));
-    setNotice(`${summary}. Review the change plan before applying.`);
+    setNotice(`${summary}. Review the change plan before publishing.`);
   };
   return (
-    <section className="panel">
-      <h2>Guided builders</h2>
-      <p className="muted">
-        Create or update a setting below. Any advanced options not shown here stay unchanged.
-      </p>
-      <div className="row" role="tablist" aria-label="Guided builders">
-        {builders.map(([key, label]) => (
-          <Button
-            key={key}
-            id={id + key}
-            role="tab"
-            variant="secondary"
-            aria-selected={active === key}
-            aria-controls={id + key + "-panel"}
-            style={active === key ? { borderColor: "var(--color-accent)" } : undefined}
-            onClick={() => setActive(key)}
-          >
-            {label}
-          </Button>
+    <section className="collection">
+      <Tabs
+        value={active}
+        activationMode="manual"
+        onValueChange={(value) => {
+          const selected = builders.find(([key]) => key === value);
+          if (selected && selected[0] !== active && maySwitchTabs()) setActive(selected[0]);
+        }}
+      >
+        <TabsList variant="page" aria-label="Guided builders">
+          {builders.map(([key, label]) => (
+            <TabsTrigger key={key} value={key}>
+              {label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+        {!profile && (
+          <p className="warning" role="alert">
+            {MALFORMED_MESSAGE}
+          </p>
+        )}
+        {builders.map(([key, , Builder]) => (
+          <TabsContent key={key} value={key} forceMount hidden={active !== key}>
+            <Builder profile={profile} disabled={locked || !profile} onCommit={commit} />
+          </TabsContent>
         ))}
-      </div>
-      {!profile && <p className="warning">{MALFORMED_MESSAGE}</p>}
-      {builders.map(([key, , Builder]) => (
-        <div
-          key={key}
-          role="tabpanel"
-          id={id + key + "-panel"}
-          aria-labelledby={id + key}
-          hidden={active !== key}
-        >
-          <Builder profile={profile} disabled={locked || !profile} onCommit={commit} />
-        </div>
-      ))}
+      </Tabs>
       <div aria-live="polite">{notice && <p>{notice}</p>}</div>
     </section>
   );

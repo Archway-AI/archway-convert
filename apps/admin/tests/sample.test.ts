@@ -32,12 +32,14 @@ test("quantity changes which offer wins and country changes eligibility", () => 
 });
 
 test("the inspector shows priority, conditions and the live winning offer", async () => {
-  const markup = renderToStaticMarkup(await Rulesets());
+  const markup = renderToStaticMarkup(
+    await Rulesets({ searchParams: Promise.resolve({ check: "1" }) }),
+  );
   expect(markup).toContain("Priority 1");
   expect(markup).toContain(
-    'subtotal is at least $50.00 and country is US</span>, recommend <code title="linen-towel">linen-towel</code>',
+    "subtotal is at least $50.00 and country is US</span>, recommend <span>a selected product (name unavailable)</span>",
   );
-  expect(markup).toContain("Disabled");
+  expect(markup).toContain("Off");
   expect(markup).toContain("Offer preview");
   expect(markup).toContain("linen-towel");
 });

@@ -36,35 +36,35 @@ export const blockSurfaces = [
 export type BlockSurface = (typeof blockSurfaces)[number][0];
 
 export const blockTypes = [
-  ["upsell_offer", "Upsell offer"],
+  ["upsell_offer", "Product offer"],
   ["callout_banner", "Callout banner"],
   ["survey_card", "Survey card"],
-  ["control_holdout", "Control holdout"],
-  ["smart_cart_progress_bar", "Progress bar"],
-  ["smart_cart_cross_sell", "Smart Cart cross-sell"],
+  ["control_holdout", "Comparison group"],
+  ["smart_cart_progress_bar", "Smart Cart progress bar"],
+  ["smart_cart_cross_sell", "Smart Cart suggestions"],
   ["smart_cart_addon", "Smart Cart add-on"],
-  ["post_purchase_funnel", "Post-purchase funnel"],
+  ["post_purchase_funnel", "Offers after payment"],
 ] as const;
 export type BlockType = (typeof blockTypes)[number][0];
 
 export const blockTones = [
-  ["info", "Info"],
+  ["info", "Information"],
   ["success", "Success"],
   ["warning", "Warning"],
   ["neutral", "Neutral"],
 ] as const;
 
 export const upsellModes = [
-  ["new_checkout", "New checkout"],
-  ["one_click_order_amend", "One-click order amend"],
+  ["new_checkout", "Start a new checkout"],
+  ["one_click_order_amend", "Add to this order"],
 ] as const;
 export type UpsellMode = (typeof upsellModes)[number][0];
 
 export const rewardTypes = [
   ["free_shipping", "Free shipping"],
-  ["free_gift", "Free gift"],
-  ["percent_discount", "Percent discount"],
-  ["fixed_discount", "Fixed discount"],
+  ["free_gift", "Gift"],
+  ["percent_discount", "Percent off"],
+  ["fixed_discount", "Amount off"],
 ] as const;
 
 type Labels<T extends string> = readonly (readonly [T, string])[];

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { inline, outline, group, dismiss, buttonText, muted } from "./store-layout.js";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import type { CartLineInput } from "../core/cart.js";
 import {
   buildRoutineCartLines,
@@ -9,7 +10,7 @@ import {
   nextStep,
   previousStep,
   quizEvaluateBody,
-  quizProgressPercent,
+  quizQuestionCount,
   resetQuiz,
   selectOption,
   skipQuizLead,
@@ -27,11 +28,12 @@ export interface QuizResults {
 
 export interface GuidedQuizProps {
   readonly quiz: QuizDefinition;
+  readonly findingLabel?: string;
   /** Posts the body to `/v1/quizzes/:quizKey/evaluate` and returns the completed result. */
   readonly evaluate: (body: ReturnType<typeof quizEvaluateBody>) => Promise<QuizResults>;
   readonly onAddToCart: (lines: CartLineInput[]) => unknown;
   /** Display name for a recommended variant; defaults to the variant id. */
-  readonly recommendationLabel?: ((variantId: string) => string) | undefined;
+  readonly recommendationLabel?: ((variantId: string) => ReactNode) | undefined;
 }
 
 type Fetch =
@@ -39,7 +41,13 @@ type Fetch =
   | { readonly status: "ready"; readonly results: QuizResults };
 
 /** Accessible guided-selling quiz. All copy renders as text; nothing is injected as HTML. */
-export function GuidedQuiz({ quiz, evaluate, onAddToCart, recommendationLabel }: GuidedQuizProps) {
+export function GuidedQuiz({
+  quiz,
+  evaluate,
+  onAddToCart,
+  recommendationLabel,
+  findingLabel = "Finding your recommendations…",
+}: GuidedQuizProps) {
   const [state, setState] = useState<QuizState>(() => createQuizState(quiz));
   const [notice, setNotice] = useState("");
   const [fetched, setFetched] = useState<Fetch>({ status: "idle" });
@@ -65,12 +73,21 @@ export function GuidedQuiz({ quiz, evaluate, onAddToCart, recommendationLabel }:
   }, [body]);
 
   const step = currentStep(quiz, state);
-  const progress = quizProgressPercent(quiz, state);
+  const total = quizQuestionCount(quiz, state);
   const restart = () => {
     setState(resetQuiz(quiz));
     setNotice("");
   };
 
+  const hasProducts =
+    state.phase === "results" &&
+    fetched.status === "ready" &&
+    fetched.results.recommendations.length > 0;
+  const startOver = (
+    <button style={outline} type="button" onClick={restart}>
+      Start over
+    </button>
+  );
   let content;
   if (step) {
     const selected = state.answers[step.key] ?? [];
@@ -85,10 +102,10 @@ export function GuidedQuiz({ quiz, evaluate, onAddToCart, recommendationLabel }:
           setNotice(moved.ok ? "" : "Choose an answer to continue.");
         }}
       >
-        <fieldset>
+        <fieldset style={group}>
           <legend>{step.prompt}</legend>
           {step.options.map((option) => (
-            <label key={option.key}>
+            <label style={inline} key={option.key}>
               <input
                 type={inputType}
                 name={step.key}
@@ -100,12 +117,20 @@ export function GuidedQuiz({ quiz, evaluate, onAddToCart, recommendationLabel }:
             </label>
           ))}
         </fieldset>
-        {state.history.length > 1 && (
-          <button type="button" onClick={() => setState((s) => previousStep(quiz, s))}>
-            Back
+        <div style={inline}>
+          {state.history.length > 1 && (
+            <button
+              style={outline}
+              type="button"
+              onClick={() => setState((s) => previousStep(quiz, s))}
+            >
+              Back
+            </button>
+          )}
+          <button style={{ ...buttonText, width: "auto" }} type="submit">
+            Next
           </button>
-        )}
-        <button type="submit">Next</button>
+        </div>
       </form>
     );
   } else if (state.phase === "lead" && quiz.leadGate) {
@@ -125,12 +150,14 @@ export function GuidedQuiz({ quiz, evaluate, onAddToCart, recommendationLabel }:
     content = (
       <Results
         fetched={fetched}
+        findingLabel={findingLabel}
+        startOver={startOver}
         label={recommendationLabel ?? ((id) => id)}
         onAdd={(results) => {
           const lines = buildRoutineCartLines(quiz, results.recommendations);
           if (lines.length === 0) return;
           onAddToCart(lines);
-          setNotice("Routine added to cart.");
+          setNotice("Added to cart.");
         }}
       />
     );
@@ -138,17 +165,35 @@ export function GuidedQuiz({ quiz, evaluate, onAddToCart, recommendationLabel }:
 
   return (
     <section role="form" aria-labelledby={titleId}>
-      <h2 id={titleId}>{quiz.title ?? "Product quiz"}</h2>
-      <progress aria-label="Quiz progress" max={100} value={progress} />
+      <h2 style={{ fontSize: 14 }} id={titleId}>
+        {hasProducts ? "Your recommendations" : (quiz.title ?? "Product quiz")}
+      </h2>
+      {step && (
+        <>
+          <span>
+            {state.history.length} of {total}
+          </span>
+          <progress
+            style={{
+              display: "block",
+              width: "100%",
+              height: 12,
+              borderRadius: 6,
+              overflow: "hidden",
+            }}
+            aria-label="Quiz progress"
+            max={100}
+            value={Math.floor((100 * state.history.length) / total)}
+          />
+        </>
+      )}
       <div aria-live="polite" role="status">
-        {notice || (step ? `Question ${state.history.length}` : "")}
+        {notice}
       </div>
       {content}
-      {state.phase !== "question" && (
-        <button type="button" onClick={restart}>
-          Start over
-        </button>
-      )}
+      {state.phase === "results" &&
+        (fetched.status === "error" || (fetched.status === "ready" && !hasProducts)) &&
+        startOver}
     </section>
   );
 }
@@ -185,9 +230,10 @@ function LeadGate({
         });
       }}
     >
+      <h3>See your results</h3>
       {gate.channels.includes("email") && (
         <label>
-          Email
+          <span style={{ fontSize: 13 }}>Email address</span>
           <input
             type="email"
             name="email"
@@ -218,37 +264,99 @@ function LeadGate({
         />
         {gate.consentText}
       </label>
-      <button type="button" onClick={onBack}>
-        Back
-      </button>
-      <button type="submit">See my results</button>
-      {gate.allowSkip && (
-        <button type="button" onClick={onSkip}>
-          Skip
+      <div style={inline}>
+        <button style={outline} type="button" onClick={onBack}>
+          Back
         </button>
-      )}
+        <button style={{ ...buttonText, width: "auto" }} type="submit">
+          See my results
+        </button>
+        {gate.allowSkip && (
+          <button style={{ ...dismiss, ...muted }} type="button" onClick={onSkip}>
+            Skip
+          </button>
+        )}
+      </div>
     </form>
   );
 }
 
 function Results({
   fetched,
+  findingLabel,
+  startOver,
   label,
   onAdd,
 }: {
   fetched: Fetch;
-  label: (variantId: string) => string;
+  findingLabel: string;
+  startOver: ReactNode;
+  label: (variantId: string) => ReactNode;
   onAdd: (results: QuizResults) => void;
 }) {
-  if (fetched.status === "error") return <p>We could not load your results. Try again.</p>;
-  if (fetched.status !== "ready") return <p>Finding your routine…</p>;
+  if (fetched.status === "error")
+    return (
+      <p role="alert" style={{ fontSize: 13 }}>
+        We could not load your results. Try again.
+      </p>
+    );
+  if (fetched.status !== "ready")
+    return (
+      <div role="status" style={{ display: "grid", gap: "1em" }}>
+        <span>
+          <span aria-hidden="true">• </span>
+          {findingLabel}
+        </span>
+        <div
+          aria-hidden="true"
+          style={{
+            border: "1px solid color-mix(in srgb, currentColor 16%, transparent)",
+            borderRadius: 8,
+          }}
+        >
+          {[0, 1].map((row) => (
+            <div
+              key={row}
+              style={{
+                display: "flex",
+                gap: 12,
+                alignItems: "center",
+                padding: 12,
+                borderTop: row
+                  ? "1px solid color-mix(in srgb, currentColor 16%, transparent)"
+                  : undefined,
+              }}
+            >
+              <span
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 6,
+                  background: "currentColor",
+                  opacity: 0.09,
+                }}
+              />
+              <span
+                style={{
+                  width: row ? "54%" : "40%",
+                  height: 12,
+                  borderRadius: 4,
+                  background: "currentColor",
+                  opacity: 0.09,
+                }}
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+    );
   const { recommendations, incentive } = fetched.results;
-  if (recommendations.length === 0) return <p>No matching products right now.</p>;
+  if (recommendations.length === 0) return <p>No matching products right now</p>;
   return (
     <div>
-      <ul aria-label="Recommended routine">
+      <ul style={{ listStyle: "none", padding: 0 }} aria-label="Recommended routine">
         {recommendations.map((item) => (
-          <li key={item.variantId}>
+          <li style={{ ...inline, fontWeight: 500 }} key={item.variantId}>
             {label(item.variantId)}
             {item.badge && <small> {item.badge}</small>}
           </li>
@@ -259,9 +367,16 @@ function Results({
           {incentive.label ?? "Your code"} <code>{incentive.couponCode}</code>
         </p>
       )}
-      <button type="button" onClick={() => onAdd(fetched.results)}>
-        Add routine to cart
-      </button>
+      <div style={inline}>
+        <button
+          style={{ ...buttonText, width: "auto" }}
+          type="button"
+          onClick={() => onAdd(fetched.results)}
+        >
+          Add to cart
+        </button>
+        {startOver}
+      </div>
     </div>
   );
 }

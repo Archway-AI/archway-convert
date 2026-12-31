@@ -1,4 +1,5 @@
-import { Badge, Card } from "@archwayai/ui/ui";
+import { Disclosure } from "@archwayai/ui/ui";
+import { Badge } from "@archwayai/ui/ui";
 import type { ProfileExperiment, ProfileLandingPage } from "@archwayai/convert-config";
 import type { ReactNode } from "react";
 import { formatVariantId } from "../../ids";
@@ -21,7 +22,7 @@ export function LandingPage({
 }) {
   const split = experiments.find((e) => e.key === page.experimentKey);
   return (
-    <Card className="panel">
+    <section className="record-details">
       <div className="row">
         <h2>{page.title}</h2>
         <Badge tone={page.enabled ? "ok" : "neutral"}>{page.enabled ? "Live" : "Draft"}</Badge>
@@ -31,19 +32,6 @@ export function LandingPage({
         {domain}/{page.slug}
       </p>
       <div className="columns">
-        <div className="entry">
-          <h3>Offer slots</h3>
-          {page.offerBindings.length ? (
-            page.offerBindings.map((b) => (
-              <p key={b.slotKey}>
-                <code>{b.slotKey}</code>:{" "}
-                <code title={b.variantId}>{formatVariantId(b.variantId)}</code>
-              </p>
-            ))
-          ) : (
-            <p>-</p>
-          )}
-        </div>
         <div className="entry">
           <h3>Targeting</h3>
           <p>
@@ -56,6 +44,11 @@ export function LandingPage({
             <Sep />
             {list(page.targeting?.utmCampaigns)}
           </p>
+          {page.targeting?.customerTags?.length ? (
+            <p>
+              Customer tags <Sep /> {list(page.targeting.customerTags)}
+            </p>
+          ) : null}
           <p>
             Countries
             <Sep />
@@ -78,8 +71,21 @@ export function LandingPage({
         </div>
       </div>
       {actions}
-      <details className="technical">
-        <summary>Technical details</summary>
+      <Disclosure className="technical" summary="Offer slots and references">
+        <div className="entry">
+          <h3>Offer slots</h3>
+          {page.offerBindings.length ? (
+            page.offerBindings.map((b) => (
+              <p key={b.slotKey}>
+                <code>{b.slotKey}</code>:{" "}
+                <code title={b.variantId}>{formatVariantId(b.variantId)}</code>
+              </p>
+            ))
+          ) : (
+            <p>-</p>
+          )}
+        </div>
+
         <p>
           CMS document
           <Sep />
@@ -90,7 +96,7 @@ export function LandingPage({
           <Sep />
           <code>{page.mdxBlocksRef ?? "-"}</code>
         </p>
-      </details>
-    </Card>
+      </Disclosure>
+    </section>
   );
 }

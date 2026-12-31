@@ -1,7 +1,7 @@
 "use client";
 import type { ConvertProfile, ProfileDiffPlan } from "@archwayai/convert-config";
 import { parseConvertProfile } from "@archwayai/convert-config/schema";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import type { LiveOverviewResponse, LiveSurveysSummaryResponse } from "../live-data";
 import type { ConfigAuditEntry } from "../plan";
 import { ReportError } from "../report-error";
@@ -11,11 +11,13 @@ import { ConfigActivityView, ConfigReviewView } from "./config/config-views";
 import { forTenant } from "./config/model";
 import { OverviewWorkspace } from "./experiments/overview-workspace";
 import { LandingPagesWorkspace } from "./landing-pages/landing-pages-workspace";
-import { reportRows } from "./overview-report";
+import { reportRows } from "./overview-rows";
 import { PromosWorkspace } from "./promos/promos-workspace";
 import { RulesetsWorkspace } from "./rulesets/rulesets-workspace";
 import { SurveysWorkspace } from "./surveys/surveys-workspace";
-import { PageTitle } from "./workspace";
+import { WorkspaceLoading } from "./workspace-loading";
+import { PageHeader } from "../page-header";
+import { WorkspaceReload, WorkspaceLink, PageTitle } from "./workspace";
 
 export type ShopifyWorkspacePage =
   | "overview"
@@ -27,16 +29,16 @@ export type ShopifyWorkspacePage =
   | "config"
   | "config-activity";
 
-const TITLES: Record<ShopifyWorkspacePage, string> = {
+const TITLES = {
   overview: "Overview",
-  rulesets: "Rulesets",
+  rulesets: "Offer rules",
   blocks: "Blocks",
   promos: "Promos",
   surveys: "Surveys",
   "landing-pages": "Landing pages",
-  config: "Configuration",
-  "config-activity": "Configuration",
-};
+  config: "Publish",
+  "config-activity": "Activity",
+} as const satisfies Record<ShopifyWorkspacePage, string>;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -55,6 +57,7 @@ type Loaded = {
   readonly baseline: LiveBaseline;
   readonly overview?: LiveOverviewResponse | undefined;
   readonly surveys?: LiveSurveysSummaryResponse | undefined;
+  readonly timeZone?: string | undefined;
   readonly audit?: readonly ConfigAuditEntry[] | undefined;
   readonly baselinePlan?: ProfileDiffPlan | undefined;
   /** The server's canonical Source JSON for the baseline profile, byte for byte. */
@@ -68,10 +71,12 @@ type LoadState =
 export interface ShopifyWorkspaceLoaderProps {
   readonly page: ShopifyWorkspacePage;
   readonly initialEditKey?: string | undefined;
+  readonly reportKey?: string | undefined;
+  readonly plannedVisitors?: string | undefined;
   readonly initialNew?: boolean | undefined;
   /** The reporting window for Overview and Surveys. */
   readonly days?: number | undefined;
-  readonly configView?: "review" | "source" | undefined;
+  readonly configView?: "review" | "source" | "transfer" | undefined;
 }
 
 class LoadFailure extends Error {
@@ -173,19 +178,38 @@ async function load(props: ShopifyWorkspaceLoaderProps, signal: AbortSignal): Pr
       throw new LoadFailure({ status: 502, error: "api_unavailable" });
     return { baseline, baselinePlan: plan as unknown as ProfileDiffPlan, canonicalProfile };
   }
+  if (props.page === "promos") {
+    const metadata = await getJson(
+      `${forTenant("/api/config/audit", baseline.tenantId)}&limit=1`,
+      signal,
+    ).catch(() => undefined);
+    if (
+      metadata &&
+      metadata["tenantId"] === baseline.tenantId &&
+      typeof metadata["timeZone"] === "string"
+    )
+      return { baseline, timeZone: metadata["timeZone"] };
+  }
   if (rawCompanion === undefined) return { baseline };
   if (props.page === "overview")
     return { baseline, overview: sameStore<LiveOverviewResponse>(baseline, rawCompanion) };
   if (props.page === "surveys")
     return { baseline, surveys: sameStore<LiveSurveysSummaryResponse>(baseline, rawCompanion) };
-  const { entries } = sameStore<{ entries: unknown }>(baseline, rawCompanion);
+  const { entries, timeZone } = sameStore<{ entries: unknown; timeZone?: string }>(
+    baseline,
+    rawCompanion,
+  );
   if (!Array.isArray(entries)) throw new LoadFailure({ status: 502, error: "api_unavailable" });
-  return { baseline, audit: entries as ConfigAuditEntry[] };
+  return { baseline, timeZone, audit: entries as ConfigAuditEntry[] };
 }
 
 function render(props: ShopifyWorkspaceLoaderProps, loaded: Loaded): ReactNode {
   const { baseline } = loaded;
-  const editor = { initialEditKey: props.initialEditKey, initialNew: props.initialNew === true };
+  const editor = {
+    plannedVisitors: props.plannedVisitors,
+    initialEditKey: props.initialEditKey,
+    initialNew: props.initialNew === true,
+  };
   switch (props.page) {
     case "overview":
       return loaded.overview ? (
@@ -203,18 +227,21 @@ function render(props: ShopifyWorkspaceLoaderProps, loaded: Loaded): ReactNode {
         <SurveysWorkspace
           {...baseline}
           {...editor}
+          reportKey={props.reportKey}
           summaries={loaded.surveys.surveys}
           days={loaded.surveys.days}
         />
       ) : (
-        <SurveysWorkspace {...baseline} {...editor} />
+        <SurveysWorkspace {...baseline} {...editor} reportKey={props.reportKey} />
       );
     case "rulesets":
       return <RulesetsWorkspace {...baseline} {...editor} />;
     case "blocks":
       return <BlocksWorkspace {...baseline} {...editor} />;
     case "promos":
-      return <PromosWorkspace {...baseline} {...editor} now={Date.now()} />;
+      return (
+        <PromosWorkspace timeZone={loaded.timeZone} {...baseline} {...editor} now={Date.now()} />
+      );
     case "landing-pages":
       return <LandingPagesWorkspace {...baseline} {...editor} />;
     case "config":
@@ -229,7 +256,8 @@ function render(props: ShopifyWorkspaceLoaderProps, loaded: Loaded): ReactNode {
     case "config-activity":
       return (
         <ConfigActivityView
-          audit={{ source: "live", entries: loaded.audit ?? [] }}
+          baseline={baseline}
+          audit={{ source: "live", entries: loaded.audit ?? [], timeZone: loaded.timeZone }}
           shopDomain={baseline.profile.host.shopDomain}
         />
       );
@@ -243,6 +271,7 @@ function loadKey(props: ShopifyWorkspaceLoaderProps): string {
     props.days ?? null,
     props.initialEditKey ?? null,
     props.initialNew === true,
+    props.plannedVisitors ?? null,
     props.configView ?? null,
   ]);
 }
@@ -260,6 +289,8 @@ export function ShopifyWorkspaceLoader(props: ShopifyWorkspaceLoaderProps) {
 }
 
 function ShopifyWorkspaceLoaderInner(props: ShopifyWorkspaceLoaderProps) {
+  const [attempt, setAttempt] = useState(0);
+  const reload = useCallback(() => setAttempt((previous) => previous + 1), []);
   const [state, setState] = useState<LoadState | undefined>(undefined);
   const { page, initialEditKey, initialNew, days, configView } = props;
 
@@ -278,24 +309,42 @@ function ShopifyWorkspaceLoaderInner(props: ShopifyWorkspaceLoaderProps) {
       },
     );
     return () => controller.abort();
-  }, [page, initialEditKey, initialNew, days, configView]);
+  }, [page, initialEditKey, initialNew, days, configView, attempt]);
 
-  if (state?.kind === "ready") return render(props, state.loaded);
+  if (state?.kind === "ready")
+    return (
+      <WorkspaceReload.Provider value={reload}>
+        {render(props, state.loaded)}
+      </WorkspaceReload.Provider>
+    );
   if (state?.kind === "failed")
     return (
-      <ReportError
-        title={TITLES[page]}
-        error={state.failure.error}
-        status={state.failure.status}
-        surface="shopify"
-      />
+      <WorkspaceReload.Provider
+        value={state.failure.error === "app_bridge_unavailable" ? undefined : reload}
+      >
+        <ReportError
+          title={TITLES[page]}
+          error={state.failure.error}
+          status={state.failure.status}
+          surface="shopify"
+        />
+      </WorkspaceReload.Provider>
     );
   return (
     <>
-      <PageTitle>{TITLES[page]}</PageTitle>
-      <div className="card" role="status" aria-live="polite">
-        <p className="muted">Loading store workspace...</p>
-      </div>
+      {page === "blocks" ? (
+        <PageHeader title="Blocks" sample={false}>
+          <WorkspaceLink className="btn-primary" href="/blocks?new=1">
+            New block
+          </WorkspaceLink>
+        </PageHeader>
+      ) : (
+        <PageTitle>{TITLES[page]}</PageTitle>
+      )}
+      <span className="sr-only" role="status">
+        Loading store workspace...
+      </span>
+      <WorkspaceLoading title={TITLES[page]} />
     </>
   );
 }

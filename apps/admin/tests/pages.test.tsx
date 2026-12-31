@@ -27,13 +27,14 @@ const text = (html: string) => html.replace(/<[^>]+>/g, "");
 
 it("compares each active experiment with a holdout", async () => {
   const html = render(await Dashboard());
-  expect(html.match(/control_holdout/g)).toHaveLength(3);
+  expect(html.match(/Comparison group/g)).toHaveLength(3);
   expect(html).toContain("Traffic mismatch");
   expect(html).toContain("64.0%");
   expect(html).toContain("67.8%");
   expect(html).toContain("Wilson/Newcombe");
   expect(html).toContain("p-value");
-  expect(html.match(/data-kpi=""/g)).toHaveLength(5);
+  expect(html.match(/<dt[^>]*>/g)).toHaveLength(4);
+  expect(text(html)).toContain("Survey response rate Not known");
 });
 
 it("derives the SRM callout from the experiments that tripped it", async () => {
@@ -49,52 +50,45 @@ it("reports AOV honestly until revenue variance syncs", async () => {
 it("marks declarative slots and covers the purchase journey", async () => {
   const html = render(await Blocks());
   for (const label of [
-    "PCI-safe",
+    "New block",
     "Checkout",
     "Thank-you page",
     "Order status page",
     "Smart Cart",
     "Post-purchase",
-    "survey_card",
+    "Attribution survey",
   ])
     expect(html).toContain(label);
-  expect(html).toMatch(/<span>Slot<\/span>\s*<code>after_items<\/code>/);
+  expect(html).toContain("Checkout, after items");
 });
 
 it("leads blocks with merchant copy and links straight to their ruleset", async () => {
   const html = render(await Blocks());
   for (const title of [
     "Complete the set",
-    "Control holdout (no offer)",
+    "Comparison group (no offer)",
     "Stoneware care",
     "Add a matching teapot",
   ])
-    expect(html).toContain(`<h3>${title}</h3>`);
-  expect(html).toContain('<h3><a href="/surveys">Attribution survey</a></h3>');
+    expect(html).toContain(title);
+  expect(html).toContain('href="/surveys">How did you first hear about Fieldwork Goods?</a>');
   expect(html).toContain("Thank-you page, after details");
-  expect(html).toMatch(/<span>Key<\/span>\s*<code>pair<\/code>/);
-  expect(html.match(/<details class="technical">/g)).toHaveLength(sample.blocks.length);
-  expect(
-    html.match(/href="\/rulesets#ruleset-pairings">Ruleset: Tableware pairings</g),
-  ).toHaveLength(2);
+  expect(html).toContain('href="/blocks?edit=pair"');
+  expect(html.match(/aria-label="Duplicate /g)).toHaveLength(sample.blocks.length);
+  expect(html.match(/href="\/rulesets\?edit=pairings">Tableware pairings/g)).toHaveLength(2);
   const rulesets = render(await Rulesets());
-  expect(rulesets).toContain('id="ruleset-pairings"');
-  expect(text(rulesets)).toContain("Used in 2 placements: Complete the set, Pairs well with");
-  expect(text(rulesets)).toContain("Not used in any placement");
+  expect(rulesets).toContain('href="/rulesets?edit=pairings"');
+  expect(text(rulesets)).toContain("Complete the set, Pairs well with");
+  expect(text(rulesets)).not.toContain("Used in 2 placements:");
+  expect(text(rulesets)).toContain("Gift packagingSuggests 1 product");
+  expect(text(rulesets)).toContain("Not used");
 });
 
-const tabs = (html: string) =>
-  html.match(/<nav aria-label="Offers views" class="peer-tabs">(.*?)<\/nav>/)?.[1];
-
-it("links placements and rulesets as peer views", async () => {
-  const blocks = render(await Blocks());
-  expect(tabs(blocks)).toBe(
-    '<a aria-current="page" href="/blocks">Placements</a><a href="/rulesets">Rulesets</a>',
-  );
+it("uses the main menu instead of duplicate offer tabs", async () => {
   const rulesets = render(await Rulesets());
-  expect(tabs(rulesets)).toBe(
-    '<a href="/blocks">Placements</a><a aria-current="page" href="/rulesets">Rulesets</a>',
-  );
+  expect(render(await Blocks())).not.toContain("Offers views");
+  expect(rulesets).not.toContain("Offers views");
+  expect(rulesets).toContain('href="/rulesets?check=1"');
   // The live check calls the store, so the sample preview never offers it.
   expect(rulesets).not.toContain("Run live check");
 });
@@ -145,13 +139,9 @@ it("formats slots for merchants", () => {
 
 it("keeps the sample size calculator collapsed on Overview", async () => {
   const html = render(await Dashboard());
-  expect(html).toMatch(/<details class="plan-experiment"><summary>Plan experiment<\/summary>/);
-  expect(html).toContain("Sample size calculator");
-  expect(html).toContain("Smallest relative lift to detect (%)");
-  expect(html).toContain("Significance level");
-  expect(html).not.toContain("Error margin");
-  expect(html).toContain("Tests a move from 4.0% to 4.6% conversion.");
-  expect(html).toContain(">Inspect offers</a>");
+  expect(html).toContain(">Plan experiment</button>");
+  expect(html).not.toContain("Sample size calculator");
+  expect(html).toContain('href="/experiments"');
 });
 
 it("marks every preview page as sample data and never shows the sample store as verified", async () => {
@@ -164,7 +154,7 @@ it("marks every preview page as sample data and never shows the sample store as 
 });
 
 it("shows only aggregated attribution and its destination", async () => {
-  const html = render(await Surveys());
+  const html = render(await Surveys({ searchParams: Promise.resolve({ report: "discovery" }) }));
   for (const label of ["archway_convert.attribution_source", "Other", "Search", "42%"])
     expect(html).toContain(label);
 });
@@ -180,7 +170,17 @@ it("omits the Other channel when the survey disallows it and rounds shares", () 
 });
 
 it("connects documents to targeted offers and test traffic", async () => {
-  const html = render(await Landing());
+  const table = render(await Landing());
+  expect(table).toContain("winter-studio");
+  expect(table).toContain("studio-collection");
+  expect(table).toMatch(/data-tone="ok"[^>]*>Live</);
+  const details = render(
+    <LandingPage
+      page={sample.landingPages[0]!}
+      experiments={sample.experiments}
+      domain={sample.host.shopDomain!}
+    />,
+  );
   for (const label of [
     "studio/tableware",
     "collections/studio",
@@ -189,8 +189,7 @@ it("connects documents to targeted offers and test traffic", async () => {
     "50%",
     "running",
   ])
-    expect(html).toContain(label);
-  expect(html).toMatch(/data-tone="ok"[^>]*>Live</);
+    expect(details).toContain(label);
 });
 
 it("shows drafts neutrally and empty targeting or splits as a dash", () => {
@@ -210,8 +209,8 @@ it("shows drafts neutrally and empty targeting or splits as a dash", () => {
 
 it("tones ruleset status like blocks and surveys", async () => {
   const html = render(await Rulesets());
-  expect(html).toMatch(/data-tone="ok"[^>]*>Enabled</);
-  expect(html).toMatch(/data-tone="neutral"[^>]*>Disabled</);
+  expect(html).toMatch(/data-tone="ok"[^>]*>On</);
+  expect(html).toMatch(/data-tone="idle"[^>]*>Off</);
 });
 
 it("spaces every interpunct", async () => {
@@ -228,17 +227,16 @@ it("shows the fixed countdown ending at its deadline without disabling the bar",
   const preview = render(await Promos({}))
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
-  expect(preview).toContain("Promo bar Enabled +1 more message");
-  expect(preview).toContain("Countdown · Fixed, active until Jan 11, 2027");
-  expect(preview).toContain("Experiment · studio-edit · running");
-  expect(preview).toContain("Free shipping on the studio collection Promo bar");
-  expect(preview).toContain("Technical details Key: studio-weekend-shipping");
-  expect(preview).toContain("Overlay Disabled Triggers · Scroll to 60%");
-  expect(preview).toContain("Get the next restock announcement Overlay");
+  expect(preview).toContain(
+    "Free shipping on the studio collection Bar at the top of every page Countdown",
+  );
+  expect(preview).toContain("11 Jan On");
+  expect(preview).toContain("Get the next restock announcement Pop-up Pop-up");
+  expect(preview).toContain("No end Off");
   clock.mockReturnValue(deadline);
   const ended = text(render(await Promos({})));
-  expect(ended).toContain("Countdown · Fixed, ended Jan 11, 2027");
-  expect(ended).toContain("Enabled");
+  expect(ended).toContain("Fixed, ended Jan 11, 2027");
+  expect(ended).toContain("On");
 });
 
 const openOverview = async (searchParams: { edit?: string | string[]; new?: string }) =>
@@ -247,16 +245,14 @@ const openOverview = async (searchParams: { edit?: string | string[]; new?: stri
 it("offers in-place editing on every sample experiment and a focused editor by URL", async () => {
   const index = render(await Dashboard());
   for (const { key } of sample.experiments) {
-    expect(index).toContain(`href="/?edit=${key}"`);
+    expect(index).toContain(`href="/experiments/${key}"`);
     for (const action of ["Edit", "Pause", "Duplicate"])
       expect(index).toContain(`aria-label="${action} ${key}"`);
   }
-  expect(index).toMatch(/href="\/\?new=1"[^>]*>\+ New experiment<\/a>/);
+  expect(index).toMatch(/href="\/experiments"[^>]*>Experiments<\/a>/);
   expect(index).not.toMatch(/Draft and other experiments|Remove draft|Draft changes/);
 
-  expect(await openOverview({ edit: "checkout-pair" })).toMatch(
-    /Overview.*Edit experiment.*checkout-pair/,
-  );
+  expect(await openOverview({ edit: "checkout-pair" })).toMatch(/Experiments.*Checkout pairings/);
   expect(await openOverview({ new: "1" })).toContain("New experiment");
   expect(await openOverview({ edit: ["a", "b"] })).toContain("Checkout pairings");
 });
@@ -270,11 +266,9 @@ it("offers in-place editing on every sample promo and a focused editor by URL", 
     expect(index).toContain(`href="/promos?edit=${key}"`);
     expect(index).toContain(`aria-label="Duplicate ${key}"`);
   }
-  expect(index).toMatch(/href="\/promos\?new=1"[^>]*>\+ New promo<\/a>/);
+  expect(index).toMatch(/href="\/promos\?new=1"[^>]*>New promo<\/a>/);
 
-  expect(await openPromos({ edit: "tableware-restock" })).toMatch(
-    /Promos.*Edit promo.*tableware-restock/,
-  );
+  expect(await openPromos({ edit: "tableware-restock" })).toMatch(/Promos.*Edit promo/);
   expect(await openPromos({ new: "1" })).toContain("New promo");
   expect(await openPromos({ edit: ["a", "b"] })).toContain("Get the next restock announcement");
 });
@@ -286,9 +280,9 @@ it("offers in-place editing on the sample survey and a focused editor by URL", a
   const index = render(await Surveys());
   expect(index).toContain('href="/surveys?edit=discovery"');
   expect(index).toContain('aria-label="Duplicate discovery"');
-  expect(index).toMatch(/href="\/surveys\?new=1"[^>]*>\+ New survey<\/a>/);
+  expect(index).toMatch(/href="\/surveys\?new=1"[^>]*>New survey<\/a>/);
 
-  expect(await openSurveys({ edit: "discovery" })).toMatch(/Surveys.*Edit survey.*discovery/);
+  expect(await openSurveys({ edit: "discovery" })).toMatch(/Surveys.*Edit survey/);
   expect(await openSurveys({ new: "1" })).toContain("New survey");
   expect(await openSurveys({ edit: ["a", "b"] })).toContain("How did you first hear about");
 });
@@ -305,9 +299,9 @@ it("offers in-place editing on every sample block and a focused editor by URL", 
     expect(index).toContain(`aria-label="Edit ${key}"`);
     expect(index).toContain(`aria-label="Duplicate ${key}"`);
   }
-  expect(index).toMatch(/href="\/blocks\?new=1"[^>]*>\+ New block<\/a>/);
+  expect(index).toMatch(/href="\/blocks\?new=1"[^>]*>New block<\/a>/);
 
-  expect(await openPage(Blocks, { edit: "pair" })).toMatch(/Blocks.*Edit block.*pair/);
+  expect(await openPage(Blocks, { edit: "pair" })).toMatch(/Blocks.*Complete the set/);
   expect(await openPage(Blocks, { new: "1" })).toContain("New block");
   expect(await openPage(Blocks, { edit: ["a", "b"] })).toContain("Complete the set");
 });
@@ -316,10 +310,10 @@ it("offers in-place editing on the sample landing page and a focused editor by U
   const index = render(await Landing());
   expect(index).toContain('href="/landing-pages?edit=studio"');
   expect(index).toContain('aria-label="Duplicate studio"');
-  expect(index).toMatch(/href="\/landing-pages\?new=1"[^>]*>\+ New landing page<\/a>/);
+  expect(index).toMatch(/href="\/landing-pages\?new=1"[^>]*>New landing page<\/a>/);
 
   expect(await openPage(Landing, { edit: "studio" })).toMatch(
-    /Landing pages.*Edit landing page.*studio/,
+    /Landing pages.*The studio collection/,
   );
   expect(await openPage(Landing, { new: "1" })).toContain("New landing page");
   expect(await openPage(Landing, { edit: ["a", "b"] })).toContain("The studio collection");
@@ -332,11 +326,9 @@ it("offers in-place editing on every sample ruleset and a focused editor by URL"
     expect(index).toContain(`aria-label="Edit ${id}"`);
     expect(index).toContain(`aria-label="Duplicate ${id}"`);
   }
-  expect(index).toMatch(/href="\/rulesets\?new=1"[^>]*>\+ New ruleset<\/a>/);
+  expect(index).toMatch(/href="\/rulesets\?new=1"[^>]*>New rule set<\/a>/);
 
-  expect(await openPage(Rulesets, { edit: "pairings" })).toMatch(
-    /Rulesets.*Edit ruleset.*pairings/,
-  );
-  expect(await openPage(Rulesets, { new: "1" })).toContain("New ruleset");
+  expect(await openPage(Rulesets, { edit: "pairings" })).toMatch(/Offer rules.*Tableware pairings/);
+  expect(await openPage(Rulesets, { new: "1" })).toContain("New rule set");
   expect(await openPage(Rulesets, { edit: ["a", "b"] })).toContain("Tableware pairings");
 });

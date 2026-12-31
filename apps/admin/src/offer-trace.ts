@@ -52,6 +52,14 @@ export interface TraceBlock {
   readonly recordsExposure?: boolean;
 }
 
+interface OfferProduct {
+  readonly title: string;
+  readonly variantTitle?: string | undefined;
+  readonly priceCents: number;
+  readonly currencyCode: string;
+  readonly imageUrl?: string | undefined;
+}
+
 export interface OfferTrace {
   readonly rulesetId: string;
   /** The published configuration that was checked. */
@@ -65,6 +73,7 @@ export interface OfferTrace {
     readonly sourceRuleId: string;
     readonly actionType: string;
     readonly score: number;
+    readonly product?: OfferProduct;
     readonly customAttributeKeys: readonly string[];
   }[];
   readonly bindingDrops: readonly {
@@ -234,6 +243,20 @@ function mapAll<T>(value: unknown, convert: (item: Json) => T | null): T[] | nul
   return items;
 }
 
+function readOfferProduct(value: unknown): OfferProduct | undefined {
+  if (!isObject(value)) return;
+  const { title, variantTitle, priceCents, currencyCode, imageUrl } = value;
+  if (!text(512)(title) || !isCount(priceCents) || !matching(/^[A-Z]{3}$/)(currencyCode)) return;
+  const url = text(2048)(imageUrl) ? URL.parse(imageUrl) : null;
+  return {
+    title,
+    priceCents,
+    currencyCode,
+    ...(text(512)(variantTitle) ? { variantTitle } : {}),
+    ...(url?.protocol === "https:" && !url.username && !url.password ? { imageUrl: url.href } : {}),
+  };
+}
+
 function readCondition(raw: Json, depth = 1): TraceCondition | null {
   const { type, passed, shortCircuited, conditions } = raw;
   if (
@@ -337,24 +360,27 @@ export function sanitizeOfferTrace(
     !isObject(trace)
   )
     return null;
-  const offers = mapAll(
-    body["offers"],
-    ({ variantId, sourceRuleId, actionType, score, customAttributeKeys }) =>
-      isId(variantId) &&
-      isId(sourceRuleId) &&
-      isCode(actionType) &&
-      typeof score === "number" &&
-      Number.isFinite(score) &&
-      listOf(isId, 250)(customAttributeKeys)
-        ? {
-            variantId,
-            sourceRuleId,
-            actionType,
-            score,
-            customAttributeKeys: [...customAttributeKeys],
-          }
-        : null,
-  );
+  const offers = mapAll(body["offers"], (raw) => {
+    const { variantId, sourceRuleId, actionType, score, customAttributeKeys } = raw;
+    if (
+      !isId(variantId) ||
+      !isId(sourceRuleId) ||
+      !isCode(actionType) ||
+      typeof score !== "number" ||
+      !Number.isFinite(score) ||
+      !listOf(isId, 250)(customAttributeKeys)
+    )
+      return null;
+    const product = readOfferProduct(raw["product"]);
+    return {
+      variantId,
+      sourceRuleId,
+      actionType,
+      score,
+      customAttributeKeys,
+      ...(product ? { product } : {}),
+    };
+  });
   const bindingDrops = mapAll(body["bindingDrops"], ({ variantId, sourceRuleId, reason }) =>
     isId(variantId) && isId(sourceRuleId) && isCode(reason)
       ? { variantId, sourceRuleId, reason }

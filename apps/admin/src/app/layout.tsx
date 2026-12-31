@@ -1,3 +1,4 @@
+import "./parts.css";
 import type { ReactNode } from "react";
 import { headers } from "next/headers";
 import "@fontsource-variable/instrument-sans";
@@ -12,7 +13,6 @@ import {
 import { EMBED_QUERY_HEADER, SHOPIFY_QUERY_HEADER } from "../embed-header";
 import { hasLiveConfigSource } from "../plan";
 import Shell from "./shell";
-import "@archwayai/ui/styles.css";
 import "@archwayai/ui/shell.css";
 import "./admin.css";
 
