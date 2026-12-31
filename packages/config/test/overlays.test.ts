@@ -100,9 +100,9 @@ describe("example overlays", () => {
     expect(profile.rulesets.find((r) => r.id === "rs_cart_gift_wrap")?.enabled).toBe(false);
     expect(profile.host).toMatchObject({
       adapter: "shopify",
-      shopDomain: "pilot-storybook-ca.myshopify.com",
+      shopDomain: "fieldwork-goods-ca.myshopify.com",
       shopId: "100000102",
-      secretSlotRef: "doppler:client-pilot-example/prd_ca:SHOPIFY_ADMIN_TOKEN",
+      secretSlotRef: "vault:merchant-pilot/prd_ca:SHOPIFY_ADMIN_TOKEN",
     });
   });
 
@@ -142,7 +142,7 @@ describe("planOverlayMatrix", () => {
       "blocks:blk_cart_free_shipping_bar",
       "blocks:blk_cart_gift_wrap_addon",
       "host:host",
-      "landingPages:lp_personalized_storybook_gift",
+      "landingPages:lp_fieldwork_ceramic_gift",
       "rulesets:rs_cart_gift_wrap",
       "rulesets:rs_checkout_hardcover_upgrade",
       "rulesets:rs_thank_you_monetize",

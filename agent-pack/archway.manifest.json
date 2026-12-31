@@ -23,14 +23,14 @@
     },
     {
       "path": "convert/overlays/ca-production.example.json",
-      "sha256": "362897f99f0cc6d4eb3b1df335c0de3d808ee67c05d82ec1065387776ba10f85",
-      "bytes": 1268,
+      "sha256": "6744b10e8e9885176ad823ce77afe187d48bc91aaffc5ee5b7b22f782faa2423",
+      "bytes": 1252,
       "mediaType": "application/json"
     },
     {
       "path": "convert/overlays/commerce-migration.example.json",
-      "sha256": "fa9569a7d6d173517bba42f8b7081069c29fc710045c7da31947ec665050d994",
-      "bytes": 525,
+      "sha256": "4efe345074cc995bf99a073eebdd5d8b782cd041c5fe45cf77e698130af1ecc2",
+      "bytes": 509,
       "mediaType": "application/json"
     },
     {
@@ -41,8 +41,8 @@
     },
     {
       "path": "convert/overlays/us-production.example.json",
-      "sha256": "7fb93e09abe8af310f1e1f365eac2cc0c66dbaa6349a91421f856798eae74ac8",
-      "bytes": 483,
+      "sha256": "3a96e3309e3fd4814385d855f5591f2052963b0ef0c759b45e597e7cd84c7930",
+      "bytes": 467,
       "mediaType": "application/json"
     },
     {

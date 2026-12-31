@@ -17,7 +17,7 @@ const profile = ConvertProfileSchema.parse(
     ),
   ),
 );
-const page = profile.landingPages.find((p) => p.key === "lp_personalized_storybook_gift")!;
+const page = profile.landingPages.find((p) => p.key === "lp_fieldwork_ceramic_gift")!;
 const price = { currencyCode: "USD", amount: "18.99" };
 const storefront = createMemoryStorefrontResolver(
   [3, 4, 5].map((n) => ({

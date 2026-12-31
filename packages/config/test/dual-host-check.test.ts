@@ -16,11 +16,11 @@ const COMMERCE_OVERLAY = readJson("agent-pack/convert/overlays/commerce-migratio
 const COMMERCE_HOST: HostBinding = {
   adapter: "commerce",
   deployment: "archway-commerce",
-  shopDomain: "shop.pilot-storybook.example",
+  shopDomain: "shop.fieldwork-goods.example",
   apiVersion: "2026-10",
   scopes: ["read_orders", "read_products", "write_orders"],
-  secretSlotRef: "doppler:client-pilot-example/commerce:ARCHWAY_COMMERCE_ADMIN_TOKEN",
-  webhookSecretSlotRef: "doppler:client-pilot-example/commerce:ARCHWAY_COMMERCE_WEBHOOK_HMAC",
+  secretSlotRef: "vault:merchant-pilot/commerce:ARCHWAY_COMMERCE_ADMIN_TOKEN",
+  webhookSecretSlotRef: "vault:merchant-pilot/commerce:ARCHWAY_COMMERCE_WEBHOOK_HMAC",
 };
 
 function verified(profile: unknown, host: unknown) {

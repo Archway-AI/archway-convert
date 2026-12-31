@@ -1,6 +1,6 @@
 # Shopify Plus deployment
 
-**Release blocked until a Plus development store run passes.** All four
+**Shopify Plus deployment checklist.** Before going live on a production store, run the Plus development store acceptance steps below. All four
 extensions now have Shopify 2026-10 runtime bindings in source:
 
 - `shopify-checkout-ui` renders with Polaris web components (`s-stack`,
