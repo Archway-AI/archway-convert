@@ -12,6 +12,38 @@ export interface MigrateResult {
   readonly applied: readonly string[];
 }
 
+export interface VerifyDatabaseResult {
+  readonly serverVersionNum: number;
+  readonly appliedCount: number;
+  readonly latestMigration: string | null;
+  readonly rlsTablesChecked: number;
+}
+
+export interface DatabaseVerificationDetails {
+  readonly reason:
+    | "unsupported_pg_version"
+    | "missing_migrations_table"
+    | "pending_migrations"
+    | "missing_migration_file"
+    | "checksum_mismatch"
+    | "missing_tenant_helper"
+    | "missing_rls";
+  readonly items?: readonly string[] | undefined;
+}
+
+/** Raised when live PostgreSQL schema, migration ledger, or FORCE RLS invariants fail verification. */
+export class DatabaseVerificationError extends Error {
+  readonly reason: DatabaseVerificationDetails["reason"];
+  readonly items: readonly string[];
+
+  constructor(message: string, details: DatabaseVerificationDetails) {
+    super(message);
+    this.name = "DatabaseVerificationError";
+    this.reason = details.reason;
+    this.items = details.items ?? [];
+  }
+}
+
 /** An already-applied migration file no longer matches the SHA-256 recorded when it ran, or has gone missing. */
 export class MigrationChecksumError extends Error {
   readonly migration: string;
@@ -112,4 +144,120 @@ export async function migrate(
   }
 
   return { applied };
+}
+
+/**
+ * Read-only verification of live PostgreSQL 18 readiness: server version >= 18, complete and
+ * checksum-verified migration ledger against disk, `public.archway_tenant_id()` presence, and
+ * `ENABLE + FORCE ROW LEVEL SECURITY` on every `convert.*` and `public.workflow_*` table.
+ */
+export async function verifyDatabase(
+  pool: pg.Pool,
+  dir: string = DEFAULT_MIGRATIONS_DIR,
+): Promise<VerifyDatabaseResult> {
+  const files = readdirSync(dir)
+    .filter((name) => name.endsWith(".sql") && name !== "schema.sql")
+    .toSorted();
+
+  const versionRes = await pool.query<{ version_num: number }>(
+    "select current_setting('server_version_num')::int as version_num",
+  );
+  const serverVersionNum = versionRes.rows[0]?.version_num ?? 0;
+  if (serverVersionNum < 180_000) {
+    throw new DatabaseVerificationError(
+      `PostgreSQL 18+ is required (server_version_num=${serverVersionNum})`,
+      { reason: "unsupported_pg_version" },
+    );
+  }
+
+  const ledgerCheck = await pool.query<{ reg: string | null }>(
+    "select to_regclass('public.convert_schema_migrations')::text as reg",
+  );
+  if (!ledgerCheck.rows[0]?.reg) {
+    throw new DatabaseVerificationError(
+      "Migration ledger public.convert_schema_migrations does not exist; run pnpm db:migrate",
+      { reason: "missing_migrations_table" },
+    );
+  }
+
+  const existing = await pool.query<{ name: string; checksum: string | null }>(
+    "select name, checksum from public.convert_schema_migrations order by name asc",
+  );
+  const done = new Map(existing.rows.map((row) => [row.name, row.checksum]));
+  const onDisk = new Set(files);
+
+  const missingOnDisk = [...done.keys()].filter((name) => !onDisk.has(name)).toSorted();
+  if (missingOnDisk.length > 0) {
+    throw new DatabaseVerificationError(
+      `Database contains applied migrations missing from disk: ${missingOnDisk.join(", ")}`,
+      { reason: "missing_migration_file", items: missingOnDisk },
+    );
+  }
+
+  const pending = files.filter((file) => !done.has(file));
+  if (pending.length > 0) {
+    throw new DatabaseVerificationError(
+      `Database has ${pending.length} unapplied migration(s): ${pending.join(", ")}. Run pnpm db:migrate`,
+      { reason: "pending_migrations", items: pending },
+    );
+  }
+
+  const mismatches: string[] = [];
+  for (const file of files) {
+    const expected = sha256(readFileSync(join(dir, file), "utf8"));
+    const recorded = done.get(file);
+    if (!recorded || recorded !== expected) {
+      mismatches.push(file);
+    }
+  }
+  if (mismatches.length > 0) {
+    throw new DatabaseVerificationError(
+      `Migration checksum mismatch or missing checksum for: ${mismatches.join(", ")}`,
+      { reason: "checksum_mismatch", items: mismatches },
+    );
+  }
+
+  const helperRes = await pool.query<{ oid: string | null }>(
+    "select to_regprocedure('public.archway_tenant_id()')::text as oid",
+  );
+  if (!helperRes.rows[0]?.oid) {
+    throw new DatabaseVerificationError(
+      "Required PG18 RLS helper public.archway_tenant_id() is missing",
+      { reason: "missing_tenant_helper" },
+    );
+  }
+
+  const rlsRes = await pool.query<{
+    tbl: string;
+    rls: boolean;
+    force_rls: boolean;
+  }>(`
+    select n.nspname || '.' || c.relname as tbl,
+           c.relrowsecurity as rls,
+           c.relforcerowsecurity as force_rls
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+     where c.relkind in ('r', 'p')
+       and (
+         n.nspname = 'convert'
+         or (n.nspname = 'public' and c.relname in ('workflow_runs', 'workflow_steps', 'workflow_signals'))
+       )
+     order by 1
+  `);
+  const unguarded = rlsRes.rows.filter((row) => !row.rls || !row.force_rls).map((row) => row.tbl);
+  if (rlsRes.rows.length === 0 || unguarded.length > 0) {
+    throw new DatabaseVerificationError(
+      unguarded.length > 0
+        ? `Tables missing ENABLE+FORCE ROW LEVEL SECURITY: ${unguarded.join(", ")}`
+        : "No Convert application tables found during RLS verification",
+      { reason: "missing_rls", items: unguarded },
+    );
+  }
+
+  return {
+    serverVersionNum,
+    appliedCount: files.length,
+    latestMigration: files.at(-1) ?? null,
+    rlsTablesChecked: rlsRes.rows.length,
+  };
 }
