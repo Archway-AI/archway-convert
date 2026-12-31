@@ -17,6 +17,8 @@ CREATE FUNCTION convert.current_tenant_id() RETURNS uuid
   SELECT public.archway_tenant_id()
 $$;
 
+COMMENT ON FUNCTION convert.current_tenant_id() IS 'Delegates to public.archway_tenant_id() for canonical app.workspace_id scope.';
+
 CREATE FUNCTION convert.guard_workspace_insert() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog'
@@ -1108,33 +1110,13 @@ END
 $$;
 
 CREATE FUNCTION public.archway_tenant_id() RETURNS uuid
-    LANGUAGE plpgsql STABLE PARALLEL RESTRICTED
-    SET search_path TO 'pg_catalog'
+    LANGUAGE sql STABLE PARALLEL RESTRICTED
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
-DECLARE
-  v_workspace_raw pg_catalog.text := NULLIF(pg_catalog.current_setting('app.workspace_id', true), '');
-  v_tenant_raw pg_catalog.text := NULLIF(pg_catalog.current_setting('app.current_tenant_id', true), '');
-  v_workspace pg_catalog.uuid;
-  v_tenant pg_catalog.uuid;
-BEGIN
-  IF v_workspace_raw IS NULL AND v_tenant_raw IS NULL THEN
-    RETURN NULL;
-  END IF;
-  IF v_workspace_raw IS NOT NULL THEN
-    v_workspace := v_workspace_raw::pg_catalog.uuid;
-  END IF;
-  IF v_tenant_raw IS NOT NULL THEN
-    v_tenant := v_tenant_raw::pg_catalog.uuid;
-  END IF;
-  IF v_workspace IS NOT NULL AND v_tenant IS NOT NULL AND v_workspace <> v_tenant THEN
-    RAISE EXCEPTION 'conflicting tenant scope GUCs'
-      USING ERRCODE = '22023';
-  END IF;
-  RETURN COALESCE(v_workspace, v_tenant);
-END;
+  SELECT NULLIF(pg_catalog.current_setting('app.workspace_id', true), '')::pg_catalog.uuid
 $$;
 
-COMMENT ON FUNCTION public.archway_tenant_id() IS 'Fail-closed PG18 tenant scope helper reading app.workspace_id and legacy app.current_tenant_id; rejects conflicting GUCs with 22023 and malformed UUIDs with 22P02.';
+COMMENT ON FUNCTION public.archway_tenant_id() IS 'Fail-closed tenant scope helper reading only app.workspace_id. The legacy app.current_tenant_id setting is retired and ignored.';
 
 SET default_tablespace = '';
 

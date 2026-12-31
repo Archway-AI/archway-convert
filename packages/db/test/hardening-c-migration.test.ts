@@ -149,7 +149,10 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
       await pool.query(
         "create unique index concurrently tenants_workspace_id_pkey_idx on convert.tenants (workspace_id)",
       );
-      expect((await migrate(pool)).applied).toEqual(["0027_contract_drop_tenant_id.sql"]);
+      expect((await migrate(pool)).applied).toEqual([
+        "0027_contract_drop_tenant_id.sql",
+        "0028_retire_legacy_guc_reader.sql",
+      ]);
       const rollups = await withTenantTransaction(pool, busy.tenantId, (client) =>
         client.query<{
           experiment_key: string;

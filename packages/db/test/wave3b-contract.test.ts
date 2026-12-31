@@ -12,7 +12,8 @@ import { CONVERT_TABLES, seedPopulatedWorkspaces } from "./support/wave3b-data.t
 
 const CONTRACT = "0027_contract_drop_tenant_id.sql";
 const ROOT_INDEX = "tenants_workspace_id_pkey_idx";
-const SCHEMA = readFileSync(new URL("schema.sql", MIGRATIONS), "utf8");
+// SHA-256 of the normalized schema.sql at base-v5, before migration 0028.
+const CONTRACT_SCHEMA_SHA256 = "f33a07522b19622e0de2c0758ae184a08092279c9b49f2e025f3005d81284e69";
 const WORKFLOWS = ["workflow_runs", "workflow_signals", "workflow_steps"] as const;
 const TABLES = [
   ...CONVERT_TABLES.map((table) => `convert.${table}`),
@@ -120,6 +121,20 @@ async function retainedObjects(pool: pg.Pool) {
   ).rows;
 }
 
+async function migrateThroughContract(pool: pg.Pool) {
+  const prefix = migrationPrefix(27);
+  try {
+    return await migrate(pool, prefix.directory);
+  } finally {
+    prefix.clean();
+  }
+}
+
+function expectContractSchema(db: TestDb) {
+  const schema = dumpNormalizedSchema(db.connectionString);
+  expect(createHash("sha256").update(schema).digest("hex")).toBe(CONTRACT_SCHEMA_SHA256);
+}
+
 async function contractWithTiming(db: TestDb) {
   const migrator = new TestPool({ connectionString: db.connectionString, max: 1 });
   const monitor = await db.pool.connect();
@@ -152,7 +167,7 @@ async function contractWithTiming(db: TestDb) {
     return Reflect.apply(query, client, args);
   });
   try {
-    expect((await migrate(migrator)).applied).toEqual([CONTRACT]);
+    expect((await migrateThroughContract(migrator)).applied).toEqual([CONTRACT]);
   } finally {
     spy.mockRestore();
     monitor.release();
@@ -221,7 +236,7 @@ async function guardContractionDdl(pool: pg.Pool) {
 async function expectPreflightRejection(db: TestDb, reason: RegExp) {
   await guardContractionDdl(db.pool);
   const state = await databaseState(db);
-  await expect(migrate(db.pool)).rejects.toThrow(reason);
+  await expect(migrateThroughContract(db.pool)).rejects.toThrow(reason);
   expect(await databaseState(db)).toEqual(state);
 }
 
@@ -257,7 +272,7 @@ async function rootTupleReads(pool: pg.Pool): Promise<number> {
   return rows[0]!.reads;
 }
 
-it("installs all 27 migrations on an empty database and reruns with an empty plan", async () => {
+it("installs through 0027 on an empty database and reruns with an empty plan", async () => {
   const fresh = await createTestDb(2, "empty");
   const prefix = migrationPrefix(27);
   try {
@@ -273,10 +288,10 @@ it("installs all 27 migrations on an empty database and reruns with an empty pla
     expect(createHash("sha256").update(history).digest("hex")).toBe(
       "f0dc05f382f45a0beb18eec4719563d1f3b2b6e2a53d8e72daed07f8a8f0b93f",
     );
-    expect((await migrate(fresh.pool)).applied).toEqual(prefix.files);
+    expect((await migrate(fresh.pool, prefix.directory)).applied).toEqual(prefix.files);
     expect(await ledger(fresh.pool)).toEqual(receipts(prefix.files));
-    expect((await migrate(fresh.pool)).applied).toEqual([]);
-    expect(dumpNormalizedSchema(fresh.connectionString)).toBe(SCHEMA);
+    expect((await migrate(fresh.pool, prefix.directory)).applied).toEqual([]);
+    expectContractSchema(fresh);
 
     const internalTriggers = await fresh.pool.query<{ type: string; states: string[] }>(`
       select c.contype as type, array_agg(t.tgenabled::text) as states
@@ -345,7 +360,7 @@ describe("PG18 Wave 3B contraction admission and rollback", () => {
     await prebuildRootIndex(db.pool);
     const state = await databaseState(db);
     await withHeldReadLock(db, "convert.survey_responses", async () => {
-      await expect(migrate(db.pool)).rejects.toMatchObject({ code: "55P03" });
+      await expect(migrateThroughContract(db.pool)).rejects.toMatchObject({ code: "55P03" });
     });
     expect(await databaseState(db)).toEqual(state);
   });
@@ -368,7 +383,7 @@ describe("PG18 Wave 3B contraction admission and rollback", () => {
     const state = await databaseState(db);
     expect(state.rows.find(([table]) => table === "convert.tenants")?.[1]).toHaveLength(2);
     const reads = await rootTupleReads(db.pool);
-    await expect(migrate(db.pool)).rejects.toThrow(
+    await expect(migrateThroughContract(db.pool)).rejects.toThrow(
       /CREATE UNIQUE INDEX CONCURRENTLY tenants_workspace_id_pkey_idx ON convert.tenants \(workspace_id\)/,
     );
     expect((await rootTupleReads(db.pool)) - reads).toBeLessThanOrEqual(1);
@@ -550,10 +565,10 @@ describe("PG18 Wave 3B contraction", () => {
     await prebuildRootIndex(db.pool);
     await contractWithTiming(db);
     expect(await ledger(db.pool)).toEqual([...initialLedger, ...receipts([CONTRACT])]);
-    expect((await migrate(db.pool)).applied).toEqual([]);
+    expect((await migrateThroughContract(db.pool)).applied).toEqual([]);
     expect(await rowsByTable(db.pool)).toEqual(expectedRows);
     expect(await retainedObjects(db.pool)).toEqual(retained);
-    expect(dumpNormalizedSchema(db.connectionString)).toBe(SCHEMA);
+    expectContractSchema(db);
   });
 
   afterAll(async () => {

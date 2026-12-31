@@ -49,7 +49,7 @@ interface OrderTransaction {
 function observeOrderWriter(
   pool: TestDb["pool"],
   options: {
-    mode?: "canonical" | "dual" | "legacy";
+    mode?: "canonical" | "dual";
     afterBegin?: (transaction: OrderTransaction) => Promise<void>;
     beforeCommit?: (transaction: OrderTransaction) => Promise<void>;
     afterCommit?: (transaction: OrderTransaction) => Promise<void>;
@@ -71,11 +71,9 @@ function observeOrderWriter(
           const sql = args[0].replace(
             /set_config\('app\.workspace_id', '([^']+)', true\)/,
             (setting, tenantId: string) =>
-              options.mode === "legacy"
-                ? `set_config('app.current_tenant_id', '${tenantId}', true)`
-                : options.mode === "dual"
-                  ? `${setting}, set_config('app.current_tenant_id', '${tenantId}', true)`
-                  : setting,
+              options.mode === "dual"
+                ? `${setting}, set_config('app.current_tenant_id', '${tenantId}', true)`
+                : setting,
           );
           args[0] = sql;
           try {
@@ -1639,9 +1637,9 @@ describe("co-purchase rebuild after customers/redact", () => {
     },
     {
       phase: "redaction",
-      writer: "legacy scope",
+      writer: "canonical scope",
       redactionFirst: true,
-      mode: "legacy" as const,
+      mode: "canonical" as const,
       shop: "4100",
     },
     {
@@ -1653,9 +1651,9 @@ describe("co-purchase rebuild after customers/redact", () => {
     },
     {
       phase: "ingestion",
-      writer: "legacy scope",
+      writer: "canonical scope",
       redactionFirst: false,
-      mode: "legacy" as const,
+      mode: "canonical" as const,
       shop: "4102",
     },
   ])(
@@ -1788,8 +1786,9 @@ describe("co-purchase rebuild after customers/redact", () => {
             await batchGate.pause(transaction);
         },
       });
+      const otherMode = mode === "dual" ? "canonical" : "dual";
       const redactor = observeOrderWriter(db.pool, {
-        mode: mode === "legacy" ? "dual" : "legacy",
+        mode: otherMode,
         beforeCommit: redactGate.pause,
       });
       const erase = createConvertCustomerRedactHandler({
@@ -1867,12 +1866,10 @@ describe("co-purchase rebuild after customers/redact", () => {
       expectCommittedReceipts(writer.transactions, ["scalar", "batch"]);
       expect(writer.transactions.map(({ scope }) => scope)).toEqual(
         writer.transactions.map(() => ({
-          workspace: mode === "dual" ? tenantId : null,
-          legacy: tenantId,
+          workspace: tenantId,
+          legacy: mode === "dual" ? tenantId : null,
           emitted:
-            mode === "dual"
-              ? ["app.workspace_id", "app.current_tenant_id"]
-              : ["app.current_tenant_id"],
+            mode === "dual" ? ["app.workspace_id", "app.current_tenant_id"] : ["app.workspace_id"],
         })),
       );
       expectCommittedReceipts(redactor.transactions, [undefined]);
@@ -1943,7 +1940,7 @@ describe("co-purchase rebuild after customers/redact", () => {
         orderToken: "late-" + entry.orderToken!,
       }));
       await seedLinks(late);
-      const replay = observeOrderWriter(db.pool, { mode: mode === "legacy" ? "dual" : "legacy" });
+      const replay = observeOrderWriter(db.pool, { mode: otherMode });
       const replayOrders = [
         { ...late[0]!, orderId: erasedId },
         ...late,
