@@ -242,13 +242,15 @@ describe("<GuidedQuiz>", () => {
     choose("oily");
     click(button("Next"));
     expect(container.querySelector("legend")?.textContent).toBe("How shiny by midday?");
-    expect(container.querySelector("progress")?.value).toBe(33);
+    expect(container.textContent).toContain("2 of 3");
+    expect(container.querySelector("progress")?.value).toBe(66);
     choose("very");
     click(button("Next"));
     expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(3);
     choose("acne");
     click(button("Next"));
 
+    expect(button("Start over")).toBeUndefined();
     expect(button("Skip")).toBeUndefined();
     typeInto("email", "shopper@example.com");
     click(button("See my results"));
@@ -271,17 +273,36 @@ describe("<GuidedQuiz>", () => {
     );
     expect(container.querySelector("code")?.textContent).toBe("QUIZ10");
 
-    click(button("Add routine to cart"));
+    click(button("Add to cart"));
     expect(onAddToCart).toHaveBeenCalledWith([
       expect.objectContaining({ merchandiseId: "cleanser" }),
       expect.objectContaining({ merchandiseId: "spf" }),
     ]);
-    expect(live?.textContent).toBe("Routine added to cart.");
+    expect(live?.textContent).toBe("Added to cart.");
 
     click(button("Start over"));
     expect(container.querySelector("legend")?.textContent).toBe("What is your skin type?");
   });
 
+  it("shows the store's loading message until results arrive", () => {
+    act(() =>
+      root.render(
+        <GuidedQuiz
+          quiz={{ ...quiz, leadGate: { ...quiz.leadGate!, allowSkip: true } }}
+          findingLabel="Finding tableware for you…"
+          evaluate={() => new Promise(() => {})}
+          onAddToCart={vi.fn()}
+        />,
+      ),
+    );
+    for (const value of ["dry", "no", "glow"]) {
+      choose(value);
+      click(button("Next"));
+    }
+    click(button("Skip"));
+    expect(container.textContent).toContain("Finding tableware for you…");
+    expect(button("Start over")).toBeUndefined();
+  });
   it("lets the shopper skip an optional gate", async () => {
     const evaluate = vi.fn(async () => ({ recommendations: [] }));
     const skippable = { ...quiz, leadGate: { ...quiz.leadGate!, allowSkip: true } };
@@ -299,6 +320,6 @@ describe("<GuidedQuiz>", () => {
       answers: { "skin-type": ["dry"], flaking: ["no"], goals: ["glow"] },
       skipLead: true,
     });
-    expect(container.textContent).toContain("No matching products right now.");
+    expect(container.textContent).toContain("No matching products right now");
   });
 });

@@ -4,7 +4,7 @@ import { formatSlot } from "../../slots";
 import { experimentStatuses, surfaces } from "../config/experiment-builder";
 import type { Json } from "../config/promo-builder";
 
-export const experimentEditHref = (key: string) => `/?edit=${encodeURIComponent(key)}`;
+export const experimentEditHref = (key: string) => `/experiments/${encodeURIComponent(key)}`;
 
 /** The first candidate that is a complete experiment, with every setting it leaves out filled in. */
 export function readExperiment(
@@ -30,8 +30,16 @@ export function placeLabel({ surface, slot }: ProfileExperiment) {
 }
 
 export const statusTone = (status: string) =>
-  status === "running" ? "ok" : status === "paused" ? "warn" : "neutral";
+  status === "running" ? "ok" : status === "paused" ? "warn" : "idle";
 
 /** How visitors are shared out, holdout first when it is saved first, such as "50% / 50%". */
 export const splitSummary = ({ variants }: ProfileExperiment) =>
   variants.map(({ weight }) => `${weight}%`).join(" / ");
+
+export function trafficLabel(variants: ProfileExperiment["variants"], key: string) {
+  const index = variants.filter((v) => !v.isHoldout).findIndex((v) => v.variantKey === key);
+  return index < 0 ? "Comparison group" : "Version " + String.fromCharCode(66 + index);
+}
+
+export const versionName = (key: string) =>
+  key === "treatment" ? "Version B" : key === "control_holdout" ? "Comparison group" : key;

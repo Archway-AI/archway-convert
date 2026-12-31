@@ -16,6 +16,7 @@ beforeEach(() => {
   act(() =>
     root.render(
       <PromoteWinner
+        provenLift
         experimentKey="pair"
         winnerVariantKey="variant"
         experimentName="Checkout test"
@@ -34,20 +35,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 const button = (name: string) =>
-  [...container.querySelectorAll("button")].find((b) => b.textContent === name)!;
+  [...document.querySelectorAll("button")].find((b) => b.textContent === name)!;
 const press = (name: string) => act(async () => button(name).click());
 
 it("shows what a promotion does and keeps Cancel secondary", async () => {
-  expect(button("Promote winner").dataset["variant"]).toBe("secondary");
+  expect(button("Promote winner").dataset["variant"]).toBe("primary");
   await press("Promote winner");
   for (const text of [
     "variant",
     "Checkout test",
-    "Location: thank you",
-    "Store: live-merchant.myshopify.com",
     "This ends the test right away and publishes the winning version to your store.",
   ])
-    expect(container.textContent).toContain(text);
+    expect(document.body.textContent).toContain(text);
+  const facts = [...document.querySelectorAll(".promotion-facts dt")].map((label) => [
+    label.textContent,
+    label.nextElementSibling?.textContent,
+  ]);
+  expect(facts).toContainEqual(["Location", "Thank-you page"]);
+  expect(facts).toContainEqual(["Store", "live-merchant.myshopify.com"]);
   expect(button("Confirm promote").dataset["variant"]).toBe("primary");
   expect(button("Cancel").dataset["variant"]).toBe("secondary");
   await press("Cancel");
@@ -64,15 +69,10 @@ it.each([
   [
     409,
     "promotion_failed",
-    "The experiment or store configuration changed. Refresh to review before promoting.",
+    "The experiment or store settings changed. Reload results to review before promoting.",
     true,
   ],
-  [
-    403,
-    "store_selection_required",
-    "Select a store in Archway Console before promoting a winner.",
-    false,
-  ],
+  [403, "store_selection_required", "Select a store in Archway Console before promoting.", false],
   [403, "promotion_failed", "Promotion failed. Try again.", false],
   [502, "api_unavailable", "Promotion failed. Try again.", false],
 ])("explains %s %s", async (status, error, message, blocked) => {

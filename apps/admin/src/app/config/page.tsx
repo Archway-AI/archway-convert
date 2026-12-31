@@ -11,16 +11,17 @@ export default async function Page(props: {
   searchParams?: Promise<{ view?: string | string[] }>;
 }) {
   const view = (await props?.searchParams)?.view;
+  const editorView = view === "source" || view === "transfer" ? view : "review";
   const requestHeaders = await headers();
   if (needsShopifyClientHydration(requestHeaders))
     return (
       <ShopifyWorkspaceLoader
         page={view === "activity" ? "config-activity" : "config"}
-        configView={view === "source" ? "source" : "review"}
+        configView={editorView}
       />
     );
   const returnTo =
-    typeof view === "string" && (view === "activity" || view === "source")
+    typeof view === "string" && (view === "activity" || view === "source" || view === "transfer")
       ? `/config?view=${view}`
       : "/config";
   const auth = await resolveServerPageAuthorization(requestHeaders, returnTo);
@@ -40,7 +41,7 @@ export default async function Page(props: {
           notice: "The live profile is unavailable for this session.",
           applyEnabled: false,
         }}
-        initialView={view === "source" ? "source" : "review"}
+        initialView={editorView}
       />
     );
   }
@@ -52,9 +53,13 @@ export default async function Page(props: {
       loadConfigAudit(authorization, requestHeaders),
     ]);
     const shopDomain = baseline.source === "live" ? baseline.profile.host.shopDomain : undefined;
-    return <ConfigActivityView audit={audit} shopDomain={shopDomain} />;
+    return (
+      <ConfigActivityView
+        audit={audit}
+        shopDomain={shopDomain}
+        {...(baseline.source !== "unavailable" ? { baseline } : {})}
+      />
+    );
   }
-  return (
-    <ConfigView baseline={await loading} initialView={view === "source" ? "source" : "review"} />
-  );
+  return <ConfigView baseline={await loading} initialView={editorView} />;
 }

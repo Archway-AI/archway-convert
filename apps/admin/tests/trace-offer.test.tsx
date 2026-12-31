@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import "./form-controls";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -151,6 +152,25 @@ const send = (body: unknown) =>
 const sent = () => JSON.parse(String(fetchMock.mock.calls[0]![1]?.body)) as unknown;
 
 describe("POST /api/debug/trace-offer", () => {
+  it("keeps the shop's display fields for an offer returned by the host catalog", async () => {
+    const product = {
+      title: "Cloud glaze mug",
+      variantTitle: "Moss",
+      currencyCode: "USD",
+      priceCents: 2500,
+      imageUrl: "https://cdn.example.org/mug.png",
+    };
+    const traced = apiTrace();
+    fetchMock.mockImplementation(async () =>
+      Response.json({ ...traced, offers: traced.offers.map((offer) => ({ ...offer, product })) }),
+    );
+    const response = await send(request);
+    expect(response.status).toBe(200);
+    const data: OfferTrace = await response.json();
+    expect(data.offers.length).toBeGreaterThan(0);
+    expect(data.offers[0]).toMatchObject({ product });
+  });
+
   beforeEach(() => {
     vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
     vi.stubEnv("CONVERT_API_URL", "https://api.example.org/base/");
@@ -526,7 +546,7 @@ describe("live check on Rulesets", () => {
     fetchMock.mockImplementation(async () =>
       Response.json({ tenantId, version: 1, digest: DIGEST_A, profile: inDollars }),
     );
-    const page = await Rulesets();
+    const page = await Rulesets({ searchParams: Promise.resolve({ check: "1" }) });
     await act(async () => root.render(page));
   };
   const field = (name: string) =>
@@ -552,7 +572,7 @@ describe("live check on Rulesets", () => {
     ]);
 
   it("stays out of the sample preview and out of a store without rulesets", () => {
-    const heading = "Check why an offer showed";
+    const heading = "Run live check";
     expect(renderToStaticMarkup(<Sandbox rulesets={sample.rulesets} />)).not.toContain(heading);
     expect(renderToStaticMarkup(<Sandbox rulesets={[]} isPreview={false} />)).not.toContain(
       heading,
@@ -561,13 +581,13 @@ describe("live check on Rulesets", () => {
 
   it("says the check is read-only and sends the simulated cart to the pinned store", async () => {
     mount();
-    expect(container.textContent).toContain("Does not record test visits or change your store.");
+    expect(container.textContent).toContain("Records no visit and changes nothing.");
     expect(fetchMock).not.toHaveBeenCalled();
     answer();
     await change("Quantity", "3");
     await change("Country", "CA");
-    await change("Placement block", "pair");
-    await change("Test shopper ID", " shopper-1 ");
+    await change("Offer block", "pair");
+    await change("Test shopper", " shopper-1 ");
     await press();
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(url).toBe(`/api/debug/trace-offer?tenantId=${T1}`);
@@ -588,36 +608,57 @@ describe("live check on Rulesets", () => {
     });
   });
 
+  it("groups trace IDs and simulated cart settings in one disclosure", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    vi.stubEnv("CONVERT_API_URL", "https://api.example.org/base/");
+    await openPage(T1);
+    answer();
+    await press();
+    const folds = [...container.querySelectorAll("summary")].filter((s) =>
+      s.textContent?.includes("For developers"),
+    );
+    expect(folds).toHaveLength(1);
+    expect(folds[0]?.closest("details")?.textContent).toContain("Catalog source");
+  });
+
   it("lists only the blocks that use the chosen ruleset", async () => {
     mount();
     const options = () =>
-      [...field("Placement block").querySelectorAll("option")].map((o) => o.textContent);
+      [...field("Offer block").querySelectorAll("option")].map((o) => o.textContent);
     expect(options()).toEqual(["None", "Complete the set", "Pairs well with"]);
-    await change("Placement block", "pair");
-    await change("Ruleset", "wrapping");
+    await change("Offer block", "pair");
+    await change("Rule set", "wrapping");
     expect(options()).toEqual(["None"]);
-    expect(field("Placement block").value).toBe("");
+    expect(field("Offer block").value).toBe("");
   });
 
   it("explains each rule and condition and names the returned offer", async () => {
     mount();
     answer();
     await press();
+    expect(region().querySelectorAll(".check-results tbody tr")).toHaveLength(4);
+    const rows = [...region().querySelectorAll(".check-results tbody tr")];
+    expect(rows.map((row) => row.querySelector("td:last-child")?.textContent)).toEqual([
+      "Did not match",
+      "Matched",
+      "Matched",
+      "Matched",
+    ]);
+    expect(rows[0]?.querySelector("th")?.textContent).toContain("Did not match");
     expect(badges()).toEqual([
       ["Offer would show", "ok"],
+      ["Active", "ok"],
       ["Did not match", "neutral"],
-      ["Did not pass", "neutral"],
-      ["Passed", "ok"],
       ["Matched", "ok"],
-      ["Passed", "ok"],
-      ["Passed", "ok"],
+      ["Matched", "ok"],
+      ["Matched", "ok"],
     ]);
     const text = region().textContent!;
-    expect(text).toContain("Subtotal is at least $50.00");
+    expect(text).toContain("Subtotal at least $50.00");
     expect(text).toContain("Country is US");
-    expect(text).toContain("Variant #123 from rule 2 (coasters)");
+    expect(text).toContain("From rule 2Product name unavailable");
     expect(text).not.toMatch(DASHES_OR_ARROWS);
-    const details = region().querySelector("details.technical")!;
+    const details = container.querySelector("details.cart-simulation")!;
     expect(details.hasAttribute("open")).toBe(false);
     for (const raw of ["host", "Catalog items loaded: 4", "live", "linen", VARIANT])
       expect(details.textContent).toContain(raw);
@@ -631,7 +672,7 @@ describe("live check on Rulesets", () => {
     });
     await press();
     expect(region().textContent).toContain("Customer tag");
-    expect(region().textContent).not.toContain("Subtotal is at least");
+    expect(region().textContent).not.toMatch(/Subtotal (is )?at least/);
   });
 
   it("never puts this page's thresholds beside a verdict on newer rules", async () => {
@@ -639,7 +680,7 @@ describe("live check on Rulesets", () => {
     answer({ configDigest: DIGEST_B });
     await press();
     const text = region().textContent!;
-    expect(badges()).toContainEqual(["Did not pass", "neutral"]);
+    expect(badges()).toContainEqual(["Did not match", "neutral"]);
     expect(text).toContain("Cart subtotal");
     expect(text).not.toContain("$50.00");
     expect(text).toContain(
@@ -664,7 +705,8 @@ describe("live check on Rulesets", () => {
     const [first] = trace().trace.rules;
     answer({ trace: { rules: [{ ...first!, conditions: skippedTraces }] } });
     await press();
-    expect(badges().slice(2)).toEqual([
+    expect(badges().slice(1, -1)).toEqual([
+      ["Active", "ok"],
       ["Passed", "ok"], // any group
       ["Passed", "ok"],
       ["Not checked", "neutral"],
@@ -722,7 +764,7 @@ describe("live check on Rulesets", () => {
       "This rule turns off offers for this cart.",
       "Not checked",
       "An earlier rule stopped the check.",
-      "This ruleset returned no offer for this cart.",
+      "This rule set returned no offer for this cart.",
     ])
       expect(text).toContain(copy);
   });
@@ -755,8 +797,8 @@ describe("live check on Rulesets", () => {
     await press();
     const text = region().textContent!;
     for (const copy of [
-      "Skipped Variant #123: missing required cart attribute",
-      "Skipped Variant #9: out of stock",
+      "Skipped a product: missing required cart attribute",
+      "Skipped a product: out of stock",
       "Skipped 4 products: already in the cart",
       "Skipped this rule's offer: no matching product in the catalog",
     ])
@@ -781,7 +823,7 @@ describe("live check on Rulesets", () => {
         reasons: ["experiment_variant_hides_block"],
         assignment: { assigned: true, variantKey: "control", isHoldout: true },
       }),
-      "Shopper was assigned to the holdout group",
+      "matched, but the block is off for this test group.",
     ],
     [
       "in another test group",
@@ -796,7 +838,7 @@ describe("live check on Rulesets", () => {
     answer({ block: hidden });
     await press();
     expect(badges()[0]).toEqual(["No offer would show", "warn"]);
-    expect(region().textContent).toContain("Block is hidden");
+    if (_name !== "in the holdout") expect(region().textContent).toContain("Block is hidden");
     expect(region().textContent).toContain(reason);
   });
 
@@ -816,16 +858,25 @@ describe("live check on Rulesets", () => {
   it.each([
     ["store_selection_required", 403, "Select a store in Archway Console"],
     ["tenant_mismatch", 403, "The active store changed."],
-    ["ruleset_not_found", 404, "This ruleset is not live."],
+    ["ruleset_not_found", 404, "This rule set is not live."],
     ["tenant_inactive", 409, "This store is inactive, so live offers are paused."],
     ["unsafe_trace_output", 422, "may contain private data"],
     ["rate_limited", 429, "You ran too many checks."],
-    ["constructor", 502, "Could not reach Convert right now."],
+    ["constructor", 502, "Live offer check did not finish."],
   ])("turns %s into a next step", async (error, status, message) => {
     mount();
     fetchMock.mockImplementation(async () => Response.json({ error }, { status }));
     await press();
     expect(region().textContent).toContain(message);
+    if (status === 502) {
+      const retry = region().querySelector("button")!;
+      expect(retry?.textContent).toBe("Try again");
+      expect(region().querySelector(".check-results tbody tr td:last-child")?.textContent).toBe(
+        "—",
+      );
+      await act(async () => retry.click());
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    }
     expect(region().textContent).not.toContain(error);
     expect(run().disabled).toBe(false);
   });
@@ -882,7 +933,7 @@ describe("live check on Rulesets", () => {
     await change("Quantity", "7");
     answer();
     await press();
-    expect(region().textContent).toContain("Subtotal is at least $50.00");
+    expect(region().textContent).toContain("Subtotal at least $50.00");
     await openPage(T2);
     expect(region().textContent).toBe("");
     expect(field("Quantity").value).toBe("2");

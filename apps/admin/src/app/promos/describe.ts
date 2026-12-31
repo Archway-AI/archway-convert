@@ -1,3 +1,4 @@
+import { countryName } from "../countries";
 import type { ConvertProfile } from "@archwayai/convert-config";
 import { formatMinorUnits, formatMinorUnitsMoney } from "../../money";
 
@@ -16,13 +17,13 @@ function duration(seconds: number) {
   return parts.flatMap(([value, unit]) => (value ? [counted(value, unit)] : [])).join(" ");
 }
 
-/** Fixed to UTC so the server and the browser print the same day. */
-const day = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  year: "numeric",
-  timeZone: "UTC",
-});
+const day = (timeZone: string) =>
+  new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone,
+  });
 
 /** Overlays have no currency setting, so an amount without one stays in minor units. */
 const amount = (minor: number, currency?: string) =>
@@ -59,7 +60,7 @@ function listed(values: readonly string[]) {
 }
 
 /** Who sees the promo, or null when it has no targeting rules. */
-export function targetingSummary(promo: Placement) {
+export function targetingSummary(promo: Placement, plain = false) {
   const { targeting } = promo;
   if (!targeting) return null;
   const paths =
@@ -78,14 +79,24 @@ export function targetingSummary(promo: Placement) {
       ["UTM", utm],
     ] as const
   ).flatMap(([label, values]) => (values?.length ? [`${label}: ${listed(values)}`] : []));
+  if (plain) {
+    const audience = [
+      targeting.countries?.map(countryName).join(", "),
+      paths?.length ? "On " + listed(paths) : null,
+      targeting.suppressOnPaths?.length ? "Except on " + listed(targeting.suppressOnPaths) : null,
+      targeting.devices?.length ? "On " + listed(targeting.devices) : null,
+      utm.length ? "Links with " + listed(utm) : null,
+    ].filter(Boolean);
+    return audience.join(" · ") || null;
+  }
   return parts.length ? parts.join("; ") : null;
 }
 
-export function countdownSummary(timer: Countdown, now: number) {
+export function countdownSummary(timer: Countdown, now: number, timeZone = "UTC") {
   if (timer.mode === "fixed") {
     const endsAt = Date.parse(timer.endsAtIso);
     if (Number.isNaN(endsAt)) return "Fixed, invalid deadline";
-    return `Fixed, ${endsAt <= now ? "ended" : "active until"} ${day.format(endsAt)}`;
+    return `Fixed, ${endsAt <= now ? "ended" : "active until"} ${day(timeZone).format(endsAt)}`;
   }
   const { startedAtMs, durationSeconds } = timer;
   const state =

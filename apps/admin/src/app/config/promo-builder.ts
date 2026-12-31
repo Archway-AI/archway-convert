@@ -1,10 +1,15 @@
+import { formatMinorUnitsMoney } from "../../money";
 import {
   currencyDigits,
   currencyDigitsOrUndefined,
   formatMinorUnits,
   parseDecimalMoneyToMinorUnits,
 } from "@archwayai/convert-config/currency";
-import { HexColorSchema, PromoStyleSchema } from "@archwayai/convert-config/schema";
+import {
+  HexColorSchema,
+  PromoStyleSchema,
+  PromoPlacementSchema,
+} from "@archwayai/convert-config/schema";
 
 export type Json = { [key: string]: unknown };
 export type Built = { readonly ok: true; readonly profile: Json } | Failure;
@@ -104,7 +109,41 @@ export const splitList = (value: string) =>
 /** `cart_value` triggers have no guided fields, so an edit can only keep the existing one. */
 export type PromoTrigger = "exit_intent" | "scroll_percent" | "dwell_seconds" | "cart_value";
 
+function waitLabel(hours: number) {
+  const days = hours / 24;
+  return hours > 0 && Number.isInteger(days)
+    ? `${days} ${days === 1 ? "day" : "days"}`
+    : `${hours} ${hours === 1 ? "hour" : "hours"}`;
+}
+
+/** The focused popup editor can edit independent triggers. The guided builder
+ * still edits its first trigger and carries the others through unchanged. */
+export function popupFields(entry?: Json) {
+  const triggers = objects(entry?.["triggers"]);
+  const kinds = new Set(triggers.map((row) => row["type"]));
+  const targeting = entry?.["targeting"];
+  const frequency = entry?.["frequency"];
+  const incentive = entry?.["incentive"];
+  return {
+    simple: !kinds.has("cart_value") && kinds.size === triggers.length,
+    exit: kinds.has("exit_intent"),
+    scroll: entry
+      ? numeric(triggers.find((row) => row["type"] === "scroll_percent")?.["minPercent"])
+      : "50",
+    dwell: numeric(triggers.find((row) => row["type"] === "dwell_seconds")?.["minSeconds"]),
+    cooldown:
+      isObject(frequency) && typeof frequency["cooldownHours"] === "number"
+        ? waitLabel(frequency["cooldownHours"])
+        : "",
+    countries: isObject(targeting) ? list(targeting["countries"]).join(", ") : "",
+    hidden: isObject(targeting) ? list(targeting["suppressOnPaths"]).join("\n") : "",
+    coupon: isObject(incentive) ? str(incentive["couponCode"]) : "",
+  };
+}
+
 export interface PromoForm {
+  readonly experimentKey?: string;
+  readonly popup?: ReturnType<typeof popupFields>;
   readonly kind: "promo_bar" | "promo_overlay";
   readonly enabled?: boolean;
   readonly key: string;
@@ -114,6 +153,7 @@ export interface PromoForm {
   readonly completedMessage: string;
   readonly freeShippingThreshold: string;
   readonly countdown: "none" | "fixed" | "evergreen";
+  readonly timeZone?: string;
   readonly endsAt: string;
   readonly durationHours: string;
   readonly heading: string;
@@ -166,20 +206,39 @@ export const promoDefaults: PromoForm = {
   styleImageUrl: "",
 };
 
-const pad = (value: number, width = 2) => String(value).padStart(width, "0");
-
-/** `datetime-local` value for an ISO instant, in the browser's time zone. */
-function localDateTime(iso: string): string {
+function localDateTime(iso: string, timeZone = "UTC"): string {
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  return (
-    [pad(date.getFullYear(), 4), pad(date.getMonth() + 1), pad(date.getDate())].join("-") +
-    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
-  );
+  if (!Number.isFinite(date.getTime())) return "";
+  const parts = new Intl.DateTimeFormat("en", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const part = (name: string) => parts.find((p) => p.type === name)!.value;
+  return `${part("year")}-${part("month")}-${part("day")}T${part("hour")}:${part("minute")}`;
+}
+
+// Try the offsets on both sides of a clock change. A gap has no matching
+// instant and an overlapping hour has two. Neither is safe to guess.
+function deadline(value: string, timeZone = "UTC") {
+  const wall = Date.parse(value + "Z");
+  if (!Number.isFinite(wall)) return null;
+  const matches = new Set<string>();
+  for (const delta of [-86400000, 0, 86400000]) {
+    const probe = wall + delta;
+    const local = localDateTime(new Date(probe).toISOString(), timeZone);
+    const iso = new Date(wall + probe - Date.parse(local + "Z")).toISOString();
+    if (localDateTime(iso, timeZone) === value) matches.add(iso);
+  }
+  return matches.size === 1 ? [...matches][0] : null;
 }
 
 /** The currency whose precision applies: an omitted or unknown code defaults to USD (2 decimals). */
-const promoCurrency = (entry: Json | undefined) => {
+export const promoCurrency = (entry: Json | undefined) => {
   const code = str(entry?.["currencyCode"], "USD");
   return currencyDigitsOrUndefined(code) === undefined ? "USD" : code;
 };
@@ -280,13 +339,14 @@ function promoBar(form: PromoForm, existing: Json | undefined): Json | Failure {
     entry["freeShippingThresholdCents"] = cents;
   } else delete entry["freeShippingThresholdCents"];
   if (form.countdown === "fixed") {
-    const ends = new Date(form.endsAt);
-    if (!form.endsAt || Number.isNaN(ends.getTime()))
-      return fail("Choose when the countdown ends.");
+    if (!form.endsAt) return fail("Choose when the countdown ends.");
     const countdown = countdownBase(existing, "fixed");
     // The input has minute precision, so an untouched value keeps the exact saved instant.
-    if (localDateTime(str(countdown["endsAtIso"])) !== form.endsAt)
-      countdown["endsAtIso"] = ends.toISOString();
+    if (localDateTime(str(countdown["endsAtIso"]), form.timeZone) !== form.endsAt) {
+      const ends = deadline(form.endsAt, form.timeZone);
+      if (!ends) return fail("Choose a valid end time outside the skipped or repeated hour.");
+      countdown["endsAtIso"] = ends;
+    }
     entry["countdown"] = countdown;
   } else if (form.countdown === "evergreen") {
     const seconds = Math.round(Number(form.durationHours) * 3600);
@@ -347,6 +407,86 @@ function leadCapture(form: PromoForm, current: Json | undefined): Json | Failure
   return capture;
 }
 
+function applyPopupFields(
+  entry: Json,
+  fields: ReturnType<typeof popupFields>,
+  existing?: Json,
+): Json | Failure {
+  const saved = popupFields(existing);
+  if (fields.simple) {
+    const triggers: Json[] = [];
+    if (fields.exit) triggers.push({ type: "exit_intent" });
+    if (fields.scroll.trim()) {
+      const minPercent = wholeNumber(fields.scroll, "the scroll depth", 1, 100);
+      if (failed(minPercent)) return minPercent;
+      triggers.push({ type: "scroll_percent", minPercent });
+    }
+    if (fields.dwell.trim()) {
+      const minSeconds = wholeNumber(fields.dwell, "the time on page", 0, 3600);
+      if (failed(minSeconds)) return minSeconds;
+      triggers.push({ type: "dwell_seconds", minSeconds });
+    }
+    if (!triggers.length) return fail("Choose at least one way to open the pop-up.");
+    const order = objects(existing?.["triggers"]).map((row) => row["type"]);
+    const rank = (row: Json) =>
+      order.includes(row["type"]) ? order.indexOf(row["type"]) : order.length;
+    entry["triggers"] = triggers.toSorted((a, b) => rank(a) - rank(b));
+  }
+  if (fields.coupon !== saved.coupon) {
+    if (fields.coupon.trim())
+      entry["incentive"] = {
+        ...(isObject(entry["incentive"]) ? entry["incentive"] : {}),
+        couponCode: fields.coupon.trim(),
+      };
+    else delete entry["incentive"];
+  }
+  if (fields.cooldown !== saved.cooldown) {
+    const frequency = isObject(entry["frequency"]) ? { ...entry["frequency"] } : {};
+    if (fields.cooldown.trim()) {
+      const wait = /^(\d+(?:\.\d+)?|\.\d+)\s*(days?|hours?)?$/i.exec(fields.cooldown.trim());
+      const hours = wait ? Number(wait[1]) * (/^day/i.test(wait[2] ?? "") ? 24 : 1) : NaN;
+      if (!Number.isFinite(hours) || hours < 0)
+        return fail("Enter a wait of zero or more hours or days.");
+      frequency["cooldownHours"] = hours;
+    } else delete frequency["cooldownHours"];
+    entry["frequency"] = frequency;
+  }
+  return applyAudience(entry, fields, saved);
+}
+
+function applyAudience(
+  entry: Json,
+  fields: ReturnType<typeof popupFields>,
+  saved: ReturnType<typeof popupFields>,
+): Json | Failure {
+  if (fields.countries !== saved.countries || fields.hidden !== saved.hidden) {
+    const targeting = isObject(entry["targeting"]) ? { ...entry["targeting"] } : {};
+    if (fields.countries !== saved.countries) {
+      const codes = splitList(fields.countries.toUpperCase());
+      if (codes.length) targeting["countries"] = codes;
+      else delete targeting["countries"];
+    }
+    if (fields.hidden !== saved.hidden) {
+      const paths = fields.hidden
+        .split(/\n|,\s+(?=\/)/)
+        .map((path) => path.trim())
+        .filter(Boolean);
+      if (paths.length) targeting["suppressOnPaths"] = paths;
+      else delete targeting["suppressOnPaths"];
+    }
+    entry["targeting"] = targeting;
+  }
+  const result = PromoPlacementSchema.safeParse(entry);
+  if (!result.success) {
+    const field = result.error.issues[0]?.path[0];
+    if (field === "targeting")
+      return fail("Use two-letter countries and one store path per line, starting with /.");
+    if (field === "incentive") return fail("Use a valid coupon code of up to 64 characters.");
+    return fail("Check the promo settings before saving.");
+  }
+  return entry;
+}
+
 function promoOverlay(form: PromoForm, existing: Json | undefined): Json | Failure {
   if (!OVERLAY_KEY_RE.test(form.key))
     return fail("Use an overlay key that starts with a lowercase letter or underscore.");
@@ -384,7 +524,7 @@ function promoOverlay(form: PromoForm, existing: Json | undefined): Json | Failu
   if (failed(style)) return style;
   if (style) entry["style"] = style;
   else delete entry["style"];
-  return entry;
+  return form.popup ? applyPopupFields(entry, form.popup, existing) : entry;
 }
 
 const promoKind = (kind: unknown) => (kind === "promo_bar" ? "promo bar" : "promo overlay");
@@ -399,6 +539,14 @@ export function buildPromoEntry(existing: Json | undefined, form: PromoForm): Bu
     );
   const entry = form.kind === "promo_bar" ? promoBar(form, existing) : promoOverlay(form, existing);
   if (failed(entry)) return entry;
+  if (form.kind === "promo_bar" && form.experimentKey !== undefined) {
+    if (form.experimentKey) entry["experimentKey"] = form.experimentKey;
+    else delete entry["experimentKey"];
+  }
+  if (form.kind === "promo_bar" && form.popup) {
+    const updated = applyAudience(entry, form.popup, popupFields(existing));
+    if (failed(updated)) return updated;
+  }
   if (typeof form.enabled === "boolean") entry["enabled"] = form.enabled;
   return { ok: true, entry };
 }
@@ -409,7 +557,7 @@ export function buildPromo(profile: Json, form: PromoForm): Built {
 }
 
 /** The saved values of a placement. Fields it does not set are blank, never the create defaults. */
-export function promoFormFromEntry(entry: Json): PromoForm {
+export function promoFormFromEntry(entry: Json, timeZone = "UTC"): PromoForm {
   const style = isObject(entry["style"]) ? entry["style"] : null;
   const shared = {
     ...promoDefaults,
@@ -431,13 +579,15 @@ export function promoFormFromEntry(entry: Json): PromoForm {
     return {
       ...shared,
       kind: "promo_bar",
+      experimentKey: str(entry["experimentKey"]),
       message: str(messages[0]),
       secondMessage: str(messages[1]),
       rotationSeconds: numeric(entry["rotationSeconds"]),
       completedMessage: str(entry["completedMessage"]),
       freeShippingThreshold: formatThreshold(cents, entry),
       countdown: mode === "fixed" || mode === "evergreen" ? mode : "none",
-      endsAt: localDateTime(str(countdown["endsAtIso"])),
+      timeZone,
+      endsAt: localDateTime(str(countdown["endsAtIso"]), timeZone),
       durationHours:
         typeof seconds === "number" ? String(seconds / 3600) : promoDefaults.durationHours,
     };
@@ -517,6 +667,11 @@ export function advancedSettings(entry: Json): readonly string[] {
     ).flatMap(([field, label]) => (entry[field] === undefined ? [] : [label])),
     ...(isObject(capture) && capture["privacyPolicyHref"] ? ["privacy policy link"] : []),
     ...extra(list(entry["messages"]).length - 2, "message"),
-    ...extra(list(entry["triggers"]).length - 1, "trigger"),
+    ...(popupFields(entry).simple ? [] : extra(list(entry["triggers"]).length - 1, "trigger")),
   ];
+}
+
+export function shippingTitle(cents: number, currency: string) {
+  const amount = formatMinorUnitsMoney(cents, currency).replace(/\.0+$/, "");
+  return "Free shipping over " + amount;
 }

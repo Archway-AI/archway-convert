@@ -1615,7 +1615,7 @@ describe("review fixes: ordering, audience, JWKS cooldown, unavailable view and 
     it("renders only the notice, with no preview copy or editor", async () => {
       const baseline = await loadConfigBaseline(null);
       const markup = renderToStaticMarkup(createElement(ConfigView, { baseline }));
-      expect(markup).toContain("<h1>Configuration</h1>");
+      expect(markup).toContain("<h1>Publish</h1>");
       expect(markup).toContain('role="status"');
       expect(markup).toContain("The live profile is unavailable for this session.");
       expect(markup).not.toContain("<textarea");

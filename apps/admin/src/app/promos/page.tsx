@@ -2,7 +2,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { needsShopifyClientHydration, resolveServerPageAuthorization } from "../../auth";
 import { parseConsoleReturnUrl } from "../../chrome";
-import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
+import { hasLiveConfigSource, loadConfigBaseline, readConfigAudit } from "../../plan";
 import { ReportError } from "../../report-error";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
 import { PromosWorkspace } from "./promos-workspace";
@@ -52,8 +52,16 @@ export default async function Promos(props: {
         consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
       />
     );
+  const audit = baseline.source === "live" ? await readConfigAudit(authorization, "1") : undefined;
+  const metadata =
+    audit?.status === 200 ? (audit.body as { tenantId: string; timeZone?: string }) : undefined;
   return (
     <PromosWorkspace
+      timeZone={
+        baseline.source === "live" && metadata?.tenantId === baseline.tenantId
+          ? metadata?.timeZone
+          : undefined
+      }
       source={baseline.source}
       version={baseline.version}
       digest={baseline.digest}

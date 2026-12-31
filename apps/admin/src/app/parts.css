@@ -1,0 +1,4 @@
+@import "tailwindcss" source(none);
+@import "@archwayai/ui/tailwind.css";
+@import "@archwayai/ui/styles.css";
+@source "../../node_modules/@archwayai/ui/dist";

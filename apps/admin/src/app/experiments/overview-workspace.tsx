@@ -1,7 +1,7 @@
 "use client";
 import type { ConvertProfile } from "@archwayai/convert-config";
-import { Badge, Button, Card } from "@archwayai/ui/ui";
-import { useState } from "react";
+import { Badge, Button } from "@archwayai/ui/ui";
+import { useState, type ReactNode } from "react";
 import type { LiveOverviewResponse } from "../../live-data";
 import { canQuickToggleStatus, type ExperimentStatus } from "../config/experiment-builder";
 import { str, type Json } from "../config/promo-builder";
@@ -17,13 +17,14 @@ import {
   useWorkspaceDraft,
 } from "../draft-store";
 import { EntryActions } from "../entry-editor";
-import { OverviewReport, type OverviewRow } from "../overview-report";
+import { OverviewReport } from "../overview-report";
+import type { OverviewRow } from "../overview-rows";
 import { Navigate } from "../promos/navigate";
 import { WorkspaceLink } from "../workspace";
 import {
   experimentEditHref,
-  placeLabel,
   readExperiment,
+  placeLabel,
   splitSummary,
   statusLabel,
   statusTone,
@@ -38,6 +39,7 @@ export interface OverviewWorkspaceProps {
   readonly applyEnabled: boolean;
   readonly tenantId?: string | undefined;
   readonly initialEditKey?: string | undefined;
+  readonly plannedVisitors?: string | undefined;
   readonly initialNew: boolean;
   /** The experiments with results. Empty while editing, or when no report is connected. */
   readonly rows: readonly OverviewRow[];
@@ -50,6 +52,7 @@ export function OverviewWorkspace({
   profile,
   initialEditKey,
   initialNew,
+  plannedVisitors,
   rows,
   report,
   ...loaded
@@ -67,7 +70,8 @@ export function OverviewWorkspace({
   if (editing)
     return (
       <ExperimentEditor
-        key={initialEditKey ?? ""}
+        key={initialEditKey ?? plannedVisitors ?? ""}
+        plannedVisitors={plannedVisitors}
         editKey={initialNew ? undefined : initialEditKey}
         workspace={workspace}
         sample={!live}
@@ -90,7 +94,7 @@ export function OverviewWorkspace({
       return stageDomainEdit(current, "experiments", baseline, edit);
     });
 
-  const actionsFor = (entry: Json) => {
+  const actionsFor = (entry: Json, promotion?: ReactNode) => {
     const key = str(entry["key"]);
     const edit = stagedDomainEdit(draft, "experiments", key);
     // A winner that was promoted while a draft was open still ends the test.
@@ -99,6 +103,7 @@ export function OverviewWorkspace({
     const label = toggle?.action === "pause" ? "Pause" : "Resume";
     return (
       <EntryActions
+        iconMenu
         entryKey={key}
         href={concluded ? undefined : experimentEditHref(key)}
         ready={ready}
@@ -108,34 +113,64 @@ export function OverviewWorkspace({
           update((current) => unstageExperimentEdit(current, key, baseline.profile))
         }
       >
-        {toggle && (
-          <Button
-            variant="secondary"
-            aria-label={`${label} ${key}`}
-            disabled={!ready}
-            onClick={() => setStatus(key, toggle.targetStatus)}
-          >
-            {label}
-          </Button>
+        {(promotion || toggle) && (
+          <>
+            {promotion}
+            {toggle && (
+              <Button
+                variant="secondary"
+                aria-label={`${label} ${key}`}
+                disabled={!ready}
+                onClick={() => setStatus(key, toggle.targetStatus)}
+              >
+                {label}
+              </Button>
+            )}
+          </>
         )}
       </EntryActions>
     );
   };
 
+  const matchingReport =
+    report && report.configVersion === baseline.version && report.configDigest === baseline.digest;
   const listed = rows.map((row) => {
     const { name } = findExperiment(candidate, row.key) ?? {};
     return {
       ...row,
       name: str(name) || row.name,
+      minimumOrders: matchingReport
+        ? readExperiment(findExperiment(baseline.profile, row.key))?.guardrails
+            ?.minConversionsPerArm
+        : undefined,
       status: isConcluded(row.key) ? "concluded" : row.status,
     };
   });
-  const rowExtras = ({ key, status: reported }: OverviewRow) => {
+  const blockedDrafts =
+    report?.days === 30
+      ? listed.filter(
+          ({ key, decision, status }) =>
+            ready &&
+            decision?.guardrailsPassed &&
+            !decision.srmWarning &&
+            ["running", "paused"].includes(status) &&
+            !isConcluded(key) &&
+            hasExperimentChanges(draft, baseline, key),
+        )
+      : undefined;
+  const rowExtras = (
+    { key, status: reported }: OverviewRow,
+    promotion: ReactNode,
+    statusShown: boolean,
+  ) => {
     const entry = findExperiment(candidate, key);
     if (!entry) return null;
     const status = str(entry["status"]);
-    const shown = reported !== "concluded" && (status !== "running" || status !== reported);
-    const staged = stagedDomainEdit(draft, "experiments", key) !== undefined;
+    const shown =
+      reported !== "concluded" && (status !== reported || (!statusShown && status !== "running"));
+    const staged =
+      stagedDomainEdit(draft, "experiments", key) !== undefined &&
+      !blockedDrafts?.some((row) => row.key === key);
     return (
       <div className="experiment-actions">
         {(shown || staged) && (
@@ -144,7 +179,7 @@ export function OverviewWorkspace({
             {staged && <Badge tone="warn">Draft changes</Badge>}
           </div>
         )}
-        {actionsFor(entry)}
+        {actionsFor(entry, promotion)}
       </div>
     );
   };
@@ -169,13 +204,13 @@ export function OverviewWorkspace({
         activeCount={report?.activeExperimentsCount ?? (live ? running.length : rows.length)}
         headerActions={
           <>
-            {live && <Badge>Version {baseline.version}</Badge>}
-            <WorkspaceLink className="btn-primary" href="/?new=1">
-              + New experiment
+            <WorkspaceLink className="btn-primary" href="/experiments?new=1">
+              New experiment
             </WorkspaceLink>
           </>
         }
         rowExtras={rowExtras}
+        blockedDrafts={blockedDrafts}
         promotionBlock={(key) =>
           !ready
             ? "Checking for draft changes..."
@@ -183,29 +218,17 @@ export function OverviewWorkspace({
               ? PROMOTION_BLOCK
               : undefined
         }
-      >
-        {others.length > 0 && (
-          <Card className="panel">
-            <h2>Draft and other experiments</h2>
-            {others.map(({ entry, experiment, staged }) => (
-              <div className="entry" key={experiment.key}>
-                <div className="between">
-                  <h3>{experiment.name}</h3>
-                  <div className="row">
-                    <Badge tone={statusTone(experiment.status)}>
-                      {statusLabel(experiment.status)}
-                    </Badge>
-                    {staged && <Badge tone="warn">Draft changes</Badge>}
-                  </div>
-                </div>
-                <p>{placeLabel(experiment)}</p>
-                <p className="muted">Traffic split: {splitSummary(experiment)}</p>
-                {actionsFor(entry)}
-              </div>
-            ))}
-          </Card>
-        )}
-      </OverviewReport>
+        others={others.map(({ entry, experiment, staged }) => ({
+          ...experiment,
+          description: placeLabel(experiment) + ", Traffic split: " + splitSummary(experiment),
+          extras: (
+            <>
+              {staged && <Badge tone="warn">Draft changes</Badge>}
+              {actionsFor(entry)}
+            </>
+          ),
+        }))}
+      />
     </>
   );
 }

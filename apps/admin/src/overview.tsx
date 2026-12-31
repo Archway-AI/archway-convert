@@ -1,3 +1,4 @@
+import { RangePlot } from "@archwayai/ui/ui";
 import { TriangleAlert } from "lucide-react";
 import { WorkspaceLink } from "./app/workspace";
 
@@ -116,22 +117,45 @@ export function formatP(p: number | null) {
   return p < 0.001 ? "< 0.001" : p.toFixed(3);
 }
 
-/** Percent position on a 7%-per-pp scale centred at zero, clamped to the plot. */
-const at = (value: number) => Math.min(100, Math.max(0, 50 + value * 7));
+const formatRangePoint = (value: number) => `${value > 0 ? "+" : ""}${value.toFixed(1)} pts`;
 
-export function ciBar(low: number, lift: number, high: number) {
-  const left = at(low);
-  return { left, width: at(high) - left, marker: at(lift) };
+export function ExperimentInterval({
+  low,
+  lift,
+  high,
+  extent,
+}: {
+  low: number;
+  lift: number;
+  high: number;
+  extent: number;
+}) {
+  return (
+    <RangePlot low={low} middle={lift} high={high} extent={extent} formatValue={formatRangePoint} />
+  );
 }
 
-export function SrmCallout({ names }: { names: readonly string[] }) {
+export function SrmCallout({
+  names,
+  splitHref,
+}: {
+  names: readonly string[];
+  splitHref?: string | undefined;
+}) {
   if (!names.length) return null;
   const list =
     names.length === 1 ? names[0] : names.slice(0, -1).join(", ") + " and " + names.at(-1);
   return (
-    <div className="warning">
-      <TriangleAlert size={17} />
-      Traffic split looks uneven in {list}. Check traffic weights before picking a winner.
+    <div className="panel publish-notice between experiment-notice">
+      <span className="row">
+        <TriangleAlert size={17} />
+        Traffic split looks uneven in {list}. Check traffic weights before picking a winner.
+      </span>
+      {splitHref && (
+        <WorkspaceLink className="btn-secondary" href={splitHref}>
+          View split
+        </WorkspaceLink>
+      )}
     </div>
   );
 }

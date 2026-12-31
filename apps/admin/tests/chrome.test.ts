@@ -129,26 +129,19 @@ describe("CSP pre-paint script", () => {
 describe("admin.css Archway New v3 tokens", () => {
   const dark = darkRules(css);
 
-  it("defines the Obsidian/Carbon dark palette", () => {
-    expect(dark).toContain("--color-ground: #09090b;");
-    expect(dark).toContain("--color-rail: #111114;");
-    expect(dark).toContain("--color-card: #16161a;");
-    expect(dark).toContain("--color-accent: #5eead4;");
-    expect(dark).toContain("--color-accent-ink: #09090b;");
+  it("inherits shared surfaces, text and controls", () => {
+    for (const token of ["ground", "rail", "card", "foreground", "on-ink"])
+      expect(css).toContain("var(--ds-" + token + ")");
+    expect(css).not.toMatch(/--color-[a-z-]+:/);
   });
-
   it("uses no banned Stone-900 fills under dark mode", () => {
     for (const banned of ["#0c0a09", "#141210", "#1c1917", "#24211f", "#292524"]) {
       expect(dark, banned).not.toContain(banned);
     }
   });
 
-  it("defines the Warm Stone light palette and never hardcodes white button text", () => {
-    // Tokens hang off <html> only: the shell wrappers mirror data-ds-mode after hydration, so a
-    // wrapper-level selector would paint light tokens over a dark pre-paint until React hydrates.
-    expect(css).toMatch(/:root,\s*:root\[data-ds-mode="light"\]\s*\{[^}]*--color-ground: #f8f7f5;/);
-    expect(css).toMatch(/:root\[data-ds-mode="dark"\]\s*\{/);
-    expect(css).toMatch(/--color-accent-ink: #ffffff;/);
+  it("uses the same package tokens in both modes", () => {
+    expect(css).not.toMatch(/--ds-[a-z-]+:\s*#/);
     expect(css).not.toMatch(/color:\s*white/);
   });
 });

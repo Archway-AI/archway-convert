@@ -1,4 +1,8 @@
 "use client";
+import { MAX_COUNT } from "./config/experiment-builder";
+import { WorkspaceLink } from "./workspace";
+import { Button, SidePanel, Input } from "@archwayai/ui/ui";
+import { Choice } from "./config/form-fields";
 
 import { useId, useState } from "react";
 
@@ -101,6 +105,8 @@ export interface SampleSizeInput {
   readonly dailyTraffic: number;
 }
 
+type SampleSizeField = "baseline" | "lift" | "traffic";
+
 export type SampleSizeResult =
   | {
       readonly ok: true;
@@ -109,9 +115,13 @@ export type SampleSizeResult =
       readonly totalExposures: number;
       readonly estimatedDays: number;
     }
-  | { readonly ok: false; readonly message: string };
+  | { readonly ok: false; readonly message: string; readonly field?: SampleSizeField };
 
-const fail = (message: string) => ({ ok: false, message }) as const;
+const fail = (message: string, field?: SampleSizeField): SampleSizeResult => ({
+  ok: false,
+  message,
+  ...(field ? { field } : {}),
+});
 const parse = (value: string) => (value.trim() === "" ? Number.NaN : Number(value));
 
 export function computeSampleSize({
@@ -121,17 +131,25 @@ export function computeSampleSize({
   power,
   dailyTraffic,
 }: SampleSizeInput): SampleSizeResult {
-  if (![p, mdeRelative, alpha, power, dailyTraffic].every(Number.isFinite))
-    return fail("Enter a number in every field.");
-  if (!(p > 0 && p < 1)) return fail("Enter a baseline conversion rate between 0% and 100%.");
-  if (!(mdeRelative > 0)) return fail("Enter a relative lift above 0%.");
+  const nonFinite = (
+    [
+      ["baseline", p],
+      ["lift", mdeRelative],
+      ["traffic", dailyTraffic],
+    ] as const
+  ).find(([, value]) => !Number.isFinite(value));
+  if (nonFinite || ![alpha, power].every(Number.isFinite))
+    return fail("Enter a number in every field.", nonFinite?.[0]);
+  if (!(p > 0 && p < 1))
+    return fail("Enter a baseline conversion rate between 0% and 100%.", "baseline");
+  if (!(mdeRelative > 0)) return fail("Enter a relative lift above 0%.", "lift");
   const delta = p * mdeRelative;
   const q = p + delta;
-  if (!(q < 1)) return fail("Baseline plus lift must stay below a 100% conversion rate.");
+  if (!(q < 1)) return fail("The test conversion rate must stay below 100%.", "lift");
   if (!(alpha > 0 && alpha < power && power > 0.5 && power < 1))
     return fail("Choose a significance level below the statistical power.");
   if (!(Number.isInteger(dailyTraffic) && dailyTraffic >= 1))
-    return fail("Enter daily visitors as a whole number of at least 1.");
+    return fail("Enter a whole number of visitors. The minimum is 1.", "traffic");
 
   const pooled = p + delta / 2;
   const nullSd = Math.sqrt(pooled * (1 - pooled) * 2);
@@ -143,7 +161,7 @@ export function computeSampleSize({
   const perArm = Math.ceil(ratio * ratio);
   const total = perArm * 2;
   if (!Number.isSafeInteger(total))
-    return fail("The lift is too small to detect. Increase the baseline or the lift.");
+    return fail("The lift is too small to detect. Increase the baseline or the lift.", "lift");
   const whole = Math.floor(total / dailyTraffic);
   return {
     ok: true,
@@ -171,7 +189,13 @@ export function workedExample(baselineRate: number, mdeRelative: number) {
   return `Tests a move from ${percent(baselineRate, digits)} to ${percent(target, digits)} conversion.`;
 }
 
-export function SampleSizeCalculator() {
+export function SampleSizeCalculator({
+  onClose,
+  canCreate = false,
+}: {
+  onClose?: () => void;
+  canCreate?: boolean;
+}) {
   const id = useId();
   const [baseline, setBaseline] = useState("4.0");
   const [lift, setLift] = useState("15");
@@ -188,52 +212,70 @@ export function SampleSizeCalculator() {
     dailyTraffic: parse(traffic),
   });
   const fields = [
-    ["baseline", "Baseline conversion rate (%)", baseline, setBaseline, "0.1"],
-    ["lift", "Smallest relative lift to detect (%)", lift, setLift, "1"],
-    ["traffic", "Daily visitors", traffic, setTraffic, "1"],
+    ["baseline", "Conversion rate today (%)", baseline, setBaseline, "0.1"],
+    ["lift", "Smallest lift you want to find (%)", lift, setLift, "1"],
+    ["traffic", "Visitors a day", traffic, setTraffic, "1"],
   ] as const;
-  return (
+  const tooLarge = canCreate && result.ok && result.controlExposures > MAX_COUNT;
+  const content = (
     <>
-      <h2>Sample size calculator</h2>
-      <p className="muted">Estimate how many visitors and days a 50/50 split test needs.</p>
-      <div className="row">
-        {fields.map(([key, label, value, set, step]) => (
-          <label key={key} htmlFor={id + key}>
-            {label}
-            <input
-              id={id + key}
-              type="number"
-              inputMode="decimal"
-              min="0"
-              step={step}
-              value={value}
-              onChange={(event) => set(event.target.value)}
-            />
-          </label>
-        ))}
-        <label htmlFor={id + "power"}>
-          Statistical power
-          <select id={id + "power"} value={power} onChange={(e) => setPower(e.target.value)}>
-            <option value="0.8">80%</option>
-            <option value="0.9">90%</option>
-          </select>
-        </label>
-        <label htmlFor={id + "alpha"}>
-          Significance level
-          <select id={id + "alpha"} value={alpha} onChange={(e) => setAlpha(e.target.value)}>
-            <option value="0.05">5% (95% confidence)</option>
-            <option value="0.01">1% (99% confidence)</option>
-          </select>
-        </label>
+      <p className="muted planner-help">How many visitors and days a 50/50 test needs.</p>
+      <div className="planner-fields">
+        {fields.map(([key, label, value, set, step]) => {
+          const issue = !result.ok && result.field === key ? result.message : null;
+          const errorId = `${id}${key}-error`;
+          return (
+            <div className="planner-input" key={key}>
+              <label htmlFor={id + key}>
+                {label}
+                <Input
+                  id={id + key}
+                  type="number"
+                  inputMode={key === "traffic" ? "numeric" : "decimal"}
+                  min="0"
+                  step={step}
+                  value={value}
+                  aria-invalid={issue ? true : undefined}
+                  aria-describedby={issue ? errorId : undefined}
+                  onChange={(event) => set(event.target.value)}
+                />
+              </label>
+              {issue && (
+                <p id={errorId} role="status" className="warning">
+                  {issue}
+                </p>
+              )}
+            </div>
+          );
+        })}
+        <div className="planner-settings">
+          <Choice
+            label="Chance to detect a real lift"
+            value={power}
+            onChange={setPower}
+            options={[
+              ["0.8", "80%"],
+              ["0.9", "90%"],
+            ]}
+          />
+          <Choice
+            label="Confidence"
+            value={alpha}
+            onChange={setAlpha}
+            options={[
+              ["0.05", "95%"],
+              ["0.01", "99%"],
+            ]}
+          />
+        </div>
       </div>
       <div aria-live="polite">
         {result.ok ? (
           <>
-            <p>{workedExample(baselineRate, mdeRelative)}</p>
-            <dl className="columns">
+            <dl className="panel calculator-results">
               {(
                 [
-                  ["Control group", result.controlExposures, "visitors"],
+                  ["Comparison group", result.controlExposures, "visitors"],
                   ["Test group", result.treatmentExposures, "visitors"],
                   ["Total needed", result.totalExposures, "visitors"],
                   [
@@ -245,17 +287,53 @@ export function SampleSizeCalculator() {
               ).map(([label, value, unit]) => (
                 <div key={label}>
                   <dt className="muted">{label}</dt>
-                  <dd style={{ margin: "4px 0 0" }}>
-                    <strong>{count.format(value)}</strong> {unit}
+                  <dd>
+                    {count.format(value)} {unit}
                   </dd>
                 </div>
               ))}
             </dl>
+            <p className="muted">{workedExample(baselineRate, mdeRelative)}</p>
           </>
-        ) : (
+        ) : !result.field ? (
           <p className="warning">{result.message}</p>
-        )}
+        ) : null}
       </div>
+      {tooLarge && (
+        <p role="alert" className="warning">
+          The experiment limit is {count.format(MAX_COUNT)} visitors per version. Increase the lift
+          to lower the sample size.
+        </p>
+      )}
     </>
+  );
+  if (!onClose) return content;
+  return (
+    <SidePanel
+      title="Sample size calculator"
+      onClose={onClose}
+      footer={
+        <div className="actions">
+          {canCreate &&
+            (result.ok && !tooLarge ? (
+              <WorkspaceLink
+                className="btn-primary"
+                href={`/experiments?new=1&visitors=${result.controlExposures}`}
+              >
+                New experiment with this
+              </WorkspaceLink>
+            ) : (
+              <Button variant="primary" disabled>
+                New experiment with this
+              </Button>
+            ))}
+          <Button variant="secondary" onClick={onClose}>
+            Close
+          </Button>
+        </div>
+      }
+    >
+      {content}
+    </SidePanel>
   );
 }

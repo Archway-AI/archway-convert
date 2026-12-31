@@ -3,7 +3,10 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 
 const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
 vi.mock("next/headers", () => ({ headers: headerMock }));
-vi.mock("next/navigation", () => ({ usePathname: () => "/" }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn() }),
+  usePathname: () => "/",
+}));
 
 import { computeProfileDigest } from "@archwayai/convert-config";
 import Overview from "../src/app/page";
@@ -49,6 +52,7 @@ const profile = {
   blocks: [
     {
       key: "blk_smoke",
+      currencyCode: "USD",
       surface: "thank_you" as const,
       slot: "thank_you_after_details",
       blockType: "upsell_offer" as const,
@@ -125,7 +129,7 @@ const pages = [
   ["Overview", Overview],
   ["Surveys", Surveys],
   ["Blocks", Blocks],
-  ["Rulesets", Rulesets],
+  ["Rulesets", () => Rulesets({ searchParams: Promise.resolve({ check: "1" }) })],
   ["Landing Pages", Landing],
 ] as const;
 
@@ -155,16 +159,16 @@ afterEach(() => {
 it("renders live data on every configured page with no preview content", async () => {
   const expected = {
     Overview: [">3<", "$123.45"],
-    Surveys: ["Smoke survey prompt?", "Smoke option"],
-    Blocks: ["Smoke Thank-You Upsell", "Version 7"],
+    Surveys: ["Smoke survey prompt?", "Open answers for Smoke survey prompt?"],
+    Blocks: ["Smoke Thank-You Upsell", "New block"],
     Rulesets: [
       "Smoke Ruleset",
       "smoke-variant-1",
-      "Version 7",
-      "Check why an offer showed or did not show",
-      '<option value="blk_smoke">Smoke Thank-You Upsell</option>',
+      "Check an offer",
+      "Run live check",
+      "Smoke Thank-You Upsell",
     ],
-    "Landing Pages": ["Smoke Landing Page", "smoke-merchant.myshopify.com/smoke-landing"],
+    "Landing Pages": ["Smoke Landing Page", "/smoke-landing"],
   } as const;
   for (const [name, Page] of pages) {
     const html = render(await Page());
@@ -172,10 +176,11 @@ it("renders live data on every configured page with no preview content", async (
     expect(html, name).not.toMatch(PREVIEW);
     expect(html, name).not.toContain('role="alert"');
   }
+  expect(
+    render(await Surveys({ searchParams: Promise.resolve({ report: "smoke_survey" }) })),
+  ).toContain("Smoke option");
   const config = render(await Config({}));
-  expect(config).toContain(
-    "Review version 7 of your store settings. Publishing is turned off in this environment.",
-  );
+  expect(config).toContain("Version 7 is live");
   expect(config).toContain("<p>Publishing is turned off in this environment.</p>");
   expect(config).not.toContain("Connect a live store to publish changes.");
   expect(config).toContain("Smoke Ruleset");
@@ -195,7 +200,11 @@ it("fails visibly, never falling back to the sample, when configured upstreams a
     expect(html, name).not.toMatch(PREVIEW);
   }
   const config = render(await Config({}));
-  expect(config).toContain("The live profile is unavailable. Showing the sample profile.");
+  for (const view of ["review", "transfer", "source"]) {
+    const failed = render(await Config({ searchParams: Promise.resolve({ view }) }));
+    expect(failed).toContain('<a href="">Try again</a>');
+  }
+  expect(config).not.toMatch(/sample profile|Source JSON|Tableware pairings/);
   expect(config).not.toContain("Review version");
   expect(sample.rulesets.length).toBeGreaterThan(0);
 });

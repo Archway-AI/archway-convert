@@ -1,6 +1,5 @@
-import { evaluateRuleset } from "@archwayai/convert-rules-engine/evaluator";
+import { traceRuleset } from "@archwayai/convert-rules-engine/trace";
 import type { Ruleset } from "@archwayai/convert-rules-engine/types";
-import { shortenIds } from "../../ids";
 
 export const mugPriceCents = 2500;
 
@@ -36,7 +35,7 @@ const productKeys = new Set(["productId", "productIds", "requiredProductIds"]);
 const NO_CURRENCY = "XXX";
 export const cartCurrencyCode = (currency: string | null) => currency ?? NO_CURRENCY;
 
-export function collectCatalogItems(sections: readonly unknown[]): CatalogPreviewItem[] {
+function references(sections: readonly unknown[]) {
   const variants = new Map<string, string>();
   const products = new Set<string>();
   const visit = (node: unknown, key?: string): void => {
@@ -57,16 +56,23 @@ export function collectCatalogItems(sections: readonly unknown[]): CatalogPrevie
     }
   };
   visit(sections);
+  return { variants, products };
+}
+export function configuredVariants(sections: readonly unknown[]) {
+  return [...references(sections).variants.keys()];
+}
+export function collectCatalogItems(sections: readonly unknown[]): CatalogPreviewItem[] {
+  const { variants, products } = references(sections);
   variants.delete(mugItem.variantId);
   return [
-    ...[...variants.entries()].map(([variantId, productId]) => ({
+    ...[...variants.entries()].map(([variantId, productId], index) => ({
       variantId,
       productId,
-      label: `Variant ${shortenIds(variantId)}`,
+      label: `Product variant ${index + 1}`,
     })),
     ...[...products]
       .filter((id) => !variants.has(id))
-      .map((id) => ({ variantId: id, productId: id, label: `Product ${shortenIds(id)}` })),
+      .map((id, index) => ({ variantId: id, productId: id, label: `Product ${index + 1}` })),
   ];
 }
 
@@ -78,7 +84,7 @@ export function previewCart(
   unitPriceCents: number = mugPriceCents,
   currency: string | null = "USD",
 ) {
-  return evaluateRuleset(ruleset, {
+  return traceRuleset(ruleset, {
     countryCode,
     cart: {
       currencyCode: cartCurrencyCode(currency),

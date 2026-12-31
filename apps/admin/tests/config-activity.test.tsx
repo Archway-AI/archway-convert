@@ -3,7 +3,10 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 
 const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
 vi.mock("next/headers", () => ({ headers: headerMock }));
-vi.mock("next/navigation", () => ({ usePathname: () => "/config" }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn() }),
+  usePathname: () => "/config",
+}));
 
 import { computeProfileDigest } from "@archwayai/convert-config";
 import { GET } from "../src/app/api/config/audit/route";
@@ -77,6 +80,11 @@ const preview = () => {
   vi.stubEnv("CONVERT_TENANT_ID", undefined);
 };
 
+it("offers a file button and keeps the native picker hidden until requested", async () => {
+  const html = await page("transfer");
+  expect(html).toContain("Choose file");
+  expect(html).toMatch(/<input[^>]*hidden[^>]*type="file"/);
+});
 describe("audit endpoint", () => {
   it("sits next to whichever configuration endpoint is set, or fails closed", () => {
     expect(configAuditApi()?.audit).toBe(`${API}/v1/config/audit`);
@@ -103,6 +111,17 @@ describe("loadConfigAudit", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each(["Asia/Kolkata", "Europe/Kyiv", "Asia/Kathmandu", "UTC", "Wrong/Name"])(
+    "validates %s with the activity formatter",
+    async (timeZone) => {
+      audit = () => Response.json({ tenantId: T1, entries: [entry()], timeZone });
+      expect(await loadConfigAudit(token)).toEqual({
+        source: "live",
+        entries: [entry()],
+        ...(timeZone === "Wrong/Name" ? {} : { timeZone }),
+      });
+    },
+  );
   it("asks for the configured store with the caller's credential", async () => {
     expect(await loadConfigAudit(token, undefined, 5)).toEqual({
       source: "live",
@@ -168,11 +187,23 @@ describe("GET /api/config/audit", () => {
     setup();
     const response = await call("?limit=1");
     expect(response.status).toBe(502);
-    expect(await response.json()).toEqual({ error: "api_unavailable" });
+    expect(await response.json()).toEqual({
+      error: ["an outage", "a network failure"].includes(_name)
+        ? "api_unavailable"
+        : "invalid_audit",
+    });
   });
 });
 
 describe("/config?view=activity", () => {
+  it("uses the verified store zone when supplied and identifies malformed activity", async () => {
+    audit = () => Response.json({ tenantId: T1, entries: [entry()], timeZone: "America/Chicago" });
+    expect(text(await page("activity"))).toContain("1 Dec, 9:04");
+    live([entry({ appliedAt: "yesterday" })]);
+    const message = text(await page("activity"));
+    expect(message).toContain("invalid activity data");
+    expect(message).not.toContain("Could not reach");
+  });
   it("lists publishes and promotions in plain words", async () => {
     live([
       entry({ toVersion: 9, fromVersion: 8, summary: promotion }),
@@ -190,50 +221,50 @@ describe("/config?view=activity", () => {
     ]);
     const html = await page("activity");
     const copy = text(html);
-    expect(copy).toMatch(
-      /Promoted experiment winner.*Version 8 to version 9.*Winner treatment for checkout-pair/,
-    );
-    expect(copy).toMatch(/Published store settings.*Version 6 to version 7.*1 added, 2 updated /);
+    expect(copy).toMatch(/Promoted a winner.*Version B.*9/);
+    expect(copy).toMatch(/Changed store settings.*3 changes /);
     expect(copy).not.toContain("0 removed");
     for (const line of [
       "No field changes",
       "Redacted after store uninstall",
-      "console:user-1",
-      "Dec 1, 2026, 3:04 PM UTC",
+      "Archway staff",
+      "1 Dec, 15:04",
       "example.myshopify.com",
     ])
       expect(copy).toContain(line);
-    expect(html.match(/<details class="technical">/g)).toHaveLength(4);
-    expect(html).toContain(`<code>${digest}</code>`);
+    expect(html).toContain('data-slot="data-table"');
+    expect(html).not.toContain(digest);
+    expect(copy).not.toContain("console:user-1");
+    expect(copy).not.toContain("Version 8 to version 9");
+    expect(copy).not.toContain("Version 6 to version 7");
     expect(copy).not.toMatch(/[–— →]/);
-    expect(html).not.toMatch(/<button|<form|<textarea|Sample data/);
-    expect(html).toMatch(/<a aria-current="page" href="\/config\?view=activity">Activity<\/a>/);
+    expect(html).not.toMatch(/<form|<textarea|Sample data/);
+    expect(html).toContain("<h1>Activity</h1>");
   });
 
   it("says when nothing has been published", async () => {
     live([]);
-    expect(text(await page("activity"))).toContain("No published changes recorded yet.");
+    expect(text(await page("activity"))).toContain("Published changes and promotions appear here.");
   });
 
   it.each([
-    [500, undefined, "Could not reach Convert right now."],
-    [401, undefined, "Your session expired."],
-    [403, "store_selection_required", "Select a store in Archway Console"],
+    [500, undefined, "The Convert service is temporarily unavailable."],
+    [401, undefined, "Sign in through Archway Console"],
+    [403, "store_selection_required", "Convert needs a connected store"],
     [422, undefined, "an entry may contain private data"],
   ])("explains an upstream %i without falling back to the sample", async (status, error, copy) => {
     audit = () => Response.json({ error: error ?? "leaky" }, { status });
     const html = await page("activity");
-    expect(html).toContain('class="warning" role="alert"');
+    expect(html).toContain('role="alert"');
     expect(text(html)).toContain(copy);
+    if (status === 500) expect(text(html).match(/Try again/g)).toHaveLength(1);
     expect(html).not.toMatch(/leaky|Sample data|No published changes/);
   });
 
   it("explains what the log is for in preview", async () => {
     preview();
     const html = await page("activity");
-    expect(text(html)).toContain(
-      "Activity log records live store publishes and winner promotions. Connect a live store to view history.",
-    );
+    expect(text(html)).toContain("Connect a live store to view publishes and winner promotions.");
     expect(html).toContain("Sample data");
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -241,10 +272,9 @@ describe("/config?view=activity", () => {
   it("never loads the log on the other views", async () => {
     for (const view of [undefined, "source", "other"]) {
       const html = await page(view);
-      expect(html).toMatch(/<a aria-current="page" href="\/config">Review and publish<\/a>/);
-      expect(html).toContain('<a href="/config?view=activity">Activity</a>');
-      expect(html).not.toContain("Activity log");
-      expect(html.includes("<details open")).toBe(view === "source");
+      expect(html).toContain("<h1>Publish</h1>");
+      expect(html).not.toContain("What happened");
+      expect(html.includes("Hide Source JSON")).toBe(view === "source");
     }
     expect(auditCalls()).toEqual([]);
   });

@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import "./form-controls";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +17,7 @@ import {
   buildPromoEntry,
   duplicatePromo,
   promoFormFromEntry,
+  popupFields,
   uniqueKey,
   type Json,
 } from "../src/app/config/promo-builder";
@@ -35,6 +37,7 @@ import {
   type PromoDraft,
 } from "../src/app/draft-store";
 import { draftScope } from "../src/app/draft-scope";
+import { EditorExtrasTarget } from "../src/app/editor-extras";
 import { PromoPreview } from "../src/app/promos/promo-preview";
 import { simulateCountdown } from "../src/app/promos/simulate";
 import { PromosWorkspace } from "../src/app/promos/promos-workspace";
@@ -113,6 +116,50 @@ function reverted(...args: Parameters<typeof revertStagedDraft>): Json {
 }
 
 describe("promo patches", () => {
+  it("preserves trigger order, relay, targeting and cooldown limits on popup edits", () => {
+    for (const triggers of [
+      [
+        { type: "dwell_seconds", minSeconds: 0 },
+        { type: "scroll_percent", minPercent: 70 },
+        { type: "exit_intent" },
+      ],
+      [{ type: "cart_value", minCents: 5000 }, { type: "exit_intent" }],
+      [
+        { type: "dwell_seconds", minSeconds: 5 },
+        { type: "dwell_seconds", minSeconds: 7 },
+      ],
+    ]) {
+      const current = {
+        ...overlay,
+        triggers,
+        frequency: { cooldownHours: 0.5, maxImpressions: 4 },
+        targeting: {
+          countries: ["CA"],
+          devices: ["mobile"],
+          suppressOnPaths: ["/cart", "/checkout"],
+        },
+        leadCapture: { ...(overlay["leadCapture"] as Json), privacyPolicyHref: "/privacy" },
+      };
+      expect(advancedSettings(current).some((value) => value.includes("extra trigger"))).toBe(
+        !popupFields(current).simple,
+      );
+      const form = {
+        ...promoFormFromEntry(current),
+        popup: popupFields(current),
+        heading: "Updated",
+      };
+      expect(buildPromoEntry(current, form)).toEqual({
+        ok: true,
+        entry: { ...current, heading: "Updated" },
+      });
+      expect(
+        buildPromoEntry(current, {
+          ...form,
+          popup: { ...form.popup, hidden: "https://outside.invalid" },
+        }),
+      ).toMatchObject({ ok: false });
+    }
+  });
   it("changes only the first message of an agent-authored bar", () => {
     const built = buildPromoEntry(bar, { ...promoFormFromEntry(bar), message: "Edited" });
     if (!built.ok) throw new Error(built.message);
@@ -328,6 +375,10 @@ describe("conflict recovery", () => {
 let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
+  vi.stubGlobal(
+    "confirm",
+    vi.fn(() => true),
+  );
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   sessionStorage.clear();
   for (const mock of Object.values(router)) mock.mockReset();
@@ -350,18 +401,37 @@ const shown = (selector?: string) =>
   );
 function button(name: string) {
   const match = [...container.querySelectorAll("button")].find(
-    (b) => b.textContent === name || b.getAttribute("aria-label") === name,
+    (b) =>
+      b.textContent === name ||
+      (name === "Publish" && /^Publish \d+ changes?$/.test(b.textContent ?? "")) ||
+      b.getAttribute("aria-label") === name,
   );
   if (!match) throw new Error("No button " + name);
   return match;
 }
 const click = (name: string) => act(async () => button(name).click());
+const chooseSignup = async (name: string) => {
+  const menu = container.querySelector<HTMLElement>('form [aria-label="Sign up by"]')!;
+  await act(async () => menu.click());
+  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+    (node) => node.textContent === name,
+  )!;
+  await act(async () => option.click());
+};
+
 function enter(label: string, value: string) {
   const field = [...container.querySelectorAll("label")]
     .find((node) => node.textContent?.startsWith(label))!
-    .querySelector<HTMLInputElement | HTMLSelectElement>("input, select")!;
+    .querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      "input, select, textarea",
+    )!;
   const select = field instanceof HTMLSelectElement;
-  const proto = select ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  const proto =
+    field instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : select
+        ? HTMLSelectElement.prototype
+        : HTMLInputElement.prototype;
   return act(async () => {
     Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(field, value);
     field.dispatchEvent(new Event(select ? "change" : "input", { bubbles: true }));
@@ -384,9 +454,20 @@ const previewDevices = () =>
 describe("shopper preview", () => {
   const frame = "[data-device=desktop].preview-frame";
 
+  it("uses the same sample order for the threshold choice and the shipping message", async () => {
+    await mount(
+      <PromoPreview
+        entry={{ ...bar, currencyCode: "USD", freeShippingThresholdCents: 12000 }}
+        now={NOW}
+      />,
+    );
+    expect(shown()).toContain("Below the threshold, $92.00");
+    expect(shown(frame)).toContain("Spend $28.00 more");
+  });
+
   it("interpolates the remaining amount, progress and completed message", async () => {
     await mount(<PromoPreview entry={bar} now={NOW} />);
-    expect(shown()).toContain("Storefront preview");
+    expect(shown()).toContain("Show the preview as");
     expect(shown()).toContain("Store theme fonts and colors may differ.");
     expect(shown(frame)).toContain("Spend €40.00 more for free shipping");
     expect(shown(frame)).toContain("02:01:02:03");
@@ -395,14 +476,51 @@ describe("shopper preview", () => {
     expect(shown(frame)).toContain("Spend €80.00 more");
     await enter("Cart subtotal", "met");
     expect(shown(frame)).toContain("Shipping is on us");
-    expect(container.querySelector("progress")!.value).toBe(100);
+    expect(container.querySelector("progress")).toBeNull();
     await enter("Countdown state", "expired");
     expect(shown(frame)).toContain("This offer has ended");
+    expect(shown(frame)).toContain("Shipping is on us");
     expect(shown(frame)).not.toMatch(/\d\d:\d\d:\d\d:\d\d/);
+    await enter("Countdown state", "active");
     await enter("Cart subtotal", "below");
     await enter("Message shown", "2");
     expect(shown(frame)).toContain("Three");
   });
+
+  it.each([
+    ["default", {}, false],
+    ["hide", { onExpire: "hide" }, false],
+    ["message", { onExpire: "show_expired_message", expiredMessage: "Sale ended" }, true],
+    ["missing message", { onExpire: "show_expired_message" }, false],
+  ] as const)(
+    "keeps the announcement when the timer expires (%s)",
+    async (_, expiry, showsMessage) => {
+      const entry = {
+        ...bar,
+        ctaHref: "/collections/sale",
+        ctaLabel: "Shop the sale",
+        rotationSeconds: 10,
+        countdown: {
+          mode: "fixed",
+          endsAtIso: "2026-12-19T00:00:00Z",
+          message: "Ends soon",
+          ...expiry,
+        },
+      };
+      await mount(<PromoPreview entry={entry} now={NOW} />);
+      expect(shown(frame)).toContain("Ends soon");
+      expect(shown()).toContain("This countdown has already ended.");
+      await enter("Countdown state", "expired");
+      expect(shown(frame)).toContain("Spend €40.00 more for free shipping");
+      expect(shown(frame)).toContain("Shop the sale");
+      expect(shown(frame)).toContain("Rotates every 10s");
+      expect(container.querySelector("progress")?.value).toBe(50);
+      expect(shown(frame)).not.toMatch(/Ends soon|\d\d:\d\d:\d\d:\d\d/);
+      expect(container.querySelector(".preview-timer")?.textContent).toBe(
+        showsMessage ? "Sale ended" : undefined,
+      );
+    },
+  );
 
   it("explains why an excluded visitor or a disabled promo shows nothing", async () => {
     await mount(<PromoPreview entry={bar} now={NOW} />);
@@ -410,7 +528,7 @@ describe("shopper preview", () => {
     expect(shown(frame)).toContain("Suppressed by targeting");
     expect(shown(frame)).not.toContain("Spend");
     await mount(<PromoPreview entry={{ ...bar, enabled: false }} now={NOW} />);
-    expect(shown(frame)).toContain("Disabled");
+    expect(shown(frame)).toContain("Off");
     await enter("Visitor", "eligible");
     expect(shown(frame)).toContain("Spend €40.00");
     expect(shown()).toContain("Shoppers will not see this promo until you enable it.");
@@ -439,16 +557,48 @@ describe("shopper preview", () => {
     expect(shown()).not.toContain("This countdown has already ended.");
   });
 
+  it("does not move focus back after the next edit begins", async () => {
+    const extras = document.createElement("div");
+    container.before(extras);
+    try {
+      await mount(
+        <EditorExtrasTarget.Provider value={extras}>
+          <PromoPreview entry={bar} now={NOW} />
+        </EditorExtrasTarget.Provider>,
+      );
+      const opener = extras.querySelector("button")!;
+      opener.focus();
+      await act(async () => opener.click());
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) =>
+        frames.push(callback),
+      );
+      await click("Close");
+      const next = button("Phone");
+      next.focus();
+      for (const callback of frames) callback(0);
+      expect(document.activeElement === next).toBe(true);
+    } finally {
+      extras.remove();
+    }
+  });
+
   it("switches devices and applies device targeting to each frame", async () => {
     await mount(<PromoPreview entry={{ ...bar, targeting: { devices: ["mobile"] } }} now={NOW} />);
     expect(previewDevices()).toEqual(["desktop"]);
     expect(shown(frame)).toContain("Suppressed by targeting");
-    await click("Mobile");
+    await click("Phone");
     expect(previewDevices()).toEqual(["mobile"]);
     expect(shown(".preview-frame")).toContain("Spend €40.00");
     await click("Compare devices");
-    expect(previewDevices()).toEqual(["desktop", "mobile"]);
-    expect(button("Compare devices").getAttribute("aria-pressed")).toBe("true");
+    const comparison = container.querySelector("dialog.device-comparison");
+    expect(
+      [...comparison!.querySelectorAll<HTMLElement>(".preview-frame")].map(
+        (node) => node.dataset["device"],
+      ),
+    ).toEqual(["desktop", "mobile"]);
+    await click("Close");
+    expect(previewDevices()).toEqual(["mobile"]);
   });
 
   it("shows overlay triggers, cooldowns and consent-gated signup inline", async () => {
@@ -465,8 +615,9 @@ describe("shopper preview", () => {
     expect(shown(frame)).toContain("Phone number");
     await enter("Visitor", "waiting");
     expect(shown(frame)).toContain("Waiting for trigger");
-    await enter("Visitor", "suppressed");
-    expect(shown(frame)).toContain("Suppressed by cooldown");
+    await enter("Visitor", "triggered");
+    await act(async () => button("No thanks").click());
+    expect(shown(frame)).toContain("The pop-up stays hidden until the wait is over.");
 
     const { leadCapture: _lead, frequency: _frequency, ...plain } = overlay;
     await mount(<PromoPreview entry={plain} now={NOW} />);
@@ -552,7 +703,12 @@ async function stageMessage(message: string) {
 }
 
 const messageInput = () =>
-  container.querySelector<HTMLInputElement>("form input:not([type=checkbox])")!;
+  [...container.querySelectorAll("form label")]
+    .find(
+      (label) =>
+        label.textContent === "Message" || label.textContent === "Message below the threshold",
+    )
+    ?.querySelector("input");
 
 /** The change plan in the open review, one [field, before, after] per setting. */
 const reviewedChanges = () =>
@@ -573,7 +729,7 @@ async function conflict(entry: Json, mine: Json, live: Json) {
   sessionStorage.setItem(draftStorageKey(`live:${STORE_A}`), JSON.stringify(draft));
   fakeApi({ version: 8, digest: D2, profile: parsed([{ ...entry, ...live }]) as Json });
   await mount(page({ profile: parsed([entry]) }));
-  await click("Review and publish");
+  await click("Review changes");
   return shown("dialog .conflict-values");
 }
 
@@ -581,32 +737,111 @@ describe("promos workspace", () => {
   it("never shows an overlay cart value in a currency the store did not set", async () => {
     const triggers = [{ type: "cart_value", minCents: 5000 }];
     await mount(page({ profile: parsed([{ ...overlay, triggers }]) }));
+    const expand = container.querySelector<HTMLButtonElement>(".aui-table__expand button");
+    await act(async () => expand?.click());
     expect(shown()).toContain("Triggers · Cart value at least 5,000 minor units");
     expect(shown()).not.toContain("$50.00");
+  });
+
+  it("edits bar audience with the same limits and retains other targeting", async () => {
+    const api = fakeApi(base);
+    await mount(page({ initialEditKey: "winter-bar" }));
+    for (const [label, value] of [
+      ["Countries", Array(251).fill("US").join(",")],
+      ["Hidden on", Array(101).fill("/cart").join(", ")],
+    ] as const) {
+      await enter(label, value);
+      expect(button("Save draft").disabled).toBe(true);
+      await enter(label, "");
+    }
+    await enter("Countries", "USA");
+    expect(button("Save draft").disabled).toBe(true);
+    await enter("Countries", "gb, ca");
+    await enter("Hidden on", "bad");
+    expect(button("Save draft").disabled).toBe(true);
+    await enter("Hidden on", "/checkout, /cart");
+    await click("Save draft");
+    await click("Review changes");
+    await click("Publish 1 change");
+    expect(findPromo(api.applied[0]!["profile"] as Json, "winter-bar")).toEqual({
+      ...bar,
+      targeting: {
+        countries: ["GB", "CA"],
+        pathPrefixes: ["/collections"],
+        suppressOnPaths: ["/checkout", "/cart"],
+      },
+    });
+  });
+  it("saves popup timing, countries and the coupon without replacing consent", async () => {
+    const api = fakeApi(base);
+    await mount(page({ initialEditKey: "vip_overlay" }));
+    const labels = [...container.querySelectorAll("label")].map((label) => label.textContent);
+    expect(labels.findIndex((text) => text.startsWith("Hidden on"))).toBeLessThan(
+      labels.findIndex((text) => text.startsWith("Countries")),
+    );
+    expect(labels).toContain("Button label");
+    await enter("Scrolled", "");
+    expect(button("Save draft").disabled).toBe(true);
+    await enter("Seconds on the page", "15");
+    await enter("Scrolled", "50");
+    await enter("Wait after it is closed", "3 days");
+    await enter("Countries", "US, CA");
+    await enter("Coupon code", "VIP20");
+    await click("Save draft");
+    await click("Review changes");
+    await click("Publish 1 change");
+    expect(findPromo(api.applied[0]!["profile"] as Json, "vip_overlay")).toEqual({
+      ...overlay,
+      triggers: [
+        { type: "scroll_percent", minPercent: 50 },
+        { type: "dwell_seconds", minSeconds: 15 },
+      ],
+      frequency: { cooldownHours: 72 },
+      targeting: { countries: ["US", "CA"] },
+      incentive: { couponCode: "VIP20", label: "10% off" },
+    });
+  });
+
+  it("selects signup channels in one menu without dropping consent", async () => {
+    await mount(page({ initialEditKey: "vip_overlay" }));
+    expect(shown("form")).toContain("Sign up by");
+    await chooseSignup("Email, then SMS");
+    expect(shown(".preview-frame")).toContain("Step 1 of 2");
+    await chooseSignup("SMS");
+    expect(shown(".preview-frame")).toContain("Phone number");
+    expect(shown(".preview-frame")).toContain("I agree to messages.");
+    await chooseSignup("No sign-up");
+    expect(shown("form")).not.toContain("Consent text");
+    await chooseSignup("Email");
+    expect(shown(".preview-frame")).toContain("I agree to messages.");
   });
 
   it("stages, reviews and publishes an edit without leaving the page", async () => {
     const api = fakeApi(base);
     await mount(page({ initialEditKey: "winter-bar" }));
     expect(container.querySelector(".convert-page")!.hasAttribute("data-focus-mode")).toBe(true);
-    expect(container.querySelector('.back-link[href="/promos"] svg')).not.toBeNull();
+    expect(container.querySelector('main a[href="/promos"]')).not.toBeNull();
     expect(shown()).toContain(
       "Unchanged advanced settings: experiment key, targeting, currency, 2 extra messages.",
     );
     expect(container.querySelector(".save-bar")).toBeNull();
-    await enter("Message", "Only {remaining} to go");
+    expect(shown("form")).toContain("Ends at (UTC)");
+    expect(shown(".countdown-columns")).toContain("22 Dec 2026, 01:02");
+    expect(shown("form")).toContain("Message when unlocked");
+    await enter("Message below the threshold", "Only {remaining} to go");
     expect(shown(".preview-frame")).toContain("Only €40.00 to go");
     await click("Save draft");
-    expect(shown(".save-bar")).toContain("1 draft change");
-    expect(shown(".save-bar")).toContain("example.myshopify.com");
-    expect(container.querySelector(".convert-page .save-bar")).toBeNull();
+    expect(shown(".save-bar")).toContain("1 change not published yet");
+    expect(shown(".save-bar")).not.toContain("example.myshopify.com");
+    expect(container.querySelector(".convert-page .save-bar")).not.toBeNull();
 
-    await click("Review and publish");
+    await click("Review changes");
     expect(reviewedChanges()).toEqual([
-      ["messages[1]", "Spend {remaining} more for free shipping", "Only {remaining} to go"],
+      ["Message 1", "Spend {remaining} more for free shipping", "Only {remaining} to go"],
     ]);
+    expect(shown("dialog")).toContain("example.myshopify.com");
     expect(shown("dialog")).toContain("Version 7");
-    await click("Apply 1 change");
+    await click("Publish 1 change");
     expect(api.applied).toHaveLength(1);
     expect(api.applied[0]).toMatchObject({ expectedVersion: 7, expectedDigest: D1 });
     expect(findPromo(api.applied[0]!["profile"] as Json, "winter-bar")).toEqual({
@@ -616,7 +851,7 @@ describe("promos workspace", () => {
     // Every call is pinned to the reviewed store.
     for (const url of api.urls) expect(url).toContain(`tenantId=${STORE_A}`);
     expect(container.querySelector("dialog")).toBeNull();
-    expect(shown(".save-bar")).toContain("Changes applied. Version 8 is live.");
+    expect(shown(".save-bar")).toContain("Version 8 is live. 1 change was published.");
     expect(router.refresh).toHaveBeenCalledOnce();
     expect(sessionStorage).toHaveLength(0);
     await click("Dismiss");
@@ -626,15 +861,15 @@ describe("promos workspace", () => {
   it("recovers from a 409 when the edits do not overlap", async () => {
     const api = fakeApi(base);
     await stageMessage("Edited");
-    await click("Review and publish");
+    await click("Review changes");
     api.live = moved("winter-bar", { targeting: { countries: ["FR"] } });
-    await click("Apply 1 change");
+    await click("Publish 1 change");
     expect(shown("dialog")).toContain(
-      "This store changed while you were editing (now at version 8). Your edits do not conflict with the latest changes.",
+      "This store changed while you were editing. It is now at version 8. Your edits do not conflict with the latest changes.",
     );
     expect(readStoredDraft(`live:${STORE_A}`)).not.toBeNull();
     await click("Reapply my edits");
-    await click("Apply 1 change");
+    await click("Publish 1 change");
     expect(api.applied[0]).toMatchObject({ expectedVersion: 8, expectedDigest: D2 });
     expect(findPromo(api.applied[0]!["profile"] as Json, "winter-bar")).toEqual({
       ...bar,
@@ -650,7 +885,7 @@ describe("promos workspace", () => {
     const api = fakeApi(moved("winter-bar", { messages: ["Agent"] }));
     await stageMessage("Edited");
     // The plan reveals the drift before anything is applied.
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog")).toMatch(/Live store value ?Agent/);
     expect(shown("dialog")).toMatch(/Your draft value ?Edited, Two, Three, Four/);
     expect(stagedEdits(readStoredDraft(`live:${STORE_A}`))).toHaveLength(1);
@@ -659,7 +894,7 @@ describe("promos workspace", () => {
       expect(shown(".save-bar")).toContain("Nothing left to publish. Version 8 is current.");
       return;
     }
-    await click("Apply 1 change");
+    await click("Publish 1 change");
     expect(findPromo(api.applied[0]!["profile"] as Json, "winter-bar")!["messages"]).toEqual(
       expected,
     );
@@ -702,7 +937,7 @@ describe("promos workspace", () => {
       digest: D2,
       profile: { ...base.profile, promoPlacements: [replaced] },
     });
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog h3")).toBe("Whole promo");
     const group = (name: string) => shown(`dialog [aria-label="${name} difference"]`);
     expect(group("Promo type")).toBe(
@@ -733,7 +968,15 @@ describe("promos workspace", () => {
     await mount(page());
     expect(shown(".save-bar")).toContain("1 draft change");
 
-    await click("Discard");
+    await click("Review changes");
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.stubGlobal("confirm", confirm);
+    await click("Discard all");
+    expect(confirm).toHaveBeenCalledWith(
+      "Discard all 1 draft change from Promos? This cannot be undone.",
+    );
+    expect(shown(".save-bar")).toContain("1 draft change");
+    await click("Discard all");
     expect(container.querySelector(".save-bar")).toBeNull();
     expect(sessionStorage).toHaveLength(0);
     expect(router.push).toHaveBeenCalledWith("/promos");
@@ -745,7 +988,7 @@ describe("promos workspace", () => {
     const fresh = moved("winter-bar", { messages: ["Agent"] });
     const next = { version: 8, digest: D2, profile: fresh.profile as typeof profile };
     await mount(page({ initialEditKey: "winter-bar", ...next }));
-    expect(messageInput().value).toBe("Half typed");
+    expect(messageInput()?.value).toBe("Half typed");
     await click("Save draft");
     // The edit started at version 7, so publishing will check it against version 8.
     expect(readStoredDraft(`live:${STORE_A}`)).toMatchObject({ baseVersion: 7 });
@@ -760,7 +1003,7 @@ describe("promos workspace", () => {
     expect(edit).toMatchObject({ mode: "create", entry: { enabled: false } });
     expect(edit!.entry).not.toHaveProperty("experimentKey");
     await mount(page({ initialEditKey: "winter-bar-copy" }));
-    expect(shown("h1")).toBe("Edit promo");
+    expect(shown("h1")).toBe("Free shipping over €80");
     expect(button("Save draft").disabled).toBe(true);
     await mount(page());
     // Going back must list the draft, not open it again.
@@ -783,9 +1026,30 @@ describe("promos workspace", () => {
     });
   });
 
+  it("shows the visitor window limit while keeping the last valid preview", async () => {
+    await mount(page({ initialNew: true }));
+    expect(shown()).toContain("Cancel");
+    const timer = container.querySelector<HTMLElement>('form [aria-label="Countdown"]');
+    expect(timer).not.toBeNull();
+    await act(async () => timer!.click());
+    await act(async () =>
+      [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+        .find((b) => b.textContent === "Visitor window")!
+        .click(),
+    );
+    expect(container.querySelectorAll('form [aria-label="Countdown"]')).toHaveLength(1);
+    expect(container.querySelector('form [aria-label="Visitor countdown"]')).not.toBeNull();
+    expect(shown()).toContain("Duration (hours)");
+    await enter("Duration (hours)", "200");
+    expect(shown(".countdown-columns")).not.toContain("Enter a duration.");
+    expect(shown("form")).toContain("168 hours");
+    expect(shown(".preview-stack")).toContain("last valid preview");
+    expect(button("Save draft").disabled).toBe(true);
+  });
+
   it("creates a promo and refuses a key that is taken", async () => {
     await mount(page({ initialNew: true }));
-    expect(shown("h2")).toBe("New promo");
+    expect(shown("h1")).toBe("New promo");
     await enter("Placement key", "winter-bar");
     expect(shown()).toContain("Key winter-bar already exists. Choose another key.");
     expect(button("Save draft").disabled).toBe(true);
@@ -800,7 +1064,7 @@ describe("promos workspace", () => {
 
   it("explains an unknown key and links back", async () => {
     await mount(page({ initialEditKey: "nope" }));
-    expect(shown("main")).toContain("No promo uses the key nope.");
+    expect(shown("main")).toContain("This promo may have been removed or renamed.");
     expect(container.querySelector('.warning a[href="/promos"]')).not.toBeNull();
   });
 
@@ -816,19 +1080,19 @@ describe("promos workspace", () => {
     );
     await enter("Message", "Edited");
     await click("Save draft");
-    await click("Review and publish");
-    expect(button("Apply 1 change").disabled).toBe(true);
-    expect(shown("dialog")).toContain("Apply is unavailable in preview.");
+    await click("Review changes");
+    expect(button("Publish 1 change").disabled).toBe(true);
+    expect(shown("dialog")).toContain("Publish is unavailable in preview.");
   });
 
   it("keeps the draft and offers a retry when Convert is unreachable", async () => {
     await stageMessage("Edited");
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValue(new TypeError("offline")));
-    await click("Review and publish");
+    await click("Review changes");
     expect(shown("dialog")).toContain("Your edits are still saved in this tab.");
     fakeApi(base);
     await click("Try again");
-    expect(button("Apply 1 change").disabled).toBe(false);
+    expect(button("Publish 1 change").disabled).toBe(false);
   });
 });
 
@@ -931,8 +1195,12 @@ describe("draft storage", () => {
       removeItem: blockStorage,
     });
     await stageMessage("Edited");
-    expect(shown(".save-bar")).toContain("1 draft change");
+    expect(shown(".save-bar")).toContain("1 change not published yet");
+    expect(container.textContent).toContain(
+      "This browser could not save the draft. Keep this tab open to retain it.",
+    );
     await mount(page({ tenantId: STORE_B }));
+    expect(container.textContent).not.toContain("This browser could not save the draft.");
     expect(container.querySelector(".save-bar")).toBeNull();
     await mount(page());
     expect(shown(".save-bar")).toContain("1 draft change");
@@ -968,7 +1236,7 @@ const type = (value: string) =>
     source().dispatchEvent(new Event("input", { bubbles: true }));
   });
 
-/** Plans like the server does, so Apply is enabled only when something really changed. */
+/** Plans like the server does, so Publish is enabled only when something really changed. */
 const planForReal = () => {
   const applied: Json[] = [];
   vi.stubGlobal(
@@ -992,20 +1260,20 @@ const settle = () => act(async () => void (await new Promise((done) => setTimeou
 const load = async () => {
   await click("Load draft changes");
   await settle();
-  expect(button("Apply").disabled).toBe(false);
+  expect(button("Publish").disabled).toBe(false);
 };
 
 const renamed = (from: string) =>
   source().value.replace(`"key": "${from}"`, '"key": "renamed-bar"');
 const expectBlocked = async (applied: readonly Json[]) => {
-  expect(button("Apply").disabled).toBe(true);
+  expect(button("Publish").disabled).toBe(true);
   // A fresh plan is valid and has changes, but it still holds the discarded ones.
   await click("Review changes");
   await settle();
-  expect(shown()).toContain("Apply is off until the discarded promo changes are removed.");
-  expect(button("Apply").disabled).toBe(true);
+  expect(shown()).toContain("Publish is off until the discarded promo changes are removed.");
+  expect(button("Publish").disabled).toBe(true);
   // Past the disabled attribute, to reach the guard inside the handler.
-  const props = Object.entries(button("Apply")).find(([name]) => name.startsWith("__reactProps"));
+  const props = Object.entries(button("Publish")).find(([name]) => name.startsWith("__reactProps"));
   await act(async () => (props![1] as { onClick(): Promise<void> }).onClick());
   expect(applied).toEqual([]);
 };
@@ -1039,12 +1307,12 @@ describe("configuration handoff", () => {
     planForReal();
     const before = source().value;
     await load();
-    act(() => button("Discard").click());
+    act(() => button("Discard all").click());
     expect(source().value).toBe(before);
-    expect(button("Apply").disabled).toBe(true);
+    expect(button("Publish").disabled).toBe(true);
     await settle();
     expect(shown()).toContain("Your store settings are up to date.");
-    expect(button("Apply").disabled).toBe(true);
+    expect(button("Publish").disabled).toBe(true);
     expect(shown()).not.toContain("You have 1 draft change");
     expect(sessionStorage).toHaveLength(0);
   });
@@ -1060,16 +1328,16 @@ describe("configuration handoff", () => {
       await dropPages();
       await click("Review changes");
       await settle();
-      expect(button("Apply").disabled).toBe(false);
+      expect(button("Publish").disabled).toBe(false);
     }
-    act(() => button("Discard").click());
+    act(() => button("Discard all").click());
     // Checked before the new plan can arrive: the reviewed one is gone.
-    expect(button("Apply").disabled).toBe(true);
+    expect(button("Publish").disabled).toBe(true);
     const manual = { ...(JSON.parse(JSON.stringify(profile)) as Json), landingPages: [] };
     expect(JSON.parse(source().value)).toEqual(manual);
     await settle();
     expect(shown()).toMatch(/0 added.+0 updated.+1 removed/);
-    await click("Apply");
+    await click("Publish");
     expect(applied).toEqual([manual]);
   });
 
@@ -1082,15 +1350,15 @@ describe("configuration handoff", () => {
     await load();
     const loaded = source().value;
     await type(broken);
-    await click("Discard");
+    await click("Discard all");
     expect(source().value).toBe(broken);
-    expect(button("Apply").disabled).toBe(true);
+    expect(button("Publish").disabled).toBe(true);
     expect(shown('[role="alert"]')).toContain("still in Source JSON");
     expect(shown()).toContain("Fix Source JSON, then review changes again.");
     expect(sessionStorage).toHaveLength(0);
 
     await type(loaded + "\n");
-    await click("Discard");
+    await click("Discard all");
     await settle();
     expect(JSON.parse(source().value)).toEqual(JSON.parse(JSON.stringify(profile)));
     expect(shown()).toContain("Your store settings are up to date.");
@@ -1103,23 +1371,25 @@ describe("configuration handoff", () => {
     await load();
     const loaded = source().value;
     await type(loaded.slice(0, -1));
-    await click("Discard");
-    expect(shown('[role="alert"]')).toContain("Apply stays off until they are removed.");
+    await click("Discard all");
+    expect(shown('[role="alert"]')).toContain("Publish stays off until they are removed.");
 
     // The fixed text still holds the discarded edit, and its plan is valid and has changes.
     await type(loaded);
     await click("Review changes");
     await settle();
     expect(shown()).toMatch(/0 added.+1 updated.+0 removed/);
-    expect(shown()).toContain("Apply is off until the discarded promo changes are removed.");
-    expect(button("Apply").disabled).toBe(true);
-    await click("Apply");
+    expect(shown()).toContain("Publish is off until the discarded promo changes are removed.");
+    expect(button("Publish").disabled).toBe(true);
+    await click("Publish");
     // Past the disabled attribute, to reach the guard inside the handler.
-    const props = Object.entries(button("Apply")).find(([name]) => name.startsWith("__reactProps"));
+    const props = Object.entries(button("Publish")).find(([name]) =>
+      name.startsWith("__reactProps"),
+    );
     await act(async () => (props![1] as { onClick(): Promise<void> }).onClick());
     expect(applied).toEqual([]);
 
-    await click("Discard");
+    await click("Discard all");
     await settle();
     expect(JSON.parse(source().value)).toEqual(JSON.parse(JSON.stringify(profile)));
     expect(container.querySelector(".staged-banner")).toBeNull();
@@ -1128,7 +1398,7 @@ describe("configuration handoff", () => {
     await type(JSON.stringify({ ...(JSON.parse(source().value) as Json), landingPages: [] }));
     await click("Review changes");
     await settle();
-    await click("Apply");
+    await click("Publish");
     expect(applied).toHaveLength(1);
     expect(findPromo(applied[0]!, "winter-bar")).toEqual(bar);
   });
@@ -1152,15 +1422,15 @@ describe("configuration handoff", () => {
     expect(text).not.toBe(loaded);
     await click("Review changes");
     await settle();
-    expect(button("Apply").disabled).toBe(false);
-    await click("Discard");
+    expect(button("Publish").disabled).toBe(false);
+    await click("Discard all");
     expect(source().value).toBe(text);
     expect(shown('[role="alert"]')).toContain(`Source JSON no longer has promo ${key}.`);
     await expectBlocked(applied);
 
     // Discard again finishes once the key is back.
     await type(loaded + "\n");
-    await click("Discard");
+    await click("Discard all");
     await settle();
     expect(JSON.parse(source().value)).toEqual(JSON.parse(JSON.stringify(profile)));
     expect(container.querySelector(".staged-banner")).toBeNull();
@@ -1172,7 +1442,7 @@ describe("configuration handoff", () => {
     planForReal();
     await load();
     await type(renamed(key));
-    await click("Discard");
+    await click("Discard all");
     await click("Restore Source JSON to before load");
     await settle();
     expect(source().value).toBe(before);
@@ -1187,9 +1457,9 @@ describe("configuration handoff", () => {
     const loaded = JSON.parse(source().value) as Json;
     const promos = loaded["promoPlacements"] as Json[];
     await type(JSON.stringify({ ...loaded, promoPlacements: [...promos, bar] }));
-    await click("Discard");
+    await click("Discard all");
     expect(shown('[role="alert"]')).toContain("Source JSON has 2 entries for promo winter-bar.");
-    expect(button("Apply").disabled).toBe(true);
+    expect(button("Publish").disabled).toBe(true);
     expect(applied).toEqual([]);
   });
 
@@ -1202,10 +1472,10 @@ describe("configuration handoff", () => {
     await type(published);
     await click("Review changes");
     await settle();
-    await click("Apply");
+    await click("Publish");
     expect(findPromo(applied[0]!, "winter-bar")!["messages"]).toContain("Typed later");
     expect(shown()).toContain("You have 1 draft change from Promos.");
-    await click("Discard");
+    await click("Discard all");
     expect(source().value).toBe(published);
     expect(container.querySelector(".staged-banner")).toBeNull();
   });
@@ -1231,8 +1501,39 @@ describe("configuration handoff", () => {
 
   it("discards staged edits from the banner", async () => {
     await open();
-    await click("Discard");
+    await click("Discard all");
     expect(shown()).not.toContain("You have 1 draft change");
     expect(sessionStorage).toHaveLength(0);
   });
+});
+it("binds a shipping bar to a selected experiment and can clear just that binding", () => {
+  const before = promoFormFromEntry(bar);
+  expect(buildPromoEntry(bar, { ...before, experimentKey: "winter" })).toEqual({
+    ok: true,
+    entry: { ...bar, experimentKey: "winter" },
+  });
+  const { experimentKey: _, ...rest } = bar;
+  expect(buildPromoEntry(bar, { ...before, experimentKey: "" })).toEqual({ ok: true, entry: rest });
+});
+
+it("names the store zone once and matches the list day in the editor", async () => {
+  const timeZone = "America/Chicago";
+  await mount(page({ timeZone }));
+  expect(shown()).toContain("21 Dec");
+  expect(shown().split(timeZone)).toHaveLength(2);
+  await mount(page({ timeZone, initialEditKey: "winter-bar" }));
+  expect(shown("form")).toContain("Ends at (America/Chicago)");
+  expect(
+    container.querySelector<HTMLInputElement>('input[placeholder="YYYY-MM-DD HH:mm"]')?.value,
+  ).toBe("21 Dec 2026, 19:02");
+});
+
+it("keeps unsaved text while switching between promo views", async () => {
+  await mount(page({ initialEditKey: "winter-bar" }));
+  await enter("Message", "Half typed");
+  await click("Promos");
+  expect(container.textContent).toContain("Unsaved edits are still open in");
+  await click("Back to promo");
+  expect(messageInput()?.value).toBe("Half typed");
+  expect(button("Save draft").disabled).toBe(false);
 });

@@ -1,3 +1,4 @@
+import { installRecovery } from "./install-recovery.ts";
 import type { ConvertOAuthHandler } from "@archwayai/convert-host";
 import { Hono } from "hono";
 import { flushLifecycleCaches } from "./webhooks.ts";
@@ -83,7 +84,7 @@ export function hostLifecycleRoutes(
         flushLifecycleCaches({ activeTenants, snapshotCache });
       }
     }
-    return res;
+    return handler ? installRecovery(c.req.raw, res) : res;
   });
   return app;
 }

@@ -1,9 +1,13 @@
 "use client";
+import { ReorderHandle } from "../reorder-handle";
 import type { Condition } from "@archwayai/convert-rules-engine/types";
-import { Badge, Button } from "@archwayai/ui/ui";
+import { useState } from "react";
+import { TriangleAlert, X } from "lucide-react";
+import { Card, Button, Disclosure } from "@archwayai/ui/ui";
 import { shortenIds } from "../../ids";
 import { Choice, Text, Toggle } from "../config/form-fields";
-import { list, str, uniqueKey } from "../config/promo-builder";
+import { ProductField } from "../config/product-field";
+import { list, str, uniqueKey, type Json } from "../config/promo-builder";
 import {
   actionTypes,
   addRule,
@@ -20,6 +24,7 @@ import {
   moveRule,
   newCondition,
   newRuleset,
+  ruleProblems,
   rulesetAdvancedSettings,
   rulesetFormFromEntry,
   sortRules,
@@ -29,7 +34,12 @@ import {
   type RuleRow,
   type RulesetForm,
 } from "../config/ruleset-builder";
-import { resolveRulesetCurrency, type RulesetCurrency } from "../config/ruleset-currency";
+import {
+  amountHint,
+  parseAmount,
+  resolveRulesetCurrency,
+  type RulesetCurrency,
+} from "../config/ruleset-currency";
 import { applyStagedDraft, rulesetsOf } from "../draft-store";
 import { EntryEditor, type EntryKind, type FieldsProps, type Workspace } from "../entry-editor";
 import { describeCondition, rulesetEditHref } from "./describe";
@@ -38,9 +48,9 @@ import { RulesetPreview } from "./ruleset-preview";
 /** Amounts are edited in `currency`, unless a rule is limited to its own. */
 const rulesetKind = (currency: RulesetCurrency): EntryKind<RulesetForm> => ({
   domain: "rulesets",
-  noun: "ruleset",
+  noun: "rule set",
   idLabel: "ID",
-  listLabel: "Rulesets",
+  listLabel: "Offer rules",
   listHref: "/rulesets",
   editHref: rulesetEditHref,
   entriesOf: rulesetsOf,
@@ -106,6 +116,79 @@ function Bounds({
   );
 }
 
+function Subtotal({
+  row,
+  currency,
+  change,
+}: {
+  row: ConditionRow;
+  currency: RulesetCurrency;
+  change: Change<ConditionRow>;
+}) {
+  const [selection, setBounds] = useState(row.maxAmount ? (row.minAmount ? "both" : "max") : "min");
+  const bounds =
+    row.maxAmount && row.minAmount
+      ? "both"
+      : selection === "both"
+        ? "both"
+        : row.maxAmount
+          ? "max"
+          : row.minAmount
+            ? "min"
+            : selection;
+  const unit = currency ?? "minor units";
+  return (
+    <>
+      <Choice
+        label="Subtotal range"
+        value={bounds}
+        options={[
+          ["min", "At least"],
+          ["max", "At most"],
+          ["both", "Between"],
+        ]}
+        onChange={(next) => {
+          setBounds(next);
+          if (next === "min") change({ minAmount: row.minAmount || row.maxAmount, maxAmount: "" });
+          if (next === "max") change({ maxAmount: row.maxAmount || row.minAmount, minAmount: "" });
+        }}
+      />
+      {bounds !== "max" && (
+        <Text
+          label={`Minimum subtotal (${unit})`}
+          error={
+            row.minAmount.trim() && parseAmount(row.minAmount, currency) === undefined
+              ? "Enter each subtotal as " + amountHint(currency) + "."
+              : undefined
+          }
+          currency={currency ?? undefined}
+          placeholder={unit}
+          value={row.minAmount}
+          onChange={(minAmount) => change({ minAmount })}
+        />
+      )}
+      {bounds !== "min" && (
+        <Text
+          label={`Maximum subtotal (${unit})`}
+          error={
+            row.maxAmount.trim() && parseAmount(row.maxAmount, currency) === undefined
+              ? "Enter each subtotal as " + amountHint(currency) + "."
+              : undefined
+          }
+          currency={currency ?? undefined}
+          placeholder={unit}
+          value={row.maxAmount}
+          onChange={(maxAmount) => change({ maxAmount })}
+        />
+      )}
+      {currency === null && (
+        <p className="muted subtotal-hint">
+          Enter whole minor units (for example, 5000 for $50.00 or ¥5,000).
+        </p>
+      )}
+    </>
+  );
+}
 function ConditionSettings({
   row,
   currency,
@@ -128,7 +211,17 @@ function ConditionSettings({
         />
         <Text
           label={valueLabels[type]}
-          placeholder="Separate with commas"
+          error={
+            (type !== "cart_contains_variant" && type !== "cart_contains_product") ||
+            row.values.split(",").some((id) => id.trim())
+              ? undefined
+              : type === "cart_contains_product"
+                ? "Choose at least one product."
+                : "Choose at least one variant."
+          }
+          placeholder={
+            type === "cart_contains_product" ? "Choose products" : "Separate with commas"
+          }
           value={row.values}
           onChange={(values) => change({ values })}
         />
@@ -137,27 +230,7 @@ function ConditionSettings({
   }
   switch (type) {
     case "cart_subtotal":
-      return (
-        <>
-          <Text
-            label={`Minimum subtotal (${currency ?? "minor units"})`}
-            type="number"
-            value={row.minAmount}
-            onChange={(minAmount) => change({ minAmount })}
-          />
-          <Text
-            label={`Maximum subtotal (${currency ?? "minor units"})`}
-            type="number"
-            value={row.maxAmount}
-            onChange={(maxAmount) => change({ maxAmount })}
-          />
-          {currency === null && (
-            <p className="muted">
-              Enter whole minor units (for example, 5000 for $50.00 or ¥5,000).
-            </p>
-          )}
-        </>
-      );
+      return <Subtotal row={row} currency={currency} change={change} />;
     case "country_code":
       return (
         <>
@@ -205,7 +278,9 @@ function ConditionSettings({
         />
       );
     case "advanced": {
-      const text = row.raw ? describeCondition(row.raw as unknown as Condition, currency) : "";
+      const text = row.raw
+        ? describeCondition(row.raw as unknown as Condition, currency, false)
+        : "";
       return (
         <>
           <p title={text}>{shortenIds(text)}</p>
@@ -219,11 +294,13 @@ function ConditionSettings({
 }
 
 function Conditions({
+  match,
   rows,
   rule,
   currency,
   onChange,
 }: {
+  match: RuleRow["match"];
   rows: readonly ConditionRow[];
   currency: RulesetCurrency;
   /** The position of the rule, for naming its controls. */
@@ -232,7 +309,6 @@ function Conditions({
 }) {
   return (
     <fieldset className="rule-part">
-      <legend>Conditions</legend>
       {rows.length === 0 && (
         <p className="muted">Without conditions, this rule matches every cart.</p>
       )}
@@ -244,6 +320,7 @@ function Conditions({
           role="group"
           aria-label={`Condition ${index + 1} of rule ${rule}`}
         >
+          <span className="muted">{index === 0 ? "If" : match === "all" ? "and" : "or"}</span>
           {row.type !== "advanced" && (
             <Choice
               label="Condition type"
@@ -258,26 +335,29 @@ function Conditions({
             change={(values) => onChange(rows.with(index, { ...row, ...values }))}
           />
           <Button
-            variant="secondary"
+            variant="ghost"
+            size="sm"
             aria-label={`Remove condition ${index + 1} of rule ${rule}`}
             onClick={() => onChange(rows.toSpliced(index, 1))}
           >
-            Remove
+            <X size={14} />
           </Button>
         </div>
       ))}
       <Button
-        variant="secondary"
+        variant="ghost"
+        size="sm"
         aria-label={`+ Add condition to rule ${rule}`}
         onClick={() => onChange([...rows, newCondition])}
       >
-        + Add condition
+        Add condition
       </Button>
     </fieldset>
   );
 }
 
-function ActionSettings({ action, change }: { action: ActionForm; change: Change<ActionForm> }) {
+type ActionProps = { action: ActionForm; change: Change<ActionForm>; profile: Json };
+function ActionSettings({ action, change, profile }: ActionProps) {
   const { type, rawAction } = action;
   if (type === "no_products")
     return <p className="muted">Shoppers who match this rule see no recommendations at all.</p>;
@@ -288,14 +368,6 @@ function ActionSettings({ action, change }: { action: ActionForm; change: Change
         it.
       </p>
     );
-  const limit = (
-    <Text
-      label="Maximum products (optional)"
-      type="number"
-      value={action.limit}
-      onChange={(value) => change({ limit: value })}
-    />
-  );
   return (
     <>
       {type === "static_variants" && (
@@ -310,36 +382,23 @@ function ActionSettings({ action, change }: { action: ActionForm; change: Change
               splitting them.
             </p>
           ) : (
-            <Text
-              label="Recommended variant IDs"
-              placeholder="Separate with commas"
+            <ProductField
+              profile={profile}
+              recommended
               value={action.variantIds}
               onChange={(variantIds) => change({ variantIds })}
             />
           )}
-          <Text
-            label="Percent off (optional)"
-            type="number"
-            value={action.discountPercent}
-            onChange={(discountPercent) => change({ discountPercent })}
-          />
         </>
       )}
       {type === "collection_filter" && (
-        <>
-          <Text
-            label="Collection ID"
-            value={action.collectionId}
-            onChange={(collectionId) => change({ collectionId })}
-          />
-          <Choice
-            label="Sort by"
-            value={action.sortBy}
-            options={collectionSorts}
-            onChange={(sortBy) => change({ sortBy })}
-          />
-          {limit}
-        </>
+        <Text
+          label="Collection ID"
+          error={action.collectionId.trim() ? undefined : "Enter a collection ID."}
+          placeholder="Collection ID"
+          value={action.collectionId}
+          onChange={(collectionId) => change({ collectionId })}
+        />
       )}
       {type === "copurchase" && (
         <>
@@ -349,42 +408,45 @@ function ActionSettings({ action, change }: { action: ActionForm; change: Change
             options={copurchaseSources}
             onChange={(source) => change({ source })}
           />
-          <Text
-            label="Minimum confidence (optional)"
-            type="number"
-            placeholder="0 to 1"
-            value={action.minConfidence}
-            onChange={(minConfidence) => change({ minConfidence })}
-          />
-          <Text
-            label="Minimum support (optional)"
-            type="number"
-            placeholder="0 to 1"
-            value={action.minSupport}
-            onChange={(minSupport) => change({ minSupport })}
-          />
-          {limit}
         </>
       )}
-      <Text label="Badge (optional)" value={action.badge} onChange={(badge) => change({ badge })} />
-      <Toggle
-        label="Leave out items already in the cart"
-        checked={action.excludeInCart}
-        onChange={(excludeInCart) => change({ excludeInCart })}
-      />
     </>
   );
 }
 
-function RuleAction({ action, change }: { action: ActionForm; change: Change<ActionForm> }) {
+function ActionOptions({ action, change }: { action: ActionForm; change: Change<ActionForm> }) {
+  const limit = (
+    <Text
+      label="Maximum products (optional)"
+      type="number"
+      value={action.limit}
+      onChange={(value) => change({ limit: value })}
+    />
+  );
+  if (action.type === "collection_filter")
+    return (
+      <>
+        {" "}
+        <Choice
+          label="Sort by"
+          value={action.sortBy}
+          options={collectionSorts}
+          onChange={(sortBy) => change({ sortBy })}
+        />
+        {limit}
+      </>
+    );
+  return action.type === "copurchase" ? limit : null;
+}
+function RuleAction({ action, change, profile }: ActionProps) {
   const { type, rawAction } = action;
   const savedAdvanced =
     rawAction !== undefined && !actionTypes.some(([known]) => known === rawAction["type"]);
   const dropped = rawAction && rawAction["type"] !== type && type !== "advanced";
   const lost = dropped ? hiddenSettings(rawAction) : [];
   return (
-    <fieldset className="rule-part">
-      <legend>Recommendation</legend>
+    <div className="rule-condition rule-show">
+      <span className="muted">Show</span>
       <Choice<ActionForm["type"]>
         label="Action type"
         value={type}
@@ -397,136 +459,232 @@ function RuleAction({ action, change }: { action: ActionForm; change: Change<Act
       {lost.length > 0 && (
         <p className="muted">Changing the type removes saved settings: {lost.join(", ")}.</p>
       )}
-      <ActionSettings action={action} change={change} />
-    </fieldset>
+      <ActionSettings profile={profile} action={action} change={change} />
+    </div>
   );
 }
 
 function RuleCard({
+  profile,
+  invalidOptions,
   row,
   position,
   count,
   change,
   onSort,
   onMove,
+  onReorder,
   onRemove,
 }: {
+  profile: Json;
+  invalidOptions: boolean;
   row: RuleRow;
   position: number;
   count: number;
   change: Change<RuleRow>;
   onSort: () => void;
+  onReorder: (from: number, to: number) => void;
   onMove: (direction: "up" | "down") => void;
   onRemove: () => void;
 }) {
+  const [expanded, setOptionsOpen] = useState(false);
+  const optionsOpen = expanded || invalidOptions;
   return (
-    <fieldset className="rule-card">
-      <legend>Rule {position}</legend>
-      <div className="actions">
+    <Card role="group" aria-label={`Rule ${position}`} className="edit-card rule-card">
+      <div className="card-heading rule-heading">
+        <ReorderHandle item="rule" index={position - 1} count={count} onMove={onReorder} />
+        <strong>{position}.</strong>
+        <Text
+          label="Rule name (optional)"
+          placeholder="New rule"
+          value={row.name}
+          onChange={(name) => change({ name })}
+        />
+        <Toggle
+          label="Stops after a match"
+          checked={row.stopOnMatch}
+          onChange={(stopOnMatch) => change({ stopOnMatch })}
+        />
+
         <Button
-          variant="secondary"
-          aria-label={`Move up rule ${position}`}
-          disabled={position === 1}
-          onClick={() => onMove("up")}
+          variant="ghost"
+          aria-label={`Rule ${position} options`}
+          disabled={invalidOptions}
+          aria-expanded={optionsOpen}
+          onClick={() => setOptionsOpen(!optionsOpen)}
         >
-          Move up
-        </Button>
-        <Button
-          variant="secondary"
-          aria-label={`Move down rule ${position}`}
-          disabled={position === count}
-          onClick={() => onMove("down")}
-        >
-          Move down
-        </Button>
-        <Button variant="secondary" aria-label={`Remove rule ${position}`} onClick={onRemove}>
-          Remove
+          •••
         </Button>
       </div>
-      {row.savedId !== undefined && (
-        <p className="row">
-          <span className="muted">Rule ID</span> <Badge>{row.savedId}</Badge>
-        </p>
-      )}
-      <Text label="Rule name (optional)" value={row.name} onChange={(name) => change({ name })} />
-      {row.savedId === undefined && (
-        <Text
-          label="Rule ID (optional)"
-          placeholder="Picked from the name"
-          value={row.id}
-          onChange={(id) => change({ id })}
-        />
-      )}
-      {/* Sorted once the number is complete, so the rule never jumps away while someone types. */}
-      <div onBlur={onSort}>
-        <Text
-          label="Priority"
-          type="number"
-          placeholder="0"
-          value={row.priority}
-          onChange={(priority) => change({ priority })}
-        />
-      </div>
-      <Choice
-        label="Match"
-        value={row.match}
-        options={[
-          ["all", "Match all conditions"],
-          ["any", "Match any condition"],
-        ]}
-        onChange={(match) => change({ match })}
-      />
-      <Toggle
-        label="Stop after match"
-        checked={row.stopOnMatch}
-        onChange={(stopOnMatch) => change({ stopOnMatch })}
-      />
       <Conditions
+        match={row.match}
         rows={row.conditions}
         rule={position}
         currency={row.currency}
         onChange={(conditions) => change({ conditions })}
       />
       <RuleAction
+        profile={profile}
         action={row.action}
         change={(values) => change({ action: { ...row.action, ...values } })}
       />
-    </fieldset>
+
+      {row.action.type === "copurchase" && (
+        <Disclosure className="technical share-options" summary="For developers" open openOnError>
+          <Text
+            label="Minimum share of orders with both products (%)"
+            type="number"
+            placeholder="0 to 100"
+            value={row.action.minSupport}
+            onChange={(minSupport) => change({ action: { ...row.action, minSupport } })}
+          />
+          <Text
+            label="Minimum share of orders with this item that also bought the suggestion (%)"
+            type="number"
+            placeholder="0 to 100"
+            value={row.action.minConfidence}
+            onChange={(minConfidence) => change({ action: { ...row.action, minConfidence } })}
+          />
+        </Disclosure>
+      )}
+      <div className="rule-options" hidden={!optionsOpen}>
+        <Disclosure summary="For developers" open={optionsOpen || undefined} openOnError>
+          <ActionOptions
+            action={row.action}
+            change={(values) => change({ action: { ...row.action, ...values } })}
+          />
+          <div className="actions">
+            <Button
+              variant="secondary"
+              aria-label={`Move up rule ${position}`}
+              disabled={position === 1}
+              onClick={() => onMove("up")}
+            >
+              Move up
+            </Button>
+            <Button
+              variant="secondary"
+              aria-label={`Move down rule ${position}`}
+              disabled={position === count}
+              onClick={() => onMove("down")}
+            >
+              Move down
+            </Button>
+            <Button variant="secondary" aria-label={`Remove rule ${position}`} onClick={onRemove}>
+              Remove rule
+            </Button>
+          </div>
+          <div className="rule-settings">
+            {/* Sorted once the number is complete, so the rule never jumps away while someone types. */}
+            <div onBlur={onSort}>
+              <Text
+                label="Priority"
+                type="number"
+                placeholder="-1000 to 10000"
+                value={row.priority}
+                onChange={(priority) => change({ priority })}
+              />
+            </div>
+            <Choice
+              label="Match"
+              value={row.match}
+              options={[
+                ["all", "All conditions"],
+                ["any", "Any condition"],
+              ]}
+              onChange={(match) => change({ match })}
+            />
+            {row.action.type === "static_variants" && (
+              <Text
+                label="Percent off (optional)"
+                placeholder="0 to 100"
+                type="number"
+                value={row.action.discountPercent}
+                onChange={(discountPercent) =>
+                  change({ action: { ...row.action, discountPercent } })
+                }
+              />
+            )}
+            {row.action.type !== "advanced" && row.action.type !== "no_products" && (
+              <>
+                {" "}
+                <Text
+                  label="Badge (optional)"
+                  value={row.action.badge}
+                  onChange={(badge) => change({ action: { ...row.action, badge } })}
+                />
+                <Toggle
+                  label="Leave out products already in the cart"
+                  checked={row.action.excludeInCart}
+                  onChange={(excludeInCart) => change({ action: { ...row.action, excludeInCart } })}
+                />
+              </>
+            )}
+          </div>
+          {row.savedId === undefined && (
+            <Text
+              label="Rule ID (optional)"
+              placeholder="Picked from the name"
+              value={row.id}
+              onChange={(id) => change({ id })}
+            />
+          )}
+        </Disclosure>
+      </div>
+    </Card>
   );
 }
 
 function RulesetFields({
+  profile,
+  current,
+  base,
   form,
   set,
-  creating,
   currency,
 }: FieldsProps<RulesetForm> & { currency: RulesetCurrency }) {
   const { rules } = form;
+  const problems = ruleProblems(rules, current, base ?? null);
   const setRules = set("rules");
   return (
     <>
-      <div className="row">
-        <Toggle label="Enabled" checked={form.enabled} onChange={set("enabled")} />
-        {creating && <Text label="Ruleset ID" value={form.key} onChange={set("key")} />}
-        <Text label="Name" value={form.name} onChange={set("name")} />
-        <Text
-          label="Maximum recommendations (optional)"
-          type="number"
-          value={form.maxResults}
-          onChange={set("maxResults")}
-        />
-      </div>
+      <Card className="edit-card">
+        <div className="row rule-title-fields">
+          <Text
+            label="Name"
+            error={form.name.trim() ? undefined : "Enter a name."}
+            value={form.name}
+            onChange={set("name")}
+          />
+          <Text
+            label="Most products to show"
+            type="number"
+            value={form.maxResults}
+            onChange={set("maxResults")}
+          />
+        </div>
+      </Card>
       <section className="rule-list" aria-label="Rules">
-        <h2>Rules</h2>
-        <p className="muted">Rules run from top to bottom, lowest priority number first.</p>
         {rules.map((row, index) => (
           <RuleCard
+            profile={profile}
+            invalidOptions={/priority|rule ID|maximum products|badge|percent off|discount|share of orders/i.test(
+              problems[index]?.join(" ") ?? "",
+            )}
             key={row.rowId}
             row={row}
             position={index + 1}
             count={rules.length}
             change={(values) => setRules(rules.with(index, changeRule(row, values, currency)))}
             onSort={() => setRules(sortRules(rules))}
+            onReorder={(from, to) => {
+              if (!Number.isInteger(from) || !rules[from]) return;
+              let next = rules;
+              const step = from < to ? 1 : -1;
+              for (let i = from; i !== to; i += step)
+                next = moveRule(next, i, step > 0 ? "down" : "up");
+              setRules(next);
+            }}
             onMove={(direction) => setRules(moveRule(rules, index, direction))}
             onRemove={() => setRules(rules.toSpliced(index, 1))}
           />
@@ -536,8 +694,13 @@ function RulesetFields({
           disabled={rules.length >= MAX_RULES}
           onClick={() => setRules(addRule(rules, currency))}
         >
-          + Add rule
+          Add rule
         </Button>
+        {problems.flat().map((message) => (
+          <p key={message} role="alert" className="warning">
+            <TriangleAlert size={15} aria-hidden="true" /> {message}
+          </p>
+        ))}
       </section>
     </>
   );
@@ -561,6 +724,17 @@ export function RulesetEditor(props: {
       {...props}
       kind={rulesetKind(currency)}
       renderFields={(fields) => <RulesetFields {...fields} currency={currency} />}
+      renderTechnical={({ form, set, creating }) => (
+        <>
+          {" "}
+          <Toggle
+            label={form.enabled ? "On" : "Off"}
+            checked={form.enabled}
+            onChange={set("enabled")}
+          />
+          {creating && <Text label="Rule set ID" value={form.key} onChange={set("key")} />}
+        </>
+      )}
       renderPreview={(entry, form, profile) => (
         <RulesetPreview
           entry={entry}

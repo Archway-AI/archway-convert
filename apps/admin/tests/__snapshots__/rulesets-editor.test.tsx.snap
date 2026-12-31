@@ -1,0 +1,168 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`rulesets workspace > preserves the staged rule set after adding, editing, moving, removing and switching off 1`] = `
+[
+  {
+    "baseEntry": {
+      "enabled": true,
+      "id": "pairings",
+      "maxResults": 1,
+      "name": "Tableware pairings",
+      "rules": [
+        {
+          "action": {
+            "type": "static_variants",
+            "variantIds": [
+              "linen-towel",
+            ],
+          },
+          "conditions": [
+            {
+              "minCents": 5000,
+              "type": "cart_subtotal",
+            },
+            {
+              "countries": [
+                "US",
+              ],
+              "operator": "in",
+              "type": "country_code",
+            },
+          ],
+          "id": "linen",
+          "match": "all",
+          "priority": 1,
+        },
+        {
+          "action": {
+            "type": "static_variants",
+            "variantIds": [
+              "coaster-set",
+            ],
+          },
+          "conditions": [
+            {
+              "minCents": 2500,
+              "type": "cart_subtotal",
+            },
+            {
+              "countries": [
+                "US",
+              ],
+              "operator": "in",
+              "type": "country_code",
+            },
+          ],
+          "id": "coasters",
+          "match": "all",
+          "priority": 2,
+        },
+      ],
+      "version": 1,
+    },
+    "changedFields": {
+      "enabled": false,
+      "rules": [
+        {
+          "action": {
+            "type": "static_variants",
+            "variantIds": [
+              "linen-towel",
+            ],
+          },
+          "conditions": [
+            {
+              "minCents": 5000,
+              "type": "cart_subtotal",
+            },
+            {
+              "countries": [
+                "US",
+              ],
+              "operator": "in",
+              "type": "country_code",
+            },
+          ],
+          "id": "linen",
+          "match": "all",
+          "priority": 1,
+        },
+        {
+          "action": {
+            "type": "static_variants",
+            "variantIds": [
+              "extra",
+            ],
+          },
+          "conditions": [
+            {
+              "minCents": 3500,
+              "type": "cart_subtotal",
+            },
+          ],
+          "id": "extra-offer",
+          "match": "all",
+          "name": "Extra offer",
+          "priority": 2,
+          "stopOnMatch": true,
+        },
+      ],
+    },
+    "entry": {
+      "enabled": false,
+      "id": "pairings",
+      "maxResults": 1,
+      "name": "Tableware pairings",
+      "rules": [
+        {
+          "action": {
+            "type": "static_variants",
+            "variantIds": [
+              "linen-towel",
+            ],
+          },
+          "conditions": [
+            {
+              "minCents": 5000,
+              "type": "cart_subtotal",
+            },
+            {
+              "countries": [
+                "US",
+              ],
+              "operator": "in",
+              "type": "country_code",
+            },
+          ],
+          "id": "linen",
+          "match": "all",
+          "priority": 1,
+        },
+        {
+          "action": {
+            "type": "static_variants",
+            "variantIds": [
+              "extra",
+            ],
+          },
+          "conditions": [
+            {
+              "minCents": 3500,
+              "type": "cart_subtotal",
+            },
+          ],
+          "id": "extra-offer",
+          "match": "all",
+          "name": "Extra offer",
+          "priority": 2,
+          "stopOnMatch": true,
+        },
+      ],
+      "version": 1,
+    },
+    "key": "pairings",
+    "mode": "edit",
+    "removedFields": [],
+  },
+]
+`;

@@ -596,11 +596,12 @@ describe("registerPostPurchaseExtension", () => {
     calculatedPurchase: unknown = {
       totalOutstandingSet: { presentmentMoney: { amount: "18.00", currencyCode: "USD" } },
     },
+    offered = offer(),
   ) {
     const { fetch, calls } = api(responses);
     const handlers = registered({ apiBaseUrl, tenantId, fetch });
     const root = fakeRoot();
-    const initialData: StoredStep = { ...showOffer(), depth: 1 };
+    const initialData: StoredStep = { ...showOffer(), offer: offered, depth: 1 };
     const shopify = {
       inputData: shopifyInput(),
       storage: { initialData },
@@ -635,11 +636,49 @@ describe("registerPostPurchaseExtension", () => {
     expect(stack?.type).toBe("BlockStack");
     expect(stack!.find("Heading")[0]!.text()).toBe("One more item");
     expect(stack!.text()).toContain("Special deal");
+    expect(stack!.text()).toContain("Variant ID 10");
+    expect(stack!.text()).not.toContain("Book");
+    expect(stack!.text()).toContain("Catalog price");
+    expect(stack!.text()).toContain("$20.00");
+    expect(stack!.text()).toContain("Additional charge");
+    expect(stack!.find("Layout")[0]!.props["sizes"]).toEqual(["fill", "auto"]);
+    expect(
+      stack!
+        .find("Layout")[0]!
+        .find("Text")
+        .map((node) => node.text()),
+    ).toEqual(["Additional charge", expect.stringContaining("$18.00")]);
     expect(stack!.text()).toContain("$18.00");
     const [accept, decline] = stack!.find("Button");
     expect(accept!.text()).toBe("Add to order");
     expect(accept!.props).toMatchObject({ loading: false, disabled: false });
     expect(decline!.text()).toBe("No thanks");
+  });
+
+  it("uses purchase titles only for the exact offered variant", async () => {
+    const { root } = await rendered({}, undefined, { ...offer(), variantId: "101" });
+    expect(root.nodes[0]!.text()).toContain("Book · Hardcover");
+  });
+
+  it.each(["USD", "CHF", "KWD", "JPY"])(
+    "identifies the catalog currency once for %s",
+    async (currencyCode) => {
+      const { root } = await rendered({}, undefined, { ...offer(), currencyCode });
+      const catalog = root.nodes[0]!.find("Text")
+        .map((node) => node.text())
+        .find((value) => value.startsWith("Catalog price"));
+      expect(catalog?.split(currencyCode)).toHaveLength(2);
+    },
+  );
+
+  it("keeps one catalog code when Intl formatting fails", async () => {
+    vi.spyOn(Intl, "NumberFormat").mockImplementation(function () {
+      throw new RangeError("no currency formatting");
+    });
+    const { root } = await rendered({});
+    expect(root.nodes[0]!.find("Text").map((node) => node.text())).toContain(
+      "Catalog price USD 20.00",
+    );
   });
 
   const money = (amountMinor: number, currency: string, digits: number) =>
@@ -824,6 +863,7 @@ describe("registerPostPurchaseExtension", () => {
     });
     const accept = root.nodes[0]!.find("Button")[0]!;
     (accept.props["onPress"] as () => void)();
+    expect(root.nodes[0]!.find("Button")[0]!.text()).toBe("Adding to order…");
     expect(root.nodes[0]!.find("Button")[0]!.props).toMatchObject({
       loading: true,
       disabled: true,
