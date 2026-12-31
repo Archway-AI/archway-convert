@@ -17,6 +17,7 @@
     "lint": "oxlint && prettier --check .",
     "format": "prettier --write .",
     "boundaries:check": "node scripts/check-boundaries.mjs",
+    "db:contracts:check": "node scripts/check-db-contracts.mjs",
     "db:migrate": "pnpm --filter @archwayai/convert-db run db:migrate",
     "db:verify": "pnpm --filter @archwayai/convert-db run db:verify",
     "deploy:verify": "node scripts/verify-deploy.mjs",
@@ -24,7 +25,7 @@
     "schema:check": "pnpm --filter @archwayai/convert-config run schema:check",
     "wasm:check": "node crates/convert-kernel/wasm-manifest.mjs --check",
     "perf:check": "node scripts/check-perf-budgets.mjs",
-    "verify:static": "pnpm build && pnpm typecheck && pnpm lint && pnpm boundaries:check && pnpm deploy:check && pnpm schema:check && pnpm wasm:check && pnpm perf:check",
+    "verify:static": "pnpm build && pnpm typecheck && pnpm lint && pnpm boundaries:check && pnpm db:contracts:check && pnpm deploy:check && pnpm schema:check && pnpm wasm:check && pnpm perf:check",
     "verify": "pnpm verify:static && pnpm test"
   },
   "devDependencies": {
