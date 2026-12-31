@@ -6,6 +6,34 @@ import { buildAgentPackManifest, renderManifest, scanAgentPack } from "./agent-p
 import { FORBIDDEN_CLIENT_BRAND_RE } from "./client-brand.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const adminSrcFlagIndex = process.argv.indexOf("--admin-src");
+const ADMIN_SRC =
+  adminSrcFlagIndex === -1
+    ? join(ROOT, "apps/admin/src")
+    : resolve(process.argv[adminSrcFlagIndex + 1] ?? "");
+
+function stripJsComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, " "))
+    .replace(
+      /(^|[^:\\])\/\/[^\n]*/g,
+      (match, prefix) => prefix + " ".repeat(match.length - prefix.length),
+    );
+}
+
+function lineNumberAt(source, index) {
+  let line = 1;
+  for (let i = 0; i < index; i++) {
+    if (source.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
+function hasBoundaryException(lines, lineNum) {
+  const current = lines[lineNum - 1] ?? "";
+  const previous = lines[lineNum - 2] ?? "";
+  return /\bboundaries-allow:/.test(current) || /\bboundaries-allow:/.test(previous);
+}
 
 function* walkFiles(dir, extensions) {
   if (!existsSync(dir)) return;
@@ -220,6 +248,74 @@ for (const rel of docTargets) {
     if (current !== renderManifest(buildAgentPackManifest().manifest)) {
       violations.push(
         "agent-pack/archway.manifest.json: stale or missing; run node scripts/agent-pack-manifest.mjs",
+      );
+    }
+  }
+}
+
+// 8. Admin UI subpath mount (CONVERT_ADMIN_BASE_PATH) & Shopify App Bridge client boundaries.
+{
+  const adminAppDir = join(ADMIN_SRC, "app");
+  for (const file of walkFiles(adminAppDir, [".ts", ".tsx"])) {
+    const relFromAdminApp = relative(adminAppDir, file).split("\\").join("/");
+    if (
+      relFromAdminApp === "admin-fetch.ts" ||
+      relFromAdminApp.startsWith("api/") ||
+      relFromAdminApp.startsWith("auth/")
+    ) {
+      continue;
+    }
+    const label = relative(ROOT, file).split("\\").join("/");
+    const display = label.startsWith("..") ? file : label;
+    const raw = readFileSync(file, "utf8");
+    const lines = raw.split("\n");
+    const stripped = stripJsComments(raw);
+
+    // 8a. All browser API calls in admin UI must go through adminFetch (adds basePath + App Bridge bearer without cookies).
+    for (const m of stripped.matchAll(/(?<![.\w$])fetch\s*\(/g)) {
+      const idx = m.index ?? 0;
+      const before = stripped.slice(Math.max(0, idx - 24), idx);
+      if (/\b(?:function|typeof)\s+$/.test(before)) continue;
+      const lineNum = lineNumberAt(raw, idx);
+      if (hasBoundaryException(lines, lineNum)) continue;
+      violations.push(
+        `${display}:${lineNum}: raw fetch() in admin UI bypasses CONVERT_ADMIN_BASE_PATH and Shopify App Bridge credentials:"omit"; use adminFetch() from apps/admin/src/app/admin-fetch.ts`,
+      );
+    }
+
+    // 8b. Literal root-relative <a href="/..."> in admin UI drops CONVERT_ADMIN_BASE_PATH and ?embedded=1.
+    for (const m of stripped.matchAll(
+      /<a\b[^>]*\bhref\s*=\s*(?:["']\/(?!\/)|\{\s*["'`]\/(?!\/))/g,
+    )) {
+      const lineNum = lineNumberAt(raw, m.index ?? 0);
+      if (hasBoundaryException(lines, lineNum)) continue;
+      violations.push(
+        `${display}:${lineNum}: raw <a href="/..."> in admin UI drops CONVERT_ADMIN_BASE_PATH / ?embedded=1; use WorkspaceLink or adminApiPath()`,
+      );
+    }
+
+    // 8c. Raw form action targeting a root-relative path bypasses CONVERT_ADMIN_BASE_PATH.
+    for (const m of stripped.matchAll(
+      /(?:\bform\.action\s*=\s*["'`]\/(?!\/)|<form\b[^>]*\baction\s*=\s*(?:["']\/(?!\/)|\{\s*["'`]\/(?!\/)))/g,
+    )) {
+      const lineNum = lineNumberAt(raw, m.index ?? 0);
+      if (hasBoundaryException(lines, lineNum)) continue;
+      violations.push(
+        `${display}:${lineNum}: raw root-relative form action bypasses CONVERT_ADMIN_BASE_PATH; wrap the path with adminApiPath()`,
+      );
+    }
+  }
+
+  // 8d. apps/admin/src/proxy.ts config.matcher must include "/" so the bare subpath mount root gets CSP and security headers.
+  const proxyPath = join(ADMIN_SRC, "proxy.ts");
+  if (existsSync(proxyPath)) {
+    const proxySrc = stripJsComments(readFileSync(proxyPath, "utf8"));
+    const matcherMatch = /\bmatcher\s*:\s*\[([\s\S]*?)\]/.exec(proxySrc);
+    if (!matcherMatch || !/["']\/["']/.test(matcherMatch[1])) {
+      const label = relative(ROOT, proxyPath).split("\\").join("/");
+      const display = label.startsWith("..") ? proxyPath : label;
+      violations.push(
+        `${display}: config.matcher must include "/" so the bare CONVERT_ADMIN_BASE_PATH mount root receives CSP and security headers`,
       );
     }
   }

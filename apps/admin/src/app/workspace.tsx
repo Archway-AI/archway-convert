@@ -363,6 +363,7 @@ export function ShopifyNavMenu() {
   return (
     <ui-nav-menu>
       {/* Shopify does not show this one. It is where the app's name leads. */}
+      {/* boundaries-allow: flagship Shopify app root link (approved: mweber82, expires: 2027-12-31) */}
       <a href="/" rel="home">
         Archway
       </a>
