@@ -10,10 +10,17 @@
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "archway-convert-db": "./dist/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli.d.ts",
+      "import": "./dist/cli.js"
     },
     "./migrate": {
       "types": "./dist/migrate.d.ts",
@@ -53,6 +60,8 @@
   "homepage": "https://github.com/Archway-AI/archway-convert/tree/main/packages/db#readme",
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "db:migrate": "node dist/cli.js migrate",
+    "db:verify": "node dist/cli.js verify",
     "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
