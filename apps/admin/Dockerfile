@@ -9,13 +9,15 @@ COPY --parents apps/admin/package.json packages/*/package.json ./
 FROM workspace AS build
 ARG CONVERT_ADMIN_BASE_PATH=""
 ENV NEXT_TELEMETRY_DISABLED=1 CONVERT_ADMIN_BASE_PATH=${CONVERT_ADMIN_BASE_PATH}
-RUN pnpm --filter @archwayai/convert-admin... install --frozen-lockfile --ignore-scripts
+RUN --mount=type=cache,id=pnpm-convert,target=/pnpm/store \
+  pnpm --store-dir=/pnpm/store --filter @archwayai/convert-admin... install --frozen-lockfile --ignore-scripts
 COPY tsconfig.base.json ./
-COPY --parents apps/admin/tsconfig*.json apps/admin/next.config.mjs apps/admin/src packages/*/tsconfig*.json packages/*/src packages/rules-engine/wasm ./
+COPY --parents apps/admin/tsconfig*.json apps/admin/next.config.mjs apps/admin/postcss.config.mjs apps/admin/src packages/*/tsconfig*.json packages/*/src packages/sdk/minify-react.mjs packages/rules-engine/wasm ./
 RUN pnpm --filter @archwayai/convert-admin... build
 
 FROM workspace AS dependencies
-RUN pnpm --filter @archwayai/convert-admin... install --prod --frozen-lockfile --ignore-scripts
+RUN --mount=type=cache,id=pnpm-convert,target=/pnpm/store \
+  pnpm --store-dir=/pnpm/store --filter @archwayai/convert-admin... install --prod --frozen-lockfile --ignore-scripts
 
 FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 WORKDIR /app

@@ -29,7 +29,7 @@ apps/api/src/runtime/env.ts. Existing .env files are preserved unless --force is
 
 Options:
   --force  Overwrite an existing .env file with fresh secrets.
-  --up     Run `docker compose up -d --build` after ensuring .env exists.
+  --up     Run `docker compose up -d --build --wait` after ensuring .env exists.
 EOF
       exit 0
       ;;
@@ -56,6 +56,8 @@ if [[ -f "$ENV_FILE" && "$FORCE" -ne 1 ]]; then
   echo "Keeping existing ${ENV_FILE} (pass --force to regenerate)."
 else
   POSTGRES_PASSWORD="$(rand_hex 24)"
+  CONVERT_API_DB_PASSWORD="$(rand_hex 24)"
+  CONVERT_WORKER_DB_PASSWORD="$(rand_hex 24)"
   CONVERT_SUBJECT_HASH_KEY="$(rand_hex 32)"
   CONVERT_PROVIDER_SECRET="$(rand_hex 32)"
   CONVERT_ADMIN_TOKEN="$(rand_hex 32)"
@@ -75,7 +77,11 @@ POSTGRES_PORT=5432
 POSTGRES_DB=convert
 POSTGRES_USER=postgres
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
-DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:5432/convert
+CONVERT_API_DB_PASSWORD=${CONVERT_API_DB_PASSWORD}
+CONVERT_WORKER_DB_PASSWORD=${CONVERT_WORKER_DB_PASSWORD}
+MIGRATION_DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:5432/convert
+DATABASE_URL=postgresql://convert_api:${CONVERT_API_DB_PASSWORD}@127.0.0.1:5432/convert
+WORKER_DATABASE_URL=postgresql://convert_worker:${CONVERT_WORKER_DB_PASSWORD}@127.0.0.1:5432/convert
 PG_POOL_MAX=10
 CONVERT_RUN_MIGRATIONS=false
 CONVERT_ALLOW_UNBOUND_HOST=true
@@ -96,14 +102,14 @@ EOF
 fi
 
 if [[ "$RUN_UP" -eq 1 ]]; then
-  exec docker compose -f "${REPO_ROOT}/docker-compose.yml" up -d --build
+  exec docker compose -f "${REPO_ROOT}/docker-compose.yml" up -d --build --wait
 fi
 
 cat <<'EOF'
 
 Next steps:
-  1. Start PostgreSQL 18, migrations, API (:4420), worker, and Admin (:3197):
-       docker compose up -d --build
+  1. Start PostgreSQL 18, migrations, least-privilege roles, API (:4420), worker, and Admin (:3197):
+       docker compose up -d --build --wait
   2. Verify health and readiness:
        curl -fsS http://127.0.0.1:4420/health
        curl -fsS http://127.0.0.1:4420/ready

@@ -7,13 +7,15 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY --parents apps/api/package.json packages/*/package.json ./
 
 FROM workspace AS build
-RUN pnpm --filter @archwayai/convert-api... install --frozen-lockfile --ignore-scripts
+RUN --mount=type=cache,id=pnpm-convert,target=/pnpm/store \
+  pnpm --store-dir=/pnpm/store --filter @archwayai/convert-api... install --frozen-lockfile --ignore-scripts
 COPY tsconfig.base.json ./
 COPY --parents apps/api/tsconfig*.json apps/api/src packages/*/tsconfig*.json packages/*/src ./
 RUN pnpm --filter @archwayai/convert-api... build
 
 FROM workspace AS dependencies
-RUN pnpm --filter @archwayai/convert-api... install --prod --frozen-lockfile --ignore-scripts
+RUN --mount=type=cache,id=pnpm-convert,target=/pnpm/store \
+  pnpm --store-dir=/pnpm/store --filter @archwayai/convert-api... install --prod --frozen-lockfile --ignore-scripts
 
 FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 WORKDIR /app

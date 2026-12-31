@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18
+    image: postgres:18-alpine
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-convert}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
@@ -16,6 +16,7 @@ services:
       retries: 20
 
   migrate:
+    image: archway-convert-api:local
     build:
       context: .
       dockerfile: Dockerfile
@@ -29,13 +30,52 @@ services:
     command: ["node", "packages/db/dist/cli.js", "migrate"]
     restart: "no"
 
+  db-roles:
+    image: postgres:18-alpine
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}
+      PGDATABASE: ${POSTGRES_DB:-convert}
+      CONVERT_API_DB_PASSWORD: ${CONVERT_API_DB_PASSWORD:?Run ./scripts/quickstart.sh first}
+      CONVERT_WORKER_DB_PASSWORD: ${CONVERT_WORKER_DB_PASSWORD:?Run ./scripts/quickstart.sh first}
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        psql -v ON_ERROR_STOP=1 -v api_pw="$$CONVERT_API_DB_PASSWORD" -v worker_pw="$$CONVERT_WORKER_DB_PASSWORD" <<'SQL'
+        SELECT format(
+          CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'convert_api')
+            THEN 'ALTER ROLE convert_api WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS'
+            ELSE 'CREATE ROLE convert_api LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS'
+          END,
+          :'api_pw'
+        ) \gexec
+        SELECT format(
+          CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'convert_worker')
+            THEN 'ALTER ROLE convert_worker WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOBYPASSRLS'
+            ELSE 'CREATE ROLE convert_worker LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOBYPASSRLS'
+          END,
+          :'worker_pw'
+        ) \gexec
+        GRANT convert_app, convert_shop_lookup TO convert_api WITH SET TRUE;
+        GRANT convert_workflow_worker, convert_app TO convert_worker WITH SET TRUE;
+        SELECT format('REVOKE TEMP ON DATABASE %I FROM convert_api, convert_worker', current_database()) \gexec
+        SQL
+    restart: "no"
+
   api:
+    image: archway-convert-api:local
     build:
       context: .
       dockerfile: Dockerfile
       target: api
     depends_on:
-      migrate:
+      db-roles:
         condition: service_completed_successfully
     env_file:
       - .env
@@ -43,7 +83,7 @@ services:
       NODE_ENV: development
       HOST: 0.0.0.0
       PORT: 4420
-      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
+      DATABASE_URL: postgresql://convert_api:${CONVERT_API_DB_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
       CONVERT_RUN_MIGRATIONS: "false"
       CONVERT_ALLOW_UNBOUND_HOST: "true"
       CONVERT_DATABASE_SSL_OPTIONAL: "true"
@@ -62,20 +102,24 @@ services:
       retries: 15
 
   worker:
+    image: archway-convert-api:local
     build:
       context: .
       dockerfile: Dockerfile
-      target: worker
+      target: api
     depends_on:
-      migrate:
+      db-roles:
         condition: service_completed_successfully
     env_file:
       - .env
     environment:
       NODE_ENV: development
-      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
+      DATABASE_URL: postgresql://convert_worker:${CONVERT_WORKER_DB_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
       CONVERT_RUN_MIGRATIONS: "false"
       CONVERT_DATABASE_SSL_OPTIONAL: "true"
+    command: ["node", "apps/api/dist/runtime/worker.js"]
+    healthcheck:
+      disable: true
 
   admin:
     build:
@@ -93,6 +137,18 @@ services:
       # when connecting to a live workspace.
     ports:
       - "127.0.0.1:${ADMIN_PORT:-3197}:3197"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3197/api/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      start_period: 15s
+      retries: 15
 
 volumes:
   convert_pgdata:

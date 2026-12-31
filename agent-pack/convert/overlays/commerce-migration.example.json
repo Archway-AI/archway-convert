@@ -4,10 +4,10 @@
   "host": {
     "adapter": "commerce",
     "deployment": "archway-commerce",
-    "shopDomain": "shop.pilot-storybook.example",
+    "shopDomain": "shop.fieldwork-goods.example",
     "shopId": null,
     "checkoutBlockProviderId": null,
-    "secretSlotRef": "doppler:client-pilot-example/commerce:ARCHWAY_COMMERCE_ADMIN_TOKEN",
-    "webhookSecretSlotRef": "doppler:client-pilot-example/commerce:ARCHWAY_COMMERCE_WEBHOOK_HMAC"
+    "secretSlotRef": "vault:merchant-pilot/commerce:ARCHWAY_COMMERCE_ADMIN_TOKEN",
+    "webhookSecretSlotRef": "vault:merchant-pilot/commerce:ARCHWAY_COMMERCE_WEBHOOK_HMAC"
   }
 }

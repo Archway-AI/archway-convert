@@ -2,10 +2,10 @@
   "overlayKey": "ca-production",
   "description": "Canada production store: CAD thresholds, Canada-only targeting, no gift wrap add-on.",
   "host": {
-    "shopDomain": "pilot-storybook-ca.myshopify.com",
+    "shopDomain": "fieldwork-goods-ca.myshopify.com",
     "shopId": "100000102",
-    "secretSlotRef": "doppler:client-pilot-example/prd_ca:SHOPIFY_ADMIN_TOKEN",
-    "webhookSecretSlotRef": "doppler:client-pilot-example/prd_ca:SHOPIFY_WEBHOOK_HMAC"
+    "secretSlotRef": "vault:merchant-pilot/prd_ca:SHOPIFY_ADMIN_TOKEN",
+    "webhookSecretSlotRef": "vault:merchant-pilot/prd_ca:SHOPIFY_WEBHOOK_HMAC"
   },
   "currencyCode": "CAD",
   "thresholdOverrides": {

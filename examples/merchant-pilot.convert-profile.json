@@ -144,16 +144,16 @@
       "write_orders"
     ],
     "secretSlotRef": "vault:merchant-pilot/dev:SHOPIFY_ADMIN_TOKEN",
-    "shopDomain": "pilot-storybook-example.myshopify.com",
+    "shopDomain": "fieldwork-goods-example.myshopify.com",
     "shopId": "100000001",
     "webhookSecretSlotRef": "vault:merchant-pilot/dev:SHOPIFY_WEBHOOK_HMAC"
   },
   "landingPages": [
     {
-      "cmsDocumentRef": "cms://documents/personalized-storybook-gift-guide",
+      "cmsDocumentRef": "cms://documents/fieldwork-ceramic-gift-guide",
       "enabled": true,
-      "key": "lp_personalized_storybook_gift",
-      "mdxBlocksRef": "mdx://bundles/storybook-gift-hero-v1",
+      "key": "lp_fieldwork_ceramic_gift",
+      "mdxBlocksRef": "mdx://bundles/fieldwork-gift-hero-v1",
       "offerBindings": [
         {
           "badge": "Most Gifted",
@@ -168,7 +168,7 @@
         }
       ],
       "rulesetKey": "rs_thank_you_monetize",
-      "slug": "personalized-storybook-gifts",
+      "slug": "fieldwork-ceramic-gifts",
       "targeting": {
         "countries": [
           "CA",
@@ -179,7 +179,7 @@
           "tiktok"
         ]
       },
-      "title": "Personalized Storybook Gift Collection"
+      "title": "Fieldwork Ceramic Gift Collection"
     }
   ],
   "rulesets": [

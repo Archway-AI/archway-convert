@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Archway-AI/archway-convert/actions/workflows/ci.yml/badge.svg)](https://github.com/Archway-AI/archway-convert/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Rust WASM <256 KiB](https://img.shields.io/badge/Shopify_Functions_WASM-%3C256_KiB-orange.svg)](crates/convert-kernel)
+[![Shopify Functions WASM <256 KiB](https://img.shields.io/badge/Shopify_Functions_WASM-%3C256_KiB-orange.svg)](docs/shopify-plus-deploy.md)
 [![PostgreSQL 18+](https://img.shields.io/badge/PostgreSQL-18%2B-336791.svg)](docs/database.md)
 
 Self-hosted conversion-rate optimization, merchandising, and holdout-lift experimentation for Shopify Plus and Archway Commerce. Licensed under Apache-2.0.
@@ -11,7 +11,7 @@ Self-hosted conversion-rate optimization, merchandising, and holdout-lift experi
 
 VWO, Rebuy, and AfterSell run closed black-box rulesets, bill percentages of attributed GMV, and inject opaque client scripts into carts and checkouts. Archway Convert gives you a deterministic Rust/WASM engine, PostgreSQL 18 multi-tenant isolation, and Git-governed merchandising profiles you own end to end.
 
-- **Deterministic Rust/WASM rules kernel.** `crates/convert-kernel` compiles to byte-reproducible WebAssembly for the API, browser SDK, and Shopify Functions (`shopify-discounts` and `shopify-cart-transform` binaries stay strictly under `256 KiB`).
+- **Deterministic Rust/WASM rules kernel.** `crates/convert-kernel` compiles to byte-reproducible WebAssembly for the API, browser SDK (core `convert_kernel.wasm` stays under its `800 KiB` budget; see [performance budgets](docs/performance-budgets.md)), and Shopify Functions (`shopify-discounts` and `shopify-cart-transform` binaries stay strictly under `256 KiB`).
 - **Holdout-lift experiments.** Sticky HMAC-SHA256 bucketing pairs treatment offers with explicit `control_holdout` variants and zero-PII exposure tracking to measure true incremental revenue.
 - **Native Shopify Functions and checkout extensions.** Ships declarative Shopify Checkout UI, Post-Purchase, Discounts, and Cart Transform extensions aligned to Shopify API `2026-10`.
 - **Forced PostgreSQL 18 RLS.** All 30 tables enforce `ENABLE + FORCE ROW LEVEL SECURITY` via transaction-local `app.workspace_id` under least-privilege roles (`convert_app`, `convert_workflow_worker`, `convert_shop_lookup`).
@@ -46,10 +46,10 @@ cd archway-convert
 ./scripts/quickstart.sh
 ```
 
-3. Start PostgreSQL 18, migrations, API (`:4420`), worker, and Admin (`:3197`).
+3. Start PostgreSQL 18, migrations, least-privilege roles (`convert_api`, `convert_worker`), API (`:4420`), worker, and Admin (`:3197`).
 
 ```sh
-docker compose up -d --build
+docker compose up -d --build --wait
 ```
 
 Verify the running service with `curl`:
@@ -63,7 +63,7 @@ curl -fsS http://127.0.0.1:4420/ready
 curl -fsS http://127.0.0.1:4420/v1/config/schema.json | head -c 200
 
 # Trace an inline ruleset evaluation against a provisioned tenant (zero exposure writes)
-source .env
+set -a && . ./.env && set +a
 curl -fsS -X POST http://127.0.0.1:4420/v1/debug/trace-offer \
   -H "authorization: Bearer ${CONVERT_ADMIN_TOKEN}" \
   -H "content-type: application/json" \
@@ -103,13 +103,14 @@ After `./scripts/quickstart.sh` and starting PostgreSQL 18 (`docker compose up -
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm build
-set -a && source .env && set +a
-pnpm db:migrate
-pnpm db:verify
+set -a && . ./.env && set +a
+DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm db:migrate
+DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm db:verify
+docker compose run --rm db-roles
 pnpm start
 ```
 
-`pnpm start` and `pnpm dev` load `.env` automatically with `--env-file-if-exists=.env`. Run the background worker in a second shell with `pnpm start:worker`.
+`pnpm start` and `pnpm dev` load `.env` automatically with `--env-file-if-exists=.env`. Run the background worker in a second shell with `DATABASE_URL="$WORKER_DATABASE_URL" pnpm start:worker`.
 
 ## Rust and WebAssembly toolchain
 
