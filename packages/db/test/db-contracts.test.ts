@@ -8,12 +8,21 @@ const REPO_ROOT = resolve(import.meta.dirname, "../../..");
 const SCRIPT = join(REPO_ROOT, "scripts/check-db-contracts.mjs");
 const REAL_MIGRATIONS = join(REPO_ROOT, "packages/db/migrations");
 
-function copyRealMigrations(): string {
+function copyRealMigrations(): { dir: string; maxNum: number } {
   const dir = mkdtempSync(join(tmpdir(), "convert-db-contracts-mig-"));
+  let maxNum = 0;
   for (const name of readdirSync(REAL_MIGRATIONS)) {
     copyFileSync(join(REAL_MIGRATIONS, name), join(dir, name));
+    const match = /^(\d{4})_.*\.sql$/.exec(name);
+    if (match) {
+      maxNum = Math.max(maxNum, Number(match[1]));
+    }
   }
-  return dir;
+  return { dir, maxNum };
+}
+
+function padMigration(num: number): string {
+  return String(num).padStart(4, "0");
 }
 
 describe("scripts/check-db-contracts.mjs static PG18 & Wave 3B contract gate", () => {
@@ -24,10 +33,11 @@ describe("scripts/check-db-contracts.mjs static PG18 & Wave 3B contract gate", (
   });
 
   it("rejects non-contiguous migration numbers and dirty schema.sql headers", () => {
-    const dir = copyRealMigrations();
+    const { dir, maxNum } = copyRealMigrations();
+    const skipped = padMigration(maxNum + 2);
     try {
       writeFileSync(
-        join(dir, "0028_skipped_number.sql"),
+        join(dir, `${skipped}_skipped_number.sql`),
         "SET LOCAL lock_timeout = '5s';\nSELECT 1;\n",
         "utf8",
       );
@@ -36,7 +46,7 @@ describe("scripts/check-db-contracts.mjs static PG18 & Wave 3B contract gate", (
         encoding: "utf8",
       });
       expect(run.status).toBe(1);
-      expect(run.stderr).toContain("non-contiguous migration number 0028");
+      expect(run.stderr).toContain(`non-contiguous migration number ${skipped}`);
       expect(run.stderr).toContain("volatile pg_dump line");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -44,10 +54,11 @@ describe("scripts/check-db-contracts.mjs static PG18 & Wave 3B contract gate", (
   });
 
   it("rejects SECURITY DEFINER missing pg_temp last, missing lock_timeout, and legacy tenant_id RLS in new migrations", () => {
-    const dir = copyRealMigrations();
+    const { dir, maxNum } = copyRealMigrations();
+    const next = padMigration(maxNum + 1);
     try {
       writeFileSync(
-        join(dir, "0027_bad_migration.sql"),
+        join(dir, `${next}_bad_migration.sql`),
         `CREATE TABLE convert.example_leak (
            id uuid primary key,
            tenant_id uuid not null
