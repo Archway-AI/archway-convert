@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { PHASE_PRODUCTION_SERVER } from "next/constants.js";
-import { requireBasePath, requireBuiltBasePath } from "./src/chrome.ts";
+import { requireBasePath } from "./src/base-path.ts";
+import { verifyAdminDist } from "./src/runtime-preflight.ts";
 
 const external = ["@archwayai/convert-config", "@archwayai/convert-db", "pg"];
 const basePath = requireBasePath(process.env.CONVERT_ADMIN_BASE_PATH);
@@ -25,8 +26,11 @@ const config = {
 /** @returns {import("next").NextConfig} */
 export default function nextConfig(phase) {
   if (phase === PHASE_PRODUCTION_SERVER) {
-    const manifest = new URL("./dist/routes-manifest.json", import.meta.url);
-    requireBuiltBasePath(basePath, JSON.parse(readFileSync(manifest, "utf8")).basePath);
+    verifyAdminDist({
+      distDir: fileURLToPath(new URL("./dist", import.meta.url)),
+      configuredBasePath: basePath,
+      checkWritableCache: process.env.CONVERT_ADMIN_READONLY_DIST !== "1",
+    });
   }
   return config;
 }
