@@ -143,10 +143,10 @@
       "read_products",
       "write_orders"
     ],
-    "secretSlotRef": "doppler:client-pilot-example/dev:SHOPIFY_ADMIN_TOKEN",
+    "secretSlotRef": "vault:merchant-pilot/dev:SHOPIFY_ADMIN_TOKEN",
     "shopDomain": "pilot-storybook-example.myshopify.com",
     "shopId": "100000001",
-    "webhookSecretSlotRef": "doppler:client-pilot-example/dev:SHOPIFY_WEBHOOK_HMAC"
+    "webhookSecretSlotRef": "vault:merchant-pilot/dev:SHOPIFY_WEBHOOK_HMAC"
   },
   "landingPages": [
     {

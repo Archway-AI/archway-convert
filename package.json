@@ -12,7 +12,12 @@
   },
   "scripts": {
     "build": "pnpm -r build",
+    "start": "node --env-file-if-exists=.env apps/api/dist/runtime/serve.js",
+    "start:worker": "node --env-file-if-exists=.env apps/api/dist/runtime/worker.js",
+    "start:admin": "pnpm --filter @archwayai/convert-admin start",
+    "dev": "pnpm --filter @archwayai/convert-api... build && node --env-file-if-exists=.env --watch apps/api/dist/runtime/serve.js",
     "test": "pnpm -r test",
+    "test:unit": "pnpm --filter @archwayai/convert-rules-engine --filter @archway/convert-sdk --filter @archwayai/convert-functions-bridge --filter @archwayai/convert-landing-pages --filter @archwayai/convert-post-purchase --filter @archwayai/convert-admin --filter './extensions/*' test",
     "typecheck": "pnpm -r typecheck",
     "lint": "oxlint && prettier --check .",
     "format": "prettier --write .",

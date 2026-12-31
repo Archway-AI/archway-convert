@@ -1,0 +1,98 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-convert}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - convert_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-convert}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
+    command: ["node", "packages/db/dist/cli.js", "migrate"]
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: development
+      HOST: 0.0.0.0
+      PORT: 4420
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
+      CONVERT_RUN_MIGRATIONS: "false"
+      CONVERT_ALLOW_UNBOUND_HOST: "true"
+      CONVERT_DATABASE_SSL_OPTIONAL: "true"
+    ports:
+      - "127.0.0.1:${PORT:-4420}:4420"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4420/ready',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
+      CONVERT_RUN_MIGRATIONS: "false"
+      CONVERT_DATABASE_SSL_OPTIONAL: "true"
+
+  admin:
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOSTNAME: 0.0.0.0
+      PORT: 3197
+      CONVERT_ADMIN_ORIGIN: ${CONVERT_ADMIN_ORIGIN:-http://localhost:3197}
+      # Admin boots in interactive preview mode by default. Set CONVERT_API_URL and auth settings
+      # when connecting to a live workspace.
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-3197}:3197"
+
+volumes:
+  convert_pgdata:

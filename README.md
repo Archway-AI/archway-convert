@@ -1,33 +1,161 @@
-# archway-convert
+# Archway Convert
 
-Conversion-rate optimization and merchandising for Shopify Plus and Archway Commerce: rules-driven upsells, checkout blocks, post-purchase offers, and experiments with holdout lift.
+[![CI](https://github.com/Archway-AI/archway-convert/actions/workflows/ci.yml/badge.svg)](https://github.com/Archway-AI/archway-convert/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Rust WASM <256 KiB](https://img.shields.io/badge/Shopify_Functions_WASM-%3C256_KiB-orange.svg)](crates/convert-kernel)
+[![PostgreSQL 18+](https://img.shields.io/badge/PostgreSQL-18%2B-336791.svg)](docs/database.md)
 
-## Workspace
+Self-hosted conversion-rate optimization, merchandising, and holdout-lift experimentation for Shopify Plus and Archway Commerce. Licensed under Apache-2.0.
 
-- `packages/rules-engine`: deterministic ruleset evaluator and A/B bucketing
-- `packages/db`: PostgreSQL 18 schema, migrations, and RLS tenant transactions
-- `packages/config`: `convert-profile.json` schema, diff/plan/apply, and CLI
-- `packages/host`: host port, orders consumer, and workflow jobs
-- `packages/functions-bridge`: Shopify Functions reconciler
-- `packages/landing-pages`, `packages/post-purchase`, `packages/mcp`, `packages/sdk`
-- `apps/api`: Hono API; `apps/admin`: admin console
-- `crates/convert-kernel`: Rust kernel
-- `extensions/*`: Shopify checkout, cart, discount, and post-purchase extensions
-- `examples/merchant-pilot.convert-profile.json`: example profile
+## Why Archway Convert
 
-## Development
+VWO, Rebuy, and AfterSell run closed black-box rulesets, bill percentages of attributed GMV, and inject opaque client scripts into carts and checkouts. Archway Convert gives you a deterministic Rust/WASM engine, PostgreSQL 18 multi-tenant isolation, and Git-governed merchandising profiles you own end to end.
 
-Requires Node >= 24.11.0, pnpm 10.x, and PostgreSQL 18 (or `TEST_DATABASE_URL`).
+- **Deterministic Rust/WASM rules kernel.** `crates/convert-kernel` compiles to byte-reproducible WebAssembly for the API, browser SDK, and Shopify Functions (`shopify-discounts` and `shopify-cart-transform` binaries stay strictly under `256 KiB`).
+- **Holdout-lift experiments.** Sticky HMAC-SHA256 bucketing pairs treatment offers with explicit `control_holdout` variants and zero-PII exposure tracking to measure true incremental revenue.
+- **Native Shopify Functions and checkout extensions.** Ships declarative Shopify Checkout UI, Post-Purchase, Discounts, and Cart Transform extensions aligned to Shopify API `2026-10`.
+- **Forced PostgreSQL 18 RLS.** All 30 tables enforce `ENABLE + FORCE ROW LEVEL SECURITY` via transaction-local `app.workspace_id` under least-privilege roles (`convert_app`, `convert_workflow_worker`, `convert_shop_lookup`).
+- **Governed Config-as-Code and MCP.** Manage rulesets, blocks, experiments, surveys, and landing pages (`examples/merchant-pilot.convert-profile.json`, `archway.convert.config.v1`) with dry-run `plan`, `diff`, and `apply` over HTTP, CLI, or MCP.
 
-```sh
-pnpm install --ignore-scripts
-pnpm verify
+## Architecture
+
+```mermaid
+flowchart LR
+  Storefront["Storefront and Checkout (SDK + Shopify Extensions)"] -->|Signed offers, promos, surveys| API["Convert API (Hono + Node 24, :4420)"]
+  Admin["Convert Admin (Next.js 16, :3197)"] -->|Config-as-Code and analytics| API
+  API -->|Deterministic rules and bucketing| Kernel["convert-kernel (Rust/WASM)"]
+  API -->|app.workspace_id + FORCE RLS| PG["PostgreSQL 18 (convert_app role)"]
+  Worker["Background Worker (Workflows, Rollups, Retention)"] -->|convert_workflow_worker| PG
+  Hosts["Shopify Plus and Archway Commerce"] -->|Webhooks and Functions sync| API
 ```
 
-See `docs/deployment.md` and `docs/shopify-plus-deploy.md`.
+## 60-second quickstart
 
-Licensed under Apache-2.0 (`LICENSE`).
+Requires Docker with Compose v2 (or Node 24.11+, pnpm 10.x, and PostgreSQL 18 for native runs).
 
-## Design
+1. Clone the repository.
 
-[DESIGN.md](DESIGN.md) says how Convert uses the shared Archway frame, sign-in and design rules. Read it before you change a screen.
+```sh
+git clone https://github.com/Archway-AI/archway-convert.git
+cd archway-convert
+```
+
+2. Generate a local `.env` with strong random secrets (`umask 077`, mode `0600`).
+
+```sh
+./scripts/quickstart.sh
+```
+
+3. Start PostgreSQL 18, migrations, API (`:4420`), worker, and Admin (`:3197`).
+
+```sh
+docker compose up -d --build
+```
+
+Verify the running service with `curl`:
+
+```sh
+# Liveness and PostgreSQL 18 readiness
+curl -fsS http://127.0.0.1:4420/health
+curl -fsS http://127.0.0.1:4420/ready
+
+# Public Config-as-Code JSON Schema (archway.convert.config.v1)
+curl -fsS http://127.0.0.1:4420/v1/config/schema.json | head -c 200
+
+# Trace an inline ruleset evaluation against a provisioned tenant (zero exposure writes)
+source .env
+curl -fsS -X POST http://127.0.0.1:4420/v1/debug/trace-offer \
+  -H "authorization: Bearer ${CONVERT_ADMIN_TOKEN}" \
+  -H "content-type: application/json" \
+  -d '{
+    "tenantId": "<tenant-uuid>",
+    "ruleset": {
+      "id": "rs_smoke",
+      "name": "Gift wrap smoke",
+      "version": 1,
+      "enabled": true,
+      "maxResults": 1,
+      "rules": [{
+        "id": "r_gt_25",
+        "priority": 10,
+        "match": "all",
+        "conditions": [{ "type": "cart_subtotal", "minCents": 2500 }],
+        "action": { "type": "static_variants", "variantIds": ["gid://shopify/ProductVariant/1000000001"] }
+      }]
+    },
+    "context": {
+      "countryCode": "US",
+      "cart": {
+        "currencyCode": "USD",
+        "subtotalCents": 4900,
+        "lines": [{ "lineId": "l1", "productId": "gid://shopify/Product/2001", "variantId": "gid://shopify/ProductVariant/1000000002", "quantity": 1, "unitPriceCents": 4900 }]
+      }
+    }
+  }'
+```
+
+Open Admin Console at `http://localhost:3197` (interactive preview mode by default).
+
+### Run natively with Node 24
+
+After `./scripts/quickstart.sh` and starting PostgreSQL 18 (`docker compose up -d postgres`):
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm build
+set -a && source .env && set +a
+pnpm db:migrate
+pnpm db:verify
+pnpm start
+```
+
+`pnpm start` and `pnpm dev` load `.env` automatically with `--env-file-if-exists=.env`. Run the background worker in a second shell with `pnpm start:worker`.
+
+## Rust and WebAssembly toolchain
+
+TypeScript and JavaScript contributors do not need Rust installed. The byte-reproducible WASM binary and its manifest are committed under `packages/rules-engine/wasm/convert_kernel.wasm` and verified in CI.
+
+Install Rust only when editing `crates/convert-kernel` or building Shopify Functions locally. The repository pins the Rust toolchain in [`rust-toolchain.toml`](rust-toolchain.toml) (`1.100.1` with `rustfmt`, `clippy`, and `wasm32-unknown-unknown`; add `wasm32-wasip1` for Shopify Function builds).
+
+## Workspace layout
+
+- `crates/convert-kernel`: Rust ruleset evaluator and Shopify Function WASM crate
+- `packages/rules-engine`: deterministic ruleset evaluator, prebuilt WASM loader, and HMAC A/B bucketing
+- `packages/db`: PostgreSQL 18 schema (`0001`..`0028`), single-source migration CLI, and RLS transactions
+- `packages/config`: `convert-profile.json` and `archway.convert.config.v1` schema, overlays, diff/plan/apply, and CLI
+- `packages/host`: host port, orders/co-purchase consumer, and durable workflow jobs
+- `packages/functions-bridge`: Shopify Functions reconciler
+- `packages/landing-pages`, `packages/post-purchase`, `packages/mcp`, `packages/sdk`: storefront SDK and surface packages
+- `apps/api`: Hono HTTP API and background worker
+- `apps/admin`: Next.js 16 merchant admin console
+- `extensions/`: Shopify Checkout UI, Post-Purchase, Discounts, and Cart Transform extensions
+- `examples/merchant-pilot.convert-profile.json`: example merchant profile
+
+## Verification and testing
+
+Run unit tests and static checks without PostgreSQL 18:
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm verify:static
+pnpm test:unit
+```
+
+Run the full suite (including PostgreSQL 18 RLS, migration, host, and API integration tests) against a disposable PostgreSQL 18 instance:
+
+```sh
+TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres pnpm verify
+```
+
+## Documentation and design
+
+- [Database architecture and PG18 RLS](docs/database.md)
+- [Deployment and runtime operations](docs/deployment.md)
+- [Shopify Plus deployment checklist](docs/shopify-plus-deploy.md)
+- [Performance budgets](docs/performance-budgets.md)
+- [Admin design rules](DESIGN.md)
+- [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution details.
