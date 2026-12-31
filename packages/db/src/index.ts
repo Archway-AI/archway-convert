@@ -1,4 +1,12 @@
-export { migrate, MigrationChecksumError, type MigrateResult } from "./migrate.ts";
+export {
+  DatabaseVerificationError,
+  migrate,
+  MigrationChecksumError,
+  verifyDatabase,
+  type DatabaseVerificationDetails,
+  type MigrateResult,
+  type VerifyDatabaseResult,
+} from "./migrate.ts";
 export {
   assertValidTenantId,
   CONVERT_APP_ROLE,
