@@ -26,6 +26,7 @@ describe("PG18 readTenantRevision", () => {
       [tenantA],
     );
     let queries = 0;
+    const statements: string[] = [];
     const counting = {
       connect: async () => {
         const client = await db.pool.connect();
@@ -33,6 +34,7 @@ describe("PG18 readTenantRevision", () => {
         const release = client.release.bind(client);
         (client as { query: unknown }).query = (...args: unknown[]) => {
           queries++;
+          statements.push(String(args[0]));
           return query(...args);
         };
         (client as { release: unknown }).release = (destroy?: boolean) => {
@@ -49,6 +51,8 @@ describe("PG18 readTenantRevision", () => {
       snapshot_revision: "41",
     });
     expect(queries).toBe(1);
+    expect(statements[0]).toContain("set_config('app.workspace_id'");
+    expect(statements[0]).not.toContain("app.current_tenant_id");
   });
 
   it("returns null for an unknown tenant and never sees another tenant's row", async () => {
@@ -105,6 +109,7 @@ describe("PG18 readTenantRevision", () => {
       });
     } finally {
       await login.end();
+      await db.pool.query("drop role rev_login");
     }
   });
 
@@ -113,19 +118,35 @@ describe("PG18 readTenantRevision", () => {
     const locker = new pg.Client({ connectionString: db.connectionString });
     await locker.connect();
     try {
+      const before = await single.query<{ pid: number; role: string }>(
+        "select pg_backend_pid() as pid, current_user as role",
+      );
       await locker.query("begin; lock table convert.tenants in access exclusive mode");
       await expect(readTenantRevision(single, tenantA, { statementTimeoutMs: 50 })).rejects.toThrow(
         /statement timeout/,
       );
-      await locker.query("rollback");
-      // The same physical connection serves the next tenant with no leaked role, tenant, or transaction.
-      expect((await readTenantRevision(single, tenantB))?.status).toBe("paused");
-      const state = await single.query<{ role: string; tenant: string | null; tx: string }>(
-        `select current_user as role, nullif(current_setting('app.current_tenant_id', true), '') as tenant,
+      const state = await single.query<{
+        pid: number;
+        role: string;
+        tenant: string | null;
+        legacy: string | null;
+        tx: string;
+      }>(
+        `select pg_backend_pid() as pid, current_user as role,
+                nullif(current_setting('app.workspace_id', true), '') as tenant,
+                nullif(current_setting('app.current_tenant_id', true), '') as legacy,
                 current_setting('statement_timeout') as tx`,
       );
-      expect(state.rows[0]).toMatchObject({ tenant: null, tx: "0" });
-      expect(state.rows[0]?.role).not.toBe("convert_app");
+      expect(state.rows[0]).toEqual({
+        pid: before.rows[0]!.pid,
+        role: before.rows[0]!.role,
+        tenant: null,
+        legacy: null,
+        tx: "0",
+      });
+      expect(state.rows[0]!.role).not.toBe("convert_app");
+      await locker.query("rollback");
+      expect((await readTenantRevision(single, tenantB))?.status).toBe("paused");
     } finally {
       await locker.end();
       await single.end();

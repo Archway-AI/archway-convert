@@ -43,12 +43,13 @@ interface OrderTransaction {
   receipt?: ReceiptStatement;
   outcome?: string;
   errors: string[];
+  scope?: { workspace: string | null; legacy: string | null; emitted: string[] };
 }
 
 function observeOrderWriter(
   pool: TestDb["pool"],
   options: {
-    legacy?: boolean;
+    mode?: "canonical" | "dual" | "legacy";
     afterBegin?: (transaction: OrderTransaction) => Promise<void>;
     beforeCommit?: (transaction: OrderTransaction) => Promise<void>;
     afterCommit?: (transaction: OrderTransaction) => Promise<void>;
@@ -67,9 +68,15 @@ function observeOrderWriter(
       return Object.assign(Object.create(client) as typeof client, {
         query: (async (...args: unknown[]) => {
           if (typeof args[0] !== "string") return run(...args);
-          const sql = options.legacy
-            ? args[0].replace(/, set_config\('app\.workspace_id', '[^']+', true\)/, "")
-            : args[0];
+          const sql = args[0].replace(
+            /set_config\('app\.workspace_id', '([^']+)', true\)/,
+            (setting, tenantId: string) =>
+              options.mode === "legacy"
+                ? `set_config('app.current_tenant_id', '${tenantId}', true)`
+                : options.mode === "dual"
+                  ? `${setting}, set_config('app.current_tenant_id', '${tenantId}', true)`
+                  : setting,
+          );
           args[0] = sql;
           try {
             if (sql === "commit") {
@@ -80,6 +87,16 @@ function observeOrderWriter(
               }
             }
             const result = await run(...args);
+            const emitted = [
+              ...sql.matchAll(/set_config\('(app\.(?:workspace_id|current_tenant_id))'/g),
+            ].map((match) => match[1]!);
+            if (emitted.length) {
+              const scope = await query<{ workspace: string | null; legacy: string | null }>(
+                `select nullif(current_setting('app.workspace_id', true), '') as workspace,
+                        nullif(current_setting('app.current_tenant_id', true), '') as legacy`,
+              );
+              transaction.scope = { ...scope.rows[0]!, emitted };
+            }
             if (sql.startsWith("begin")) await options.afterBegin?.(transaction);
             if (sql.includes("insert into convert.order_receipts")) {
               const batch = sql.includes("from unnest");
@@ -490,15 +507,15 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
     expect(JSON.stringify(hostPort.events)).not.toContain("cart-treated-1");
   });
 
-  it("applies concurrent scalar and batch deliveries with legacy and dual scopes exactly once", async () => {
+  it("applies concurrent scalar and batch deliveries with canonical and dual scopes exactly once", async () => {
     const tenantC = (await provisionPilotTenant(db.pool, "1003")).tenantId;
     const products = ["K", "L", "M", "N"];
     const bothOpen = deferred<void>();
     const overlappingPids: number[] = [];
-    const writers = [true, false].map((legacy) => {
+    const writers = (["canonical", "dual"] as const).map((mode) => {
       let first = true;
       return observeOrderWriter(db.pool, {
-        legacy,
+        mode,
         async afterBegin({ pid }) {
           if (!first) return;
           first = false;
@@ -529,7 +546,15 @@ describe("orders/create consumer on PostgreSQL 18 with FORCE RLS", () => {
     expect(new Set(overlappingPids)).toEqual(
       new Set(writers.map(({ transactions }) => transactions[0]!.pid)),
     );
-    for (const { transactions } of writers) {
+    for (const [index, { transactions }] of writers.entries()) {
+      const dual = index === 1;
+      expect(transactions.map(({ scope }) => scope)).toEqual(
+        transactions.map(() => ({
+          workspace: tenantC,
+          legacy: dual ? tenantC : null,
+          emitted: dual ? ["app.workspace_id", "app.current_tenant_id"] : ["app.workspace_id"],
+        })),
+      );
       expectCommittedReceipts(transactions, ["scalar", "batch"]);
       expect(transactions.map(({ receipt }) => receipt?.arbiter)).toEqual([
         "workspace_id",
@@ -1605,31 +1630,37 @@ describe("co-purchase rebuild after customers/redact", () => {
   });
 
   it.each([
-    { phase: "redaction", writer: "dual scope", redactionFirst: true, legacy: false, shop: "4099" },
+    {
+      phase: "redaction",
+      writer: "dual scope",
+      redactionFirst: true,
+      mode: "dual" as const,
+      shop: "4099",
+    },
     {
       phase: "redaction",
       writer: "legacy scope",
       redactionFirst: true,
-      legacy: true,
+      mode: "legacy" as const,
       shop: "4100",
     },
     {
       phase: "ingestion",
       writer: "dual scope",
       redactionFirst: false,
-      legacy: false,
+      mode: "dual" as const,
       shop: "4101",
     },
     {
       phase: "ingestion",
       writer: "legacy scope",
       redactionFirst: false,
-      legacy: true,
+      mode: "legacy" as const,
       shop: "4102",
     },
   ])(
     "commits a $writer receipt batch when $phase takes the redaction lock first",
-    async ({ redactionFirst, legacy, shop }) => {
+    async ({ redactionFirst, mode, shop }) => {
       const { tenantId } = await provisionPilotTenant(db.pool, shop);
       const gid = (id: string) => "gid://shopify/Order/" + id;
       const erasedId = "990011";
@@ -1747,7 +1778,7 @@ describe("co-purchase rebuild after customers/redact", () => {
       const batchGate = orderTransactionGate();
       const redactGate = orderTransactionGate();
       const writer = observeOrderWriter(db.pool, {
-        legacy,
+        mode,
         async afterCommit(transaction) {
           if (transaction.receipt?.submitted[0] === starter.orderId)
             await starterGate.pause(transaction);
@@ -1758,7 +1789,7 @@ describe("co-purchase rebuild after customers/redact", () => {
         },
       });
       const redactor = observeOrderWriter(db.pool, {
-        legacy: !legacy,
+        mode: mode === "legacy" ? "dual" : "legacy",
         beforeCommit: redactGate.pause,
       });
       const erase = createConvertCustomerRedactHandler({
@@ -1834,6 +1865,16 @@ describe("co-purchase rebuild after customers/redact", () => {
         await Promise.allSettled([started, deliveries, redaction]);
       }
       expectCommittedReceipts(writer.transactions, ["scalar", "batch"]);
+      expect(writer.transactions.map(({ scope }) => scope)).toEqual(
+        writer.transactions.map(() => ({
+          workspace: mode === "dual" ? tenantId : null,
+          legacy: tenantId,
+          emitted:
+            mode === "dual"
+              ? ["app.workspace_id", "app.current_tenant_id"]
+              : ["app.current_tenant_id"],
+        })),
+      );
       expectCommittedReceipts(redactor.transactions, [undefined]);
       const inserted = (redactionFirst ? eligible : candidates).map(({ orderId }) => orderId);
       expect(writer.transactions[1]?.receipt).toEqual({
@@ -1902,7 +1943,7 @@ describe("co-purchase rebuild after customers/redact", () => {
         orderToken: "late-" + entry.orderToken!,
       }));
       await seedLinks(late);
-      const replay = observeOrderWriter(db.pool, { legacy: !legacy });
+      const replay = observeOrderWriter(db.pool, { mode: mode === "legacy" ? "dual" : "legacy" });
       const replayOrders = [
         { ...late[0]!, orderId: erasedId },
         ...late,

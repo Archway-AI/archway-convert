@@ -69,10 +69,12 @@ describe("PG18 tenant transaction preamble", () => {
         const settings = await client.query<{
           role: string;
           tenant: string;
+          legacy: string | null;
           st: string;
           lt: string;
         }>(
-          `select current_user as role, current_setting('app.current_tenant_id') as tenant,
+          `select current_user as role, current_setting('app.workspace_id') as tenant,
+                  nullif(current_setting('app.current_tenant_id', true), '') as legacy,
                   current_setting('statement_timeout') as st, current_setting('lock_timeout') as lt`,
         );
         const own = await client.query("select workspace_id from convert.tenants");
@@ -83,9 +85,15 @@ describe("PG18 tenant transaction preamble", () => {
     // setup, the callback's two queries, commit.
     expect(log).toHaveLength(4);
     expect(log[0]).toMatch(
-      /^begin; set local role convert_app; select set_config\('app\.current_tenant_id'/,
+      /^begin; set local role convert_app; select set_config\('app\.workspace_id'/,
     );
-    expect(seen.settings).toEqual({ role: "convert_app", tenant: tenantA, st: "4s", lt: "1500ms" });
+    expect(seen.settings).toEqual({
+      role: "convert_app",
+      tenant: tenantA,
+      legacy: null,
+      st: "4s",
+      lt: "1500ms",
+    });
     expect(seen.tenants).toEqual([{ workspace_id: tenantA }]);
 
     const other = await withTenantTransaction(db.pool, tenantB, (client) =>
