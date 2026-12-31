@@ -45,8 +45,8 @@ function canonicalExposures(exposures: readonly ExposureRecord[]): ExposureRecor
 
 /**
  * Records exposures for one or more (experiment, subject) pairs and increments their daily rollup impressions
- * in a single PostgreSQL CTE round-trip. Migration 0024 adds a second unique index on workspace_id that the
- * tenant_id conflict target cannot arbitrate. Serialize first inserts on the same keys before taking exposure
+ * in a single PostgreSQL CTE round-trip. The legacy tenant_id unique index remains alongside the
+ * workspace_id conflict target. Serialize first inserts on the same keys before taking exposure
  * row locks, then follow the existing rollup lock hierarchy (`rollupLocksCte`). A repeat exposure of the same subject
  * only backfills a missing `order_id` on an unconverted exposure, never overwrites an established one, and never
  * counts a second impression.
@@ -81,7 +81,7 @@ export async function recordExposuresBatchDetailed(
        ) ordered_keys
      ), upserted as (
        insert into convert.experiment_exposures
-         (tenant_id, experiment_id, experiment_key, variant_key, is_holdout, subject_token_hash,
+         (workspace_id, experiment_id, experiment_key, variant_key, is_holdout, subject_token_hash,
           cart_token_hash, order_id, slot, currency_code, subtotal_cents, surface)
        select $1, x.experiment_id, x.experiment_key, x.variant_key, x.is_holdout, x.subject_token_hash,
               x.cart_token_hash, x.order_id, x.slot, x.currency_code, x.subtotal_cents, x.surface
@@ -92,7 +92,7 @@ export async function recordExposuresBatchDetailed(
               cart_token_hash, order_id, slot, currency_code, subtotal_cents, surface)
        cross join (select count(*) from exposure_locks) _exposure_locked
        order by x.experiment_key collate "C", x.subject_token_hash collate "C"
-       on conflict (tenant_id, experiment_key, subject_token_hash)
+       on conflict (workspace_id, experiment_key, subject_token_hash)
        do update set order_id = excluded.order_id
        where convert.experiment_exposures.order_id is null
          and convert.experiment_exposures.converted_at is null
@@ -106,14 +106,14 @@ export async function recordExposuresBatchDetailed(
        where was_inserted
      ), ${rollupLocksCte("$1", "inserted")}, rolled as (
        insert into convert.events_rollup_daily
-         (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code, impressions)
+         (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code, impressions)
        select $1, i.cohort_date, i.surface, i.slot, $13, i.experiment_key, i.variant_key, i.currency_code,
               count(*)::bigint
        from inserted i
        cross join (select count(*) from rollup_locks) _locked
        group by i.cohort_date, i.surface, i.slot, i.experiment_key, i.variant_key, i.currency_code
        order by i.cohort_date, i.surface, i.slot, i.experiment_key, i.variant_key, i.currency_code
-       on conflict (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code)
+       on conflict (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code)
        do update set impressions = convert.events_rollup_daily.impressions + excluded.impressions, updated_at = now()
      )
      select experiment_key, subject_token_hash from inserted`,

@@ -310,8 +310,8 @@ async function queryAnswered(
     `select t.status, t.config_version, t.snapshot_revision, r.survey_key
      from convert.tenants t
      left join convert.survey_responses r
-       on r.tenant_id = t.tenant_id and r.order_id = $2 and r.survey_key = any($3::text[])
-     where t.tenant_id = $1`,
+       on r.workspace_id = t.workspace_id and r.order_id = $2 and r.survey_key = any($3::text[])
+     where t.workspace_id = $1`,
     [tenantId, orderId, surveyKeys],
   );
   return {
@@ -1427,7 +1427,7 @@ export function checkoutBlocksRoutes(options: RenderDeps): Hono<SignedEnv> {
         req.tenantId,
         async (client) => {
           const res = await client.query<{ status: string }>(
-            "select status from convert.tenants where tenant_id = $1",
+            "select status from convert.tenants where workspace_id = $1",
             [req.tenantId],
           );
           return res.rows[0]?.status === "active";

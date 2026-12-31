@@ -216,48 +216,48 @@ export async function readCurrentStateInTx(
          select host, deployment, shop_domain, api_version, scopes,
                 secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id
          from convert.host_connections
-         where tenant_id = t.tenant_id and host = t.host and deployment = t.deployment
+         where workspace_id = t.workspace_id and host = t.host and deployment = t.deployment
          limit 1
        ) hc) as host_row,
       coalesce((select json_agg(r order by r.key asc) from (
          select key, name, version, enabled, definition_json
          from convert.rulesets
-         where tenant_id = t.tenant_id
+         where workspace_id = t.workspace_id
        ) r), '[]'::json) as rulesets,
       coalesce((select json_agg(b order by b.surface asc, b.slot asc, b.display_order asc, b.key asc) from (
          select key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json
          from convert.blocks
-         where tenant_id = t.tenant_id
+         where workspace_id = t.workspace_id
        ) b), '[]'::json) as blocks,
       coalesce((select json_agg(p order by p.key asc) from (
          select key, kind, enabled, config_json
          from convert.promo_placements
-         where tenant_id = t.tenant_id
+         where workspace_id = t.workspace_id
        ) p), '[]'::json) as promos,
       coalesce((select json_agg(s order by s.key asc) from (
          select key, slot, prompt, incentive_json, question_type, target_product_ids, target_countries, max_selections,
                 options_json, follow_up_json, exclude_order_tags, randomize_options, allow_other, other_label,
                 skip_returning_customers, metafield_namespace, metafield_key, enabled
          from convert.survey_questions
-         where tenant_id = t.tenant_id
+         where workspace_id = t.workspace_id
        ) s), '[]'::json) as surveys,
       coalesce((select json_agg(e order by e.key asc) from (
          select key, name, surface, slot, status, variants_json, winner_variant_key, guardrails_json
          from convert.experiments
-         where tenant_id = t.tenant_id
+         where workspace_id = t.workspace_id
        ) e), '[]'::json) as experiments,
       coalesce((select json_agg(lp order by lp.key asc) from (
          select key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
                 offer_bindings_json, targeting_json, enabled, bindings_json
          from convert.landing_pages
-         where tenant_id = t.tenant_id
+         where workspace_id = t.workspace_id
        ) lp), '[]'::json) as pages`;
 
   if (lockForUpdate) {
     const tenantRes = await client.query<TenantRow>(
-      `select tenant_id::text, host, deployment, shop_id, client_id, config_version, config_digest
+      `select workspace_id::text AS tenant_id, host, deployment, shop_id, client_id, config_version, config_digest
        from convert.tenants
-       where tenant_id = $1 for update`,
+       where workspace_id = $1 for update`,
       [tenantId],
     );
     tenant = tenantRes.rows[0];
@@ -267,16 +267,16 @@ export async function readCurrentStateInTx(
     const aggRes = await client.query<AggregatedStateRow>(
       `select ${aggregatedColumns}
        from convert.tenants t
-       where t.tenant_id = $1`,
+       where t.workspace_id = $1`,
       [tenantId],
     );
     stateRow = aggRes.rows[0];
   } else {
     const combinedRes = await client.query<TenantRow & AggregatedStateRow>(
-      `select t.tenant_id::text, t.host, t.deployment, t.shop_id, t.client_id, t.config_version, t.config_digest,
+      `select t.workspace_id::text AS tenant_id, t.host, t.deployment, t.shop_id, t.client_id, t.config_version, t.config_digest,
               ${aggregatedColumns}
        from convert.tenants t
-       where t.tenant_id = $1`,
+       where t.workspace_id = $1`,
       [tenantId],
     );
     const combined = combinedRes.rows[0];
@@ -540,15 +540,15 @@ async function reconcileTenantProfileInTx(
   // 1. Host connection (single active binding per tenant)
   await client.query(
     `delete from convert.host_connections
-     where tenant_id = $1 and (host <> $2 or deployment <> $3)`,
+     where workspace_id = $1 and (host <> $2 or deployment <> $3)`,
     [tenantId, profile.host.adapter, profile.host.deployment],
   );
   await client
     .query(
       `insert into convert.host_connections
-      (tenant_id, host, deployment, shop_domain, api_version, scopes, secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id, status)
+      (workspace_id, host, deployment, shop_domain, api_version, scopes, secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id, status)
      values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active')
-     on conflict (tenant_id, host, deployment) do update set
+     on conflict (workspace_id, host, deployment) do update set
        shop_domain = excluded.shop_domain,
        api_version = excluded.api_version,
        scopes = excluded.scopes,
@@ -580,16 +580,16 @@ async function reconcileTenantProfileInTx(
   // 2. Rulesets
   const rulesetKeys = profile.rulesets.map((r) => r.id);
   await client.query(
-    `delete from convert.rulesets where tenant_id = $1 and not (key = any($2::text[]))`,
+    `delete from convert.rulesets where workspace_id = $1 and not (key = any($2::text[]))`,
     [tenantId, rulesetKeys],
   );
   if (profile.rulesets.length > 0) {
     await client.query(
-      `insert into convert.rulesets (tenant_id, key, name, version, enabled, definition_json)
+      `insert into convert.rulesets (workspace_id, key, name, version, enabled, definition_json)
        select $1, r.key, r.name, r.version, r.enabled, r.definition_json
        from jsonb_to_recordset($2::jsonb)
          as r(key text, name text, version integer, enabled boolean, definition_json jsonb)
-       on conflict (tenant_id, key) do update set
+       on conflict (workspace_id, key) do update set
          name = excluded.name,
          version = excluded.version,
          enabled = excluded.enabled,
@@ -613,13 +613,13 @@ async function reconcileTenantProfileInTx(
   // 3. Blocks
   const blockKeys = profile.blocks.map((b) => b.key);
   await client.query(
-    `delete from convert.blocks where tenant_id = $1 and not (key = any($2::text[]))`,
+    `delete from convert.blocks where workspace_id = $1 and not (key = any($2::text[]))`,
     [tenantId, blockKeys],
   );
   if (profile.blocks.length > 0) {
     await client.query(
       `insert into convert.blocks
-        (tenant_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
+        (workspace_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
        select $1, r.key, r.surface, r.slot, r.block_type, r.ruleset_key, r.display_order, r.enabled, r.config_json
        from jsonb_to_recordset($2::jsonb)
          as r(
@@ -632,7 +632,7 @@ async function reconcileTenantProfileInTx(
            enabled boolean,
            config_json jsonb
          )
-       on conflict (tenant_id, key) do update set
+       on conflict (workspace_id, key) do update set
          surface = excluded.surface,
          slot = excluded.slot,
          block_type = excluded.block_type,
@@ -661,16 +661,16 @@ async function reconcileTenantProfileInTx(
 
   const promos = profile.promoPlacements ?? [];
   await client.query(
-    "delete from convert.promo_placements where tenant_id=$1 and not (key=any($2::text[]))",
+    "delete from convert.promo_placements where workspace_id=$1 and not (key=any($2::text[]))",
     [tenantId, promos.map((p) => p.key)],
   );
   if (promos.length > 0) {
     await client.query(
-      `insert into convert.promo_placements (tenant_id, key, kind, enabled, config_json)
+      `insert into convert.promo_placements (workspace_id, key, kind, enabled, config_json)
        select $1, r.key, r.kind, r.enabled, r.config_json
        from jsonb_to_recordset($2::jsonb)
          as r(key text, kind text, enabled boolean, config_json jsonb)
-       on conflict (tenant_id, key) do update set
+       on conflict (workspace_id, key) do update set
          kind = excluded.kind,
          enabled = excluded.enabled,
          config_json = excluded.config_json,
@@ -692,14 +692,14 @@ async function reconcileTenantProfileInTx(
   // 4. Surveys (historical survey_responses survive via ON DELETE SET NULL (survey_id))
   const surveyKeys = profile.surveys.map((s) => s.key);
   await client.query(
-    `delete from convert.survey_questions where tenant_id = $1 and not (key = any($2::text[]))`,
+    `delete from convert.survey_questions where workspace_id = $1 and not (key = any($2::text[]))`,
     [tenantId, surveyKeys],
   );
   if (profile.surveys.length > 0) {
     // Use jsonb_to_recordset so JSON string arrays convert directly into PG text[] columns (avoiding text[][] unnest).
     await client.query(
       `insert into convert.survey_questions
-        (tenant_id, key, slot, prompt, options_json, randomize_options, allow_other, other_label,
+        (workspace_id, key, slot, prompt, options_json, randomize_options, allow_other, other_label,
          skip_returning_customers, metafield_namespace, metafield_key, enabled, follow_up_json, exclude_order_tags,
          question_type, target_product_ids, target_countries, max_selections, incentive_json)
        select
@@ -743,7 +743,7 @@ async function reconcileTenantProfileInTx(
            max_selections integer,
            incentive_json jsonb
          )
-       on conflict (tenant_id, key) do update set
+       on conflict (workspace_id, key) do update set
          slot = excluded.slot,
          prompt = excluded.prompt,
          incentive_json = excluded.incentive_json,
@@ -793,13 +793,13 @@ async function reconcileTenantProfileInTx(
   // 5. Experiments (historical experiment_exposures survive via ON DELETE SET NULL (experiment_id))
   const experimentKeys = profile.experiments.map((e) => e.key);
   await client.query(
-    `delete from convert.experiments where tenant_id = $1 and not (key = any($2::text[]))`,
+    `delete from convert.experiments where workspace_id = $1 and not (key = any($2::text[]))`,
     [tenantId, experimentKeys],
   );
   if (profile.experiments.length > 0) {
     await client.query(
       `insert into convert.experiments
-        (tenant_id, key, name, surface, slot, status, variants_json, winner_variant_key, guardrails_json, started_at, ended_at)
+        (workspace_id, key, name, surface, slot, status, variants_json, winner_variant_key, guardrails_json, started_at, ended_at)
        select
          $1,
          r.key,
@@ -823,7 +823,7 @@ async function reconcileTenantProfileInTx(
            winner_variant_key text,
            guardrails_json jsonb
          )
-       on conflict (tenant_id, key) do update set
+       on conflict (workspace_id, key) do update set
          name = excluded.name,
          surface = excluded.surface,
          slot = excluded.slot,
@@ -862,13 +862,13 @@ async function reconcileTenantProfileInTx(
   // 6. Landing pages (slug uniqueness is DEFERRABLE INITIALLY DEFERRED so swaps commit cleanly)
   const pageKeys = profile.landingPages.map((p) => p.key);
   await client.query(
-    `delete from convert.landing_pages where tenant_id = $1 and not (key = any($2::text[]))`,
+    `delete from convert.landing_pages where workspace_id = $1 and not (key = any($2::text[]))`,
     [tenantId, pageKeys],
   );
   if (profile.landingPages.length > 0) {
     await client.query(
       `insert into convert.landing_pages
-        (tenant_id, key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
+        (workspace_id, key, slug, title, cms_document_ref, mdx_blocks_ref, ruleset_key, experiment_key,
          offer_bindings_json, targeting_json, enabled, bindings_json)
        select
          $1,
@@ -897,7 +897,7 @@ async function reconcileTenantProfileInTx(
            enabled boolean,
            bindings_json jsonb
          )
-       on conflict (tenant_id, key) do update set
+       on conflict (workspace_id, key) do update set
          slug = excluded.slug,
          title = excluded.title,
          cms_document_ref = excluded.cms_document_ref,
@@ -1082,7 +1082,7 @@ async function commitProfile(
              config_version = $4,
              config_digest = $5,
              updated_at = now()
-         where tenant_id = $1`,
+         where workspace_id = $1`,
     [
       tenantId,
       canonicalDesired.host.shopId ?? null,
@@ -1094,7 +1094,7 @@ async function commitProfile(
 
   await client.query(
     `insert into convert.config_audit_log
-          (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
+          (workspace_id, from_version, to_version, profile_digest, actor, summary_json)
          values ($1, $2, $3, $4, $5, $6::jsonb)`,
     [
       tenantId,
@@ -1256,18 +1256,18 @@ export async function promoteExperimentWinner(
       await client.query(
         `update convert.experiments
          set status = 'concluded', winner_variant_key = $3, ended_at = now(), updated_at = now()
-         where tenant_id = $1 and key = $2`,
+         where workspace_id = $1 and key = $2`,
         [tenantId, experimentKey, winnerVariantKey],
       );
       const after = await readCurrentStateInTx(client, tenantId, false);
       const version = tenant.config_version + 1;
       await client.query(
-        "update convert.tenants set config_version = $2, config_digest = $3, updated_at = now() where tenant_id = $1",
+        "update convert.tenants set config_version = $2, config_digest = $3, updated_at = now() where workspace_id = $1",
         [tenantId, version, after.digest],
       );
       await client.query(
         `insert into convert.config_audit_log
-           (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
+           (workspace_id, from_version, to_version, profile_digest, actor, summary_json)
          values ($1, $2, $3, $4, $5, $6::jsonb)`,
         [
           tenantId,

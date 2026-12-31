@@ -12,6 +12,45 @@ const COMMITTED_SCHEMA_SQL = readFileSync(
   "utf8",
 );
 
+const CONVERT_POLICIES = {
+  blocks: "blocks_tenant_isolation",
+  config_apply_receipts: "tenant_isolation",
+  config_audit_log: "config_audit_log_tenant_isolation",
+  copurchase_edges: "copurchase_edges_tenant_isolation",
+  copurchase_product_counts: "copurchase_product_counts_tenant_isolation",
+  copurchase_variant_counts: "copurchase_variant_counts_tenant_isolation",
+  events_rollup_daily: "events_rollup_daily_tenant_isolation",
+  experiment_exposures: "experiment_exposures_tenant_isolation",
+  experiment_exposures_rollup_daily: "tenant_isolation",
+  experiments: "experiments_tenant_isolation",
+  gdpr_redaction_audit: "tenant_isolation",
+  host_connections: "host_connections_tenant_isolation",
+  hosted_survey_submissions: "tenant_isolation",
+  installed_app_extensions: "tenant_isolation",
+  landing_pages: "landing_pages_tenant_isolation",
+  order_receipts: "order_receipts_tenant_isolation",
+  post_purchase_changeset_ledger: "tenant_isolation",
+  post_purchase_funnel_state: "tenant_isolation",
+  promo_placements: "promo_placements_tenant_isolation",
+  quizzes: "tenant_isolation",
+  redacted_orders: "tenant_isolation",
+  rulesets: "rulesets_tenant_isolation",
+  survey_impressions: "survey_impressions_tenant_isolation",
+  survey_questions: "survey_questions_tenant_isolation",
+  survey_responses: "survey_responses_tenant_isolation",
+  tenant_order_counters: "tenant_isolation",
+  tenants: "tenants_tenant_isolation",
+};
+const WORKFLOW_TABLES = ["workflow_runs", "workflow_signals", "workflow_steps"] as const;
+
+function expectedPolicy(tbl: string, polname: string, qual: string, roles = ["public"]) {
+  return { tbl, polname, permissive: true, command: "*", roles, qual, chk: qual };
+}
+
+function normalizePolicyExpression(expr: string) {
+  return expr.replace(/\bpublic\./g, "").replace(/\s+/g, " ");
+}
+
 function normalizePg18SchemaDump(raw: string): string {
   return (
     raw
@@ -153,6 +192,14 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     await db?.drop();
   });
 
+  it("runs on PostgreSQL 18 and uses native UUIDv7", async () => {
+    const server = await db.pool.query(`
+      select current_setting('server_version_num')::int / 10000 as major,
+             uuid_extract_version(uuidv7()) as version
+    `);
+    expect(server.rows).toEqual([{ major: 18, version: 7 }]);
+  });
+
   it("defines public.archway_tenant_id() with PG18 STABLE INVOKER PARALLEL RESTRICTED and pg_catalog search_path", async () => {
     const res = await db.pool.query<{
       volatile: string;
@@ -237,6 +284,9 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
       await client.query("begin");
       await client.query(`set local role ${CONVERT_APP_ROLE}`);
       expect((await client.query("select 1 from convert.tenants")).rowCount).toBe(0);
+      expect(
+        (await client.query("update convert.tenants set display_name = 'unscoped'")).rowCount,
+      ).toBe(0);
       await expect(
         client.query(
           "insert into convert.rulesets (tenant_id, key, name, definition_json) values ($1, 'k', 'n', '{}')",
@@ -322,51 +372,87 @@ describe("PG18 catalog, dual-GUC RLS, pooling, and schema.sql contract gate", ()
     expect(afterSp).toEqual({ pid: pidA, tenants: [tenantB] });
   });
 
-  it("verifies all 30 Convert tables have comments, unified archway_tenant_id policies, and zero duplicate permissive policies", async () => {
-    const tables = await db.pool.query<{ sch: string; tbl: string; comment: string | null }>(`
-      select n.nspname as sch, c.relname as tbl, obj_description(c.oid, 'pg_class') as comment
+  it("keeps the exact policies, with workspace scope on Convert and worker scope only on workflows", async () => {
+    const tables = await db.pool.query<{
+      tbl: string;
+      rls: boolean;
+      force_rls: boolean;
+      comment: string | null;
+    }>(`
+      select n.nspname || '.' || c.relname as tbl, c.relrowsecurity as rls,
+             c.relforcerowsecurity as force_rls, obj_description(c.oid, 'pg_class') as comment
       from pg_class c
       join pg_namespace n on n.oid = c.relnamespace
       where n.nspname in ('convert', 'public')
         and c.relkind in ('r', 'p')
         and c.relname <> 'convert_schema_migrations'
-      order by 1, 2
+      order by 1
     `);
-    expect(tables.rows).toHaveLength(30);
-    expect(tables.rows.filter((r) => !r.comment)).toEqual([]);
+    expect(tables.rows.map(({ tbl }) => tbl)).toEqual([
+      ...Object.keys(CONVERT_POLICIES).map((table) => `convert.${table}`),
+      ...WORKFLOW_TABLES.map((table) => `public.${table}`),
+    ]);
+    expect(tables.rows.filter((r) => !r.comment || !r.rls || !r.force_rls)).toEqual([]);
 
-    const rawPolicies = await db.pool.query<{ tbl: string; polname: string }>(`
-      select n.nspname || '.' || c.relname as tbl, p.polname
-      from pg_policy p
-      join pg_class c on c.oid = p.polrelid
-      join pg_namespace n on n.oid = c.relnamespace
-      where n.nspname in ('convert', 'public')
-        and (coalesce(pg_get_expr(p.polqual, p.polrelid), '') like '%current_setting%'
-             or coalesce(pg_get_expr(p.polwithcheck, p.polrelid), '') like '%current_setting%')
-    `);
-    expect(rawPolicies.rows).toEqual([]);
-
-    const tenantPolicies = await db.pool.query<{
+    const policies = await db.pool.query<{
       tbl: string;
       polname: string;
-      qual: string | null;
-      chk: string | null;
+      permissive: boolean;
+      command: string;
+      roles: string[];
+      qual: string;
+      chk: string;
     }>(`
-      select n.nspname || '.' || c.relname as tbl, p.polname,
+      select n.nspname || '.' || c.relname as tbl, p.polname, p.polpermissive as permissive,
+             p.polcmd::text as command,
+             array(select case when r = 0 then 'public' else r::regrole::text end
+                     from unnest(p.polroles) r order by r) as roles,
              pg_get_expr(p.polqual, p.polrelid) as qual,
              pg_get_expr(p.polwithcheck, p.polrelid) as chk
       from pg_policy p
       join pg_class c on c.oid = p.polrelid
       join pg_namespace n on n.oid = c.relnamespace
       where n.nspname in ('convert', 'public')
-        and p.polname <> 'workflow_worker_queue'
       order by 1, 2
     `);
-    expect(tenantPolicies.rows).toHaveLength(30);
-    for (const pol of tenantPolicies.rows) {
-      expect(pol.qual, `${pol.tbl}.${pol.polname} USING`).toContain("archway_tenant_id()");
-      expect(pol.chk, `${pol.tbl}.${pol.polname} WITH CHECK`).toContain("archway_tenant_id()");
-    }
+    const helper = "( SELECT archway_tenant_id() AS archway_tenant_id)";
+    expect(
+      policies.rows.map(({ qual, chk, ...metadata }) => ({
+        ...metadata,
+        qual: normalizePolicyExpression(qual),
+        chk: normalizePolicyExpression(chk),
+      })),
+    ).toEqual([
+      ...Object.entries(CONVERT_POLICIES).map(([table, name]) =>
+        expectedPolicy(`convert.${table}`, name, `(workspace_id = ${helper})`),
+      ),
+      ...WORKFLOW_TABLES.flatMap((table) => {
+        const direct = `workspace_id = (${helper})::text`;
+        const isolation =
+          table === "workflow_runs"
+            ? `(${direct})`
+            : `(EXISTS ( SELECT 1 FROM workflow_runs r WHERE ((r.run_id = ${table}.run_id) AND (r.${direct}))))`;
+        const target = `public.${table}`;
+        return [
+          expectedPolicy(target, "tenant_isolation", isolation),
+          expectedPolicy(target, "workflow_worker_queue", "true", ["convert_workflow_worker"]),
+        ];
+      }),
+    ]);
+  });
+
+  it("uses an InitPlan for the RLS helper under the restricted app role", async () => {
+    const res = await withTenantTransaction(db.pool, tenantA, (tx) =>
+      tx.query("explain (verbose, format json) select workspace_id from convert.tenants"),
+    );
+    expect(res.rows[0]!["QUERY PLAN"][0].Plan.Plans).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          "Parent Relationship": "InitPlan",
+          Output: [expect.stringMatching(/^(?:public\.)?archway_tenant_id\(\)$/)],
+        }),
+      ]),
+    );
   });
 
   it("matches committed packages/db/migrations/schema.sql with zero drift on live PostgreSQL 18", () => {

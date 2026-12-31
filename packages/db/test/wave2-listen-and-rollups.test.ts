@@ -293,57 +293,63 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
     await assertRollupMatchesRaw(db.pool, id);
   });
 
-  it("locks exposures in render order during customer redaction", async () => {
-    const id = await makeTenant();
-    // Insert in reverse order so a physical-order delete would take b before waiting on a.
-    await withTenantTransaction(db.pool, id, (client) =>
-      client.query(
-        `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, order_id, slot, currency_code)
-         values ($1, 'b', 'control', 's', 'ord', 'top', 'USD'),
+  it.each([
+    { experiment: "b", subject: "s" },
+    { experiment: "a", subject: "t" },
+  ])(
+    "locks exposures in render order during customer redaction with $experiment/$subject second",
+    async ({ experiment, subject }) => {
+      const id = await makeTenant();
+      // Insert in reverse order so a physical-order delete would take the second key before waiting on the first.
+      await withTenantTransaction(db.pool, id, (client) =>
+        client.query(
+          `insert into convert.experiment_exposures
+           (workspace_id, experiment_key, variant_key, subject_token_hash, order_id, slot, currency_code)
+         values ($1, $2, 'control', $3, 'ord', 'top', 'USD'),
                 ($1, 'a', 'control', 's', 'ord', 'top', 'USD')`,
-        [id],
-      ),
-    );
+          [id, experiment, subject],
+        ),
+      );
 
-    let redaction: Promise<number> | undefined;
-    let redactorPid: number | undefined;
-    try {
-      await withTenantTransaction(db.pool, id, async (render) => {
-        const lock = `select experiment_key from convert.experiment_exposures
-                       where tenant_id = $1 and experiment_key = $2 for update`;
-        await render.query(lock, [id, "a"]);
-        redaction = withTenantTransaction(db.pool, id, async (client) => {
-          const pid = await client.query<{ pid: number }>("select pg_backend_pid() as pid");
-          redactorPid = pid.rows[0]!.pid;
-          const result = await client.query<{ deleted: number }>(
-            "select convert.redact_customer_orders($1, array['ord']) as deleted",
-            [id],
-          );
-          return result.rows[0]!.deleted;
-        });
-        // Observe early failures immediately, then propagate them after releasing the render locks.
-        void redaction.catch(() => {});
-
-        await vi.waitFor(
-          async () => {
-            const wait = await render.query(
-              "select 1 where pg_backend_pid() = any(pg_blocking_pids($1))",
-              [redactorPid],
+      let redaction: Promise<number> | undefined;
+      let redactorPid: number | undefined;
+      try {
+        await withTenantTransaction(db.pool, id, async (render) => {
+          const lock = `select experiment_key from convert.experiment_exposures
+                       where workspace_id = $1 and experiment_key = $2 and subject_token_hash = $3 for update`;
+          expect((await render.query(lock, [id, "a", "s"])).rowCount).toBe(1);
+          redaction = withTenantTransaction(db.pool, id, async (client) => {
+            const pid = await client.query<{ pid: number }>("select pg_backend_pid() as pid");
+            redactorPid = pid.rows[0]!.pid;
+            const result = await client.query<{ deleted: number }>(
+              "select convert.redact_customer_orders($1, array['ord']) as deleted",
+              [id],
             );
-            expect(wait.rowCount).toBe(1);
-          },
-          { timeout: 4_000, interval: 10 },
-        );
-        const second = await render.query(`${lock} skip locked`, [id, "b"]);
-        expect(second.rowCount).toBe(1);
-      });
-    } finally {
-      await redaction;
-    }
-    expect(await redaction).toBe(2);
-    await assertRollupMatchesRaw(db.pool, id);
-  });
+            return result.rows[0]!.deleted;
+          });
+          // Observe early failures immediately, then propagate them after releasing the render locks.
+          void redaction.catch(() => {});
+
+          await vi.waitFor(
+            async () => {
+              const wait = await render.query(
+                "select 1 where pg_backend_pid() = any(pg_blocking_pids($1))",
+                [redactorPid],
+              );
+              expect(wait.rowCount).toBe(1);
+            },
+            { timeout: 4_000, interval: 10 },
+          );
+          const second = await render.query(`${lock} skip locked`, [id, experiment, subject]);
+          expect(second.rowCount).toBe(1);
+        });
+      } finally {
+        await redaction;
+      }
+      expect(await redaction).toBe(2);
+      await assertRollupMatchesRaw(db.pool, id);
+    },
+  );
 
   it("maintains exact parity with zero 40P01 deadlocks under concurrent multi-experiment, multi-day renders, conversions, and customer redactions", async () => {
     const id = await makeTenant();

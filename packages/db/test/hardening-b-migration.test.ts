@@ -5,6 +5,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
+import { seedLegacyTenant, withLegacyTenantTransaction } from "./support/legacy-tenant.ts";
 
 describe("PG18 migration 0007 (currency fidelity and survey follow-up delivery)", () => {
   let db: TestDb;
@@ -171,13 +172,13 @@ describe("PG18 migration 0007 (currency fidelity and survey follow-up delivery)"
       const first = await migrate(pool, legacyDir);
       expect(first.applied.at(-1)?.startsWith("0006")).toBe(true);
 
-      const { tenantId } = await provisionTenant(pool, {
+      const { tenantId } = await seedLegacyTenant(pool, {
         tenantKey: "shop:shopify:shopify:7100",
         host: "shopify",
         deployment: "shopify",
         shopId: "7100",
       });
-      await withTenantTransaction(pool, tenantId, async (client) => {
+      await withLegacyTenantTransaction(pool, tenantId, async (client) => {
         await client.query(
           `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
            values ($1, 'o1', '[]', 10000, 'JPY', now())`,

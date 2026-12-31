@@ -372,7 +372,7 @@ async function attributeExposuresBatch(
             order_id, cart_token_hash,
             to_char(exposed_at at time zone 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as exposed_at_iso
      from convert.experiment_exposures
-     where tenant_id = $1 and converted_at is null and ${match}
+     where workspace_id = $1 and converted_at is null and ${match}
      order by experiment_key collate "C", subject_token_hash collate "C"
      for update`,
     params,
@@ -432,7 +432,7 @@ async function attributeExposuresBatch(
        attributed_revenue_cents = u.attributed_revenue_cents, attributed_currency_code = u.currency_code
      from unnest($2::uuid[], $3::text[], $4::timestamptz[], $5::bigint[], $6::text[])
        as u(exposure_id, order_id, converted_at, attributed_revenue_cents, currency_code)
-     where e.tenant_id = $1 and e.exposure_id = u.exposure_id`,
+     where e.workspace_id = $1 and e.exposure_id = u.exposure_id`,
     [
       tenantId,
       converted.map(({ exposure }) => exposure.exposure_id),
@@ -460,7 +460,7 @@ async function attributeExposuresBatch(
   await client.query(
     `with ${rollupLocksCte("$1", "unnest($3::text[], $6::text[]) as k(cohort_date, experiment_key)")}
      insert into convert.events_rollup_daily
-       (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+       (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
         orders_count, attributed_revenue_cents)
      select $1, x.cohort_date::date, x.surface, x.slot, $2, x.experiment_key, x.variant_key, x.currency_code,
             count(*)::bigint, sum(x.subtotal_cents)::bigint
@@ -469,7 +469,7 @@ async function attributeExposuresBatch(
      cross join (select count(*) from rollup_locks) _locked
      group by x.cohort_date, x.surface, x.slot, x.experiment_key, x.variant_key, x.currency_code
      order by x.cohort_date, x.surface, x.slot, x.experiment_key, x.variant_key, x.currency_code
-     on conflict (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code)
+     on conflict (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code)
      do update set
        orders_count = convert.events_rollup_daily.orders_count + excluded.orders_count,
        attributed_revenue_cents = convert.events_rollup_daily.attributed_revenue_cents + excluded.attributed_revenue_cents,
@@ -683,7 +683,7 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
       const redactedRes = await client.query<{ order_id_hash: string }>(
         `select order_id_hash
            from convert.redacted_orders
-          where tenant_id = $1::uuid
+          where workspace_id = $1::uuid
             and order_id_hash = any($2::text[])`,
         [tenantId, pendingHashes],
       );
@@ -710,10 +710,10 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
         eligiblePending.length === 1
           ? await client.query<{ order_id: string }>(
               `insert into convert.order_receipts
-                 (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at,
+                 (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at,
                   checkout_token, order_token)
                values ($1::uuid, $2, $3::jsonb, $4, $5, $6, $7, $8)
-               on conflict (tenant_id, order_id) do nothing
+               on conflict (workspace_id, order_id) do nothing
                returning order_id`,
               [
                 tenantId,
@@ -728,7 +728,7 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
             )
           : await client.query<{ order_id: string }>(
               `insert into convert.order_receipts
-                 (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at,
+                 (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at,
                   checkout_token, order_token)
                select $1::uuid, x.order_id, x.lines_json::jsonb, x.subtotal_cents, x.currency_code,
                       x.ordered_at, x.checkout_token, x.order_token
@@ -737,7 +737,7 @@ async function commitOrderBatch(batch: readonly QueuedOrder[]): Promise<Committe
                  as x(order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token,
                       order_token)
                order by x.order_id
-               on conflict (tenant_id, order_id) do nothing
+               on conflict (workspace_id, order_id) do nothing
                returning order_id`,
               [
                 tenantId,
@@ -940,8 +940,8 @@ export class OrderOwnershipUnavailableError extends Error {
 async function requireActiveInstall(client: DbClient, tenantId: string, key: ActiveInstall) {
   const active = await client.query(
     `select 1 from convert.tenants t
-     join convert.host_connections hc using (tenant_id, host, deployment)
-     where t.tenant_id = $1 and t.tenant_key = $2 and t.host = $3 and t.deployment = $4
+     join convert.host_connections hc using (workspace_id, host, deployment)
+     where t.workspace_id = $1 and t.tenant_key = $2 and t.host = $3 and t.deployment = $4
        and t.status = 'active' and hc.status = 'active' for share of t, hc`,
     [
       tenantId,

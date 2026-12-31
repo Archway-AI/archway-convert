@@ -135,23 +135,23 @@ export async function applyOrdersToCopurchaseBatch(
   );
   await client.query(
     `with pc as (
-       insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
+       insert into convert.copurchase_product_counts (workspace_id, product_id, order_count)
        select $1, p, d from unnest($2::text[], $3::bigint[]) as x(p, d)
-       on conflict (tenant_id, product_id) do update set
+       on conflict (workspace_id, product_id) do update set
          order_count = convert.copurchase_product_counts.order_count + excluded.order_count,
          updated_at = now()
      ), vc as (
-       insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
+       insert into convert.copurchase_variant_counts (workspace_id, variant_id, order_count)
        select $1, v, d from unnest($4::text[], $5::bigint[]) as x(v, d)
-       on conflict (tenant_id, variant_id) do update set
+       on conflict (workspace_id, variant_id) do update set
          order_count = convert.copurchase_variant_counts.order_count + excluded.order_count,
          updated_at = now()
      )
      insert into convert.copurchase_edges
-       (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
+       (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
      select $1, s, tp, tv, d from unnest($6::text[], $7::text[], $8::text[], $9::bigint[])
        as e(s, tp, tv, d)
-     on conflict (tenant_id, source_product_id, target_variant_id) do update set
+     on conflict (workspace_id, source_product_id, target_variant_id) do update set
        target_product_id = excluded.target_product_id,
        cooccurrence_count = convert.copurchase_edges.cooccurrence_count + excluded.cooccurrence_count,
        updated_at = now()`,
@@ -232,7 +232,7 @@ export async function bumpTenantOrderCounterBatch(
                  else c.next_copurchase_refresh_at_order
                end,
                updated_at = now()
-             where c.tenant_id = $1
+             where c.workspace_id = $1
              returning c.order_count::text,
                (c.order_count >= old.next_copurchase_refresh_at_order) as needs_full_refresh`,
           [tenantId, COPURCHASE_INLINE_REFRESH_MAX_ORDERS],
@@ -252,7 +252,7 @@ export async function bumpTenantOrderCounterBatch(
              else $2::bigint + greatest(100::bigint, $2::bigint / 100)
            end,
            updated_at = now()
-         where c.tenant_id = $1
+         where c.workspace_id = $1
          returning c.order_count::text,
            (c.order_count >= old.next_copurchase_refresh_at_order) as needs_full_refresh`,
           [tenantId, COPURCHASE_INLINE_REFRESH_MAX_ORDERS, delta],
@@ -261,7 +261,7 @@ export async function bumpTenantOrderCounterBatch(
   let row = await bump();
   if (!row) {
     const counted = await client.query<{ n: string }>(
-      "select count(*)::text as n from convert.order_receipts where tenant_id = $1",
+      "select count(*)::text as n from convert.order_receipts where workspace_id = $1",
       [tenantId],
     );
     // The receipts include this batch's `delta` orders. Sequentially, the first of them would have seeded the row
@@ -274,9 +274,9 @@ export async function bumpTenantOrderCounterBatch(
     }
     const inserted = await client.query(
       `insert into convert.tenant_order_counters
-         (tenant_id, order_count, next_copurchase_refresh_at_order)
+         (workspace_id, order_count, next_copurchase_refresh_at_order)
        values ($1, $2::bigint, $3::bigint)
-       on conflict (tenant_id) do nothing`,
+       on conflict (workspace_id) do nothing`,
       [tenantId, seeded, next],
     );
     if (inserted.rowCount === 1) {
@@ -298,21 +298,21 @@ export async function bumpTenantOrderCounterBatch(
  */
 export async function syncTenantOrderCounter(client: DbClient, tenantId: string): Promise<number> {
   const counted = await client.query<{ n: string }>(
-    "select count(*)::text as n from convert.order_receipts where tenant_id = $1",
+    "select count(*)::text as n from convert.order_receipts where workspace_id = $1",
     [tenantId],
   );
   const total = Number(counted.rows[0]?.n ?? 0);
   const current = await client.query<{ order_count: string }>(
-    "select order_count::text from convert.tenant_order_counters where tenant_id = $1",
+    "select order_count::text from convert.tenant_order_counters where workspace_id = $1",
     [tenantId],
   );
   const existing = current.rows[0];
   if (existing ? Number(existing.order_count) === total : total === 0) return total;
   await client.query(
     `insert into convert.tenant_order_counters as c
-       (tenant_id, order_count, next_copurchase_refresh_at_order)
+       (workspace_id, order_count, next_copurchase_refresh_at_order)
      values ($1, $2::bigint, $3::bigint)
-     on conflict (tenant_id) do update set
+     on conflict (workspace_id) do update set
        order_count = excluded.order_count,
        next_copurchase_refresh_at_order = excluded.next_copurchase_refresh_at_order,
        updated_at = now()`,
@@ -366,10 +366,10 @@ export async function refreshCopurchaseMetricsForOrder(
                 / (sc.order_count::double precision * vc.order_count),
          updated_at = now()
        from convert.copurchase_product_counts sc, convert.copurchase_variant_counts vc
-       where e.tenant_id = $1
+       where e.workspace_id = $1
          and (e.source_product_id = any($3::text[]) or e.target_variant_id = any($4::text[]))
-         and sc.tenant_id = $1 and sc.product_id = e.source_product_id and sc.order_count > 0
-         and vc.tenant_id = $1 and vc.variant_id = e.target_variant_id and vc.order_count > 0`,
+         and sc.workspace_id = $1 and sc.product_id = e.source_product_id and sc.order_count > 0
+         and vc.workspace_id = $1 and vc.variant_id = e.target_variant_id and vc.order_count > 0`,
       [tenantId, orderCount, products, variants],
     );
   }
@@ -410,7 +410,7 @@ export async function refreshCopurchaseMetrics(
 ): Promise<void> {
   await client.query(
     `with total as (
-       select coalesce($2::bigint, (select count(*) from convert.order_receipts where tenant_id = $1))::float8 as n
+       select coalesce($2::bigint, (select count(*) from convert.order_receipts where workspace_id = $1))::float8 as n
      )
      update convert.copurchase_edges e set
        support = least(1, e.cooccurrence_count / total.n),
@@ -419,10 +419,10 @@ export async function refreshCopurchaseMetrics(
               / (sc.order_count::double precision * vc.order_count),
        updated_at = now()
      from total, convert.copurchase_product_counts sc, convert.copurchase_variant_counts vc
-     where e.tenant_id = $1
+     where e.workspace_id = $1
        and total.n > 0
-       and sc.tenant_id = $1 and sc.product_id = e.source_product_id and sc.order_count > 0
-       and vc.tenant_id = $1 and vc.variant_id = e.target_variant_id and vc.order_count > 0`,
+       and sc.workspace_id = $1 and sc.product_id = e.source_product_id and sc.order_count > 0
+       and vc.workspace_id = $1 and vc.variant_id = e.target_variant_id and vc.order_count > 0`,
     [tenantId, totalOrders ?? null],
   );
 }
@@ -437,7 +437,7 @@ export async function runDeferredCopurchaseRefresh(pool: pg.Pool, tenantId: stri
     tenantId,
     async (client) => {
       const active = await client.query(
-        "select 1 from convert.tenants where tenant_id = $1 and status = 'active' for share",
+        "select 1 from convert.tenants where workspace_id = $1 and status = 'active' for share",
         [tenantId],
       );
       if (!active.rowCount) return;
@@ -453,7 +453,7 @@ export async function runDeferredCopurchaseRefresh(pool: pg.Pool, tenantId: stri
 /** Rebuilds counts and edges from the IDs-only order receipts, then recomputes every metric. */
 export async function rebuildCopurchaseMatrix(client: DbClient, tenantId: string): Promise<number> {
   const active = await client.query(
-    "select 1 from convert.tenants where tenant_id = $1 and status = 'active' for share",
+    "select 1 from convert.tenants where workspace_id = $1 and status = 'active' for share",
     [tenantId],
   );
   if (!active.rowCount) return 0;
@@ -470,7 +470,7 @@ export async function copurchaseRebuildRequired(
   tenantId: string,
 ): Promise<boolean> {
   const res = await client.query<{ required: boolean }>(
-    "select copurchase_rebuild_required as required from convert.tenant_order_counters where tenant_id = $1",
+    "select copurchase_rebuild_required as required from convert.tenant_order_counters where workspace_id = $1",
     [tenantId],
   );
   return res.rows[0]?.required === true;
@@ -491,31 +491,31 @@ export async function rebuildCopurchaseFromReceipts(
   client: DbClient,
   tenantId: string,
 ): Promise<{ readonly edges: number; readonly orderCount: number }> {
-  await client.query("delete from convert.copurchase_edges where tenant_id = $1", [tenantId]);
-  await client.query("delete from convert.copurchase_product_counts where tenant_id = $1", [
+  await client.query("delete from convert.copurchase_edges where workspace_id = $1", [tenantId]);
+  await client.query("delete from convert.copurchase_product_counts where workspace_id = $1", [
     tenantId,
   ]);
-  await client.query("delete from convert.copurchase_variant_counts where tenant_id = $1", [
+  await client.query("delete from convert.copurchase_variant_counts where workspace_id = $1", [
     tenantId,
   ]);
   await client.query(
-    `insert into convert.copurchase_product_counts (tenant_id, product_id, order_count)
+    `insert into convert.copurchase_product_counts (workspace_id, product_id, order_count)
      select $1, product_id, count(*)
      from (
        select distinct r.order_id, l->>'productId' as product_id
        from convert.order_receipts r, jsonb_array_elements(r.lines_json) l
-       where r.tenant_id = $1
+       where r.workspace_id = $1
      ) per_order
      group by product_id`,
     [tenantId],
   );
   await client.query(
-    `insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count)
+    `insert into convert.copurchase_variant_counts (workspace_id, variant_id, order_count)
      select $1, variant_id, count(*)
      from (
        select distinct r.order_id, l->>'variantId' as variant_id
        from convert.order_receipts r, jsonb_array_elements(r.lines_json) l
-       where r.tenant_id = $1
+       where r.workspace_id = $1
      ) per_order
      group by variant_id`,
     [tenantId],
@@ -524,7 +524,7 @@ export async function rebuildCopurchaseFromReceipts(
     `with items as (
        select distinct r.order_id, l->>'productId' as product_id, l->>'variantId' as variant_id
        from convert.order_receipts r, jsonb_array_elements(r.lines_json) l
-       where r.tenant_id = $1
+       where r.workspace_id = $1
      ), capped as (
        select order_id, product_id, variant_id
        from (
@@ -534,7 +534,7 @@ export async function rebuildCopurchaseFromReceipts(
        where rank <= $2
      )
      insert into convert.copurchase_edges
-       (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
+       (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
      select $1, s.product_id, min(t.product_id), t.variant_id, count(distinct s.order_id)
      from capped s
      join capped t on t.order_id = s.order_id and t.product_id <> s.product_id
@@ -542,15 +542,15 @@ export async function rebuildCopurchaseFromReceipts(
     [tenantId, MAX_COPURCHASE_PRODUCTS],
   );
   const total = await client.query<{ n: string }>(
-    "select count(*)::text as n from convert.order_receipts where tenant_id = $1",
+    "select count(*)::text as n from convert.order_receipts where workspace_id = $1",
     [tenantId],
   );
   const orderCount = Number(total.rows[0]?.n ?? 0);
   await client.query(
     `insert into convert.tenant_order_counters as c
-       (tenant_id, order_count, next_copurchase_refresh_at_order, copurchase_rebuild_required)
+       (workspace_id, order_count, next_copurchase_refresh_at_order, copurchase_rebuild_required)
      values ($1, $2::bigint, $3::bigint, false)
-     on conflict (tenant_id) do update set
+     on conflict (workspace_id) do update set
        order_count = excluded.order_count,
        next_copurchase_refresh_at_order = excluded.next_copurchase_refresh_at_order,
        copurchase_rebuild_required = false,

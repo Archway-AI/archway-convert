@@ -769,12 +769,12 @@ describe("concurrent ORDERS_CREATE ingestion matches one-at-a-time ingestion exa
     }
     await withTenantTransaction(db.pool, tenantId, async (client) => {
       const rows = await client.query<{ order_id: string }>(
-        "select order_id from convert.experiment_exposures where tenant_id=$1 order by order_id",
+        "select order_id from convert.experiment_exposures where workspace_id=$1 order by order_id",
         [tenantId],
       );
       expect(rows.rows.map((row) => row.order_id)).toEqual(orders);
       const rollup = await client.query<{ impressions: number }>(
-        "select sum(impressions)::int as impressions from convert.events_rollup_daily where tenant_id=$1",
+        "select sum(impressions)::int as impressions from convert.events_rollup_daily where workspace_id=$1",
         [tenantId],
       );
       expect(rollup.rows[0]?.impressions).toBe(orders.length);

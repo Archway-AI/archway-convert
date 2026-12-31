@@ -1,10 +1,11 @@
-import { copyFileSync, mkdtempSync, readdirSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
+import { seedLegacyTenant, withLegacyTenantTransaction } from "./support/legacy-tenant.ts";
 
 async function tenant(db: { pool: pg.Pool }, shopId: string) {
   return provisionTenant(db.pool, {
@@ -118,9 +119,16 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
       }
       expect((await migrate(pool, legacyDir)).applied.at(-1)?.startsWith("0007")).toBe(true);
 
-      const busy = await tenant({ pool }, "8100");
-      const idle = await tenant({ pool }, "8101");
-      await withTenantTransaction(pool, busy.tenantId, async (client) => {
+      const historicalTenant = (shopId: string) =>
+        seedLegacyTenant(pool, {
+          tenantKey: `shop:shopify:shopify:${shopId}`,
+          host: "shopify",
+          deployment: "shopify",
+          shopId,
+        });
+      const busy = await historicalTenant("8100");
+      const idle = await historicalTenant("8101");
+      await withLegacyTenantTransaction(pool, busy.tenantId, async (client) => {
         await client.query(
           `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
            select $1, 'o' || g, '[]', 100, 'USD', now() from generate_series(1, 10000) g`,
@@ -154,6 +162,7 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         "0023",
         "0024",
         "0025",
+        "0026",
       ]);
       const rollups = await withTenantTransaction(pool, busy.tenantId, (client) =>
         client.query<{
@@ -202,6 +211,7 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
       expect((revByTenant.get(busy.tenantId) ?? 0n) > 0n).toBe(true);
       expect((revByTenant.get(idle.tenantId) ?? 0n) > 0n).toBe(true);
     } finally {
+      rmSync(legacyDir, { recursive: true, force: true });
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });
       // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.

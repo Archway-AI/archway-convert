@@ -478,23 +478,23 @@ async function loadWorkspace(
     `
     select
       coalesce((select json_agg(config_json || jsonb_build_object('slot',slot) order by display_order,key)
-        from convert.blocks where tenant_id=$1 and enabled
+        from convert.blocks where workspace_id=$1 and enabled
         and surface in ('checkout','thank_you','order_status')), '[]') as blocks,
       coalesce((select json_agg(config_json || jsonb_build_object('slot',slot) order by display_order,key)
-        from convert.blocks where tenant_id=$1 and enabled
+        from convert.blocks where workspace_id=$1 and enabled
         and surface = 'cart'), '[]') as smart_cart_blocks,
-      coalesce((select json_agg(key) from convert.blocks where tenant_id=$1), '[]') as all_block_keys,
+      coalesce((select json_agg(key) from convert.blocks where workspace_id=$1), '[]') as all_block_keys,
       coalesce((select json_agg(r) from (select key,definition_json from convert.rulesets
-        where tenant_id=$1 and enabled) r), '[]') as rulesets,
+        where workspace_id=$1 and enabled) r), '[]') as rulesets,
       coalesce((select json_agg(e) from (select experiment_id,key,surface,status,variants_json,winner_variant_key
-        from convert.experiments where tenant_id=$1) e), '[]') as experiments,
+        from convert.experiments where workspace_id=$1) e), '[]') as experiments,
       coalesce((select json_agg(q) from (select key,prompt,question_type,max_selections,options_json,randomize_options,
         allow_other,other_label,skip_returning_customers,exclude_order_tags,target_product_ids,target_countries
-        from convert.survey_questions where tenant_id=$1 and enabled) q), '[]') as surveys,
+        from convert.survey_questions where workspace_id=$1 and enabled) q), '[]') as surveys,
       coalesce((select json_agg(p order by p.key) from (select key,kind,enabled,config_json from convert.promo_placements
-        where tenant_id=$1 and enabled) p), '[]') as promos,
+        where workspace_id=$1 and enabled) p), '[]') as promos,
       coalesce((select json_agg(qz) from (select key,definition_json from convert.quizzes
-        where tenant_id=$1 and enabled) qz), '[]') as quizzes`,
+        where workspace_id=$1 and enabled) qz), '[]') as quizzes`,
     [tenantId],
   );
   const row = rows[0]!;
@@ -555,7 +555,7 @@ export async function activeWorkspace(
   const {
     rows: [tenant],
   } = await client.query<{ status: string; config_version: number; snapshot_revision: string }>(
-    "select status, config_version, snapshot_revision from convert.tenants where tenant_id = $1",
+    "select status, config_version, snapshot_revision from convert.tenants where workspace_id = $1",
     [tenantId],
   );
   if (tenant?.status !== "active") return null;
@@ -1199,7 +1199,7 @@ async function loadActiveWorkspaceOnce(
         const {
           rows: [current],
         } = await client.query<TenantRevisionRow>(
-          "select status, config_version, snapshot_revision from convert.tenants where tenant_id = $1",
+          "select status, config_version, snapshot_revision from convert.tenants where workspace_id = $1",
           [tenantId],
         );
         if (current?.status !== "active") throw new TenantInactiveError();
@@ -1374,9 +1374,9 @@ const EDGES_SQL = `
         partition by e.source_product_id
         order by e.confidence desc, e.cooccurrence_count desc, e.target_variant_id asc) as rn
       from convert.copurchase_edges e
-      where e.tenant_id = $1 and e.source_product_id = any($2::text[])
+      where e.workspace_id = $1 and e.source_product_id = any($2::text[])
     ) e
-    left join convert.tenant_order_counters tc on tc.tenant_id = e.tenant_id
+    left join convert.tenant_order_counters tc on tc.workspace_id = e.workspace_id
     where e.rn <= ${MAX_EDGES_PER_SOURCE_PRODUCT}
     order by e.confidence desc, e.cooccurrence_count desc, e.target_variant_id asc,
       e.source_product_id asc limit 200`;
@@ -1402,7 +1402,7 @@ async function queryLiveEdgesWithTenant(
     `select t.status, t.config_version, t.snapshot_revision, ${EDGE_COLUMNS}
      from convert.tenants t
      left join lateral (${EDGES_SQL}) e on true
-     where t.tenant_id = $1
+     where t.workspace_id = $1
      order by ${EDGE_ORDER}`,
     [tenantId, [...productIds]],
   );

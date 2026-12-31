@@ -153,7 +153,7 @@ export async function readTenantRevision(
       async (client) =>
         (
           await client.query<TenantRevisionRow>(
-            `select ${TENANT_REVISION_COLUMNS} from convert.tenants where tenant_id = $1`,
+            `select ${TENANT_REVISION_COLUMNS} from convert.tenants where workspace_id = $1`,
             [normalizedTenantId],
           )
         ).rows[0] ?? null,
@@ -174,7 +174,7 @@ export async function readTenantRevision(
   try {
     const results = (await client.query(
       `begin read only; set local role ${CONVERT_APP_ROLE}; select ${settings.join(", ")}; ` +
-        `select ${TENANT_REVISION_COLUMNS} from convert.tenants where tenant_id = '${normalizedTenantId}'; commit`,
+        `select ${TENANT_REVISION_COLUMNS} from convert.tenants where workspace_id = '${normalizedTenantId}'; commit`,
     )) as unknown as pg.QueryResult<TenantRevisionRow>[] | pg.QueryResult<TenantRevisionRow>;
     if (!Array.isArray(results)) throw new Error("Expected a multi-statement result");
     return results[3]?.rows[0] ?? null;
@@ -314,10 +314,10 @@ export async function provisionTenant(
         config_digest: string | null;
       }>(
         `insert into convert.tenants
-          (tenant_id, tenant_key, host, deployment, shop_id, client_id, display_name)
+          (workspace_id, tenant_key, host, deployment, shop_id, client_id, display_name)
          values ($1, $2, $3, $4, $5, $6, $7)
          returning
-          tenant_id::text,
+          workspace_id::text AS tenant_id,
           tenant_key,
           host,
           deployment,
@@ -419,7 +419,7 @@ export async function ensureManagedShopifyTenant(
       tenantId,
       async (client) => {
         const existing = await client.query<{ status: string; deployment: string }>(
-          "select status, deployment from convert.tenants where tenant_id = $1 for update",
+          "select status, deployment from convert.tenants where workspace_id = $1 for update",
           [tenantId],
         );
         const row = existing.rows[0];
@@ -430,9 +430,9 @@ export async function ensureManagedShopifyTenant(
             // Checked against the deployment the row is bound to now, before anything moves.
             const pending = await client.query(
               `select 1 from convert.order_receipts
-               where tenant_id = $1 and not exists (
+               where workspace_id = $1 and not exists (
                  select 1 from convert.host_connections
-                 where tenant_id = $1 and host = 'shopify' and deployment = $2 and status = 'disconnected'
+                 where workspace_id = $1 and host = 'shopify' and deployment = $2 and status = 'disconnected'
                ) limit 1`,
               [tenantId, row.deployment],
             );
@@ -443,25 +443,25 @@ export async function ensureManagedShopifyTenant(
             // so it is removed and its bound metadata carried onto the `shopify` connection.
             const moved = await client.query<LegacyConnection>(
               `delete from convert.host_connections
-               where tenant_id = $1 and host = 'shopify' and deployment = $2
+               where workspace_id = $1 and host = 'shopify' and deployment = $2
                returning scopes, secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id`,
               [tenantId, row.deployment],
             );
             legacy = moved.rows[0] ?? NO_LEGACY_CONNECTION;
             await client.query(
-              "update convert.tenants set status = 'active', deployment = $2, updated_at = now() where tenant_id = $1",
+              "update convert.tenants set status = 'active', deployment = $2, updated_at = now() where workspace_id = $1",
               [tenantId, MANAGED_SHOPIFY_DEPLOYMENT],
             );
           } else if (row.status === "uninstalled") {
             await client.query(
-              "update convert.tenants set status = 'active', updated_at = now() where tenant_id = $1",
+              "update convert.tenants set status = 'active', updated_at = now() where workspace_id = $1",
               [tenantId],
             );
           }
         } else {
           await client.query(
             `insert into convert.tenants
-              (tenant_id, tenant_key, host, deployment, display_name, status)
+              (workspace_id, tenant_key, host, deployment, display_name, status)
              values ($1, $2, 'shopify', $4, $3, 'active')`,
             [tenantId, `shopify:default:${domain}`, domain, MANAGED_SHOPIFY_DEPLOYMENT],
           );
@@ -470,10 +470,10 @@ export async function ensureManagedShopifyTenant(
         // An existing `shopify` connection's bound metadata wins; the legacy connection only fills its gaps.
         await client.query(
           `insert into convert.host_connections
-            (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at,
+            (workspace_id, host, deployment, shop_domain, api_version, scopes, status, installed_at,
              secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id)
            values ($1, 'shopify', $4, $2, $3, $5, 'active', now(), $6, $7, $8)
-           on conflict (tenant_id, host, deployment) do update
+           on conflict (workspace_id, host, deployment) do update
              set shop_domain = excluded.shop_domain,
                  api_version = excluded.api_version,
                  scopes = case when cardinality(convert.host_connections.scopes) > 0

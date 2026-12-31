@@ -33,7 +33,7 @@ export function createShellOrderLookup(
         tenantId,
         (client) =>
           client.query<{ shop_id: string | null }>(
-            "select shop_id from convert.tenants where tenant_id = $1 and host = 'shopify' and status = 'active'",
+            "select shop_id from convert.tenants where workspace_id = $1 and host = 'shopify' and status = 'active'",
             [tenantId],
           ),
         { readOnly: true, statementTimeoutMs: 1000 },

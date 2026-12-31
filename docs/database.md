@@ -1,6 +1,6 @@
 # Archway Convert Database Architecture (PostgreSQL 18)
 
-Archway Convert runs on **PostgreSQL 18+** (using native `uuidv7()`) with checksum-verified forward-only SQL migrations in `packages/db/migrations/` (`0001`..`0024+`), least-privilege database roles, and `ENABLE + FORCE ROW LEVEL SECURITY` on all 30 application tables (`27` in schema `convert` + `3` workflow tables in schema `public`).
+Archway Convert runs on **PostgreSQL 18+** (using native `uuidv7()`) with checksum-verified forward-only SQL migrations in `packages/db/migrations/` (`0001`..`0026`), least-privilege database roles, and `ENABLE + FORCE ROW LEVEL SECURITY` on all 30 application tables (`27` in schema `convert` + `3` workflow tables in schema `public`).
 
 ## Tenant Scope Helper (`public.archway_tenant_id()`)
 
@@ -10,15 +10,15 @@ Migration `0023_rls_tenant_helper_and_comments.sql` defines `public.archway_tena
 
 During the rolling-upgrade transition from legacy `app.current_tenant_id` to canonical `app.workspace_id`, `public.archway_tenant_id()` enforces a fail-closed, conflict-rejecting truth table (no silent `COALESCE` preference):
 
-| `app.workspace_id`      | `app.current_tenant_id`   | Result                                                                              |
-| ----------------------- | ------------------------- | ----------------------------------------------------------------------------------- |
-| Missing / empty         | Missing / empty           | `NULL` (fail-closed: `SELECT` sees 0 rows, `INSERT`/`UPDATE` rejected with `42501`) |
-| Valid UUID `A`          | Missing / empty           | Returns `A`                                                                         |
-| Missing / empty         | Valid UUID `A`            | Returns `A` (rolling-upgrade compatibility)                                         |
-| Valid UUID `A`          | Valid UUID `A`            | Returns `A`                                                                         |
-| Valid UUID `A`          | Valid UUID `B` (`A <> B`) | Raises `22023` (`conflicting tenant scope GUCs`)                                    |
-| Malformed non-empty     | Missing / empty / valid   | Raises `22P02` (`invalid_text_representation`)                                      |
-| Missing / empty / valid | Malformed non-empty       | Raises `22P02` (`invalid_text_representation`)                                      |
+| `app.workspace_id`      | `app.current_tenant_id`   | Result                                                                                   |
+| ----------------------- | ------------------------- | ---------------------------------------------------------------------------------------- |
+| Missing / empty         | Missing / empty           | `NULL` (no rows visible to scoped reads, updates or deletes. Inserts fail with `42501`.) |
+| Valid UUID `A`          | Missing / empty           | Returns `A`                                                                              |
+| Missing / empty         | Valid UUID `A`            | Returns `A` (rolling-upgrade compatibility)                                              |
+| Valid UUID `A`          | Valid UUID `A`            | Returns `A`                                                                              |
+| Valid UUID `A`          | Valid UUID `B` (`A <> B`) | Raises `22023` (`conflicting tenant scope GUCs`)                                         |
+| Malformed non-empty     | Missing / empty / valid   | Raises `22P02` (`invalid_text_representation`)                                           |
+| Missing / empty / valid | Malformed non-empty       | Raises `22P02` (`invalid_text_representation`)                                           |
 
 ### Runtime Dual-Write Scoping
 
@@ -32,27 +32,33 @@ During the rolling-upgrade transition from legacy `app.current_tenant_id` to can
 
 ## Identity Preservation & Three-Phase Expand-Contract (`tenant_id` -> `workspace_id`)
 
-Migrations `0001..0023` are frozen and checksum-enforced by `packages/db/src/migrate.ts` (which rejects both modified checksums and missing migration files).
+Migrations `0001..0025` are frozen. The runner checks each recorded checksum, rejects missing files and commits each migration file in its own transaction.
 
-Across all 27 `convert.*` tables, `workspace_id uuid` carries the **exact existing `tenant_id` UUID** (never newly generated UUIDs) to preserve:
+The 27 Convert tables carry the same UUID in `tenant_id` and `workspace_id`. This preserves receipt deduplication, notified workspace IDs and the exact `tenantId` bytes used by `convert-kernel` for experiment assignment and exposure hashing. The public workflow tables keep their existing text workspace identity and queue policies.
 
-- Shopify order receipt deduplication (`convert.order_receipts` `UNIQUE` / `ON CONFLICT (tenant_id, order_id)` in `packages/host/src/orders-consumer.ts`).
-- Deterministic Rust `convert-kernel` experiment assignment bucketing (`crates/convert-kernel/src/experiments.rs`).
-- Existing `public.workflow_runs.workspace_id text` contract from `0015_security_wave_s4.sql` (left untouched by Convert UUID expand-contract migrations).
+1. **Expand in `0024_expand_workspace_id.sql`.** The file takes locks starting with `convert.tenants`, adds the new columns, backfills them in a single transaction and validates non-null, equality and the 26 workspace references to the tenant root. It creates workspace keys alongside the legacy keys. It retains a tenant-column RLS predicate. The five-second lock timeout applies to each lock acquisition. Acquired locks are held until commit. Allow for the full backfill, validation and index builds in the window.
+2. **Cut over in `0026_cutover_workspace_id.sql`.** The live catalog preflight checks role grants, routines, policies, synchronization triggers, UUID constraints and keys before changing any object. All Convert policies then read `workspace_id = (SELECT public.archway_tenant_id())`. Application SQL and stored routines use workspace columns. Customer redaction keeps the exposure row lock order introduced by `0025_redaction_exposure_lock_order.sql`. Three composite workspace foreign keys keep exposure and survey history when a parent is deleted by clearing only `experiment_id` or `survey_id`. The legacy constraints and keys still serve existing clients. Both slug constraints are initially deferred. Receipt and rollup arbiters retain their existing deduplication and NULL behavior.
+3. **Contract in a future migration.** Retire every legacy API, worker, scheduled or queued job and rollback artifact before dropping the legacy columns, constraints, indexes, synchronization triggers and temporary insert guards. Wait for the approved rollback window to close and confirm workspace-only traffic and contract tests before releasing the contract migration.
 
-Convert follows Astra 6.3's strict three-phase Expand-Contract lifecycle for zero-downtime rolling upgrades:
+During coexistence, `sync_tenant_workspace_id` fills the omitted UUID before RLS checks. The root alone generates a UUIDv7 when both fields are omitted. On update, a one-sided change synchronizes both fields. Two changed unequal UUIDs fail with `22023`. A scoped move to another workspace fails the RLS write check.
 
-1. **Phase 1 — Expand, Synchronize, Backfill, Validate (shipped in `0024_expand_workspace_id.sql`):**
-   - Adds `workspace_id uuid` to all 27 `convert.*` tables (`SET LOCAL lock_timeout = '5s'`, `SET LOCAL row_security = off`).
-   - Installs a single reusable `BEFORE INSERT OR UPDATE` trigger function `convert.sync_tenant_workspace_id()` (`LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog`) on all 27 tables so old writers (`tenant_id` only), new writers (`workspace_id` only), and dual writers stay identical while conflicting writes (`tenant_id <> workspace_id`) are rejected with SQLSTATE `22023`.
-   - Backfills existing rows idempotently (`SET workspace_id = tenant_id WHERE workspace_id IS NULL`) with exact UUID preservation (for high-volume production tables, run bounded batched backfills prior to constraint validation).
-   - Validates `NOT NULL` (via staged `CHECK (workspace_id IS NOT NULL) NOT VALID` -> `VALIDATE CONSTRAINT` -> `SET NOT NULL` -> `DROP CONSTRAINT` to avoid table scans under `ACCESS EXCLUSIVE`) and validates `CHECK (workspace_id = tenant_id)` on all 27 tables.
-   - Adds `UNIQUE (workspace_id)` on `convert.tenants`, matching validated `FOREIGN KEY (workspace_id) REFERENCES convert.tenants(workspace_id)` constraints on all 26 child tables (`ON DELETE RESTRICT` on `config_audit_log` and `gdpr_redaction_audit`; `ON DELETE CASCADE` on the remaining 24 child tables), and parallel Phase-2-ready `workspace_id` unique/lookup indexes (including `(workspace_id, order_id)` on `convert.order_receipts`, `DEFERRABLE INITIALLY DEFERRED` `(workspace_id, slug)` on `convert.landing_pages`, and `UNIQUE NULLS NOT DISTINCT` on `convert.experiment_exposures_rollup_daily`).
-   - Preserves the single authoritative tenant RLS predicate (`tenant_id = (SELECT public.archway_tenant_id())`) on all 27 `convert.*` tables — **zero permissive `OR` predicates**.
-2. **Phase 2 — Cutover (future migration after all pods run `0024+`):**
-   - Switch application SQL reads/writes, `ON CONFLICT` targets, SECURITY DEFINER functions, composite foreign keys, and single-predicate RLS policies (`workspace_id = (SELECT public.archway_tenant_id())`) atomically once every deployed pod and worker supports `0024`.
-3. **Phase 3 — Contract (future migration after rollback window closes):**
-   - Drop legacy `tenant_id` columns, legacy `tenant_id` indexes/constraints, and `convert.sync_tenant_workspace_id()` triggers after all pre-cutover pods, workers, queued jobs, and rollback targets are retired.
+On `tenants`, `experiment_exposures`, `survey_impressions`, `survey_responses` and `hosted_survey_submissions`, `zz_guard_workspace_insert` runs after synchronization and protects simultaneous first inserts before conflict arbitration.
+
+The exposure guard takes one transaction advisory lock per workspace and experiment. Legacy and workspace writers use the same synchronized UUID and visit experiments in `COLLATE "C"` order. This protects concurrent first inserts of the same subject while unrelated experiments can proceed independently. Different subjects in one experiment still wait for each other. A bulk insert spanning 30 experiments and 10,500 rows needs 30 exposure guards. The application's separate large-batch and rollup locks still apply.
+
+The survey impression guard first tries `FOR KEY SHARE NOWAIT` on the existing key and returns early if it locks the row. An absent or busy key takes a transaction advisory lock by workspace, survey key and order ID. Both checkout generations acquire those keys in survey-then-order order, and checkout retains its 20 ms lock timeout.
+
+The other three guards take a transaction advisory lock by table and workspace. Allow only scoped writers during coexistence. The separate co-purchase transaction lock still protects receipt ingestion against concurrent redaction and replay.
+
+### Controlled migration window
+
+1. Verify the deployed and rollback API and worker image digests, their source revisions and the production ledger with checksums. Confirm every eligible legacy order writer has `0022` and takes the co-purchase lock in a separate statement before reading exclusions. Retire earlier writers. Verify the release controller can hold new clients back and prevent old or rollback pods from running migrations on restart.
+2. Rehearse the actual starting ledger at production volume and under the deployed client timeouts. Budget for lock waits, backfill and index build time, WAL, free space, replica lag and buffer capacity. Rehearse same-workspace impression batches with the existing 20 ms lock timeout. Check persisted impressions because checkout can recover from a rolled-back impression savepoint. Approve a traffic pause or prove buffering meets deadlines. Provision one current migrator with a session-pinned connection, table ownership, authority to bypass FORCE RLS for backfill and ownership or SET authority for routines. Disable runtime migrations on all API and worker images.
+3. Pause or buffer ingress and consumers. Drain active and idle-in-transaction clients and jobs, including sessions between setting scope and taking their first Convert relation lock. A repeatable-read snapshot from before the backfill can miss rows after the workspace policy becomes current. Idle pooled connections outside transactions can be reused. Keep admission closed through the `0026` commit. Concurrent first inserts remain exposed after expansion until the cutover guard commits.
+4. Apply the migrations with the current runner. A failed file rolls back its DDL and ledger record together. Earlier files stay committed. Keep admission closed, identify the holder or timeout source for `55P03`, `40P01` or `57014`, and resume with the current runner after resolving it. Analyze affected tables and verify the `0026` checksum, RLS policies, guards, references and indexes. Connectivity-based readiness alone cannot establish schema readiness.
+5. Smoke-test both image versions under their runtime roles before reopening API and worker admission. Monitor lock waits, query errors, queue age, duplicate claims, erased order re-entry and exposure rollup parity as traffic resumes.
+
+For application rollback, pause affected traffic, redeploy the verified compatible image with `CONVERT_RUN_MIGRATIONS=false`, smoke-test it against the committed schema, then resume consumers and ingress. Keep the database forward-only. An old migrator rejects ledger entries it cannot find locally. Leave Phase 2 compatibility in place until the Phase 3 exit criteria are met.
 
 ## Schema Snapshot and Live PG18 Contract Gates
 
@@ -67,4 +73,5 @@ Convert follows Astra 6.3's strict three-phase Expand-Contract lifecycle for zer
 - **Live PG18 Wave 3B expand-contract parity gate**: `packages/db/test/wave3b-expand-contract.test.ts` verifies under `convert_app` (`NOSUPERUSER NOBYPASSRLS`) on live PostgreSQL 18:
   - All 27 `convert.*` tables carry `workspace_id uuid NOT NULL`, validated `CHECK (workspace_id = tenant_id)`, `sync_tenant_workspace_id` trigger, column comments, matching FKs (`24` `CASCADE` + `2` `RESTRICT`), parallel Phase-2 indexes, and single authoritative non-`OR` RLS policies, while all 3 `public.workflow_*` tables remain untouched.
   - Mixed-version writer/reader parity: old writers (`tenant_id` only), new writers (`workspace_id` only), dual writers, bidirectional `ON CONFLICT` deduplication on `convert.order_receipts`, conflicting write rejection (`22023`), and cross-tenant update rejection (`42501`).
-  - Full pre-`0024` populated database upgrade through `0024_expand_workspace_id.sql` proving 100% backfill, exact UUID preservation (zero experiment re-bucketing), preserved `FORCE RLS`, and idempotent re-runs.
+  - Populated staged and single-run upgrades through `0026` verify backfill, exact UUID preservation, preserved `FORCE RLS` and empty reruns.
+- **Live cutover rehearsal**: `packages/db/test/wave3b-cutover.test.ts` overlaps legacy-only and dual-scope clients on separate sessions. It verifies first-insert arbitration, rollback of a winning insert, optional-parent deletion, and committed notifications. It also captures the paused snapshot failure and checks that the current runner can resume after a failed file.

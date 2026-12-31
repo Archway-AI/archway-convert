@@ -108,7 +108,7 @@ async function tenantStatus(
   tenantId: string,
 ): Promise<{ readonly status: string; readonly configDigest: string | null } | null> {
   const { rows } = await client.query<{ status: string; config_digest: string | null }>(
-    "select status, config_digest from convert.tenants where tenant_id = $1",
+    "select status, config_digest from convert.tenants where workspace_id = $1",
     [tenantId],
   );
   return rows[0] ? { status: rows[0].status, configDigest: rows[0].config_digest } : null;
@@ -248,7 +248,7 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
       const ruleset = inline ?? workspace?.rulesetsByKey[rulesetId!];
       if (!ruleset) {
         const stored = await client.query(
-          "select 1 from convert.rulesets where tenant_id = $1 and key = $2",
+          "select 1 from convert.rulesets where workspace_id = $1 and key = $2",
           [tenantId, rulesetId],
         );
         return { kind: "ruleset_not_found" as const, storedButDisabled: stored.rowCount === 1 };
@@ -260,7 +260,7 @@ export async function traceOffer(deps: DebugDeps, input: TraceOfferBody): Promis
           ? undefined
           : (
               await client.query<BlockRow>(
-                "select key, surface, slot, enabled, config_json from convert.blocks where tenant_id = $1 and key = $2",
+                "select key, surface, slot, enabled, config_json from convert.blocks where workspace_id = $1 and key = $2",
                 [tenantId, blockKey],
               )
             ).rows[0];
@@ -489,11 +489,11 @@ export async function tracePromo(deps: DebugDeps, input: TracePromoBody): Promis
         enabled: boolean;
         config_json: Record<string, unknown>;
       }>(
-        "select key, kind, enabled, config_json from convert.promo_placements where tenant_id = $1 order by key",
+        "select key, kind, enabled, config_json from convert.promo_placements where workspace_id = $1 order by key",
         [tenantId],
       );
       const experiments = await client.query<PromoExperimentRow>(
-        "select key, status, variants_json, winner_variant_key from convert.experiments where tenant_id = $1",
+        "select key, status, variants_json, winner_variant_key from convert.experiments where workspace_id = $1",
         [tenantId],
       );
       return { status: tenant.status, promos: promos.rows, experiments: experiments.rows };

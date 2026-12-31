@@ -120,7 +120,7 @@ export const SHOP_REDACT_TABLES = [
 ] as const;
 
 const MATCH_TENANT = `select status from convert.tenants
-   where tenant_id = $1 and tenant_key = $2 and host = $3 and deployment = $4
+   where workspace_id = $1 and tenant_key = $2 and host = $3 and deployment = $4
      and ($5::text is null or shop_id is null or shop_id = $5)
      and ($6::text is null or client_id is null or client_id = $6)`;
 
@@ -184,7 +184,7 @@ async function tenantStatus(pool: pg.Pool, tenantId: string): Promise<string | u
     async (client) =>
       (
         await client.query<{ status: string }>(
-          "select status from convert.tenants where tenant_id = $1",
+          "select status from convert.tenants where workspace_id = $1",
           [tenantId],
         )
       ).rows[0]?.status,
@@ -263,13 +263,13 @@ export function createConvertCustomerRedactHandler(
 /** Marks the tenant uninstalled and its connections disconnected. Call with the tenant row locked `for update`. */
 export async function markUninstalled(client: DbClient, tenantId: string): Promise<void> {
   await client.query(
-    "update convert.tenants set status = 'uninstalled', updated_at = now() where tenant_id = $1",
+    "update convert.tenants set status = 'uninstalled', updated_at = now() where workspace_id = $1",
     [tenantId],
   );
   await client.query(
     `update convert.host_connections
         set status = 'disconnected', uninstalled_at = coalesce(uninstalled_at, now()), updated_at = now()
-      where tenant_id = $1 and status <> 'disconnected'`,
+      where workspace_id = $1 and status <> 'disconnected'`,
     [tenantId],
   );
 }
@@ -297,7 +297,7 @@ export async function purgeShop(client: DbClient, tenantId: string): Promise<rea
   await markUninstalled(client, tenantId);
   await lockShopPostPurchase(client, tenantId);
   for (const table of SHOP_REDACT_TABLES) {
-    await client.query(`delete from convert.${table} where tenant_id = $1`, [tenantId]);
+    await client.query(`delete from convert.${table} where workspace_id = $1`, [tenantId]);
   }
   // Receipts, config apply receipts and workflow runs are not deletable by convert_app; the audited SECURITY DEFINER
   // functions are the only path, and only for this uninstalled tenant.
@@ -307,11 +307,11 @@ export async function purgeShop(client: DbClient, tenantId: string): Promise<rea
   await client.query(
     `update convert.tenants
         set display_name = '', shop_id = null, config_digest = null, status = 'uninstalled', updated_at = now()
-      where tenant_id = $1`,
+      where workspace_id = $1`,
     [tenantId],
   );
   const receipts = await client.query(
-    "select 1 from convert.order_receipts where tenant_id = $1 limit 1",
+    "select 1 from convert.order_receipts where workspace_id = $1 limit 1",
     [tenantId],
   );
   return receipts.rowCount ? ["order_receipts"] : [];
@@ -526,9 +526,9 @@ export async function requireReinstallAllowed(
 ): Promise<void> {
   const pending = await client.query(
     `select 1 from convert.order_receipts
-     where tenant_id = $1 and not exists (
+     where workspace_id = $1 and not exists (
        select 1 from convert.host_connections
-       where tenant_id = $1 and host = $2 and deployment = $3 and status = 'disconnected'
+       where workspace_id = $1 and host = $2 and deployment = $3 and status = 'disconnected'
      ) limit 1`,
     [tenantId, key.host, key.deployment],
   );
@@ -545,14 +545,14 @@ async function activateTenant(
   // shop/redact clears shop_id; a reinstall restores it from the verified key.
   await client.query(
     `update convert.tenants set status = 'active', shop_id = coalesce(shop_id, $2), updated_at = now()
-      where tenant_id = $1`,
+      where workspace_id = $1`,
     [tenantId, key.kind === "shop" ? key.shopId : null],
   );
   await client.query(
     `insert into convert.host_connections
-       (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)
+       (workspace_id, host, deployment, shop_domain, api_version, scopes, status, installed_at)
      values ($1, $2, $3, $4, $5, $6, 'active', now())
-     on conflict (tenant_id, host, deployment) do update
+     on conflict (workspace_id, host, deployment) do update
        set shop_domain = excluded.shop_domain, api_version = excluded.api_version,
            scopes = excluded.scopes, status = 'active', installed_at = now(),
            uninstalled_at = null, updated_at = now()`,
@@ -593,9 +593,9 @@ function installCustody(
           if (resolved === undefined) {
             await client.query(
               `insert into convert.tenants
-                 (tenant_id, tenant_key, host, deployment, shop_id, client_id, status)
+                 (workspace_id, tenant_key, host, deployment, shop_id, client_id, status)
                values ($1, $2, $3, $4, $5, $6, 'uninstalled')
-               on conflict (tenant_id) do nothing`,
+               on conflict (workspace_id) do nothing`,
               tenantBinding(tenantId, key),
             );
           }

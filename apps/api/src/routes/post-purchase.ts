@@ -89,8 +89,8 @@ export async function loadFunnel(
         `with picked as (
            select b.config_json
            from convert.blocks b
-           join convert.tenants t using (tenant_id)
-           where tenant_id = $1 and t.status = 'active' and b.enabled and b.surface = 'post_purchase'
+           join convert.tenants t using (workspace_id)
+           where workspace_id = $1 and t.status = 'active' and b.enabled and b.surface = 'post_purchase'
              and b.block_type = 'post_purchase_funnel' and b.slot = 'purchase.checkout.post-purchase.render'
              and ($2::text is null or b.key = $2)
            order by b.display_order, b.key
@@ -104,7 +104,7 @@ export async function loadFunnel(
          rsets as (
            select definition_json
            from convert.rulesets
-           where tenant_id = $1 and enabled and key in (select key from rs_keys)
+           where workspace_id = $1 and enabled and key in (select key from rs_keys)
          ),
          ed as (
            select e.source_product_id as "sourceProductId",
@@ -120,12 +120,12 @@ export async function loadFunnel(
                partition by x.source_product_id
                order by x.confidence desc, x.cooccurrence_count desc, x.target_variant_id asc) as rn
              from convert.copurchase_edges x
-             where x.tenant_id = $1
+             where x.workspace_id = $1
                and exists (select 1 from rs_keys)
                and cardinality($4::text[]) > 0
                and x.source_product_id = any($4::text[])
            ) e
-           left join convert.tenant_order_counters tc on tc.tenant_id = e.tenant_id
+           left join convert.tenant_order_counters tc on tc.workspace_id = e.workspace_id
            where e.rn <= ${MAX_EDGES_PER_SOURCE_PRODUCT}
            order by e.confidence desc, e.cooccurrence_count desc, e.target_variant_id asc,
              e.source_product_id asc
@@ -290,7 +290,7 @@ async function lockActivePurchase(
   referenceId: string,
 ): Promise<boolean> {
   const tenant = await client.query<{ status: string }>(
-    "select status from convert.tenants where tenant_id = $1 for share",
+    "select status from convert.tenants where workspace_id = $1 for share",
     [tenantId],
   );
   if (tenant.rows[0]?.status !== "active") return false;
@@ -322,7 +322,7 @@ async function receiptOrderId(
 ): Promise<string | null> {
   const res = await client.query<{ order_id: string }>(
     `select order_id from convert.order_receipts
-     where tenant_id = $1 and (checkout_token = $2 or order_token = $2)
+     where workspace_id = $1 and (checkout_token = $2 or order_token = $2)
      order by received_at, order_id limit 1`,
     [tenantId, referenceId],
   );
@@ -382,7 +382,7 @@ async function advanceFunnelState(
         (
           await client.query<FunnelStateRow>(
             `select ${STATE_COLUMNS} from convert.post_purchase_funnel_state
-             where tenant_id = $1 and reference_id = $2 for update`,
+             where workspace_id = $1 and reference_id = $2 for update`,
             [tenantId, referenceId],
           )
         ).rows[0];
@@ -393,9 +393,9 @@ async function advanceFunnelState(
         if (requestedStepKey !== undefined && requestedStepKey !== entry) return null;
         const inserted = await client.query<FunnelStateRow>(
           `insert into convert.post_purchase_funnel_state
-             (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id)
+             (workspace_id, reference_id, funnel_key, current_step_key, step_started_at, order_id)
            values ($1, $2, $3, $4, ${AT_MS("$5")}, $6)
-           on conflict (tenant_id, reference_id) do nothing
+           on conflict (workspace_id, reference_id) do nothing
            returning ${STATE_COLUMNS}`,
           [
             tenantId,
@@ -414,7 +414,7 @@ async function advanceFunnelState(
         // customers/redact names orders, so the first order id a caller reports for this purchase is kept beside it.
         await client.query(
           `update convert.post_purchase_funnel_state set order_id = $3
-           where tenant_id = $1 and reference_id = $2 and order_id is null`,
+           where workspace_id = $1 and reference_id = $2 and order_id is null`,
           [tenantId, referenceId, orderId],
         );
       }
@@ -431,7 +431,7 @@ async function advanceFunnelState(
         return null;
       const signed = await client.query(
         `select 1 from convert.post_purchase_changeset_ledger
-         where tenant_id = $1 and reference_id = $2 and funnel_key = $3 and step_key = $4`,
+         where workspace_id = $1 and reference_id = $2 and funnel_key = $3 and step_key = $4`,
         [tenantId, referenceId, funnel.key, current.stepKey],
       );
       const allowed =
@@ -443,7 +443,7 @@ async function advanceFunnelState(
         `update convert.post_purchase_funnel_state
          set current_step_key = $3, step_history = $4::jsonb, step_started_at = ${AT_MS("$5")},
              updated_at = now()
-         where tenant_id = $1 and reference_id = $2
+         where workspace_id = $1 and reference_id = $2
          returning ${STATE_COLUMNS}`,
         [tenantId, referenceId, requestedStepKey, JSON.stringify(history), nowMs],
       );
@@ -660,7 +660,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
       const state = (
         await client.query<FunnelStateRow>(
           `select ${STATE_COLUMNS} from convert.post_purchase_funnel_state
-           where tenant_id = $1 and reference_id = $2 for update`,
+           where workspace_id = $1 and reference_id = $2 for update`,
           [tenantId, referenceId],
         )
       ).rows[0];
@@ -672,7 +672,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
       }
       const ledger = await client.query<{ funnel_key: string; step_key: string }>(
         `select funnel_key, step_key from convert.post_purchase_changeset_ledger
-         where tenant_id = $1 and reference_id = $2`,
+         where workspace_id = $1 and reference_id = $2`,
         [tenantId, referenceId],
       );
       if (
@@ -684,7 +684,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
         orderId ?? state?.order_id ?? (await receiptOrderId(client, tenantId, referenceId));
       const inserted = await client.query(
         `insert into convert.post_purchase_changeset_ledger
-           (tenant_id, reference_id, funnel_key, step_key, order_id)
+           (workspace_id, reference_id, funnel_key, step_key, order_id)
          values ($1, $2, $3, $4, $5)
          on conflict do nothing
          returning 1`,
@@ -696,7 +696,7 @@ export function postPurchaseRoutes(deps: ApiDeps) {
           `update convert.post_purchase_funnel_state
            set accepted_variant_ids = accepted_variant_ids || jsonb_build_array($3::text),
                signed_steps = signed_steps + 1, order_id = coalesce(order_id, $4), updated_at = now()
-           where tenant_id = $1 and reference_id = $2`,
+           where workspace_id = $1 and reference_id = $2`,
           [tenantId, referenceId, offer.variantId, linkedOrderId],
         );
       }

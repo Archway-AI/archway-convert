@@ -1040,7 +1040,7 @@ async function readInstalledExtensionsInTx(
     `select app_slug, version, pinned_sha, manifest_sha256, plan_hash,
             owned_resources_json, installed_by, installed_at, updated_at
      from convert.installed_app_extensions
-     where tenant_id = $1
+     where workspace_id = $1
      order by app_slug asc`,
     [tenantId],
   );
@@ -1072,7 +1072,7 @@ export async function listInstalledExtensions(
       tenantId,
       async (client) => {
         const tenantRes = await client.query<{ tenant_id: string }>(
-          "select tenant_id::text from convert.tenants where tenant_id = $1",
+          "select workspace_id::text AS tenant_id from convert.tenants where workspace_id = $1",
           [tenantId],
         );
         const tenant = tenantRes.rows[0];
@@ -1209,10 +1209,10 @@ export async function applyAppExtension(
         } else {
           const upsertRes = await client.query<InstalledExtensionRow>(
             `insert into convert.installed_app_extensions
-               (tenant_id, app_slug, version, pinned_sha, manifest_sha256, plan_hash,
+               (workspace_id, app_slug, version, pinned_sha, manifest_sha256, plan_hash,
                 owned_resources_json, installed_by)
              values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
-             on conflict (tenant_id, app_slug) do update set
+             on conflict (workspace_id, app_slug) do update set
                version = excluded.version,
                pinned_sha = excluded.pinned_sha,
                manifest_sha256 = excluded.manifest_sha256,
@@ -1368,7 +1368,7 @@ export async function uninstallAppExtension(
         );
 
         await client.query(
-          "delete from convert.installed_app_extensions where tenant_id = $1 and app_slug = $2",
+          "delete from convert.installed_app_extensions where workspace_id = $1 and app_slug = $2",
           [tenantId, parsedInput.appSlug],
         );
 

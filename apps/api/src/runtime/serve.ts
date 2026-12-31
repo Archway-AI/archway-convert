@@ -142,7 +142,7 @@ export async function bootConvertApiServer(
                   const { rows } = await client.query<{ shop_domain: string | null }>(
                     `select shop_domain
                        from convert.host_connections
-                      where tenant_id = $1 and host = 'shopify' and status = 'active'
+                      where workspace_id = $1 and host = 'shopify' and status = 'active'
                       limit 1`,
                     [tenantId],
                   );

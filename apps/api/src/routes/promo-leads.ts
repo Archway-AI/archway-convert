@@ -457,8 +457,8 @@ export function promoLeadsRoutes(deps: PromoLeadsDeps) {
           const res = await client.query<PlacementRow>(
             `select p.key, p.kind, p.enabled, p.config_json
              from convert.promo_placements p
-             join convert.tenants t using (tenant_id)
-             where p.tenant_id = $1
+             join convert.tenants t using (workspace_id)
+             where p.workspace_id = $1
                and t.status = 'active'
                and p.key = $2
                and p.kind = 'promo_overlay'

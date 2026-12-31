@@ -339,8 +339,8 @@ export async function verifyShopifyTenantConnection(
         `select 1
          from convert.tenants t
          join convert.host_connections hc
-           on hc.tenant_id = t.tenant_id and hc.host = t.host and hc.deployment = t.deployment
-         where t.tenant_id = $1
+           on hc.workspace_id = t.workspace_id and hc.host = t.host and hc.deployment = t.deployment
+         where t.workspace_id = $1
            and t.status = 'active'
            and t.host = 'shopify'
            and hc.status = 'active'

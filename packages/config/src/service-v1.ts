@@ -367,7 +367,7 @@ export async function applyConfigV1(
             receipt_json: ConfigApplyReceiptV1;
           }>(
             `select request_hash, receipt_json from convert.config_apply_receipts
-             where tenant_id = $1 and idempotency_key = $2`,
+             where workspace_id = $1 and idempotency_key = $2`,
             [tenantId, idempotencyKey],
           );
           const row = prior.rows[0];
@@ -429,7 +429,7 @@ export async function applyConfigV1(
         if (recordReceipt) {
           await client.query(
             `insert into convert.config_apply_receipts
-               (tenant_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
+               (workspace_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
              values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
             [
               tenantId,

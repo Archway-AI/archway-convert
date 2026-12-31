@@ -605,7 +605,7 @@ describe("PG18 10x render and exposure hot path", () => {
       status,
     ]);
   const IN_RR_TX = "isolation level repeatable read";
-  const MISS_LOAD = "snapshot_revision from convert.tenants where tenant_id = $1";
+  const MISS_LOAD = "snapshot_revision from convert.tenants where workspace_id = $1";
   /** A config change and an edge insert committed together, by another connection. */
   const changeConfigAndAddEdge = (tenantId: string) =>
     withTenantTransaction(h.db.pool, tenantId, async (client) => {
@@ -832,7 +832,7 @@ describe("PG18 10x render and exposure hot path", () => {
   // ---- Review R3 regressions ----
 
   /** The workspace miss load: the only statement that reads `convert.blocks`. */
-  const WORKSPACE_LOAD = "from convert.blocks where tenant_id=$1 and enabled";
+  const WORKSPACE_LOAD = "from convert.blocks where workspace_id=$1 and enabled";
   const TENANT_READ = "snapshot_revision from convert.tenants";
 
   /** Holds `convert.blocks` exclusively from a connection the pool spy never sees, until `release()`. */

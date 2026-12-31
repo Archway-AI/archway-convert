@@ -103,7 +103,7 @@ export function createPgHostedSurveyDeps(options: PgHostedSurveyDepsOptions): Ho
         tenantId,
         async (client) => {
           const tenant = await client.query<{ status: string }>(
-            "select status from convert.tenants where tenant_id = $1",
+            "select status from convert.tenants where workspace_id = $1",
             [tenantId],
           );
           if (tenant.rows[0]?.status !== "active") return undefined;
@@ -112,7 +112,7 @@ export function createPgHostedSurveyDeps(options: PgHostedSurveyDepsOptions): Ho
                     other_label, skip_returning_customers, metafield_namespace, metafield_key, exclude_order_tags,
                     target_product_ids, target_countries, follow_up_json, incentive_json, enabled
                from convert.survey_questions
-              where tenant_id = $1 and key = $2 and enabled`,
+              where workspace_id = $1 and key = $2 and enabled`,
             [tenantId, surveyKey],
           );
           const row = survey.rows[0];

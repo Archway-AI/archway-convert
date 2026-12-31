@@ -369,7 +369,7 @@ const MATCH_BINDING = `select status, deployment,
            or (tenant_key = 'shopify:default:' || $5
                and deployment in ($4, '${LEGACY_MANAGED_DEPLOYMENT}')))) as matches
    from convert.tenants
-  where tenant_id = $1`;
+  where workspace_id = $1`;
 
 interface Binding {
   readonly status: string;
@@ -565,10 +565,10 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
       const created = await withTenantTransaction(pool, tenantId, async (client) => {
         const inserted = await client.query(
           `insert into convert.tenants
-             (tenant_id, tenant_key, host, deployment, shop_id, client_id, display_name, status)
+             (workspace_id, tenant_key, host, deployment, shop_id, client_id, display_name, status)
            values ($1, $2, 'shopify', $3, $4, null, $5, 'uninstalled')
-           on conflict (tenant_id) do nothing
-           returning tenant_id`,
+           on conflict (workspace_id) do nothing
+           returning workspace_id AS tenant_id`,
           [tenantId, tenantKeyToString(key), SHOPIFY_DEPLOYMENT, id, displayName],
         );
         const { status, deployment } = await lockBinding(client, tenantId, domain, key);
@@ -588,7 +588,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
           // so it is removed and its bound refs carried onto the `shopify` connection.
           const moved = await client.query<LegacyConnectionRefs>(
             `delete from convert.host_connections
-             where tenant_id = $1 and host = 'shopify' and deployment = $2
+             where workspace_id = $1 and host = 'shopify' and deployment = $2
              returning secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id`,
             [tenantId, deployment],
           );
@@ -599,16 +599,16 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
               set status = 'active', shop_id = coalesce(shop_id, $2), deployment = $4,
                   display_name = case when $3 <> '' then $3 else display_name end,
                   updated_at = now()
-            where tenant_id = $1`,
+            where workspace_id = $1`,
           [tenantId, id, displayName, SHOPIFY_DEPLOYMENT],
         );
         // Scopes are the shop's live grant; bound refs are never cleared and an existing `shopify` row's refs win.
         await client.query(
           `insert into convert.host_connections
-             (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at,
+             (workspace_id, host, deployment, shop_domain, api_version, scopes, status, installed_at,
               secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id)
            values ($1, 'shopify', $2, $3, $4, $5, 'active', now(), $6, $7, $8)
-           on conflict (tenant_id, host, deployment) do update
+           on conflict (workspace_id, host, deployment) do update
              set shop_domain = excluded.shop_domain, api_version = excluded.api_version,
                  scopes = excluded.scopes, status = 'active', installed_at = now(),
                  secret_slot_ref = coalesce(convert.host_connections.secret_slot_ref, excluded.secret_slot_ref),
@@ -799,7 +799,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
           }>(
             `select order_id, subtotal_cents, currency_code, ordered_at, lines_json, checkout_token, order_token
                from convert.order_receipts
-              where tenant_id = $1 and order_id = any($2::text[])
+              where workspace_id = $1 and order_id = any($2::text[])
               order by ordered_at asc, order_id asc
               limit $3`,
             [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
@@ -823,7 +823,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
             `select order_id, survey_key, selected_option_key, other_text,
                     follow_up_option_key, follow_up_text, submitted_at
                from convert.survey_responses
-              where tenant_id = $1 and order_id = any($2::text[])
+              where workspace_id = $1 and order_id = any($2::text[])
               order by submitted_at asc, order_id asc
               limit $3`,
             [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
@@ -837,7 +837,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
           }>(
             `select order_id, survey_key, surface, slot, impressed_at
                from convert.survey_impressions
-              where tenant_id = $1 and order_id = any($2::text[])
+              where workspace_id = $1 and order_id = any($2::text[])
               order by impressed_at asc, order_id asc
               limit $3`,
             [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
@@ -855,7 +855,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
             `select order_id, experiment_key, variant_key, slot, currency_code,
                     subtotal_cents, exposed_at, converted_at
                from convert.experiment_exposures
-              where tenant_id = $1 and order_id = any($2::text[])
+              where workspace_id = $1 and order_id = any($2::text[])
               order by exposed_at asc, order_id asc
               limit $3`,
             [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
@@ -870,7 +870,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
           }>(
             `select order_id, funnel_key, current_step_key, step_history, accepted_variant_ids, created_at
                from convert.post_purchase_funnel_state
-              where tenant_id = $1
+              where workspace_id = $1
                 and (order_id = any($2::text[]) or reference_id = any($2::text[]) or reference_id = any($3::text[]))
               order by created_at asc
               limit $4`,
@@ -884,7 +884,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
           }>(
             `select order_id, funnel_key, step_key, signed_at
                from convert.post_purchase_changeset_ledger
-              where tenant_id = $1
+              where workspace_id = $1
                 and (order_id = any($2::text[]) or reference_id = any($2::text[]) or reference_id = any($3::text[]))
               order by signed_at asc
               limit $4`,
@@ -900,7 +900,7 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
           }>(
             `select order_id, survey_key, answer_json, created_at
                from convert.hosted_survey_submissions
-              where tenant_id = $1 and status = 'stored' and order_id = any($2::text[])
+              where workspace_id = $1 and status = 'stored' and order_id = any($2::text[])
               order by created_at asc, order_id asc
               limit $3`,
             [tenantId, keys, DATA_REQUEST_ROW_LIMIT],
@@ -999,9 +999,9 @@ export function shopifyShellBridgeRoutes(options: ShopifyShellBridgeOptions): Ho
                     hc.status is not null as connection_active
                from convert.tenants t
                left join convert.host_connections hc
-                 on hc.tenant_id = t.tenant_id and hc.host = t.host and hc.deployment = t.deployment
+                 on hc.workspace_id = t.workspace_id and hc.host = t.host and hc.deployment = t.deployment
                 and hc.status = 'active'
-              where t.tenant_id = $1`,
+              where t.workspace_id = $1`,
             [tenantId],
           );
           return res.rows[0] ?? null;
