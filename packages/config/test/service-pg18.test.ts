@@ -207,7 +207,7 @@ describe("ConvertConfigService on PostgreSQL 18 with FORCE RLS", () => {
       );
       await client.query(
         `insert into convert.survey_responses
-          (tenant_id, survey_id, survey_key, order_id, selected_option_key)
+          (workspace_id, survey_id, survey_key, order_id, selected_option_key)
          values ($1, $2, 'srv_hdyhau', 'order_historical_1', 'tiktok')`,
         [tenantAId, sq.rows[0]!.survey_id],
       );
@@ -378,7 +378,7 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
     }
     expect((await exportProfile(db.pool, tenantId)).version).toBe(version);
     const row = await db.pool.query<{ host: string; deployment: string; shop_id: string }>(
-      "select host, deployment, shop_id from convert.tenants where tenant_id = $1",
+      "select host, deployment, shop_id from convert.tenants where workspace_id = $1",
       [tenantId],
     );
     expect(row.rows[0]).toMatchObject({ host: "shopify", deployment: "shopify" });
@@ -420,7 +420,7 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
     const profile = makeSampleProfile();
     await applyProfile(db.pool, tenant.tenantId, profile, { expectedVersion: 0, actor });
     const bound = await db.pool.query<{ shop_id: string }>(
-      "select shop_id from convert.tenants where tenant_id = $1",
+      "select shop_id from convert.tenants where workspace_id = $1",
       [tenant.tenantId],
     );
     expect(bound.rows[0]?.shop_id).toBe(profile.host.shopId);
@@ -439,7 +439,7 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
     async (status) => {
       const { tenantId, profile, version } = await provisioned();
       await withTenantTransaction(db.pool, tenantId, (client) =>
-        client.query("update convert.host_connections set status = $2 where tenant_id = $1", [
+        client.query("update convert.host_connections set status = $2 where workspace_id = $1", [
           tenantId,
           status,
         ]),
@@ -452,7 +452,7 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
       });
       expect(result.applied).toBe(true);
       const rows = await withTenantTransaction(db.pool, tenantId, (client) =>
-        client.query("select status from convert.host_connections where tenant_id = $1", [
+        client.query("select status from convert.host_connections where workspace_id = $1", [
           tenantId,
         ]),
       );
@@ -463,7 +463,9 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
   it("keeps a new host connection active on first apply", async () => {
     const { tenantId } = await provisioned();
     const rows = await withTenantTransaction(db.pool, tenantId, (client) =>
-      client.query("select status from convert.host_connections where tenant_id = $1", [tenantId]),
+      client.query("select status from convert.host_connections where workspace_id = $1", [
+        tenantId,
+      ]),
     );
     expect(rows.rows).toEqual([{ status: "active" }]);
   });
@@ -473,7 +475,7 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
     async (status) => {
       const { tenantId, profile, version } = await provisioned();
       await withTenantTransaction(db.pool, tenantId, (client) =>
-        client.query("update convert.host_connections set status = $2 where tenant_id = $1", [
+        client.query("update convert.host_connections set status = $2 where workspace_id = $1", [
           tenantId,
           status,
         ]),
@@ -494,7 +496,7 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
       });
       expect(again).toMatchObject({ applied: false, noOp: true, version: applied.version });
       const rows = await withTenantTransaction(db.pool, tenantId, (client) =>
-        client.query("select status from convert.host_connections where tenant_id = $1", [
+        client.query("select status from convert.host_connections where workspace_id = $1", [
           tenantId,
         ]),
       );
@@ -510,7 +512,7 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
          set variants_json = (
            select jsonb_agg(case when v ->> 'variantKey' = 'upsell_v1' then v || '{"isHoldout": true}'::jsonb else v end)
            from jsonb_array_elements(variants_json) v)
-         where tenant_id = $1 and key = 'exp_ty_monetize'`,
+         where workspace_id = $1 and key = 'exp_ty_monetize'`,
         [tenantId],
       ),
     );
@@ -532,7 +534,7 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
         `update convert.experiments
          set variants_json = (
            select jsonb_agg(v || '{"isHoldout": true}'::jsonb) from jsonb_array_elements(variants_json) v)
-         where tenant_id = $1 and key = 'exp_ty_monetize'`,
+         where workspace_id = $1 and key = 'exp_ty_monetize'`,
         [tenantId],
       ),
     );
@@ -566,7 +568,7 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
     await withTenantTransaction(db.pool, tenantId, (client) =>
       client.query(
         `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, is_holdout, subject_token_hash, slot, converted_at, exposed_at)
+           (workspace_id, experiment_key, variant_key, is_holdout, subject_token_hash, slot, converted_at, exposed_at)
          select $1, 'exp_ty_monetize', $2, $2 = 'control', $2 || $5 || i, 'primary',
                 case when i <= $3 then now() end, now()
          from generate_series(1, $4::int) i`,
@@ -613,11 +615,11 @@ describe("immutable host binding and experiment promotion parity on PostgreSQL 1
     });
     const rows = await withTenantTransaction(db.pool, tenantId, async (client) => {
       const experiment = await client.query(
-        "select ended_at is not null as ended from convert.experiments where tenant_id = $1 and key = 'exp_ty_monetize'",
+        "select ended_at is not null as ended from convert.experiments where workspace_id = $1 and key = 'exp_ty_monetize'",
         [tenantId],
       );
       const audit = await client.query(
-        "select actor, profile_digest, summary_json from convert.config_audit_log where tenant_id = $1 and to_version = $2",
+        "select actor, profile_digest, summary_json from convert.config_audit_log where workspace_id = $1 and to_version = $2",
         [tenantId, version + 1],
       );
       return { experiment: experiment.rows, audit: audit.rows };
@@ -739,7 +741,7 @@ describe("config v1 apply on PostgreSQL 18", () => {
   const shopIdOf = async (tenantId: string) =>
     (
       await db.pool.query<{ shop_id: string | null }>(
-        "select shop_id from convert.tenants where tenant_id = $1",
+        "select shop_id from convert.tenants where workspace_id = $1",
         [tenantId],
       )
     ).rows[0]?.shop_id;
@@ -830,7 +832,7 @@ describe("config v1 apply on PostgreSQL 18", () => {
     });
 
     const hashes = await db.pool.query<{ request_hash: string }>(
-      `select request_hash from convert.config_apply_receipts where tenant_id = $1`,
+      `select request_hash from convert.config_apply_receipts where workspace_id = $1`,
       [tenant.tenantId],
     );
     expect(hashes.rows).toHaveLength(1);
@@ -1112,7 +1114,7 @@ describe("config v1 apply on PostgreSQL 18", () => {
 
     const revBefore = (
       await db.pool.query<{ rev: string }>(
-        "select snapshot_revision::text as rev from convert.tenants where tenant_id = $1",
+        "select snapshot_revision::text as rev from convert.tenants where workspace_id = $1",
         [tenant.tenantId],
       )
     ).rows[0]!.rev;
@@ -1131,7 +1133,7 @@ describe("config v1 apply on PostgreSQL 18", () => {
     // Snapshot revision trigger fired on the batched upserts.
     const revAfter = (
       await db.pool.query<{ rev: string }>(
-        "select snapshot_revision::text as rev from convert.tenants where tenant_id = $1",
+        "select snapshot_revision::text as rev from convert.tenants where workspace_id = $1",
         [tenant.tenantId],
       )
     ).rows[0]!.rev;

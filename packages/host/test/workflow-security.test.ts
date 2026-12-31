@@ -171,7 +171,7 @@ describe("workflow security (H-10, M-13)", () => {
       const blocker = await db.pool.connect();
       try {
         await blocker.query("begin");
-        await blocker.query("select 1 from convert.tenants where tenant_id = $1 for update", [
+        await blocker.query("select 1 from convert.tenants where workspace_id = $1 for update", [
           tenantA,
         ]);
         const started = Date.now();
@@ -233,7 +233,7 @@ describe("workflow security (H-10, M-13)", () => {
     it("refuses to export, and no-ops a rollup, for a tenant that is not active", async () => {
       const inactive = (await provisionPilotTenant(db.pool, "7103")).tenantId;
       await withTenantTransaction(db.pool, inactive, (client) =>
-        client.query("update convert.tenants set status = 'uninstalled' where tenant_id = $1", [
+        client.query("update convert.tenants set status = 'uninstalled' where workspace_id = $1", [
           inactive,
         ]),
       );
@@ -264,7 +264,7 @@ describe("workflow security (H-10, M-13)", () => {
       const capped = (await provisionPilotTenant(db.pool, "7104")).tenantId;
       await withTenantTransaction(db.pool, capped, (client) =>
         client.query(
-          `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key, submitted_at)
+          `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key, submitted_at)
            select $1, 'srv_cap', 'o' || lpad(g::text, 7, '0'), 'a',
                   timestamptz '2026-01-01 00:00:00+00' + ((g / 7) * interval '1 millisecond')
              from generate_series(1, $2::int) g`,
@@ -335,7 +335,7 @@ describe("workflow security (H-10, M-13)", () => {
 
       await withTenantTransaction(db.pool, capped, (client) =>
         client.query(
-          `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key)
+          `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key)
            values ($1, 'srv_cap', 'o-overflow', 'a')`,
           [capped],
         ),
@@ -361,7 +361,7 @@ describe("workflow security (H-10, M-13)", () => {
     ): Promise<void> {
       await withTenantTransaction(db.pool, tenantId, (client) =>
         client.query(
-          `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key, submitted_at)
+          `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key, submitted_at)
            select $1, $2, 'o' || lpad(g::text, 7, '0'), 'a',
                   timestamptz '2026-01-01 00:00:00+00' + ((g / 7) * interval '1 millisecond')
              from generate_series(1, $3::int) g`,
@@ -409,7 +409,7 @@ describe("workflow security (H-10, M-13)", () => {
         late++;
         await withTenantTransaction(db.pool, tenant, (client) =>
           client.query(
-            `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key, submitted_at)
+            `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key, submitted_at)
              values ($1, 'srv_race', $2, 'a', timestamptz '2026-01-01 00:00:07+00')`,
             [tenant, `late-${late}`],
           ),
@@ -447,9 +447,10 @@ describe("workflow security (H-10, M-13)", () => {
         await seedResponses(tenant, "srv_stop", rows);
         const { run, pages, completions } = await pagedExport(tenant, "srv_stop", async () => {
           await withTenantTransaction(db.pool, tenant, (client) =>
-            client.query("update convert.tenants set status = 'uninstalled' where tenant_id = $1", [
-              tenant,
-            ]),
+            client.query(
+              "update convert.tenants set status = 'uninstalled' where workspace_id = $1",
+              [tenant],
+            ),
           );
         });
         expect(run).toMatchObject({
@@ -486,16 +487,16 @@ async function advance(client: pg.PoolClient, tenantId: string, referenceId: str
     [tenantId, referenceId],
   );
   await client.query(
-    "select 1 from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2 for update",
+    "select 1 from convert.post_purchase_funnel_state where workspace_id = $1 and reference_id = $2 for update",
     [tenantId, referenceId],
   );
   await client.query(
     `update convert.post_purchase_funnel_state set current_step_key = 'step_2', updated_at = now()
-      where tenant_id = $1 and reference_id = $2`,
+      where workspace_id = $1 and reference_id = $2`,
     [tenantId, referenceId],
   );
   await client.query(
-    `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+    `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key)
      values ($1, $2, 'funnel', 'step_2')`,
     [tenantId, referenceId],
   );
@@ -522,7 +523,7 @@ describe("post-purchase retention workflow", () => {
   async function tenant(status: "active" | "paused" | "uninstalled" = "active"): Promise<string> {
     const { tenantId } = await provisionPilotTenant(db.pool, String(shop++));
     if (status !== "active") {
-      await db.pool.query("update convert.tenants set status = $2 where tenant_id = $1", [
+      await db.pool.query("update convert.tenants set status = $2 where workspace_id = $1", [
         tenantId,
         status,
       ]);
@@ -541,7 +542,7 @@ describe("post-purchase retention workflow", () => {
     if (funnelAge !== null) {
       await db.pool.query(
         `insert into convert.post_purchase_funnel_state
-           (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id, created_at, updated_at)
+           (workspace_id, reference_id, funnel_key, current_step_key, step_started_at, order_id, created_at, updated_at)
          values ($1, $2, 'funnel', 'step_1', now() - $3::interval, $4, now() - $3::interval, now() - $3::interval)`,
         [tenantId, referenceId, funnelAge, orderId],
       );
@@ -549,7 +550,7 @@ describe("post-purchase retention workflow", () => {
     if (ledgerAge !== null) {
       await db.pool.query(
         `insert into convert.post_purchase_changeset_ledger
-           (tenant_id, reference_id, funnel_key, step_key, order_id, signed_at)
+           (workspace_id, reference_id, funnel_key, step_key, order_id, signed_at)
          values ($1, $2, 'funnel', 'step_1', $4, now() - $3::interval)`,
         [tenantId, referenceId, ledgerAge, orderId],
       );
@@ -568,9 +569,9 @@ describe("post-purchase retention workflow", () => {
   async function refs(tenantId: string) {
     const res = await db.pool.query<{ funnel: string[] | null; ledger: string[] | null }>(
       `select (select array_agg(reference_id order by reference_id)
-                 from convert.post_purchase_funnel_state where tenant_id = $1) as funnel,
+                 from convert.post_purchase_funnel_state where workspace_id = $1) as funnel,
               (select array_agg(reference_id order by reference_id)
-                 from convert.post_purchase_changeset_ledger where tenant_id = $1) as ledger`,
+                 from convert.post_purchase_changeset_ledger where workspace_id = $1) as ledger`,
       [tenantId],
     );
     return { funnel: res.rows[0]!.funnel ?? [], ledger: res.rows[0]!.ledger ?? [] };
@@ -588,7 +589,7 @@ describe("post-purchase retention workflow", () => {
   /** One more ledger step for a purchase, signed `age` ago. */
   async function seedStep(tenantId: string, referenceId: string, stepKey: string, age: string) {
     await db.pool.query(
-      `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key, signed_at)
+      `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key, signed_at)
        values ($1, $2, 'funnel', $3, now() - $4::interval)`,
       [tenantId, referenceId, stepKey, age],
     );
@@ -597,7 +598,7 @@ describe("post-purchase retention workflow", () => {
   async function steps(tenantId: string): Promise<string[]> {
     const res = await db.pool.query<{ step: string }>(
       `select reference_id || ':' || step_key as step from convert.post_purchase_changeset_ledger
-        where tenant_id = $1 order by reference_id, step_key`,
+        where workspace_id = $1 order by reference_id, step_key`,
       [tenantId],
     );
     return res.rows.map((r) => r.step);
@@ -737,7 +738,7 @@ describe("post-purchase retention workflow", () => {
     const t = await tenant();
     await seed(t, "expired", "31 days", "31 days");
     const session = await holdTenant(t, async (client) => {
-      await client.query("select 1 from convert.tenants where tenant_id = $1 for update", [t]);
+      await client.query("select 1 from convert.tenants where workspace_id = $1 for update", [t]);
       await client.query(
         "select pg_advisory_xact_lock(hashtextextended('convert.post_purchase_tenant:' || $1::uuid::text, 0))",
         [t],
@@ -772,7 +773,7 @@ describe("post-purchase retention workflow", () => {
     for (const ref of ["linking", "redacting", "free"]) await seed(t, ref, "31 days", "31 days");
     await db.pool.query(
       `insert into convert.order_receipts
-         (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token)
+         (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token)
        values ($1, '7001', '[]', 100, 'USD', now(), 'redacting')`,
       [t],
     );
@@ -910,7 +911,7 @@ describe("post-purchase retention workflow", () => {
       fired = true;
       await db.pool.query(
         `update convert.post_purchase_funnel_state set updated_at = now()
-          where tenant_id = $1 and reference_id = $2`,
+          where workspace_id = $1 and reference_id = $2`,
         [t, refreshed],
       );
     });
@@ -983,7 +984,7 @@ describe("post-purchase retention workflow", () => {
     const t = await tenant();
     await db.pool.query(
       `insert into convert.order_receipts
-         (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token, order_token)
+         (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token, order_token)
        values ($1, '7001', '[]', 100, 'USD', now(), 'tok-1', 'otok-1'),
               ($1, '7002', '[]', 100, 'USD', now(), 'tok-2', null)`,
       [t],

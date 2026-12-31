@@ -19,9 +19,12 @@ export interface TestDb {
 }
 
 /** Creates an isolated database cloned from the migrated template. Call `drop()` in `afterAll`. */
-export async function createTestDb(maxConnections = 4): Promise<TestDb> {
+export async function createTestDb(
+  maxConnections = 4,
+  source: "latest" | "empty" = "latest",
+): Promise<TestDb> {
   const adminUrl = inject("pgAdminUrl");
-  const template = inject("pgTemplate");
+  const template = source === "empty" ? "template0" : inject("pgTemplate");
   const name = `t_${randomBytes(6).toString("hex")}`;
   const admin = new pg.Client({ connectionString: adminUrl });
   // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.

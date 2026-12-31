@@ -63,7 +63,7 @@ async function addRuleset(
   const definition = { id: key, name: key, version: 1, enabled: true, rules, ...extra };
   await withTenantTransaction(server.db.pool, tenant, async (client) => {
     await client.query(
-      "insert into convert.rulesets(tenant_id,key,name,definition_json,enabled) values ($1,$2,$2,$3,true)",
+      "insert into convert.rulesets(workspace_id,key,name,definition_json,enabled) values ($1,$2,$2,$3,true)",
       [tenant, key, definition],
     );
   });
@@ -173,15 +173,17 @@ beforeAll(async () => {
         ],
       };
       await client.query(
-        `insert into convert.rulesets(tenant_id,key,name,definition_json,enabled) values ($1,'related','Related',$2,true),($1,'disabled','Disabled',$2,false)`,
+        `insert into convert.rulesets(workspace_id,key,name,definition_json,enabled) values ($1,'related','Related',$2,true),($1,'disabled','Disabled',$2,false)`,
         [id, definition],
       );
       await client.query(
-        `insert into convert.copurchase_edges(tenant_id,source_product_id,target_product_id,target_variant_id,cooccurrence_count,support,confidence) values ($1,'p','q',$2,10,0.2,0.5)`,
+        `insert into convert.copurchase_edges(workspace_id,source_product_id,target_product_id,target_variant_id,cooccurrence_count,support,confidence) values ($1,'p','q',$2,10,0.2,0.5)`,
         [id, id === tenantId ? "live" : "foreign"],
       );
       if (id === paused)
-        await client.query("update convert.tenants set status='paused' where tenant_id=$1", [id]);
+        await client.query("update convert.tenants set status='paused' where workspace_id=$1", [
+          id,
+        ]);
     });
   }
   await addRuleset(h, tenantId, "targeted", targetedDefinition.rules);
@@ -1023,7 +1025,7 @@ it("omits Smart Cart fields when no cart blocks exist, and projects hydrated tie
     for (const block of blocks) {
       await client.query(
         `insert into convert.blocks
-           (tenant_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
+           (workspace_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [
           scTenant,
@@ -1207,7 +1209,7 @@ it("fails open on Smart Cart /v1/offers when the hostPort is unbound", async () 
     await withTenantTransaction(unbound.db.pool, id, async (client) => {
       await client.query(
         `insert into convert.blocks
-           (tenant_id, key, surface, slot, block_type, display_order, enabled, config_json)
+           (workspace_id, key, surface, slot, block_type, display_order, enabled, config_json)
          values ($1, 'sc_addon', 'cart', 'drawer', 'smart_cart_addon', 0, true, $2)`,
         [
           id,
@@ -1283,11 +1285,11 @@ it("matches numeric storefront IDs and GID bridge variants on Smart Cart add-ons
   });
 
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
-    await client.query(`delete from convert.blocks where tenant_id = $1 and surface = 'cart'`, [
+    await client.query(`delete from convert.blocks where workspace_id = $1 and surface = 'cart'`, [
       tenantId,
     ]);
     await client.query(
-      `insert into convert.blocks (tenant_id, key, surface, slot, block_type, display_order, enabled, config_json)
+      `insert into convert.blocks (workspace_id, key, surface, slot, block_type, display_order, enabled, config_json)
        values
          ($1, 'pb_gid', 'cart', 'drawer', 'smart_cart_progress_bar', 0, true, $2),
          ($1, 'ao_oos', 'cart', 'drawer', 'smart_cart_addon', 1, true, $3),

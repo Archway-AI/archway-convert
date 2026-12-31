@@ -34,7 +34,7 @@ describe("PG18 migration 0017 (hosted survey submissions and quizzes)", () => {
   const count = (scope: string, tenantId: string, jti: string) =>
     withTenantTransaction(db.pool, scope, async (client) => {
       const res = await client.query<{ status: string }>(
-        "select status from convert.hosted_survey_submissions where tenant_id = $1 and token_jti = $2",
+        "select status from convert.hosted_survey_submissions where workspace_id = $1 and token_jti = $2",
         [tenantId, jti],
       );
       return res.rows.map((row) => row.status);
@@ -97,7 +97,7 @@ describe("PG18 migration 0017 (hosted survey submissions and quizzes)", () => {
       withTenantTransaction(db.pool, a, (client) =>
         client.query(
           `insert into convert.hosted_survey_submissions
-             (tenant_id, token_jti, survey_key, order_id, status, answer_json) values ${values}`,
+             (workspace_id, token_jti, survey_key, order_id, status, answer_json) values ${values}`,
           [a],
         ),
       );
@@ -138,7 +138,7 @@ describe("PG18 migration 0017 (hosted survey submissions and quizzes)", () => {
     await expect(
       withTenantTransaction(db.pool, b, (c) =>
         c.query(
-          "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, 'q', '{}')",
+          "insert into convert.quizzes (workspace_id, key, definition_json) values ($1, 'q', '{}')",
           [a],
         ),
       ),

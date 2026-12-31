@@ -164,9 +164,9 @@ async function connect(
 ) {
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     await client.query(
-      `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+      `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
        values ($1, $2, $2, $3, '2026-10', $4)
-       on conflict (tenant_id, host, deployment)
+       on conflict (workspace_id, host, deployment)
        do update set shop_domain = excluded.shop_domain, status = excluded.status`,
       [tenantId, host, shop, status],
     );
@@ -224,11 +224,11 @@ describe("Shopify extension session-token auth", () => {
     await connect(h, commerce, "commerce", SHOP_D);
     await withTenantTransaction(h.db.pool, tenantA, async (client) => {
       await client.query(
-        `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
+        `insert into convert.rulesets (workspace_id,key,name,definition_json) values ($1,$2,$3,$4)`,
         [tenantA, ruleset.id, ruleset.name, ruleset],
       );
       await client.query(
-        `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json)
+        `insert into convert.blocks (workspace_id,key,surface,slot,block_type,config_json)
          values ($1,$2,$3,$4,$5,$6)`,
         [tenantA, funnel.key, funnel.surface, funnel.slot, funnel.blockType, funnel],
       );
@@ -438,7 +438,7 @@ describe("Shopify extension session-token auth", () => {
       );
     }
     // An uninstalled tenant loses access even with its connection row intact.
-    await h.db.pool.query("update convert.tenants set status='uninstalled' where tenant_id=$1", [
+    await h.db.pool.query("update convert.tenants set status='uninstalled' where workspace_id=$1", [
       tenantB,
     ]);
     try {
@@ -452,7 +452,7 @@ describe("Shopify extension session-token auth", () => {
         "invalid_session_token",
       );
     } finally {
-      await h.db.pool.query("update convert.tenants set status='active' where tenant_id=$1", [
+      await h.db.pool.query("update convert.tenants set status='active' where workspace_id=$1", [
         tenantB,
       ]);
     }
@@ -460,10 +460,10 @@ describe("Shopify extension session-token auth", () => {
 
   it("matches a padded mixed-case stored shop domain exactly as the shop resolver does", async () => {
     const legacy = `\t ${SHOP_B.toUpperCase()} \n`;
-    await h.db.pool.query("update convert.host_connections set shop_domain=$2 where tenant_id=$1", [
-      tenantB,
-      legacy,
-    ]);
+    await h.db.pool.query(
+      "update convert.host_connections set shop_domain=$2 where workspace_id=$1",
+      [tenantB, legacy],
+    );
     try {
       expect(await resolveActiveShopifyTenant(h.db.pool, SHOP_B)).toBe(tenantB);
       expect(
@@ -477,7 +477,7 @@ describe("Shopify extension session-token auth", () => {
       ).toBe(200);
     } finally {
       await h.db.pool.query(
-        "update convert.host_connections set shop_domain=$2 where tenant_id=$1",
+        "update convert.host_connections set shop_domain=$2 where workspace_id=$1",
         [tenantB, SHOP_B],
       );
     }
@@ -808,7 +808,7 @@ describe("Shopify extension session-token auth", () => {
 
     async function setStatus(tenantId: string, status: string) {
       await withTenantTransaction(h.db.pool, tenantId, (client) =>
-        client.query("update convert.tenants set status = $2 where tenant_id = $1", [
+        client.query("update convert.tenants set status = $2 where workspace_id = $1", [
           tenantId,
           status,
         ]),
@@ -835,7 +835,7 @@ describe("Shopify extension session-token auth", () => {
       await expect(
         withTenantTransaction(h.db.pool, second, (client) =>
           client.query(
-            `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+            `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
              values ($1, 'shopify', 'shopify-eu', $2, '2026-10', 'active')`,
             [second, SHOP_DUPLICATE.toUpperCase()],
           ),

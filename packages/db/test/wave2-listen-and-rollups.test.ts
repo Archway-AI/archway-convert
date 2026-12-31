@@ -34,7 +34,7 @@ async function assertRollupMatchesRaw(pool: pg.Pool, tenantId: string): Promise<
          coalesce(sum(attributed_revenue_cents::numeric * attributed_revenue_cents)
            filter (where converted_at is not null), 0)::numeric::text as sum_sq_revenue_cents
        from convert.experiment_exposures
-       where tenant_id = $1
+       where workspace_id = $1
        group by 1, 2, 3, 4, 5, 6
        order by 1, 2, 3, 4 nulls first, 5 nulls first, 6`,
       [tenantId],
@@ -52,7 +52,7 @@ async function assertRollupMatchesRaw(pool: pg.Pool, tenantId: string): Promise<
          revenue_cents::text,
          sum_sq_revenue_cents::text
        from convert.experiment_exposures_rollup_daily
-       where tenant_id = $1 and exposures > 0
+       where workspace_id = $1 and exposures > 0
        order by 1, 2, 3, 4 nulls first, 5 nulls first, 6`,
       [tenantId],
     );
@@ -109,7 +109,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
     await withTenantTransaction(db.pool, a, (client) =>
       client.query(
         `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, slot, currency_code)
+           (workspace_id, experiment_key, variant_key, subject_token_hash, slot, currency_code)
          values ($1, 'exp_rls', 'a', 'sub_1', 'top', 'USD')`,
         [a],
       ),
@@ -122,7 +122,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
       withTenantTransaction(db.pool, b, (client) =>
         client.query(
           `insert into convert.experiment_exposures_rollup_daily
-             (tenant_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency, unit_verified, exposures, orders)
+             (workspace_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency, unit_verified, exposures, orders)
            values ($1, current_date, 'exp_rls', 'a', 'USD', null, true, 1, 0)`,
           [a],
         ),
@@ -135,7 +135,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
     await withTenantTransaction(db.pool, id, async (client) => {
       await client.query(
         `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, order_id, slot, currency_code,
+           (workspace_id, experiment_key, variant_key, subject_token_hash, order_id, slot, currency_code,
             converted_at, attributed_revenue_cents, attributed_currency_code, monetary_unit_verified, exposed_at)
          values
            ($1, 'e1', 'ctrl', 's1', null, 'top', 'USD', null, null, null, true, '2026-12-01T10:00:00Z'),
@@ -156,12 +156,12 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
                 attributed_revenue_cents = 4200,
                 attributed_currency_code = 'USD',
                 order_id = 'ord-1'
-          where tenant_id = $1 and subject_token_hash = 's1'`,
+          where workspace_id = $1 and subject_token_hash = 's1'`,
         [id],
       );
       await client.query(
         `update convert.experiment_exposures set order_id = 'ord-4'
-          where tenant_id = $1 and subject_token_hash = 's4'`,
+          where workspace_id = $1 and subject_token_hash = 's4'`,
         [id],
       );
       await client.query(
@@ -169,7 +169,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
             set monetary_unit_verified = false,
                 exposed_at = '2026-12-03T08:00:00Z',
                 attributed_revenue_cents = 1750
-          where tenant_id = $1 and subject_token_hash = 's2'`,
+          where workspace_id = $1 and subject_token_hash = 's2'`,
         [id],
       );
     });
@@ -191,7 +191,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
           const hash = `conc_${idx}`;
           await client.query(
             `insert into convert.experiment_exposures
-               (tenant_id, experiment_key, variant_key, subject_token_hash, slot, currency_code, exposed_at)
+               (workspace_id, experiment_key, variant_key, subject_token_hash, slot, currency_code, exposed_at)
              values ($1, 'e_conc', $2, $3, 'top', 'USD', '2026-12-10T12:00:00Z')`,
             [id, idx % 2 === 0 ? "ctrl" : "treat", hash],
           );
@@ -201,7 +201,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
                   set converted_at = '2026-12-10T13:00:00Z',
                       attributed_revenue_cents = $2,
                       attributed_currency_code = 'USD'
-                where tenant_id = $1 and subject_token_hash = $3`,
+                where workspace_id = $1 and subject_token_hash = $3`,
               [id, 1000 + idx * 100, hash],
             );
           }
@@ -232,7 +232,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
 
       await withTenantTransaction(db.pool, id, (client) =>
         client.query(
-          `insert into convert.rulesets (tenant_id, key, name, version, enabled, definition_json)
+          `insert into convert.rulesets (workspace_id, key, name, version, enabled, definition_json)
            values ($1, 'rs_notify', 'Notify', 1, true, '{}')`,
           [id],
         ),
@@ -242,7 +242,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
 
       await withTenantTransaction(db.pool, id, (client) =>
         client.query(
-          `insert into convert.quizzes (tenant_id, key, definition_json)
+          `insert into convert.quizzes (workspace_id, key, definition_json)
            values ($1, 'qz_notify', '{}')`,
           [id],
         ),
@@ -251,7 +251,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
       expect(received.at(-1)).toBe(id);
 
       await withTenantTransaction(db.pool, id, (client) =>
-        client.query("update convert.tenants set status = 'paused' where tenant_id = $1", [id]),
+        client.query("update convert.tenants set status = 'paused' where workspace_id = $1", [id]),
       );
       await waitForCount(3);
       expect(received.at(-1)).toBe(id);
@@ -266,7 +266,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
     await withTenantTransaction(db.pool, id, (client) =>
       client.query(
         `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, slot, currency_code, exposed_at)
+           (workspace_id, experiment_key, variant_key, subject_token_hash, slot, currency_code, exposed_at)
          select $1,
                 'exp_bulk_' || e,
                 'ctrl',
@@ -288,7 +288,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
 
     // Single-transaction purge (matching shop/redact) escalates to one exclusive tenant rollup lock instead of 10,500 per-day locks.
     await withTenantTransaction(db.pool, id, (client) =>
-      client.query("delete from convert.experiment_exposures where tenant_id = $1", [id]),
+      client.query("delete from convert.experiment_exposures where workspace_id = $1", [id]),
     );
     await assertRollupMatchesRaw(db.pool, id);
   });
@@ -357,7 +357,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
     await withTenantTransaction(db.pool, id, (client) =>
       client.query(
         `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, order_id, slot, currency_code, exposed_at)
+           (workspace_id, experiment_key, variant_key, subject_token_hash, order_id, slot, currency_code, exposed_at)
          select $1,
                 'exp_m_' || ((g % 4) + 1),
                 case when (g % 2) = 0 then 'ctrl' else 'treat' end,
@@ -378,7 +378,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
         withTenantTransaction(db.pool, id, (client) =>
           client.query(
             `insert into convert.experiment_exposures
-               (tenant_id, experiment_key, variant_key, subject_token_hash, slot, currency_code, exposed_at)
+               (workspace_id, experiment_key, variant_key, subject_token_hash, slot, currency_code, exposed_at)
              select $1,
                     'exp_m_' || exp,
                     case when (exp + $2) % 2 = 0 then 'ctrl' else 'treat' end,
@@ -403,7 +403,7 @@ describe("PG18 migration 0020 (LISTEN/NOTIFY snapshot trigger and daily exposure
                 set converted_at = now(),
                     attributed_revenue_cents = $2,
                     attributed_currency_code = 'USD'
-              where tenant_id = $1 and subject_token_hash in ($3, $4)`,
+              where workspace_id = $1 and subject_token_hash in ($3, $4)`,
             [id, 1000 + i * 50, `seed_${i}`, `seed_${i + 1}`],
           ),
         ),

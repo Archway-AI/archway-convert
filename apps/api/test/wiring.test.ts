@@ -300,7 +300,7 @@ describe("snapshot cache invalidation on config changes", () => {
 
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.experiment_exposures(tenant_id,experiment_key,variant_key,subject_token_hash,slot,converted_at)
+        `insert into convert.experiment_exposures(workspace_id,experiment_key,variant_key,subject_token_hash,slot,converted_at)
          values ($1,'exp_ty_monetize','control','c1','thank_you_after_details',null)`,
         [tenantId],
       );

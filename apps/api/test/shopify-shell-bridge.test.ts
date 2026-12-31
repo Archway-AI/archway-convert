@@ -159,7 +159,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         display_name: string;
         deployment: string;
       }>(
-        "select tenant_key, status, shop_id, display_name, deployment from convert.tenants where tenant_id = $1",
+        "select tenant_key, status, shop_id, display_name, deployment from convert.tenants where workspace_id = $1",
         [tenantId],
       );
       const connection = await client.query<{
@@ -169,7 +169,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         api_version: string;
         uninstalled_at: Date | null;
       }>(
-        "select status, shop_domain, scopes, api_version, uninstalled_at from convert.host_connections where tenant_id = $1",
+        "select status, shop_domain, scopes, api_version, uninstalled_at from convert.host_connections where workspace_id = $1",
         [tenantId],
       );
       return { tenant: tenant.rows[0], connection: connection.rows[0] };
@@ -179,7 +179,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
   async function connections(tenantId: string) {
     return withTenantTransaction(h.db.pool, tenantId, async (client) => {
       const res = await client.query<{ deployment: string; status: string; scopes: string[] }>(
-        "select deployment, status, scopes from convert.host_connections where tenant_id = $1",
+        "select deployment, status, scopes from convert.host_connections where workspace_id = $1",
         [tenantId],
       );
       return res.rows;
@@ -497,7 +497,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       });
       await withTenantTransaction(h.db.pool, legacy.tenantId, (client) =>
         client.query(
-          `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+          `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
            values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
           [legacy.tenantId, shop.shopDomain],
         ),
@@ -612,22 +612,22 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
   async function seedOrder(tenantId: string, orderKey: string): Promise<void> {
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key)
+        `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key)
          values ($1, 'srv', $2, 'opt')`,
         [tenantId, orderKey],
       );
       await client.query(
-        "insert into convert.survey_impressions (tenant_id, survey_key, order_id) values ($1, 'srv', $2)",
+        "insert into convert.survey_impressions (workspace_id, survey_key, order_id) values ($1, 'srv', $2)",
         [tenantId, orderKey],
       );
       await client.query(
         `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
+           (workspace_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
          values ($1, 'exp', 'a', $2, 'slot', $2)`,
         [tenantId, orderKey],
       );
       await client.query(
-        `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+        `insert into convert.order_receipts (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
          values ($1, $2, '[]', 100, 'USD', now())`,
         [tenantId, orderKey],
       );
@@ -643,7 +643,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
         `insert into convert.hosted_survey_submissions
-           (tenant_id, token_jti, survey_key, order_id, status, answer_json)
+           (workspace_id, token_jti, survey_key, order_id, status, answer_json)
          values ($1, $2, 'srv', $3, $4, $5::jsonb)`,
         [tenantId, jti, orderKey, status, status === "stored" ? '{"optionKey":"opt"}' : null],
       );
@@ -662,7 +662,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       const out: Record<string, number> = {};
       for (const table of [...ORDER_TABLES, "host_connections"]) {
         const res = await client.query<{ n: number }>(
-          `select count(*)::int as n from convert.${table} where tenant_id = $1`,
+          `select count(*)::int as n from convert.${table} where workspace_id = $1`,
           [tenantId],
         );
         out[table] = res.rows[0]!.n;
@@ -809,7 +809,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         const out: Record<string, string[]> = {};
         for (const table of ORDER_TABLES) {
           const rows = await client.query<{ order_id: string }>(
-            `select order_id from convert.${table} where tenant_id = $1 order by order_id`,
+            `select order_id from convert.${table} where workspace_id = $1 order by order_id`,
             [tenantId],
           );
           out[table] = rows.rows.map((row) => row.order_id);
@@ -990,7 +990,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
     const tenantId = managedShopifyTenantId(shopDomain);
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.tenants (tenant_id, tenant_key, host, deployment, display_name, status)
+        `insert into convert.tenants (workspace_id, tenant_key, host, deployment, display_name, status)
          values ($1, $2, 'shopify', 'default', $3, $4)`,
         [tenantId, `shopify:default:${shopDomain}`, shopDomain, status],
       );
@@ -1018,7 +1018,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
       client.query(
         `insert into convert.host_connections
-           (tenant_id, host, deployment, shop_domain, api_version, scopes, status, installed_at, uninstalled_at,
+           (workspace_id, host, deployment, shop_domain, api_version, scopes, status, installed_at, uninstalled_at,
             secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id)
          values ($1, 'shopify', $3, $2, '2026-10', $5, $4, now(),
                  case when $4 = 'disconnected' then now() end, $6, $7, $8)`,
@@ -1040,7 +1040,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
     return withTenantTransaction(h.db.pool, tenantId, async (client) => {
       const res = await client.query<ConnectionMetadata & { deployment: string; status: string }>(
         `select deployment, status, scopes, secret_slot_ref, webhook_secret_slot_ref, checkout_block_provider_id
-           from convert.host_connections where tenant_id = $1 order by deployment`,
+           from convert.host_connections where workspace_id = $1 order by deployment`,
         [tenantId],
       );
       return res.rows;
@@ -1614,7 +1614,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
 
       const receipts = await withTenantTransaction(h.db.pool, tenantId, async (client) => {
         const res = await client.query<{ c: string }>(
-          "select count(*)::text as c from convert.order_receipts where tenant_id = $1",
+          "select count(*)::text as c from convert.order_receipts where workspace_id = $1",
           [tenantId],
         );
         return Number(res.rows[0]!.c);
@@ -1684,11 +1684,11 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         }>(
           `select order_id, subtotal_cents::text, currency_code, checkout_token, order_token
              from convert.order_receipts
-            where tenant_id = $1`,
+            where workspace_id = $1`,
           [tenantA],
         );
         const edges = await client.query<{ c: string }>(
-          "select count(*)::text as c from convert.copurchase_edges where tenant_id = $1",
+          "select count(*)::text as c from convert.copurchase_edges where workspace_id = $1",
           [tenantA],
         );
         const exposure = await client.query<{
@@ -1698,7 +1698,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         }>(
           `select order_id, subtotal_cents::text, converted_at
              from convert.experiment_exposures
-            where tenant_id = $1 and experiment_key = 'exp_shell_checkout'`,
+            where workspace_id = $1 and experiment_key = 'exp_shell_checkout'`,
           [tenantA],
         );
         return {
@@ -1818,15 +1818,15 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         // Verify zero cross-tenant contamination across all three rejected attempts.
         const untouched = await withTenantTransaction(h.db.pool, victimTenant, async (client) => {
           const receipts = await client.query(
-            "select 1 from convert.order_receipts where tenant_id = $1",
+            "select 1 from convert.order_receipts where workspace_id = $1",
             [victimTenant],
           );
           const edges = await client.query(
-            "select 1 from convert.copurchase_edges where tenant_id = $1",
+            "select 1 from convert.copurchase_edges where workspace_id = $1",
             [victimTenant],
           );
           const exp = await client.query<{ converted_at: Date | null }>(
-            "select converted_at from convert.experiment_exposures where tenant_id = $1 and experiment_key = 'exp_victim_isolation'",
+            "select converted_at from convert.experiment_exposures where workspace_id = $1 and experiment_key = 'exp_victim_isolation'",
             [victimTenant],
           );
           return {
@@ -1893,7 +1893,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       await expect(
         withTenantTransaction(h.db.pool, tId, (client) =>
           client.query(
-            "insert into convert.redacted_orders (tenant_id, order_id_hash) values ($1, repeat('a', 64))",
+            "insert into convert.redacted_orders (workspace_id, order_id_hash) values ($1, repeat('a', 64))",
             [tId],
           ),
         ),
@@ -1949,15 +1949,15 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
       // 4. Zero receipts or co-purchase edges exist for the redacted orders.
       const counts = await withTenantTransaction(h.db.pool, tId, async (client) => {
         const receipts = await client.query(
-          "select 1 from convert.order_receipts where tenant_id = $1",
+          "select 1 from convert.order_receipts where workspace_id = $1",
           [tId],
         );
         const edges = await client.query(
-          "select 1 from convert.copurchase_edges where tenant_id = $1",
+          "select 1 from convert.copurchase_edges where workspace_id = $1",
           [tId],
         );
         const exclusions = await client.query(
-          "select 1 from convert.redacted_orders where tenant_id = $1",
+          "select 1 from convert.redacted_orders where workspace_id = $1",
           [tId],
         );
         return {
@@ -1975,7 +1975,7 @@ describe("Shopify shell provisioning bridge on PostgreSQL 18", () => {
         200,
       );
       const remainingExclusions = await withTenantTransaction(h.db.pool, tId, (client) =>
-        client.query("select 1 from convert.redacted_orders where tenant_id = $1", [tId]),
+        client.query("select 1 from convert.redacted_orders where workspace_id = $1", [tId]),
       );
       expect(remainingExclusions.rowCount).toBe(0);
     });

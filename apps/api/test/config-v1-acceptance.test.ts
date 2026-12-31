@@ -186,9 +186,9 @@ describe("archway.convert.config.v1 across HTTP, CLI and MCP on PostgreSQL 18", 
     (
       await h.db.pool.query<{ config_version: number; audits: number; receipts: number }>(
         `select config_version,
-                (select count(*)::int from convert.config_audit_log a where a.tenant_id = t.tenant_id) as audits,
-                (select count(*)::int from convert.config_apply_receipts r where r.tenant_id = t.tenant_id) as receipts
-         from convert.tenants t where tenant_id = $1`,
+                (select count(*)::int from convert.config_audit_log a where a.workspace_id = t.workspace_id) as audits,
+                (select count(*)::int from convert.config_apply_receipts r where r.workspace_id = t.workspace_id) as receipts
+         from convert.tenants t where workspace_id = $1`,
         [tenantId],
       )
     ).rows[0]!;
@@ -685,7 +685,7 @@ describe("archway.convert.config.v1 across HTTP, CLI and MCP on PostgreSQL 18", 
       withTenantTransaction(h.db.pool, otherId, (client) =>
         client.query(
           `insert into convert.config_apply_receipts
-             (tenant_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
+             (workspace_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
            values ($1, 'forged', $2, $3, 'cfg_0000000000000000', 'cfg_0000000000000000', 'x', '{}')`,
           [freshId, "0".repeat(64), `sha256:${"0".repeat(64)}`],
         ),

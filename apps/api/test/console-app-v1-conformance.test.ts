@@ -393,7 +393,7 @@ describe("mounted surfaces, OIDC hardening, dual-credential rejection, and HTTP 
       revision: string;
       config: Record<string, unknown>;
     };
-    // Uppercase UUID store_id and tenant_id in bindings/token canonicalized to lowercase!
+    // Uppercase store_id in the token and tenantId in the binding are canonicalized to lowercase.
     expect(exported.tenantId).toBe(tenantId.toLowerCase());
 
     const diffRes = await app.request(`${surfaces.configBasePath}/diff`, {
@@ -462,12 +462,12 @@ describe("mounted surfaces, OIDC hardening, dual-credential rejection, and HTTP 
     expect(liveApplyRes.status).toBe(200);
     assertAdminSecurityHeaders(liveApplyRes, "config live apply");
     const auditRows = await h.db.pool.query<{ actor: string }>(
-      "select actor from convert.config_audit_log where tenant_id = $1 order by applied_at desc, audit_id desc limit 1",
+      "select actor from convert.config_audit_log where workspace_id = $1 order by applied_at desc, audit_id desc limit 1",
       [tenantId],
     );
     expect(auditRows.rows[0]?.actor).toBe("console:usr_operator_1");
     const receiptRows = await h.db.pool.query<{ actor: string }>(
-      "select actor from convert.config_apply_receipts where tenant_id = $1 order by created_at desc limit 1",
+      "select actor from convert.config_apply_receipts where workspace_id = $1 order by created_at desc limit 1",
       [tenantId],
     );
     expect(receiptRows.rows[0]?.actor).toBe("console:usr_operator_1");

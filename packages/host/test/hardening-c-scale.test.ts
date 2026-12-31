@@ -92,7 +92,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
   const counter = async (tenantId: string) =>
     (
       await db.pool.query<{ order_count: string; next: string }>(
-        "select order_count::text, next_copurchase_refresh_at_order::text as next from convert.tenant_order_counters where tenant_id = $1",
+        "select order_count::text, next_copurchase_refresh_at_order::text as next from convert.tenant_order_counters where workspace_id = $1",
         [tenantId],
       )
     ).rows[0];
@@ -100,9 +100,9 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
   it("bumps the counter atomically, crossing exactly one threshold per refresh interval", async () => {
     const seen = await withTenantTransaction(db.pool, tenant2, async (client) => {
       await client.query(
-        `insert into convert.tenant_order_counters (tenant_id, order_count, next_copurchase_refresh_at_order)
+        `insert into convert.tenant_order_counters (workspace_id, order_count, next_copurchase_refresh_at_order)
          values ($1, 9999, 10000)
-         on conflict (tenant_id) do update set order_count = 9999, next_copurchase_refresh_at_order = 10000`,
+         on conflict (workspace_id) do update set order_count = 9999, next_copurchase_refresh_at_order = 10000`,
         [tenant2],
       );
       const bumps = [];
@@ -145,7 +145,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
     await consumeOrderCreated(deps(), t, order("d2", ["C", "D"]));
     const before = await lifts(t);
     await db.pool.query(
-      "update convert.tenant_order_counters set order_count = 199, next_copurchase_refresh_at_order = 200 where tenant_id = $1",
+      "update convert.tenant_order_counters set order_count = 199, next_copurchase_refresh_at_order = 200 where workspace_id = $1",
       [t],
     );
 
@@ -158,7 +158,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
         // Never resolves: the delivery must not wait for the background refresh.
         scheduleCopurchaseRefresh: async (tenantId: string, orderCount: number) => {
           const receipt = await db.pool.query(
-            "select 1 from convert.order_receipts where tenant_id = $1 and order_id = $2",
+            "select 1 from convert.order_receipts where workspace_id = $1 and order_id = $2",
             [tenantId, "gid://shopify/Order/d3"],
           );
           scheduled.push({ tenantId, orderCount, receiptCommitted: receipt.rowCount === 1 });
@@ -188,13 +188,14 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
     const t = (await provisionPilotTenant(db.pool, "5099")).tenantId;
     await consumeOrderCreated(deps(), t, order("g1", ["A", "B"]));
     expect(await counter(t)).toBeDefined();
-    await db.pool.query("update convert.tenants set status = 'uninstalled' where tenant_id = $1", [
-      t,
-    ]);
-    await db.pool.query("delete from convert.tenant_order_counters where tenant_id = $1", [t]);
+    await db.pool.query(
+      "update convert.tenants set status = 'uninstalled' where workspace_id = $1",
+      [t],
+    );
+    await db.pool.query("delete from convert.tenant_order_counters where workspace_id = $1", [t]);
     await runDeferredCopurchaseRefresh(db.pool, t);
     const rows = await db.pool.query(
-      "select 1 from convert.tenant_order_counters where tenant_id = $1",
+      "select 1 from convert.tenant_order_counters where workspace_id = $1",
       [t],
     );
     expect(rows.rowCount).toBe(0);
@@ -210,7 +211,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
       () => Promise.reject(new Error("async boom")),
     ]) {
       await db.pool.query(
-        "update convert.tenant_order_counters set order_count = order_count + 199, next_copurchase_refresh_at_order = order_count + 200 where tenant_id = $1",
+        "update convert.tenant_order_counters set order_count = order_count + 199, next_copurchase_refresh_at_order = order_count + 200 where workspace_id = $1",
         [t],
       );
       const id = `e${Math.random().toString(16).slice(2, 8)}`;
@@ -228,7 +229,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
     await consumeOrderCreated(deps(), t, order("f1", ["A", "B"]));
     await consumeOrderCreated(deps(), t, order("f2", ["C", "D"]));
     await db.pool.query(
-      "update convert.tenant_order_counters set order_count = 199, next_copurchase_refresh_at_order = 200 where tenant_id = $1",
+      "update convert.tenant_order_counters set order_count = 199, next_copurchase_refresh_at_order = 200 where workspace_id = $1",
       [t],
     );
     await consumeOrderCreated(deps(), t, order("f3", ["A", "B"]));
@@ -241,7 +242,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
     await consumeOrderCreated(deps(), t, order("g1", ["A", "B"]));
     await consumeOrderCreated(deps(), t, order("g2", ["C", "D"]));
     await db.pool.query(
-      "update convert.tenant_order_counters set order_count = 150, next_copurchase_refresh_at_order = 200 where tenant_id = $1",
+      "update convert.tenant_order_counters set order_count = 150, next_copurchase_refresh_at_order = 200 where workspace_id = $1",
       [t],
     );
     const before = await lifts(t);
@@ -257,7 +258,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
     await consumeOrderCreated(deps(), t, order("h1", ["A", "B"]));
     await consumeOrderCreated(deps(), t, order("h2", ["A", "C"]));
     await db.pool.query(
-      "update convert.tenant_order_counters set order_count = 999, next_copurchase_refresh_at_order = 5 where tenant_id = $1",
+      "update convert.tenant_order_counters set order_count = 999, next_copurchase_refresh_at_order = 5 where workspace_id = $1",
       [t],
     );
     await withTenantTransaction(db.pool, t, (client) => rebuildCopurchaseMatrix(client, t));
@@ -268,7 +269,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
     const t = (await provisionPilotTenant(db.pool, "5101")).tenantId;
     for (let i = 1; i <= 5; i++) await consumeOrderCreated(deps(), t, order(`m${i}`, ["A", "B"]));
     expect(await counter(t)).toMatchObject({ order_count: "5" });
-    await db.pool.query("delete from convert.tenant_order_counters where tenant_id = $1", [t]);
+    await db.pool.query("delete from convert.tenant_order_counters where workspace_id = $1", [t]);
     await consumeOrderCreated(deps(), t, order("m6", ["A", "C"]));
     expect(await counter(t)).toMatchObject({ order_count: "6" });
     // A->B co-occurred in 5 of the 6 orders: the exact support read back from the counter.
@@ -276,7 +277,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
       const res = await client.query<{ support: number }>(
         `select least(1::float8, e.cooccurrence_count::float8 / tc.order_count::float8) as support
            from convert.copurchase_edges e
-           join convert.tenant_order_counters tc on tc.tenant_id = e.tenant_id
+           join convert.tenant_order_counters tc on tc.workspace_id = e.workspace_id
           where e.source_product_id = $1 and e.target_variant_id = $2`,
         [P("A"), V("b")],
       );
@@ -293,13 +294,13 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
     const t = (await provisionPilotTenant(db.pool, "5102")).tenantId;
     for (let i = 1; i <= 5; i++) await consumeOrderCreated(deps(), t, order(`s${i}`, ["A", "B"]));
     await db.pool.query(
-      "update convert.tenant_order_counters set order_count = 999 where tenant_id = $1",
+      "update convert.tenant_order_counters set order_count = 999 where workspace_id = $1",
       [t],
     );
     await runDeferredCopurchaseRefresh(db.pool, t);
     expect(await counter(t)).toEqual({ order_count: "5", next: "6" });
     // A lost counter row is recreated too.
-    await db.pool.query("delete from convert.tenant_order_counters where tenant_id = $1", [t]);
+    await db.pool.query("delete from convert.tenant_order_counters where workspace_id = $1", [t]);
     await runDeferredCopurchaseRefresh(db.pool, t);
     expect(await counter(t)).toMatchObject({ order_count: "5" });
   });
@@ -311,7 +312,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
       await withTenantTransaction(db.pool, t, async (client) => {
         await client.query(
           `insert into convert.experiment_exposures
-             (tenant_id, experiment_key, variant_key, subject_token_hash, slot, is_holdout)
+             (workspace_id, experiment_key, variant_key, subject_token_hash, slot, is_holdout)
            values ($1, 'lift_exp', 'ctl', 'sub1', 's1', true)`,
           [t],
         );
@@ -328,7 +329,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
         for (const [surface, slot, variant, imp, revenue, currency] of rows) {
           await client.query(
             `insert into convert.events_rollup_daily
-               (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+               (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
                 impressions, attributed_revenue_cents)
              values ($1, $2, $3, $4, '', 'lift_exp', $5, $6, $7, $8)`,
             [t, date, surface, slot, variant, currency, imp, revenue],
@@ -444,7 +445,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
                   ];
             await client.query(
               `insert into convert.experiments
-                 (tenant_id, key, name, surface, slot, status, variants_json)
+                 (workspace_id, key, name, surface, slot, status, variants_json)
                values ($1, $2, $2, 'checkout', 's1', 'running', $3::jsonb)`,
               [tenantId, expKey, JSON.stringify(variants)],
             );
@@ -452,7 +453,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
           // Holdout exposure for the deleted experiment + an extra exposed holdout variant on exp_04.
           await client.query(
             `insert into convert.experiment_exposures
-               (tenant_id, experiment_key, variant_key, subject_token_hash, slot, is_holdout)
+               (workspace_id, experiment_key, variant_key, subject_token_hash, slot, is_holdout)
              values
                ($1, 'exp_03_deleted', 'ctl_del', 'sub_del_1', 's1', true),
                ($1, 'exp_04_multi_holdout', 'ctl_a', 'sub_mh_1', 's1', true),
@@ -470,7 +471,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
               ] as const) {
                 await client.query(
                   `insert into convert.events_rollup_daily
-                     (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+                     (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
                       impressions, attributed_revenue_cents)
                    values ($1, $2, 'checkout', 's1', '', $3, $4, $5, $6, $7)`,
                   [
@@ -494,7 +495,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
               ] as const) {
                 await client.query(
                   `insert into convert.events_rollup_daily
-                     (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+                     (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
                       impressions, attributed_revenue_cents)
                    values ($1, $2, $3, $4, '', $5, $6, $7, $8, $9)`,
                   [
@@ -641,7 +642,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
         for (const expKey of ["exp_exact_ties", "exp_bigint_precision", "exp_bigint_overflow"]) {
           await client.query(
             `insert into convert.experiments
-               (tenant_id, key, name, surface, slot, status, variants_json)
+               (workspace_id, key, name, surface, slot, status, variants_json)
              values ($1, $2, $2, 'checkout', 's1', 'running', $3::jsonb)`,
             [
               t,
@@ -671,7 +672,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
         for (const [expKey, variant, imp, rev] of rows) {
           await client.query(
             `insert into convert.events_rollup_daily
-               (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+               (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
                 impressions, attributed_revenue_cents)
              values ($1, $2, 'checkout', 's1', '', $3, $4, 'USD', $5::bigint, $6::bigint)`,
             [t, date, expKey, variant, imp, rev],
@@ -730,7 +731,7 @@ describe("tenant order counter, deferred refresh and batched lift on PostgreSQL 
       await withTenantTransaction(db.pool, t, (client) =>
         client.query(
           `insert into convert.survey_responses
-             (tenant_id, survey_key, order_id, selected_option_key, submitted_at)
+             (workspace_id, survey_key, order_id, selected_option_key, submitted_at)
            select $1, 'srv_big', 'o' || lpad(g::text, 6, '0'), 'a',
                   timestamptz '2026-01-01 00:00:00+00' + ((g / 3) * interval '1 microsecond')
            from generate_series(1, 12007) g`,

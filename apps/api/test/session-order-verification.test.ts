@@ -58,7 +58,7 @@ describe("checkout-session order verification (H-4)", () => {
     Number(
       (
         await h.db.pool.query(
-          `select count(*)::int as n from convert.${table} where tenant_id = $1 and order_id = $2`,
+          `select count(*)::int as n from convert.${table} where workspace_id = $1 and order_id = $2`,
           [tenantId, orderId],
         )
       ).rows[0].n,
@@ -67,7 +67,7 @@ describe("checkout-session order verification (H-4)", () => {
     (
       await h.db.pool.query(
         `select attributed_revenue_cents, currency_code from convert.survey_responses
-         where tenant_id = $1 and order_id = $2`,
+         where workspace_id = $1 and order_id = $2`,
         [tenantId, orderId],
       )
     ).rows[0] as { attributed_revenue_cents: string | null; currency_code: string | null };
@@ -92,9 +92,9 @@ describe("checkout-session order verification (H-4)", () => {
     tenantId = await h.provisionTenant("9901", true);
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+        `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
          values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')
-         on conflict (tenant_id, host, deployment)
+         on conflict (workspace_id, host, deployment)
          do update set shop_domain = excluded.shop_domain, status = excluded.status`,
         [tenantId, SHOP],
       );
@@ -243,7 +243,7 @@ describe("checkout-session order verification (H-4)", () => {
         const orderId = nextOrder();
         await withTenantTransaction(h.db.pool, tenantId, (client) =>
           client.query(
-            `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+            `insert into convert.order_receipts (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
              values ($1, $2, '[]', 3100, 'CAD', now())`,
             [tenantId, orderId],
           ),
@@ -347,13 +347,13 @@ describe("checkout-session order verification (H-4)", () => {
         const { rows } = await client.query<{
           definition_json: { rules: { conditions: unknown[] }[] };
         }>(
-          "select definition_json from convert.rulesets where tenant_id = $1 and key = 'rs_checkout_hardcover_upgrade'",
+          "select definition_json from convert.rulesets where workspace_id = $1 and key = 'rs_checkout_hardcover_upgrade'",
           [tenantId],
         );
         const definition = rows[0]!.definition_json;
         definition.rules[0]!.conditions.push({ type: "inventory_level", max: 5 });
         await client.query(
-          "update convert.rulesets set definition_json = $2 where tenant_id = $1 and key = 'rs_checkout_hardcover_upgrade'",
+          "update convert.rulesets set definition_json = $2 where workspace_id = $1 and key = 'rs_checkout_hardcover_upgrade'",
           [tenantId, definition],
         );
       });

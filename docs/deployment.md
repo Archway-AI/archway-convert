@@ -37,12 +37,14 @@ Inject settings at runtime through your secret manager. Both processes validate 
 - **Apply migration `0020_wave2_listen_and_exposure_rollups.sql` BEFORE deploying API code from this release** (`loadAnalyticsOverview` and `shop/redact` query `convert.experiment_exposures_rollup_daily`, and `CONVERT_RUN_MIGRATIONS` defaults to `false`).
 - Migration `0020` sets `SET LOCAL lock_timeout = '10s'` and `SET LOCAL row_security = off` (matching migration `0008`). It **requires a `SUPERUSER` or `BYPASSRLS` migration role**; deployments using `CONVERT_RUN_MIGRATIONS=true` with a restricted `convert_app` role in `DATABASE_URL` will fail loudly here and should run migrations out-of-band with the migration role.
 - Migration `0020` locks `convert.tenants` first, then acquires `SHARE ROW EXCLUSIVE` on `convert.experiment_exposures` (matching live `purgeShop` and `redact_customer_orders` order). Exposure writes can queue for up to `10s` while waiting to acquire the lock, plus the backfill duration (~`75 ms` per 100k exposures / ~`0.75 s` per 1M exposures on local NVMe PG18). If migration `0020` or the rebuild transaction below rolls back on `55P03` (lock timeout) or `40P01` (deadlock with a concurrent `shop/redact` holding a tenant row `FOR UPDATE`), retry it cleanly.
-- **Drift symptoms & repair:** An owner `TRUNCATE` of `convert.experiment_exposures` bypasses `AFTER DELETE` triggers. If rollup counts ever drift below raw rows, subsequent deletions (including privacy redactions) can fail the `CHECK (exposures >= 0)` constraint with SQLSTATE `23514`. To check for drift or repair under a migration role (`SUPERUSER`/`BYPASSRLS`), run:
+- **Drift symptoms & repair:** An owner `TRUNCATE` of `convert.experiment_exposures` bypasses `AFTER DELETE` triggers. If rollup counts ever drift below raw rows, subsequent deletions (including privacy redactions) can fail the `CHECK (exposures >= 0)` constraint with SQLSTATE `23514`.
+
+Run the following drift check and rebuild as a migration role (`SUPERUSER` or `BYPASSRLS`). The `workspace_id` recipe requires migration `0024` or later. When rehearsing migrations `0020` through `0023`, use `tenant_id` in place of every `workspace_id` in both statements.
 
 ```sql
 -- Drift check (must return 0 rows):
 WITH raw AS (
-  SELECT tenant_id,
+  SELECT workspace_id,
          (exposed_at AT TIME ZONE 'UTC')::date AS rollup_date,
          experiment_key, variant_key, currency_code,
          CASE WHEN converted_at IS NOT NULL THEN coalesce(attributed_currency_code, currency_code) END AS conversion_currency,
@@ -54,11 +56,11 @@ WITH raw AS (
   FROM convert.experiment_exposures
   GROUP BY 1, 2, 3, 4, 5, 6, 7
 )
-SELECT coalesce(r.tenant_id, d.tenant_id) AS tenant_id, coalesce(r.experiment_key, d.experiment_key) AS experiment_key,
+SELECT coalesce(r.workspace_id, d.workspace_id) AS workspace_id, coalesce(r.experiment_key, d.experiment_key) AS experiment_key,
        r.exposures AS raw_exposures, d.exposures AS rollup_exposures
 FROM raw r
 FULL OUTER JOIN (SELECT * FROM convert.experiment_exposures_rollup_daily WHERE exposures > 0) d
-  ON r.tenant_id = d.tenant_id AND r.rollup_date = d.rollup_date AND r.experiment_key = d.experiment_key
+  ON r.workspace_id = d.workspace_id AND r.rollup_date = d.rollup_date AND r.experiment_key = d.experiment_key
  AND r.variant_key = d.variant_key AND r.currency_code IS NOT DISTINCT FROM d.currency_code
  AND r.conversion_currency IS NOT DISTINCT FROM d.conversion_currency AND r.unit_verified = d.unit_verified
 WHERE r.exposures IS DISTINCT FROM d.exposures OR r.orders IS DISTINCT FROM d.orders
@@ -71,10 +73,10 @@ SET LOCAL row_security = off;
 LOCK TABLE convert.experiment_exposures IN SHARE ROW EXCLUSIVE MODE;
 DELETE FROM convert.experiment_exposures_rollup_daily;
 INSERT INTO convert.experiment_exposures_rollup_daily (
-  tenant_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency,
+  workspace_id, rollup_date, experiment_key, variant_key, currency_code, conversion_currency,
   unit_verified, exposures, orders, revenue_cents, sum_sq_revenue_cents
 )
-SELECT e.tenant_id, (e.exposed_at AT TIME ZONE 'UTC')::date, e.experiment_key, e.variant_key, e.currency_code,
+SELECT e.workspace_id, (e.exposed_at AT TIME ZONE 'UTC')::date, e.experiment_key, e.variant_key, e.currency_code,
        CASE WHEN e.converted_at IS NOT NULL THEN coalesce(e.attributed_currency_code, e.currency_code) END,
        CASE WHEN e.converted_at IS NOT NULL THEN e.monetary_unit_verified ELSE true END,
        count(*)::bigint, count(e.converted_at)::bigint,
@@ -297,7 +299,7 @@ Each process refuses a repeated request inside the window with 401 `replayed_req
 1. Run database migrations and schema verification through the single-source `@archwayai/convert-db` CLI (never ad-hoc `node -e "import pg from 'pg'"` from the repository root, which fails under pnpm strict hoisting):
    - Apply pending migrations with the migration role: `DATABASE_URL=... pnpm db:migrate`
    - Verify PG18 version, complete checksum-verified ledger, `public.archway_tenant_id()`, and `ENABLE + FORCE ROW LEVEL SECURITY`: `DATABASE_URL=... pnpm db:verify`
-   - Keep `CONVERT_RUN_MIGRATIONS=false` (the default) on API and worker processes.
+   - Keep `CONVERT_RUN_MIGRATIONS=false` (the default) on API and worker processes. During the controlled cutover and dual-client smoke-test window, run migrations with the `0026` release artifact (ending at `0026_cutover_workspace_id.sql`). Use the `0027` contraction release only for a fresh install or a separately approved contraction window after prebuilding `tenants_workspace_id_pkey_idx` concurrently and retiring all legacy clients and rollback targets; follow the [contraction release hold and recovery procedure](database.md#contraction-release-hold-and-recovery) before enabling migrations on an existing deployment.
 2. For bare-metal `@archwayai/convert-admin` deploys (such as `CONVERT_ADMIN_BASE_PATH=/modules/convert`), build with the exact runtime `CONVERT_ADMIN_BASE_PATH`, ensure the service user owns `apps/admin/dist` (Next uses `distDir: "dist"`, so runtime cache writes go to `apps/admin/dist/cache`), and verify before restarting:
    - `CONVERT_ADMIN_BASE_PATH=/modules/convert pnpm deploy:verify -- --admin --expected-uid <service-uid> --expected-gid <service-gid>`
    - `apps/admin/next.config.mjs` also refuses to start when `routes-manifest.json` `basePath` disagrees or `apps/admin/dist/cache` is not writable (set `CONVERT_ADMIN_READONLY_DIST=1` only for intentionally read-only filesystems).

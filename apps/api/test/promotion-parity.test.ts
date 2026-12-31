@@ -43,7 +43,7 @@ async function seed(
 ) {
   await withTenantTransaction(h.db.pool, tenantId, (client) =>
     client.query(
-      `insert into convert.experiment_exposures(tenant_id,experiment_key,variant_key,is_holdout,subject_token_hash,slot,converted_at)
+      `insert into convert.experiment_exposures(workspace_id,experiment_key,variant_key,is_holdout,subject_token_hash,slot,converted_at)
        select $1,'exp_ty_monetize',$2,$2='control',$2||$3||i,'thank_you_after_details',case when i<=$4 then now() end
        from generate_series(1,$5::int) i`,
       [tenantId, variant, batch, conversions, count],

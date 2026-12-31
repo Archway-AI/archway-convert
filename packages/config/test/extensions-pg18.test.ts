@@ -817,7 +817,7 @@ describe("Convert app extensions service on PostgreSQL 18 with FORCE RLS", () =>
       try {
         await client.query(
           `insert into convert.installed_app_extensions
-             (tenant_id, app_slug, version, manifest_sha256, plan_hash, installed_by)
+             (workspace_id, app_slug, version, manifest_sha256, plan_hash, installed_by)
            values ($1, 'forged_app', '1.0.0', $2, $2, 'attacker')`,
           [tenantA, SHA_A],
         );
@@ -833,19 +833,19 @@ describe("Convert app extensions service on PostgreSQL 18 with FORCE RLS", () =>
     // Tenant A transaction cannot read, update, delete, or insert Tenant B's extension rows.
     await withTenantTransaction(db.pool, tenantA, async (tx) => {
       const readB = await tx.query(
-        "select app_slug from convert.installed_app_extensions where tenant_id = $1",
+        "select app_slug from convert.installed_app_extensions where workspace_id = $1",
         [tenantB],
       );
       expect(readB.rowCount).toBe(0);
 
       const updateB = await tx.query(
-        "update convert.installed_app_extensions set version = '9.9.9' where tenant_id = $1",
+        "update convert.installed_app_extensions set version = '9.9.9' where workspace_id = $1",
         [tenantB],
       );
       expect(updateB.rowCount).toBe(0);
 
       const deleteB = await tx.query(
-        "delete from convert.installed_app_extensions where tenant_id = $1",
+        "delete from convert.installed_app_extensions where workspace_id = $1",
         [tenantB],
       );
       expect(deleteB.rowCount).toBe(0);
@@ -854,7 +854,7 @@ describe("Convert app extensions service on PostgreSQL 18 with FORCE RLS", () =>
       try {
         await tx.query(
           `insert into convert.installed_app_extensions
-             (tenant_id, app_slug, version, manifest_sha256, plan_hash, installed_by)
+             (workspace_id, app_slug, version, manifest_sha256, plan_hash, installed_by)
            values ($1, 'cross_app', '1.0.0', $2, $2, 'attacker')`,
           [tenantB, SHA_A],
         );

@@ -208,16 +208,16 @@ describe("post-purchase bearer offers on shop-money merchandise subtotals", () =
       const ruleset = rulesetAt(minCents);
       await withTenantTransaction(h.db.pool, tenantId, async (client) => {
         await client.query(
-          `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+          `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
            values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
           [tenantId, shop],
         );
         await client.query(
-          `insert into convert.rulesets (tenant_id,key,name,definition_json) values ($1,$2,$3,$4)`,
+          `insert into convert.rulesets (workspace_id,key,name,definition_json) values ($1,$2,$3,$4)`,
           [tenantId, ruleset.id, ruleset.name, ruleset],
         );
         await client.query(
-          `insert into convert.blocks (tenant_id,key,surface,slot,block_type,config_json)
+          `insert into convert.blocks (workspace_id,key,surface,slot,block_type,config_json)
            values ($1,$2,$3,$4,$5,$6)`,
           [tenantId, funnel.key, funnel.surface, funnel.slot, funnel.blockType, funnel],
         );

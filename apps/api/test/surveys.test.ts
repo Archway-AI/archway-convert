@@ -372,11 +372,11 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
       await legacy.query("select set_config('app.current_tenant_id', $1, true)", [tenantA]);
       const claim = await legacy.query(
         `insert into convert.survey_responses
-           (tenant_id, survey_id, survey_key, order_id, selected_option_key,
+           (workspace_id, survey_id, survey_key, order_id, selected_option_key,
             metafield_status, metafield_claimed_at)
-         select tenant_id, survey_id, key, $3, 'facebook', 'pending', now()
-         from convert.survey_questions where tenant_id = $1 and key = $2 and enabled
-         on conflict (tenant_id, survey_key, order_id) do nothing`,
+         select workspace_id, survey_id, key, $3, 'facebook', 'pending', now()
+         from convert.survey_questions where workspace_id = $1 and key = $2 and enabled
+         on conflict (workspace_id, survey_key, order_id) do nothing`,
         [tenantA, SURVEY, orderId],
       );
       expect(claim.rowCount).toBe(1);
@@ -421,7 +421,7 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
       const persisted = await legacy.query(
         `update convert.survey_responses
          set metafield_status = $4, metafield_claimed_at = null, metafield_written_at = now()
-         where tenant_id = $1 and survey_key = $2 and order_id = $3 and metafield_status = 'pending'
+         where workspace_id = $1 and survey_key = $2 and order_id = $3 and metafield_status = 'pending'
          returning selected_option_key`,
         [tenantA, SURVEY, orderId, outcome.status],
       );
@@ -558,7 +558,7 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
   });
 
   it("refuses submissions for a tenant that is not active", async () => {
-    await h.db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
+    await h.db.pool.query("update convert.tenants set status = 'paused' where workspace_id = $1", [
       tenantB,
     ]);
     try {
@@ -566,9 +566,10 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
       expect(res.status).toBe(403);
       expect(await res.json()).toEqual({ error: "tenant_inactive" });
     } finally {
-      await h.db.pool.query("update convert.tenants set status = 'active' where tenant_id = $1", [
-        tenantB,
-      ]);
+      await h.db.pool.query(
+        "update convert.tenants set status = 'active' where workspace_id = $1",
+        [tenantB],
+      );
     }
   });
   it("reveals safe incentives only on persisted answers, including repeat submissions", async () => {
@@ -633,7 +634,7 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
     ]) {
       await withTenantTransaction(h.db.pool, tenantId, async (client) => {
         await client.query(
-          "update convert.survey_questions set incentive_json=$2 where tenant_id=$1",
+          "update convert.survey_questions set incentive_json=$2 where workspace_id=$1",
           [tenantId, invalid],
         );
       });
@@ -643,7 +644,7 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
     }
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
       await client.query(
-        "update convert.survey_questions set incentive_json=$2, enabled=false where tenant_id=$1",
+        "update convert.survey_questions set incentive_json=$2, enabled=false where workspace_id=$1",
         [tenantId, incentive],
       );
     });
@@ -652,10 +653,10 @@ describe("POST /v1/surveys/submit (Fairing-parity attribution survey on PG18 FOR
     expect(await disabledRes.json()).not.toHaveProperty("incentive");
 
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
-      await client.query("update convert.survey_questions set enabled=true where tenant_id=$1", [
+      await client.query("update convert.survey_questions set enabled=true where workspace_id=$1", [
         tenantId,
       ]);
-      await client.query("update convert.tenants set status='paused' where tenant_id=$1", [
+      await client.query("update convert.tenants set status='paused' where workspace_id=$1", [
         tenantId,
       ]);
     });
@@ -699,7 +700,7 @@ describe("Signed survey impressions and clarifications", () => {
     extra: Record<string, unknown> = {},
   ) => h.signedPost(`/v1/surveys/${path}`, { tenantId, surveyKey: SURVEY, orderId, ...extra });
   it("requires signatures and active tenants on both writes", async () => {
-    await h.db.pool.query("update convert.tenants set status='paused' where tenant_id=$1", [
+    await h.db.pool.query("update convert.tenants set status='paused' where workspace_id=$1", [
       second,
     ]);
     try {
@@ -715,7 +716,7 @@ describe("Signed survey impressions and clarifications", () => {
         ).toBe(403);
       }
     } finally {
-      await h.db.pool.query("update convert.tenants set status='active' where tenant_id=$1", [
+      await h.db.pool.query("update convert.tenants set status='active' where workspace_id=$1", [
         second,
       ]);
     }

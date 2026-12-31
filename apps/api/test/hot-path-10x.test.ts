@@ -283,7 +283,7 @@ describe("PG18 10x render and exposure hot path", () => {
 
   async function exposureCount(tenantId: string): Promise<number> {
     const res = await h.db.pool.query<{ n: number }>(
-      "select count(*)::int as n from convert.experiment_exposures where tenant_id = $1",
+      "select count(*)::int as n from convert.experiment_exposures where workspace_id = $1",
       [tenantId],
     );
     return res.rows[0]!.n;
@@ -292,7 +292,7 @@ describe("PG18 10x render and exposure hot path", () => {
   async function impressions(tenantId: string): Promise<number> {
     const res = await h.db.pool.query<{ n: number }>(
       `select coalesce(sum(impressions), 0)::int as n from convert.events_rollup_daily
-       where tenant_id = $1 and experiment_key = $2`,
+       where workspace_id = $1 and experiment_key = $2`,
       [tenantId, EXP],
     );
     return res.rows[0]!.n;
@@ -364,7 +364,7 @@ describe("PG18 10x render and exposure hot path", () => {
       expect((await commerce(h.app, id, cart, { orderId })).status).toBe(200);
       expect(writes()).toBe(2);
       const row = await h.db.pool.query<{ order_id: string | null }>(
-        "select order_id from convert.experiment_exposures where tenant_id = $1",
+        "select order_id from convert.experiment_exposures where workspace_id = $1",
         [id],
       );
       expect(row.rows).toEqual([{ order_id: orderId }]);
@@ -439,7 +439,7 @@ describe("PG18 10x render and exposure hot path", () => {
     expect(await impressions(id)).toBe(6);
     expect(viewed(id)).toBe(6);
     const shortHashes = await h.db.pool.query(
-      "select 1 from convert.experiment_exposures where tenant_id = $1 and cart_token_hash is null",
+      "select 1 from convert.experiment_exposures where workspace_id = $1 and cart_token_hash is null",
       [id],
     );
     expect(shortHashes.rowCount).toBe(0);
@@ -460,11 +460,11 @@ describe("PG18 10x render and exposure hot path", () => {
       for (let round = 0; round < 3; round++) {
         const inFlight = Array.from({ length: 5 }, () => commerce(h.app, id, cart));
         await sleep(10);
-        await direct("update convert.tenants set status = 'paused' where tenant_id = $1");
+        await direct("update convert.tenants set status = 'paused' where workspace_id = $1");
         const after = await Promise.all(Array.from({ length: 5 }, () => commerce(h.app, id, cart)));
         expect(after.map((r) => r.status)).toEqual([204, 204, 204, 204, 204]);
         await Promise.all(inFlight);
-        await direct("update convert.tenants set status = 'active' where tenant_id = $1");
+        await direct("update convert.tenants set status = 'active' where workspace_id = $1");
         const resumed = await Promise.all(
           Array.from({ length: 5 }, () => commerce(h.app, id, cart)),
         );
@@ -475,7 +475,7 @@ describe("PG18 10x render and exposure hot path", () => {
       await sleep(10);
       await direct(
         `update convert.blocks set config_json = jsonb_set(config_json, '{heading}', '"Fresh picks"')
-         where tenant_id = $1 and key = 'offer'`,
+         where workspace_id = $1 and key = 'offer'`,
       );
       const after = await Promise.all(Array.from({ length: 5 }, () => commerce(h.app, id, cart)));
       for (const res of after) expect(await res.text()).toContain("Fresh picks");
@@ -492,7 +492,7 @@ describe("PG18 10x render and exposure hot path", () => {
       await withTenantTransaction(h.db.pool, id, async (client) => {
         await client.query(
           `insert into convert.copurchase_edges
-            (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
+            (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
            values ($1, $2, $3, $4, 10, 0.2, 0.5)`,
           [id, P(3), P(5), V(5)],
         );
@@ -530,7 +530,7 @@ describe("PG18 10x render and exposure hot path", () => {
       await withTenantTransaction(h.db.pool, id, async (client) => {
         await client.query(
           `insert into convert.copurchase_edges
-            (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
+            (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
            values ($1, $2, $3, $4, 10, 0.2, 0.5)`,
           [id, P(3), P(5), V(5)],
         );
@@ -557,7 +557,7 @@ describe("PG18 10x render and exposure hot path", () => {
     await withTenantTransaction(h.db.pool, id, async (client) => {
       await client.query(
         `insert into convert.copurchase_edges
-          (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
+          (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
          values ($1, $2, $3, $4, 10, 0.2, 0.5)`,
         [id, P(2), P(5), V(5)],
       );
@@ -600,7 +600,7 @@ describe("PG18 10x render and exposure hot path", () => {
   // ---- Review R2 regressions ----
 
   const setStatus = (tenantId: string, status: "active" | "paused") =>
-    h.db.pool.query("update convert.tenants set status = $2 where tenant_id = $1", [
+    h.db.pool.query("update convert.tenants set status = $2 where workspace_id = $1", [
       tenantId,
       status,
     ]);
@@ -612,17 +612,17 @@ describe("PG18 10x render and exposure hot path", () => {
       await client.query(
         `update convert.rulesets set definition_json = jsonb_set(definition_json, '{fallbackAction}',
            jsonb_build_object('type', 'static_variants', 'variantIds', jsonb_build_array($2::text)))
-         where tenant_id = $1 and key = 'picks'`,
+         where workspace_id = $1 and key = 'picks'`,
         [tenantId, V(6)],
       );
       await client.query(
         `update convert.blocks set config_json = jsonb_set(config_json, '{heading}', '"Fresh picks"')
-         where tenant_id = $1 and key = 'offer'`,
+         where workspace_id = $1 and key = 'offer'`,
         [tenantId],
       );
       await client.query(
         `insert into convert.copurchase_edges
-          (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
+          (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
          values ($1, $2, $3, $4, 10, 0.2, 0.5)`,
         [tenantId, P(3), P(5), V(5)],
       );
@@ -685,7 +685,7 @@ describe("PG18 10x render and exposure hot path", () => {
     await withTenantTransaction(h.db.pool, id, async (client) => {
       await client.query(
         `insert into convert.copurchase_edges
-          (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
+          (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
          values ($1, $2, $3, $4, 10, 0.2, 0.5)`,
         [id, P(3), P(5), V(5)],
       );
@@ -729,7 +729,7 @@ describe("PG18 10x render and exposure hot path", () => {
     const orderId = "gid://shopify/Order/8801";
     await withTenantTransaction(h.db.pool, id, async (client) => {
       await client.query(
-        `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key)
+        `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key)
          values ($1, $2, $3, 'instagram')`,
         [id, SURVEY, orderId],
       );
@@ -771,9 +771,9 @@ describe("PG18 10x render and exposure hot path", () => {
       if (fired || !sql.includes("convert.survey_responses") || !/^\s*select/.test(sql)) return;
       fired = true;
       await withTenantTransaction(h.db.pool, id, async (client) => {
-        await client.query("delete from convert.survey_responses where tenant_id = $1", [id]);
+        await client.query("delete from convert.survey_responses where workspace_id = $1", [id]);
         await client.query(
-          "update convert.survey_questions set prompt = 'Fresh prompt?' where tenant_id = $1",
+          "update convert.survey_questions set prompt = 'Fresh prompt?' where workspace_id = $1",
           [id],
         );
       });
@@ -1061,13 +1061,13 @@ describe("PG18 10x render and exposure hot path", () => {
       fired = true;
       await withTenantTransaction(h.db.pool, id, async (client) => {
         await client.query(
-          `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key)
+          `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key)
            values ($1, $2, $3, 'instagram')`,
           [id, SURVEY, orderId],
         );
         await client.query(
           `insert into convert.copurchase_edges
-            (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
+            (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
            values ($1, $2, $3, $4, 10, 0.2, 0.5)`,
           [id, P(3), P(5), V(5)],
         );
@@ -1109,7 +1109,7 @@ describe("PG18 10x render and exposure hot path", () => {
             receive: async () => {
               await withTenantTransaction(h.db.pool, id, async (client) => {
                 await client.query(
-                  "delete from convert.experiment_exposures where tenant_id = $1",
+                  "delete from convert.experiment_exposures where workspace_id = $1",
                   [id],
                 );
               });
@@ -1147,9 +1147,11 @@ describe("PG18 10x render and exposure hot path", () => {
       expect(writes()).toBe(3);
       // Redact and reinstall elsewhere: exposures gone, the experiment recreated with a new id and revision.
       await withTenantTransaction(h.db.pool, id, async (client) => {
-        await client.query("delete from convert.experiment_exposures where tenant_id = $1", [id]);
+        await client.query("delete from convert.experiment_exposures where workspace_id = $1", [
+          id,
+        ]);
         await client.query(
-          "update convert.experiments set experiment_id = uuidv7() where tenant_id = $1 and key = $2",
+          "update convert.experiments set experiment_id = uuidv7() where workspace_id = $1 and key = $2",
           [id, EXP],
         );
       });
@@ -1203,7 +1205,7 @@ describe("PG18 10x render and exposure hot path", () => {
       spy.restore();
     }
     const hashes = await h.db.pool.query<{ n: number }>(
-      "select count(*)::int as n from convert.experiment_exposures where tenant_id = $1 and cart_token_hash = $2",
+      "select count(*)::int as n from convert.experiment_exposures where workspace_id = $1 and cart_token_hash = $2",
       [id, hashCartToken(SUBJECT_KEY, id, shortCart)],
     );
     expect(hashes.rows[0]!.n).toBe(0);

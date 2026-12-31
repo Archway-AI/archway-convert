@@ -48,7 +48,7 @@ beforeAll(async () => {
   tenantId = await h.provisionTenant("bindings", false);
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     await client.query(
-      `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+      `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
        values ($1, 'shopify', 'shopify', 'bindings.myshopify.com', '2026-10', 'active')`,
       [tenantId],
     );
@@ -67,11 +67,11 @@ beforeAll(async () => {
       ],
     };
     await client.query(
-      "insert into convert.rulesets(tenant_id,key,name,definition_json) values ($1,'bound','Bound',$2)",
+      "insert into convert.rulesets(workspace_id,key,name,definition_json) values ($1,'bound','Bound',$2)",
       [tenantId, definition],
     );
     await client.query(
-      `insert into convert.survey_questions(tenant_id,key,prompt,options_json,question_type,target_product_ids,target_countries)
+      `insert into convert.survey_questions(workspace_id,key,prompt,options_json,question_type,target_product_ids,target_countries)
       values ($1,'rating','Recommend?', '[]','nps',$2,'{US}')`,
       [tenantId, [P(1)]],
     );
@@ -97,7 +97,7 @@ beforeAll(async () => {
       },
     ]) {
       await client.query(
-        "insert into convert.blocks(tenant_id,key,surface,slot,block_type,config_json) values ($1,$2,$3,$4,$5,$6)",
+        "insert into convert.blocks(workspace_id,key,surface,slot,block_type,config_json) values ($1,$2,$3,$4,$5,$6)",
         [
           tenantId,
           block.key,

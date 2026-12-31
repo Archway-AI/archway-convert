@@ -45,8 +45,7 @@ function canonicalExposures(exposures: readonly ExposureRecord[]): ExposureRecor
 
 /**
  * Records exposures for one or more (experiment, subject) pairs and increments their daily rollup impressions
- * in a single PostgreSQL CTE round-trip. The legacy tenant_id unique index remains alongside the
- * workspace_id conflict target. Serialize first inserts on the same keys before taking exposure
+ * in a single PostgreSQL CTE round-trip. Serialize first inserts on the same workspace keys before taking exposure
  * row locks, then follow the existing rollup lock hierarchy (`rollupLocksCte`). A repeat exposure of the same subject
  * only backfills a missing `order_id` on an unconverted exposure, never overwrites an established one, and never
  * counts a second impression.

@@ -36,7 +36,7 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
     });
     if (status !== "active") {
       await withTenantTransaction(db.pool, tenantId, (client) =>
-        client.query("update convert.tenants set status = $2 where tenant_id = $1", [
+        client.query("update convert.tenants set status = $2 where workspace_id = $1", [
           tenantId,
           status,
         ]),
@@ -56,7 +56,7 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
   ): Promise<void> {
     await withTenantTransaction(db.pool, tenantId, (client) =>
       client.query(
-        `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+        `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
          values ($1, $2, $3, $4, '2026-10', $5)`,
         [tenantId, host, deployment, shopDomain, status],
       ),
@@ -195,12 +195,12 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
     const client = await db.pool.connect();
     try {
       await client.query("begin read only; set local role convert_app");
-      const tenants = await client.query("select tenant_id from convert.tenants");
-      const connections = await client.query("select tenant_id from convert.host_connections");
+      const tenants = await client.query("select workspace_id from convert.tenants");
+      const connections = await client.query("select workspace_id from convert.host_connections");
       expect(tenants.rowCount).toBe(0);
       expect(connections.rowCount).toBe(0);
       await expect(
-        client.query("select convert.resolve_active_shopify_tenant($1) as tenant_id", [domain]),
+        client.query("select convert.resolve_active_shopify_tenant($1) as workspace_id", [domain]),
       ).rejects.toMatchObject({ code: "42501" });
     } finally {
       await client.query("rollback");
@@ -222,11 +222,11 @@ describe("resolveActiveShopifyTenant (migration 0012)", () => {
         });
         await client.query("rollback to savepoint probe");
       }
-      const resolved = await client.query<{ tenant_id: string | null }>(
-        "select convert.resolve_active_shopify_tenant($1) as tenant_id",
+      const resolved = await client.query<{ workspace_id: string | null }>(
+        "select convert.resolve_active_shopify_tenant($1) as workspace_id",
         [domain],
       );
-      expect(resolved.rows[0]?.tenant_id).toBe(owner);
+      expect(resolved.rows[0]?.workspace_id).toBe(owner);
     } finally {
       await client.query("rollback");
       client.release();

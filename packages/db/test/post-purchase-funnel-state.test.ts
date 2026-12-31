@@ -28,7 +28,7 @@ describe("PG18 migration 0014 (post-purchase funnel state)", () => {
   const insert = (scope: string, row: { tenantId: string; referenceId?: string; extra?: string }) =>
     withTenantTransaction(db.pool, scope, (client) =>
       client.query(
-        `insert into ${TABLE} (tenant_id, reference_id, funnel_key, current_step_key, step_started_at${row.extra ? ", " + row.extra.split("=")[0] : ""})
+        `insert into ${TABLE} (workspace_id, reference_id, funnel_key, current_step_key, step_started_at${row.extra ? ", " + row.extra.split("=")[0] : ""})
          values ($1, $2, 'main', 'first', now()${row.extra ? ", " + row.extra.split("=").slice(1).join("=") : ""})`,
         [row.tenantId, row.referenceId ?? randomUUID()],
       ),
@@ -67,10 +67,11 @@ describe("PG18 migration 0014 (post-purchase funnel state)", () => {
   it("keys rows by (tenant, reference) with defaults for history, accepted variants and signed steps", async () => {
     const pk = await db.pool.query<{ column: string }>(
       `select a.attname as column from pg_index i
-         join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey)
-        where i.indrelid = '${TABLE}'::regclass and i.indisprimary order by a.attnum`,
+         cross join lateral unnest(i.indkey) with ordinality key(attnum, position)
+         join pg_attribute a on a.attrelid = i.indrelid and a.attnum = key.attnum
+        where i.indrelid = '${TABLE}'::regclass and i.indisprimary order by key.position`,
     );
-    expect(pk.rows.map((r) => r.column)).toEqual(["tenant_id", "reference_id"]);
+    expect(pk.rows.map((r) => r.column)).toEqual(["workspace_id", "reference_id"]);
 
     const a = await tenant();
     const referenceId = randomUUID();
@@ -107,7 +108,7 @@ describe("PG18 migration 0014 (post-purchase funnel state)", () => {
     );
     expect(seenByB.rows).toEqual([]);
     const updated = await withTenantTransaction(db.pool, b, (client) =>
-      client.query(`update ${TABLE} set signed_steps = 5 where tenant_id = $1`, [a]),
+      client.query(`update ${TABLE} set signed_steps = 5 where workspace_id = $1`, [a]),
     );
     expect(updated.rowCount).toBe(0);
     await expect(insert(b, { tenantId: a })).rejects.toMatchObject({ code: "42501" });
@@ -126,9 +127,9 @@ describe("PG18 migration 0014 (post-purchase funnel state)", () => {
   it("cascades with its tenant", async () => {
     const a = await tenant();
     await insert(a, { tenantId: a });
-    await db.pool.query("delete from convert.tenants where tenant_id = $1", [a]);
+    await db.pool.query("delete from convert.tenants where workspace_id = $1", [a]);
     const left = await db.pool.query(
-      `select count(*)::int as n from ${TABLE} where tenant_id = $1`,
+      `select count(*)::int as n from ${TABLE} where workspace_id = $1`,
       [a],
     );
     expect(left.rows).toEqual([{ n: 0 }]);

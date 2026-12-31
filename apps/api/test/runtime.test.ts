@@ -930,14 +930,14 @@ describe("standalone services on PostgreSQL 18", () => {
     const referenceId = `retention-${randomUUID()}`;
     await db.pool.query(
       `insert into convert.post_purchase_funnel_state
-         (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, updated_at)
+         (workspace_id, reference_id, funnel_key, current_step_key, step_started_at, updated_at)
        values ($1, $2, 'funnel', 'step_1', now() - interval '10 days', now() - interval '10 days')`,
       [tenantId, referenceId],
     );
     const present = async () =>
       (
         await db.pool.query(
-          "select 1 from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2",
+          "select 1 from convert.post_purchase_funnel_state where workspace_id = $1 and reference_id = $2",
           [tenantId, referenceId],
         )
       ).rowCount === 1;
@@ -1029,12 +1029,12 @@ describe("standalone services on PostgreSQL 18", () => {
     await withTenantTransaction(db.pool, bridgeTenant, async (client) => {
       await client.query(
         `insert into convert.host_connections
-           (tenant_id, host, deployment, shop_domain, api_version, status)
+           (workspace_id, host, deployment, shop_domain, api_version, status)
          values ($1, 'shopify', 'shopify', 'bridge-live.myshopify.com', '2026-10', 'active')`,
         [bridgeTenant],
       );
       await client.query(
-        `insert into convert.rulesets (tenant_id, key, name, definition_json, enabled)
+        `insert into convert.rulesets (workspace_id, key, name, definition_json, enabled)
          values ($1, 'cart_upsell', 'Cart Upsell', $2, true)`,
         [
           bridgeTenant,
@@ -1058,7 +1058,7 @@ describe("standalone services on PostgreSQL 18", () => {
         ],
       );
       await client.query(
-        `insert into convert.blocks (tenant_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
+        `insert into convert.blocks (workspace_id, key, surface, slot, block_type, ruleset_key, display_order, enabled, config_json)
          values ($1, 'sc_cross', 'cart', 'drawer', 'smart_cart_cross_sell', 'cart_upsell', 0, true, $2)`,
         [
           bridgeTenant,
@@ -1310,7 +1310,7 @@ describe("standalone services on PostgreSQL 18", () => {
 
       const stored = await withTenantTransaction(db.pool, shellTenantId, (client) =>
         client.query<{ order_id: string }>(
-          "select order_id from convert.order_receipts where tenant_id = $1 order by order_id",
+          "select order_id from convert.order_receipts where workspace_id = $1 order by order_id",
           [shellTenantId],
         ),
       );

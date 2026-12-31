@@ -433,7 +433,7 @@ describe("PG18 storefront workspace snapshots", () => {
       expect(snapshotCache.stats().misses).toBe(misses + 3);
       const warm = snapshotCache.stats();
       await withTenantTransaction(h.db.pool, a, async (client) => {
-        await client.query("update convert.tenants set status='paused' where tenant_id=$1", [a]);
+        await client.query("update convert.tenants set status='paused' where workspace_id=$1", [a]);
       });
       const paused = await request(h, a, route);
       if (route === "offers") {
@@ -524,15 +524,15 @@ describe("PG18 storefront workspace snapshots", () => {
     const first = await read();
     expect(snapshotLoads).toBe(1);
     const before = await h.db.pool.query<{ config_version: number; snapshot_revision: string }>(
-      "select config_version, snapshot_revision from convert.tenants where tenant_id = $1",
+      "select config_version, snapshot_revision from convert.tenants where workspace_id = $1",
       [tenant],
     );
     await h.db.pool.query(
-      "update convert.tenants set snapshot_revision = snapshot_revision + 1 where tenant_id = $1",
+      "update convert.tenants set snapshot_revision = snapshot_revision + 1 where workspace_id = $1",
       [tenant],
     );
     const after = await h.db.pool.query<{ config_version: number; snapshot_revision: string }>(
-      "select config_version, snapshot_revision from convert.tenants where tenant_id = $1",
+      "select config_version, snapshot_revision from convert.tenants where workspace_id = $1",
       [tenant],
     );
     expect(after.rows[0]?.config_version).toBe(before.rows[0]?.config_version);
@@ -562,7 +562,7 @@ describe("PG18 storefront workspace snapshots", () => {
     await withTenantTransaction(h.db.pool, tenant, async (client) => {
       await client.query(
         `insert into convert.copurchase_edges
-          (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
+          (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence)
          values ($1,$2,$3,$4,10,0.2,0.5)`,
         [tenant, P(1), P(4), V(4)],
       );
@@ -570,7 +570,9 @@ describe("PG18 storefront workspace snapshots", () => {
     expect(await read()).toMatchObject({ candidates: [{ variantId: V(4) }] });
     expect(snapshotCache.stats().hits).toBe(hits + 1);
     await withTenantTransaction(h.db.pool, tenant, async (client) => {
-      await client.query("update convert.rulesets set enabled=false where tenant_id=$1", [tenant]);
+      await client.query("update convert.rulesets set enabled=false where workspace_id=$1", [
+        tenant,
+      ]);
     });
     expect((await request(h, tenant, "offers")).status).toBe(404);
   });

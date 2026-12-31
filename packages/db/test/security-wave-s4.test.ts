@@ -38,7 +38,7 @@ describe("security wave S4 (migration 0015)", () => {
       deployment: "shopify",
     });
     if (status !== "active") {
-      await db.pool.query("update convert.tenants set status = $2 where tenant_id = $1", [
+      await db.pool.query("update convert.tenants set status = $2 where workspace_id = $1", [
         tenantId,
         status,
       ]);
@@ -209,30 +209,30 @@ describe("security wave S4 (migration 0015)", () => {
     it("adds the per-order lookup indexes and a checked redaction kind", async () => {
       const idx = await db.pool.query<{ indexname: string }>(
         `select indexname from pg_indexes where schemaname = 'convert'
-            and indexname in ('idx_convert_survey_responses_tenant_order',
-                              'idx_convert_survey_impressions_tenant_order')
+            and indexname in ('idx_convert_survey_responses_workspace_order',
+                              'idx_convert_survey_impressions_workspace_order')
           order by indexname`,
       );
       expect(idx.rows.map((r) => r.indexname)).toEqual([
-        "idx_convert_survey_impressions_tenant_order",
-        "idx_convert_survey_responses_tenant_order",
+        "idx_convert_survey_impressions_workspace_order",
+        "idx_convert_survey_responses_workspace_order",
       ]);
       const partial = await db.pool.query<{ indexname: string; indexdef: string }>(
         `select indexname, indexdef from pg_indexes where schemaname = 'convert'
-            and indexname in ('idx_convert_pp_ledger_tenant_order', 'idx_convert_pp_funnel_tenant_order')
+            and indexname in ('idx_convert_pp_ledger_workspace_order', 'idx_convert_pp_funnel_workspace_order')
           order by indexname`,
       );
       expect(partial.rows.map((r) => r.indexname)).toEqual([
-        "idx_convert_pp_funnel_tenant_order",
-        "idx_convert_pp_ledger_tenant_order",
+        "idx_convert_pp_funnel_workspace_order",
+        "idx_convert_pp_ledger_workspace_order",
       ]);
       for (const row of partial.rows) {
-        expect(row.indexdef).toContain("(tenant_id, order_id) WHERE (order_id IS NOT NULL)");
+        expect(row.indexdef).toContain("(workspace_id, order_id) WHERE (order_id IS NOT NULL)");
       }
       const t = await tenant();
       await expect(
         db.pool.query(
-          "insert into convert.gdpr_redaction_audit (tenant_id, deleted_receipt_count, redaction_kind) values ($1, 0, 'other')",
+          "insert into convert.gdpr_redaction_audit (workspace_id, deleted_receipt_count, redaction_kind) values ($1, 0, 'other')",
           [t],
         ),
       ).rejects.toMatchObject({ code: "23514" });
@@ -244,7 +244,7 @@ describe("security wave S4 (migration 0015)", () => {
       for (const t of [a, b]) {
         await db.pool.query(
           `insert into convert.config_apply_receipts
-             (tenant_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
+             (workspace_id, idempotency_key, request_hash, plan_hash, before_revision, after_revision, actor, receipt_json)
            values ($1, 'k1', repeat('a', 64), 'sha256:' || repeat('b', 64), 'cfg_0000000000000000',
                    'cfg_0000000000000001', 'operator', '{"shopDomain":"x.myshopify.com"}')`,
           [t],
@@ -268,7 +268,7 @@ describe("security wave S4 (migration 0015)", () => {
       ).rejects.toMatchObject({ code: "42501" });
 
       await db.pool.query(
-        "update convert.tenants set status = 'uninstalled' where tenant_id = $1",
+        "update convert.tenants set status = 'uninstalled' where workspace_id = $1",
         [a],
       );
       const deleted = await withTenantTransaction(
@@ -291,42 +291,42 @@ describe("security wave S4 (migration 0015)", () => {
         expect(left.rows[0]!.n, table).toBe(0);
         expect(await countAs(b, table), table).toBe(1);
       }
-      const receipts = await db.pool.query<{ tenant_id: string }>(
-        "select tenant_id from convert.config_apply_receipts where tenant_id = any($1)",
+      const receipts = await db.pool.query<{ workspace_id: string }>(
+        "select workspace_id from convert.config_apply_receipts where workspace_id = any($1)",
         [[a, b]],
       );
-      expect(receipts.rows).toEqual([{ tenant_id: b }]);
+      expect(receipts.rows).toEqual([{ workspace_id: b }]);
     });
 
     async function seedOrder(tenantId: string, orderId: string): Promise<void> {
       await db.pool.query(
-        `insert into convert.survey_responses (tenant_id, survey_key, order_id, selected_option_key)
+        `insert into convert.survey_responses (workspace_id, survey_key, order_id, selected_option_key)
          values ($1, 'srv', $2, 'opt')`,
         [tenantId, orderId],
       );
       await db.pool.query(
-        "insert into convert.survey_impressions (tenant_id, survey_key, order_id) values ($1, 'srv', $2)",
+        "insert into convert.survey_impressions (workspace_id, survey_key, order_id) values ($1, 'srv', $2)",
         [tenantId, orderId],
       );
       await db.pool.query(
         `insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
+           (workspace_id, experiment_key, variant_key, subject_token_hash, slot, order_id)
          values ($1, 'exp', 'a', $2, 'slot', $2)`,
         [tenantId, orderId],
       );
       await db.pool.query(
-        `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+        `insert into convert.order_receipts (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
          values ($1, $2, '[]', 100, 'USD', now())`,
         [tenantId, orderId],
       );
       await db.pool.query(
-        `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key)
+        `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key)
          values ($1, $2, 'f', 's')`,
         [tenantId, orderId],
       );
       await db.pool.query(
         `insert into convert.post_purchase_funnel_state
-           (tenant_id, reference_id, funnel_key, current_step_key, step_started_at)
+           (workspace_id, reference_id, funnel_key, current_step_key, step_started_at)
          values ($1, $2, 'f', 's', now())`,
         [tenantId, orderId],
       );
@@ -345,7 +345,7 @@ describe("security wave S4 (migration 0015)", () => {
       let total = 0;
       for (const [table, column] of Object.entries(ORDER_TABLES)) {
         const res = await db.pool.query<{ n: number }>(
-          `select count(*)::int as n from convert.${table} where tenant_id = $1 and ${column} = $2`,
+          `select count(*)::int as n from convert.${table} where workspace_id = $1 and ${column} = $2`,
           [tenantId, orderId],
         );
         total += res.rows[0]!.n;
@@ -370,7 +370,7 @@ describe("security wave S4 (migration 0015)", () => {
       (
         await db.pool.query<{ deleted_receipt_count: number }>(
           `select deleted_receipt_count from convert.gdpr_redaction_audit
-            where tenant_id = $1 and redaction_kind = 'customer' order by redacted_at`,
+            where workspace_id = $1 and redaction_kind = 'customer' order by redacted_at`,
           [tenantId],
         )
       ).rows.map((r) => r.deleted_receipt_count);
@@ -434,7 +434,7 @@ describe("security wave S4 (migration 0015)", () => {
 
     async function ledger(tenantId: string, ref: string, step: string, orderId: string | null) {
       await db.pool.query(
-        `insert into convert.post_purchase_changeset_ledger (tenant_id, reference_id, funnel_key, step_key, order_id)
+        `insert into convert.post_purchase_changeset_ledger (workspace_id, reference_id, funnel_key, step_key, order_id)
          values ($1, $2, 'f', $3, $4)`,
         [tenantId, ref, step, orderId],
       );
@@ -443,7 +443,7 @@ describe("security wave S4 (migration 0015)", () => {
     async function funnelState(tenantId: string, ref: string, orderId: string | null) {
       await db.pool.query(
         `insert into convert.post_purchase_funnel_state
-           (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id)
+           (workspace_id, reference_id, funnel_key, current_step_key, step_started_at, order_id)
          values ($1, $2, 'f', 's', now(), $3)`,
         [tenantId, ref, orderId],
       );
@@ -452,9 +452,9 @@ describe("security wave S4 (migration 0015)", () => {
     async function postPurchaseRows(tenantId: string, ref: string): Promise<[number, number]> {
       const res = await db.pool.query<{ ledger: number; funnel: number }>(
         `select (select count(*)::int from convert.post_purchase_changeset_ledger
-                  where tenant_id = $1 and reference_id = $2) as ledger,
+                  where workspace_id = $1 and reference_id = $2) as ledger,
                 (select count(*)::int from convert.post_purchase_funnel_state
-                  where tenant_id = $1 and reference_id = $2) as funnel`,
+                  where workspace_id = $1 and reference_id = $2) as funnel`,
         [tenantId, ref],
       );
       return [res.rows[0]!.ledger, res.rows[0]!.funnel];
@@ -536,9 +536,9 @@ describe("security wave S4 (migration 0015)", () => {
       const orderIds = async (tenantId: string, reference: string) =>
         (
           await db.pool.query<{ order_id: string | null }>(
-            `select order_id from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = $2
+            `select order_id from convert.post_purchase_changeset_ledger where workspace_id = $1 and reference_id = $2
              union all
-             select order_id from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2`,
+             select order_id from convert.post_purchase_funnel_state where workspace_id = $1 and reference_id = $2`,
             [tenantId, reference],
           )
         ).rows.map((r) => r.order_id);
@@ -572,9 +572,9 @@ describe("security wave S4 (migration 0015)", () => {
       const orderIds = async (reference: string) =>
         (
           await db.pool.query<{ order_id: string | null }>(
-            `select order_id from convert.post_purchase_changeset_ledger where tenant_id = $1 and reference_id = $2
+            `select order_id from convert.post_purchase_changeset_ledger where workspace_id = $1 and reference_id = $2
              union all
-             select order_id from convert.post_purchase_funnel_state where tenant_id = $1 and reference_id = $2`,
+             select order_id from convert.post_purchase_funnel_state where workspace_id = $1 and reference_id = $2`,
             [a, reference],
           )
         ).rows.map((r) => r.order_id);
@@ -625,7 +625,7 @@ describe("security wave S4 (migration 0015)", () => {
       const other = randomUUID();
       await db.pool.query(
         `insert into convert.order_receipts
-           (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token, order_token)
+           (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at, checkout_token, order_token)
          values ($1, 'gid://shopify/Order/31', '[]', 100, 'USD', now(), $2, $3),
                 ($1, 'gid://shopify/Order/32', '[]', 100, 'USD', now(), $4, null)`,
         [a, checkout, token, other],
@@ -645,29 +645,29 @@ describe("security wave S4 (migration 0015)", () => {
       for (const t of [a, b]) {
         for (const order of ["gid://shopify/Order/1", "gid://shopify/Order/2"]) {
           await db.pool.query(
-            `insert into convert.order_receipts (tenant_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
+            `insert into convert.order_receipts (workspace_id, order_id, lines_json, subtotal_cents, currency_code, ordered_at)
              values ($1, $2, '[]', 100, 'USD', now())`,
             [t, order],
           );
         }
         await db.pool.query(
-          `insert into convert.tenant_order_counters (tenant_id, order_count, next_copurchase_refresh_at_order)
+          `insert into convert.tenant_order_counters (workspace_id, order_count, next_copurchase_refresh_at_order)
            values ($1, 2, 100)
-           on conflict (tenant_id) do update set order_count = 2, next_copurchase_refresh_at_order = 100`,
+           on conflict (workspace_id) do update set order_count = 2, next_copurchase_refresh_at_order = 100`,
           [t],
         );
         await db.pool.query(
           `insert into convert.copurchase_edges
-             (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
+             (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count)
            values ($1, 'p1', 'p2', 'v2', 2)`,
           [t],
         );
         await db.pool.query(
-          "insert into convert.copurchase_product_counts (tenant_id, product_id, order_count) values ($1, 'p1', 2)",
+          "insert into convert.copurchase_product_counts (workspace_id, product_id, order_count) values ($1, 'p1', 2)",
           [t],
         );
         await db.pool.query(
-          "insert into convert.copurchase_variant_counts (tenant_id, variant_id, order_count) values ($1, 'v2', 2)",
+          "insert into convert.copurchase_variant_counts (workspace_id, variant_id, order_count) values ($1, 'v2', 2)",
           [t],
         );
       }
@@ -676,10 +676,10 @@ describe("security wave S4 (migration 0015)", () => {
           await db.pool.query(
             `select c.order_count::int as orders, c.next_copurchase_refresh_at_order::int as next_refresh,
                     c.copurchase_rebuild_required as rebuild,
-                    (select count(*)::int from convert.copurchase_edges e where e.tenant_id = c.tenant_id) as edges,
-                    (select count(*)::int from convert.copurchase_product_counts p where p.tenant_id = c.tenant_id) as products,
-                    (select count(*)::int from convert.copurchase_variant_counts v where v.tenant_id = c.tenant_id) as variants
-               from convert.tenant_order_counters c where c.tenant_id = $1`,
+                    (select count(*)::int from convert.copurchase_edges e where e.workspace_id = c.workspace_id) as edges,
+                    (select count(*)::int from convert.copurchase_product_counts p where p.workspace_id = c.workspace_id) as products,
+                    (select count(*)::int from convert.copurchase_variant_counts v where v.workspace_id = c.workspace_id) as variants
+               from convert.tenant_order_counters c where c.workspace_id = $1`,
             [t],
           )
         ).rows[0];
@@ -719,14 +719,14 @@ describe("security wave S4 (migration 0015)", () => {
       const b = await tenant();
       for (const t of [a, b]) {
         await db.pool.query(
-          `insert into convert.config_audit_log (tenant_id, from_version, to_version, profile_digest, actor, summary_json)
+          `insert into convert.config_audit_log (workspace_id, from_version, to_version, profile_digest, actor, summary_json)
            values ($1, 0, 1, 'sha256:merchant-digest', 'merchant-operator',
                    '{"action":"promote_winner","experimentKey":"exp_secret","winnerVariantKey":"variant_secret"}')`,
           [t],
         );
       }
       const before = await db.pool.query(
-        "select audit_id, from_version, to_version, applied_at from convert.config_audit_log where tenant_id = $1",
+        "select audit_id, from_version, to_version, applied_at from convert.config_audit_log where workspace_id = $1",
         [a],
       );
       for (const sql of [
@@ -738,7 +738,7 @@ describe("security wave S4 (migration 0015)", () => {
         ).rejects.toMatchObject({ code: "42501" });
       }
       await db.pool.query(
-        "update convert.tenants set status = 'uninstalled' where tenant_id = $1",
+        "update convert.tenants set status = 'uninstalled' where workspace_id = $1",
         [a],
       );
       const scrub = () =>
@@ -756,7 +756,7 @@ describe("security wave S4 (migration 0015)", () => {
       expect(await scrub()).toBe(0);
       const after = await db.pool.query(
         `select audit_id, from_version, to_version, applied_at, actor, profile_digest, summary_json
-           from convert.config_audit_log where tenant_id = $1`,
+           from convert.config_audit_log where workspace_id = $1`,
         [a],
       );
       expect(after.rows).toEqual(
@@ -768,7 +768,7 @@ describe("security wave S4 (migration 0015)", () => {
         })),
       );
       const untouched = await db.pool.query(
-        "select actor, profile_digest from convert.config_audit_log where tenant_id = $1",
+        "select actor, profile_digest from convert.config_audit_log where workspace_id = $1",
         [b],
       );
       expect(untouched.rows).toEqual([
@@ -789,7 +789,7 @@ describe("security wave S4 (migration 0015)", () => {
     const connect = (tenantId: string, shopDomain: string) =>
       withTenantTransaction(db.pool, tenantId, (client) =>
         client.query(
-          `insert into convert.host_connections (tenant_id, host, deployment, shop_domain, api_version, status)
+          `insert into convert.host_connections (workspace_id, host, deployment, shop_domain, api_version, status)
            values ($1, 'shopify', 'shopify', $2, '2026-10', 'active')`,
           [tenantId, shopDomain],
         ),
@@ -820,7 +820,7 @@ describe("security wave S4 (migration 0015)", () => {
       expect(await claimed(other, "")).toBe(false);
       await expect(claimed(owner, domain, other)).rejects.toMatchObject({ code: "42501" });
       await db.pool.query(
-        "update convert.tenants set status = 'uninstalled' where tenant_id = $1",
+        "update convert.tenants set status = 'uninstalled' where workspace_id = $1",
         [owner],
       );
       expect(await claimed(other, domain)).toBe(false);
@@ -1051,7 +1051,9 @@ describe("migration 0015 role contract (L-3)", () => {
     asAdmin: pg.Pool,
     before: Awaited<ReturnType<typeof cutoverRoutines>>,
   ) {
-    expect((await migrate(migrator)).applied).toEqual(["0026_cutover_workspace_id.sql"]);
+    expect((await migrate(migrator, migrationsBefore("0027"))).applied).toEqual([
+      "0026_cutover_workspace_id.sql",
+    ]);
     const after = await cutoverRoutines(asAdmin);
     expect(after.map(({ metadata }) => metadata)).toEqual(before.map(({ metadata }) => metadata));
     for (const [i, { name, body }] of after.entries()) {
@@ -1106,7 +1108,7 @@ describe("migration 0015 role contract (L-3)", () => {
     ]);
     const before = await cutoverRoutines(asAdmin);
     await admin.query(`grant convert_retention_owner to ${user.name} with set false`);
-    await expect(migrate(asRole)).rejects.toMatchObject({
+    await expect(migrate(asRole, migrationsBefore("0027"))).rejects.toMatchObject({
       code: "42501",
       message: expect.stringContaining("convert_retention_owner"),
     });

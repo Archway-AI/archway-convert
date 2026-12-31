@@ -222,7 +222,7 @@ describe("Wave 2: PG18 LISTEN/NOTIFY 0-RTT snapshot invalidation and daily expos
     const rulesetKey = (pilot.rulesets as { id: string }[])[0]!.id;
     await withTenantTransaction(db.pool, id, (client) =>
       client.query(
-        "insert into convert.quizzes (tenant_id, key, definition_json) values ($1, $2, $3)",
+        "insert into convert.quizzes (workspace_id, key, definition_json) values ($1, $2, $3)",
         [id, "skin-quiz", JSON.stringify(makeQuiz("skin-quiz", rulesetKey, "Initial Quiz"))],
       ),
     );
@@ -278,7 +278,7 @@ describe("Wave 2: PG18 LISTEN/NOTIFY 0-RTT snapshot invalidation and daily expos
       const epochBefore = snapshotCache.epoch(id);
       await withTenantTransaction(db.pool, id, (client) =>
         client.query(
-          "update convert.quizzes set enabled = false where tenant_id = $1 and key = $2",
+          "update convert.quizzes set enabled = false where workspace_id = $1 and key = $2",
           [id, "skin-quiz"],
         ),
       );
@@ -292,7 +292,7 @@ describe("Wave 2: PG18 LISTEN/NOTIFY 0-RTT snapshot invalidation and daily expos
       expect(activeCache.isKnownActive(id)).toBe(true);
       const pauseEpoch = snapshotCache.epoch(id.toUpperCase());
       await withTenantTransaction(db.pool, id, (client) =>
-        client.query("update convert.tenants set status = 'paused' where tenant_id = $1", [id]),
+        client.query("update convert.tenants set status = 'paused' where workspace_id = $1", [id]),
       );
       await waitUntil(() => snapshotCache.epoch(id) > pauseEpoch);
       expect(activeCache.isKnownActive(id)).toBe(false);
@@ -568,7 +568,7 @@ describe("Wave 2: PG18 LISTEN/NOTIFY 0-RTT snapshot invalidation and daily expos
     // Run the 30-day exact microsecond boundary check inside ONE transaction so now() is identical between INSERT and SELECT.
     await withTenantTransaction(db.pool, id, async (client) => {
       await client.query(
-        `insert into convert.experiments (tenant_id, key, name, surface, slot, status, variants_json)
+        `insert into convert.experiments (workspace_id, key, name, surface, slot, status, variants_json)
          values ($1, 'exp_bound', 'Boundary', 'checkout', 'top', 'running',
                  '[{"variantKey":"a","weight":50,"isHoldout":true},{"variantKey":"b","weight":50}]')`,
         [id],
@@ -579,7 +579,7 @@ describe("Wave 2: PG18 LISTEN/NOTIFY 0-RTT snapshot invalidation and daily expos
                   ((((now() - interval '30 days') at time zone 'utc')::date + 1)::timestamp at time zone 'utc') as next_day
          )
          insert into convert.experiment_exposures
-           (tenant_id, experiment_key, variant_key, subject_token_hash, order_id, slot, currency_code,
+           (workspace_id, experiment_key, variant_key, subject_token_hash, order_id, slot, currency_code,
             converted_at, attributed_revenue_cents, attributed_currency_code, monetary_unit_verified, exposed_at)
          select $1, v.exp, v.variant, v.sub, v.ord, 'top', v.ccy, v.conv, v.rev, v.accy, v.ver, v.ts
          from b cross join lateral (values
@@ -615,7 +615,7 @@ describe("Wave 2: PG18 LISTEN/NOTIFY 0-RTT snapshot invalidation and daily expos
                     sum(attributed_revenue_cents::numeric * attributed_revenue_cents)
                       filter (where converted_at is not null) as squares
              from convert.experiment_exposures
-             where tenant_id = $1 and exposed_at >= now() - make_interval(days => $2)
+             where workspace_id = $1 and exposed_at >= now() - make_interval(days => $2)
              group by experiment_key, variant_key, currency_code, 4, 5
            ), reporting as (
              select coalesce((

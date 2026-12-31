@@ -21,7 +21,7 @@ async function seedExposures(experiment: string, variant: string, count: number,
       const token = `${experiment}-${variant}-${n}`;
       tokens.push(token);
       await client.query(
-        `insert into convert.experiment_exposures(tenant_id,experiment_key,variant_key,subject_token_hash,cart_token_hash,slot,currency_code)
+        `insert into convert.experiment_exposures(workspace_id,experiment_key,variant_key,subject_token_hash,cart_token_hash,slot,currency_code)
          values ($1,$2,$3,$4,$5,'top',$6)`,
         [
           tenantId,
@@ -78,7 +78,7 @@ beforeAll(async () => {
       ["clean", "base", "offer"],
     ] as const) {
       await client.query(
-        `insert into convert.experiments(tenant_id,key,name,surface,slot,status,variants_json)
+        `insert into convert.experiments(workspace_id,key,name,surface,slot,status,variants_json)
          values ($1,$2,$2,'checkout','top','running',$3::jsonb)`,
         [tenantId, key, variants(control, treatment)],
       );
@@ -95,7 +95,7 @@ it("stores the order currency on the converted exposure", async () => {
     currency_code: string;
   }>(
     `select attributed_currency_code, currency_code from convert.experiment_exposures
-     where experiment_key = 'stored' and tenant_id = $1`,
+     where experiment_key = 'stored' and workspace_id = $1`,
     [tenantId],
   );
   expect(rows).toEqual([{ attributed_currency_code: "CAD", currency_code: "USD" }]);
@@ -136,7 +136,7 @@ it("excludes legacy unverified JPY conversions as mixed currency while new JPY c
         ["fresh", "new_a", "new_b"],
       ] as const) {
         await client.query(
-          `insert into convert.experiments(tenant_id,key,name,surface,slot,status,variants_json)
+          `insert into convert.experiments(workspace_id,key,name,surface,slot,status,variants_json)
            values ($1,$2,$2,'checkout','top','running',$3::jsonb)`,
           [tenantId, key, variants(control, treatment)],
         );
@@ -155,7 +155,7 @@ it("excludes legacy unverified JPY conversions as mixed currency while new JPY c
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
       client.query(
         `update convert.experiment_exposures set monetary_unit_verified = false
-         where tenant_id = $1 and experiment_key = 'legacy' and converted_at is not null`,
+         where workspace_id = $1 and experiment_key = 'legacy' and converted_at is not null`,
         [tenantId],
       ),
     );

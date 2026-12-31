@@ -297,19 +297,19 @@ describe("C-2: bound host identity is immutable through Config-as-Code (PG18)", 
     // Transform ever ran, and a padded mixed-case shop domain.
     await db.pool.query(
       `update convert.blocks set config_json = config_json - 'currencyCode'
-       where tenant_id = $1 and key = 'blk_bundle'`,
+       where workspace_id = $1 and key = 'blk_bundle'`,
       [tenantId],
     );
     await db.pool.query(
       `update convert.blocks
          set config_json = jsonb_set(jsonb_set(config_json, '{steps,0,cartTransformBundles}', $2::jsonb),
                                      '{steps,0,currencyCode}', '"USD"')
-       where tenant_id = $1 and key = 'blk_pp'`,
+       where workspace_id = $1 and key = 'blk_pp'`,
       [tenantId, JSON.stringify([fixedPrice])],
     );
     const legacyDomain = `  ${domain.toUpperCase().replace(".MYSHOPIFY.COM", ".MyShopify.com")}  `;
     await db.pool.query(
-      "update convert.host_connections set shop_domain = $2 where tenant_id = $1",
+      "update convert.host_connections set shop_domain = $2 where workspace_id = $1",
       [tenantId, legacyDomain],
     );
 
@@ -400,7 +400,7 @@ describe("C-2: bound host identity is immutable through Config-as-Code (PG18)", 
     await applyProfile(db.pool, tenantId, withBundle, { actor, force: true });
     await db.pool.query(
       `update convert.blocks set config_json = config_json - 'currencyCode'
-       where tenant_id = $1 and key = 'blk_bundle'`,
+       where workspace_id = $1 and key = 'blk_bundle'`,
       [tenantId],
     );
     return { tenantId, desired: toConvertConfigV1(base) };
@@ -410,7 +410,7 @@ describe("C-2: bound host identity is immutable through Config-as-Code (PG18)", 
     Number(
       (
         await db.pool.query<{ n: string }>(
-          "select count(*) as n from convert.config_apply_receipts where tenant_id = $1",
+          "select count(*) as n from convert.config_apply_receipts where workspace_id = $1",
           [tenantId],
         )
       ).rows[0]!.n,

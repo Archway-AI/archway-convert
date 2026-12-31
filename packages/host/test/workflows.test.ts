@@ -134,7 +134,7 @@ describe("Archway Convert durable workflows (workflow-kit PG18 SKIP LOCKED runne
       ] as const) {
         await client.query(
           `insert into convert.events_rollup_daily
-             (tenant_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
+             (workspace_id, rollup_date, surface, slot, block_key, experiment_key, variant_key, currency_code,
               impressions, orders_count, attributed_revenue_cents, incremental_revenue_cents)
            values ($1, $2, 'thank_you', 'thank_you_after_details', '', 'exp_thank_you_monetize_v1', $3, 'EUR',
                    $4, 1, $5, 0)`,
@@ -173,7 +173,7 @@ describe("Archway Convert durable workflows (workflow-kit PG18 SKIP LOCKED runne
       await withTenantTransaction(db.pool, tenantId, async (client) => {
         await client.query(
           `insert into convert.survey_responses
-             (tenant_id, survey_key, order_id, selected_option_key, other_text)
+             (workspace_id, survey_key, order_id, selected_option_key, other_text)
            values ($1, 'srv_post_purchase_attribution', $2, $3, $4)`,
           [tenantId, orderId, option, otherText],
         );
@@ -217,7 +217,7 @@ describe("Archway Convert durable workflows (workflow-kit PG18 SKIP LOCKED runne
       ] as const) {
         await client.query(
           `insert into convert.survey_responses
-             (tenant_id, survey_key, order_id, selected_option_key, selected_option_keys, nps_score, date_answer, submitted_at)
+             (workspace_id, survey_key, order_id, selected_option_key, selected_option_keys, nps_score, date_answer, submitted_at)
            values ($1, $2, $3, $4, $5::text[], $6, $7::date, $8)`,
           [tenantA, survey, orderId, option, keys, nps, date, at],
         );

@@ -9,7 +9,7 @@ beforeAll(async () => {
   tenantId = await h.provisionTenant("survey-types", false);
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     await client.query(
-      `insert into convert.survey_questions(tenant_id,key,prompt,question_type,options_json,allow_other)
+      `insert into convert.survey_questions(workspace_id,key,prompt,question_type,options_json,allow_other)
        values ($1,'channels','Channels?','multi_response','[{"key":"a","label":"A"},{"key":"b","label":"B"}]',false),
               ($1,'rating','Rating?','nps','[]',false),
               ($1,'comment','Feedback?','open_ended','[]',false),
@@ -55,7 +55,7 @@ it("enforces maxSelections and matches follow-up questions on multi_response sur
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     await client.query(
       `insert into convert.survey_questions
-        (tenant_id,key,prompt,question_type,max_selections,options_json,allow_other,follow_up_json)
+        (workspace_id,key,prompt,question_type,max_selections,options_json,allow_other,follow_up_json)
        values ($1,'multi_fu','Pick up to 2','multi_response',2,
          '[{"key":"a","label":"A"},{"key":"b","label":"B"},{"key":"c","label":"C"}]',false,
          '[{"parentOptionKey":"b","prompt":"Why B?","allowFreeText":true}]'::jsonb)`,
@@ -191,7 +191,7 @@ it("keeps dates and scrubbed comments private and drops phone, email and card te
 it("does not add different currencies together or round unsafe revenue totals", async () => {
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     await client.query(
-      `insert into convert.survey_questions(tenant_id,key,prompt,options_json,allow_other)
+      `insert into convert.survey_questions(workspace_id,key,prompt,options_json,allow_other)
        values ($1,'amounts','Amount?','[{"key":"a","label":"A"},{"key":"b","label":"B"}]',false)`,
       [tenantId],
     );
@@ -269,14 +269,14 @@ it("names a survey currency only when every response with revenue shares it", as
   await withTenantTransaction(h.db.pool, tenantId, async (client) => {
     for (const [key, , rows] of cases) {
       await client.query(
-        `insert into convert.survey_questions(tenant_id,key,prompt,options_json,allow_other)
+        `insert into convert.survey_questions(workspace_id,key,prompt,options_json,allow_other)
          values ($1,$2,'Currency?','[{"key":"a","label":"A"},{"key":"b","label":"B"}]',false)`,
         [tenantId, key],
       );
       for (const [i, [option, currency, cents]] of rows.entries())
         await client.query(
           `insert into convert.survey_responses
-             (tenant_id,survey_key,order_id,selected_option_key,currency_code,attributed_revenue_cents)
+             (workspace_id,survey_key,order_id,selected_option_key,currency_code,attributed_revenue_cents)
            values ($1,$2,$3,$4,$5,$6)`,
           [tenantId, key, String(i + 1), option, currency, cents],
         );

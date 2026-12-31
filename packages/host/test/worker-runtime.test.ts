@@ -463,13 +463,13 @@ describe("post-purchase retention sweep", () => {
     const orderId = linked ? `order-${ref}` : null;
     await db.pool.query(
       `insert into convert.post_purchase_funnel_state
-         (tenant_id, reference_id, funnel_key, current_step_key, step_started_at, order_id, updated_at)
+         (workspace_id, reference_id, funnel_key, current_step_key, step_started_at, order_id, updated_at)
        values ($1, $2, 'funnel', 'step_1', now() - $3::interval, $4, now() - $3::interval)`,
       [tenantId, referenceId, age, orderId],
     );
     await db.pool.query(
       `insert into convert.post_purchase_changeset_ledger
-         (tenant_id, reference_id, funnel_key, step_key, order_id, signed_at)
+         (workspace_id, reference_id, funnel_key, step_key, order_id, signed_at)
        values ($1, $2, 'funnel', 'step_1', $4, now() - $3::interval)`,
       [tenantId, referenceId, age, orderId],
     );
@@ -502,18 +502,18 @@ describe("post-purchase retention sweep", () => {
     const seedSurvey = async (tenant: string, orderId: string, age: string) => {
       await db.pool.query(
         `insert into convert.survey_responses
-           (tenant_id, survey_key, order_id, selected_option_key, submitted_at)
+           (workspace_id, survey_key, order_id, selected_option_key, submitted_at)
          values ($1, 'discovery', $2, 'friend', now() - $3::interval)`,
         [tenant, orderId, age],
       );
       await db.pool.query(
-        `insert into convert.survey_impressions (tenant_id, survey_key, order_id, impressed_at)
+        `insert into convert.survey_impressions (workspace_id, survey_key, order_id, impressed_at)
          values ($1, 'discovery', $2, now() - $3::interval)`,
         [tenant, orderId, age],
       );
       await db.pool.query(
         `insert into convert.hosted_survey_submissions
-           (tenant_id, token_jti, survey_key, order_id, status, answer_json, created_at)
+           (workspace_id, token_jti, survey_key, order_id, status, answer_json, created_at)
          values ($1, $2, 'discovery', $2, 'stored', '{}', now() - $3::interval)`,
         [tenant, orderId, age],
       );

@@ -87,7 +87,7 @@ async function seedExposures(
   await withTenantTransaction(h.db.pool, tenantId, (client) =>
     client.query(
       `insert into convert.experiment_exposures
-         (tenant_id, experiment_key, variant_key, is_holdout, subject_token_hash, slot, converted_at, exposed_at)
+         (workspace_id, experiment_key, variant_key, is_holdout, subject_token_hash, slot, converted_at, exposed_at)
        select $1, 'exp_ty_monetize', $2, $2 = 'control', $2 || 'seed' || i, 'thank_you_after_details',
               case when i <= $3 then now() end, now()
        from generate_series(1, $4::int) i`,
@@ -144,7 +144,7 @@ beforeAll(async () => {
   await withTenantTransaction(h.db.pool, tenantA, (client) =>
     client.query(
       `insert into convert.copurchase_edges
-         (tenant_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
+         (workspace_id, source_product_id, target_product_id, target_variant_id, cooccurrence_count, support, confidence, lift)
        values ($1, 'p-a', 'p-b', 'v-b', 40, 0.2, 0.5, 3.0),
               ($1, 'p-a', 'p-c', 'v-c', 90, 0.3, 0.6, 1.5),
               ($1, 'p-x', 'p-y', 'v-y', 10, 0.01, 0.1, 3.0)`,
@@ -563,7 +563,7 @@ describe("convert_experiment_promote_winner expected_revision", () => {
     const before = await exportConfigV1(h.db.pool, tenantId);
     await withTenantTransaction(h.db.pool, tenantId, (client) =>
       client.query(
-        "update convert.blocks set enabled = not enabled where tenant_id = $1 and key = 'blk_cart_progress'",
+        "update convert.blocks set enabled = not enabled where workspace_id = $1 and key = 'blk_cart_progress'",
         [tenantId],
       ),
     );
@@ -578,7 +578,7 @@ describe("convert_experiment_promote_winner expected_revision", () => {
 
     const changed = await withTenantTransaction(h.db.pool, tenantId, (client) =>
       client.query(
-        "update convert.host_connections set scopes = array_append(scopes, 'read_trace_probe') where tenant_id = $1",
+        "update convert.host_connections set scopes = array_append(scopes, 'read_trace_probe') where workspace_id = $1",
         [tenantId],
       ),
     );
@@ -604,11 +604,11 @@ describe("convert_experiment_promote_winner expected_revision", () => {
     const { revision, version } = await exportConfigV1(h.db.pool, tenantId);
     let pending: ReturnType<typeof promote> | undefined;
     await withTenantTransaction(h.db.pool, tenantId, async (client) => {
-      await client.query("select 1 from convert.tenants where tenant_id = $1 for update", [
+      await client.query("select 1 from convert.tenants where workspace_id = $1 for update", [
         tenantId,
       ]);
       await client.query(
-        "update convert.blocks set enabled = not enabled where tenant_id = $1 and key = 'blk_cart_progress'",
+        "update convert.blocks set enabled = not enabled where workspace_id = $1 and key = 'blk_cart_progress'",
         [tenantId],
       );
       // The promotion starts while the revision still matches committed state, then waits on the tenant lock.
@@ -676,7 +676,7 @@ describe("POST /v1/debug", () => {
     const conclude = (winner: string) =>
       withTenantTransaction(h.db.pool, tenantId, (client) =>
         client.query(
-          "update convert.experiments set status = 'concluded', winner_variant_key = $2 where tenant_id = $1 and key = 'exp_ty_monetize'",
+          "update convert.experiments set status = 'concluded', winner_variant_key = $2 where workspace_id = $1 and key = 'exp_ty_monetize'",
           [tenantId, winner],
         ),
       );

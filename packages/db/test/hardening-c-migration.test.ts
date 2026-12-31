@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { migrate, provisionTenant, withTenantTransaction } from "../src/index.ts";
 import { createTestDb, TestPool, type TestDb } from "./support/db.ts";
 import { seedLegacyTenant, withLegacyTenantTransaction } from "./support/legacy-tenant.ts";
+import { migrationPrefix } from "./support/migration-prefix.ts";
 
 async function tenant(db: { pool: pg.Pool }, shopId: string) {
   return provisionTenant(db.pool, {
@@ -62,7 +63,7 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
     const b = await tenant(db, "8002");
     await withTenantTransaction(db.pool, a.tenantId, (client) =>
       client.query(
-        "insert into convert.tenant_order_counters (tenant_id, order_count) values ($1, 7)",
+        "insert into convert.tenant_order_counters (workspace_id, order_count) values ($1, 7)",
         [a.tenantId],
       ),
     );
@@ -72,7 +73,7 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
     expect(seenByB.rows).toEqual([]);
     await expect(
       withTenantTransaction(db.pool, b.tenantId, (client) =>
-        client.query("insert into convert.tenant_order_counters (tenant_id) values ($1)", [
+        client.query("insert into convert.tenant_order_counters (workspace_id) values ($1)", [
           a.tenantId,
         ]),
       ),
@@ -87,14 +88,14 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
   it("creates the partial and covering indexes", async () => {
     const res = await db.pool.query<{ indexname: string; indexdef: string }>(
       `select indexname, indexdef from pg_indexes where schemaname = 'convert'
-       and indexname in ('idx_convert_exposures_unconverted_cart_only', 'idx_experiment_exposures_tenant_exp_cover')
+       and indexname in ('idx_convert_exposures_workspace_unconverted_cart_only', 'idx_experiment_exposures_workspace_exp_cover')
        order by indexname`,
     );
     const byName = new Map(res.rows.map((row) => [row.indexname, row.indexdef]));
-    const cart = byName.get("idx_convert_exposures_unconverted_cart_only") ?? "";
-    expect(cart).toMatch(/\(tenant_id, cart_token_hash\) WHERE/);
+    const cart = byName.get("idx_convert_exposures_workspace_unconverted_cart_only") ?? "";
+    expect(cart).toMatch(/\(workspace_id, cart_token_hash\) WHERE/);
     expect(cart).toContain("WHERE ((converted_at IS NULL) AND (cart_token_hash IS NOT NULL))");
-    const cover = byName.get("idx_experiment_exposures_tenant_exp_cover") ?? "";
+    const cover = byName.get("idx_experiment_exposures_workspace_exp_cover") ?? "";
     expect(cover).toContain("attributed_currency_code");
     expect(cover).toContain("monetary_unit_verified");
   });
@@ -112,6 +113,7 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
     url.pathname = `/${name}`;
     const pool = new TestPool({ connectionString: url.toString(), max: 2 });
     const legacyDir = mkdtempSync(join(tmpdir(), "convert-mig-0007-"));
+    const cutover = migrationPrefix(26);
     try {
       const source = new URL("../migrations/", import.meta.url);
       for (const file of readdirSync(source).filter((f) => f < "0008")) {
@@ -143,27 +145,11 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         );
       });
 
-      expect((await migrate(pool)).applied.map((n) => n.slice(0, 4))).toEqual([
-        "0008",
-        "0009",
-        "0010",
-        "0011",
-        "0012",
-        "0013",
-        "0014",
-        "0015",
-        "0016",
-        "0017",
-        "0018",
-        "0019",
-        "0020",
-        "0021",
-        "0022",
-        "0023",
-        "0024",
-        "0025",
-        "0026",
-      ]);
+      expect((await migrate(pool, cutover.directory)).applied).toEqual(cutover.files.slice(7));
+      await pool.query(
+        "create unique index concurrently tenants_workspace_id_pkey_idx on convert.tenants (workspace_id)",
+      );
+      expect((await migrate(pool)).applied).toEqual(["0027_contract_drop_tenant_id.sql"]);
       const rollups = await withTenantTransaction(pool, busy.tenantId, (client) =>
         client.query<{
           experiment_key: string;
@@ -186,13 +172,13 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         },
       ]);
       const counters = await pool.query<{
-        tenant_id: string;
+        workspace_id: string;
         order_count: string;
         next_copurchase_refresh_at_order: string;
       }>(
-        "select tenant_id, order_count::text, next_copurchase_refresh_at_order::text from convert.tenant_order_counters",
+        "select workspace_id, order_count::text, next_copurchase_refresh_at_order::text from convert.tenant_order_counters",
       );
-      const byTenant = new Map(counters.rows.map((row) => [row.tenant_id, row]));
+      const byTenant = new Map(counters.rows.map((row) => [row.workspace_id, row]));
       // The test connects as superuser, so the backfill proves SET LOCAL row_security = off still saw every tenant.
       expect(byTenant.get(busy.tenantId)).toMatchObject({
         order_count: "10000",
@@ -202,16 +188,17 @@ describe("PG18 migration 0008 (tenant order counters and scale indexes)", () => 
         order_count: "0",
         next_copurchase_refresh_at_order: "100",
       });
-      const revisions = await pool.query<{ tenant_id: string; snapshot_revision: string }>(
-        "select tenant_id::text, snapshot_revision::text from convert.tenants",
+      const revisions = await pool.query<{ workspace_id: string; snapshot_revision: string }>(
+        "select workspace_id::text, snapshot_revision::text from convert.tenants",
       );
       const revByTenant = new Map(
-        revisions.rows.map((row) => [row.tenant_id, BigInt(row.snapshot_revision)]),
+        revisions.rows.map((row) => [row.workspace_id, BigInt(row.snapshot_revision)]),
       );
       expect((revByTenant.get(busy.tenantId) ?? 0n) > 0n).toBe(true);
       expect((revByTenant.get(idle.tenantId) ?? 0n) > 0n).toBe(true);
     } finally {
       rmSync(legacyDir, { recursive: true, force: true });
+      cutover.clean();
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });
       // A lost connection still rejects the next admin query; this only stops a close race from being unhandled.

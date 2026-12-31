@@ -22,7 +22,7 @@ describe("PG18 readTenantRevision", () => {
 
   it("reads status and the revision tuple of the scoped tenant in one round-trip", async () => {
     await db.pool.query(
-      "update convert.tenants set snapshot_revision = 41, config_version = 3 where tenant_id = $1",
+      "update convert.tenants set snapshot_revision = 41, config_version = 3 where workspace_id = $1",
       [tenantA],
     );
     let queries = 0;
@@ -53,14 +53,14 @@ describe("PG18 readTenantRevision", () => {
 
   it("returns null for an unknown tenant and never sees another tenant's row", async () => {
     expect(await readTenantRevision(db.pool, "00000000-0000-4000-8000-000000000000")).toBeNull();
-    await db.pool.query("update convert.tenants set status = 'paused' where tenant_id = $1", [
+    await db.pool.query("update convert.tenants set status = 'paused' where workspace_id = $1", [
       tenantB,
     ]);
     expect((await readTenantRevision(db.pool, tenantB))?.status).toBe("paused");
     expect((await readTenantRevision(db.pool, tenantA))?.status).toBe("active");
     // FORCE RLS: under tenant A's scope, tenant B's row does not exist.
     const crossTenant = await withTenantTransaction(db.pool, tenantA, async (client) => {
-      const res = await client.query("select 1 from convert.tenants where tenant_id = $1", [
+      const res = await client.query("select 1 from convert.tenants where workspace_id = $1", [
         tenantB,
       ]);
       return res.rowCount;
