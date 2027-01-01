@@ -1,8 +1,18 @@
 import { execFile } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -44,6 +54,39 @@ async function readBody(req: IncomingMessage): Promise<string> {
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(payload));
+}
+
+function findExecutable(name: string): string {
+  for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    const candidate = join(dir, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // continue searching PATH
+    }
+  }
+  throw new Error(`Required executable not found on PATH: ${name}`);
+}
+
+function createJqOnlyBinDir(baseDir: string): string {
+  const binDir = join(baseDir, "jq-only-bin");
+  mkdirSync(binDir, { recursive: true });
+  for (const tool of [
+    "bash",
+    "cat",
+    "curl",
+    "dirname",
+    "grep",
+    "jq",
+    "mktemp",
+    "rm",
+    "tail",
+    "tr",
+  ]) {
+    symlinkSync(findExecutable(tool), join(binDir, tool));
+  }
+  return binDir;
 }
 
 describe("scripts/demo-live.sh", () => {
@@ -276,5 +319,171 @@ describe("scripts/demo-live.sh", () => {
     );
     expect(res.code).not.toBe(0);
     expect(res.stderr).toContain("active decision with offers");
+  });
+
+  it("fails closed in the jq fallback path when trace-offer returns wouldServe=false and empty offers", async () => {
+    const adminToken = "test_admin_token_0123456789abcdef";
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/ready") {
+        sendJson(res, 200, { status: "ready" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/v1/config/export") {
+        sendJson(res, 200, { tenantId: DEMO_TENANT_ID, version: 0, profile: {} });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/debug/trace-offer") {
+        sendJson(res, 200, {
+          tenantId: DEMO_TENANT_ID,
+          tenantActive: true,
+          offers: [],
+          wouldServe: false,
+        });
+        return;
+      }
+      sendJson(res, 404, { error: "not_found" });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP server address");
+
+    const dir = mkdtempSync(join(tmpdir(), "convert-demo-jq-empty-"));
+    cleanupPaths.push(dir);
+    const binDir = createJqOnlyBinDir(dir);
+    const envFile = join(dir, ".env");
+    writeFileSync(envFile, `CONVERT_ADMIN_TOKEN=${adminToken}\n`, "utf8");
+
+    const res = await runDemo(
+      [
+        "--env-file",
+        envFile,
+        "--api-url",
+        `http://127.0.0.1:${addr.port}`,
+        "--tenant-id",
+        DEMO_TENANT_ID,
+      ],
+      {
+        PATH: binDir,
+        HOME: dir,
+        TMPDIR: dir,
+      },
+    );
+    expect(res.code).not.toBe(0);
+    expect(res.stdout).not.toContain("Live local demo succeeded.");
+    expect(res.stderr).toContain("active decision with offers");
+  });
+
+  it("fails closed in the jq fallback path when config export returns a mismatched tenantId", async () => {
+    const adminToken = "test_admin_token_0123456789abcdef";
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/ready") {
+        sendJson(res, 200, { status: "ready" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/v1/config/export") {
+        sendJson(res, 200, {
+          tenantId: "01950000-0000-7000-8000-999999999999",
+          version: 0,
+          profile: {},
+        });
+        return;
+      }
+      sendJson(res, 404, { error: "not_found" });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP server address");
+
+    const dir = mkdtempSync(join(tmpdir(), "convert-demo-jq-export-mismatch-"));
+    cleanupPaths.push(dir);
+    const binDir = createJqOnlyBinDir(dir);
+    const envFile = join(dir, ".env");
+    writeFileSync(envFile, `CONVERT_ADMIN_TOKEN=${adminToken}\n`, "utf8");
+
+    const res = await runDemo(
+      [
+        "--env-file",
+        envFile,
+        "--api-url",
+        `http://127.0.0.1:${addr.port}`,
+        "--tenant-id",
+        DEMO_TENANT_ID,
+      ],
+      {
+        PATH: binDir,
+        HOME: dir,
+        TMPDIR: dir,
+      },
+    );
+    expect(res.code).not.toBe(0);
+    expect(res.stdout).not.toContain("Live local demo succeeded.");
+    expect(res.stderr).toContain("did not match tenantId");
+  });
+
+  it("succeeds in the jq fallback path when export and trace-offer return an active decision with offers", async () => {
+    const adminToken = "test_admin_token_0123456789abcdef";
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/ready") {
+        sendJson(res, 200, { status: "ready" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/v1/config/export") {
+        sendJson(res, 200, { tenantId: DEMO_TENANT_ID, version: 0, profile: {} });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/debug/trace-offer") {
+        sendJson(res, 200, {
+          tenantId: DEMO_TENANT_ID,
+          tenantActive: true,
+          rulesetId: "rs_smoke",
+          rulesetSource: "inline",
+          offers: [
+            {
+              variantId: "gid://shopify/ProductVariant/1000000001",
+              sourceRuleId: "r_gt_25",
+              actionType: "static_variants",
+              score: 1,
+            },
+          ],
+          wouldServe: true,
+        });
+        return;
+      }
+      sendJson(res, 404, { error: "not_found" });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP server address");
+
+    const dir = mkdtempSync(join(tmpdir(), "convert-demo-jq-ok-"));
+    cleanupPaths.push(dir);
+    const binDir = createJqOnlyBinDir(dir);
+    const envFile = join(dir, ".env");
+    writeFileSync(envFile, `CONVERT_ADMIN_TOKEN=${adminToken}\n`, "utf8");
+
+    const res = await runDemo(
+      [
+        "--env-file",
+        envFile,
+        "--api-url",
+        `http://127.0.0.1:${addr.port}`,
+        "--tenant-id",
+        DEMO_TENANT_ID,
+      ],
+      {
+        PATH: binDir,
+        HOME: dir,
+        TMPDIR: dir,
+      },
+    );
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("Live local demo succeeded.");
+    expect(res.stdout).toContain('"wouldServe": true');
   });
 });

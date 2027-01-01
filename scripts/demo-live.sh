@@ -208,10 +208,15 @@ if not isinstance(tid, str) or tid.lower() != expected:
 print(data.get("version", 0))
 ' "$body_file" "$expected_tenant"
   elif command -v jq >/dev/null 2>&1; then
-    jq -er --arg tid "$expected_tenant" '
-      select((.tenantId | type == "string") and ((.tenantId | ascii_downcase) == ($tid | ascii_downcase))) |
-      (.version // 0)
-    ' "$body_file"
+    if ! jq -e --arg tid "$expected_tenant" '
+      type == "object" and
+      (.tenantId | type == "string") and
+      ((.tenantId | ascii_downcase) == ($tid | ascii_downcase))
+    ' "$body_file" >/dev/null; then
+      echo "Config export response did not match tenantId ${expected_tenant}" >&2
+      return 1
+    fi
+    jq -r 'if has("version") and .version != null then (.version | tostring) else "0" end' "$body_file" || return $?
   else
     echo "Error: node, python3, or jq is required to verify JSON responses." >&2
     return 1
@@ -260,14 +265,18 @@ if (
 print(json.dumps(data, indent=2))
 ' "$body_file" "$expected_tenant"
   elif command -v jq >/dev/null 2>&1; then
-    jq -e --arg tid "$expected_tenant" '
+    if ! jq -e --arg tid "$expected_tenant" '
+      type == "object" and
       (.tenantId | type == "string") and
       ((.tenantId | ascii_downcase) == ($tid | ascii_downcase)) and
       (.tenantActive == true) and
       (.wouldServe == true) and
       (.offers | type == "array" and length > 0)
-    ' "$body_file" >/dev/null
-    jq '.' "$body_file"
+    ' "$body_file" >/dev/null; then
+      echo "Trace response did not return an active decision with offers." >&2
+      return 1
+    fi
+    jq '.' "$body_file" || return $?
   else
     echo "Error: node, python3, or jq is required to verify JSON responses." >&2
     return 1
@@ -344,7 +353,9 @@ if [[ "$EXPORT_STATUS" != "200" ]]; then
   echo "" >&2
   exit 1
 fi
-CONFIG_VERSION="$(verify_export_response "${EXPORT_FILE}" "${TENANT_ID}")"
+if ! CONFIG_VERSION="$(verify_export_response "${EXPORT_FILE}" "${TENANT_ID}")"; then
+  exit 1
+fi
 
 TRACE_PAYLOAD="$(cat <<EOF
 {
@@ -389,7 +400,9 @@ if [[ "$TRACE_STATUS" != "200" ]]; then
   exit 1
 fi
 
-PRETTY_TRACE="$(verify_trace_response "${TRACE_FILE}" "${TENANT_ID}")"
+if ! PRETTY_TRACE="$(verify_trace_response "${TRACE_FILE}" "${TENANT_ID}")"; then
+  exit 1
+fi
 
 echo ""
 echo "Live local demo succeeded."
