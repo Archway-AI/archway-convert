@@ -72,13 +72,14 @@ curl -fsS http://127.0.0.1:4420/ready
 # Public Config-as-Code JSON Schema (archway.convert.config.v1)
 curl -fsS http://127.0.0.1:4420/v1/config/schema.json | head -c 200
 
-# Trace an inline ruleset evaluation against the <tenant-uuid> printed by ./scripts/demo-live.sh
+# Trace an inline ruleset evaluation against the tenant UUID printed by ./scripts/demo-live.sh
+export TENANT_ID="01950000-0000-7000-8000-000000000001" # UUID printed by ./scripts/demo-live.sh
 set -a && . ./.env && set +a
 curl -fsS -X POST http://127.0.0.1:4420/v1/debug/trace-offer \
   -H "authorization: Bearer ${CONVERT_ADMIN_TOKEN}" \
   -H "content-type: application/json" \
   -d '{
-    "tenantId": "<tenant-uuid>",
+    "tenantId": "'"${TENANT_ID}"'",
     "ruleset": {
       "id": "rs_smoke",
       "name": "Gift wrap smoke",
@@ -115,8 +116,9 @@ Run `./scripts/demo-live.sh` to exercise a real live Convert API and PostgreSQL 
 To connect Admin to your local API against the tenant UUID printed by `./scripts/demo-live.sh`, start Admin natively with a loopback or HTTPS `CONVERT_API_URL` and either Console OIDC (`CONSOLE_OIDC_ENABLED=true`, `CONSOLE_OIDC_ISSUER`, `CONSOLE_OIDC_AUDIENCE`, `CONSOLE_OIDC_CLIENT_ID`, `CONSOLE_OIDC_STORE_BINDINGS_JSON`), Shopify Admin session auth, or gateway mode with a target tenant UUID:
 
 ```sh
+export TENANT_ID="01950000-0000-7000-8000-000000000001" # UUID printed by ./scripts/demo-live.sh
 CONVERT_API_URL=http://127.0.0.1:4420 \
-CONVERT_TENANT_ID=<tenant-uuid> \
+CONVERT_TENANT_ID="${TENANT_ID}" \
 CONSOLE_OIDC_ENABLED=false \
 CONVERT_ADMIN_ORIGIN=http://localhost:3197 \
 pnpm start:admin
