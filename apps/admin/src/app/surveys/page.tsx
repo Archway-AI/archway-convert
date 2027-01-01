@@ -1,13 +1,12 @@
 import { headers } from "next/headers";
-import { redirect } from "next/navigation";
 import type { ReactNode } from "react";
-import { needsShopifyClientHydration, resolveServerPageAuthorization } from "../../auth";
+import { openStorePage, type StoreArrival } from "../store-arrival";
 import { parseConsoleReturnUrl } from "../../chrome";
 import { loadReport } from "../../live-data";
 import { PageHeader } from "../../page-header";
 import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { recoveryMessageWithRetry, ReportError } from "../../report-error";
-import { parseWindowDays } from "../../window";
+import { parseWindowDays, reportWindowPath } from "../../window";
 import { DateWindow } from "../date-window";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
 import { RetryRead } from "../workspace";
@@ -21,7 +20,9 @@ export const dynamic = "force-dynamic";
 
 type Param = string | string[] | undefined;
 type SurveysProps = {
-  searchParams?: Promise<{ days?: Param; edit?: Param; new?: Param; report?: Param }>;
+  searchParams?: Promise<
+    StoreArrival & { days?: Param; edit?: Param; new?: Param; report?: Param }
+  >;
 };
 const single = (value: Param) => (typeof value === "string" && value ? value : undefined);
 
@@ -39,26 +40,31 @@ export default async function Surveys(): Promise<ReactNode>;
 export default async function Surveys(props: SurveysProps): Promise<ReactNode>;
 export default async function Surveys(props?: SurveysProps) {
   const query = await props?.searchParams;
+  const days = parseWindowDays(query?.days);
   const editor = {
     initialEditKey: single(query?.edit),
     initialNew: query?.new === "1",
     reportKey: single(query?.report),
   };
 
-  if (!hasLiveConfigSource()) {
+  const live = hasLiveConfigSource();
+  const requestHeaders = live ? await headers() : undefined;
+  const auth = await openStorePage(
+    requestHeaders,
+    reportWindowPath("/surveys", days),
+    query,
+    "Surveys",
+  );
+  if (auth.kind === "choose") return auth.page;
+  if (!live) {
     const baseline = await loadConfigBaseline(null);
     if (baseline.source !== "sample") return failed();
     const { notice: _notice, ...sample } = baseline;
     return <SurveysWorkspace {...sample} {...editor} counts={counts} />;
   }
 
-  const requestHeaders = await headers();
-  if (needsShopifyClientHydration(requestHeaders))
-    return (
-      <ShopifyWorkspaceLoader page="surveys" {...editor} days={parseWindowDays(query?.days)} />
-    );
-  const auth = await resolveServerPageAuthorization(requestHeaders, "/surveys");
-  if (auth.kind === "redirect") redirect(auth.location);
+  if (auth.kind === "shopify")
+    return <ShopifyWorkspaceLoader page="surveys" {...editor} days={days} />;
   if (auth.kind === "denied") return failed(auth);
   const { authorization } = auth;
   if (editor.initialEditKey !== undefined || editor.initialNew) {
@@ -69,7 +75,6 @@ export default async function Surveys(props?: SurveysProps) {
     return <SurveysWorkspace {...baseline} {...editor} />;
   }
 
-  const days = parseWindowDays(query?.days);
   const [report, baseline] = await Promise.all([
     loadReport("surveys/summary", authorization, requestHeaders, days),
     loadConfigBaseline(authorization, undefined, requestHeaders),

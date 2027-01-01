@@ -3399,7 +3399,8 @@ details.date-window-select[data-slot] > summary {
 .audit-fields code {
   overflow-wrap: anywhere;
 }
-.aui-frame:has(.session-expired) :is(.aui-frame__bar, .aui-frame__heading, .aui-frame__column) {
+.aui-frame:has(.session-expired)
+  :is(.aui-frame__bar, .aui-frame__heading, .aui-frame__column, .aui-frame__notice) {
   display: none;
 }
 .aui-frame:has(.session-expired) .aui-frame__main {
@@ -4323,8 +4324,14 @@ details.date-window-select[data-slot] > summary span {
   font: 400 13px/18px var(--font-sans);
 }
 
-.uncertain-interval .aui-range__line {
-  border-color: var(--ds-dim);
+.experiment-table .muted-interval {
+  --interval-color: var(--ds-dim);
+}
+.experiment-table .aui-range__line {
+  border-color: var(--interval-color, var(--ds-chart-teal));
+}
+.experiment-table .aui-range__point {
+  background-color: var(--interval-color, var(--ds-chart-teal));
 }
 .slow-read a {
   display: inline-flex;

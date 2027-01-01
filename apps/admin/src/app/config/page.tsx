@@ -1,6 +1,5 @@
 import { headers } from "next/headers";
-import { redirect } from "next/navigation";
-import { needsShopifyClientHydration, resolveServerPageAuthorization } from "../../auth";
+import { openStorePage, type StoreArrival } from "../store-arrival";
 import { loadConfigAudit, loadConfigBaseline } from "../../plan";
 import { ShopifyWorkspaceLoader } from "../shopify-workspace-loader";
 import { ConfigActivityView, ConfigView } from "./view";
@@ -8,24 +7,25 @@ import { ConfigActivityView, ConfigView } from "./view";
 export const dynamic = "force-dynamic";
 
 export default async function Page(props: {
-  searchParams?: Promise<{ view?: string | string[] }>;
+  searchParams?: Promise<StoreArrival & { view?: string | string[] }>;
 }) {
-  const view = (await props?.searchParams)?.view;
+  const query = await props?.searchParams;
+  const view = query?.view;
   const editorView = view === "source" || view === "transfer" ? view : "review";
   const requestHeaders = await headers();
-  if (needsShopifyClientHydration(requestHeaders))
+  const returnTo =
+    typeof view === "string" && (view === "activity" || view === "source" || view === "transfer")
+      ? `/config?view=${view}`
+      : "/config";
+  const auth = await openStorePage(requestHeaders, returnTo, query, "Settings");
+  if (auth.kind === "choose") return auth.page;
+  if (auth.kind === "shopify")
     return (
       <ShopifyWorkspaceLoader
         page={view === "activity" ? "config-activity" : "config"}
         configView={editorView}
       />
     );
-  const returnTo =
-    typeof view === "string" && (view === "activity" || view === "source" || view === "transfer")
-      ? `/config?view=${view}`
-      : "/config";
-  const auth = await resolveServerPageAuthorization(requestHeaders, returnTo);
-  if (auth.kind === "redirect") redirect(auth.location);
   if (auth.kind === "denied") {
     if (view === "activity") {
       return (

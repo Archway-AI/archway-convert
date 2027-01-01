@@ -17,7 +17,7 @@ export function ConfigView({
   if (baseline.source === "unavailable") {
     return (
       <>
-        <WorkspaceStateSync state="unavailable" />
+        <WorkspaceStateSync state={baseline.error === "unauthorized" ? "sign-in" : "unavailable"} />
         <PageTitle>{initialView === "transfer" ? "Import and export" : "Publish"}</PageTitle>
 
         <p className="warning" role="status">

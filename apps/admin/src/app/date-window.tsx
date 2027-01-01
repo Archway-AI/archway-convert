@@ -2,7 +2,7 @@
 
 import { Badge, Disclosure } from "@archwayai/ui/ui";
 import { useRef } from "react";
-import { WINDOW_PRESETS } from "../window";
+import { reportWindowPath, WINDOW_PRESETS } from "../window";
 import { WorkspaceLink } from "./workspace";
 
 export function DateWindow({ basePath, days }: { basePath: string; days: number }) {
@@ -33,11 +33,7 @@ export function DateWindow({ basePath, days }: { basePath: string; days: number 
         {WINDOW_PRESETS.map((preset) => (
           <WorkspaceLink
             key={preset}
-            href={
-              preset === 30
-                ? basePath
-                : `${basePath}${basePath.includes("?") ? "&" : "?"}days=${preset}`
-            }
+            href={reportWindowPath(basePath, preset)}
             aria-label={`Last ${preset} days`}
             aria-current={preset === days ? "true" : undefined}
             onClick={close}

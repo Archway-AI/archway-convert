@@ -333,7 +333,7 @@ function ShopifyWorkspaceLoaderInner(props: ShopifyWorkspaceLoaderProps) {
   return (
     <>
       {page === "blocks" ? (
-        <PageHeader title="Blocks" sample={false}>
+        <PageHeader title="Blocks" sample={false} pending>
           <WorkspaceLink className="btn-primary" href="/blocks?new=1">
             New block
           </WorkspaceLink>

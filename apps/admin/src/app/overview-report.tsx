@@ -45,6 +45,11 @@ import type { LiveExperiment, OverviewRow } from "./overview-rows";
 const count = new Intl.NumberFormat("en-US");
 const points = (value: number) => (value > 0 ? "+" : "") + value.toFixed(1);
 
+const intervalClass = (variant: OverviewRow) =>
+  !variant.srmWarning && variant.decision?.significant && variant.result.low > 0
+    ? undefined
+    : "muted-interval";
+
 function checksPassed(e: LiveExperiment) {
   return e.guardrailsPassed && !e.srmWarning && e.controlExposures > 0 && e.treatmentExposures > 0;
 }
@@ -849,7 +854,7 @@ export function OverviewReport({
                     cell: (row) =>
                       row.variants.length
                         ? row.variants.map((v) => (
-                            <div key={v.treatmentKey}>
+                            <div key={v.treatmentKey} className={intervalClass(v)}>
                               {row.variants.length > 1 && versionName(v.treatmentKey) + " "}
                               {v.hasSample ? (
                                 <>
@@ -879,14 +884,7 @@ export function OverviewReport({
                       ) : (
                         variants.map((v) =>
                           v.hasSample ? (
-                            <div
-                              key={v.treatmentKey}
-                              className={
-                                v.decision?.significant && v.result.low > 0
-                                  ? undefined
-                                  : "uncertain-interval"
-                              }
-                            >
+                            <div key={v.treatmentKey} className={intervalClass(v)}>
                               {interval(v.result)}
                             </div>
                           ) : (

@@ -16,7 +16,9 @@ import {
   WorkspaceLink,
   EmbeddedContext,
   useCurrentRoute,
+  AccountHasSignOut,
   HadLiveSession,
+  SignInPromptContext,
   WorkspaceStateContext,
   type LoadedWorkspaceState,
   FrameTitleContext,
@@ -82,11 +84,20 @@ export function ConvertFrame({
   const [count, setCount] = useState(0);
   const [back, setBack] = useState<(() => void) | undefined>();
   const registerBack = useCallback((action: (() => void) | undefined) => setBack(() => action), []);
+  const [page, setPage] = useState<LoadedWorkspaceState | null>(null);
   const [hadSession, setHadSession] = useState(false);
   const trackSession = useCallback((state: LoadedWorkspaceState | null) => {
+    setPage(state);
     if (state === "live") setHadSession(true);
   }, []);
   const consoleFrame = useConsoleFrame(consoleSignIn);
+  const [signInPrompt, setSignInPrompt] = useState<boolean | null>(null);
+  // A failed page is still a destination. Keep its recovery tools even without a menu answer.
+  const waitingForAccess = consoleFrame === "loading" || consoleFrame === "unavailable";
+  const signInNotice = browserSignIn && page === "sign-in" && signInPrompt === null;
+  const hideTools =
+    signInPrompt ??
+    (signInNotice || (browserSignIn && waitingForAccess && !hadSession && page === null));
   const theme = useThemePreference();
   const route = useCurrentRoute(pathname);
   const current = items.find(({ id }) => isRouteActive(route, id));
@@ -95,24 +106,23 @@ export function ConvertFrame({
     useContext(EmbeddedContext).queryEmbedded,
     useContext(EmbeddedContext).opened,
   );
-  const match =
-    typeof consoleFrame === "object"
-      ? consoleFrame.stores.find((item) =>
-          consoleFrame.storeId ? item.id === consoleFrame.storeId : item.name === store,
-        )
-      : undefined;
+  const matches =
+    typeof consoleFrame === "object" && consoleFrame.storeId?.trim()
+      ? consoleFrame.stores.filter((item) => item.id === consoleFrame.storeId)
+      : [];
+  const match = matches.length === 1 ? matches[0] : undefined;
   const title = current?.label ?? "Convert";
   return (
     <LocalBack.Provider value={back}>
       <AppFrame
         appSlug="convert"
         appName="Convert"
-        console={consoleFrame}
+        console={signInPrompt || signInNotice ? "none" : consoleFrame}
         title={title}
         appHome="/"
-        search={search}
-        organizationName="Archway"
-        {...(store || match
+        {...(!hideTools && { search })}
+        {...(!hideTools && consoleFrame === "none" && { organizationName: "Archway" })}
+        {...(!hideTools && (store || match)
           ? {
               store: {
                 kind: "fixed" as const,
@@ -161,17 +171,19 @@ export function ConvertFrame({
                 },
               }
         }
-        account={{
-          name: "Store operator",
-          theme,
-          items: [
-            // With Console's answer, the menu already links to it.
-            ...(consoleUrl && typeof consoleFrame === "string"
-              ? [{ label: "Archway Console", href: consoleUrl }]
-              : []),
-            ...(browserSignIn ? [{ label: "Sign out", onSelect: submitSignOut }] : []),
-          ],
-        }}
+        {...(!hideTools && {
+          account: {
+            name: "Store operator",
+            theme,
+            items: [
+              // With Console's answer, the menu already links to it.
+              ...(consoleUrl && typeof consoleFrame === "string"
+                ? [{ label: "Archway Console", href: consoleUrl }]
+                : []),
+              ...(browserSignIn ? [{ label: "Sign out", onSelect: submitSignOut }] : []),
+            ],
+          },
+        })}
         LinkComponent={FrameLink}
         mainId="main-content"
       >
@@ -181,7 +193,16 @@ export function ConvertFrame({
               <WorkspaceStateContext.Provider value={trackSession}>
                 <HadLiveSession.Provider value={hadSession}>
                   <PromotionCountContext.Provider value={setCount}>
-                    {children}
+                    <AccountHasSignOut.Provider value={browserSignIn}>
+                      <SignInPromptContext.Provider value={setSignInPrompt}>
+                        {children}
+                        {signInNotice && consoleUrl && (
+                          <a href={consoleUrl} className="btn-secondary" rel="noopener noreferrer">
+                            Open Archway Console
+                          </a>
+                        )}
+                      </SignInPromptContext.Provider>
+                    </AccountHasSignOut.Provider>
                   </PromotionCountContext.Provider>
                 </HadLiveSession.Provider>
               </WorkspaceStateContext.Provider>

@@ -22,7 +22,7 @@ export function ConfigActivityView({
     <>
       {audit.source === "error" ? (
         <>
-          <WorkspaceStateSync state="unavailable" />
+          <WorkspaceStateSync state={audit.error === "unauthorized" ? "sign-in" : "unavailable"} />
           <PageTitle>Activity</PageTitle>
         </>
       ) : (

@@ -9,6 +9,9 @@ const headerMock = vi.hoisted(() => vi.fn<() => Promise<Headers>>());
 const pathnameMock = vi.hoisted(() => vi.fn<() => string>(() => "/"));
 vi.mock("next/headers", () => ({ headers: headerMock }));
 vi.mock("next/navigation", () => ({
+  redirect: (path: string) => {
+    throw new Error("Redirect to " + path);
+  },
   usePathname: pathnameMock,
   useRouter: () => ({ push() {}, replace() {}, refresh() {} }),
 }));
@@ -16,7 +19,10 @@ vi.mock("next/navigation", () => ({
 import { computeProfileDigest } from "@archwayai/convert-config";
 import { resetConsoleOidcKeyCache } from "../src/auth";
 import Layout from "../src/app/layout";
+import { EMBED_QUERY_HEADER, SHOPIFY_QUERY_HEADER } from "../src/embed-header";
 import Experiments from "../src/app/experiments/page";
+import Experiment from "../src/app/experiments/[key]/page";
+import Settings from "../src/app/config/page";
 import Dashboard from "../src/app/page";
 import { OverviewReport } from "../src/app/overview-report";
 import { reportRows } from "../src/app/overview-rows";
@@ -1046,6 +1052,57 @@ describe("date windows", () => {
     }
   });
 
+  it.each([
+    { significant: false, ciLowPp: 1, muted: true },
+    { significant: true, ciLowPp: -3, muted: true },
+    { significant: true, ciLowPp: 0, muted: true },
+    { significant: true, ciLowPp: 1, muted: false },
+  ])(
+    "uses the same range tone in compact and full results ($significant, $ciLowPp)",
+    async ({ significant, ciLowPp, muted }) => {
+      pathnameMock.mockReturnValue("/experiments");
+      const row = { ...experiment, significant, ciLowPp, srmWarning: false };
+      mockReports({ ...report, experiments: [row] }, exportPair);
+      const html = await mounted(await Dashboard(), true);
+      expect(html.match(/data-slot="range-plot"/g)).toHaveLength(2);
+      expect(html.match(/class="muted-interval"/g) ?? []).toHaveLength(muted ? 2 : 0);
+    },
+  );
+
+  it("keeps a positive range muted when the traffic split is unreliable", async () => {
+    pathnameMock.mockReturnValue("/experiments");
+    const row = { ...experiment, significant: true, ciLowPp: 1, srmWarning: true };
+    mockReports({ ...report, experiments: [row] }, exportPair);
+    const html = await mounted(await Dashboard(), true);
+    expect(html).toContain("Check traffic split");
+    expect(html.match(/class="muted-interval"/g) ?? []).toHaveLength(2);
+    expect(html).not.toContain("Ready to promote");
+  });
+
+  it("keeps the signed interval visible for a significant decrease", async () => {
+    pathnameMock.mockReturnValue("/experiments");
+    const row = {
+      ...experiment,
+      significant: true,
+      srmWarning: false,
+      statusLabel: "Significant",
+      controlExposures: 1000,
+      treatmentExposures: 1000,
+      controlConversions: 100,
+      treatmentConversions: 50,
+      treatmentRatePct: 5,
+      liftPp: -5,
+      ciLowPp: -7.3,
+      ciHighPp: -2.7,
+      guardrailReasons: [],
+    };
+    mockReports({ ...report, experiments: [row] }, exportPair);
+    const html = await mounted(await Dashboard(), true);
+    expect(html.match(/class="muted-interval"/g) ?? []).toHaveLength(2);
+    expect(html).toContain("Low -7.3 pts, middle -5.0 pts, high -2.7 pts.");
+    expect(html).toContain("-7.3 to -2.7 pts");
+  });
+
   it("only offers promotion in the 30-day decision window", async () => {
     const ready = {
       ...experiment,
@@ -1438,6 +1495,247 @@ describe("multi-store Console OIDC", () => {
       const url = String(input);
       return url === `${ISSUER}/.well-known/jwks.json` ? Response.json(jwks) : upstream(url);
     });
+  });
+
+  it.each([
+    { org_id: "org-1", store_id: STORE_B },
+    { org_id: "org-2", store_id: STORE_A },
+    { org_id: "org-1", store_id: [STORE_A, STORE_B] },
+    { org_id: "org-1", store_id: "" },
+    { store_id: STORE_A },
+  ])(
+    "keeps a different or ambiguous Console arrival out of the report and editor: %o",
+    async (target) => {
+      await signIn({ store_id: STORE_A, store_role: "owner" });
+      vi.stubEnv("CONVERT_CONSOLE_URL", "https://console.example.org/");
+      for (const params of [target, { ...target, new: "1" }]) {
+        const html = render(await Dashboard(query(params)));
+        expect(html).toContain("Choose a store in Archway Console");
+        expect(html).toContain('href="https://console.example.org"');
+        expect(html).not.toMatch(/Checkout test|New experiment|Sample data/);
+        if (target.store_id === STORE_B)
+          expect(html).toContain("Open Convert from the intended store in Archway Console.");
+      }
+      expect(upstream).not.toHaveBeenCalled();
+    },
+  );
+
+  const arrival = () => query({ org_id: "org-1", store_id: STORE_B, edit: "checkout-pair" });
+  const namedPages = {
+    Overview: () => Dashboard(arrival()),
+    Experiments: () => Experiments(arrival()),
+    Experiment: () =>
+      Experiment({ ...arrival(), params: Promise.resolve({ key: "checkout-pair" }) }),
+    Blocks: () => Blocks(arrival()),
+    Landing: () => Landing(arrival()),
+    Promos: () => Promos(arrival()),
+    Rulesets: () => Rulesets(arrival()),
+    Surveys: () => Surveys(arrival()),
+    Settings: () => Settings(arrival()),
+    Activity: () => Settings(query({ org_id: "org-1", store_id: STORE_B, view: "activity" })),
+  };
+
+  it.each(Object.entries(namedPages))(
+    "checks a named Console arrival before opening %s",
+    async (_, Page) => {
+      await signIn({ store_id: STORE_A, store_role: "owner" });
+      const html = render(await Page());
+      expect(html).toContain("Choose a store in Archway Console");
+      expect(html).toContain("Open Convert from the intended store in Archway Console.");
+      expect(html).not.toMatch(/sign out|Checkout test|New experiment|Sample data/i);
+      expect(upstream).not.toHaveBeenCalled();
+    },
+  );
+
+  describe("Console arrival with both Shopify and browser sign-in enabled", () => {
+    beforeEach(() => {
+      vi.stubEnv("CONVERT_ADMIN_ORIGIN", AUDIENCE);
+      vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", Buffer.alloc(32, 1).toString("base64"));
+      vi.stubEnv("CONVERT_CONSOLE_URL", "https://console.example.org");
+      vi.stubEnv("CONVERT_SHOPIFY_ADMIN_AUTH_ENABLED", "true");
+      vi.stubEnv("CONVERT_SHOPIFY_API_KEY", "0123456789abcdef0123456789abcdef");
+      vi.stubEnv("CONVERT_SHOPIFY_API_SECRET", "s".repeat(48));
+    });
+
+    it("names the account menu only in a frame that offers Sign out", async () => {
+      await signIn({ store_id: STORE_A, store_role: "owner" });
+      const page = await Dashboard(arrival());
+      const advice = "Open the account menu and choose Sign out. Then open Convert";
+      const standalone = render(await Layout({ children: page }));
+      expect(standalone).toContain(advice);
+      expect(standalone).not.toContain("/auth/start");
+      expect(standalone).not.toContain("ask your administrator");
+      vi.stubEnv("CONVERT_ADMIN_EMBEDDED", "1");
+      const embedded = render(await Layout({ children: page }));
+      expect(embedded).not.toContain(advice);
+      expect(embedded).toContain("Open Convert from the intended store");
+      vi.stubEnv("CONVERT_ADMIN_EMBEDDED", undefined);
+      vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", undefined);
+      const withoutMenuAction = render(await Layout({ children: page }));
+      expect(withoutMenuAction).not.toContain(advice);
+      expect(withoutMenuAction).toContain("Open Convert from the intended store");
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it("offers explicit Console sign-in for a standalone named link without a session", async () => {
+      headerMock.mockResolvedValue(new Headers());
+      const html = render(await Layout({ children: await Experiments(arrival()) }));
+      expect(html).toContain("Sign in to open this store");
+      expect(html).not.toContain("Choose a store in Archway Console");
+      expect(html).toContain('href="https://console.example.org"');
+      const destination = "/experiments?org_id=org-1&store_id=" + STORE_B;
+      expect(html).toContain('href="/auth/start?returnTo=' + encodeURIComponent(destination) + '"');
+      expect(html).toContain("Continue with Archway");
+      expect(html).not.toMatch(/choose Sign out|Loading store workspace|Checkout test|Sample data/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps the reporting period on the explicit Console sign-in link", async () => {
+      headerMock.mockResolvedValue(new Headers());
+      const page = await Experiments(query({ org_id: "org-1", store_id: STORE_B, days: "90" }));
+      const destination = "/experiments?days=90&org_id=org-1&store_id=" + STORE_B;
+      expect(render(page)).toContain(
+        'href="/auth/start?returnTo=' + encodeURIComponent(destination) + '"',
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps the Shopify loader for unnamed visits and the picker for incomplete links", async () => {
+      headerMock.mockResolvedValue(new Headers());
+      const plain = render(await Dashboard());
+      expect(plain).toContain("Loading store workspace");
+      expect(plain).not.toContain("/auth/start");
+      const incomplete = render(await Dashboard(query({ org_id: "org-1" })));
+      expect(incomplete).toContain("Choose a store in Archway Console");
+      expect(incomplete).not.toContain("Sign in to open this store");
+      expect(incomplete).not.toContain("/auth/start");
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each([EMBED_QUERY_HEADER, SHOPIFY_QUERY_HEADER, "environment"])(
+      "keeps Console sign-in out of embedded visits via %s",
+      async (source) => {
+        const headers = new Headers();
+        if (source === "environment") vi.stubEnv("CONVERT_ADMIN_EMBEDDED", "1");
+        else headers.set(source, "1");
+        headerMock.mockResolvedValue(headers);
+        const html = render(await Dashboard(arrival()));
+        expect(html).toContain("Choose a store in Archway Console");
+        expect(html).not.toMatch(/auth\/start|Continue with Archway|Checkout test/);
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([undefined, "invalid"])(
+      "omits the action when browser sign-in keys are %s",
+      async (keys) => {
+        vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", keys);
+        headerMock.mockResolvedValue(new Headers());
+        const html = render(await Dashboard(arrival()));
+        expect(html).toContain("Choose a store in Archway Console");
+        expect(html).not.toMatch(/auth\/start|Continue with Archway|Checkout test/);
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps a matching Console session on the requested experiments page", async () => {
+      await signIn({ store_id: STORE_A, store_role: "admin" });
+      upstream.mockImplementation(() => Response.json(report));
+      const page = await Experiments(query({ org_id: "org-1", store_id: STORE_A }));
+      const html = render(page);
+      expect(html).toContain("Checkout test");
+      expect(html).not.toContain("/auth/start");
+      expect(upstream).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("does not show sample data or sign-out instructions for an unverified Console arrival", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    for (const api of [base, undefined]) {
+      vi.stubEnv("CONVERT_API_URL", api);
+      for (const Page of Object.values(namedPages)) {
+        const html = render(await Page());
+        expect(html).toContain("Choose a store in Archway Console");
+        expect(html).not.toMatch(/sign out|Sample data|Checkout test/i);
+      }
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps a direct experiment or settings view with the Console arrival through sign-in", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ISSUER", "https://console.example.org");
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", AUDIENCE);
+    vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", Buffer.alloc(32, 1).toString("base64"));
+    headerMock.mockResolvedValue(new Headers());
+    const target = "org_id=org-1&store_id=" + STORE_B;
+    await expect(namedPages.Experiment()).rejects.toThrow(
+      "Redirect to /auth/start?returnTo=" +
+        encodeURIComponent("/experiments/checkout-pair?" + target),
+    );
+    await expect(namedPages.Activity()).rejects.toThrow(
+      "Redirect to /auth/start?returnTo=" + encodeURIComponent("/config?view=activity&" + target),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Overview", Dashboard, "7", "/?days=7"],
+    ["Experiments", Experiments, "45", "/experiments?days=45"],
+    ["Surveys", Surveys, "365", "/surveys?days=365"],
+    ["Surveys", Surveys, "366", "/surveys"],
+    ["Overview", Dashboard, "30", "/"],
+    ["Overview", Dashboard, "7&new=1", "/"],
+    ["Experiments", Experiments, ["7", "14"], "/experiments"],
+  ] as const)(
+    "keeps only the valid reporting period on %s through sign-in, case %#",
+    async (_name, Page, days, path) => {
+      vi.stubEnv("CONSOLE_OIDC_ISSUER", "https://console.example.org");
+      vi.stubEnv("CONVERT_ADMIN_ORIGIN", AUDIENCE);
+      vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", Buffer.alloc(32, 1).toString("base64"));
+      headerMock.mockResolvedValue(new Headers());
+      const search = { days: typeof days === "string" ? days : [...days], new: "1" };
+      await expect(Page(query(search))).rejects.toThrow(
+        new Error("Redirect to /auth/start?returnTo=" + encodeURIComponent(path)),
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the Console arrival in the local return path through browser sign-in", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ISSUER", "https://console.example.org");
+    vi.stubEnv("CONVERT_ADMIN_ORIGIN", AUDIENCE);
+    vi.stubEnv("CONVERT_SIGN_IN_COOKIE_KEYS", Buffer.alloc(32, 1).toString("base64"));
+    headerMock.mockResolvedValue(new Headers());
+    const destination = "/?org_id=org-1&store_id=" + STORE_B;
+    await expect(
+      Dashboard(query({ org_id: "org-1", store_id: STORE_B, new: "1" })),
+    ).rejects.toThrow("Redirect to /auth/start?returnTo=" + encodeURIComponent(destination));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("offers a trusted store picker for an incomplete Console arrival", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ISSUER", "https://console.example.org");
+    const html = render(await Dashboard(query({ store_id: STORE_A })));
+    expect(html).toContain('href="https://console.example.org/stores?app=convert"');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the normal sign-in prompt for a missing session", async () => {
+    vi.stubEnv("CONVERT_CONSOLE_URL", "https://console.example.org");
+    headerMock.mockResolvedValue(new Headers());
+    const html = render(await Dashboard(query({ org_id: "org-1", store_id: STORE_B })));
+    expect(html).toContain("Sign in");
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("opens a matching Console arrival without another sign-in", async () => {
+    await signIn({ store_id: STORE_A, store_role: "admin" });
+    upstream.mockImplementation(() => Response.json(report));
+    const html = render(
+      await Dashboard(query({ org_id: "org-1", store_id: STORE_A.toUpperCase() })),
+    );
+    expect(html).toContain("Checkout test");
+    expect(upstream).toHaveBeenCalledTimes(2);
   });
 
   it("asks for a store on all six pages when the token omits store_id", async () => {
