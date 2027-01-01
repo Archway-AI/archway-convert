@@ -50,6 +50,12 @@ const intervalClass = (variant: OverviewRow) =>
     ? undefined
     : "muted-interval";
 
+function pendingComparison({ decision }: OverviewRow) {
+  return decision && !decision.controlExposures && decision.treatmentExposures > 0
+    ? "Comparison unavailable"
+    : "Waiting for visitors";
+}
+
 function checksPassed(e: LiveExperiment) {
   return e.guardrailsPassed && !e.srmWarning && e.controlExposures > 0 && e.treatmentExposures > 0;
 }
@@ -858,14 +864,22 @@ export function OverviewReport({
                               {row.variants.length > 1 && versionName(v.treatmentKey) + " "}
                               {v.hasSample ? (
                                 <>
+                                  <span className="phone-lift-note">Lift estimate</span>
                                   {points(v.result.lift)} pts
-                                  <span className="phone-visitors">
-                                    {" "}
-                                    95% range {interval(v.result)}
+                                  <span className="phone-lift-note">
+                                    95% range{" "}
+                                    {Number.isFinite(v.result.low) &&
+                                    Number.isFinite(v.result.high) &&
+                                    v.result.low <= v.result.high
+                                      ? `${points(v.result.low)} to ${points(v.result.high)} pts`
+                                      : "unavailable"}
                                   </span>
                                 </>
                               ) : (
-                                "-"
+                                <>
+                                  -
+                                  <span className="phone-lift-note">{pendingComparison(v)}</span>
+                                </>
                               )}
                             </div>
                           ))
@@ -889,11 +903,7 @@ export function OverviewReport({
                             </div>
                           ) : (
                             <span className="pending-range" key={v.treatmentKey}>
-                              {v.decision &&
-                              !v.decision.controlExposures &&
-                              v.decision.treatmentExposures > 0
-                                ? "Comparison unavailable"
-                                : "Waiting for visitors"}
+                              {pendingComparison(v)}
                             </span>
                           ),
                         )

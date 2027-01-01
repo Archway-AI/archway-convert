@@ -17,6 +17,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - The header uses Console’s store name and host only when one store matches the verified ID. Otherwise it uses the local store details when available.
 - Overview, Experiments and Surveys carry the selected reporting period through sign-in. The default is 30 days.
 - Compact and expanded experiment results use teal for a significant gain whose range stays above zero and has no traffic warning. Other ranges stay gray. Read the signed values for the direction of the change.
+- On phones, the closed experiment row shows the estimated conversion lift and its 95% range in percentage points. Missing comparisons explain why there is no estimate. Promotion checks remain separate.
 - A session error offers a way back when a Console address is available. The server receives and forwards the Console token.
 - Overview shows results. Experiments lists the same workspace at `/experiments` and opens an editor at `/experiments/<key>`. Existing Overview links still open the editor.
 - Search uses the current store profile and staged edits. It offers pages and actions alone until the workspace has loaded.
