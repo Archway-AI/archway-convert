@@ -98,7 +98,23 @@ curl -fsS -X POST http://127.0.0.1:4420/v1/debug/trace-offer \
   }'
 ```
 
-Open Admin Console at `http://localhost:3197` (interactive preview mode by default).
+Open Admin Console at `http://localhost:3197`.
+
+### Interactive preview mode and connected local API
+
+Docker Compose starts Convert Admin in interactive preview mode by default (`CONVERT_API_URL` unset and `CONSOLE_OIDC_ENABLED` off). In preview mode, Admin renders sample rulesets, experiments, and reports in memory without mutating PostgreSQL, while Convert API at `http://127.0.0.1:4420` runs live against PostgreSQL 18 (`:5443`).
+
+To connect Admin to your local API against a provisioned tenant, start Admin natively with a loopback or HTTPS `CONVERT_API_URL` and either Console OIDC (`CONSOLE_OIDC_ENABLED=true`, `CONSOLE_OIDC_ISSUER`, `CONSOLE_OIDC_AUDIENCE`, `CONSOLE_OIDC_CLIENT_ID`, `CONSOLE_OIDC_STORE_BINDINGS_JSON`), Shopify Admin session auth, or gateway mode with a target tenant UUID:
+
+```sh
+CONVERT_API_URL=http://127.0.0.1:4420 \
+CONVERT_TENANT_ID=<tenant-uuid> \
+CONSOLE_OIDC_ENABLED=false \
+CONVERT_ADMIN_ORIGIN=http://localhost:3197 \
+pnpm start:admin
+```
+
+In gateway mode, callers send `Authorization: Bearer <CONVERT_ADMIN_TOKEN>` (generated in `.env` by `./scripts/quickstart.sh`). See [deployment guide](docs/deployment.md) for production Console OIDC and Shopify Admin wiring.
 
 ### Run natively with Node 24
 
