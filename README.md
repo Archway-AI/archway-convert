@@ -50,7 +50,7 @@ cd archway-convert
 ./scripts/quickstart.sh
 ```
 
-3. Start PostgreSQL 18, migrations, least-privilege roles (`convert_api`, `convert_worker`), API (`:4420`), worker, and Admin (`:3197`).
+3. Start PostgreSQL 18 (`:5443`), migrations, least-privilege roles (`convert_api`, `convert_worker`), API (`:4420`), worker, and Admin (`:3197`).
 
 ```sh
 docker compose up -d --build --wait
