@@ -7,6 +7,10 @@
 
 Self-hosted conversion-rate optimization, merchandising, and holdout-lift experimentation for Shopify Plus and Archway Commerce. Licensed under Apache-2.0.
 
+![Archway Convert Admin Console overview with active holdout-lift experiments, 95% confidence intervals, and traffic-split checks](docs/assets/convert-admin.png)
+
+_Archway Convert Admin Console in interactive preview mode. The overview reports checkout completion lift, 95% confidence intervals, and traffic-split checks across Checkout, Smart Cart, and Landing page experiments._
+
 ## Why Archway Convert
 
 VWO, Rebuy, and AfterSell run closed black-box rulesets, bill percentages of attributed GMV, and inject opaque client scripts into carts and checkouts. Archway Convert gives you a deterministic Rust/WASM engine, PostgreSQL 18 multi-tenant isolation, and Git-governed merchandising profiles you own end to end.
