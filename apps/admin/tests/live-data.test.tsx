@@ -569,6 +569,15 @@ it("marks the comparison unavailable in the phone note and range without control
   expect(cells.notes).toEqual(["Comparison unavailable"]);
 });
 
+it("says a draft has not started in both the phone note and range", () => {
+  const cells = renderedLift([
+    { ...experiment, status: "draft", controlExposures: 0, treatmentExposures: 0 },
+  ]);
+  expect(cells.wideLift).toBe("-");
+  expect(cells.wideRange).toBe("Not started");
+  expect(cells.notes).toEqual(["Not started"]);
+});
+
 it("keeps each compact lift estimate beside its own signed range in points", () => {
   const cells = renderedLift([
     experiment,
@@ -1105,18 +1114,23 @@ describe("date windows", () => {
   });
 
   it.each([
-    { significant: false, ciLowPp: 1, muted: true },
-    { significant: true, ciLowPp: -3, muted: true },
-    { significant: true, ciLowPp: 0, muted: true },
-    { significant: true, ciLowPp: 1, muted: false },
+    { significant: false, ciLowPp: 1, muted: true, range: "+1.0 to +8.0 pts" },
+    { significant: true, ciLowPp: -3, muted: true, range: "-3.0 to +8.0 pts" },
+    { significant: true, ciLowPp: 0, muted: true, range: "0.0 to +8.0 pts" },
+    { significant: true, ciLowPp: 1, muted: false, range: "+1.0 to +8.0 pts" },
   ])(
     "uses the same range tone in compact and full results ($significant, $ciLowPp)",
-    async ({ significant, ciLowPp, muted }) => {
+    async ({ significant, ciLowPp, muted, range }) => {
       pathnameMock.mockReturnValue("/experiments");
       const row = { ...experiment, significant, ciLowPp, srmWarning: false };
       mockReports({ ...report, experiments: [row] }, exportPair);
       const html = await mounted(await Dashboard(), true);
-      expect(html.match(/data-slot="range-plot"/g)).toHaveLength(2);
+      const tone = muted ? ' class="muted-interval"' : "";
+      const note = '<span class="phone-lift-note">';
+      expect(html.match(/<div[^>]*><span class="phone-lift-note">.*?<\/div>/g)).toEqual([
+        `<div${tone}>${note}Lift estimate</span>+2.5 pts${note}95% range ${range}</span></div>`,
+      ]);
+      expect(html.match(/data-slot="range-plot"/g)).toHaveLength(1);
       expect(html.match(/class="muted-interval"/g) ?? []).toHaveLength(muted ? 2 : 0);
     },
   );

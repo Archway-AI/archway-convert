@@ -50,7 +50,8 @@ const intervalClass = (variant: OverviewRow) =>
     ? undefined
     : "muted-interval";
 
-function pendingComparison({ decision }: OverviewRow) {
+function pendingComparison({ status, decision }: OverviewRow) {
+  if (status === "draft") return "Not started";
   return decision && !decision.controlExposures && decision.treatmentExposures > 0
     ? "Comparison unavailable"
     : "Waiting for visitors";
