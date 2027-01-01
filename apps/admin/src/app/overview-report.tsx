@@ -878,8 +878,7 @@ export function OverviewReport({
                                 </>
                               ) : (
                                 <>
-                                  -
-                                  <span className="phone-lift-note">{pendingComparison(v)}</span>
+                                  -<span className="phone-lift-note">{pendingComparison(v)}</span>
                                 </>
                               )}
                             </div>
