@@ -47,6 +47,7 @@ const auditCalls = () =>
   fetchMock.mock.calls.filter(([url]) => String(url).includes("/v1/config/audit"));
 
 beforeEach(() => {
+  vi.useFakeTimers({ now: new Date("2026-12-15T12:00:00.000Z"), toFake: ["Date"] });
   vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
   vi.stubEnv("CONVERT_API_URL", API);
   vi.stubEnv("CONVERT_CONFIG_EXPORT_URL", undefined);
@@ -67,6 +68,7 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   fetchMock.mockReset();
@@ -199,6 +201,8 @@ describe("/config?view=activity", () => {
   it("uses the verified store zone when supplied and identifies malformed activity", async () => {
     audit = () => Response.json({ tenantId: T1, entries: [entry()], timeZone: "America/Chicago" });
     expect(text(await page("activity"))).toContain("1 Dec, 9:04");
+    vi.setSystemTime(new Date("2027-06-01T12:00:00.000Z"));
+    expect(text(await page("activity"))).toContain("1 Dec 2026, 9:04");
     live([entry({ appliedAt: "yesterday" })]);
     const message = text(await page("activity"));
     expect(message).toContain("invalid activity data");
