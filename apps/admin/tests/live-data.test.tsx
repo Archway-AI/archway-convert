@@ -506,6 +506,18 @@ it("names the variant behind the checkout KPIs when one test has several", async
   expect(html).not.toContain('<span class="sep"> · </span>short-form');
 });
 
+function experimentCells(row: string) {
+  const cells = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => m[1]!);
+  const lift = cells[3]!;
+  const note = /<span class="phone-lift-note">([^<]*)<\/span>/g;
+  return {
+    wideLift: plainText(lift.replace(note, "")).trim(),
+    wideRange: plainText(cells[4]!).trim(),
+    notes: [...lift.matchAll(note)].map((m) => m[1]!.trim()),
+    compact: plainText(lift.replace(note, " $1 ")).trim(),
+  };
+}
+
 it("shows placeholders instead of statistics before both variants have traffic", async () => {
   const empty = {
     ...experiment,
@@ -527,9 +539,10 @@ it("shows placeholders instead of statistics before both variants have traffic",
   const row = html.slice(html.indexOf("<tbody"), html.indexOf("</tbody>"));
   expect(plainText(row)).toMatch(/Control .*?-.*Variant .*?-/);
   expect(plainText(row)).toContain("p-value -");
-  const cells = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => plainText(m[1]!).trim());
-  expect(cells[3]).toBe("-");
-  expect(cells[4]).toBe("Waiting for visitors");
+  const cells = experimentCells(row);
+  expect(cells.wideLift).toBe("-");
+  expect(cells.wideRange).toBe("Waiting for visitors");
+  expect(cells.notes).toEqual(["Waiting for visitors"]);
   expect(row).not.toMatch(/0\.0%|1\.000|chance to beat|Insufficient data|class="plot"/);
 
   // One arm without traffic is still a traffic split problem worth showing.
@@ -539,6 +552,45 @@ it("shows placeholders instead of statistics before both variants have traffic",
   const oneSided = render(await Dashboard());
   expect(oneSided).toContain("Awaiting traffic");
   expect(oneSided).toMatch(/data-tone="warn"[^>]*>Traffic mismatch</);
+});
+
+function renderedLift(experiments: LiveOverviewResponse["experiments"]) {
+  const data = { ...report, experiments };
+  const html = render(
+    <OverviewReport shopDomain={undefined} report={data} rows={reportRows(data)} activeCount={1} />,
+  );
+  return experimentCells(html.slice(html.indexOf("<tbody"), html.indexOf("</tbody>")));
+}
+
+it("marks the comparison unavailable in the phone note and range without control traffic", () => {
+  const cells = renderedLift([{ ...experiment, controlExposures: 0, controlConversions: 0 }]);
+  expect(cells.wideLift).toBe("-");
+  expect(cells.wideRange).toBe("Comparison unavailable");
+  expect(cells.notes).toEqual(["Comparison unavailable"]);
+});
+
+it("keeps each compact lift estimate beside its own signed range in points", () => {
+  const cells = renderedLift([
+    experiment,
+    { ...experiment, treatmentVariantKey: "second", liftPp: -0.6, ciLowPp: -1.8, ciHighPp: 0.6 },
+  ]);
+  expect(cells.notes).toEqual([
+    "Lift estimate",
+    "95% range -3.0 to +8.0 pts",
+    "Lift estimate",
+    "95% range -1.8 to +0.6 pts",
+  ]);
+  expect(cells.compact).toContain("Lift estimate +2.5 pts 95% range -3.0 to +8.0 pts");
+  expect(cells.compact).toContain("Lift estimate -0.6 pts 95% range -1.8 to +0.6 pts");
+  expect(cells.wideLift).toContain("+2.5 pts");
+  expect(cells.wideLift).toContain("-0.6 pts");
+  expect(cells.wideLift).not.toContain("95% range");
+});
+
+it("keeps measured zero lift when the compact interval is unavailable", () => {
+  const cells = renderedLift([{ ...experiment, liftPp: 0, ciLowPp: 2, ciHighPp: -2 }]);
+  expect(cells.wideLift).toBe("0.0 pts");
+  expect(cells.notes).toEqual(["Lift estimate", "95% range unavailable"]);
 });
 
 it("shows guardrail reasons and exposure counts together", async () => {
