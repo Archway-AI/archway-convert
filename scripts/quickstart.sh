@@ -11,6 +11,7 @@ ENV_FILE="${REPO_ROOT}/.env"
 
 FORCE=0
 RUN_UP=0
+PREBUILT=0
 
 for arg in "$@"; do
   case "$arg" in
@@ -20,16 +21,21 @@ for arg in "$@"; do
     --up)
       RUN_UP=1
       ;;
+    --prebuilt)
+      PREBUILT=1
+      ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./scripts/quickstart.sh [--force] [--up]
+Usage: ./scripts/quickstart.sh [--force] [--up] [--prebuilt]
 
 Generates a local .env file (mode 0600) with strong random secrets matching
 apps/api/src/runtime/env.ts. Existing .env files are preserved unless --force is set.
 
 Options:
-  --force  Overwrite an existing .env file with fresh secrets.
-  --up     Run `docker compose up -d --build --wait` after ensuring .env exists.
+  --force     Overwrite an existing .env file with fresh secrets.
+  --up        Start PostgreSQL 18, migrations, roles, API, worker, and Admin via Docker Compose.
+  --prebuilt  Use prebuilt GHCR images via docker-compose.prebuilt.yml (requires public or
+              authenticated GHCR image access for CONVERT_IMAGE_TAG; pairs with --up).
 EOF
       exit 0
       ;;
@@ -55,7 +61,13 @@ rand_hex() {
 if [[ -f "$ENV_FILE" && "$FORCE" -ne 1 ]]; then
   echo "Keeping existing ${ENV_FILE} (pass --force to regenerate)."
 else
+  ADMIN_PORT="${ADMIN_PORT:-3197}"
   POSTGRES_PORT="${POSTGRES_PORT:-5443}"
+  if [[ -z "${CONVERT_ADMIN_ORIGIN:-}" && -n "${CODESPACE_NAME:-}" && -n "${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-}" ]]; then
+    CONVERT_ADMIN_ORIGIN="https://${CODESPACE_NAME}-${ADMIN_PORT}.${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN}"
+  else
+    CONVERT_ADMIN_ORIGIN="${CONVERT_ADMIN_ORIGIN:-http://localhost:${ADMIN_PORT}}"
+  fi
   POSTGRES_PASSWORD="$(rand_hex 24)"
   CONVERT_API_DB_PASSWORD="$(rand_hex 24)"
   CONVERT_WORKER_DB_PASSWORD="$(rand_hex 24)"
@@ -73,7 +85,7 @@ else
 NODE_ENV=development
 HOST=127.0.0.1
 PORT=4420
-ADMIN_PORT=3197
+ADMIN_PORT=${ADMIN_PORT}
 POSTGRES_PORT=${POSTGRES_PORT}
 POSTGRES_DB=convert
 POSTGRES_USER=postgres
@@ -94,7 +106,7 @@ CONVERT_ADMIN_ACTOR=local-dev
 CONVERT_ADMIN_TENANT_IDS=all
 CONVERT_STOREFRONT_SESSION_SECRET=${CONVERT_STOREFRONT_SESSION_SECRET}
 CONVERT_POST_PURCHASE_SIGNING_KEY=${CONVERT_POST_PURCHASE_SIGNING_KEY}
-CONVERT_ADMIN_ORIGIN=http://localhost:3197
+CONVERT_ADMIN_ORIGIN=${CONVERT_ADMIN_ORIGIN}
 EOF
 
   mv "$TMP_FILE" "$ENV_FILE"
@@ -103,17 +115,37 @@ EOF
 fi
 
 if [[ "$RUN_UP" -eq 1 ]]; then
+  if [[ "$PREBUILT" -eq 1 ]]; then
+    docker compose -f "${REPO_ROOT}/docker-compose.prebuilt.yml" pull
+    exec docker compose -f "${REPO_ROOT}/docker-compose.prebuilt.yml" up -d --no-build --wait
+  fi
   exec docker compose -f "${REPO_ROOT}/docker-compose.yml" up -d --build --wait
 fi
 
-cat <<'EOF'
+if [[ "$PREBUILT" -eq 1 ]]; then
+  cat <<'EOF'
 
-Next steps:
-  1. Start PostgreSQL 18, migrations, least-privilege roles, API (:4420), worker, and Admin (:3197):
-       docker compose up -d --build --wait
+Next steps (prebuilt GHCR images; requires public or authenticated GHCR image access):
+  1. Pull and start PostgreSQL 18, migrations, least-privilege roles, API (:4420), worker, and Admin (:3197):
+       docker compose -f docker-compose.prebuilt.yml pull
+       docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
   2. Verify health and readiness:
        curl -fsS http://127.0.0.1:4420/health
        curl -fsS http://127.0.0.1:4420/ready
   3. Open Admin Console in your browser:
        http://localhost:3197
 EOF
+else
+  cat <<'EOF'
+
+Next steps:
+  1. Start PostgreSQL 18, migrations, least-privilege roles, API (:4420), worker, and Admin (:3197):
+       docker compose up -d --build --wait
+     (Or use prebuilt GHCR images with `./scripts/quickstart.sh --prebuilt --up`, requiring GHCR image access.)
+  2. Verify health and readiness:
+       curl -fsS http://127.0.0.1:4420/health
+       curl -fsS http://127.0.0.1:4420/ready
+  3. Open Admin Console in your browser:
+       http://localhost:3197
+EOF
+fi

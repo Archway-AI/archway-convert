@@ -1,0 +1,156 @@
+# Prebuilt GHCR Docker Compose stack for Archway Convert (zero local builds, zero bind-mounts).
+#
+# Pulls multi-arch images published by .github/workflows/release-images.yml. Requires public or
+# authenticated GHCR image access for the tagged version (defaults to CONVERT_IMAGE_TAG=v0.1.0).
+#
+# Usage:
+#   ./scripts/quickstart.sh --prebuilt --up
+# Or run Docker Compose directly after generating .env with ./scripts/quickstart.sh:
+#   docker compose -f docker-compose.prebuilt.yml pull
+#   docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-convert}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5443}:5432"
+    volumes:
+      - convert_pgdata:/var/lib/postgresql
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -h 127.0.0.1 -p 5432 -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-convert}",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: ghcr.io/archway-ai/archway-convert-api:${CONVERT_IMAGE_TAG:-v0.1.0}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
+    command: ["node", "packages/db/dist/cli.js", "migrate"]
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  db-roles:
+    image: postgres:18-alpine
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/quickstart.sh first}
+      PGDATABASE: ${POSTGRES_DB:-convert}
+      CONVERT_API_DB_PASSWORD: ${CONVERT_API_DB_PASSWORD:?Run ./scripts/quickstart.sh first}
+      CONVERT_WORKER_DB_PASSWORD: ${CONVERT_WORKER_DB_PASSWORD:?Run ./scripts/quickstart.sh first}
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        psql -v ON_ERROR_STOP=1 -v api_pw="$$CONVERT_API_DB_PASSWORD" -v worker_pw="$$CONVERT_WORKER_DB_PASSWORD" <<'SQL'
+        SELECT format(
+          CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'convert_api')
+            THEN 'ALTER ROLE convert_api WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS'
+            ELSE 'CREATE ROLE convert_api LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS'
+          END,
+          :'api_pw'
+        ) \gexec
+        SELECT format(
+          CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'convert_worker')
+            THEN 'ALTER ROLE convert_worker WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOBYPASSRLS'
+            ELSE 'CREATE ROLE convert_worker LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOBYPASSRLS'
+          END,
+          :'worker_pw'
+        ) \gexec
+        GRANT convert_app, convert_shop_lookup TO convert_api WITH SET TRUE;
+        GRANT convert_workflow_worker, convert_app TO convert_worker WITH SET TRUE;
+        SELECT format('REVOKE TEMP ON DATABASE %I FROM convert_api, convert_worker', current_database()) \gexec
+        SQL
+    restart: "no"
+
+  api:
+    image: ghcr.io/archway-ai/archway-convert-api:${CONVERT_IMAGE_TAG:-v0.1.0}
+    depends_on:
+      db-roles:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: development
+      HOST: 0.0.0.0
+      PORT: 4420
+      DATABASE_URL: postgresql://convert_api:${CONVERT_API_DB_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
+      CONVERT_RUN_MIGRATIONS: "false"
+      CONVERT_ALLOW_UNBOUND_HOST: "true"
+      CONVERT_DATABASE_SSL_OPTIONAL: "true"
+    ports:
+      - "127.0.0.1:${PORT:-4420}:4420"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4420/ready',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  worker:
+    image: ghcr.io/archway-ai/archway-convert-worker:${CONVERT_IMAGE_TAG:-v0.1.0}
+    depends_on:
+      db-roles:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://convert_worker:${CONVERT_WORKER_DB_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-convert}
+      CONVERT_RUN_MIGRATIONS: "false"
+      CONVERT_DATABASE_SSL_OPTIONAL: "true"
+    healthcheck:
+      disable: true
+
+  admin:
+    image: ghcr.io/archway-ai/archway-convert-admin:${CONVERT_IMAGE_TAG:-v0.1.0}
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOSTNAME: 0.0.0.0
+      PORT: 3197
+      CONVERT_ADMIN_ORIGIN: ${CONVERT_ADMIN_ORIGIN:-http://localhost:3197}
+      # Admin boots in interactive preview mode by default. Set CONVERT_API_URL and auth settings
+      # when connecting to a live workspace.
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-3197}:3197"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3197/api/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      start_period: 15s
+      retries: 15
+
+volumes:
+  convert_pgdata:
