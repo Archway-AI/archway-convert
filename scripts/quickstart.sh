@@ -11,6 +11,7 @@ ENV_FILE="${REPO_ROOT}/.env"
 
 FORCE=0
 RUN_UP=0
+PREBUILT=0
 
 for arg in "$@"; do
   case "$arg" in
@@ -20,16 +21,21 @@ for arg in "$@"; do
     --up)
       RUN_UP=1
       ;;
+    --prebuilt)
+      PREBUILT=1
+      ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./scripts/quickstart.sh [--force] [--up]
+Usage: ./scripts/quickstart.sh [--force] [--up] [--prebuilt]
 
 Generates a local .env file (mode 0600) with strong random secrets matching
 apps/api/src/runtime/env.ts. Existing .env files are preserved unless --force is set.
 
 Options:
-  --force  Overwrite an existing .env file with fresh secrets.
-  --up     Run `docker compose up -d --build --wait` after ensuring .env exists.
+  --force     Overwrite an existing .env file with fresh secrets.
+  --up        Start PostgreSQL 18, migrations, roles, API, worker, and Admin via Docker Compose.
+  --prebuilt  Use prebuilt GHCR images via docker-compose.prebuilt.yml (requires public or
+              authenticated GHCR image access for CONVERT_IMAGE_TAG; pairs with --up).
 EOF
       exit 0
       ;;
@@ -103,17 +109,37 @@ EOF
 fi
 
 if [[ "$RUN_UP" -eq 1 ]]; then
+  if [[ "$PREBUILT" -eq 1 ]]; then
+    docker compose -f "${REPO_ROOT}/docker-compose.prebuilt.yml" pull
+    exec docker compose -f "${REPO_ROOT}/docker-compose.prebuilt.yml" up -d --no-build --wait
+  fi
   exec docker compose -f "${REPO_ROOT}/docker-compose.yml" up -d --build --wait
 fi
 
-cat <<'EOF'
+if [[ "$PREBUILT" -eq 1 ]]; then
+  cat <<'EOF'
 
-Next steps:
-  1. Start PostgreSQL 18, migrations, least-privilege roles, API (:4420), worker, and Admin (:3197):
-       docker compose up -d --build --wait
+Next steps (prebuilt GHCR images; requires public or authenticated GHCR image access):
+  1. Pull and start PostgreSQL 18, migrations, least-privilege roles, API (:4420), worker, and Admin (:3197):
+       docker compose -f docker-compose.prebuilt.yml pull
+       docker compose -f docker-compose.prebuilt.yml up -d --no-build --wait
   2. Verify health and readiness:
        curl -fsS http://127.0.0.1:4420/health
        curl -fsS http://127.0.0.1:4420/ready
   3. Open Admin Console in your browser:
        http://localhost:3197
 EOF
+else
+  cat <<'EOF'
+
+Next steps:
+  1. Start PostgreSQL 18, migrations, least-privilege roles, API (:4420), worker, and Admin (:3197):
+       docker compose up -d --build --wait
+     (Or use prebuilt GHCR images with `./scripts/quickstart.sh --prebuilt --up`, requiring GHCR image access.)
+  2. Verify health and readiness:
+       curl -fsS http://127.0.0.1:4420/health
+       curl -fsS http://127.0.0.1:4420/ready
+  3. Open Admin Console in your browser:
+       http://localhost:3197
+EOF
+fi

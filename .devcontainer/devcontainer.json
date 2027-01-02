@@ -1,0 +1,28 @@
+{
+  "name": "Archway Convert",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "postCreateCommand": "(corepack enable || sudo corepack enable) && pnpm install --frozen-lockfile --ignore-scripts",
+  "forwardPorts": [4420, 3197, 5443],
+  "portsAttributes": {
+    "4420": {
+      "label": "Archway Convert API",
+      "onAutoForward": "notify"
+    },
+    "3197": {
+      "label": "Archway Convert Admin",
+      "onAutoForward": "openPreview"
+    },
+    "5443": {
+      "label": "PostgreSQL 18 (Convert)",
+      "onAutoForward": "silent"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["esbenp.prettier-vscode", "oxc.oxc-vscode"]
+    }
+  }
+}
