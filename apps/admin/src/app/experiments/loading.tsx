@@ -8,7 +8,7 @@ import { WorkspaceLink } from "../workspace";
 export default function LoadingExperiments() {
   return (
     <>
-      <PageHeader title="Experiments" sample={false}>
+      <PageHeader title="Experiments" sample={false} pending>
         <WorkspaceLink className="btn-primary" href="/experiments?new=1">
           New experiment
         </WorkspaceLink>

@@ -45,6 +45,18 @@ import type { LiveExperiment, OverviewRow } from "./overview-rows";
 const count = new Intl.NumberFormat("en-US");
 const points = (value: number) => (value > 0 ? "+" : "") + value.toFixed(1);
 
+const intervalClass = (variant: OverviewRow) =>
+  !variant.srmWarning && variant.decision?.significant && variant.result.low > 0
+    ? undefined
+    : "muted-interval";
+
+function pendingComparison({ status, decision }: OverviewRow) {
+  if (status === "draft") return "Not started";
+  return decision && !decision.controlExposures && decision.treatmentExposures > 0
+    ? "Comparison unavailable"
+    : "Waiting for visitors";
+}
+
 function checksPassed(e: LiveExperiment) {
   return e.guardrailsPassed && !e.srmWarning && e.controlExposures > 0 && e.treatmentExposures > 0;
 }
@@ -849,18 +861,25 @@ export function OverviewReport({
                     cell: (row) =>
                       row.variants.length
                         ? row.variants.map((v) => (
-                            <div key={v.treatmentKey}>
+                            <div key={v.treatmentKey} className={intervalClass(v)}>
                               {row.variants.length > 1 && versionName(v.treatmentKey) + " "}
                               {v.hasSample ? (
                                 <>
+                                  <span className="phone-lift-note">Lift estimate</span>
                                   {points(v.result.lift)} pts
-                                  <span className="phone-visitors">
-                                    {" "}
-                                    95% range {interval(v.result)}
+                                  <span className="phone-lift-note">
+                                    95% range{" "}
+                                    {Number.isFinite(v.result.low) &&
+                                    Number.isFinite(v.result.high) &&
+                                    v.result.low <= v.result.high
+                                      ? `${points(v.result.low)} to ${points(v.result.high)} pts`
+                                      : "unavailable"}
                                   </span>
                                 </>
                               ) : (
-                                "-"
+                                <>
+                                  -<span className="phone-lift-note">{pendingComparison(v)}</span>
+                                </>
                               )}
                             </div>
                           ))
@@ -879,23 +898,12 @@ export function OverviewReport({
                       ) : (
                         variants.map((v) =>
                           v.hasSample ? (
-                            <div
-                              key={v.treatmentKey}
-                              className={
-                                v.decision?.significant && v.result.low > 0
-                                  ? undefined
-                                  : "uncertain-interval"
-                              }
-                            >
+                            <div key={v.treatmentKey} className={intervalClass(v)}>
                               {interval(v.result)}
                             </div>
                           ) : (
                             <span className="pending-range" key={v.treatmentKey}>
-                              {v.decision &&
-                              !v.decision.controlExposures &&
-                              v.decision.treatmentExposures > 0
-                                ? "Comparison unavailable"
-                                : "Waiting for visitors"}
+                              {pendingComparison(v)}
                             </span>
                           ),
                         )

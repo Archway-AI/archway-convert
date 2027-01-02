@@ -16,11 +16,12 @@ import { PageTitle, WorkspaceLink, WorkspaceStateSync } from "./app/workspace";
 
 /**
  * The page title bar: the verified store on live pages, "Sample data" on preview ones. Pages render
- * it only once their data has loaded, so it also reports that state to the shell's header.
+ * it on pending pages too. Only a loaded page can report its state to the shell.
  */
 export function PageHeader({
   title,
   sample,
+  pending = false,
   preview = false,
   sampleInActions = false,
   draftInNotice = false,
@@ -33,6 +34,7 @@ export function PageHeader({
   title: string;
   editorDirty?: boolean | undefined;
   sample: boolean;
+  pending?: boolean;
   preview?: boolean;
   sampleInActions?: boolean;
   draftInNotice?: boolean;
@@ -68,10 +70,13 @@ export function PageHeader({
   );
   const editorNotice = editorDirty !== undefined && <div className="draft-slot" ref={notice} />;
   const draftActions = <div ref={slot} className="draft-slot" />;
+  const status = !pending && (
+    <WorkspaceStateSync state={preview ? "preview" : sample ? "sample" : "live"} />
+  );
   if (frame !== null)
     return (
       <>
-        <WorkspaceStateSync state={preview ? "preview" : sample ? "sample" : "live"} />
+        {status}
         <PageActions
           title={title}
           back={back ?? null}
@@ -100,7 +105,7 @@ export function PageHeader({
         )
       )}
       <div className="between page-header">
-        <WorkspaceStateSync state={preview ? "preview" : sample ? "sample" : "live"} />
+        {status}
         <PageTitle>{title}</PageTitle>
         <div className="row">
           {sample && <Badge>Sample data</Badge>}

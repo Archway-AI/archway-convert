@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Disclosure } from "@archwayai/ui/ui";
 import { AccessState } from "./app/access-state";
 import { PageTitle, WorkspaceStateSync } from "./app/workspace";
@@ -45,16 +46,21 @@ export function recoveryMessageWithRetry(...args: Parameters<typeof recoveryMess
 
 export function ReportError({
   title,
+  message,
   error,
   status,
   consoleUrl,
+  signInPath,
   surface,
 }: {
   title: string;
+  message?: ReactNode;
   error?: string | undefined;
   status?: number | undefined;
   /** Pre-validated by `parseConsoleReturnUrl`. */
   consoleUrl?: string | undefined;
+  /** Local start path from the browser sign-in resolver. */
+  signInPath?: string | undefined;
   /** Where the merchant opened Convert, so the recovery step names the right place. */
   surface?: "console" | "shopify" | undefined;
 }) {
@@ -67,7 +73,8 @@ export function ReportError({
         error={error}
         shopify={surface === "shopify"}
         consoleUrl={consoleUrl}
-        message={recoveryMessageWithRetry(error, status, surface)}
+        signInPath={signInPath}
+        message={message ?? recoveryMessageWithRetry(error, status, surface)}
       />
       {!(
         consoleUrl &&

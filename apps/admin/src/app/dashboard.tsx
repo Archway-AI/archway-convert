@@ -1,15 +1,14 @@
 import { headers } from "next/headers";
-import { redirect } from "next/navigation";
 import { MAX_COUNT } from "./config/experiment-builder";
 
-import { needsShopifyClientHydration, resolveServerPageAuthorization } from "../auth";
+import { openStorePage, type StoreArrival } from "./store-arrival";
 import { parseConsoleReturnUrl } from "../chrome";
 import { loadReport } from "../live-data";
 import { compare } from "../overview";
 import { hasLiveConfigSource, loadConfigBaseline } from "../plan";
 import { ReportError } from "../report-error";
 import { sample } from "../sample";
-import { parseWindowDays } from "../window";
+import { parseWindowDays, reportWindowPath } from "../window";
 import { OverviewWorkspace } from "./experiments/overview-workspace";
 import { reportRows, type OverviewRow } from "./overview-rows";
 import { OverviewReport } from "./overview-report";
@@ -58,27 +57,32 @@ function previewRows(): readonly OverviewRow[] {
 
 type Param = string | string[] | undefined;
 export type DashboardProps = {
-  searchParams?: Promise<{
-    days?: Param;
-    edit?: Param;
-    new?: Param;
-    preview?: Param;
-    visitors?: Param;
-  }>;
+  searchParams?: Promise<
+    StoreArrival & {
+      days?: Param;
+      edit?: Param;
+      new?: Param;
+      preview?: Param;
+      visitors?: Param;
+    }
+  >;
 };
 const single = (value: Param) => (typeof value === "string" && value ? value : undefined);
 
 export async function dashboard(props: DashboardProps | undefined, returnTo: string) {
+  const title = returnTo === "/" ? "Overview" : "Experiments";
+  const consoleUrl = parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL);
   const failed = (failure: { error?: string; status?: number } = {}) => (
     <ReportError
-      title={returnTo === "/" ? "Overview" : "Experiments"}
+      title={title}
       error={failure.error}
       status={failure.status}
-      consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
+      consoleUrl={consoleUrl}
     />
   );
 
   const query = await props?.searchParams;
+  const days = parseWindowDays(query?.days);
   const visitors = single(query?.visitors);
   const plannedVisitors =
     query?.new === "1" && visitors && /^[1-9]\d*$/.test(visitors) && Number(visitors) <= MAX_COUNT
@@ -90,7 +94,11 @@ export async function dashboard(props: DashboardProps | undefined, returnTo: str
     initialNew: query?.new === "1",
   };
 
-  if (!hasLiveConfigSource()) {
+  const live = hasLiveConfigSource();
+  const requestHeaders = live ? await headers() : undefined;
+  const auth = await openStorePage(requestHeaders, reportWindowPath(returnTo, days), query, title);
+  if (auth.kind === "choose") return auth.page;
+  if (!live) {
     const baseline = await loadConfigBaseline(null);
     if (baseline.source !== "sample") return failed();
     if (
@@ -113,13 +121,8 @@ export async function dashboard(props: DashboardProps | undefined, returnTo: str
     return <OverviewWorkspace {...loaded} {...editor} rows={previewRows()} />;
   }
 
-  const requestHeaders = await headers();
-  if (needsShopifyClientHydration(requestHeaders))
-    return (
-      <ShopifyWorkspaceLoader page="overview" {...editor} days={parseWindowDays(query?.days)} />
-    );
-  const auth = await resolveServerPageAuthorization(requestHeaders, returnTo);
-  if (auth.kind === "redirect") redirect(auth.location);
+  if (auth.kind === "shopify")
+    return <ShopifyWorkspaceLoader page="overview" {...editor} days={days} />;
   if (auth.kind === "denied") return failed(auth);
   const { authorization } = auth;
   if (editor.initialEditKey !== undefined || editor.initialNew) {
@@ -130,7 +133,6 @@ export async function dashboard(props: DashboardProps | undefined, returnTo: str
     return <OverviewWorkspace {...baseline} {...editor} rows={[]} />;
   }
 
-  const days = parseWindowDays(query?.days);
   const [report, baseline] = await Promise.all([
     loadReport("analytics/overview", authorization, requestHeaders, days),
     loadConfigBaseline(authorization, undefined, requestHeaders),

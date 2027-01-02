@@ -265,9 +265,9 @@ export function usePhoneLayout() {
   );
 }
 
-export type LoadedWorkspaceState = "preview" | "live" | "sample" | "unavailable";
+export type LoadedWorkspaceState = "preview" | "live" | "sample" | "unavailable" | "sign-in";
 /** `pending`: configured, but the page has not reported yet, so nothing is claimed about it. */
-export type WorkspaceState = LoadedWorkspaceState | "pending";
+export type WorkspaceState = Exclude<LoadedWorkspaceState, "sign-in"> | "pending";
 
 const workspaceStateLabels: Record<WorkspaceState, string> = {
   pending: "Store workspace",
@@ -277,6 +277,9 @@ const workspaceStateLabels: Record<WorkspaceState, string> = {
   unavailable: "Workspace unavailable",
 };
 
+/** Only the standalone frame needs to know when the page is asking for sign-in. */
+export const SignInPromptContext = createContext<((shown: boolean | null) => void) | null>(null);
+export const AccountHasSignOut = createContext(false);
 export const HadLiveSession = createContext(false);
 export const WorkspaceStateContext = createContext<(state: LoadedWorkspaceState | null) => void>(
   () => {},
@@ -285,7 +288,8 @@ export const WorkspaceStateContext = createContext<(state: LoadedWorkspaceState 
 /** The header status and its setter: the page's report, or a neutral default until it arrives. */
 export function useWorkspaceState(configured: boolean) {
   const [reported, report] = useState<LoadedWorkspaceState | null>(null);
-  const state: WorkspaceState = reported ?? (configured ? "pending" : "sample");
+  const state: WorkspaceState =
+    reported === "sign-in" ? "unavailable" : (reported ?? (configured ? "pending" : "sample"));
   return [state, report] as const;
 }
 

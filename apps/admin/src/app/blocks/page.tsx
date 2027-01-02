@@ -1,7 +1,6 @@
 import { headers } from "next/headers";
-import { redirect } from "next/navigation";
 import type { ReactNode } from "react";
-import { needsShopifyClientHydration, resolveServerPageAuthorization } from "../../auth";
+import { openStorePage, type StoreArrival } from "../store-arrival";
 import { parseConsoleReturnUrl } from "../../chrome";
 import { hasLiveConfigSource, loadConfigBaseline } from "../../plan";
 import { ReportError } from "../../report-error";
@@ -11,7 +10,7 @@ import { BlocksWorkspace } from "./blocks-workspace";
 export const dynamic = "force-dynamic";
 
 type Param = string | string[] | undefined;
-type BlocksProps = { searchParams?: Promise<{ edit?: Param; new?: Param }> };
+type BlocksProps = { searchParams?: Promise<StoreArrival & { edit?: Param; new?: Param }> };
 const single = (value: Param) => (typeof value === "string" && value ? value : undefined);
 
 // Next rejects a page whose props argument may be undefined, so "no props" is a separate overload.
@@ -21,7 +20,9 @@ export default async function Blocks(props?: BlocksProps) {
   const query = await props?.searchParams;
   const live = hasLiveConfigSource();
   const requestHeaders = live ? await headers() : undefined;
-  if (requestHeaders && needsShopifyClientHydration(requestHeaders))
+  const auth = await openStorePage(requestHeaders, "/blocks", query, "Blocks");
+  if (auth.kind === "choose") return auth.page;
+  if (auth.kind === "shopify")
     return (
       <ShopifyWorkspaceLoader
         page="blocks"
@@ -29,21 +30,16 @@ export default async function Blocks(props?: BlocksProps) {
         initialNew={query?.new === "1"}
       />
     );
-  let authorization: string | null = null;
-  if (requestHeaders) {
-    const auth = await resolveServerPageAuthorization(requestHeaders, "/blocks");
-    if (auth.kind === "redirect") redirect(auth.location);
-    if (auth.kind === "denied")
-      return (
-        <ReportError
-          title="Blocks"
-          error={auth.error}
-          status={auth.status}
-          consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
-        />
-      );
-    authorization = auth.authorization;
-  }
+  if (auth.kind === "denied")
+    return (
+      <ReportError
+        title="Blocks"
+        error={auth.error}
+        status={auth.status}
+        consoleUrl={parseConsoleReturnUrl(process.env.CONVERT_CONSOLE_URL)}
+      />
+    );
+  const { authorization } = auth;
   const baseline = await loadConfigBaseline(authorization, undefined, requestHeaders);
   // A configured store never falls back to editable sample blocks.
   if (baseline.source === "unavailable" || (live && baseline.source !== "live"))

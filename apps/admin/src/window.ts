@@ -6,3 +6,7 @@ export function parseWindowDays(value: string | string[] | undefined): number {
   const days = Number(value);
   return days <= 365 ? days : 30;
 }
+
+export function reportWindowPath(basePath: string, days: number): string {
+  return days === 30 ? basePath : `${basePath}${basePath.includes("?") ? "&" : "?"}days=${days}`;
+}
