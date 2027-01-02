@@ -4,7 +4,7 @@
   "features": {
     "ghcr.io/devcontainers/features/docker-in-docker:2": {}
   },
-  "postCreateCommand": "(corepack enable || sudo corepack enable) && pnpm install --frozen-lockfile --ignore-scripts",
+  "postCreateCommand": "(corepack enable || sudo corepack enable) && pnpm install --frozen-lockfile --ignore-scripts && bash scripts/quickstart.sh",
   "forwardPorts": [4420, 3197, 5443],
   "portsAttributes": {
     "4420": {
@@ -13,7 +13,7 @@
     },
     "3197": {
       "label": "Archway Convert Admin",
-      "onAutoForward": "openPreview"
+      "onAutoForward": "openBrowser"
     },
     "5443": {
       "label": "PostgreSQL 18 (Convert)",
